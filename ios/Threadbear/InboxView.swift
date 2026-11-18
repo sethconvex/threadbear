@@ -26,6 +26,8 @@ struct InboxView: View {
     @Environment(QuickAskModel.self) private var quick
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var path: [String] = []
+    /// Julia's threads, when Ask points at her (Julia/JuliaViews.swift).
+    @State private var julia = JuliaModel()
     /// What Back has popped, for a swipe left on a thread (PageSwipe.swift).
     @State private var forward = ForwardStack()
     @State private var composing = false
@@ -89,6 +91,7 @@ struct InboxView: View {
                         // its rows scroll under it. A row changing heading flies
                         // there over the list (RowFlight.swift), as a List only
                         // fades a row from one section to another.
+                        if let client = quick.settings.julia { JuliaSection(julia: julia, client: client) }
                         ForEach(PhoneSection.allCases, id: \.self) { section($0) }
                     }
                 }
@@ -117,6 +120,9 @@ struct InboxView: View {
                     if !Task.isCancelled { olderArchived = found }
                 }
                 .navigationDestination(for: String.self) { ThreadView(threadId: $0) }
+                .task(id: quick.settings.baseURLString) {
+                    if let client = quick.settings.julia { await julia.follow(client) }
+                }
                 .navigationDestination(isPresented: $settingsOpen) {
                     if model.opensRunnerOrderAtLaunch { RunnerOrderView() } else { SettingsView() }
                 }
