@@ -23,7 +23,7 @@ for (const mode of ['ordinary', 'perf', 'try', 'try-env', 'busy-copy', 'busy-run
   let holder: ReturnType<typeof spawn> | undefined;
   async function hold() {
     fs.mkdirSync(path.join(home, '.cache'), { recursive: true });
-    holder = spawn('perl', ['-MFcntl=:flock', '-e', 'open(my $f, ">>", $ARGV[0]) or die $!; flock($f, LOCK_EX) or die $!; $|=1; print "held\\n"; sleep 60', path.join(home, '.cache/threadbear-perf.lock')]);
+    holder = spawn('perl', ['-MFcntl=:flock', '-e', 'open(my $f, ">>", $ARGV[0]) or die $!; flock($f, LOCK_EX) or die $!; $|=1; print "held\\n"; sleep 600', path.join(home, '.cache/threadbear-perf.lock')]);
     t.after(() => holder?.kill());
     await new Promise((r) => holder!.stdout!.once('data', r));
   }
@@ -59,10 +59,12 @@ echo 'fake 0 0 41943040 0% /'
   child.stdout!.on('data', (s) => { output += s; });
   child.stderr!.on('data', (s) => { output += s; });
   const done = new Promise((r) => child.on('exit', r));
-  const timeout = setTimeout(() => child.kill('SIGTERM'), 15_000);
+  // A safety net, not a limit: under a load of 30+ (18 Nov) a whole lease
+  // run took more than 15 s and was killed mid-way.
+  const timeout = setTimeout(() => child.kill('SIGTERM'), 240_000);
   t.after(() => clearTimeout(timeout));
   if (mode === 'busy-run') {
-    const end = Date.now() + 10_000;
+    const end = Date.now() + 180_000;
     while (!fs.existsSync(path.join(home, 'start-holder'))) {
       assert.ok(Date.now() < end, output);
       await new Promise((r) => setTimeout(r, 20));
