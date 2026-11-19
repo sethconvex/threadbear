@@ -112,8 +112,9 @@ import { archiveFromTool, bylineFromTool, END_TURN_TOOL, endTurnAccepted, endTur
 import type { Needs } from './needs.ts';
 import { asksForAppRestart, MAX_AGE_MS as APP_RESTART_MAX_AGE_MS } from './app-restarts.ts';
 import type { ConnectorsStatus } from './connectors.ts';
-import { isPatchFile, PatchTrust, type ClaudeVerdict, type PatchTrustStore } from './patch-trust.ts';
-import { claudeOptions, claudeSettingsWithoutCommands } from './claude-trust.ts';
+import type { TrustOffThread } from './trust-off-thread.ts';
+import { isPatchFile, PatchTrust, type ClaudeLook, type ClaudeVerdict, type PatchTrustStore } from './patch-trust.ts';
+import { claudeOptions, claudeSettingsWithoutCommands, type ClaudeOptions } from './claude-trust.ts';
 import {
   EMPTY_PATCH_SET,
   findWorktreePatch,
@@ -466,6 +467,14 @@ type Runtime = {
   // skipped (claude-trust.ts). `claudeNoted` is the last one said in the
   // thread, so a session restart doesn't say it again.
   claudeSkipped?: string;
+  // A look at the folder's Claude Code settings on the trust worker for the
+  // message at the front of the queue, before it starts a turn on the live
+  // CLI (kickQueue). Taken before the turn exists, so the CLI's own turns
+  // meanwhile (a background task waking it) go as they always did. `looks`
+  // or `failed` once it's done; used only straight away, else dropped.
+  // `front`, `cwd` and `grants`: the message, folder and kind it was for;
+  // a look for anything else is dropped and taken again.
+  preLook?: { token: object; front: string; cwd: string; grants: boolean; looks?: ClaudeLook[]; failed?: string };
   // Started in Full with the folder's settings, which hold permission
   // rules not trusted for a thread that asks first (StartSessionOptions.heldGrants).
   claudeHeldGrants?: boolean;
@@ -645,6 +654,9 @@ export type RunnerDeps = {
   // Which project patch files may load (patch-trust.ts). Defaults to
   // patch-trust.json in the data dir; tests not about trust pass TRUST_ALL.
   patchTrust?: PatchTrustStore;
+  // The trust worker (trust-off-thread.ts) for the slow parts of reading a
+  // folder's patches; without one they run on the main thread (tests).
+  offThread?: TrustOffThread;
   // The shell command actions run through, and how long they may take;
   // tests pass /bin/sh -c and a short limit.
   actionShell?: string[];
@@ -702,6 +714,26 @@ const STARTUP_NOTICE_MS = 10 * 60_000;
 // How long a finished background task keeps the thread counted as busy
 // while the CLI gets round to its own turn (usually well under a second).
 const WAKE_GRACE_MS = 15_000;
+// kickQueue's look for a turn on the live CLI, or why it couldn't look.
+type LiveLook = ClaudeLook[] | { failed: string };
+
+// The look of `looks` for this folder and kind of thread, if there is one.
+function lookFor(looks: ClaudeLook[] | undefined, cwd: string, opts: ClaudeOptions): ClaudeLook | undefined {
+  return looks?.find((l) => l.cwd === cwd && l.grants === (opts.grants === true));
+}
+
+// The kinds of thread (grants or not) a look must cover: the thread's own,
+// and for a new CLI in Full the asking kind too (startSession's two checks).
+function lookKinds(rec: ThreadRecord, forStart: boolean): boolean[] {
+  return forStart && rec.permissionMode === 'full' ? [false, true] : [claudeOptions(rec).grants === true];
+}
+
+// Whether `looks` still answers for the thread as it is now: its folder and
+// access may have changed while they were taken.
+function looksCover(looks: ClaudeLook[] | undefined, rec: ThreadRecord, forStart: boolean): boolean {
+  return lookKinds(rec, forStart).every((grants) => lookFor(looks, rec.cwd, { grants }) !== undefined);
+}
+
 // How long a thread's patches are kept before the folder is read again.
 export const PATCHES_TTL_MS = 15_000;
 // How long a folder listing (and a patch file's time, a .env) read for one
@@ -783,13 +815,16 @@ export class Runner {
   activity = new Set<(a: ThreadActivity) => void>();
   patchCache: PatchCache = new Map();
   patchTrust: PatchTrustStore;
+  offThread?: TrustOffThread;
   folderCache: FolderCache;
   sharedPatchSets = new Map<string, { at: number; set: Promise<PatchSet> }>();
   patchReads = new Set<Promise<void>>();
   liveRuns = new Map<string, { doneAt?: number; out: Promise<CommandOutcome> }>();
   // Each folder's Claude settings verdict for its patch list, read again
   // as often as the folders are (claudePatchInfo).
-  claudeChecks = new Map<string, { at: number; verdict: ClaudeVerdict }>();
+  claudeChecks = new Map<string, { at: number; look?: ClaudeLook; verdict?: ClaudeVerdict }>();
+  // Bumped by forgetFolders: a look begun before it isn't kept.
+  claudeChecksGen = 0;
   threads = new Map<string, ThreadState>();
   // Other runners' names by id, for what a move says (main.ts sets it).
   runnerNames?: (runnerId: string) => string | undefined;
@@ -875,6 +910,7 @@ export class Runner {
     this.screenshot = deps.screenshot ?? simctlScreenshot;
     this.panelsRoot = deps.panelsRoot;
     this.patchTrust = deps.patchTrust ?? new PatchTrust({ file: path.join(deps.config.home, 'patch-trust.json') });
+    this.offThread = deps.offThread;
     this.actionShell = deps.actionShell;
     this.actionTimeoutMs = deps.actionTimeoutMs;
     this.backgroundJobs = deps.backgroundJobs ?? true;
@@ -1971,6 +2007,14 @@ export class Runner {
       if (!this.kickQueue(st) && this.queueHeld(st)) this.scheduleIdle(st);
       return turnId;
     }
+    // Onto the live CLI: it waits in the queue (shown there) while the
+    // folder's Claude Code settings are looked at (kickQueue, rt.preLook).
+    if (this.needsPreLook(st)) {
+      rec.queue.push(msg);
+      this.markDirty(st);
+      this.kickQueue(st);
+      return turnId;
+    }
     this.startTurn(st, msg);
     return turnId;
   }
@@ -1983,6 +2027,65 @@ export class Runner {
   // meant for that), not after Stop was pressed (the CLI would cancel it
   // with the rest), and not into a turn opened only for a card, where
   // there's no CLI turn to join.
+  // deliver's looks at the folder's Claude Code settings, on the trust
+  // worker's urgent lane (never shared with a look begun earlier). Only
+  // with a worker: without one (tests) checkClaude looks for itself as
+  // before, and the turn starts its CLI synchronously. `forStart`: both
+  // kinds startSession asks about; otherwise the thread's own kind, for
+  // the check on a live CLI. A look that fails or times out throws: looking
+  // again on this thread could hang it on the same file (a FIFO).
+  async claudeLooks(st: ThreadState, forStart: boolean): Promise<ClaudeLook[] | undefined> {
+    const { rec } = st;
+    if (rec.provider !== 'claude' || !this.offThread || !this.patchTrust.lookClaude) return undefined;
+    const cwd = rec.cwd;
+    // In Full both kinds, looked at together in one go on the worker, as
+    // close together as startSession's two checks were: two calls queued
+    // apart could see the folder before and after a pull.
+    const kinds = lookKinds(rec, forStart);
+    if (this.patchTrust.lookClaudeKinds) return await this.patchTrust.lookClaudeKinds(cwd, kinds, 'urgent');
+    return await Promise.all(kinds.map((grants) => this.patchTrust.lookClaude!(cwd, { grants }, 'urgent')));
+  }
+
+  // Whether the front of the queue waits for a look before its turn starts
+  // on the live CLI (rt.preLook): only with a worker to look on.
+  // Not on a draining runner: a schedule handed to it must start at once
+  // or be refused (handover.ts sendScheduled), so it looks as before.
+  needsPreLook(st: ThreadState): boolean {
+    const { rec, rt } = st;
+    return rec.provider === 'claude' && Boolean(this.offThread && this.patchTrust.lookClaude) && Boolean(rt.session) && !rt.closing && !this.draining;
+  }
+
+  // Whether the look still answers for the front of the queue as it is.
+  preLookFits(st: ThreadState, pre: NonNullable<Runtime['preLook']>): boolean {
+    const { rec } = st;
+    return pre.front === rec.queue[0]?.turnId && pre.cwd === rec.cwd && pre.grants === (claudeOptions(rec).grants === true);
+  }
+
+  startPreLook(st: ThreadState): void {
+    const { rec, rt } = st;
+    const token = {};
+    const pre: NonNullable<Runtime['preLook']> = { token, front: rec.queue[0]!.turnId, cwd: rec.cwd, grants: claudeOptions(rec).grants === true };
+    rt.preLook = pre;
+    const done = () => {
+      if (rt.preLook !== pre || rt.deleted) return;
+      // A snoozed or archived thread keeps its queue until it comes back.
+      if (this.bucket(st.rec) === 'inbox') this.kickQueue(st);
+      // Not taken (a turn started meanwhile, the thread was snoozed): it's
+      // dropped, and the next kick looks again.
+      if (rt.preLook === pre) rt.preLook = undefined;
+    };
+    this.claudeLooks(st, false).then(
+      (looks) => {
+        pre.looks = looks ?? [];
+        done();
+      },
+      (e: unknown) => {
+        pre.failed = e instanceof Error ? e.message : String(e);
+        done();
+      },
+    );
+  }
+
   canSteer(st: ThreadState): boolean {
     const { rec, rt } = st;
     const turn = rt.turn;
@@ -2084,7 +2187,8 @@ export class Runner {
   // Writes the turn's first events before changing any state, so if the
   // disk refuses (full, permissions) the thread is left as it was rather
   // than stuck on a turn that never started.
-  startTurn(st: ThreadState, msg: QueuedSend): void {
+  // `live`: kickQueue's look at the folder for a turn on the live CLI.
+  startTurn(st: ThreadState, msg: QueuedSend, live?: LiveLook): void {
     const { rec, rt } = st;
     // Only the thread's own pictures go to the agent: everything queued was
     // copied into its media folder when it was sent (sendTo, a review's
@@ -2135,29 +2239,57 @@ export class Runner {
     // A message to the thread (not a turn the CLI opened by itself), so the
     // librarian can file a new thread before its first turn is over.
     if (!this.stopping) this.tellActivity({ kind: 'turn.start', threadId: rec.id });
-    this.deliver(st, msg).catch((e: unknown) => {
+    this.deliver(st, msg, live).catch((e: unknown) => {
       this.log.error('could not start turn', { threadId: rec.id, error: String(e) });
       this.failTurn(st, e instanceof Error ? e.message : String(e));
     });
   }
 
-  async deliver(st: ThreadState, msg: QueuedSend): Promise<void> {
+  async deliver(st: ThreadState, msg: QueuedSend, live?: LiveLook): Promise<void> {
     const { rec, rt } = st;
+    // Deleted (which leaves rt.turn as it was) or interrupted meanwhile.
+    const gone = () => rt.deleted || rt.turn?.turnId !== msg.turnId;
+    // Looks at the folder's Claude Code settings on the trust worker, as a
+    // folder outside git is walked, which held the main thread for seconds
+    // at every message (19 Nov). After the look, the turn may have been
+    // stopped: with a live CLI that keeps the turn for its grace period, so
+    // it ends here, before anything is sent.
+    const cantRead = (why: string) => new Error(`Couldn't read this folder's Claude Code settings: ${why}`);
+    // A look that failed (a hung folder) fails the turn: looking again here
+    // would be on the main thread, and could hang it on the same file.
+    // Only while it's still a Claude thread: one moved to Codex meanwhile
+    // (a pool, the account menu) doesn't read them.
+    if (live && 'failed' in live && rec.provider === 'claude') throw cantRead(live.failed);
+    // A look that fails while the folder or access changed is taken
+    // again (the loop below), as it was of the old one.
+    const look = async (): Promise<ClaudeLook[] | 'gone' | undefined> => {
+      const cwd = rec.cwd;
+      const kinds = lookKinds(rec, true).join();
+      let looks: ClaudeLook[] | undefined;
+      try {
+        looks = await this.claudeLooks(st, true);
+      } catch (e) {
+        if (gone()) return 'gone';
+        if (rec.provider !== 'claude' || rec.cwd !== cwd || lookKinds(rec, true).join() !== kinds) return [];
+        throw cantRead(e instanceof Error ? e.message : String(e));
+      }
+      return gone() ? 'gone' : looks;
+    };
     // A folder, account or settings change asked for a fresh CLI, or a CLI
     // update came in since this one started.
     if (rt.session && (rt.releaseWhenIdle || rec.handoff || (rt.versionMove && rt.tasks.length === 0))) this.releaseSession(st);
     // The folder's Claude Code hooks were trusted since the CLI started
     // without them, or new ones came that aren't (a pull): a fresh CLI
     // reads the folder's settings again.
-    else if (rt.session && rec.provider === 'claude' && Boolean(rt.claudeSkipped) === this.patchTrust.checkClaude(rec.cwd, claudeOptions(rec)).trusted) this.releaseSession(st);
+    // Not for one already closing: the turn waits for it below, then looks
+    // for the new one.
+    else if (rt.session && !rt.closing && rec.provider === 'claude' && Boolean(rt.claudeSkipped) === this.patchTrust.checkClaude(rec.cwd, claudeOptions(rec), lookFor(live && !('failed' in live) ? live : undefined, rec.cwd, claudeOptions(rec))).trusted) this.releaseSession(st);
     // Never two live CLIs on one session: wait for a releasing one to exit.
     while (rt.closing) await rt.closing;
     // An archive's worktree cleanup still running: where this turn starts
     // depends on whether it removed the folder (leaveRemovedWorktree), and
     // a CLI started there meanwhile would have the folder taken from under it.
     while (rt.cleaning) await rt.cleaning;
-    // Deleted (which leaves rt.turn as it was) or interrupted meanwhile.
-    const gone = () => rt.deleted || rt.turn?.turnId !== msg.turnId;
     if (gone()) return; // interrupted while waiting
     const local = this.runLocalCommand(st, msg);
     if (local === true || (local !== false && (await local))) return;
@@ -2184,7 +2316,18 @@ export class Runner {
     }
     while (rt.preparing) await rt.preparing;
     if (gone()) return;
+    // For a new CLI: looked at here, after the waits above, and used only
+    // if nothing below waits again before startSession (the worktree steps
+    // drop it), so it's as fresh as looking there.
+    // A turn with a worktree step below waits there, so a look now would be
+    // dropped: startSession looks for itself.
+    let forStart = !rt.session && rec.provider === 'claude' && this.offThread && !rec.worktreePending && !this.leavesRemovedWorktree(rec) ? await look() : undefined;
+    // The folder or access changed while it looked: look again (a few
+    // times at most, then startSession looks for itself, as before).
+    for (let i = 0; forStart && forStart !== 'gone' && !looksCover(forStart, rec, true) && i < 3; i++) forStart = await look();
+    if (forStart === 'gone') return;
     if (!rt.session && rec.worktreePending) {
+      forStart = undefined;
       const preparing = this.prepareWorktree(st, msg.turnId);
       const held: Promise<void> = preparing
         .catch(() => undefined)
@@ -2203,6 +2346,7 @@ export class Runner {
       if (gone()) return; // interrupted or deleted during setup
     }
     if (!rt.session && this.leavesRemovedWorktree(rec)) {
+      forStart = undefined;
       // Held as a new thread's worktree is, so an archive that comes
       // meanwhile waits for it rather than cleaning up under it.
       const leaving = this.leaveRemovedWorktree(st, msg.turnId);
@@ -2259,7 +2403,7 @@ export class Runner {
         this.emit(st, { type: 'system.note', text: 'Resumed session' }, msg.turnId);
       }
       this.makeRoomForCli(st);
-      this.startSession(st, account);
+      this.startSession(st, account, forStart);
     }
     // Projects the session hasn't been told about: one it was put in while
     // live, or since it last ran. A fresh session got them as instructions.
@@ -2337,7 +2481,9 @@ export class Runner {
     }
   }
 
-  startSession(st: ThreadState, account: Account): void {
+  // `looks`: deliver's look at the folder's Claude Code settings, taken with
+  // no wait since; without one, it looks here.
+  startSession(st: ThreadState, account: Account, looks?: ClaudeLook[]): void {
     const { rec, rt } = st;
     const adapter = this.adapters[rec.provider];
     if (!adapter) throw new Error(`This runner can't run ${providerName(rec.provider)} threads.`);
@@ -2378,9 +2524,9 @@ export class Runner {
     // One the old sandbox experiment shut in, or in a folder it named.
     const retired = this.retiredSandbox(rec.cwd, rec);
     if (retired) throw new Error(retired);
-    const claude = rec.provider === 'claude' ? this.patchTrust.checkClaude(rec.cwd, claudeOptions(rec)) : undefined;
+    const claude = rec.provider === 'claude' ? this.patchTrust.checkClaude(rec.cwd, claudeOptions(rec), lookFor(looks, rec.cwd, claudeOptions(rec))) : undefined;
     rt.claudeSkipped = claude && !claude.trusted ? claude.hash : undefined;
-    rt.claudeHeldGrants = Boolean(claude?.trusted && rec.permissionMode === 'full' && !this.patchTrust.checkClaude(rec.cwd, { grants: true }).trusted);
+    rt.claudeHeldGrants = Boolean(claude?.trusted && rec.permissionMode === 'full' && !this.patchTrust.checkClaude(rec.cwd, { grants: true }, lookFor(looks, rec.cwd, { grants: true })).trusted);
     rt.session = adapter.start(
       {
         threadId: rec.id,
@@ -4066,10 +4212,25 @@ export class Runner {
     }
     // A saved user cancellation must be read before automatic work resumes.
     if (isAutomaticInput(st.rec.queue[0]) && st.rec.interruptedMessages?.length) return false;
+    // Onto the live CLI: first a look at the folder's Claude Code settings,
+    // on the trust worker, with no turn open meanwhile. It comes back here.
+    let live: LiveLook | undefined;
+    if (this.needsPreLook(st)) {
+      const pre = st.rt.preLook;
+      if (pre && !pre.looks && pre.failed === undefined) return false;
+      st.rt.preLook = undefined;
+      // One taken for another message (that one was taken off the queue),
+      // folder or kind of thread looks again, failed or not.
+      if (!pre || !this.preLookFits(st, pre) || (pre.looks && !looksCover(pre.looks, st.rec, false))) {
+        this.startPreLook(st);
+        return false;
+      }
+      live = pre.failed !== undefined ? { failed: pre.failed } : pre.looks;
+    }
     const next = st.rec.queue.shift()!;
     this.markDirty(st);
     try {
-      this.startTurn(st, next);
+      this.startTurn(st, next, live);
       return true;
     } catch (e) {
       st.rec.queue.unshift(next);
