@@ -66,9 +66,9 @@ opt-level = 3
 inherits = "dev"
 debug = "line-tables-only"
 opt-level = 1
-# The app's own crates through Cranelift, which compiles a patch several
-# times faster than LLVM; the dependencies stay on LLVM (below).
-codegen-backend = "cranelift"
+# Not Cranelift: it built patches in 5 to 6 seconds, but dx's patches of
+# Cranelift's code never ran in the app (18 Nov; nothing printed from a
+# patched render, where the same patch through LLVM did).
 
 [profile.hotpatch.package."*"]
 opt-level = 2

@@ -113,6 +113,12 @@ objc2-core-graphics = { version = "=0.3.2", default-features = false, features =
 version = "=0.3.11"
 optional = true
 
+# The jump table a live patch goes through (src/hot.rs), for the `hotpatch`
+# feature. Already in the build through GPUI's hot-reload, at this version.
+[dependencies.subsecond]
+version = "=0.7.10"
+optional = true
+
 [build-dependencies]
 # Compiles native/media_views.m on a Mac (build.rs). Already in the build
 # through threadbear-web, at this version.
@@ -130,4 +136,4 @@ frame-stats = ["gpui-kit/profiler"]
 # support, which takes each patch from `dx serve --hot-patch` and draws every
 # window again with the new code. GPUI only turns it on in a debug build, so
 # it can never reach a release.
-hotpatch = ["dep:gpui-pre", "gpui-pre/hot-reload"]
+hotpatch = ["dep:gpui-pre", "gpui-pre/hot-reload", "dep:subsecond"]
