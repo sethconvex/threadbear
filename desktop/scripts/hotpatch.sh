@@ -91,14 +91,39 @@ stop_dx() {
   DX_PID=""
 }
 
-# The web runtime's helper processes, beside the app's binary
-# (gpui/src/web_runtime.rs): the installed app's, as dx builds only the app.
-give_web_helper() {
-  local helper="$INSTALLED/Contents/MacOS/threadbear-web-helper"
-  [ -x "$helper" ] || return 0
-  find "$CHECKOUT/desktop/target/dx/threadbear-gpui" -path '*.app/Contents/MacOS' -type d 2>/dev/null | while read -r dir; do
-    [ -x "$dir/threadbear-web-helper" ] || cp "$helper" "$dir/threadbear-web-helper"
+# What dx's bundle lacks: the web runtime's helper processes beside the
+# app's binary (gpui/src/web_runtime.rs), as dx builds only the app, and the
+# icon, so the Dock shows Threadbear's. Both the installed app's.
+give_bundle_extras() {
+  local helper="$INSTALLED/Contents/MacOS/threadbear-web-helper" icon="$INSTALLED/Contents/Resources/threadbear.icns"
+  find "$CHECKOUT/desktop/target/dx/threadbear-gpui" -path '*.app/Contents' -type d 2>/dev/null | while read -r dir; do
+    [ -x "$helper" ] && [ ! -x "$dir/MacOS/threadbear-web-helper" ] && cp "$helper" "$dir/MacOS/threadbear-web-helper"
+    [ -f "$icon" ] && [ ! -f "$dir/Resources/threadbear.icns" ] && mkdir -p "$dir/Resources" && cp "$icon" "$dir/Resources/threadbear.icns"
   done
+}
+
+live_pid() { pgrep -f "/target/dx/threadbear-gpui/.*/threadbear-gpui$" | head -1; }
+live_bundle() { ps -o command= -p "$1" | sed 's|/Contents/MacOS/threadbear-gpui$||'; }
+
+# dx opens the app behind whatever's in front, and with no sign it's
+# Threadbear it looked as if the app had gone (Seth, 18 Nov: "I had to
+# relaunch threadbear"). So a new copy is brought to the front, and the
+# installed app, opened while this one runs, is quit for it.
+SHOWN=""
+keep_live_in_front() {
+  local pid; pid="$(live_pid)"
+  [ -n "$pid" ] || return 0
+  if [ "$pid" != "$SHOWN" ]; then
+    SHOWN="$pid"
+    open "$(live_bundle "$pid")"
+  fi
+  local others; others="$(installed_pids)"
+  if [ -n "$others" ]; then
+    for p in $others; do kill -TERM "$p" 2>/dev/null; done
+    open "$(live_bundle "$pid")"
+    say "the installed app was opened; quit it for the live one"
+    notify "Threadbear is running live from Mike's main. To go back: desktop/scripts/hotpatch.sh stop"
+  fi
 }
 
 # Takes in one of Mike's commits. Cargo.lock is the one file that clashes
@@ -132,7 +157,8 @@ run() {
       sleep 5
       start_dx
     fi
-    give_web_helper
+    give_bundle_extras
+    keep_live_in_front
     local now; now=$(date +%s)
     if [ "$now" -ge "$next_look" ]; then
       next_look=$((now + EVERY))

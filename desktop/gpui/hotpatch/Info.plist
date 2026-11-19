@@ -8,6 +8,7 @@
     <key>CFBundleIdentifier</key><string>com.mikerosoft.threadbear.desktop</string>
     <key>CFBundleName</key><string>Threadbear GPUI</string>
     <key>CFBundleDisplayName</key><string>Threadbear GPUI</string>
+    <key>CFBundleIconFile</key><string>threadbear</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.1</string>
     <key>CFBundleVersion</key><string>1</string>
