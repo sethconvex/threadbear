@@ -533,7 +533,24 @@ test('only the owner makes, changes and lists virtual runners, and the values ar
   assert.deepEqual(big.limits, { maxBoxes: 3, idleSleepMinutes: 10, maxAwakeHoursPerDay: 8, deleteAfterDays: 14 });
   assert.equal(big.region, 'syd');
   assert.equal(listed.find((x: { serviceId: string }) => x.serviceId === s.serviceId).running, 1, "the helper's own box is creating");
-  const bad = (a: Record<string, unknown>) => outcome(call(s.ctx, boxes.setRunnerService, { key: OWNER, name: 'X', provider: 'fly', image: 'img:1', box: { cpus: 1, memoryMb: 1024 }, ...a }));
+  // No image: the box image this repo's workflow pushes to the boxes' own
+  // Fly app (runner/box/Dockerfile), private to its organisation; with no
+  // FLY_APP there's no default, so one must be given. Changing a virtual
+  // runner without one keeps the image it has.
+  const imageOf = async (id: string) => (await call(s.ctx, boxes.runnerServices, { key: OWNER })).find((x: { serviceId: string }) => x.serviceId === id).image;
+  const was = process.env.FLY_APP;
+  try {
+    delete process.env.FLY_APP;
+    assert.equal(await outcome(call(s.ctx, boxes.setRunnerService, { key: OWNER, name: 'Plain', provider: 'fly', box: { cpus: 1, memoryMb: 1024 } })), 'badArgs');
+    process.env.FLY_APP = 'tb-boxes-test';
+    const plain = await call(s.ctx, boxes.setRunnerService, { key: OWNER, name: 'Plain', provider: 'fly', box: { cpus: 1, memoryMb: 1024 } });
+    assert.equal(await imageOf(plain), 'registry.fly.io/tb-boxes-test:latest');
+  } finally {
+    if (was === undefined) delete process.env.FLY_APP; else process.env.FLY_APP = was;
+  }
+  await call(s.ctx, boxes.setRunnerService, { key: OWNER, serviceId: made, name: 'Big', provider: 'fly', box: { cpus: 4, memoryMb: 2048 } });
+  assert.equal(await imageOf(made), 'img:1');
+  const bad =(a: Record<string, unknown>) => outcome(call(s.ctx, boxes.setRunnerService, { key: OWNER, name: 'X', provider: 'fly', image: 'img:1', box: { cpus: 1, memoryMb: 1024 }, ...a }));
   assert.equal(await bad({ provider: 'aws' }), 'badArgs');
   assert.equal(await bad({ box: { cpus: 1, memoryMb: 1000 } }), 'badArgs');
   // Under 1024 MB, a box may not have the memory to restore its thread's save (box-save.ts).
