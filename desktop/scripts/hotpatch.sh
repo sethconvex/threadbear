@@ -144,7 +144,9 @@ run() {
       for sha in $queue; do
         [ -n "$waiting" ] && break
         local kind
-        kind="$(node "$CHECKOUT/desktop/scripts/hotpatch-classify.mjs" "$CHECKOUT" "$sha^" "$sha" 2>>"$LOGS/follow.log")"
+        # Against the newest of Mike's commits already in: his main has
+        # merges of thread branches, whose first parent isn't main.
+        kind="$(node "$CHECKOUT/desktop/scripts/hotpatch-classify.mjs" "$CHECKOUT" "$(g merge-base HEAD "$sha")" "$sha" 2>>"$LOGS/follow.log")"
         case "$kind" in
           none)
             merge_one "$sha" || break ;;
