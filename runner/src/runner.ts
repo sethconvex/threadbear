@@ -170,6 +170,7 @@ import { GUESS_CATCH_UP_MS, inboxGuessPart, type InboxGuessPart } from './runner
 import { nestedPart, type NestedPart } from './runner/nested.ts';
 import { coldCompactPart, compactionResult, type ColdCompactPart, type Precompact } from './runner/cold-compact.ts';
 import { COPIED_REFUSAL, neutraliseCopied, realCopy } from './real-copy.ts';
+import type { YearTokenAnswer, YearTokenParams } from './year-token-maker.ts';
 
 export type Notification =
   | { method: 'thread.updated'; params: { thread: ThreadSummary } }
@@ -623,6 +624,8 @@ export type RunnerDeps = {
   // Which logins are signed out (sign-in-state.ts): told of refused and
   // working turns, and its changes reach clients.
   signIn?: SignInSink;
+  // Year-long token… asked from another Mac (year-token-maker.ts).
+  tokenMaker?: { step(account: Account, p: YearTokenParams): Promise<YearTokenAnswer>; stopAll(): void };
   // Which account a thread made without one starts on; usage.ts's
   // pickAccount (the most room) unless a test swaps it.
   pickAccount?: AccountPicker;
@@ -687,6 +690,7 @@ const ARCHIVE_NOTES: Record<ArchiveVerdict, string> = {
   notNeeded: 'Archived by you: not needed any more.',
   didntNeedToSee: "Archived by you: didn't need to see this.",
   gladISaw: 'Archived by you: glad to have seen this.',
+  notSure: 'Archived by you: not sure you needed to see this.',
 };
 
 const DELTA_INTERVAL_MS = 33; // at most ~30 delta flushes a second per thread
@@ -752,6 +756,7 @@ export class Runner {
   accounts: AccountSource;
   usage?: UsageSink;
   signIn?: SignInSink;
+  private tokenMaker?: RunnerDeps['tokenMaker'];
   // Each login and folder's slash commands, for the picker (runner/commands.ts).
   commandCache = new Map<string, { at: number; commands: SlashCommand[] }>();
   // threads.contextUsage asks in flight, by thread, so two at once share one.
@@ -890,6 +895,7 @@ export class Runner {
     this.accounts = deps.accounts;
     this.usage = deps.usage;
     this.signIn = deps.signIn;
+    this.tokenMaker = deps.tokenMaker;
     this.pickAccount = deps.pickAccount ?? pickByRoom;
     this.clock = deps.clock;
     this.folderCache = new FolderCache(FOLDER_CACHE_MS, () => this.clock.now());
@@ -1124,6 +1130,18 @@ export class Runner {
     return { accounts: this.safeAccounts() };
   }
 
+  // accounts.yearToken (docs/protocol.md): Year-long token… for one of this
+  // runner's Claude logins, asked from a Mac's Runners panel.
+  async yearToken(accountId: string, p: YearTokenParams): Promise<YearTokenAnswer> {
+    if (!this.tokenMaker) throw new RpcError(ErrorCode.methodNotFound, "This runner can't make tokens.");
+    const account = this.safeAccounts().find((a) => a.id === accountId);
+    if (!account) throw new RpcError(ErrorCode.accountNotFound, `No login ${accountId} on this runner.`);
+    const r = await this.tokenMaker.step(account, p);
+    // The new file is seen by the folder watch; this makes it at once.
+    if (r.state === 'done') this.rescanAccounts();
+    return r;
+  }
+
   rescanAccounts(): void {
     const list = this.safeAccounts();
     const fresh = new Set(list.filter((a) => !this.probed.has(a.id)).map((a) => a.id));
@@ -1348,6 +1366,7 @@ export class Runner {
   // recovery would end them, rather than as failures when their CLI dies.
   async shutdown(): Promise<void> {
     this.stopping = true;
+    this.tokenMaker?.stopAll();
     this.snoozeTimer?.cancel();
     this.roomTimer?.cancel();
     this.netTimer?.cancel();
@@ -1878,6 +1897,7 @@ export class Runner {
     const turnId = opts.messageId ?? crypto.randomUUID();
     const msg: QueuedSend = { turnId, text, images: refs };
     if (opts.origin) msg.origin = opts.origin;
+    if (opts.wakeReason && opts.origin === 'runner') msg.wakeReason = opts.wakeReason;
     if (opts.scheduleId) msg.scheduleId = opts.scheduleId;
     if (opts.preserveSchedule !== undefined) msg.preserveSchedule = opts.preserveSchedule;
     if (opts.scheduledSince !== undefined) msg.scheduledSince = opts.scheduledSince;
@@ -4687,7 +4707,10 @@ export function stoppedWorkMessage(what: string[], last: boolean): string {
   ].join('\n');
 }
 
-export type SendOptions = { origin?: MessageOrigin; scheduleId?: string; preserveSchedule?: boolean; queue?: boolean; answers?: AskAnswer[]; editOf?: number; messageId?: string; scheduledSince?: number };
+// `wakeReason`: for a message the runner sends by itself, what happened, in a few
+// words ("The app restarted"), shown on the divider before the turn it
+// starts ("14 h later · The app restarted", Mike 19 Nov).
+export type SendOptions = { origin?: MessageOrigin; wakeReason?: string; scheduleId?: string; preserveSchedule?: boolean; queue?: boolean; answers?: AskAnswer[]; editOf?: number; messageId?: string; scheduledSince?: number };
 
 type ScheduledDelivery = { seq: number; started: boolean; text: string; images: ImageRef[]; superseded?: false } | { superseded: true; started: true };
 
@@ -4760,6 +4783,7 @@ export function userMessage(msg: QueuedSend): EventBody {
     text: msg.text,
     images: msg.images,
     ...(msg.origin ? { origin: msg.origin } : {}),
+    ...(msg.wakeReason ? { wakeReason: msg.wakeReason } : {}),
     ...(msg.scheduleId ? { scheduleId: msg.scheduleId } : {}),
     ...(msg.reviewId ? { reviewId: msg.reviewId, reviewResponse: msg.reviewResponse } : {}),
     ...(msg.answers?.length ? { answers: msg.answers } : {}),
