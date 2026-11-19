@@ -53,7 +53,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { execFile, spawn } from 'node:child_process';
 import { loginShell } from './system-tools.ts';
-import { IS_WINDOWS, realPathSync } from './platform.ts';
+import { CLICKS_ONLY_NOTE, clicksOnly, IS_WINDOWS, realPathSync } from './platform.ts';
 import type { Action, Hook, ImageRef, Panel, PanelItem, PatchInfo } from './protocol.ts';
 import { LIMITS } from './protocol.ts';
 import { imageRefFor } from './media.ts';
@@ -97,7 +97,7 @@ type LoadedPatch = { info: PatchInfo; panels: Panel[]; actions: Action[]; hooks:
 // branch landed by a squashed PR never counts as merged here.
 // `setupRun` and `teardownRun` are `setup` and `teardown` as they run, for
 // a patch trusted by its hash (bindAutomatic); absent, they run as written.
-export type WorktreeConfig = { setup?: string; check?: string; teardown?: string; keep?: string[]; setupRun?: string; teardownRun?: string };
+export type WorktreeConfig = { setup?: string; check?: string; teardown?: string; keep?: string[]; setupRun?: string; teardownRun?: string; heldSetup?: string };
 
 // A folder of one of the thread's projects.
 export type ProjectFolder = { folder: string; projectId: string };
@@ -597,8 +597,13 @@ function bindAutomatic(loaded: LoadedPatch, file: string, files: string[], block
   // function's sh refuses everything (liveSh).
   liveBindings.set(file, { folder: realPathSync(folder), files: [file, realPathSync(file), ...files], ...(blocked ? { blocked } : {}), hash: hash ?? '', tool: loaded.appliesTo !== undefined });
   const refuse = (what: string, problem: string): LoadedPatch => ({ info: { ...loaded.info, error: `Not run: its ${what} ${problem}` }, panels: [], actions: [], hooks: [] });
+  // Windows, for now (platform.ts, clicksOnly): nothing of a patch trusted
+  // by its hash runs by itself. Its hooks, setup and teardown go, not just
+  // their bound form: one without it runs as written (runner/patches.ts).
+  const quiet = Boolean(hash) && clicksOnly();
+  const skipped = quiet && (loaded.hooks.length > 0 || Boolean(loaded.worktree?.setup || loaded.worktree?.teardown));
   const hooks: Hook[] = [];
-  for (const hook of loaded.hooks) {
+  for (const hook of quiet ? [] : loaded.hooks) {
     const bound = automaticCommand(hook.command, folder, files, blocked);
     if ('problem' in bound) return refuse(`hook "${hook.title}"`, bound.problem);
     hooks.push({ ...hook, exec: note(bound.run) });
@@ -616,6 +621,11 @@ function bindAutomatic(loaded: LoadedPatch, file: string, files: string[], block
     } else actions.push(action);
   }
   let worktree = loaded.worktree;
+  if (quiet && worktree) {
+    // `heldSetup`, so a new worktree's thread is told its setup didn't run.
+    const { setup, teardown: _teardown, ...rest } = worktree;
+    worktree = { ...rest, ...(setup ? { heldSetup: setup } : {}) };
+  }
   if (worktree?.setup) {
     const bound = automaticCommand(worktree.setup, folder, files, blocked);
     if ('problem' in bound) return refuse('worktree setup', bound.problem);
@@ -627,7 +637,7 @@ function bindAutomatic(loaded: LoadedPatch, file: string, files: string[], block
     if ('problem' in bound) return refuse('worktree teardown', bound.problem);
     worktree = { ...worktree, teardownRun: note(bound.run) };
   }
-  return { ...loaded, actions, hooks, ...(worktree ? { worktree } : {}) };
+  return { ...loaded, ...(skipped ? { info: { ...loaded.info, liveError: CLICKS_ONLY_NOTE } } : {}), actions, hooks, ...(worktree ? { worktree } : {}) };
 }
 
 // Turns a patch module's default export into actions and panels, with ids
@@ -1118,6 +1128,7 @@ function liveSh(file: string | undefined, cwd: string, ctx: LiveContext): LiveSh
     close,
     run: async (command) => {
       if (closed) return refuse('its function had already finished or timed out.');
+      if (bound.hash && clicksOnly()) return refuse(CLICKS_ONLY_NOTE);
       if (!bound.hash || !(ctx.verify?.(file!, bound.hash) ?? false)) return refuse('its patch, or a file it runs, changed since it was trusted.');
       // A tool patch runs in the folder it applies in, but its own repo's
       // files are bound by the hash too: checked from both, so an absolute
