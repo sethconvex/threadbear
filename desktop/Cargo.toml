@@ -54,11 +54,13 @@ opt-level = 3
 
 # The live-patched app (desktop/scripts/hotpatch.sh): a debug build, as GPUI
 # only takes patches in one, with every dependency optimised so the window
-# draws at speed. The app's own crates stay unoptimised, so a patch to them
+# draws at speed. The app's own crates get the light optimisation only:
+# unoptimised, the app felt slow (Seth, 18 Nov), and a patch to them still
 # compiles in seconds.
 [profile.hotpatch]
 inherits = "dev"
 debug = "line-tables-only"
+opt-level = 1
 
 [profile.hotpatch.package."*"]
 opt-level = 2
