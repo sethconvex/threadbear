@@ -532,21 +532,27 @@ const END_TURN_SNOOZE =
 export const TRY_IT_FIRST =
   'Before you give the user a step, try it yourself with the tools you have, including any that drive their browser, apps or phone, and if it works there is no ask. ' +
   'Hand it over only when it really needs them (a payment, something physical, an approval that is theirs to give) or after a real attempt, and say in your reply what you tried and what stopped it. ' +
-  'A password, key or code is no reason to stop: ask for it with ask_secret and carry on. ' +
+  'Get a key yourself when you can (one shown on a page in a signed-in browser), and use a password you set up yourself; ask with ask_secret only for one only they know, and carry on. ' +
   'If there is still something you could try, offer "Can you do it?" next to Done and say what in its answer: it lets them send the step back to you, and is no reason to skip trying. ';
 
-// What end_turn says, once a turn, to a card offering to take a step back. The
+// What end_turn says, once a turn, to a card handing the user a step. The
 // wording alone didn't get steps tried: in replays of real turns agents still
-// offered the button with no try at the step, and this note brought a real try
-// every time (6 of 6). It came up once in 15 runs on a sign-in or payment card,
-// and forced onto those, agents sent the card again unchanged, paying nothing
-// and signing in to nothing (~/dev/me/misc/end-turn-eval/try-first). Whether
-// a turn tried can't be read from its tool calls, as nearly all of them were
-// busy with something else (29 Oct to 1 Nov 2026), so it asks the agent, and an
-// agent that did try or can't only spends one more call.
-export const TRY_FIRST_NUDGE = 'Not ended: this card offers to have you do a step yourself.';
+// offered "Can you do it?" with no try at the step, and this note brought a
+// real try every time (6 of 6). Forced onto a sign-in or payment card, agents
+// sent the card again unchanged, paying nothing and signing in to nothing
+// (~/dev/me/misc/end-turn-eval/try-first). Whether a turn tried can't be read
+// from its tool calls, as nearly all of them were busy with something else (29
+// Oct to 1 Nov 2026), so it asks the agent, and an agent that did try or can't
+// only spends one more call.
+// Until 20 Nov it came only to a card offering "Can you do it?", which an agent
+// that doesn't think it can do the step never offers: on 19 Nov Mike was handed
+// System Settings switches on a Mac the agent had Screen Sharing on, a long
+// password it had made for him to type, and a removable-volume prompt, each
+// with "Done" and "Stuck" (0b6b183c, 854d950f), and five times told it to do
+// them itself. So it comes to any card that hands over a step (handsOverAStep).
+export const TRY_FIRST_NUDGE = 'Not ended: this card hands the user a step to do.';
 export function tryFirstNudge(): string {
-  return `${TRY_FIRST_NUDGE} If you could try that step and haven't, try it now, then call end_turn again with whatever is left. If you already tried, or it really needs the user (a password or code, a payment, something physical, an approval that is theirs to give), call end_turn again as you were, and say in your reply what you tried or why it needs them: this note comes once a turn.`;
+  return `${TRY_FIRST_NUDGE} If you could do it yourself and haven't tried, try it now with the tools you have (a setting or dialog on a Mac you can reach with ComputerCub or Screen Sharing, a key shown on a page in a signed-in browser, a password you set for a test account, which you can type yourself), then call end_turn again with whatever is left. If you already tried, it really needs the user (a password or code only they know, a payment, something physical, an approval that is theirs to give), or it's a choice rather than a step, call end_turn again as you were, and say in your reply what you tried or why it needs them: this note comes once a turn.`;
 }
 
 // An ask about another thread with no answers and no link: "Pick a
@@ -576,6 +582,46 @@ export function deadEndNudged(events: PersistedEvent[]): boolean {
 const TAKES_IT_BACK = /\b(?:can|could|would) you\b.*\b(?:do|try|handle|run)\b|\byou do it\b|\bdo (?:it|them|this|that) for me\b|\btry it yourself\b/i;
 export function offersToTakeItBack(asks: Ask[]): boolean {
   return asks.some((a) => a.options?.some((o) => TAKES_IT_BACK.test(o)));
+}
+
+// A card that hands the user a step, rather than asking them to choose: one
+// offering to take it back, one with an answer saying it's done ("Done",
+// "Unlocked", "Switched back", "Signed in"), or one whose ask opens with an
+// instruction ("Turn on...", "On Tinker Desk, allow...", "In the tab I
+// brought forward, set up prepay..."), as every card Mike was handed a step
+// on did on 19 Nov. A question about what to do ("Should I...?", "How should
+// we...?", "Can I log you out tonight?") is a choice, and a card that opens a
+// review (show_options) is a pick: neither is held up, and nor is an
+// instruction asked as a question ("Install the new Tandem now?"), which asks
+// leave to do it. An ask to delete, remove, buy or pay is never held up, so
+// the note never presses an agent towards one; nor do labels that are as
+// often a choice ("Fixed price", "Signed URL", "Enabled") count as saying
+// it's done. Codex and Gemini found those in two rounds of review (20 Nov).
+// The whole answer is the done phrase, maybe with "it" or a few words after a
+// comma ("Done, picked"), so "Installed apps" or "I've changed my mind" isn't.
+const SAYS_DONE = /^(?:done|all (?:done|set)|did (?:it|that)|i did|it's (?:done|on|in)|i(?: have|'ve) (?:\w+ed|done|set|put|got|made|run)|finished|unlocked|switched|signed in|logged in|turned(?: (?:it|them))? (?:on|off)|added|allowed|granted|installed|pasted|typed|entered|reconnected|plugged in|restarted|rebooted|clicked|copied)(?: (?:it|them|that|this|both|all|now|in|on|off|up|back|over))*(?:\s*[-–—(,.!:;].*| to .*)?$/i;
+const STEP_VERB = 'add|allow|click|connect|copy|create|drag|enable|enter|give|grant|install|log ?in(?:to)?|log (?:out|on(?:to)?)|move|open|paste|plug|press|put|reconnect|restart|reboot|run|set|sign ?in(?:to)?|sign (?:up|out)|switch|tap|tick|turn|type|unlock|unplug';
+// The instruction, maybe after "Please" or "Can you" and clauses saying where
+// ("On Tinker Desk, in System Settings, ").
+const ASKED_TO = '(?:can|could|would) you (?:please )?';
+const STARTS_WITH_A_STEP = new RegExp(`^(?:please,? |${ASKED_TO})?(?:(?:on|in|at|from|over|using|with) [^,?]{1,120}, ){0,2}(?:please,? |${ASKED_TO})?(?:${STEP_VERB})\\b`, 'i');
+// Deleting, paying and the like are never pressed on an agent, whatever the card.
+const NOT_TO_PRESS = /\b(?:delet(?:e|es|ed|ing|ion)|remov(?:e|es|ed|ing)|erase|wipe|uninstall|destroy|pay|paid|paying|payment|prepay|buy|purchase|checkout|subscribe|refund|(?:place|make) (?:an |the )?order|order (?:it|them|one|the|a|some)|cancel (?:the |my |your |this )?(?:subscription|plan|order|account|membership)|close (?:the |your |my )?account)\b/i;
+// Curly apostrophes as typed on a phone or by some models, markdown links as
+// their words, and bold or italics, so they don't hide the words.
+const plain = (s: string) => s.replace(/[‘’]/g, "'").replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`]/g, '').trim();
+export function handsOverAStep(asks: Ask[]): boolean {
+  // An ask that opens a review is a pick; the card's other asks still count.
+  const steps = asks.filter((a) => !a.links?.some((l) => l.url.startsWith('review:')) && !NOT_TO_PRESS.test(plain([a.action, a.why, ...(a.optionNotes ?? [])].join(' '))));
+  return offersToTakeItBack(steps) || steps.some((a) => [...(a.options ?? []), ...(a.reply ? [a.reply] : [])].some((o) => SAYS_DONE.test(plain(o))) || givesAnInstruction(plain(a.action)));
+}
+// An instruction, and not a question: one ending "?" asks leave or is a
+// choice ("Install the new Tandem now?", "Open PRs #38 and #41 both touch
+// auth. Which first?"); "Can you ...?" is the user being asked to do it.
+function givesAnInstruction(action: string): boolean {
+  const first = action.split(/(?<=[.?!])\s/)[0];
+  if ((first.endsWith('?') || action.endsWith('?')) && !/\b(?:can|could|would) you /i.test(first)) return false;
+  return STARTS_WITH_A_STEP.test(action);
 }
 
 // Whether this turn has had the note (connectors.ts, nudgedThisTurn, is the same).
