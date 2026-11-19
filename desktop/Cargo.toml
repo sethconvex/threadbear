@@ -51,3 +51,14 @@ gpui-pre = { path = "vendor/gpui-pre" }
 opt-level = 3
 [profile.dev.package.crc32fast]
 opt-level = 3
+
+# The live-patched app (desktop/scripts/hotpatch.sh): a debug build, as GPUI
+# only takes patches in one, with every dependency optimised so the window
+# draws at speed. The app's own crates stay unoptimised, so a patch to them
+# compiles in seconds.
+[profile.hotpatch]
+inherits = "dev"
+debug = "line-tables-only"
+
+[profile.hotpatch.package."*"]
+opt-level = 2

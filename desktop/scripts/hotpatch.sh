@@ -1,0 +1,207 @@
+#!/bin/bash
+# Runs the GPUI app with Mike's desktop fixes patched in as he lands them,
+# without a rebuild or a restart where it can:
+#
+#   desktop/scripts/hotpatch.sh start    # from now on, and at every login
+#   desktop/scripts/hotpatch.sh stop     # back to the installed app
+#   desktop/scripts/hotpatch.sh status
+#   desktop/scripts/hotpatch.sh run      # what start's launch agent runs
+#
+# The app runs from a checkout of its own (~/Library/Caches/Threadbear/
+# hotpatch/src, branch `hotpatch`: Mike's main with this script and the app's
+# `hotpatch` feature on top) under `dx serve --hot-patch`. dx (the Dioxus CLI,
+# `cargo install dioxus-cli@0.7.10`) built it, watches its source, and when a
+# file changes compiles only the changed functions and sends them to the
+# running app, where GPUI's subsecond support swaps them in and draws every
+# window again (vendor/gpui-pre/src/hot_reload.rs). A patch takes seconds.
+#
+# Every 30 seconds this fetches Mike's main (the `upstream` remote) and takes
+# in his new commits one at a time. hotpatch-classify.mjs says whether each
+# can go in as a patch: a change to a function can, a change to a struct's
+# fields, a trait, a static, a Cargo file, the vendored crates or the
+# Objective-C can't, as the running app's memory has the old shapes. Those
+# wait until the Mac has been left alone for a couple of minutes, and then
+# dx is started again: it builds the app (a debug build, a minute or two
+# when only the app's own crates changed) and opens it in place of the old.
+#
+# The installed app (~/Applications/Threadbear GPUI.app) is quit while this
+# runs, and opened again by `stop`. The live one is a debug build: it sends
+# nothing to Sentry, keeps no log of its own, and doesn't update itself. It
+# borrows the installed app's web helper, for the pages in replies.
+#
+# Logs: ~/Library/Logs/Threadbear/hotpatch (follow.log says what came in and
+# how; dx.log is dx's own).
+set -uo pipefail
+
+CHECKOUT="${THREADBEAR_HOTPATCH_CHECKOUT:-$HOME/Library/Caches/Threadbear/hotpatch/src}"
+REMOTE="${THREADBEAR_HOTPATCH_REMOTE:-upstream}"
+EVERY="${THREADBEAR_HOTPATCH_EVERY:-30}"
+IDLE_FOR_RESTART="${THREADBEAR_HOTPATCH_IDLE:-120}"
+LOGS="$HOME/Library/Logs/Threadbear/hotpatch"
+INSTALLED="$HOME/Applications/Threadbear GPUI.app"
+LABEL="com.threadbear.hotpatch"
+AGENT="$HOME/Library/LaunchAgents/$LABEL.plist"
+DX_ARGS=(--macos -p threadbear-gpui --bin threadbear-gpui --features hotpatch --profile hotpatch)
+SCRIPT="$CHECKOUT/desktop/scripts/hotpatch.sh"
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+# Node, for the classifier: nvm's newest, when it isn't on PATH already.
+if ! command -v node >/dev/null; then
+  node_bin="$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1)"
+  [ -n "$node_bin" ] && export PATH="$node_bin:$PATH"
+fi
+mkdir -p "$LOGS"
+
+say() { echo "$(date '+%F %T') $*" >> "$LOGS/follow.log"; }
+notify() {
+  local text="${1//\"/\'}"
+  /usr/bin/osascript -e "display notification \"$text\" with title \"Threadbear live\"" >/dev/null 2>&1 || true
+}
+g() { git -C "$CHECKOUT" "$@"; }
+
+installed_pids() { pgrep -f "^$INSTALLED/Contents/MacOS/threadbear-gpui" || true; }
+idle_seconds() { ioreg -c IOHIDSystem | awk '/HIDIdleTime/ { print int($NF / 1000000000); exit }'; }
+
+DX_PID=""
+start_dx() {
+  # The installed app and this one would both be signed in to the runner,
+  # each with a window.
+  for pid in $(installed_pids); do kill -TERM "$pid" 2>/dev/null; done
+  (cd "$CHECKOUT/desktop" && exec dx serve "${DX_ARGS[@]}" --hot-patch --interactive false --open false) >> "$LOGS/dx.log" 2>&1 &
+  DX_PID=$!
+  say "dx serve started ($DX_PID) at $(g rev-parse --short HEAD)"
+}
+stop_dx() {
+  [ -n "$DX_PID" ] || return 0
+  kill -TERM "$DX_PID" 2>/dev/null
+  for _ in $(seq 1 50); do kill -0 "$DX_PID" 2>/dev/null || break; sleep 0.2; done
+  kill -KILL "$DX_PID" 2>/dev/null
+  # dx's app, if dx left it behind.
+  pkill -f "/target/dx/threadbear-gpui/.*/threadbear-gpui$" 2>/dev/null
+  DX_PID=""
+}
+
+# The web runtime's helper processes, beside the app's binary
+# (gpui/src/web_runtime.rs): the installed app's, as dx builds only the app.
+give_web_helper() {
+  local helper="$INSTALLED/Contents/MacOS/threadbear-web-helper"
+  [ -x "$helper" ] || return 0
+  find "$CHECKOUT/desktop/target/dx/threadbear-gpui" -path '*.app/Contents/MacOS' -type d 2>/dev/null | while read -r dir; do
+    [ -x "$dir/threadbear-web-helper" ] || cp "$helper" "$dir/threadbear-web-helper"
+  done
+}
+
+# Takes in one of Mike's commits. Cargo.lock is the one file that clashes
+# with this branch's own change often; Mike's is taken and cargo puts this
+# branch's few crates back.
+merge_one() {
+  local sha="$1"
+  if g merge --no-edit -q "$sha" >/dev/null 2>&1; then return 0; fi
+  local clashes
+  clashes="$(g diff --name-only --diff-filter=U)"
+  if [ "$clashes" = "desktop/Cargo.lock" ]; then
+    g checkout --theirs desktop/Cargo.lock && (cd "$CHECKOUT/desktop" && cargo metadata --format-version 1 >/dev/null 2>&1) && g add desktop/Cargo.lock && g commit --no-edit -q && return 0
+  fi
+  g merge --abort 2>/dev/null
+  say "couldn't take in $(g log -1 --format='%h %s' "$sha"): it clashes with this branch in $(echo "$clashes" | tr '\n' ' ')"
+  notify "Couldn't take in Mike's $(g log -1 --format=%h "$sha"): it clashes with the live branch. See follow.log."
+  return 1
+}
+
+subject() { g log -1 --format=%s "$1"; }
+
+run() {
+  [ -d "$CHECKOUT/.git" ] || [ -f "$CHECKOUT/.git" ] || { say "no checkout at $CHECKOUT"; exit 2; }
+  command -v dx >/dev/null || { say "dx isn't installed: cargo install dioxus-cli@0.7.10 --locked"; exit 2; }
+  trap 'stop_dx; exit 0' TERM INT
+  start_dx
+  local waiting="" next_look=0
+  while true; do
+    if ! kill -0 "$DX_PID" 2>/dev/null; then
+      say "dx serve went away; starting it again"
+      sleep 5
+      start_dx
+    fi
+    give_web_helper
+    local now; now=$(date +%s)
+    if [ "$now" -ge "$next_look" ]; then
+      next_look=$((now + EVERY))
+      g fetch -q "$REMOTE" main 2>>"$LOGS/follow.log" || say "fetch from $REMOTE failed"
+      # Mike's commits not in yet, oldest first, first parent only (his
+      # main is linear; a merge on it comes in as one).
+      local queue
+      queue="$(g rev-list --reverse --first-parent HEAD.."$REMOTE/main")"
+      for sha in $queue; do
+        [ -n "$waiting" ] && break
+        local kind
+        kind="$(node "$CHECKOUT/desktop/scripts/hotpatch-classify.mjs" "$CHECKOUT" "$sha^" "$sha" 2>>"$LOGS/follow.log")"
+        case "$kind" in
+          none)
+            merge_one "$sha" || break ;;
+          patch)
+            merge_one "$sha" || break
+            say "patching in $(g log -1 --format=%h "$sha") $(subject "$sha")"
+            notify "Patched in: $(subject "$sha")"
+            # One at a time, so each is its own patch and a bad one is easy to find.
+            sleep 8 ;;
+          restart*)
+            waiting="$sha"
+            say "$(g log -1 --format=%h "$sha") $(subject "$sha") needs a restart (${kind#restart: }); waiting for the Mac to be left alone"
+            ;;
+          *)
+            say "couldn't classify $sha: $kind"; break ;;
+        esac
+      done
+    fi
+    if [ -n "$waiting" ] && [ "$(idle_seconds)" -ge "$IDLE_FOR_RESTART" ]; then
+      # Everything Mike has, then a fresh build: nothing is patched over
+      # memory with the old shapes.
+      stop_dx
+      local last=""
+      for sha in $(g rev-list --reverse --first-parent HEAD.."$REMOTE/main"); do
+        merge_one "$sha" || break
+        last="$sha"
+      done
+      say "restarting on $(g rev-parse --short HEAD)${last:+ ($(subject "$last"))}"
+      notify "Restarting on Mike's latest: $(subject "${last:-$waiting}")"
+      waiting=""
+      start_dx
+    fi
+    sleep 2
+  done
+}
+
+case "${1:-}" in
+  run) run ;;
+  start)
+    mkdir -p "$(dirname "$AGENT")"
+    cat > "$AGENT" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>$LABEL</string>
+    <key>ProgramArguments</key>
+    <array><string>/bin/bash</string><string>$SCRIPT</string><string>run</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>ProcessType</key><string>Interactive</string>
+    <key>StandardOutPath</key><string>$LOGS/agent.log</string>
+    <key>StandardErrorPath</key><string>$LOGS/agent.log</string>
+</dict>
+</plist>
+PLIST
+    launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
+    launchctl bootstrap "gui/$(id -u)" "$AGENT" && echo "Started. The live app opens once dx has built it; follow it in $LOGS/follow.log." ;;
+  stop)
+    launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
+    rm -f "$AGENT"
+    pkill -f "/target/dx/threadbear-gpui/.*/threadbear-gpui$" 2>/dev/null
+    open "$INSTALLED"
+    echo "Stopped; the installed app is back." ;;
+  status)
+    if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then echo "Running."; else echo "Not running."; fi
+    echo "Live branch at $(g log -1 --format='%h %s'), $(g rev-list --count HEAD.."$REMOTE/main" 2>/dev/null || echo '?') of Mike's commits not in yet."
+    tail -8 "$LOGS/follow.log" 2>/dev/null ;;
+  -h|--help|"") awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0" ;;
+  *) echo "Unknown command: $1" >&2; exit 2 ;;
+esac

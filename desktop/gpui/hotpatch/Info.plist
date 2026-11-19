@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The live-patched app's Info.plist (Dioxus.toml), the same as
+     desktop/scripts/make-bundle.sh writes for the installed one. -->
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>threadbear-gpui</string>
+    <key>CFBundleIdentifier</key><string>com.mikerosoft.threadbear.desktop</string>
+    <key>CFBundleName</key><string>Threadbear GPUI</string>
+    <key>CFBundleDisplayName</key><string>Threadbear GPUI</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.1</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key><string>com.mikerosoft.threadbear.desktop.thread-link</string>
+            <key>CFBundleURLSchemes</key>
+            <array><string>threadbear</string></array>
+        </dict>
+    </array>
+</dict>
+</plist>
