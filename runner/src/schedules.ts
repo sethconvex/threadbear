@@ -123,7 +123,7 @@ const ONLINE_MS = 3 * 60_000;
 // offered in runners.list: an old install, or a test's.
 const FORGET_MS = 30 * 86_400_000;
 
-export type ScheduleRunner = Pick<Runner, 'create' | 'send' | 'sendScheduled' | 'get' | 'list' | 'hello' | 'onNotification' | 'publish' | 'patchTrust'> & { cfg?: Pick<Runner['cfg'], 'defaults'> };
+export type ScheduleRunner = Pick<Runner, 'create' | 'send' | 'sendScheduled' | 'dropScheduled' | 'get' | 'list' | 'hello' | 'onNotification' | 'publish' | 'patchTrust'> & { cfg?: Pick<Runner['cfg'], 'defaults'> };
 
 export type CreateScheduleParams = {
   // A card's approval of `check` (patch-trust.ts, approveCheck). Not from a client.
@@ -223,6 +223,15 @@ export class Scheduler {
   private elsewhere: (threadId: string) => boolean;
   private folderElsewhere?: (threadId: string) => string | undefined;
   private sendElsewhere?: (threadId: string, text: string, scheduleId: string, run: string, since: number, preserve?: boolean) => Promise<{ turnId: string }>;
+  private dropElsewhere?: (threadId: string, scheduleId: string) => Promise<number>;
+  // The ids in the backend's last snapshot: only a row it has shown and then
+  // left out was deleted. One this runner has just saved may not be in the
+  // next snapshot yet.
+  private shown = new Set<string>();
+  // Schedules deleted while this runner ran: here, or gone from the
+  // backend's rows after it had shown them. The runner drops any of their
+  // messages still queued before a turn starts (Runner.scheduleDeleted).
+  private deleted = new Set<string>();
   // Schedule checks (schedule-check.ts).
   private home: string;
   private check: (p: { command: string; cwd: string; home: string; scheduleId: string; timeoutMs?: number }) => Promise<CheckResult>;
@@ -271,6 +280,7 @@ export class Scheduler {
     elsewhere?: (threadId: string) => boolean;
     folderElsewhere?: (threadId: string) => string | undefined;
     sendElsewhere?: (threadId: string, text: string, scheduleId: string, run: string, since: number, preserve?: boolean) => Promise<{ turnId: string }>;
+    dropElsewhere?: (threadId: string, scheduleId: string) => Promise<number>;
     self?: SelfRunner;
     syncOn?: boolean;
     runCheck?: (p: { command: string; cwd: string; home: string; scheduleId: string; timeoutMs?: number }) => Promise<CheckResult>;
@@ -288,6 +298,7 @@ export class Scheduler {
     this.elsewhere = deps.elsewhere ?? (() => false);
     this.folderElsewhere = deps.folderElsewhere;
     this.sendElsewhere = deps.sendElsewhere;
+    this.dropElsewhere = deps.dropElsewhere;
     this.file = path.join(deps.home, 'schedules.json');
     this.runsDir = path.join(deps.home, 'schedule-runs');
     this.clock = deps.clock;
@@ -319,6 +330,9 @@ export class Scheduler {
         delete s.runRequestedAt;
       }
       this.items.set(s.id, s);
+      // The backend's copy from last time: one missing from its first
+      // snapshot now was deleted while this runner was away.
+      if (copy && this.syncOn) this.shown.add(s.id);
     }
     // A thread's schedules go with it.
     this.unlisten = this.runner.onNotification((n) => {
@@ -481,6 +495,18 @@ export class Scheduler {
       this.items.set(rec.id, rec);
       if (!this.names.has(rec.runnerId)) this.namesDue = true;
     }
+    // Deleted elsewhere (the phone, the website, another Mac): its
+    // messages still waiting for a busy thread here go too. A one-off is
+    // finished as soon as its message is queued, so only one pruned a week
+    // after that is left alone.
+    const now = this.clock.now();
+    for (const was of before.values()) {
+      if (this.shown.has(was.id) && !this.items.has(was.id) && !(was.finishedAt && now - Date.parse(was.finishedAt) > KEEP_FINISHED_MS)) {
+        this.deleted.add(was.id);
+        this.dropQueued(was);
+      }
+    }
+    this.shown = new Set(rows.map((r) => r.id));
     this.overlayUnrecorded();
     if (this.namesDue) void this.refreshNames();
     this.changed();
@@ -802,8 +828,31 @@ export class Scheduler {
     }
     this.items.delete(rec.id);
     this.dropKept(rec.id);
+    this.deleted.add(rec.id);
+    this.dropQueued(rec);
     this.changed();
     return {};
+  }
+
+  wasDeleted(scheduleId: string): boolean {
+    return this.deleted.has(scheduleId);
+  }
+
+  // A deleted schedule's messages still waiting behind a busy turn go
+  // with it, rather than arriving after delete_schedule said Deleted.
+  private dropQueued(rec: ScheduleRecord): void {
+    const threadId = rec.threadId;
+    if (!threadId) return;
+    const failed = (e: unknown) => this.log.warn("could not drop a deleted schedule's queued messages", { scheduleId: rec.id, threadId, error: String(e) });
+    if (this.elsewhere(threadId)) {
+      void this.dropElsewhere?.(threadId, rec.id).catch(failed);
+      return;
+    }
+    try {
+      this.runner.dropScheduled(threadId, rec.id);
+    } catch (e) {
+      failed(e);
+    }
   }
 
   // Runs it now, as if it were due. A repeating one keeps its next time.

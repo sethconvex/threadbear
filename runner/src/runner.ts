@@ -1857,6 +1857,9 @@ export class Runner {
     const prior = this.findScheduledSend(threadId, scheduleId, run, since);
     if (prior) return prior;
     const messageId = run ? scheduledMessageId(threadId, scheduleId, run) : undefined;
+    // Deleted while this was on its way (a handover's fallback, a retry):
+    // an idle thread would start it straight away, past prepareQueue.
+    if (this.wasScheduleDeleted(scheduleId)) return { turnId: messageId ?? crypto.randomUUID() };
     const logged = messageId ? this.scheduledMessage(this.mustGet(threadId), messageId, since) : undefined;
     // A partial start retries the original logged input, including its check
     // output, so the model reads exactly what the transcript shows.
@@ -4190,6 +4193,40 @@ export class Runner {
     return true;
   }
 
+  // Takes back a deleted schedule's messages still waiting for the thread,
+  // each with a receipt so a retry or an old runner doesn't send it again.
+  // A thread busy in a long turn otherwise got every tick's copy after
+  // delete_schedule said Deleted (ae88bd2c, 20 Nov). How many it dropped.
+  dropScheduled(threadId: string, scheduleId: string): number {
+    // Remembered first, so a receipt that fails now is dropped again before
+    // its turn would start (wasScheduleDeleted), on a draining runner too,
+    // whose own scheduler has stopped.
+    this.droppedSchedules.add(scheduleId);
+    const st = this.threads.get(threadId);
+    if (!st || st.rt.deleted) return 0;
+    const gone = st.rec.queue.filter((q) => isReminder(q) && q.scheduleId === scheduleId);
+    if (!gone.length) return 0;
+    // Each receipt is on disk before its message leaves the queue: one that
+    // can't be written (disk full) leaves the rest queued, and the error
+    // goes to the caller.
+    const receipted = new Set<QueuedSend>();
+    try {
+      for (const q of gone) {
+        // One already receipted or started (put back after a failed start)
+        // needs no second note.
+        const known = this.scheduledMessage(st, q.turnId, q.scheduledSince ?? 0);
+        if (!known?.superseded && !known?.started) this.emit(st, { type: 'system.note', text: DELETED_REMINDER, supersededReminder: q.turnId }, st.rt.turn?.turnId);
+        receipted.add(q);
+      }
+    } finally {
+      if (receipted.size) {
+        st.rec.queue = st.rec.queue.filter((q) => !receipted.has(q));
+        this.markDirty(st);
+      }
+    }
+    return receipted.size;
+  }
+
   // A saved user message must be answered before automatic redelivery.
   // This queue remains durable while its idle CLI may be released.
   queueHeld(st: ThreadState): boolean {
@@ -4251,6 +4288,16 @@ export class Runner {
     }
   }
 
+  // Whether a schedule has been deleted (set by main.ts from the scheduler).
+  // Its reminders still queued are dropped before any turn starts, however
+  // they got here: a handover adopting a queue, a retry after a lost reply,
+  // a receipt that couldn't be written the first time (ae88bd2c, 20 Nov).
+  scheduleDeleted?: (scheduleId: string) => boolean;
+  private droppedSchedules = new Set<string>();
+  private wasScheduleDeleted(scheduleId: string): boolean {
+    return this.droppedSchedules.has(scheduleId) || Boolean(this.scheduleDeleted?.(scheduleId));
+  }
+
   // Repair queues saved by older releases as well as direct queued sends.
   // Keep ordinary messages in order ahead of reminders, and only the latest
   // reminder for each schedule. Write receipts before removing anything:
@@ -4259,13 +4306,24 @@ export class Runner {
     const queue = st.rec.queue;
     const receipted = new Set(queue.filter(q => isReminder(q) && this.scheduledDelivery(st, q.turnId, q.scheduledSince ?? 0)?.superseded));
     const seen = new Set<string>();
+    const seenText = new Set<string>();
     const superseded = new Set<QueuedSend>();
+    const deleted = new Set(queue.filter(q => isReminder(q) && !receipted.has(q) && q.scheduleId && this.wasScheduleDeleted(q.scheduleId)));
     for (let i = queue.length - 1; i >= 0; i--) {
       const q = queue[i];
       // Check output may contain new items already removed from the check's
       // storage when it was sent. Old queues have no separate check flag,
       // so preserve every reminder bearing the standard output suffix.
-      if (receipted.has(q) || !isReminder(q) || !q.scheduleId || typeof q.text !== 'string' || (q.preserveSchedule ?? hasCheckOutput(q.text))) continue;
+      if (receipted.has(q) || deleted.has(q) || !isReminder(q) || !q.scheduleId || typeof q.text !== 'string') continue;
+      // A check that keeps printing the same thing while the thread is busy
+      // queued one copy per tick, each delivered as its own turn (ae88bd2c,
+      // 20 Nov): the same words twice say nothing new, so the newest stays.
+      if (q.preserveSchedule ?? hasCheckOutput(q.text)) {
+        const same = `${q.scheduleId}\n${q.text}`;
+        if (seenText.has(same)) superseded.add(q);
+        seenText.add(same);
+        continue;
+      }
       if (seen.has(q.scheduleId)) superseded.add(q);
       seen.add(q.scheduleId);
     }
@@ -4274,9 +4332,14 @@ export class Runner {
         this.emit(st, { type: 'system.note', text: SUPERSEDED_REMINDER, supersededReminder: q.turnId }, st.rt.turn?.turnId);
       }
     }
+    for (const q of deleted) {
+      if (!this.scheduledMessage(st, q.turnId, q.scheduledSince ?? 0)?.started) {
+        this.emit(st, { type: 'system.note', text: DELETED_REMINDER, supersededReminder: q.turnId }, st.rt.turn?.turnId);
+      }
+    }
     const ordered = [
       ...queue.filter(q => !isAutomaticInput(q)),
-      ...queue.filter(q => isAutomaticInput(q) && !superseded.has(q) && !receipted.has(q)),
+      ...queue.filter(q => isAutomaticInput(q) && !superseded.has(q) && !receipted.has(q) && !deleted.has(q)),
     ];
     if (ordered.length === queue.length && ordered.every((q, i) => q === queue[i])) return;
     st.rec.queue = ordered;
@@ -4900,6 +4963,7 @@ export type SendOptions = { origin?: MessageOrigin; wakeReason?: string; schedul
 
 type ScheduledDelivery = { seq: number; started: boolean; text: string; images: ImageRef[]; superseded?: false } | { superseded: true; started: true };
 
+const DELETED_REMINDER = 'Dropped a queued reminder because its schedule was deleted.';
 const SUPERSEDED_REMINDER = 'Skipped an older queued reminder because a newer reminder from the same schedule is waiting.';
 
 export function isAutomaticInput(q: Pick<QueuedSend, 'origin' | 'retryAfterInterrupt'>): boolean {
