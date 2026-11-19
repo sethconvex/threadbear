@@ -1856,7 +1856,8 @@ own restarts.
   the thread's folder; a `commit` in the thread's folder, then that
   checkout (so `HEAD` is a worktree's own, and a thread in another repo
   can name a Threadbear commit). A `commit` found in neither is refused with an error, rather
-  than waiting for any new build. Asking again replaces its request.
+  than waiting for any new build, and drops the request it had. Asking
+  again replaces its request.
 - A turn that ends needing nothing (no archive, snooze or waitFor) while
   its thread is on the list hibernates the thread for a day at most
   (`system.note` "Hibernating until the Threadbear app restarts onto the
@@ -1880,10 +1881,12 @@ own restarts.
   now from that build, with a `system.note` "<app> restarted onto <short>,
   which doesn't have <commit> yet. Still waiting." A build whose `tree`
   is that commit's tree for the app (main moved on with other changes
-  before the thread asked) counts too. When git can't tell (an unknown
-  commit, no repo) any new build counts, as before; when it's too slow to
-  answer, the thread stays on the list as it was and the next `hello` asks
-  again. A build a thread on a draining runner was due to hear about is
+  before the thread asked) counts too. When git can't tell (a build commit
+  neither the thread's repo nor the apps' checkout knows) the thread stays
+  on the list from that build too, noted "...and git can't tell whether
+  that has <commit>"; when it's too slow to answer, it stays on the list as
+  it was and the next `hello` asks again. Only a request with no commit at
+  all (none could be resolved) takes any new build. A build a thread on a draining runner was due to hear about is
   forgotten when the same app comes back on any other build (rolled back,
   or one without the commit); if that one counts, it hears about that. A thread that remembered only one app's
   build waits for that app: the other's first `build` isn't a restart of it.
@@ -2070,13 +2073,17 @@ check it was running (13 Nov: a dozen threads were told theirs looked
 stuck, and nothing landed for 35 minutes). That's asked at every look
 rather than kept: once the landing has gone, what's left is judged as
 usual, and the three hours count from the first landing seen under the
-job. A quiet shell beside one (a loop polling the landing's log) is still
-told, as nothing ties the two together, with a line saying a `tb land`
-in the thread is still going and to leave it running. Codex's background terminals leave no files,
+job. Any other quiet job of the thread's (a loop polling the landing's
+log, a sub-agent waiting on its own `tb land`) is left alone while that
+landing is within its three hours too: nothing ties the two together, and
+the agent was told once per copy of a sub-agent's repeated wait loop, so
+the same notice seemed to come four times (19 Nov). Once the landing has
+gone or run past its time, they're judged as usual. Codex's background terminals leave no files,
 so Codex threads aren't looked at.
 
 The thread gets one message from the runner (origin `runner`) listing
-its stuck jobs, how long each has run and what's running in it, asking
+its stuck jobs, with each one's task id (copies of one job share a
+description), how long it has run and what's running in it, asking
 the agent to stop any that are stuck and to ask Mike if it can't tell.
 Jobs it has been told about are kept in `stuck-jobs.json` in the data
 dir for a day, so a runner restart doesn't tell it again.
@@ -3663,7 +3670,11 @@ the thread if a sub-agent stalls, so an ask can't stay hidden for good.
   to the first thread in thread.json, and a brief: the latest user
   message, the reply, the files and the diff (up to 40,000 characters),
   each in a fence one backtick longer than any run in it, so nothing in
-  them can close it, and marked as data to review, not instructions.
+  them can close it, and marked as data to review, not instructions. A
+  reviewer billed per token (an OpenCode login: its Zen balance or a
+  Gemini API key) also gets a reading budget: work from the diff, about 8
+  reads or searches, no test suite, since every read is billed again on
+  each later step.
   Its login is the first reviewer's in `Settings.labReviewers` whose
   provider isn't the thread's and that has a login with room
   (`pickInPool` over the pools with no folders, then a login no pool

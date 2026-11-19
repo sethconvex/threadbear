@@ -47,7 +47,7 @@ import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import { IS_WINDOWS } from './platform.ts';
 import { killGroup } from './proc.ts';
-import { applyKeyChanges, KeysBusy, keysIn, revokedPath, REVOKED_FILE, signerKey, SIGNERS_FILE } from './release-keys.ts';
+import { ADD_DELAY_MS, applyKeyChanges, KeysBusy, keysIn, revokedPath, REVOKED_FILE, signerKey, SIGNERS_FILE } from './release-keys.ts';
 import { changelogFor, type ReleaseChangelog } from './changelog.ts';
 
 export const FETCH_INTERVAL_MS = 6 * 60 * 60_000;
@@ -500,6 +500,8 @@ export class Upstream {
   // list (keyChanges).
   private newestVerified?: SignedTag & { tag: string };
   private readonly git: (cwd: string, args: string[], opts?: GitOptions) => Promise<string>;
+  // The release tags GitHub had at publishOnce's last look.
+  private pushedTags = new Set<string>();
   private readonly deps: UpstreamDeps;
 
   private get fetchTimeoutMs(): number {
@@ -1008,8 +1010,23 @@ export class Upstream {
     // Tags made on another Mac, or by hand, count too.
     await this.git(checkout, ['fetch', '-q', '--no-tags', 'origin', `+refs/tags/${TAG_PREFIX}*:refs/tags/${TAG_PREFIX}*`], { timeoutMs: this.fetchTimeoutMs });
     const tag = tagFor(new Date(now));
-    const tags = (await this.git(checkout, ['tag', '--list', '--sort=-refname', `${TAG_PREFIX}*`])).split('\n').filter(Boolean);
+    // Only tags GitHub has are releases: one made here and never pushed (its
+    // push failed, or it didn't verify and couldn't be deleted, perhaps
+    // before a restart) would otherwise pass for today's, then the last.
+    const pushed = new Set((await this.git(checkout, ['ls-remote', '--refs', 'origin', `refs/tags/${TAG_PREFIX}*`], { timeoutMs: this.fetchTimeoutMs }))
+      .split('\n').map((l) => l.split('\t')[1]?.slice('refs/tags/'.length)).filter(Boolean));
+    const local = (await this.git(checkout, ['tag', '--list', '--sort=-refname', `${TAG_PREFIX}*`])).split('\n').filter(Boolean);
+    // Named as forks take them (RELEASE_NAME): a release/latest isn't one.
+    const tags = local.filter((t) => pushed.has(t) && RELEASE_NAME.test(t.slice(TAG_PREFIX.length)));
+    this.pushedTags = new Set(tags);
     if (tags.includes(tag)) return this.hold(undefined);
+    if (local.includes(tag)) {
+      const oid = await this.git(checkout, ['rev-parse', '--verify', '--quiet', `refs/tags/${tag}`]).catch(() => '');
+      if (oid && !(await this.dropTag(checkout, tag, oid))) {
+        this.hold({ commit: tip, why: `today's tag ${tag} was made here but never pushed, and it can't be deleted (git tag -d ${tag})`, at: new Date(now).toISOString() });
+        return undefined;
+      }
+    }
     const last = tags[0];
     if (last && (await this.isAncestor(checkout, tip, last))) return this.hold(undefined);
     const why = await this.checksSay(checkout, tip);
@@ -1061,17 +1078,89 @@ export class Upstream {
       this.deps.log.info('release signature not given; asking again next hour', { tag, error: String(e).slice(0, 200) });
       return undefined;
     }
+    // Checked as a fork checks it before it goes anywhere: on 19 Nov 2026
+    // the Secure Enclave handed back a signature with nothing in it (empty
+    // r and s), git called that signed, and release/2026-11-19 went out
+    // verifying nowhere. The object checked is the one pushed, by its id.
+    const oid = await this.git(checkout, ['rev-parse', '--verify', '--quiet', `refs/tags/${tag}`]).catch(() => '');
+    const bad = !oid ? 'the tag was not there to check' : await this.selfCheck(checkout, tag, oid, tip, last, now).catch((e: unknown) => `ssh-keygen couldn't check it (${String(e).slice(0, 120)})`);
+    if (bad) {
+      const dropped = !oid || (await this.dropTag(checkout, tag, oid));
+      this.hold({ commit: tip, why: `its signature didn't verify, so it wasn't pushed: ${bad}${dropped ? '' : ` (its local tag couldn't be deleted yet; the next look tries again)`}`, at: new Date(now).toISOString() });
+      this.deps.log.warn('release signature does not verify; not pushed', { tag, commit: tip, why: bad, tagDeleted: dropped });
+      return undefined;
+    }
     this.hold(undefined);
     try {
-      await this.git(checkout, ['push', '-q', 'origin', `refs/tags/${tag}`], { timeoutMs: this.fetchTimeoutMs });
+      await this.git(checkout, ['push', '-q', 'origin', `${oid}:refs/tags/${tag}`], { timeoutMs: this.fetchTimeoutMs });
     } catch (e) {
       // Taken back, so the next look tries the push again.
-      await this.git(checkout, ['tag', '-d', tag]).catch(() => undefined);
+      await this.dropTag(checkout, tag, oid);
       throw e;
     }
     this.deps.log.info('tagged a release', { tag, commit: tip });
     this.set({ ...this.st, published: { tag, at: new Date(now).toISOString() } });
     return tag;
+  }
+
+  // Deletes the local tag if it's still `oid`. One left behind isn't on
+  // GitHub, so the next look doesn't count it and tries again (publishOnce).
+  private async dropTag(checkout: string, tag: string, oid: string): Promise<boolean> {
+    for (let i = 0; i < 2; i++) {
+      if (await this.git(checkout, ['update-ref', '-d', `refs/tags/${tag}`, oid]).then(() => true, () => false)) return true;
+    }
+    this.deps.log.error('could not delete an unpushed release tag', { tag, oid });
+    return false;
+  }
+
+  // Why the tag object `oid` wouldn't count as `tag` for a fork, or
+  // undefined if it would: the same size limit, split and ssh-keygen check
+  // as verified(), on the commit it was made for. The keys are what forks
+  // hold: those in release-signers at the commit, and at the newest release
+  // a day older than ADD_DELAY_MS (the wait before an announced key counts),
+  // or the oldest release when none is; revoked are those the last
+  // release revoked, as a release that revokes its own key must still go
+  // out for forks to take the revocation in.
+  private async selfCheck(checkout: string, tag: string, oid: string, tip: string, last: string | undefined, now: number): Promise<string | undefined> {
+    const size = Number(await this.git(checkout, ['cat-file', '-s', oid]));
+    if (!(size > 0 && size <= MAX_TAG_BYTES)) return `the tag is ${size} bytes, more than forks read`;
+    const raw = await (this.deps.gitBytes ?? gitBytes)(checkout, ['cat-file', 'tag', oid]);
+    const split = splitSignedTag(raw, tag);
+    if (!split) return 'the tag is not one SSH-signed release tag';
+    if (split.commit !== tip) return `the tag names ${split.commit.slice(0, 8)}, not ${tip.slice(0, 8)}`;
+    const signers = await this.git(checkout, ['show', `${tip}:${SIGNERS_FILE}`]).catch(() => '');
+    if (!keysIn(signers).length) return `${SIGNERS_FILE} has no keys at that commit`;
+    const signer = signerKey(split.signature);
+    const settled = await this.settledRelease(checkout, now);
+    if (settled && signer && !keysIn(await this.git(checkout, ['show', `refs/tags/${settled}:${SIGNERS_FILE}`]).catch(() => '')).includes(signer)) {
+      return `its key wasn't in ${SIGNERS_FILE} at ${settled}, so forks don't take it yet`;
+    }
+    const revoked = last ? keysIn(await this.git(checkout, ['show', `refs/tags/${last}:${REVOKED_FILE}`]).catch(() => '')) : [];
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-release-self-'));
+    try {
+      const signersFile = path.join(dir, 'signers');
+      const revokedFile = path.join(dir, 'revoked');
+      fs.writeFileSync(signersFile, signers.endsWith('\n') ? signers : `${signers}\n`);
+      if (revoked.length) fs.writeFileSync(revokedFile, revoked.join('\n') + '\n');
+      return (await sshVerified(split, signersFile, revoked.length ? revokedFile : undefined)) ? undefined : `ssh-keygen says it isn't good for any key in ${SIGNERS_FILE}`;
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // The newest release tag dated a day more than ADD_DELAY_MS ago (forks
+  // look every six hours, and a Mac sleeps), or else the oldest there is.
+  private async settledRelease(checkout: string, now: number): Promise<string | undefined> {
+    const lines = (await this.git(checkout, ['for-each-ref', '--sort=-taggerdate', '--format=%(refname:lstrip=2)%09%(taggerdate:unix)', `refs/tags/${TAG_PREFIX}*`])).split('\n');
+    let oldest: string | undefined;
+    for (const line of lines) {
+      const [name, at] = line.split('\t');
+      if (!name || !(Number(at) > 0) || !this.pushedTags.has(name)) continue;
+      if (Number(at) * 1000 <= now - ADD_DELAY_MS - 24 * 60 * 60_000) return name;
+      oldest = name;
+    }
+    // None that old: the first release's keys are the ones forks pinned.
+    return oldest;
   }
 
   // Plain-words notes for a release, from its commits' subjects and bodies.
