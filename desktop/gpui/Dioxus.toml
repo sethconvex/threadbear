@@ -3,6 +3,7 @@
 # the running copy as its code changes. Nothing else reads this file.
 [application]
 name = "Threadbear GPUI"
+# Relative to where dx runs: hotpatch.sh starts it in this folder.
 macos_info_plist = "hotpatch/Info.plist"
 
 [bundle]

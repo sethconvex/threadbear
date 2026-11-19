@@ -66,7 +66,18 @@ start_dx() {
   # The installed app and this one would both be signed in to the runner,
   # each with a window.
   for pid in $(installed_pids); do kill -TERM "$pid" 2>/dev/null; done
-  (cd "$CHECKOUT/desktop" && exec dx serve "${DX_ARGS[@]}" --hot-patch --interactive false --open false) >> "$LOGS/dx.log" 2>&1 &
+  # A copy dx opened before, which no dx sends patches to any more.
+  pkill -TERM -f "/target/dx/threadbear-gpui/.*/threadbear-gpui$" 2>/dev/null
+  # dx's first build has to link the app itself, to learn how, so it clears
+  # cargo's record that the app is built. dx 0.7.10 looks for that record
+  # where cargo kept it before Rust 1.94's build-dir layout
+  # (target/<triple>/<profile>/build/<crate>/<hash>/fingerprint now), finds
+  # nothing, and the build fails with "Missing linker args for fat link".
+  rm -rf "$CHECKOUT"/desktop/target/*/hotpatch/build/threadbear-gpui/*/fingerprint
+  # Started from a thread (by hand), the app would otherwise sign in to the
+  # runner as that thread.
+  (cd "$CHECKOUT/desktop/gpui" && exec env -u THREADBEAR_THREAD_ID -u THREADBEAR_THREAD_KEY -u THREADBARE_THREAD_ID -u THREADBARE_THREAD_KEY \
+    dx serve "${DX_ARGS[@]}" --hot-patch --interactive false --open false) >> "$LOGS/dx.log" 2>&1 &
   DX_PID=$!
   say "dx serve started ($DX_PID) at $(g rev-parse --short HEAD)"
 }
