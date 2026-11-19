@@ -36,6 +36,11 @@ set -uo pipefail
 CHECKOUT="${THREADBEAR_HOTPATCH_CHECKOUT:-$HOME/Library/Caches/Threadbear/hotpatch/src}"
 REMOTE="${THREADBEAR_HOTPATCH_REMOTE:-upstream}"
 EVERY="${THREADBEAR_HOTPATCH_EVERY:-30}"
+# A nightly with the Cranelift backend (rustup toolchain install <it>
+# --component rustc-codegen-cranelift-preview). Pinned to the nightly stable 1.100 branched from: 18 Nov's nightly
+# crashed compiling pathfinder_geometry (an abi_check ICE), and 1 Nov's
+# found an async-drop cycle in gpui's scheduler.
+TOOLCHAIN="${THREADBEAR_HOTPATCH_TOOLCHAIN:-nightly-2026-09-26}"
 IDLE_FOR_RESTART="${THREADBEAR_HOTPATCH_IDLE:-120}"
 LOGS="$HOME/Library/Logs/Threadbear/hotpatch"
 INSTALLED="$HOME/Applications/Threadbear GPUI.app"
@@ -62,10 +67,11 @@ installed_pids() { pgrep -f "^$INSTALLED/Contents/MacOS/threadbear-gpui" || true
 idle_seconds() { ioreg -c IOHIDSystem | awk '/HIDIdleTime/ { print int($NF / 1000000000); exit }'; }
 
 DX_PID=""
+SHOWN=""
 start_dx() {
-  # The installed app and this one would both be signed in to the runner,
-  # each with a window.
-  for pid in $(installed_pids); do kill -TERM "$pid" 2>/dev/null; done
+  # The installed app stays until the live one is up (keep_live_in_front):
+  # a first build on a new toolchain takes ten minutes.
+  SHOWN=""
   # A copy dx opened before, which no dx sends patches to any more.
   pkill -TERM -f "/target/dx/threadbear-gpui/.*/threadbear-gpui$" 2>/dev/null
   # dx's first build has to link the app itself, to learn how, so it clears
@@ -76,7 +82,8 @@ start_dx() {
   rm -rf "$CHECKOUT"/desktop/target/*/hotpatch/build/threadbear-gpui/*/fingerprint
   # Started from a thread (by hand), the app would otherwise sign in to the
   # runner as that thread.
-  (cd "$CHECKOUT/desktop/gpui" && exec env -u THREADBEAR_THREAD_ID -u THREADBEAR_THREAD_KEY -u THREADBARE_THREAD_ID -u THREADBARE_THREAD_KEY \
+  # Nightly, for the Cranelift backend the hotpatch profile names.
+  (cd "$CHECKOUT/desktop/gpui" && exec env RUSTUP_TOOLCHAIN="$TOOLCHAIN" -u THREADBEAR_THREAD_ID -u THREADBEAR_THREAD_KEY -u THREADBARE_THREAD_ID -u THREADBARE_THREAD_KEY \
     dx serve "${DX_ARGS[@]}" --hot-patch --interactive false --open false) >> "$LOGS/dx.log" 2>&1 &
   DX_PID=$!
   say "dx serve started ($DX_PID) at $(g rev-parse --short HEAD)"
@@ -109,10 +116,18 @@ live_bundle() { ps -o command= -p "$1" | sed 's|/Contents/MacOS/threadbear-gpui$
 # Threadbear it looked as if the app had gone (Seth, 18 Nov: "I had to
 # relaunch threadbear"). So a new copy is brought to the front, and the
 # installed app, opened while this one runs, is quit for it.
-SHOWN=""
 keep_live_in_front() {
   local pid; pid="$(live_pid)"
-  [ -n "$pid" ] || return 0
+  if [ -z "$pid" ]; then
+    # It was up and has gone: quit, or its window closed, and dx doesn't
+    # open it again by itself. dx is started again, which does.
+    if [ -n "$SHOWN" ]; then
+      say "the live app went away; starting it again"
+      stop_dx
+      start_dx
+    fi
+    return 0
+  fi
   if [ "$pid" != "$SHOWN" ]; then
     SHOWN="$pid"
     open "$(live_bundle "$pid")"
