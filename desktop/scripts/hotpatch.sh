@@ -15,8 +15,8 @@
 # running app, where GPUI's subsecond support swaps them in and draws every
 # window again (vendor/gpui-pre/src/hot_reload.rs). A patch takes seconds.
 #
-# Every 30 seconds this fetches Mike's main (the `upstream` remote) and takes
-# in his new commits one at a time. hotpatch-classify.mjs says whether each
+# Every 30 seconds this fetches Mike's main (the `upstream` remote) and, when
+# it has moved, merges it in. hotpatch-classify.mjs says whether the change
 # can go in as a patch: a change to a function can, a change to a struct's
 # fields, a trait, a static, a Cargo file, the vendored crates or the
 # Objective-C can't, as the running app's memory has the old shapes. Those
@@ -125,7 +125,7 @@ run() {
   command -v dx >/dev/null || { say "dx isn't installed: cargo install dioxus-cli@0.7.10 --locked"; exit 2; }
   trap 'stop_dx; exit 0' TERM INT
   start_dx
-  local waiting="" next_look=0
+  local waiting="" failed="" next_look=0
   while true; do
     if ! kill -0 "$DX_PID" 2>/dev/null; then
       say "dx serve went away; starting it again"
@@ -137,45 +137,45 @@ run() {
     if [ "$now" -ge "$next_look" ]; then
       next_look=$((now + EVERY))
       g fetch -q "$REMOTE" main 2>>"$LOGS/follow.log" || say "fetch from $REMOTE failed"
-      # Mike's commits not in yet, oldest first, first parent only (his
-      # main is linear; a merge on it comes in as one).
-      local queue
-      queue="$(g rev-list --reverse --first-parent HEAD.."$REMOTE/main")"
-      for sha in $queue; do
-        [ -n "$waiting" ] && break
-        local kind
-        # Against the newest of Mike's commits already in: his main has
-        # merges of thread branches, whose first parent isn't main.
-        kind="$(node "$CHECKOUT/desktop/scripts/hotpatch-classify.mjs" "$CHECKOUT" "$(g merge-base HEAD "$sha")" "$sha" 2>>"$LOGS/follow.log")"
+      # Mike's main as it is now, in one step: it fast-forwards to merges of
+      # his thread branches, so stepping back through it lands in those
+      # branches, which clash with each other.
+      local tip; tip="$(g rev-parse -q --verify "$REMOTE/main^{commit}")"
+      if [ -z "$waiting" ] && [ -n "$tip" ] && [ "$tip" != "$failed" ] && ! g merge-base --is-ancestor "$tip" HEAD; then
+        local base kind what
+        base="$(g merge-base HEAD "$tip")"
+        kind="$(node "$CHECKOUT/desktop/scripts/hotpatch-classify.mjs" "$CHECKOUT" "$base" "$tip" 2>>"$LOGS/follow.log")"
+        what="$(g rev-list --count --no-merges "$base..$tip") of Mike's commits, the last \"$(g log -1 --no-merges --format=%s "$base..$tip")\""
         case "$kind" in
           none)
-            merge_one "$sha" || break ;;
+            merge_one "$tip" || failed="$tip" ;;
           patch)
-            merge_one "$sha" || break
-            say "patching in $(g log -1 --format=%h "$sha") $(subject "$sha")"
-            notify "Patched in: $(subject "$sha")"
-            # One at a time, so each is its own patch and a bad one is easy to find.
-            sleep 8 ;;
+            if merge_one "$tip"; then
+              say "patching in $what"
+              notify "Patched in: $(g log -1 --no-merges --format=%s "$base..$tip")"
+            else
+              failed="$tip"
+            fi ;;
           restart*)
-            waiting="$sha"
-            say "$(g log -1 --format=%h "$sha") $(subject "$sha") needs a restart (${kind#restart: }); waiting for the Mac to be left alone"
-            ;;
+            waiting="$tip"
+            say "$what needs a restart (${kind#restart: }); waiting for the Mac to be left alone" ;;
           *)
-            say "couldn't classify $sha: $kind"; break ;;
+            say "couldn't classify $what: $kind"; failed="$tip" ;;
         esac
-      done
+      fi
     fi
     if [ -n "$waiting" ] && [ "$(idle_seconds)" -ge "$IDLE_FOR_RESTART" ]; then
-      # Everything Mike has, then a fresh build: nothing is patched over
-      # memory with the old shapes.
+      # Mike's latest, then a fresh build: nothing is patched over memory
+      # with the old shapes.
       stop_dx
-      local last=""
-      for sha in $(g rev-list --reverse --first-parent HEAD.."$REMOTE/main"); do
-        merge_one "$sha" || break
-        last="$sha"
-      done
-      say "restarting on $(g rev-parse --short HEAD)${last:+ ($(subject "$last"))}"
-      notify "Restarting on Mike's latest: $(subject "${last:-$waiting}")"
+      local tip; tip="$(g rev-parse -q --verify "$REMOTE/main^{commit}")"
+      local base; base="$(g merge-base HEAD "$tip")"
+      if merge_one "$tip"; then
+        say "restarting on $(g rev-parse --short HEAD)"
+        notify "Restarting on Mike's latest: $(g log -1 --no-merges --format=%s "$base..$tip")"
+      else
+        failed="$tip"
+      fi
       waiting=""
       start_dx
     fi
