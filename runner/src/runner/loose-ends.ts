@@ -12,6 +12,10 @@ import { childLooseEnds, editedLooseEnds, runningLooseEnds, scheduleLooseEnds, w
 // Opening a thread checks again at most this often: a click between
 // threads shouldn't run git each time.
 const RECHECK_ON_OPEN_MS = 5_000;
+// A thread hibernating to wait for its own landing is checked again this
+// often, so it leaves Running soon after its commits reach main even when
+// nothing wakes it (a detached tb land tells nobody).
+export const WAITING_TO_LAND_RECHECK_MS = 5 * 60_000;
 
 export const looseEndsPart = {
   // Whether the thread's last turn left a done card the check is for.
@@ -54,7 +58,8 @@ export const looseEndsPart = {
       const s = this.summary(other);
       // Hibernating to wait on its own work (other threads, the app
       // restarting onto what it landed) is still working, as the sidebar has it.
-      const waiting = Boolean(s.waitingOn?.some((w) => !w.done) || s.awaitingAppRestart);
+      // So is hibernating until something it watches for with its commits not on main yet.
+      const waiting = Boolean(s.waitingOn?.some((w) => !w.done) || s.awaitingAppRestart || (s.wakeWhen?.agent && s.wakeWhen.topic && s.looseEnds?.ends.some((e) => e.kind === 'unlanded')));
       children.push({ id: o.id, title: o.title, working: o.status === 'running' || o.status === 'starting' || waiting, needsYou: s.needsYou && s.needs !== 'nothing' });
     }
     return childLooseEnds(children);
@@ -88,8 +93,13 @@ export const looseEndsPart = {
     if (rt.deleted || rt.looseEndsRun !== run || this.looseEndsCard(st) !== seq) return;
     const before = rec.looseEnds;
     if (before && before.seq === seq && JSON.stringify(before.ends) === JSON.stringify(ends)) return;
+    const unlanded = (list?: LooseEnd[]) => Boolean(list?.some((e) => e.kind === 'unlanded'));
+    const landedNow = unlanded(before?.seq === seq ? before.ends : undefined) !== unlanded(ends);
     rec.looseEnds = { seq, ends, at: this.isoNow() };
     this.markDirty(st);
+    // Its starter's card counts it as working while it waits to land, so
+    // it hears when that starts or ends.
+    if (landedNow && rec.snoozedUntil && rec.wakeWhen?.by === 'agent' && rec.wakeWhen.topic) this.recheckStarter(st);
   },
 
   // Again, if the thread already has a check for its card (so it's on and
@@ -99,6 +109,16 @@ export const looseEndsPart = {
     // Nor while one is still going: a slow git or gh would pile them up.
     if (opened && (st.rt.looseEndsBusy || this.clock.now() - (st.rt.looseEndsAt ?? 0) < RECHECK_ON_OPEN_MS)) return;
     void this.checkLooseEnds(st);
+  },
+
+  // Threads hibernating with their own agent's wake condition and commits
+  // not on main yet: the sidebar has them under Running ("Waiting to
+  // land"), so each is checked again in case the landing has happened.
+  recheckWaitingToLand(this: Runner): void {
+    for (const st of this.threads.values()) {
+      const { rec } = st;
+      if (rec.snoozedUntil && rec.wakeWhen?.by === 'agent' && rec.wakeWhen.topic && rec.looseEnds?.ends.some((e) => e.kind === 'unlanded')) this.recheckLooseEnds(st, true);
+    }
   },
 
   // A thread that changed in a way its starter's card cares about.

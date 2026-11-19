@@ -379,7 +379,19 @@ impl ThreadSummary {
         if self.is_archived() || (self.snoozed_until.is_none() && self.snoozed_until_restart != Some(true)) {
             return false;
         }
-        self.awaiting_app_restart == Some(true) || self.waiting_on.iter().flatten().any(|w| w.get("done").and_then(Value::as_bool) != Some(true))
+        self.awaiting_app_restart == Some(true) || self.waiting_on.iter().flatten().any(|w| w.get("done").and_then(Value::as_bool) != Some(true)) || self.waiting_to_land().is_some()
+    }
+    /// Hibernating until something its own agent is watching for ("when the
+    /// landing finishes") while its commits aren't on main yet: waiting to
+    /// land, so still working. One Mike hibernated himself isn't. Gives the
+    /// loose end's words ("1 commit on … isn't on main").
+    pub fn waiting_to_land(&self) -> Option<String> {
+        let wake = self.wake_when.as_ref()?;
+        // Watching for something to happen, not just a time in its words.
+        if wake.get("agent").and_then(Value::as_bool) != Some(true) || wake.get("topic").and_then(Value::as_str).is_none() {
+            return None;
+        }
+        self.loose_ends_check()?.ends.into_iter().find(|e| e.kind == "unlanded").map(|e| e.text)
     }
     /// Snoozed past `now_ms`. A restart snooze carries a far-off `snoozedUntil` too.
     pub fn snoozed(&self, now_ms: i64) -> bool {
@@ -1068,6 +1080,20 @@ mod tests {
         assert_eq!(ids(&s, "archived"), ["t5"], "archiving it still puts it away");
         let woken = thread(6, json!({ "needs": "nothing", "awaitingAppRestart": true }));
         assert!(!woken.waiting_on_work(), "only while it's hibernating for it");
+    }
+
+    #[test]
+    fn a_thread_hibernating_with_its_commits_not_on_main_stays_under_running() {
+        let unlanded = json!({ "seq": 4, "ends": [{ "kind": "unlanded", "text": "1 commit on thread/x isn't on main" }] });
+        let watching = json!({ "said": "when the landing finishes", "topic": "the landing has finished", "agent": true });
+        let landing = thread(1, json!({ "needs": "nothing", "snoozedUntil": "9999-12-31T00:00:00Z", "wakeWhen": watching, "looseEnds": unlanded }));
+        let landed = thread(2, json!({ "needs": "nothing", "snoozedUntil": "9999-12-31T00:00:00Z", "wakeWhen": watching, "looseEnds": { "seq": 4, "ends": [] } }));
+        let mikes_own = thread(3, json!({ "needs": "nothing", "snoozedUntil": "2026-11-07T00:00:00Z", "looseEnds": unlanded }));
+        let mikes_words = thread(4, json!({ "needs": "nothing", "snoozedUntil": "9999-12-31T00:00:00Z", "wakeWhen": { "said": "next time I talk about billing", "topic": "billing" }, "looseEnds": unlanded }));
+        let a_time = thread(5, json!({ "needs": "nothing", "snoozedUntil": "2026-11-08T00:00:00Z", "wakeWhen": { "said": "tomorrow morning", "agent": true }, "looseEnds": unlanded }));
+        let s = sections(&[landing, landed, mikes_own, mikes_words, a_time], now());
+        assert_eq!(ids(&s, "running"), ["t1"], "waiting to land is still at its job");
+        assert_eq!(ids(&s, "hibernating"), ["t3", "t5", "t4", "t2"], "nothing left to land, Mike hibernated it himself, or only a time");
     }
 
     #[test]
