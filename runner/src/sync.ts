@@ -158,7 +158,10 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-export const BACKEND_API_VERSION = 91;
+export const BACKEND_API_VERSION = 92;
+// From this one sync:removeThreads takes the runner's id and leaves a row
+// that's another runner's alone (a thread moved away), whatever the key.
+export const REMOVE_OWN_ROWS_API_VERSION = 92;
 // From this one a message row can be a login's note (role "note"): a thread
 // that moved to another login or is waiting for room says so on another Mac.
 export const LOGIN_NOTES_API_VERSION = 78;
@@ -747,6 +750,9 @@ export type SyncDeps = {
   // full write's prune. Absent in small tests.
   elsewhere?: (threadId: string) => boolean;
   elsewhereIds?: () => string[];
+  // A thread moved from here to another runner (moves.ts gone): its row is
+  // that runner's now, so it's only ever forgotten here, never removed.
+  movedAway?: (threadId: string) => boolean;
   // Box mode (src/box-mode.ts): the key is a box key, the heartbeat names
   // the provider's machine, and a key the backend turns down means a newer
   // box has the thread, so `superseded` is called once and nothing more is
@@ -2467,24 +2473,13 @@ export class ConvexSync {
         break;
       case 'thread.deleted': {
         const id = n.params.threadId;
-        this.dirty.delete(id);
-        this.sent.delete(id);
-        this.held.delete(id);
-        this.lastWrite.delete(id);
-        this.heads.delete(id);
-        this.arrivedFrom.delete(id);
-        this.noteSent();
-        this.forgetCards(id);
-        this.earliest.delete(id);
-        this.nexts.delete(id);
-        for (const k of [...this.buttonRows.keys()]) if (k.startsWith(`${id} `)) this.buttonRows.delete(k);
-        this.replyDue.delete(id);
-        this.replyUp.delete(id);
-        this.pendingReplyImages = this.pendingReplyImages.filter((i) => i.threadId !== id);
-        this.bodyCollector.forget(id);
-        this.bodies = this.bodies.filter((b) => b.threadId !== id);
-        this.closedBodies = this.closedBodies.filter((b) => b.threadId !== id);
-        this.bodyQueueChars = this.bodies.reduce((n, b) => n + rawChars(b), 0);
+        // A move's own delete, after its switch: the row is the other
+        // runner's, and removeThreads with the owner key would take it.
+        if (this.deps.movedAway?.(id)) {
+          this.forgetMoved(id);
+          break;
+        }
+        this.forgetThread(id);
         this.removed.add(id);
         this.scheduleFlush();
         break;
@@ -2718,6 +2713,49 @@ export class ConvexSync {
     else this.cardsBehind.delete(threadId);
   }
 
+  /**
+   * A thread moved to another runner: no longer this runner's to write or
+   * remove. Forgotten as sent, so no later start takes it for one deleted
+   * here and removes its row, which the owner key would do whichever runner
+   * has it (David Clark's fork, 16 Nov 2026: two moved threads' rows gone
+   * from raven).
+   */
+  private forgetMoved(threadId: string): void {
+    this.forgetThread(threadId);
+    this.missing.delete(threadId);
+    this.removed.delete(threadId);
+    this.removedFromFile.delete(threadId);
+    // Nor anything still queued for it: with the owner key, a message or a
+    // picture drop would land on the other runner's thread.
+    this.messages = this.messages.filter((m) => m.threadId !== threadId);
+    this.imagesDue.delete(threadId);
+    this.imagesDrop.delete(threadId);
+    this.pendingImages = this.pendingImages.filter((i) => i.threadId !== threadId);
+  }
+
+  // Everything this runner keeps about a thread's row and what's queued for
+  // it, for one that's gone from here (deleted, or moved away).
+  private forgetThread(id: string): void {
+    this.dirty.delete(id);
+    this.sent.delete(id);
+    this.held.delete(id);
+    this.lastWrite.delete(id);
+    this.heads.delete(id);
+    this.arrivedFrom.delete(id);
+    this.noteSent();
+    this.forgetCards(id);
+    this.earliest.delete(id);
+    this.nexts.delete(id);
+    for (const k of [...this.buttonRows.keys()]) if (k.startsWith(`${id} `)) this.buttonRows.delete(k);
+    this.replyDue.delete(id);
+    this.replyUp.delete(id);
+    this.pendingReplyImages = this.pendingReplyImages.filter((i) => i.threadId !== id);
+    this.bodyCollector.forget(id);
+    this.bodies = this.bodies.filter((b) => b.threadId !== id);
+    this.closedBodies = this.closedBodies.filter((b) => b.threadId !== id);
+    this.bodyQueueChars = this.bodies.reduce((n, b) => n + rawChars(b), 0);
+  }
+
   private forgetCards(threadId: string): void {
     this.pending.delete(threadId);
     this.cardsBehind.delete(threadId);
@@ -2787,7 +2825,11 @@ export class ConvexSync {
     // prune a full write does, so it goes now (Daybreak, 6 Nov: a shared
     // thread deleted with sync off stayed public).
     const here = new Set(this.deps.runner.list(ALL).map((t) => t.id));
-    for (const id of [...this.sent.keys()]) if (!here.has(id) && !this.deps.elsewhere?.(id)) this.dropRow(id);
+    for (const id of [...this.sent.keys()]) {
+      if (here.has(id)) continue;
+      if (this.deps.movedAway?.(id)) this.forgetMoved(id);
+      else if (!this.deps.elsewhere?.(id)) this.dropRow(id);
+    }
     for (const t of this.deps.runner.list(ALL)) this.mark(t);
     this.scheduleFlush();
   }
@@ -2817,6 +2859,10 @@ export class ConvexSync {
     for (const [id, since] of [...this.missing]) {
       if (here.has(id) || this.deps.elsewhere?.(id)) {
         this.missing.delete(id);
+        continue;
+      }
+      if (this.deps.movedAway?.(id)) {
+        this.forgetMoved(id);
         continue;
       }
       if (now - since < MISSING_GRACE_MS) continue;
@@ -3347,6 +3393,9 @@ export class ConvexSync {
     this.closedIds.clear();
     const docs = [...this.dirty.values()];
     // Not while settling: a thread the file says went may yet come across.
+    // Nor one that moved away since it was marked removed: its row is the
+    // other runner's now.
+    for (const id of [...this.removed]) if (this.deps.movedAway?.(id)) this.forgetMoved(id);
     this.removing = new Set(this.settling ? [] : this.removed);
     let messages = this.messages.splice(0);
     const lists = [...this.dirtyLists];
@@ -3361,7 +3410,11 @@ export class ConvexSync {
       // it's new enough (sawBackend).
       const v = this.backendApiVersion ?? 0;
       for (let i = 0; i < docs.length; i += SYNC_BATCH) {
-        const batch = docs.slice(i, i + SYNC_BATCH).map((d) => forBackend(d, v, this.deps.clock.now()));
+        // Not a thread that moved away since the flush began, as an earlier
+        // batch was going up: its row is the other runner's now, and the
+        // owner key's write would take it back (Codex's review, 19 Nov).
+        const batch = docs.slice(i, i + SYNC_BATCH).filter((d) => !this.deps.movedAway?.(d.threadId)).map((d) => forBackend(d, v, this.deps.clock.now()));
+        if (!batch.length) continue;
         for (const d of batch) {
           this.writing.set(d.threadId, { digest: digest(JSON.stringify(d)), by: me });
           this.linkOnItsWay(d);
@@ -3387,7 +3440,8 @@ export class ConvexSync {
       rowsDone();
       if (this.removing.size) {
         const removed = [...this.removing];
-        await this.post('mutation', 'sync:removeThreads', { key, threadIds: removed });
+        const ownRows = (this.backendApiVersion ?? 0) >= REMOVE_OWN_ROWS_API_VERSION;
+        await this.post('mutation', 'sync:removeThreads', { key, threadIds: removed, ...(ownRows ? { runnerId: this.runnerId } : {}) });
         for (const id of removed) {
           removedNow.add(id);
           this.removing.delete(id);
@@ -3578,6 +3632,9 @@ export class ConvexSync {
   private async sendShareImages(): Promise<void> {
     const key = this.deps.key;
     for (const threadId of [...this.imagesDrop]) {
+      // Forgotten meanwhile (moved away while an earlier drop went): its
+      // pictures are the other runner's now.
+      if (!this.imagesDrop.has(threadId)) continue;
       await this.post('mutation', 'sync:dropShareImages', { key, threadId });
       this.imagesDrop.delete(threadId);
     }
@@ -3627,7 +3684,10 @@ export class ConvexSync {
         }
         up.add(id);
       }
-      this.pendingImages.shift();
+      // By identity, not the first: a thread that moved away while this one
+      // went up has had its own taken out of the queue (forgetMoved).
+      const at = this.pendingImages.indexOf(img);
+      if (at >= 0) this.pendingImages.splice(at, 1);
     }
   }
 
