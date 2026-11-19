@@ -111,7 +111,9 @@ give_bundle_extras() {
 
 # The copy dx started, the only one it sends patches to.
 live_pid() { [ -n "$DX_PID" ] && pgrep -P "$DX_PID" -f "threadbear-gpui$" | head -1; }
-front() { /usr/bin/osascript -e "tell application \"System Events\" to set frontmost of (first process whose unix id is $1) to true" >/dev/null 2>&1; }
+# AppKit's activate, through JavaScript for Automation: no Apple Events, so
+# no permission prompt (System Events asked for one).
+front() { /usr/bin/osascript -l JavaScript -e "ObjC.import('AppKit'); \$.NSRunningApplication.runningApplicationWithProcessIdentifier($1).activateWithOptions(3)" >/dev/null 2>&1; }
 
 # dx opens the app behind whatever's in front, and with no sign it's
 # Threadbear it looked as if the app had gone (Seth, 18 Nov: "I had to
