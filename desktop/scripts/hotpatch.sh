@@ -109,13 +109,16 @@ give_bundle_extras() {
   done
 }
 
-live_pid() { pgrep -f "/target/dx/threadbear-gpui/.*/threadbear-gpui$" | head -1; }
-live_bundle() { ps -o command= -p "$1" | sed 's|/Contents/MacOS/threadbear-gpui$||'; }
+# The copy dx started, the only one it sends patches to.
+live_pid() { [ -n "$DX_PID" ] && pgrep -P "$DX_PID" -f "threadbear-gpui$" | head -1; }
+front() { /usr/bin/osascript -e "tell application \"System Events\" to set frontmost of (first process whose unix id is $1) to true" >/dev/null 2>&1; }
 
 # dx opens the app behind whatever's in front, and with no sign it's
 # Threadbear it looked as if the app had gone (Seth, 18 Nov: "I had to
-# relaunch threadbear"). So a new copy is brought to the front, and the
-# installed app, opened while this one runs, is quit for it.
+# relaunch threadbear"). So a new copy is brought to the front, by its pid:
+# `open` on the bundle started a second copy, which no patch reached (Seth
+# saw no change). The installed app, or any other copy, opened while this
+# one runs, is quit for it.
 keep_live_in_front() {
   local pid; pid="$(live_pid)"
   if [ -z "$pid" ]; then
@@ -130,12 +133,12 @@ keep_live_in_front() {
   fi
   if [ "$pid" != "$SHOWN" ]; then
     SHOWN="$pid"
-    open "$(live_bundle "$pid")"
+    front "$pid"
   fi
-  local others; others="$(installed_pids)"
+  local others; others="$(installed_pids; pgrep -f "/target/dx/threadbear-gpui/.*/threadbear-gpui$" | grep -vx "$pid")"
   if [ -n "$others" ]; then
     for p in $others; do kill -TERM "$p" 2>/dev/null; done
-    open "$(live_bundle "$pid")"
+    front "$pid"
     say "the installed app was opened; quit it for the live one"
     notify "Threadbear is running live from Mike's main. To go back: desktop/scripts/hotpatch.sh stop"
   fi
