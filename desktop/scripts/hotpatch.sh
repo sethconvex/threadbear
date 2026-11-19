@@ -83,8 +83,8 @@ start_dx() {
   # Started from a thread (by hand), the app would otherwise sign in to the
   # runner as that thread.
   # Nightly, for the Cranelift backend the hotpatch profile names.
-  (cd "$CHECKOUT/desktop/gpui" && exec env RUSTUP_TOOLCHAIN="$TOOLCHAIN" -u THREADBEAR_THREAD_ID -u THREADBEAR_THREAD_KEY -u THREADBARE_THREAD_ID -u THREADBARE_THREAD_KEY \
-    dx serve "${DX_ARGS[@]}" --hot-patch --interactive false --open false) >> "$LOGS/dx.log" 2>&1 &
+  (cd "$CHECKOUT/desktop/gpui" && exec env -u THREADBEAR_THREAD_ID -u THREADBEAR_THREAD_KEY -u THREADBARE_THREAD_ID -u THREADBARE_THREAD_KEY \
+    RUSTUP_TOOLCHAIN="$TOOLCHAIN" dx serve "${DX_ARGS[@]}" --hot-patch --interactive false --open false) >> "$LOGS/dx.log" 2>&1 &
   DX_PID=$!
   say "dx serve started ($DX_PID) at $(g rev-parse --short HEAD)"
 }
