@@ -1,10 +1,3 @@
-# Nightly cargo only, for the hotpatch profile's Cranelift backend (below):
-# desktop/scripts/hotpatch.sh builds with nightly. Stable cargo refuses this
-# line, so it lives on the hotpatch branch only.
-cargo-features = ["codegen-backend"]
-
-# The desktop app's Rust: the runner connection and the GPUI app, built
-# together with one lock file and one target folder.
 [workspace]
 resolver = "2"
 members = ["client", "core", "gpui", "dock", "dock/layout", "web"]
@@ -66,10 +59,8 @@ opt-level = 3
 inherits = "dev"
 debug = "line-tables-only"
 opt-level = 1
-# Not Cranelift: it built patches in 5 to 6 seconds, but dx's patches of
-# Cranelift's code never ran in the app (18 Nov; nothing printed from a
-# patched render, where the same patch through LLVM did).
+# Not Cranelift (nightly only): it built patches in 5 to 6 seconds, but
+# dx's patches of its code never ran in the app (18 Nov).
 
 [profile.hotpatch.package."*"]
 opt-level = 2
-codegen-backend = "llvm"
