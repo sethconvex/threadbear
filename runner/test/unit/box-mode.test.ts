@@ -13,6 +13,10 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { localClone, originRepo, sh } from '../helpers/box-git.ts';
 import { SaveHold } from '../../src/box-save.ts';
+import { BoxTokenWatch } from '../../src/box-token.ts';
+import { CARRY_ON_TOKEN } from '../../src/runner.ts';
+import { call } from '../helpers/convex-memory.ts';
+import { boxBackend } from '../helpers/box-backend.ts';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { nullLogger } from '../../src/log.ts';
 import { readYearToken } from '../../src/year-token.ts';
@@ -946,4 +950,199 @@ test("a command's finish goes once at a time: the save's barrier waits for one a
   assert.deepEqual(sent, ['c1', 'c1']);
   assert.deepEqual(refusedCalls.splice(0), []);
   await sync.stop();
+});
+
+
+// ------------------------------------------------------------ a refused cloud token (slice 5, API 94)
+
+test("the exchange's tokenSetAt is kept with the box's secrets; an older backend's answer has none", async () => {
+  for (const [given, kept] of [[1234, 1234], [undefined, undefined]] as const) {
+    const home = tmpDir('tb-box-tok-');
+    const post: ActionPost = async () => exchanged(given === undefined ? {} : { tokenSetAt: given });
+    const { secrets } = await bootBox({ boot: { bootToken: BOOT, syncUrl: URL }, home, claudeDir: tmpDir('tb-box-claude-'), post, log: nullLogger });
+    assert.equal(secrets.tokenSetAt, kept);
+    assert.equal(readBoxSecrets(home)?.tokenSetAt, kept);
+  }
+});
+
+const notesOf = (h: ReturnType<typeof makeHarness>, id: string) => h.events(id).filter((e: { type: string }) => e.type === 'system.note').map((e: { text: string }) => e.text);
+const sentTo = (h: ReturnType<typeof makeHarness>, id: string) => h.events(id).filter((e: { type: string }) => e.type === 'user.message').map((e: { text: string }) => e.text);
+
+test("a box's turn refused with its cloud token: one note, the thread waits (a message queues behind it), and the backend is told", async () => {
+  const h = makeHarness(tmpDir(), {}, { boxThread: THREAD });
+  const told: string[] = [];
+  h.runner.onBoxTokenRefused = (id) => void told.push(id);
+  h.runner.create({ text: 'go', cwd: h.cfg.defaults.cwd, accountId: 'claude-main', id: THREAD });
+  const s = h.adapter.last;
+  s.init();
+  s.result('failed', undefined, 'Invalid bearer token', { errorKind: 'auth' });
+  await tick();
+  const rec = h.runner.threads.get(THREAD)!.rec;
+  assert.ok(rec.waitingForToken);
+  assert.deepEqual(told, [THREAD]);
+  assert.deepEqual(notesOf(h, THREAD).filter((n) => /refused this box's token/.test(n)).length, 1);
+  assert.equal(rec.accountId, 'claude-main', 'no pool move in a box');
+  // Mike's message waits rather than start a doomed turn.
+  const before = h.adapter.sessions.length;
+  h.runner.send(THREAD, 'are you there', []);
+  assert.equal(h.adapter.sessions.length, before);
+  assert.equal(rec.queue.length, 1);
+  // A newer token: his message goes, not the runner's carry-on.
+  h.runner.tokenReplaced(THREAD);
+  assert.equal(rec.waitingForToken, undefined);
+  await tick();
+  assert.equal(h.adapter.sessions.length, before + 1);
+  assert.deepEqual(sentTo(h, THREAD).slice(-1), ['are you there']);
+});
+
+test('with nothing queued, a newer token carries the thread on by itself, on a fresh CLI; a restart while waiting waits again', async () => {
+  const home = tmpDir();
+  const h = makeHarness(home, {}, { boxThread: THREAD });
+  h.runner.onBoxTokenRefused = () => {};
+  h.runner.create({ text: 'go', cwd: h.cfg.defaults.cwd, accountId: 'claude-main', id: THREAD });
+  const s = h.adapter.last;
+  s.init();
+  s.result('failed', undefined, 'Invalid bearer token', { errorKind: 'auth' });
+  await tick();
+  h.runner.flush();
+  // Started again while waiting: still held.
+  const again = makeHarness(home, {}, { boxThread: THREAD });
+  again.runner.onBoxTokenRefused = () => {};
+  const before = again.adapter.sessions.length;
+  again.runner.send(THREAD, 'hello?', []);
+  assert.equal(again.adapter.sessions.length, before, 'held after a restart');
+  again.runner.threads.get(THREAD)!.rec.queue.length = 0;
+  again.runner.tokenReplaced(THREAD);
+  await tick();
+  assert.equal(again.adapter.sessions.length, before + 1);
+  assert.equal(sentTo(again, THREAD).at(-1), CARRY_ON_TOKEN);
+});
+
+test("the token watch, against the real backend on the box's key alone: it says the refusal, waits while the token is dead, then writes the newer one and lets the thread go", async () => {
+  const s = await boxBackend();
+  const boxes = load('boxes');
+  const got = await s.boot();
+  const home = tmpDir('tb-box-watch-');
+  const claudeDir = tmpDir('tb-box-claude-');
+  writeBoxSecrets(home, { version: 1, bootHash: 'h', syncUrl: URL, boxKey: got.boxKey, runnerId: got.runnerId, threadId: got.threadId, threadKey: got.threadKey, repo: got.repo, save: null, tokenSetAt: got.tokenSetAt });
+  const post = onlyBoxCalls(async (kind, fn, args) => {
+    const name = fn.split(':')[1]!;
+    return call((kind as string) === 'action' ? s.a : s.ctx, boxes[name], args);
+  }) as unknown as ActionPost;
+  const timers: { fn: () => void; ms: number }[] = [];
+  let waiting: { refusedSetAt?: number; reported?: boolean } | undefined = { refusedSetAt: got.tokenSetAt, reported: false };
+  let held = false;
+  let replaced = 0;
+  const watch = new BoxTokenWatch({ home, claudeDir, key: got.boxKey, post, log: nullLogger, setTimeout: (fn, ms) => (timers.push({ fn, ms }), { cancel: () => {} }), held: () => held, waiting: () => waiting, markReported: () => void (waiting!.reported = true), replaced: () => void replaced++ });
+  watch.refused();
+  await watch.tick();
+  assert.equal(s.rows('cloudTokens')[0].tokenState.kind, 'dead', 'told: the card comes back on the Mac');
+  assert.equal(replaced, 0);
+  assert.equal(timers.at(-1)!.ms, 30_000, 'asks again in 30 seconds');
+  // A save holding the box: nothing fetched or written.
+  const fresh = `sk-ant-oat01-${'F'.repeat(60)}`;
+  await s.setToken(fresh);
+  held = true;
+  await watch.tick();
+  assert.equal(replaced, 0);
+  assert.equal(readYearToken(claudeDir), undefined);
+  held = false;
+  await watch.tick();
+  assert.equal(replaced, 1);
+  assert.equal(readYearToken(claudeDir)?.token, fresh);
+  assert.equal(fs.statSync(path.join(claudeDir, 'threadbear-token.json')).mode & 0o777, 0o600);
+  assert.ok((readBoxSecrets(home)?.tokenSetAt ?? 0) > (got.tokenSetAt ?? 0));
+  assert.deepEqual(refusedCalls.filter((f) => f.startsWith('boxes:')), [], 'only calls a box key may make');
+  waiting = undefined;
+  watch.stop();
+});
+
+// Codex's review of slice 5, 4 and 5: the refusal is the refused token's
+// version, kept on the record with whether the backend has heard, so a
+// restart replays it and a token installed since (an exchange after a
+// restore) lifts the hold without ever being reported.
+
+type Waiting = { refusedSetAt?: number; reported?: boolean };
+function fakeWatch(home: string, waiting: () => Waiting | undefined, post: ActionPost, extra: { reported?: () => void } = {}) {
+  const timers: { fn: () => void; ms: number }[] = [];
+  let replaced = 0;
+  const watch = new BoxTokenWatch({ home, claudeDir: tmpDir('tb-box-claude-'), key: 'tbb_' + 'b'.repeat(64), post, log: nullLogger, setTimeout: (fn, ms) => (timers.push({ fn, ms }), { cancel: () => {} }), held: () => false, waiting, markReported: extra.reported ?? (() => {}), replaced: () => void replaced++ });
+  return { watch, timers, replaced: () => replaced };
+}
+function boxHome(tokenSetAt: number): string {
+  const home = tmpDir('tb-box-tok-');
+  writeBoxSecrets(home, { version: 1, bootHash: 'h', syncUrl: URL, boxKey: 'tbb_' + 'b'.repeat(64), runnerId: 'abcdef123456', threadId: THREAD, threadKey: 'k', repo: { origin: 'https://github.com/a/b.git', subfolder: '', baseBranch: 'main' }, save: null, tokenSetAt });
+  return home;
+}
+
+test('a hold restored from a save, on a box whose exchange already installed a newer token, lifts at start, and that token is never reported', async () => {
+  const home = boxHome(2000);
+  const calls: string[] = [];
+  const post: ActionPost = async (_k, fn) => {
+    calls.push(fn);
+    return { token: `sk-ant-oat01-${'B'.repeat(60)}`, setAt: 2000 };
+  };
+  let waiting: Waiting | undefined = { refusedSetAt: 1000, reported: true };
+  const w = fakeWatch(home, () => waiting, post);
+  w.watch.start();
+  await w.watch.tick();
+  assert.equal(w.replaced(), 1, 'the token on the box is newer than the one refused');
+  assert.ok(!calls.includes('boxes:tokenRefused'), 'B is never reported as refused');
+  // Unreported too: the newer token makes the old refusal moot, and nothing kills B.
+  waiting = { refusedSetAt: 1000, reported: false };
+  const again = fakeWatch(home, () => waiting, post);
+  again.watch.start();
+  await again.watch.tick();
+  assert.equal(again.replaced(), 1);
+  assert.ok(!calls.includes('boxes:tokenRefused'));
+});
+
+test("a refusal the backend didn't hear before a restart is sent on the next start, with the refused token's version", async () => {
+  const home = boxHome(1000);
+  const sent: { fn: string; args: Record<string, unknown> }[] = [];
+  let fail = true;
+  const post: ActionPost = async (_k, fn, args) => {
+    sent.push({ fn, args: args as Record<string, unknown> });
+    if (fn === 'boxes:tokenRefused' && fail) throw new Error('network down');
+    return null;
+  };
+  const rec: Waiting = { refusedSetAt: 1000, reported: false };
+  const first = fakeWatch(home, () => rec, post, { reported: () => void (rec.reported = true) });
+  first.watch.refused();
+  await first.watch.tick();
+  assert.equal(rec.reported, false, 'not heard: still owed');
+  first.watch.stop();
+  // The runner restarts: the record is all there is.
+  fail = false;
+  sent.length = 0;
+  const second = fakeWatch(home, () => rec, post, { reported: () => void (rec.reported = true) });
+  second.watch.start();
+  await second.watch.tick();
+  const told = sent.filter((s) => s.fn === 'boxes:tokenRefused');
+  assert.equal(told.length, 1);
+  assert.equal(told[0]!.args.setAt, 1000);
+  assert.equal(rec.reported, true);
+  // Once heard, never again.
+  await second.watch.tick();
+  assert.equal(sent.filter((s) => s.fn === 'boxes:tokenRefused').length, 1);
+});
+
+test("a refused turn keeps the refused token's version on the record, unreported until the watch says so, across a restart", async () => {
+  const home = tmpDir();
+  const h = makeHarness(home, {}, { boxThread: THREAD });
+  h.runner.onBoxTokenRefused = () => {};
+  h.runner.boxTokenSetAt = () => 1234;
+  h.runner.create({ text: 'go', cwd: h.cfg.defaults.cwd, accountId: 'claude-main', id: THREAD });
+  const s = h.adapter.last;
+  s.init();
+  s.result('failed', undefined, 'Invalid bearer token', { errorKind: 'auth' });
+  await tick();
+  const rec = h.runner.threads.get(THREAD)!.rec;
+  assert.equal(rec.waitingForToken?.refusedSetAt, 1234);
+  assert.equal(rec.waitingForToken?.reported, false);
+  h.runner.tokenRefusalReported(THREAD);
+  h.runner.flush();
+  const again = makeHarness(home, {}, { boxThread: THREAD });
+  assert.equal(again.runner.threads.get(THREAD)!.rec.waitingForToken?.reported, true);
+  assert.equal(again.runner.threads.get(THREAD)!.rec.waitingForToken?.refusedSetAt, 1234);
 });
