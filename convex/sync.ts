@@ -3762,16 +3762,42 @@ const MAX_DEVICES_PER_TOKEN = 5;
 async function markSet(ctx: QueryCtx | MutationCtx, name: string): Promise<boolean> {
   return (await ctx.db.query('backendMarks').withIndex('by_name', (q) => q.eq('name', name)).first()) !== null;
 }
+// LIMITS_STARTED's mark holds where the next run starts (`cursor`, as
+// limitsAt writes it) and when a run last moved it (`at`). A run that throws
+// schedules nothing, as Convex rolls it back, so a mark no run has moved for
+// LIMITS_STALE_MS has the migration started again from there, by the next
+// heartbeat or pruneFiles (every 6 hours): before that, one bad run left
+// pruneFiles waiting and storageInUse on its slow path for good. A mark from
+// before this (no `at`) is started again too, from the beginning: every
+// step is safe to run twice.
+const LIMITS_STALE_MS = 10 * 60_000;
+const limitsAt = (step: number, cursor: string | null) => JSON.stringify({ step, cursor });
 async function startLimitsMigration(ctx: MutationCtx): Promise<void> {
-  if (await markSet(ctx, LIMITS_STARTED)) return;
-  await ctx.db.insert('backendMarks', { name: LIMITS_STARTED });
-  await ctx.scheduler.runAfter(0, internal.sync.limitsMigration, { step: 0, cursor: null });
+  if (await markSet(ctx, LIMITS_DONE)) return;
+  const started = await ctx.db.query('backendMarks').withIndex('by_name', (q) => q.eq('name', LIMITS_STARTED)).first();
+  if (started && (started.at ?? 0) > Date.now() - LIMITS_STALE_MS) return;
+  // Anything but a position limitsAt wrote: from the beginning.
+  let from: { step: number; cursor: string | null } = { step: 0, cursor: null };
+  try {
+    const at = started?.cursor ? (JSON.parse(started.cursor) as { step?: unknown; cursor?: unknown } | null) : null;
+    if (at && Number.isInteger(at.step) && (at.step as number) >= 0 && (at.step as number) <= MIGRATE_STEPS.length && (at.cursor === null || typeof at.cursor === 'string')) from = { step: at.step as number, cursor: at.cursor as string | null };
+  } catch {
+    // Not JSON.
+  }
+  const mark = { at: Date.now(), cursor: limitsAt(from.step, from.cursor) };
+  if (started) await ctx.db.patch('backendMarks', started._id, mark);
+  else await ctx.db.insert('backendMarks', { name: LIMITS_STARTED, ...mark });
+  await ctx.scheduler.runAfter(0, internal.sync.limitsMigration, from);
 }
 const MIGRATE_STEPS = ['heldPictures', 'shareImages', 'replyImages', 'projectIcons', 'devices', 'deviceCap', 'pending', 'taken'] as const;
 export const limitsMigration = internalMutation({
   args: { step: v.number(), cursor: v.union(v.string(), v.null()) },
   returns: v.null(),
   handler: async (ctx, { step, cursor }) => {
+    // A run the mark doesn't name belongs to a chain that was taken over
+    // (started again while it was still going): it ends here, so only one goes on.
+    const started = await ctx.db.query('backendMarks').withIndex('by_name', (q) => q.eq('name', LIMITS_STARTED)).first();
+    if (started?.cursor !== undefined && started.cursor !== limitsAt(step, cursor)) return null;
     const what = MIGRATE_STEPS[step];
     if (!what) {
       if (!(await markSet(ctx, LIMITS_DONE))) await ctx.db.insert('backendMarks', { name: LIMITS_DONE });
@@ -3797,9 +3823,13 @@ export const limitsMigration = internalMutation({
         if (row.tokenId && !newest.some((d) => d._id === row._id)) await ctx.db.delete(row._id);
       } else if (what === 'pending' || what === 'taken') {
         for (const image of Array.isArray(row.args?.images) ? row.args.images.slice(0, MAX_COMMAND_FILES) : []) {
-          if (!image?.storageId) continue;
+          // A command's args aren't checked (v.any()): an image that names no
+          // stored file can't be in use, and inserting it would throw on every
+          // run, so the migration could never finish.
+          const storageId = typeof image?.storageId === 'string' ? ctx.db.system.normalizeId('_storage', image.storageId) : null;
+          if (!storageId) continue;
           const had = await ctx.db.query('commandFiles').withIndex('by_commandId', (x) => x.eq('commandId', row._id)).take(MAX_COMMAND_FILES);
-          if (!had.some((f) => f.storageId === image.storageId)) await ctx.db.insert('commandFiles', { storageId: image.storageId, commandId: row._id });
+          if (!had.some((f) => f.storageId === storageId)) await ctx.db.insert('commandFiles', { storageId, commandId: row._id });
         }
       } else if (docBytes(row) > 8 * 1024) {
         const cut: Record<string, string> = {};
@@ -3809,7 +3839,11 @@ export const limitsMigration = internalMutation({
         if (Object.keys(cut).length) await ctx.db.patch(row._id, cut);
       }
     }
-    await ctx.scheduler.runAfter(0, internal.sync.limitsMigration, page.isDone ? { step: step + 1, cursor: null } : { step, cursor: page.continueCursor });
+    const next = page.isDone ? { step: step + 1, cursor: null } : { step, cursor: page.continueCursor as string };
+    const mark = { at: Date.now(), cursor: limitsAt(next.step, next.cursor) };
+    if (started) await ctx.db.patch('backendMarks', started._id, mark);
+    else await ctx.db.insert('backendMarks', { name: LIMITS_STARTED, ...mark });
+    await ctx.scheduler.runAfter(0, internal.sync.limitsMigration, next);
     return null;
   },
 });
@@ -4337,7 +4371,7 @@ export const auditRemove = mutation({
 // with their pictures, accounts, its runner row. A batch a call, so a big
 // runner takes a few; `done` says when there's nothing left.
 const PURGE_BATCH = 50;
-const PURGE_MESSAGES = 200;
+const PURGE_BYTES = 2 * 1024 * 1024;
 export const purgeRunner = mutation({
   args: { key: v.string(), runnerId: v.string() },
   returns: v.object({ done: v.boolean() }),
@@ -4351,56 +4385,80 @@ export const purgeRunner = mutation({
     if (!(await ctx.db.query('runnerKeys').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).first())) throw new ConvexError({ kind: 'badArgs', message: `Runner ${runnerId} never had a key of its own: not purging it.` });
     // Never the main Mac's own: its schedules there are the only copy.
     if (await ctx.db.query('ownerRunnerIds').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).first()) throw new ConvexError({ kind: 'badArgs', message: `${runnerId} is a runner id the main key has named as its own: not purging it.` });
-    let left = PURGE_BATCH;
-    // A thread at a time, its messages and pictures a page a call, so a long
-    // one takes a few calls rather than one too big to finish.
-    const t = await ctx.db.query('threads').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).first();
-    if (t) {
-      const msgs = await ctx.db.query('messages').withIndex('by_thread_seq', (q) => q.eq('threadId', t.threadId)).take(PURGE_MESSAGES);
-      for (const m of msgs) await ctx.db.delete(m._id);
-      if (msgs.length === PURGE_MESSAGES) return { done: false };
-      for (const table of ['replyImages', 'shareImages'] as const) {
-        const imgs = await ctx.db.query(table).withIndex('by_thread_seq', (q) => q.eq('threadId', t.threadId)).take(PURGE_BATCH);
-        for (const img of imgs) {
-          await ctx.db.delete(img._id);
-          await deleteIfUnused(ctx, img.storageId);
-        }
-        if (imgs.length === PURGE_BATCH) return { done: false };
-      }
-      await dropThread(ctx, t.threadId, t);
-      return { done: false };
-    }
-    for (const table of ['threadIndex', 'pocketCards', 'runnerRequests', 'schedules', 'projects', 'projectHeads', 'projectNotes', 'accounts', 'runnerLogins'] as const) {
-      if (left <= 0) break;
-      for (const r of await ctx.db.query(table).withIndex('by_runnerId', (q: any) => q.eq('runnerId', runnerId)).take(left)) {
-        await ctx.db.delete(r._id);
-        // The owner's runner holds a copy of every schedule, this one's too.
-        if (table === 'schedules') {
-          await ctx.db.insert('scheduleGone', { id: (r as Doc<'schedules'>).id, runnerId, at: Date.now() });
-          // An old mirror row can share its id with another runner's live schedule,
-          // whose wake this is then, so it stays.
-          if (!(await scheduleRow(ctx, (r as Doc<'schedules'>).id))) await dropWake(ctx, (r as Doc<'schedules'>).id);
-        }
-        left--;
-      }
-    }
-    if (left > 0) {
-      for (const icon of await ctx.db.query('projectIcons').withIndex('by_runner_project', (q) => q.eq('runnerId', runnerId)).take(left)) {
-        await ctx.db.delete(icon._id);
-        await deleteIfUnused(ctx, icon.storageId);
-        left--;
-      }
-    }
-    if (left > 0) {
-      for (const table of ['runners', 'viewCounts'] as const) {
-        const row = await ctx.db.query(table).withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
-        if (row) await ctx.db.delete(row._id);
-      }
-      return { done: true };
-    }
-    return { done: false };
+    return { done: await purgeRunnerRows(ctx, runnerId) };
   },
 });
+
+// A runner's rows, a batch a call: true once they're all gone, the
+// `runners` row last. Its storage and memory-offer counts stay, as the rows
+// they count may (a runner key made again for the id goes on from them). purgeRunner's, and an expired box's after its days
+// (boxService.ts purgeExpiredBoxes). Its threads go a thread at a time.
+export async function purgeRunnerRows(ctx: MutationCtx, runnerId: string): Promise<boolean> {
+  // What a call reads, counted as it goes (rows from before the caps can be
+  // a MiB each), so none goes past Convex's limits: the rest in the next.
+  let rows = 0;
+  let bytes = 0;
+  const spent = () => rows >= PURGE_BATCH * 4 || bytes >= PURGE_BYTES;
+  // A file's check (storageInUse) is charged as clearRows charges it: more
+  // before limitsMigration, when the rows it reads can be big (checkCost).
+  const check = await checkCost(ctx, clearBudget(ctx));
+  const read = (doc: unknown, checks = 0) => {
+    rows++;
+    bytes += docBytes(doc) + checks * check;
+  };
+  // A thread at a time: its messages and pictures, then (in a call of its
+  // own, as it has its own allowance, CLEAR_BYTES) dropThread for the rest.
+  const t = await ctx.db.query('threads').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).first();
+  if (t) {
+    const freed = new Map<string, number>();
+    for await (const m of ctx.db.query('messages').withIndex('by_thread_seq', (q) => q.eq('threadId', t.threadId))) {
+      read(m);
+      await ctx.db.delete('messages', m._id);
+      if (m.runnerId) freed.set(m.runnerId, (freed.get(m.runnerId) ?? 0) + storedBytes(m));
+      if (spent()) break;
+    }
+    // Its runner's count of message bytes goes down with them, as clearRows' does.
+    for (const [id, n] of freed) await countMessageBytes(ctx, id, -n);
+    for (const table of ['replyImages', 'shareImages'] as const) {
+      if (spent()) break;
+      for await (const img of ctx.db.query(table).withIndex('by_thread_seq', (q) => q.eq('threadId', t.threadId))) {
+        read(img, 1);
+        await ctx.db.delete(table, img._id);
+        await deleteIfUnused(ctx, img.storageId);
+        if (spent()) break;
+      }
+    }
+    if (rows === 0) await dropThread(ctx, t.threadId, t);
+    return false;
+  }
+  for (const table of ['threadIndex', 'pocketCards', 'runnerRequests', 'schedules', 'projects', 'projectHeads', 'projectNotes', 'accounts', 'runnerLogins'] as const) {
+    if (spent()) return false;
+    for await (const r of ctx.db.query(table).withIndex('by_runnerId', (q: any) => q.eq('runnerId', runnerId)) as AsyncIterable<Doc<typeof table>>) {
+      read(r);
+      await ctx.db.delete(r._id);
+      // The owner's runner holds a copy of every schedule, this one's too.
+      if (table === 'schedules') {
+        await ctx.db.insert('scheduleGone', { id: (r as Doc<'schedules'>).id, runnerId, at: Date.now() });
+        // An old mirror row can share its id with another runner's live schedule,
+        // whose wake this is then, so it stays.
+        if (!(await scheduleRow(ctx, (r as Doc<'schedules'>).id))) await dropWake(ctx, (r as Doc<'schedules'>).id);
+      }
+      if (spent()) return false;
+    }
+  }
+  for await (const icon of ctx.db.query('projectIcons').withIndex('by_runner_project', (q) => q.eq('runnerId', runnerId))) {
+    read(icon, 1);
+    await ctx.db.delete('projectIcons', icon._id);
+    await deleteIfUnused(ctx, icon.storageId);
+    if (spent()) return false;
+  }
+  // One row each. Its figures too: runnerStats is read whole (lib.ts).
+  for (const table of ['runnerStats', 'viewCounts', 'runners'] as const) {
+    const row = await ctx.db.query(table).withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).first();
+    if (row) await ctx.db.delete(table, row._id);
+  }
+  return true;
+}
 
 // ------------------------------------------------------------ rewriting what's stored
 // Today's rules over rows stored before them: `appendMessages` never rewrites a
