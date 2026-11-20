@@ -2165,8 +2165,11 @@ function clip(text: string, max = 2000): string {
 // to threads working on Threadbear itself, so it lives in the repo's
 // AGENTS.md, which those threads read, and other people's threads don't
 // get it (30 Oct).
+// The second sentence is Seth's (20 Nov): picking an option should be a
+// swap of a folder, branch or file, not the start of the work.
 export const SHOWING_THE_USER =
   'When you have design options, mockups or wireframes for the user to choose between, put them in front of them with show_options (a review window that steps through them one at a time, then has them pick one and leave notes), not as pins or a list in your reply; their answer comes back as a message. ' +
+  "Before asking the user to pick between options (here or in end_turn), build each one that's safe to run twice and touches nothing shared, live or outside this Mac, side by side (its own worktree, branch, folder or file), so their pick is a swap; say which are ready, and clear away the rest once they pick. Anything that can't be undone (a deploy, a send, a payment) waits for the pick. " +
   "For a single file or link they should look at (a doc, a screenshot, a preview URL, a PR), use pin, with show: true to open it in Threadbear's side pane rather than running `open`. " +
   "To put one of Threadbear's own panels in front of them (this thread's Highlights, a patch panel such as the Convex dashboard, Usage), use show_panel.";
 

@@ -1,13 +1,13 @@
 {
   "claude": {
-    "instructions": 2984,
+    "instructions": 3371,
     "tools": 39571,
-    "total": 42555
+    "total": 42942
   },
   "codex": {
-    "instructions": 2153,
+    "instructions": 2540,
     "tools": 39670,
-    "total": 41823
+    "total": 42210
   },
   "worktreeInstructions": 608,
   "perTool": {
