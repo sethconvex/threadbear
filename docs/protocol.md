@@ -6907,7 +6907,46 @@ runner that's this one is the usual create.
 - **Reporting back.** The started thread is told the asking thread's id.
   The main Mac's agents can `send_message` to another runner's thread by
   its full id (through the relay); a runner key's agents can't message the
-  main Mac's threads, so the asking thread hears only from them.
+  main Mac's threads. So for a thread the main Mac starts there, its runner
+  passes the replies back itself (`runner/src/far-reports.ts`, added 20 Nov
+  2026, after a thread on the Pixel couldn't report to the M5 thread that
+  started it): the thread's first line is `[Started by thread <id> on
+  <name>. Each reply you end a turn with goes back to that thread, so put
+  your report in your reply.]`, and the main Mac's runner keeps it in
+  `far-reports.json` with its starter (a thread already there keeps its
+  first starter). Every 15 seconds, on a timer of its own, and not while
+  sync is off or the runner is draining, it reads each such thread's row
+  (`relay:remoteThread`) and newest 100 message rows
+  (`relay:remoteMessages`) straight from the backend: the sidebar's list
+  is only watched while an app is connected, and the relay knows a thread
+  only once that list has it. A thread quiet for half an hour is read
+  every five minutes. The turns (rows' `turn`) after the last one passed
+  on, in order, each go to the starter, the newest only once it isn't
+  running and a second look finds the same reply (the row can say the
+  turn ended before its last reply reaches the backend). If one of the
+  last 20 turns passed on later shows a different reply (more of it
+  arrived, even with the next turn's rows), that goes again, saying so.
+  A turn's reply is its last agent words, past the MCP tool calls after
+  them (end_turn's, a pin: every threadbear tool's row has `toolKind`
+  `mcp`), back to a message sent into the running turn; end_turn's
+  summary stands in when there are none, as words before another kind of
+  tool call (a command, a read, an edit) are narration. It goes queued, as an agent's
+  message: `[Sent by the agent in the thread "<title>" (<id8>)]`, then
+  `From <runner>, where this thread started it. Its reply as its turn
+  ended, passed on by this Mac's runner (thread <id>):` and the reply. The
+  title and runner name lose quotes, brackets and newlines, and the reply
+  is cut at 20,000 characters. The record is saved after each send, and
+  a look that finds the other runner of a handover passed on more
+  meanwhile writes nothing. One moved to the main Mac is let go (its own
+  `send_message` reaches the starter); one moved to another runner is
+  followed there. A starter that
+  isn't on this runner (a handover's other runner has it) waits, and one
+  gone a day is taken as deleted; a send that fails is tried at the next
+  look. At most 40 go per thread a day, as each wakes the starter. A
+  thread gone from the backend, or quiet, for 30 days is forgotten. That
+  thread's `send_message` to its starter (8 characters of the id or
+  more), which its runner can't find, is refused saying the reply goes
+  back by itself.
 
 What a tampered runner can do with this is put a card in front of Mike:
 the most it can start is what he read and allowed.
