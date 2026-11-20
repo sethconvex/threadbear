@@ -27,7 +27,7 @@ import { SAID_MAX } from './wake-when.ts';
 
 export { parseWhen, relativeFuture, relativeTime };
 import { RUNNER_VERSION, expandHome } from './config.ts';
-import { droppedOpenLines, OPEN_GONE, ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, endTurnTaken, strayAskFields, strayAskProblem, openCardsNote, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, handsOverAStep, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, deadEndNudge, deadEndNudged, hasDeadEnd, plainCardNudge, plainCardNudged, wantsPlainCard, turnReply, unreadMessageRefusal, type TurnReply } from './needs.ts';
+import { droppedOpenLines, OPEN_GONE, ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, endTurnTaken, strayAskFields, strayAskProblem, openCardsNote, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, handsOverAStep, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, projectStepNudge, projectStepNudged, unansweredItems, deadEndNudge, deadEndNudged, hasDeadEnd, plainCardNudge, plainCardNudged, wantsPlainCard, turnReply, unreadMessageRefusal, type TurnReply } from './needs.ts';
 
 // end_turn's needs, both forms: "done" meant this turn's step until 11 Nov
 // 2026, when thread 0222c475 said nothing with three draft PRs unmerged in
@@ -280,6 +280,9 @@ export function buildThreadbearTools(
     // The once-a-turn note asking for a try at a step (needs.ts,
     // tryFirstNudge), off likewise.
     tryFirstNote?: boolean;
+    // The once-a-turn note to a Done card in a project still going
+    // (needs.ts, projectStepNudge), off likewise.
+    projectStepNote?: boolean;
   } = {},
 ) {
   const codex = opts.provider === 'codex';
@@ -322,6 +325,64 @@ export function buildThreadbearTools(
       before = page.firstSeq;
     }
     return out;
+  };
+
+  // The thread's events back to its last few finished turns, oldest
+  // first: for the cards they left (needs.ts, unansweredItems). Pages back
+  // until it has passed `turns` turn.completed events, at most 20 pages, so
+  // a long turn running now doesn't hide the cards before it.
+  const recentEvents = async (turns = 10): Promise<PersistedEvent[]> => {
+    const out: PersistedEvent[] = [];
+    let before: number | undefined;
+    let seen = 0;
+    // Only turns that left a card count, and not ones an edit cut out: a
+    // thread.rewound comes after the range it cuts, so walking back meets it first.
+    const cuts: { from: number; to: number }[] = [];
+    for (let pages = 0; pages < 20 && seen < turns; pages++) {
+      const page = await control.events(selfId, { beforeSeq: before, limit: 500 });
+      const evs = page.events as PersistedEvent[];
+      out.unshift(...evs);
+      for (const e of [...evs].reverse()) {
+        if (e.type === 'thread.rewound') cuts.push({ from: e.fromSeq, to: e.toSeq });
+        else if (e.type === 'turn.completed' && e.needs && !cuts.some((c) => e.seq >= c.from && e.seq <= c.to)) seen++;
+      }
+      if (!evs.length || page.firstSeq <= 1) break;
+      before = page.firstSeq;
+    }
+    return out;
+  };
+
+  // The once-a-turn note to a Done card (needs.ts, projectStepNudge): only
+  // in a thread Mike started (a helper's Done is about its own brief), in a
+  // project that isn't archived, and not when the card archives it, sleeps
+  // or waits on other threads or the app restarting, as those say it isn't
+  // over or he asked. Not a sub-agent's call either: it isn't in the
+  // thread's events, so the once-a-turn mark would never be seen and it
+  // would be refused every time (refuseUnread, likewise). A project it
+  // can't read in time is left out rather than holding the turn's end.
+  // The turn (its turn.started's seq) the note last went to. A Codex
+  // sub-agent's call runs through these handlers but never reaches the
+  // thread's events either, so the mark in them alone would let it be
+  // refused every time; this caps it at once a turn whoever asks (Codex
+  // and Gemini's second review, 20 Nov).
+  let projectNotedTurn: number | undefined;
+  const projectStepNote = async (input: { archive?: unknown; snooze?: unknown; waitFor?: unknown }, needs: string, next: string[] | undefined, events: PersistedEvent[]): Promise<string | undefined> => {
+    if (opts.projectStepNote === false || needs !== 'nothing' || !projects) return undefined;
+    if (input.archive === true || snoozeFromTool({ ...input, needs: 'nothing' }) || (Array.isArray(input.waitFor) && input.waitFor.length) || projectStepNudged(events)) return undefined;
+    if (appRestarts?.isWatching(selfId)) return undefined;
+    const turn = events.findLast((e) => e.type === 'turn.started')?.seq;
+    if (turn !== undefined && turn === projectNotedTurn) return undefined;
+    if (!codex && !(await replied()).landed) return undefined;
+    const me = await inTime((async () => control.get(selfId))(), ID_LIST_TIMEOUT_MS, "couldn't read the thread").catch(() => undefined);
+    if (!me || me.startedBy || !me.projects?.length) return undefined;
+    const live: { title: string; state: string }[] = [];
+    for (const p of me.projects) {
+      const got = await inTime((async () => projects.get(p.id))(), ID_LIST_TIMEOUT_MS, "couldn't read the project").catch(() => undefined);
+      if (got && !got.project.archived) live.push({ title: got.project.title, state: got.project.state });
+    }
+    if (!live.length) return undefined;
+    projectNotedTurn = turn;
+    return projectStepNudge(live, unansweredItems(await recentEvents(), next ?? []));
   };
 
   // Whether the turn has replied to Mike (needs.ts, turnReply). The SDK
@@ -1612,6 +1673,8 @@ export function buildThreadbearTools(
         if (needs === 'you') await checkThreadLinks(asks);
         if (needs === 'you' && hasDeadEnd(asks) && !deadEndNudged(events)) throw new Error(deadEndNudge(asks));
         if (opts.plainCardNote !== false && needs === 'you' && wantsPlainCard(asks) && !plainCardNudged(events)) throw new Error(plainCardNudge());
+        const projectNote = await projectStepNote(input, needs, parsed?.next, events);
+        if (projectNote) throw new Error(projectNote);
         let restart = '';
         if (needs === 'you' && appRestarts && asksForAppRestart(asks)) {
           if (!appRestarts.isWatching(selfId)) appRestarts.watch(selfId);
@@ -1744,6 +1807,8 @@ export function buildThreadbearTools(
         if (needs === 'you') await checkThreadLinks(asks ?? []);
         if (needs === 'you' && hasDeadEnd(asks ?? []) && !deadEndNudged(events)) throw new Error(deadEndNudge(asks ?? []));
         if (opts.plainCardNote !== false && needs === 'you' && wantsPlainCard(asks ?? []) && !plainCardNudged(events)) throw new Error(plainCardNudge());
+        const projectNote = await projectStepNote(args, needs, parsed?.next, events);
+        if (projectNote) throw new Error(projectNote);
         // Asking Mike to Restart to Update means wanting to know when he
         // has, to check the change in the running app: the same as
         // wait_for_app_restart, unless that was already asked for.

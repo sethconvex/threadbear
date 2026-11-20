@@ -3,7 +3,7 @@
 // section his own instructions ask every agent to end with. No model call:
 // the agent that did the work is the one that knows.
 
-import type { Ask, AskLink, NeedsWho, PersistedEvent } from './protocol.ts';
+import { sentByAgent, type Ask, type AskLink, type NeedsWho, type PersistedEvent } from './protocol.ts';
 import { hasLineBreak, replaceLinks } from './linear-text.ts';
 import { cutSafely, safeEnd } from './safe-cut.ts';
 
@@ -625,6 +625,70 @@ function givesAnInstruction(action: string): boolean {
   const first = action.split(/(?<=[.?!])\s/)[0];
   if ((first.endsWith('?') || action.endsWith('?')) && !/\b(?:can|could|would) you /i.test(first)) return false;
   return STARTS_WITH_A_STEP.test(action);
+}
+
+// What end_turn says, once a turn, to a Done card in a thread Mike started
+// that's part of a project still going. On 20 Nov 2026 the calendar site's
+// thread said Done twice in a row (after building the look Mike picked, then
+// after fixing its review), with its own project's state saying "Next is
+// Peter's review of the live site", and with three follow-ups and a question
+// from earlier cards never answered (Peter's missing photos, the email to
+// him, Google's sign-in screen). Mike nearly archived it. Done reads as safe
+// to archive, so the note shows the project's state and those earlier items,
+// and leaves it to the agent which still matter: Mike didn't want old
+// questions carried forward by rule, as some no longer apply.
+export const PROJECT_STEP_NUDGE = "Not ended: this card says Done, and this thread is part of a project that isn't finished.";
+const MAX_STATE_CHARS = 400;
+const MAX_OPEN_ITEMS = 6;
+export function projectStepNudge(projects: { title: string; state: string }[], open: string[]): string {
+  const cut = (t: string) => (t.length > MAX_STATE_CHARS ? `${t.slice(0, MAX_STATE_CHARS).replace(/\s+\S*$/, '')}…` : t);
+  const which = projects.map((p) => `"${p.title}"${p.state.trim() ? ` (its state: "${cut(p.state.trim().replace(/\s+/g, ' '))}")` : ''}`).join(' and ');
+  const earlier = open.length
+    ? ` Earlier in this thread you asked or suggested these, and no answer to them came back: ${open.map((o) => `"${o}"`).join('; ')}. Keep any that still matter, as an ask or in next, and leave out ones that were settled another way or no longer apply.`
+    : '';
+  return `${PROJECT_STEP_NUDGE} It's in ${which}. Done means the user can archive the thread: the whole job, not this step. If the next step is theirs (looking at what you made, sending it to someone, a decision), put it on the card as an ask with needs "you". If it's yours to do later, book it with schedule_message, which runs you then.${earlier} If this thread's part really is finished, call end_turn again as you were: this note comes once a turn.`;
+}
+export function projectStepNudged(events: PersistedEvent[]): boolean {
+  return nudgedSince(events, PROJECT_STEP_NUDGE);
+}
+
+// The asks and follow-ups (next) on this thread's earlier cards that no
+// message from Mike answered since, oldest first, at most six: the last
+// few, as older ones are likelier settled. A card is what its turn ended
+// with (turn.completed), so one an interrupted or reopened turn replaced,
+// which Mike never saw, isn't here, and the turn still running has none
+// yet. An ask counts as answered by a card answer naming it or a message
+// quoting it, a follow-up by a message with its words (ticking one sends
+// them) or, for an ask linking a show_options review, his pick in it,
+// however late: one sent into the running turn too. Only Mike's
+// messages answer (fromMike: not the runner's, a schedule's or another
+// agent's), and what an edit cut out (thread.rewound) never happened.
+// What `now` already lists is left out.
+const plainKey = (t: string) => t.toLowerCase().replace(/\s+/g, ' ').trim();
+export function unansweredItems(events: PersistedEvent[], now: string[] = []): string[] {
+  const cuts = events.flatMap((e) => (e.type === 'thread.rewound' ? [{ from: e.fromSeq, to: e.toSeq }] : []));
+  // Each open item's words, and the show_options reviews its ask links to:
+  // picking in the review window answers it, with words of its own.
+  const open = new Map<string, { text: string; reviews: string[] }>();
+  for (const e of events) {
+    if (cuts.some((c) => e.seq >= c.from && e.seq <= c.to)) continue;
+    if (e.type === 'turn.completed') {
+      const items = e.needs === 'you' ? (e.asks ?? []).map((a) => ({ text: a.action, reviews: (a.links ?? []).flatMap((l) => (l.url.startsWith('review:') ? [l.url.slice('review:'.length)] : [])) })) : e.needs === 'nothing' ? (e.next ?? []).map((t) => ({ text: t, reviews: [] })) : [];
+      for (const item of items) {
+        open.delete(plainKey(item.text));
+        open.set(plainKey(item.text), item);
+      }
+    } else if (e.type === 'user.message' && (!e.origin || e.origin === 'phone') && !sentByAgent(e.text ?? '')) {
+      const said = plainKey(e.text ?? '');
+      const answered = new Set((e.answers ?? []).map((x) => plainKey(x.action)));
+      const review = e.reviewId;
+      for (const [k, item] of [...open]) {
+        if (answered.has(k) || (k && said.includes(k)) || (review && item.reviews.some((r) => r.length >= 8 && review.startsWith(r)))) open.delete(k);
+      }
+    }
+  }
+  for (const t of now) open.delete(plainKey(t));
+  return [...open.values()].map((i) => i.text).slice(-MAX_OPEN_ITEMS);
 }
 
 // Whether this turn has had the note (connectors.ts, nudgedThisTurn, is the same).
