@@ -2724,13 +2724,16 @@ async function playScripted(threadId, turnId, started, turn, interrupted) {
 // message carries the turn on there, a moment later so a recording catches
 // each step. `limit: { to }` names the login it moves to (as if its pool
 // held that one too: Codex, for the X series' clip); otherwise the pool's
-// other login with the most room.
+// other login with the most room. `moveMs`: how long the limit's error
+// shows before the move (1.5 s).
 const CARRY_ON_MOVED = 'Your last login hit its usage limit partway through that turn, so this thread has moved to another one. Carry on from where you left off.';
 function limitHit(threadId, turnId, started, limit) {
   const t = threads.get(threadId);
   const s = t.summary;
   const was = accounts.find((a) => a.id === s.accountId);
-  const error = "You've hit your limit · resets Mon 9am";
+  const window = was?.usage?.windows?.find((w) => w.kind === 'weekly') ?? was?.usage?.windows?.[0];
+  const back = window?.resetsAt ? new Date(window.resetsAt).toLocaleString('en-US', { weekday: 'short', hour: 'numeric', minute: '2-digit' }).replace(/:00/, '').replace(/ ([AP]M)$/, (_, m) => ` ${m.toLowerCase()}`) : undefined;
+  const error = `You've hit your limit${back ? ` · resets ${back}` : ''}`;
   persist(threadId, { type: 'error', message: error }, turnId);
   persist(threadId, { type: 'turn.completed', turnId, outcome: 'failed', durationMs: Date.now() - started, error, errorKind: 'usageLimit' }, turnId);
   t.interrupt = undefined;
@@ -2740,14 +2743,12 @@ function limitHit(threadId, turnId, started, limit) {
     ? accounts.find((a) => a.id === limit.to)
     : [...(pool?.accountIds ?? [])].filter((id) => id !== s.accountId).map((id) => accounts.find((a) => a.id === id)).filter((a) => a && roomOf(a) >= 1).sort((a, b) => roomOf(b) - roomOf(a))[0];
   if (!was || !to) return;
-  const window = was.usage?.windows?.find((w) => w.kind === 'weekly') ?? was.usage?.windows?.[0];
   if (was.usage) {
     was.usage.blocked = true;
     for (const w of was.usage.windows ?? []) if (w.kind === 'weekly' || w.kind === 'five_hour') w.remainingPercent = 0;
   }
   broadcast('accounts.updated', { accounts: publicAccounts() });
   const name = window?.kind === 'five_hour' ? '5-hour' : 'weekly';
-  const back = window?.resetsAt ? new Date(window.resetsAt).toLocaleString('en-US', { weekday: 'short', hour: 'numeric', minute: '2-digit' }).replace(/:00/, '').replace(/ ([AP]M)$/, (_, m) => ` ${m.toLowerCase()}`) : undefined;
   t.timers.push(setTimeout(() => {
     if (!threads.has(threadId) || s.archivedAt || t.interrupt) return;
     let note = `Moved to ${to.title}: ${was.title} hit its ${name} limit${back ? `, back at ${back}` : ''}.`;
@@ -2763,9 +2764,9 @@ function limitHit(threadId, turnId, started, limit) {
     persist(threadId, { type: 'system.note', text: note, login: true });
     broadcastSummary(threadId);
     t.timers.push(setTimeout(() => {
-      if (threads.has(threadId) && !s.archivedAt && !t.interrupt) fakeTurn(threadId, CARRY_ON_MOVED, [], undefined, 'runner');
+      if (threads.has(threadId) && !s.archivedAt && !t.interrupt) fakeTurn(threadId, CARRY_ON_MOVED, [], undefined, 'runner', { wakeReason: 'Moved to another login' });
     }, 1500));
-  }, 1500));
+  }, limit.moveMs ?? 1500));
 }
 
 function finishTurn(threadId, turnId, started, outcome, said) {
