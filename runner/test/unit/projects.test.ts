@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { checkSummary } from '../helpers/protocol-check.ts';
-import { Projects, drainProjectMethods, projectMethods, BRIEF_MAX, NOTES_LONG, type ProjectHost } from '../../src/projects.ts';
+import { Projects, drainProjectMethods, projectMethods, applyNoteEdits, BRIEF_MAX, NOTES_LONG, type ProjectHost } from '../../src/projects.ts';
 import { projectRouter, type PrimaryLink } from '../../src/handover.ts';
 import type { PocketCardInput, PocketCardSummary } from '../../src/sync.ts';
 import { Librarian, type LibrarianPocket, librarianMethods, saysNoFit, disclaims, mainCheckout, PICK_CHECKS_PER_LOOK, SETTLE_MS, CATCH_UP_MS, CATCH_UP_MIN_CHARS, FIRST_MESSAGE_MS, SWEEP_MS, KEYWORDS_SYSTEM } from '../../src/librarian.ts';
@@ -753,6 +753,68 @@ test('agent tools: make, read, update, join and leave projects', async () => {
   assert.equal((await call('read_project', { project: 'nope' })).error, true);
 });
 
+test('applyNoteEdits: like Edit, each old matches once, in order, all or none', () => {
+  const notes = 'Intro.\n\n- one\n- two\n- three\n\nOutro.';
+  assert.equal(applyNoteEdits(notes, [{ old: '- two', new: '- two, done' }]), 'Intro.\n\n- one\n- two, done\n- three\n\nOutro.');
+  // Several, each on the result of the ones before.
+  assert.equal(applyNoteEdits(notes, [{ old: 'Intro.', new: 'Start.' }, { old: 'Start.\n', new: 'Begin.\n' }]), 'Begin.\n\n- one\n- two\n- three\n\nOutro.');
+  // Taking out a bullet doesn't split the list; a paragraph leaves one blank line.
+  assert.equal(applyNoteEdits(notes, [{ old: '- two', new: '' }]), 'Intro.\n\n- one\n- three\n\nOutro.');
+  assert.equal(applyNoteEdits(notes, [{ old: '- one\n- two\n- three', new: '' }]), 'Intro.\n\nOutro.');
+  assert.equal(applyNoteEdits(notes, [{ old: 'Intro.', new: '' }]), '- one\n- two\n- three\n\nOutro.');
+  // An old with its own line break comes out exactly; CRLF is LF, so a \r
+  // can't hide from the reviewer's diff.
+  const doc = '## Decisions\n- Keep X\n- Drop Y\n\n## Gotchas\n- Z';
+  assert.equal(applyNoteEdits(doc, [{ old: '- Drop Y\n', new: '' }]), '## Decisions\n- Keep X\n\n## Gotchas\n- Z');
+  assert.equal(applyNoteEdits('## A\n\n- Drop\n- Keep', [{ old: '\n- Drop', new: '' }]), '## A\n\n- Keep');
+  assert.equal(applyNoteEdits('- a\r\n- b\r\n- c', [{ old: '- b', new: '' }]), '- a\n- c');
+  assert.equal(applyNoteEdits('a\nb', [{ old: 'a\r\nb', new: 'a\rb, c' }]), 'a\nb, c');
+  assert.throws(() => applyNoteEdits('x'.repeat(49_990) + ' END', [{ old: 'END', new: 'y'.repeat(100) }]), /past the 50000/);
+  // The size is of the notes as saved: trimmed, with the paragraph on the end (Codex and Gemini, round two).
+  assert.equal(applyNoteEdits('x'.repeat(49_999) + 'a', [{ old: 'a', new: 'b\n' }]).length, 50_000);
+  assert.throws(() => applyNoteEdits('A' + 'x'.repeat(49_989), [{ old: 'A', new: 'B' }], '0123456789'), /past the 50000/);
+  // A long run of line breaks before a removal is linear work.
+  const t0 = Date.now();
+  applyNoteEdits('MARKER DELETE', [{ old: 'MARKER', new: 'A' + '\n'.repeat(45_000) + 'B' }, { old: 'DELETE', new: '' }]);
+  assert.ok(Date.now() - t0 < 1000);
+  const fails = (edits: unknown, re: RegExp) => assert.throws(() => applyNoteEdits(notes, edits), (e: any) => e instanceof RpcError && re.test(e.message));
+  fails([{ old: '- four', new: 'x' }], /old isn't in the notes, so nothing changed/);
+  fails([{ old: '- t', new: 'x' }], /more than once/);
+  fails([{ old: '- one', new: 'x' }, { old: '- one', new: 'y' }], /editNotes\[1\]'s old isn't in the notes \(after the edits before it\)/);
+  fails([{ old: '', new: 'x' }], /old is empty/);
+  fails([{ old: 'Intro.', new: 'Intro.' }], /the same/);
+  fails([], /must be a list/);
+  fails([{ old: 'Intro.' }], /both text/);
+});
+
+test('update_project editNotes: changes one line in place, refuses what doesn\'t match, and goes with appendNote', async () => {
+  const { h, projects, create } = setup();
+  const { thread } = create();
+  const tools = buildThreadbearTools(h.runner, thread.id, Date.now, undefined, projects);
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const t = tools.find((x) => x.name === name)!;
+    const r = await t.handler(args as never, {} as never);
+    return { text: r.content.map((c: any) => c.text).join(''), error: Boolean(r.isError) };
+  };
+  const p = projects.create({ title: 'App', notes: 'Decided: npm.\n\n- Open: pick a host\n- Owed: docs', by: 'mike' });
+  assert.deepEqual(await call('update_project', { project: p.id, editNotes: [{ old: '- Open: pick a host', new: '- Host: Fly, picked 20 Nov' }] }), { text: `Updated "App" (${p.id}).`, error: false });
+  assert.equal(projects.list()[0].notes, 'Decided: npm.\n\n- Host: Fly, picked 20 Nov\n- Owed: docs');
+  const miss = await call('update_project', { project: p.id, editNotes: [{ old: '- Owed: docs', new: '' }, { old: 'nowhere', new: 'x' }], state: 'Moving' });
+  assert.equal(miss.error, true);
+  assert.match(miss.text, /editNotes\[1\]'s old isn't in the notes/);
+  assert.equal(projects.list()[0].notes, 'Decided: npm.\n\n- Host: Fly, picked 20 Nov\n- Owed: docs', 'all or none');
+  assert.equal(projects.list()[0].state, '', 'and nothing else changed');
+  assert.equal((await call('update_project', { project: p.id, notes: 'x', editNotes: [{ old: 'a', new: 'b' }] })).error, true);
+  assert.equal((await call('update_project', { project: p.id, editNotes: [{ old: '- Owed: docs', new: '' }], appendNote: 'Gotcha: tags.' })).error, false);
+  assert.equal(projects.list()[0].notes, 'Decided: npm.\n\n- Host: Fly, picked 20 Nov\n\nGotcha: tags.');
+  // One step where the notes live: the notes judged, or nothing.
+  assert.throws(() => projects.editNotes(p.id, [{ old: 'Decided: npm.', new: 'Decided: pnpm.' }], { ifNotes: 'what the card showed', state: 'x' }), /changed while this waited/);
+  assert.equal(projects.list()[0].state, '');
+  const done = projects.editNotes(p.id, [{ old: 'Decided: npm.', new: 'Decided: pnpm.' }], { ifNotes: projects.list()[0].notes, state: 'Moving', appendNote: 'Last.' });
+  assert.equal(done.notes, 'Decided: pnpm.\n\n- Host: Fly, picked 20 Nov\n\nGotcha: tags.\n\nLast.');
+  assert.equal(done.state, 'Moving');
+});
+
 // The primary's side of a handover in these tests: projects with no
 // threads of their own, as the kept thread is still on the draining runner.
 const noThreads: ProjectHost = {
@@ -798,6 +860,16 @@ test('a thread finishing its turn on a draining runner changes projects on the n
   assert.equal(primary.record(p.id)?.state, 'Releases live');
   const saved = JSON.parse(fs.readFileSync(path.join(h.home, 'projects.json'), 'utf8'));
   assert.equal(saved.projects[0].notes, 'Forks follow tags.', "in the new runner's projects.json");
+  // editNotes is made on the primary, in one step.
+  assert.equal((await call('update_project', { project: p.id, editNotes: [{ old: 'Forks', new: 'Forks and mirrors' }] })).error, false);
+  assert.equal(primary.record(p.id)?.notes, 'Forks and mirrors follow tags.');
+  // An older primary without it refuses, rather than saving edits made here.
+  const older = link;
+  link = { call: async (method, params: any = {}) => (params.op === 'editNotes' ? Promise.reject(new Error('drain.projects has no editNotes')) : older!.call(method, params)) };
+  assert.equal((await call('update_project', { project: p.id, editNotes: [{ old: 'mirrors', new: 'clones' }] })).error, true);
+  assert.equal(primary.record(p.id)?.notes, 'Forks and mirrors follow tags.');
+  link = older;
+  assert.equal((await call('update_project', { project: p.id, editNotes: [{ old: 'Forks and mirrors', new: 'Forks' }] })).error, false);
   assert.match((await call('read_project', { project: p.id })).text, /\nState: Releases live\n[\s\S]*\nForks follow tags\.\n/);
 
   // A project made now is the new runner's. The kept thread joins it here,
