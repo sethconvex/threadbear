@@ -466,6 +466,14 @@ function Dock({ token, thread: t, lastSeq, onSent, onArchive, linkTo }: { token:
                   <span>
                     {c}
                     {a.suggested === n ? <span className="pick"><span className="star" aria-hidden>★</span> Recommended</span> : null}
+                    {/* Already built by the agent (end_turn's built): Ready, as on the Mac.
+                        Only a web address can open here, not a folder on the Mac. */}
+                    {a.options?.length && a.optionBuilt?.[n]?.trim() ? (
+                      <span className="ready" title={`Already built in ${a.optionBuilt[n]}, so picking it is a quick swap`}>
+                        Ready
+                        {/^https?:\/\//i.test(a.optionBuilt[n]) ? <a href={a.optionBuilt[n]} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}> Open ↗</a> : null}
+                      </span>
+                    ) : null}
                     {/* What the answer does, under it as on the Mac and the phone. The
                         parity run's first look at the website found it missing (9 Nov). */}
                     {a.options?.length && a.optionNotes?.[n]?.trim() ? <span className="desc">{a.optionNotes[n]}</span> : null}

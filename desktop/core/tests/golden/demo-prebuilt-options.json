@@ -1,0 +1,70 @@
+{
+  "closed" : [
+    {
+      "id" : "u:1",
+      "inGroup" : false,
+      "kind" : "user",
+      "seq" : 1,
+      "text" : "The share sheet looks cramped. Try a few layouts and let me pick.",
+      "turn" : "turn_1"
+    },
+    {
+      "id" : "a:turn_1_m",
+      "inGroup" : false,
+      "kind" : "assistant",
+      "seq" : 3,
+      "text" : "I built the grid and the list each on a branch of its own, so either is a quick swap. The cards lay…",
+      "turn" : "turn_1"
+    },
+    {
+      "id" : "f:turn_1",
+      "inGroup" : false,
+      "kind" : "footer",
+      "seq" : 4,
+      "text" : "18s, $0.05",
+      "turn" : "turn_1"
+    },
+    {
+      "id" : "ak:4",
+      "inGroup" : false,
+      "kind" : "asks",
+      "seq" : 4,
+      "text" : "open, 0 of 1 ticked: Which share sheet layout should I land?",
+      "turn" : "turn_1"
+    }
+  ],
+  "open" : [
+    {
+      "id" : "u:1",
+      "inGroup" : false,
+      "kind" : "user",
+      "seq" : 1,
+      "text" : "The share sheet looks cramped. Try a few layouts and let me pick.",
+      "turn" : "turn_1"
+    },
+    {
+      "id" : "a:turn_1_m",
+      "inGroup" : false,
+      "kind" : "assistant",
+      "seq" : 3,
+      "text" : "I built the grid and the list each on a branch of its own, so either is a quick swap. The cards lay…",
+      "turn" : "turn_1"
+    },
+    {
+      "id" : "f:turn_1",
+      "inGroup" : false,
+      "kind" : "footer",
+      "seq" : 4,
+      "text" : "18s, $0.05",
+      "turn" : "turn_1"
+    },
+    {
+      "id" : "ak:4",
+      "inGroup" : false,
+      "kind" : "asks",
+      "seq" : 4,
+      "text" : "open, 0 of 1 ticked: Which share sheet layout should I land?",
+      "turn" : "turn_1"
+    }
+  ]
+}

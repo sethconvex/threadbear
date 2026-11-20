@@ -20,4 +20,15 @@ struct AskNotesTests {
         #expect(!PhoneAsk(action: "x", reply: "done", optionNotes: ["a"]).hasNotes, "a reply-only ask has no options to note")
         #expect(!PhoneAsk(action: "x", options: ["A"]).hasNotes)
     }
+
+    /// Where each answer is already built (backend API 81): rows, marked Ready.
+    @Test func builtAnswersAreReadyAndDrawRows() throws {
+        let json = #"{"action":"Which layout?","options":["Grid","Cards"],"optionBuilt":["/tmp/slot-3",""],"suggested":0}"#
+        let ask = try JSONDecoder().decode(PhoneAsk.self, from: Data(json.utf8))
+        #expect(ask.built(0) == "/tmp/slot-3")
+        #expect(ask.built(1) == nil)
+        #expect(!ask.hasNotes)
+        #expect(ask.hasRows)
+        #expect(!PhoneAsk(action: "x", options: ["A", "B"], optionBuilt: ["only one"]).hasRows)
+    }
 }

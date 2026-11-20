@@ -466,4 +466,8 @@
 //    phoneImage carries `mediaType` for a reply's media, so the phones run
 //    a page in a sealed view rather than decode it. A runner sends pages
 //    only to a backend of 95 or later.
-export const API_VERSION = 95;
+// 96: an open card's asks can carry `optionBuilt`, where each answer's work
+//    is already built ("" for one that would start new work), so a Mac
+//    reading another runner's thread and the phone mark those answers Ready.
+//    An older runner never sends it.
+export const API_VERSION = 96;

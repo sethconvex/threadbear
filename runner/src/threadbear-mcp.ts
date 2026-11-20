@@ -1611,6 +1611,7 @@ export function buildThreadbearTools(
                   z.object({
                     label: z.string().min(1).describe('The answer, 1 to 4 words: "Deploy it".'),
                     does: z.string().optional().describe('What happens if they pick it, at most 90 characters: "I deploy and watch the logs".'),
+                    built: z.string().optional().describe('Where this answer is already built, if it is (a folder, branch or link).'),
                   }),
                 )
                 .max(6)

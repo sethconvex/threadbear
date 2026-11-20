@@ -938,7 +938,7 @@ pub(crate) trait AskHost: Sized + 'static {
             }
             block = block.child(row);
         }
-        if ask.option_notes.is_empty() {
+        if !ask.answers_as_rows() {
             // Buttons on 38 pt lines that wrap, 2 and then 6 under what's
             // above, four spaces apart, with Something else… after them.
             let mut buttons = h_flex()
@@ -1082,6 +1082,8 @@ pub(crate) trait AskHost: Sized + 'static {
             let this = this.clone();
             let label = if own { "Something else…".to_owned() } else { choices[n].clone() };
             let note = (!own).then(|| ask.option_notes.get(n).cloned()).flatten().filter(|s| !s.is_empty());
+            let ready = (!own).then(|| ask.built(n).map(str::to_owned)).flatten();
+            let link = ready.as_deref().map(|place| built_link(cx.entity().downgrade(), index, n, place, cx));
             rows = rows.child(
                 h_flex()
                     .id(("answer-row", index * 100 + n)).role(Role::Button)
@@ -1115,14 +1117,60 @@ pub(crate) trait AskHost: Sized + 'static {
                                             .child(div().text_size(px(9.)).text_color(style::recommended_star(cx)).child("★"))
                                             .child(div().text_size(px(style::size::SMALL)).text_color(style::secondary_label(cx)).child("Recommended")),
                                     )
-                                }),
+                                })
+                                .when_some(ready, |s, place| s.child(ready_mark(&place, cx))),
                             )
-                            .when_some(note, |s, note| s.child(div().mt(px(1.)).text_size(px(style::size::SMALL)).line_height(px(13.)).text_color(style::secondary_label(cx)).child(note))),
+                            .when_some(note, |s, note| s.child(div().mt(px(1.)).text_size(px(style::size::SMALL)).line_height(px(13.)).text_color(style::secondary_label(cx)).child(note)))
+                            .children(link),
                     ),
             );
         }
         rows.into_any_element()
     }
+}
+
+/// "Built in <place> ↗" under a built answer: opens where the agent built
+/// it (`ask_open_link`, a folder or file into the side pane, a link in the
+/// browser) without picking the answer, so Mike can look first.
+fn built_link<H: AskHost>(host: WeakEntity<H>, index: usize, n: usize, place: &str, cx: &App) -> AnyElement {
+    let target = place.to_owned();
+    let shown = place.trim_end_matches('/').rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(place).to_owned();
+    div()
+        .id(("built-link", index * 100 + n))
+        .role(Role::Link)
+        .mt(px(2.))
+        .text_size(px(style::size::SMALL))
+        .line_height(px(13.))
+        .text_color(style::accent(cx))
+        .cursor_pointer()
+        .hover(|s| s.underline())
+        .tip(format!("Open {place} without picking this"))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            if let Some(host) = host.upgrade() {
+                let target = target.clone();
+                host.update(cx, |host, cx| host.ask_open_link(&target, window, cx));
+            }
+        })
+        .child(format!("Built in {shown} ↗"))
+        .into_any_element()
+}
+
+/// The small green "Ready" after an answer whose work the agent has
+/// already built (`Ask::built`), so picking it is a swap; its tip says where.
+fn ready_mark(place: &str, cx: &App) -> AnyElement {
+    let green = style::tick_green(cx);
+    div()
+        .id(SharedString::from(format!("ready:{place}")))
+        .px(px(5.))
+        .rounded(px(4.))
+        .bg(green.opacity(0.14))
+        .text_size(px(style::size::SMALL))
+        .line_height(px(15.))
+        .text_color(green)
+        .tip(format!("Already built in {place}, so picking it is a quick swap"))
+        .child("Ready")
+        .into_any_element()
 }
 
 impl AskHost for Composer {
@@ -1328,7 +1376,8 @@ impl Composer {
                 .map(|(n, o)| {
                     let star = if ask.suggested == Some(n) { "*" } else { "" };
                     let note = if notes_fit { ask.option_notes.get(n).map(|s| s.trim()).unwrap_or("") } else { "" };
-                    if note.is_empty() { format!("{star}{o}") } else { format!("{star}{o} ({note})") }
+                    let ready = if ask.built(n).is_some() { " [ready]" } else { "" };
+                    if note.is_empty() { format!("{star}{o}{ready}") } else { format!("{star}{o} ({note}){ready}") }
                 })
                 .collect();
             let links = if ask.links.is_empty() { String::new() } else { format!(" links: {}", ask.links.iter().map(|l| l.title.as_str()).collect::<Vec<_>>().join(", ")) };
@@ -1516,7 +1565,7 @@ pub(crate) fn is_paged(card: &AsksCard) -> bool {
         .map(|ask| {
             let lines: f32 = ask_paragraph(ask).split('\n').map(|line| (line.chars().count() as f32 / width_chars).ceil().max(1.)).sum();
             let place = if ask.where_.as_deref().is_some_and(|w| !w.is_empty()) { metrics::ASK_AFTER + metrics::WHERE_LINE } else { 0. };
-            let answers = if ask.option_notes.is_empty() { metrics::ASK_AFTER + metrics::BUTTONS_BEFORE + metrics::BUTTON_LINE } else { 38. * (ask.options.len() as f32 + 1.) };
+            let answers = if !ask.answers_as_rows() { metrics::ASK_AFTER + metrics::BUTTONS_BEFORE + metrics::BUTTON_LINE } else { 38. * (ask.options.len() as f32 + 1.) };
             metrics::ASK_BEFORE + lines * style::size::BODY_LINE + place + answers
         })
         .sum();

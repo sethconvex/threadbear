@@ -270,6 +270,7 @@ It comes from reading code, not from running anything, so "(unverified)" means n
 | `card.somethingelse` | Something else box | Mini composer per ask, placed inside the text | `Input` as a block between the ask's text blocks. | build | M | `AskAnswerBox`, `Cells` (`placeAnswerBoxes`) |
 | `card.returnflow` | Return flow | Next unanswered, ⌘Return sends, beep when stuck | Key handling, with the beep sharing the ding's audio in `settings.general`. | build | S | `TranscriptController` |
 | `card.answers` | Answer and follow-up state | Picks persisted until sent, ticked items sent with words | Port the logic. | build | M | `AppModel+ThreadActions`, `Decisions` |
+| `card.ready` | Built answers marked Ready | A green Ready on answers the agent already built, and a link that opens where | Only in the GPUI app; `optionBuilt` on the ask. | build | S | `composer_card.rs` (`ready_mark`, `built_link`) |
 | `card.opencomparison` | Open comparison from card | Button opens the review | Drawn. | build | S | `TranscriptController` |
 
 ## 9. Highlights

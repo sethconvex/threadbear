@@ -29,6 +29,18 @@ Then('the follow-up {string} is ticked', async function (this: ThreadbearWorld, 
   await this.until(`"${followUp}" ticked`, (d) => cardLines(d).some((l) => l.startsWith('[x] ') && l.includes(followUp)));
 });
 
+// The dump lists each answer as `*Label (what it does) [ready]`, the
+// last part when the agent already built it (composer_card.rs, `decisions`).
+const readyAnswer = (answer: string) => new RegExp(`(^|[ ,*:])${answer.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}( \\([^)]*\\))? \\[ready\\]`);
+
+Then('the answer {string} on the card is marked Ready', async function (this: ThreadbearWorld, answer: string) {
+  await this.until(`"${answer}" marked Ready`, (d) => decisions(d).some((l) => readyAnswer(answer).test(l)));
+});
+
+Then('the answer {string} on the card is not marked Ready', async function (this: ThreadbearWorld, answer: string) {
+  await this.until(`"${answer}" not marked Ready`, (d) => decisions(d).some((l) => l.includes(answer)) && !decisions(d).some((l) => readyAnswer(answer).test(l)));
+});
+
 When('I pick answer {int} of ask {int} on the card', async function (this: ThreadbearWorld, choice: number, ask: number) {
   await this.app.do({ cmd: 'decide', pick: `${ask}:${choice}` });
 });

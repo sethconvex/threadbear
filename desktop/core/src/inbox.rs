@@ -217,6 +217,10 @@ pub struct OpenAsk {
     /// from the turn.
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub option_notes: Option<Vec<String>>,
+    /// Where each option's work is already built ("" for none), drawn as
+    /// a Ready mark and a link on the decision as on the composer's card.
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub option_built: Option<Vec<String>>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub reply: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::optional_list")]

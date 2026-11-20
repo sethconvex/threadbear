@@ -605,8 +605,8 @@ function fitThread<T extends Record<string, any>>(t: T): T | undefined {
   if (card) out.pendingApproval = fitApproval(card, 150);
   // What each answer does goes before the whole card: without it the Mac
   // draws the answers as buttons, which still work.
-  if (docBytes(out) > CAP.threadDoc && Array.isArray(out.asks) && out.asks.some((a: any) => a?.optionNotes)) {
-    out.asks = out.asks.map(({ optionNotes: _notes, ...a }: any) => a);
+  if (docBytes(out) > CAP.threadDoc && Array.isArray(out.asks) && out.asks.some((a: any) => a?.optionNotes || a?.optionBuilt)) {
+    out.asks = out.asks.map(({ optionNotes: _notes, optionBuilt: _built, ...a }: any) => a);
   }
   // Another lab's review goes first, then the done card's loose ends: the
   // Mac has both, and the card still says Done without them.

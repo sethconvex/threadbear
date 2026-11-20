@@ -79,8 +79,8 @@ export function needsFromTool(input: unknown): Needs | undefined {
     // An answer is a label, or with one reply { label, does }: does says
     // what happens if Mike picks it, drawn under its label on the card.
     const answers = (Array.isArray(r.options) ? r.options : [])
-      .map((o) => (o && typeof o === 'object' ? { label: str((o as Record<string, unknown>).label, MAX_SHORT), does: clipText((o as Record<string, unknown>).does, MAX_SHORT) } : { label: str(o, MAX_SHORT), does: undefined }))
-      .filter((o): o is { label: string; does: string | undefined } => !!o.label)
+      .map((o) => (o && typeof o === 'object' ? { label: str((o as Record<string, unknown>).label, MAX_SHORT), does: clipText((o as Record<string, unknown>).does, MAX_SHORT), built: str((o as Record<string, unknown>).built, MAX_SHORT) } : { label: str(o, MAX_SHORT), does: undefined, built: undefined }))
+      .filter((o): o is { label: string; does: string | undefined; built: string | undefined } => !!o.label)
       .slice(0, MAX_OPTIONS);
     const options = answers.map((o) => o.label);
     if (options.length) {
@@ -101,6 +101,9 @@ export function needsFromTool(input: unknown): Needs | undefined {
           else if (field === 'why') delete ask.why;
         }
       }
+      // built: where that answer's work is already done (a folder, a
+      // branch, a link), so the card can show picking it is just a swap.
+      if (answers.some((o) => o.built)) ask.optionBuilt = answers.map((o) => o.built ?? '');
       // Only an index that points at one of them; anything else is no pick.
       const s = r.suggested;
       if (typeof s === 'number' && Number.isInteger(s) && s >= 0 && s < options.length) ask.suggested = s;

@@ -229,18 +229,22 @@ public struct PhoneAsk: Codable, Sendable, Hashable {
     /// draws under each answer. The parity run found the phone drawing bare
     /// chips without them (9 Nov).
     public var optionNotes: [String]?
+    /// Where each option's work is already built (backend API 81), "" for
+    /// one that would start new work: the card marks those Ready, as the Mac does.
+    public var optionBuilt: [String]?
     /// The agent's own pick, an index into options (a Convex number).
     public var suggested: Double?
     /// Web pages to go to; files on the Mac never come to the phone.
     public var links: [PhoneAskLink]?
     public var ticked: Bool?
 
-    public init(action: String, why: String? = nil, reply: String? = nil, options: [String]? = nil, optionNotes: [String]? = nil, suggested: Double? = nil, links: [PhoneAskLink]? = nil, ticked: Bool? = nil) {
+    public init(action: String, why: String? = nil, reply: String? = nil, options: [String]? = nil, optionNotes: [String]? = nil, optionBuilt: [String]? = nil, suggested: Double? = nil, links: [PhoneAskLink]? = nil, ticked: Bool? = nil) {
         self.action = action
         self.why = why
         self.reply = reply
         self.options = options
         self.optionNotes = optionNotes
+        self.optionBuilt = optionBuilt
         self.suggested = suggested
         self.links = links
         self.ticked = ticked
@@ -278,6 +282,17 @@ public struct PhoneAsk: Codable, Sendable, Hashable {
 
     /// Whether any option says what it does: the card then draws rows, as the Mac does.
     public var hasNotes: Bool { (0..<choices.count).contains { note($0) != nil } }
+
+    /// Where option `choice`'s work is already built, when the agent said:
+    /// only for its options, and only when the list has one for each.
+    public func built(_ choice: Int) -> String? {
+        guard let options, !options.isEmpty, let built = optionBuilt, built.count == options.count, built.indices.contains(choice) else { return nil }
+        let place = built[choice].trimmingCharacters(in: .whitespacesAndNewlines)
+        return place.isEmpty ? nil : place
+    }
+
+    /// Whether the card draws rows: an option says what it does or is built.
+    public var hasRows: Bool { hasNotes || (0..<choices.count).contains { built($0) != nil } }
 
     /// The agent's pick, as a Convex number: one that isn't a whole index
     /// is none (Int(_:) of 1e100 traps).
