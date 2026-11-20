@@ -865,7 +865,7 @@ pub fn decision_asks(t: &ThreadSummary) -> Vec<crate::reducer::Ask> {
         .filter_map(|a| {
             crate::reducer::Ask::decode(&json!({
                 "action": a.action, "where": a.place, "reply": a.reply, "why": a.why, "options": a.options,
-                "optionNotes": a.option_notes, "suggested": a.suggested, "links": a.links, "ticked": a.ticked,
+                "optionNotes": a.option_notes, "optionBuilt": a.option_built, "suggested": a.suggested, "links": a.links, "ticked": a.ticked,
             }))
         })
         .collect()
@@ -1632,7 +1632,7 @@ mod tests {
             "id": "t", "title": "Compare SQLite", "status": "idle", "needs": "you", "needsYou": true, "asksSeq": 7,
             "asks": [
                 { "action": "Keep **plain files** for now?", "why": "Faster for every size.", "options": ["Keep files", "Move to SQLite"],
-                  "optionNotes": ["Revisit at 5,000 threads", "About two days of work"], "suggested": 0, "links": [{ "title": "Numbers", "url": "https://example.com/n" }] },
+                  "optionNotes": ["Revisit at 5,000 threads", "About two days of work"], "optionBuilt": ["", "/tmp/sqlite-try"], "suggested": 0, "links": [{ "title": "Numbers", "url": "https://example.com/n" }] },
                 { "action": "Done already", "ticked": true },
             ],
         }))
@@ -1640,6 +1640,7 @@ mod tests {
         let asks = decision_asks(&t);
         assert_eq!(asks.len(), 2, "ticked ones too, as the card draws them");
         assert_eq!(asks[0].option_notes, ["Revisit at 5,000 threads", "About two days of work"]);
+        assert_eq!((asks[0].built(0), asks[0].built(1)), (None, Some("/tmp/sqlite-try")), "where an answer is built, for its Ready mark");
         assert_eq!((asks[0].suggested, asks[0].links.len(), asks[1].ticked), (Some(0), 1, true));
         assert_eq!(decision_line(&t, false), "Compare SQLite: Keep plain files for now?", "open asks only, in plain words");
         assert_eq!(decision_line(&t, true), "Compare SQLite: Keep plain files for now? (sending)");

@@ -1,0 +1,40 @@
+{
+  "id": "demo_prebuilt_options",
+  "title": "Pick a look for the share sheet",
+  "cwd": "/Users/alex/code/walkies",
+  "accountId": "claude-main",
+  "provider": "claude",
+  "permissionMode": "full",
+  "status": "idle",
+  "live": false,
+  "needsYou": true,
+  "createdAt": "2026-10-26T14:37:01.671Z",
+  "updatedAt": "2026-10-26T15:37:01.671Z",
+  "lastActivityAt": "2026-10-26T15:37:01.671Z",
+  "preview": "Built two of the three share sheet looks so you can swap one in.",
+  "lastSeq": 4,
+  "lastSeenSeq": 3,
+  "needs": "you",
+  "asks": [
+    {
+      "action": "Which share sheet layout should I land?",
+      "options": [
+        "Grid",
+        "List",
+        "Cards"
+      ],
+      "optionNotes": [
+        "Icons in rows of four",
+        "One app a line, names beside",
+        "Big previews; needs new artwork"
+      ],
+      "optionBuilt": [
+        "/Users/alex/code/walkies-threads/slot-3",
+        "/Users/alex/code/walkies-threads/slot-4",
+        ""
+      ],
+      "suggested": 0
+    }
+  ],
+  "asksSeq": 4
+}

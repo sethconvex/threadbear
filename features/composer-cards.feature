@@ -13,6 +13,13 @@ Feature: The open card in the composer
     And the card in the composer asks "1. Accept the new agreement in App Store Connect"
     And the card in the composer asks "2. Check who gets the beta"
 
+  @card.ready @swift-pending
+  Scenario: Answers the agent already built are marked Ready
+    When I open the thread "Pick a look for the share sheet"
+    Then the answer "Grid" on the card is marked Ready
+    And the answer "List" on the card is marked Ready
+    And the answer "Cards" on the card is not marked Ready
+
   @card.answers
   Scenario: A picked answer waits, then goes with the message
     When I open the thread "Ship the beta to TestFlight"

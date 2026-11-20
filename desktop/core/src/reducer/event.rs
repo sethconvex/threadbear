@@ -260,6 +260,9 @@ pub struct Ask {
     pub options: Vec<String>,
     /// One note per option, or none: a list that doesn't line up is dropped.
     pub option_notes: Vec<String>,
+    /// Where each option's work is already built (a folder, branch or
+    /// link), "" for one that would start new work, or none at all.
+    pub option_built: Vec<String>,
     pub suggested: Option<usize>,
     pub links: Vec<AskLink>,
     pub ticked: bool,
@@ -270,12 +273,25 @@ impl Ask {
         Ask { action: action.to_owned(), ..Ask::default() }
     }
 
+    /// Where option `n`'s work is already built, when the agent said.
+    pub fn built(&self, n: usize) -> Option<&str> {
+        self.option_built.get(n).map(|b| b.trim()).filter(|b| !b.is_empty())
+    }
+
+    /// Whether the card draws this ask's answers as rows (a line under each
+    /// label) rather than buttons: a note or a built place needs the room.
+    pub fn answers_as_rows(&self) -> bool {
+        !self.option_notes.is_empty() || !self.option_built.is_empty()
+    }
+
     pub fn decode(v: &Value) -> Option<Ask> {
         let c = v.as_object()?;
         let action = c.get("action")?.as_str()?.to_owned();
         let options = strings_strict(c, "options").unwrap_or_default();
         let notes = strings_strict(c, "optionNotes").unwrap_or_default();
         let option_notes = if notes.len() == options.len() && notes.iter().any(|n| !n.is_empty()) { notes } else { Vec::new() };
+        let built = strings_strict(c, "optionBuilt").unwrap_or_default();
+        let option_built = if built.len() == options.len() && built.iter().any(|b| !b.trim().is_empty()) { built } else { Vec::new() };
         let suggested = c
             .get("suggested")
             .and_then(int_value)
@@ -288,6 +304,7 @@ impl Ask {
             why: string(c, "why"),
             options,
             option_notes,
+            option_built,
             suggested,
             links: lossy(c, "links", AskLink::decode),
             ticked: boolean(c, "ticked").unwrap_or(false),

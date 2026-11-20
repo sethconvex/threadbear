@@ -53,7 +53,7 @@ struct AsksCard: View {
                     .textSelection(.enabled)
                     .foregroundStyle(ticked ? .secondary : .primary)
             }
-            if !ticked, ask.hasNotes {
+            if !ticked, ask.hasRows {
                 // Each answer says what it does: rows, the note under its
                 // label, as the Mac draws them; links in a row above.
                 if !(ask.links ?? []).isEmpty {
@@ -61,7 +61,7 @@ struct AsksCard: View {
                 }
                 VStack(spacing: 6) {
                     ForEach(Array(ask.choices.enumerated()), id: \.offset) { choice, label in
-                        choiceButton(label, note: ask.note(choice), index: index, choice: choice, suggested: ask.suggestedIndex == choice)
+                        choiceButton(label, note: ask.note(choice), ready: ask.built(choice) != nil, row: true, index: index, choice: choice, suggested: ask.suggestedIndex == choice)
                     }
                 }
             } else if !ticked, !(ask.links ?? []).isEmpty || !ask.choices.isEmpty {
@@ -91,7 +91,7 @@ struct AsksCard: View {
     /// The muted gold of the Mac's "Recommended" star.
     static let recommendedStar = Color(red: 0.86, green: 0.70, blue: 0.33)
 
-    private func choiceButton(_ label: String, note: String? = nil, index: Int, choice: Int, suggested: Bool) -> some View {
+    private func choiceButton(_ label: String, note: String? = nil, ready: Bool = false, row: Bool = false, index: Int, choice: Int, suggested: Bool) -> some View {
         let picked = picks[index] == choice
         return Button {
             guard !busy else { return }
@@ -105,7 +105,7 @@ struct AsksCard: View {
                 picks[index] = picked ? nil : choice
             }
         } label: {
-            if let note {
+            if row {
                 // A row: the answer, then what it does, full width.
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 4) {
@@ -115,9 +115,16 @@ struct AsksCard: View {
                             Image(systemName: "star.fill").font(.system(size: 9)).foregroundStyle(Self.recommendedStar)
                             Text("Recommended").font(.caption).foregroundStyle(.secondary)
                         }
+                        // Already built by the agent, so picking it is a quick swap, as on the Mac.
+                        if ready {
+                            Text("Ready").font(.caption).foregroundStyle(picked ? .white : .green)
+                                .padding(.horizontal, 5).background((picked ? Color.white : Color.green).opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
+                        }
                     }
-                    Text(note).font(.footnote).foregroundStyle(picked ? .white.opacity(0.85) : .secondary)
-                        .multilineTextAlignment(.leading)
+                    if let note {
+                        Text(note).font(.footnote).foregroundStyle(picked ? .white.opacity(0.85) : .secondary)
+                            .multilineTextAlignment(.leading)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else {

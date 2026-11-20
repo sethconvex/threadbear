@@ -92,6 +92,9 @@ export const threadFields = {
         // one per option: the Mac's relay card draws the answers as rows with
         // these under them, as it does for its own runner's threads. Since API 64.
         optionNotes: v.optional(v.array(v.string())),
+        // Where each option's work is already built ("" for none), one per
+        // option: the card marks those Ready (end_turn's { label, built }). Since API 81.
+        optionBuilt: v.optional(v.array(v.string())),
         suggested: v.optional(v.number()),
         links: v.optional(v.array(v.object({ title: v.string(), url: v.string() }))),
         ticked: v.optional(v.boolean()),

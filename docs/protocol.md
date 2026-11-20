@@ -2893,7 +2893,11 @@ the thread if a sub-agent stalls, so an ask can't stay hidden for good.
   text as the turn's reply whatever else the turn wrote. An ask's
   `question` is its `action` (no why), and its answers' labels are
   `options`, their `does` notes `optionNotes` in the same order ("" for
-  none); the card draws an ask with notes as rows, a circle, the label,
+  none), and their `built` places `optionBuilt` likewise: where the agent
+  already built that answer (a folder, a branch, a link), which the card
+  marks Ready, with a "Built in <last part> ↗" line that opens it without
+  picking the answer (backend API 81, so the relay and the phone have it
+  too; an older backend gets the asks without). The card draws an ask with notes as rows, a circle, the label,
   a star and "Recommended" on the suggested one and the note under it, in a box. The
   notes go up with the thread's row too (backend API 64), so a Mac
   reading another runner's thread through the relay draws the same rows;

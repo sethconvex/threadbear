@@ -214,6 +214,12 @@ unanswered, press ⌘Return.
 When an ask is about pictures the agent put up to compare, its button can
 open that comparison window straight from the card.
 
+An answer the agent has already built (on a branch, in a folder, at a
+link) has a green Ready by its name, so you can tell which picks are a
+quick swap and which would start new work. Under it, "Built in ... ↗"
+opens where it was built in the side pane without picking it, so you can
+look first. The phone and the website show the Ready mark too.
+
 A reply can have buttons partway through it, beside the line they're
 about, so you can set jobs off as you read without typing: one starts a
 new thread with a brief the agent wrote ("Fill in the form"), another

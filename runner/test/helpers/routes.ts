@@ -28,7 +28,7 @@ const RUNNER = 'mini0000001';
 const END_TURN = 'mcp__threadbear__end_turn';
 
 // What a person sees of a thread, on any of the three: its card and its messages.
-export type Ask = { action: string; options?: string[]; optionNotes?: string[]; suggested?: number; links?: { title: string; url: string }[] };
+export type Ask = { action: string; options?: string[]; optionNotes?: string[]; optionBuilt?: string[]; suggested?: number; links?: { title: string; url: string }[] };
 export type View = {
   needs?: string;
   asks: Ask[];
