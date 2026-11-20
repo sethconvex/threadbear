@@ -53,6 +53,7 @@ mod far_rows;
 mod file_drag;
 mod file_edit;
 mod file_thumbs;
+mod fit_picture;
 mod file_find;
 mod file_watch;
 mod files;

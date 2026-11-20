@@ -10,7 +10,8 @@ import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import type { McpSdkServerConfigWithInstance } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import type { Runner } from './runner.ts';
-import type { Account, EffortLevel, PermissionMode, PersistedEvent, Project, Schedule, ThreadSummary } from './protocol.ts';
+import { diffLines, splitLines } from './diff.ts';
+import type { Account, EffortLevel, ImageRef, PermissionMode, PersistedEvent, Project, Schedule, ThreadSummary } from './protocol.ts';
 import type { ToolApprovalAnswer } from './adapters/types.ts';
 import { cardInput, tooLongForCard } from './tools.ts';
 import { resetTime, usageLine } from './usage.ts';
@@ -123,7 +124,9 @@ export type ProjectControl = Async<Projects, 'list' | 'get' | 'find' | 'create' 
 
 export const SERVER_NAME = 'threadbear';
 
-export type AgentApprovalRequest = { name: string; title: string; input: Record<string, unknown>; signal?: AbortSignal };
+// `review`: what the call changes, worked out by Threadbear itself (a project
+// brief's line diff), for the card reviewer (runner/card-review.ts) alone.
+export type AgentApprovalRequest = { name: string; title: string; input: Record<string, unknown>; review?: string; signal?: AbortSignal };
 
 // Permission modes by how much an agent may do in them without asking.
 // Plan first ranks with ask: its agent changes nothing, and only Mike's
@@ -217,6 +220,9 @@ export function approvalTitle(name: string, input: Record<string, unknown>, find
 // How long end_turn waits for its own call to reach the thread's events
 // before judging the turn (below).
 export const LAND_WAIT_MS = 1000;
+// The most of one brief field's changed lines shown to the card reviewer
+// (briefChanges).
+const BRIEF_DIFF_MAX = 20_000;
 const LAND_POLL_MS = 50;
 
 // Looking a thread id up during a handover (find, below): tries a second
@@ -518,7 +524,7 @@ export function buildThreadbearTools(
       return { mode: 'full', title: t.title };
     }
   };
-  const confirm = async (tool: string, reasons: string[], input: Record<string, unknown>, signal?: AbortSignal): Promise<void> => {
+  const confirm = async (tool: string, reasons: string[], input: Record<string, unknown>, signal?: AbortSignal, review?: string): Promise<void> => {
     if (!reasons.length) return;
     const ask = control.requestAgentApproval?.bind(control);
     if (!ask) throw new Error(`${reasons.join('; ')}: that needs the user's OK, which this runner can't ask for here. Nothing changed; ask them to do it in the app.`);
@@ -527,11 +533,11 @@ export function buildThreadbearTools(
     // (tools.ts, cardInput; Daybreak, 7 Nov 2026).
     const card = cardInput(input, 'all');
     if (card.tooLong) throw new Error(`${reasons.join('; ')}: that needs the user's OK. ${tooLongForCard(card.tooLong)}`);
-    const a = await ask(selfId, { name: `mcp__${SERVER_NAME}__${tool}`, title: reasons.join('; '), input: card.input, ...(signal ? { signal } : {}) });
+    const a = await ask(selfId, { name: `mcp__${SERVER_NAME}__${tool}`, title: reasons.join('; '), input: card.input, ...(review ? { review } : {}), ...(signal ? { signal } : {}) });
     if (a.decision === 'allow' || a.decision === 'allowAlways') return;
     if (a.noApp) throw new Error(a.message ?? 'No card could be put up for this, so nothing changed.');
     if (a.decision === 'expired') throw new Error(`No answer from the user${a.message ? ` (${a.message})` : ''}, so nothing changed.`);
-    throw new Error(`The user said no${a.message ? `: ${a.message}` : ''}. Nothing changed; ask them how to proceed.`);
+    throw new Error(`The user said no${a.message ? `: ${a.message.replace(/[.\s]+$/, '')}` : ''}. Nothing changed; ask them how to proceed.${a.reviewer ? ` ${a.reviewer}` : ''}`);
   };
   const threadName = (id: string, title: string): string => (id === selfId ? 'this thread' : `"${title}"`);
   // A message to a thread with more access than the caller.
@@ -667,7 +673,7 @@ export function buildThreadbearTools(
   const reviewTools = [
     tool(
       'show_options',
-      'Shows the user design options (mockups, wireframes, screenshots, videos or HTML pages of variants) in a review window to choose between, instead of pinning them, listing them or reading every image into the transcript. Give an option\u2019s other screens or states as its shots, never as options of their own. The window steps through every shot in order, then shows the options side by side; the user can pick any number or none, and reply. Returns a review ID promptly; finish your turn and the answer arrives later as a message. A reference option (today\u2019s version, say) can\u2019t be picked.',
+      'Shows the user design options (mockups, wireframes, screenshots, videos or HTML pages of variants) in a review window to choose between, instead of pinning them, listing them or reading every image into the transcript. Only for options whose look or motion is the point: options that are words (names, plans, approaches, a shortlist) go in your reply, not on pages made for this. Give an option\u2019s other screens or states as its shots, never as options of their own. The window steps through every shot in order, then shows the options side by side; the user can pick any number or none, and reply. Returns a review ID promptly; finish your turn and the answer arrives later as a message. A reference option (today\u2019s version, say) can\u2019t be picked.',
       {
         title: z.string().min(1).max(200).describe('What the user is reviewing.'),
         note: z.string().max(4000).optional().describe('A short lead, markdown: **bold** what matters.'),
@@ -688,7 +694,7 @@ export function buildThreadbearTools(
       handle(async (input, extra) => {
         if (!control.createReview) throw new Error('This runner does not support image reviews yet.');
         const { review } = await control.createReview(selfId, input);
-        return `Review ${review.id}: ${review.title} (${review.options.length} options). The user can compare them and send their picks and a reply. You can finish this turn; their reply will arrive as a later message. To open it from an end_turn ask, link to review:${review.id}.`;
+        return `Review ${review.id}: ${review.title} (${review.options.length} options). The user can compare them and send their picks and a reply. You can finish this turn; their reply will arrive as a later message. To open it from an end_turn ask, link to review:${review.id}.${oversizeShotsNote(review)}`;
       }),
     ),
   ];
@@ -1096,6 +1102,38 @@ export function buildThreadbearTools(
     if (!projects) throw new Error("This runner doesn't have projects yet.");
     return projects;
   };
+  // What an update_project changes in the brief, line by line, for the card
+  // reviewer: `notes` replaces them whole, so a two-line fix sent the reviewer
+  // the whole notes and read to it as a rewrite (Mike, 20 Nov 2026). Notes
+  // are compared as they'd be saved (appendNote added, trimmed), and every
+  // other field the call changes is named, so nothing reads as unchanged
+  // that isn't (Codex and Gemini review). A field with too many changed
+  // lines to show gets their counts and is to be judged as a rewrite.
+  const briefChanges = (p: Pick<Project, 'title' | 'goals' | 'state' | 'notes'>, fields: Record<string, unknown>): string | undefined => {
+    const norm = (t: string) => t.replace(/\r\n?/g, '\n').trim();
+    const next: Partial<Record<'title' | 'goals' | 'state' | 'notes', string>> = {};
+    for (const k of ['title', 'goals', 'state'] as const) if (typeof fields[k] === 'string') next[k] = fields[k];
+    const append = typeof fields.appendNote === 'string' ? norm(fields.appendNote) : '';
+    if (typeof fields.notes === 'string' || append) {
+      const base = typeof fields.notes === 'string' ? norm(fields.notes) : norm(p.notes ?? '');
+      next.notes = append ? (base ? `${base}\n\n${append}` : append) : base;
+    }
+    const parts = (Object.keys(next) as (keyof typeof next)[]).map((k) => {
+      const before = norm(p[k] ?? '');
+      const after = norm(next[k]!);
+      if (after === before) return `${k}: unchanged`;
+      const hunks = diffLines(before, after);
+      const lines = hunks.flatMap((h) => [`@@ -${h.oldStart},${h.oldLines} +${h.newStart},${h.newLines} @@`, ...h.lines]);
+      const head = `${k}: ${splitLines(before).length} lines before, ${splitLines(after).length} after.`;
+      const text = lines.join('\n');
+      if (text.length <= BRIEF_DIFF_MAX) return `${head} Changed lines (- before, + after):\n${text}`;
+      const count = (c: string) => lines.filter((l) => l.startsWith(c)).length;
+      return `${head} ${count('-')} lines removed and ${count('+')} added, too many to show here: judge this field from the input, as a rewrite.`;
+    });
+    const others = Object.keys(fields).filter((k) => !['project', 'title', 'goals', 'state', 'notes', 'appendNote'].includes(k));
+    if (others.length) parts.push(`Also changes, not shown here (judge them from the input): ${others.join(', ')}`);
+    return parts.length ? parts.join('\n\n') : undefined;
+  };
   const project = async (q: string) => {
     const p = await mustProjects().find(q);
     if (!p) throw new Error(`No project ${q}. list_projects shows them.`);
@@ -1307,6 +1345,7 @@ export function buildThreadbearTools(
         // So every one of those counts (Codex review), and the card shows
         // the goals a new parent brings.
         const newParent = parent?.trim() ? (await pc.get((await project(parent)).id)).project : undefined;
+        let judged = false;
         if (caller && ([title, goals, state, notes, appendNote, notion, links, parent].some((x) => x !== undefined) || addFolders?.length || addLinks?.length)) {
           const parts = (await pc.list({ archived: true })).filter((x) => x.parentId === p.id).map((x) => x.id);
           const told = [p.id, ...parts, ...(newParent ? [newParent.id] : []), ...(p.parentId ? [p.parentId] : [])];
@@ -1314,7 +1353,8 @@ export function buildThreadbearTools(
           if (top) {
             const parentShown = newParent ? { title: newParent.title, id: newParent.id, ...(newParent.goals ? { goals: newParent.goals } : {}) } : parent;
             const fields = Object.fromEntries(Object.entries({ title, goals, state, notes, appendNote, addFolders: added, notion, links, addLinks, parent: parentShown }).filter(([, v]) => v !== undefined));
-            await confirm('update_project', [`Change the brief of the project "${p.title}", which "${top.title}" (${accessName(top)}) is told`], { project: { title: p.title, id: p.id }, ...fields }, extra?.signal);
+            await confirm('update_project', [`Change the brief of the project "${p.title}", which "${top.title}" (${accessName(top)}) is told`], { project: { title: p.title, id: p.id }, ...fields }, extra?.signal, briefChanges(p, fields));
+            judged = true;
             if (addFolders?.length) for (const [i, f] of addFolders.entries()) await sameFolder(f, added![i]!);
             // The title and goals shown are what it gets: a parent changed
             // while the card waited is refused.
@@ -1330,8 +1370,21 @@ export function buildThreadbearTools(
           const add = added ?? [];
           folders = [...p.folders.filter((f) => !drop.has(f)), ...add.filter((f) => !p.folders.includes(f))];
         }
-        let out = await pc.update(p.id, { title, goals, state, notes, links, folders, notion, ...(parent !== undefined ? { parent: newParent?.id ?? '' } : {}), by: mikeAsked ? 'mike' : 'agent' });
-        if (appendNote?.trim()) out = await pc.appendNote(p.id, appendNote);
+        // What was judged is a change from the brief as it was then: changed
+        // meanwhile, a whole new notes or folder list would undo what changed.
+        // Checked last, just before the write (Codex and Gemini review).
+        if (judged) {
+          const now = (await pc.get(p.id)).project;
+          if ((['title', 'goals', 'state', 'notes'] as const).some((k) => now[k] !== p[k]) || now.folders.join('\n') !== p.folders.join('\n')) {
+            throw new Error(`"${p.title}"'s brief changed while this waited for an OK, so nothing changed. Read it again (read_project) and redo the change on what it says now.`);
+          }
+        }
+        // New notes and a paragraph on the end are saved as one, as they were
+        // judged: saved in two steps, the notes stood for a moment without it.
+        const add = appendNote?.trim();
+        const whole = notes !== undefined && add ? (notes.trim() ? `${notes.trimEnd()}\n\n${add}` : add) : notes;
+        let out = await pc.update(p.id, { title, goals, state, notes: whole, links, folders, notion, ...(parent !== undefined ? { parent: newParent?.id ?? '' } : {}), by: mikeAsked ? 'mike' : 'agent' });
+        if (add && notes === undefined) out = await pc.appendNote(p.id, appendNote!);
         if (addLinks?.length || removeLinks?.length) {
           if (!pc.addLinks || !pc.removeLinks) throw new Error("This runner can't change project links yet.");
           if (removeLinks?.length) out = await pc.removeLinks(p.id, removeLinks);
@@ -2191,6 +2244,20 @@ function clip(text: string, max = 2000): string {
   return text.length > max ? `${text.slice(0, max)}… (${text.length - max} more characters)` : text;
 }
 
+// The app draws a picture at most this many pixels a side as it is (the
+// GPU's texture limit); a bigger one is shrunk to fit, so a full-page phone
+// shot 18,000 px tall loses detail (desktop/gpui/src/fit_picture.rs, 20 Nov).
+export const SHOT_MAX_SIDE = 16384;
+
+// A line for show_options' answer naming the shots over SHOT_MAX_SIDE.
+export function oversizeShotsNote(review: { options: { id: string; image: ImageRef; shots?: { image: ImageRef }[] }[] }): string {
+  const big = review.options.flatMap(option => (option.shots ?? [{ image: option.image }]).map((shot, i) => ({ option: option.id, i, image: shot.image })))
+    .filter(({ image }) => (image.width ?? 0) > SHOT_MAX_SIDE || (image.height ?? 0) > SHOT_MAX_SIDE);
+  if (!big.length) return '';
+  const named = big.map(({ option, i, image }) => `${option} shot ${i + 1} (${image.width} x ${image.height})`).join(', ');
+  return ` Over ${SHOT_MAX_SIDE} px a side, so shown shrunk with less detail: ${named}. For full detail, split each into shots no more than ${SHOT_MAX_SIDE} px a side and call show_options again.`;
+}
+
 // In the server's instructions, which every thread sees from its first
 // turn. Tool descriptions aren't enough: the CLI defers MCP tools, so an
 // agent sees only their names until it loads one, and an agent that made
@@ -2202,7 +2269,7 @@ function clip(text: string, max = 2000): string {
 // AGENTS.md, which those threads read, and other people's threads don't
 // get it (30 Oct).
 export const SHOWING_THE_USER =
-  'When you have design options, mockups or wireframes for the user to choose between, put them in front of them with show_options (a review window that steps through them one at a time, then has them pick one and leave notes), not as pins or a list in your reply; their answer comes back as a message. ' +
+  'When you have design options, mockups or wireframes for the user to choose between, put them in front of them with show_options (a review window that steps through them one at a time, then has them pick one and leave notes), not as pins or a list in your reply; their answer comes back as a message. It is for things seen (images, videos, page designs): options in words (names, plans, approaches) go in your reply. ' +
   "For a single file or link they should look at (a doc, a screenshot, a preview URL, a PR), use pin, with show: true to open it in Threadbear's side pane rather than running `open`. " +
   "To put one of Threadbear's own panels in front of them (this thread's Highlights, a patch panel such as the Convex dashboard, Usage), use show_panel.";
 

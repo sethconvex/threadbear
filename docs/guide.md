@@ -310,7 +310,13 @@ Needs you card's buttons, to see where it goes: a picture of the file, or
 the page's address. On a Mac a local PDF shows its first page and a video
 its first frame. A PDF over 16 MB or a file that can't be previewed keeps
 its file symbol. Click it to open it (the middle mouse button works
-too). If an agent already has that page
+too). A file the side pane can draw opens there: Markdown, text, a page, a
+picture, a PDF, data and logs (JSON, YAML, TOML, CSV, `.log`) and code
+(TypeScript, Python, Rust, shell scripts and the rest), data and code
+coloured. Anything else opens in its own app, and ⌘-click opens any file
+there. A path with lines after it, in a link or in a reply's code
+(`server.ts:12` or `server.ts:121-125`), opens with those lines tinted,
+marked beside their numbers and scrolled to. If an agent already has that page
 open in Chrome through [BrowserBear](https://github.com/mikecann/browserbear)
 (say, a sign-in page it wants you to use), the click brings the agent's tab
 into your Chrome window rather than opening a second one. A link to a file
@@ -392,9 +398,10 @@ Documents over 256 MB can be opened in their own app instead.
 Files, the folder on a thread's right-hand rail, opens the thread's own
 folder that way, without a link to it. Click it again to close it.
 
-A text file in the side pane opens for reading. The pencil in its bar
-switches to the raw text for editing, with line numbers down the side.
-What you type is saved a moment after you stop, and ⌘S saves it straight
+Code and plain text in the side pane open ready to type in, with line
+numbers down the side; the check mark in its bar puts the file away to
+read, and the pencil brings it back. Nothing is written until you type.
+Lines a link named lose their tint as soon as you do. What you type is saved a moment after you stop, and ⌘S saves it straight
 away. If the file changes on disk while you have unsaved edits (an agent
 rewrote it), nothing is written over: a bar asks whether to take the
 file's version or keep yours.
@@ -456,6 +463,19 @@ shown on the composer (the box you type in) and changed by clicking it.
   outright leaves a note in the thread saying why. It's for work on
   text you didn't write, like an error report or a web page. It catches a lot
   but it's no guarantee, and on a Codex thread it behaves like Ask before edits.
+  Before a card reaches you in an Auto thread (the safety check unsure, an edit
+  to a file Threadbear runs as code, a message to a thread with more access,
+  a project's brief), a reviewer looks at it first: Opus, with no tools,
+  shown the card in full and what the thread was asked to do. If it fits the
+  task and can't do real harm, it goes ahead and the thread says "Allowed by
+  the reviewer" with its reason. If the reviewer has doubts, or can't run (no
+  pool, a private folder, a card or brief too long to read whole), the card
+  comes to you after a note with its reason. It treats everything it reads
+  as data, and text trying to tell it what to answer is a reason to hand you
+  the card. Cards that hand out access lasting past the one action
+  (switching a thread to more access, starting a thread with more, a
+  schedule, moving a thread or changing its logins) always come to you, and
+  so do Codex threads' own tool cards.
 - **Plan first**: the agent looks around and writes a plan, but changes
   nothing yet. The plan shows as a card with Go ahead and Send back. Go
   ahead (or Return in an empty message box) lets it start, back in the mode
@@ -992,10 +1012,9 @@ you've folded, between launches and for every thread: fold Sub-agents once
 and it stays folded everywhere. A project's heading folds for that project.
 
 Click a file and it opens in the panel, with Back to return to the list
-(a text file there has Edit too). A link opens in your browser, unless you
-change Default in its right-click menu to open pages in the panel. An
-edited code file opens in its own app, and a Tandem project opens in
-Tandem, here and in a reply. Right-click any of them for more,
+(code and text open there ready to type in). A link opens in your browser,
+unless you change Default in its right-click menu to open pages in the
+panel. A Tandem project opens in Tandem, here and in a reply. Right-click any of them for more,
 such as Reveal in Finder, or Remove to take it off the list. You can drag
 files out of Highlights into other apps.
 
@@ -1334,6 +1353,21 @@ loads only when needed listed below. Claude is asked when you open it and
 when you click its refresh button. Once a thread has sat idle for half an
 hour its Claude has stopped, so it shows the last breakdown and how old
 it is until your next message.
+
+A Claude thread keeps its conversation in the provider's prompt cache for
+about an hour after its last model call. Wake a long thread after that
+(your message the next morning, a schedule, a report from a thread it
+started) and the whole conversation has to be read in again, which on a
+thread past 200k tokens costs about three times a warm turn. So a Claude
+thread with 200k tokens or more of context that has been idle for over an
+hour and five minutes compacts first: Claude Code summarises the
+conversation, asked to keep what was decided, what you asked for that
+isn't done, what's still running or waited on, the files, branches and
+threads involved, and how you said you want the work done. Then your
+message runs on the summary, in the same turn. It takes a minute or so
+before the turn starts, and a quiet line in the thread says it happened
+and why. A thread that's still warm, a shorter one, a slash command and
+Codex threads are left alone.
 
 To add another login, such as a second Claude subscription, give it a
 folder of its own under `accounts` in Threadbear's data folder, named

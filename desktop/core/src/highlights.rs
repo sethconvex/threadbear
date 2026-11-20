@@ -456,12 +456,21 @@ pub fn looks_like_text(sample: &[u8]) -> bool {
     (1..=3.min(sample.len())).any(|cut| std::str::from_utf8(&sample[..sample.len() - cut]).is_ok())
 }
 
-/// The kinds of file Mike reviews rather than edits: a transcript link to one
-/// of these opens in the pane, not in its app (⌘-click still does that).
-const REVIEW_EXTENSIONS: &[&str] = &["md", "html", "htm", "pdf", "png", "jpg", "jpeg", "gif", "webp", "svg", "mp4", "mov", "csv", "txt"];
+/// The kinds of file a transcript link opens in the pane, not in its app
+/// (⌘-click still does that): documents, pictures and films, plain text,
+/// data and logs (their app is often a big IDE: Xcode claims `.json`), and
+/// below, every kind of code the pane colours, as code an agent links to is
+/// there to be looked over, and the pane opens it ready to type in.
+const REVIEW_EXTENSIONS: &[&str] = &[
+    "md", "html", "htm", "pdf", "png", "jpg", "jpeg", "gif", "webp", "svg", "mp4", "mov", "txt", "text",
+    // data and logs
+    "json", "jsonc", "jsonl", "ndjson", "yaml", "yml", "toml", "csv", "tsv", "log",
+];
 
 pub fn previews_in_pane(path: &str) -> bool {
-    REVIEW_EXTENSIONS.contains(&extension(path).as_str())
+    let ext = extension(path);
+    // A plist can be binary, which the text view can't draw.
+    REVIEW_EXTENSIONS.contains(&ext.as_str()) || (code_language(path).is_some() && ext != "plist")
 }
 
 /// A picture the viewer may show: an image by its extension. Anything
@@ -1211,9 +1220,56 @@ pub struct PanelItem {
     pub section: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub trailing: Option<String>,
+    /// A switch at the end of the title's line; a press sends `panels.toggle`.
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub toggle: Option<PanelToggle>,
+}
+
+/// A list row's switch (`PanelItem.toggle`, docs/protocol.md "Row toggles").
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct PanelToggle {
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub id: String,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub on: bool,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub icon: Option<String>,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub title: Option<String>,
+}
+
+impl PanelToggle {
+    /// Its icon, "power" when the patch gave none.
+    pub fn symbol(&self) -> &str {
+        self.icon.as_deref().filter(|i| !i.is_empty()).unwrap_or("power")
+    }
+
+    /// Its tooltip: the patch's words and what a press does, or that one is
+    /// on its way while `pending`.
+    pub fn tip(&self, pending: bool) -> String {
+        let what = self.title.as_deref().filter(|t| !t.is_empty()).unwrap_or("Switch");
+        if pending {
+            return format!("{what}: switching {}…", if self.on { "on" } else { "off" });
+        }
+        format!("{what}: {}", if self.on { "on. Click to turn off." } else { "off. Click to turn on." })
+    }
 }
 
 impl PanelItem {
+    /// Its switch, when it has one with an id to send back.
+    pub fn switch(&self) -> Option<&PanelToggle> {
+        self.toggle.as_ref().filter(|t| !t.id.is_empty())
+    }
+
+    /// Every row's switch whose id is `id` set to `on`: what a press shows
+    /// at once, before the runner answers, and what a failure puts back.
+    pub fn set_switch(items: &mut [PanelItem], id: &str, on: bool) {
+        for t in items.iter_mut().filter_map(|i| i.toggle.as_mut()).filter(|t| t.id == id) {
+            t.on = on;
+        }
+    }
+
     pub fn tone_kind(&self) -> Option<&str> {
         self.tone.as_deref().filter(|t| matches!(*t, "attention" | "failed" | "warning" | "working" | "done"))
     }
@@ -1542,7 +1598,32 @@ mod tests {
         for path in ["/tmp/a.md", "/tmp/b.HTML", "/tmp/c.pdf", "/tmp/d.png", "/tmp/e.mov", "/tmp/f.csv", "/tmp/g.svg"] {
             assert!(previews_in_pane(path), "{path}");
         }
-        for path in ["/tmp/a.swift", "/tmp/b.ts", "/tmp/folder", "/tmp/c.zip"] {
+        // Data and logs, drawn by the pane's text view rather than left to
+        // whichever IDE claims them (Xcode takes `.json`).
+        for path in ["/tmp/put-1.json", "/tmp/a.JSONC", "/tmp/b.jsonl", "/tmp/c.ndjson", "/tmp/d.yaml", "/tmp/e.yml", "/tmp/f.toml", "/tmp/g.tsv", "/tmp/h.log", "/tmp/i.text"] {
+            assert!(previews_in_pane(path), "{path}");
+            assert_eq!(viewer_for_path(path), Viewer::Text, "{path}");
+        }
+        // And code, every kind the pane colours.
+        for (path, language) in [
+            ("/tmp/a.ts", "typescript"),
+            ("/tmp/b.TSX", "typescript"),
+            ("/tmp/c.mts", "typescript"),
+            ("/tmp/export.py", "python"),
+            ("/tmp/main.rs", "rust"),
+            ("/tmp/run.sh", "bash"),
+            ("/tmp/a.swift", "swift"),
+            ("/tmp/b.js", "javascript"),
+            ("/tmp/q.sql", "sql"),
+            ("/tmp/Makefile", "makefile"),
+            ("/tmp/Dockerfile", "dockerfile"),
+        ] {
+            assert!(previews_in_pane(path), "{path}");
+            assert_eq!(viewer_for_path(path), Viewer::Text, "{path}");
+            assert_eq!(code_language(path), Some(language), "{path}");
+        }
+        // Not a plist, which can be binary; not folders, archives or bundles.
+        for path in ["/tmp/Info.plist", "/tmp/folder", "/tmp/c.zip", "/tmp/d.xcodeproj", "/tmp/e.command"] {
             assert!(!previews_in_pane(path), "{path}");
         }
     }
@@ -1622,6 +1703,29 @@ mod tests {
         let item = |section: Option<&str>| PanelItem { title: "x".into(), section: section.map(str::to_owned), ..Default::default() };
         let items = [item(Some("This branch")), item(Some("This branch")), item(Some("Elsewhere")), item(None)];
         assert_eq!(PanelItem::headings(&items), [Some("This branch".to_owned()), None, Some("Elsewhere".to_owned()), None]);
+    }
+
+    #[test]
+    fn a_list_rows_switch_reads_and_flips() {
+        let v = json!({ "items": [
+            { "title": "#1", "toggle": { "id": "o/r#1", "on": true, "icon": "wand.and.stars", "title": "Auto-fix #1" } },
+            { "title": "#2", "toggle": { "id": "o/r#2", "on": false } },
+            { "title": "bad", "toggle": { "id": "", "on": "yes" } },
+            { "title": "odd", "toggle": "on" },
+        ] });
+        let mut items = PanelRender::decode(&v).items.expect("items");
+        assert_eq!(items.len(), 4, "a broken switch doesn't lose its row");
+        let first = items[0].switch().expect("a switch");
+        assert_eq!((first.symbol(), first.on), ("wand.and.stars", true));
+        assert_eq!(first.tip(false), "Auto-fix #1: on. Click to turn off.");
+        assert_eq!(first.tip(true), "Auto-fix #1: switching on…");
+        assert!(items[2].switch().is_none());
+        assert!(items[3].switch().is_none());
+        PanelItem::set_switch(&mut items, "o/r#2", true);
+        let second = items[1].switch().expect("a switch");
+        assert_eq!((second.symbol(), second.on), ("power", true));
+        assert_eq!(second.tip(false), "Switch: on. Click to turn off.");
+        assert!(items[0].switch().expect("a switch").on, "only the row whose id it is");
     }
 
     #[test]

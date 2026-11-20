@@ -430,8 +430,10 @@ pub(crate) fn picture_source(uri: &gpui_kit::SharedUri, local: bool) -> gpui_kit
     }
     #[cfg(not(windows))]
     {
-        let path = picture_path(uri.as_ref()).filter(|path| local && is_picture_file(path)).map(|path| picture_file(&path.to_string_lossy())).unwrap_or_default();
-        gpui_kit::ImageSource::Resource(gpui_kit::Resource::Path(std::sync::Arc::from(path.as_path())))
+        match picture_path(uri.as_ref()).filter(|path| local && is_picture_file(path)) {
+            Some(path) => file_picture(&path.to_string_lossy()),
+            None => gpui_kit::ImageSource::Resource(gpui_kit::Resource::Path(std::sync::Arc::from(std::path::Path::new("")))),
+        }
     }
 }
 
@@ -471,7 +473,15 @@ pub(crate) fn file_picture(path: &str) -> ImageSource {
     }
     #[cfg(not(windows))]
     {
-        picture_file(path).into()
+        let path = picture_file(path);
+        // Over the GPU's limit, gpui's own loader's picture would draw
+        // nothing: read and shrunk to fit instead (fit_picture.rs).
+        // Keyed by its size and time too, so a picture written again at the
+        // same path is read again.
+        let meta = threadbear_core::open_policy::local_metadata(&path).ok().filter(|_| !path.as_os_str().is_empty());
+        let Some(meta) = meta.filter(|meta| crate::fit_picture::file_size(&path, meta).is_some_and(crate::fit_picture::too_big)) else { return path.into() };
+        let key = (path, meta.len(), meta.modified().ok());
+        ImageSource::Custom(std::sync::Arc::new(move |window, cx| crate::fit_picture::use_fitted(&key, window, cx)))
     }
 }
 
@@ -487,8 +497,7 @@ struct PictureRetries {
 #[cfg(windows)]
 impl Global for PictureRetries {}
 
-#[cfg(windows)]
-fn checked_picture_bytes(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+pub(crate) fn checked_picture_bytes(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     let mut file = threadbear_core::open_policy::local_open(path)?;
     let meta = file.metadata()?;
@@ -517,6 +526,7 @@ impl Asset for LocalPicture {
         async move {
             let bytes = checked_picture_bytes(&path)?;
             let format = crate::viewer::format_of(&path.to_string_lossy(), &bytes).ok_or_else(|| std::io::Error::other("Not a picture"))?;
+            let (format, bytes) = crate::fit_picture::fit_bytes(format, bytes).ok_or_else(|| std::io::Error::other(crate::fit_picture::TOO_BIG))?;
             Image::from_bytes(format, bytes).to_image_data(renderer).map_err(Into::into)
         }
     }
@@ -680,16 +690,11 @@ fn spaced_path_ok(path: &str) -> bool {
     !last.contains(' ') || last.rsplit_once('.').is_some()
 }
 
-/// `Foo.swift:12` or `Foo.swift:12:4` names the file, and a line in it.
+/// `Foo.swift:12`, `Foo.swift:12:4` or `Foo.swift:12-18` names the file, and
+/// a line (or lines) in it: core's rule, so what reads as a path here is what
+/// a click finds.
 fn strip_line(text: &str) -> &str {
-    let mut path = text;
-    for _ in 0..2 {
-        match path.rsplit_once(':') {
-            Some((head, tail)) if !head.is_empty() && !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) => path = head,
-            _ => break,
-        }
-    }
-    path
+    threadbear_core::file_refs::strip_line(text)
 }
 
 /// A file and any `?query` or `#fragment` for its page, split at the first.
@@ -919,7 +924,6 @@ mod tests {
     fn source_path(url: &str, local: bool) -> String {
         match super::picture_source(&url.to_owned().into(), local) {
             gpui_kit::ImageSource::Resource(gpui_kit::Resource::Path(path)) => path.to_string_lossy().into_owned(),
-            #[cfg(windows)]
             gpui_kit::ImageSource::Custom(_) => super::picture_path(url).filter(|p| super::checked_picture_bytes(p).is_ok()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
             _ => panic!("a path"),
         }
@@ -984,7 +988,7 @@ mod tests {
 
     #[test]
     fn reads_paths_as_paths_and_commands_as_commands() {
-        for path in ["app/Sources/Foo.swift", "Foo.swift:12", "/tmp/a.txt:12:4", "~/.zshrc", "./check.sh", "runner/src/", "guide.md#links"] {
+        for path in ["app/Sources/Foo.swift", "Foo.swift:12", "/tmp/a.txt:12:4", "src/a.ts:121-125", "~/.zshrc", "./check.sh", "runner/src/", "guide.md#links"] {
             assert!(looks_like_path(path), "{path} should read as a path");
         }
         for not_path in ["npm test", "tb land", "example.com", "readme", "-rf", "a*b", "https://x.y/z", "open exports/a.mp4"] {
@@ -998,6 +1002,8 @@ mod tests {
     #[test]
     fn code_paths_become_links_outside_fences_and_links() {
         assert_eq!(prepare("see `src/a.rs` here", "t"), "see [`src/a.rs`](tbpath:?p=src/a.rs) here");
+        // With its lines, which the click takes to the pane.
+        assert_eq!(prepare("see `src/a.ts:121-125`", "t"), "see [`src/a.ts:121-125`](tbpath:?p=src/a.ts%3A121-125)");
         assert_eq!(prepare("`npm test` stays", "t"), "`npm test` stays");
         // Already a link's words, or in a code block: left as they are.
         assert_eq!(prepare("[`src/a.rs`](https://x.y)", "t"), "[`src/a.rs`](https://x.y)");
