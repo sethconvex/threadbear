@@ -621,6 +621,20 @@ File references are where to look.
   thread, add an email to a thread's next turn, start a thread (to act on
   an email, or the twice-daily list) and keeps `runner/mail-watch.json` in
   the data folder (the ids it has seen and the list's emails).
+- **Agent Archive, if you run it** (`runner/src/agent-archive.ts`, the
+  experiment archive, off unless you turn it on): every ten minutes it
+  writes `archive-sessions.json` in the data folder, saying which Claude
+  or Codex session is which thread (its title, project and folder), and
+  each Claude login's `projects` folder, for Agent Archive's own sync to
+  read. With Agent Archive installed it also
+  runs that sync's `status --json` for `tb status`. With `archive.repo`
+  in `runner.json` it checks that repo's main with `git ls-remote`, and
+  when main moves, builds the sync in `~/Library/Caches/Threadbear/agent-archive`
+  (`git clone`, `npm ci`, a build) and runs the archive's own
+  `install-runtime`, which replaces its runtime and restarts its service;
+  then copies the build to the machines in `archive.pushTo` over ssh and
+  installs it there. It remembers the last build in
+  `agent-archive-update.json`. It never reads the archive's credentials.
 - **Your changes to the old Mac app** (`runner/src/swift-changes.ts`): a
   couple of minutes after the runner starts, then hourly, after each
   release check and when the new desktop app connects, it reads your
@@ -786,6 +800,7 @@ File references are where to look.
 | Mike's push relay | Mike's | Only when a paired iPhone or Android phone gets a notification (an Android phone's goes on to Google's Firebase Cloud Messaging, from the relay). It's sent from your Convex deployment, not the Mac. The text is encrypted for the phone; the relay sees the device token and thread id (`convex/push.ts`, `docs/push-relay.md`). The first time, your deployment registers with it, giving its own address; the relay keeps that address and checks it by posting a one-time code back to your deployment's `/relay/verify` (`convex/http.ts`). |
 | A UnifiedPush server (ntfy.sh or whichever distributor the phone uses) | the distributor's | Only with the Android app's F-Droid build paired: each notification is posted from your Convex deployment, not the Mac, to the https address the phone's distributor gave it, encrypted so the server sees neither the text nor the thread (`convex/push.ts` `sendWebPush`, `docs/push-relay.md`, "UnifiedPush"). Private and local addresses are refused. |
 | A Connectors gateway | whoever runs it | Only if one is set in `runner.json` or `~/.claude.json`. Its `/health` every few minutes (and once more at the end of a turn where a call to one of its services failed, to see if it needs signing in), and for a project with a Notion page, a Notion read or two every 5 minutes for its task board (`runner/src/notion-tasks.ts`), signed with the header the `headersHelper` command in that `connectors` entry prints, which it runs for each read |
+| Agent Archive's repo, and the machines you list for it, over ssh | yours | Only with the archive experiment on and `archive.repo` set: `git ls-remote` and `git fetch` of that repo every ten minutes, `npm ci` from the npm registry when its main moves, and the built sync copied over ssh to each machine in `archive.pushTo`. The runner sends nothing to the archive itself: Agent Archive's own sync does, to the archive it was set up with. |
 | Sentry | Mike's | Nothing from your copy. Only a copy whose `origin` is Mike's own repo reports errors or uploads the app's debug symbols (`runner/src/sentry.ts`, `app/Sources/Threadbear/CrashReporting.swift`, `app/build-app.sh`). The installed GPUI app of Mike's repo, on the real data folder, sends its panics, crashes and freezes of 15 seconds or more, each as one POST to Sentry's endpoint with the function names and nothing typed or opened (`desktop/core/src/crash_report.rs`, `desktop/gpui/src/crash_reporting.rs`); it uploads no symbols. The App Store iPhone app sends anonymous crash reports. |
 
 An HTML file opened in the side pane (a mockup or report an agent made,
