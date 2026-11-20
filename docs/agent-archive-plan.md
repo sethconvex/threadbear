@@ -170,9 +170,11 @@ for people running Agent Archive.
 - The services already installed on the M5 and Bruce are kept as they are,
   with their tokens and checkpoints: nothing is re-sent and nothing moves.
 - Mike's runner.json on the M5: `"archive": { "repo":
-  "git@github.com:mikecann/agent-archive.git", "pushTo": [{ "host":
+  "https://github.com/mikecann/agent-archive.git", "pushTo": [{ "host":
   "cloud", "node": "<its node>" }] }`, and the experiment on there, on
-  Bruce and on cloud.
+  Bruce and on cloud. The repo is the https address, not ssh: the runner's
+  LaunchAgent has no ssh agent, so `git@github.com:` is refused there,
+  while https goes through git's own credential helper (`gh`).
 
 ### 2. The archive knows Threadbear's threads
 
@@ -187,8 +189,9 @@ each other.
 - The archive's sync reads that file each poll and sends what changed
   through a new RPC operation, `annotateSessions`, with its own token. The
   host keeps them in a table of their own beside the imported threads (an
-  annotation never edits the faithful record). Built in agent-archive's
-  `threadbear-sessions` branch.
+  annotation never edits the faithful record). Merged in agent-archive
+  #93 on 20 Nov, with `status --json` and the sync reading every login's
+  folders from the file (`claudeRoots`, `codexRoots`).
 - The archive's tools and reader say "Threadbear thread: <title>" with a
   `threadbear://thread/<id>` link, and search can filter by project.
 - Threadbear can then use the archive: "Threads already on it" (the
