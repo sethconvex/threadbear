@@ -119,6 +119,7 @@ pasted (`Desktop only for now.` for all three) is left out of this table.
 | The reply it wants back | `ask.reply` | Yes | Yes | Yes |
 | Why it asks | `ask.why` | Yes | Yes | Yes |
 | Links to go and do it | `ask.links` | Yes | Yes | Yes |
+| Answers already built, marked Ready | `ask.optionBuilt` | Yes | No: The Android app has no Ready mark yet. | Yes |
 | A ticked ask | `ask.ticked` | Yes | Yes | No: Not drawn yet. |
 | Where to do it | `ask.where` | No: The runner leaves where out of what the backend sends, as the ask's paragraph already says it. | No: The runner leaves where out of what the backend sends, as the ask's paragraph already says it. | No: The runner leaves where out of what the backend sends, as the ask's paragraph already says it. |
 

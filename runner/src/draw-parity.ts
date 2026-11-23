@@ -80,6 +80,7 @@ export const DRAWN: Record<string, DrawRow> = {
   'ask.action': { what: 'The ask itself', ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'paragraph', android: 'paragraph' } },
   'ask.options': { what: 'Answers to pick from', ios: 'yes', android: 'yes', web: 'yes', sign: { android: 'choices' } },
   'ask.optionNotes': { what: 'What each answer does', ios: 'yes', android: 'yes', web: 'yes' },
+  'ask.optionBuilt': { what: 'Answers already built, marked Ready', ios: 'yes', android: { no: 'The Android app has no Ready mark yet.' }, web: 'yes' },
   'ask.suggested': { what: 'The suggested answer', ios: 'yes', android: 'yes', web: 'yes', sign: { android: 'suggestedIndex' } },
   'ask.where': { what: 'Where to do it', ios: { no: 'The runner leaves where out of what the backend sends, as the ask\'s paragraph already says it.' }, android: { no: 'The runner leaves where out of what the backend sends, as the ask\'s paragraph already says it.' }, web: { no: 'The runner leaves where out of what the backend sends, as the ask\'s paragraph already says it.' } },
   'ask.reply': { what: 'The reply it wants back', ios: 'yes', android: 'yes', web: 'yes' },
