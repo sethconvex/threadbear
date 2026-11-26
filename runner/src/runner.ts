@@ -130,6 +130,7 @@ import { editingPart, type EditingPart } from './runner/editing.ts';
 import { patchesPart, type PatchesPart } from './runner/patches.ts';
 import { withThreadId } from './patches.ts';
 import { highlightsPart, type HighlightsPart } from './runner/highlights.ts';
+import type { LinkTitleLookup } from './link-titles.ts';
 import { titlesPart, type TitlesPart } from './runner/titles.ts';
 import { commandsPart, type CommandsPart } from './runner/commands.ts';
 import { contextUsagePart, type ContextUsageAnswer, type ContextUsagePart } from './runner/context-usage.ts';
@@ -655,6 +656,9 @@ export type RunnerDeps = {
   // The runner's own small-model calls (models/index.ts), for titles.
   // Absent in most tests, which then keep the first-line title.
   models?: Pick<Models, 'generate'>;
+  // Looks up the real title of a link or PR in Highlights (link-titles.ts).
+  // Absent in tests, which then keep the title made from the address.
+  linkTitles?: LinkTitleLookup;
   // Projects (projects.ts): their folders' patches, the brief a session
   // starts with, and the summary's `projects`. Started by start().
   projects?: Projects;
@@ -792,6 +796,7 @@ export class Runner {
   // Where answers to ask_secret go, and the key the phone seals them to.
   secrets: SecretStore;
   models?: Pick<Models, 'generate'>;
+  linkTitles?: LinkTitleLookup;
   projects?: Projects;
   standingInstructions?: () => string;
   activity = new Set<(a: ThreadActivity) => void>();
@@ -914,6 +919,7 @@ export class Runner {
     );
     this.secrets = new SecretStore(paths.secrets(deps.config.home), () => this.clock.now());
     this.models = deps.models;
+    this.linkTitles = deps.linkTitles;
     this.projects = deps.projects;
     this.standingInstructions = deps.standingInstructions;
     this.appRestartAsked = deps.appRestartAsked;

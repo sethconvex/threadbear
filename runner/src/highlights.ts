@@ -30,6 +30,9 @@ export type Highlight = {
   sha?: string;
   branch?: string;
   pushed?: true;
+  // The runner has asked for this link's real title (link-titles.ts), found
+  // or not, so it isn't asked again.
+  titleLooked?: true;
   seq: number;
   lastSeq: number;
   at: string;
@@ -255,6 +258,13 @@ export function linkItem(url: string): Pick<Highlight, 'id' | 'kind' | 'title' |
 }
 
 const TRAILING_MARKS = `).,;:!?'"*_~`;
+
+// Whether a link or PR still has the title linkItem gave it from its address,
+// so link-titles.ts may look up a real one: a markdown link's text or a pin's
+// title is kept.
+export function hasAddressTitle(h: Highlight): boolean {
+  return (h.kind === 'pr' || h.kind === 'link') && Boolean(h.url) && h.title === linkItem(h.url!).title;
+}
 
 // "github.com/mikecann/poddle/pull/19" without the scheme, cut down.
 function linkTitle(url: string): string {

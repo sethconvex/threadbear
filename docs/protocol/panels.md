@@ -14,8 +14,11 @@ type HighlightKind = "file" | "link" | "pr" | "commit"
 type Highlight = {
   id: string            // "<kind>:<path, url or sha>"
   kind: HighlightKind
-  title: string         // the file's name, a link's text (else host and
-                        // path), "owner/repo#12", a commit's first line
+  title: string         // the file's name, a link's text, a commit's first
+                        // line. A link with no text, or a PR, starts as its
+                        // host and path or "owner/repo#12"; the runner then
+                        // looks up the page's or PR's title (link-titles.ts)
+                        // and puts it here when it finds one
   url?: string          // link, pr
   path?: string         // file: absolute
   how: "pinned" | "written" | "opened" | "mentioned" | "created" | "committed"

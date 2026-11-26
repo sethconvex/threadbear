@@ -3,6 +3,7 @@
 // THREADBEAR_PORT pointing at temp places.
 // First, so every process the runner starts on Windows has no console window.
 import './win32-hide.ts';
+import { linkTitles } from './link-titles.ts';
 import { onYearToken } from './year-token.ts';
 import { YearTokenMaker } from './year-token-maker.ts';
 import { realCopy } from './real-copy.ts';
@@ -515,6 +516,7 @@ async function main(): Promise<void> {
     clock: realClock,
     log,
     models,
+    linkTitles: linkTitles(),
     // A box's clone is its own checkout too: its repo's worktree setup runs as a new thread's would.
     // The slow looks at folders on worker threads, not the main one (trust-off-thread.ts).
     patchTrust: new PatchTrust({ file: path.join(cfg.home, 'patch-trust.json'), always: [ownCheckout(), ...(box && !box.broken ? [box.checkout] : [])], offThread: trustWorker }),

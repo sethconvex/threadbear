@@ -7,11 +7,15 @@ import type { RunnerPart } from './part.ts';
 import type { PanelPlace, PanelRequest, ThreadSummary } from '../protocol.ts';
 import { ErrorCode, RpcError } from '../protocol.ts';
 import { cutOut } from '../store.ts';
-import { emptyHighlights, MAX_URL, observe as observeHighlights, pinItem, remove as removeHighlight, unpin as unpinHighlight, upsert as upsertHighlight, view as highlightsView, absolute, type ThreadHighlights } from '../highlights.ts';
+import { emptyHighlights, MAX_URL, observe as observeHighlights, pinItem, remove as removeHighlight, unpin as unpinHighlight, upsert as upsertHighlight, view as highlightsView, absolute, hasAddressTitle, type ThreadHighlights } from '../highlights.ts';
 import { PANEL_ACK_WAIT_MS, PANEL_PLACES, resolvePanel } from '../panel-requests.ts';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import type { ThreadState } from '../runner.ts';
+
+// How many link titles one highlights() call starts looking up; the rest
+// wait for the next call (each change makes clients ask again).
+const LINK_TITLES_AT_ONCE = 10;
 
 export const highlightsPart = {
   // What the thread has made, shared and pinned (docs/protocol/panels.md,
@@ -19,7 +23,34 @@ export const highlightsPart = {
   highlights(this: Runner, threadId: string): ThreadHighlights {
     const st = this.mustGet(threadId);
     this.catchUpHighlights(st);
+    this.lookUpLinkTitles(st);
     return highlightsView(st.rec.highlights!, st.rec.brief);
+  },
+
+  // Starts looking up real titles for links and PRs still named by their
+  // address (link-titles.ts). Each is marked titleLooked before the lookup
+  // starts, so a second highlights() call doesn't ask again; a title that
+  // comes back replaces the address one and highlightsChanged tells clients
+  // to fetch the list again.
+  lookUpLinkTitles(this: Runner, st: ThreadState): void {
+    const lookup = this.linkTitles;
+    if (!lookup) return;
+    const todo = st.rec.highlights!.items.filter((h) => !h.titleLooked && hasAddressTitle(h)).slice(0, LINK_TITLES_AT_ONCE);
+    if (!todo.length) return;
+    for (const h of todo) h.titleLooked = true;
+    this.markDirty(st);
+    for (const h of todo) {
+      const { id, kind, url } = h;
+      lookup({ kind: kind as 'pr' | 'link', url: url! })
+        .then((title) => {
+          if (!title || this.threads.get(st.rec.id) !== st) return;
+          const item = st.rec.highlights?.items.find((x) => x.id === id);
+          if (!item || !hasAddressTitle(item)) return;
+          item.title = title;
+          this.highlightsChanged(st);
+        })
+        .catch(() => {});
+    }
   },
 
   removeHighlight(this: Runner, threadId: string, highlightId: string): { thread: ThreadSummary } {
