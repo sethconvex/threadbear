@@ -477,7 +477,7 @@ async function main(): Promise<void> {
     askers: Object.fromEntries(ACP_PROVIDERS.filter((p) => PROVIDER_INFO[p].smallJobs).map((p) => [p, acpAsker({ agent: ACP_AGENTS[p], binary: acpBinary(p), registry, log, dataDir: cfg.home })])),
     poolHost: { pool: (id) => runner.smallModelPool(id), ranDry: (id) => runner.noteRanDry(id) },
   });
-  const projects = new Projects({ home: cfg.home, clock: realClock, log });
+  const projects = new Projects({ home: cfg.home, clock: realClock, log, linkTitles: linkTitles() });
   // Presence as the Convex mirror last checked it, for the line a phone
   // message gets (Runner.forAgent). Only phone messages read it, and they
   // only come through that mirror.

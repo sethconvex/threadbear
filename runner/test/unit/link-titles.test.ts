@@ -1,7 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fetchable, linkTitles, titleIn } from '../../src/link-titles.ts';
-import { makeHarness, tick } from '../helpers/fakes.ts';
+import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
+import { FakeClock } from '../../src/clock.ts';
+import { nullLogger } from '../../src/log.ts';
+import { placeholderLinkTitle, Projects } from '../../src/projects.ts';
 
 test('a page title comes from og:title first, then <title>, with entities decoded', () => {
   assert.equal(titleIn('<head><title>Fix retries · Pull Request #3 · GitHub</title><meta property="og:title" content="Fix retries &amp; backoff"></head>'), 'Fix retries & backoff');
@@ -58,4 +61,36 @@ test('the runner gives address-named links their real title once, and keeps a ma
   assert.equal(titles['link:https://example.com/broken'], 'example.com/broken', 'no title found: the address stays');
   assert.notEqual(h.runner.get(thread.id).highlightsAt, before, 'clients are told to fetch again');
   assert.deepEqual(asked.sort(), ['https://example.com/broken', 'https://github.com/convex/workflow/pull/353'], 'each asked once');
+});
+
+test('a project link titled only by its PR number or host gets the real title; a chosen one is kept', async () => {
+  const home = tmpDir();
+  const asked: string[] = [];
+  const projects = new Projects({
+    home,
+    clock: new FakeClock(),
+    log: nullLogger,
+    linkTitles: async ({ kind, url }) => {
+      asked.push(url);
+      return kind === 'pr' ? 'Live patching for the GPUI app' : 'Example Docs';
+    },
+  });
+  const h = makeHarness(home, {}, { projects });
+  projects.start(h.runner);
+  assert.ok(placeholderLinkTitle({ title: 'PR #84', url: 'https://github.com/mikecann/threadbear/pull/84' }));
+  assert.ok(placeholderLinkTitle({ title: 'mikecann/threadbear#84', url: 'https://github.com/mikecann/threadbear/pull/84' }));
+  assert.ok(!placeholderLinkTitle({ title: 'Live patching PR', url: 'https://github.com/mikecann/threadbear/pull/84' }));
+  const p = projects.create({
+    title: 'Live patching',
+    by: 'mike',
+    links: [
+      { title: 'PR #84', url: 'https://github.com/mikecann/threadbear/pull/84' },
+      { url: 'https://example.com/docs' },
+      { title: 'Dashboard', url: 'https://dash.example.com/' },
+    ],
+  });
+  await tick();
+  const links = projects.get(p.id).project.links;
+  assert.deepEqual(links.map((l) => l.title), ['Live patching for the GPUI app', 'Example Docs', 'Dashboard']);
+  assert.deepEqual(asked.sort(), ['https://example.com/docs', 'https://github.com/mikecann/threadbear/pull/84']);
 });
