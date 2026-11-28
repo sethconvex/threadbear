@@ -4,15 +4,17 @@ import path from 'node:path';
 import { extraUpdatesFrom, type ExtraUpdate } from './updates/extra.ts';
 import crypto from 'node:crypto';
 import { atomicWriteFileSync } from './fsutil.ts';
+import { parseClaudeLogins, type ClaudeLogin } from './claude-logins.ts';
 import { RELEASE } from './release.ts';
 import { gatewayBase, gatewayUrlFrom } from './connectors.ts';
 import type { MailWatchSettings } from './mail-watch.ts';
 import type { ArchiveSettings } from './agent-archive.ts';
-import { credentialUrlProblem } from './secure-url.ts';
+import { credentialUrlProblem, websiteUrl } from './secure-url.ts';
 import { reviewerLists, type LabReviewer } from './lab-reviewers.ts';
 import { findGatewayClient } from './notion-tasks.ts';
 import { onPath } from './adapters/acp/agents.ts';
 import { dataDirFor, exeName, logFileFor } from './platform.ts';
+import { PROVIDER_INFO } from './providers.ts';
 import { CLI_POLICIES, isEffortLevel, isProvider, type CliPolicy, type EffortLevel, type PermissionMode, type Provider } from './protocol.ts';
 
 // <package version>+<release id>, or +source when run from a checkout.
@@ -122,6 +124,9 @@ export type Config = {
   // the only way to drop it once its plan has lapsed, rather than have its
   // Usage row (and its sign-in warning dot) sit there for good.
   hiddenLogins?: string[];
+  // Claude config folders runner.json lists as logins of their own
+  // (claudeLogins experiment, claude-logins.ts), each dir as written.
+  claudeLogins?: ClaudeLogin[];
   poolFolders?: Record<string, string[]>;
   // The folders runner.json's `sandbox` named, from the sandboxed-threads
   // experiment Threadbear no longer has (taken out 16 Nov 2026). A thread
@@ -139,7 +144,7 @@ export type Config = {
   // A turn's reply in the Mac app: end_turn's bullets, or (false) the
   // agent's own message, with the bullets only for previews.
   bulletReplies: boolean;
-  // One reply (docs/protocol.md, "One reply"): end_turn carries the card
+  // One reply (docs/protocol/needs-you.md, "One reply"): end_turn carries the card
   // and a headline, and the agent's message straight after it is the
   // turn's reply. Off by default while Mike tries it (1 Nov 2026).
   oneReply: boolean;
@@ -167,17 +172,18 @@ export type Config = {
   keepAwake: boolean;
   // Mike's runner tags a signed release of main once a day for everyone
   // else's copy (src/upstream.ts): runner.json `releases`.
-  releases?: { publish: boolean; signingKey?: string; signingProvider?: string };
-  // The runner's own model calls (src/models/): the pool whose Claude
-  // logins answer them (null: none, so no small jobs) and folders whose
-  // threads are never sent.
-  models: { pool: string | null; privateFolders: string[] };
+  releases?: { publish: boolean; signingKey?: string; signingProvider?: string; delegate?: boolean };
+  // The runner's own model calls (src/models/): the pool whose logins answer
+  // them (null: none, so no small jobs), optional custom provider order inside
+  // that pool (unset: Claude, then Codex, then the rest in pool order), and
+  // folders whose threads are never sent.
+  models: { pool: string | null; privateFolders: string[]; providers?: Provider[] };
   // The Convex mirror (src/sync.ts): the project's URL, whether it's on,
   // the name the phone shows for this runner and its id (made once).
   // THREADBEAR_SYNC=off turns it off for tests and dev runners.
   // urlRefused: why the configured url isn't used (plain http off this
   // Mac, secure-url.ts), so sync is off and tb status says why.
-  sync: { enabled: boolean; url?: string; urlRefused?: string; site?: string; name?: string; runnerId?: string; icon?: string; pastedPictures?: boolean; full?: boolean; usageWarning?: boolean };
+  sync: { enabled: boolean; url?: string; urlRefused?: string; site?: string; siteRefused?: string; name?: string; runnerId?: string; icon?: string; pastedPictures?: boolean; full?: boolean; usageWarning?: boolean };
   // The silent on-device secret check (src/secret-check.ts): off unless asked.
   secretCheck?: boolean;
   // Mike's Connectors gateway's base URL (connectors.ts), for the app's
@@ -221,6 +227,7 @@ export type RunnerJson = {
   cliUpdates?: Partial<CliUpdatesConfig>;
   accountNotes?: Record<string, string>;
   hiddenLogins?: string[];
+  claudeLogins?: unknown;
   poolFolders?: Record<string, string[]>;
   sandbox?: unknown;
   pools?: unknown[];
@@ -261,8 +268,8 @@ export type RunnerJson = {
   // bringIn: how often a fork's runner starts a thread to bring in Mike's
   // releases (bring-in.ts): every so many days, 'important' or 'off'.
   // checkup: false stops that thread offering Mike a check-up (checkup.ts).
-  releases?: { publish?: boolean; signingKey?: string; signingProvider?: string; bringIn?: number | 'important' | 'off'; checkup?: boolean };
-  models?: { pool?: string | null; privateFolders?: string[] };
+  releases?: { publish?: boolean; signingKey?: string; signingProvider?: string; delegate?: boolean; bringIn?: number | 'important' | 'off'; checkup?: boolean };
+  models?: { pool?: string | null; privateFolders?: string[]; providers?: unknown };
   // icon: an SF Symbol for this runner in lists (machine.ts works one out).
   // An rpcUrl left from the direct link between Macs (gone 13 Nov 2026) is ignored.
   // full: true sends tool output to your Convex deployment as well, scrubbed first
@@ -509,7 +516,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: { readOnl
     // On for everyone since 10 Nov 2026, after a few days as an experiment
     // on Mike's Mac; Settings turns it off for anyone who'd rather.
     keepAwake: json.keepAwake !== false,
-    ...(json.releases?.publish === true ? { releases: { publish: true, ...(typeof json.releases.signingKey === 'string' ? { signingKey: expand(json.releases.signingKey) } : {}), ...(typeof json.releases.signingProvider === 'string' ? { signingProvider: expand(json.releases.signingProvider) } : {}) } } : {}),
+    ...(json.releases?.publish === true ? { releases: { publish: true, ...(typeof json.releases.signingKey === 'string' ? { signingKey: expand(json.releases.signingKey) } : {}), ...(typeof json.releases.signingProvider === 'string' ? { signingProvider: expand(json.releases.signingProvider) } : {}), ...(json.releases.delegate === true ? { delegate: true } : {}) } } : {}),
     models: modelSettingsFrom(json),
     ...(codexPath ? { codexPath: expand(codexPath) } : {}),
     ...(nonEmpty(json.cursorPath) ? { cursorPath: expand(nonEmpty(json.cursorPath)!) } : {}),
@@ -527,6 +534,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: { readOnl
     ...((h) => (h.length ? { hiddenLogins: h } : {}))(
       Array.isArray(json.hiddenLogins) ? json.hiddenLogins.filter((x): x is string => typeof x === 'string' && x !== '') : [],
     ),
+    // Read only with the claudeLogins experiment on (it starts off), so with
+    // it off the key does nothing at all; discovery checks it again each scan.
+    ...((c) => {
+      if (!opts.readOnly) for (const e of c.errors) console.warn('runner.json claudeLogins: ' + e);
+      return c.logins.length ? { claudeLogins: c.logins } : {};
+    })(json.experiments?.claudeLogins === true ? parseClaudeLogins(json.claudeLogins, userHome) : { logins: [], errors: [] }),
     poolFolders: folderMap(json.poolFolders) ?? { ...DEFAULT_POOL_FOLDERS },
     ...((f) => (f.length ? { retiredSandboxFolders: f } : {}))(retiredSandboxFolders(json.sandbox, expand)),
     ...(Array.isArray(json.pools) && json.pools.length ? { pools: json.pools } : {}),
@@ -567,8 +580,12 @@ function syncConfig(raw: RunnerJson['sync'], env: NodeJS.ProcessEnv): Config['sy
   // Where the website is, for a self-hosted backend, which serves it on a
   // port of its own (docs/self-hosting.md). A cloud deployment leaves it
   // out: its site is the .convex.site twin of url.
-  const site = nonEmpty(raw?.site);
-  if (site) out.site = site;
+  try {
+    const site = websiteUrl(raw?.site);
+    if (site) out.site = site;
+  } catch (e) {
+    out.siteRefused = (e as Error).message;
+  }
   const name = nonEmpty(raw?.name);
   if (name) out.name = name;
   const runnerId = nonEmpty(raw?.runnerId);
@@ -632,13 +649,38 @@ function cliUpdatesConfig(raw: Partial<CliUpdatesConfig> | undefined, envValue: 
 
 export const DEFAULT_SMALL_MODEL_POOL = 'claude';
 
+// Small-job providers in Mike's chosen order (runner.json `models.providers`).
+// Lenient on disk: unknown or non-smallJobs entries are skipped, duplicates
+// count once. Undefined for absent or null (default order); an explicit empty
+// array is preserved.
+export function parseSmallJobProviders(raw: unknown): Provider[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: Provider[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string' && isProvider(item) && PROVIDER_INFO[item].smallJobs && !out.includes(item)) {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+export function smallJobProviderProblem(raw: unknown): string | undefined {
+  const allowed = (Object.keys(PROVIDER_INFO) as Provider[]).filter((p) => PROVIDER_INFO[p].smallJobs);
+  if (typeof raw !== 'string' || !isProvider(raw) || !PROVIDER_INFO[raw].smallJobs) {
+    return `models.providers entries must be one of ${allowed.join(', ')}`;
+  }
+  return undefined;
+}
+
 export function modelSettingsFrom(json: RunnerJson): Config['models'] {
   const folders = json.models?.privateFolders;
   const pool = json.models?.pool;
+  const providers = parseSmallJobProviders(json.models?.providers);
   return {
     // Absent or not a string: the Claude pool. null is Mike saying none.
     pool: pool === null ? null : typeof pool === 'string' && pool.trim() ? pool.trim() : DEFAULT_SMALL_MODEL_POOL,
     privateFolders: Array.isArray(folders) ? folders.filter((f): f is string => typeof f === 'string' && f.trim() !== '') : [],
+    ...(providers !== undefined ? { providers } : {}),
   };
 }
 

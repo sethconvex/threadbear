@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { MAX_CARDS, MAX_HELD, MAX_RELAY_SEQ, PICTURE_WAIT_MS, Relay, SCALE, isRelaySeq, mergeTail, relayEvents, type RelayRow, type RelayThreadRow } from '../../src/relay.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
-import type { RemoteThreads } from '../../src/thread-index.ts';
+import type { RemoteThread, RemoteThreads } from '../../src/thread-index.ts';
 import { patiently } from '../helpers/patience.ts';
 
 const T = 'thread-on-mac-mini';
@@ -69,6 +69,11 @@ test("the open card is the last turn's end, and an approval sits at its own seq"
   const noted = relayEvents(T, rows, { ...asksRow, asks: [{ action: 'Pick one', options: ['A', 'B'], optionNotes: ['Does A', 'Does B'] }] }, [], false, 'mac-mini');
   const notedEnd = noted.filter((e) => e.type === 'turn.completed').at(-1) as { asks?: unknown };
   assert.deepEqual(notedEnd.asks, [{ action: 'Pick one', options: ['A', 'B'], optionNotes: ['Does A', 'Does B'] }]);
+  const pickOne = relayEvents(T, rows, { runnerId: 'mac-mini', status: 'idle', needs: 'nothing', next: ['Try A', 'Try B'], nextPick: 'one', nextSuggested: 0 }, [], false, 'mac-mini');
+  const pickOneEnd = pickOne.filter((e) => e.type === 'turn.completed').at(-1) as { next?: string[]; nextPick?: string; nextSuggested?: number };
+  assert.deepEqual(pickOneEnd.next, ['Try A', 'Try B']);
+  assert.equal(pickOneEnd.nextPick, 'one');
+  assert.equal(pickOneEnd.nextSuggested, 0);
   const ap = ev.find((e) => e.type === 'approval.requested')!;
   assert.equal(ap.seq, 13 * SCALE + 1);
   assert.equal(ap.turnId, 'bbbb2222');
@@ -84,7 +89,7 @@ test('a tail past what is held asks for the gap; one that overlaps just merges',
 });
 
 type Call = { kind: string; fn: string; args: Record<string, unknown> };
-type HarnessOpts = { paged?: boolean; online?: boolean; row?: () => RelayThreadRow & { share?: unknown }; apiVersion?: number; queueFails?: boolean; uploadMs?: number; rows?: RelayRow[]; readMessages?: (args: Record<string, unknown>) => unknown; pictures?: (args: Record<string, unknown>) => unknown };
+type HarnessOpts = { usagePools?: unknown[]; paged?: boolean; online?: boolean; row?: () => RelayThreadRow & { share?: unknown }; apiVersion?: number; queueFails?: boolean; uploadMs?: number; rows?: RelayRow[]; readMessages?: (args: Record<string, unknown>) => unknown; pictures?: (args: Record<string, unknown>) => unknown };
 function harness(opts: HarnessOpts = {}) {
   const calls: Call[] = [];
   const subs = new Map<string, { args: Record<string, unknown>; onUpdate: (v: unknown) => void; closed: boolean }[]>();
@@ -99,6 +104,7 @@ function harness(opts: HarnessOpts = {}) {
   let uploadN = 0;
   // What was uploaded to Convex, as [upload URL, bytes, type].
   const uploads: [string, string, string][] = [];
+  const moving = new Map<string, RemoteThread['moving']>();
   const relay = new Relay({
     source: () => ({
       key: 'owner',
@@ -133,6 +139,7 @@ function harness(opts: HarnessOpts = {}) {
           return `cmd${++commandN}`;
         }
         if (fn === 'relay:pictureUploadUrl') return `https://upload.example/${++uploadN}`;
+        if (fn === 'relay:remotePools') return opts.usagePools ?? null;
         if (fn === 'relay:remoteAccounts') return [{ runnerId: 'mac-mini', id: 'claude-main', provider: 'claude', title: 'Claude' }];
         return null;
       },
@@ -147,6 +154,7 @@ function harness(opts: HarnessOpts = {}) {
       },
     }),
     remote: () => remote,
+    movingOf: (id) => moving.get(id),
     // This runner's inbox: what the app's media.import made.
     readPicture: (file) => (file.startsWith('/inbox/') ? { bytes: Buffer.from(`bytes of ${file}`), mediaType: 'image/png' } : { skip: "it isn't in this runner's inbox" }),
     subscribed: (id) => subscribed.has(id),
@@ -154,7 +162,7 @@ function harness(opts: HarnessOpts = {}) {
     clock,
     log: nullLogger,
   });
-  return { relay, calls, subs, published, subscribed, clock, remote, uploads };
+  return { relay, calls, subs, published, subscribed, clock, remote, uploads, moving };
 }
 
 test('it answers only for threads other runners have, and pages in relay seqs', async () => {
@@ -413,11 +421,12 @@ test('sends, stops and changes go to the thread runner; settings that only work 
   h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'taken' });
   assert.deepEqual(await send, { turnId: '' });
   assert.deepEqual(h.calls.at(-1)!.args.args, { text: 'hi', answers: [{ action: 'a', answer: 'b' }] });
-  const stop = h.relay.call(T, 'threads.interrupt', { threadId: T });
+  const stop = h.relay.call(T, 'threads.interrupt', { threadId: T, byAgent: true });
   await new Promise((r) => setImmediate(r));
   h.subs.get('relay:commandState')![1]!.onUpdate({ state: 'done' });
   await stop;
   assert.equal(h.calls.at(-1)!.args.kind, 'interrupt');
+  assert.deepEqual(h.calls.at(-1)!.args.args, { by: 'agent' });
   await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, cwd: '/elsewhere' }), /isn't possible through Convex yet/);
 });
 
@@ -428,15 +437,17 @@ test("a login or model change goes to the thread's runner as one update, once th
   await assert.rejects(old.relay.call(T, 'threads.update', { threadId: T, accountId: 'claude-2' }), /once your Convex backend is updated/);
   assert.ok(!old.calls.some((c) => c.fn === 'relay:queueCommand'), 'nothing queued for a backend that would refuse it');
   const h = harness({ apiVersion: 77 });
+  h.remote.threads[0]!.poolId = 'personal';
   const moved = h.relay.call(T, 'threads.update', { threadId: T, accountId: 'claude-2', model: 'opus', carryOn: true });
   await new Promise((r) => setImmediate(r));
   // That runner put its own default in place of a model its login can't run.
   h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done', result: { accountId: 'claude-2', model: 'claude-sonnet-5-5' } });
-  const { thread } = (await moved) as { thread: { accountId: string; model?: string } };
+  const { thread } = (await moved) as { thread: { accountId: string; model?: string; poolId?: string } };
   const queued = h.calls.find((c) => c.fn === 'relay:queueCommand')!;
   assert.equal(queued.args.kind, 'update');
   assert.deepEqual(queued.args.args, { accountId: 'claude-2', model: 'opus', carryOn: true });
   assert.equal(thread.accountId, 'claude-2', 'the reply has the new login at once');
+  assert.equal(thread.poolId, undefined, 'a login pick pins it before its sidebar row catches up');
   assert.equal(thread.model, 'claude-sonnet-5-5', 'and the model that runner applied, not the one asked for');
   // An agent's goes as one, so that runner keeps a sandboxed thread in.
   const agent = h.relay.call(T, 'threads.update', { threadId: T, model: 'haiku', byAgent: true });
@@ -444,10 +455,128 @@ test("a login or model change goes to the thread's runner as one update, once th
   h.subs.get('relay:commandState')![1]!.onUpdate({ state: 'done' });
   await agent;
   assert.deepEqual(h.calls.filter((c) => c.fn === 'relay:queueCommand').at(-1)!.args.args, { model: 'haiku', by: 'agent' });
-  // No row carries effort, so this Mac couldn't show what it became.
-  await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, effort: 'high' }), /isn't possible through Convex yet/);
+  // Effort waits for API 112 (tested below); folder, pool and mode stay refused.
+  await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, effort: 'high' }), /once your Convex backend is updated/);
+  await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, poolId: 'main' }), /isn't possible through Convex yet/);
   await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, accountId: 'claude-2', title: 'x' }), /on its own/);
   await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, model: 'opus', carryOn: true }), /carryOn goes with accountId/);
+});
+
+test('effort changes go to another runner from API 112, publish thread.updated, and stay across list overlays until the row catches up', async () => {
+  const old = harness({ apiVersion: 111 });
+  await assert.rejects(old.relay.call(T, 'threads.update', { threadId: T, effort: 'high' }), /once your Convex backend is updated/);
+  assert.ok(!old.calls.some((c) => c.fn === 'relay:queueCommand'), 'nothing queued on an older backend');
+
+  const h = harness({ apiVersion: 112 });
+  // Open the thread so the watch holds its threads row (with effortInUse / modelInUse).
+  await h.relay.call(T, 'threads.subscribe', { threadId: T, afterSeq: 0 });
+  const rowSub = h.subs.get('relay:remoteThread')![0]!;
+  rowSub.onUpdate({ runnerId: 'mac-mini', status: 'idle', modelInUse: 'gpt-6.2-sol', effort: 'low', effortInUse: 'low' });
+  const updates = () =>
+    (h.published as { method: string; params: { thread?: Record<string, unknown> } }[])
+      .filter((n) => n.method === 'thread.updated')
+      .map((n) => n.params.thread!);
+  assert.equal(updates().at(-1)!.effort, 'low');
+  assert.equal(updates().at(-1)!.effortInUse, 'low');
+  assert.equal(updates().at(-1)!.modelInUse, 'gpt-6.2-sol');
+  assert.equal((h.relay.overlay(h.remote).threads[0] as Record<string, unknown>).effort, 'low');
+
+  // Invalid effort or mixing effort with title is refused before queueing.
+  await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, effort: 'turbo' }), /effort must be one of/);
+  await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, effort: 'high', title: 'x' }), /on its own/);
+  assert.equal(h.calls.filter((c) => c.fn === 'relay:queueCommand').length, 0);
+
+  // Set effort to high: queued, remembered, published, and preserved in overlay before w.row catches up.
+  const setHigh = h.relay.call(T, 'threads.update', { threadId: T, effort: 'high' });
+  await new Promise((r) => setImmediate(r));
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done', result: { accountId: 'claude-1', model: 'gpt-6.2-sol', effort: 'high' } });
+  const { thread: highThread } = (await setHigh) as { thread: { effort?: string; effortInUse?: string; modelInUse?: string } };
+  assert.deepEqual(h.calls.filter((c) => c.fn === 'relay:queueCommand').at(-1)!.args.args, { effort: 'high' });
+  assert.equal(highThread.effort, 'high');
+  assert.equal(updates().at(-1)!.effort, 'high');
+  assert.equal((h.relay.overlay(h.remote).threads[0] as Record<string, unknown>).effort, 'high');
+
+  // Stale w.row still showing low does not clobber high; once w.row catches up, high stays cleanly.
+  rowSub.onUpdate({ runnerId: 'mac-mini', status: 'idle', modelInUse: 'gpt-6.2-sol', effort: 'low', effortInUse: 'low' });
+  assert.equal((h.relay.overlay(h.remote).threads[0] as Record<string, unknown>).effort, 'high');
+  rowSub.onUpdate({ runnerId: 'mac-mini', status: 'idle', modelInUse: 'gpt-6.2-sol', effort: 'high', effortInUse: 'low' });
+  assert.equal((h.relay.overlay(h.remote).threads[0] as Record<string, unknown>).effort, 'high');
+
+  // Clearing effort (null) or a remote runner dropping an unsupported effort clears it in thread.updated and overlay.
+  const clear = h.relay.call(T, 'threads.update', { threadId: T, effort: null });
+  await new Promise((r) => setImmediate(r));
+  h.subs.get('relay:commandState')![1]!.onUpdate({ state: 'done', result: { accountId: 'claude-1', model: 'gpt-6.2-sol', effort: null } });
+  const { thread: cleared } = (await clear) as { thread: { effort?: string } };
+  assert.equal(cleared.effort, undefined);
+  assert.equal(updates().at(-1)!.effort, undefined);
+  assert.equal((h.relay.overlay(h.remote).threads[0] as Record<string, unknown>).effort, undefined, 'cleared effort overrides stale w.row until it catches up');
+
+  // Remote runner on API 107-111 omits `effort` from result when dropped while still returning `model`.
+  rowSub.onUpdate({ runnerId: 'mac-mini', status: 'idle', modelInUse: 'gpt-6.2-sol', effort: 'medium', effortInUse: 'medium' });
+  const dropped = h.relay.call(T, 'threads.update', { threadId: T, effort: 'ultra' });
+  await new Promise((r) => setImmediate(r));
+  h.subs.get('relay:commandState')![2]!.onUpdate({ state: 'done', result: { accountId: 'claude-1', model: 'gpt-6.2-sol' } });
+  const { thread: afterDrop } = (await dropped) as { thread: { effort?: string } };
+  assert.equal(afterDrop.effort, undefined);
+  assert.equal(updates().at(-1)!.effort, undefined);
+
+  // Once w.row catches up (effort cleared), a live update from another client (e.g. phone) wins.
+  rowSub.onUpdate({ runnerId: 'mac-mini', status: 'idle', modelInUse: 'gpt-6.2-sol', effortInUse: 'medium' });
+  rowSub.onUpdate({ runnerId: 'mac-mini', status: 'idle', modelInUse: 'gpt-6.2-sol', effort: 'xhigh', effortInUse: 'medium' });
+  assert.equal(updates().at(-1)!.effort, 'xhigh');
+
+  // Even when the intermediate matching row is skipped (Mac sets max, then phone sets medium
+  // before w.row ever delivers max), the newer remote value wins immediately instead of hiding for 60s.
+  const setMax = h.relay.call(T, 'threads.update', { threadId: T, effort: 'max' });
+  await new Promise((r) => setImmediate(r));
+  h.subs.get('relay:commandState')![3]!.onUpdate({ state: 'done', result: { accountId: 'claude-1', model: 'gpt-6.2-sol', effort: 'max' } });
+  await setMax;
+  assert.equal(updates().at(-1)!.effort, 'max');
+  rowSub.onUpdate({ runnerId: 'mac-mini', status: 'idle', modelInUse: 'gpt-6.2-sol', effort: 'medium', effortInUse: 'medium' });
+  assert.equal(updates().at(-1)!.effort, 'medium', 'skipped intermediate row does not hide newer phone change');
+
+  // If a remembered override expires in sweep() without w.row ever changing, the authoritative w.row is published.
+  const setLow = h.relay.call(T, 'threads.update', { threadId: T, effort: 'low' });
+  await new Promise((r) => setImmediate(r));
+  h.subs.get('relay:commandState')![4]!.onUpdate({ state: 'done', result: { accountId: 'claude-1', model: 'gpt-6.2-sol', effort: 'low' } });
+  await setLow;
+  assert.equal(updates().at(-1)!.effort, 'low');
+  // Stale row still has medium: stays overridden until CHANGED_MS, then sweep publishes authoritative medium.
+  rowSub.onUpdate({ runnerId: 'mac-mini', status: 'idle', modelInUse: 'gpt-6.2-sol', effort: 'medium', effortInUse: 'medium' });
+  assert.equal(updates().at(-1)!.effort, 'low');
+  h.clock.advance(61_000);
+  assert.equal(updates().at(-1)!.effort, 'medium');
+
+  // An in-progress move on the remote thread is preserved on relayed thread.updated summaries.
+  h.moving.set(T, { moveId: 'm1', to: 'this-mac', toName: 'This Mac', state: 'packing' });
+  rowSub.onUpdate({ runnerId: 'mac-mini', status: 'idle', modelInUse: 'gpt-6.2-sol', effort: 'high', effortInUse: 'medium' });
+  assert.deepEqual(updates().at(-1)!.moving, h.moving.get(T));
+
+  // Oversized modelInUse from a compromised runner key is dropped.
+  rowSub.onUpdate({ runnerId: 'mac-mini', status: 'idle', modelInUse: 'x'.repeat(201), effort: 'high' });
+  assert.equal(updates().at(-1)!.modelInUse, undefined);
+
+  // Re-subscribing (e.g. app relaunch) re-emits the current row settings.
+  const beforeResub = updates().length;
+  await h.relay.call(T, 'threads.subscribe', { threadId: T, afterSeq: 0 });
+  assert.ok(updates().length > beforeResub);
+  assert.equal(updates().at(-1)!.effort, 'high');
+});
+
+test('creating a remote thread with an effort does not pin a guess over the first authoritative row', async () => {
+  const h = harness({ apiVersion: 112 });
+  const made = h.relay.create('mac-mini', { text: 'go', cwd: '/Users/b/x', runnerId: 'mac-mini', effort: 'ultra' });
+  await new Promise((r) => setImmediate(r));
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done', threadId: 'new-effort' });
+  const created = (await made) as { thread: { id: string; effort?: string } };
+  assert.equal(created.thread.effort, 'ultra');
+  // When the real row arrives with effort dropped (e.g. Claude login dropped ultra), overlay shows real undefined.
+  h.remote.threads.push({ ...h.remote.threads[0]!, threadId: 'new-effort' });
+  await h.relay.call('new-effort', 'threads.subscribe', { threadId: 'new-effort', afterSeq: 0 });
+  h.subs.get('relay:remoteThread')!.at(-1)!.onUpdate({ runnerId: 'mac-mini', status: 'running', modelInUse: 'claude-opus-5-5' });
+  const overlaid = h.relay.overlay(h.remote).threads.find((t) => t.threadId === 'new-effort') as Record<string, unknown>;
+  assert.equal(overlaid.effort, undefined);
+  assert.equal(overlaid.modelInUse, 'claude-opus-5-5');
 });
 
 // 8 Nov: a picture pasted for a thread on Hetzner Cloud was refused with
@@ -641,6 +770,24 @@ test("the sidebar's list keeps an archive made here until the backend's row show
   assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, at(5));
   delete h.remote.threads[0]!.archivedAt;
   assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, undefined);
+});
+
+test("a change made here drops the row's wait state until the row shows the change", async () => {
+  // Hibernated here while that runner's row still said done: the state
+  // would have put it back in the inbox (Codex's review, 23 Nov).
+  const h = harness();
+  (h.remote.threads[0] as { waitState?: string }).waitState = 'done';
+  const snooze = h.relay.call(T, 'threads.update', { threadId: T, snoozedUntil: at(9_000_000) });
+  await new Promise((r) => setImmediate(r));
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done' });
+  await snooze;
+  const listed = h.relay.overlay(h.remote).threads[0] as { snoozedUntil?: string; waitState?: string };
+  assert.equal(typeof listed.snoozedUntil, 'string');
+  assert.equal(listed.waitState, undefined);
+  // The row catches up with its own state.
+  h.remote.threads[0]!.snoozedUntil = listed.snoozedUntil;
+  (h.remote.threads[0] as { waitState?: string }).waitState = 'hibernating';
+  assert.equal((h.relay.overlay(h.remote).threads[0] as { waitState?: string }).waitState, 'hibernating');
 });
 
 test("sharing answers with the link, read from that runner's row once it shows it", async () => {
@@ -1457,14 +1604,29 @@ test("an open thread's summary carries its row's mode, or unknown", async () => 
   assert.deepEqual(said(), ['unknown', 'auto']);
 });
 
-// docs/protocol.md, "What Mike first asked": another Mac's Feed heads the
-// card with it, from the row (API 96), next to his last message.
-test("an open thread's summary carries what Mike first and last asked, from its row", async () => {
+test('a remote summary keeps its pool for the Usage icon', async () => {
   const h = harness({ row: () => ({ ...idle, share: { access: 'link', slug: 'abc' } }) });
-  h.remote.threads[0]!.asked = 'And the lint too';
-  h.remote.threads[0]!.request = 'Fix the tests';
+  h.remote.threads[0]!.poolId = 'work';
   await h.relay.call(T, 'threads.subscribe', { threadId: T, afterSeq: 0 });
-  const thread = (h.published.filter((n) => (n as { method: string }).method === 'thread.updated').at(-1) as { params: { thread: { asked?: string; request?: string } } }).params.thread;
-  assert.equal(thread.asked, 'And the lint too');
-  assert.equal(thread.request, 'Fix the tests');
+  const update = h.published.find((n) => (n as { method: string }).method === 'thread.updated');
+  assert.equal((update as { params: { thread: { poolId?: string } } }).params.thread.poolId, 'work');
+});
+
+test('remote usage uses its effective pools, including local defaults', async () => {
+  const pools = [{ id: 'claude', title: 'Claude', accountIds: ['claude-main', 'claude-other'] }];
+  const h = harness({ apiVersion: 101, usagePools: pools });
+  const logins = await h.relay.logins('mac-mini');
+  assert.deepEqual(logins.pools, [], 'remote creation still picks a login');
+  assert.deepEqual(logins.usagePools, pools);
+  assert.deepEqual(h.calls.find((c) => c.fn === 'relay:remotePools')!.args, { key: 'owner', runnerId: 'mac-mini' });
+  const old = await harness({ apiVersion: 100 }).relay.logins('mac-mini');
+  assert.equal(old.usagePools, undefined);
+});
+
+test('a remote coordinator remains a coordinator while its transcript is open', async () => {
+  const h = harness({ row: () => ({ ...idle, share: { access: 'link', slug: 'abc' } }) });
+  h.remote.threads[0]!.coordinatorProjectId = 'p_threadbear';
+  await h.relay.call(T, 'threads.subscribe', { threadId: T, afterSeq: 0 });
+  const update = h.published.find((n) => (n as { method: string }).method === 'thread.updated');
+  assert.equal((update as { params: { thread: { coordinatorProjectId?: string } } }).params.thread.coordinatorProjectId, 'p_threadbear');
 });

@@ -5,6 +5,27 @@ run or a screenshot from the running app. A slice with no runtime check doesn't
 count. (Ghostex's port log is where this shape comes from; its slices 214 to 268
 built parsers and gates with no launch of the app, which is the trap.)
 
+### 2026-11-24 Decisions on the Projects page taken out (`projects.decisions`, `projects.tabs`)
+
+- Mike decided to take the projectDecisions experiment out rather than make
+  it standard. Gone from the GPUI app: the Decisions tab and its cards
+  (`project_decisions.rs`), the page's two tabs, Go's Show Previous Tab and
+  Show Next Tab (`previousTab`, `nextTab`), the sidebar's folded project rows
+  and their open rows setting (`projectsList.openRows`), the decision counts
+  on cards, headings and parts, and the `decision`, `projectTab` and
+  `projectRow` commands with `projectDecisions` and `project.tab` in the dump.
+  A project's page and the sidebar are as they were with the experiment off.
+- A shortcuts.json that still names `previousTab` or `nextTab` reads as
+  before: an unknown command is kept in the file and does nothing here.
+- The Swift app's code is left alone, as it's frozen. It learns the
+  experiment from `hello`'s `experiments`, and with the runner no longer
+  listing it, it stays off there too.
+- Files: `desktop/core/src/{projects,shortcuts,keyboard,swift_import}.rs`,
+  `desktop/gpui/src/{project_page,projects,projects_list,projects_page,shell,app,automation,settings,composer_card}.rs`,
+  `features/projects.feature` (only the parts scenarios are left), the mock
+  runner's `TB_MOCK_DECISIONS`, `runner/src/experiments/projectDecisions.md`.
+- Verification: `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test -p threadbear-core` pass on Tinker Desk; `features/verify-pairing.mjs` and the runner's experiment tests pass.
+
 ### 2026-11-20 Another lab's review folds like the line of work (`card.review`, GPUI-only)
 
 - Mike, 20 Nov: a review panel's eight answered findings ran a screen tall
@@ -4867,7 +4888,7 @@ Fixes from Codex's review of the slice before:
 
 ### 2026-11-15 Nested threads (`sidebar.nested`, `thread.startedby`)
 
-- Experiment `nestedThreads` (docs/protocol.md, "Nested threads"), GPUI app
+- Experiment `nestedThreads` (docs/protocol/threads.md, "Nested threads"), GPUI app
   only; the frozen Swift app shows these threads as before, so both specs are
   `@swift-pending` there. A thread another thread started sits indented under
   it in the sidebar, like a sub-agent, one level deep, in the section of the
@@ -4935,7 +4956,7 @@ Fixes from Codex's review of the slice before:
   card per thread, as in the mockup Mike picked on 20 Nov (r3-c-status), a
   column about 680 wide. The sidebar stays on the Inbox (`SidebarMode::Feed`
   draws the Inbox list). A card leads with the summary's `request` (Mike's first
-  message; docs/protocol.md, "What Mike first asked"), else the title, or for a
+  message; docs/protocol/threads.md, "What Mike first asked"), else the title, or for a
   thread he didn't start, who started it. Its asks are the composer's buttons
   and rows through `DecisionCard::for_feed`, which keeps the picks while the
   answer is on its way so the pressed button spins and the rest take no clicks.

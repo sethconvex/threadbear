@@ -10,8 +10,12 @@ import type { AcpToolCall } from './normalize.ts';
 import type { InitializeResult } from './connection.ts';
 import { exeName } from '../../platform.ts';
 import { grokGuardDir, grokTrusts, guardPluginName } from './grok-guard.ts';
+import { GROK_BILLING_METHOD, grokLimits } from './grok-billing.ts';
+import { agyLimits } from './agy-usage.ts';
+import type { AdapterOutput } from '../types.ts';
 
 export type AcpProvider = Extract<Provider, 'cursor' | 'opencode' | 'grok' | 'antigravity'>;
+type AcpLimits = Extract<AdapterOutput, { kind: 'limits' }>;
 
 // What a process is started for: the runner's data dir (where Grok's hook
 // lives), and whether it's a small job that may use no tools at all.
@@ -58,6 +62,25 @@ export type AcpAgent = {
   // The plugin a process started with these args must report running before
   // the model does anything each turn, or the turn is stopped (AcpSession).
   guardName?(args: string[]): string | undefined;
+  // Gets the runner's extra MCP servers (Agent Archive) as stdio servers in
+  // session/new. Tried on Antigravity 1.4.5 and Grok 1.0.92 (26 Nov 2026).
+  takesMcpServers?: boolean;
+  // Where the agent's own MCP servers can be set up, its user config and
+  // the folder's: one that names a runner server (agent-archive) could stand
+  // in for it, so the runner's isn't given or trusted there.
+  mcpConfigFiles?(home: string, cwd: string): string[];
+  // Its calls to the runner's MCP servers go ahead unasked (Agent Archive's
+  // reads): only where a server's name can't be taken over by something the
+  // runner doesn't check. Not Grok: an agent profile (GROK_AGENT and the
+  // like) can put its own server under the same name, replacing the one the
+  // runner gave it (Codex's review, 26 Nov 2026), so there they ask as any
+  // other server's tools do.
+  trustsRunnerMcp?: boolean;
+  // Cold boot is heavy enough to stall past 30 s under macOS taskpolicy -b
+  // (Antigravity's 171 MB Python PAR unpacks modules before answering
+  // initialize) and spawns no children until session/new: start niced and
+  // move into background priority right after initialize.
+  lowerAfterInit?: boolean;
   // Whether the agent trusts this folder, read once as a process starts.
   trusts?(cwd: string): boolean;
   // The agent writes into the folder its session opens in (Antigravity's
@@ -78,6 +101,24 @@ export type AcpAgent = {
   // trusts said when its process started, which outlasts the trust file.
   // binary: the program the thread runs, for a refusal that depends on its version.
   refuses?(o: { cwd: string; mode: PermissionMode; trusted?: boolean; binary?: string }): string | undefined;
+  // How the agent says how much of its plan a login has left without a
+  // model turn, so a read costs nothing. Either a request to send after
+  // initialize, with no session, and its answer as a reading (Grok's
+  // _x.ai/billing: grok-billing.ts), read on a thread's own process after
+  // turns and by limit-recheck.ts; or a slash command the agent answers
+  // itself in a session (Antigravity's /usage: agy-usage.ts), sent only when
+  // the session lists it among its commands, read with its answer's text and
+  // session/new's result. That one's turns carry no reading, so the runner
+  // reads it in a short-lived process every few minutes and soon after each
+  // of its turns (AcpAdapter.limitsPollMs, limit-recheck.ts).
+  limits?: { method: string; read(result: unknown): AcpLimits | undefined } | { command: string; read(text: string, session: unknown): AcpLimits | undefined };
+  // Reports thought_level only for the session's active model (OpenCode 2),
+  // so models() switches through each model to discover its effortLevels even
+  // when the initial model has none.
+  probesModelEfforts?: boolean;
+  // Starts a turn of its own when a background shell finishes (OpenCode 2
+  // delivers <background-result> over its background ACP turn fiber).
+  wakesAfterTasks?: boolean;
 };
 
 function isExecutableFile(file: string): boolean {
@@ -367,6 +408,7 @@ const ANTIGRAVITY_READ_KEYS: ReadonlyMap<string, 'string' | 'number'> = new Map(
 const ANTIGRAVITY: AcpAgent = {
   provider: 'antigravity',
   movesAskedCalls: true,
+  lowerAfterInit: true,
   accountId: 'antigravity-main',
   title: 'Gemini',
   configDir: (home) => path.join(geminiHome(home), 'antigravity-acp'),
@@ -402,13 +444,17 @@ const ANTIGRAVITY: AcpAgent = {
   folderNote: (cwd) => `The project you're working in is ${cwd}: run commands there and use full paths under it. Your session's own folder is only a scratch space.`,
   toolInput: antigravityInput,
   readsInFolderGoAhead: ANTIGRAVITY_READ_KEYS,
+  takesMcpServers: true,
+  trustsRunnerMcp: true,
+  mcpConfigFiles: (home, cwd) => [path.join(geminiHome(home), 'antigravity', 'mcp_config.json'), path.join(geminiHome(home), 'antigravity-acp', 'settings.json'), path.join(geminiHome(home), 'settings.json'), path.join(cwd, '.gemini', 'settings.json')],
+  limits: { command: 'usage', read: agyLimits },
   // An MCP tool's request says its server and tool in _meta.mcp (1.4.5).
   mcpToolName(call) {
     const meta = (call as { _meta?: unknown })._meta;
     if (!meta || typeof meta !== 'object') return undefined;
     const m = meta as Record<string, unknown>;
     const mcp = m.mcp as Record<string, unknown> | undefined;
-    if (m.is_mcp_tool_call !== true || !mcp || typeof mcp.server !== 'string' || typeof mcp.tool !== 'string' || !mcp.server || !mcp.tool) return undefined;
+    if (m.is_mcp_tool_call !== true || !mcp || typeof mcp.server !== 'string' || typeof mcp.tool !== 'string' || !mcp.server.trim() || !mcp.tool.trim()) return undefined;
     return `${mcp.server}__${mcp.tool}`;
   },
 };
@@ -444,6 +490,8 @@ export const ACP_AGENTS: Record<AcpProvider, AcpAgent> = {
     env: opencodeEnv,
     identifies: (init) => /opencode/i.test(init.agentInfo?.name ?? '') || Boolean(init.authMethods?.some((m) => m.id === 'opencode-login')),
     modeFor: (mode) => (mode === 'plan' ? 'plan' : 'build'),
+    probesModelEfforts: true,
+    wakesAfterTasks: true,
   },
   cursor: {
     provider: 'cursor',
@@ -473,6 +521,8 @@ export const ACP_AGENTS: Record<AcpProvider, AcpAgent> = {
     accountId: 'grok-main',
     title: 'Grok',
     configDir: (home) => path.join(home, '.grok'),
+    takesMcpServers: true,
+    mcpConfigFiles: (home, cwd) => [path.join(home, '.grok', 'config.toml'), path.join(cwd, '.grok', 'config.toml')],
     // Its login; only whether it exists is read, never what it holds.
     loggedIn: (home) => fs.existsSync(path.join(home, '.grok', 'auth.json')),
     findBinary({ explicit, home, pathEnv }) {
@@ -500,6 +550,7 @@ export const ACP_AGENTS: Record<AcpProvider, AcpAgent> = {
     // Neither can get round the hook; they're belt and braces.
     env: () => ({ GROK_FOLDER_TRUST: '1', GROK_SANDBOX_AUTO_ALLOW_BASH: 'false' }),
     identifies: (init) => Boolean(init.authMethods?.some((m) => m.id === 'grok.com')) || init._meta?.grokShell === true,
+    limits: { method: GROK_BILLING_METHOD, read: grokLimits },
     // Grok offers no session modes over ACP: the hook makes every mode ask,
     // and each request is answered from the thread's mode (AcpSession).
     modeFor: () => undefined,
@@ -508,7 +559,7 @@ export const ACP_AGENTS: Record<AcpProvider, AcpAgent> = {
       const input = call.rawInput;
       if (input && typeof input === 'object' && !Array.isArray(input)) {
         const r = input as Record<string, unknown>;
-        if (r.variant === 'UseTool' && typeof r.tool_name === 'string') return r.tool_name;
+        if (r.variant === 'UseTool' && typeof r.tool_name === 'string' && r.tool_name.trim()) return r.tool_name;
       }
       return undefined;
     },

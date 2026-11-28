@@ -22,7 +22,7 @@
 //    the url a picture in file storage the runner uploads (sync:iconUploadUrl,
 //    sync:setProjectIcon); a runner before 5 sends projects without icons.
 // 6: sync:issueToken, sync:listTokens and sync:revokeToken, so the Mac app
-//    pairs phones and signs browsers in through the runner (docs/protocol.md,
+//    pairs phones and signs browsers in through the runner (docs/protocol/moves.md,
 //    "Devices") with no Convex CLI; tokens carry a kind.
 // 7: sharing (docs/website.md, "Sharing"). Thread rows carry `share`
 //    ({ access, slug, people? }), and share:view, share:sendCode and
@@ -34,7 +34,7 @@
 //    thread's pictures go to file storage (sync:addShareImage), shown by
 //    share:view. A runner sends `share` only to a backend of 8 or later.
 // 9: schedules can live here rather than in each runner's schedules.json
-//    (step 6; docs/protocol.md, Schedules, "Runners"): sync:schedules,
+//    (step 6; docs/protocol/projects.md, Schedules, "Runners"): sync:schedules,
 //    sync:saveSchedule, sync:deleteSchedule, sync:adoptSchedules,
 //    sync:claimSchedule, sync:releaseSchedule, sync:scheduleRan and
 //    sync:requestScheduleRun. A runner moves its schedules here only from 9.
@@ -132,7 +132,7 @@
 //    can, so the phone's row says "Waiting for connection", not Failed. A
 //    runner sends it only to a backend of 34 or later; an older phone
 //    ignores it and shows Failed.
-// 35: secrets (docs/protocol.md, "Secrets"). A thread row's
+// 35: secrets (docs/protocol/threads.md, "Secrets"). A thread row's
 //    pendingApproval can be `kind: "secret"` with the card's label, reason
 //    and the runner's public key; phone:secret queues the phone's sealed
 //    answer (or a decline) as a respond command, and finishCommand drops
@@ -150,20 +150,20 @@
 //    a thread's pictures, with phone:messages' noImages. A runner uses
 //    upsertAccounts only with a backend of 37 or later and ignores firstSeen
 //    from none; an older phone goes on using phone:thread.
-// 38: pools shared between runners (docs/protocol.md, "Pools"): the
+// 38: pools shared between runners (docs/protocol/settings.md, "Pools"): the
 //    `pools` table, sync:pools, sync:savePools and sync:adoptPools. A runner
 //    follows it only with a backend of 38 or later; before, each keeps its
 //    own runner.json pools.
 // 39: sync:sharedUsage, every runner's latest usage reading of each login
 //    with an email, so a login signed in on several machines shows the
-//    newest reading on each (docs/protocol.md, Accounts, "Shared
+//    newest reading on each (docs/protocol/settings.md, Accounts, "Shared
 //    readings"). A runner subscribes only with a backend of 39 or later.
 // 40: projectThreads, a row per thread per project kept by the thread
 //    writes, and phone:projectThreads, a project's threads newest first,
 //    archived ones included, so the website's project page can list all of
 //    them. The backend links the threads it already has by itself
 //    (sync:linkProjects); nothing changes on the runner.
-// 41: runner keys (docs/protocol.md, "Runner keys"). Besides the owner
+// 41: runner keys (docs/protocol/keys.md, "Runner keys"). Besides the owner
 //    key (RUNNER_KEY), a key per runner (runnerKeys, sync:addRunnerKey),
 //    which acts as that runnerId alone: its own heartbeat, threads,
 //    messages, schedules, commands and Pocket cards, and none of the
@@ -178,14 +178,14 @@
 //    ignore.
 // 42: phone:update's archive takes a verdict ("worked", "didntWork" or
 //    "notNeeded"), the pick from the done card's Archive menu, which the
-//    runner keeps as the thread's archiveVerdict (docs/protocol.md, "Who
+//    runner keeps as the thread's archiveVerdict (docs/protocol/threads.md, "Who
 //    archived a thread"). A phone sends it only to a backend of 42 or
 //    later; an older runner ignores it and just archives.
 // 43: phone:threadsAt and phone:threadsSince, a list read once and then only
 //    the rows written since. Thread rows carry updatedMs. An older phone goes
 //    on using phone:threads, and an older runner's writes go through the same
 //    upsertThreads, which stamps them.
-// 44: other runners' threads through the backend (docs/protocol.md, "Other
+// 44: other runners' threads through the backend (docs/protocol/runners.md, "Other
 //    runners' threads through the backend"): relay.ts, owner only, for the
 //    main Mac's runner to read another runner's thread (remoteTail,
 //    remoteMessages, remoteThread) and ask it to act (queueCommand,
@@ -244,7 +244,7 @@
 // 54: a runner key's archived threads stay in threadIndex (within its cap,
 //    archived rows giving way first), so the main Mac's Archived list has
 //    other machines' archived threads and can open and unarchive them
-//    (docs/protocol.md, "Other runners' threads"). A runner sends the
+//    (docs/protocol/runners.md, "Other runners' threads"). A runner sends the
 //    archived rows an older backend dropped once, on first hearing 54.
 // 55: an owned schedule can carry `checkTimeoutSecs`, how long its check may
 //    take (60 s without). An older runner sends none.
@@ -260,7 +260,7 @@
 //    the same runner order the phone sets (API 56), for the Mac's Settings >
 //    Runners. An older runner sends the Mac no order, and its Settings list
 //    the runners as before.
-// 59: reply buttons (docs/protocol.md, "Reply buttons"). A message row can
+// 59: reply buttons (docs/protocol/events.md, "Reply buttons"). A message row can
 //    carry `buttons`, the state of the buttons its text links ([title](button:<id>)),
 //    which the runner sends again when one is pressed (appendMessages patches
 //    just them); phone:messages returns them, and phone:press queues a `press`
@@ -289,7 +289,7 @@
 //    weren't queued, and sync:pruneFiles any left after a day. A runner
 //    sends pictures to another runner only from 63: an older backend would
 //    drop them and send the words alone.
-// 64: moving a thread to another runner (docs/protocol.md, "Moving a thread
+// 64: moving a thread to another runner (docs/protocol/moves.md, "Moving a thread
 //    to another runner"; convex/moves.ts). The threadMoves table, startMove
 //    and cancelMove for the main Mac, moves and each step for the move's
 //    own runners, and move chunks through /runner/upload outside a runner
@@ -343,7 +343,7 @@
 //    for another runner's. A runner sends the ids only from 75, as an
 //    older backend hides the member from the other runners' keys.
 // 76: threads rows carry `review`, another lab's review ledger from the
-//    last turn's turn.completed (docs/protocol.md, "Review by another
+//    last turn's turn.completed (docs/protocol/needs-you.md, "Review by another
 //    lab"), and `cardTurn`, the turn it and `looseEnds` are from, so
 //    another Mac draws them as this runner's own Mac does. A plan's message
 //    row can carry `planDecision` (go or revise), sent again once it's
@@ -467,7 +467,67 @@
 //    a page in a sealed view rather than decode it. A runner sends pages
 //    only to a backend of 95 or later.
 // 96: a threadIndex row (sync:setThreadIndex) takes `request`, Mike's first
-//    message to the thread as one line (docs/protocol.md, "What Mike first
+//    message to the thread as one line (docs/protocol/threads.md, "What Mike first
 //    asked"), for the Mac's Feed of another runner's threads. A runner sends
-//    it only to a backend of 96 or later.
-export const API_VERSION = 96;
+//    it only to a backend of 96 or later. The Feed was taken out on 23 Nov
+//    2026 and runners from then don't send it; the backend still takes it.
+// 97: an owned schedule can carry `provider`, with poolId: the kind of
+//    login a pool of several kinds starts its threads on, as the Mac's
+//    picker had it. A runner sends it only to a backend of 97 or later; an
+//    older runner starts the thread on the model's kind.
+// 98: a runner's own message row (origin "runner") can carry `wakeReason`,
+//    why it sent it in a few words ("Codex answered"), and phone:messages,
+//    relay:remoteTail and relay:remoteMessages pass it on, so the phones,
+//    the website and another Mac head its quiet note as the Mac does ("Sent
+//    by the runner: codex answered"). A runner sends it only to a backend of
+//    98 or later.
+// 99: thread rows and threadIndex rows can carry `waitState`, what the
+//    thread is waiting on, worked out by its runner (docs/protocol/needs-you.md,
+//    "Wait state"), so the phone, the website and another Mac draw the same
+//    sections as the runner's own Mac. A thread waiting on its own work
+//    (onThreads, landing, appRestart) is in view "inbox" though hibernating.
+//    A runner sends it only to a backend of 99 or later. An older app ignores
+//    it, and leaves out those three, as it skips a hibernating inbox row.
+// 100: an owned schedule can carry `starThreads`: each thread it starts
+//    begins starred. A runner sends it only to a backend of 100 or later;
+//    an older runner starts them unstarred.
+// 101: sidebar rows carry poolId and heartbeats carry effective usagePools,
+//    read owner-only by relay:remotePools, so Usage follows a remote thread's pool.
+// 102: thread and sidebar rows carry optional coordinatorProjectId. Clients
+//    show it in Coordinators before Starred; archived still wins.
+// 103: thread rows can carry nextPick ("one") and nextSuggested (index into
+//    next) for mutually exclusive done-card follow-ups. A runner sends them
+//    only to a backend of 103 or later; older apps ignore them.
+// 104: an accounts row can carry `resetHint` (why a usage reset is worth
+//    using now, how many are left, when the soonest expires) and
+//    `usage.resets` with its `readAt`, so other runners merge the newest read
+//    of a login's resets and the phone, the website and another Mac draw the
+//    hint. relay:queueCommand's `call` takes accounts.useReset, the Mac's Use
+//    a reset for a login only that runner has. A runner sends the fields only
+//    to a backend of 104 or later.
+// 105: relay:queueCommand's `call` takes logins.sealKey and logins.share,
+//    the Runners panel's Use this Mac's Claude logins (docs/protocol/settings.md,
+//    "This Mac's logins on another runner"): owner key only, and a share
+//    carries each login sealed to that runner's key, never in the clear.
+// 106: design reviews send the agent's marks and the shots' video/sound to
+//    the phone; phone:respondReview takes the phone's own marks.
+// 107: mobile model picker parity with the Mac. Heartbeats can carry
+//    `defaults` ({ poolId?, accountId?, models?, efforts? }), phone:runners
+//    returns `usagePools` and `defaults`, accounts carry `planEnded` and
+//    each model's `model` and `description`, threads carry `poolId`,
+//    `modelInUse`, `effort` and `effortInUse`, phone:create takes `poolId`
+//    and `provider`, and phone:update takes `{ accountId?, poolId?,
+//    provider?, model?, effort? }`. A runner sends the new fields only to
+//    a backend of 107 or later; older phones ignore them.
+// 108: a runner request's claim requires a completed requests.confirmStart
+//    command from the runner that still held its approval card.
+// 109: the owner runner can publish, look up and remove hosted HTML artifacts.
+// 110: hosted HTML artifacts use file storage up to 10 MiB, allow inline
+//    scripts in an opaque offline sandbox, and support private/public visibility.
+// 111: optional per-pool backup choices on shared members and usage pools.
+// 112: an `update` command from the main Mac can also change a thread's
+//    `effort` (a known effort level, or null for the model's own level),
+//    and `sync:finishCommand` keeps the command's `result` for effort-only
+//    updates too. The Mac's runner sends `effort` on remote `threads.update`
+//    only from 112; an older backend refuses it.
+export const API_VERSION = 112;

@@ -10,7 +10,7 @@ import { ErrorCode, RpcError } from '../../src/protocol.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { CheckResult } from '../../src/schedule-check.ts';
 import { readRunnerJson } from '../../src/config.ts';
-import { convexPoster, toOwnedScheduleDoc, SCHEDULE_POOLS_API_VERSION } from '../../src/sync.ts';
+import { convexPoster, toOwnedScheduleDoc, SCHEDULE_POOLS_API_VERSION, SCHEDULE_PROVIDER_API_VERSION, SCHEDULE_STAR_API_VERSION } from '../../src/sync.ts';
 import { keptCheckFile } from '../../src/schedule-check.ts';
 import { dropScheduled, scheduledSendMethods, sendScheduled } from '../../src/handover.ts';
 import { DRAIN_MAX_OLD_MS, DRAIN_SETTLE_MS } from '../../src/runner.ts';
@@ -260,7 +260,9 @@ test('a new keyed send searches recent events and legacy sends do not scan histo
   const h = makeHarness();
   const { thread } = idleThread(h);
   const st = h.runner.mustGet(thread.id);
-  for (let i = 0; i < 1024; i++) h.runner.emit(st, { type: 'system.note', text: 'Earlier work' });
+  // More than one 128-event page of old history, so a full scan would read twice.
+  // Kept small: each emit writes to disk, and 1024 took 88 s on Windows CI.
+  for (let i = 0; i < 200; i++) h.runner.emit(st, { type: 'system.note', text: 'Earlier work' });
   h.clock.advance(10 * MIN);
   const log = h.store.log(thread.id);
   const read = log.read.bind(log);
@@ -886,6 +888,74 @@ test('a new-thread schedule can run on a pool instead of one login', async () =>
   sched.stop();
 });
 
+// A pool of Claude and OpenCode logins (Mike, 21 Nov): the picker lists
+// each kind's models under its own heading, and a schedule keeps the one
+// picked under, as a new thread does (threads.create's provider).
+test("a schedule on a pool of several kinds keeps the kind its model was picked under", async () => {
+  const { h, sched } = setup();
+  const m = scheduleMethods(sched);
+  const made: { poolId?: string; provider?: string; model?: string }[] = [];
+  const create = h.runner.create.bind(h.runner);
+  h.runner.create = (p) => {
+    made.push({ poolId: p.poolId, provider: p.provider, model: p.model });
+    return create(p);
+  };
+  await assert.rejects(async () => m['schedules.create']({ text: 'x', cron: '@daily', provider: 'codex' }), /provider is for a schedule with a poolId/);
+  await assert.rejects(async () => m['schedules.create']({ text: 'x', cron: '@daily', poolId: 'claude', provider: 'nope' }), /provider must be one of/);
+
+  const sc = ((await m['schedules.create']({ text: 'Draft the standup', cron: '@daily', poolId: 'claude', provider: 'codex', model: 'gpt-6' })) as { schedule: { id: string; provider?: string } }).schedule;
+  assert.equal(sc.provider, 'codex');
+  await sched.runNow(sc.id);
+  assert.deepEqual(made.at(-1), { poolId: 'claude', provider: 'codex', model: 'gpt-6' });
+
+  // A new model without a kind is the model's kind again, never one kind's
+  // model sent to another's login; picking both together keeps it.
+  assert.equal((await sched.update({ scheduleId: sc.id, model: 'opus' })).provider, undefined);
+  assert.equal((await sched.update({ scheduleId: sc.id, model: 'gpt-6', provider: 'codex' })).provider, 'codex');
+  assert.equal((await sched.update({ scheduleId: sc.id, title: 'Standup' })).provider, 'codex', 'other changes leave it');
+  assert.equal(((await m['schedules.update']({ scheduleId: sc.id, provider: null })) as { schedule: { provider?: string } }).schedule.provider, undefined);
+  await sched.update({ scheduleId: sc.id, provider: 'codex' });
+  assert.equal((await sched.update({ scheduleId: sc.id, accountId: 'claude-3' })).provider, undefined, 'a login has its own kind');
+  await assert.rejects(sched.update({ scheduleId: sc.id, provider: 'codex' }), /provider is for a schedule with a poolId/);
+  await sched.runNow(sc.id);
+  assert.equal(made.at(-1)?.provider, undefined, 'pinned to a login, no kind is sent');
+
+  // A backend older than 97 would turn the whole row down.
+  const row = { ...sched.find(sc.id), poolId: 'claude', provider: 'codex' as const, runnerId: 'r1' };
+  assert.equal(toOwnedScheduleDoc(row, SCHEDULE_PROVIDER_API_VERSION).provider, 'codex');
+  assert.ok(!('provider' in toOwnedScheduleDoc(row, SCHEDULE_PROVIDER_API_VERSION - 1)));
+  sched.stop();
+});
+
+// Mike's daily brief (25 Nov): each morning's thread should land in
+// Starred, above the Inbox, without starring it by hand.
+test('a new-thread schedule can start each of its threads starred', async () => {
+  const { h, sched } = setup();
+  const m = scheduleMethods(sched);
+  const { thread } = idleThread(h);
+  await assert.rejects(async () => m['schedules.create']({ text: 'x', cron: '@daily', threadId: thread.id, starThreads: true }), /starThreads is for a schedule that starts a new thread/);
+  await assert.rejects(async () => m['schedules.create']({ text: 'x', cron: '@daily', starThreads: 'yes' }), /starThreads must be a boolean/);
+
+  const sc = ((await m['schedules.create']({ text: 'Write the daily brief', cron: '30 6 * * *', starThreads: true })) as { schedule: { id: string; starThreads?: boolean } }).schedule;
+  assert.equal(sc.starThreads, true);
+  const first = await sched.runNow(sc.id);
+  assert.ok(h.runner.get(first.threadId!).starredAt, 'its thread starts starred');
+
+  // Off again, the next run's thread isn't; other changes leave it alone.
+  assert.equal((await sched.update({ scheduleId: sc.id, title: 'Brief' })).starThreads, true);
+  assert.equal(((await m['schedules.update']({ scheduleId: sc.id, starThreads: false })) as { schedule: { starThreads?: boolean } }).schedule.starThreads, undefined);
+  const second = await sched.runNow(sc.id);
+  assert.equal(h.runner.get(second.threadId!).starredAt, undefined);
+  const toThread = await sched.create({ text: 'y', cron: '@daily', threadId: thread.id });
+  await assert.rejects(sched.update({ scheduleId: toThread.id, starThreads: true }), /star the thread itself/);
+
+  // A backend older than 100 would turn the whole row down.
+  const row = { ...sched.find(sc.id), starThreads: true, runnerId: 'r1' };
+  assert.equal(toOwnedScheduleDoc(row, SCHEDULE_STAR_API_VERSION).starThreads, true);
+  assert.ok(!('starThreads' in toOwnedScheduleDoc(row, SCHEDULE_STAR_API_VERSION - 1)));
+  sched.stop();
+});
+
 test('the methods check what they are given', async () => {
   const { h, sched } = setup();
   const m = scheduleMethods(sched);
@@ -947,6 +1017,12 @@ test('agents schedule messages to their own thread by default', async () => {
   assert.deepEqual([(await sched.find(dailyId)).accountId, (await sched.find(dailyId)).poolId], [undefined, 'claude']);
   await call('update_schedule', { scheduleId: dailyId, pool: null });
   assert.equal((await sched.find(dailyId)).poolId, undefined);
+  // Starring each new thread, from a recipe's setup or later.
+  assert.equal((await call('schedule_message', { text: 'x', when: '1h', star: true })).error, true, 'star is for new threads');
+  assert.match((await call('update_schedule', { scheduleId: dailyId, star: true })).text, /, starred/);
+  assert.equal((await sched.find(dailyId)).starThreads, true);
+  await call('update_schedule', { scheduleId: dailyId, star: false });
+  assert.equal((await sched.find(dailyId)).starThreads, undefined);
   const viaPool = await call('schedule_message', { text: 'Evening summary', cron: '0 18 * * *', new_thread: true, pool: 'claude' });
   assert.match(viaPool.text, /claude pool/, viaPool.text);
   assert.equal((await call('schedule_message', { text: 'x', when: '1h', pool: 'claude' })).error, true, 'pool is for new threads');
@@ -1138,6 +1214,9 @@ test('a due run is claimed, so two runner processes under one id send it once', 
   await old.attach(b.for('laptop-old', LAPTOP.id));
   await now.attach(b.for('laptop-new', LAPTOP.id));
   const sc = await now.create({ text: 'Check CI', at: iso(h.clock.now() + 10 * MIN), threadId: thread.id });
+  // A real handover's two runners share one data dir, and so its schedule
+  // ceilings (schedules.ts, "Ceilings"); the two homes here don't.
+  fs.copyFileSync(path.join(h.home, 'new', 'schedule-ceilings.json'), path.join(h.home, 'old', 'schedule-ceilings.json'));
   await tick();
   h.clock.advance(10 * MIN);
   for (let i = 0; i < 5; i++) await tick();
@@ -2199,4 +2278,69 @@ test('a schedule deleted on the phone while this runner was off is known as dele
     await tick(8);
     assert.equal(again.wasDeleted(sc.id), true);
   } finally { again.stop(); }
+});
+
+// 18 Nov 2026: a thread moved from the M5 to Hetzner Cloud with a check-in
+// booked on itself. Pack carried it, Hetzner made it again under its own
+// runnerId, then the M5 put its copy away by deleting every schedule to
+// that thread it could see. The main key sees every runner's, so Hetzner's
+// went too (scheduleGone: the M5's 4a26ee6a at 03:54:09, Hetzner's 198e30c8
+// at 03:54:12), and the check-in never ran anywhere.
+test("a moved thread's schedules: only this runner's are packed and put away, and one made after the pack is said", async () => {
+  const h = makeHarness();
+  const { thread } = idleThread(h);
+  const b = fakeBackend(h.clock, [LAPTOP, MINI]);
+  const sched = backendScheduler(h);
+  await sched.attach(b.for('laptop', LAPTOP.id));
+  await tick();
+  const mine = await sched.create({ text: 'Check the move', at: new Date(h.clock.now() + 5 * MIN).toISOString(), threadId: thread.id, createdBy: thread.id });
+  assert.deepEqual(sched.forMove(thread.id).map((s) => s.id), [mine.id]);
+  const carried = sched.forMove(thread.id).map((s) => s.id);
+
+  // The runner it went to makes it again under its own id.
+  const theirs = { ...structuredClone(b.rows.get(mine.id)!), id: 'their-copy', runnerId: MINI.id };
+  await b.for('mini', MINI.id).save(theirs);
+  await tick();
+  assert.ok(sched.list(thread.id).some((s) => s.id === 'their-copy'), 'the main key sees the other runner\'s copy');
+  assert.deepEqual(sched.forMove(thread.id).map((s) => s.id), [mine.id], "another runner's copy isn't this runner's to pack");
+
+  // Made here between the pack and the put away (another thread, or Mike).
+  const late = await sched.create({ text: 'Late one', at: new Date(h.clock.now() + 9 * MIN).toISOString(), threadId: thread.id });
+
+  const dropped = await sched.dropMoved(thread.id, new Set(carried));
+  assert.ok(b.rows.has('their-copy'), "the other runner's copy is left alone");
+  assert.ok(!b.rows.has(mine.id), 'the carried one is gone from here');
+  assert.deepEqual(dropped.map((s) => s.id), [late.id], "one that didn't travel is said, not dropped silently");
+  sched.stop();
+});
+
+// Codex's review of that fix: a run due while the thread is frozen for its
+// move queued on the frozen thread after the pack, and a once-only one
+// finished, so neither the message nor the schedule went. And one made
+// after the pack was deleted with the thread.
+for (const backend of [false, true]) test(`a schedule waits while its thread is frozen for a move, and none can be made once it's packed (${backend ? 'backend' : 'local'})`, async () => {
+  const h = makeHarness();
+  const { thread, s } = idleThread(h);
+  let state: string | undefined = 'packing';
+  const sched = new Scheduler({ runner: h.runner, home: h.home, clock: h.clock, log: nullLogger, zone: () => 'UTC', self: LAPTOP, syncOn: backend, moving: (id) => (id === thread.id ? state : undefined) });
+  sched.start();
+  if (backend) { await sched.attach(fakeBackend(h.clock, [LAPTOP]).for('primary', LAPTOP.id)); await tick(6); }
+  state = 'asking';
+  const sc = await sched.create({ text: 'Check the move', at: new Date(h.clock.now() + 5 * MIN).toISOString(), threadId: thread.id });
+  state = 'packing';
+  await assert.rejects(sched.create({ text: 'Too late', at: new Date(h.clock.now() + 5 * MIN).toISOString(), threadId: thread.id }), /packed already/);
+  const sentBefore = s.sent.length;
+  h.clock.advance(6 * MIN);
+  await tick(8);
+  assert.equal(s.sent.length, sentBefore, 'nothing sent to a frozen thread');
+  assert.deepEqual(sched.forMove(thread.id).map((x) => x.id), [sc.id], 'still there to be packed');
+  await assert.rejects(sched.runNow(sc.id), /moving/);
+  await assert.rejects(sched.update({ scheduleId: sc.id, paused: true }), /packed already/, "a change wouldn't go with it");
+  await assert.rejects(sched.delete(sc.id), /packed already/);
+  // The move failed: it runs here after all.
+  state = 'failed';
+  h.clock.advance(2 * MIN);
+  await tick(8);
+  assert.equal(s.sent.length, sentBefore + 1);
+  sched.stop();
 });

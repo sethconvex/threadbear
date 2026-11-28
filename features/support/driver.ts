@@ -24,6 +24,9 @@ export type Row = {
   /** The chips a row draws among its words: "picture: Picture 1", "card:
    * Fix the button", "thread: Morning brief". */
   chips?: string[];
+  /** My message's changed drafts, drawn as chips under its words (GPUI):
+   * the words it shows and each chip's label. */
+  editedDrafts?: { words: string; chips: string[] };
   /** The web addresses my bubble draws as links (GPUI). */
   links?: string[];
   /** A gap row's words as drawn, from the row's own top, while it's on screen. */
@@ -74,10 +77,12 @@ export type Dump = {
     loading?: boolean;
     /** The Threads panel has the keyboard, for its arrows and Esc (GPUI only). */
     keyboard?: boolean;
+    /** The section key currently being dragged to reorder, if any (GPUI only). */
+    dragging?: string | null;
   };
   /** The line under the bar when the thread can't go on where it is (LimitBanner). */
   limit?: { text: string; button?: string | null; carryOn?: string | null } | null;
-  composer: { draft: string; text: string; images?: number; editing?: number | null; chip?: string; chipBadge?: string | null; mode?: string; card?: string[] | null; cwd?: string; runner?: string | null; creating?: boolean };
+  composer: { draft: string; text: string; images?: number; editing?: number | null; chip?: string; chipBadge?: string | null; mode?: string; card?: string[] | null; drafts?: string[]; cwd?: string; runner?: string | null; creating?: boolean };
   /** The new-thread page while it's showing. */
   newThread?: { heading: string; note: string; project?: string | null; rooms: { label: string; line: string; selected: boolean; note?: string | null }[] } | null;
   /** The slash palette over the composer while it's open. */
@@ -90,6 +95,8 @@ export type Dump = {
     detail?: { title: string; usage: string; description?: string | null; now?: string | null; also?: string | null; origin: string; path?: string | null; buttons: string[] } | null;
     note?: string | null;
   } | null;
+  /** The # thread picker over the composer while it's open (GPUI only). */
+  threadPicker?: { query: string; threads: { id: string; title: string; folder: string }[]; picked?: string | null } | null;
   /** ⌘K's box while it's up: what's typed, each group's entries as their
    *  lines read ("Inbox | ⌘1"), and the pick's title. */
   anything?: { query: string; groups: { title: string; items: string[] }[]; picked?: string | null; recent: string[] } | null;
@@ -105,6 +112,8 @@ export type Dump = {
     hasMoreAbove?: boolean;
     /** The spinner in the middle while it's read (the GPUI app's; the Swift dump has only `state`). */
     spinner?: boolean;
+    /** The find bar over the transcript while it's up (GPUI only): its line ("upload: 2 of 5") and the row with the picked match. */
+    threadFind?: { line: string; row: string | null } | null;
     rows: Row[];
   };
   banner?: { style: string; text: string; detail?: string } | null;
@@ -117,7 +126,7 @@ export type Dump = {
   /** The Threads panel is on screen: in the layout and not folded away with ⌘/. */
   threadsShowing?: boolean;
   /** Threads open in panels of their own: whether each one's tab is showing, and its transcript. */
-  threadPanels?: { id: string; title: string; showing: boolean; transcript?: Dump['transcript'] | null }[];
+  threadPanels?: { id: string; title: string; showing: boolean; transcript?: Dump['transcript'] | null; mode?: string | null; archived?: boolean }[];
   /** The thread the main panel says is open in its own panel. */
   openElsewhere?: string | null;
   /** The keys shown beside the buttons while ⌘ is held ("Threads ⌘1"). */
@@ -193,7 +202,8 @@ export type Flight = { to: 'archive' | 'hibernate'; thread?: string | null; star
 export type RailButton = { title: string; badge?: number | null; dot?: boolean; quietDot?: boolean; nextVersion?: 'none' | 'coming' | 'ready'; active: boolean };
 
 /** One of the activity bar's panels: whether it's on show, and what it says. */
-export type PanelLines = { shown: boolean; lines: string[] };
+/** `docked`: in the layout, in front of its tab group or behind another tab (GPUI only). */
+export type PanelLines = { shown: boolean; docked?: boolean; lines: string[] };
 
 export interface Driver {
   readonly name: 'swift' | 'gpui';

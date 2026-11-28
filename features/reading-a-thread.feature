@@ -29,10 +29,11 @@ Feature: Reading a thread
     When I open the thread "Make uploads resume after a crash"
     Then a turn ends with a line saying "2m 14s, $0.38"
 
-  @transcript.changes
-  Scenario: A turn that edited files says so
+  @transcript.workedfor @transcript.turnfooter
+  Scenario: A turn that edited files keeps its edits folded with no changes card
     When I open the thread "Make uploads resume after a crash"
-    Then the transcript has a card saying "Edited 2 files"
+    Then the transcript has no changes card
+    And a turn ends with a line saying "2m 14s, $0.38"
 
   @transcript.error
   Scenario: A failed turn says what went wrong
@@ -63,12 +64,6 @@ Feature: Reading a thread
     When I show every line of the step called "Edit 3 files"
     Then the step called "Edit 3 files" got taller
 
-  @transcript.changes
-  Scenario: A file in the changes card opens to its diff
-    When I open the thread "Make a poster for the meetup"
-    And I open the first file in the card saying "Edited 3 files"
-    Then the card saying "Edited 3 files" got taller
-
   @transcript.images
   Scenario: Pictures the agent made show in the transcript
     When I open the thread "Make a poster for the meetup"
@@ -80,6 +75,26 @@ Feature: Reading a thread
     And a reply starts streaming in
     Then the working line shows
     And the streaming reply grows
+
+  # The nightly random walk (21 and 24 Nov 2026) saw a reply drawn twice: the
+  # mock runner's streams all say turn_stream, so a second one opened a turn
+  # that had finished, and its first reply showed in the finished stretch and
+  # again under it.
+  @transcript.reply
+  Scenario: A second reply in the same turn leaves the first drawn once
+    When I open the thread "Export last quarter's invoices as CSV"
+    And a reply saying "First of two." streams in and finishes
+    And a reply starts streaming in
+    Then no row is drawn twice while it streams
+
+  # And a question with no tool of its own (a background agent's), drawn in
+  # its turn's place, was drawn at the end too once another turn started.
+  @transcript.reply
+  Scenario: A question still open when I send something is drawn once
+    When I open the thread "Pick a colour for the new Share button"
+    And a background agent asks to run "npm test"
+    And I send "yes"
+    Then no row is drawn twice while it streams
 
   # A real thread's wait lines (a92fcf9a) wrapped onto several lines in the
   # GPUI app and were drawn over the replies either side.

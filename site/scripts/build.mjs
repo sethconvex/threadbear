@@ -130,10 +130,10 @@ function showcase() {
   // a bar along its foot that fills for as long as its clip runs. Clicking one jumps to its clip.
   const features = SLIDES.map(([, iconName, title, text], i) =>
     `          <li class="feat${i === 0 ? " on" : ""}"><button type="button"${i === 0 ? ' aria-current="true"' : ""}><span class="feat-icon">${icon(iconName)}</span><span class="feat-title">${title}</span><span class="feat-text">${text}</span><span class="feat-bar"></span></button></li>`);
-  // Muted and playsinline, so phones play them in place without asking. Only the first loads
-  // straight away; site.js loads each next one while the one before plays.
+  // Muted and playsinline, so phones play them in place. The posters show until the player
+  // comes into view and site.js starts playback.
   const clips = SLIDES.map(([name, , , , alt], i) =>
-    `            <video class="slide${i === 0 ? " on" : ""}" src="/clips/${name}.mp4" poster="/clips/${name}.webp" width="1600" height="1058" muted playsinline preload="${i === 0 ? "auto" : "none"}" aria-label="${escape(alt)}"${i === 0 ? "" : ' aria-hidden="true"'}></video>`);
+    `            <video class="slide${i === 0 ? " on" : ""}" src="/clips/${name}.mp4" poster="/clips/${name}.webp" width="1600" height="1058" muted playsinline preload="none" aria-label="${escape(alt)}"${i === 0 ? "" : ' aria-hidden="true"'}></video>`);
   return `<div class="player" aria-label="What Threadbear does">
         <ol class="feats">
 ${features.join("\n")}
@@ -300,7 +300,7 @@ const FAQ = [
     "The thread list, the text of every message, a line for what each tool did, anything waiting on you, your projects and schedules, your logins' emails and usage, and any pictures you paste in. Anything that looks like a secret gets scrubbed out on the way up, but that's not a guarantee, and nothing can scrub a picture. The tool output itself stays on your Mac unless you turn on full sync in Settings, which sends that up too (kept 30 days), so you can see what the agent actually did from anywhere, even with your Mac asleep. Things like your .env files and the agent's screenshots stay on your Mac either way. It's your deployment in your own Convex account, so none of it comes to me. The <a href=\"/docs/privacy\">privacy docs</a> have the rest, including the switch that keeps pictures on your Mac."],
   // Self-hosting: `./threadbear setup --self-hosted` runs Convex's backend in Docker on the Mac
   // (docs/guide.md, "Self-hosting your backend"; docs/self-hosting.md). With sync off the app still
-  // works, since it talks to the runner (docs/protocol.md, "Sync").
+  // works, since it talks to the runner (docs/protocol/moves.md, "Sync").
   ["Do I have to use Convex?",
     "Pretty much, yes (and by the way I work at Convex, so I'm a bit biased). Setup makes a deployment in your own Convex account, and that's how your phone, the website and your other machines see your threads. You can turn the syncing off with <code>\"sync\": { \"enabled\": false }</code> in <code>runner.json</code> and the Mac app carries on by itself, but you'd lose all of that. If you'd rather keep it all on your own machine, <a href=\"https://docs.convex.dev/self-hosting\">Convex's backend is open source</a> and setup can run it for you in Docker, though you lose phone notifications (<a href=\"/docs/self-hosting\">the self-hosting docs</a> have the rest)."],
   ["What can a patch do?",
@@ -321,13 +321,19 @@ function faq() {
   return `<div class="faq-list">\n${items.join("\n")}\n      </div>`;
 }
 
-/** schema.org data for the home page, so search engines know what Threadbear is. */
+/** Schema.org data for the home page, including the site's preferred name in search. */
 function structuredData() {
+  const website = {
+    "@context": "https://schema.org",
+    "@type": "WebSite",
+    name: "Threadbear",
+    url: `${SITE_URL}/`,
+  };
   const app = {
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     name: "Threadbear",
-    description: "A desktop app for Mac, Windows and Linux that Mike Cann made for running Claude Code and Codex threads on your own subscriptions, with an iPhone app, a link per thread and patches your agents can write.",
+    description: "A desktop app for Mac, Windows and Linux that Mike Cann made for running Claude Code, Codex, Grok, Cursor, OpenCode and Gemini threads on your own subscriptions, with iPhone and Android apps, a link per thread and patches your agents can write.",
     operatingSystem: "macOS 26 or later (Apple silicon), Windows, Linux",
     applicationCategory: "DeveloperApplication",
     offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
@@ -342,7 +348,7 @@ function structuredData() {
     "@type": "FAQPage",
     mainEntity: FAQ.map(([q, a]) => ({ "@type": "Question", name: q, acceptedAnswer: { "@type": "Answer", text: a.replace(/<[^>]+>/g, "") } })),
   };
-  const json = JSON.stringify([app, faqPage]).replace(/</g, "\\u003c");
+  const json = JSON.stringify([website, app, faqPage]).replace(/</g, "\\u003c");
   return `<script type="application/ld+json">${json}</script>`;
 }
 

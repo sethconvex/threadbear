@@ -84,7 +84,7 @@ export const labReviewPart = {
   // none to do.
   startLabReview(this: Runner, st: ThreadState, turnId: string, reply: string | undefined, upTo?: number): string[] | undefined {
     const { rec } = st;
-    if (rec.reviewOf || rec.archivedAt) return undefined;
+    if (rec.reviewOf || rec.archivedAt || this.activeCoordinator(rec.id)) return undefined;
     if (!this.cfg.labReview) return undefined;
     if ((rec.labReviews ?? 0) >= LAB_REVIEW_ROUNDS) return undefined;
     const change = this.turnChange(st, turnId, upTo);
@@ -98,7 +98,7 @@ export const labReviewPart = {
     // The review is owed instead, and the runner that has the thread next
     // starts it (startOwedReview). The caller doesn't mark it finished
     // meanwhile.
-    if (this.draining || this.refusing || this.stopping) {
+    if (this.draining || this.refusing || this.stopping || st.rt.holds?.has('handover')) {
       // Where its events end, so a long turn in between can't push them
       // out of turnChange's reach.
       rec.labReviewOwed = { turnId, seq: upTo ?? rec.lastSeq ?? 0, ...(reply ? { reply } : {}) };
@@ -663,6 +663,9 @@ export function ledgerCard(ledger: LabLedger): LabReviewLedger {
 
 // One line per finding, for the agent's wake message and the next round's
 // brief.
+// The Mac app reads these lines, and the wake messages around them
+// (hibernation.ts deliverReview, panelWake), back into a checklist:
+// desktop/core/src/reducer/review_note.rs. Change the wording there too.
 export function findingLine(f: ReviewFinding): string {
   return `#${f.id} [${f.severity}]${f.by ? ` (${f.by})` : ''}${f.where ? ` ${f.where}:` : ''} ${f.claim}${f.case ? ` Case: ${f.case}` : ''}`;
 }

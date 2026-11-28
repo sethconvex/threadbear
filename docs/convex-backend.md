@@ -18,7 +18,7 @@ dashboard panel.
 
 - `convex/schema.ts`: `runners`, `threads`, `messages`, `commands`,
   `projects`, `schedules`, `accounts`, `tokens`, `devices`, `runnerKeys`,
-  `threadTombstones`, `runnerLogins` (docs/protocol.md, "Runner keys").
+  `threadTombstones`, `runnerLogins` (docs/protocol/keys.md, "Runner keys").
 - `convex/sync.ts`: the runner's mutations (`upsertThreads`,
   `removeThreads`, `prune`, `heartbeat`, `bye`, `appendMessages`,
   `setProjects`, `upsertProjects`, `setSchedules`, `setAccounts`, `takeCommand`,
@@ -29,18 +29,19 @@ dashboard panel.
   `remoteThread`, and from API 87 `picturesAtSeqs`, the pictures pasted into
   its messages) and queueing work for it (`queueCommand`, `commandState`,
   `remoteAccounts`), owner key only, so the Mac app opens other Macs'
-  threads with no link to them (docs/protocol.md, "Other runners' threads
+  threads with no link to them (docs/protocol/runners.md, "Other runners' threads
   through the backend"). Each takes `key`: the deployment's
   `RUNNER_KEY` (the owner key, the main Mac's), or a runner key from
   `runnerKeys`, which acts as its own runner alone (`convex/lib.ts`
   `runnerAuth`, `convex/runnerAccess.ts`; the table of who may call what
-  is docs/protocol.md, "Runner keys"). `tb runner add` on the main Mac
+  is docs/protocol/keys.md, "Runner keys"). `tb runner add` on the main Mac
   makes one for another Mac.
 - `convex/phone.ts`: the phone's API (section 6).
 - `convex/push.ts` (Node action) and `convex/devices.ts`: APNs over
   HTTP/2 with the team's token-based key, copied from Poddle's `apns.ts`.
   `sync:upsertThreads` schedules `push:notify` when a thread's `needsYou`
-  goes from false to true (at most once per thread every 30 seconds,
+  goes from false to true (the runner writes it false for a thread Mike
+  archived or hibernated: docs/protocol/needs-you.md, "Put away") (at most once per thread every 30 seconds,
   `pushedAt` on the row); the action re-reads the row, skips it if the
   Mac has seen it meanwhile, and sends `pushText`'s title and body
   (`convex/pushText.ts`: the question, the approval and its input line,
@@ -63,16 +64,19 @@ dashboard panel.
   `pushHealth` row (`convex/pushHealth.ts`); while none get through, the
   owner runner's heartbeat answers `pushFailing` and `tb status` says so. `npx convex run push:test '{"body":"hi"}'
   --prod` sends a test; `npx convex run devices:list --prod` shows the
-  phones.
+  phones. When a thread that had a push in the last day stops needing
+  Mike (seen on the Mac, answered, archived), `upsertThreads` schedules
+  `push:clear`: a silent push that takes its notification down on the
+  phones (see the payload below; through the relay's `/clear`).
 - `convex/tokens.ts`: the token helpers, and `issue`, `revoke`, `list` to
   run from a terminal with `npx convex run tokens:issue
   '{"name":"iphone","days":90}'` (add `--prod` for the Sydney prod
   deployment). Only the SHA-256 of a token is stored, with a name and a
   kind (`phone` or `browser`). Since API 6 the Mac app issues them through
   the runner instead: `sync:issueToken`, `sync:listTokens` and
-  `sync:revokeToken` take the runner key (docs/protocol.md "Devices"), so
+  `sync:revokeToken` take the runner key (docs/protocol/moves.md "Devices"), so
   pairing needs no Convex CLI.
-- `runner/src/sync.ts`: the mirror, documented in docs/protocol.md
+- `runner/src/sync.ts`: the mirror, documented in docs/protocol/moves.md
   ("Sync"): on with `sync.url` in `runner.json` and `secrets/convex-key`;
   threads, messages (all of them, backfilled once), the pending
   approval on a row, projects, schedules and accounts; coalesced writes,
@@ -85,15 +89,14 @@ dashboard panel.
   reads back through the HTTP API and the phone queries. It skips
   without a local deployment in `.env.local`.
 
-**Deployments** (made 28 Oct, after Mike freed the team's deployment
-quota by deleting its 41 `temp-*`/`tmp-*` projects), all in Sydney
-(`aws-ap-southeast-2`):
+**Deployments.** These names are examples. Use your dashboard's deployment
+names and URLs; a regional deployment may include its region in the hostname.
 
 | | name | URL |
 |---|---|---|
-| prod | `opulent-moose-249` | `https://opulent-moose-249.ap-southeast-2.convex.cloud` |
-| dev | `earnest-puffin-640` | `https://earnest-puffin-640.ap-southeast-2.convex.cloud` |
-| local (e2e only) | `local-mikec-threadbear-1` | `http://127.0.0.1:3210` |
+| prod | `demo-bear-123` | `https://demo-bear-123.ap-southeast-2.convex.cloud` |
+| dev | `dev-bear-456` | `https://dev-bear-456.ap-southeast-2.convex.cloud` |
+| local (e2e only) | `local-example-threadbear-1` | `http://127.0.0.1:3210` |
 
 `.env.local` at the repo root (gitignored) selects the dev deployment, so
 `npx convex dev` pushes there and `npx convex deploy` ships prod.
@@ -108,7 +111,7 @@ Hetzner box (`cloud`, runner `befe8df8975c`, since 07:03 UTC 5 Nov),
 which that day's rotation had cut off while it still had the old shared
 key. To rotate `RUNNER_KEY` with no gap, `tb runner
 rotate-owner` on the M5, restart its runner, then `tb runner rotate-owner
---finish` (docs/protocol.md, "Runner keys").
+--finish` (docs/protocol/keys.md, "Runner keys").
 
 **Working on it.** `npx convex dev` at the repo root runs the local
 backend and pushes `convex/` as it changes; `npx convex env set RUNNER_KEY
@@ -178,6 +181,15 @@ all meet. So:
   says "Update it on the Mac" when the backend is below
   `BackendCompatibility.minimumAPIVersion` (ThreadbearKit).
 
+Project coordinators (API 102) add optional `coordinatorProjectId` to the
+phone thread and sidebar index rows. A nonempty string moves the thread to
+Coordinators above Starred; archived still wins. The runner keeps sleeping
+coordinators in the inbox view so their heading remains visible. Older
+backends receive ordinary thread rows without the field; older apps ignore
+it. The phones and website can read and message a coordinator and answer its
+questions. The experiment's project home, editable project state and setup
+controls are initially in the Mac app.
+
 ## 6. The phone's API
 
 Agreed with thread f5247e5b on 27 Oct. All in `convex/phone.ts`. Every
@@ -187,10 +199,13 @@ function takes `token` (a phone token from `tokens:issue`) and throws
 
 Queries:
 
-- `phone:me({ token })` → `{ name, expiresAt, apiVersion, pushOff? }`.
+- `phone:me({ token })` → `{ name, expiresAt, apiVersion, pushOff?, site? }`.
   `pushOff` is true when this backend can't send notifications (a
   self-hosted one, docs/self-hosting.md); the phone's Settings says so in
-  place of the Notify me picker.
+  place of the Notify me picker. `site` is the website's address
+  (`CONVEX_SITE_URL`), which a shared thread's link starts with
+  (`<site>/s/<slug>`); the iPhone and Android apps use it, and without it
+  (an older backend) take a cloud deployment's `.convex.site` twin.
 - `phone:runners({ token })` → `[{ runnerId, name, version, lastSeenAt,
   draining }]`. Offline is `lastSeenAt` older than 3 minutes (a runner
   that stopped for good has `lastSeenAt` of 1970).
@@ -204,6 +219,8 @@ Queries:
   The phone's automatic pick is the first placed one online, else the main
   Mac, else none (it sends no `runnerId`), so a runner key's Mac is only
   picked for Mike once he's placed it.
+  Since API 107 also `usagePools?` and `defaults?` (`{ poolId?, accountId?,
+  models?, efforts? }`) for the mobile model picker.
 - `phone:wakes({ token })` (API 45) → `[{ scheduleId, threadId?, nextRunAt? }]`,
   a small row per active schedule, from `scheduleWakes`: what a sidebar needs
   all the time: the website's sidebar, and the iPhone's inbox (from the app
@@ -213,7 +230,7 @@ Queries:
   phone's inbox it was about 10 MB of Database I/O a day (7 Nov).
 - `phone:runnerStats({ token })` (API 45) → each runner's machine figures, last
   reported while someone was watching, and `phone:watchRunners({ token })` says
-  someone is (docs/protocol.md, Sync, "Runner figures").
+  someone is (docs/protocol/moves.md, Sync, "Runner figures").
 - `phone:threads({ token, view: "inbox" | "hibernating" | "den" })` →
   rows, newest `lastActivityAt` first; the den is capped at 100. A row is
   `threadId, runnerId, title, cwd, accountId, provider, model?, status,
@@ -258,14 +275,20 @@ Queries:
   card's asks carries `answers` (API 89), `[{ action, answer }]`: each ask's
   question and the pick, which its text starts with as the Mac wrote them
   (`AskAnswer.message`), so the iPhone draws the question small over the
-  answer, as the Mac's bubble does. It reads Convex alone, so it works
+  answer, as the Mac's bubble does. A message the runner sent by itself
+  (`origin: "runner"`) carries `wakeReason` (API 98), why it sent it in a
+  few words ("Codex answered"), so the phones and the website say it on
+  the divider before the turn it started ("5 min later · Codex
+  answered"), as the Mac does. It reads Convex alone, so it works
   while the Mac is asleep. The website watches only the newest 30 with it and
   reads older pages once, with `beforeSeq` (`web/src/transcript.ts`). The
   iPhone does the same with an 80-row live page and chunks of 200
   (`MessageHistory.swift`), watching `phone:images` from the first row read
-  once for pictures that finish uploading late; builds before 1.0.5 raise `limit` as you scroll
-  back, re-reading up to 2,000 rows for each new message (37.6 MB on 8 Nov),
-  which is why `PAGE_MAX` stays 2,000 until they're gone. `phone:thread` stays as API 1 had it (newest 20 text messages plus
+  once for pictures that finish uploading late. Builds before 1.0.5 raised `limit` as you scrolled
+  back, re-reading the whole page for each new message (37.6 MB on 8 Nov);
+  now that 1.0.5 is out, the live form (no `beforeSeq`) is capped at 200
+  (chunks with `beforeSeq` stay at 200), so older builds stop at the cap
+  rather than costing runaway I/O. `phone:thread` stays as API 1 had it (newest 20 text messages plus
   any paged ones, never tool rows), for phone apps built before.
 - `phone:threadsAt({ token, view })` (API 43) → `{ rows, at }`, a list once;
   `phone:threadsSince({ token, since })` → `{ rows, gone, more? }`, every row
@@ -299,12 +322,12 @@ gives it only the newest 100 of the den.
 
 Also `phone:projects({ token, archived? })`, `phone:schedules({ token })`
 and `phone:accounts({ token })`, the runner's lists as it last sent them
-(docs/protocol.md "Sync" says which fields). Since API 48 `phone:projects`
+(docs/protocol/moves.md "Sync" says which fields). Since API 48 `phone:projects`
 reads `projectHeads` and returns `goals`, `state`, `notes` and `folders` empty;
 `phone:project({ token, runnerId, id })` is one project whole, or null, read
 only when its page is open. Since API 5 a project row
 has `icon?: { symbol?, url?, by }`: the Mac's `ProjectIcon` with the
-picture as a URL into file storage (the runner uploads it, docs/protocol.md
+picture as a URL into file storage (the runner uploads it, docs/protocol/moves.md
 "Sync", "Project pictures") in place of a path on the Mac. The phone draws
 the picture, else the symbol, else the title's first letter, as the Mac
 sidebar does; a runner before API 5 sends projects without `icon`.
@@ -320,13 +343,13 @@ phone names must be one that has heartbeated (or `"any"`), else
 
 - `phone:send({ token, threadId, text, answers? })` (`answers`, API 14: the card's asks it answers, `{ action, answer }[]`)
 - `phone:press({ token, threadId, buttonId })` (API 59) → commandId: a
-  reply button's press (docs/protocol.md, "Reply buttons"), queued as a
+  reply button's press (docs/protocol/events.md, "Reply buttons"), queued as a
   `press` command with `{ buttonId }`. Its `resultThreadId` is the thread
   the button started or messaged. `phone:messages` rows carry `buttons`,
   the state of the buttons an assistant message links, since API 59.
 - `phone:slashCommands({ token, threadId })` (API 62) → commandId: asks
   the thread's runner for the slash commands it can run, for the reply
-  box's palette (docs/protocol.md, "Slash commands"). The runner answers
+  box's palette (docs/protocol/threads.md, "Slash commands"). The runner answers
   with its `threads.commands` list as the command's `result` (kept by
   `sync:finishCommand` as for a `call`); an older runner fails it as
   unknown.
@@ -336,7 +359,9 @@ phone names must be one that has heartbeated (or `"any"`), else
   86): the Reviews sheet. The first two are commands the thread's runner
   answers from its own reviews (the review comes back as the command's
   `result`); the stills go up only once the phone has opened that review
-  (docs/protocol.md, "Reviews on the phone").
+  (docs/protocol/events.md, "Reviews on the phone"). Since API 106 a
+  shot carries the agent's marks and its video or sound (`media`), and
+  `respondReview`'s draft takes the phone's own `marks` with cut-outs.
 - `phone:interrupt({ token, threadId })` (API 69) → commandId: Stop,
   queued as an `interrupt` command, which ends the thread's running turn as
   Stop on the Mac does. Runners have applied it since API 44 (the main
@@ -351,23 +376,26 @@ phone names must be one that has heartbeated (or `"any"`), else
 - `phone:secret({ token, threadId, approvalId, sealed?: { epk, nonce,
   box }, decline? })` (API 35): the answer to a `pendingApproval` of kind
   `secret`, sealed to that card's `key` so only the runner can open it
-  (docs/protocol.md, "Secrets"). `sealed` is dropped from the command
+  (docs/protocol/threads.md, "Secrets"). `sealed` is dropped from the command
   once the runner has finished it.
 - `phone:update({ token, threadId, change })` where `change` is one of
   `{ snooze: { until?, untilRestart? } }`, `{ wake: true }`, `{ archive:
-  true }`, `{ unarchive: true }`, `{ markSeen: true }`, `{ title }`.
+  true }`, `{ unarchive: true }`, `{ markSeen: true }`, `{ title }`,
+  `{ star }`, or (API 107) `{ accountId?, poolId?, provider?, model?,
+  effort? }`.
 - `phone:setRunnerOrder({ token, runnerIds })` (API 56): Mike's order for
   his runners, from the phone's Settings (or the Mac's, through its runner:
   `sync:runnerOrder` and `sync:setRunnerOrder`, API 58, the owner key only), at most 50 ids, kept in the one
   `runnerOrder` row. The phone's new thread sheet offers a runner, starting
   on the first one online in it.
-- `phone:create({ token, text, runnerId?, cwd?, accountId?, model? })`.
+- `phone:create({ token, text, runnerId?, cwd?, accountId?, poolId?,
+  provider?, model?, effort?, images? })`.
   With no `runnerId`, the first runner online and not draining in Mike's
   order (API 56); with no order, or none of it online, of the runners
   heartbeating with the owner key
   (`byOwner`) seen in the last 3 minutes, the one with the most threads (the
   Mac Mike works on), or `"any"`, which only the owner key takes, so it waits
-  for that Mac (docs/protocol.md, "Runner keys").
+  for that Mac (docs/protocol/keys.md, "Runner keys").
 - `phone:quickAsk({ token, question, answer, sources?, askedAt, runnerId? })`
   (API 10): a quick ask the phone has already answered out loud, kept as a
   thread. `question` is 1 to 2,000 characters once trimmed, `answer` 1 to
@@ -401,7 +429,14 @@ phone names must be one that has heartbeated (or `"any"`), else
   as `{ aps: { alert: { title, body }, sound: "default", "thread-id":
   threadId }, threadId }` for bundle id `com.mikecann.threadbear`; the
   title is the thread's title and the body the question, the approval
-  with its input line, or the reply.
+  with its input line, or the reply. When it stops needing him, a silent
+  `{ aps: { "content-available": 1 }, clear: threadId }` (a background
+  push, priority 5; on Android the data `{ clear }`) tells the app to take
+  that thread's notifications down. It has no alert and no `threadId`, so
+  an older app ignores it. The iPhone app also takes them down when a
+  thread is opened and whenever the inbox says a thread no longer needs
+  him (`ios/Threadbear/DeliveredNotifications.swift`), as iOS may hold a
+  background push back.
 
 Changes from the proposal: `answers` values are strings, not arrays (a
 multi-select question's choices go in one string, comma-joined, which is
@@ -473,7 +508,7 @@ the rules and the withhold list, and `tb status` says so.
 ## Full sync (API 52, 6 Nov 2026)
 
 Tool output, input and diffs for a runner with `sync.full` on (the plan, 5 Nov, is
-docs/archive/full-convex.md; its step 4 built this, and docs/protocol.md "Sync" has the
+docs/archive/full-convex.md; its step 4 built this, and docs/protocol/moves.md "Sync" has the
 fields). Convex charges a read for the whole
 document, so they're in `eventBodies`, not `messages`: no list ever reads one, and
 each is fetched once, by seq, when someone opens that tool. Writes are the cost, plus

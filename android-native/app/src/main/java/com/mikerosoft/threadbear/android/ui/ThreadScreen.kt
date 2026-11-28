@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.border
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -46,6 +47,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -74,9 +76,11 @@ import com.mikerosoft.threadbear.kit.ApprovalOption
 import com.mikerosoft.threadbear.kit.BackendApi
 import com.mikerosoft.threadbear.kit.CardMentions
 import com.mikerosoft.threadbear.kit.Hibernate
+import com.mikerosoft.threadbear.kit.LabReviewText
 import com.mikerosoft.threadbear.kit.MessageImage
 import com.mikerosoft.threadbear.kit.PendingApproval
 import com.mikerosoft.threadbear.kit.PhoneMessage
+import com.mikerosoft.threadbear.kit.PhoneSection
 import com.mikerosoft.threadbear.kit.PhoneThread
 import com.mikerosoft.threadbear.kit.Plans
 import com.mikerosoft.threadbear.kit.Role
@@ -97,11 +101,22 @@ fun ThreadScreen(threadId: String, back: () -> Unit, open: (String) -> Unit) {
     val model = LocalModel.current
     val vm: ThreadViewModel = viewModel(key = threadId) { ThreadViewModel(model, threadId) }
     val loaded by vm.loaded.collectAsStateWithLifecycle()
+    val runners by model.runners.collectAsStateWithLifecycle()
+    val accounts by model.accounts.collectAsStateWithLifecycle()
     // The reply's words and photos (Composer.kt).
     val box = rememberPhotoBox()
-    val thread = (loaded as? Loaded.Here)?.detail?.thread
-    val stopping by model.stopping.collectAsStateWithLifecycle()
+    val rawThread = (loaded as? Loaded.Here)?.detail?.thread
+    val pending by model.commands.entries.collectAsStateWithLifecycle()
+    val thread = rawThread?.let { model.shown(it, pending) }
     val gate = rememberLinkGate()
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    var pickerOpen by remember { mutableStateOf(false) }
+    // A design review open over the thread: its id, or "" for the list (backend API 86).
+    var reviewShown by remember { mutableStateOf<String?>(null) }
+    val reviewDrafts = remember { mutableStateMapOf<String, com.mikerosoft.threadbear.kit.DesignReviewDraft>() }
+    val openReview = { id: String ->
+        if (model.apiVersion >= BackendApi.DESIGN_REVIEWS) reviewShown = id else model.note("That review opens on the Mac.")
+    }
 
     LaunchedEffect(thread?.isBusy) { if (thread?.isBusy == false) model.stopped(threadId) }
 
@@ -110,13 +125,26 @@ fun ThreadScreen(threadId: String, back: () -> Unit, open: (String) -> Unit) {
     // thread's id becomes a route, the same rule as a notification's, as
     // "thread:a/b" made a route the navigation threw on (Codex review, 11 Nov).
     val push = remember(open) { { id: String -> Push.validThreadId(id)?.let(open) ?: model.note("That isn't a thread on this phone.") } }
+    val pickerContext = thread?.let { model.modelPickerContext(it, runners, accounts) }
+    val canChangeModel = model.canChangeThreadSettings
     CompositionLocalProvider(LocalPushThread provides push, LocalButtonThread provides threadId) {
     Scaffold(
         snackbarHost = { SnackbarHost(LocalSnackbar.current) },
-        topBar = { ThreadBar(thread, back) },
+        topBar = { ThreadBar(thread, back) { openReview("") } },
         bottomBar = {
             if (thread != null) Column {
-                OverTheBox(thread, box.text.text.toString(), gate) { box.text.setTextAndPlaceCursorAtEnd(it) }
+                OverTheBox(
+                    thread = thread,
+                    draft = box.text.text.toString(),
+                    gate = gate,
+                    modelContext = pickerContext,
+                    modelPending = model.changingSettings(threadId, pending),
+                    canChangeModel = canChangeModel,
+                    onTapModel = {
+                        keyboard?.hide()
+                        pickerOpen = true
+                    },
+                ) { box.text.setTextAndPlaceCursorAtEnd(it) }
                 val offline = model.offlineRunner(thread)
                 Composer(
                     box = box,
@@ -127,7 +155,7 @@ fun ThreadScreen(threadId: String, back: () -> Unit, open: (String) -> Unit) {
                     },
                     running = thread.isBusy,
                     canStop = model.apiVersion >= BackendApi.STOP,
-                    stopping = threadId in stopping,
+                    stopping = model.stopping(threadId, pending),
                     onSend = { message, photos ->
                         // Cleared at once, as the message shows below as it goes;
                         // a send that fails puts it all back if nothing's been typed since.
@@ -150,20 +178,51 @@ fun ThreadScreen(threadId: String, back: () -> Unit, open: (String) -> Unit) {
                     Text("It may have been deleted on the Mac.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            is Loaded.Here -> Transcript(vm, l.detail.thread, l.detail.messages, inner, back, gate) { if (box.isEmpty) box.text.setTextAndPlaceCursorAtEnd(it) }
+            is Loaded.Here -> Transcript(vm, l.detail.thread, l.detail.messages, inner, back, gate, openReview) { if (box.isEmpty) box.text.setTextAndPlaceCursorAtEnd(it) }
         }
     }
     }
+    if (pickerOpen && pickerContext != null && canChangeModel) {
+        ModelPickerSheet(
+            context = pickerContext,
+            onDismiss = { pickerOpen = false },
+            onPickModel = { row, column, pickedProvider ->
+                pickerContext.changeForPickingModel(row, column, pickedProvider)?.let {
+                    model.updateSettings(threadId, it)
+                }
+            },
+            onPickEffort = { level ->
+                pickerContext.changeForEffort(level)?.let {
+                    model.updateSettings(threadId, it)
+                }
+            },
+            onPickLogin = { pickedAccountId, column ->
+                pickerContext.changeForLogin(pickedAccountId, column)?.let {
+                    model.updateSettings(threadId, it)
+                }
+            },
+        )
+    }
     LinkGateDialog(gate)
+    reviewShown?.let { id -> DesignReviewsDialog(threadId, id, reviewDrafts) { reviewShown = null } }
 }
 
 /**
  * Over the reply box: the slash palette while what's typed is a command
- * being typed, and the thread's
- * patch link buttons, as the iPhone stacks them over its composer.
+ * being typed, and the horizontal chip row with the thread's ModelChip
+ * and patch link buttons, as the iPhone stacks them over its composer.
  */
 @Composable
-private fun OverTheBox(thread: PhoneThread, draft: String, gate: LinkGate, fill: (String) -> Unit) {
+private fun OverTheBox(
+    thread: PhoneThread,
+    draft: String,
+    gate: LinkGate,
+    modelContext: com.mikerosoft.threadbear.kit.ModelPickerContext?,
+    modelPending: Boolean,
+    canChangeModel: Boolean,
+    onTapModel: () -> Unit,
+    fill: (String) -> Unit,
+) {
     val model = LocalModel.current
     val extras = ThreadExtras.of(model, LocalContext.current)
     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -173,21 +232,49 @@ private fun OverTheBox(thread: PhoneThread, draft: String, gate: LinkGate, fill:
                 fill(SlashPalette.fill(command, forArguments = !command.argumentHint.isNullOrBlank()))
             }
         }
-        LinkChips(thread.links.orEmpty()) { gate.decide(it) }
+        val chipContext = modelContext?.takeIf { canChangeModel || it.effectiveModel != null }
+        val hasLinks = thread.links.orEmpty().any { it.page != null }
+        if (chipContext != null || hasLinks) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(androidx.compose.foundation.rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (chipContext != null) {
+                    ModelChip(
+                        context = chipContext,
+                        pending = modelPending,
+                        interactive = canChangeModel,
+                        onClick = onTapModel,
+                    )
+                }
+                if (hasLinks) {
+                    LinkChipButtons(thread.links.orEmpty()) { gate.decide(it) }
+                }
+            }
+        }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ThreadBar(thread: PhoneThread?, back: () -> Unit) {
+private fun ThreadBar(thread: PhoneThread?, back: () -> Unit, reviews: () -> Unit) {
     val model = LocalModel.current
     val context = LocalContext.current
     var menu by remember { mutableStateOf(false) }
     var hibernate by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
-    val renamed by model.renamed.collectAsStateWithLifecycle()
+    var sharing by remember { mutableStateOf(false) }
+    // The thread with the changes tapped here on top, so the menu says Remove
+    // Star (or Wake) at once rather than after the runner's done it.
+    val pending by model.commands.entries.collectAsStateWithLifecycle()
+    val thread = thread?.let { model.shown(it, pending) }
     val projects by model.projects.collectAsStateWithLifecycle()
     if (renaming && thread != null) RenameDialog(thread) { renaming = false }
+    if (sharing && thread != null) ShareThreadSheet(thread) { sharing = false }
     TopAppBar(
         navigationIcon = { IconButton(onClick = back) { Icon(Line.Back, "Back", Modifier.size(22.dp)) } },
         title = {
@@ -195,10 +282,14 @@ private fun ThreadBar(thread: PhoneThread?, back: () -> Unit) {
                 val ref = thread.projects?.firstOrNull()
                 ProjectTile(ref?.let { r -> projects.firstOrNull { it.runnerId == thread.runnerId && it.id == r.id } }, ref?.title ?: thread.folderName, 26.dp)
                 Spacer(Modifier.width(10.dp))
-                Text(model.title(thread, renamed), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(model.title(thread, pending), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         },
         actions = {
+            // The pending design reviews, as the iPhone's Reviews button (backend API 86).
+            if (thread != null && model.apiVersion >= BackendApi.DESIGN_REVIEWS && (thread.pendingReviews ?: 0.0) > 0) {
+                IconButton(onClick = reviews) { Icon(Line.Gallery, "Reviews", Modifier.size(20.dp)) }
+            }
             if (thread != null) Box {
                 IconButton(onClick = { menu = true }) { Icon(Line.More, "More", Modifier.size(20.dp)) }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -227,6 +318,10 @@ private fun ThreadBar(thread: PhoneThread?, back: () -> Unit) {
                         menu = false
                         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         clipboard.setPrimaryClip(ClipData.newPlainText("Thread ID", thread.threadId))
+                    }
+                    // Sharing by link, as the website's Share button (backend API 8).
+                    if (model.apiVersion >= BackendApi.SHARING) {
+                        MenuItem(if (thread.share?.byLink == true) "Shared by link…" else "Share…", Line.Share) { menu = false; sharing = true }
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Info(Line.Folder, thread.cwd)
@@ -281,6 +376,7 @@ private fun Transcript(
     inner: PaddingValues,
     leave: () -> Unit,
     gate: LinkGate,
+    openReview: (String) -> Unit,
     giveBack: (String) -> Unit,
 ) {
     val model = LocalModel.current
@@ -308,6 +404,8 @@ private fun Transcript(
     val items = remember(messages, thread.isBusy) { Turns.fold(messages, thread.isBusy) }
     val pictures = remember(h) { ThreadPictures(h?.images.orEmpty()) }
     val pins = remember(pictures, items) { pictures.pinned(items) }
+    // Another lab's review goes over its turn's reply, as on the Mac (backend API 76).
+    val reviewAt = remember(thread.review, thread.cardTurn, messages) { thread.review?.let { LabReviewText.replySeq(messages, thread.cardTurn) } }
     val paged = h != null
     val canLoadMore = if (h != null) h.hasMore else thread.hasEarlier(threadMessages.firstOrNull()?.seq)
     val loadingMore = if (paged) loadingChunk else loadingBefore != null && loadingBefore == threadMessages.firstOrNull()?.seq
@@ -324,8 +422,9 @@ private fun Transcript(
     /**
      * A link in a message. A work: link opens the turn's working over the
      * thread with the step lit; a thread: link opens that thread on top of
-     * this one; a review only opens on the Mac, so that one says so rather
-     * than doing nothing; anything else goes through the link gate.
+     * this one; a review opens its board (on a backend before API 86 it says
+     * it opens on the Mac rather than doing nothing); anything else goes
+     * through the link gate.
      */
     fun follow(url: String, seq: Int?) {
         when (val target = ThreadLinks.target(url)) {
@@ -340,7 +439,7 @@ private fun Transcript(
             }
             // Agents may give only the start of the id.
             is ThreadLinks.Target.Thread -> push(model.inbox.value?.firstOrNull { it.threadId.startsWith(target.id) }?.threadId ?: target.id)
-            ThreadLinks.Target.Review -> model.note("That review opens on the Mac.")
+            is ThreadLinks.Target.Review -> openReview(target.id)
             is ThreadLinks.Target.Button -> {
                 // One partway through a line, drawn as a link. An id the row doesn't carry is just its words.
                 val button = messages.firstOrNull { it.seq == seq }?.buttons?.firstOrNull { it.id == target.id } ?: return
@@ -389,7 +488,10 @@ private fun Transcript(
                             cancel = { vm.cancel(row.send, giveBack) },
                         )
                         is Row_.Pinned -> PinnedPicture(row.image)
-                        is Row_.Item -> ItemView(row.item, pins.under)
+                        is Row_.Item -> ItemView(
+                            row.item, pins.under,
+                            review = thread.review.takeIf { (row.item as? ThreadItem.Message)?.message?.seq == reviewAt },
+                        )
                         Row_.Earlier -> {
                             EarlierButton(loadingMore, waitingForMac = !paged && macAsleep, load = loadMore)
                             // Scrolling up to it loads by itself, like any chat. Not on a
@@ -417,7 +519,7 @@ private fun Transcript(
         CompositionLocalProvider(LocalThreadPictures provides pictures, LocalThreadLink provides ::follow) {
             PlanSheet(
                 plan, approvalId,
-                approving = approvalId != null && answering?.first == approvalId,
+                approving = approvalId != null && approvalId in answering,
                 canSendBack = Plans.canSendBack(plan, pending, messages),
                 goAhead = { vm.respond(it, ApprovalOption.ALLOW) },
                 sendBack = { text, done -> vm.send(text, onSent = { done(true) }, onFailed = { done(false) }) },
@@ -437,14 +539,16 @@ private fun StatusCard(vm: ThreadViewModel, thread: PhoneThread, messages: List<
     val answeredDone by vm.answeredDone.collectAsStateWithLifecycle()
     val pending = thread.pendingApproval
     // The choice tapped on this card, spinning until it goes.
-    fun tapped(id: String) = answering?.takeIf { it.first == id }?.second
+    fun tapped(id: String) = answering[id]
     val lastSeq = messages.lastOrNull()?.seq
     val asks = thread.asks.orEmpty()
     val showsAsks = asks.isNotEmpty() && nothingOnItsWay && answeredAsks != thread.asksSeq && thread.waitingOnMike
-    val done = thread.status == ThreadStatus.IDLE && !thread.needsYou && thread.archivedAt == null && thread.working == null &&
+    // Waiting on its own work isn't done, as on the Mac.
+    val done = thread.status == ThreadStatus.IDLE && !thread.needsYou && thread.archivedAt == null && !thread.jobGoing &&
+        thread.waitState?.section != PhoneSection.RUNNING &&
         Turns.lastShown(messages)?.role == Role.ASSISTANT && nothingOnItsWay && answeredDone != lastSeq
     var picks by remember(thread.asksSeq) { mutableStateOf(mapOf<Int, Int>()) }
-    var ticked by remember(lastSeq) { mutableStateOf(setOf<Int>()) }
+    var ticked by remember(lastSeq, thread.nextPick) { mutableStateOf(setOf<Int>()) }
     val plan = remember(pending, messages) { Plans.plan(pending, messages) }
     when {
         pending is PendingApproval.Approval && plan != null -> PlanApprovalCard(pending, plan, tapped(pending.id)) { vm.respond(pending.id, it) }
@@ -464,7 +568,7 @@ private fun StatusCard(vm: ThreadViewModel, thread: PhoneThread, messages: List<
             }
         }
         // Its own id per status, so the seconds start again when a stopped one runs.
-        thread.isBusy || thread.working != null -> androidx.compose.runtime.key(thread.status == ThreadStatus.RUNNING) { WorkingLine(thread.working) }
+        thread.isBusy || thread.jobGoing -> androidx.compose.runtime.key(thread.status == ThreadStatus.RUNNING) { WorkingLine(thread.working) }
         showsAsks -> AsksCard(
             asks, picks, busy = answeredAsks == thread.asksSeq,
             pick = { i, c -> picks = if (c == null) picks - i else picks + (i to c) },
@@ -480,7 +584,15 @@ private fun StatusCard(vm: ThreadViewModel, thread: PhoneThread, messages: List<
         }
         done -> DoneCard(
             thread.next.orEmpty(), ticked, busy = answeredDone == lastSeq,
-            tick = { i -> ticked = if (i in ticked) ticked - i else ticked + i },
+            nextPick = thread.nextPick, nextSuggested = thread.nextSuggestedIndex,
+            looseEnds = thread.looseEnds.orEmpty(), openThread = LocalPushThread.current,
+            tick = { i ->
+                ticked = when {
+                    i in ticked -> ticked - i
+                    thread.nextPickOne -> setOf(i)
+                    else -> ticked + i
+                }
+            },
             send = { val next = thread.next.orEmpty(); vm.sendFollowUps(ticked.sorted().mapNotNull { next.getOrNull(it) }, lastSeq) },
             archive = { model.change(thread.threadId, ThreadChange.Archive); leave() },
         )

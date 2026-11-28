@@ -98,7 +98,7 @@ there stick to `dev-app.sh`'s automation commands.
 - Trackpad gestures: made-up events handed to a handler never meet a scroll
   view, and a scroll view that gets any of a gesture takes the rest itself, so
   swipes passed every test and failed on Mike's trackpad twice (7 Nov).
-  `app/Tools/post-gesture.swift` sends them through the window server.
+  `features/tools/post-gesture.swift` sends them through the window server.
 - A scripted drag starts from a window of your own. It can't start from a
   screenshot's floating thumbnail, so that one still takes a person.
 - Someone else may be using that desktop: first check nothing's recording it
@@ -260,7 +260,9 @@ workspace and built-in art inputs inside the final lock, so an unchanged
 checkout cannot reuse the other checkout's binary. The marker returns only
 after Cargo succeeds. A cleanup that cannot yet observe killed work stopping
 keeps the host locked and writes `~/.cache/threadbear-check/perf-cleanup.log`
-after 30 seconds; it does not let another measurement start over that work.
+after 30 seconds; it does not let another measurement start over work it
+knows of. Only when every process it knows of is gone and lsof alone can't
+confirm the rest does it give up, after 10 minutes, and unlock.
 
 ## Hunting bugs on purpose
 

@@ -1,6 +1,6 @@
 // What each provider is called and what it can do. The runner's checks read
 // this rather than comparing provider names, and hello hands it to the apps
-// (docs/protocol.md, "Providers"), so adding a provider is a row here and
+// (docs/protocol/types.md, `ProviderInfo`), so adding a provider is a row here and
 // not a hunt through every `=== 'codex'`.
 //
 // What's left comparing names is really about one CLI's own files or
@@ -27,11 +27,14 @@ export const PROVIDER_INFO: Record<Provider, ProviderInfo> = {
     effort: 'codex',
     autoMode: 'asks',
     rewind: true,
-    smallJobs: false,
+    // Isolated `codex exec --ephemeral --ignore-user-config` in an empty
+    // folder with tools disabled and a runtime tool-item guard
+    // (models/codex-oneshot.ts).
+    smallJobs: true,
     usageReadings: true,
   },
-  // Over ACP (adapters/acp/): Auto behaves like Ask, and neither
-  // rewind nor usage readings exist for them.
+  // Over ACP (adapters/acp/): Auto behaves like Ask, and rewind doesn't
+  // exist for them; only Grok says how much room a login has.
   cursor: {
     id: 'cursor',
     name: 'Cursor',
@@ -50,7 +53,9 @@ export const PROVIDER_INFO: Record<Provider, ProviderInfo> = {
     name: 'OpenCode',
     cliName: 'OpenCode',
     loginCommand: 'opencode auth login',
-    effort: 'none',
+    // OpenCode 2 exposes per-model effort levels as thought_level (low to max);
+    // models without one omit effortLevels.
+    effort: 'claude',
     autoMode: 'asks',
     rewind: false,
     smallJobs: true,
@@ -69,7 +74,8 @@ export const PROVIDER_INFO: Record<Provider, ProviderInfo> = {
     // Threadbear's hook denies every tool for a small job, reads included
     // (adapters/acp/grok-guard.ts).
     smallJobs: true,
-    usageReadings: false,
+    // Its plan's weekly share, from _x.ai/billing (adapters/acp/grok-billing.ts).
+    usageReadings: true,
   },
   // Gemini on a Google plan, through Google's antigravity-acp. It has no
   // sign-in command of its own (it signs in over ACP's authenticate).
@@ -78,7 +84,9 @@ export const PROVIDER_INFO: Record<Provider, ProviderInfo> = {
     name: 'Gemini',
     cliName: 'Antigravity',
     loginCommand: '',
-    effort: 'none',
+    // Its models list their own levels (low to high or xhigh), which narrow
+    // this (AcpSession sets them as the session's thought_level option).
+    effort: 'claude',
     autoMode: 'asks',
     rewind: false,
     smallJobs: false,

@@ -153,7 +153,7 @@ function settingsSetup() {
 
 test('settings: get shows the pool and private folders, and nothing of a key or spend', () => {
   const s = settingsSetup();
-  assert.deepEqual(s.svc.get().models, { pool: 'claude', privateFolders: [] });
+  assert.deepEqual(s.svc.get().models, { pool: 'claude', privateFolders: [], providers: null });
   assert.equal(s.methods['settings.setKey'], undefined, 'there is no key to set');
 });
 
@@ -191,22 +191,22 @@ test('settings: update saves to runner.json, applies at once, and a bad field ch
 test('settings: experiments lists each with its switch, and update saves only known ids', () => {
   const s = settingsSetup();
   const file = path.join(s.home, 'runner.json');
-  fs.writeFileSync(file, JSON.stringify({ experiments: { warmStart: true } }));
+  fs.writeFileSync(file, JSON.stringify({ experiments: { livePages: true } }));
   const listed = s.svc.get().experiments;
   assert.ok(listed.length > 0);
   // Every experiment file shows, so a new one needs nothing in the app.
   assert.deepEqual(listed.map((x) => x.id), EXPERIMENTS.map((x) => x.id));
-  assert.equal(listed.find((x) => x.id === 'warmStart')?.on, true);
+  assert.equal(listed.find((x) => x.id === 'livePages')?.on, true);
   assert.equal(listed.find((x) => x.id === 'inboxGuess')?.on, false);
   assert.ok(listed.every((x) => x.name && x.does), 'each has a name and what it does');
   const r = s.methods['settings.update']({ experiments: { inboxGuess: true } }) as { settings: any };
   assert.equal(r.settings.experiments.find((x: any) => x.id === 'inboxGuess').on, true);
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, { warmStart: true, inboxGuess: true }, 'the others are kept');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, { livePages: true, inboxGuess: true }, 'the others are kept');
   assert.equal(s.published.at(-1)?.method, 'settings.updated');
   for (const bad of [{ experiments: { nope: true } }, { experiments: { inboxGuess: 'yes' } }, { experiments: [] }, { experiments: null }]) {
     assert.throws(() => s.methods['settings.update'](bad), (e: RpcError) => e.code === ErrorCode.badParams, JSON.stringify(bad));
   }
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, { warmStart: true, inboxGuess: true }, 'a refused update changed nothing');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, { livePages: true, inboxGuess: true }, 'a refused update changed nothing');
 });
 
 test('settings: keeping the Mac awake is on until turned off, and only a Mac shows it', () => {
@@ -270,7 +270,7 @@ test('models.run: refuses bad params and says why a call was not sent', async ()
   await assert.rejects(async () => s.methods['models.run']({ job: 'dance', text: 'x' }), (e: RpcError) => e.code === ErrorCode.badParams);
   const r = await s.methods['models.run']({ job: 'generate', text: 'x' });
   assert.deepEqual((r as any).reason, 'no-pool');
-  assert.equal(s.models.unavailable(), 'Needs a Claude pool to run on');
+  assert.equal(s.models.unavailable(), 'Needs a pool to run on');
 });
 
 // --------------------------------------------------------------- titles

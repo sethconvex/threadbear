@@ -5,6 +5,7 @@ import type { SpawnOptions, SpawnedProcess } from '@anthropic-ai/claude-agent-sd
 import type { Logger } from './log.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import { IS_WINDOWS } from './platform.ts';
+import { unwrapped } from './background.ts';
 import { parseProcesses, powershellPath, win32Helper } from './win32-helper.ts';
 import crypto from 'node:crypto';
 
@@ -18,7 +19,9 @@ type Group = { pgid: number; lstart: string } & Started;
 // (JobControl), by name.
 // exited: the CLI has gone, and the entry is kept only until its job has
 // been ended (a failure is tried again at the next start).
-type Entry = { pid: number; command: string; startedAt: string; lstart?: string; started?: string; groups?: Group[]; threadId?: string; job?: string; exited?: boolean };
+// alsoJobs: a job a first try took the CLI into before failing (still the
+// thread's, for the RPC's look).
+type Entry = { pid: number; command: string; startedAt: string; lstart?: string; started?: string; groups?: Group[]; threadId?: string; job?: string; alsoJobs?: string[]; exited?: boolean };
 
 // Windows' stand-in for a CLI's process group: a Job Object, made by the
 // runner's helper (win32-helper.ps1) as the CLI starts. Ending it ends
@@ -26,8 +29,11 @@ type Entry = { pid: number; command: string; startedAt: string; lstart?: string;
 // taskkill /T can't find once a parent has gone. Tests pass a stand-in.
 // What a CLI starts before it's in its job (Node can't start a process
 // suspended, so the job comes a few milliseconds after the CLI, longer
-// while the helper is busy) isn't in it, and outlives it as before: a gap
-// in clean-up, not a boundary anything relies on (Codex's review).
+// while the helper is busy) is swept in with it by the helper, by parent;
+// one whose parent has already gone isn't found. The RPC's look at who's
+// calling relies on the job too (peer.ts, Daybreak finding 177), so a
+// thread's CLI the helper couldn't put in a job (tried twice) is stopped
+// (killUnjobbed) rather than left running outside it.
 // assign answers the start time (a FILETIME) of the process it put in the
 // job, so the runner can tell it was the CLI (Codex's review, 18 Nov:
 // asked asynchronously, the pid could have been reused by then). forget
@@ -81,7 +87,7 @@ export class ProcessRegistry {
   private scanning = false;
 
   // `name` is children.json for the runner that owns the data dir. A
-  // draining runner (docs/protocol.md, "Handovers") moves its list to
+  // draining runner (docs/protocol/updates.md, "Handovers") moves its list to
   // children-<pid>.json, so the new runner's sweep leaves its CLIs alone,
   // and sweeps that file only if it dies.
   constructor(runDir: string, log: Logger, name = 'children.json') {
@@ -201,14 +207,41 @@ export class ProcessRegistry {
       },
       (e) => {
         this.assigning.delete(entry);
-        this.log.warn('could not put a CLI in a job of its own; taskkill /T still stops it', { pid: entry.pid, error: String(e) });
         // Refused (a name someone else made, a process that isn't the CLI):
         // never ended.
         this.dropJob(entry);
+        // A thread's CLI outside a job is one whose processes the RPC can't
+        // place once their parents have gone (Git Bash's do at each exec).
+        // Tried once more, under a new name (the helper may have been
+        // restarted mid-question); then stopped, so the thread's turn fails
+        // rather than run unplaceable.
+        const live = entry.threadId && !entry.exited && this.entries.get(entry.pid) === entry;
+        if (live && this.jobs && !this.retriedJobs.has(entry)) {
+          this.retriedJobs.add(entry);
+          // The first may have taken the CLI before failing (its handle in
+          // the CLI keeps it): still this thread's (Codex's and Gemini's
+          // reviews).
+          (entry.alsoJobs ??= []).push(job);
+          const again = newJobName();
+          entry.job = again;
+          this.save();
+          this.log.warn("could not put a thread's CLI in a job of its own; trying again", { pid: entry.pid, threadId: entry.threadId, error: String(e) });
+          this.settleJob(entry, again, this.jobs.assign(entry.pid, again, notAfter), notAfter);
+          return;
+        }
+        if (live) {
+          this.log.warn("could not put a thread's CLI in a job of its own; stopping it", { pid: entry.pid, threadId: entry.threadId, error: String(e) });
+          this.killUnjobbed(entry.pid);
+        } else {
+          this.log.warn('could not put a CLI in a job of its own; taskkill /T still stops it', { pid: entry.pid, error: String(e) });
+        }
       },
     );
     this.settling.set(entry, settled);
-    void settled.finally(() => this.settling.delete(entry));
+    // Only its own: a retry's has taken its place by then (Gemini's review).
+    void settled.finally(() => {
+      if (this.settling.get(entry) === settled) this.settling.delete(entry);
+    });
   }
 
   private dropJob(entry: Entry): void {
@@ -258,6 +291,27 @@ export class ProcessRegistry {
     return undefined;
   }
 
+  // The thread whose CLI's Windows job this is (Local\threadbear-job-<hex>):
+  // this runner's own CLIs (one that has exited stays until its job is
+  // ended), or a draining runner's, from its list beside this one.
+  // Everything a CLI starts is in its job and can't leave it, so this places
+  // a process whatever its parents (Daybreak finding 177).
+  threadOfJob(name: string): string | undefined {
+    for (const e of [...this.entries.values(), ...this.lingering]) if (e.threadId && (e.job === name || e.alsoJobs?.includes(name))) return e.threadId;
+    let names: string[];
+    try {
+      names = fs.readdirSync(path.dirname(this.file)).filter((n) => /^children-\d+\.json$/.test(n));
+    } catch {
+      return undefined;
+    }
+    for (const n of names) {
+      const entries = readJsonSync<Entry[]>(path.join(path.dirname(this.file), n));
+      const e = Array.isArray(entries) ? entries.find((x) => (x?.job === name || (Array.isArray(x?.alsoJobs) && x.alsoJobs.includes(name))) && typeof x.threadId === 'string') : undefined;
+      if (e?.threadId) return e.threadId;
+    }
+    return undefined;
+  }
+
   // The thread a live CLI was started for: this runner's own (gone from the
   // map when it exits), or one a draining runner still has (its list is kept
   // beside this one, where a recycled pid wouldn't have the same start time).
@@ -293,7 +347,15 @@ export class ProcessRegistry {
       if (created) {
         if ((await this.confirmStart(e, created)) !== false) return e.threadId;
         throw new StaleProcess(pid);
-      } else if (!(e.lstart || e.started) || sameStart(e, processInfo(pid))) return e.threadId;
+      } else if (!(e.lstart || e.started)) return e.threadId;
+      else {
+        // A recorded CLI whose start can't be read is no answer (the
+        // connection closes), not "some other process" (Codex's and
+        // Gemini's reviews of finding 175).
+        const info = processInfo(pid);
+        if (!info) throw new StaleProcess(pid);
+        if (sameStart(e, info)) return e.threadId;
+      }
     }
     return undefined;
   }
@@ -396,6 +458,10 @@ export class ProcessRegistry {
   // The jobs (Windows) of CLIs that are gone. A job's name is the runner's,
   // random, so ending one can only reach what's in it, never a reused pid.
   jobs?: JobControl = IS_WINDOWS ? helperJobs : undefined;
+  private retriedJobs = new WeakSet<Entry>();
+  // How a thread's CLI that couldn't be put in its job is stopped (tests
+  // pass a stand-in).
+  killUnjobbed: (pid: number) => void = (pid) => void killTreeWindows(pid);
 
   // CLIs being put in their jobs, and exited ones whose jobs haven't been
   // ended yet.
@@ -403,10 +469,21 @@ export class ProcessRegistry {
   private settling = new Map<Entry, Promise<unknown>>();
   private lingering = new Set<Entry>();
 
-  // True once the job has ended (or had nothing left in it).
-  private endJob(name: string, pid?: number): Promise<boolean> {
+  // 'ended' once the job has ended, with everything in it. 'missing' when
+  // no job has that name any more: its name went with the last handle to
+  // it, which only the helper held, so a helper that has stopped since (a
+  // question timed out, the runner crashed) leaves its processes running
+  // in a job no one can reach. Those are left to the pid-based clean-up,
+  // which checks each is still the process it was; there's nothing to end
+  // later either (review, 23 Nov 2026: taken as ended, they survived).
+  // false when it couldn't be ended now, to try again at the next start.
+  private endJob(name: string, pid?: number): Promise<'ended' | 'missing' | false> {
     return (this.jobs ?? helperJobs).end(name).then(
-      () => true,
+      (r) => {
+        if (r !== 'missing') return 'ended' as const;
+        this.log.warn("a CLI's job had gone (its helper stopped); what it held is stopped by pid where it can be", { pid });
+        return 'missing' as const;
+      },
       (e) => {
         this.log.warn("could not end a CLI's job; it's tried again at the next start", { pid, error: String(e) });
         return false;
@@ -438,7 +515,7 @@ export class ProcessRegistry {
     for (const e of previous) {
       if (!e || typeof e.pid !== 'number' || e.exited) continue;
       // Its job has ended, and with it the CLI: its pid may be anyone's now.
-      if (IS_WINDOWS && e.job && ended[jobbed.indexOf(e)]) continue;
+      if (e.job && ended[jobbed.indexOf(e)] === 'ended') continue;
       if (sameGroup({ pgid: e.pid, lstart: e.lstart ?? '', started: e.started }, e.lstart || e.started ? undefined : path.basename(e.command ?? ''))) targets.push(e.pid);
       for (const g of e.groups ?? []) if (sameGroup(g)) targets.push(g.pgid);
     }
@@ -447,7 +524,9 @@ export class ProcessRegistry {
       killGroup(pgid, 'SIGTERM');
     }
     await waitGone(targets, graceMs);
-    const stubborn = targets.filter((p) => groupAlive(p));
+    // On Windows the first round was already taskkill /F, so a second could
+    // only reach a process that took a pid freed since (FORCE_AGAIN).
+    const stubborn = FORCE_AGAIN ? targets.filter((p) => groupAlive(p)) : [];
     for (const pgid of stubborn) killGroup(pgid, 'SIGKILL');
     await waitGone(stubborn, 2000);
     this.entries.clear();
@@ -478,16 +557,23 @@ export class ProcessRegistry {
     }));
     // A CLI whose job has ended is gone, and its pid may be someone else's
     // by now (Codex's review): only the others get taskkill.
-    const done = new Set(jobbed.filter((_, i) => ended[i]).map((e) => e.pid));
-    const pids = this.pids().filter((p) => !(IS_WINDOWS && done.has(p)));
+    const done = new Set(jobbed.filter((_, i) => ended[i] === 'ended').map((e) => e.pid));
+    const pids = this.pids().filter((p) => !done.has(p));
     const groups = pids.flatMap((pid) => [pid, ...this.toolGroups(pid)]);
     for (const pgid of groups) killGroup(pgid, 'SIGTERM');
     await waitGone(groups, graceMs);
-    for (const pgid of groups) if (groupAlive(pgid)) killGroup(pgid, 'SIGKILL');
+    if (FORCE_AGAIN) for (const pgid of groups) if (groupAlive(pgid)) killGroup(pgid, 'SIGKILL');
     this.entries.clear();
     this.save();
   }
 }
+
+// Whether stragglers get a second, forced round after the grace. Not on
+// Windows: killGroup is taskkill /T /F there, forced already, and nothing
+// holds a pid as a process group does on a Mac, so a pid still alive after
+// it may be another process's by now (Codex's review, 23 Nov 2026: a CLI
+// whose job had gone now reaches this).
+const FORCE_AGAIN = !IS_WINDOWS;
 
 async function waitGone(pgids: number[], ms: number): Promise<void> {
   const deadline = Date.now() + ms;
@@ -527,12 +613,19 @@ export function groupAlive(pgid: number): boolean {
   }
 }
 
+// Windows' own taskkill, never one found on PATH (Gemini's review of
+// finding 177: a thread's CLI that couldn't be put in a job is stopped with
+// it, and a folder ahead of System32 on PATH could hold another).
+export function taskkillPath(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows', 'System32', 'taskkill.exe');
+}
+
 // Windows ends a process and everything it started in one go. There's no
 // gentler signal for a console program: SIGTERM is a hard kill there too.
 // Only a pid the runner started and still has recorded reaches this.
 function killTreeWindows(pid: number): boolean {
   try {
-    execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    execFileSync(taskkillPath(), ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
     return true;
   } catch {
     return false;
@@ -750,7 +843,8 @@ export function groupSpawner(
       windowsHide: true,
     });
     const pid = child.pid;
-    if (pid) registry.add(pid, opts.command, threadId);
+    // The agent's own name, not taskpolicy's or nice's, as they exec it.
+    if (pid) registry.add(pid, unwrapped(opts.command, opts.args), threadId);
     log.info('spawned CLI', { threadId, pid, cwd: opts.cwd });
     let buf = '';
     child.stderr?.setEncoding('utf8');

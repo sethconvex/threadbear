@@ -60,6 +60,8 @@ impl std::fmt::Debug for ListState {
 }
 
 struct StateInner {
+    /// Bumped by every move other than `set_offset_from_scrollbar` (`jumps`).
+    jumps: u64,
     last_layout_bounds: Option<Bounds<Pixels>>,
     last_padding: Option<Edges<Pixels>>,
     items: SumTree<ListItem>,
@@ -92,6 +94,13 @@ enum PendingScroll {
 enum ScrollAnchorMode {
     Absolute,
     Proportional,
+}
+
+/// How close to the end of `content` a scroll position counts as at it: far
+/// enough for an `f32` offset's rounding at that length, never as far as half
+/// a pixel, so a 1 px step up from the end still leaves it.
+fn end_rounding(content: Pixels) -> Pixels {
+    px((content.as_f32().abs() * 4. * f32::EPSILON).clamp(0.05, 0.5))
 }
 
 /// Controls whether the list automatically follows new content at the end.
@@ -322,6 +331,7 @@ impl ListState {
             scroll_handler: None,
             reset: false,
             scrollbar_drag_start_height: None,
+            jumps: 0,
             measuring_behavior: ListMeasuringBehavior::default(),
             item_measurement_ready: None,
             follow_state: FollowState::default(),
@@ -355,6 +365,7 @@ impl ListState {
     pub fn reset(&self, element_count: usize) {
         let old_count = {
             let state = &mut *self.0.borrow_mut();
+            state.jumps += 1;
             state.reset = true;
             state.measuring_behavior.reset();
             state.set_scroll_anchor(None);
@@ -559,6 +570,7 @@ impl ListState {
 
         let current_offset = self.logical_scroll_top();
         let state = &mut *self.0.borrow_mut();
+        state.jumps += 1;
 
         if distance < px(0.) {
             state.follow_state.stop_following();
@@ -591,6 +603,7 @@ impl ListState {
     /// growing (e.g. during streaming).
     pub fn scroll_to_end(&self) {
         let state = &mut *self.0.borrow_mut();
+        state.jumps += 1;
         let item_count = state.items.summary().count;
         state.set_scroll_anchor(Some(ListOffset {
             item_ix: item_count,
@@ -613,6 +626,7 @@ impl ListState {
                 state.follow_state = FollowState::Normal;
             }
             FollowMode::Tail => {
+                state.jumps += 1;
                 state.follow_state = FollowState::Tail { is_following: true };
                 if matches!(mode, FollowMode::Tail) {
                     let item_count = state.items.summary().count;
@@ -663,6 +677,7 @@ impl ListState {
     /// Scroll the list to the given offset
     pub fn scroll_to(&self, mut scroll_top: ListOffset) {
         let state = &mut *self.0.borrow_mut();
+        state.jumps += 1;
         let item_count = state.items.summary().count;
         if scroll_top.item_ix >= item_count {
             scroll_top.item_ix = item_count;
@@ -679,6 +694,7 @@ impl ListState {
     /// Scroll the list to the given item, such that the item is fully visible.
     pub fn scroll_to_reveal_item(&self, ix: usize) {
         let state = &mut *self.0.borrow_mut();
+        state.jumps += 1;
 
         let mut scroll_top = state.logical_scroll_top();
         let height = state
@@ -744,7 +760,25 @@ impl ListState {
     /// as items in the overdraw get measured, and help offset scroll position changes accordingly.
     pub fn scrollbar_drag_started(&self) {
         let mut state = self.0.borrow_mut();
+        state.jumps += 1;
         state.scrollbar_drag_start_height = Some(state.items.summary().height);
+    }
+
+    /// Changes whenever the view is moved other than by
+    /// `set_offset_from_scrollbar`: a reset, `scroll_by`, `scroll_to`,
+    /// `scroll_to_end`, `scroll_to_reveal_item`, following the tail again, an
+    /// autoscroll, `note_jump`, or a thumb drag (as it starts and each move). A
+    /// scroll eased over several frames through that offset (gpui-base's
+    /// ScrollBounce, for a wheel) stops when it changes, so it can't undo a
+    /// jump to the end that came in mid-way (Threadbear, 27 Nov 2026).
+    pub fn jumps(&self) -> u64 {
+        self.0.borrow().jumps
+    }
+
+    /// Counts the next `set_offset_from_scrollbar` as a jump in `jumps`: a
+    /// click on the scrollbar's track, which goes straight to a place.
+    pub fn note_jump(&self) {
+        self.0.borrow_mut().jumps += 1;
     }
 
     /// Called when the user stops dragging the scrollbar.
@@ -1243,7 +1277,7 @@ impl StateInner {
             let padding = self.last_padding.unwrap_or_default();
             let total_height = self.items.summary().height + padding.top + padding.bottom;
             let scroll_offset = self.scroll_top(&scroll_top);
-            if scroll_offset + available_height >= total_height - px(1.0) {
+            if scroll_offset + available_height >= total_height - end_rounding(total_height) {
                 self.follow_state.start_following();
             }
         }
@@ -1416,8 +1450,23 @@ impl StateInner {
 
         // If content grew during the drag, the frozen bottom is below the
         // live bottom. Treat dragging to the frozen end as resuming tail follow.
+        // A thumb drag gets a pixel's grace to reach the end. Anything else
+        // that scrolls by offset (gpui-base's ScrollBounce takes every wheel
+        // and trackpad packet this way) only by rounding: with a pixel, a
+        // packet of 1 px or less up from the bottom was taken straight back
+        // and a slow wheel never left it (Threadbear, 25 Nov 2026).
+        let grace = if self.scrollbar_drag_start_height.is_some() {
+            px(1.0)
+        } else {
+            end_rounding(scroll_max + height)
+        };
         let dragged_to_end =
-            scroll_max > px(0.) && new_scroll_top >= (scroll_max - px(1.0)).max(px(0.));
+            scroll_max > px(0.) && new_scroll_top >= (scroll_max - grace).max(px(0.));
+        // Every move of a thumb drag counts in `jumps`, so a wheel glide
+        // that started mid-drag doesn't fight the pointer.
+        if self.scrollbar_drag_start_height.is_some() {
+            self.jumps += 1;
+        }
         if dragged_to_end && matches!(self.follow_state, FollowState::Tail { .. }) {
             self.follow_state = FollowState::Tail { is_following: true };
             let item_count = self.items.summary().count;
@@ -1600,6 +1649,7 @@ impl Element for List {
             ) {
                 Ok(layout) => break layout,
                 Err(autoscroll_request) => {
+                    state.jumps += 1;
                     state.set_scroll_anchor(Some(autoscroll_request));
                     autoscroll = false;
                 }
@@ -1885,8 +1935,10 @@ mod test {
         assert_eq!(state.max_offset_for_scrollbar().y, px(100.));
         assert_eq!(state.scroll_px_offset_for_scrollbar().y, px(-100.));
 
-        // Half a pixel from the end counts as the end: following resumes and
-        // the anchor goes past the last item until the next layout.
+        // Dragging the thumb to half a pixel from the end counts as the end:
+        // following resumes and the anchor goes past the last item until the
+        // next layout.
+        state.scrollbar_drag_started();
         state.set_offset_from_scrollbar(point(px(0.), px(-99.5)));
         assert!(state.is_following_tail());
         assert_eq!(

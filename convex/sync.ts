@@ -1,19 +1,20 @@
+import { keepBackupChoices } from './poolBackups';
 // What the runner writes (runner/src/sync.ts). Every mutation carries the
 // runner key (lib.ts). Rows are current state, so writing the same thing
 // twice is harmless, and a runner that was offline writes each changed
 // row once when it's back.
 import { ConvexError, v } from 'convex/values';
-import { internalMutation, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
+import { internalMutation, internalQuery, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
-import { messageButton, threadFields, updateFailedValidator, views } from './schema';
+import { messageButton, resetHint, runnerDefaults, threadFields, updateFailedValidator, usagePool, usageResets, views } from './schema';
 import { API_VERSION } from './version';
 import { endpointProblem } from './webPushEndpoint';
 import { clear, command, machines } from './machines';
 import { CLEAR_RETRY_MS, clearStateFrom } from './clearStates';
 import { steppingFor } from './stepping';
 import { COMMAND_KEEP_MS as KEEP_MS, TAKEN_LEASE_MS as LEASE_MS } from './commandMachine';
-import { actAs, checkRunnerId, withoutCredentials, forbidden, hasLiveKey, SHARE_REKEY_DONE, SHARE_REKEY_STALE_MS, SHARE_REKEY_STARTED, isSeq, pageLimit, PRESENCE_FRESH_MS, presentAt, readRunnerOrder, runnerAuth, runnerStatsRows, saveRunnerOrder, sha256, watchRunnersFor, boxOfRunner, MACHINE_ID } from './lib';
+import { actAs, checkRunnerId, withoutCredentials, forbidden, hasAllowance, hasLiveKey, ownerFenced, SHARE_REKEY_DONE, SHARE_REKEY_STALE_MS, SHARE_REKEY_STARTED, isSeq, pageLimit, PRESENCE_FRESH_MS, presentAt, readRunnerOrder, runnerAuth, runnerStatsRows, saveRunnerOrder, sha256, watchRunnersFor, boxOfRunner, MACHINE_ID } from './lib';
 import { scrubDoc, scrubEveryString, SCRUB_RULES_VERSION, HELD_BACK } from './redaction';
 import { dropHead, seedHeads, syncHead, syncHeads } from './projectHeads';
 import { dropNotes, putNotes, syncNotes } from './projectNotes';
@@ -24,6 +25,56 @@ import { pushFailing, pushOff } from './pushHealth';
 import { archiveSoon } from './boxHooks';
 import { UPLOAD_CLAIM_MS, newClaim } from './uploads';
 import { issueToken as makeToken, issuePairingCode as makePairingCode, listTokens as allTokens, revokeToken as revokeOne, tokenInfo, tokenKind, MAX_DAYS } from './tokens';
+import {
+  artifactChange,
+  artifactManageResult,
+  artifactVisibility,
+  consumeViewTicket,
+  issueViewTicket,
+  manageArtifact as manageHostedArtifact,
+  readPublished as readPublishedArtifact,
+} from './artifacts';
+
+export const manageArtifact = mutation({
+  args: { key: v.string(), source: v.string(), change: artifactChange },
+  returns: artifactManageResult,
+  handler: async (ctx, { key, source, change }) => {
+    const caller = await runnerAuth(ctx, key, 'manageArtifact');
+    return manageHostedArtifact(ctx, source, change, {
+      attachStorage: (storageId) => mustMayUseStorage(ctx, caller, storageId),
+      freeStorage: (storageId) => freeStorage(ctx, caller, storageId),
+    });
+  },
+});
+
+export const hostedArtifact = internalQuery({
+  args: { slug: v.string() },
+  returns: v.union(
+    v.null(),
+    v.object({
+      title: v.string(),
+      html: v.optional(v.string()),
+      storageId: v.optional(v.id('_storage')),
+      visibility: artifactVisibility,
+    }),
+  ),
+  handler: (ctx, { slug }) => readPublishedArtifact(ctx, slug),
+});
+
+export const issueArtifactView = internalMutation({
+  args: { token: v.string(), slug: v.string() },
+  returns: v.union(
+    v.object({ ok: v.literal(true), ticket: v.string() }),
+    v.object({ ok: v.literal(false), status: v.union(v.literal(401), v.literal(404)) }),
+  ),
+  handler: (ctx, { token, slug }) => issueViewTicket(ctx, token, slug),
+});
+
+export const consumeArtifactView = internalMutation({
+  args: { ticket: v.string(), slug: v.string() },
+  returns: v.boolean(),
+  handler: (ctx, { ticket, slug }) => consumeViewTicket(ctx, ticket, slug),
+});
 
 // The second pass on anything a runner sends (docs/convex-backend.md, "Secret
 // scrubbing"): a runner scrubs first, but one on an older release doesn't, and
@@ -63,6 +114,9 @@ function withoutOriginCredentials(result: string): string | undefined {
 // that. Dropped rather than scrubbed, as a value only the sender knew would get
 // through any scrubbing here. Its photos stay named, for deleteIfUnused to count.
 export function finishedArgs(args: Record<string, unknown> | undefined): Record<string, unknown> {
+  // The main Mac needs to bind a successful confirmation to this exact
+  // request and claim. The queue only lets this call carry those three ids.
+  if (args?.method === 'requests.confirmStart') return { method: args.method, params: args.params };
   return Array.isArray(args?.images) ? { images: args.images } : {};
 }
 
@@ -75,6 +129,7 @@ function lapsedArgs(args: Record<string, unknown> | undefined): Record<string, u
   if (typeof args?.method === 'string') out.method = args.method;
   if (args?.accountId !== undefined) out.accountId = args.accountId;
   if (args?.model !== undefined) out.model = args.model;
+  if (args?.effort !== undefined) out.effort = args.effort;
   return out;
 }
 
@@ -100,12 +155,33 @@ async function threadRow(ctx: QueryCtx | MutationCtx, threadId: string) {
 // its runner's thread, there or not: its write is dropped and its read is
 // empty, the same either way, so a key learns nothing about other runners'
 // ids, and a runner that deleted the thread meanwhile doesn't retry for ever.
+// The owner key gets "none" too for a thread whose runner has a live key of
+// its own (ownerFenced), as actAs refuses it that runner.
 async function ownThread(ctx: QueryCtx | MutationCtx, caller: Caller, threadId: string): Promise<'yes' | 'none'> {
-  if (caller.owner) return 'yes';
   const row = await threadRow(ctx, threadId);
+  if (caller.owner) return (await ownerKeptOut(ctx, caller, threadId, row)) ? 'none' : 'yes';
   if (!row || !mayTouch(caller, row.runnerId, threadId)) return 'none';
   // On its way to the owner (threadClears): no longer its runner's to write.
   return (await ctx.db.query('threadClears').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).first()) ? 'none' : 'yes';
+}
+
+// The owner key kept off a thread id's rows (messages, tool output,
+// pictures, the thread itself) because they're a runner's with a live key
+// of its own (lib.ts ownerFenced): the thread's row says whose it is, and
+// an id with no row is fenced if any runner that had it (a tombstone, a
+// sidebar row) has one, so a forged message can't wait under a thread id
+// for its runner to bring the thread back (Daybreak 178).
+// An id whose rows are going (threadClears: the owner taking the thread
+// over, or its removal) isn't: nothing goes in under it meanwhile, and the
+// owner's writes are answered as left out, to send again once it's clear.
+async function ownerKeptOut(ctx: QueryCtx | MutationCtx, caller: Caller, threadId: string, row: Doc<'threads'> | null): Promise<boolean> {
+  if (!caller.owner || (await closedId(ctx, threadId))) return false;
+  if (row) return ownerFenced(ctx, caller, row.runnerId);
+  const had = new Set<string>();
+  for await (const t of ctx.db.query('threadTombstones').withIndex('by_threadId', (q) => q.eq('threadId', threadId))) had.add(t.runnerId);
+  for await (const t of ctx.db.query('threadIndex').withIndex('by_threadId', (q) => q.eq('threadId', threadId))) had.add(t.runnerId);
+  for (const id of had) if (await ownerFenced(ctx, caller, id)) return true;
+  return false;
 }
 
 // Whether the caller may make a row under a thread id: its own row's, or one
@@ -129,17 +205,43 @@ async function claimable(ctx: QueryCtx | MutationCtx, caller: Caller, threadId: 
 
 // ------------------------------------------------------------ share links
 // A link's slug is one thread's for good: /s/<slug> must never start showing
-// another thread. A runner key may take one only if no other row has it and
-// no other runner's thread ever did (a deleted thread's, or one replaced by
-// Share again with a new link: tombstones with `slug`). The owner may; the
-// other rows then lose it.
-
-async function slugFree(ctx: QueryCtx | MutationCtx, caller: Caller, threadId: string, slug: string): Promise<boolean> {
-  if (caller.owner) return true;
-  for await (const t of ctx.db.query('threads').withIndex('by_share_slug', (q) => q.eq('share.slug', slug))) if (t.threadId !== threadId) return false;
-  // A box: only a link its own thread had, not another thread's under its runner id.
-  for await (const t of ctx.db.query('threadTombstones').withIndex('by_slug', (q) => q.eq('slug', slug))) if (t.runnerId !== caller.runnerId || !ownThreadOnly(caller, t.threadId)) return false;
-  return true;
+// another thread, and a retired one never comes back. Retired is a deleted
+// thread's, or one replaced by Share again with a new link: tombstones with
+// `slug`. Retiring a link is how it's revoked, so for a runner or box key a
+// retired slug stays retired, its own runner's and its own thread's included
+// (Codex Security, 21 Nov 2026, finding 161):
+//   'taken': another row has it, or another thread ever did (and this one
+//     never): a write that would show it is refused; one that stops sharing
+//     goes in, stopping the link the row has.
+//   'retired': only this thread ever had it, and it was retired (Share again,
+//     or the row went in a prune and the runner sends the thread again): the
+//     row goes in without it (keeping the link it has, if any), so the
+//     thread keeps mirroring and the retired link stays dead. Also a link
+//     still live on this row that was retired before this check (brought
+//     back then, from this thread or another): it goes. A write that stops
+//     sharing stops it, whichever link it names. share.ts never serves a
+//     retired slug either.
+// The owner may use any; the other rows then lose it, and its tombstones go
+// (the owner putting a link on a thread un-retires it).
+async function slugState(ctx: QueryCtx | MutationCtx, caller: Caller, threadId: string, slug: string): Promise<'free' | 'retired' | 'taken'> {
+  if (caller.owner) return 'free';
+  let liveHere = false;
+  for await (const t of ctx.db.query('threads').withIndex('by_share_slug', (q) => q.eq('share.slug', slug))) {
+    if (t.threadId !== threadId) return 'taken';
+    liveHere = true;
+  }
+  // Another thread's tombstone refuses it, unless this thread has (or had)
+  // it too: brought over before this check, its own writes still go in.
+  let here = liveHere;
+  let retired = false;
+  let elsewhere = false;
+  for await (const t of ctx.db.query('threadTombstones').withIndex('by_slug', (q) => q.eq('slug', slug))) {
+    retired = true;
+    if (t.threadId === threadId) here = true;
+    else elsewhere = true;
+  }
+  if (elsewhere && !here) return 'taken';
+  return retired ? 'retired' : 'free';
 }
 
 async function retireSlug(ctx: MutationCtx, threadId: string, runnerId: string, slug: string): Promise<void> {
@@ -165,7 +267,7 @@ export const PICTURE_TABLES = ['shareImages', 'replyImages', 'projectIcons', 'he
 // A commandFiles row lasts only while its command waits or is taken (it goes
 // in endCommandFiles), so one is enough, and no command is read.
 export async function storageInUse(ctx: QueryCtx | MutationCtx, storageId: Id<'_storage'>): Promise<boolean> {
-  for (const table of [...PICTURE_TABLES, 'commandFiles'] as const) {
+  for (const table of [...PICTURE_TABLES, 'commandFiles', 'artifacts'] as const) {
     if (await ctx.db.query(table).withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first()) return true;
   }
   // A box's save of its thread (boxes.ts boxSaved).
@@ -191,16 +293,24 @@ const OLD_COMMANDS_READ = 2 * 1024 * 1024;
 // A command is over (finished, failed, cancelled, expired): its photos are no
 // longer on their way. Call before deleteIfUnused on them.
 export const MAX_COMMAND_FILES = 6;
+// The most files any one command names: a review answer's mark cut-outs
+// (phone.ts respondReview, API 106) go past a message's 6.
+export const MAX_FILES_PER_COMMAND = 20;
 export async function endCommandFiles(ctx: MutationCtx, commandId: Id<'commands'>): Promise<void> {
-  for (const f of await ctx.db.query('commandFiles').withIndex('by_commandId', (q) => q.eq('commandId', commandId)).take(MAX_COMMAND_FILES)) await ctx.db.delete(f._id);
+  for (const f of await ctx.db.query('commandFiles').withIndex('by_commandId', (q) => q.eq('commandId', commandId)).take(MAX_FILES_PER_COMMAND)) await ctx.db.delete(f._id);
 }
 
 export async function uploadedBy(ctx: QueryCtx | MutationCtx, storageId: Id<'_storage'>): Promise<string | undefined> {
   return (await ctx.db.query('storageOwners').withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first())?.runnerId;
 }
 
+// The owner key doesn't take a file a runner with a live key of its own
+// uploaded (lib.ts ownerFenced): its own uploads have no record, so one
+// with that runner's is that runner's upload on its way (Gemini's review of
+// Daybreak 178).
 async function mustMayUseStorage(ctx: MutationCtx, caller: Caller, storageId: Id<'_storage'>): Promise<void> {
-  if (!mayUseStorage(caller, await uploadedBy(ctx, storageId))) throw forbidden("use a stored file its runner didn't upload");
+  const uploader = await uploadedBy(ctx, storageId);
+  if (!mayUseStorage(caller, uploader) || (await ownerFenced(ctx, caller, uploader))) throw forbidden("use a stored file its runner didn't upload");
   const row = await ctx.db.query('storageOwners').withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first();
   if (row && !row.attachedAt) await ctx.db.patch(row._id, { attachedAt: Date.now() });
 }
@@ -219,8 +329,12 @@ export async function deleteIfUnused(ctx: MutationCtx, storageId: Id<'_storage'>
 
 // As deleteIfUnused, and for a runner key only a file it uploaded: nothing
 // naming a file never makes it anyone's to delete.
+// Nor, for the owner key, a file a runner with a live key of its own uploaded
+// (lib.ts ownerFenced): naming it on a call for that runner's thread mustn't
+// delete its upload still on its way (Gemini's review of Daybreak 178).
 async function freeStorage(ctx: MutationCtx, caller: Caller, storageId: Id<'_storage'>): Promise<void> {
-  if (!mayUseStorage(caller, await uploadedBy(ctx, storageId))) return;
+  const uploader = await uploadedBy(ctx, storageId);
+  if (!mayUseStorage(caller, uploader) || (await ownerFenced(ctx, caller, uploader))) return;
   await deleteIfUnused(ctx, storageId);
 }
 
@@ -422,7 +536,7 @@ export const armClears = machines.internalMutation({
 });
 
 // A thread's row and everything under it, with a tombstone so a runner key
-// can't take the id or its link later (claimable, slugFree). removeThreads
+// can't take the id or its link later (claimable, slugState). removeThreads
 // and prune; a runner key only ever reaches its own (their callers check).
 // `refillView` false: a box's removal, which brings no other thread under
 // its runner id back into a list (it touches its own thread only).
@@ -457,7 +571,7 @@ async function dropThread(ctx: MutationCtx, threadId: string, row: Doc<'threads'
 // With four runner keys all at their caps, the database holds at most about
 // 4 x 75 MB of theirs (messages 48 MB, threads 3,000 x 8 KB, the rest under
 // 5 MB) and file storage 4 x 150 MB: inside Convex's free plan (0.5 GB and
-// 1 GB) with room for the main Mac's own (docs/protocol.md, "Caps").
+// 1 GB) with room for the main Mac's own (docs/protocol/keys.md, "Caps").
 // Four since 17 Nov 2026: bruce, the Hetzner box and the Pixel held three,
 // and a Windows laptop (its runner in WSL) needed a fourth. The whole-list
 // reads above were already budgeted for four (6.4 MB).
@@ -468,7 +582,7 @@ export const RUNNER_KEY_CAPS = {
   recap: 1_000, // the librarian's 200 + 600, with room for multi-byte text
   threadText: 1_000, // title, preview, cwd, working line, each
   keywords: 400, // the runner's 200 characters (keywords.ts), with room for multi-byte text
-  request: 400, // a threadIndex row's, the runner's 200 characters (requestLine), likewise
+  request: 400, // a threadIndex row's from a runner of API 96 or 97 (the Feed's, taken out 23 Nov 2026), 200 characters, likewise
   threadsInView: 300, // per view the phone reads whole (inbox, hibernating)
   // Projects a thread is in: each is a lookup when the phones read it
   // (phone.ts projectOwners), so 300 inbox threads stay under 4,096 index reads.
@@ -540,6 +654,10 @@ const PICTURE_INDEX = 100;
 // A reply's media also takes a live page (API 95, the livePages experiment):
 // stored as plain bytes, run only in the apps' sealed views.
 export const REPLY_TYPES = new Set([...PICTURE_TYPES, 'text/html']);
+// A design review's shot for the phone (API 106; seq 0, src review:...) can
+// be a sound as well (runner/src/phone-reviews.ts reviewStills).
+export const REVIEW_MEDIA_TYPES = new Set([...REPLY_TYPES, 'audio/mpeg', 'audio/mp4', 'audio/aac', 'audio/wav']);
+const REVIEW_SRC = /^review:[a-zA-Z0-9-]{1,200}:[a-f0-9]{64}$/;
 function checkPicture(caller: Caller, img: { seq: number; index?: number; path?: string; src?: string; mediaType: string; width?: number; height?: number }, types: Set<string> = PICTURE_TYPES): void {
   if (caller.owner) return;
   const whole = (n: number, lo: number, hi: number) => Number.isSafeInteger(n) && n >= lo && n <= hi;
@@ -599,6 +717,8 @@ function fitThread<T extends Record<string, any>>(t: T): T | undefined {
   if (typeof out.keywords === 'string') out.keywords = cutBytes(out.keywords, CAP.keywords);
   // Only something a Mac shows as a mode: anything else would be just room.
   if (typeof out.permissionMode === 'string') out.permissionMode = cutBytes(out.permissionMode, 16);
+  // A state's name: anything longer is nothing an app draws.
+  if (typeof out.waitState === 'string') out.waitState = cutBytes(out.waitState, 32);
   if (out.startedBy) out.startedBy = { ...out.startedBy, label: cutBytes(String(out.startedBy.label ?? ''), 100), ...(out.startedBy.why !== undefined ? { why: cutBytes(String(out.startedBy.why), 300) } : {}) };
   // The card waiting on Mike is cut, never dropped: the phone shows the
   // thread waiting, and its push goes, with shorter text.
@@ -609,11 +729,25 @@ function fitThread<T extends Record<string, any>>(t: T): T | undefined {
   if (docBytes(out) > CAP.threadDoc && Array.isArray(out.asks) && out.asks.some((a: any) => a?.optionNotes)) {
     out.asks = out.asks.map(({ optionNotes: _notes, ...a }: any) => a);
   }
+  // Keep nextPick/nextSuggested coherent with next (runner-key hygiene).
+  if (!Array.isArray(out.next) || out.next.length < 2 || out.nextPick !== 'one') {
+    delete out.nextPick;
+    delete out.nextSuggested;
+  } else if (
+    out.nextSuggested !== undefined &&
+    (typeof out.nextSuggested !== 'number' || !Number.isInteger(out.nextSuggested) || out.nextSuggested < 0 || out.nextSuggested >= out.next.length)
+  ) {
+    delete out.nextSuggested;
+  }
   // Another lab's review goes first, then the done card's loose ends: the
   // Mac has both, and the card still says Done without them.
   for (const f of ['review', 'looseEnds', 'asks', 'next', 'links', 'projects']) {
     if (docBytes(out) <= CAP.threadDoc) break;
     delete out[f];
+    if (f === 'next') {
+      delete out.nextPick;
+      delete out.nextSuggested;
+    }
   }
   // Still too big: option descriptions go, then the card says to answer on the Mac.
   if (card && docBytes(out) > CAP.threadDoc) out.pendingApproval = fitApproval(card, 0);
@@ -679,6 +813,26 @@ export function answersInText<A extends { action: string; answer: string }>(text
   return answers.map((a) => ({ action: a.action, answer: a.answer }) as A);
 }
 
+// Only the runner's own message says why it sent it, in a few words on
+// one line as the Mac's divider draws it (turn_gap.rs label_line), from
+// any key, the owner's too (Codex's review, 23 Nov).
+function fitWakeReason(out: Record<string, unknown>): void {
+  const reason = typeof out.wakeReason === 'string' ? out.wakeReason.trim() : '';
+  if (out.role !== 'user' || out.origin !== 'runner' || !reason) {
+    delete out.wakeReason;
+    return;
+  }
+  const line = reason.split(/[\n\r\u000b\u000c\u0085\u2028\u2029]/)[0]!.trimEnd();
+  out.wakeReason = cutBytes(line.length < reason.length ? `${line}…` : line, 200);
+}
+
+function ownerMessage<T extends Record<string, unknown>>(m: T): T {
+  if (m.wakeReason === undefined) return m;
+  const out: Record<string, unknown> = { ...m };
+  fitWakeReason(out);
+  return out as T;
+}
+
 function fitMessage<T extends Record<string, any>>(m: T): T | undefined {
   // Only an agent's text can be a plan: a tool row's line never gets the room.
   const plan = isPlanRow(m);
@@ -691,6 +845,7 @@ function fitMessage<T extends Record<string, any>>(m: T): T | undefined {
   for (const f of ['origin', 'toolKind']) if (typeof out[f] === 'string') out[f] = cutBytes(out[f], 100);
   if (Array.isArray(out.wokeBy)) out.wokeBy = out.wokeBy.slice(0, 5).map((w: any) => ({ kind: cutBytes(String(w?.kind ?? ''), 40), description: cutBytes(String(w?.description ?? ''), 200) }));
   if (Array.isArray(out.buttons)) out.buttons = out.buttons.slice(0, MESSAGE_BUTTONS).map((b: any) => fitButton(b));
+  fitWakeReason(out);
   // Only a user's message answers asks; a card has at most a handful.
   const cap = plan ? CAP.planDoc : CAP.messageDoc;
   // They repeat the start of the text, so they're what goes when the row
@@ -722,6 +877,8 @@ function fitIndexRow<T extends Record<string, any>>(r: T): T | undefined {
   if (typeof out.keywords === 'string') out.keywords = cutBytes(out.keywords, CAP.keywords);
   // Only something a Mac shows as a mode: anything else would be just room.
   if (typeof out.permissionMode === 'string') out.permissionMode = cutBytes(out.permissionMode, 16);
+  // A state's name: anything longer is nothing an app draws.
+  if (typeof out.waitState === 'string') out.waitState = cutBytes(out.waitState, 32);
   if (out.startedBy) out.startedBy = { ...out.startedBy, label: cutBytes(String(out.startedBy.label ?? ''), 100), ...(out.startedBy.why !== undefined ? { why: cutBytes(String(out.startedBy.why), 300) } : {}), ...(out.startedBy.threadTitle !== undefined ? { threadTitle: cutBytes(String(out.startedBy.threadTitle), 200) } : {}) };
   return docBytes(out) <= CAP.indexRow ? (out as T) : undefined;
 }
@@ -887,6 +1044,7 @@ export const linkProjects = internalMutation({
 // false to true), at most one per thread this often, so a status that
 // flaps doesn't ring his phone over and over.
 const PUSH_COOLDOWN_MS = 30_000;
+const CLEAR_WITHIN_MS = 24 * 60 * 60_000;
 
 export const upsertThreads = mutation({
   args: { key: v.string(), threads: v.array(threadDoc) },
@@ -911,7 +1069,7 @@ export const upsertThreads = mutation({
       const existing = await threadRow(ctx, t.threadId);
       // A runner key writes only its own threads, and never one that's
       // another runner's: the row says where the phone's commands for it go
-      // and carries its secret card's key (docs/protocol.md, "Runner keys").
+      // and carries its secret card's key (docs/protocol/keys.md, "Runner keys").
       // A box key only its one thread (runnerAccess.ts ownThreadOnly).
       if (!mayWrite(caller, t.runnerId, existing?.runnerId, t.threadId)) throw forbidden(`write thread ${t.threadId}`);
       // Only its own runner's projects (heldElsewhere), and only so many: each
@@ -925,8 +1083,23 @@ export const upsertThreads = mutation({
       // A new row: not under an id another runner has had, or with
       // anything left under it (a pruned thread's messages).
       if (!existing && !(await claimable(ctx, caller, t.threadId))) throw forbidden(`write thread ${t.threadId}`);
-      const slug = t.share?.slug;
-      if (slug && !(await slugFree(ctx, caller, t.threadId, slug))) throw forbidden('use that share link');
+      let slug = t.share?.slug;
+      if (slug) {
+        const state = await slugState(ctx, caller, t.threadId, slug);
+        // A write that stops sharing always goes in (on the link the row
+        // has): only one that would show a link is refused.
+        if (state === 'taken' && t.share?.access === 'link') throw forbidden('use that share link');
+        if (state !== 'free') {
+          // The row keeps the link it has, if that one's still good (a late
+          // write mustn't take down the current link); else none.
+          // A write that stops sharing stops it on the kept link too.
+          const { share: given, ...rest } = t;
+          const good = existing?.runnerId === t.runnerId && existing.share?.slug && (await slugState(ctx, caller, t.threadId, existing.share.slug)) === 'free' ? existing.share : undefined;
+          const kept = good && given && given.access !== 'link' ? { ...good, access: given.access } : good;
+          t = kept ? { ...rest, share: kept } : rest;
+          slug = kept?.slug;
+        }
+      }
       // The owner writing a thread another runner had (only the owner can):
       // it starts clean, so nothing that runner wrote under the id (its
       // messages, pictures, link, sidebar row) shows as the new one's.
@@ -984,15 +1157,32 @@ export const upsertThreads = mutation({
         for (const other of await ctx.db.query('threads').withIndex('by_share_slug', (q) => q.eq('share.slug', slug)).collect()) {
           if (other.threadId !== t.threadId) await ctx.db.patch(other._id, { share: undefined, updatedMs: now });
         }
+        for (const gone of await ctx.db.query('threadTombstones').withIndex('by_slug', (q) => q.eq('slug', slug)).take(100)) await ctx.db.delete('threadTombstones', gone._id);
       }
       const before = transfer ? null : existing;
       const wantsPush = t.needsYou && before !== null && !before.needsYou && (before.pushedAt ?? 0) < now - PUSH_COOLDOWN_MS;
+      // It stopped needing Mike after a push went out for it (seen on the
+      // Mac, answered, archived): the phones take that notification down
+      // (push:clear). Not for one pushed more than a day ago, which the
+      // phone's own tidying on opening has long since dealt with. Only for
+      // an alert push:notify really delivered (alertedAt, which the clear
+      // uses up): a flip back within the push cooldown, past a runner's push
+      // allowance, or with every phone holding its alert sends none, so a
+      // runner toggling a thread could otherwise send a silent clear to
+      // every phone each time, using up the backend's relay allowance with
+      // nothing on any screen (Daybreak 169).
+      const wantsClear = before?.needsYou === true && !t.needsYou && (before.alertedAt ?? 0) > now - CLEAR_WITHIN_MS;
       // A held push stays held only while the thread still needs Mike.
       const held = t.needsYou && before?.pushHeldAt && !wantsPush ? { pushHeldAt: before.pushHeldAt } : {};
       const row = { ...t, ...stored, updatedMs: now };
       // What it was, read before the write replaces the row.
       const was = existing ? { view: existing.view, runnerId: existing.runnerId } : undefined;
-      if (existing) await ctx.db.replace(existing._id, { ...row, ...(wantsPush ? { pushedAt: now } : before?.pushedAt ? { pushedAt: before.pushedAt } : {}), ...held });
+      // Charged to the runner's allowance before the write, so the row's
+      // alert is used up only by a clear that's really sent.
+      const doPush = wantsPush && (caller.owner || (await pushAllowed(ctx, t.runnerId, now)));
+      const doClear = wantsClear && (caller.owner || (await pushAllowed(ctx, t.runnerId, now)));
+      const cleared = !doClear && before?.alertedAt !== undefined ? { alertedAt: before.alertedAt } : {};
+      if (existing) await ctx.db.replace(existing._id, { ...row, ...(wantsPush ? { pushedAt: now } : before?.pushedAt ? { pushedAt: before.pushedAt } : {}), ...held, ...cleared });
       else await ctx.db.insert('threads', row);
       if (transfer && was) {
         await moveView(ctx, was.runnerId, was.view, undefined);
@@ -1007,7 +1197,8 @@ export const upsertThreads = mutation({
       // Most writes are a status flip in the same projects: only a new
       // thread, one taken over, or one whose projects changed reads its links.
       if (!existing || transfer || projectKey(existing) !== projectKey(row)) await linkThread(ctx, t.threadId, row);
-      if (wantsPush && (caller.owner || (await pushAllowed(ctx, t.runnerId, now)))) await ctx.scheduler.runAfter(0, internal.push.notify, { threadId: t.threadId });
+      if (doPush) await ctx.scheduler.runAfter(0, internal.push.notify, { threadId: t.threadId });
+      if (doClear) await ctx.scheduler.runAfter(0, internal.push.clear, { threadId: t.threadId });
     }
     return { skipped, ...(closed.length ? { closed } : {}) };
   },
@@ -1125,6 +1316,11 @@ export const removeThreads = mutation({
       // A runner key leaves alone what isn't its own thread, there or not (ownThread).
       if (!caller.owner && !(row && mayTouch(caller, row.runnerId, threadId))) continue;
       if (runnerId !== undefined && row && row.runnerId !== runnerId) continue;
+      // The owner key, in either form, leaves alone a thread (or what's left
+      // under an id) of a runner with a live key of its own, as actAs would
+      // refuse it that runner: the form without `runnerId`, which older
+      // runners send, never checked it (Daybreak 178).
+      if (await ownerKeptOut(ctx, caller, threadId, row)) continue;
       await archiveSoon(ctx, threadId);
       await dropThread(ctx, threadId, row, !caller.box);
     }
@@ -1166,9 +1362,11 @@ export const addReplyImage = mutation({
   returns: pictureAnswer,
   handler: async (ctx, { key, ...sent }) => {
     const caller = await runnerAuth(ctx, key, 'addReplyImage');
-    checkPicture(caller, sent, REPLY_TYPES);
+    checkPicture(caller, sent, sent.seq === 0 && sent.src !== undefined && REVIEW_SRC.test(sent.src) ? REVIEW_MEDIA_TYPES : REPLY_TYPES);
     const img = clean(sent);
     const mine = await ownThread(ctx, caller, img.threadId);
+    // The owner key on a thread it's kept off (ownThread) marks nothing as attached (mustMayUseStorage).
+    if (caller.owner && mine === 'none') return (await freeStorage(ctx, caller, img.storageId), null);
     await mustMayUseStorage(ctx, caller, img.storageId);
     // No row to put it on: the upload goes, unless something else has it.
     if (mine === 'none') return (await freeStorage(ctx, caller, img.storageId), null);
@@ -1237,6 +1435,8 @@ export const addShareImage = mutation({
     checkPicture(caller, sent);
     const img = clean(sent);
     const mine = await ownThread(ctx, caller, img.threadId);
+    // The owner key on a thread it's kept off (ownThread) marks nothing as attached (mustMayUseStorage).
+    if (caller.owner && mine === 'none') return (await freeStorage(ctx, caller, img.storageId), null);
     await mustMayUseStorage(ctx, caller, img.storageId);
     if (mine === 'none') return (await freeStorage(ctx, caller, img.storageId), null);
     if (await closedId(ctx, img.threadId)) return (await freeStorage(ctx, caller, img.storageId), { later: true as const });
@@ -1340,6 +1540,8 @@ export const heartbeat = mutation({
       startedAt: v.string(),
       draining: v.boolean(),
       threadCount: v.number(),
+      usagePools: v.optional(v.array(usagePool)),
+      defaults: v.optional(runnerDefaults),
       icon: v.optional(v.string()),
       rpcUrl: v.optional(v.string()),
       pressure: v.optional(v.union(v.literal('memory'), v.literal('disk'))),
@@ -1375,6 +1577,18 @@ export const heartbeat = mutation({
   handler: async (ctx, { key, runner, held }) => {
     const caller = await runnerAuth(ctx, key, 'heartbeat', { housekeeping: held === true });
     runner = clean(runner);
+    if (runner.usagePools) runner.usagePools = runner.usagePools.slice(0, 50).map((p) => ({ id: cutBytes(p.id, 128), title: cutBytes(p.title, 200), accountIds: p.accountIds.slice(0, 50).map((id) => cutBytes(id, 128)), ...(p.backup ? { backup: Object.fromEntries(Object.entries(p.backup).filter(([id]) => p.accountIds.includes(id)).slice(0, 50).map(([id, value]) => [cutBytes(id, 128), value])) } : {}) }));
+    if (runner.defaults) {
+      const cutMap = (m?: Record<string, string>) =>
+        m ? Object.fromEntries(Object.entries(m).slice(0, 20).map(([k, val]) => [cutBytes(k, 64), cutBytes(val, 128)])) : undefined;
+      const d = runner.defaults;
+      runner.defaults = {
+        ...(d.poolId ? { poolId: cutBytes(d.poolId, 128) } : {}),
+        ...(d.accountId ? { accountId: cutBytes(d.accountId, 128) } : {}),
+        ...(d.models ? { models: cutMap(d.models) } : {}),
+        ...(d.efforts ? { efforts: cutMap(d.efforts) } : {}),
+      };
+    }
     // A runner key heartbeats as its own runner only: the row has the
     // rpcUrl other Macs' apps dial.
     await actAs(ctx, caller, runner.runnerId);
@@ -1590,7 +1804,7 @@ export const threadsOf = query({
     const out = [];
     for await (const row of ctx.db.query('threads').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId))) {
       if (!ownThreadOnly(caller, row.threadId)) continue;
-      const { _id, _creationTime, pushedAt: _p, pushHeldAt: _h, updatedMs: _u, wantView, ...rest } = row;
+      const { _id, _creationTime, pushedAt: _p, pushHeldAt: _h, alertedAt: _a, updatedMs: _u, wantView, ...rest } = row;
       out.push({ ...rest, view: rest.view === 'overflow' ? (wantView ?? 'inbox') : rest.view });
     }
     return out;
@@ -1636,7 +1850,7 @@ export const runnersList = query({
 
 // ------------------------------------------------------------ tokens
 // The Mac app's Settings › Phone & browser, through the runner (API 6;
-// docs/protocol.md "Devices"): issues the token a new phone or browser
+// docs/protocol/moves.md "Devices"): issues the token a new phone or browser
 // holds, lists them, revokes one. The plain token goes back in the reply
 // that issued it and nowhere else.
 
@@ -1711,6 +1925,7 @@ const messageDoc = v.object({
   buttons: v.optional(v.array(messageButton)), // API 59
   pictures: v.optional(v.number()), // API 87: how many pictures a user's message came with
   answers: v.optional(v.array(v.object({ action: v.string(), answer: v.string() }))), // API 89: the asks a user's message answered
+  wakeReason: v.optional(v.string()), // API 98: why the runner sent its own message
   at: v.string(),
   pagedAt: v.optional(v.number()), // an old phone asked for it (loadEarlier): phone:thread shows it for a day
 });
@@ -1754,15 +1969,38 @@ export const appendMessages = mutation({
       if (!isSeq(given.seq)) continue;
       // Cut to fit whole rather than refused (CAP): the runner cuts text at 8,000 characters itself.
       // The main Mac's too keeps a turn only of a turn id's shape (isTurnId).
-      const m = caller.owner ? (given.turn === undefined || isTurnId(given.turn) ? given : withoutTurn(given)) : fitMessage(given);
+      const m = caller.owner ? ownerMessage(given.turn === undefined || isTurnId(given.turn) ? given : withoutTurn(given)) : fitMessage(given);
       if (!m) continue;
       let existing = await ctx.db
         .query('messages')
         .withIndex('by_thread_seq', (q) => q.eq('threadId', m.threadId).eq('seq', m.seq))
         .unique();
       // The thread is this runner key's (ownThread), so a row of it under
-      // another runner's id is this one's again.
-      if (existing && !caller.owner) existing = await takenBack(ctx, 'messages', existing, caller.runnerId);
+      // another runner's id is this one's again, if it has room for it
+      // (as for a new one); else it waits (skipped, sent again).
+      if (existing && !caller.owner && existing.runnerId !== caller.runnerId) {
+        // One it didn't write that says something else (a forged row, Daybreak
+        // 178; or another Mac's scrub of the same event) becomes its own words,
+        // as the owner's own message at a seq is: in its own thread, its words
+        // at that seq are the real ones. Room is made only among its rows
+        // older than this one (it keeps its age), so taking an old row back
+        // never pushes out newer history; with none, it waits.
+        const differs = existing.text !== m.text || existing.role !== m.role;
+        const replacement = differs ? { ...m, ...(existing.pagedAt ? { pagedAt: existing.pagedAt } : {}) } : undefined;
+        const age: RowAge = { before: existing._creationTime };
+        const taken = await takenBack(ctx, 'messages', existing, caller.runnerId, (size) => roomForMessage(ctx, caller.runnerId, size, insertedNow, budget, undefined, caller.box?.threadId, age), replacement);
+        // Older than all it has, with no room: the old row goes as its
+        // allowance's oldest would, and what was sent goes in as a new row
+        // (a row planted early at its seq mustn't cost it its message).
+        if (!taken && age.oldest) {
+          await letGo(ctx, 'messages', existing);
+          existing = null;
+        } else if (!taken) {
+          skipped.push(`${m.threadId}:${m.seq}`);
+          continue;
+        } else if (differs) continue;
+        else existing = taken;
+      }
       if (!existing) {
         // A runner key's messages stay within CAP.messageBytes: past it, its
         // oldest anywhere go first, before this one goes in (so a new
@@ -1822,35 +2060,80 @@ export const appendMessages = mutation({
 });
 
 // A message or tool body under `runnerId` whose thread is now another
-// runner's (a move's page that ran late, say): it goes to that runner
-// (counted against it) or to none if that's the owner's, and true. False,
-// and nothing changed, while the thread is still `runnerId`'s or has no row.
+// runner's (a move's page that ran late, say): "given" when it has gone to
+// that runner (counted against it) or to none if that's the owner's.
+// "mine", and nothing changed, while the thread is still `runnerId`'s or
+// has no row. When that runner has no room for it now (its allowance is
+// never passed: Daybreak 181, 24 Nov 2026): "mine" still if it's older than
+// anything that runner has, which its own room-making would take first, so
+// it goes as it would there; else "held", and nothing changed: the move's
+// rehome gives it over, making room as that runner's own writes do, and
+// until then it isn't `runnerId`'s to delete either, so its write waits.
+// Two full runners moving threads to each other can't each hold the other
+// up for good: of the two rows each would wait on, the older goes (Codex's
+// review, 24 Nov 2026).
 // What a runner key's quota deletes is checked with this first, so its
 // allowance never reaches past the threads it has now (Daybreak, 15 Nov 2026).
 // `owners` keeps each thread's runner for the call, as evictions run
 // through many rows of a few threads.
-async function handedOn(ctx: MutationCtx, table: 'messages' | 'eventBodies', row: Doc<'messages'> | Doc<'eventBodies'>, runnerId: string, owners: Map<string, string | null>): Promise<boolean> {
+async function handedOn(ctx: MutationCtx, table: 'messages' | 'eventBodies', row: Doc<'messages'> | Doc<'eventBodies'>, runnerId: string, owners: Map<string, string | null>): Promise<'mine' | 'given' | 'held'> {
   if (!owners.has(row.threadId)) owners.set(row.threadId, (await threadRow(ctx, row.threadId))?.runnerId ?? null);
   const now = owners.get(row.threadId);
-  if (!now || now === runnerId) return false;
+  if (!now || now === runnerId) return 'mine';
   const { _id, _creationTime, runnerId: _r, ...rest } = row;
-  if (await hasLiveKey(ctx, now)) {
+  if (await hasAllowance(ctx, now)) {
+    const size = docBytes({ ...rest, runnerId: now });
+    const usage = await ctx.db.query('runnerStorage').withIndex('by_runnerId', (q) => q.eq('runnerId', now)).unique();
+    const used = table === 'messages' ? (usage?.messageBytes ?? 0) : (usage?.bodyBytes ?? 0);
+    if (used + size > (table === 'messages' ? CAP.messageBytes : CAP.bodyBytes)) {
+      // That runner's oldest, as its room-making picks it (roomForMessage, roomForBody).
+      // Against its oldest row of any thread, as a cycle of full runners
+      // moving threads round (two, three or more) must always free one: the
+      // oldest row any of them waits on goes. A row of a thread the
+      // receiver is itself moving away can make the comparison early, so
+      // an old mirrored row may go that waiting would have kept; a runner
+      // holds its own transcript, so the mirror's oldest is what's cheapest
+      // to lose (Gemini's and Codex's reviews, rounds three and four).
+      if (table === 'messages') {
+        const oldest = await ctx.db.query('messages').withIndex('by_runnerId', (q) => q.eq('runnerId', now)).first();
+        return oldest && row._creationTime <= oldest._creationTime ? 'mine' : 'held';
+      }
+      const oldest = await ctx.db.query('eventBodies').withIndex('by_runner_at', (q) => q.eq('runnerId', now)).first();
+      return oldest && (row as Doc<'eventBodies'>).at <= oldest.at ? 'mine' : 'held';
+    }
     await ctx.db.patch(_id, { runnerId: now });
-    await (table === 'messages' ? countMessageBytes : countBodyBytes)(ctx, now, docBytes({ ...rest, runnerId: now }));
+    await (table === 'messages' ? countMessageBytes : countBodyBytes)(ctx, now, size);
   } else await ctx.db.patch(_id, { runnerId: undefined });
-  return true;
+  return 'given';
 }
 
-// A row of the caller's own thread left under another runner's id: the
-// caller's again, its bytes moved across, when the caller sends it again.
-async function takenBack<T extends Doc<'messages'> | Doc<'eventBodies'>>(ctx: MutationCtx, table: 'messages' | 'eventBodies', row: T, runnerId: string): Promise<T> {
+// A row of the caller's own thread left under another runner's id (a moved
+// thread's, before its rehome reaches it): the caller's again, its bytes
+// moved across, when the caller sends it again. Only if `room` finds room
+// for it in the caller's allowance, which counts it (roomForMessage,
+// roomForBody), as for any row of its own; null, and nothing changed, when
+// there isn't, so sending a moved thread's history again can't take a
+// runner past its caps (Daybreak 181's verify-fix, 24 Nov 2026).
+// A row of a thread's that its runner's allowance lets go of (older than all
+// it has, with no room), counted off whoever was charged for it.
+export async function letGo(ctx: MutationCtx, table: 'messages' | 'eventBodies', row: Doc<'messages'> | Doc<'eventBodies'>): Promise<void> {
+  if (row.runnerId !== undefined) await (table === 'messages' ? countMessageBytes : countBodyBytes)(ctx, row.runnerId, -storedBytes(row));
+  await ctx.db.delete(table, row._id as Id<'messages'>);
+}
+
+// `replacement`: what the row becomes, when the caller's words differ from
+// one it didn't write; room is found for it as it will be stored, before
+// anything changes, so a row is never taken back with words not its own.
+async function takenBack<T extends Doc<'messages'> | Doc<'eventBodies'>>(ctx: MutationCtx, table: 'messages' | 'eventBodies', row: T, runnerId: string, room: (size: number) => Promise<boolean>, replacement?: Record<string, unknown>): Promise<T | null> {
   if (row.runnerId === runnerId) return row;
+  const { _id, _creationTime, runnerId: _r, ...rest } = row;
+  const doc = replacement ? { ...replacement, runnerId } : { ...rest, runnerId };
+  if (!(await room(docBytes(doc)))) return null;
   const count = table === 'messages' ? countMessageBytes : countBodyBytes;
   if (row.runnerId !== undefined) await count(ctx, row.runnerId, -storedBytes(row));
-  const { _id, _creationTime, runnerId: _r, ...rest } = row;
-  await count(ctx, runnerId, docBytes({ ...rest, runnerId }));
-  await ctx.db.patch(_id, { runnerId });
-  return { ...row, runnerId };
+  if (replacement) await ctx.db.replace(table, _id as Id<'messages'>, doc as never);
+  else await ctx.db.patch(table, _id as Id<'messages'>, { runnerId });
+  return { ...row, ...doc, runnerId } as T;
 }
 
 // Room in a runner key's CAP.messageBytes for `size` more bytes: past it,
@@ -1862,7 +2145,12 @@ async function takenBack<T extends Doc<'messages'> | Doc<'eventBodies'>>(ctx: Mu
 // skips the row, and the runner sends it again).
 // `onlyThread`: a box's, which evicts its own thread's rows only; the oldest
 // being another's means no room (it waits) rather than that one going.
-async function roomForMessage(ctx: MutationCtx, runnerId: string, size: number, insertedNow: Set<string>, budget: { evicted: number; owners: Map<string, string | null> }, growing?: Id<'messages'>, onlyThread?: string): Promise<boolean> {
+// `age`: room for a row written at `age.before` (a moved or taken-back row
+// keeps its _creationTime): only rows older than it give way, and when the
+// oldest left is newer, there's no room and `age.oldest` says the row is
+// itself what would go first (moves.ts rehomeRows drops it then).
+export type RowAge = { before: number; oldest?: boolean };
+export async function roomForMessage(ctx: MutationCtx, runnerId: string, size: number, insertedNow: Set<string>, budget: { evicted: number; owners: Map<string, string | null> }, growing?: Id<'messages'>, onlyThread?: string, age?: RowAge): Promise<boolean> {
   const usage = await ctx.db.query('runnerStorage').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
   let used = usage?.messageBytes ?? 0;
   while (used + size > CAP.messageBytes && budget.evicted < CAP.evictPerWrite) {
@@ -1879,11 +2167,20 @@ async function roomForMessage(ctx: MutationCtx, runnerId: string, size: number, 
     if (!victim && onlyThread !== undefined) break;
     // Under this runner's id but in a thread that's since gone to another:
     // that one's, not this one's to delete. It goes to the thread's runner,
-    // and counts as one this call has seen to.
-    if (victim && (await handedOn(ctx, 'messages', victim, runnerId, budget.owners))) {
+    // and counts as one this call has seen to; while that one has no room
+    // for it, there's none here either.
+    const handed = victim ? await handedOn(ctx, 'messages', victim, runnerId, budget.owners) : 'mine';
+    if (handed === 'held') break;
+    if (victim && handed === 'given') {
       used = Math.max(0, used - storedBytes(victim));
       budget.evicted++;
       continue;
+    }
+    // One of its own threads' rows newer than the row being made room for
+    // stays: that row is what goes first (age.oldest).
+    if (victim && age && budget.owners.get(victim.threadId) === runnerId && victim._creationTime > age.before) {
+      age.oldest = true;
+      break;
     }
     if (!victim) {
       // Nothing older left: all there is is this call's rows and the one
@@ -1948,7 +2245,14 @@ function keepPresses<B extends { id: string; pressedThreadId?: string; failed?: 
 }
 
 // The newest message seq per thread of a runner, so a runner starting up
-// only sends what the mirror doesn't have.
+// only sends what the mirror doesn't have. For a runner key, the newest of
+// its own rows (its runnerId on them, by_thread_runner_seq): a row it
+// didn't write (the owner key's, a forged one from an old copy of it,
+// Daybreak 178) says nothing about what it has sent, so a forged head, in
+// its history's range or past it, can't keep anything from going up. A
+// thread with none of its own (all from before its key) has no head, and
+// its start sends the whole history again, each row it sends taking back
+// the one at its seq (appendMessages): once, as they're its own from then.
 export const messageHeads = query({
   args: { key: v.string(), runnerId: v.string() },
   returns: v.array(v.object({ threadId: v.string(), lastSeq: v.number() })),
@@ -1958,11 +2262,17 @@ export const messageHeads = query({
     const out = [];
     for await (const t of ctx.db.query('threads').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId))) {
       if (!ownThreadOnly(caller, t.threadId)) continue;
-      const newest = await ctx.db
-        .query('messages')
-        .withIndex('by_thread_seq', (q) => q.eq('threadId', t.threadId))
-        .order('desc')
-        .first();
+      const newest = caller.owner
+        ? await ctx.db
+            .query('messages')
+            .withIndex('by_thread_seq', (q) => q.eq('threadId', t.threadId))
+            .order('desc')
+            .first()
+        : await ctx.db
+            .query('messages')
+            .withIndex('by_thread_runner_seq', (q) => q.eq('threadId', t.threadId).eq('runnerId', caller.runnerId))
+            .order('desc')
+            .first();
       if (newest) out.push({ threadId: t.threadId, lastSeq: newest.seq });
     }
     return out;
@@ -2018,13 +2328,16 @@ const accountDoc = v.object({
   email: v.optional(v.string()),
   plan: v.optional(v.string()),
   defaultModel: v.optional(v.string()),
-  // API 20: what the phone's new thread pickers offer.
-  models: v.optional(v.array(v.object({ id: v.string(), title: v.string(), effortLevels: v.optional(v.array(v.string())), defaultEffort: v.optional(v.string()) }))),
+  // API 20: what the phone's new thread pickers offer; model & description since API 107.
+  models: v.optional(v.array(v.object({ id: v.string(), model: v.optional(v.string()), title: v.string(), description: v.optional(v.string()), effortLevels: v.optional(v.array(v.string())), defaultEffort: v.optional(v.string()) }))),
   defaultEffort: v.optional(v.string()),
   // API 91: a Claude login's sign-in, for the Mac's Runners panel.
   loginEndsAt: v.optional(v.string()),
   signedOut: v.optional(v.boolean()),
+  planEnded: v.optional(v.boolean()), // since API 107
   yearToken: v.optional(v.object({ madeAt: v.optional(v.string()) })),
+  // API 104: a Codex login's resets and the hint to use one.
+  resetHint: v.optional(resetHint),
   usage: v.optional(
     v.object({
       windows: v.array(v.object({ kind: v.string(), title: v.string(), remainingPercent: v.number(), resetsAt: v.optional(v.string()), detail: v.optional(v.string()) })),
@@ -2033,6 +2346,7 @@ const accountDoc = v.object({
       stale: v.optional(v.boolean()),
       blocked: v.optional(v.boolean()),
       notice: v.optional(v.string()),
+      resets: v.optional(usageResets),
     }),
   ),
 });
@@ -2212,7 +2526,15 @@ async function liveTicket(ctx: QueryCtx | MutationCtx, ticket: string) {
 export const MAX_RUNNER_UPLOAD_BYTES = 10 * 1024 * 1024;
 const UPLOAD_BYTES_PER_HOUR = 200 * 1024 * 1024;
 const STORED_BYTES_PER_RUNNER = 150 * 1024 * 1024;
-const MIN_UPLOAD_CHARGE = 64 * 1024;
+export const MIN_UPLOAD_CHARGE = 64 * 1024;
+
+// Whether a runner may keep `bytes` more in file storage, within what any
+// upload of its may keep (STORED_BYTES_PER_RUNNER): a moved thread's
+// pictures going to it are held to this too (moves.ts rehomeFile).
+export async function roomToStore(ctx: QueryCtx | MutationCtx, runnerId: string, bytes: number): Promise<boolean> {
+  const usage = await ctx.db.query('runnerStorage').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
+  return (usage?.bytes ?? 0) + bytes <= STORED_BYTES_PER_RUNNER;
+}
 
 // A move's chunk may also take up to a whole move's worth on top of what
 // the runner may keep, so a thread as big as a move can be still moves
@@ -2376,7 +2698,7 @@ export const setSchedules = mutation({
 });
 
 // ------------------------------------------------------------ schedules (API 9)
-// Schedules that live here (docs/protocol.md, Schedules, "Runners"). Every
+// Schedules that live here (docs/protocol/projects.md, Schedules, "Runners"). Every
 // runner subscribes to the whole list; a schedule's own runner is the only
 // one that sends it, and takes each run with claimSchedule first so it's
 // sent once even while a handover has two runner processes under one
@@ -2400,6 +2722,8 @@ const ownedScheduleDoc = v.object({
   poolId: v.optional(v.string()),
   check: v.optional(v.string()),
   checkTimeoutSecs: v.optional(v.number()),
+  provider: v.optional(v.string()),
+  starThreads: v.optional(v.boolean()),
 });
 
 const lastRunDoc = v.object({ at: v.string(), outcome: v.string(), threadId: v.optional(v.string()), note: v.optional(v.string()) });
@@ -2432,6 +2756,17 @@ async function mirrorGone(ctx: { db: MutationCtx['db'] }, scheduleId: string): P
 
 function visibleTo<T extends { runnerId: string }>(caller: Caller, row: T | undefined): T | undefined {
   return row && mayTouch(caller, row.runnerId) ? row : undefined;
+}
+
+// A schedule whose run the caller may record or let go of: its runner's
+// alone, as only its runner claims one (claimSchedule, actAs). So the owner
+// key doesn't reach one of a runner with a live key of its own (lib.ts
+// ownerFenced): an old copy of it can't move that schedule's next time or
+// write its runs (Daybreak 178). Putting a schedule on that runner, or
+// asking it to run one (requestScheduleRun), stays the owner's.
+async function runOf(ctx: MutationCtx, caller: Caller, scheduleId: string) {
+  const row = visibleTo(caller, await scheduleRow(ctx, scheduleId));
+  return row && !(await ownerFenced(ctx, caller, row.runnerId)) ? row : undefined;
 }
 
 // Whether any row with this schedule id, owned or an old mirrored one (from
@@ -2655,8 +2990,8 @@ export const releaseSchedule = mutation({
   handler: async (ctx, { key, scheduleId, holder }) => {
     const caller = await runnerAuth(ctx, key, 'releaseSchedule');
     // Another runner's schedule is as good as missing to a runner key: no
-    // refusal to say it's there or whose it is.
-    const row = visibleTo(caller, await scheduleRow(ctx, scheduleId));
+    // refusal to say it's there or whose it is. A run is its runner's own.
+    const row = await runOf(ctx, caller, scheduleId);
     if (row?.claim?.holder === holder) await ctx.db.patch(row._id, { claim: undefined });
     return null;
   },
@@ -2682,8 +3017,8 @@ export const scheduleRan = mutation({
     const caller = await runnerAuth(ctx, key, 'scheduleRan');
     lastRun = clean(lastRun);
     // Another runner's schedule is as good as missing to a runner key: no
-    // refusal to say it's there or whose it is.
-    const row = visibleTo(caller, await scheduleRow(ctx, scheduleId));
+    // refusal to say it's there or whose it is. A run is its runner's own.
+    const row = await runOf(ctx, caller, scheduleId);
     if (!row) return null;
     // One it has already, or older (THREADBEAR-15): the runner tells a run
     // again until it hears back, so one whose answer got lost comes again,
@@ -2741,7 +3076,7 @@ export const requestScheduleRun = mutation({
 
 // ------------------------------------------------------------ pools (API 38)
 
-const poolMemberDoc = v.object({ provider: v.string(), email: v.optional(v.string()), runnerId: v.optional(v.string()), accountId: v.optional(v.string()) });
+const poolMemberDoc = v.object({ provider: v.string(), email: v.optional(v.string()), runnerId: v.optional(v.string()), accountId: v.optional(v.string()), backup: v.optional(v.boolean()) });
 const sharedPoolDoc = v.object({ id: v.string(), title: v.string(), members: v.array(poolMemberDoc), folders: v.optional(v.array(v.string())), icon: v.optional(v.string()) });
 
 // Every runner subscribes to this and works out its own pools from it.
@@ -2758,8 +3093,8 @@ export const pools = query({
     // email too (API 75: two logins on its runner share that email) goes to
     // every runner, without the id for another runner's key.
     const mine = (m: { runnerId?: string }) => caller.owner || m.runnerId === undefined || m.runnerId === caller.runnerId;
-    const forCaller = (members: { provider: string; email?: string; runnerId?: string; accountId?: string }[]) =>
-      members.flatMap((m) => (mine(m) ? [m] : m.email ? [{ provider: m.provider, email: m.email }] : []));
+    const forCaller = (members: { provider: string; email?: string; runnerId?: string; accountId?: string; backup?: boolean }[]) =>
+      members.flatMap((m) => (mine(m) ? [m] : m.email ? [{ provider: m.provider, email: m.email, ...(m.backup !== undefined ? { backup: m.backup } : {}) }] : []));
     return rows.map(({ id, title, members, folders, icon }) => ({ id, title, members: forCaller(members), ...(folders ? { folders } : {}), ...(icon ? { icon } : {}) }));
   },
 });
@@ -2793,7 +3128,7 @@ export const adoptPools = mutation({
   },
 });
 
-async function writePools(ctx: { db: MutationCtx['db'] }, runnerId: string, pools: { id: string; title: string; members: { provider: string; email?: string; runnerId?: string; accountId?: string }[]; folders?: string[]; icon?: string }[]): Promise<void> {
+async function writePools(ctx: { db: MutationCtx['db'] }, runnerId: string, pools: { id: string; title: string; members: { provider: string; email?: string; runnerId?: string; accountId?: string; backup?: boolean }[]; folders?: string[]; icon?: string }[]): Promise<void> {
   const ids = new Set<string>();
   for (const p of pools) {
     if (!p.id.trim() || ids.has(p.id)) throw new ConvexError(`Pool ids must be unique and not empty: "${p.id}"`);
@@ -2804,7 +3139,7 @@ async function writePools(ctx: { db: MutationCtx['db'] }, runnerId: string, pool
   const now = new Date().toISOString();
   for (const [order, p] of pools.entries()) {
     const row = existing.find((r) => r.id === p.id);
-    const doc = { id: p.id, title: p.title, members: p.members, ...(p.folders?.length ? { folders: p.folders } : {}), ...(p.icon ? { icon: p.icon } : {}), order };
+    const doc = { id: p.id, title: p.title, members: keepBackupChoices(p.members, row?.members ?? []), ...(p.folders?.length ? { folders: p.folders } : {}), ...(p.icon ? { icon: p.icon } : {}), order };
     if (!row) {
       await ctx.db.insert('pools', { ...doc, updatedAt: now, updatedBy: runnerId });
       continue;
@@ -2978,12 +3313,16 @@ export const sharedUsage = query({
 
 // A runner key's accounts as they may be stored: each reading fitted
 // (fitUsage), too big ones left out, at most CAP.accounts.
-function fitAccount<T extends { usage?: UsageDoc }>(a: T, now: number): T | undefined {
-  if (docBytes(a) > CAP.accountDoc) return undefined;
-  if (!a.usage) return a;
-  const usage = fitUsage(a.usage, now);
-  if (usage) return { ...a, usage };
-  const { usage: _gone, ...rest } = a;
+function fitAccount<T extends { usage?: UsageDoc; models?: { description?: string }[] }>(a: T, now: number): T | undefined {
+  let out = a;
+  if (docBytes(out) > CAP.accountDoc && out.models?.some((m) => m.description !== undefined)) {
+    out = { ...out, models: out.models.map(({ description: _d, ...rest }) => rest) };
+  }
+  if (docBytes(out) > CAP.accountDoc) return undefined;
+  if (!out.usage) return out;
+  const usage = fitUsage(out.usage, now);
+  if (usage) return { ...out, usage };
+  const { usage: _gone, ...rest } = out;
   return rest as T;
 }
 
@@ -3167,6 +3506,13 @@ export const pendingCommands = query({
   },
 });
 
+// Taking a command is its runner's: mayTake, and for the owner key not one
+// for a runner with a live key of its own (lib.ts ownerFenced), which
+// pendingCommands (actAs) never lists to it. "any" stays the owner's.
+async function mayConsume(ctx: QueryCtx | MutationCtx, caller: Caller, c: { runnerId: string; threadId?: string }): Promise<boolean> {
+  return mayTake(caller, c) && !(await ownerFenced(ctx, caller, c.runnerId));
+}
+
 export const takeCommand = mutation({
   // attempt (API 85): the runner's id for this take, the same each time it
   // asks again after an error. Without one (an older runner) a second ask
@@ -3183,11 +3529,11 @@ export const takeCommand = mutation({
     // command and leave it taken with nobody running it. The machine's
     // sameAttempt guard says yes, and nothing changes.
     if (c.state === 'taken' && attempt !== undefined) {
-      if (!mayTake(caller, c)) throw forbidden("take that command: it isn't for its runner");
+      if (!(await mayConsume(ctx, caller, c))) throw forbidden("take that command: it isn't for its runner");
       return (await command.send(ctx, commandId, { type: 'TAKE', attempt })).status === 'done';
     }
     if (c.state !== 'pending') return false;
-    if (!mayTake(caller, c)) throw forbidden("take that command: it isn't for its runner");
+    if (!(await mayConsume(ctx, caller, c))) throw forbidden("take that command: it isn't for its runner");
     // A thread's command is for the runner that has the thread now: one
     // queued before the thread moved to another runner (or went) isn't
     // applied by the runner that had it, which may keep a copy.
@@ -3227,16 +3573,16 @@ export const finishCommand = mutation({
     const ends = c !== null && (c.commandState.kind === 'taken' || c.commandState.kind === 'lapsed');
     const caller = await runnerAuth(ctx, key, 'finishCommand', { housekeeping: !ends || (held === true && c?.kind === 'save') });
     if (!c) return null;
-    if (!mayFinish(caller, c)) throw forbidden("finish that command: it isn't for its runner");
+    if (!mayFinish(caller, c) || (await ownerFenced(ctx, caller, c.runnerId))) throw forbidden("finish that command: it isn't for its runner");
     // Only a taken command finishes, or one whose lease ran out, which its
     // runner's answer still settles: the machine refuses the rest. One
     // already done or failed (finished before, cancelled, expired) stays as
     // it ended, and null is all a runner ever got back.
     if (c.commandState.kind !== 'taken' && c.commandState.kind !== 'lapsed') return null;
     // A call's answer, a slashCommands list (API 62) or a design review (API 86).
-    // And (API 77) a login or model change's: the login and model that
-    // runner applied, which may not be the model asked for.
-    const settings = c.kind === 'update' && (c.args?.accountId !== undefined || c.args?.model !== undefined);
+    // And (API 77; effort from API 112) a login, model or effort change's:
+    // what that runner applied, which may not be what was asked for.
+    const settings = c.kind === 'update' && (c.args?.accountId !== undefined || c.args?.model !== undefined || c.args?.effort !== undefined);
     let kept = ok && (c.kind === 'call' || c.kind === 'slashCommands' || c.kind === 'designReviews' || settings) && result !== undefined && utf8Bytes(result) <= RESULT_MAX_BYTES ? cleanResult(result) : undefined;
     // A thread's description for the Move sheet carries its repo's address:
     // stored without whatever an older runner's scrubber left in its
@@ -3250,14 +3596,15 @@ export const finishCommand = mutation({
     // A press (API 59) names the thread its button started or messaged, also the runner's own.
     if (resultThreadId && (c.kind === 'create' || c.kind === 'quickAsk' || c.kind === 'press')) {
       const t = await ctx.db.query('threads').withIndex('by_threadId', (q) => q.eq('threadId', resultThreadId)).unique();
-      if (t && ownThreadOnly(caller, t.threadId) && (c.runnerId === 'any' ? caller.owner || t.runnerId === (caller as { runnerId?: string }).runnerId : t.runnerId === c.runnerId)) made = resultThreadId;
+      // An "any" one the owner key made names a thread of a runner on the main key, never one with its own (lib.ts ownerFenced).
+      if (t && ownThreadOnly(caller, t.threadId) && (c.runnerId === 'any' ? (caller.owner && !(await ownerFenced(ctx, caller, t.runnerId))) || t.runnerId === (caller as { runnerId?: string }).runnerId : t.runnerId === c.runnerId)) made = resultThreadId;
     }
     // A note is a line for the phone: cut, so a finished command stays small (pruneOld reads them).
     const said = note ? clean(cutBytes(note, caller.owner ? NOTE_MAX : CAP.note)) : undefined;
     // A lapsed command's own note ("never said how it went") goes with the lapse.
     if ((await command.send(ctx, commandId, { type: 'FINISH', ok })).status !== 'done') return null;
     await ctx.db.patch(commandId, { note: said, ...(made ? { resultThreadId: made } : {}), ...(kept !== undefined ? { result: kept } : {}) });
-    // Its words, and a secret's sealed answer (docs/protocol.md, "Secrets"), have
+    // Its words, and a secret's sealed answer (docs/protocol/threads.md, "Secrets"), have
     // done their job: see finishedArgs.
     await ctx.db.patch(commandId, { args: finishedArgs(c.args) });
     // The runner has its copy of the phone's photos by now, and images are
@@ -3383,6 +3730,45 @@ function strippedBody(row: Doc<'eventBodies'>) {
   return rest;
 }
 
+// Room in a runner's CAP.bodyBytes for a row of `size` bytes, in place of
+// `existing` (the row it replaces) if any: past it, its oldest go first, at
+// most CAP.bodyEvictPerWrite a call (`budget` counts them), never the row
+// being replaced. True, and the bytes counted, when there's room; false
+// when there isn't (some may have gone to make room even so).
+// `onlyThread`: a box's, which evicts its own thread's rows only; another's
+// being the oldest means no room. A move's rows going to a runner come
+// through here as that runner's own writes do (moves.ts rehomeRows).
+// `age`: as roomForMessage's, by a tool output's `at`.
+export async function roomForBody(ctx: MutationCtx, runnerId: string, size: number, existing: Doc<'eventBodies'> | null, budget: { evicted: number; owners: Map<string, string | null> }, onlyThread?: string, age?: RowAge): Promise<boolean> {
+  const usage = await ctx.db.query('runnerStorage').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
+  const had = existing ? docBytes(strippedBody(existing)) : 0;
+  let used = Math.max(0, (usage?.bodyBytes ?? 0) - had);
+  while (used + size > CAP.bodyBytes && budget.evicted < CAP.bodyEvictPerWrite) {
+    const oldest = await ctx.db.query('eventBodies').withIndex('by_runner_at', (q) => q.eq('runnerId', runnerId)).first();
+    // A box evicts its own thread's only: another's waits rather than go.
+    if (!oldest || oldest._id === existing?._id || (onlyThread !== undefined && oldest.threadId !== onlyThread)) break;
+    // In a thread that's since gone to another runner: that one's (handedOn),
+    // and while that one has no room for it, there's none here either.
+    const handed = await handedOn(ctx, 'eventBodies', oldest, runnerId, budget.owners);
+    if (handed === 'held') break;
+    // As roomForMessage: one of its own threads' newer than the row being made room for stays.
+    if (handed === 'mine' && age && budget.owners.get(oldest.threadId) === runnerId && oldest.at > age.before) {
+      age.oldest = true;
+      break;
+    }
+    if (handed === 'mine') await ctx.db.delete(oldest._id);
+    used = Math.max(0, used - docBytes(strippedBody(oldest)));
+    budget.evicted++;
+  }
+  if (used + size > CAP.bodyBytes) {
+    if (usage) await ctx.db.patch(usage._id, { bodyBytes: used + had });
+    return false;
+  }
+  if (usage) await ctx.db.patch(usage._id, { bodyBytes: used + size });
+  else await ctx.db.insert('runnerStorage', { runnerId, bytes: 0, bodyBytes: used + size });
+  return true;
+}
+
 // skipped: a runner key's that wouldn't fit even after making room, or that's too
 // big. The runner doesn't send them again: the tool shows as kept on that runner.
 export const appendBodies = mutation({
@@ -3393,8 +3779,7 @@ export const appendBodies = mutation({
     const skipped: string[] = [];
     const closed = new Set<string>();
     const checked = new Map<string, 'yes' | 'none'>();
-    let evicted = 0;
-    const owners = new Map<string, string | null>();
+    const budget = { evicted: 0, owners: new Map<string, string | null>() };
     const now = Date.now();
     for (const given of bodies) {
       if (!checked.has(given.threadId)) checked.set(given.threadId, await ownThread(ctx, caller, given.threadId));
@@ -3411,8 +3796,29 @@ export const appendBodies = mutation({
         .withIndex('by_thread_seq', (q) => q.eq('threadId', b.threadId).eq('seq', b.seq))
         .first();
       // The thread is this runner key's (ownThread): a row of it under
-      // another runner's id is this one's again.
-      if (existing && !caller.owner) existing = await takenBack(ctx, 'eventBodies', existing, caller.runnerId);
+      // another runner's id is this one's again, if it has room for it.
+      if (existing && !caller.owner && existing.runnerId !== caller.runnerId) {
+        // Its own words in place of one that differs, sized as they'll be
+        // stored, in one step (as appendMessages does; Codex's round three).
+        const replacement = sameBody(existing, b) ? undefined : { ...b, at: existing.at };
+        if (replacement && docBytes({ ...replacement, runnerId: caller.runnerId }) > CAP.bodyDoc) {
+          skipped.push(`${b.threadId}:${b.seq}`);
+          continue;
+        }
+        const age: RowAge = { before: existing.at };
+        const taken = await takenBack(ctx, 'eventBodies', existing, caller.runnerId, (size) => roomForBody(ctx, caller.runnerId, size, null, budget, caller.box?.threadId, age), replacement);
+        // The old row goes as its allowance's oldest would; what was sent
+        // goes in as a new row (a row planted early at its seq mustn't cost it).
+        if (!taken && age.oldest) {
+          await letGo(ctx, 'eventBodies', existing);
+          existing = null;
+        } else if (!taken) {
+          skipped.push(`${b.threadId}:${b.seq}`);
+          continue;
+        } else if (replacement) continue;
+        else existing = taken;
+      }
+
       // Sent again after a restart or a lost reply: nothing to write.
       if (existing && sameBody(existing, b)) continue;
       if (caller.owner) {
@@ -3423,31 +3829,12 @@ export const appendBodies = mutation({
       if (existing && existing.runnerId !== caller.runnerId) continue;
       const row = { ...b, runnerId: caller.runnerId, at: existing?.at ?? now };
       const size = docBytes(row);
-      if (size > CAP.bodyDoc) {
-        skipped.push(`${b.threadId}:${b.seq}`);
-        continue;
-      }
-      const usage = await ctx.db.query('runnerStorage').withIndex('by_runnerId', (q) => q.eq('runnerId', caller.runnerId)).unique();
-      let used = (usage?.bodyBytes ?? 0) - (existing ? docBytes(strippedBody(existing)) : 0);
-      while (used + size > CAP.bodyBytes && evicted < CAP.bodyEvictPerWrite) {
-        const oldest = await ctx.db.query('eventBodies').withIndex('by_runner_at', (q) => q.eq('runnerId', caller.runnerId)).first();
-        // A box evicts its own thread's only: another's waits rather than go.
-        if (!oldest || oldest._id === existing?._id || !ownThreadOnly(caller, oldest.threadId)) break;
-        // In a thread that's since gone to another runner: that one's (handedOn).
-        if (!(await handedOn(ctx, 'eventBodies', oldest, caller.runnerId, owners))) await ctx.db.delete(oldest._id);
-        used = Math.max(0, used - docBytes(strippedBody(oldest)));
-        evicted++;
-      }
-      if (used + size > CAP.bodyBytes) {
-        // Some may have gone to make room, even so.
-        if (usage) await ctx.db.patch(usage._id, { bodyBytes: used + (existing ? docBytes(strippedBody(existing)) : 0) });
+      if (size > CAP.bodyDoc || !(await roomForBody(ctx, caller.runnerId, size, existing, budget, caller.box?.threadId))) {
         skipped.push(`${b.threadId}:${b.seq}`);
         continue;
       }
       if (existing) await ctx.db.replace(existing._id, row);
       else await ctx.db.insert('eventBodies', row);
-      if (usage) await ctx.db.patch(usage._id, { bodyBytes: used + size });
-      else await ctx.db.insert('runnerStorage', { runnerId: caller.runnerId, bytes: 0, bodyBytes: used + size });
     }
     return { skipped, ...(closed.size ? { closed: [...closed] } : {}) };
   },
@@ -3574,6 +3961,7 @@ export const addHeldPicture = mutation({
     const caller = await runnerAuth(ctx, key, 'addHeldPicture');
     checkPicture(caller, { ...sent, mediaType });
     const mine = await ownThread(ctx, caller, sent.threadId);
+    if (caller.owner && mine === 'none') return (await freeStorage(ctx, caller, sent.storageId), null);
     await mustMayUseStorage(ctx, caller, sent.storageId);
     if (mine === 'none') return (await freeStorage(ctx, caller, sent.storageId), null);
     if (await closedId(ctx, sent.threadId)) return (await freeStorage(ctx, caller, sent.storageId), { later: true as const });
@@ -3657,6 +4045,10 @@ export const pruneOld = machines.internalMutation({
     // anything in a day (iconUploadUrl): one still named somewhere (a row
     // the owner wrote) is marked attached instead.
     for (const t of await ctx.db.query('uploadTickets').withIndex('by_issued', (q) => q.lt('issuedAt', cutoff)).take(Math.max(0, left))) {
+      await ctx.db.delete(t._id);
+      left--;
+    }
+    for (const t of await ctx.db.query('artifactViews').withIndex('by_expiresAt', (q) => q.lt('expiresAt', Date.now())).take(Math.max(0, left))) {
       await ctx.db.delete(t._id);
       left--;
     }
@@ -3860,6 +4252,7 @@ const indexDoc = v.object({
   title: v.string(),
   cwd: v.string(),
   accountId: v.string(),
+  poolId: v.optional(v.string()), // since API 101
   provider: v.string(),
   model: v.optional(v.string()),
   status: v.string(),
@@ -3871,12 +4264,14 @@ const indexDoc = v.object({
   snoozedUntil: v.optional(v.string()),
   archivedAt: v.optional(v.string()),
   starredAt: v.optional(v.string()),
+  coordinatorProjectId: v.optional(v.string()),
   startedBy: v.optional(v.object({ kind: v.string(), label: v.string(), icon: v.optional(v.string()), threadTitle: v.optional(v.string()), why: v.optional(v.string()) })),
   asked: v.optional(v.string()), // since API 32
-  request: v.optional(v.string()), // since API 96
+  request: v.optional(v.string()), // since API 96; only older runners send it now (the Feed, taken out 23 Nov 2026)
   recap: v.optional(v.string()), // since API 70
   keywords: v.optional(v.string()), // since API 74
   permissionMode: v.optional(v.string()), // since API 88
+  waitState: v.optional(v.string()), // since API 99
 });
 
 // Rows made or changed, and threads gone. With `keep`, every row of the
@@ -3987,7 +4382,9 @@ async function otherRunners(ctx: QueryCtx, runnerId: string) {
 async function boxSummary(ctx: QueryCtx, r: Doc<'runners'>): Promise<{ state: string; waiting?: boolean; service?: string; token?: 'none' | 'dead'; login?: string }> {
   const row = await boxOfRunner(ctx, r);
   const token = row ? await ctx.db.query('cloudTokens').withIndex('by_login', (q) => q.eq('login', row.login)).unique() : null;
-  const missing = !row ? undefined : !token ? ('none' as const) : token.tokenState.kind === 'dead' ? ('dead' as const) : undefined;
+  const grant = row ? await ctx.db.query('boxTokenGrants').withIndex('by_box', (q) => q.eq('boxId', row._id)).unique() : null;
+  const refused = grant?.keyHash === row?.boxKeyHash && grant?.grantState.kind === 'refused';
+  const missing = !row ? undefined : !token ? ('none' as const) : token.tokenState.kind === 'dead' || refused ? ('dead' as const) : undefined;
   return {
     state: row?.boxState.kind ?? 'expired',
     ...(row?.wantsWakeAt !== undefined || row?.waitsForHours !== undefined || row?.boxState.kind === 'waitingForRoom' ? { waiting: true } : {}),
@@ -4083,7 +4480,7 @@ export const otherRunnersThreads = query({
 });
 
 // ------------------------------------------------------------ runner keys (API 41)
-// The main Mac's `tb runner add|list|revoke` (docs/protocol.md, "Runner
+// The main Mac's `tb runner add|list|revoke` (docs/protocol/keys.md, "Runner
 // keys"): a key for one other runner, which authenticates as that runnerId
 // alone. The plain key goes back in the reply that made it and nowhere
 // else; only its hash is kept.

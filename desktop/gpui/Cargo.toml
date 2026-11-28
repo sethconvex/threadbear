@@ -137,3 +137,6 @@ frame-stats = ["gpui-kit/profiler"]
 # window again with the new code. GPUI only turns it on in a debug build, so
 # it can never reach a release.
 hotpatch = ["dep:gpui-pre", "gpui-pre/hot-reload", "dep:subsecond"]
+
+[lints]
+workspace = true

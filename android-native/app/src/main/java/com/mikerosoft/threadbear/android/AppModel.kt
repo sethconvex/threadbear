@@ -5,7 +5,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import com.mikerosoft.threadbear.kit.BackendApi
+import com.mikerosoft.threadbear.kit.CommandKey
+import com.mikerosoft.threadbear.kit.PendingCommand
+import com.mikerosoft.threadbear.kit.PendingCommands
 import com.mikerosoft.threadbear.kit.InboxSections
+import com.mikerosoft.threadbear.kit.ModelPickerContext
+import com.mikerosoft.threadbear.kit.NewThreadSettings
+import com.mikerosoft.threadbear.kit.WaitGuess
 import com.mikerosoft.threadbear.kit.Pairing
 import com.mikerosoft.threadbear.kit.PairingRequest
 import com.mikerosoft.threadbear.kit.PairingSource
@@ -19,7 +25,11 @@ import com.mikerosoft.threadbear.kit.PhoneSection
 import com.mikerosoft.threadbear.kit.PhoneThread
 import com.mikerosoft.threadbear.kit.ScheduleWake
 import com.mikerosoft.threadbear.kit.SectionFolds
+import com.mikerosoft.threadbear.kit.ShareAsk
+import com.mikerosoft.threadbear.kit.ShareLinks
+import com.mikerosoft.threadbear.kit.ShareSheet
 import com.mikerosoft.threadbear.kit.ThreadChange
+import com.mikerosoft.threadbear.kit.ThreadSettingsChange
 import com.mikerosoft.threadbear.kit.ThreadsView
 import com.mikerosoft.threadbear.kit.TransportError
 import com.mikerosoft.threadbear.kit.WaitingSends
@@ -92,6 +102,13 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         knownApi = me?.apiVersion ?: 0
     }
 
+    /**
+     * The website's address, for a shared thread's link: what phone:me says,
+     * else a cloud deployment's .convex.site twin (ShareLinks.site).
+     */
+    val site: StateFlow<String?> = combine(_pairing, _identity) { p, me -> ShareLinks.site(p?.deploymentUrl, me?.site) }
+        .stateIn(scope, SharingStarted.Eagerly, null)
+
     /** A pairing link waiting for a yes. */
     val pendingPair = MutableStateFlow<PairingRequest?>(null)
     /** Checking a pairing with phone:me. */
@@ -103,12 +120,14 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
 
     val folds = MutableStateFlow(SectionFolds.fromSaved(prefs.getStringSet("folds", null)?.toList()))
 
-    /** Archived (or hibernated) from here, hidden until the list agrees. */
-    val puttingAway = MutableStateFlow<Set<String>>(emptySet())
-    /** Renamed from here: the new title shows at once, until the list has it (or it fails). */
-    val renamed = MutableStateFlow<Map<String, String>>(emptyMap())
-    /** Stop pressed, until the turn ends. */
-    val stopping = MutableStateFlow<Set<String>>(emptySet())
+    /**
+     * Every command sent from here and waited on (archive, hibernate, rename,
+     * star, wake, mark read, bring back, Stop, reply buttons, card answers), by
+     * what it's about: the one place a control reads whether it's on its way,
+     * done, refused or timed out (the kit's PendingCommand). Its rows follow
+     * whichever backend is current.
+     */
+    val commands = PendingCommands<CommandKey>(scope, rows = { id -> _backend.flatMapLatest { it?.command(id) ?: emptyFlow() } })
 
     /** The inbox's and the shell's own state (ShellModel.kt): Pocket, Settings, row moves. */
     val shell: ShellModel by lazy { ShellModel(this, context, scope) }
@@ -193,7 +212,11 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         scope.launch {
             var was = false
             connected.collect { up ->
-                if (up && !was) _backend.value?.let { askIdentity(it) }
+                if (up && !was) {
+                    _backend.value?.let { askIdentity(it) }
+                    // Nothing could be heard while it was down: each command's clock starts again.
+                    commands.reconnected()
+                }
                 was = up
             }
         }
@@ -246,6 +269,23 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
 
     fun cancelPair() { pendingPair.value = null }
 
+    /**
+     * Debug builds only, as the iPhone's `-ThreadbearPair`: the parity run
+     * (scripts/parity/android-shots.sh) pairs an emulator with its throwaway
+     * backend on this Mac's loopback, where nothing can scan a code. Only a
+     * local http backend, and never in a release build (ALLOW_LOCAL).
+     */
+    fun pairForParity(url: String, token: String) {
+        if (!BuildConfig.ALLOW_LOCAL || token.isEmpty()) return
+        val local = Regex("^http://(127\\.0\\.0\\.1|localhost|10\\.0\\.2\\.2)(:\\d+)?$")
+        if (!local.matches(url) || _pairing.value?.let { it.deploymentUrl == url && it.token == token } == true) return
+        val pairing = Pairing(url, token)
+        pairingChanged(forget = _pairing.value != null)
+        commands.clear()
+        store.save(pairing)
+        connect(pairing)
+    }
+
     /** Yes to the request on screen: checked with phone:me before anything is kept. */
     fun acceptPair(shown: PairingRequest) {
         if (pendingPair.value !== shown) return
@@ -262,12 +302,17 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
                 // registerPush moves to the new token.
                 val old = _pairing.value
                 pairingChanged(forget = old != null && old.deploymentUrl != pairing.deploymentUrl)
+                // Nothing on its way to the old pairing is watched on the new one.
+                commands.clear()
                 store.save(pairing)
                 trial.close()
                 connect(pairing)
                 setIdentity(me)
                 note("Paired with ${shown.host}")
                 registerPush()
+            } catch (e: CancellationException) {
+                trial.close()
+                throw e
             } catch (e: Exception) {
                 trial.close()
                 report(e)
@@ -381,6 +426,8 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
     fun unpair() {
         store.clear()
         pairingChanged(forget = true)
+        commands.clear()
+        pendingSettings.clear()
         shell.clear()
         transport?.close()
         transport = null
@@ -390,72 +437,207 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         setIdentity(null)
     }
 
+    // Model, effort, pool & login settings
+
+    /** Whether this backend accepts live thread settings changes and pool/account picks (API 107). */
+    val canChangeThreadSettings: Boolean get() = apiVersion >= BackendApi.MOBILE_PICKER
+
+    /** Optimistic settings changes in flight, keyed by threadId, paired with CommandKey.Settings(threadId). */
+    private val pendingSettings = HashMap<String, ThreadSettingsChange>()
+
+    fun runner(runnerId: String?, list: List<PhoneRunner> = runners.value): PhoneRunner? {
+        if (!runnerId.isNullOrEmpty()) return list.firstOrNull { it.runnerId == runnerId }
+        return list.firstOrNull { it.main == true } ?: list.firstOrNull()
+    }
+
+    /** Accounts scoped to a runner (falling back to all accounts if unscoped on older backends). */
+    private fun accountsForRunner(runnerId: String?, all: List<PhoneAccount> = accounts.value): List<PhoneAccount> {
+        if (runnerId.isNullOrEmpty()) return all
+        val scoped = all.filter { it.runnerId == runnerId }
+        return scoped.ifEmpty { all }
+    }
+
+    fun modelPickerContext(
+        thread: PhoneThread,
+        runnerList: List<PhoneRunner> = runners.value,
+        accountList: List<PhoneAccount> = accounts.value,
+    ): ModelPickerContext {
+        val r = runner(thread.runnerId, runnerList)
+        val scoped = accountsForRunner(thread.runnerId, accountList)
+        return ModelPickerContext(
+            pools = r?.usagePools.orEmpty(),
+            accounts = scoped,
+            defaults = r?.defaults,
+            accountId = thread.accountId,
+            provider = thread.provider,
+            poolId = thread.poolId,
+            model = thread.model,
+            modelInUse = thread.modelInUse,
+            effort = thread.effort,
+            effortInUse = thread.effortInUse,
+            isNew = false,
+        )
+    }
+
+    fun newThreadPickerContext(
+        settings: NewThreadSettings,
+        runnerId: String?,
+        runnerList: List<PhoneRunner> = runners.value,
+        accountList: List<PhoneAccount> = accounts.value,
+    ): ModelPickerContext {
+        val r = runner(runnerId, runnerList)
+        val scoped = accountsForRunner(r?.runnerId ?: runnerId, accountList)
+        val defaults = r?.defaults
+        val effectiveAccountId = settings.accountId ?: defaults?.accountId.orEmpty()
+        val effectivePoolId = if (settings.accountId != null) null else (settings.poolId ?: defaults?.poolId)
+        val effectiveProvider = settings.provider
+            ?: scoped.firstOrNull { it.id == effectiveAccountId }?.provider
+            ?: scoped.firstOrNull()?.provider
+            ?: "claude"
+        return ModelPickerContext(
+            pools = r?.usagePools.orEmpty(),
+            accounts = scoped,
+            defaults = defaults,
+            accountId = effectiveAccountId,
+            provider = effectiveProvider,
+            poolId = effectivePoolId,
+            model = settings.model,
+            modelInUse = null,
+            effort = settings.effort,
+            effortInUse = null,
+            isNew = true,
+        )
+    }
+
+    fun changingSettings(threadId: String, pending: Map<CommandKey, PendingCommands.Entry>): Boolean =
+        pending[CommandKey.Settings(threadId)]?.state?.locked == true
+
+    fun updateSettings(threadId: String, change: ThreadSettingsChange) {
+        val b = _backend.value ?: return
+        if (change.isEmpty || !canChangeThreadSettings) return
+        val key = CommandKey.Settings(threadId)
+        commands.forget(key)
+        pendingSettings[threadId] = change
+        commands.start(key, send = { b.update(threadId, ThreadChange.Settings(change)) }) { state ->
+            if (!state.holdsChange && pendingSettings[threadId] == change) {
+                pendingSettings.remove(threadId)
+            }
+            said(state, "The runner couldn't update that thread's model.")
+        }
+    }
+
     // Changes, each showing at once
 
+    /**
+     * A star, wake, mark read or bring back, from a row, its menu or the
+     * thread's: shown at once ([shown]), put back with why if the runner
+     * refuses it, and said if the Mac hasn't picked it up in a while.
+     */
     fun change(threadId: String, change: ThreadChange) {
-        // Archive and hibernate wait for the runner to say, as the iPhone's do (ShellModel).
-        when (change) {
-            ThreadChange.Archive -> return shell.archive(threadId)
+        val (key, value, verb) = when (change) {
+            // Archive and hibernate take the row off the inbox (ShellModel).
+            ThreadChange.Archive, is ThreadChange.ArchiveWithVerdict -> return shell.archive(threadId, change)
             is ThreadChange.Snooze, ThreadChange.SnoozeUntilRestart -> return shell.hibernate(threadId, change)
-            else -> {}
+            is ThreadChange.Rename -> return rename(threadId, change.title)
+            is ThreadChange.Settings -> return updateSettings(threadId, change.settings)
+            is ThreadChange.Star -> Triple(CommandKey.Star(threadId), if (change.on) "on" else "off", if (change.on) "star" else "unstar")
+            ThreadChange.Wake -> Triple(CommandKey.Wake(threadId), null, "wake")
+            ThreadChange.MarkSeen -> Triple(CommandKey.MarkSeen(threadId), null, "mark as read")
+            ThreadChange.Unarchive -> Triple(CommandKey.Unarchive(threadId), null, "bring back")
         }
         val b = _backend.value ?: return
-        if (change is ThreadChange.Rename) return rename(b, threadId, change)
-        val hides = change is ThreadChange.Archive || change is ThreadChange.ArchiveWithVerdict || change is ThreadChange.Snooze
-        if (hides) puttingAway.update { it + threadId }
-        scope.launch {
-            try {
-                b.update(threadId, change)
-                // Shown gone until the list has caught up, then let go.
-                delay(8000)
-            } catch (e: Exception) {
-                report(e)
-            } finally {
-                if (hides) puttingAway.update { it - threadId }
+        // Brought back: an archive of it from here that's done but not yet let go mustn't hide it.
+        if (key is CommandKey.Unarchive) commands.forget(CommandKey.Archive(threadId))
+        // Starring again while one's on its way: the newest tap wins.
+        if (key is CommandKey.Star && commands[key].holdsChange) commands.forget(key)
+        commands.start(key, value, send = { b.update(threadId, change) }) { said(it, "The runner couldn't $verb that thread.") }
+    }
+
+    /**
+     * A thread as this phone shows it: with the changes tapped here that the
+     * runner hasn't made yet (a star, read, woken, back from the archive, a
+     * new title, or model/effort/pool/login), at once and until it's done or refused.
+     * [pending] is [commands]' entries as the screen collected them, so it redraws.
+     */
+    fun shown(thread: PhoneThread, pending: Map<CommandKey, PendingCommands.Entry>): PhoneThread {
+        val id = thread.threadId
+        fun held(key: CommandKey) = pending[key]?.takeIf { it.state.holdsChange }
+        var t = thread
+        held(CommandKey.Star(id))?.let { t = t.copy(starredAt = if (it.value == "on") t.starredAt ?: Instant.now() else null) }
+        if (held(CommandKey.MarkSeen(id)) != null) t = WaitGuess.seen(t)
+        if (held(CommandKey.Wake(id)) != null) t = WaitGuess.woken(t.copy(snoozedUntil = null, snoozedUntilRestart = null))
+        if (held(CommandKey.Unarchive(id)) != null) t = WaitGuess.unarchived(t.copy(archivedAt = null))
+        held(CommandKey.Rename(id))?.value?.let { t = t.copy(title = it) }
+        if (held(CommandKey.Settings(id)) != null) {
+            pendingSettings[id]?.let { change ->
+                t = modelPickerContext(t).applyingOptimistic(change, t)
             }
         }
+        return t
     }
 
     /** A thread's title as shown here: one just typed on this phone, else its own. */
-    fun title(thread: PhoneThread, renamed: Map<String, String>) =
-        (renamed[thread.threadId] ?: thread.title).ifEmpty { "Untitled" }
+    fun title(thread: PhoneThread, pending: Map<CommandKey, PendingCommands.Entry>) =
+        shown(thread, pending).title.ifEmpty { "Untitled" }
 
-    private fun rename(b: PhoneBackend, threadId: String, change: ThreadChange.Rename) {
-        val title = change.title.trim()
-        if (title.isEmpty()) return
-        renamed.update { it + (threadId to title) }
-        scope.launch {
-            try {
-                b.update(threadId, ThreadChange.Rename(title))
-                // The live thread carries the new title within a moment.
-                delay(3000)
-            } catch (e: Exception) {
-                report(e)
-            } finally {
-                // A later rename may have replaced this one meanwhile.
-                renamed.update { if (it[threadId] == title) it - threadId else it }
-            }
+    /** Woken or brought back from here and not refused: gone from its put-away list at once. */
+    fun bringingBack(pending: Map<CommandKey, PendingCommands.Entry>): Set<String> = pending.mapNotNullTo(HashSet()) { (key, entry) ->
+        when (key) {
+            is CommandKey.Wake -> key.threadId
+            is CommandKey.Unarchive -> key.threadId
+            else -> null
+        }?.takeIf { entry.state.holdsChange }
+    }
+
+    /**
+     * Where a command ended, said where he's looking: a refusal always, and a
+     * time-out only while a runner looks online (asleep, the inbox says so already).
+     */
+    fun said(state: PendingCommand, fallback: String) {
+        val failure = state.failure(fallback)
+        when {
+            failure != null -> note(failure)
+            // The phone not reaching the server is always news; the Mac not picking it up only while a runner looks online.
+            state is PendingCommand.TimedOut && (state.id == null || runners.value.any { it.isOnline(Instant.now()) }) -> state.timedOutNote?.let(::note)
         }
     }
+
+    /** Renames a thread, the new title at once; a second rename replaces one still on its way. */
+    private fun rename(threadId: String, title: String) {
+        val b = _backend.value ?: return
+        val words = title.trim()
+        if (words.isEmpty()) return
+        commands.forget(CommandKey.Rename(threadId))
+        commands.start(CommandKey.Rename(threadId), words, send = { b.update(threadId, ThreadChange.Rename(words)) }) {
+            said(it, "The runner couldn't rename that thread.")
+        }
+    }
+
+    /**
+     * Shares a thread by link, stops sharing it, or gives it a new link: the
+     * share sheet shows it at once (ShareSheet.view) and takes no more taps
+     * until the runner's done it or refused.
+     */
+    fun share(threadId: String, ask: ShareAsk) {
+        val b = _backend.value ?: return
+        commands.start(CommandKey.Share(threadId), ask.value, send = { b.share(threadId, ask) }) { said(it, ShareSheet.REFUSED) }
+    }
+
+    /** Stop is on its way: a spinner taking no more taps until the turn ends, it's refused, or the Mac hasn't picked it up. */
+    fun stopping(threadId: String, pending: Map<CommandKey, PendingCommands.Entry>) =
+        pending[CommandKey.Stop(threadId)]?.state?.locked == true
 
     fun stop(threadId: String) {
         val b = _backend.value ?: return
-        if (threadId in stopping.value) return
-        stopping.update { it + threadId }
-        scope.launch {
-            try {
-                b.interrupt(threadId)
-                // Spinning until the turn ends (stopped()), or a while at most.
-                delay(30_000)
-            } catch (e: Exception) {
-                report(e)
-            } finally {
-                stopping.update { it - threadId }
-            }
-        }
+        // Ten seconds after it's done at most, in case the thread's screen has gone.
+        commands.start(CommandKey.Stop(threadId), settleMs = 10_000, send = { b.interrupt(threadId) }) { said(it, "That Mac couldn't stop it.") }
     }
 
-    fun stopped(threadId: String) = stopping.update { it - threadId }
+    /** The thread's turn is over: its Stop is done. */
+    fun stopped(threadId: String) {
+        // However far Stop got (the turn may end before its command says done): a refusal stays, to be said.
+        if (commands[CommandKey.Stop(threadId)] !is PendingCommand.Failed) commands.forget(CommandKey.Stop(threadId))
+    }
 
     fun needsYouCount(threads: List<PhoneThread>) =
         InboxSections.build(threads, Instant.now(), InboxSections.wakes(wakes.value)).needsYouCount

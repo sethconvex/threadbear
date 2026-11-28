@@ -48,6 +48,73 @@ Feature: The chips under the message box
     Then the "model" menu has a row "## Codex"
     And the "model" menu has a row "## Claude"
 
+  # Pool strip across the top, provider rail down the left, models on the right
+  # (Mike's pick, Option A, 26 Nov): the Swift app is frozen.
+  @composer.modelpicker @swift-pending
+  Scenario: Picking a pool, then a provider, then a model switches the thread
+    When I open the model picker
+    And I click "Pool: Personal" in the model picker
+    And I click "Provider: Codex" in the model picker
+    And I click "GPT-6.1-Sol" in the model picker
+    Then the model chip says "Personal · GPT-6.1-Sol"
+
+  # Logins not in any pool get a "No pool" tab at the end of the pool strip
+  # (Mike's pick, Option A, 26 Nov): the Swift app is frozen.
+  @composer.modelpicker @swift-pending
+  Scenario: The No pool tab lets a thread pick models on logins outside any pool
+    Given the runner also has logins outside any pool
+    When I open the model picker
+    And I click "Pool: No pool" in the model picker
+    And I click "Opus 5.5" in the model picker
+    Then the model chip says "solo-high · Opus 5.5"
+    And the "model" menu has a row "# [x] No pool"
+    And the "model" menu has a row "--- Login: solo-high (not in a pool)"
+    And the "model" menu has a row "[x] solo-high"
+    And the "model" menu has a row "[ ] solo-low"
+    And the "model" menu has no row "[ ] Auto"
+    And the "model" menu has no row "[x] Auto"
+    When I pick "Login: solo-low" from the "model" menu
+    Then the model chip says "solo-low · Opus 5.5"
+    And the "model" menu has a row "--- Login: solo-low (not in a pool)"
+    When I open the model picker
+    And I click "Provider: Codex" in the model picker
+    And I click "GPT-6.1-Sol" in the model picker
+    Then the model chip says "Codex solo-codex · GPT-6.1-Sol · Low"
+    When I open the model picker
+    And I click "Pool: Personal" in the model picker
+    And I click "Provider: Codex" in the model picker
+    And I click "GPT-6.1-Sol" in the model picker
+    Then the model chip says "Personal · GPT-6.1-Sol · Low"
+
+  # Per-model effort levels on Gemini and OpenCode, and no effort bar on a
+  # model that omits them when sibling models list them (26 Nov): Swift is frozen.
+  @composer.modelpicker @swift-pending
+  Scenario: The model picker shows each Gemini and OpenCode model's effort levels, and hides them when a model has none
+    Given the runner also has a Gemini login and an OpenCode login
+    When I open the model picker
+    And I click "Pool: No pool" in the model picker
+    And I click "Provider: Gemini" in the model picker
+    And I click "Gemini 4 Neon" in the model picker
+    Then the model chip says "Gemini · Gemini 4 Neon · High"
+    And the "model" menu has a row "[x] High"
+    And the "model" menu has a row "[ ] Extra high"
+    When I pick "Low" from the "model" menu
+    Then the model chip says "Gemini · Gemini 4 Neon · Low"
+    When I open the model picker
+    And I click "Gemini 3.8 Flash" in the model picker
+    Then the "model" menu has a row "[x] Low"
+    And the "model" menu has a row "[ ] High"
+    And the "model" menu has no row "[ ] Extra high"
+    And the "model" menu has no row "[x] Extra high"
+    When I open the model picker
+    And I click "Provider: OpenCode" in the model picker
+    And I click "GPT-6 Astra" in the model picker
+    Then the "model" menu has a row "[ ] High"
+    When I open the model picker
+    And I click "Big Pickle" in the model picker
+    Then the "model" menu has no row "[ ] High"
+    And the "model" menu has no row "[x] High"
+
   # The Login line under the effort levels (Mike's pick, 12 Nov): the Swift
   # app is frozen with its "Pinned to … · Unpin" line, so these are GPUI's.
   @composer.modelpicker @swift-pending
@@ -116,6 +183,40 @@ Feature: The chips under the message box
     Then right-clicking Send offers "Schedule…"
     When I right-click Send and choose "Schedule…"
     Then the schedule editor is open on a new schedule that sends "Check the backups tonight"
+
+  # The arrow beside Send and its quick times are the GPUI app's; the Swift
+  # app is frozen.
+  @composer.schedulefromsend @swift-pending
+  Scenario: The arrow beside Send offers quick times to send the message later
+    When I open the Send later menu beside Send
+    Then the Send later menu offers "Send tomorrow at 9 am…" and a time for when tokens reset
+
+  @composer.schedulefromsend @swift-pending
+  Scenario: Send tomorrow opens the schedule editor on Once, at 9 tomorrow morning
+    When I type "Check the backups tomorrow" in the composer
+    Then right-clicking Send offers "Send tomorrow at 9 am… | Schedule…"
+    When I right-click Send and choose "Send tomorrow at 9 am…"
+    Then the schedule editor is open on a new schedule that sends "Check the backups tomorrow"
+    And the schedule is set to send once, tomorrow at 9 am
+
+  # Morning brief is on the Claude pool, whose alex+4 is out of room until
+  # its 5-hour window resets; the others have room or old readings.
+  @composer.schedulefromsend @swift-pending
+  Scenario: Send when tokens reset waits for the pool's first login back, plus a minute
+    When I type "Run the checks after my allowance resets" in the composer
+    And I choose when tokens reset from Send's right-click
+    Then the schedule editor is open on a new schedule that sends "Run the checks after my allowance resets"
+    And the schedule is set to send once, a minute after "claude-4"'s 5-hour window resets
+
+  @composer.schedulefromsend @swift-pending
+  Scenario: A quick time from the new-thread box saves a schedule that starts a new thread
+    When I start a new thread
+    And I type "Review tomorrow's build" in the composer
+    And I right-click Send and choose "Send tomorrow at 9 am…"
+    And I save the schedule in the editor
+    And I click "Scheduled" in the activity bar
+    Then the "Active" section lists "Review tomorrow's build"
+    And the schedule "Review tomorrow's build" sends to "New thread in misc"
 
   @composer.schedulefromsend @remote-threads
   Scenario: Another Mac's thread has no Schedule… on Send, as its schedules are made there

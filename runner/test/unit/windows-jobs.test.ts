@@ -114,15 +114,40 @@ test('a job the helper refuses (a name someone else made first) is never ended, 
   const calls: string[] = [];
   const reg = new ProcessRegistry(tmpDir(), nullLogger);
   reg.jobs = { assign: async () => { throw new Error('a job by that name already exists'); }, end: async (n) => void calls.push(`end ${n}`), forget: async () => {} };
+  reg.killUnjobbed = (pid) => void calls.push(`kill ${pid}`);
   const cli = sleeper();
   try {
-    reg.add(cli.pid!, 'claude', 'th1');
+    // Not a thread's (a job's label): left running, as before.
+    reg.add(cli.pid!, 'claude');
     await tick();
     assert.deepEqual(reg.pids(), [cli.pid]);
     reg.remove(cli.pid!);
     await tick();
     assert.deepEqual(calls, []);
   } finally {
+    cli.kill();
+  }
+});
+
+// Daybreak finding 177: on Windows the RPC places a thread's processes by
+// its CLI's job, so a thread's CLI that couldn't be put in one is stopped
+// rather than left running where its processes can't be placed.
+test("a thread's CLI the helper couldn't put in a job is stopped", async () => {
+  const calls: string[] = [];
+  const reg = new ProcessRegistry(tmpDir(), nullLogger);
+  let asked = 0;
+  reg.jobs = { assign: async () => { asked++; throw new Error('the helper didn\'t answer jobAssign in time'); }, end: async (n) => void calls.push(`end ${n}`), forget: async () => {} };
+  reg.killUnjobbed = (pid) => void calls.push(`kill ${pid}`);
+  const cli = sleeper();
+  try {
+    reg.add(cli.pid!, 'claude', 'th1');
+    await tick();
+    await tick();
+    // Tried twice (the second under a new name), then stopped.
+    assert.deepEqual(calls, [`kill ${cli.pid}`]);
+    assert.equal(asked, 2);
+  } finally {
+    reg.remove(cli.pid!);
     cli.kill();
   }
 });
@@ -416,6 +441,87 @@ test("a draining runner that can't hand on its unended jobs keeps its list, and 
     }
     assert.ok(fs.existsSync(path.join(dir, 'children-1234.json')));
   } finally {
+    cli.kill();
+  }
+});
+
+// Review, 23 Nov 2026: a job's name goes with its last handle, which only
+// the helper held. Once the helper had stopped (a question timed out, the
+// runner crashed), ending the job by name found nothing, and that counted
+// as ended, so the pid fallback was skipped and the CLI, its MCP servers and
+// tools went on running. Now the helper says 'missing', and those pids get
+// the clean-up a CLI without a job gets, which checks each is still the
+// process it was; a job really ended still leaves its pid alone.
+function ownGroupSleeper() {
+  // Its own process group on a Mac, as the runner starts a CLI, so killing
+  // the group reaches only it.
+  return spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'], { stdio: 'ignore', windowsHide: true, detached: process.platform !== 'win32' });
+}
+
+test("a job the helper can't find any more (it restarted) isn't taken as ended: the next start stops the CLI by pid", async () => {
+  const dir = tmpDir();
+  const lost = ownGroupSleeper();
+  const ended = ownGroupSleeper();
+  try {
+    const lostName = newJobName();
+    const endedName = newJobName();
+    const record = (pid: number, job: string) => ({ pid, command: 'node', startedAt: new Date().toISOString(), lstart: processInfo(pid)?.lstart ?? '', job });
+    fs.writeFileSync(path.join(dir, 'children.json'), JSON.stringify([record(lost.pid!, lostName), record(ended.pid!, endedName)]));
+    const reg = new ProcessRegistry(dir, nullLogger);
+    reg.jobs = { assign: async () => '1', end: async (n) => (n === lostName ? 'missing' : 'ended'), forget: async () => {} };
+    await reg.sweepOrphans(PATIENCE_MS);
+    await until(() => !pidExists(lost.pid!));
+    assert.equal(pidExists(lost.pid!), false, 'the CLI whose job had gone is stopped by its pid');
+    assert.equal(pidExists(ended.pid!), true, "a job that ended leaves its pid alone (anyone's by now, on Windows)");
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'children.json'), 'utf8')), [], 'nothing kept to end again: the name will never come back');
+  } finally {
+    lost.kill();
+    ended.kill();
+  }
+});
+
+test("at shutdown a CLI whose job can't be found any more is stopped by its pid, and nothing is kept for the next start", async () => {
+  const dir = tmpDir();
+  const reg = new ProcessRegistry(dir, nullLogger);
+  reg.jobs = {
+    assign: async (pid) => {
+      const l = processInfo(pid)?.lstart ?? '';
+      return /^\d+$/.test(l) ? l : '1';
+    },
+    end: async () => 'missing',
+    forget: async () => {},
+  };
+  const cli = ownGroupSleeper();
+  try {
+    reg.add(cli.pid!, 'node', 'th1');
+    await until(() => !(reg as unknown as { assigning: Set<unknown> }).assigning.size);
+    await reg.killAll(PATIENCE_MS);
+    await until(() => !pidExists(cli.pid!));
+    assert.equal(pidExists(cli.pid!), false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'children.json'), 'utf8')), []);
+  } finally {
+    cli.kill();
+  }
+});
+
+test("a thread's CLI whose first try at a job fails gets one on the second, and isn't stopped", async () => {
+  const calls: string[] = [];
+  const reg = new ProcessRegistry(tmpDir(), nullLogger);
+  let asked = 0;
+  const cli = sleeper();
+  const names: string[] = [];
+  reg.jobs = { assign: async (_pid, n) => { names.push(n); if (++asked === 1) throw new Error('the helper was stopped'); return '0'; }, end: async (n) => void calls.push(`end ${n}`), forget: async () => void calls.push('forget') };
+  reg.killUnjobbed = (pid) => void calls.push(`kill ${pid}`);
+  try {
+    reg.add(cli.pid!, 'claude', 'th1');
+    await tick();
+    await tick();
+    assert.equal(asked, 2);
+    assert.ok(!calls.some((c) => c.startsWith('kill')), 'not stopped');
+    // The first try may have taken the CLI before it failed: its job is still the thread's.
+    assert.equal(reg.threadOfJob(names[0]!), 'th1');
+  } finally {
+    reg.remove(cli.pid!);
     cli.kill();
   }
 });

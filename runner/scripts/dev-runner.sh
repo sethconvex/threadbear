@@ -22,10 +22,10 @@
 #
 # It writes <home>/tb, a tb that always talks to this runner (an exported
 # THREADBEAR_HOME doesn't last past one command in an agent's shell), and
-# prints the app/Tools/dev-app.sh command for a debug app against it. On a
+# prints the desktop/scripts/dev-app.sh command for a debug app against it. On a
 # new data dir, threads default to the folder <home>/work (under $TMPDIR
 # when <home> isn't), the first Claude login that works (src/test-login.ts:
-# not plan-ended, hidden or noted, else claude-main; TB_E2E_ACCOUNT picks
+# not plan-ended, hidden, noted or lately refused, else claude-main; TB_E2E_ACCOUNT picks
 # another) and model claude-haiku-5-5, and Codex threads to gpt-6-luna at low effort
 # (runner.json's defaults; keepAccount keeps new threads on that login rather
 # than the one with the most room), not your real folders or the
@@ -35,7 +35,8 @@
 # next to its Node. Like launchd, it starts the runner again when it
 # exits 0 (runner.restart, tb restart), and stops when it exits with an
 # error. Ctrl-C, or `kill <pid>` with the pid it prints, stops it and the
-# CLIs it started.
+# CLIs it started. Wait for "The dev runner stopped." before starting it
+# again: kill sends the request and returns before shutdown finishes.
 set -euo pipefail
 
 # THREADBARE_* was the old name for these variables: each stands in for its new name.
@@ -187,8 +188,9 @@ echo "  pid:  $$"
 echo "For tb:      $(printf '%q' "$TB") status"
 echo "A thread:    $(printf '%q' "$TB") new \"say hi\" --model claude-haiku-5-5 --wait$IN_WORK"
 echo "On Codex:    $(printf '%q' "$TB") new \"say hi\" --account codex-main --model gpt-6-luna --effort low --wait"
-echo "For the app: $(printf '%q' "$(cd "$RUNNER_DIR/.." && pwd)/app/Tools/dev-app.sh") start --home $(printf '%q' "$DATA_HOME")"
+echo "For the app: $(printf '%q' "$(cd "$RUNNER_DIR/.." && pwd)/desktop/scripts/dev-app.sh") start --home $(printf '%q' "$DATA_HOME")"
 echo "Stop it:     kill $$   (never pkill: the real runner runs src/main.ts too)"
+echo 'Wait for:    The dev runner stopped. (shutdown can take a moment)'
 echo
 
 cd "$RUNNER_DIR"
@@ -205,6 +207,7 @@ forget_home() {
 }
 stop() {
   trap - INT TERM HUP
+  echo "Stopping the dev runner; waiting for its child to finish cleanup..."
   if [ -n "$CHILD" ]; then
     kill -TERM "$CHILD" 2>/dev/null || true
     wait "$CHILD" 2>/dev/null || true
@@ -216,16 +219,22 @@ stop() {
 trap stop INT TERM HUP
 
 # Inside a thread these name the live runner and that thread; the dev
-# runner sets its own for the CLIs it starts.
+# runner sets its own for the CLIs it starts. THREADBEAR_THREAD_KEY and
+# THREADBEAR_THREAD_ID stay: they're how the dev runner knows the thread
+# that started it, the only one whose tb it takes as its owner (src/peer.ts,
+# ownThreadMarks), and it takes them out of its own environment once read.
 while :; do
-  env -u THREADBEAR_DATA_DIR -u THREADBEAR_URL -u THREADBEAR_THREAD_ID -u THREADBEAR_RUNNER_VERSION -u THREADBEAR_RUNNER_HOME \
-    THREADBEAR_HOME="$DATA_HOME" THREADBEAR_PORT="$PORT" THREADBEAR_LOG="$LOG" THREADBEAR_LOG_STDERR=1 THREADBEAR_CLI_UPDATES=off THREADBEAR_TOKEN_TALLY=off \
+  env -u THREADBEAR_DATA_DIR -u THREADBEAR_URL -u THREADBEAR_RUNNER_VERSION -u THREADBEAR_RUNNER_HOME -u THREADBARE_RUNNER_HOME \
+    THREADBEAR_HOME="$DATA_HOME" THREADBEAR_PORT="$PORT" THREADBEAR_LOG="$LOG" THREADBEAR_LOG_STDERR=1 THREADBEAR_CLI_UPDATES=off THREADBEAR_DEV_RUNNER=1 THREADBEAR_TOKEN_TALLY=off \
     "$NODE" src/main.ts &
   CHILD=$!
   CODE=0
   wait "$CHILD" || CODE=$?
   CHILD=""
   if [ "$CODE" != 0 ]; then
+    # 70: an uncaught error (src/error-exits.ts). An installed runner
+    # restarts for one; a dev runner stops so it's seen.
+    if [ "$CODE" = 70 ]; then echo "The dev runner stopped after an uncaught error (the log above has it)." >&2; fi
     echo "The dev runner exited with $CODE; not starting it again." >&2
     # Kept, since its log says why.
     echo "Its data (threads, runner.log) is in $DATA_HOME; rm -rf it when you're done." >&2

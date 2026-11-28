@@ -116,15 +116,44 @@ Feature: Files opened in the side pane
     Then the pane is showing the file "screens/hero-walkthrough.mp4"
     And the pane shows a video 1600 by 1058
 
+  # A sound file plays in the same player, its controls a bar across the
+  # middle of the pane (Mike, 24 Nov: "You should be able to play these
+  # inside of Threadbear"). On Windows and Linux it opens in its own app.
+  @file.video @swift-pending @windows-pending @linux-pending
+  Scenario: A sound file plays in the pane
+    When I open the thread "Rebuild the three landing pages"
+    And I open "recordings/standup-note.wav" in the thread's folder in the pane
+    Then the pane is showing the file "recordings/standup-note.wav"
+    And the pane shows a sound player
+    When I press play on the sound in the pane
+    Then the sound in the pane is playing
+
   # A panel in a window of its own can't place the player yet, so the video
   # stops and goes with the pane, and says it shows in the main window
   # (Codex's review, 12 Nov: it stayed up, unplaced, for good).
+  @file.host @swift-pending
+  Scenario: Files and folders open as normal panels beside Highlights and follow their thread unless moved
+    When I open the thread "Rebuild the three landing pages"
+    And I click the highlight "copy-review.md"
+    Then the file "docs/copy-review.md" is open as a normal panel beside Highlights
+    When I open "src/hero.ts" in the thread's folder in the pane
+    Then both "docs/copy-review.md" and "src/hero.ts" are open as normal panels
+    When I open "docs" in the thread's folder in the pane
+    Then the folder "docs" is open as a normal panel beside Highlights
+    When I open the thread "Draft the release notes for 0.4"
+    Then no file or folder panel is open
+    When I open the thread "Rebuild the three landing pages"
+    Then both "docs/copy-review.md" and "src/hero.ts" are open as normal panels
+    When I move the file panel "src/hero.ts" to the bottom of the window
+    And I open the thread "Draft the release notes for 0.4"
+    Then the file panel "src/hero.ts" stays open across threads
+
   @file.video @swift-pending @windows-pending @linux-pending
   Scenario: A video stops when its pane goes into a window of its own
     When I open the thread "Rebuild the three landing pages"
     And I open "screens/hero-walkthrough.mp4" in the thread's folder in the pane
     Then the pane shows a video 1600 by 1058
-    When I put Highlights in a window of its own
+    When I put the open file panel in a window of its own
     Then no video or PDF view is up
 
   # Quick Look draws a PDF in the Swift app; PDFKit's view does in the GPUI
@@ -184,3 +213,17 @@ Feature: Files opened in the side pane
     And I open "mockups/drawn.html" in the thread's folder in the pane
     And I press Run them over the page in the pane
     Then the local page in the pane is titled "named 200, unnamed 404, dotfile 404, away blocked, frame guarded yes, webrtc none"
+
+  @file.publish @web-runtime @swift-pending
+  Scenario: Auto-upload an HTML preview, change visibility, open on web, and remove it
+    Given the web runtime is installed
+    And the owner runner can publish HTML
+    When I open the thread "Rebuild the three landing pages"
+    And I open "mockups/drawn.html" in the thread's folder in the pane
+    Then the preview has a private link
+    When I choose to public the preview
+    Then the preview has a public link
+    When I choose to private the preview
+    Then the preview has a private link
+    When I choose to unpublish the preview
+    Then the preview has no web link

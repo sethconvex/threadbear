@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { PersistedEvent } from '../../src/protocol.ts';
 import { AGENT_MESSAGE_PREFIX } from '../../src/protocol.ts';
-import { handsOverAStep, offersToTakeItBack, PLAIN_CARD_NUDGE, plainCardNudge, wantsPlainCard, TRY_IT_FIRST, tryFirstNudge, archiveFromTool, snoozeFromTool, bylineFromTool, endedThisTurn, CODEX_END_TURN_DESCRIPTION, CODEX_ONE_REPLY_DESCRIPTION, END_TURN_DESCRIPTION, END_TURN_FULL_NAME, endTurnDescription, needsFromText, needsFromTool, ONE_REPLY_DESCRIPTION, replyAsks, replyAsksNudge, replyWithoutRepeat, splitReplySection, summaryFromTool, summaryMarkdown, turnReply, unansweredItems } from '../../src/needs.ts';
+import { handsOverAStep, offersToTakeItBack, PLAIN_CARD_NUDGE, plainCardNudge, plainCardNudged, wantsPlainCard, TRY_IT_FIRST, tryFirstNudge, archiveFromTool, snoozeFromTool, bylineFromTool, endedThisTurn, CODEX_END_TURN_DESCRIPTION, CODEX_ONE_REPLY_DESCRIPTION, END_TURN_DESCRIPTION, END_TURN_FULL_NAME, endTurnDescription, needsFromText, needsFromTool, ONE_REPLY_DESCRIPTION, replyAsks, replyAsksNudge, replyWithoutRepeat, splitReplySection, projectStepNudge, summaryFromTool, summaryMarkdown, turnReply, unansweredItems } from '../../src/needs.ts';
 import { END_TURN_TOOL } from '../../src/needs.ts';
 import { SERVER_NAME } from '../../src/threadbear-mcp.ts';
 import { ClaudeNormalizer, fileContext } from '../../src/adapters/claude/normalize.ts';
@@ -14,6 +14,11 @@ test('end_turn input: nothing, you with asks, and junk falls back', () => {
     { needs: 'you', asks: [{ action: 'Paste the key', where: 'Settings › Models', reply: 'done' }, { action: 'Pick a budget' }] },
   );
   assert.deepEqual(needsFromTool({ needs: 'you' }), { needs: 'you' });
+  // askWhen "jobsEnd": the asks wait for the thread's own shell jobs.
+  assert.deepEqual(needsFromTool({ needs: 'you', askWhen: 'jobsEnd' }), { needs: 'you', afterJobs: true });
+  assert.deepEqual(needsFromTool({ asks: [{ question: 'Ship it?' }], askWhen: 'jobsEnd' }), { needs: 'you', asks: [{ action: 'Ship it?' }], afterJobs: true });
+  assert.deepEqual(needsFromTool({ needs: 'you', askWhen: 'now' }), { needs: 'you' });
+  assert.deepEqual(needsFromTool({ needs: 'nothing', askWhen: 'jobsEnd' }), { needs: 'nothing' });
   assert.equal(needsFromTool({ needs: 'maybe' }), undefined);
   // archive only counts with needs "nothing": a thread that asks for something stays in the inbox.
   assert.equal(archiveFromTool({ needs: 'nothing', archive: true }), true);
@@ -41,7 +46,39 @@ test('end_turn input: next steps go with needs nothing only', () => {
   assert.equal(needsFromTool({ needs: 'nothing', next: ['x'.repeat(500)] })!.next![0].length, 120);
   assert.deepEqual(needsFromTool({ needs: 'nothing', next: 'not a list' }), { needs: 'nothing' });
   // A card of asks has its own buttons.
-  assert.deepEqual(needsFromTool({ needs: 'you', asks: [{ action: 'Pick one' }], next: ['Later'] }), { needs: 'you', asks: [{ action: 'Pick one' }] });
+  assert.deepEqual(needsFromTool({ needs: 'you', asks: [{ action: 'Pick one' }], next: ['Later'], nextPick: 'one', nextSuggested: 0 }), { needs: 'you', asks: [{ action: 'Pick one' }] });
+  // Pick-one mode and recommendation: only with 2+ items, remapped through dedup.
+  assert.deepEqual(needsFromTool({ needs: 'nothing', next: ['Option A', 'Option B'], nextPick: 'one', nextSuggested: 1 }), {
+    needs: 'nothing',
+    next: ['Option A', 'Option B'],
+    nextPick: 'one',
+    nextSuggested: 1,
+  });
+  // Deduping an earlier duplicate remaps nextSuggested to the kept item's new index.
+  assert.deepEqual(needsFromTool({ needs: 'nothing', next: ['First', '', 'First', 'Second'], nextPick: 'one', nextSuggested: 3 }), {
+    needs: 'nothing',
+    next: ['First', 'Second'],
+    nextPick: 'one',
+    nextSuggested: 1,
+  });
+  // Single item drops nextPick and nextSuggested; "any" omits them; out-of-range drops nextSuggested.
+  assert.deepEqual(needsFromTool({ needs: 'nothing', next: ['Only one'], nextPick: 'one', nextSuggested: 0 }), {
+    needs: 'nothing',
+    next: ['Only one'],
+  });
+  assert.deepEqual(needsFromTool({ needs: 'nothing', next: ['A', 'B'], nextPick: 'any', nextSuggested: 0 }), {
+    needs: 'nothing',
+    next: ['A', 'B'],
+  });
+  assert.deepEqual(needsFromTool({ needs: 'nothing', next: ['A', 'B'], nextPick: 'one', nextSuggested: 5 }), {
+    needs: 'nothing',
+    next: ['A', 'B'],
+    nextPick: 'one',
+  });
+  assert.deepEqual(needsFromTool({ needs: 'nothing', next: ['A', 'B'], nextSuggested: 0 }), {
+    needs: 'nothing',
+    next: ['A', 'B'],
+  });
 });
 
 test('end_turn input: needs left out comes from the asks', () => {
@@ -428,6 +465,86 @@ test('one reply: a closing section comes off the reply, bold, # or a bare line',
   assert.equal(none.reply, 'The script says nothing needed from you is wrong, so I fixed it.');
 });
 
+// Thread 649fc651 (21 Nov 2026): asked "Anything you need from me here?", the
+// agent's reply opened "Nothing needed from you." and went on for two
+// paragraphs. Everything from that line down came off as the closing
+// section, which was the whole reply, and Mike got a blank answer.
+test('one reply: a "Nothing needed from you" line comes off only as a closing section the card shows all of', () => {
+  const nothing = { needs: 'nothing' as const };
+  const whole = (reply: string, needs: object = nothing, why = reply) => assert.deepEqual(splitReplySection(reply), { reply, needs }, why);
+  // The answer opens with it and says more on the same line and after it.
+  whole('Nothing needed from you. The sprinklers are on Auto, and the next run is Monday at 6:00.\n\nThe only thing outstanding is the re-test. This thread is asleep until then.');
+  // More on the line that the card doesn't show: the line stays.
+  whole('Sent the form.\n\nNothing needed from you right now. This picks up again by itself on 23 Nov.');
+  whole("Drafted the post.\n\nNothing needed from you right now apart from posting that in Slack when you're ready.");
+  for (const line of ['Nothing needed from you right now.', '**Nothing needed from you.**', 'Nothing else is needed from you for now']) {
+    // The bare line closing a reply comes off, as before.
+    assert.deepEqual(splitReplySection(`Fixed and committed.\n\n${line}\n`), { reply: 'Fixed and committed.', needs: nothing }, line);
+    // Words after it aren't on the card, so it isn't a closing section.
+    whole(`${line}\n\nThe deploy is still going.\nIt takes about ten minutes.`, nothing, line);
+    whole(`Fixed.\n\n${line}\n\nThe deploy is still going.`, nothing, line);
+    // A reply that is only the line stays as written: the done card has no words of its own.
+    whole(line, nothing, line);
+  }
+  whole('**What I need from you:** nothing right now.');
+  // A plain list of follow-ups straight under it goes to the card with it.
+  const next = { needs: 'nothing' as const, next: ['Check it on production tomorrow'] };
+  const item = '- Check it on production tomorrow.';
+  assert.deepEqual(splitReplySection('Fixed.\n\n**Nothing needed from you right now.**\n\n- Check it on production tomorrow\n'), { reply: 'Fixed.', needs: next });
+  assert.deepEqual(splitReplySection('Fixed.\n\nNothing needed from you.\n1. Check one\n2. Check `two`!\n3. See   v1.2'), { reply: 'Fixed.', needs: { needs: 'nothing', next: ['Check one', 'Check `two`!', 'See v1.2'] } });
+  // Words after the list aren't on the card.
+  whole(`Fixed.\n\nNothing needed from you right now.\n${item}\n\nThe deploy is still going.`, next);
+  // Nor is a lead-in, on the line or under it, short or not: it may be news (from Codex's and Gemini's reviews).
+  for (const section of [
+    `Nothing needed from you right now. One follow-up is worth doing:\n\n${item}`,
+    `Nothing needed from you right now.\n\nWorth doing next:\n${item}`,
+    `Nothing needed from you.\nOnly after the backup finishes:\n${item}`,
+    `Nothing needed from you.\nThe database is still offline.\n${item}`,
+    `Nothing needed from you. The database is still offline; my next step is:\n${item}`,
+    `Nothing needed from you right now apart from posting these when you're ready:\n${item}`,
+    `Nothing needed from you right now. The deploy finished at 3pm.\n\nWorth doing next:\n${item}`,
+    `Nothing needed from you right now.\n\nThe sprinklers are on Auto, and the next run is Monday at 6:00. This thread is asleep until then.\n\n${item}`,
+  ]) whole(`Fixed.\n\n${section}`, next, section);
+  // A follow-up that says more than its row on the card: a why, a line under it, a link, a command.
+  whole(`Fixed.\n\nNothing needed from you right now.\n${item} It needs a real login.`, next);
+  whole(`Fixed.\n\nNothing needed from you right now.\n${item}\n  It needs a real login.`, next);
+  whole('Fixed.\n\nNothing needed from you right now.\n- Check it on [production](https://example.com/admin) tomorrow', { needs: 'nothing', next: ['Check it on production tomorrow'] });
+  whole(`Fixed.\n\nNothing needed from you right now.\n${item}\n  \`\`\`bash\n  curl -fsS https://example.com/health\n  \`\`\``, next);
+  // ...with or without a full stop on the item (from Gemini's second review): lines under it are read into its row.
+  const bare = '- Check it on production tomorrow';
+  whole(`Fixed.\n\nNothing needed from you right now.\n${bare}\n  It needs a real login`, { needs: 'nothing', next: ['Check it on production tomorrow It needs a real login'] });
+  whole(`Fixed.\n\nNothing needed from you right now.\n${bare}\n  \`\`\`bash\n  curl -fsS https://example.com/health\n  \`\`\``, { needs: 'nothing', next: ['Check it on production tomorrow ```bash curl -fsS https://example.com/health ```'] });
+  whole('Fixed.\n\nNothing needed from you right now.\n  - Check one\n  - Check two\n  - Check three\n  - Check four', { needs: 'nothing', next: ['Check one - Check two - Check three - Check four'] });
+  whole(`Fixed.\n\nNothing needed from you right now.\n${bare}\n  - on the admin page`, { needs: 'nothing', next: ['Check it on production tomorrow - on the admin page'] });
+  // The row takes ** out, bold or not.
+  whole('Fixed.\n\nNothing needed from you right now.\n- Run the tests on src/**/*.ts and test/**/*.ts', { needs: 'nothing', next: ['Run the tests on src//*.ts and test//*.ts'] });
+  whole('Fixed.\n\nNothing needed from you right now.\n- **Check it** on production tomorrow', next);
+  // ...and the item's full stop, which may not be a sentence's (from Codex's reviews).
+  whole(`Fixed.\n\nNothing needed from you right now.\n${item}`, next);
+  whole('Fixed.\n\nNothing needed from you.\n- Run touch release.', { needs: 'nothing', next: ['Run touch release'] });
+  whole('Fixed.\n\nNothing needed from you.\n- Run cd ..', { needs: 'nothing', next: ['Run cd .'] });
+  whole('Fixed.\n\nNothing needed from you.\n- Run cp backup .', { needs: 'nothing', next: ['Run cp backup'] });
+  // An indented list reads as one item (as it always has), so its other items aren't rows.
+  whole('Fixed.\n\nNothing needed from you right now.\n  - Check one.\n  - Check two.\n  - Check three.\n  - Check four.', { needs: 'nothing', next: ['Check one'] });
+  // One the card cut for length.
+  const long = 'Before restarting the service, inspect the release notes and compare all environment settings against the current production deployment and never reset the production database';
+  const cut = splitReplySection(`Updated.\n\nNothing needed from you.\n- ${long}`);
+  assert.ok(cut.reply.endsWith(long) && cut.needs?.next?.[0] && cut.needs.next[0].length < long.length);
+  // A list after an opening line is the answer, not a closing section.
+  whole("Nothing else is needed from you, so it's fine to archive.\n\nWhen the video goes public, I'll:\n\n1. Publish the article. It has the title.\n2. Draft the post.\n\nI also tidied up.", {
+    needs: 'nothing',
+    next: ['Publish the article', 'Draft the post'],
+  });
+  // More follow-ups than the card holds, or the same one twice: the list stays.
+  whole('Fixed.\n\nNothing needed from you right now.\n- Check one\n- Check two\n- Check three\n- Check four', { needs: 'nothing', next: ['Check one', 'Check two', 'Check three'] });
+  whole('Fixed.\n\nNothing needed from you right now.\n- Check one\n- Check one', { needs: 'nothing', next: ['Check one'] });
+  // Quoted as output, in an indented code block (from Gemini's review).
+  whole('Here is the exact output:\n\n    Nothing needed from you right now.');
+  // Line endings and blank lines around a reply that is only the section.
+  whole('\r\n\r\nNothing needed from you right now.\r\n');
+  assert.deepEqual(splitReplySection('Fixed.\r\n\r\nNothing needed from you right now.\r\n'), { reply: 'Fixed.', needs: nothing });
+});
+
 // Thread 7ac017b7 (3 Nov 2026): six of eight replies under a card went on to
 // write the card out again, and that looked like not using the card at all.
 test('one reply: a section repeating the card comes off the reply, and one saying more stays', () => {
@@ -677,4 +794,85 @@ test('unansweredItems: cards Mike saw, less what he answered by card, words or a
   assert.deepEqual(unansweredItems(events), ['Email Peter the link', 'Send it to the list now?']);
   // A card answer names the ask; what the new card already carries isn't listed again.
   assert.deepEqual(unansweredItems([...events, said('x', { answers: [{ action: 'Send it to the list now?', answer: 'Wait' }] })], ['Email Peter the link']), []);
+});
+
+test('unansweredItems: items an earlier project-step note listed before a Done turn are dropped unless raised again', () => {
+  let seq = 0;
+  const ev = (body: Record<string, unknown>) => ({ seq: ++seq, ts: '', threadId: 't', turnId: 'x', ...body }) as unknown as PersistedEvent;
+  const started = () => ev({ type: 'turn.started' });
+  const asks = (list: { action: string }[]) => ev({ type: 'turn.completed', outcome: 'completed', durationMs: 1, needs: 'you', asks: list });
+  const done = (next: string[] = []) => ev({ type: 'turn.completed', outcome: 'completed', durationMs: 1, needs: 'nothing', next });
+  const note = (open: string[], prefix = '') => ev({ type: 'tool.result', itemId: `n${seq}`, ok: false, text: `${prefix}${projectStepNudge([{ title: 'Home', state: 'Plugs' }], open)}`, truncated: false, images: [] });
+
+  // Turn 1 asks a question; Mike replies in other words ("Microwave").
+  const base = [
+    started(),
+    asks([{ action: 'What should the new plug be called?' }, { action: 'Check "Plug" wiring' }]),
+    ev({ type: 'user.message', text: 'Microwave', images: [] }),
+  ];
+
+  // Turn 2 gets the note, heeds it by asking instead of saying Done: still open.
+  const heeded = [...base, started(), note(['What should the new plug be called?']), asks([{ action: 'Pick a room' }])];
+  assert.deepEqual(unansweredItems(heeded), ['What should the new plug be called?', 'Check "Plug" wiring', 'Pick a room']);
+
+  // Turn 2 gets the note, heeds it by snoozing instead of plain Done: still open.
+  const snoozed = [
+    ...base,
+    started(),
+    note(['What should the new plug be called?']),
+    ev({ type: 'tool.call', itemId: 's1', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', snooze: '2h' } }),
+    ev({ type: 'tool.result', itemId: 's1', ok: true, text: 'Noted.', truncated: false, images: [] }),
+    done(),
+  ];
+  assert.deepEqual(unansweredItems(snoozed), ['What should the new plug be called?', 'Check "Plug" wiring']);
+
+  const acceptDone = (input: Record<string, unknown> = { needs: 'nothing' }) => {
+    const id = `d${seq}`;
+    return [
+      ev({ type: 'tool.call', itemId: id, name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input }),
+      ev({ type: 'tool.result', itemId: id, ok: true, text: 'Noted.', truncated: false, images: [] }),
+    ];
+  };
+
+  // Turn 2 gets the note, then archives: left alone like a snooze, so still open.
+  const archived = [...base, started(), note(['What should the new plug be called?']), ...acceptDone({ needs: 'nothing', archive: true }), done()];
+  assert.deepEqual(unansweredItems(archived), ['What should the new plug be called?', 'Check "Plug" wiring']);
+
+  // Turn 2 gets the note and stops without an accepted second Done call: still open.
+  const refusedOnly = [...base, started(), note(['What should the new plug be called?']), done()];
+  assert.deepEqual(unansweredItems(refusedOnly), ['What should the new plug be called?', 'Check "Plug" wiring']);
+
+  // Turn 2 gets the note (including Antigravity's error prefix) and still says Done: dropped,
+  // while items not listed in that note stay open.
+  const settled = [...base, started(), note(['What should the new plug be called?'], 'Encountered error in step execution: '), ...acceptDone(), done()];
+  assert.deepEqual(unansweredItems(settled), ['Check "Plug" wiring']);
+
+  // If the same item is asked again in a later turn, it is open again.
+  const raisedAgain = [...settled, started(), asks([{ action: 'What should the new plug be called?' }])];
+  assert.deepEqual(unansweredItems(raisedAgain), ['Check "Plug" wiring', 'What should the new plug be called?']);
+
+  // A project state mentioning an item in quotes doesn't count as listing it in the earlier-items clause.
+  const inStateOnly = [
+    ...base,
+    started(),
+    ev({ type: 'tool.result', itemId: 'p1', ok: false, text: projectStepNudge([{ title: 'Home', state: 'Decide "What should the new plug be called?"' }], []), truncated: false, images: [] }),
+    ...acceptDone(),
+    done(),
+  ];
+  assert.deepEqual(unansweredItems(inStateOnly), ['What should the new plug be called?', 'Check "Plug" wiring']);
+
+  // A rewound Done turn doesn't settle items.
+  const rewoundEvents = [...settled];
+  const fromSeq = base.at(-1)!.seq + 1;
+  const toSeq = rewoundEvents.at(-1)!.seq;
+  rewoundEvents.push(ev({ type: 'thread.rewound', fromSeq, toSeq, files: {} }));
+  assert.deepEqual(unansweredItems(rewoundEvents), ['What should the new plug be called?', 'Check "Plug" wiring']);
+});
+
+test('plainCardNudged recognizes Antigravity-prefixed tool errors too', () => {
+  const events = [
+    { seq: 1, ts: '2026-11-26T00:00:00.000Z', threadId: 't', type: 'turn.started' as const, turnId: 'turn-1' },
+    { seq: 2, ts: '2026-11-26T00:00:01.000Z', threadId: 't', type: 'tool.result' as const, itemId: 'c1', ok: false, text: `Encountered error in step execution: ${plainCardNudge()}`, truncated: false, images: [] },
+  ];
+  assert.equal(plainCardNudged(events), true);
 });

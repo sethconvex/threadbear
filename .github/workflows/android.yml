@@ -23,10 +23,11 @@
 # Costs nothing: standard ubuntu runners, free for a public repo; a newer
 # push replaces a check still waiting.
 #
-# tb land holds a landing that changes what this checks while its last run
-# on main failed (runner/src/land-gate.ts, docs/thread-worktrees.md "Red on
-# GitHub"), and main's runs aren't cancelled by newer pushes, so each one
-# finishes and says something (only a pull request's are). From 16 to 19
+# When its last run on main failed (or a job ran into its timeout), tb
+# red-watch starts a thread to fix it and tb land says so (runner/src/
+# red-watch.ts, docs/thread-worktrees.md "Red on GitHub"), and main's runs
+# aren't cancelled by newer pushes, so each one finishes and says something
+# (only a pull request's are). From 16 to 19
 # Nov this workflow was red on Windows while landings went on top, and
 # with every workflow having to pass on one commit for the daily release,
 # none went out (runner/src/upstream.ts).
@@ -40,6 +41,7 @@ on:
   pull_request:
     paths:
       - 'android-native/**'
+      - 'shared/cases/**'
       - '.github/workflows/android.yml'
   # Run on a release/* tag to build (or finish) that release's APK.
   workflow_dispatch:
@@ -76,7 +78,7 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;37.0.0" >/dev/null
       - name: Kit tests, a debug build and the F-Droid build
-        run: cd android-native && ./gradlew --no-daemon :kit:test :app:assembleGithubDebug :app:assembleFdroidRelease
+        run: android-native/gradle-ci.sh :kit:test :app:assembleGithubDebug :app:assembleFdroidRelease
       # F-Droid takes only free software: no Firebase, Play services or ML Kit
       # class may get into the fdroid APK (docs/android-native.md, "Flavours").
       - name: No Google code in the F-Droid build
@@ -159,7 +161,7 @@ jobs:
           cd android-native
           # No key here: with none, the release build comes out unsigned (build.gradle.kts).
           # The github flavour: Firebase push and the update check (docs/android-native.md, "Flavours").
-          ./gradlew --no-daemon :kit:test :app:assembleGithubRelease
+          ./gradle-ci.sh :kit:test :app:assembleGithubRelease
           mkdir -p "$RUNNER_TEMP/unsigned"
           cp app/build/outputs/apk/github/release/app-github-release-unsigned.apk "$RUNNER_TEMP/unsigned/threadbear-android-unsigned.apk"
           echo "sha256=$(sha256sum "$RUNNER_TEMP/unsigned/threadbear-android-unsigned.apk" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"

@@ -40,7 +40,9 @@ folder browser.
   (`src/menu/mac_look.rs`), patched in
   from `Cargo.toml`. Why, and how to bump it: `docs/gpui-port.md`.
 - **`vendor/gpui-base/` and `vendor/gpui-pre/`**, the kit's base and GPUI
-  itself with input, text, test-support and file-drop fixes. The patches in
+  itself with input, text, test-support and file-drop fixes, and
+  **`vendor/gpui-pre-macos/` and `vendor/gpui-pre-windows/`**, its Mac and
+  Windows platforms with keyboard and pointer-leave fixes. The patches in
   `Cargo.toml` select them; their changes are listed there and in
   `docs/gpui-port.md`.
 - **`gpui/`, the app.** GPUI has no tokio, so the connection runs on its own
@@ -69,12 +71,12 @@ On a flaky connection, crates.io downloads need
 `CARGO_HTTP_MULTIPLEXING=false CARGO_NET_RETRY=10`.
 
 ```bash
-npm ci --prefix ../app/Tools/mock-runner   # for the tests and the mock
+npm ci --prefix ../mock-runner   # for the tests and the mock
 cargo run -p threadbear-gpui
 ```
 
 To run it against the mock runner instead of your real one, start
-`node ../app/Tools/mock-runner/server.mjs --data-dir /tmp/tb-mock` and run
+`node ../mock-runner/server.mjs --data-dir /tmp/tb-mock` and run
 the app with `THREADBEAR_HOME=/tmp/tb-mock`.
 
 ## Installing it on a Mac
@@ -93,7 +95,7 @@ the same runner.
 The installed app then follows main as the Swift app does
 (`gpui/src/app_update.rs`, built on a check host), so after landing a change an
 agent calls `wait_for_app_restart` and hears when it's back on the new build
-(docs/protocol.md, "App restarts"), then checks it with `tb export` of the
+(docs/protocol/updates.md, "App restarts"), then checks it with `tb export` of the
 thread and the scripted app (below) rather than asking Mike.
 
 ## Hangs and crashes
@@ -133,6 +135,74 @@ scripts/remote.sh cloud -- bash -c 'cd desktop && cargo test -p threadbear-gpui 
 threadbear-client` on its check host whenever something under `desktop/`
 changed, and the full check adds `cargo check --workspace --all-targets`.
 
+### Formatting
+
+The Rust is formatted by `cargo fmt` (`rustfmt.toml`: the defaults with the
+crates' edition), with the toolchain `../rust-toolchain.toml` pins, which
+rustup fetches by itself. `../check.sh` (so `tb land`, `--quick` included)
+and the Desktop workflow fail a change it would reformat. Before committing
+Rust:
+
+```bash
+cd desktop && cargo fmt --all
+```
+
+It's light, so it runs on the M5 too (`taskpolicy -b` in front). The
+generated CEF loader (`web/src/mac/loader.rs`) and `vendor/` are left as
+they are. Everything was formatted at once in one commit, listed in
+`../.git-blame-ignore-revs` (`git config blame.ignoreRevsFile
+.git-blame-ignore-revs` makes blame look past it). A branch from before it
+lands across it by itself; `../scripts/replay-over-format.sh` does the same
+by hand.
+
+### Lints
+
+Clippy runs with the lints in `Cargo.toml`'s `[workspace.lints.clippy]`
+(each says why it's there) and the settings in `clippy.toml`, and
+`../check.sh` (`--quick` included, when `desktop/` changed) and the Desktop
+workflow (Mac and Linux) fail on any warning. To see what it says, on a
+check host:
+
+```bash
+scripts/remote.sh tinker-desk --build -- bash -c 'cd desktop && cargo clippy --workspace --all-targets -- -D warnings'
+```
+
+- An exception is `#[expect(clippy::<lint>, reason = "...")]` on the
+  smallest item that needs it, not `allow`: an expect that's no longer
+  needed fails, so a fixed site comes off the list. A bare `allow` without
+  a reason fails too. `allow` (with a reason) is for code where the lint
+  only fires on some platforms or features.
+- `unwrap()` and `expect()` warn outside tests: handle the error, or mark
+  the line with why it can't fail. A lock's poisoning is taken with
+  `.unwrap_or_else(|e| e.into_inner())`.
+- Every `unsafe` block has a `// SAFETY:` comment right above it saying why
+  it holds; a public function that dereferences a raw pointer it's handed is
+  an `unsafe fn` with a `# Safety` section.
+- The baselines (functions over 200 lines, more than 7 arguments, and a few
+  `expect`s) are marked "baselined ... 20 Nov 2026": take the mark off when
+  the code is split up.
+- The automation feature's code isn't in the gate (its builds differ by
+  feature), and nor is Windows'.
+
+### Loops between modules
+
+The Rust structure workflow (`.github/workflows/structure.yml`) fails when
+modules start using each other in a circle, or types and functions in
+different modules start knowing each other in one: none of them can then be
+read or changed alone. [deslop-please](https://github.com/deterministic-machines/deslop-please)
+finds them; `scripts/structure-allow.txt` lists the ones there already, and
+`scripts/structure.mjs` says what passes and why. It isn't in `../check.sh`,
+as indexing the workspace takes a few minutes. To run it on a check host:
+
+```bash
+scripts/remote.sh tinker-desk --build -- bash -c 'cd desktop && rustup component add rust-analyzer && node scripts/structure.mjs'
+```
+
+A new loop usually goes by moving what both sides share into a module of its
+own (`gpui/src/rows/parts.rs`, `web/src/mac/status.rs`), making one module a
+child of the other (`dock/src/view/overlay.rs`), or handing one side a
+callback (`PreviewLife`'s `OnClose` in `web/src/mac/preview.rs`).
+
 `scripts/spec.sh` is the one-command version for use through `remote.sh`: it
 builds the app (Swift or GPUI), keeps its own copy of the GPUI binary so another
 checkout's build can't swap it mid-run (the cargo target folder is shared), and
@@ -171,8 +241,12 @@ says whose is whose. An instance quits after an hour with no command.
   Swift app's README ("Seeing and driving it from a script").
 - A scripted app is never in front, so opening a thread doesn't mark it read
   until you send `{"cmd":"focus"}`.
+- A click that asks first says so: `click` and `click-at` reply "ok, and it
+  brought up a dialog with Cancel, Archive" (its buttons). A busy row's
+  Archive or moon (running, or waiting on you, as several demo threads are)
+  asks before stopping the turn, while the `archive` command doesn't ask.
 - A bug in one of Mike's real threads: `tb export <id>`, then
-  `dev-app.sh start --mock --fixtures app/.fixtures/threads/<id>` and `open`
+  `dev-app.sh start --mock --fixtures .fixtures/threads/<id>` and `open`
   it. Exports are his private conversations: keep shots of them out of git
   and delete them when done.
 - A runner change seen in the app: start `runner/scripts/dev-runner.sh`, then

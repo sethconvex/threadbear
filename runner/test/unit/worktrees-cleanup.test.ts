@@ -7,9 +7,9 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { makeHarness, tmpDir } from '../helpers/fakes.ts';
 import { checkSequence, checkSummary } from '../helpers/protocol-check.ts';
 import { automaticTrust, findWorktreePatch } from '../../src/patches.ts';
-import { cleanUpWorktree, git, gitLimits, land } from '../../src/worktrees.ts';
+import { cleanUpWorktree, git, gitLimits, land, landedOnMain, makeWorktree } from '../../src/worktrees.ts';
 import { PatchTrust } from '../../src/patch-trust.ts';
-import { HUNG_GIT_LIMIT_MS, PATCH, TEARDOWN, capture, commit, harness, lines, makeBranch, makeRepo, notes, sh, swapDuringGit, teardowns, threadWithWorktree, trustedTeardownRepo, until, wrapGit, write } from '../helpers/worktrees-harness.ts';
+import { HUNG_GIT_LIMIT_MS, KEEP, PATCH, TEARDOWN, capture, commit, harness, lines, makeBranch, makeRepo, notes, sh, swapDuringGit, teardowns, threadWithWorktree, trustedTeardownRepo, until, wrapGit, write } from '../helpers/worktrees-harness.ts';
 
 test('archiving a thread whose branch is all on main removes its worktree and branch; it comes back in a fresh one', async () => {
   const { root, main } = makeRepo();
@@ -129,6 +129,62 @@ test("archiving a thread with work that isn't on main keeps the worktree and bra
   );
   assert.ok(fs.existsSync(w.path));
   assert.ok(h.runner.get(id).worktree, 'still shown');
+});
+
+test('a worktree whose work landed under other commit ids goes, at archive or at the daily sweep', async () => {
+  const { main } = makeRepo();
+  const h = harness();
+  // Landed as a copy (tb land's rebase, or another thread's cherry-pick)
+  // before the archive, even when main later edits the same file so
+  // merge-tree would conflict: removed then via git cherry.
+  const a = await threadWithWorktree(h, main);
+  commit(a.w.path, { 'runner/a.ts': 'a\n' }, 'Copied to main');
+  sh(main, `git cherry-pick ${sh(a.w.path, 'git rev-parse HEAD')}`);
+  commit(main, { 'runner/a.ts': 'a edited later on main\n', 'README.md': 'moved on\n' }, 'Another landing');
+  h.runner.update({ threadId: a.id, archived: true });
+  await until(() => notes(h, a.id).some((n) => n.startsWith('Removed')), "a's cleanup");
+  assert.ok(!fs.existsSync(a.w.path));
+
+  // Not on main at the archive: it stays. Copied to main later, the sweep
+  // removes it, and a sweep that finds work still unlanded says nothing.
+  const b = await threadWithWorktree(h, main);
+  const c = await threadWithWorktree(h, main);
+  commit(b.w.path, { 'runner/b.ts': 'b\n' }, 'Landed later');
+  commit(c.w.path, { 'runner/c.ts': 'c\n' }, 'Never landed');
+  h.runner.update({ threadId: b.id, archived: true });
+  h.runner.update({ threadId: c.id, archived: true });
+  await until(() => notes(h, b.id).some((n) => n.includes(' stay: ')) && notes(h, c.id).some((n) => n.includes(' stay: ')), 'the first cleanups');
+  sh(main, `git cherry-pick ${sh(b.w.path, 'git rev-parse HEAD')}`);
+  const cNotes = notes(h, c.id).length;
+  assert.equal(await h.runner.sweepArchivedWorktrees(), 1);
+  assert.ok(!fs.existsSync(b.w.path));
+  assert.equal(sh(main, `git branch --list ${b.w.branch}`), '');
+  assert.equal(notes(h, b.id).at(-1), `Removed this thread's worktree and its branch ${b.w.branch}: everything on it is on main.`);
+  assert.ok(fs.existsSync(c.w.path));
+  assert.equal(notes(h, c.id).length, cNotes, 'no second "stays" note');
+  const asks = () => [...h.runner.threads.values()].filter((st) => st.rec.title?.startsWith('Clean up a leftover worktree'));
+  assert.equal(asks().length, 0, 'archived just now: not checked yet');
+
+  // Archived 3 days ago and still unlanded: a cleanup thread checks it, once.
+  h.runner.threads.get(c.id)!.rec.archivedAt = new Date(Date.parse(h.runner.isoNow()) - 3 * 86_400_000).toISOString();
+  await h.runner.sweepArchivedWorktrees();
+  assert.equal(asks().length, 1);
+  const ask = asks()[0];
+  assert.equal(ask.rec.startedBy?.kind, 'runner');
+  assert.equal(ask.rec.cwd, main, 'in the repo, with no worktree of its own');
+  assert.equal(ask.rec.worktree, undefined);
+  const first = h.adapter.sessions.find((s) => s.opts.threadId === ask.rec.id)!.sent[0].text;
+  assert.ok(first.includes(`- ${c.w.path} (branch ${c.w.branch}, in ${main}), from the thread`), first);
+  assert.ok(first.includes(`It stays because ${c.w.branch} has commits that aren't on main.`));
+  assert.ok(first.includes('Remove every safe leftover right away without asking'));
+  assert.ok(first.includes('Only if a worktree genuinely holds real unlanded work'));
+  assert.ok(fs.existsSync(c.w.path), 'sweep itself did not drop unlanded work');
+  await h.runner.sweepArchivedWorktrees();
+  assert.equal(asks().length, 1, 'not asked twice');
+  // Even once that thread is archived, the same branch tip isn't asked about again.
+  h.runner.update({ threadId: ask.rec.id, archived: true });
+  await h.runner.sweepArchivedWorktrees();
+  assert.equal(asks().length, 1);
 });
 
 test('cleanUpWorktree keeps a worktree with uncommitted changes to tracked files', async () => {
@@ -554,4 +610,159 @@ test('a handover waits for a running teardown as part of the cleanup', async () 
   const saved = JSON.parse(fs.readFileSync(path.join(h.home, 'threads', id, 'thread.json'), 'utf8'));
   assert.ok(saved.worktree.removedAt, 'saved once the cleanup after it finished');
   assert.equal(teardowns(h, id).length, 1);
+});
+
+// 21 Nov: the cleanup read the worktree's status once, then took a while
+// (listing spares, detaching, deleting the branch) before it locked the
+// folder as a spare or removed it with --force (for untracked files). An
+// edit to a tracked file made in that time went into the spare, where the
+// next thread's `git reset --hard` took it, or was removed with the folder.
+// borrows.ts already read the status again just before its lock.
+for (const keep of [true, false]) {
+  test(`an edit made while the cleanup works is kept: the worktree is ${keep ? 'not pooled as a spare' : 'not removed with --force'}`, async () => {
+    const { main } = makeRepo(keep ? KEEP : undefined);
+    const patch = (await findWorktreePatch(main, path.dirname(main)))!;
+    const made = await makeWorktree({ cwd: main, threadId: 'eeeeeeee-1', patch });
+    assert.ok(made.ok);
+    const w = made.worktree;
+    write(w.path, { 'scratch.txt': 'untracked, so a removal is --force\n' });
+    // The edit lands just after the cleanup's first status.
+    const restore = wrapGit('status', `out=$("$REAL" "$@"); code=$?; printf 'mid-cleanup edit\\n' > '${path.join(w.path, 'README.md')}'; printf '%s\\n' "$out"; exit $code`);
+    let result;
+    try {
+      result = await cleanUpWorktree(w);
+    } finally {
+      restore();
+    }
+    assert.equal(result.removed, false, JSON.stringify(result));
+    assert.equal(fs.readFileSync(path.join(w.path, 'README.md'), 'utf8'), 'mid-cleanup edit\n', 'the edit is still there');
+    assert.equal(sh(w.path, 'git rev-parse --abbrev-ref HEAD'), w.branch, 'back on its branch');
+    assert.ok(!sh(main, 'git worktree list --porcelain').includes('locked threadbear spare'), 'not a spare');
+    // And the next thread doesn't take it.
+    const next = await makeWorktree({ cwd: main, threadId: 'ffffffff-1', patch });
+    assert.ok(next.ok && next.worktree.path !== w.path);
+    assert.equal(fs.readFileSync(path.join(w.path, 'README.md'), 'utf8'), 'mid-cleanup edit\n');
+  });
+}
+
+// Codex's review, 21 Nov: a commit made while that last status ran (on the
+// detached HEAD) left the folder clean, and it was pooled anyway; the next
+// thread's checkout from main would leave the commit on no branch.
+test('a commit made while the cleanup reads its status the last time keeps the worktree out of the pool', async () => {
+  const { main } = makeRepo(KEEP);
+  const patch = (await findWorktreePatch(main, path.dirname(main)))!;
+  const made = await makeWorktree({ cwd: main, threadId: 'eeeeeeee-2', patch });
+  assert.ok(made.ok);
+  const w = made.worktree;
+  const count = path.join(path.dirname(main), 'status-count');
+  const restore = wrapGit('status', `out=$("$REAL" "$@"); code=$?; n=$(cat '${count}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '${count}'; if [ $n = 2 ]; then "$REAL" -C '${w.path}' commit -q --allow-empty -m late; fi; printf '%s\\n' "$out"; exit $code`);
+  let result;
+  try {
+    result = await cleanUpWorktree(w);
+  } finally {
+    restore();
+  }
+  assert.equal(result.removed, false, JSON.stringify(result));
+  assert.ok(!sh(main, 'git worktree list --porcelain').includes('locked threadbear spare'), 'not a spare');
+  assert.equal(sh(w.path, 'git log -1 --format=%s'), 'late', 'the commit is still checked out');
+});
+
+// Codex's second look, 21 Nov: the branch was checked to be all on main once,
+// at the start; a commit made after that was detached at, its branch deleted
+// with -D, and the folder pooled (or removed), leaving it on no branch.
+for (const keep of [true, false]) {
+  test(`a commit made after the cleanup checked the branch stays on it: ${keep ? 'not pooled' : 'not removed'}`, async () => {
+    const { main } = makeRepo(keep ? KEEP : undefined);
+    const patch = (await findWorktreePatch(main, path.dirname(main)))!;
+    const made = await makeWorktree({ cwd: main, threadId: 'eeeeeeee-3', patch });
+    assert.ok(made.ok);
+    const w = made.worktree;
+    const once = path.join(path.dirname(main), 'committed');
+    const restore = wrapGit('--is-ancestor', `"$REAL" "$@"; code=$?; if [ ! -e '${once}' ]; then touch '${once}'; echo late > '${path.join(w.path, 'late.txt')}'; "$REAL" -C '${w.path}' add late.txt; "$REAL" -C '${w.path}' commit -qm late; fi; exit $code`);
+    let result;
+    try {
+      result = await cleanUpWorktree(w);
+    } finally {
+      restore();
+    }
+    assert.ok(fs.existsSync(once), 'the commit was made mid-cleanup');
+    assert.equal(result.removed, false, JSON.stringify(result));
+    assert.equal(sh(main, `git log -1 --format=%s ${w.branch}`), 'late', 'still on its branch');
+    assert.equal(sh(w.path, 'git rev-parse --abbrev-ref HEAD'), w.branch);
+    assert.ok(!sh(main, 'git worktree list --porcelain').includes('locked threadbear spare'));
+  });
+}
+
+// Codex's third look, 21 Nov: the branch is deleted with update-ref (so only
+// as it was checked), which unlike branch -D doesn't refuse a branch some
+// checkout is on: one moved with git worktree move, its record left behind.
+test('a branch a moved checkout is still on is never deleted by the old record`s cleanup', async () => {
+  const { main } = makeRepo();
+  const t = makeBranch(main);
+  const moved = `${t.path}-moved`;
+  sh(main, `git worktree move ${t.path} ${moved}`);
+  const rec = { repo: 'proj', mainCheckout: main, path: t.path, branch: t.branch, base: sh(main, 'git rev-parse main') };
+  const result = await cleanUpWorktree(rec);
+  assert.equal(result.removed, true);
+  assert.ok(result.removed && result.branchLeft?.includes('a checkout is on it'), JSON.stringify(result));
+  assert.equal(sh(moved, 'git rev-parse --abbrev-ref HEAD'), t.branch, 'still on its branch');
+});
+
+test('landedOnMain: counts rebased commits even when main later edits the same file, but never an evil merge', async () => {
+  const { main } = makeRepo();
+
+  // Rebased/cherry-picked commit whose file main later modifies (merge-tree conflicts).
+  const rebased = makeBranch(main);
+  commit(rebased.path, { 'README.md': 'line 1\nline 2\n' }, 'Add line 2');
+  const sha = sh(rebased.path, 'git rev-parse HEAD');
+  commit(main, { 'other.txt': 'x\n' }, 'Diverge main');
+  sh(main, `git cherry-pick ${sha}`);
+  commit(main, { 'README.md': 'line 1\nline 2 revised on main\n' }, 'Revise line 2 on main');
+  assert.equal(await landedOnMain(main, rebased.branch), true);
+
+  // Merge commit whose own resolution changes a file not on main: git cherry skips merges,
+  // so landedOnMain falls back to merge-tree and keeps it.
+  const merged = makeBranch(main, 'efgh5678');
+  const baseMain = sh(main, 'git rev-parse main');
+  commit(main, { 'm.txt': 'from main\n' }, 'Main change');
+  sh(merged.path, `git merge --no-ff --no-commit ${sh(main, 'git rev-parse main')}`);
+  write(merged.path, { 'evil.txt': 'only in merge commit\n' });
+  sh(merged.path, 'git add evil.txt && git commit -m "Evil merge"');
+  assert.notEqual(sh(merged.path, 'git rev-parse HEAD'), baseMain);
+  assert.equal(await landedOnMain(main, merged.branch), false);
+});
+
+test("a leftover worktree whose repo isn't on this machine is skipped by the question, and the rest are still asked about", async () => {
+  // A thread archived on another OS (WSL, before a move to native Windows)
+  // keeps a main checkout path that doesn't exist here.
+  const { main } = makeRepo();
+  const h = harness();
+  const gone = await threadWithWorktree(h, main);
+  const here = await threadWithWorktree(h, main);
+  commit(gone.w.path, { 'runner/g.ts': 'g\n' }, 'Never landed');
+  commit(here.w.path, { 'runner/h.ts': 'h\n' }, 'Never landed either');
+  h.runner.update({ threadId: gone.id, archived: true });
+  h.runner.update({ threadId: here.id, archived: true });
+  await until(() => notes(h, gone.id).some((n) => n.includes(' stay: ')) && notes(h, here.id).some((n) => n.includes(' stay: ')), 'the first cleanups');
+  const elsewhere = path.join(tmpDir(), 'home', 'someone', 'dev', 'repo');
+  const old = new Date(Date.parse(h.runner.isoNow()) - 3 * 86_400_000).toISOString();
+  for (const id of [gone.id, here.id]) h.runner.threads.get(id)!.rec.archivedAt = old;
+  const g = h.runner.threads.get(gone.id)!.rec.worktree!;
+  g.mainCheckout = elsewhere;
+  g.path = path.join(elsewhere + '-threads', 'slot-1');
+  const asks = () => [...h.runner.threads.values()].filter((st) => st.rec.title?.startsWith('Clean up a leftover worktree'));
+
+  await h.runner.sweepArchivedWorktrees();
+  assert.equal(asks().length, 1);
+  const ask = asks()[0];
+  assert.equal(ask.rec.title, 'Clean up a leftover worktree');
+  assert.equal(ask.rec.cwd, main);
+  const first = h.adapter.sessions.find((s) => s.opts.threadId === ask.rec.id)!.sent[0].text;
+  assert.ok(first.includes(here.w.path), first);
+  assert.ok(!first.includes(elsewhere), first);
+
+  // Only the unreachable one left: nothing is asked, and nothing throws.
+  h.runner.update({ threadId: ask.rec.id, archived: true });
+  assert.equal(await h.runner.askAboutStayed([{ st: h.runner.threads.get(gone.id)!, w: g, reason: 'x' }]), undefined);
+  assert.equal(asks().length, 1);
 });

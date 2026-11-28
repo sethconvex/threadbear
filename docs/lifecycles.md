@@ -26,10 +26,10 @@ to backfill and no stepping stone. From 20 Nov 2026 an `expired` box is purged
 `deleteAfterDays` have passed again and the provider has no box of it, with
 its thread's and runner's rows (`boxService.ts purgeExpiredBoxes`, a cron that hands each box to `purgeBox` and `forgetBox`, in runs of its own):
 before, every virtual-runner thread left its `runners` row for good. A login's cloud token for boxes
-(`cloudTokens.tokenState`: valid, dead once a box's turn on it is refused)
+(`cloudTokens.tokenState`: valid, with legacy dead rows)
 became one on 19 Nov 2026 (`convex/cloudTokenMachine.ts`), with a
 `tokenState` backfill (rows set before it are valid), and boxes gained
-`needsToken`, waiting for one.
+`needsToken`, waiting for one. Refusals now belong to `boxTokenGrants.grantState` (`boxTokenGrantMachine.ts`: issued/refused), one per box; an owner SET releases previously refused grants. The catalog’s Machines page includes it. Its approved sealed token stays on the grant row, outside event/state history.
 
 ## Still to do, most worth it first
 
@@ -48,6 +48,65 @@ markers.
 Deliberately left out: the runner-owned copies of threads (`threads`,
 `threadIndex`: `status`, `archivedAt`, `starredAt`, `view`). The runner is
 their source of truth; the backend only mirrors them.
+
+## On the runner
+
+The runner's own lifecycles are plain types, no library: a discriminated
+union with a `kind` and one function that makes every move, like
+`runner/src/moves.ts` and `runner/src/update.ts`.
+
+**Where a thread is parked** (`runner/src/place.ts`, 20 Nov 2026): in the
+inbox, snoozed (hibernating) or archived. The record keeps its fourteen
+fields as they were (`snoozedUntil`, `snoozedUntilRestart`, `untilRelease`,
+`wakeWhen`, `waitingOn`, `hibernatedForApp`, `snoozedAt`, `woke`,
+`wakeChecked`, `archivedAt`, `archivedBy`, `archiveVerdict`,
+`unarchivedBySchedule`, `keptOut`), as the apps, Convex, forks and older
+runners read them by name; `placeOf` reads them as a `Place`, and every write
+is an event through `parkRecord` (`Runner.park`), which `place.test.ts`
+holds the rest of `runner/src` to. A sleep goes on inside the archive.
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  state "inbox" as inbox
+  state "snoozed" as snoozed
+  note right of snoozed
+until a time, the runner restarting (or
+a new release), words (a time, a topic or
+both), threads finishing (with a time at
+the latest), or the app restarting
+  end note
+  state "archived" as archived
+  note right of archived
+may still hold a sleep, which ends
+quietly when it's due
+  end note
+  [*] --> inbox
+  inbox --> snoozed: snooze
+  snoozed --> snoozed: snooze, wordsAsked/Answered, waitOn, forApp, checked
+  snoozed --> inbox: wake, unsnooze, wordsFailed, message, reviewAnswered
+  inbox --> archived: archive
+  snoozed --> archived: archive (sleep kept)
+  archived --> archived: archive again, snooze, unsnooze, wake (sleep ends)
+  archived --> inbox: unarchive (keptOut), message, reviewAnswered
+  archived --> snoozed: unarchive with a sleep still due
+```
+
+**A turn's reply phase** (`runner/src/reply-phase.ts`, 20 Nov 2026): what
+happens around `end_turn`, seventeen fields on a Turn (in memory only) read as
+working, ended, replying, reopened or open, written only by `replyTurn`
+(`Runner.reply`). Drawn in docs/protocol/needs-you.md, "The reply phase".
+
+**A thread's CLI** (`runner/src/cli-session.ts`, 21 Nov 2026): none, a spare
+warm start began for it, starting, live or closing, eleven Runtime fields (in
+memory only: `session`, `spare`, `generation`, `closing`, `releasedGen`,
+`resumed`, `retriedFresh`, `started`, `releaseWhenIdle`, `versionMove`,
+`tasks`) written only by `cliRuntime` (`Runner.cli`). Events from a CLI or a
+step that waited on one carry its generation, and an older one's are dropped
+there (which fixed a refused setting restarting the CLI after it). Drawn in docs/protocol/updates.md, "A thread's CLI".
+
+Next on the runner, most worth it first: sync's command intake and the
+worktree slot.
 
 ## Moving them onto @convex-dev/state-machines
 

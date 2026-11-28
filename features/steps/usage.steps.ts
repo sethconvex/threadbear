@@ -6,9 +6,10 @@ import assert from 'node:assert/strict';
 import type { Dump } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 
-type Login = { name: string; open?: boolean; provider?: string | null; status?: string | null; logo?: string; line?: string | null; ring?: number | null; why?: string | null; signInEnds?: string | null; yearToken?: string | null; tokenButton?: boolean; findWork?: boolean; findingWork?: boolean; meters: { title: string; left: string; verdict?: string | null }[]; more: string[] };
+type Login = { name: string; reset?: { line: string; button?: string; tip: string; expiring: boolean; busy: boolean } | null; open?: boolean; provider?: string | null; status?: string | null; logo?: string; line?: string | null; ring?: number | null; why?: string | null; signInEnds?: string | null; yearToken?: string | null; tokenButton?: boolean; findWork?: boolean; findingWork?: boolean; meters: { title: string; left: string; verdict?: string | null }[]; more: string[] };
 type Usage = {
   shown: boolean;
+  pools?: { id: string; backup?: Record<string, boolean> }[];
   icon: { percent: number; login?: string | null; tip: string; dot?: boolean };
   tiles: { title: string; value: string; detail?: string | null }[];
   chart?: { title: string; range: string; key: string[]; empty?: string | null } | null;
@@ -141,7 +142,7 @@ When("{string}'s week resets", async function (this: ThreadbearWorld, account: s
   await setWeek(this, account, 100);
 });
 
-/** Marks a login on the mock as the runner's sign-in check would (docs/protocol.md, Pools, "Signed out"). */
+/** Marks a login on the mock as the runner's sign-in check would (docs/protocol/settings.md, Pools, "Signed out"). */
 async function setSignIn(world: ThreadbearWorld, account: string, change: { signedOut?: boolean; loginEndsAt?: string; planEnded?: boolean; yearToken?: { madeAt: string } }) {
   const { accounts } = answer(await world.app.do({ cmd: 'mock', method: 'accounts', params: {} })) as { accounts: { id: string; signedOut?: boolean; loginEndsAt?: string }[] };
   const a = accounts.find((x) => x.id === account);
@@ -209,4 +210,103 @@ Then('in the {string} card, {string} is open', async function (this: ThreadbearW
 
 Then('in the {string} card, {string} is shut', async function (this: ThreadbearWorld, card: string, name: string) {
   await this.until(`${name} in ${card} shut`, (d) => login(d, card, name)?.open === false);
+});
+
+/** A Gemini login with the reading the runner takes from its /usage (agy-usage.ts). */
+When("a Gemini login with its plan's usage is added", async function (this: ThreadbearWorld) {
+  const { accounts } = answer(await this.app.do({ cmd: 'mock', method: 'accounts', params: {} })) as { accounts: object[] };
+  const day = 86_400_000;
+  const at = (ms: number) => new Date(Date.now() + ms).toISOString();
+  const usage = {
+    windows: [
+      { kind: 'five_hour', title: '5-hour', remainingPercent: 91, resetsAt: at(3 * 3_600_000) },
+      { kind: 'weekly', title: 'Weekly', remainingPercent: 55, resetsAt: at(5 * day) },
+      { kind: 'weekly_model', title: 'Weekly Claude and GPT', remainingPercent: 100, resetsAt: at(6 * day) },
+      { kind: 'other', title: '5-hour Claude and GPT', remainingPercent: 100, resetsAt: at(4 * 3_600_000) },
+    ],
+    readAt: new Date().toISOString(),
+    source: 'live',
+  };
+  await this.app.do({ cmd: 'mock', method: 'accounts', params: { accounts: [...accounts, { id: 'antigravity-main', provider: 'antigravity', title: 'Gemini', plan: 'Google AI Ultra', configDir: '~/.gemini/antigravity-acp', models: [], usage }] } });
+});
+
+When('a usage thread {string} uses {string} in pool {string}', async function (this: ThreadbearWorld, title: string, accountId: string, poolId: string) {
+  await this.app.do({ cmd: 'mock', method: 'thread', params: { id: `usage-${poolId}`, title, accountId, poolId } });
+});
+
+Then("the honey pot's first allowance is {string}", async function (this: ThreadbearWorld, line: string) {
+  await this.until(`the first allowance is ${line}`, (d) => usage(d)?.icon.tip.split('\n')[1] === line);
+});
+
+/**
+ * A Codex login's usage resets and the runner's hint to use one
+ * (docs/protocol/settings.md, "Telling Mike about resets"). The mock doesn't
+ * work the hint out: it's set here as the runner would send it.
+ */
+async function setResets(world: ThreadbearWorld, account: string, change: (a: Record<string, any>) => void) {
+  const { accounts } = answer(await world.app.do({ cmd: 'mock', method: 'accounts', params: {} })) as { accounts: Record<string, any>[] };
+  const a = accounts.find((x) => x.id === account);
+  assert.ok(a, `no ${account} on the mock`);
+  change(a);
+  await world.app.do({ cmd: 'mock', method: 'accounts', params: { accounts } });
+}
+
+When('{string} is out of room with {int} resets left', async function (this: ThreadbearWorld, account: string, left: number) {
+  const expires = new Date(Date.now() + 12 * 86_400_000).toISOString();
+  await setResets(this, account, (a) => {
+    a.usage = { ...a.usage, blocked: true, windows: a.usage.windows.map((w: any) => (w.kind === 'weekly' ? { ...w, remainingPercent: 0 } : w)), resets: { available: left, nextExpiresAt: expires } };
+    a.resetHint = { why: 'out', available: left, nextExpiresAt: expires };
+  });
+});
+
+When('{string} has a reset expiring in {int} days', async function (this: ThreadbearWorld, account: string, days: number) {
+  const expires = new Date(Date.now() + days * 86_400_000).toISOString();
+  await setResets(this, account, (a) => {
+    a.usage = { ...a.usage, resets: { available: 1, nextExpiresAt: expires } };
+    a.resetHint = { why: 'expiring', available: 1, nextExpiresAt: expires };
+  });
+});
+
+When("{string}'s reset hint goes", async function (this: ThreadbearWorld, account: string) {
+  await setResets(this, account, (a) => delete a.resetHint);
+});
+
+Then('in the {string} card, {string} offers a reset, saying {string}', async function (this: ThreadbearWorld, card: string, name: string, words: string) {
+  await this.until(`${name} in ${card} offering a reset`, (d) => !!login(d, card, name)?.reset?.line.startsWith(words) && /^Restores /.test(login(d, card, name)?.reset?.tip ?? ''));
+});
+
+Then('in the {string} card, {string} offers {string}', async function (this: ThreadbearWorld, card: string, name: string, button: string) {
+  await this.until(`${name} in ${card} offering ${button}`, (d) => login(d, card, name)?.reset?.button === button);
+});
+
+Then('in the {string} card, {string} offers no reset', async function (this: ThreadbearWorld, card: string, name: string) {
+  await this.until(`${name} in ${card} offering no reset`, (d) => !!login(d, card, name) && !login(d, card, name)?.reset);
+});
+
+When('I use a reset on {string} in the Usage panel', async function (this: ThreadbearWorld, account: string) {
+  await this.app.do({ cmd: 'usage', useReset: account });
+});
+
+
+When('I open Claude Usage for {string}', async function (this: ThreadbearWorld, email: string) {
+  await this.app.do({ cmd: 'click', tipPrefix: `Opens Claude Usage. Check you're signed in as ${email},` });
+});
+
+
+When('the usage example has three Claude logins, blocked Gemini and backup Grok and OpenCode', async function (this: ThreadbearWorld) {
+  const now = Date.now();
+  const window = (kind: string, remainingPercent: number, hours: number) => ({ kind, title: kind === 'weekly' ? 'Weekly' : '5-hour', remainingPercent, resetsAt: new Date(now + hours * 3_600_000).toISOString() });
+  const account = (id: string, provider: string, title: string, week: number, five?: number) => ({ id, provider, title, configDir: `/tmp/${id}`, models: [], usage: { windows: [...(five === undefined ? [] : [window('five_hour', five, 1)]), window('weekly', week, week === 0 ? 2 : 72)], blocked: week === 0 || five === 0, readAt: new Date(now).toISOString(), source: 'live' } });
+  const accounts = [account('claude-main', 'claude', 'Claude 1', 14), account('claude-3', 'claude', 'Claude 2', 0), account('claude-4', 'claude', 'Claude 3', 0), account('gemini-main', 'antigravity', 'Gemini', 24, 0), account('grok-main', 'grok', 'Grok', 87), { id: 'opencode-main', provider: 'opencode', title: 'OpenCode', configDir: '/tmp/opencode', models: [] }];
+  await this.app.do({ cmd: 'mock', method: 'accounts', params: { accounts } });
+  await this.app.do({ cmd: 'mock', method: 'pools', params: { pools: [{ id: 'main', title: 'Main', accountIds: accounts.map((a) => a.id) }] } });
+  await this.app.do({ cmd: 'mock', method: 'thread', params: { id: 'usage-main', title: 'Main allowance', accountId: 'claude-main', poolId: 'main' } });
+});
+
+When('I press the backup checkbox for Grok in Main', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', settings: true, tipPrefix: 'Use Grok as a backup in Main.' });
+});
+
+Then('Grok in Main is a {word} login', async function (this: ThreadbearWorld, role: string) {
+  await this.until(`Grok is ${role}`, (d) => usage(d)?.pools?.find((p) => p.id === 'main')?.backup?.['grok-main'] === (role === 'backup'));
 });

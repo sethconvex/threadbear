@@ -12,11 +12,19 @@ pub const USER_BOTTOM: f32 = 22.;
 /// `USER_TOP` and `USER_BOTTOM`, closer together with Appearance's Compact
 /// spacing.
 pub fn user_top() -> f32 {
-    if crate::style::compact() { 16. } else { USER_TOP }
+    if crate::style::compact() {
+        16.
+    } else {
+        USER_TOP
+    }
 }
 
 pub fn user_bottom() -> f32 {
-    if crate::style::compact() { 12. } else { USER_BOTTOM }
+    if crate::style::compact() {
+        12.
+    } else {
+        USER_BOTTOM
+    }
 }
 pub const WAITING_NOTE_GAP: f32 = 4.;
 pub const WAITING_NOTE_HEIGHT: f32 = 16.;
@@ -58,8 +66,6 @@ pub const FOOTER_HEIGHT: f32 = 27.;
 /// note, with room before the work it starts.
 pub const RUNNER_TOP: f32 = 4.;
 pub const RUNNER_BOTTOM: f32 = 18.;
-pub const CHANGES_HEADER: f32 = 42.;
-pub const CHANGES_FILE: f32 = 34.;
 pub const GAP_HEIGHT: f32 = 34.;
 
 /// A code block's box reaches this far past its text (MarkdownRenderer.codePad).

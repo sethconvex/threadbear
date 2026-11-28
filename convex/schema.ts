@@ -14,6 +14,7 @@ import { boxStateV } from './boxStates';
 import { requiredUnlessStepping } from './stepping';
 import { tokenStateV } from './cloudTokenStates';
 import { installStateV } from './relayInstallStates';
+import { grantStateV } from './boxTokenGrantStates';
 
 // A thread's sharing, as the runner mirrors it (ThreadShare in
 // docs/protocol.md): "link" is readable by anyone with /s/<slug>; "off"
@@ -28,7 +29,7 @@ export const shareField = v.object({
 
 // The phone's view of a thread, named as in docs/protocol.md's
 // ThreadSummary. Written on change, coalesced, never per token.
-// A reply button as a message row carries it (API 59, docs/protocol.md
+// A reply button as a message row carries it (API 59, docs/protocol/events.md
 // "Reply buttons"): what the phone and website need to draw it, never the
 // brief or message behind it, which stay on the runner. target is the new
 // thread's folder name or the title of the thread it messages.
@@ -41,14 +42,33 @@ export const messageButton = v.object({
   failed: v.optional(v.string()),
 });
 
+export const usagePool = v.object({ id: v.string(), title: v.string(), accountIds: v.array(v.string()), backup: v.optional(v.record(v.string(), v.boolean())) });
+// API 107: the runner's default pool, login, model per provider and effort per
+// provider, for the phone's model picker and new-thread defaults.
+export const runnerDefaults = v.object({
+  poolId: v.optional(v.string()),
+  accountId: v.optional(v.string()),
+  models: v.optional(v.record(v.string(), v.string())),
+  efforts: v.optional(v.record(v.string(), v.string())),
+});
+// API 104: a Codex login's usage resets (with when they were read, so the
+// newest read wins on every runner) and the hint to use one
+// (docs/protocol/settings.md, "Telling Mike about resets").
+export const usageResets = v.object({ available: v.number(), nextExpiresAt: v.optional(v.string()), readAt: v.optional(v.string()) });
+export const resetHint = v.object({ why: v.string(), available: v.number(), nextExpiresAt: v.optional(v.string()) });
+
 export const threadFields = {
   threadId: v.string(),
   runnerId: v.string(),
   title: v.string(),
   cwd: v.string(),
   accountId: v.string(),
+  poolId: v.optional(v.string()), // since API 107
   provider: v.string(),
   model: v.optional(v.string()),
+  modelInUse: v.optional(v.string()), // since API 107
+  effort: v.optional(v.string()), // since API 107
+  effortInUse: v.optional(v.string()), // since API 107
   status: v.string(),
   needsYou: v.boolean(),
   unread: v.boolean(), // lastSeq > lastSeenSeq
@@ -65,10 +85,10 @@ export const threadFields = {
   // "Woke up" (docs/protocol.md, ThreadSummary.woke).
   woke: v.optional(v.object({ at: v.string(), since: v.optional(v.string()) })),
   // Who started it, when that wasn't Mike: the row's byline
-  // (docs/protocol.md, "Who started a thread"). Since API 22.
+  // (docs/protocol/threads.md, "Who started a thread"). Since API 22.
   startedBy: v.optional(v.object({ kind: v.string(), label: v.string(), icon: v.optional(v.string()), why: v.optional(v.string()) })),
   // What Mike last said to it, one line: the row's "You: ..."
-  // (docs/protocol.md, "What Mike last asked"). Since API 31.
+  // (docs/protocol/threads.md, "What Mike last asked"). Since API 31.
   asked: v.optional(v.string()),
   // The recap box's text, from API 70. The box went on 11 Nov; kept so rows that have it still load.
   recap: v.optional(v.string()),
@@ -78,6 +98,7 @@ export const threadFields = {
   archivedAt: v.optional(v.string()),
   // Mike starred it: the phone's Starred section. Since API 27.
   starredAt: v.optional(v.string()),
+  coordinatorProjectId: v.optional(v.string()),
   costUsd: v.optional(v.number()),
   projects: v.optional(v.array(v.object({ id: v.string(), title: v.string() }))),
   working: v.optional(v.string()), // the working line: what the CLI is doing in the background
@@ -85,11 +106,11 @@ export const threadFields = {
   // Whether anyone with the /s/<slug> link can read it (docs/website.md,
   // "Sharing"). Absent: never shared.
   share: v.optional(shareField),
-  // The open card of asks from the agent's end_turn (docs/protocol.md,
+  // The open card of asks from the agent's end_turn (docs/protocol/needs-you.md,
   // "Needs you"), since API 14: what Mike has to do, which the phone shows
   // under the reply with its options as buttons. asksSeq says which card a
-  // picked answer belongs to. Only web links: the phone can't open a file
-  // on the Mac.
+  // picked answer belongs to. Only links the phone can open (web pages,
+  // thread:<id>, review:<id>): it can't open a file on the Mac.
   asks: v.optional(
     v.array(
       v.object({
@@ -113,7 +134,11 @@ export const threadFields = {
   asksSeq: v.optional(v.number()),
   // A finished turn's suggested follow-ups (end_turn's `next`), since API 14.
   next: v.optional(v.array(v.string())),
-  // The done card's loose ends (docs/protocol.md, "Loose ends"; experiment
+  // "one" when `next` items are mutually exclusive directions (API 103); absent means multi-pick.
+  nextPick: v.optional(v.literal('one')),
+  // Index into `next` of the agent's recommendation when nextPick is "one" (API 103).
+  nextSuggested: v.optional(v.number()),
+  // The done card's loose ends (docs/protocol/threads.md, "Loose ends"; experiment
   // looseEnds), since API 73: what the runner found still open on a thread
   // whose last turn needs nothing, for the phone's done card. kind is
   // unlanded, uncommitted, unpushed, unmerged, thread, scheduled or open, and a later
@@ -152,7 +177,7 @@ export const threadFields = {
       ),
     }),
   ),
-  // The thread's patch link buttons (url actions, docs/protocol.md
+  // The thread's patch link buttons (url actions, docs/protocol/patches.md
   // "Patches"), since API 28: the phone shows them and opens them itself.
   // icon is an SF Symbol.
   links: v.optional(v.array(v.object({ title: v.string(), url: v.string(), icon: v.optional(v.string()) }))),
@@ -166,6 +191,10 @@ export const threadFields = {
   // carries on by itself once the runner can, since API 34: the phone's
   // row says "Waiting for connection" rather than Failed.
   waitingForNetwork: v.optional(v.object({ since: v.string() })),
+  // What it's waiting on, worked out by its runner for every app to draw
+  // (docs/protocol/needs-you.md, "Wait state"). Since API 99; a string, so a
+  // state a newer runner adds doesn't turn the row down.
+  waitState: v.optional(v.string()),
   // The approval or question the thread is waiting on, if any (step 2).
   pendingApproval: v.optional(
     v.union(
@@ -196,7 +225,7 @@ export const threadFields = {
           }),
         ),
       }),
-      // An agent asking for a secret (API 35, docs/protocol.md "Secrets"):
+      // An agent asking for a secret (API 35, docs/protocol/threads.md "Secrets"):
       // `key` is the runner's X25519 public key, which the phone seals its
       // answer to, so the value never reaches this deployment in the clear.
       v.object({
@@ -227,12 +256,38 @@ export const updateFailedValidator = v.object({
 
 export const views = ['inbox', 'hibernating', 'den'] as const;
 
-// A move's states, in order (docs/protocol.md, "Moving a thread to another runner").
+// A move's states, in order (docs/protocol/moves.md, "Moving a thread to another runner").
 export const moveStates = ['asking', 'ready', 'packing', 'unpacking', 'claimed', 'done', 'failed', 'cancelled'] as const;
 
 // Named as well as the default, so the state machines (machines.ts) can be
 // defined against it.
 export const appSchema = defineSchema({
+  // One current version of each uploaded HTML artifact (API 109, file storage +
+  // private/public visibility since API 110). Legacy rows keep inline `html`
+  // and default to public; new rows store bytes in `_storage`.
+  artifacts: defineTable({
+    slug: v.string(),
+    title: v.string(),
+    html: v.optional(v.string()),
+    storageId: v.optional(v.id('_storage')),
+    bytes: v.optional(v.number()),
+    digest: v.optional(v.string()),
+    visibility: v.optional(v.union(v.literal('private'), v.literal('public'))),
+    source: v.optional(v.string()),
+    updatedAt: v.optional(v.number()),
+  })
+    .index('by_slug', ['slug'])
+    .index('by_source', ['source'])
+    .index('by_storageId', ['storageId']),
+  // One-use 30 s view tickets minted by POST /a/auth so a browser signed in to
+  // Threadbear can load a private artifact at its clean /a/<slug> URL.
+  artifactViews: defineTable({
+    ticketHash: v.string(),
+    slug: v.string(),
+    expiresAt: v.number(),
+  })
+    .index('by_ticketHash', ['ticketHash'])
+    .index('by_expiresAt', ['expiresAt']),
   // One row per runner (the Mac, Tinker Desk later), written every minute.
   // A phone treats one not seen for 3 minutes as offline.
   runners: defineTable({
@@ -244,6 +299,8 @@ export const appSchema = defineSchema({
     startedAt: v.string(),
     draining: v.boolean(),
     threadCount: v.number(),
+    usagePools: v.optional(v.array(usagePool)), // since API 101
+    defaults: v.optional(runnerDefaults), // since API 107
     // Whether Mike is at this Mac (the Mac app connected and the keyboard or
     // mouse used in the last two minutes), from sync:setPresence (API 3).
     // Only believed while lastSeenAt is recent: a sleeping Mac counts as away.
@@ -269,7 +326,7 @@ export const appSchema = defineSchema({
     // How a Mac app reaches this runner to open one of its threads (API 12):
     // wss://<MagicDNS name>:<port>/rpc, only on the tailnet (sync.rpcUrl).
     rpcUrl: v.optional(v.string()),
-    // Its last heartbeat came with the owner key (docs/protocol.md, "Runner
+    // Its last heartbeat came with the owner key (docs/protocol/keys.md, "Runner
     // keys"), so it's the main Mac: a phone's new thread goes there first.
     byOwner: v.optional(v.boolean()),
     // A thread's box on a virtual runner (docs/virtual-runners.md), not a
@@ -278,6 +335,17 @@ export const appSchema = defineSchema({
     box: v.optional(v.object({ serviceId: v.id('runnerServices') })),
   }).index('by_runnerId', ['runnerId']),
 
+  // The box image main's workflow last promoted for a Fly app, by digest:
+  // what a virtual runner that follows main boots (boxImage.ts). One row an app.
+  boxImages: defineTable({
+    app: v.string(),
+    image: v.string(),
+    // The main commit the workflow ran on, from its OIDC token.
+    commit: v.string(),
+    // That token's iat (seconds): promotions only go forward.
+    issuedAt: v.number(),
+    promotedAt: v.number(),
+  }).index('by_app', ['app']),
   // Virtual runners (docs/virtual-runners.md, decision 2): one row each, a
   // service that starts a box per thread on a provider as needed.
   runnerServices: defineTable({
@@ -285,7 +353,9 @@ export const appSchema = defineSchema({
     // Which adapter (convex/boxProviders/<provider>.ts, boxService.ts PROVIDERS): 'fly'.
     provider: v.string(),
     box: v.object({ cpus: v.number(), memoryMb: v.number() }),
-    // The OCI image every box starts from (the runner in box mode).
+    // The OCI image every box starts from (the runner in box mode), pinned
+    // by digest, or registry.fly.io/<FLY_APP>:latest for one that follows
+    // main: its boxes boot the digest promoted then (boxImage.ts), never the tag.
     image: v.string(),
     region: v.optional(v.string()),
     // Defaults in BOX_LIMITS (boxes.ts): 5 boxes awake at once, sleep after
@@ -437,6 +507,10 @@ export const appSchema = defineSchema({
     .index('by_machine', ['providerBoxId']),
   reapQueued: defineTable({ providerBoxId: v.string(), at: v.number(), job: v.optional(v.string()) }).index('by_box', ['providerBoxId']),
 
+  boxTokenGrants: defineTable({
+    boxId: v.id('boxes'), login: v.string(), keyHash: v.string(), sealedToken: v.string(), grantState: grantStateV,
+  }).index('by_box', ['boxId']).index('by_login_state', ['login', 'grantState.kind', 'grantState.afterSetAt']),
+
   cloudTokens: defineTable({
     login: v.string(),
     sealed: v.string(),
@@ -448,7 +522,7 @@ export const appSchema = defineSchema({
     tokenState: requiredUnlessStepping('tokenState', tokenStateV),
   }).index('by_login', ['login']),
 
-  // Runner keys (docs/protocol.md, "Runner keys"): each authenticates as its
+  // Runner keys (docs/protocol/keys.md, "Runner keys"): each authenticates as its
   // runnerId alone, where the owner key (RUNNER_KEY) can do everything. Only
   // the SHA-256 of a key is kept; the plain key goes back once, to the owner
   // that made it (sync:addRunnerKey). Making another for the same runner
@@ -468,7 +542,7 @@ export const appSchema = defineSchema({
   // provider and email (lowercase), written by the owner key alone
   // (sync:setRunnerLogins, `tb runner logins`). sync:sharedUsage goes by
   // these, never by the accounts rows a runner key writes for itself, which
-  // say whatever that key likes (docs/protocol.md, "Runner keys").
+  // say whatever that key likes (docs/protocol/keys.md, "Runner keys").
   runnerLogins: defineTable({
     runnerId: v.string(),
     provider: v.string(),
@@ -494,6 +568,7 @@ export const appSchema = defineSchema({
     title: v.string(),
     cwd: v.string(),
     accountId: v.string(),
+    poolId: v.optional(v.string()), // since API 101
     provider: v.string(),
     model: v.optional(v.string()),
     status: v.string(),
@@ -505,16 +580,23 @@ export const appSchema = defineSchema({
     snoozedUntil: v.optional(v.string()),
     archivedAt: v.optional(v.string()),
     starredAt: v.optional(v.string()), // since API 27
+    coordinatorProjectId: v.optional(v.string()), // since API 102
     // Who started it, when that wasn't Mike: the row's byline. Since API 23.
     startedBy: v.optional(v.object({ kind: v.string(), label: v.string(), icon: v.optional(v.string()), threadTitle: v.optional(v.string()), why: v.optional(v.string()) })),
     // What Mike last said to it, one line: the Mac row's "You: ...". Since API 32.
     asked: v.optional(v.string()),
-    // What Mike first asked it, one line: another Mac's Feed card. Since API 96.
+    // What Mike first asked it, one line, for the Feed (API 96). The Feed
+    // was taken out on 23 Nov 2026 and runners stopped sending it, so
+    // nothing reads it; runners from before still send it, and old rows
+    // have it, so it stays until a schema tidy.
     request: v.optional(v.string()),
     recap: v.optional(v.string()), // the recap box's, gone 11 Nov; kept so old rows load
     keywords: v.optional(v.string()), // the librarian's search words, since API 74
     // Its access mode, so another Mac's composer shows it. Since API 88.
     permissionMode: v.optional(v.string()),
+    // What it's waiting on (docs/protocol/needs-you.md, "Wait state"), so
+    // another Mac sorts it as its own runner does. Since API 99.
+    waitState: v.optional(v.string()),
     // Since API 29: when the backend last wrote the row, so a watching
     // runner reads only rows changed since its last answer
     // (sync:threadIndexSince), and `deleted` marks a thread that's gone,
@@ -533,7 +615,7 @@ export const appSchema = defineSchema({
 
   // Every thread row ever deleted (removeThreads, prune), so a runner key
   // can't later make a row under that id and so read or show what was
-  // left under it (docs/protocol.md, "Runner keys"). One small row per
+  // left under it (docs/protocol/keys.md, "Runner keys"). One small row per
   // deleted thread, kept for good; the owner key may reuse any id.
   // A row with `slug` is a share link that thread had (deleted, or replaced
   // by Share again with a new link): no runner key may take it up.
@@ -690,10 +772,13 @@ export const appSchema = defineSchema({
   // (push.ts), kept across the runner's writes.
   // pushHeldAt: a push to "when I'm away" phones held back because Mike was
   // at the Mac; it goes out if he leaves while the thread still needs him.
+  // alertedAt: when push:notify last delivered an alert for it still up on
+  // a phone; the clear that takes it down (push:clear) unsets it, so each
+  // alert is cleared at most once (sync.ts upsertThreads).
   // view "overflow": a runner key's thread past its view's cap (sync.ts
   // upsertThreads): out of the lists the phone reads whole, everything
   // else kept; wantView is the view it's really in, which reads by id show.
-  threads: defineTable({ ...threadFields, view: v.union(...[...views, 'overflow' as const].map((x) => v.literal(x))), wantView: v.optional(v.union(...views.map((x) => v.literal(x)))), pushedAt: v.optional(v.number()), pushHeldAt: v.optional(v.number()), updatedMs: v.optional(v.number()) })
+  threads: defineTable({ ...threadFields, view: v.union(...[...views, 'overflow' as const].map((x) => v.literal(x))), wantView: v.optional(v.union(...views.map((x) => v.literal(x)))), pushedAt: v.optional(v.number()), pushHeldAt: v.optional(v.number()), alertedAt: v.optional(v.number()), updatedMs: v.optional(v.number()) })
     // phone:threadsSince (API 43): the rows written since a client last heard.
     // updatedMs moves with what a list shows, not with the mirror's own push
     // marks, so those re-run nothing.
@@ -746,6 +831,9 @@ export const appSchema = defineSchema({
     // The open card's asks a user's message answered, each its question and
     // the pick (since API 89), so the phone draws them as answers, as the Mac does.
     answers: v.optional(v.array(v.object({ action: v.string(), answer: v.string() }))),
+    // Why the runner sent its own message (origin "runner"), a few words
+    // (since API 98): the header of its quiet note, as the Mac draws it.
+    wakeReason: v.optional(v.string()),
     at: v.string(),
     pagedAt: v.optional(v.number()),
     // The runner key's runner that wrote it, so past its message budget its
@@ -753,6 +841,8 @@ export const appSchema = defineSchema({
     runnerId: v.optional(v.string()),
   })
     .index('by_thread_seq', ['threadId', 'seq'])
+    // A runner key's newest row of its own in a thread (sync.ts messageHeads, Daybreak 178).
+    .index('by_thread_runner_seq', ['threadId', 'runnerId', 'seq'])
     .index('by_thread_pagedAt', ['threadId', 'pagedAt'])
     .index('by_pagedAt', ['pagedAt'])
     .index('by_runnerId', ['runnerId'])
@@ -809,7 +899,7 @@ export const appSchema = defineSchema({
     // The Machines page's counts and lists of commands in a state (viewer.ts).
     .index('by_command_state', ['commandState.kind']),
 
-  // A thread moving from one runner to another (docs/protocol.md, "Moving a
+  // A thread moving from one runner to another (docs/protocol/moves.md, "Moving a
   // thread to another runner", API 64). Only the owner key starts one; each
   // step is the runner whose turn it is (moves.ts), and the switch itself
   // (moveClaim) is the one mutation where the thread changes hands.
@@ -854,7 +944,7 @@ export const appSchema = defineSchema({
     .index('by_move_state', ['moveState.kind']),
 
   // A runner on a runner key asking for a new thread on another runner
-  // (docs/protocol.md, "Asking another runner"). It can't queue work there
+  // (docs/protocol/runners.md, "Asking another runner"). It can't queue work there
   // itself, so it files the whole request here, where nothing can change it
   // after, and the main Mac shows Mike exactly this before its runner (the
   // owner key) starts it. requestId is the card's approvalId.
@@ -881,6 +971,10 @@ export const appSchema = defineSchema({
     // convex/migrations.json); optional only in the deploy that runs it
     // (stepping.ts). It has no timers.
     requestState: requiredUnlessStepping('requestState', requestStateV),
+    // The asking runner closed the card after accepting Start it. Its proof
+    // can still claim the request, but a failed start should close it.
+    // eslint-disable-next-line machines/no-optional-on-machine-tables -- The asking card has a separate lifetime from the backend request and can close independently.
+    closeWhenHandedBack: v.optional(v.literal(true)),
     // Once allowed: where it was started.
     result: v.optional(v.object({ runnerId: v.string(), runnerName: v.string(), threadId: v.string() })),
     decidedAt: v.optional(v.number()),
@@ -992,7 +1086,7 @@ export const appSchema = defineSchema({
     updatedAt: v.string(),
     threadCount: v.number(),
     lastActivityAt: v.optional(v.string()),
-    // The project's icon (docs/protocol.md, "Icons"), since API 5: its SF
+    // The project's icon (docs/protocol/projects.md, "Icons"), since API 5: its SF
     // Symbol, and `picture` naming the copy of its picture the runner has
     // put in projectIcons (the file's hash is in the name, so a changed
     // picture is a new name).
@@ -1146,7 +1240,7 @@ export const appSchema = defineSchema({
     runs: v.number(),
     lastRun: v.optional(v.object({ at: v.string(), outcome: v.string(), threadId: v.optional(v.string()), note: v.optional(v.string()) })),
     // Since API 9 a row can be the schedule itself rather than a runner's
-    // mirror of its own file (docs/protocol.md, Schedules, "Runners"):
+    // mirror of its own file (docs/protocol/projects.md, Schedules, "Runners"):
     // `owned` marks those, which only the sync:*Schedule functions write
     // and setSchedules never touches. They also keep what the mirror left
     // out, a run being sent (`claim`, which lapses at `until`), and a
@@ -1163,6 +1257,11 @@ export const appSchema = defineSchema({
     check: v.optional(v.string()),
     // Since API 55: how long that check may take, in seconds.
     checkTimeoutSecs: v.optional(v.number()),
+    // Since API 97: with poolId, the kind of login ("opencode") a pool of
+    // several kinds starts its threads on.
+    provider: v.optional(v.string()),
+    // Since API 100: each thread it starts begins starred.
+    starThreads: v.optional(v.boolean()),
     claim: v.optional(v.object({ holder: v.string(), until: v.number() })),
     runRequestedAt: v.optional(v.string()),
     // When what a runner reads last changed (API 48), for sync:schedulesSince.
@@ -1185,14 +1284,14 @@ export const appSchema = defineSchema({
     .index('by_scheduleId', ['id'])
     .index('by_runner_at', ['runnerId', 'at']),
 
-  // Pools shared by every runner (API 38, docs/protocol.md, "Pools"): one
+  // Pools shared by every runner (API 38, docs/protocol/settings.md, "Pools"): one
   // row per pool, in `order`. Members are logins by provider and email, as
   // login ids are each runner's own; one with no email is named by the
   // runner that has it and its id there.
   pools: defineTable({
     id: v.string(),
     title: v.string(),
-    members: v.array(v.object({ provider: v.string(), email: v.optional(v.string()), runnerId: v.optional(v.string()), accountId: v.optional(v.string()) })),
+    members: v.array(v.object({ provider: v.string(), email: v.optional(v.string()), runnerId: v.optional(v.string()), accountId: v.optional(v.string()), backup: v.optional(v.boolean()) })),
     folders: v.optional(v.array(v.string())),
     icon: v.optional(v.string()),
     order: v.number(),
@@ -1249,13 +1348,15 @@ export const appSchema = defineSchema({
     email: v.optional(v.string()),
     plan: v.optional(v.string()),
     defaultModel: v.optional(v.string()),
-    // API 20: what the phone's new thread pickers offer.
-    models: v.optional(v.array(v.object({ id: v.string(), title: v.string(), effortLevels: v.optional(v.array(v.string())), defaultEffort: v.optional(v.string()) }))),
+    // API 20: what the phone's new thread pickers offer; model & description since API 107.
+    models: v.optional(v.array(v.object({ id: v.string(), model: v.optional(v.string()), title: v.string(), description: v.optional(v.string()), effortLevels: v.optional(v.array(v.string())), defaultEffort: v.optional(v.string()) }))),
     defaultEffort: v.optional(v.string()),
     // API 91: a Claude login's sign-in, for the Mac's Runners panel.
     loginEndsAt: v.optional(v.string()),
     signedOut: v.optional(v.boolean()),
+    planEnded: v.optional(v.boolean()), // since API 107
     yearToken: v.optional(v.object({ madeAt: v.optional(v.string()) })),
+    resetHint: v.optional(resetHint),
     usage: v.optional(
       v.object({
         windows: v.array(v.object({ kind: v.string(), title: v.string(), remainingPercent: v.number(), resetsAt: v.optional(v.string()), detail: v.optional(v.string()) })),
@@ -1264,6 +1365,7 @@ export const appSchema = defineSchema({
         stale: v.optional(v.boolean()),
         blocked: v.optional(v.boolean()),
         notice: v.optional(v.string()),
+        resets: v.optional(usageResets),
       }),
     ),
   })

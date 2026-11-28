@@ -139,7 +139,7 @@ test('F25: .env files for the secret mask parse as before', () => {
 
 test('F25: an address with a password in it still counts as a secret', () => {
   assert.equal(looksRandom('postgres://me:s3cretPassw0rd@db.example.com/x'), true);
-  assert.equal(looksRandom('https://opulent-moose-249.ap-southeast-2.convex.cloud'), false);
+  assert.equal(looksRandom('https://demo-bear-123.ap-southeast-2.convex.cloud'), false);
   assert.equal(looksRandom('https://a:@host.example.com/aaaaaaaaaaaaaaaa'), false, 'no password');
   assert.equal(looksRandom('https://:pw@host.example.com/aaaaaaaaaaaaaaaa1'), false, 'no user');
   const url = 'postgres://me:s3cretPassw0rd99@db.example.com/x';
@@ -309,6 +309,14 @@ test('F26: a reply line of "What I need from you" and a long run of spaces is li
     fast('replyWithoutRepeat', () => replyWithoutRepeat(`Done.\n\nWhat I need from you${ws.repeat(300)}.`, { needs: 'you', asks: [{ action: 'x' }] }));
   }
   fast('links in a follow-up', () => needsFromText(`Nothing needed from you.\n\n- ${'['.repeat(30_000)}`));
+  // The line's own check, when the section may come off (withoutNothingLine).
+  for (const run of [' '.repeat(40_000), '*_`'.repeat(13_000), ' right now'.repeat(4_000), '#> -'.repeat(10_000)]) {
+    for (const line of [`Nothing needed from you${run}x`, `${run}Nothing needed from you${run}`, `**${run}nothing needed from you right now${run}.`]) {
+      const reply = `Fixed.\n\n${line}\n\n- Check it tomorrow`;
+      const s = fast('nothing line of a reply', () => splitReplySection(reply));
+      assert.ok(s.reply === reply || s.reply === 'Fixed.', 'whole, or without the section');
+    }
+  }
 });
 
 // ----------------------------------------------------------------- F29

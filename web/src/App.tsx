@@ -2,7 +2,7 @@
 // sidebar (sidebar.tsx) beside a thread with each finished turn folded to
 // "Worked for 4m 12s" and its reply, and the agent's card of asks joined to
 // the composer. A shared thread (/s/<slug>) is share.tsx.
-import { Component, Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { Component, Fragment, lazy, Suspense, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { useMutation } from 'convex/react';
 import { useLiveQuery } from './live';
 import { InboxProvider, useInbox } from './inbox';
@@ -10,13 +10,17 @@ import { useTranscript } from './transcript';
 import { ConvexError } from 'convex/values';
 import { api } from '../../convex/_generated/api';
 import { go, threadPath, useRoute } from './route';
+import { stillWorking } from './sections';
 import { useSignInNote, useSigningIn, useToken } from './token';
-import { MessageText, Pictures, picturesByRow, ToolRun, Worked, type PageMessage } from './messages';
+import { EditedDrafts, MessageText, Pictures, PlanCard, picturesByRow, ToolRun, Worked, type PageMessage } from './messages';
+import { splitEdited } from './draft';
 import { ReplyButton } from './reply-button';
 import { OutLink } from './link-confirm';
 import { CommandNote, useCommand } from './command-state';
-import { unqueued } from './command';
+import { STOP_HOLD_MS, unqueued } from './command';
+import { holdStop, releaseStop, stopHeldFor } from './stop-hold';
 import { withFailed, withoutSent } from './composer-draft';
+import { isPaged, nextUnanswered } from './ask-pager';
 import { previewOf, ShareControl, SharePage } from './share';
 import { busy, Lists, ResizeHandle, type Row, useSidebarWidth } from './sidebar';
 import { Pop } from './menu';
@@ -24,8 +28,11 @@ import { pastedOf } from './picture-chips';
 import { Rail } from './rail';
 // Loaded only when it's opened: the viewer's diagrams are most of its size.
 const MachinesPage = lazy(() => import('./machines'));
+// The design review board, loaded when one is opened.
+const ThreadReviews = lazy(() => import('./review-board'));
+import { OpenReview } from './review-open';
 import { NewThread, ProjectPage, ProjectsList, RunnerPage, RunnersList, ScheduledList, SchedulePage, UsageList, UsagePage } from './pages';
-import { duration, fold, isNote, splitTurns, type Item } from './turns';
+import { duration, fold, gapLabel, isNote, splitTurns, type Item } from './turns';
 import { folderName, sender } from './format';
 import * as Icon from './icons';
 import { ReviewRow } from './review-row';
@@ -191,6 +198,8 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
   const list = useRef<HTMLDivElement>(null);
   const keepFromBottom = useRef<number | null>(null);
   const seen = useRef(false);
+  // The design review board over the page: a review's id, '' for the pending list.
+  const [reviewShown, setReviewShown] = useState<string>();
   const lastSeq = shown?.messages.at(-1)?.seq;
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: 'end' });
@@ -266,6 +275,15 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
         </div>
       );
     }
+    if (item.kind === 'gap') {
+      // "5 min later · Codex answered": the wait before a turn the agent woke
+      // up for, or the runner's own message started, as the Mac draws it.
+      return (
+        <div key={`g${item.gap.seq}`} className="turn-gap">
+          <span>{gapLabel(item.gap)}</span>
+        </div>
+      );
+    }
     const m = item.m;
     if (item.kind === 'note') {
       return (
@@ -275,19 +293,24 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
       );
     }
     const from = sender(m);
+    // Drafts he changed, sent on the end of his words: chips, not the raw fences.
+    const edited = !from && m.role === 'user' ? splitEdited(m.text) : undefined;
+    const shownText = edited ? edited.words : m.text;
     return (
       <Fragment key={m.seq}>
       {m.seq === reviewAt && review ? <ReviewRow review={review} threadPath={linkTo} /> : null}
       <div className={`msg ${m.role}`}>
         {from ? <div className="origin">{from.who}</div> : m.role === 'user' && m.origin && m.origin !== 'user' && m.origin !== 'phone' ? <div className="origin">{originLabel(m.origin)}</div> : null}
-        {from ? <MessageText text={from.body} pictures={inText} seq={m.seq} rows={messages} threadPath={linkTo} /> : <MessageText text={m.text} pictures={inText} seq={m.seq} rows={messages} threadPath={linkTo} pictureChips={m.role === 'user'} pasted={m.role === 'user' ? pastedOf(pictures, m.seq, m.text).byNumber : undefined} button={m.role === 'assistant' ? buttonFor(m) : undefined} />}
-        <Pictures items={[...(after.get(m.seq) ?? []), ...(m.role === 'user' ? pastedOf(pictures, m.seq, m.text).unplaced : [])]} />
+        {m.plan && m.role === 'assistant' ? <PlanCard m={m} pictures={inText} rows={messages} threadPath={linkTo} button={buttonFor(m)} /> : from ? <MessageText text={from.body} pictures={inText} seq={m.seq} rows={messages} threadPath={linkTo} /> : edited && !shownText.trim() ? null : <MessageText text={shownText} pictures={inText} seq={m.seq} rows={messages} threadPath={linkTo} pictureChips={m.role === 'user'} pasted={m.role === 'user' ? pastedOf(pictures, m.seq, shownText).byNumber : undefined} button={m.role === 'assistant' ? buttonFor(m) : undefined} />}
+        {edited ? <EditedDrafts drafts={edited.drafts} /> : null}
+        <Pictures items={[...(after.get(m.seq) ?? []), ...(m.role === 'user' ? pastedOf(pictures, m.seq, shownText).unplaced : [])]} />
       </div>
       </Fragment>
     );
   };
 
   return (
+    <OpenReview.Provider value={setReviewShown}>
     <article className="thread">
       <header className="thread-head">
         <button className="icon-btn back" onClick={() => go('/')} aria-label="Back to the threads" title="Back to the threads">
@@ -298,6 +321,12 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
           <span className="sep">/</span>
           <h1>{t.title || 'Untitled'}</h1>
         </div>
+        {(t.pendingReviews ?? 0) > 0 ? (
+          <button className="btn plain reviews-btn" onClick={() => setReviewShown('')} title="Read the pending design reviews and answer">
+            <Icon.Boards />
+            Reviews
+          </button>
+        ) : null}
         <ShareControl token={token} threadId={threadId} share={t.share} preview={previewOf(t.title, messages, pictures.filter((p) => !p.src?.startsWith('picture:')))} />
         <MoreMenu
           items={[
@@ -339,7 +368,13 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
         <CommandNote command={change} sending />
         <Dock token={token} thread={t} lastSeq={lastSeq} onArchive={() => act({ archive: true })} archiving={change.busy} linkTo={linkTo} />
       </div>
+      {reviewShown !== undefined ? (
+        <Suspense fallback={<div className="rb"><div className="rb-wait center"><span className="spinner" /></div></div>}>
+          <ThreadReviews token={token} threadId={threadId} reviewId={reviewShown} onClose={() => setReviewShown(undefined)} />
+        </Suspense>
+      ) : null}
     </article>
+    </OpenReview.Provider>
   );
 }
 
@@ -386,13 +421,53 @@ type Draft = { text: string; picks: { card?: number; by: Record<number, number> 
 function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { token: string; thread: Row; lastSeq?: number; onArchive: () => void; archiving: boolean; linkTo: (id: string) => string }) {
   const send = useMutation(api.phone.send);
   const interrupt = useMutation(api.phone.interrupt);
+  const openReview = useContext(OpenReview);
   const [text, setText] = useState('');
-  // Stop pressed: a spinner in its place until its runner has stopped the
-  // turn, or a note saying why it couldn't.
-  const stopCmd = useCommand(token);
-  const stop = () => void stopCmd.run(() => interrupt({ token, threadId: t.threadId }), undefined);
+  // Stop pressed: a spinner in its place, taking no more clicks, until the
+  // turn is over (or STOP_HOLD_MS after its runner said done, as the iPhone
+  // lets go), or a note saying why it couldn't. The runner says done as soon
+  // as it has asked the CLI to stop, and the turn can run on for seconds
+  // after: settling then showed Stop again while it ran, and a second press
+  // sent a second interrupt.
+  const stopCmd = useCommand(token, { settleMs: STOP_HOLD_MS });
+  const threadId = t.threadId;
+  const stop = () => {
+    holdStop(threadId, Date.now());
+    void stopCmd.run(() => interrupt({ token, threadId }), undefined);
+  };
+  // A Stop pressed before this page was made (Mike opened another thread and
+  // came back) still holds, for what's left of it (stop-hold.ts).
+  const [carried, setCarried] = useState(() => stopHeldFor(threadId, Date.now()));
+  useEffect(() => {
+    if (!carried) return;
+    const timer = setTimeout(() => setCarried(0), carried);
+    return () => clearTimeout(timer);
+  }, [carried]);
+  const stopDone = stopCmd.state.kind === 'done';
+  useEffect(() => {
+    if (stopDone) holdStop(threadId, Date.now());
+  }, [stopDone, threadId]);
+  // Over once the turn has ended, not while it waits on a card: the runner's
+  // interrupt takes the card away and the same turn runs on (Codex's review).
+  const turnOn = busy(t) || t.status === 'waiting';
+  const stopOver = stopCmd.over;
+  useEffect(() => {
+    if (turnOn) return;
+    stopOver();
+    releaseStop(threadId);
+    setCarried(0);
+  }, [turnOn, stopOver, threadId]);
+  const stopping = stopCmd.spinning || stopDone || (carried > 0 && stopCmd.state.kind === 'idle');
+  const stopLocked = stopCmd.busy || (carried > 0 && stopCmd.state.kind === 'idle');
   // Picks on the card of asks: ask index to choice index, for one card.
   const [picks, setPicks] = useState<Draft['picks']>({ by: {} });
+  const [pager, setPager] = useState<{ threadId?: string; card?: number; page: number }>({ page: 0 });
+  const pageTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(pageTimerRef.current), [t.threadId, t.asksSeq]);
+  // After a pick pages on by itself, focus goes to the new ask's first choice,
+  // so a keyboard or screen reader isn't left on a button that's gone.
+  const asksRef = useRef<HTMLElement>(null);
+  const focusPageRef = useRef(false);
   const [ticked, setTicked] = useState<Draft['ticked']>({ set: new Set() });
   // The composer keeps what's typed and picked until the backend has the
   // message, and gets it back if it fails later: its words above whatever
@@ -415,9 +490,42 @@ function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { tok
   const holding = unqueued(sending.state);
   const asks = !busy(t) && !t.pendingApproval ? (t.asks ?? []) : [];
   const by = picks.card === t.asksSeq ? picks.by : {};
-  const finished = !busy(t) && !t.needsYou && !t.pendingApproval && !asks.length && !t.archivedAt && !t.working;
+  const paged = isPaged(asks);
+  const sameCard = pager.threadId === t.threadId && pager.card === t.asksSeq;
+  const page = Math.min(sameCard ? pager.page : 0, Math.max(0, asks.length - 1));
+  const pickAsk = (index: number, choice: number) => {
+    clearTimeout(pageTimerRef.current);
+    const nextBy = { ...by, [index]: by[index] === choice ? -1 : choice };
+    setPicks({ card: t.asksSeq, by: nextBy });
+    if (!paged || nextBy[index]! < 0) return;
+    const to = nextUnanswered(index, asks.length, nextBy, false);
+    if (to === null) return;
+    const threadKey = t.threadId;
+    const card = t.asksSeq;
+    pageTimerRef.current = setTimeout(
+      () =>
+        setPager((cur) => {
+          if ((cur.threadId === threadKey && cur.card === card ? cur.page : 0) !== page) return cur;
+          focusPageRef.current = true;
+          return { threadId: threadKey, card, page: to };
+        }),
+      300,
+    );
+  };
+  useEffect(() => {
+    if (!focusPageRef.current) return;
+    focusPageRef.current = false;
+    asksRef.current?.querySelector<HTMLElement>('.choices button')?.focus();
+  }, [page]);
+  const goPage = (p: number) => {
+    clearTimeout(pageTimerRef.current);
+    setPager({ threadId: t.threadId, card: t.asksSeq, page: p });
+  };
+  // Waiting on its own work isn't done, as on the Mac (19 Nov: a thread
+  // waiting for CI before it could land said Done and was archived).
+  const finished = !busy(t) && !t.needsYou && !t.pendingApproval && !asks.length && !t.archivedAt && !t.working && !stillWorking(t);
   const next = finished ? (t.next ?? []) : [];
-  // What the runner found still open (docs/protocol.md, "Loose ends"), as
+  // What the runner found still open (docs/protocol/threads.md, "Loose ends"), as
   // on the Mac and the phone: open ones first, then booked check-ins.
   const ends = finished ? [...(t.looseEnds ?? []).filter((e) => e.kind !== 'scheduled'), ...(t.looseEnds ?? []).filter((e) => e.kind === 'scheduled')] : [];
   const follow = ticked.seq === lastSeq ? [...ticked.set].sort().map((i) => next[i]).filter((x): x is string => !!x) : [];
@@ -433,11 +541,24 @@ function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { tok
   const card = t.pendingApproval ? (
     <ApprovalCard key={t.pendingApproval.approvalId} token={token} threadId={t.threadId} approval={t.pendingApproval} />
   ) : asks.length ? (
-    <section className="card">
+    <section className="card" ref={asksRef}>
       <h2>
         ✋ {asks.length === 1 ? 'Decision needed' : 'Decisions needed'}
+        {paged ? (
+          <span className="pager">
+            <button type="button" className="btn plain" disabled={page === 0} onClick={() => goPage(page - 1)} aria-label="Previous ask" title="Previous ask">
+              ‹
+            </button>
+            <span className="of" aria-live="polite">
+              {page + 1} of {asks.length}
+            </span>
+            <button type="button" className="btn plain" disabled={page === asks.length - 1} onClick={() => goPage(page + 1)} aria-label="Next ask" title="Next ask">
+              ›
+            </button>
+          </span>
+        ) : null}
       </h2>
-      {asks.map((a, i) => (
+      {asks.map((a, i) => (paged && i !== page ? null : (
         <Fragment key={i}>
           <div className="ask-q">
             <MessageText text={`${asks.length > 1 ? `${i + 1}. ` : ''}${a.action.replace(/\s*\n\s*/g, ' ').trim()}`} />
@@ -464,6 +585,11 @@ function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { tok
                   >
                     {l.title}
                   </a>
+                ) : /^review:/i.test(l.url) && openReview ? (
+                  // A show_options review in this thread: its board opens over the page.
+                  <button key={l.url} className="btn primary" onClick={() => openReview(l.url.slice(7).trim())} title="Open the design review">
+                    {l.title}
+                  </button>
                 ) : (
                   <OutLink key={l.url} className="btn primary" href={l.url}>
                     {l.title} ↗
@@ -475,7 +601,7 @@ function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { tok
           {choices(a).length ? (
             <div className="choices">
               {choices(a).map((c, n) => (
-                <button key={n} className={`choice ${by[i] === n ? 'on' : ''}`} disabled={holding} onClick={() => setPicks({ card: t.asksSeq, by: { ...by, [i]: by[i] === n ? -1 : n } })}>
+                <button key={n} className={`choice ${by[i] === n ? 'on' : ''}`} disabled={holding} onClick={() => pickAsk(i, n)}>
                   <span className="radio" />
                   <span>
                     {c}
@@ -489,7 +615,7 @@ function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { tok
             </div>
           ) : null}
         </Fragment>
-      ))}
+      )))}
     </section>
   ) : next.length || ends.length ? (
     <section className="card">
@@ -522,27 +648,40 @@ function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { tok
           ))}
         </div>
       ) : null}
-      {next.length ? <div className="choices">
-        {next.map((n, i) => {
-          const on = ticked.seq === lastSeq && ticked.set.has(i);
-          return (
-            <button
-              key={i}
-              className={`choice ${on ? 'on' : ''}`}
-              disabled={holding}
-              onClick={() => {
-                const set = new Set(ticked.seq === lastSeq ? ticked.set : []);
-                if (on) set.delete(i);
-                else set.add(i);
-                setTicked({ seq: lastSeq, set });
-              }}
-            >
-              <span className="radio check" />
-              <span>{n}</span>
-            </button>
-          );
-        })}
-      </div> : null}
+      {next.length ? (() => {
+        const pickOne = t.nextPick === 'one' && next.length > 1;
+        return (
+          <div className="choices">
+            <div className="loose-label">{pickOne ? 'Or pick one' : 'Or carry on'}</div>
+            {next.map((n, i) => {
+              const on = ticked.seq === lastSeq && ticked.set.has(i);
+              const suggested = pickOne && t.nextSuggested === i;
+              return (
+                <button
+                  key={i}
+                  className={`choice ${on ? 'on' : ''}`}
+                  disabled={holding}
+                  onClick={() => {
+                    const set = new Set(ticked.seq === lastSeq ? ticked.set : []);
+                    if (on) set.delete(i);
+                    else {
+                      if (pickOne) set.clear();
+                      set.add(i);
+                    }
+                    setTicked({ seq: lastSeq, set });
+                  }}
+                >
+                  <span className={pickOne ? 'radio' : 'radio check'} />
+                  <span>
+                    {n}
+                    {suggested ? <span className="pick"><span className="star" aria-hidden>★</span> Recommended</span> : null}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        );
+      })() : null}
     </section>
   ) : null;
 
@@ -581,8 +720,8 @@ function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { tok
           {busy(t) && !ready ? (
             // Stop only while nothing's typed, as on the Mac: a message
             // typed during a turn goes into it.
-            <button type="button" className="send" disabled={stopCmd.busy} onClick={stop} aria-label={stopCmd.busy ? 'Stopping' : 'Stop'} title={stopCmd.busy ? 'Stopping' : 'Stop'}>
-              {stopCmd.spinning ? <span className="spinner" /> : <Icon.Stop />}
+            <button type="button" className="send" disabled={stopLocked} onClick={stop} aria-label={stopLocked ? 'Stopping' : 'Stop'} title={stopLocked ? 'Stopping' : 'Stop'}>
+              {stopping ? <span className="spinner" /> : <Icon.Stop />}
             </button>
           ) : (
             <button className="send" disabled={!ready || holding} aria-label={holding ? 'Sending' : 'Send'} title={holding ? 'Sending' : 'Send'}>
@@ -651,7 +790,7 @@ function ApprovalCard({ token, threadId, approval }: { token: string; threadId: 
   }
 
   if (approval.kind === 'secret') {
-    // The browser doesn't take secrets (docs/protocol.md, "Secrets"): the
+    // The browser doesn't take secrets (docs/protocol/threads.md, "Secrets"): the
     // Mac app and the iPhone app do, the phone sealing it to the runner.
     return (
       <section className="card">

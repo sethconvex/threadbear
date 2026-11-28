@@ -1,5 +1,5 @@
 // The librarian: the runner's own background job that keeps projects up
-// to date (docs/protocol.md, "Projects"). It watches threads' turns and
+// to date (docs/protocol/projects.md, "Projects"). It watches threads' turns and
 // moves, and now and then asks the small model (models/index.ts, feature
 // "projects") which projects a thread belongs in, whether it needs a new
 // one, where the thread has got a project to, and whether the thread's
@@ -18,14 +18,14 @@ import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import type { Models, ModelFailure } from './models/index.ts';
 import type { Notification, ThreadActivity } from './runner.ts';
-import type { LibrarianEntry, LibrarianJob, LibrarianOutcome, LibrarianReason, LibrarianStatus } from './protocol.ts';
+import type { ImageRef, LibrarianEntry, LibrarianJob, LibrarianOutcome, LibrarianReason, LibrarianStatus } from './protocol.ts';
 import { ErrorCode, RpcError } from './protocol.ts';
 import type { ThreadRecord } from './store.ts';
 import type { ProjectRecord, Projects } from './projects.ts';
 import { LINKS_MAX, NOTES_LONG, WHY_MAX } from './projects.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import { findUp, isInside } from './patches.ts';
-import { SYMBOLS, fileHash, findIcon, storeIcon } from './project-icons.ts';
+import { SYMBOLS, fileHash, findIcons, storeIcon, storedIconOk } from './project-icons.ts';
 import { userLine } from './user-name.ts';
 import type { PocketCardInput, PocketCardSummary } from './sync.ts';
 import { POCKET_ICONS, type PocketIconName } from './pocket-icons.ts';
@@ -99,6 +99,8 @@ const BACKFILL_DAYS = 30;
 // folders changed is looked at after ICON_SOON_MS.
 export const ICON_SWEEP_MS = 60 * 60_000;
 export const ICON_SOON_MS = 3_000;
+// Pictures tried in turn when the best can't be copied here.
+const ICON_TRIES = 5;
 // A project's notes past NOTES_LONG get rewritten shorter, this long after
 // the project last changed, so a thread part-way through adding to them
 // has finished first.
@@ -1077,23 +1079,34 @@ export class Librarian {
   private async keepIcon(projectId: string): Promise<void> {
     const rec = this.projects.record(projectId);
     if (!rec || (rec.icon && rec.icon.by !== 'librarian')) return;
-    const found = rec.folders.length ? await findIcon(rec.folders, [rec.title]) : undefined;
-    if (found) {
-      const hash = await fileHash(found.path);
-      if (!hash) return;
+    // The best picture that can be copied here, trying the next when one
+    // can't (no converter for it, or it can't be made small).
+    const found = rec.folders.length ? (await findIcons(rec.folders, [rec.title])).slice(0, ICON_TRIES) : [];
+    for (const candidate of found) {
+      const hash = await fileHash(candidate.path);
+      if (!hash) continue;
       const had = rec.icon?.image;
-      if (had && rec.icon?.from === found.path && rec.icon.hash === hash && fs.existsSync(had.path)) return;
-      const image = await storeIcon(found.path, this.projects.iconDir, rec.id, hash);
+      // The same file, already copied as this release copies one (an older
+      // release kept a file it couldn't convert as it was: made again).
+      if (had && rec.icon?.from === candidate.path && rec.icon.hash === hash && (await storedIconOk(had))) return;
+      let image: ImageRef | undefined;
+      try {
+        image = await storeIcon(candidate.path, this.projects.iconDir, rec.id, hash);
+      } catch (e) {
+        this.log.warn('librarian could not copy an icon', { projectId: rec.id, from: candidate.path, error: String(e) });
+      }
       if (this.stopped) return;
-      this.projects.setFoundIcon(rec.id, { image, from: found.path, hash });
-      this.log.info('librarian found an icon', { projectId: rec.id, from: found.path });
-      return;
+      if (image) {
+        this.projects.setFoundIcon(rec.id, { image, from: candidate.path, hash });
+        this.log.info('librarian found an icon', { projectId: rec.id, from: candidate.path });
+        return;
+      }
     }
     // A picture whose folder has left the project goes; one whose file has
     // just gone from a repo that's still there stays until there's another.
     if (rec.icon?.image) {
       const from = rec.icon.from;
-      if (from && rec.folders.some((f) => isInside(from, f)) && fs.existsSync(rec.icon.image.path)) return;
+      if (from && rec.folders.some((f) => isInside(from, f)) && (await storedIconOk(rec.icon.image))) return;
     } else if (rec.icon?.symbol) {
       return;
     }
@@ -1490,7 +1503,7 @@ const PROJECT_MARKERS = ['.git', 'package.json', 'Package.swift', 'pyproject.tom
 const WAIT_FOR: ModelFailure[] = ['no-pool', 'off', 'no-room'];
 
 function offReason(reason: ModelFailure, message: string): string {
-  if (reason === 'no-pool') return 'Needs a Claude pool to run on';
+  if (reason === 'no-pool') return 'Needs a pool to run on';
   // "Every login in Claude is out of room"
   if (reason === 'no-room') return message.replace(/\.$/, '');
   if (reason === 'off') return 'Model calls are off';
@@ -1507,7 +1520,7 @@ type PocketSave = { title: string; text: string; place?: string; icon?: PocketIc
 // A card is this thread's only if this Mac's own key filed it for this
 // thread. One another Mac filed (filedBy, through its runner key) can name
 // any thread id, and its text is that Mac's: it's listed by title only,
-// marked, and never acted on (docs/protocol.md, "Runner keys").
+// marked, and never acted on (docs/protocol/keys.md, "Runner keys").
 function isOwnCard(c: PocketCardSummary, threadId: string): boolean {
   return c.threadId === threadId && !c.filedBy;
 }

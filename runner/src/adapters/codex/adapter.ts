@@ -27,11 +27,13 @@ import {
   type OversizedLine,
 } from './appserver.ts';
 import { runsAsCodeByName } from '../../code-writes.ts';
-import { CodexApprovals } from './approvals.ts';
+import { hookTrust, sameHome, shareCodexHome, type MainHook } from '../../codex-home-share.ts';
+import { CodexApprovals, type OpenMcpCall } from './approvals.ts';
 import { CodexTools, dynamicToolSpecs, toolGuidance, type ToolDefinition } from './tools.ts';
 import { CodexNormalizer, limitsFromAccount, limitsFromRateLimits } from './normalize.ts';
 import { placePictures } from '../../pictures.ts';
 import { parseCommand, type SlashCommand } from '../../slash-commands.ts';
+import { ARCHIVE_READ_TOOL_NAMES } from '../../coordinator-policy.ts';
 import type {
   CodexNormalizerLike,
   ConsumeAccountRateLimitResetCreditResponse,
@@ -85,6 +87,13 @@ export type CodexAdapterDeps = {
   log: Logger;
   // The threadbear tools for a thread, given to new threads as dynamic tools.
   toolsFor?: (threadId: string) => ToolDefinition[];
+  // MCP servers a thread gets besides config.toml's, read at each start or
+  // resume (Agent Archive's, with its experiment on).
+  mcpServers?: () => Record<string, { command: string; args: string[] }>;
+  // ~/.codex: a session on any other login first has it share that
+  // home's instructions, hooks, skills and config.toml, and gets the trust
+  // its hooks have there (codex-home-share.ts, readyHome). Unset in tests.
+  codexMainDir?: string;
   // Section B's CodexNormalizer unless a test passes its own.
   normalizer?: NormalizerFactory;
   // A runner.notice warning (configWarning: a broken config.toml).
@@ -97,6 +106,9 @@ export type CodexAdapterDeps = {
   maxLineBytes?: number;
   now?: () => number;
 };
+
+// What Codex said about ~/.codex; a part it couldn't say is left out.
+export type MainHomeFacts = { credentialsStore?: string; hooks?: MainHook[]; partial?: true };
 
 export class CodexAdapter implements AgentAdapter {
   readonly provider = 'codex';
@@ -127,6 +139,7 @@ export class CodexAdapter implements AgentAdapter {
         this.noticed.add(text);
         this.deps.onNotice?.(text);
       },
+      readyHome: (account) => this.readyHome(account),
     });
     s.start();
     return s;
@@ -158,9 +171,90 @@ export class CodexAdapter implements AgentAdapter {
     };
   }
 
+  // What ~/.codex is, from Codex itself: where it keeps its sign-in
+  // (config/read) and its hooks with their trust (hooks/list), each kept
+  // apart so one failing doesn't lose the other. Asked again when its
+  // config.toml, hooks.json or the Codex binary changes, and 5 minutes
+  // after an answer that wasn't whole.
+  private mainProbe?: { key: string; at: number; whole: boolean; facts: Promise<MainHomeFacts> };
+
+  mainHome(mainDir: string): Promise<MainHomeFacts> {
+    const stat = (p: string) => {
+      try {
+        const st = fs.statSync(p);
+        return [fs.realpathSync(p), st.size, st.mtimeMs, st.ino];
+      } catch {
+        return null;
+      }
+    };
+    const binary = this.deps.codexBinary();
+    const key = JSON.stringify([mainDir, stat(binary) ?? binary, stat(path.join(mainDir, 'config.toml')), stat(path.join(mainDir, 'hooks.json'))]);
+    const cached = this.mainProbe;
+    if (cached && cached.key === key && (cached.whole || cached.at > this.nowMs() - 5 * 60_000)) return cached.facts;
+    const entry: { key: string; at: number; whole: boolean; facts: Promise<MainHomeFacts> } = { key, at: this.nowMs(), whole: false, facts: Promise.resolve({}) };
+    entry.facts = withShortLivedProcess(
+      this.shortLived({ id: 'codex-main', provider: 'codex', title: 'codex-main', configDir: mainDir }, 'home:codex-main'),
+      async (p) => {
+        const out: MainHomeFacts = {};
+        try {
+          const conf = await p.request<{ config?: Record<string, unknown> }>('config/read', {});
+          const store = conf?.config?.cli_auth_credentials_store;
+          out.credentialsStore = typeof store === 'string' && store ? store : 'file';
+        } catch (e) {
+          this.deps.log.warn('could not ask Codex where ~/.codex keeps its sign-in', { error: errText(e) });
+        }
+        try {
+          const list = await p.request<{ data?: { hooks?: MainHook[]; errors?: unknown[] }[] }>('hooks/list', { cwds: [os.tmpdir()] });
+          const data = list?.data ?? [];
+          out.hooks = data.flatMap((e) => e.hooks ?? []).filter((h) => typeof h?.key === 'string' && typeof h.currentHash === 'string');
+          // Hooks it couldn't load: what it did list counts, but ask again.
+          if (data.some((e) => Array.isArray(e.errors) && e.errors.length)) out.partial = true;
+        } catch (e) {
+          this.deps.log.warn("could not ask Codex about ~/.codex's hooks", { error: errText(e) });
+        }
+        return out;
+      },
+      (p, live) => this.track(p, live),
+    )
+      .catch((e: unknown): MainHomeFacts => {
+        this.deps.log.warn('could not ask Codex about ~/.codex', { error: errText(e) });
+        return {};
+      })
+      .then((facts) => {
+        entry.whole = facts.credentialsStore !== undefined && facts.hooks !== undefined && !facts.partial;
+        return facts;
+      });
+    this.mainProbe = entry;
+    return entry.facts;
+  }
+
+  // Before a process on an extra login starts: links what it shares with
+  // ~/.codex and returns the config overrides that trust its hooks. Never
+  // stops a session; what went wrong is logged.
+  private async readyHome(account: Account): Promise<Record<string, unknown>> {
+    const main = this.deps.codexMainDir;
+    try {
+      if (!main || !fs.existsSync(main) || sameHome(main, account.configDir)) return {};
+      const facts = await this.mainHome(main);
+      const report = shareCodexHome(main, account.configDir, facts.credentialsStore);
+      if (report.changes.length) this.deps.log.info('codex login shared with ~/.codex', { account: account.id, changes: report.changes });
+      if (report.skipped.length) this.deps.log.debug('codex login: left as it was', { account: account.id, skipped: report.skipped });
+      return hookTrust(facts.hooks ?? [], main, account.configDir);
+    } catch (e) {
+      this.deps.log.warn('codex login setup failed', { account: account.id, error: errText(e) });
+      return {};
+    }
+  }
+
+  private nowMs(): number {
+    return (this.deps.now ?? Date.now)();
+  }
+
   // The folder's skills, as the picker's commands (Codex's own commands
   // are slash-commands.ts's list).
   async commands(account: Account, cwd: string): Promise<SlashCommand[]> {
+    // A login not yet shared would list only Codex's own skills.
+    await this.readyHome(account);
     return withShortLivedProcess(
       { ...this.shortLived(account, `commands:${account.id}`), cwd },
       async (p) => codexSkillCommands(await p.request<SkillsListResponse>('skills/list', { cwds: [cwd] })),
@@ -170,7 +264,12 @@ export class CodexAdapter implements AgentAdapter {
 
   // model/list without hidden models, in Codex's order. With no thread
   // loaded the process starts no MCP servers.
-  async models(account: Account): Promise<ModelChoice[]> {
+  async models(account: Account, signal?: AbortSignal): Promise<ModelChoice[]> {
+    signal?.throwIfAborted();
+    // Every process on a login runs with its home as shared (readyHome).
+    await this.readyHome(account);
+    signal?.throwIfAborted();
+    let onAbort: (() => void) | undefined;
     return withShortLivedProcess(
       this.shortLived(account, `models:${account.id}`),
       async (p) => {
@@ -184,7 +283,13 @@ export class CodexAdapter implements AgentAdapter {
         }
         return out;
       },
-      (p, live) => this.track(p, live),
+      (p, live) => {
+        this.track(p, live);
+        if (live) {
+          onAbort = () => p.kill();
+          signal?.addEventListener('abort', onAbort, { once: true });
+        } else if (onAbort) signal?.removeEventListener('abort', onAbort);
+      },
     );
   }
 
@@ -195,6 +300,7 @@ export class CodexAdapter implements AgentAdapter {
   // One idempotency key per click, so Codex's retry of the same call can't
   // spend a second one.
   async useReset(account: Account): Promise<UseResetResult> {
+    await this.readyHome(account);
     return withShortLivedProcess(
       this.shortLived(account, `reset:${account.id}`),
       async (p) => {
@@ -212,6 +318,7 @@ export class CodexAdapter implements AgentAdapter {
   // Reads the login's limits in a short-lived app-server, without a turn
   // (limit-recheck.ts): free, and how a reset done in Codex itself is seen.
   async readLimits(account: Account): Promise<Extract<AdapterOutput, { kind: 'limits' }> | null> {
+    await this.readyHome(account);
     return withShortLivedProcess(
       this.shortLived(account, `limits:${account.id}`),
       async (p) => {
@@ -235,6 +342,7 @@ export class CodexAdapter implements AgentAdapter {
   // then), and any subagent threads this runner saw it start. Resume
   // unarchives. Best effort: the runner logs a failure.
   async archive(account: Account, nativeSessionId: string): Promise<void> {
+    await this.readyHome(account);
     const kids = [...(this.children.get(nativeSessionId) ?? [])];
     await withShortLivedProcess(
       this.shortLived(account, `archive:${account.id}`),
@@ -247,13 +355,14 @@ export class CodexAdapter implements AgentAdapter {
     this.children.delete(nativeSessionId);
   }
 
-  // An edit of an earlier message (docs/protocol.md, "Editing a message"):
+  // An edit of an earlier message (docs/protocol/threads.md, "Editing a message"):
   // Codex drops the turn that message started, and every later one, from
   // the thread's history with thread/revert. It never touches files; the
   // runner reverses the thread's diffs. Every turn the runner starts
   // carries its message id as clientUserMessageId, which is how the turn is
   // found.
   async rewind(req: RewindRequest): Promise<RewindResult> {
+    await this.readyHome(req.account);
     return withShortLivedProcess(
       { ...this.shortLived(req.account, `rewind:${req.threadId}`), cwd: req.cwd },
       async (p) => {
@@ -343,7 +452,7 @@ export function threadConfig(threadId: string, key?: string): Record<string, unk
   return {
     // Adds to config.toml's own [shell_environment_policy.set] rather than
     // replacing it (spike 3), so the commands Codex runs know their thread
-    // and tb in them is limited to it (docs/protocol.md, "A thread's own key").
+    // and tb in them is limited to it (docs/protocol/connection.md, "A thread's own key").
     'shell_environment_policy.set.THREADBEAR_THREAD_ID': threadId,
     ...(key ? { 'shell_environment_policy.set.THREADBEAR_THREAD_KEY': key } : {}),
     'tools.update_plan.enabled': true,
@@ -352,6 +461,49 @@ export function threadConfig(threadId: string, key?: string): Record<string, unk
     // chronicle..." (Mike has chronicle on).
     suppress_unstable_features_warning: true,
   };
+}
+
+// A Codex coordinator stays read-only. Codex runs MCP tools without asking,
+// and config.toml's servers and plugins can make changes (node_repl,
+// connectors, cua-driver), so its process starts with plugins and apps off,
+// every configured server but Agent Archive is switched off for its thread,
+// and the session refuses to start if any other server still offers tools.
+// Agent Archive is kept only when Threadbear supplies it (its own command
+// and args) and config.toml's entry of that name adds nothing that changes
+// how it runs (an env like NODE_OPTIONS could load other code into it), and
+// then only with its read tools (Codex's review, 26 Nov 2026).
+export const COORDINATOR_CODEX_ARGS = ['--disable', 'plugins', '--disable', 'apps'];
+const COORDINATOR_MCP_KEEP = 'agent-archive';
+const PLAIN_ARCHIVE_KEYS = new Set(['command', 'args', 'enabled', 'startup_timeout_sec', 'tool_timeout_sec']);
+
+function plainArchiveEntry(entry: unknown): boolean {
+  if (entry === undefined) return true;
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+  // config/read adds environment_id "local" to every entry (0.172).
+  return Object.entries(entry).every(([k, v]) => PLAIN_ARCHIVE_KEYS.has(k) || (k === 'environment_id' && v === 'local') || v === null || (Array.isArray(v) && v.length === 0) || (typeof v === 'object' && v !== null && Object.keys(v).length === 0));
+}
+
+// configured: config/read's mcp_servers. supplied: Threadbear's own archive
+// server is in this session's config.
+export function coordinatorMcpOff(configured: Record<string, unknown>, supplied: boolean): Record<string, unknown> {
+  const keep = supplied && plainArchiveEntry(configured[COORDINATOR_MCP_KEEP]);
+  const names = new Set([...Object.keys(configured), ...(supplied ? [COORDINATOR_MCP_KEEP] : [])]);
+  return Object.fromEntries([...names].flatMap((n): [string, unknown][] => (n === COORDINATOR_MCP_KEEP && keep ? [[`mcp_servers.${n}.enabled_tools`, [...ARCHIVE_READ_TOOL_NAMES]]] : [[`mcp_servers.${n}.enabled`, false]])));
+}
+
+type McpStatus = { name?: unknown; runtimeStatus?: unknown; tools?: unknown };
+export function coordinatorMcpLeaks(statuses: readonly McpStatus[], keepArchive: boolean): string[] {
+  return statuses.flatMap((s) => {
+    const name = typeof s.name === 'string' ? s.name : '(unnamed)';
+    const tools = s.tools && typeof s.tools === 'object' ? Object.keys(s.tools) : [];
+    if (name === COORDINATOR_MCP_KEEP && keepArchive) return tools.every((t) => ARCHIVE_READ_TOOL_NAMES.includes(t)) ? [] : [name];
+    return s.runtimeStatus === 'disabled' && tools.length === 0 ? [] : [name];
+  });
+}
+
+// Servers as config overrides, beside config.toml's own [mcp_servers].
+export function mcpServerConfig(servers: Record<string, { command: string; args: string[] }> = {}): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(servers).flatMap(([name, s]) => [[`mcp_servers.${name}.command`, s.command], [`mcp_servers.${name}.args`, s.args]]));
 }
 
 function enabledSkills(r: SkillsListResponse | undefined) {
@@ -409,6 +561,8 @@ type SessionHooks = {
   track(p: AppServerProcess, live: boolean): void;
   child(parentThreadId: string, childThreadId: string): void;
   notice(text: string): void;
+  // The adapter's readyHome: an extra login's links and hook trust.
+  readyHome(account: Account): Promise<Record<string, unknown>>;
 };
 
 // A Codex turn the session is in. ids are the runner messages it answers:
@@ -459,6 +613,7 @@ export class CodexSession implements AgentSession {
   private waitTimers: NodeJS.Timeout[] = [];
   private rules: Set<string>;
   private itemPaths = new Map<string, string[]>();
+  private openMcpCalls = new Map<string, OpenMcpCall>();
   // Settings applied on the next turn/start.
   private model?: string;
   private modelChanged = false;
@@ -499,10 +654,16 @@ export class CodexSession implements AgentSession {
       mode: () => this.mode,
       rules: () => this.rules,
       addRules: (rules) => this.addRules(rules),
+      ...(opts.coordinator
+        ? {
+            checkCoordinator: (fullName: string, args: Record<string, unknown>) =>
+              opts.coordinator!.checkTool({ name: fullName, input: args, agentId: opts.coordinator!.role === 'helper' ? opts.threadId : undefined }),
+          }
+        : {}),
     });
     this.proc = new AppServerProcess({
       binary: deps.codexBinary(),
-      args: deps.codexArgs,
+      args: opts.coordinator?.role === 'coordinator' ? [...(deps.codexArgs ?? []), ...COORDINATOR_CODEX_ARGS] : deps.codexArgs,
       account: opts.account,
       env: opts.env,
       cwd: opts.cwd,
@@ -524,10 +685,18 @@ export class CodexSession implements AgentSession {
       note: (text) => this.sink.output({ kind: 'event', event: { type: 'system.note', text } }),
       cwd: () => this.cwd,
       itemPaths: (id) => this.itemPaths.get(id),
+      openMcpCalls: (server, tool) => [...this.openMcpCalls.values()].filter((c) => c.server === server && c.tool === tool),
       runsAsCode: (file) => runsAsCodeByName(file) || (opts.runsAsCode?.(file) ?? false),
       callTool: (params, o) => this.tools.call(params, o),
       now: this.now,
-      fullAccess: () => this.mode === 'full',
+      fullAccess: () => this.opts.coordinator?.role !== 'coordinator' && this.mode === 'full',
+      ...(opts.coordinator
+        ? {
+            coordinatorRole: opts.coordinator.role,
+            checkCoordinator: (method: string, input: Record<string, unknown>) =>
+              opts.coordinator!.checkTool({ name: method, input, agentId: opts.coordinator!.role === 'helper' ? opts.threadId : undefined }),
+          }
+        : {}),
     });
     this.proc.onNotification = (method, params) => this.enqueue(() => this.route(method, params));
     this.proc.onRequest = (id, method, params) => this.enqueue(() => this.request(id, method, params));
@@ -554,6 +723,7 @@ export class CodexSession implements AgentSession {
 
   private async boot(): Promise<void> {
     const { opts } = this;
+    const home = await this.hooks.readyHome(opts.account);
     await this.proc.start();
     if (this.state !== 'starting') {
       // Ended while the process started: finish() may have found nothing to
@@ -561,13 +731,18 @@ export class CodexSession implements AgentSession {
       await this.proc.close();
       return;
     }
+    const coordinator = opts.coordinator?.role === 'coordinator';
+    const supplied = mcpServerConfig(this.deps.mcpServers?.());
+    const lockdown = coordinator ? coordinatorMcpOff(await this.configuredMcpServers(opts.cwd), 'mcp_servers.agent-archive.command' in supplied) : {};
+    const keepArchive = coordinator && 'mcp_servers.agent-archive.enabled_tools' in lockdown;
+    if (this.state !== 'starting') return;
     const common = {
       cwd: opts.cwd,
       ...(this.model ? { model: this.model } : {}),
-      ...threadPolicy(this.mode),
+      ...threadPolicy(opts.coordinator?.role === 'coordinator' ? 'ask' : this.mode),
       // The thread's projects, as developer instructions: config.toml's
       // own key, set per thread like the rest of threadConfig.
-      config: { ...threadConfig(opts.threadId, opts.env?.THREADBEAR_THREAD_KEY), ...(opts.instructions ? { developer_instructions: opts.instructions } : {}) },
+      config: { ...home, ...threadConfig(opts.threadId, opts.env?.THREADBEAR_THREAD_KEY), ...supplied, ...lockdown, ...(opts.instructions ? { developer_instructions: opts.instructions } : {}) },
     };
     let res: ThreadStartResponse;
     if (opts.resume) {
@@ -581,7 +756,8 @@ export class CodexSession implements AgentSession {
       const tools = dynamicToolSpecs(defs);
       // With tools, the guidance on using them leads the developer
       // instructions (the namespace description is too short to hold it).
-      const developer = [tools.length ? toolGuidance(defs) : '', tools.length ? (this.deps.extraGuidance?.() ?? '') : '', opts.instructions ?? ''].filter(Boolean).join('\n\n');
+      const isHelper = opts.coordinator?.role === 'helper';
+      const developer = [!isHelper && tools.length ? toolGuidance(defs) : '', !isHelper && tools.length ? (this.deps.extraGuidance?.() ?? '') : '', opts.instructions ?? ''].filter(Boolean).join('\n\n');
       const config = { ...common.config, ...(developer ? { developer_instructions: developer } : {}) };
       const params: ThreadStartParams = { ...common, config, ...(tools.length ? { dynamicTools: tools } : {}) };
       res = await this.proc.request<ThreadStartResponse>('thread/start', params);
@@ -590,6 +766,11 @@ export class CodexSession implements AgentSession {
     const thread = res?.thread;
     if (!thread || typeof thread.id !== 'string') throw new Error('Codex started a thread without an id');
     this.threadId = thread.id;
+    if (coordinator) {
+      const leaks = coordinatorMcpLeaks(await this.mcpStatuses(thread.id), keepArchive);
+      if (leaks.length) throw new Error(`This project coordinator didn't start: on Codex it would still have tools from ${leaks.join(', ')}, which can make changes outside its read-only boundary.`);
+      if (this.state !== 'starting') return;
+    }
     this.sentCwd = opts.cwd;
     this.normalizer.setThread?.(thread.id, typeof res.model === 'string' ? res.model : undefined);
     if (typeof res.model === 'string') this.liveModel = res.model;
@@ -604,6 +785,27 @@ export class CodexSession implements AgentSession {
     for (const [m, p] of early) this.enqueue(() => this.route(m, p));
     this.readAccount();
     this.enqueue(() => this.next());
+  }
+
+  // The effective config's MCP servers for this folder, project layers
+  // included. A coordinator fails closed if Codex can't say.
+  private async configuredMcpServers(cwd: string): Promise<Record<string, unknown>> {
+    const r = await this.proc.request<{ config?: { mcp_servers?: unknown } }>('config/read', { cwd });
+    const servers = r?.config?.mcp_servers;
+    return servers && typeof servers === 'object' && !Array.isArray(servers) ? (servers as Record<string, unknown>) : {};
+  }
+
+  private async mcpStatuses(threadId: string): Promise<McpStatus[]> {
+    const out: McpStatus[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 50; page++) {
+      const r = await this.proc.request<{ data?: McpStatus[]; nextCursor?: string | null }>('mcpServerStatus/list', { threadId, detail: 'toolsAndAuthOnly', ...(cursor ? { cursor } : {}) });
+      if (!Array.isArray(r?.data)) throw new Error("Codex didn't list this coordinator's MCP servers.");
+      out.push(...r.data);
+      if (!r.nextCursor) return out;
+      cursor = r.nextCursor;
+    }
+    throw new Error("Codex listed too many MCP servers for this coordinator.");
   }
 
   // thread/resume, with the retries the plan asks for: unarchive once, and
@@ -793,7 +995,7 @@ export class CodexSession implements AgentSession {
   // (for the approval card's title).
   private trackItem(method: string, p: Record<string, unknown>): void {
     if (method !== 'item/started' && method !== 'item/completed') return;
-    const item = p.item as { type?: string; id?: string; changes?: { path?: unknown; kind?: { move_path?: unknown } }[] } | undefined;
+    const item = p.item as { type?: string; id?: string; changes?: { path?: unknown; kind?: { move_path?: unknown } }[]; server?: unknown; tool?: unknown; arguments?: unknown } | undefined;
     if (!item || typeof item.id !== 'string') return;
     if (item.type === 'commandExecution') {
       if (method === 'item/started') this.turn?.openCommands.add(item.id);
@@ -803,6 +1005,15 @@ export class CodexSession implements AgentSession {
       // written there (code-writes.ts).
       this.itemPaths.set(item.id, item.changes.flatMap((c) => [c?.path, c?.kind?.move_path]).filter((x): x is string => typeof x === 'string' && x !== ''));
       if (this.itemPaths.size > 200) this.itemPaths.delete(this.itemPaths.keys().next().value!);
+    } else if (item.type === 'mcpToolCall') {
+      if (method === 'item/started') {
+        if (typeof item.server === 'string' && typeof item.tool === 'string') {
+          this.openMcpCalls.set(item.id, { itemId: item.id, server: item.server, tool: item.tool, arguments: item.arguments });
+          if (this.openMcpCalls.size > 200) this.openMcpCalls.delete(this.openMcpCalls.keys().next().value!);
+        }
+      } else {
+        this.openMcpCalls.delete(item.id);
+      }
     }
   }
 
@@ -892,7 +1103,7 @@ export class CodexSession implements AgentSession {
     const params: TurnStartParams = {
       threadId: this.threadId!,
       input: inputItems(input),
-      ...turnPolicy(this.mode),
+      ...turnPolicy(this.opts.coordinator?.role === 'coordinator' ? 'ask' : this.mode),
       summary: 'detailed',
     };
     if (input.id) params.clientUserMessageId = input.id;
@@ -938,7 +1149,7 @@ export class CodexSession implements AgentSession {
   }
 
   // A slash command Codex's terminal app would run, as the app-server call
-  // that does it (docs/protocol.md, "Slash commands"). Each still runs as a
+  // that does it (docs/protocol/threads.md, "Slash commands"). Each still runs as a
   // turn: Codex sends turn/started and turn/completed for it. Anything else
   // is a turn/start, with the skill a /<skill> names added to it.
   // sentBefore: a folder move this turn would have carried isn't carried
@@ -1122,6 +1333,7 @@ export class CodexSession implements AgentSession {
     if (p.turn.status === 'interrupted' && turn.openCommands.size) endAfter = !(await this.stopOpenCommands(turn));
     if (this.turn !== turn) return;
     this.turn = undefined;
+    this.openMcpCalls.clear();
     this.clearWaitTimers();
     const result = outs.find((o): o is Extract<AdapterOutput, { kind: 'result' }> => o.kind === 'result')?.result;
     this.emit(outs);

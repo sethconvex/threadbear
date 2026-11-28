@@ -23,7 +23,14 @@
 // - Nothing downloads; Chromium's View Source isn't offered; what a page
 //   logs to its console stays out of Chromium's log.
 // - The app hears when it can go back, and when it's loading.
-use super::host::{tb_view_has_keyboard, tb_view_input_count, tb_view_picture_size, tb_view_note_input, tb_view_remove, tb_view_set_frame, tb_view_set_hidden, tb_view_set_parent, tb_view_watch_input};
+#![expect(
+    clippy::too_many_arguments,
+    reason = "cef's wrap_client! makes PreviewClient::new take every handler, nine of them"
+)]
+use super::host::{
+    tb_view_has_keyboard, tb_view_input_count, tb_view_note_input, tb_view_picture_size,
+    tb_view_remove, tb_view_set_frame, tb_view_set_hidden, tb_view_set_parent, tb_view_watch_input,
+};
 use crate::panel_rules::{browse, popup, site, Browse, Event, Kind, LeaveGate, Popup};
 use cef::*;
 use futures::channel::{mpsc, oneshot};
@@ -51,6 +58,8 @@ pub(crate) struct Shared {
     convex: bool,
     can_go_back: AtomicBool,
     loading: AtomicBool,
+    /// Canvas scale survives HostZoomMap resetting at a new origin's commit.
+    zoom_level: Mutex<Option<f64>>,
     /// Main-frame loads started, so a dump can tell a page kept between
     /// visits from one loaded again.
     loads: AtomicU32,
@@ -69,9 +78,18 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(crate) fn send(&self, event: Event) {
+    fn send(&self, event: Event) {
         if let Some(tx) = self.events.lock().ok().and_then(|e| e.clone()) {
             let _ = tx.unbounded_send(event);
+        }
+    }
+
+    fn apply_zoom(&self, browser: Option<&Browser>) {
+        let level = self.zoom_level.lock().ok().and_then(|z| *z);
+        if let (Some(level), Some(host)) = (level, browser.and_then(|b| b.host())) {
+            if (host.zoom_level() - level).abs() > 1e-6 {
+                host.set_zoom_level(level);
+            }
         }
     }
 
@@ -86,8 +104,16 @@ impl Shared {
     /// A page for the browser, one for each click and at most one a second
     /// from this panel; any more are dropped without a word (`LeaveGate`).
     fn leave(&self, url: String) {
-        let inputs = unsafe { tb_view_input_count(self.view.load(Ordering::Acquire) as *mut c_void) };
-        let allowed = self.gate.lock().is_ok_and(|mut gate| gate.allow(std::time::Instant::now(), inputs));
+        // SAFETY: the address is 0 until open stores the page's NSView, and
+        // the shim returns 0 for null. Handlers run on Chromium's UI thread,
+        // the main thread here. It relies on no handler running after the
+        // PanelPage's drop removes the view, as the address isn't cleared.
+        let inputs =
+            unsafe { tb_view_input_count(self.view.load(Ordering::Acquire) as *mut c_void) };
+        let allowed = self
+            .gate
+            .lock()
+            .is_ok_and(|mut gate| gate.allow(std::time::Instant::now(), inputs));
         if allowed {
             self.send(Event::Leave(url));
         }
@@ -95,11 +121,22 @@ impl Shared {
 
     pub(crate) fn fail_calls(&self, why: &str) {
         self.gone.store(true, Ordering::Release);
-        let calls: Vec<_> = self.calls.lock().map(|mut c| c.drain().map(|(_, tx)| tx).collect()).unwrap_or_default();
+        let calls: Vec<_> = self
+            .calls
+            .lock()
+            .map(|mut c| c.drain().map(|(_, tx)| tx).collect())
+            .unwrap_or_default();
         for tx in calls {
             let _ = tx.send(Err(why.to_owned()));
         }
     }
+}
+
+unsafe extern "C" fn page_focused(context: *mut c_void) {
+    // SAFETY: native registration borrows Arc::as_ptr while PanelPage owns its
+    // Shared. Drop unregisters before removing the view or releasing that Arc.
+    let shared = unsafe { &*context.cast::<Shared>() };
+    shared.send(Event::Focused);
 }
 
 thread_local! {
@@ -111,7 +148,8 @@ fn convex_context() -> Option<RequestContext> {
     CONVEX_CONTEXT.with(|c| {
         if c.borrow().is_none() {
             // No cache path: in memory only, shared with nothing else.
-            *c.borrow_mut() = request_context_create_context(Some(&RequestContextSettings::default()), None);
+            *c.borrow_mut() =
+                request_context_create_context(Some(&RequestContextSettings::default()), None);
         }
         c.borrow().clone()
     })
@@ -141,7 +179,11 @@ impl PanelPage {
     /// Opens `url` in a child view of `parent` (a window's own NSView),
     /// hidden until it's first placed. The receiver hears what the page tells
     /// the app.
-    pub fn open(parent: *mut c_void, url: &str, kind: Kind) -> Result<(PanelPage, mpsc::UnboundedReceiver<Event>), String> {
+    pub fn open(
+        parent: *mut c_void,
+        url: &str,
+        kind: Kind,
+    ) -> Result<(PanelPage, mpsc::UnboundedReceiver<Event>), String> {
         if super::host::status() != super::host::Status::Ready {
             return Err("the web runtime isn't running".into());
         }
@@ -157,6 +199,7 @@ impl PanelPage {
             convex: matches!(kind, Kind::Convex { .. }),
             can_go_back: AtomicBool::new(false),
             loading: AtomicBool::new(true),
+            zoom_level: Mutex::new(None),
             loads: AtomicU32::new(0),
             title: Mutex::new(String::new()),
             address: Mutex::new(String::new()),
@@ -167,12 +210,28 @@ impl PanelPage {
             gone: AtomicBool::new(false),
         });
         // Alloy (no Chrome toolbar or menus), a native child view.
-        let window_info = WindowInfo { runtime_style: RuntimeStyle::ALLOY, ..WindowInfo::default() }.set_as_child(parent, &Rect { x: 0, y: 0, width: 1, height: 1 });
+        let window_info = WindowInfo {
+            runtime_style: RuntimeStyle::ALLOY,
+            ..WindowInfo::default()
+        }
+        .set_as_child(
+            parent,
+            &Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+        );
         let (settings, mut client) = match &kind {
             // A local page: the sealed rules, its scripts off unless Mike
             // chose Run them (mac/preview.rs, preview_rules.rs).
             Kind::Preview(preview) => {
-                let scripts = if preview.scripts { State::ENABLED } else { State::DISABLED };
+                let scripts = if preview.scripts {
+                    State::ENABLED
+                } else {
+                    State::DISABLED
+                };
                 let settings = BrowserSettings {
                     javascript: scripts,
                     javascript_access_clipboard: State::DISABLED,
@@ -183,8 +242,11 @@ impl PanelPage {
                     ..Default::default()
                 };
                 let client = PreviewClient::new(
-                    super::preview::PreviewRequests::new(preview.clone(), shared.clone()),
-                    super::preview::PreviewLife::new(shared.clone()),
+                    super::preview::PreviewRequests::new(preview.clone()),
+                    super::preview::PreviewLife::new({
+                        let shared = shared.clone();
+                        std::sync::Arc::new(move |why: &str| shared.fail_calls(why))
+                    }),
                     PanelLoads::new(shared.clone()),
                     PanelDisplay::new(shared.clone()),
                     super::sealed::NoMenu::new(),
@@ -197,7 +259,10 @@ impl PanelPage {
             }
             _ => {
                 // A page reads the clipboard only when Mike pastes, as in a browser.
-                let settings = BrowserSettings { javascript_access_clipboard: State::DISABLED, ..Default::default() };
+                let settings = BrowserSettings {
+                    javascript_access_clipboard: State::DISABLED,
+                    ..Default::default()
+                };
                 let client = PanelClient::new(
                     PanelRequests::new(shared.clone()),
                     PanelLife::new(shared.clone()),
@@ -228,16 +293,39 @@ impl PanelPage {
         if matches!(&kind, Kind::Preview(p) if p.scripts) && !super::sealed::all_rules() {
             return Err("the web runtime couldn't keep a page with scripts off the network here, so it isn't run".into());
         }
-        let browser = browser_host_create_browser_sync(Some(&window_info), Some(&mut client), Some(&CefString::from(first.as_str())), Some(&settings), None, context.as_mut())
-            .ok_or("Chromium didn't make the page")?;
+        let browser = browser_host_create_browser_sync(
+            Some(&window_info),
+            Some(&mut client),
+            Some(&CefString::from(first.as_str())),
+            Some(&settings),
+            None,
+            context.as_mut(),
+        )
+        .ok_or("Chromium didn't make the page")?;
         let host = browser.host().ok_or("the page has no host")?;
         let view = host.window_handle();
         // A person's clicks and keys in it, counted for the gate.
         shared.view.store(view as usize, Ordering::Release);
+        // SAFETY: `view` is the new browser's NSView from window_handle (the
+        // shim ignores null), alive in `parent`, and open runs on the main
+        // thread. The shim's map holds it weakly.
         unsafe { tb_view_watch_input(view) };
+        if matches!(&kind, Kind::Preview(_)) {
+            // SAFETY: this page's Shared allocation is stable and retained
+            // until Drop unregisters, and both calls run on the main thread.
+            unsafe {
+                super::host::tb_view_watch_focus(
+                    view,
+                    page_focused,
+                    Arc::as_ptr(&shared).cast_mut().cast(),
+                )
+            };
+        }
         let mut observer = Answers::new(shared.clone());
         let registration = host.add_dev_tools_message_observer(Some(&mut observer));
         // Out of sight until the app puts it somewhere.
+        // SAFETY: same live NSView as above, on the main thread; messaging
+        // nil is a no-op if window_handle gave null.
         unsafe { tb_view_set_hidden(view, true) };
         let page = PanelPage {
             browser,
@@ -265,7 +353,10 @@ impl PanelPage {
                 if let Ok(mut after) = page.shared.load_after.lock() {
                     *after = Some((first + 1, preview.page_url()));
                 }
-                drop(page.devtools("Page.addScriptToEvaluateOnNewDocument", json!({ "source": crate::preview_rules::CLIPBOARD_GUARD })));
+                drop(page.devtools(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({ "source": crate::preview_rules::CLIPBOARD_GUARD }),
+                ));
                 drop(page.devtools("Page.addScriptToEvaluateOnNewDocument", json!({ "source": crate::preview_rules::COPY_GUARD, "worldName": "threadbear-guard" })));
             }
             return Ok((page, rx));
@@ -283,7 +374,10 @@ impl PanelPage {
             if let Ok(mut after) = page.shared.load_after.lock() {
                 *after = Some((id, url.to_owned()));
             }
-            drop(page.devtools("Page.addScriptToEvaluateOnNewDocument", json!({ "source": credentials_script })));
+            drop(page.devtools(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": credentials_script }),
+            ));
         }
         Ok((page, rx))
     }
@@ -301,9 +395,19 @@ impl PanelPage {
             calls.insert(id, tx);
         }
         let message = json!({ "id": id, "method": method, "params": params }).to_string();
-        let sent = self.browser.host().map(|h| h.send_dev_tools_message(Some(message.as_bytes()))).unwrap_or(0);
+        let sent = self
+            .browser
+            .host()
+            .map(|h| h.send_dev_tools_message(Some(message.as_bytes())))
+            .unwrap_or(0);
         if sent != 1 {
-            if let Some(tx) = self.shared.calls.lock().ok().and_then(|mut c| c.remove(&id)) {
+            if let Some(tx) = self
+                .shared
+                .calls
+                .lock()
+                .ok()
+                .and_then(|mut c| c.remove(&id))
+            {
                 let _ = tx.send(Err(format!("DevTools didn't take {method}")));
             }
         }
@@ -344,12 +448,20 @@ impl PanelPage {
     }
 
     pub fn title(&self) -> String {
-        self.shared.title.lock().map(|t| t.clone()).unwrap_or_default()
+        self.shared
+            .title
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default()
     }
 
     /// Where the page is now: its own page, or wherever a same-site link took it.
     pub fn address(&self) -> String {
-        self.shared.address.lock().map(|a| a.clone()).unwrap_or_default()
+        self.shared
+            .address
+            .lock()
+            .map(|a| a.clone())
+            .unwrap_or_default()
     }
 
     pub fn go_back(&self) {
@@ -358,11 +470,20 @@ impl PanelPage {
 
     /// Into another window's view: the panel was moved to a window of its
     /// own, or back. AppKit moves the view; Chromium follows its window.
-    pub fn move_to(&self, parent: *mut c_void) {
+    ///
+    /// # Safety
+    ///
+    /// `parent` must be null or an `NSView` that stays alive while the panel
+    /// is in it (a window's content view), and this must run on the main
+    /// thread.
+    pub unsafe fn move_to(&self, parent: *mut c_void) {
         if parent.is_null() || parent == self.parent.get() {
             return;
         }
         self.parent.set(parent);
+        // SAFETY: the caller guarantees `parent` (non-null here) is a live
+        // NSView and that we're on the main thread; self.view is this page's
+        // view, alive until drop removes it.
         unsafe { tb_view_set_parent(self.view, parent) };
         self.frame.set((0., 0., 0., 0., 0.));
     }
@@ -380,10 +501,32 @@ impl PanelPage {
             return;
         }
         self.frame.set(frame);
-        unsafe { tb_view_set_frame(self.view, f64::from(x), f64::from(y), f64::from(width), f64::from(height)) };
+        // SAFETY: self.view is the browser's own NSView (or null, which the shim
+        // ignores), kept alive by its parent until drop removes it; PanelPage
+        // isn't Send, so this is on the main thread.
+        unsafe {
+            tb_view_set_frame(
+                self.view,
+                f64::from(x),
+                f64::from(y),
+                f64::from(width),
+                f64::from(height),
+            )
+        };
         if let Some(host) = self.browser.host() {
             host.was_resized();
         }
+    }
+
+    /// Scale CSS content with its canvas card instead of changing its layout viewport.
+    pub fn set_zoom_factor(&self, factor: f64) {
+        let Some(level) = crate::preview_rules::zoom_level(factor) else {
+            return;
+        };
+        if let Ok(mut desired) = self.shared.zoom_level.lock() {
+            *desired = Some(level);
+        }
+        self.shared.apply_zoom(Some(&self.browser));
     }
 
     pub fn bounds(&self) -> (f32, f32, f32, f32) {
@@ -402,6 +545,9 @@ impl PanelPage {
             return;
         }
         self.hidden.set(hidden);
+        // SAFETY: self.view is the browser's own NSView (or null, which the shim
+        // ignores), kept alive by its parent until drop removes it; PanelPage
+        // isn't Send, so this is on the main thread.
         unsafe { tb_view_set_hidden(self.view, hidden) };
         if hidden {
             self.pause_media();
@@ -418,7 +564,10 @@ impl PanelPage {
         let mut ids = CefStringList::new();
         self.browser.frame_identifiers(Some(&mut ids));
         for id in ids {
-            if let Some(frame) = self.browser.frame_by_identifier(Some(&CefString::from(id.as_str()))) {
+            if let Some(frame) = self
+                .browser
+                .frame_by_identifier(Some(&CefString::from(id.as_str())))
+            {
                 frame.execute_java_script(Some(&CefString::from(PAUSE)), None, 0);
             }
         }
@@ -438,7 +587,13 @@ impl PanelPage {
         if self.no_copy && matches!(command, "copy" | "cut") {
             return;
         }
-        let Some(frame) = self.browser.focused_frame().or_else(|| self.browser.main_frame()) else { return };
+        let Some(frame) = self
+            .browser
+            .focused_frame()
+            .or_else(|| self.browser.main_frame())
+        else {
+            return;
+        };
         match command {
             "copy" => frame.copy(),
             "cut" => frame.cut(),
@@ -454,23 +609,36 @@ impl PanelPage {
     /// own, unless its layer has drifted (appkit_hooks.m, `tb_pin_page_layers`).
     pub fn picture_size(&self) -> Option<(f64, f64)> {
         let (mut width, mut height) = (0., 0.);
-        unsafe { tb_view_picture_size(self.view, &mut width, &mut height) }.then_some((width, height))
+        // SAFETY: self.view is this page's NSView, alive until drop removes
+        // it, on the main thread (PanelPage isn't Send); the shim writes only
+        // the two local f64s it's given.
+        unsafe { tb_view_picture_size(self.view, &mut width, &mut height) }
+            .then_some((width, height))
     }
 
     /// Whether the page's view, or one inside it, has the keyboard.
     pub fn has_keyboard(&self) -> bool {
+        // SAFETY: self.view is the browser's own NSView (or null, which the shim
+        // ignores), kept alive by its parent until drop removes it; PanelPage
+        // isn't Send, so this is on the main thread.
         unsafe { tb_view_has_keyboard(self.view) }
     }
 
     /// How many clicks and keys a person has given the page's view so far:
     /// one changing says it's being used (an update's restart waits for it).
     pub fn input_count(&self) -> u64 {
+        // SAFETY: self.view is the browser's own NSView (or null, which the shim
+        // ignores), kept alive by its parent until drop removes it; PanelPage
+        // isn't Send, so this is on the main thread.
         unsafe { tb_view_input_count(self.view) }
     }
 
     /// A scripted app's stand-in for a person's click in the page: the
     /// specs click through DevTools, which AppKit never sees (`LeaveGate`).
     pub fn note_input(&self) {
+        // SAFETY: self.view is the browser's own NSView (or null, which the shim
+        // ignores), kept alive by its parent until drop removes it; PanelPage
+        // isn't Send, so this is on the main thread.
         unsafe { tb_view_note_input(self.view) };
     }
 
@@ -484,6 +652,9 @@ impl PanelPage {
 
 impl Drop for PanelPage {
     fn drop(&mut self) {
+        // SAFETY: the native view and Shared are still alive here; remove
+        // their borrowed callback before either can be destroyed.
+        unsafe { super::host::tb_view_unwatch_focus(self.view) };
         if let Ok(mut events) = self.shared.events.lock() {
             events.take();
         }
@@ -496,6 +667,9 @@ impl Drop for PanelPage {
         // with it (11 Nov). The view's parent holds the only reference to
         // it, so taking it out ends the browser (CefBrowserHostView's
         // dealloc tells CEF its window is gone, and CEF destroys it).
+        // SAFETY: self.view is this page's NSView, still alive in its parent
+        // until this call takes it out; drop runs on the main thread, as
+        // PanelPage isn't Send.
         unsafe { tb_view_remove(self.view) };
     }
 }
@@ -659,14 +833,16 @@ wrap_load_handler! {
     }
 
     impl LoadHandler {
-        fn on_loading_state_change(&self, _browser: Option<&mut Browser>, is_loading: c_int, can_go_back: c_int, _can_go_forward: c_int) {
+        fn on_loading_state_change(&self, browser: Option<&mut Browser>, is_loading: c_int, can_go_back: c_int, _can_go_forward: c_int) {
+            if is_loading == 0 { self.shared.apply_zoom(browser.as_deref()); }
             self.shared.loading.store(is_loading == 1, Ordering::Release);
             self.shared.can_go_back.store(can_go_back == 1, Ordering::Release);
             self.shared.send(Event::Changed);
         }
 
-        fn on_load_start(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition_type: TransitionType) {
+        fn on_load_start(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition_type: TransitionType) {
             if frame.is_some_and(|f| f.is_main() == 1) {
+                self.shared.apply_zoom(browser.as_deref());
                 self.shared.loads.fetch_add(1, Ordering::AcqRel);
             }
         }

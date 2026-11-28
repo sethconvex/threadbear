@@ -12,6 +12,8 @@
 // (the capture phase, which nothing stops), whatever the control does with it.
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
+// The zoom-aware px (style.rs), in place of GPUI's.
+use crate::style::px;
 
 pub(crate) trait Tip: ParentElement + StatefulInteractiveElement + Sized {
     /// A tooltip, shown after a short hover, and the name of a click on it.
@@ -24,13 +26,22 @@ pub(crate) trait Tip: ParentElement + StatefulInteractiveElement + Sized {
             }
             // The pointer stopped on it to find out what it is.
             crate::activity::hover(&shown, window, cx);
-            Tooltip::new(shown.clone()).build(window, cx)
+            // Wrap at 480 px with the kit's 8 px horizontal padding each side:
+            // Tooltip::new sets no max width, so long tips ran on one line past
+            // the window's edge.
+            let text = shown.clone();
+            Tooltip::element(move |_, _| div().max_w(px(TIP_TEXT_WIDTH)).child(text.clone()))
+                .build(window, cx)
         })
         .child(anchor(text))
     }
 }
 
 impl<E: ParentElement + StatefulInteractiveElement + Sized> Tip for E {}
+
+/// The widest a tooltip's text runs before wrapping (480 px with the kit's
+/// 8 px padding each side).
+const TIP_TEXT_WIDTH: f32 = 464.;
 
 thread_local! {
     /// Which of the app's own menus are up, one bit each (`menu_up`).
@@ -42,7 +53,13 @@ thread_local! {
 /// came up over its own menu, the pointer still on the button (12 Nov).
 /// `which` is the menu's bit: 1, the sidebar's (its row and heading menus).
 pub(crate) fn menu_up(which: u8, up: bool) {
-    MENU_UP.with(|m| m.set(if up { m.get() | which } else { m.get() & !which }));
+    MENU_UP.with(|m| {
+        m.set(if up {
+            m.get() | which
+        } else {
+            m.get() & !which
+        })
+    });
 }
 
 /// Whether any of those menus is up, which an update's restart waits for.
@@ -61,7 +78,9 @@ impl Render for NoTip {
 
 fn anchor(text: SharedString) -> impl IntoElement {
     canvas(
-        |bounds, window, _| crate::activity::is_on().then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal)),
+        |bounds, window, _| {
+            crate::activity::is_on().then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal))
+        },
         move |bounds, hitbox, window, _| {
             #[cfg(feature = "automation")]
             placed(&text, bounds, window);
@@ -126,15 +145,31 @@ fn placed(text: &SharedString, bounds: Bounds<Pixels>, window: &Window) {
 /// A press on the control with this tip, as the activity log sees one, with
 /// nothing pressed (the Swift app's `activity` with `click`).
 #[cfg(feature = "automation")]
-pub(crate) fn simulate_press(tip: &str, button: MouseButton, window: &mut Window, cx: &mut App) -> Result<(), String> {
+pub(crate) fn simulate_press(
+    tip: &str,
+    button: MouseButton,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), String> {
     use gpui_kit::test::TestWindowExt as _;
     // Everything drawn afresh, cached views too, so where each tip is is now.
     window.refresh();
     window.render_frame(cx);
-    let key = (window.window_handle().window_id().as_u64(), SharedString::from(tip.to_owned()));
-    let Some(bounds) = PLACED.with(|p| p.borrow().get(&key).copied()) else { return Err(format!("no control with the tip {tip}")) };
+    let key = (
+        window.window_handle().window_id().as_u64(),
+        SharedString::from(tip.to_owned()),
+    );
+    let Some(bounds) = PLACED.with(|p| p.borrow().get(&key).copied()) else {
+        return Err(format!("no control with the tip {tip}"));
+    };
     let at = bounds.center();
-    let down = MouseDownEvent { button, position: at, modifiers: Modifiers::default(), click_count: 1, first_mouse: false };
+    let down = MouseDownEvent {
+        button,
+        position: at,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    };
     SIMULATING.with(|s| s.set(true));
     window.dispatch_event(down.to_platform_input(), cx);
     SIMULATING.with(|s| s.set(false));

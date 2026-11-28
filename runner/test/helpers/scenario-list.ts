@@ -56,6 +56,33 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    name: 'a coordinator turn stopped by a runner update',
+    shows: ['Use the canvas.', 'I saved your choice.'],
+    play: async (p) => {
+      p.coordinate('p_canvas');
+      p.endTurn({ needs: 'nothing' });
+      p.send('Use the canvas.');
+      p.say('I saved your choice.');
+      await p.stopForHandover();
+    },
+  },
+  {
+    name: 'a coordinator asks a new question while a prior decision is still open',
+    shows: ['Which venue should I book?', 'What time works?', 'Town hall', 'Ten'],
+    play: (p) => {
+      p.coordinate('p_event');
+      const venue = { question: 'Which venue should I book?', options: [{ label: 'Town hall' }, { label: 'Not now' }] };
+      p.say('I can book the town hall.');
+      p.endTurn({ needs: 'you', asks: [venue] });
+      p.send('What about the time?');
+      p.say('Ten is available.');
+      p.endTurn({ needs: 'you', asks: [
+        { question: 'What time works?', options: [{ label: 'Ten' }, { label: 'Not now' }] },
+        venue,
+      ] });
+    },
+  },
+  {
     name: 'a message sent from the phone app',
     shows: ['The photo can wait until tomorrow.'],
     play: (p) => {
@@ -108,11 +135,29 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    // 21 Nov 2026: the review link was dropped on the way to the phone, so a
+    // pick between three mocks showed there as a bare question.
+    name: 'a pick between mockups, linking their review',
+    shows: ['Which way should a waiting thread show its fix?', 'Open the three mocks'],
+    play: (p) => {
+      p.say('Three mocks are up.');
+      p.endTurn({ needs: 'you', asks: [{ question: 'Which way should a waiting thread show its fix?', links: [{ title: 'Open the three mocks', url: 'review:0a7d18e2-5c14-45d3-ae06-5e1e13aa47d5' }] }] });
+    },
+  },
+  {
     name: 'a done card with follow-ups',
     shows: ['Landed it.', 'Make the phone show Stop on a running thread', 'Check the website draws the new card'],
     play: (p) => {
       p.say('Landed it.');
       p.endTurn({ needs: 'nothing', next: ['Make the phone show Stop on a running thread', 'Check the website draws the new card'] });
+    },
+  },
+  {
+    name: 'a done card with pick-one follow-ups and a recommendation',
+    shows: ['Ready for the next move.', 'Ship the quick fix now', 'Refactor the store first'],
+    play: (p) => {
+      p.say('Ready for the next move.');
+      p.endTurn({ needs: 'nothing', next: ['Ship the quick fix now', 'Refactor the store first'], nextPick: 'one', nextSuggested: 0 });
     },
   },
   {
@@ -168,10 +213,38 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    name: 'a thread the quiet inbox archived, brought back with Should have shown me',
+    // The notes saying it was archived and brought back are the Mac's own,
+    // like every archive note: only a login's notes go to the mirror
+    // (sync.ts toMessageDoc), so the phone, the website and another Mac
+    // show the reply alone (parity run, 23 Nov 2026).
+    shows: ['Renamed the setting.'],
+    play: (p) => {
+      p.say('Renamed the setting.');
+      p.endTurn({ needs: 'nothing' });
+      p.quietlyArchived('A receipt for what was asked.');
+      p.shouldHaveShown();
+    },
+  },
+  {
     name: 'a reply with no card',
     shows: ['Just an answer.'],
     play: (p) => {
       p.say('Just an answer.');
+      p.endTurn({ needs: 'nothing' });
+    },
+  },
+  {
+    // Mike changes the agent's email in its box on the Mac and sends it with
+    // his answer: his bubble shows his words and a chip, not the line to the
+    // agent and the raw fence (20 Nov).
+    name: 'a message with an edited email draft on its end',
+    shows: ['Send it', 'Your edited email', 'Sent your version.'],
+    play: (p) => {
+      p.say("Here's a reply:\n\n```email\nHi Geoff,\n\nCan you send it again?\n```");
+      p.endTurn({ needs: 'nothing' });
+      p.send("Send it\n\nI edited your draft. Use my version below exactly as it is, not yours:\n\n```email\nHi Geoff,\n\nI don't think it came through. Can you send it again please?\n```");
+      p.say('Sent your version.');
       p.endTurn({ needs: 'nothing' });
     },
   },

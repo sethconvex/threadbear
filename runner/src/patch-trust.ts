@@ -1,4 +1,4 @@
-// Which patch files the runner may load (docs/protocol.md, "Trusting a
+// Which patch files the runner may load (docs/protocol/trust.md, "Trusting a
 // folder's patches").
 //
 // A patch file is code: the runner imports it, and its hooks, live
@@ -52,15 +52,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { parseSync } from 'oxc-parser';
 import { atomicWriteFileSync } from './fsutil.ts';
-import { claudeCommands, type ClaudeCommands, type ClaudeOptions } from './claude-trust.ts';
+import { claudeCommands, claudeCommandsKinds, type ClaudeCommands, type ClaudeOptions } from './claude-trust.ts';
 import type { Lane, TrustOffThread } from './trust-off-thread.ts';
-import { isBinary, looksRunnable, MAX_READ_BYTES, reachOf, reachOfCommand, Reads, type FollowOptions, type ScriptReach } from './script-trust.ts';
+import { isBinary, looksRunnable, MAX_READ_BYTES, reachOf, reachOfCommand, Reads, type FollowOptions, type ScriptReach, type Writes, writeProblem } from './script-trust.ts';
 import { bareImport } from './tracked-packages.ts';
+import { fileShas, TrustedVersions, versionKey, type FileShas, type PatchChanges } from './patch-changes.ts';
 import { allowCommand } from './shell-allowlist.ts';
-import { clicksOnly, IS_WINDOWS, realPath, realPathSync } from './platform.ts';
+import { clicksOnly, IS_WINDOWS, realPathSync } from './platform.ts';
+import { followOptions, isFile, MAX_PATH, namedPaths, PICTURES, realpath, repoTop, resolveHelper, SCANNED, scanModule, scriptScan, type ModuleScan } from './module-scan.ts';
+export { followOptions, MAX_PATH, namedPaths, scanModule, type ModuleScan };
 
 export type TrustVerdict =
   // `files`: the local files its hash covered, real paths. Absent when the
@@ -74,7 +75,9 @@ export type TrustVerdict =
   // `edges`: each of those files' local import specifiers to the file the
   // hash took them to.
   | { trusted: true; files?: string[]; blocked?: Record<string, string>; hash?: string; root?: string; code?: Map<string, Buffer>; edges?: Map<string, Map<string, string>> }
-  | { trusted: false; reason: 'new' | 'changed'; hash: string; helpers?: string[] }
+  // `changes`: with 'changed', what differs from the version last trusted
+  // there (patch-changes.ts), when that's on record.
+  | { trusted: false; reason: 'new' | 'changed'; hash: string; helpers?: string[]; changes?: PatchChanges }
   // Nothing can trust it as it stands (see the top): `problem` says why.
   | { trusted: false; reason: 'unchecked'; problem: string };
 
@@ -254,6 +257,9 @@ export class PatchTrust implements PatchTrustStore {
   // Whether there was a trust file when this started. A runner from before
   // trust existed has none, and seeds it from what it was already running.
   readonly existed: boolean;
+  // What each trusted version was made of, so a re-ask can say what
+  // changed (patch-changes.ts). Describes only: it trusts nothing.
+  private versions: TrustedVersions;
 
   // `file` undefined keeps it in memory (tests). `always` are folders whose
   // patches are trusted whatever they hold.
@@ -265,6 +271,7 @@ export class PatchTrust implements PatchTrustStore {
     this.claudeHome = opts.claudeHome;
     this.offThread = opts.offThread;
     this.always = (opts.always ?? []).map((d) => realpath(path.resolve(d)));
+    this.versions = new TrustedVersions(opts.file ? opts.file.replace(/\.json$/, '') + '-versions.json' : undefined);
     this.existed = this.load() !== 'missing';
   }
 
@@ -449,11 +456,17 @@ export class PatchTrust implements PatchTrustStore {
     if (known?.includes(hash)) {
       entry.trusted = true;
       this.approveEntry(entry);
+      // Trusted before versions were kept: on record from now on. Only
+      // when nothing of this patch is: an old branch's version, trusted
+      // long ago, mustn't become the one a re-ask compares with.
+      this.recordVersion(file, entry, true);
       return { trusted: true, files: deps.map((d) => d.path), hash, root: entry.root, code: entry.code, edges: entry.edges, ...(entry.blocked ? { blocked: entry.blocked } : {}) };
     }
     const helpers = deps.map((d) => d.path);
-    const before = known?.some((h) => !h.startsWith(CLAUDE_PREFIX) && !h.startsWith(CHECK_PREFIX));
-    return { trusted: false, reason: before ? 'changed' : 'new', hash, ...(helpers.length ? { helpers } : {}) };
+    const patchHashes = (known ?? []).filter((h) => !h.startsWith(CLAUDE_PREFIX) && !h.startsWith(CHECK_PREFIX));
+    if (!patchHashes.length) return { trusted: false, reason: 'new', hash, ...(helpers.length ? { helpers } : {}) };
+    const changes = await this.changesOf(file, entry, patchHashes.every((h) => h.startsWith(LEGACY_PREFIX)));
+    return { trusted: false, reason: 'changed', hash, ...(helpers.length ? { helpers } : {}), ...(changes ? { changes } : {}) };
   }
 
   async lookClaude(cwd: string, opts: ClaudeOptions = {}, lane: Lane = 'background'): Promise<ClaudeLook> {
@@ -464,7 +477,7 @@ export class PatchTrust implements PatchTrustStore {
     this.load();
     // Trusted whatever it holds: nothing to look at.
     if (this.alwaysFor(folderKeyOfDir(cwd), cwd)) return grants.map((g) => ({ cwd, grants: g, found: undefined, skipped: true }));
-    const found = this.offThread ? await this.offThread.claudeCommands(cwd, this.claudeHome ?? os.homedir(), grants, lane) : grants.map((g) => claudeCommands(cwd, this.claudeHome, { grants: g }));
+    const found = this.offThread ? await this.offThread.claudeCommands(cwd, this.claudeHome ?? os.homedir(), grants, lane) : claudeCommandsKinds(cwd, this.claudeHome, grants);
     return grants.map((g, i) => ({ cwd, grants: g, found: found[i] }));
   }
 
@@ -541,9 +554,15 @@ export class PatchTrust implements PatchTrustStore {
 
   approveCheck(command: string, cwd: string, card?: CheckCard): void {
     if (this.checksHeld(cwd)) throw new Error(WINDOWS_CHECK);
+    // Bound as far as it can be is how an owner's check that can't be
+    // followed is approved, and for one that writes what it runs that
+    // leaves out what runs (Daybreak 153's verify-fix): never approved.
+    const writes = this.digestOf(command, cwd).writes;
+    if (writes) throw new CheckRefused(`A schedule's check runs by itself, and this one writes a file it then runs, so no approval can cover what will run: ${writes} Nothing changed. Have the check run only files already in the repo, and do any writing in the thread it wakes.`);
     if (card) {
       const now = checkDigest(command, cwd);
-      if (now.problem) throw new Error(`A schedule's check runs by itself, so what it runs must be something Threadbear can hash, and it can't follow this: ${now.problem} Nothing changed. Put it in a shell script or JavaScript it can follow.`);
+      const why = checkCardProblem(command, cwd);
+      if (why) throw new Error(`A schedule's check runs by itself, so one a thread that asks first adds must be something Threadbear can follow all the way, and it can't follow this: ${why} Nothing changed. Put it in a shell script that runs only plain programs, or add it from a thread with full access.`);
       const same = card.hash === now.hash && card.folder !== undefined && folderKeyOfDir(card.folder) === folderKeyOfDir(cwd);
       if (!same) throw new Error('What the check runs, or the folder it runs in, changed while the approval card was up (or could not be read when it went up), so nothing changed. Look at it again and ask again.');
     }
@@ -554,8 +573,9 @@ export class PatchTrust implements PatchTrustStore {
   // a row the backend (or another runner) wrote finds nothing here.
   checkApproved(command: string, cwd: string): { approved: boolean; hash: string; why?: string } {
     this.load();
-    const { hash } = this.digestOf(command, cwd);
+    const { hash, writes } = this.digestOf(command, cwd);
     if (this.checksHeld(cwd)) return { approved: false, hash, why: WINDOWS_CHECK };
+    if (writes) return { approved: false, hash, why: writes };
     return { approved: (this.folders.get(folderKeyOfDir(cwd)) ?? []).includes(CHECK_PREFIX + hash), hash };
   }
 
@@ -581,7 +601,61 @@ export class PatchTrust implements PatchTrustStore {
   trust(file: string, hash: string): boolean {
     if (!isPatchFile(file) || !/^[0-9a-f]{64}$/.test(hash)) return false;
     this.add(folderKey(file), [hash]);
+    try {
+      const entry = this.hashOf(file);
+      if (entry.hash === hash) this.recordVersion(file, entry);
+    } catch {
+      // Unreadable now: trusted all the same, just not on record.
+    }
     return true;
+  }
+
+  // The patch's files as `entry` hashed them, relative to the folder
+  // holding `.threadbear/`, kept as a trusted version (patch-changes.ts).
+  // `ifNew`: only when this version isn't on record yet.
+  private recordVersion(file: string, entry: HashEntry, ifNew = false): void {
+    try {
+      const { key, folder, files } = this.versionOf(file, entry);
+      if (ifNew && this.versions.any(key)) return;
+      this.versions.record(key, { hash: entry.hash, files }, folder);
+    } catch {
+      // Only a description is lost.
+    }
+  }
+
+  // Every record's HEAD written (tests).
+  settled(): Promise<void> {
+    return this.versions.settled();
+  }
+
+  private versionOf(file: string, entry: HashEntry): { key: string; folder: string; files: FileShas } {
+    const named = path.resolve(file);
+    const folder = realpath(path.dirname(path.dirname(path.dirname(named))));
+    const rel = (p: string) => {
+      const r = path.relative(folder, p);
+      // `../shared/u.ts` for one outside the folder, as a worktree and its
+      // main checkout name it alike; absolute only across drives.
+      return path.isAbsolute(r) ? p : r.split(path.sep).join('/');
+    };
+    // `.threadbear/patches/<name>`, as it's named (a patch that's a link is
+    // still kept under its own name).
+    const own = path.relative(path.dirname(path.dirname(path.dirname(named))), named).split(path.sep).join('/');
+    const files = fileShas([[own, entry.own], ...entry.deps.map((d): [string, string | null] => [rel(d.path), d.sha256 ?? null])]);
+    return { key: versionKey(folderKey(file), own), folder, files };
+  }
+
+  // What changed since the version last trusted in the folder; with
+  // nothing on record and only hashes from before version 3 there, that
+  // it's asked again because how patches are checked changed.
+  private async changesOf(file: string, entry: HashEntry, legacyOnly: boolean): Promise<PatchChanges | undefined> {
+    try {
+      const { key, folder, files } = this.versionOf(file, entry);
+      const changes = await this.versions.describe(key, entry.hash, files, folder);
+      if (changes) return changes;
+    } catch {
+      // Nothing to say.
+    }
+    return legacyOnly ? { recheck: true } : undefined;
   }
 
   // Trusts patch files as they are on disk now, unasked: the first
@@ -676,6 +750,7 @@ export class PatchTrust implements PatchTrustStore {
         entry.trusted = true;
         this.approveEntry(entry);
         hash = entry.hash;
+        this.recordVersion(file, entry);
       } catch {
         continue;
       }
@@ -950,264 +1025,6 @@ export function patchHash(file: string): PatchHash {
   return { hash, own, root, deps, unnamed: missing, code, edges, looked: reads, ...extra };
 }
 
-// scanModule for a script a patch's command runs: its problem as words.
-function scriptScan(src: string, file: string): { specifiers: string[]; packages: string[]; strings: string[]; problem?: string } {
-  const { specifiers, packages, strings, problem } = scanModule(src, file);
-  if (!problem) return { specifiers, packages, strings };
-  return {
-    specifiers,
-    packages,
-    strings,
-    problem: problem.kind === 'parse' ? `can't be read (${problem.code}, line ${problem.line}), so patch trust can't check what it loads.` : `line ${problem.line} loads code by a name worked out as it runs (\`${problem.code}\`), which patch trust can't follow.`,
-  };
-}
-
-const SCANNED = ['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs', '.tsx', '.jsx'];
-
-// What a module loads, read from its syntax by a real parser: the local
-// specifiers it names with a plain string (static and dynamic imports,
-// re-exports, require, `import x = require`), and the first load the scan
-// can't follow (`problem`). Comments and strings are only words, so
-// `import/*c*/(name)` can't slip past and `// import(x)` doesn't count;
-// two regexes did both (Daybreak re-scan, 5 Nov). Parsed with oxc, as
-// TypeScript 7 has no parser to call from JS and Node's own type
-// stripping is experimental. A file that doesn't parse can't be checked.
-//
-// Covers how a module loads code by name: the module system and what hands
-// it out (`createRequire`, `node:module`, `getBuiltinModule`), workers, vm
-// and eval. Not shell commands or child processes: a patch's commands run
-// anything by design, and the scripts they name are hashed (namedPaths).
-// `strings`: every plain string in it, which a script's checks read for
-// paths of files it may run (script-trust.ts).
-// `packages`: the bare specifiers it imports (`zod`, `node:fs`), which are
-// hashed only when the repo commits them (tracked-packages.ts).
-//
-// `data` and `worktree`: strings found only as fields of the default export
-// that aren't commands (patchRoles), or only as its `worktree` setup and check
-// (writeRunsAsCode). Never a reason to hash less: `strings` still has them.
-export type ModuleScan = { specifiers: string[]; packages: string[]; strings: string[]; data?: string[]; worktree?: string[]; problem?: { kind: 'computed' | 'parse'; line: number; code: string } };
-
-export function scanModule(src: string, file: string): ModuleScan {
-  const ext = path.extname(file);
-  const sourceType = ext === '.cjs' || ext === '.cts' ? 'commonjs' : ext === '.mjs' || ext === '.mts' ? 'module' : 'unambiguous';
-  let parsed: ReturnType<typeof parseSync>;
-  try {
-    parsed = parseSync(file, src, { sourceType, preserveParens: false });
-  } catch (e) {
-    return { specifiers: [], packages: [], strings: [], problem: { kind: 'parse', line: 1, code: e instanceof Error ? e.message : String(e) } };
-  }
-  const lineAt = (at: number) => src.slice(0, at).split('\n').length;
-  if (parsed.errors.length) {
-    const err = parsed.errors[0];
-    return { specifiers: [], packages: [], strings: [], problem: { kind: 'parse', line: lineAt(err.labels[0]?.start ?? 0), code: err.message } };
-  }
-  const specifiers = new Set<string>();
-  const packages = new Set<string>();
-  const strings = new Set<string>();
-  // Each string by what it's for: one used as anything else even once is
-  // kept out of `data` and `worktree`, as it might be a command.
-  const roles = new Map<AstNode, 'data' | 'worktree'>();
-  const seen = { data: new Set<string>(), worktree: new Set<string>(), other: new Set<string>() };
-  const giveRole = (n: AstNode, role: 'data' | 'worktree') => {
-    if (plainString(n) === undefined) return;
-    roles.set(n, role);
-    if (n.type === 'TemplateLiteral') roles.set(n.quasis[0], role);
-  };
-  let readsBack = false;
-  let problem: { start: number; end: number } | undefined;
-  const refuse = (n: AstNode) => {
-    if (!problem || n.start < problem.start) problem = { start: n.start, end: n.end };
-  };
-  // A specifier written as one plain string: followed when it's a local
-  // file, left alone when it's a package, refused when it hands out more.
-  const named = (spec: AstNode | undefined, at: AstNode) => {
-    const value = spec && plainString(spec);
-    if (value === undefined) return refuse(at);
-    if (/^\.{1,2}(\/|$)|^\//.test(value)) specifiers.add(value);
-    else if (value.startsWith('file:')) {
-      try {
-        specifiers.add(fileURLToPath(value));
-      } catch {
-        refuse(at);
-      }
-    }
-    // A data: module's own imports are in a string, and `#x` maps through
-    // package.json to a local file this doesn't follow.
-    else if (/^(data:|#)/.test(value) || LOADER_MODULES.includes(value)) refuse(at);
-    // A package: hashed only when the repo commits it (tracked-packages.ts).
-    else packages.add(value);
-  };
-  // Identifiers and members a load handled already, so they aren't
-  // refused as bare references to `require`.
-  const handled = new Set<AstNode>();
-  const stack: { node: AstNode; parent?: AstNode; key?: string }[] = [{ node: parsed.program as unknown as AstNode }];
-  while (stack.length) {
-    const { node, parent, key } = stack.pop()!;
-    if (TYPE_ONLY.has(node.type)) continue;
-    const text = plainString(node);
-    if (text !== undefined && strings.size < 5000) strings.add(text);
-    // The fixed parts of `node ${x}`, which may name files too.
-    if (node.type === 'TemplateElement' && typeof node.value?.cooked === 'string' && strings.size < 5000) strings.add(node.value.cooked);
-    // `this` or a getter can read a literal back as something else (a hook's
-    // `get run() { return this.title; }`), so nothing here has a role.
-    if (node.type === 'ThisExpression' || (node.type === 'Property' && node.kind !== 'init')) readsBack = true;
-    const said = text ?? (node.type === 'TemplateElement' && typeof node.value?.cooked === 'string' ? (node.value.cooked as string) : undefined);
-    if (said !== undefined) seen[roles.get(node) ?? 'other'].add(said);
-    switch (node.type) {
-      case 'ExportDefaultDeclaration':
-        if (node.declaration.type === 'ObjectExpression') patchRoles(node.declaration, giveRole);
-        break;
-      case 'ImportDeclaration':
-      case 'ExportNamedDeclaration':
-      case 'ExportAllDeclaration':
-        if (node.source) named(node.source, node);
-        break;
-      case 'ImportExpression':
-        named(node.source, node);
-        break;
-      case 'TSImportEqualsDeclaration':
-        if (node.moduleReference?.type === 'TSExternalModuleReference') named(node.moduleReference.expression, node);
-        break;
-      case 'CallExpression': {
-        const callee = node.callee;
-        const isRequire = (callee.type === 'Identifier' && callee.name === 'require') || (callee.type === 'MemberExpression' && propertyName(callee) === 'require');
-        const isResolve = callee.type === 'MemberExpression' && callee.object.type === 'MetaProperty' && propertyName(callee) === 'resolve';
-        if (isRequire || isResolve) {
-          handled.add(callee);
-          named(node.arguments[0], node);
-        }
-        break;
-      }
-      case 'Identifier':
-        if (handled.has(node) || !isReference(parent, key)) break;
-        if (LOADER_NAMES.includes(node.name)) refuse(node);
-        break;
-      case 'MemberExpression': {
-        const name = propertyName(node);
-        if (name === undefined) {
-          // `process[k]`: any property, so any loader, by a name worked out later.
-          const o = node.object;
-          if (o.type === 'MetaProperty' || (o.type === 'Identifier' && RISKY_OBJECTS.includes(o.name))) refuse(node);
-        } else if (!handled.has(node) && LOADER_PROPERTIES.includes(name)) refuse(node);
-        break;
-      }
-    }
-    for (const k of Object.keys(node)) {
-      if (TYPE_KEYS.has(k)) continue;
-      const v = node[k];
-      for (const child of Array.isArray(v) ? v : [v]) {
-        if (child && typeof child === 'object' && typeof child.type === 'string') stack.push({ node: child as AstNode, parent: node, key: k });
-      }
-    }
-  }
-  return {
-    specifiers: [...specifiers],
-    packages: [...packages],
-    strings: [...strings],
-    data: readsBack ? [] : [...seen.data].filter((s) => !seen.other.has(s) && !seen.worktree.has(s)),
-    worktree: readsBack ? [] : [...seen.worktree].filter((s) => !seen.other.has(s)),
-    ...(problem ? { problem: { kind: 'computed' as const, line: lineAt(problem.start), code: src.slice(problem.start, problem.end).replace(/\s+/g, ' ').slice(0, 80) } } : {}),
-  };
-}
-
-// oxc's ESTree nodes, loosely: the scan only reads a few fields.
-type AstNode = { type: string; start: number; end: number; [field: string]: any };
-
-// Names that load code, or hand out something that can, when used as values.
-const LOADER_NAMES = ['require', 'eval', 'Function', 'createRequire', 'getBuiltinModule', 'dlopen'];
-const LOADER_PROPERTIES = ['require', 'createRequire', 'getBuiltinModule', 'dlopen', '_load'];
-// Modules that load code by a name or from a string.
-const LOADER_MODULES = ['module', 'node:module', 'vm', 'node:vm', 'worker_threads', 'node:worker_threads'];
-// Objects a computed `[k]` on could reach a loader through.
-const RISKY_OBJECTS = ['globalThis', 'global', 'process', 'module', 'require', 'self', 'window'];
-// TypeScript types: gone before the code runs, so nothing in them loads.
-const TYPE_KEYS = new Set(['typeAnnotation', 'typeArguments', 'typeParameters', 'returnType', 'superTypeArguments', 'implements']);
-const TYPE_ONLY = new Set(['TSInterfaceDeclaration', 'TSTypeAliasDeclaration', 'TSDeclareFunction']);
-
-function plainString(n: AstNode): string | undefined {
-  if (n.type === 'Literal' && typeof n.value === 'string') return n.value;
-  if (n.type === 'TemplateLiteral' && n.expressions.length === 0) return n.quasis[0]?.value?.cooked ?? undefined;
-  return undefined;
-}
-
-// The literals of a patch's `export default { ... }` that aren't commands:
-// shown, sent to an agent or matched, never handed to a shell
-// (readPatchModule in patches.ts). Only there, written in place: that object
-// has no name, so nothing else in the file can run what's in it, where
-// `{ title: 'x' }` anywhere else might be read back as `run: o.title` (Codex's
-// review). Anything less plain than this isn't given a role.
-const PATCH_FIELDS = new Set(['icon', 'appliesTo']);
-const ITEM_FIELDS = new Set(['title', 'note', 'icon', 'on', 'tell', 'prompt', 'url', 'edited']);
-function patchRoles(patch: AstNode, give: (n: AstNode, role: 'data' | 'worktree') => void): void {
-  const fields = (o: AstNode): [string, AstNode][] => o.properties.flatMap((p: AstNode) => {
-    const name = p.type === 'Property' ? propertyKey(p) : undefined;
-    return name === undefined ? [] : [[name, p.value] as [string, AstNode]];
-  });
-  const list = (v: AstNode): AstNode[] => (v.type === 'ArrayExpression' ? v.elements.filter(Boolean) : [v]);
-  for (const [name, value] of fields(patch)) {
-    if (PATCH_FIELDS.has(name)) list(value).forEach((v) => give(v, 'data'));
-    else if (name === 'worktree' && value.type === 'ObjectExpression') {
-      for (const [k, v] of fields(value)) {
-        // Not `teardown`: it runs in the thread's worktree as the agent left
-        // it, as the thread is archived, so what it reaches counts as code
-        // like any other command's.
-        if (k === 'setup' || k === 'check') give(v, 'worktree');
-        else if (k === 'keep') list(v).forEach((e) => give(e, 'data'));
-      }
-    } else if ((name === 'actions' || name === 'panels' || name === 'hooks') && value.type === 'ArrayExpression') {
-      for (const item of list(value)) {
-        if (item.type === 'ObjectExpression') for (const [k, v] of fields(item)) if (ITEM_FIELDS.has(k)) give(v, 'data');
-      }
-    }
-  }
-}
-
-// The name of an object literal's `name: value`, unless it's worked out.
-function propertyKey(n: AstNode): string | undefined {
-  if (n.computed) return undefined;
-  return n.key.type === 'Identifier' ? n.key.name : plainString(n.key);
-}
-
-// `a.b` and `a['b']` name `b`; `a[k]` names nothing the scan can know.
-function propertyName(n: AstNode): string | undefined {
-  if (!n.computed) return n.property.type === 'Identifier' ? n.property.name : undefined;
-  return plainString(n.property);
-}
-
-// Whether an identifier is a value in code, not a property's name or a label.
-function isReference(parent: AstNode | undefined, key: string | undefined): boolean {
-  if (!parent) return true;
-  if (key === 'property' && parent.type === 'MemberExpression') return !!parent.computed;
-  if (key === 'key') return !!parent.computed;
-  return key !== 'label' && parent.type !== 'MetaProperty';
-}
-
-// Paths a module names that start ./ or ../, anywhere: in a command
-// (`setup: "./scripts/setup.sh --fast"`), an argument, a comment. Extra
-// matches only add files to the hash. Pictures are left out: an icon is
-// only ever shown, and redrawing one shouldn't ask about the patch again.
-//
-// Linear in the text: the match is one greedy run with nothing after it to
-// backtrack into, and the trailing dots and colons (a sentence's full stop)
-// come off by a loop. `/[.:]+$/` restarted at every dot of a long run of
-// them, so `./` and a few MB of dots held the runner for minutes before
-// anyone was asked anything (Gautam's scan, 6 Nov). A match longer than
-// any path can be (PATH_MAX is 1024 on macOS, 4096 on Linux) is no file.
-export const MAX_PATH = 4096;
-
-export function namedPaths(src: string): string[] {
-  const out = new Set<string>();
-  const re = /(?<![\w./\\-])\.\.?\/[^\s'"`;&|()<>{}[\],*?!$=\\]+/g;
-  for (let m; (m = re.exec(src)); ) {
-    const found = m[0];
-    if (found.length > MAX_PATH) continue;
-    let end = found.length;
-    while (end > 0 && (found[end - 1] === '.' || found[end - 1] === ':')) end--;
-    const p = found.slice(0, end);
-    if (p.length > 2 && !PICTURES.includes(path.extname(p).toLowerCase())) out.add(p);
-  }
-  return [...out];
-}
 
 // A command a patch makes Threadbear run by itself (a worktree's `setup`,
 // a hook), held to what the hash can vouch for: one script, by a `./` or
@@ -1287,13 +1104,30 @@ export function actionCommandProblem(command: string, folder: string, files: str
 // repo too, each followed from its own folder and repo (checkDigest, and the
 // commands of a patch that loads without a hash). `missing`: files it names
 // that aren't there yet.
-function followOutside(command: string, label: string, start: FollowOptions, reads: Reads): { files: Set<string>; missing: Set<string>; problem?: string } {
+function followOutside(command: string, label: string, start: FollowOptions, reads: Reads): { files: Set<string>; missing: Set<string>; problem?: string; writeProblem?: string } {
   const files = new Set<string>();
   const missing = new Set<string>();
   const seen = new Set<string>();
   const queue: { file: string; dir: string }[] = [];
   let problem: string | undefined;
+  // Each reach's writes, held against all of their runs at the end: a
+  // script outside the repo that writes one the check runs (Daybreak 153).
+  const writes: Writes = { written: [], reached: [], pending: [], deps: [], exported: [], cleared: [] };
+  let wrote: string | undefined;
   const take = (reach: ScriptReach) => {
+    wrote ??= reach.writeProblem;
+    if (reach.writes) {
+      writes.written.push(...reach.writes.written);
+      writes.reached.push(...reach.writes.reached);
+      writes.somewhere ??= reach.writes.somewhere;
+      // A variable the check sets is the outside script's to write to too.
+      writes.pending!.push(...(reach.writes.pending ?? []));
+      writes.deps!.push(...(reach.writes.deps ?? []));
+      if (reach.writes.assignsAny) writes.assignsAny = true;
+      writes.exported!.push(...(reach.writes.exported ?? []));
+      writes.cleared!.push(...(reach.writes.cleared ?? []));
+      if (reach.writes.programDirs) writes.programDirs = [...new Set([...(writes.programDirs ?? []), ...reach.writes.programDirs])];
+    }
     for (const f of reach.files) files.add(f);
     for (const f of reach.missing) missing.add(f);
     for (const { file, dirs } of reach.outside ?? []) for (const dir of dirs) queue.push({ file, dir });
@@ -1312,9 +1146,13 @@ function followOutside(command: string, label: string, start: FollowOptions, rea
     files.add(script);
     // The script's own repo bounds what's followed as part of it, from the
     // folder it runs in: its `./x` is there, not beside it.
-    take(reachOf(script, { ...followOptions(path.dirname(script), reads), folder: dir, outside: true }));
+    take(reachOf(script, { ...followOptions(path.dirname(script), reads), folder: dir, outside: true, launches: start.launches, ...(start.strict ? { strict: true } : {}) }));
   }
-  return { files, missing, ...(problem ? { problem } : {}) };
+  const cross = writeProblem(writes, start.top);
+  if (cross?.definite) wrote ??= cross.problem;
+  else if (cross) problem ??= cross.problem;
+  if (wrote) problem = wrote;
+  return { files, missing, ...(problem ? { problem } : {}), ...(wrote ? { writeProblem: wrote } : {}) };
 }
 
 // What a schedule's check runs, for binding its approval to (a card, or an
@@ -1326,7 +1164,12 @@ function followOutside(command: string, label: string, start: FollowOptions, rea
 // that runs in turn isn't: a thread that asks first can't approve one
 // (threadbear-mcp.ts). Programs on PATH and installed packages aren't
 // followed, as for patches. `commandOnly`: nothing but the command counts.
-export type CheckDigest = { hash: string; files: string[]; problem?: string };
+// `writes`: it writes a file it then runs (Daybreak 153), so no approval,
+// an owner's included, can cover what will run.
+// A check no one can approve, said to whoever made it, owner included.
+export class CheckRefused extends Error {}
+
+export type CheckDigest = { hash: string; files: string[]; problem?: string; writes?: string };
 // What a card was put up for (threadbear-mcp.ts, checkGuard): the digest and
 // folder as it went up, neither when they couldn't be read here.
 export type CheckCard = { hash?: string; folder?: string };
@@ -1359,7 +1202,21 @@ export function checkDigest(command: string, cwd: string, commandOnly = false): 
   if (huge) problem ??= `the check reaches ${huge}, over ${MAX_READ_BYTES / 1024 / 1024} MB, more than patch trust reads.`;
   // Whether it stopped, not its wording: the bytes say what changed, and a
   // reworded message shouldn't hold every such check.
-  return { hash: sha256(Buffer.from(JSON.stringify([CHECK_TAG, command, pairs, Boolean(problem)]))), files: pairs.map(([f]) => f), ...(problem ? { problem } : {}) };
+  return { hash: sha256(Buffer.from(JSON.stringify([CHECK_TAG, command, pairs, Boolean(problem)]))), files: pairs.map(([f]) => f), ...(problem ? { problem } : {}), ...(followed.writeProblem ? { writes: followed.writeProblem } : {}) };
+}
+
+// Why a check a thread that asks first wants approved on a card can't be,
+// or undefined: it must be followable all the way as a Claude Code hook is
+// (FollowOptions.strict), running only programs known to load nothing from
+// the folder. A program on PATH handed a data file runs it as code by rules
+// of its own (`git -c alias.x='!sh payload.txt' x`, `sqlite3 :memory:
+// '.read payload.txt'`, `apply osascript payload.txt`), which a block list
+// can't keep up with (Grok's review of Daybreak 165). Not part of the
+// digest: an owner's check, or one approved before, keeps its approval.
+export function checkCardProblem(command: string, cwd: string): string | undefined {
+  const reads = new Reads();
+  const start = followOptions(cwd, reads);
+  return followOutside(command, 'the check', { ...start, strict: true }, reads).problem ?? checkDigest(command, cwd).problem;
 }
 
 // Every file a schedule's check reaches from `cwd`, as checkDigest follows
@@ -1403,7 +1260,8 @@ export function commandFiles(command: string, folder: string): { files: string[]
 // in its text names whole (writeRunsAsCode).
 export function commandFilesOutside(command: string, folder: string): { files: string[]; problem?: string } {
   const reads = new Reads();
-  const { files, missing, problem } = followOutside(command, 'the command', followOptions(folder, reads), reads);
+  // A patch's, so a script that starts programs is followed as before (FollowOptions.launches).
+  const { files, missing, problem } = followOutside(command, 'the command', { ...followOptions(folder, reads), launches: false }, reads);
   return { files: [...files, ...missing], ...(problem ? { problem } : {}) };
 }
 
@@ -1439,47 +1297,7 @@ export function liveCommandProblem(command: string, folder: string, files: strin
   return allowed.problem ?? reach.problem;
 }
 
-// What script-trust needs to follow a command run from `folder` (a Claude
-// Code hook, claude-trust.ts) the way it follows a patch's: the same
-// module scan and import resolution, bounded by the repo's top.
-export function followOptions(folder: string, reads?: Reads): FollowOptions {
-  const real = realpath(folder);
-  return { folder: real, top: repoTop(real), scanJs: scriptScan, resolveImport: (dir, spec) => resolveHelper(dir, spec, reads), namedPaths, ...(reads ? { reads } : {}) };
-}
-
-// The top of the git checkout (or worktree) `dir` is in, else `dir`.
-function repoTop(dir: string): string {
-  for (let d = dir; ; d = path.dirname(d)) {
-    if (fs.existsSync(path.join(d, '.git'))) return d;
-    if (path.dirname(d) === d) return dir;
-  }
-}
-
 const WINDOWS_CHECK = "On Windows, for now, a schedule's check doesn't run in a repo's folder, as it would run by itself: following what it runs there still has gaps. Give the schedule a folder outside any repo, or no check.";
-
-const PICTURES = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.icns', '.pdf', '.heic'];
-
-function isFile(p: string): boolean {
-  try {
-    return fs.statSync(p).isFile();
-  } catch {
-    return false;
-  }
-}
-
-// Where Node (or a bundler-ish habit) would find `spec`: as written, then
-// with a script extension, then as a folder's index. As written when none
-// is there, so it's hashed as missing.
-function resolveHelper(dir: string, spec: string, reads?: Reads): string {
-  const base = path.resolve(dir, spec.replace(/[?#].*$/, ''));
-  const tries = [base, ...[...SCANNED, '.json'].map((e) => base + e), ...SCANNED.map((e) => path.join(base, 'index' + e))];
-  for (const t of tries) {
-    // Each try is noted, so one turning up (or a link retargeted) shows.
-    if (isFile(t)) return reads ? (reads.real(t) ?? t) : realpath(t);
-    reads?.real(t);
-  }
-  return base;
-}
 
 function sha256(data: Buffer): string {
   return crypto.createHash('sha256').update(data).digest('hex');
@@ -1521,12 +1339,6 @@ export function folderKeyOfDir(dir: string): string {
   if (!top) return folder;
   const main = mainCheckoutOf(top);
   return main ? path.join(realpath(main), path.relative(top, folder)) : folder;
-}
-
-// The real form of a path, as it is when it isn't there (platform.ts): the
-// one every path here is compared by.
-function realpath(p: string): string {
-  return realPath(p);
 }
 
 // The nearest folder from `dir` up with a `.git`, when that `.git` is a

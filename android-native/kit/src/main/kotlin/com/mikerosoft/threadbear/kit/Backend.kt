@@ -28,6 +28,9 @@ class PhoneBackend(private val transport: ConvexTransport, private val token: St
     private fun args(vararg extra: Pair<String, JsonElement>): Map<String, JsonElement> =
         mapOf(*extra) + ("token" to JsonPrimitive(token))
 
+    private fun withNotes(notes: Boolean, vararg pairs: Pair<String, JsonElement>): Array<Pair<String, JsonElement>> =
+        if (notes) arrayOf(*pairs, "notes" to JsonPrimitive(true)) else arrayOf(*pairs)
+
     private fun <T> live(name: String, args: Map<String, JsonElement>, read: (JsonElement) -> T): Flow<T> =
         transport.subscribe(name, args).map { text ->
             try {
@@ -114,16 +117,20 @@ class PhoneBackend(private val transport: ConvexTransport, private val token: St
     fun thread(threadId: String): Flow<ThreadDetail?> =
         liveOrGone("phone:thread", args("threadId" to JsonPrimitive(threadId)), ThreadDetail::read)
 
-    /** The newest `limit` messages, tool lines included, live (backend API 2). */
-    fun messages(threadId: String, limit: Int): Flow<MessagePage> = live(
+    /**
+     * The newest `limit` messages, tool lines included, live (backend API 2).
+     * `notes` asks for the runner's notes too (role note, backend API 79):
+     * an older backend refuses an argument it doesn't know, so only from 79.
+     */
+    fun messages(threadId: String, limit: Int, notes: Boolean = false): Flow<MessagePage> = live(
         "phone:messages",
-        args("threadId" to JsonPrimitive(threadId), "limit" to JsonPrimitive(limit), "tools" to JsonPrimitive(true)),
+        args(*withNotes(notes, "threadId" to JsonPrimitive(threadId), "limit" to JsonPrimitive(limit), "tools" to JsonPrimitive(true))),
     ) { MessagePage.read(it as JsonObject) }
 
-    suspend fun olderMessages(threadId: String, beforeSeq: Int, limit: Int): MessagePage {
+    suspend fun olderMessages(threadId: String, beforeSeq: Int, limit: Int, notes: Boolean = false): MessagePage {
         val text = transport.query(
             "phone:messages",
-            args("threadId" to JsonPrimitive(threadId), "beforeSeq" to JsonPrimitive(beforeSeq), "limit" to JsonPrimitive(limit), "tools" to JsonPrimitive(true)),
+            args(*withNotes(notes, "threadId" to JsonPrimitive(threadId), "beforeSeq" to JsonPrimitive(beforeSeq), "limit" to JsonPrimitive(limit), "tools" to JsonPrimitive(true))),
         )
         return MessagePage.read(parseJson(text) as JsonObject)
     }
@@ -182,6 +189,17 @@ class PhoneBackend(private val transport: ConvexTransport, private val token: St
     suspend fun update(threadId: String, change: ThreadChange): String =
         command("phone:update", args("threadId" to JsonPrimitive(threadId), "change" to change.json))
 
+    /**
+     * Shares the thread by link, stops sharing it, or gives it a new link
+     * (backend API 8), as the website's Share button. `newLink` goes only
+     * when asked for.
+     */
+    suspend fun share(threadId: String, ask: ShareAsk): String {
+        val a = mutableListOf<Pair<String, JsonElement>>("threadId" to JsonPrimitive(threadId), "access" to JsonPrimitive(ask.access))
+        if (ask is ShareAsk.NewLink) a += "newLink" to JsonPrimitive(true)
+        return command("phone:share", args(*a.toTypedArray()))
+    }
+
     suspend fun create(text: String, runnerId: String? = null, cwd: String? = null): String {
         val a = mutableListOf<Pair<String, JsonElement>>("text" to JsonPrimitive(text))
         runnerId?.let { a += "runnerId" to JsonPrimitive(it) }
@@ -199,6 +217,31 @@ class PhoneBackend(private val transport: ConvexTransport, private val token: St
 
     /** Asks the thread's runner for its slash commands (API 62): the list comes back as the command's result. */
     suspend fun slashCommands(threadId: String): String = command("phone:slashCommands", args("threadId" to JsonPrimitive(threadId)))
+
+    /**
+     * Asks the thread's runner for its pending design reviews, or one of
+     * them (API 86): the answer comes back as the command's result
+     * (CommandStatus.designReviews).
+     */
+    suspend fun designReviews(threadId: String, reviewId: String?): String {
+        val a = mutableListOf<Pair<String, JsonElement>>("threadId" to JsonPrimitive(threadId))
+        reviewId?.let { a += "reviewId" to JsonPrimitive(it) }
+        return command("phone:designReviews", args(*a.toTypedArray()))
+    }
+
+    /** Answers a review at the revision it was read at (API 86; marks from 106). */
+    suspend fun respondReview(threadId: String, review: PhoneDesignReview, draft: DesignReviewDraft): String {
+        // A whole number: Convex's v.number() takes it either way, and the backend checks it's whole.
+        val revision = if (review.revision == Math.rint(review.revision) && Math.abs(review.revision) < 9e15) JsonPrimitive(review.revision.toLong()) else JsonPrimitive(review.revision)
+        return command(
+            "phone:respondReview",
+            args("threadId" to JsonPrimitive(threadId), "reviewId" to JsonPrimitive(review.id), "revision" to revision, "draft" to draft.arguments),
+        )
+    }
+
+    /** A review's stills, videos and sounds as storage addresses, live, as the runner uploads them (API 86, media from 106). */
+    fun reviewImages(threadId: String, sources: List<String>): Flow<List<MessageImage>> =
+        live("phone:reviewImages", args("threadId" to JsonPrimitive(threadId), "sources" to JsonArray(sources.map(::JsonPrimitive)))) { it.lossyList(MessageImage::read) }
 
     /** Before API 2: asks the runner to page older messages into phone:thread. */
     suspend fun loadEarlier(threadId: String, beforeSeq: Int): String =
@@ -227,11 +270,16 @@ class PhoneBackend(private val transport: ConvexTransport, private val token: St
     /** Every runner's logins with the models they offer (backend API 20), for the new thread pickers. */
     fun accounts(): Flow<List<PhoneAccount>> = live("phone:accounts", args()) { it.lossyList(PhoneAccount::read) }
 
-    /** `settings` (backend API 20 for an effort): the model and effort it starts on; `images` (API 18) its photos. */
+    /** `settings` (backend API 20 for effort, API 107 for pool/login/provider): the model/effort/pool it starts on; `images` (API 18) its photos. */
     suspend fun create(text: String, runnerId: String?, cwd: String?, images: List<String>, settings: NewThreadSettings): String {
         val a = mutableListOf<Pair<String, JsonElement>>("text" to JsonPrimitive(text))
         settings.model?.let { a += "model" to JsonPrimitive(it) }
         settings.effort?.let { a += "effort" to JsonPrimitive(it) }
+        settings.accountId?.let { a += "accountId" to JsonPrimitive(it) }
+        settings.poolId?.let {
+            a += "poolId" to JsonPrimitive(it)
+            settings.provider?.let { p -> a += "provider" to JsonPrimitive(p) }
+        }
         // Only when there are some: a backend before API 18 refuses the field.
         if (images.isNotEmpty()) a += "images" to JsonArray(images.map(::JsonPrimitive))
         runnerId?.let { a += "runnerId" to JsonPrimitive(it) }

@@ -16,7 +16,7 @@ runs under is the thing being changed. Today that's fragile:
 The built-in `threadbear` MCP server every session gets (create, update,
 delete and move threads; `runner/src/threadbear-mcp.ts`) was built
 separately and merged alongside this. Both are bound to the same thread
-(see "Tools for agents" in `docs/protocol.md`). A `restart_runner` MCP
+(see "Tools for agents" in `docs/protocol/tools.md`). A `restart_runner` MCP
 tool would be a thin wrapper over `runner.restart` below; it isn't built,
 since from a thread runner changes go out through the deploy script.
 
@@ -79,7 +79,7 @@ the data dir (`<home>`, normally `~/Library/Application Support/Threadbear`):
   it tries again itself after 5 s. SIGTERM (launchctl, a reboot) goes to
   every child, which get 20 s before SIGKILL (the plist's ExitTimeOut is
   30). A child that loses its IPC channel stops.
-- **Handovers** (docs/protocol.md, "Handovers"). An idle restart with busy
+- **Handovers** (docs/protocol/updates.md, "Handovers"). An idle restart with busy
   threads (a deploy, the runner following main) doesn't wait for them.
   The runner lets go of its idle threads and the port, writes
   `run/drain-<pid>.json`, and sends `{ type: "handover" }`; the
@@ -164,7 +164,7 @@ the data dir (`<home>`, normally `~/Library/Application Support/Threadbear`):
 
 ### 2. Restarting without killing the turn
 
-- **Protocol** (update `docs/protocol.md` first):
+- **Protocol** (update `docs/protocol/updates.md` first):
   - `runner.restart { when?: "idle" | "now", resume?: { threadId, text },
     reason?: string }` returns `{ scheduled: boolean, waitingFor: string[] }`
     (`waitingFor`: the ids of threads keeping it from restarting).
@@ -214,9 +214,13 @@ the data dir (`<home>`, normally `~/Library/Application Support/Threadbear`):
   filtered to one thread.
 - `tb export <id> [--out DIR]`: `thread.json`, `events.ndjson` and
   `media/` in the mock runner's fixture format, by default under
-  `app/.fixtures/threads/<id>` (private and gitignored), so a rendering bug
+  `.fixtures/threads/<id>` at the repo's top (private and gitignored), so a rendering bug
   in one of Mike's threads can be reproduced against the mock runner.
 - `tb rpc <method> [json]`: a raw call, printing the result.
+- `tb red-watch [--quiet]`: in a checkout, starts one thread to fix each
+  workflow marked `# tb land: hold while red` that's red on main, and
+  tells it when it fails again or passes (docs/thread-worktrees.md, "Red
+  on GitHub"). A schedule's check runs it every 10 minutes on Mike's Mac.
 - `tb activity` (and `--summary`): what Mike has clicked, opened, chosen and
   sent in the app lately, or what he uses most, while he has the activity log
   on (Settings > General; off by default, so other people's copies never
@@ -238,17 +242,24 @@ rest, and `tb <command> --help` explains one.
   tree's runner in the foreground on a temp data dir (refuses the real
   one) and prints the `<home>/tb` for `tb` and the `dev-app.sh start
   --home` line for the app. A new data dir's `runner.json` defaults threads
-  to `<home>/work`, the first Claude login that isn't hidden, noted or
-  plan-ended, else claude-main (`runner/src/test-login.ts`; `TB_E2E_ACCOUNT`
+  to `<home>/work`, the first Claude login that isn't hidden, noted,
+  plan-ended or lately refused (the real runner's `sign-in-refusals.json`),
+  else claude-main (`runner/src/test-login.ts`; `TB_E2E_ACCOUNT`
   picks one), and claude-haiku-5-5 (`defaults.model`, which
   the runner applies to a `threads.create` with no model), from `tb` or a
   debug app's composer alike. Run it in the background and use the
   `<dev home>/tb` it prints: a bare `tb` reaches the live runner unless
-  `THREADBEAR_HOME` is set in that same command.
+  `THREADBEAR_HOME` is set in that same command. Only the thread that
+  started it (and what that thread runs), a terminal and the app can use it:
+  another thread's tb is turned away with 4403 (Daybreak finding 177,
+  docs/protocol/connection.md "Who's really calling"), so start your own.
 - Leave `--home` out, or keep it and any extra work folders under `$TMPDIR`:
   Agent Archive skips transcripts from there, but not from `/tmp`, so a
   try-out thread in `/tmp` ends up in Mike's archive.
-- Stop it with the `kill <pid>` it prints, never `pkill`, and before you
+- Stop it with the `kill <pid>` it prints, never `pkill`, and wait for
+  `The dev runner stopped.` before starting another on that data dir.
+  `kill` returns as soon as it sends the signal; the wrapper waits for its
+  child runner and CLIs to finish cleanup. Stop it before you
   deploy or end your turn: the live runner's restart waits for it. Its temp
   data dir goes with it (`--keep` keeps it).
 - Trying something on real-sized data (a sidebar with hundreds of
@@ -271,7 +282,7 @@ rest, and `tb <command> --help` explains one.
   than stopping the live runner's CLIs it names. `--home` on a folder
   holding a thread whose folder isn't under `$TMPDIR` is refused.
   `test/unit/real-copy.test.ts` covers it.
-- `./check.sh [--quick | --app] [--e2e] [--shots DIR] [--only STEPS]` at the repo root:
+- `./check.sh [--quick | --app] [--all] [--fresh] [--e2e] [--shots DIR] [--only STEPS]` at the repo root:
   runner typecheck, unit tests and deploy tests, app `swift build` and
   `swift test` (with the mock runner's packages installed and its tests
   required). `--app` is the app's part alone. `--e2e`
@@ -281,7 +292,11 @@ rest, and `tb <command> --help` explains one.
   run ends with the `./check.sh --only` that runs what failed again, which `tb land`
   uses to find the landing that broke a group
   (docs/thread-worktrees.md, "Finding who broke a group"). One line per step, nonzero exit if
-  anything failed, on the Node `runner/scripts/find-node.sh` picks.
+  anything failed, on the Node `runner/scripts/find-node.sh` picks. A step
+  or runner test file that passed in the last week with the same inputs is
+  skipped, its ok line saying when (docs/thread-worktrees.md, "What passed
+  before is skipped"); `--fresh` (`tb land --full`) and `--all` read no
+  records.
   Unit tests preload `runner/test/helpers/clean-env.ts`: each process gets
   a temporary HOME and XDG folders, and inherited account/data overrides
   are cleared. `private-home.ts` rejects reads of real Claude, Codex,
@@ -301,7 +316,8 @@ rest, and `tb <command> --help` explains one.
   when the lint setup or packages change) with mikecann-lint
   (`eslint.config.mjs`): fix the cause the message names; old problems are
   exempt in `eslint-suppressions.json`, and a disable comment needs a reason
-  after `--`. It skips the deploy tests and BearDock's unless something they
+  after `--`. GitHub runs the same lint, all of it, on pull requests and
+  main (`.github/workflows/lint.yml`). It skips the deploy tests and BearDock's unless something they
   cover changed from main (`--all` runs them anyway). The Swift app's part is
   under a minute with a warm `app/.build` and 5 to 10 minutes in a folder
   that has never built, so run it in the background. Nothing in it touches
@@ -313,9 +329,32 @@ rest, and `tb <command> --help` explains one.
   browser (6 Nov); a hook blocks `npm test` and `check.sh --local` there. It
   copies the checkout over, runs it, brings back failed steps' logs and
   deletes the copy (`scripts/check-remote.sh`); one run at a time, so it may
-  say it's waiting for another thread's. A host short of disk is passed over
-  (8 GiB free for Swift, 2 otherwise), and if none has room the check fails
-  and names them. A host that stops answering partway is dropped for the
+  say it's waiting for another thread's. A landing's check (tb land sets
+  `THREADBEAR_CHECK_FIRST`) goes ahead of everything else waiting on its
+  host: other checks, GPUI builds,
+  measurements and Tinker Desk's `heavy` jobs say they're letting it go
+  first (`scripts/host-turn.sh` says how). It still waits for what's
+  running; it doesn't get a slot of its own. A landing's check that needs a
+  Mac is split when a Linux host and a Mac both answer: the steps a Linux
+  host can run (`LINUX_STEPS` in check-remote.sh, `check.sh --part linux`)
+  go to the cloud box and the rest (`--part mac`: the Swift ones) to Tinker
+  Desk, at the same time, and it passes only if both halves do. The Mac half
+  also checks the desktop app's macOS build (`desktop macos check`), which
+  the Linux host can't compile. Its output
+  shows each half's lines marked `[no Mac]` and `[Mac]` as they come, then
+  the two merged as one check, `Checking on cloud+tinker-desk`. With only
+  one kind of host answering it runs whole as before; a Linux half no Linux
+  host could take runs on the Mac too. A host short of disk is passed over
+  (8 GiB free for Swift or desktop/'s Rust, 2 otherwise), and if none has
+  room the check fails and names them. A check that fails on a host that ran
+  under 1 GiB free during it is run again on another host (or the same one,
+  after idle build folders there are given back), twice at most; out of disk
+  every time, it ends as no host able to run it (exit 69 under `tb land`),
+  which blames no landing. Under 12 GiB free, a run first gives back idle
+  build folders, including cargo targets made by hand in
+  `~/.cache/threadbear-check` (longest unused first; any idle three days go
+  anyway), so build into those only through `desktop/scripts/remote.sh`.
+  A host that stops answering partway is dropped for the
   next one; if none can be reached it runs here at low priority. `--e2e`
   always runs here, as it needs the claude login.
 - Tinker Desk's GPUI build folder (`~/.cache/threadbear-check/gpui`) is a
@@ -611,7 +650,12 @@ rollback covers a release that doesn't come up.
   minutes, starts the fix thread in its own checkout (`RemoteUpdateFixer`
   in `runner/src/fix-update.ts`): once per runner and commit, whatever kind
   it says, at most one thread or message per runner every 10 minutes, and
-  only for a commit on its own main or GitHub's. A report the main Mac
+  only for a commit on its own main or GitHub's. Its prompt has only what
+  the main Mac checked itself (the runner's id, the kind, the commit's
+  short id and subject from its own repo), never the machine's error text,
+  log path or name: those are that key's words, and the thread starts with
+  no Start card (Codex Security, 21 Nov). It reads them on that machine,
+  through a thread there. A report the main Mac
   hasn't fixed in 12 hours (its runner older than the backend, say) is
   handed over from the machine as before.
   Before, that machine's thread asked the main Mac for one, and a runner

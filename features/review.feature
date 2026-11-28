@@ -1,7 +1,7 @@
 Feature: Design reviews
   As someone an agent shows design options to (its show_options)
   I want them in a window of their own, big enough to compare
-  So I can step through them, tick one or several, say why and send it
+  So I can step through them, read why under each, tick one or several, say why and send it
 
   # The demo thread's review has four options, each one picture: A, B and C to
   # pick from, C the agent's pick, and D for reference only.
@@ -10,14 +10,22 @@ Feature: Design reviews
     When I open the thread "Compare account picker designs"
 
   @review.window @transcript.review
-  Scenario: The card opens the review on its first option, one at a time
+  Scenario: The card opens the review on its first option
     When I press "Compare 4 images"
-    Then the review window is open on option "A", one at a time
+    Then the review window is open on option "A"
+
+  # The card shows each option's small picture and name (Mike, 20 Nov: the
+  # reply needn't list them), and a click on one opens the window on it. The
+  # Swift app's card has only the button.
+  @review.window @transcript.review @swift-pending
+  Scenario: An option's picture on the card opens the review on that option
+    When I press the picture of "C. Account pools" on the review's card
+    Then the review window is open on option "C"
 
   @review.window
   Scenario: A review: link in the agent's reply opens that review
     When I follow the link "review:review_account" in the agent's last reply
-    Then the review window is open on option "A", one at a time
+    Then the review window is open on option "A"
 
   # An ask's link is followed from inside the composer's own update, and the
   # transcript read the composer back to reach the app, which crashed the
@@ -27,7 +35,7 @@ Feature: Design reviews
     When I send "Which one? Pick a design"
     Then the card in the composer asks "Pick one of the account picker designs"
     When I press link 1 of ask 1 on the card
-    Then the review window is open on option "A", one at a time
+    Then the review window is open on option "A"
 
   @header.pendingreviews
   Scenario: The bar over the thread says how many reviews are waiting
@@ -39,7 +47,7 @@ Feature: Design reviews
   Scenario: The bar's list opens a review that's waiting
     When I press the bar's "Review design options (1)"
     And I press the review "Account picker" in the bar's list
-    Then the review window is open on option "A", one at a time
+    Then the review window is open on option "A"
 
   @review.picks
   Scenario: Ticking options says what Send will send
@@ -111,97 +119,3 @@ Feature: Design reviews
     When I press "Open review"
     Then the review window shows what was sent: "C" and "C, please."
     And nothing can be changed in the review
-
-  @review.nav
-  Scenario: Next steps through every option, then shows them all to choose from
-    When I open the review
-    And I press "Next (→)" in the review
-    Then the review is on option "B", shot 1
-    When I press "Next (→)" in the review
-    And I press "Next (→)" in the review
-    Then the review is on option "D", shot 1
-    When I press "See them all and choose (→)" in the review
-    Then the review shows them all
-    When I press "Back to the last one (←)" in the review
-    Then the review is on option "D", shot 1
-
-  @review.nav
-  Scenario: Every shot of an option comes before the next option
-    Given the agent shows options with several shots each
-    When I open that review
-    Then the review is on option "A", shot 1
-    When I press "Next (→)" in the review
-    Then the review is on option "A", shot 2
-    When I press "Next (→)" in the review
-    And I press "Next (→)" in the review
-    Then the review is on option "B", shot 1
-    When I press "Previous (←)" in the review
-    Then the review is on option "A", shot 3
-    When I press "B. One picker, shot 2" in the review
-    Then the review is on option "B", shot 2
-
-  # The Swift scripts' keys go to the main window, not a review's.
-  @review.nav @swift-pending
-  Scenario: The arrow keys step through the shots, and Return shows them all
-    Given the agent shows options with several shots each
-    When I open that review
-    And I press the "right" key in the review
-    Then the review is on option "A", shot 2
-    When I press the "down" key in the review
-    Then the review is on option "B", shot 1
-    When I press the "enter" key in the review
-    Then the review shows them all
-    When I press the "enter" key in the review
-    Then the review is on option "B", shot 1
-
-  @review.zoom @review.minimap
-  Scenario: Full size shows the shot at its own size, with a minimap of all of it
-    When I open the review
-    And I show the shot at full size
-    Then the shot is zoomed in, with the minimap showing
-    When I fit the shot in its space
-    Then the shot fits, with no minimap
-
-  # The Swift scripts' keys go to the main window, not a review's.
-  @review.zoom @swift-pending
-  Scenario: Esc takes a zoomed shot back to fitting, then shows them all
-    When I open the review
-    And I show the shot at full size
-    And I press the "escape" key in the review
-    Then the shot fits, with no minimap
-    When I press the "escape" key in the review
-    Then the review shows them all
-
-  @review.holdspace
-  Scenario: Today's version can be flicked to and back
-    When I open the review
-    And I press "Flick to Moving mid-thread: click, or hold Space" in the review
-    Then the review shows today's version over option "A"
-    When I press "Back to A (or let go of Space)" in the review
-    Then the review shows option "A" again
-
-  @review.openlive
-  Scenario: An option that runs live can be tried from its caption
-    Given the agent shows options with several shots each
-    When I open that review
-    Then the caption offers nothing to try live
-    When I press "C. Account pools" in the review
-    Then the caption offers "http://localhost:5190/c" to try live
-
-  @review.media @windows-pending @linux-pending
-  Scenario: A clip plays on the stage
-    Given the agent shows options with several shots each
-    When I open that review
-    And I press "C. Account pools" in the review
-    Then the stage plays the clip
-
-  # A page shows in place, sealed with its scripts off, as the pane's local
-  # pages do: the GPUI window through the web runtime, which isn't on
-  # Windows and Linux yet (there it's the still, with Open the page).
-  @review.media @web-runtime @windows-pending @linux-pending
-  Scenario: A page shows in place on the stage
-    Given the web runtime is installed
-    And the agent shows options with several shots each
-    When I open that review
-    And I press "B. One picker, shot 2" in the review
-    Then the stage shows the page

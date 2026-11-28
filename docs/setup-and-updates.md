@@ -95,7 +95,7 @@ someone whose work keeps them on its own tailnet: no phone and no second Mac the
    runner's key and sets `RUNNER_KEY`, deploys the functions and the website, and writes
    `runner.json`. A second Mac (`--existing`) gets no Convex login, deploy key or
    `RUNNER_KEY`: the first Mac gives it a runner key of its own with `tb runner add`
-   (docs/protocol.md, "Runner keys"). No `.env.local` and no env vars set by hand. With the self-hosted
+   (docs/protocol/keys.md, "Runner keys"). No `.env.local` and no env vars set by hand. With the self-hosted
    option it starts the local backend instead.
 3. Builds and installs the runner and the Mac app (today's two scripts, folded together).
    The runner's typecheck and unit tests (up to an hour on a busy Mac) only run when
@@ -135,12 +135,15 @@ back says why in `tb status` and the Updates panel, and goes out on the next hou
 once the checks are green. When main's newest commit is red, the newest older one since
 the last release that GitHub checked and passed on every workflow goes out instead (an
 hour old at least, and the head of a push, so its changes were checked on their own), so
-one red push doesn't hold releases for days. The tag is signed with Mike's SSH signing key and pushed to GitHub. The tag's message
-starts with plain-words notes ("What's new:", a few lines Opus writes from the commits
+one red push doesn't hold releases for days. The tag is signed with Mike's SSH signing key and pushed to GitHub. The tag's message starts with plain-words notes ("What's new:", a few lines Opus writes from the commits
 on Mike's runner, for people who use Threadbear rather than work on it), then lists
 every commit since the last tag. The app's Updates panel shows the notes, and the
 commit subjects only for a release from before there were notes. If the model call
-fails, the release goes out without notes.
+fails, the release goes out without notes. On GitHub, each `release/YYYY-MM-DD` tag also
+builds and attaches `threadbear-android.apk` (`.github/workflows/android.yml`) and an
+Apple Silicon `threadbear-mac-arm64.zip` bundle (`.github/workflows/mac-release.yml`,
+ad-hoc signed with `build.json` `checkout` and `origin` cleared so downloaded copies stay
+off Mike's Sentry).
 
 **Signed, because it's code that runs as you.** Setup pins Mike's public key
 (`scripts/release-signers`) into the data folder. The runner ignores any release tag that
@@ -271,17 +274,17 @@ it public is Mike's call, once he's happy for others to use it.
    end in a sandbox against a new project except the install step. Mike's defaults
    (default folder, account notes, pool folders) moved from the code into his
    runner.json. The pairing QR code and the browser sign-in moved into the Mac app on
-   28 Oct (Settings › Phone & browser, docs/protocol.md "Devices"), so setup now points
+   28 Oct (Settings › Phone & browser, docs/protocol/moves.md "Devices"), so setup now points
    there and the terminal scripts are the fallback.
 5. Done 29 Oct: Mike's releases. His runner tags a signed `release/<date>` once a
    day (runner.json `releases`); a fork's runner fetches and checks them
-   (runner/src/upstream.ts, docs/protocol.md "Mike's releases"); the Updates panel's
+   (runner/src/upstream.ts, docs/protocol/updates.md "Mike's releases"); the Updates panel's
    From Mike section and `tb updates` show what's new; Bring Them In starts the merge
    thread (docs/bringing-in-updates.md); `tb land` never rebases a merge; setup forks
    and pins the key.
 6. The heavy bits over Tailscale for the phone and the website.
 7. Done 29 Oct: a second runner on the same backend, on Bruce rather than Tinker Desk.
-   Each one has its own key since 5 Nov (docs/protocol.md, "Runner keys"). Any number of
+   Each one has its own key since 5 Nov (docs/protocol/keys.md, "Runner keys"). Any number of
    Macs or Linux servers can join: INSTALL.md sets them up.
 8. Done 7 Nov: self-hosted backend as a setup option (`setup --self-hosted`,
    docs/self-hosting.md). Docker on the same Mac, served with `tailscale serve`,
@@ -303,7 +306,7 @@ other app using that drive until someone answers. That
 goes for a fork and an own-deployment install as much as Mike's.
 `install-runner.sh` says this at the end of an install and opens the pane on a
 Mac without the app, `tb status` says while it's missing, and a Mac without the
-app gets a thread about it (docs/protocol.md, "A dialog on a Mac's screen").
+app gets a thread about it (docs/protocol/updates.md, "A dialog on a Mac's screen").
 
 ## Research notes
 

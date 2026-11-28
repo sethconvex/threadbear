@@ -210,7 +210,7 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				BB0000000000000000000201 /* XCLocalSwiftPackageReference "ThreadbearKit" */,
-				BB0000000000000000000202 /* XCLocalSwiftPackageReference "../app/SentryBinary" */,
+				BB0000000000000000000202 /* XCLocalSwiftPackageReference "SentryBinary" */,
 				BB0000000000000000000203 /* XCLocalSwiftPackageReference "WhisperBinary" */,
 			);
 			preferredProjectObjectVersion = 77;
@@ -287,7 +287,7 @@
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
-				MARKETING_VERSION = 1.0.4;
+				MARKETING_VERSION = 1.0.5;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = iphoneos;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
@@ -310,7 +310,7 @@
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
-				MARKETING_VERSION = 1.0.4;
+				MARKETING_VERSION = 1.0.5;
 				SDKROOT = iphoneos;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				VALIDATE_PRODUCT = YES;
@@ -472,9 +472,9 @@
 			isa = XCLocalSwiftPackageReference;
 			relativePath = ThreadbearKit;
 		};
-		BB0000000000000000000202 /* XCLocalSwiftPackageReference "../app/SentryBinary" */ = {
+		BB0000000000000000000202 /* XCLocalSwiftPackageReference "SentryBinary" */ = {
 			isa = XCLocalSwiftPackageReference;
-			relativePath = ../app/SentryBinary;
+			relativePath = SentryBinary;
 		};
 		BB0000000000000000000203 /* XCLocalSwiftPackageReference "WhisperBinary" */ = {
 			isa = XCLocalSwiftPackageReference;

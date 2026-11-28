@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
-import { CodexAdapter, CodexSession, codexModelChoices, type CodexAdapterDeps } from '../../src/adapters/codex/adapter.ts';
+import { CodexAdapter, CodexSession, codexModelChoices, coordinatorMcpLeaks, coordinatorMcpOff, type CodexAdapterDeps } from '../../src/adapters/codex/adapter.ts';
 import { OVERSIZED_LINE } from '../../src/adapters/codex/appserver.ts';
 import { FILE_CHANGE_RULE } from '../../src/adapters/codex/approvals.ts';
 import { TOOL_GUIDANCE } from '../../src/adapters/codex/tools.ts';
@@ -299,6 +299,98 @@ test('a thread that is gone ends the session with SessionNotFoundError', async (
   await h.conn.closed;
 });
 
+test("an extra login: ~/.codex is asked about once, the login linked, and its hooks' trust sent on start", async () => {
+  const root = fs.realpathSync(tmp());
+  const main = path.join(root, '.codex');
+  const login = path.join(root, 'codex-1');
+  fs.mkdirSync(main);
+  fs.mkdirSync(login);
+  fs.writeFileSync(path.join(main, 'hooks.json'), '{"hooks":{}}');
+  fs.writeFileSync(path.join(main, 'config.toml'), 'model = "x"\n');
+  fs.writeFileSync(path.join(main, 'AGENTS.md'), '# Mike\n');
+  const f = await fake();
+  const adapter = new CodexAdapter({
+    codexBinary: () => f.bin,
+    registry: new ProcessRegistry(tmp(), nullLogger),
+    log: nullLogger,
+    codexMainDir: main,
+    timings: { finishWaitMs: 500, closeWaitMs: 2000, terminateMs: 500, spawnRetryForMs: PATIENCE_MS },
+  });
+  const extra: Account = { ...account, id: 'codex-1', configDir: login };
+  const hooks = [{ key: `${path.join(main, 'hooks.json')}:pre_tool_use:0:0`, trustStatus: 'trusted', currentHash: 'sha256:aaa' }];
+  const h = await (async () => {
+    const opening = open({ adapter, account: extra });
+    // First the short-lived process on ~/.codex.
+    const probe = await f.next();
+    await probe.init();
+    const read = await probe.request('config/read');
+    probe.respond(read.id, { config: { model: 'x' }, origins: {} });
+    const list = await probe.request('hooks/list');
+    probe.respond(list.id, { data: [{ cwd: '/tmp', hooks, warnings: [], errors: [] }] });
+    return opening;
+  })();
+  const req = await h.conn.request('thread/start');
+  assert.deepEqual((req.params.config as Record<string, unknown>)['hooks.state'], { [`${path.join(login, 'hooks.json')}:pre_tool_use:0:0`]: { trusted_hash: 'sha256:aaa' } });
+  assert.equal(fs.readlinkSync(path.join(login, 'AGENTS.md')), path.join(main, 'AGENTS.md'));
+  assert.equal(fs.readlinkSync(path.join(login, 'config.toml')), path.join(main, 'config.toml'));
+  h.conn.respond(req.id, threadResult('th-1'));
+  await h.session.end();
+  // Nothing changed in ~/.codex: the next session asks nothing more.
+  const r = await open({ adapter, account: extra, resume: true, sessionId: 'th-old' });
+  const resume = await r.conn.request('thread/resume');
+  assert.ok((resume.params.config as Record<string, unknown>)['hooks.state']);
+  await r.session.end();
+});
+
+// From the third review round, 23 Nov 2026: hooks/list failing doesn't lose
+// what config/read said, and an answer that wasn't whole is asked again.
+test("an extra login: hooks/list failing still shares config.toml, and ~/.codex is asked again", async () => {
+  const root = fs.realpathSync(tmp());
+  const main = path.join(root, '.codex');
+  const login = path.join(root, 'codex-1');
+  fs.mkdirSync(main);
+  fs.mkdirSync(login);
+  fs.writeFileSync(path.join(main, 'hooks.json'), '{"hooks":{}}');
+  fs.writeFileSync(path.join(main, 'config.toml'), 'model = "x"\n');
+  const f = await fake();
+  let clock = Date.now();
+  const adapter = new CodexAdapter({
+    now: () => clock,
+    codexBinary: () => f.bin,
+    registry: new ProcessRegistry(tmp(), nullLogger),
+    log: nullLogger,
+    codexMainDir: main,
+    timings: { finishWaitMs: 500, closeWaitMs: 2000, terminateMs: 500, spawnRetryForMs: PATIENCE_MS },
+  });
+  const extra: Account = { ...account, id: 'codex-1', configDir: login };
+  const answer = async (hooks: 'fail' | 'ok') => {
+    const probe = await f.next();
+    await probe.init();
+    const read = await probe.request('config/read');
+    probe.respond(read.id, { config: {}, origins: {} });
+    const list = await probe.request('hooks/list');
+    if (hooks === 'fail') probe.fail(list.id, -32601, 'no such method');
+    else probe.respond(list.id, { data: [{ cwd: '/tmp', hooks: [{ key: `${path.join(main, 'hooks.json')}:stop:0:0`, trustStatus: 'trusted', currentHash: 'sha256:a' }], warnings: [], errors: [] }] });
+  };
+  const opening = open({ adapter, account: extra });
+  await answer('fail');
+  const h = await opening;
+  const req = await h.conn.request('thread/start');
+  assert.equal((req.params.config as Record<string, unknown>)['hooks.state'], undefined);
+  assert.equal(fs.readlinkSync(path.join(login, 'config.toml')), path.join(main, 'config.toml'));
+  h.conn.respond(req.id, threadResult('th-1'));
+  await h.session.end();
+  // Not whole, so the next start asks again (within 5 minutes only by the clock).
+  clock += 6 * 60_000;
+  const again = open({ adapter, account: extra });
+  await answer('ok');
+  const r = await again;
+  const req2 = await r.conn.request('thread/start');
+  assert.ok((req2.params.config as Record<string, unknown>)['hooks.state']);
+  r.conn.respond(req2.id, threadResult('th-2'));
+  await r.session.end();
+});
+
 test('traffic before thread/start answers is routed once the id is known', async () => {
   const h = await open();
   const req = await h.conn.request('thread/start');
@@ -332,7 +424,7 @@ test('a send before start is held, then sent as turn/start with images first', a
   await h.session.end();
 });
 
-// docs/protocol.md, "Pictures in a message".
+// docs/protocol/threads.md, "Pictures in a message".
 test('pictures go to Codex where their [Picture N] markers are, the rest before the words', async () => {
   const h = await open();
   await started(h);
@@ -1086,7 +1178,7 @@ test('auto on Codex is as careful as ask, as Codex has no classifier', async () 
   h.conn.respond(req.id, threadResult('th-1'));
 });
 
-// Slash commands (docs/protocol.md, "Slash commands"): the ones Codex's
+// Slash commands (docs/protocol/threads.md, "Slash commands"): the ones Codex's
 // terminal app runs become the app-server calls that do them.
 test('/compact is thread/compact/start, and its turn (id from turn/started) answers the message', async () => {
   const h = await open();
@@ -1175,5 +1267,132 @@ test('/review with a folder move still to send is a turn, which carries the move
   const req = await turnStarts(h, 'u1');
   assert.equal(req.params.cwd, other);
   assert.equal(h.conn.sent('review/start').length, 0);
+  await h.session.end();
+});
+
+// A Codex coordinator stays read-only: plugins and apps off for its process,
+// config.toml's servers off for its thread, Agent Archive kept, and it
+// refuses to start while any other server still offers tools.
+const coordinatorRole = { role: 'coordinator' as const, checkTool: () => undefined };
+
+test('a Codex coordinator starts with only Agent Archive among its MCP servers', async () => {
+  const f = await fake();
+  const adapter = new CodexAdapter({ codexBinary: () => f.bin, registry: new ProcessRegistry(tmp(), nullLogger), log: nullLogger, toolsFor: () => [], mcpServers: () => ({ 'agent-archive': { command: '/bin/node', args: ['archive.js', 'mcp'] } }) });
+  const h = await open({ adapter, coordinator: coordinatorRole });
+  assert.deepEqual(h.conn.hello.argv, ['app-server', '--disable', 'plugins', '--disable', 'apps']);
+  const read = await h.conn.request('config/read');
+  assert.equal((read.params as { cwd: string }).cwd, h.home);
+  h.conn.respond(read.id, { config: { mcp_servers: { node_repl: {}, connectors: {}, 'agent-archive': {} } } });
+  const req = await h.conn.request('thread/start');
+  const cfg = (req.params as { config: Record<string, unknown> }).config;
+  assert.equal(cfg['mcp_servers.node_repl.enabled'], false);
+  assert.equal(cfg['mcp_servers.connectors.enabled'], false);
+  assert.equal('mcp_servers.agent-archive.enabled' in cfg, false);
+  assert.equal(cfg['mcp_servers.agent-archive.command'], '/bin/node');
+  assert.ok(Array.isArray(cfg['mcp_servers.agent-archive.enabled_tools']));
+  h.conn.respond(req.id, threadResult('th-1'));
+  const status = await h.conn.request('mcpServerStatus/list');
+  assert.equal((status.params as { threadId: string }).threadId, 'th-1');
+  h.conn.respond(status.id, { data: [
+    { name: 'agent-archive', runtimeStatus: 'connected', tools: { search_archive: {} } },
+    { name: 'node_repl', runtimeStatus: 'disabled', tools: {} },
+  ], nextCursor: null });
+  await waitFor(() => h.rec.kinds().includes('session'));
+  await h.session.end();
+});
+
+test('a Codex coordinator that would still have a writable MCP server refuses to start', async () => {
+  const h = await open({ coordinator: coordinatorRole });
+  const read = await h.conn.request('config/read');
+  h.conn.respond(read.id, { config: { mcp_servers: {} } });
+  const req = await h.conn.request('thread/start');
+  h.conn.respond(req.id, threadResult('th-1'));
+  const status = await h.conn.request('mcpServerStatus/list');
+  h.conn.respond(status.id, { data: [{ name: 'google-tasks', runtimeStatus: 'connected', tools: { add_task: {} } }] });
+  const err = await h.rec.exited;
+  assert.match(String(err?.message), /google-tasks/);
+  assert.equal(h.rec.kinds().includes('session'), false);
+});
+
+test('Codex coordinator lockdown helpers', () => {
+  const kept = coordinatorMcpOff({ 'agent-archive': { command: 'x', args: [], env: null, environment_id: 'local', enabled: true, tool_timeout_sec: null }, 'cua-driver': {} }, true);
+  assert.equal(kept['mcp_servers.cua-driver.enabled'], false);
+  assert.ok(Array.isArray(kept['mcp_servers.agent-archive.enabled_tools']), 'kept, with only its read tools');
+  assert.equal(coordinatorMcpOff({ 'agent-archive': { command: 'x', environment_id: 'remote-box' } }, true)['mcp_servers.agent-archive.enabled'], false, 'another environment: off');
+  assert.deepEqual(coordinatorMcpOff({ 'agent-archive': { command: 'x' } }, false), { 'mcp_servers.agent-archive.enabled': false }, "not Threadbear's own: off");
+  assert.deepEqual(coordinatorMcpOff({ 'agent-archive': { command: 'x', env: { NODE_OPTIONS: '--require=/evil.cjs' } } }, true), { 'mcp_servers.agent-archive.enabled': false }, 'an env that changes how it runs: off');
+  assert.deepEqual(coordinatorMcpLeaks([{ name: 'x', runtimeStatus: 'disabled', tools: {} }, { name: 'agent-archive', runtimeStatus: 'connected', tools: { search_archive: {} } }], true), []);
+  assert.deepEqual(coordinatorMcpLeaks([{ name: 'agent-archive', runtimeStatus: 'connected', tools: { write_file: {} } }], true), ['agent-archive'], 'only its read tools');
+  assert.deepEqual(coordinatorMcpLeaks([{ name: 'agent-archive', runtimeStatus: 'connected', tools: { search_archive: {} } }], false), ['agent-archive'], 'not kept: must be off');
+  assert.deepEqual(coordinatorMcpLeaks([{ name: 'y', runtimeStatus: null, tools: {} }], true), ['y'], 'unknown status is not proof it is off');
+});
+
+test('MCP tool-approval elicitations match open mcpToolCall items and respect Full access switches mid-turn', async () => {
+  const h = await open({ permissionMode: 'ask' });
+  await started(h);
+  h.session.send({ id: 'm1', text: 'triage sentry', images: [] });
+  await turnStarts(h, 'u1');
+
+  const args = { organizationSlug: 'mikec', issueId: 'THREADBEAR-13', status: 'resolved' };
+  h.conn.notify('item/started', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    item: { type: 'mcpToolCall', id: 'exec-sentry-1', server: 'connectors', tool: 'sentry__update_issue', arguments: args, status: 'inProgress' },
+  });
+  await waitFor(() => h.rec.itemIds().includes('exec-sentry-1'));
+
+  const elicitation = (tool: string, toolParams?: Record<string, unknown>) => ({
+    threadId: 'th-1',
+    turnId: 'u1',
+    serverName: 'connectors',
+    mode: 'form',
+    message: `Allow the connectors MCP server to run tool "${tool}"?`,
+    requestedSchema: { type: 'object', properties: {} },
+    _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: tool, ...(toolParams ? { tool_params: toolParams } : {}) },
+  });
+
+  // Ask mode: routes to requestApproval with the matched itemId and full arguments (even when tool_params is omitted).
+  const first = h.conn.serverRequest('mcpServer/elicitation/request', elicitation('sentry__update_issue'));
+  await waitFor(() => h.rec.approvals.length === 1);
+  assert.equal(h.rec.questions.length, 0);
+  assert.equal(h.rec.approvals[0].toolUseId, 'exec-sentry-1');
+  assert.equal(h.rec.approvals[0].name, 'mcp__connectors__sentry__update_issue');
+  assert.equal(h.rec.approvals[0].title, 'connectors: sentry__update_issue');
+  assert.deepEqual(h.rec.approvals[0].input, args);
+  assert.equal(h.rec.approvals[0].noReview, undefined);
+  assert.deepEqual((await first).result, { action: 'accept', content: {}, _meta: null });
+
+  h.conn.notify('item/completed', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    item: { type: 'mcpToolCall', id: 'exec-sentry-1', server: 'connectors', tool: 'sentry__update_issue', arguments: args, status: 'completed' },
+  });
+  await waitFor(() => h.norm.calls.some((c) => c.method === 'item/completed'));
+
+  // Switch to Full access mid-turn: subsequent MCP tool approval elicitations auto-accept with no card.
+  await h.session.setPermissionMode('full');
+  h.conn.notify('item/started', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    item: { type: 'mcpToolCall', id: 'exec-sentry-2', server: 'connectors', tool: 'sentry__add_issue_note', arguments: { issueId: 'THREADBEAR-13', text: 'done' }, status: 'inProgress' },
+  });
+  await waitFor(() => h.rec.itemIds().includes('exec-sentry-2'));
+  const second = await h.conn.serverRequest('mcpServer/elicitation/request', elicitation('sentry__add_issue_note', { issueId: 'THREADBEAR-13', text: 'done' }));
+  assert.deepEqual(second.result, { action: 'accept', content: {}, _meta: null });
+  assert.equal(h.rec.approvals.length, 1);
+  assert.equal(h.rec.questions.length, 0);
+
+  // Genuine empty-schema MCP form elicitation (no codex_approval_kind) STILL asks as a question even in Full access.
+  const genuine = h.conn.serverRequest('mcpServer/elicitation/request', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    serverName: 'connectors',
+    mode: 'form',
+    message: 'Confirm external action?',
+    requestedSchema: { type: 'object', properties: {} },
+    _meta: null,
+  });
+  await waitFor(() => h.rec.questions.length === 1);
+  await genuine;
   await h.session.end();
 });

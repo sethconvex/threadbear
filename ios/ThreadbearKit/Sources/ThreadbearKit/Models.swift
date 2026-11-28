@@ -49,7 +49,7 @@ public enum PendingApproval: Codable, Sendable, Hashable {
     /// waits on (backend API 72), so the plan shown is that one.
     case approval(id: String, name: String, title: String, options: [ApprovalOption], inputSummary: String?, planSeq: Int? = nil)
     case question(id: String, questions: [Question])
-    /// `ask_secret` (docs/protocol.md, "Secrets"): `key` is the runner's
+    /// `ask_secret` (docs/protocol/threads.md, "Secrets"): `key` is the runner's
     /// X25519 public key (raw, base64), which the phone seals the value to.
     case secret(id: String, label: String, reason: String, placeholder: String?, key: String)
     /// A kind this build doesn't know: the thread waits, and the card says
@@ -138,7 +138,7 @@ public struct ProjectRef: Codable, Sendable, Hashable {
     }
 }
 
-/// A project's icon as the Mac shows it (docs/protocol.md, "Icons"): its
+/// A project's icon as the Mac shows it (docs/protocol/projects.md, "Icons"): its
 /// picture, here a URL into the backend's file storage (backend API 5),
 /// else an SF Symbol. Neither: the title's first letter.
 public struct PhoneProjectIcon: Codable, Sendable, Hashable {
@@ -238,7 +238,11 @@ public struct PhoneThread: Codable, Sendable, Hashable, Identifiable {
     public var cwd: String
     public var accountId: String
     public var provider: String
+    public var poolId: String?
     public var model: String?
+    public var modelInUse: String?
+    public var effort: String?
+    public var effortInUse: String?
     public var status: ThreadStatus
     public var needsYou: Bool
     public var unread: Bool
@@ -265,6 +269,7 @@ public struct PhoneThread: Codable, Sendable, Hashable, Identifiable {
     @OptionalFlexibleDate public var archivedAt: Date?
     /// Mike starred it: the Starred section at the top (backend API 27).
     @OptionalFlexibleDate public var starredAt: Date?
+    @OptionalCoordinatorProject public var coordinatorProjectId: String?
     public var costUsd: Double?
     public var projects: [ProjectRef]?
     /// The working line ("Running npm test"), while a turn or background
@@ -283,8 +288,19 @@ public struct PhoneThread: Codable, Sendable, Hashable, Identifiable {
     /// A finished turn's suggested follow-ups (end_turn's `next`), for the
     /// done card.
     public var next: [String]?
+    /// "one" when `next` items are mutually exclusive directions (backend API 103).
+    public var nextPick: String?
+    /// Index into `next` of the agent's recommendation when `nextPick` is "one" (a Convex number).
+    public var nextSuggested: Double?
+    /// Validated integer index for `nextSuggested` when `nextPick == "one"`.
+    public var nextSuggestedIndex: Int? {
+        guard nextPick == "one", let next, next.count > 1,
+              let idx = nextSuggested.flatMap({ $0.wholeCount() }),
+              next.indices.contains(idx) else { return nil }
+        return idx
+    }
     /// What the runner found still open on a thread whose last turn needs
-    /// nothing (docs/protocol.md, "Loose ends"; backend API 73), for the
+    /// nothing (docs/protocol/threads.md, "Loose ends"; backend API 73), for the
     /// done card's "Still open" list. Nil when it hasn't checked, and from
     /// an older runner; empty when nothing's left.
     public var looseEnds: [PhoneLooseEnd]?
@@ -306,18 +322,29 @@ public struct PhoneThread: Codable, Sendable, Hashable, Identifiable {
     /// The thread's patch link buttons (backend API 28): pages the phone
     /// opens itself, as the Mac's url chips do there.
     public var links: [PhoneLink]?
+    /// Whether it's shared by link, and the link's slug (backend API 7).
+    /// Nil when it's never been shared.
+    public var share: ThreadShare?
+    /// What it's waiting on, as the runner works it out (`WaitState`; read
+    /// it through `wait`). Nil from a runner before 23 Nov 2026; a value
+    /// this build doesn't know is drawn as done.
+    public var waitState: String?
 
     public init(
         threadId: String, runnerId: String = "mac", title: String, cwd: String = "~/ThreadbearThreads",
-        accountId: String = "claude-main", provider: String = "claude", model: String? = nil,
+        accountId: String = "claude-main", provider: String = "claude", poolId: String? = nil,
+        model: String? = nil, modelInUse: String? = nil, effort: String? = nil, effortInUse: String? = nil,
         status: ThreadStatus = .idle, needsYou: Bool = false, unread: Bool = false, preview: String = "",
         lastActivityAt: Date, snoozedUntil: Date? = nil, snoozedUntilRestart: Bool? = nil, woke: Woke? = nil, archivedAt: Date? = nil, starredAt: Date? = nil,
         costUsd: Double? = nil, projects: [ProjectRef]? = nil, working: String? = nil,
         pendingApproval: PendingApproval? = nil, earliestSeq: Double? = nil,
         asks: [PhoneAsk]? = nil, asksSeq: Double? = nil, next: [String]? = nil,
+        nextPick: String? = nil, nextSuggested: Double? = nil,
         needs: String? = nil, pendingReviews: Double? = nil, waitingForRoom: PhoneWaitingForRoom? = nil,
-        links: [PhoneLink]? = nil, asked: String? = nil, looseEnds: [PhoneLooseEnd]? = nil
+        links: [PhoneLink]? = nil, asked: String? = nil, looseEnds: [PhoneLooseEnd]? = nil, waitState: String? = nil, coordinatorProjectId: String? = nil
     ) {
+        self._coordinatorProjectId = OptionalCoordinatorProject(wrappedValue: coordinatorProjectId)
+        self.waitState = waitState
         self.looseEnds = looseEnds
         self.asked = asked
         self.threadId = threadId
@@ -326,7 +353,11 @@ public struct PhoneThread: Codable, Sendable, Hashable, Identifiable {
         self.cwd = cwd
         self.accountId = accountId
         self.provider = provider
+        self.poolId = poolId
         self.model = model
+        self.modelInUse = modelInUse
+        self.effort = effort
+        self.effortInUse = effortInUse
         self.status = status
         self.needsYou = needsYou
         self.unread = unread
@@ -345,6 +376,8 @@ public struct PhoneThread: Codable, Sendable, Hashable, Identifiable {
         self.asks = asks
         self.asksSeq = asksSeq
         self.next = next
+        self.nextPick = nextPick
+        self.nextSuggested = nextSuggested
         self.needs = needs
         self.pendingReviews = pendingReviews
         self.waitingForRoom = waitingForRoom
@@ -593,9 +626,13 @@ public struct PhoneMessage: Codable, Sendable, Hashable, Identifiable {
     /// and the pick (backend API 89), which its text starts with: drawn as
     /// the Mac does, the question small over the answer.
     public var answers: [AskAnswer]?
+    /// Why the runner sent its own message (origin "runner"), in a few
+    /// words: "Codex answered" (backend API 98). A turn it started gets
+    /// the divider "5 min later · Codex answered", as the Mac draws it.
+    public var wakeReason: String?
     @FlexibleDate public var at: Date
 
-    public init(seq: Int, role: Role, text: String, origin: String? = nil, toolKind: String? = nil, summary: Bool = false, plan: Bool = false, turn: String? = nil, wokeBy: [WokeTask]? = nil, buttons: [MessageButton]? = nil, answers: [AskAnswer]? = nil, at: Date) {
+    public init(seq: Int, role: Role, text: String, origin: String? = nil, toolKind: String? = nil, summary: Bool = false, plan: Bool = false, turn: String? = nil, wokeBy: [WokeTask]? = nil, buttons: [MessageButton]? = nil, answers: [AskAnswer]? = nil, wakeReason: String? = nil, at: Date) {
         self.seq = seq
         self.role = role
         self.text = text
@@ -607,10 +644,11 @@ public struct PhoneMessage: Codable, Sendable, Hashable, Identifiable {
         self.wokeBy = wokeBy
         self.buttons = buttons
         self.answers = answers
+        self.wakeReason = wakeReason
         self._at = FlexibleDate(wrappedValue: at)
     }
 
-    private enum Keys: String, CodingKey { case seq, role, text, origin, toolKind, summary, plan, turn, wokeBy, buttons, answers, at }
+    private enum Keys: String, CodingKey { case seq, role, text, origin, toolKind, summary, plan, turn, wokeBy, buttons, answers, wakeReason, at }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -629,6 +667,7 @@ public struct PhoneMessage: Codable, Sendable, Hashable, Identifiable {
         wokeBy = (try? c.decodeIfPresent([WokeTask].self, forKey: .wokeBy)).flatMap { $0 }
         buttons = (try? c.decodeIfPresent([MessageButton].self, forKey: .buttons)).flatMap { $0 }
         answers = (try? c.decodeIfPresent([AskAnswer].self, forKey: .answers)).flatMap { $0 }
+        wakeReason = (try? c.decodeIfPresent(String.self, forKey: .wakeReason)).flatMap { $0 }
         _at = try c.decode(FlexibleDate.self, forKey: .at)
     }
 
@@ -645,6 +684,7 @@ public struct PhoneMessage: Codable, Sendable, Hashable, Identifiable {
         try c.encodeIfPresent(wokeBy, forKey: .wokeBy)
         try c.encodeIfPresent(buttons, forKey: .buttons)
         try c.encodeIfPresent(answers, forKey: .answers)
+        try c.encodeIfPresent(wakeReason, forKey: .wakeReason)
         try c.encode(_at, forKey: .at)
     }
 }
@@ -917,8 +957,12 @@ public struct PhoneRunner: Codable, Sendable, Hashable, Identifiable {
     /// The main Mac (backend API 56): heartbeating with the owner key. A new
     /// thread waits for it when none of the placed runners is online.
     public var main: Bool?
+    /// Usage pools configured on this runner (backend API 107).
+    public var usagePools: [PhoneUsagePool]?
+    /// Runner's default pool, login, models and efforts (backend API 107).
+    public var defaults: PhoneRunnerDefaults?
 
-    public init(runnerId: String, name: String, version: String? = nil, lastSeenAt: Date, draining: Bool? = nil, placed: Bool? = nil, main: Bool? = nil) {
+    public init(runnerId: String, name: String, version: String? = nil, lastSeenAt: Date, draining: Bool? = nil, placed: Bool? = nil, main: Bool? = nil, usagePools: [PhoneUsagePool]? = nil, defaults: PhoneRunnerDefaults? = nil) {
         self.runnerId = runnerId
         self.name = name
         self.version = version
@@ -926,6 +970,8 @@ public struct PhoneRunner: Codable, Sendable, Hashable, Identifiable {
         self.draining = draining
         self.placed = placed
         self.main = main
+        self.usagePools = usagePools
+        self.defaults = defaults
     }
 
     /// The runner writes a heartbeat every 60 s; three missed is offline.
@@ -943,12 +989,16 @@ public struct PhoneIdentity: Codable, Sendable, Hashable {
     /// The backend can't send notifications (a self-hosted one, which the
     /// push relay doesn't reach: docs/self-hosting.md). Missing means it can.
     public var pushOff: Bool?
+    /// The website's address, where a shared thread's link goes
+    /// (ThreadSharing.site). Missing from older backends.
+    public var site: String?
     public var sendsNotifications: Bool { pushOff != true }
-    public init(name: String, expiresAt: Date?, apiVersion: Int? = nil, pushOff: Bool? = nil) {
+    public init(name: String, expiresAt: Date?, apiVersion: Int? = nil, pushOff: Bool? = nil, site: String? = nil) {
         self.name = name
         self._expiresAt = OptionalFlexibleDate(wrappedValue: expiresAt)
         self.apiVersion = apiVersion
         self.pushOff = pushOff
+        self.site = site
     }
 }
 
@@ -963,7 +1013,7 @@ public enum BackendCompatibility {
     /// The newest backend API this app knows. From 2 a thread's messages come
     /// from phone:messages (every message and tool line, paged in Convex);
     /// an older backend still gets phone:thread and the runner's paging.
-    public static let currentAPIVersion = 35
+    public static let currentAPIVersion = 107
     public static let messagePagesAPIVersion = 2
     /// From 79 phone:messages gives a login's notes to an app that asks.
     public static let loginNotesAPIVersion = 79
@@ -1007,6 +1057,9 @@ public enum BackendCompatibility {
     /// From 27 threads can be starred (phone:update's `star`). Older backends
     /// would refuse it, so the phone doesn't offer it.
     public static let starsAPIVersion = 27
+    /// From 8 phone:share shares a thread by link (and thread rows carry
+    /// `share` from 7). Older backends don't have it, so the phone doesn't offer it.
+    public static let shareAPIVersion = 8
     /// From 35 a thread row's pendingApproval can be a secret card, answered
     /// sealed with phone:secret. An older backend has neither, so the phone
     /// says to answer it on the Mac.
@@ -1044,6 +1097,15 @@ public enum BackendCompatibility {
     /// thread's design reviews through its runner, and phone:reviewImages
     /// follows their stills. Older backends: a review opens on the Mac.
     public static let designReviewsAPIVersion = 86
+    /// From 106 a review's shots carry the agent's marks and their video or
+    /// sound, and phone:respondReview takes the phone's own marks. Older
+    /// backends: no Mark button, and the board shows stills only.
+    public static let reviewMarksAPIVersion = 106
+    /// From 107 runners carry usagePools and defaults, thread rows carry
+    /// poolId/modelInUse/effort/effortInUse, accounts carry model descriptions
+    /// and planEnded, phone:create takes poolId/provider, and phone:update can
+    /// change a thread's pool, login, provider, model or effort.
+    public static let mobilePickerAPIVersion = 107
 
     /// The line to show, or nil when the backend is fine.
     public static func problem(_ identity: PhoneIdentity) -> String? {
@@ -1136,6 +1198,58 @@ public enum ArchiveVerdict: String, Sendable, Hashable, CaseIterable {
     case worked, didntWork, notNeeded
 }
 
+/// A nullable field in a thread settings update: omit, send null, or send a value.
+public enum SettingsField: Sendable, Hashable {
+    case keep
+    case clear
+    case set(String)
+
+    public var json: JSONValue? {
+        switch self {
+        case .keep: nil
+        case .clear: .null
+        case let .set(value): .string(value)
+        }
+    }
+}
+
+/// Model, effort, pool or login change sent via phone:update (backend API 107).
+public struct ThreadSettingsChange: Sendable, Hashable {
+    public var accountId: String?
+    public var poolId: SettingsField
+    public var provider: String?
+    public var model: SettingsField
+    public var effort: SettingsField
+
+    public init(
+        accountId: String? = nil,
+        poolId: SettingsField = .keep,
+        provider: String? = nil,
+        model: SettingsField = .keep,
+        effort: SettingsField = .keep
+    ) {
+        self.accountId = accountId
+        self.poolId = poolId
+        self.provider = provider
+        self.model = model
+        self.effort = effort
+    }
+
+    public var isEmpty: Bool {
+        accountId == nil && poolId == .keep && provider == nil && model == .keep && effort == .keep
+    }
+
+    public var json: JSONValue {
+        var out: [String: JSONValue] = [:]
+        if let accountId { out["accountId"] = .string(accountId) }
+        if let pool = poolId.json { out["poolId"] = pool }
+        if let provider { out["provider"] = .string(provider) }
+        if let model = model.json { out["model"] = model }
+        if let effort = effort.json { out["effort"] = effort }
+        return .object(out)
+    }
+}
+
 public enum ThreadChange: Sendable, Hashable {
     case snooze(until: Date)
     case snoozeUntilRestart
@@ -1148,6 +1262,8 @@ public enum ThreadChange: Sendable, Hashable {
     case markSeen
     case rename(String)
     case star(Bool)
+    /// Change model, effort, pool or login (backend API 107).
+    case settings(ThreadSettingsChange)
 
     var json: JSONValue {
         switch self {
@@ -1160,6 +1276,39 @@ public enum ThreadChange: Sendable, Hashable {
         case .markSeen: ["markSeen": true]
         case let .rename(title): ["title": .string(title)]
         case let .star(on): ["star": .bool(on)]
+        case let .settings(change): change.json
         }
+    }
+}
+
+
+/// An optional routing hint must not make an otherwise readable thread disappear.
+@propertyWrapper
+public struct OptionalCoordinatorProject: Codable, Sendable, Hashable {
+    public var wrappedValue: String?
+
+    public init(wrappedValue: String?) {
+        self.wrappedValue = wrappedValue.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init(wrappedValue: try? decoder.singleValueContainer().decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(wrappedValue)
+    }
+}
+
+extension KeyedDecodingContainer {
+    public func decode(_ type: OptionalCoordinatorProject.Type, forKey key: Key) throws -> OptionalCoordinatorProject {
+        try decodeIfPresent(type, forKey: key) ?? OptionalCoordinatorProject(wrappedValue: nil)
+    }
+}
+
+extension KeyedEncodingContainer {
+    public mutating func encode(_ value: OptionalCoordinatorProject, forKey key: Key) throws {
+        if let id = value.wrappedValue { try encode(id, forKey: key) }
     }
 }
