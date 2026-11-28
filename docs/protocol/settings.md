@@ -505,16 +505,26 @@ type UsageStats = {
   // matches it to the window by kind and title, and skips kinds it
   // doesn't know.
   limits: { accountId: string, kind: "five_hour" | "weekly" | "weekly_model", title?: string, samples: [number, number][] }[]
+  // Optional (absent on older runners, or when no login has API spend).
+  // Per login, hourly estimated USD spend and tokens by upstream provider
+  // and model, oldest first: [startMs, provider, model, costUsd, totalTokens].
+  // `startMs` is the start of the UTC hour, so the app buckets today and
+  // the last 7 days in its own time zone, as it does for `tokens`.
+  spend?: { accountId: string, hours: [number, string, string, number, number][] }[]
 }
 ```
 
-- **Tokens** come from the CLIs' own transcripts, not just Threadbear's
+- **Tokens and spend** come from the CLIs' own transcripts, not just Threadbear's
   threads, so turns run in a terminal or another app count too: Claude's
   `<configDir>/projects/**/*.jsonl` (assistant lines, each message id
   counted once at its biggest, as Claude Code writes a message several
-  times while it streams), and Codex's `<configDir>/sessions` and
+  times while it streams), Codex's `<configDir>/sessions` and
   `archived_sessions` (`token_count` events, the difference between one
-  total and the last). The runner reads only what's new since its last
+  total and the last), and OpenCode's `$XDG_DATA_HOME/opencode/opencode.db`
+  (`~/.local/share/opencode/opencode.db` by default, opened read-only;
+  assistant steps' tokens, provider, model and estimated USD cost from
+  `session_message` on OpenCode 2 or `message` on 1, never credentials or
+  prompt text). The runner reads only what's new since its last
   look, once a minute, and keeps the hourly totals and where it got to in
   each file in `<data dir>/token-tally.json`, so a restart doesn't read
   everything again. The first read goes back 14 days and takes a while
@@ -525,25 +535,6 @@ type UsageStats = {
   as above into `<data dir>/usage-history.json`, kept for 8 days.
 - A draining runner (Handovers) keeps neither file: both are the new
   runner's to write.
-
-## Sandboxed threads (taken out)
-
-An experiment from 6 Nov 2026 ran a thread's Claude Code in a Docker
-container when its folder was under one of `runner.json`'s `sandbox:
-{ folders }`. It was taken out on 16 Nov 2026, unfinished and before
-anyone relied on it. What's left fails closed for a copy that had it on:
-a thread in a folder `sandbox.folders` still names, or one whose record
-says it ran shut in one (`confined`), isn't started (`threads.create`
-refuses, and a message to an old one gets a note saying why) rather than
-running on the machine instead; taking `sandbox` out of runner.json says
-that's fine. Such a thread counts as the least access there is, below
-even Ask, so its title and words reach no other thread without a card
-(a quiet-inbox wait), and it gets no lab review (which would run its
-tests on the machine). `threads.create` with `confined: true` (an older runner
-handing over a sandboxed agent's call) is refused. A thread's move still
-says `unconfine: false` for an agent's to an older runner across a
-handover (the phone's path too), and the runner reads `unconfine: false`
-from one as `byAgent`.
 
 ## Pools
 
