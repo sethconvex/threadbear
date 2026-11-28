@@ -360,7 +360,13 @@ export async function syncClone(checkout: string, prefix: string, dir: string, r
   // The root's node_modules is only /node_modules: an exclude without the
   // slash would keep every node_modules in the clone.
   await gitAsync(dir, ['clean', '-qfdx', ...installs.flatMap(([p]) => ['-e', `/${p}node_modules`])]);
-  await verifyGitCheckout(dir, 'FETCH_HEAD');
+  try {
+    await verifyGitCheckout(dir, 'FETCH_HEAD');
+  } catch {
+    await fs.promises.rm(path.join(gitDir, 'index'), { force: true });
+    await gitAsync(dir, ['-c', 'core.autocrlf=false', '-c', 'core.eol=lf', 'checkout', '-q', '-f', '-B', 'main', 'FETCH_HEAD']);
+    await verifyGitCheckout(dir, 'FETCH_HEAD');
+  }
   for (const [p, name] of installs) {
     const modules = path.join(dir, p, 'node_modules');
     const lockFile = path.join(dir, p, 'package-lock.json');

@@ -105,3 +105,16 @@ test('internal update checkout ignores tracked CRLF conversion attributes', asyn
   const clone = path.join(f.root, 'clone'); await syncClone(f.source, 'runner/', clone);
   assert.equal(fs.readFileSync(path.join(clone, 'runner/start.cmd'), 'utf8'), '@echo off\nexit /b 0\n');
 });
+
+test('a reused update clone repairs files whose cached index masked attribute or line ending differences', async () => {
+  const f = fixture();
+  fs.appendFileSync(path.join(f.source, '.gitattributes'), '*.cmd text eol=crlf\n');
+  fs.writeFileSync(path.join(f.source, 'runner/start.cmd'), '@echo off\nexit /b 0\n');
+  f.git(f.source, 'add', '.'); f.git(f.source, 'commit', '-qm', 'Windows command');
+  const clone = path.join(f.root, 'clone');
+  execFileSync('git', ['clone', '-q', f.source, clone]);
+  assert.ok(fs.readFileSync(path.join(clone, 'runner/start.cmd')).includes('\r\n'));
+  f.advance();
+  await syncClone(f.source, 'runner/', clone);
+  assert.equal(fs.readFileSync(path.join(clone, 'runner/start.cmd'), 'utf8'), '@echo off\nexit /b 0\n');
+});
