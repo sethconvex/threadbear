@@ -211,6 +211,9 @@ export const threadFields = {
         // Claude's ExitPlanMode card: the seq of the plan row it waits on
         // (API 72), so the phone shows that plan and never an older one.
         planSeq: v.optional(v.number()),
+        // What made it ask, in a sentence (API 113): Auto's safety check,
+        // a rule, a hook.
+        reason: v.optional(v.string()),
       }),
       v.object({
         approvalId: v.string(),
@@ -1397,6 +1400,10 @@ export const appSchema = defineSchema({
     platform: v.optional(v.union(v.literal('android'), v.literal('webpush'))),
     // For "webpush": the subscription's p256dh and auth, base64url (RFC 8291).
     webPush: v.optional(v.object({ p256dh: v.string(), auth: v.string() })),
+    // The thread this phone has open on screen (phone:setViewing), stamped
+    // each half minute while it stays open: no push for that thread goes to
+    // this phone while it's fresh (pushTargets.ts viewingThread).
+    viewing: v.optional(v.object({ threadId: v.string(), at: v.number() })),
   })
     .index('by_apnsToken', ['apnsToken'])
     // A token's phones: at most MAX_DEVICES_PER_TOKEN (phone:registerDevice),

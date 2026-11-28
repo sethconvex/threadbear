@@ -1160,6 +1160,7 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     }
 
     public func setNotifications(apnsToken: String, notify: NotifyMode) async throws {}
+    public func setViewing(apnsToken: String, threadId: String, open: Bool) async throws {}
 
     public func setRunnerOrder(_ runnerIds: [String]) async throws {
         mutate { s in
@@ -1219,7 +1220,8 @@ public final class FakeBackend: Backend, @unchecked Sendable {
                         lastActivityAt: ago(4), projects: garden,
                         pendingApproval: .approval(id: "ap1", name: "Bash", title: "Run a command",
                                                    options: [.allow, .allowAlways, .deny],
-                                                   inputSummary: "git tag v1.2.0 && git push origin v1.2.0"),
+                                                   inputSummary: "git tag v1.2.0 && git push origin v1.2.0",
+                                                   reason: "Auto mode's safety check couldn't clear this: it pushes a release tag to the shared remote."),
                         links: [PhoneLink(title: "Website", url: "https://example.com/", icon: "safari"),
                                 PhoneLink(title: "App Store Connect", url: "https://appstoreconnect.apple.com/apps", icon: "app.badge")]),
             PhoneThread(threadId: "a2", title: "Where should the settings live?", cwd: "~/code/garden-planner",
