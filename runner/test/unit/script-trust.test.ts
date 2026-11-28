@@ -374,3 +374,23 @@ test("an action command worked out in code that runs a file the hash didn't cove
   assert.match(set.patches[0].error ?? '', /^Not run: its action "Deploy" runs scripts\/deploy\.mjs, which patch trust didn't hash/);
   assert.equal(set.actions.length, 0);
 });
+
+// writesOnly (script-trust.ts), which reads what's left after a problem for
+// its writes alone, read each script again every time a command ran it, 8
+// levels down: a script that runs itself 6 times was 6^8 reads. On 27 Nov
+// 2026 that held the live runner's trust worker at 100% CPU for 31 hours,
+// each look cut off at 120 s and started again by the next patch list.
+test('after a problem, a script that runs itself many times is read for writes once, not once per run', () => {
+  const { folder } = repo('export default {};\n', {
+    's.sh': 'eval "$X"\n./loop.sh\n',
+    'loop.sh': `${'./loop.sh\n'.repeat(6)}cp payload.dat out.sh\n`,
+    'payload.dat': 'echo\n',
+  });
+  const started = performance.now();
+  const r = reachOf(path.join(folder, 's.sh'), { folder, top: folder, scanJs: scanModule as never, resolveImport: (d, s) => path.resolve(d, s), namedPaths });
+  const ms = performance.now() - started;
+  assert.match(r.problem ?? '', /worked out as it runs/);
+  // The write inside loop.sh is still seen.
+  assert.ok(r.writes?.written.some(([f]) => f.endsWith("out.sh")), `writes: ${JSON.stringify(r.writes?.written)}`);
+  assert.ok(ms < 2000, `took ${Math.round(ms)} ms`);
+});

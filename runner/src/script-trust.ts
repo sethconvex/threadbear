@@ -857,6 +857,12 @@ class Reach {
   // Functions any script followed defines, for what they're handed.
   private definedFns = new Set<string>();
   private writesDepth = 0;
+  // Each script file or `sh -c` text writesOnly has read, with the folders
+  // it ran in and its $0, as `follow` keys its visits. Reading one again
+  // with the same of those finds the same writes, and without this a
+  // script that runs itself 6 times was read 6^8 times: on 27 Nov 2026 the
+  // live trust worker spent 31 hours on one patch.
+  private writesRead = new Set<string>();
   private exported = new Set<string>();
   private cleared = new Set<string>();
   private deps = new Map<string, Deps>();
@@ -2003,6 +2009,12 @@ class Reach {
   }
 
   private writesOnlyText(text: string, ctx: Ctx): void {
+    // `ctx.file` alone isn't enough for `sh -c`: its text is in the key too.
+    const key = [ctx.file, text, ctx.lost ? `lost ${ctx.lost}` : [...ctx.dirs].sort().join('\n'), ctx.argv0.join('\n')].join('\u0000');
+    if (this.writesRead.has(key)) return;
+    // Past MAX_VISITS distinct reads, any write could be missed: fail closed.
+    if (this.writesRead.size >= MAX_VISITS) return void (this.writesSomewhere ??= ctx.label);
+    this.writesRead.add(key);
     let cmds: Simple[];
     try {
       cmds = simpleCommands(new Lexer(text, 1).run().toks);
