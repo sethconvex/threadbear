@@ -92,6 +92,22 @@ front() { /usr/bin/osascript -l JavaScript -e "ObjC.import('AppKit'); \$.NSRunni
 # nothing, and the build fails with "Missing linker args for fat link".
 bust_fingerprint() { rm -rf "$1"/desktop/target/*/hotpatch/build/threadbear-gpui/*/fingerprint; }
 
+# Nothing removes what each full build leaves: a new 600 MB libdeps-<hash>.a,
+# and a new target/<triple>/hotpatch/build/threadbear-gpui/<hash> folder, some
+# 20 GB of them rustc's saved temporaries. By 28 Nov 2026 the two checkouts'
+# target folders held 200 GB and filled the disk. start_standby_build calls
+# this on the standby checkout only (dx serve in the live one still links
+# against its files). bust_fingerprint already makes the build script run
+# again, so dropping its folders costs only that script's own compile.
+prune_target() {
+  local t
+  for t in "$1"/desktop/target/*/hotpatch; do
+    [ -d "$t" ] || continue
+    rm -rf "$t/build/threadbear-gpui"
+    ls -t "$t"/libdeps-*.a 2>/dev/null | tail -n +2 | while IFS= read -r f; do rm -f "$f"; done
+  done
+}
+
 # Started from a thread (by hand), the app would otherwise sign in to the
 # runner as that thread.
 clean_env=(env -u THREADBEAR_THREAD_ID -u THREADBEAR_THREAD_KEY -u THREADBARE_THREAD_ID -u THREADBARE_THREAD_KEY)
@@ -198,6 +214,7 @@ start_standby_build() {
   fi
   BUILD_OF="$(gs rev-parse HEAD)"
   rm -f "$HOME_DIR/ready"
+  prune_target "$STANDBY"
   bust_fingerprint "$STANDBY"
   (
     cd "$STANDBY/desktop/gpui" || exit 1
@@ -265,7 +282,11 @@ run() {
     local now; now=$(date +%s)
     if [ "$now" -ge "$next_look" ]; then
       next_look=$((now + EVERY))
-      gl fetch -q "$REMOTE" main 2>>"$LOGS/follow.log" || say "fetch from $REMOTE failed"
+      # On 28 Nov 2026 a fetch's ssh hung for over 30 minutes after the
+      # network dropped, and this loop with it. ssh gives up on a dead
+      # connection after about a minute, and perl's alarm kills git at 3.
+      GIT_SSH_COMMAND="ssh -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4" \
+        perl -e 'alarm 180; exec @ARGV' git -C "$LIVE" fetch -q "$REMOTE" main 2>>"$LOGS/follow.log" || say "fetch from $REMOTE failed"
       # Mike's main as it is now, in one step: it fast-forwards to merges of
       # his thread branches, so stepping back through it lands in those
       # branches, which clash with each other.
