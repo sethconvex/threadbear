@@ -136,8 +136,6 @@ pub struct Composer {
     /// The box's spelling marks and the text they were found in
     /// (composer_spelling.rs).
     pub(crate) spell: crate::composer_spelling::SpellState,
-    /// Board clicks wait for the box's own window and any saved draft restore.
-    pending_mentions: Vec<threadbear_core::board::PendingMention>,
     /// The token card's paste field, for that login (token_card.rs): its
     /// words go out with Set and are never kept.
     pub(crate) token_field: Option<(String, Entity<gpui_kit::component::input::InputState>)>,
@@ -313,7 +311,6 @@ impl Composer {
             pending_box: None,
             pending_saved: None,
             held_extras: Vec::new(),
-            pending_mentions: vec![],
             token_field: None,
             token_sub: None,
             palette: PaletteState::default(),
@@ -402,7 +399,7 @@ impl Composer {
     fn render_limit_box(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         use gpui_kit::base::TestSupportExt as _;
         use gpui_kit::component::button::{Button, ButtonVariants as _};
-        use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+        use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
         use gpui_kit::component::Disableable as _;
         let thread_id = self.thread_id.clone()?;
         let app = self.app.upgrade()?;
@@ -500,13 +497,16 @@ impl Composer {
                 );
                 let targets = advice.targets.clone();
                 let (app_m, id) = (self.app.clone(), thread.id.clone());
-                let menu = Button::new("limit-login-button")
-                    .label(title)
-                    .small()
-                    .secondary()
-                    .dropdown_caret(true)
-                    .tooltip("Which login to carry on with")
-                    .dropdown_menu(move |menu: PopupMenu, _, _| {
+                let menu = crate::popup_host::dropdown_button(
+                    "limit-login",
+                    Button::new("limit-login-button")
+                        .label(title)
+                        .small()
+                        .secondary()
+                        .dropdown_caret(true)
+                        .tooltip("Which login to carry on with"),
+                    px(180.),
+                    move |menu: PopupMenu, _, _, _| {
                         let mut menu = menu;
                         for (account, title) in &targets {
                             let (app, id, account) = (app_m.clone(), id.clone(), account.clone());
@@ -523,7 +523,8 @@ impl Composer {
                             );
                         }
                         menu
-                    });
+                    },
+                );
                 row = row.child(div().id("limit-login").test_support().child(menu));
             }
             if let Some((account, tip)) = advice.reset.clone() {
@@ -554,49 +555,12 @@ impl Composer {
                 );
             }
             if advice.stopped {
-                let on = thread.carry_on_at_reset;
-                let tip: String = if on {
-                    format!("It carries on from where it stopped {}. No to leave it until you send a message", when.unwrap_or_else(|| "once its limit resets".into()))
-                } else {
-                    "It waits for you to send a message. Yes to carry on from where it stopped once there's room".into()
-                };
-                let (app, id) = (self.app.clone(), thread.id.clone());
-                let menu = Button::new("limit-carry-on-button")
-                    .label(if on { "Yes" } else { "No" })
-                    .small()
-                    .secondary()
-                    .dropdown_caret(true)
-                    .tooltip(tip.clone())
-                    .dropdown_menu(move |menu: PopupMenu, _, _| {
-                        let mut menu = menu;
-                        for (label, value) in [("Yes", true), ("No", false)] {
-                            let (app, id) = (app.clone(), id.clone());
-                            menu =
-                                menu.item(PopupMenuItem::new(label).checked(on == value).on_click(
-                                    move |_, _, cx| {
-                                        app.update(cx, |a, cx| {
-                                            a.set_carry_on_at_reset(&id, value, cx)
-                                        })
-                                        .ok();
-                                    },
-                                ));
-                        }
-                        menu
-                    });
-                row = row.child(
-                    h_flex()
-                        .gap(px(6.))
-                        .items_center()
-                        .child(div().text_color(secondary).child("Carry on by itself"))
-                        .child(
-                            div()
-                                .id("limit-carry-on")
-                                .test_support()
-                                .a11y_role(Role::GenericContainer)
-                                .aria_label(tip)
-                                .child(menu),
-                        ),
-                );
+                row = row.child(self.render_limit_carry_on(
+                    &thread.id,
+                    thread.carry_on_at_reset,
+                    when.as_deref(),
+                    secondary,
+                ));
             }
             column = column.child(row);
         }
@@ -607,6 +571,62 @@ impl Composer {
                 .child(div().w_full().h(gpui_kit::px(1.)).bg(style::hairline(cx)))
                 .into_any_element(),
         )
+    }
+
+    fn render_limit_carry_on(
+        &self,
+        thread_id: &str,
+        on: bool,
+        when: Option<&str>,
+        secondary: Hsla,
+    ) -> AnyElement {
+        use gpui_kit::component::button::{Button, ButtonVariants as _};
+        use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+        let tip: String = if on {
+            format!(
+                "It carries on from where it stopped {}. No to leave it until you send a message",
+                when.unwrap_or("once its limit resets")
+            )
+        } else {
+            "It waits for you to send a message. Yes to carry on from where it stopped once there's room".into()
+        };
+        let (app, id) = (self.app.clone(), thread_id.to_owned());
+        let menu = crate::popup_host::dropdown_button(
+            "limit-carry-on",
+            Button::new("limit-carry-on-button")
+                .label(if on { "Yes" } else { "No" })
+                .small()
+                .secondary()
+                .dropdown_caret(true)
+                .tooltip(tip.clone()),
+            px(120.),
+            move |menu: PopupMenu, _, _, _| {
+                let mut menu = menu;
+                for (label, value) in [("Yes", true), ("No", false)] {
+                    let (app, id) = (app.clone(), id.clone());
+                    menu = menu.item(PopupMenuItem::new(label).checked(on == value).on_click(
+                        move |_, _, cx| {
+                            app.update(cx, |a, cx| a.set_carry_on_at_reset(&id, value, cx))
+                                .ok();
+                        },
+                    ));
+                }
+                menu
+            },
+        );
+        h_flex()
+            .gap(px(6.))
+            .items_center()
+            .child(div().text_color(secondary).child("Carry on by itself"))
+            .child(
+                div()
+                    .id("limit-carry-on")
+                    .test_support()
+                    .a11y_role(Role::GenericContainer)
+                    .aria_label(tip)
+                    .child(menu),
+            )
+            .into_any_element()
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -632,11 +652,7 @@ impl Composer {
         if let Some(restore) = &self.restore {
             all = RestoreDraft::joined(restore.clone(), all);
         }
-        let (mut text, images) = all.for_saving();
-        for mention in &self.pending_mentions {
-            text = threadbear_core::board::adding(&mention.reference, &text);
-        }
-        (text, images)
+        all.for_saving()
     }
 
     /// Whether the box holds anything a restart would lose: words, or a
@@ -1012,54 +1028,6 @@ impl Composer {
         // it go in beside their chip now.
         for (id, target, paths) in std::mem::take(&mut self.held_extras) {
             self.insert_promised_extra(&id, &target, paths, window, cx);
-        }
-    }
-
-    /// Append a board card as its usual chip, preserving pictures (including
-    /// ones still being copied) and the rest of the draft.
-    pub(crate) fn mention_card(
-        &mut self,
-        task: &threadbear_core::projects::Task,
-        cx: &mut Context<Self>,
-    ) {
-        let mention = threadbear_core::board::PendingMention {
-            reference: task.reference(),
-            edit: self.editing.as_ref().map(|e| e.seq),
-        };
-        if !self.pending_mentions.contains(&mention) {
-            self.pending_mentions.push(mention);
-        }
-        cx.notify();
-    }
-
-    fn append_card_reference(
-        &mut self,
-        reference: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let text = self.input.read(cx).value().to_string();
-        let added = threadbear_core::board::adding(reference, &text);
-        if added != text {
-            let blank = text.trim().is_empty();
-            let range = if blank {
-                0..text.len()
-            } else {
-                text.len()..text.len()
-            };
-            self.input
-                .update(cx, |s, cx| s.set_selected_range(range, cx));
-            let tail = if blank {
-                added.as_str()
-            } else {
-                &added[text.len()..]
-            };
-            self.insert_pieces(
-                threadbear_core::inline_chips::draft_pieces(tail, 0),
-                &[],
-                window,
-                cx,
-            );
         }
     }
 
@@ -2546,20 +2514,6 @@ impl Render for Composer {
             if let Some(restore) = self.restore.take() {
                 self.apply_restore(restore, window, cx);
             }
-        }
-        let mentions = threadbear_core::board::take_mentions(
-            &mut self.pending_mentions,
-            self.editing.as_ref().map(|e| e.seq),
-            self.restore.is_some(),
-        );
-        if !mentions.is_empty() {
-            for reference in mentions {
-                self.append_card_reference(&reference, window, cx);
-            }
-            // This is the window actually drawing the box now. A Highlights
-            // window never activates or focuses a hidden box elsewhere.
-            self.focus(window, cx);
-            crate::web_panels::keyboard_to_app(window);
         }
         self.renumber_chips(cx);
         // With answers picked the box is for anything else; under asks with
