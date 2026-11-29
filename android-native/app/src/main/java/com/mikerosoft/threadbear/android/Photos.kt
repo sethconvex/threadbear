@@ -98,7 +98,7 @@ class PickedPhoto private constructor(val payload: Payload, val thumbnail: Image
 
     fun attach(next: PhotoUpload?) {
         watching?.cancel()
-        kept = false
+        if (next != null) kept = false
         upload = next
         videoUpload = null
         state = PhotoUpload.State.GOING
@@ -115,7 +115,7 @@ class PickedPhoto private constructor(val payload: Payload, val thumbnail: Image
 
     fun attachVideo(next: VideoUpload?) {
         watching?.cancel()
-        kept = false
+        if (next != null) kept = false
         upload = null
         videoUpload = next
         state = PhotoUpload.State.GOING

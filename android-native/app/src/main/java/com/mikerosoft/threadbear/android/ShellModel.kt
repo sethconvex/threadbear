@@ -275,6 +275,7 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
     fun retryStarting(row: StartingThread) {
         val draft = drafts[row.id] ?: NewThreadDraft(row.message, emptyList(), row.runnerId)
         dropStarting(row.id, keepFiles = true)
+        retryDraft.value?.photos?.forEach { it.deleteLocalFile() }
         retryDraft.value = draft
     }
 
@@ -308,7 +309,7 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
             is StartingThread.Outcome.Started -> {
                 starting.update { list -> list.filter { it.id != id } }
                 startingJobs.remove(id)
-                drafts.remove(id)
+                drafts.remove(id)?.photos?.forEach { it.deleteLocalFile() }
                 if (id == latestStart && Instant.now() < row.startedAt.plus(StartingThread.OPENS_WITHIN)) justStarted.value = o.threadId
                 true
             }
@@ -316,13 +317,13 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
                 starting.update { list -> list.map { if (it.id == id) it.copy(failed = o.note) else it } }
                 startingJobs.remove(id)
                 // The backend deleted its copies with the failed command: a retry uploads them again.
-                drafts[id]?.photos?.forEach { it.attach(null) }
+                drafts[id]?.photos?.forEach { if (it.isVideo) it.attachVideo(null) else it.attach(null) }
                 true
             }
             StartingThread.Outcome.Gone -> {
                 starting.update { list -> list.filter { it.id != id } }
                 startingJobs.remove(id)
-                drafts.remove(id)
+                drafts.remove(id)?.photos?.forEach { it.deleteLocalFile() }
                 true
             }
             StartingThread.Outcome.Waiting -> false
@@ -402,7 +403,9 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
         startingJobs.values.forEach { it.cancel() }
         startingJobs.clear()
         starting.value = emptyList()
+        drafts.values.forEach { d -> d.photos.forEach { it.deleteLocalFile() } }
         drafts.clear()
+        retryDraft.value?.photos?.forEach { it.deleteLocalFile() }
         retryDraft.value = null
         tucks.value = Tucks()
         pendingRunnerOrder.value = null

@@ -192,6 +192,7 @@ fun NewThreadScreen(close: () -> Unit) {
                 // Keep local video files until ShellModel drops the draft (succeeded or dismissed) so failed starts can retry.
                 sent(photos, deleteLocal = false)
                 model.shell.started(commandId, message, draft.runnerId, photos.size, draft)
+                box.clear()
                 close()
             } catch (e: CancellationException) {
                 throw e
