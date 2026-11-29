@@ -14,6 +14,21 @@ import kotlin.math.roundToLong
 object ModelPicker {
     /** Sentinel pool column for the "No pool" tab when pools are in use and unpooled logins exist. */
     const val UNPOOLED_COLUMN = "@unpooled"
+    /** Sentinel provider id for the Starred tab in the model picker. */
+    const val STARRED_PROVIDER = "@starred"
+
+    fun starredKey(provider: String, id: String): String {
+        val norm = provider.ifEmpty { "claude" }
+        return "$norm:$id"
+    }
+
+    fun isStarred(starred: List<String>, provider: String, id: String): Boolean =
+        starredKey(provider, id) in starred
+
+    fun toggleStarred(starred: List<String>, provider: String, id: String): List<String> {
+        val key = starredKey(provider, id)
+        return if (key in starred) starred.filterNot { it == key } else starred + key
+    }
     /** Minimum remaining percent before a login is skipped in auto-pick. */
     const val PICK_FLOOR = 1.0
     /** Remaining percent under which a chip or pool pill turns orange. */
@@ -507,6 +522,13 @@ data class PickerModelSection(
     val rows: List<PickerModelRow>,
 )
 
+data class StarredModelRow(
+    val provider: String,
+    val row: PickerModelRow,
+) {
+    val key: String get() = ModelPicker.starredKey(provider, row.id)
+}
+
 data class PickerLoginRow(
     val id: String,
     val accountId: String?,
@@ -660,6 +682,51 @@ data class ModelPickerContext(
         if (picked != null && picked in list) return picked
         if (provider in list) return provider
         return list.firstOrNull()
+    }
+
+    fun resolvePickerProvider(column: String, picked: String?, starred: List<String>): String? {
+        if (picked == ModelPicker.STARRED_PROVIDER) return ModelPicker.STARRED_PROVIDER
+        if (picked == null && starredRows(column, starred).any { it.row.isSelected }) {
+            return ModelPicker.STARRED_PROVIDER
+        }
+        return resolvePickerProvider(column, picked)
+    }
+
+    fun starredRows(column: String, starred: List<String>): List<StarredModelRow> {
+        if (starred.isEmpty()) return emptyList()
+        val providers = pickerProviders(column)
+        val isUnpooled = column == ModelPicker.UNPOOLED_COLUMN
+        val shown = if (!usesPools || isUnpooled) null else pool(column)
+        val byProvider = providers.associateWith { p ->
+            when {
+                !usesPools -> rowsWithoutPools(p, "")
+                isUnpooled -> {
+                    val own = isPinnedToUnpooled && p == provider
+                    val logins = ModelPicker.unpooledLogins(pools, accounts, p)
+                    groupProviderRows(own, logins, p, "")
+                }
+                shown != null -> {
+                    val inShown = (pool?.id == shown.id) || (pool == null && accountId in shown.accountIds)
+                    val own = inShown && p == provider
+                    val logins = ModelPicker.poolLogins(shown, accounts, p)
+                    groupProviderRows(own, logins, p, "")
+                }
+                p == provider -> rowsWithoutPools(p, "")
+                else -> emptyList()
+            }
+        }
+        val out = mutableListOf<StarredModelRow>()
+        val seen = mutableSetOf<String>()
+        for (key in starred) {
+            val sep = key.indexOf(':')
+            if (sep < 0) continue
+            val prov = key.substring(0, sep).ifEmpty { "claude" }
+            val modelId = key.substring(sep + 1)
+            val match = byProvider[prov]?.firstOrNull { it.id == modelId } ?: continue
+            val dedup = ModelPicker.starredKey(prov, match.id)
+            if (seen.add(dedup)) out += StarredModelRow(prov, match)
+        }
+        return out
     }
 
     private fun groupProviderRows(own: Boolean, logins: List<PhoneAccount>, targetProvider: String, query: String): List<PickerModelRow> {

@@ -3,9 +3,11 @@ package com.mikerosoft.threadbear.android
 import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.mikerosoft.threadbear.kit.BackendApi
 import com.mikerosoft.threadbear.kit.CommandKey
+import com.mikerosoft.threadbear.kit.ModelPicker
 import com.mikerosoft.threadbear.kit.PendingCommand
 import com.mikerosoft.threadbear.kit.PendingCommands
 import com.mikerosoft.threadbear.kit.InboxSections
@@ -80,6 +82,15 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
     // apiVersion redraws when phone:me answers late (an offline launch):
     // reading it while drawing is enough to be told.
     private var knownApi by mutableIntStateOf(0)
+    var starredModels by mutableStateOf(
+        prefs.getString("starredModels", null)?.split('\n')?.filter { it.isNotEmpty() } ?: emptyList(),
+    )
+        private set
+
+    fun toggleStarredModel(provider: String, id: String) {
+        starredModels = ModelPicker.toggleStarred(starredModels, provider, id)
+        prefs.edit().putString("starredModels", starredModels.joinToString("\n")).apply()
+    }
     // Above init, which may connect: an initializer after it would set this
     // back to null once askIdentity had started.
     private var identityJob: Job? = null

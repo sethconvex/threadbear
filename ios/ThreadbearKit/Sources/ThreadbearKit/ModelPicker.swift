@@ -8,6 +8,31 @@ public enum ModelPicker {
     /// Sentinel pool column for the "No pool" tab when pools are in use and at
     /// least one login doesn't belong to any pool.
     public static let unpooledColumn = "@unpooled"
+    /// Sentinel provider id for the Starred tab in the model picker.
+    public static let starredProvider = "@starred"
+
+    /// Canonical key for a starred model preference: `"<provider>:<id>"`.
+    public static func starredKey(provider: String, id: String) -> String {
+        let normalized = provider.isEmpty ? "claude" : provider
+        return "\(normalized):\(id)"
+    }
+
+    /// Whether `(provider, id)` is present in `starred`.
+    public static func isStarred(_ starred: [String], provider: String, id: String) -> Bool {
+        starred.contains(starredKey(provider: provider, id: id))
+    }
+
+    /// Toggles `(provider, id)` in `starred`, preserving existing order.
+    public static func toggleStarred(_ starred: [String], provider: String, id: String) -> [String] {
+        let key = starredKey(provider: provider, id: id)
+        var next = starred
+        if let idx = next.firstIndex(of: key) {
+            next.remove(at: idx)
+        } else {
+            next.append(key)
+        }
+        return next
+    }
     /// Minimum remaining percent before a login is skipped in auto-pick.
     public static let pickFloor: Double = 1.0
     /// Remaining percent under which a chip or pool pill turns orange.
@@ -616,6 +641,17 @@ public struct PickerModelSection: Sendable, Hashable, Identifiable {
     }
 }
 
+public struct StarredModelRow: Sendable, Hashable, Identifiable {
+    public var id: String { ModelPicker.starredKey(provider: provider, id: row.id) }
+    public var provider: String
+    public var row: PickerModelRow
+
+    public init(provider: String, row: PickerModelRow) {
+        self.provider = provider
+        self.row = row
+    }
+}
+
 public struct PickerLoginRow: Sendable, Hashable, Identifiable {
     public var id: String
     public var accountId: String?
@@ -936,6 +972,55 @@ public struct ModelPickerContext: Sendable, Hashable {
         if let picked, list.contains(picked) { return picked }
         if list.contains(provider) { return provider }
         return list.first
+    }
+
+    /// Like `resolvePickerProvider(for:picked:)`, plus the Starred tab:
+    /// opens on Starred when `picked == nil` and the current model is starred in `column`.
+    public func resolvePickerProvider(for column: String, picked: String?, starred: [String]) -> String? {
+        if picked == ModelPicker.starredProvider { return ModelPicker.starredProvider }
+        if picked == nil, starredRows(for: column, starred: starred).contains(where: { $0.row.isSelected }) {
+            return ModelPicker.starredProvider
+        }
+        return resolvePickerProvider(for: column, picked: picked)
+    }
+
+    /// Starred models available in `column`, preserving the order the user starred them.
+    public func starredRows(for column: String, starred: [String]) -> [StarredModelRow] {
+        guard !starred.isEmpty else { return [] }
+        let providers = pickerProviders(for: column)
+        let isUnpooled = column == ModelPicker.unpooledColumn
+        let shown = (!usesPools || isUnpooled) ? nil : pool(column)
+        var byProvider: [String: [PickerModelRow]] = [:]
+        for p in providers {
+            if !usesPools {
+                byProvider[p] = rowsWithoutPools(for: p, query: "")
+            } else if isUnpooled {
+                let own = isPinnedToUnpooled && p == provider
+                let logins = ModelPicker.unpooledLogins(pools: pools, accounts: accounts, provider: p)
+                byProvider[p] = groupProviderRows(own: own, logins: logins, provider: p, query: "")
+            } else if let shown {
+                let inShown = (pool?.id == shown.id) || (pool == nil && shown.accountIds.contains(accountId))
+                let own = inShown && p == provider
+                let logins = ModelPicker.poolLogins(shown, accounts: accounts, provider: p)
+                byProvider[p] = groupProviderRows(own: own, logins: logins, provider: p, query: "")
+            } else if p == provider {
+                byProvider[p] = rowsWithoutPools(for: p, query: "")
+            }
+        }
+        var out: [StarredModelRow] = []
+        var seen: Set<String> = []
+        for key in starred {
+            guard let sep = key.firstIndex(of: ":") else { continue }
+            let rawProvider = String(key[..<sep])
+            let prov = rawProvider.isEmpty ? "claude" : rawProvider
+            let modelId = String(key[key.index(after: sep)...])
+            guard let rows = byProvider[prov], let match = rows.first(where: { $0.id == modelId }) else { continue }
+            let dedup = ModelPicker.starredKey(provider: prov, id: match.id)
+            if seen.insert(dedup).inserted {
+                out.append(StarredModelRow(provider: prov, row: match))
+            }
+        }
+        return out
     }
 
     private func groupProviderRows(own: Bool, logins: [PhoneAccount], provider: String, query: String) -> [PickerModelRow] {

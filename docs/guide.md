@@ -1755,7 +1755,10 @@ OpenCode, Cursor and Grok, and other agent CLIs that speak the Agent Client
 Protocol, get threads of their own too. If one is installed and logged in
 it turns up as a login and a pool, with its models in the picker. In the model picker, pools sit across the top, the chosen pool's providers down
 the left, and that provider's models on the right (search looks across
-every provider in the chosen pool). When any login isn't in a pool, a **No pool**
+every provider in the chosen pool). Hover any model and click its star to keep
+your favourites under the ★ tab at the top of the provider rail, across all
+providers in the active pool; each provider's default model is marked Default.
+When any login isn't in a pool, a **No pool**
 tab appears after a divider so you can still pick its models and pin the thread
 directly to it (or choose a specific unpooled login from the Login line at the
 foot). OpenCode's

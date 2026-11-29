@@ -20,8 +20,8 @@ use serde_json::json;
 use threadbear_core::composer::{effort_porridge, effort_title, ContextMeter};
 use threadbear_core::inbox::ThreadSummary;
 use threadbear_core::logins::{
-    permission_help, permission_title, ChipSettings, PickerRow, PickerSection, RunnerLogins,
-    UNPOOLED_COLUMN,
+    is_model_starred, permission_help, permission_title, toggle_starred_model, ChipSettings,
+    PickerRow, PickerSection, RunnerLogins, StarredPickerRow, STARRED_PROVIDER, UNPOOLED_COLUMN,
 };
 
 /// What a chip row needs to know, read when it's drawn.
@@ -1819,10 +1819,12 @@ struct PickerListing {
     pool: String,
     /// Providers shown down the left rail.
     providers: Vec<String>,
-    /// Active provider in the left rail, if any.
+    /// Active provider in the left rail (`STARRED_PROVIDER` for Starred), if any.
     active_provider: Option<String>,
     /// Model sections shown in the list, older rows sorted last in each.
     sections: Vec<PickerSection>,
+    /// Starred models available in `pool`, in the order the user starred them.
+    starred_rows: Vec<StarredPickerRow>,
 }
 
 impl ModelPickerView {
@@ -1867,6 +1869,40 @@ impl ModelPickerView {
         cx.notify();
     }
 
+    fn starred_models(&self, cx: &App) -> Vec<String> {
+        self.composer
+            .upgrade()
+            .and_then(|c| c.read(cx).app.upgrade())
+            .map(|a| a.read(cx).new_thread.prefs.starred_models.clone())
+            .unwrap_or_default()
+    }
+
+    fn toggle_star(
+        &mut self,
+        current_tab: Option<String>,
+        provider: String,
+        id: String,
+        cx: &mut Context<Self>,
+    ) {
+        // Keep the user on the tab they're looking at: starring or unstarring
+        // the current model must not jump the picker to or from Starred.
+        if self.provider.is_none() {
+            self.provider = current_tab;
+        }
+        if let Some(app) = self
+            .composer
+            .upgrade()
+            .and_then(|c| c.read(cx).app.upgrade())
+        {
+            app.update(cx, |app, cx| {
+                toggle_starred_model(&mut app.new_thread.prefs.starred_models, &provider, &id);
+                crate::prefs::save(&app.new_thread.prefs);
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
     /// Works out the active pool, provider rail and model sections for what's
     /// currently selected and typed in the search box.
     fn listed(&self, data: &ChipData, cx: &App) -> Option<PickerListing> {
@@ -1877,17 +1913,34 @@ impl ModelPickerView {
             String::new()
         };
         let providers = settings.picker_providers(&pool);
-        let active_provider = settings.resolve_picker_provider(&pool, self.provider.as_deref());
+        let starred = self.starred_models(cx);
+        let active_provider = settings.resolve_picker_provider_with_starred(
+            &pool,
+            self.provider.as_deref(),
+            &starred,
+        );
+        let starred_rows = settings.starred_rows(&pool, &starred);
         let query = self.search.read(cx).value().to_string();
-        let mut sections = settings.sections_for(&pool, active_provider.as_deref(), &query);
-        for section in &mut sections {
-            section.rows.sort_by_key(|r| r.is_older);
-        }
+        let on_starred =
+            query.trim().is_empty() && active_provider.as_deref() == Some(STARRED_PROVIDER);
+        let sections = if on_starred {
+            Vec::new()
+        } else {
+            let filter_provider = active_provider
+                .as_deref()
+                .filter(|p| *p != STARRED_PROVIDER);
+            let mut sections = settings.sections_for(&pool, filter_provider, &query);
+            for section in &mut sections {
+                section.rows.sort_by_key(|r| r.is_older);
+            }
+            sections
+        };
         Some(PickerListing {
             pool,
             providers,
             active_provider,
             sections,
+            starred_rows,
         })
     }
 
@@ -1902,11 +1955,22 @@ impl ModelPickerView {
         let Some(listing) = self.listed(&data, cx) else {
             return;
         };
-        let Some((provider, first)) = listing
+        let picked = listing
             .sections
             .into_iter()
             .find_map(|s| s.rows.into_iter().next().map(|r| (s.provider, r)))
-        else {
+            .or_else(|| {
+                (listing.active_provider.as_deref() == Some(STARRED_PROVIDER))
+                    .then(|| {
+                        listing
+                            .starred_rows
+                            .into_iter()
+                            .next()
+                            .map(|item| (item.provider, item.row))
+                    })
+                    .flatten()
+            });
+        let Some((provider, first)) = picked else {
             return;
         };
         let column = if pools {
@@ -1945,6 +2009,7 @@ impl Render for ModelPickerView {
             &data,
             &listing.providers,
             listing.active_provider.as_deref(),
+            !listing.starred_rows.is_empty(),
             cx,
         );
         let list = self.render_model_list(&data, &listing, &query, cx);
@@ -1953,7 +2018,11 @@ impl Render for ModelPickerView {
         // opening in place to pin the thread to one of the pool's logins
         // (threadbear_core::login_picker, "The model picker's Login line").
         let login = pools.then(|| {
-            self.render_login_footer(&data, &listing.pool, listing.active_provider.as_deref(), cx)
+            let login_provider = listing
+                .active_provider
+                .as_deref()
+                .filter(|p| *p != STARRED_PROVIDER);
+            self.render_login_footer(&data, &listing.pool, login_provider, cx)
         });
         let right = v_flex()
             .flex_1()
@@ -2097,10 +2166,9 @@ impl ModelPickerView {
                         if let Some(this) = this.upgrade() {
                             this.update(cx, |this, cx| {
                                 this.pool = Some(pool_id.clone());
-                                let keep = this
-                                    .provider
-                                    .as_deref()
-                                    .is_some_and(|p| pool_providers.iter().any(|x| x == p));
+                                let keep = this.provider.as_deref().is_some_and(|p| {
+                                    p == STARRED_PROVIDER || pool_providers.iter().any(|x| x == p)
+                                });
                                 if !keep {
                                     this.provider = None;
                                 }
@@ -2163,10 +2231,9 @@ impl ModelPickerView {
                             if let Some(this) = this.upgrade() {
                                 this.update(cx, |this, cx| {
                                     this.pool = Some(UNPOOLED_COLUMN.to_owned());
-                                    let keep = this
-                                        .provider
-                                        .as_deref()
-                                        .is_some_and(|p| providers.iter().any(|x| x == p));
+                                    let keep = this.provider.as_deref().is_some_and(|p| {
+                                        p == STARRED_PROVIDER || providers.iter().any(|x| x == p)
+                                    });
                                     if !keep {
                                         this.provider = None;
                                     }
@@ -2192,13 +2259,14 @@ impl ModelPickerView {
         strip.into_any_element()
     }
 
-    /// Left icon rail for the providers in the chosen pool (or on the runner
-    /// when pools aren't in use).
+    /// Left icon rail: Starred tab at the top, divider, then the providers in
+    /// the chosen pool (or on the runner when pools aren't in use).
     fn render_provider_rail(
         &self,
         data: &ChipData,
         providers: &[String],
         active_provider: Option<&str>,
+        has_starred: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let this = cx.entity().downgrade();
@@ -2207,6 +2275,41 @@ impl ModelPickerView {
             style::primary_opacity(cx, 0.11),
             style::primary_opacity(cx, 0.06),
         );
+        let star_color = style::recommended_star(cx);
+        let star_active = active_provider == Some(STARRED_PROVIDER);
+        let star_lit = star_active || has_starred;
+        let this_star = this.clone();
+        let star_btn = div()
+            .id("picker-provider-starred")
+            .test_support()
+            .role(Role::Button)
+            .aria_label(SharedString::from("Provider: Starred"))
+            .size(px(32.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(7.))
+            .cursor_pointer()
+            .when(star_active, |s| s.bg(star_color.opacity(0.16)))
+            .when(!star_active, |s| s.hover(move |s| s.bg(hover_fill)))
+            .tip("Starred models")
+            .on_click(move |_, window, cx| {
+                if let Some(this) = this_star.upgrade() {
+                    this.update(cx, |this, cx| {
+                        this.provider = Some(STARRED_PROVIDER.to_owned());
+                        if !this.search.read(cx).value().is_empty() {
+                            this.search
+                                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .child(
+                crate::icons::symbol(if star_lit { "star.fill" } else { "star" })
+                    .with_size(px(15.))
+                    .text_color(if star_lit { star_color } else { secondary }),
+            );
         v_flex()
             .w(px(46.))
             .flex_shrink_0()
@@ -2214,6 +2317,14 @@ impl ModelPickerView {
             .items_center()
             .gap(px(5.))
             .bg(style::primary_opacity(cx, 0.025))
+            .child(star_btn)
+            .child(
+                div()
+                    .w(px(22.))
+                    .h(px(1.))
+                    .my(px(2.))
+                    .bg(style::hairline(cx)),
+            )
             .children(providers.iter().enumerate().map(|(i, provider)| {
                 let active = active_provider == Some(provider.as_str());
                 let title = data.logins.provider_title(provider);
@@ -2263,33 +2374,62 @@ impl ModelPickerView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pools = data.settings().is_some_and(|s| s.uses_pools());
+        let starred = self.starred_models(cx);
         let this = cx.entity().downgrade();
         let carry_on = self.from_limit;
-        let row_view = |row: PickerRow, provider: &str, cx: &App| {
+        let current_tab = listing.active_provider.clone();
+        let row_view = |row: PickerRow,
+                        provider: &str,
+                        show_provider_sub: bool,
+                        is_starred: bool,
+                        cx: &App| {
             let composer = self.composer.clone();
-            let this = this.clone();
+            let this_pick = this.clone();
+            let this_star = this.clone();
             let column = if pools {
                 listing.pool.clone()
             } else {
                 provider.to_owned()
             };
-            let (data, picked, section) =
+            let (data_snap, picked, section) =
                 (self.chip_snapshot(cx), row.clone(), provider.to_owned());
-            model_row(row, provider, cx, move |window, cx| {
-                if let Some(this) = this.upgrade() {
-                    this.update(cx, |this, _| {
-                        this.pool = None;
-                        this.provider = None;
-                        this.login_open = false;
-                    });
-                }
-                if let Some(c) = composer.upgrade() {
-                    pick_on(&c, carry_on, cx, |c, cx| {
-                        c.pick_model(&picked, &column, &section, &data, cx)
-                    });
-                }
-                window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
-            })
+            let (star_tab, star_provider, star_id) =
+                (current_tab.clone(), provider.to_owned(), row.id.clone());
+            let provider_label = show_provider_sub.then(|| data.logins.provider_title(provider));
+            model_row(
+                row,
+                provider,
+                provider_label,
+                is_starred,
+                cx,
+                move |window, cx| {
+                    if let Some(this) = this_pick.upgrade() {
+                        this.update(cx, |this, _| {
+                            this.pool = None;
+                            this.provider = None;
+                            this.login_open = false;
+                        });
+                    }
+                    if let Some(c) = composer.upgrade() {
+                        pick_on(&c, carry_on, cx, |c, cx| {
+                            c.pick_model(&picked, &column, &section, &data_snap, cx)
+                        });
+                    }
+                    window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
+                },
+                move |_window, cx| {
+                    if let Some(this) = this_star.upgrade() {
+                        this.update(cx, |this, cx| {
+                            this.toggle_star(
+                                star_tab.clone(),
+                                star_provider.clone(),
+                                star_id.clone(),
+                                cx,
+                            );
+                        });
+                    }
+                },
+            )
         };
         let unpooled_hint = |provider: &str| -> Option<String> {
             if !pools || listing.pool != UNPOOLED_COLUMN {
@@ -2335,6 +2475,42 @@ impl ModelPickerView {
                 })
         };
         let mut list = v_flex().p(px(6.)).gap(px(1.));
+        if query.trim().is_empty() && listing.active_provider.as_deref() == Some(STARRED_PROVIDER) {
+            let pool_label = if !pools {
+                None
+            } else if listing.pool == UNPOOLED_COLUMN {
+                Some("No pool".to_owned())
+            } else {
+                data.logins.pool(&listing.pool).map(|p| p.title.clone())
+            };
+            let hint = (!listing.starred_rows.is_empty()).then(|| match &pool_label {
+                Some(name) => format!("{} across {name}", listing.starred_rows.len()),
+                None => listing.starred_rows.len().to_string(),
+            });
+            list = list.child(heading("Starred".into(), hint, 4., cx));
+            if listing.starred_rows.is_empty() {
+                let empty = match pool_label {
+                    Some(name) => format!(
+                        "No starred models in {name} yet. Pick a provider on the left and click the star on any model."
+                    ),
+                    None => "No starred models yet. Pick a provider on the left and click the star on any model.".to_owned(),
+                };
+                return list
+                    .child(
+                        div()
+                            .p(px(10.))
+                            .text_size(px(12.5))
+                            .line_height(px(style::natural_line(13.)))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(empty),
+                    )
+                    .into_any_element();
+            }
+            for item in listing.starred_rows.iter().cloned() {
+                list = list.child(row_view(item.row, &item.provider, true, true, cx));
+            }
+            return list.into_any_element();
+        }
         if listing.sections.iter().all(|s| s.rows.is_empty()) {
             if query.trim().is_empty() {
                 if let Some(active) = &listing.active_provider {
@@ -2371,12 +2547,16 @@ impl ModelPickerView {
             }
             let (main, older): (Vec<_>, Vec<_>) =
                 section.rows.into_iter().partition(|r| !r.is_older);
-            list = list.children(main.into_iter().map(|r| row_view(r, &section.provider, cx)));
+            list = list.children(main.into_iter().map(|r| {
+                let on = is_model_starred(&starred, &section.provider, &r.id);
+                row_view(r, &section.provider, false, on, cx)
+            }));
             if !older.is_empty() {
                 list = list.child(heading("Older".into(), None, 8., cx)).children(
-                    older
-                        .into_iter()
-                        .map(|r| row_view(r, &section.provider, cx)),
+                    older.into_iter().map(|r| {
+                        let on = is_model_starred(&starred, &section.provider, &r.id);
+                        row_view(r, &section.provider, false, on, cx)
+                    }),
                 );
             }
         }
@@ -2884,8 +3064,11 @@ fn switch_provider(t: &mut ThreadSummary, to: ProviderSwitch) {
 fn model_row(
     row: PickerRow,
     provider: &str,
+    provider_label: Option<String>,
+    is_starred: bool,
     cx: &App,
     action: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_star: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let selected = row.is_selected;
     let (fg, secondary) = (cx.theme().foreground, cx.theme().muted_foreground);
@@ -2898,8 +3081,20 @@ fn model_row(
     } else {
         style::primary_opacity(cx, 0.065)
     };
+    let star_color = style::recommended_star(cx);
+    let star_hover_fill = star_color.opacity(0.14);
+    let group_name = SharedString::from(format!("model-row-{provider}-{}", row.id));
+    let subtitle = match (
+        provider_label,
+        row.subtitle.clone().filter(|s| !s.is_empty()),
+    ) {
+        (Some(label), Some(sub)) => Some(format!("{label} \u{00B7} {sub}")),
+        (Some(label), None) => Some(label),
+        (None, sub) => sub,
+    };
     h_flex()
         .id(SharedString::from(format!("model-{provider}-{}", row.id)))
+        .group(group_name.clone())
         .test_support()
         .role(Role::Button)
         .aria_label(SharedString::from(row.title.clone()))
@@ -2937,7 +3132,7 @@ fn model_row(
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(row.title.clone()),
                 )
-                .when_some(row.subtitle.clone().filter(|s| !s.is_empty()), |s, sub| {
+                .when_some(subtitle, |s, sub| {
                     s.child(
                         div()
                             .text_size(px(11.5))
@@ -2947,29 +3142,89 @@ fn model_row(
                     )
                 }),
         )
-        .when(row.is_default || selected, |s| {
-            s.child(
-                h_flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .flex_shrink_0()
-                    // The default, as a filled star (`star.fill`, tertiary).
-                    .when(row.is_default, |s| {
-                        s.child(
-                            crate::icons::symbol("star.fill")
-                                .with_size(px(10.))
-                                .text_color(style::faint_text(cx)),
-                        )
-                    })
-                    .when(selected, |s| {
-                        s.child(
-                            Icon::from(IconName::Check)
-                                .with_size(px(12.))
-                                .text_color(fg),
-                        )
-                    }),
-            )
-        })
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(6.))
+                .flex_shrink_0()
+                .when(row.is_default, |s| {
+                    s.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "model-default-{provider}-{}",
+                                row.id
+                            )))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(style::faint_text(cx))
+                            .tip("Default model for this provider")
+                            .child("Default"),
+                    )
+                })
+                .when(selected, |s| {
+                    s.child(
+                        Icon::from(IconName::Check)
+                            .with_size(px(12.))
+                            .text_color(fg),
+                    )
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "model-star-{provider}-{}",
+                            row.id
+                        )))
+                        .test_support()
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(format!(
+                            "{}: {}",
+                            if is_starred { "Unstar" } else { "Star" },
+                            row.title
+                        )))
+                        .size(px(22.))
+                        .rounded(px(5.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .when(!is_starred, |s| s.hover(move |s| s.bg(hover_fill)))
+                        .when(is_starred, |s| s.hover(move |s| s.bg(star_hover_fill)))
+                        .tip(if is_starred {
+                            "Remove from Starred"
+                        } else {
+                            "Star model"
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_toggle_star(window, cx);
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(!is_starred, |s| {
+                                    s.opacity(0.).group_hover(group_name, |s| s.opacity(1.))
+                                })
+                                .child(
+                                    crate::icons::symbol(if is_starred {
+                                        "star.fill"
+                                    } else {
+                                        "star"
+                                    })
+                                    .with_size(px(12.))
+                                    .text_color(
+                                        if is_starred {
+                                            star_color
+                                        } else {
+                                            style::faint_text(cx)
+                                        },
+                                    ),
+                                ),
+                        ),
+                ),
+        )
 }
 
 /// The automation's search in the open model picker: `words` put in its

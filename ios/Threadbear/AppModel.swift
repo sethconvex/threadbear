@@ -248,6 +248,14 @@ final class AppModel {
     var recentSlashCommands: [String] = UserDefaults.standard.stringArray(forKey: "recentSlashCommands") ?? [] {
         didSet { UserDefaults.standard.set(recentSlashCommands, forKey: "recentSlashCommands") }
     }
+    /// Models starred in the model picker, as `"<provider>:<id>"` keys, in the order starred.
+    var starredModels: [String] = UserDefaults.standard.stringArray(forKey: "starredModels") ?? [] {
+        didSet { UserDefaults.standard.set(starredModels, forKey: "starredModels") }
+    }
+
+    func toggleStarredModel(provider: String, id: String) {
+        starredModels = ModelPicker.toggleStarred(starredModels, provider: provider, id: id)
+    }
 
     /// Asks the thread's runner for its commands when the palette opens,
     /// once at a time. Kept for the session: a folder's skills change

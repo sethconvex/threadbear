@@ -287,6 +287,8 @@ fun NewThreadScreen(close: () -> Unit) {
         ModelPickerSheet(
             context = pickerContext,
             now = now,
+            starredModels = model.starredModels,
+            onToggleStar = { prov, id -> model.toggleStarredModel(prov, id) },
             onDismiss = { pickerOpen = false },
             onPickModel = { row, column, pickedProvider ->
                 applySettings(pickerContext.draftForPickingModel(draftSettings, row, column, pickedProvider))

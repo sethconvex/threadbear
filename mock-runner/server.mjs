@@ -1420,8 +1420,9 @@ async function dispatch(client, method, p) {
         const pool = poolOf(p.poolId);
         if (!pool) throw rpcError(-32602, `no pool ${p.poolId}`);
         s.poolId = pool.id;
-        if (!pool.accountIds.includes(s.accountId)) {
-          const sameProvider = pickInPool(pool, s.provider);
+        const wantProvider = typeof p.provider === 'string' && p.provider ? p.provider : s.provider;
+        if (!pool.accountIds.includes(s.accountId) || providerOf(s.accountId) !== wantProvider) {
+          const sameProvider = pickInPool(pool, wantProvider);
           const next = sameProvider ?? pickInPool(pool);
           if (next) {
             if (providerOf(next) !== s.provider) {

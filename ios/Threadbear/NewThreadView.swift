@@ -102,6 +102,10 @@ struct NewThreadView: View {
                     context: pickerContext,
                     now: model.now,
                     initiallyExpandedLogin: model.expandsLoginAtLaunch,
+                    starredModels: model.starredModels,
+                    onToggleStar: { provider, id in
+                        model.toggleStarredModel(provider: provider, id: id)
+                    },
                     onPickModel: { row, column, provider in
                         settings = pickerContext.draftForPickingModel(settings, row: row, column: column, provider: provider)
                     },

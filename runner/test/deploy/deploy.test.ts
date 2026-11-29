@@ -650,18 +650,35 @@ test('install-runner.sh --stage uses locked cleanup when no helper supports canc
     child.stderr?.on('data', (d) => (stderr += String(d)));
     childClosed = new Promise<number | null>((resolve) => child!.once('close', (code) => resolve(code)));
 
-    // Wait until the perl locked fallback is waiting on .staged.lock, and assert pending is still intact.
+    // Wait until the perl locked fallback itself is observed blocked on
+    // .staged.lock across consecutive polls (excluding the Python lock holder),
+    // confirming it stays blocked with pending intact while the lock is held.
     const deadline = Date.now() + 20_000;
-    let sawPerl = false;
+    let blockedPolls = 0;
+    const isCleanupWaiting = () => {
+      const ps = spawnSync('/bin/ps', ['-axo', 'pid=,args='], { encoding: 'utf8' });
+      return ps.stdout.split('\n').some((line) => {
+        const trimmed = line.trim();
+        const space = trimmed.indexOf(' ');
+        if (space < 0) return false;
+        const pid = Number(trimmed.slice(0, space));
+        const args = trimmed.slice(space + 1);
+        return pid !== locker.pid && args.includes('/usr/bin/perl') && args.includes(`${staged}.lock`);
+      });
+    };
     while (Date.now() < deadline) {
-      const ps = spawnSync('/bin/ps', ['-axo', 'args='], { encoding: 'utf8' });
-      if (ps.stdout.includes(`${staged}.lock`)) {
-        sawPerl = true;
-        break;
+      if (isCleanupWaiting()) {
+        assert.equal(child.exitCode, null, 'installer must remain blocked while .staged.lock is held');
+        assert.ok(fs.existsSync(pending), 'pending swap must remain untouched while .staged.lock is held');
+        blockedPolls += 1;
+        if (blockedPolls >= 5) break;
+      } else {
+        blockedPolls = 0;
       }
+      if (child.exitCode !== null || child.signalCode !== null) break;
       await new Promise((r) => setTimeout(r, 50));
     }
-    assert.ok(sawPerl, `locked fallback never started:\n${stdout}\n${stderr}`);
+    assert.ok(blockedPolls >= 5, `locked perl cleanup did not stay blocked on ${staged}.lock:\n${stdout}\n${stderr}`);
     assert.ok(fs.existsSync(pending), 'pending swap must remain untouched while .staged.lock is held');
     await releaseLocker();
 

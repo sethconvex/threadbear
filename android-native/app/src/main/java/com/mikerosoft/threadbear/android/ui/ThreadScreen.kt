@@ -185,6 +185,8 @@ fun ThreadScreen(threadId: String, back: () -> Unit, open: (String) -> Unit) {
     if (pickerOpen && pickerContext != null && canChangeModel) {
         ModelPickerSheet(
             context = pickerContext,
+            starredModels = model.starredModels,
+            onToggleStar = { prov, id -> model.toggleStarredModel(prov, id) },
             onDismiss = { pickerOpen = false },
             onPickModel = { row, column, pickedProvider ->
                 pickerContext.changeForPickingModel(row, column, pickedProvider)?.let {

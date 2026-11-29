@@ -139,6 +139,10 @@ struct ThreadView: View {
                     context: ctx,
                     now: model.now,
                     initiallyExpandedLogin: model.expandsLoginAtLaunch,
+                    starredModels: model.starredModels,
+                    onToggleStar: { provider, id in
+                        model.toggleStarredModel(provider: provider, id: id)
+                    },
                     onPickModel: { row, column, provider in
                         if let change = ctx.changeForPickingModel(row: row, column: column, provider: provider) {
                             model.updateSettings(threadId: thread.threadId, change: change)

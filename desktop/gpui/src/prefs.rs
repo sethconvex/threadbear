@@ -27,6 +27,9 @@ pub struct Prefs {
     /// Failed CLI updates whose banner was dismissed, by `cli_failure_key`,
     /// so restarting the app doesn't bring the same banner back.
     pub dismissed_cli_failures: Vec<String>,
+    /// Models starred in the model picker, as `"<provider>:<id>"` keys, in the
+    /// order the user starred them.
+    pub starred_models: Vec<String>,
 }
 
 fn path() -> PathBuf {

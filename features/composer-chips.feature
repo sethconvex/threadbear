@@ -56,7 +56,26 @@ Feature: The chips under the message box
     And I click "Pool: Personal" in the model picker
     And I click "Provider: Codex" in the model picker
     And I click "GPT-6.1-Sol" in the model picker
-    Then the model chip says "Personal · GPT-6.1-Sol"
+    Then the model chip says "Personal · GPT-6.1-Sol · Low"
+
+  # Starred models live under the ★ tab at the top of the provider rail
+  # (Mike's pick, Option A, 29 Nov): the Swift app is frozen.
+  @composer.modelpicker @swift-pending
+  Scenario: Starring models collects them under the Starred tab in the provider rail
+    When I open the model picker
+    And I click "Star: Opus 5.5" in the model picker
+    And I click "Pool: Personal" in the model picker
+    And I click "Provider: Codex" in the model picker
+    And I click "Star: GPT-6.1-Sol" in the model picker
+    And I click "Provider: Starred" in the model picker
+    And I click "GPT-6.1-Sol" in the model picker
+    Then the model chip says "Personal · GPT-6.1-Sol · Low"
+    When I open the model picker
+    And I click "Unstar: GPT-6.1-Sol" in the model picker
+    And I click "Opus 5.5" in the model picker
+    Then the model chip says "Personal · Opus 5.5"
+    When I open the model picker
+    And I click "Unstar: Opus 5.5" in the model picker
 
   # Logins not in any pool get a "No pool" tab at the end of the pool strip
   # (Mike's pick, Option A, 26 Nov): the Swift app is frozen.
