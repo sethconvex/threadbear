@@ -2,7 +2,7 @@
 // paths shortened, through the normaliser.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { AcpNormalizer, canonicalToolName } from '../../src/adapters/acp/normalize.ts';
+import { AcpNormalizer, canonicalToolName, diffsAgreeWithInput, isPlainEdit } from '../../src/adapters/acp/normalize.ts';
 import type { NormalizerContext } from '../../src/adapters/context.ts';
 
 const ctx: NormalizerContext = {
@@ -373,4 +373,97 @@ test('background shell detection requires structured execute metadata and ignore
   const exitedRes = exitedOut.find((o) => o.kind === 'event' && o.event.type === 'tool.result');
   assert.ok(exitedRes);
   assert.deepEqual(exitedRes.backgroundShell, { id: 'sh_exited', status: 'ended' });
+});
+
+test("isPlainEdit and diffsAgreeWithInput accept Antigravity single-file edits and reject invalid types or extra keys", () => {
+  assert.equal(
+    isPlainEdit({
+      TargetFile: '/w/memory.md',
+      TargetContent: 'old',
+      ReplacementContent: 'new',
+      StartLine: 1,
+      EndLine: 3,
+      AllowMultiple: false,
+      Description: 'update memory',
+      Instruction: 'add note',
+    }),
+    true,
+  );
+  assert.equal(isPlainEdit({ TargetFile: '/w/memory.md', CodeContent: 'hello\n', Overwrite: true, Append: false, Description: 'write' }), true);
+  // Type enforcement: numbers only for StartLine/EndLine (non-negative ints), booleans only for bool keys.
+  assert.equal(isPlainEdit({ TargetFile: '/w/a.md', TargetContent: 'a', ReplacementContent: 'b', StartLine: -1 }), false);
+  assert.equal(isPlainEdit({ TargetFile: '/w/a.md', TargetContent: 'a', ReplacementContent: 'b', StartLine: 1.5 }), false);
+  assert.equal(isPlainEdit({ TargetFile: '/w/a.md', TargetContent: 'a', ReplacementContent: 'b', EndLine: '2' }), false);
+  assert.equal(isPlainEdit({ TargetFile: '/w/a.md', CodeContent: 'x', Overwrite: 'yes' }), false);
+  assert.equal(isPlainEdit({ TargetFile: '/w/a.md', CodeContent: 'x', ExtraPath: '/etc/passwd' }), false);
+
+  // diffsAgreeWithInput supports AllowMultiple and Append.
+  assert.equal(
+    diffsAgreeWithInput(
+      [{ type: 'diff', path: '/w/memory.md', oldText: 'foo and foo', newText: 'bar and bar' }],
+      { TargetFile: '/w/memory.md', TargetContent: 'foo', ReplacementContent: 'bar', AllowMultiple: true },
+      '/w',
+    ),
+    true,
+  );
+  assert.equal(
+    diffsAgreeWithInput(
+      [{ type: 'diff', path: '/w/memory.md', oldText: 'line1\n', newText: 'line1\nline2\n' }],
+      { TargetFile: '/w/memory.md', CodeContent: 'line2\n', Append: true },
+      '/w',
+    ),
+    true,
+  );
+  assert.equal(
+    diffsAgreeWithInput(
+      [{ type: 'diff', path: '/w/memory.md', oldText: 'line1\n', newText: 'other\nline2\n' }],
+      { TargetFile: '/w/memory.md', CodeContent: 'line2\n', Append: true },
+      '/w',
+    ),
+    false,
+  );
+
+  // StartLine / EndLine bounds are enforced on diffsAgreeWithInput (Codex, 29 Nov 2026).
+  assert.equal(
+    diffsAgreeWithInput(
+      [{ type: 'diff', path: '/w/memory.md', oldText: 'foo\nkeep\nfoo\n', newText: 'bar\nkeep\nfoo\n' }],
+      { TargetFile: '/w/memory.md', TargetContent: 'foo', ReplacementContent: 'bar', StartLine: 3, EndLine: 3 },
+      '/w',
+    ),
+    false,
+  );
+  assert.equal(
+    diffsAgreeWithInput(
+      [{ type: 'diff', path: '/w/memory.md', oldText: 'foo\nkeep\nfoo\n', newText: 'foo\nkeep\nbar\n' }],
+      { TargetFile: '/w/memory.md', TargetContent: 'foo', ReplacementContent: 'bar', StartLine: 3, EndLine: 3 },
+      '/w',
+    ),
+    true,
+  );
+  assert.equal(
+    diffsAgreeWithInput(
+      [{ type: 'diff', path: '/w/memory.md', oldText: 'foo\nfoo\nfoo\n', newText: 'foo\nbar\nbar\n' }],
+      { TargetFile: '/w/memory.md', TargetContent: 'foo', ReplacementContent: 'bar', StartLine: 2, EndLine: 3, AllowMultiple: true },
+      '/w',
+    ),
+    true,
+  );
+  // StartLine=0 is invalid; Append: true requires oldText.
+  assert.equal(isPlainEdit({ TargetFile: '/w/a.md', TargetContent: 'a', ReplacementContent: 'b', StartLine: 0 }), false);
+  assert.equal(
+    diffsAgreeWithInput(
+      [{ type: 'diff', path: '/w/memory.md', oldText: null, newText: 'line2\n' }],
+      { TargetFile: '/w/memory.md', CodeContent: 'line2\n', Append: true },
+      '/w',
+    ),
+    false,
+  );
+  assert.equal(
+    diffsAgreeWithInput(
+      [{ type: 'diff', path: '/w/memory.md', oldText: 'foo', newText: 'bar' }],
+      { TargetFile: '/w/memory.md', TargetContent: 'foo', ReplacementContent: 'bar', AllowMultiple: 'true' },
+      '/w',
+    ),
+    false,
+  );
 });

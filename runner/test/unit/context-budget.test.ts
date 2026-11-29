@@ -111,3 +111,9 @@ test('the live pages line goes to agents only with the experiment on', () => {
   assert.ok(serverInstructions(SELF, { ...o, livePages: true }).includes(LIVE_PAGES_LINE));
   assert.ok(bytes(LIVE_PAGES_LINE) < 400);
 });
+
+test('schedule_message description warns that attaching to this thread hibernates it on idle', () => {
+  const sched = tools('claude', true).find((t) => t.name === 'schedule_message')!;
+  assert.match(sched.description, /Hibernating/);
+  assert.match(sched.description, /new_thread: true/);
+});

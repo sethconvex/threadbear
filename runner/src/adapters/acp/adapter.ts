@@ -45,6 +45,86 @@ function realFolder(p: string): string | undefined {
   }
 }
 
+// Whether a spelled path is an explicit, canonical, symlink-free absolute path
+// to an existing regular file (no extra hard links) or directory. On a
+// read-only `read` or `search` call outside the thread's folder, this lets the
+// card reviewer see the exact path on disk (no symlinks, `..`, `.`, `~`,
+// relative paths, hard-link aliases, or special files hiding where it lands).
+function isExplicitDiskPath(raw: string): boolean {
+  if (!path.isAbsolute(raw) || raw.includes("\0")) return false;
+  const hasTrailingSep = raw.length > 1 && raw.endsWith(path.sep);
+  const trimmed = hasTrailingSep ? raw.slice(0, -1) : raw;
+  if (trimmed.split(/[\\/]/).some((seg) => seg === ".." || seg === ".")) return false;
+  const real = realFolder(trimmed);
+  if (real === undefined || real !== trimmed) return false;
+  try {
+    const st = fs.lstatSync(real);
+    if (hasTrailingSep ? !st.isDirectory() : !st.isFile() && !st.isDirectory()) return false;
+    if (st.isFile() && st.nlink > 1) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Argument schemas allowed when relaxing `noReview` for an explicit, canonical,
+// symlink-free read/search outside the thread's folder. Any unrecognized key,
+// wrong type, or traversing glob/pattern fails closed to `noReview: true`.
+const READ_SEARCH_PATH_KEYS = new Set(['path', 'filepath', 'file_path', 'absolutepath', 'directorypath', 'searchpath', 'searchdirectory', 'dir', 'directory', 'cwd', 'working_directory', 'workingdirectory', 'workdir']);
+const READ_SEARCH_GLOB_KEYS = new Set(['pattern', 'glob', 'include', 'includes', 'excludes', 'ignore']);
+const READ_SEARCH_STRING_KEYS = new Set(['query', 'type', 'output_mode', 'description', 'toolsummary', 'toolaction', 'variant']);
+const READ_SEARCH_BOOL_KEYS = new Set(['fullpath', 'isregex', 'matchperline', 'caseinsensitive', 'fixedstrings', 'multiline', '-i', '-n']);
+const READ_SEARCH_NUMBER_KEYS = new Set(['offset', 'limit', 'head_limit', 'startline', 'endline', 'contentoffset', 'maxdepth', 'maxresults', 'contextlines', 'context', '-a', '-b', '-c']);
+const READ_SEARCH_VARIANTS = new Set(['Read', 'Glob', 'Grep', 'LS', 'List', 'Search', 'ViewFile', 'ListDir', 'FindByName', 'GrepSearch']);
+
+function isSafeSearchPattern(s: string): boolean {
+  if (s.includes("\0")) return false;
+  // Only allow flat, non-nested brace alternations of plain identifier tokens
+  // (e.g. `*.{ts,tsx}`); reject any other brace syntax (e.g. `.{.,x}/secret/*`).
+  let norm = s;
+  if (norm.includes("{") || norm.includes("}")) {
+    norm = norm.replace(/\{[A-Za-z0-9_-]+(?:,[A-Za-z0-9_-]+)*\}/g, "x");
+    if (norm.includes("{") || norm.includes("}")) return false;
+  }
+  if (/\[[^\]]*[./\\~]/.test(norm)) return false;
+  if (norm.startsWith("~") || norm.startsWith("/") || norm.startsWith("\\") || /^[a-zA-Z]:/.test(norm)) return false;
+  return !/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(norm);
+}
+
+function inspectReadSearchArgs(inputs: Record<string, unknown>[]): { paths: string[]; valid: boolean } {
+  const paths: string[] = [];
+  let valid = true;
+  for (const obj of inputs) {
+    for (const [k, v] of Object.entries(obj)) {
+      const lower = k.toLowerCase();
+      if (READ_SEARCH_PATH_KEYS.has(lower)) {
+        if (typeof v === 'string' && v) paths.push(v);
+        else valid = false;
+      } else if (READ_SEARCH_GLOB_KEYS.has(lower)) {
+        if (typeof v === 'string') {
+          if (!isSafeSearchPattern(v)) valid = false;
+        } else if (Array.isArray(v)) {
+          if (!v.every((x) => typeof x === 'string' && isSafeSearchPattern(x))) valid = false;
+        } else {
+          valid = false;
+        }
+      } else if (lower === 'extensions') {
+        if (!Array.isArray(v) || !v.every((x) => typeof x === 'string' && x.length > 0 && !/[\0/\\]|\.\./.test(x))) valid = false;
+      } else if (READ_SEARCH_STRING_KEYS.has(lower)) {
+        if (typeof v !== 'string') valid = false;
+        else if (lower === 'variant' && !READ_SEARCH_VARIANTS.has(v)) valid = false;
+      } else if (READ_SEARCH_BOOL_KEYS.has(lower)) {
+        if (typeof v !== 'boolean') valid = false;
+      } else if (READ_SEARCH_NUMBER_KEYS.has(lower)) {
+        if (typeof v !== 'number' || !Number.isFinite(v)) valid = false;
+      } else {
+        valid = false;
+      }
+    }
+  }
+  return { paths, valid };
+}
+
 export type AcpAdapterDeps = {
   agent: AcpAgent;
   // Read for every process: runner.json's path, or wherever it's installed.
@@ -1462,18 +1542,39 @@ export class AcpSession implements AgentSession {
     const saysMore = checkPaths.length > 0;
     const rule = exact && consistent && !saysMore && argv?.length && ruleMayCover(argv) ? commandRule(argv, where) : null;
 
-    let code: CodeWrite = false;
+    const reqContent = Array.isArray(p.toolCall?.content) ? p.toolCall.content : [];
+    const dedup = <T,>(items: T[]): T[] => {
+      const seenJson = new Set<string>();
+      const out: T[] = [];
+      for (const item of items) {
+        const k = JSON.stringify(item);
+        if (!seenJson.has(k)) {
+          seenJson.add(k);
+          out.push(item);
+        }
+      }
+      return out;
+    };
     const edits = !external && writesFiles(kind);
+    const allDiffs = dedup([...(frames?.diffs ?? []), ...reqContent.filter((c): c is Record<string, unknown> => isPlainObject(c) && c.type === 'diff')]);
+    const otherContent = dedup([...(frames?.otherContent ?? []), ...reqContent.filter((c) => c !== undefined && c !== null && !(isPlainObject(c) && c.type === 'diff'))]);
+    const diffsAgree = edits && kind === 'edit' ? diffsAgreeWithInput(allDiffs, input, this.opts.cwd) : allDiffs.length === 0;
+    // Files outside the folder once links are followed, or non-directory files
+    // with more than one hard link (which may alias a file outside the folder).
+    const reachesOut = paths.some((f) => !this.inFolder(f) || hasExtraLinks(fileId(f)));
+
+    let code: CodeWrite = false;
     let outside = false;
     if (edits) {
       // An edit with no named files can't be checked: it asks every time.
       code = paths.length ? this.runsAsCode(paths) : 'unsure';
       if (!code && (!isPlainEdit(input) || !(frames?.inputs ?? []).every(isPlainEdit) || !consistent || relative)) code = 'unsure';
-      // The edit rule is for the thread's own files: one outside its folder
-      // always asks (Antigravity has no gate of its own for that, as
-      // OpenCode's external_directory is; Gemini's sixth review).
-      outside = !paths.every((f) => this.inFolder(f));
-      if (!code && !outside && this.rules.has(EDIT_RULE)) return this.answer(id, options, true, seen.id);
+      // The edit rule is for the thread's own files: one outside its folder or
+      // hard-linked (which may alias an outside file) always asks (Antigravity
+      // has no gate of its own for that; Codex's review, 29 Nov 2026).
+      outside = reachesOut || !paths.every((f) => this.inFolder(f));
+      const diffsHavePaths = allDiffs.every((d) => typeof d.path === 'string' && d.path.length > 0);
+      if (!code && !outside && diffsHavePaths && otherContent.length === 0 && this.rules.has(EDIT_RULE)) return this.answer(id, options, true, seen.id);
     } else if (checkPaths.length && kind !== 'read' && kind !== 'search' && kind !== 'fetch' && kind !== 'think') {
       // A kind that doesn't say what it does, naming a file that runs.
       code = this.runsAsCode(checkPaths);
@@ -1498,22 +1599,6 @@ export class AcpSession implements AgentSession {
     // anything more shows every argument, as an MCP tool's card does
     // (Gemini's and Codex's reviews, 20 Nov 2026). Grok's `variant` names
     // its tool ("Bash").
-    const reqContent = Array.isArray(p.toolCall?.content) ? p.toolCall.content : [];
-    const dedup = <T,>(items: T[]): T[] => {
-      const seenJson = new Set<string>();
-      const out: T[] = [];
-      for (const item of items) {
-        const k = JSON.stringify(item);
-        if (!seenJson.has(k)) {
-          seenJson.add(k);
-          out.push(item);
-        }
-      }
-      return out;
-    };
-    const allDiffs = dedup([...(frames?.diffs ?? []), ...reqContent.filter((c): c is Record<string, unknown> => isPlainObject(c) && c.type === 'diff')]);
-    const otherContent = dedup([...(frames?.otherContent ?? []), ...reqContent.filter((c) => c !== undefined && c !== null && !(isPlainObject(c) && c.type === 'diff'))]);
-    const diffsAgree = edits && kind === 'edit' ? diffsAgreeWithInput(allDiffs, input, this.opts.cwd) : allDiffs.length === 0;
     const shellCard =
       Boolean(command) &&
       consistent &&
@@ -1544,7 +1629,21 @@ export class AcpSession implements AgentSession {
     // and nothing in it is drawn as a shell command (Codex's and Gemini's
     // eighth reviews, 20 Nov 2026: patching card shapes one at a time kept
     // leaving one short).
-    const plainEdit = edits && !outside && !relative && diffsAgree && otherContent.length === 0 && isPlainEdit(input) && (frames?.inputs ?? []).every(isPlainEdit) && consistent && paths.length > 0 && !Object.hasOwn(input, 'arguments as sent');
+    // Only shorten an edit card to `{ paths }` when a verified content diff
+    // preview is shown on the row (or for move/delete); otherwise keep fullData
+    // so the human card never hides the proposed write (Codex, 29 Nov 2026).
+    const plainEdit =
+      edits &&
+      !outside &&
+      !relative &&
+      diffsAgree &&
+      (kind !== 'edit' || (allDiffs.length > 0 && seen.hasPreview)) &&
+      otherContent.length === 0 &&
+      isPlainEdit(input) &&
+      (frames?.inputs ?? []).every(isPlainEdit) &&
+      consistent &&
+      paths.length > 0 &&
+      !Object.hasOwn(input, 'arguments as sent');
     // An edit whose frames didn't all say the same (OpenCode's do differ)
     // shows what this request writes, as the preview may be an earlier
     // frame's.
@@ -1572,15 +1671,33 @@ export class AcpSession implements AgentSession {
     // binary/odd patch header; an empty command or unknown cwd; an unnamed or
     // conflicting MCP tool; or contradictory frames) goes straight to Mike.
     const rawPaths = edits && kind === 'edit' ? new Set(requestPaths({ rawInput: input }).map((f) => absolutePath(f, this.opts.cwd))) : undefined;
-    // Files outside the folder once links are followed, and paths spelled
-    // with `..`, `~` or relative to the agent's own folder: the reviewer
-    // reads the spelling, not where it lands (a link in the folder to ~/.ssh,
-    // `link/..`), so those are Mike's (Codex's and Gemini's reviews, 27 Nov).
-    // A non-directory file with more than one hard link may be one outside too.
-    const reachesOut = paths.some((f) => !this.inFolder(f) || hasExtraLinks(fileId(f)));
+    // An explicit, canonical, symlink-free read/search outside the folder still
+    // shows the reviewer the exact path on disk (e.g. searching a sibling repo),
+    // while writes/edits/moves/deletes, unknown argument keys, traversing globs,
+    // symlinks, `..`, `~`, relative paths, non-existent targets, special files,
+    // and hard-linked files stay Mike's. placesNow() checks the target up to
+    // approval dispatch (post-dispatch OS races in the external ACP process are
+    // the same boundary as readGoesAhead and shell commands).
+    const isReadOrSearch = !external && (kind === 'read' || kind === 'search');
+    const readSearchArgs = isReadOrSearch ? inspectReadSearchArgs([input, ...(frames?.inputs ?? [])]) : undefined;
+    const readSearchSpelled = isReadOrSearch ? [...new Set([...spelled, ...named, ...(readSearchArgs?.paths ?? [])])] : [];
+    const readSearchAbs = readSearchSpelled.map((s) => absolutePath(s, this.opts.cwd));
+    const readSearchReachesOut =
+      readSearchAbs.some((f) => !this.inFolder(f) || hasExtraLinks(fileId(f))) ||
+      readSearchSpelled.some((f) => f.split(/[\\/]/).includes('..') || f.startsWith('~')) ||
+      (Boolean(this.deps.agent.ownSessionFolder) && readSearchSpelled.some((f) => !path.isAbsolute(f)));
+    const readOnlyExplicitOutside =
+      Boolean(readSearchArgs?.valid) &&
+      readSearchSpelled.length > 0 &&
+      readSearchSpelled.every((s) => {
+        if (s.split(/[\\/]/).includes('..') || s.startsWith('~')) return false;
+        if (this.deps.agent.ownSessionFolder && !path.isAbsolute(s)) return false;
+        const abs = absolutePath(s, this.opts.cwd);
+        return (this.inFolder(abs) && !hasExtraLinks(fileId(abs))) || isExplicitDiskPath(s);
+      });
     const opaque =
       relative ||
-      reachesOut ||
+      ((reachesOut || readSearchReachesOut) && !readOnlyExplicitOutside) ||
       !consistent ||
       Object.hasOwn(input, 'arguments as sent') ||
       hasOddPatchHeader(input) ||
@@ -1601,7 +1718,7 @@ export class AcpSession implements AgentSession {
       this.sink.output({ kind: 'event', event: { type: 'system.note', text: tooLongForCard(card.tooLong) } });
       return this.answer(id, options, false, seen.id);
     }
-    const editRule = edits && !code && !outside && paths.length > 0;
+    const editRule = edits && !code && !outside && allDiffs.every((d) => typeof d.path === 'string' && d.path.length > 0) && otherContent.length === 0 && paths.length > 0;
     // The card names the call's row, so the row comes first.
     this.emit(this.normalizer.showCall(seen.id));
     // What the call said and where its files are, to check again once it's
@@ -1611,8 +1728,9 @@ export class AcpSession implements AgentSession {
     const asked = frames ? frameState(frames) : '';
     // Which file each is too (device, inode, links), so one swapped for a
     // hard link to a file elsewhere reads as changed (Codex's re-check).
-    const placesNow = () => JSON.stringify([paths.map((f) => [this.diskPlace(f) ?? null, fileId(f)]), this.runsAsCode(checkPaths), paths.every((f) => this.inFolder(f))]);
-    const placed = paths.length ? placesNow() : '';
+    const placePaths = readSearchAbs.length ? [...new Set([...paths, ...readSearchAbs])] : paths;
+    const placesNow = () => JSON.stringify([placePaths.map((f) => [this.diskPlace(f) ?? null, fileId(f)]), this.runsAsCode(checkPaths), paths.every((f) => this.inFolder(f))]);
+    const placed = placePaths.length ? placesNow() : '';
     const pending: Pending = { abort: new AbortController(), options };
     this.pending.set(id, pending);
     this.syncQuotaDeadline();
@@ -1644,7 +1762,7 @@ export class AcpSession implements AgentSession {
     this.syncUnsolicitedSettle();
     if (a.decision === 'expired') return void this.proc.respond(id, { outcome: { outcome: 'cancelled' } });
     const allow = a.decision === 'allow' || a.decision === 'allowAlways';
-    if (allow && ((frames && frameState(frames) !== asked) || (paths.length && placesNow() !== placed))) {
+    if (allow && ((frames && frameState(frames) !== asked) || (placePaths.length && placesNow() !== placed))) {
       this.sink.output({ kind: 'event', event: { type: 'system.note', text: `"${firstLineSafely(title, 80, '…')}" changed while it waited for an answer (what it says, or where its files are), so it wasn't run. The agent can ask again.` } });
       return this.answer(id, options, false, seen.id);
     }

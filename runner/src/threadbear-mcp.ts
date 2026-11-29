@@ -1088,7 +1088,7 @@ export function buildThreadbearTools(
   const scheduleTools = [
     tool(
       'schedule_message',
-      'Schedules a message to be sent later, once or over and over, like a Convex scheduled function or cron. By default it goes to this thread, so you can check back on something yourself ("look at the deploy again in 20 minutes"); it starts a turn here when it comes due (after any turn that is running then). Or send it to another thread, or set new_thread to start a fresh thread each time (for recurring jobs like a morning summary). Give exactly one of `when` (once) and `cron` (repeating). The message should be a complete instruction: when it arrives the agent may not remember why it was scheduled.',
+      'Schedules a message to be sent later, once or over and over, like a Convex scheduled function or cron. By default it goes to this thread, so you can check back on something yourself ("look at the deploy again in 20 minutes"); it starts a turn here when it comes due (after any turn that is running then). Or send it to another thread, or set new_thread to start a fresh thread each time (for recurring jobs like a morning summary). Attaching a schedule to this thread moves it to Hibernating whenever it finishes idle, so use new_thread: true for far-future or separate reminders (e.g. a renewal months away). Give exactly one of `when` (once) and `cron` (repeating). The message should be a complete instruction: when it arrives the agent may not remember why it was scheduled.',
       {
         text: z.string().min(1).describe('The message to send when it comes due.'),
         when: z.string().optional().describe('Once: 30m, 2h, 1d, tomorrow (9 am) or an ISO time.'),

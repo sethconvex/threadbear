@@ -62,6 +62,7 @@ impl Render for SidebarView {
         let Some(app) = self.app.upgrade() else {
             return div().into_any_element();
         };
+        let clear_hitboxes = app.read(cx).sidebar.gestures.clear_hitboxes_marker();
         let focus = app.read(cx).sidebar.focus.clone();
         let content = app.update(cx, |t, cx| t.render_threads_panel(window, cx));
         // A click anywhere in the panel that isn't a field gives it the
@@ -69,6 +70,7 @@ impl Render for SidebarView {
         // clicking a row does the Swift list's.
         let (up, down, escape) = (self.app.clone(), self.app.clone(), self.app.clone());
         div()
+            .relative()
             .size_full()
             .track_focus(&focus)
             .key_context(LIST_CONTEXT)
@@ -81,6 +83,7 @@ impl Render for SidebarView {
             .on_action(move |_: &BackToInbox, window, cx| {
                 escape.update(cx, |t, cx| t.list_escape(window, cx)).ok();
             })
+            .child(clear_hitboxes)
             .child(content)
             .into_any_element()
     }
@@ -2228,6 +2231,14 @@ impl Threadbear {
             quiet.extend(drawn.iter().cloned());
         }
         if loaded {
+            if self
+                .sidebar
+                .hovered
+                .as_deref()
+                .is_some_and(|id| !drawn.iter().any(|k| k == id))
+            {
+                self.sidebar.hovered = None;
+            }
             motion.rows_drawn(drawn, &quiet, cx.reduce_motion());
         }
         // Last in the list, so it's laid out after every row (row_motion.rs).
@@ -3153,9 +3164,6 @@ impl Threadbear {
                 } else if this.sidebar.hovered.as_deref() == Some(hover_id.as_str()) {
                     this.sidebar.hovered = None;
                 }
-                this.sidebar
-                    .gestures
-                    .row_hovered(&hover_id, *hovered, swipe_action);
                 this.notify_threads_panel(cx);
             }))
             // Selects on mouse down, as Mail does (`ThreadRowView`); a click

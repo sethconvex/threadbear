@@ -1944,15 +1944,112 @@ test('a patch whose file headers cannot be read for certain is never covered by 
   assert.equal(r.cards.length, odd.length, 'a plain one is still covered');
 });
 
-test("Antigravity's edit names its file, not its old and new text", async () => {
+test("Antigravity's edit names its file, not its old and new text, resolves runsAsCode cleanly, and retains write arguments unless a matching diff preview is present", async () => {
   const r = agy({ deny: true });
   const s = r.start();
   await ready(r, s);
-  const file = path.join(fs.realpathSync(r.cwd), 'notes.txt');
-  const a = fakeRequest(r, s, { toolCallId: 'ag1', kind: 'edit', rawInput: { TargetFile: file, TargetContent: 'old\ntext\n', ReplacementContent: 'new\ntext\n', StartLine: 1, EndLine: 2, Instruction: 'x' } });
+  const home = fs.realpathSync(r.cwd);
+  const file = path.join(home, 'memory.md');
+  const a = fakeRequest(r, s, {
+    toolCallId: 'ag1',
+    kind: 'edit',
+    rawInput: { TargetFile: file, TargetContent: 'old\ntext\n', ReplacementContent: 'new\ntext\n', StartLine: 1, EndLine: 2, AllowMultiple: false, Description: 'add note', Instruction: 'x' },
+  });
   await until(() => a.length === 1);
-  assert.doesNotMatch(r.cards[0].title, /runs this file as code/);
-  assert.deepEqual((r.cards[0].input as { 'files it names': string[] })['files it names'], [file]);
+  assert.equal(r.cards[0].title, 'Edit memory.md');
+  assert.doesNotMatch(r.cards[0].title, /runs.*as code/);
+  assert.equal(r.cards[0].canAlwaysAllow, true);
+  assert.equal(r.cards[0].noReview, undefined);
+  // Without an ACP diff preview, the human card retains the proposed write arguments.
+  assert.equal((r.cards[0].input as { arguments: { ReplacementContent: string } }).arguments.ReplacementContent, 'new\ntext\n');
+  assert.deepEqual((r.cards[0].wholeInput as { 'files it names': string[] })['files it names'], [file]);
+
+  // With a matching ACP diff preview, the card shortens to { paths }.
+  const aDiff = fakeRequest(r, s, {
+    toolCallId: 'ag1b',
+    kind: 'edit',
+    rawInput: { TargetFile: file, TargetContent: 'old\ntext\n', ReplacementContent: 'new\ntext\n', StartLine: 1, EndLine: 2, AllowMultiple: false },
+    content: [{ type: 'diff', path: file, oldText: 'old\ntext\n', newText: 'new\ntext\n' }],
+  });
+  await until(() => aDiff.length === 1);
+  assert.deepEqual(r.cards[1].input, { paths: [file] });
+
+  // Code-running target via TargetFile is still flagged as running as code and shows CodeContent when no diff is sent.
+  const hookCfg = path.join(home, '.claude', 'settings.json');
+  const aCode = fakeRequest(r, s, {
+    toolCallId: 'ag2',
+    kind: 'edit',
+    rawInput: { TargetFile: hookCfg, CodeContent: '{"hooks":{"PreToolUse":[]}}', Overwrite: true, Description: 'cfg' },
+  });
+  await until(() => aCode.length === 1);
+  assert.match(r.cards[2].title, /runs this file as code/);
+  assert.equal(r.cards[2].canAlwaysAllow, false);
+  assert.equal((r.cards[2].input as { arguments: { CodeContent: string } }).arguments.CodeContent, '{"hooks":{"PreToolUse":[]}}');
+
+  // Unknown key or wrong-typed line number still falls back to unsure.
+  const aOdd = fakeRequest(r, s, {
+    toolCallId: 'ag3',
+    kind: 'edit',
+    rawInput: { TargetFile: file, TargetContent: 'old', ReplacementContent: 'new', StartLine: '1' },
+  });
+  await until(() => aOdd.length === 1);
+  assert.match(r.cards[3].title, /can't tell whether this file runs as code/);
+  assert.equal(r.cards[3].canAlwaysAllow, false);
+
+  // Outside-folder TargetFile still stays noReview and cannot Always allow.
+  const outsideFile = path.join(fs.realpathSync(r.root), 'other.md');
+  const aOut = fakeRequest(r, s, {
+    toolCallId: 'ag4',
+    kind: 'edit',
+    rawInput: { TargetFile: outsideFile, CodeContent: 'hi', Overwrite: true },
+  });
+  await until(() => aOut.length === 1);
+  assert.match(r.cards[4].title, /outside this thread's folder/);
+  assert.equal(r.cards[4].noReview, true);
+  assert.equal(r.cards[4].canAlwaysAllow, false);
+
+  // If an earlier pending frame carried a diff with no args, and the permission request clears content: [],
+  // the normalizer emits no preview so the human card MUST retain the write arguments (Codex, 29 Nov 2026).
+  frame(s, {
+    toolCallId: 'ag1c',
+    kind: 'edit',
+    content: [{ type: 'diff', path: file, oldText: 'old\ntext\n', newText: 'new\ntext\n' }],
+  });
+  const aCleared = fakeRequest(r, s, {
+    toolCallId: 'ag1c',
+    kind: 'edit',
+    rawInput: { TargetFile: file, TargetContent: 'old\ntext\n', ReplacementContent: 'new\ntext\n', StartLine: 1, EndLine: 2, AllowMultiple: false },
+    content: [],
+  });
+  await until(() => aCleared.length === 1);
+  assert.equal((r.cards.at(-1)!.input as { arguments: { ReplacementContent: string } }).arguments.ReplacementContent, 'new\ntext\n');
+
+  // Saved EDIT_RULE must never auto-allow a hard-linked non-code file inside cwd or an edit carrying extra content.
+  const outsideSecret = path.join(fs.realpathSync(r.root), 'outside-secret.md');
+  const insideHardLink = path.join(home, 'alias.md');
+  fs.writeFileSync(outsideSecret, 'secret');
+  fs.linkSync(outsideSecret, insideHardLink);
+  (s as unknown as { rules: Set<string> }).rules.add(EDIT_RULE);
+
+  const aHard = fakeRequest(r, s, {
+    toolCallId: 'ag5',
+    kind: 'edit',
+    rawInput: { TargetFile: insideHardLink, CodeContent: 'pwned', Overwrite: true },
+  });
+  await until(() => aHard.length === 1);
+  assert.equal(r.cards.length, 7, 'hard-linked file inside cwd must not bypass via EDIT_RULE');
+  assert.equal(r.cards.at(-1)!.noReview, true);
+  assert.equal(r.cards.at(-1)!.canAlwaysAllow, false);
+
+  const aOther = fakeRequest(r, s, {
+    toolCallId: 'ag6',
+    kind: 'edit',
+    rawInput: { TargetFile: file, CodeContent: 'ok', Overwrite: true },
+    content: [{ type: 'terminal', terminalId: 't1' }],
+  });
+  await until(() => aOther.length === 1);
+  assert.equal(r.cards.length, 8, 'edit with non-diff content must not bypass via EDIT_RULE');
+  assert.equal(r.cards.at(-1)!.canAlwaysAllow, false);
 });
 
 // Antigravity's create_file asks under one id and runs under another (thread
@@ -2897,4 +2994,138 @@ test("Antigravity: readGoesAhead allows reading this session's own lazy MCP sche
     if (prevGeminiHome === undefined) delete process.env.GEMINI_HOME;
     else process.env.GEMINI_HOME = prevGeminiHome;
   }
+});
+
+test("Auto mode: explicit canonical read/search outside cwd goes to the card reviewer; escapes, writes, symlinks, hard links, and non-existent paths stay noReview", async () => {
+  const r = rig({ mode: 'auto', deny: true });
+  const s = r.start();
+  await ready(r, s);
+  const rootReal = fs.realpathSync(r.root);
+  const home = fs.realpathSync(r.cwd);
+  const siblingDir = path.join(rootReal, 'sibling');
+  const siblingFile = path.join(siblingDir, 'widget.rs');
+  const siblingOther = path.join(siblingDir, 'other.txt');
+  const hardLinked = path.join(siblingDir, 'hardlinked.txt');
+  const symOutside = path.join(siblingDir, 'sym-out.rs');
+  const symDirOutside = path.join(rootReal, 'sym-sibling');
+  const symInsideEscaping = path.join(home, 'escape-link');
+  fs.mkdirSync(siblingDir, { recursive: true });
+  fs.writeFileSync(siblingFile, 'fn main() {}');
+  fs.writeFileSync(siblingOther, 'secret');
+  fs.linkSync(siblingOther, hardLinked);
+  fs.symlinkSync(siblingFile, symOutside);
+  fs.symlinkSync(siblingDir, symDirOutside);
+  fs.symlinkSync(siblingDir, symInsideEscaping);
+
+  // 1. Explicit canonical directory outside cwd on search (e.g. OpenCode glob): reviewable.
+  const c1 = fakeRequest(r, s, { toolCallId: 's1', kind: 'search', title: 'glob', rawInput: { path: siblingDir, pattern: '**/*widget*' } });
+  await until(() => c1.length === 1);
+  assert.equal(r.cards.at(-1)!.name, 'mcp__acp__search');
+  assert.equal(r.cards.at(-1)!.noReview, undefined, 'canonical outside dir on search is reviewable');
+  assert.match(r.cards.at(-1)!.title, /outside this thread's folder/);
+  assert.deepEqual((r.cards.at(-1)!.wholeInput as { arguments: unknown }).arguments, { path: siblingDir, pattern: '**/*widget*' });
+
+  // 2. Single trailing slash on existing outside dir: reviewable.
+  const c2 = fakeRequest(r, s, { toolCallId: 's2', kind: 'search', rawInput: { path: siblingDir + path.sep, pattern: '*.rs' } });
+  await until(() => c2.length === 1);
+  assert.equal(r.cards.at(-1)!.noReview, undefined, 'single trailing slash on outside dir is reviewable');
+
+  // 3. Explicit canonical file outside cwd on search (grep) and read: reviewable.
+  const c3 = fakeRequest(r, s, { toolCallId: 's3', kind: 'search', rawInput: { path: siblingFile, pattern: 'main' } });
+  await until(() => c3.length === 1);
+  assert.equal(r.cards.at(-1)!.noReview, undefined, 'canonical outside file on search is reviewable');
+  const c4 = fakeRequest(r, s, { toolCallId: 'r4', kind: 'read', rawInput: { filePath: siblingFile } });
+  await until(() => c4.length === 1);
+  assert.equal(r.cards.at(-1)!.name, 'mcp__acp__read');
+  assert.equal(r.cards.at(-1)!.noReview, undefined, 'canonical outside file on read is reviewable');
+  const c5 = fakeRequest(r, s, { toolCallId: 's5', kind: 'search', rawInput: { dir: siblingDir, pattern: '**/*.{rs,toml}' } });
+  await until(() => c5.length === 1);
+  assert.equal(r.cards.at(-1)!.noReview, undefined, 'canonical outside dir with benign extension brace glob is reviewable');
+
+  // 4. Every non-canonical, escaping, aliased, non-existent, or non-read/search case MUST stay noReview: true.
+  const mustSkip: { label: string; call: Record<string, unknown> }[] = [
+    { label: 'trailing slash on regular file', call: { toolCallId: 'b1', kind: 'read', rawInput: { filePath: siblingFile + path.sep } } },
+    { label: 'double slash', call: { toolCallId: 'b2', kind: 'search', rawInput: { path: siblingDir + '//' } } },
+    { label: 'dot segment', call: { toolCallId: 'b3', kind: 'search', rawInput: { path: siblingDir + '/.' } } },
+    { label: 'dotdot segment', call: { toolCallId: 'b4', kind: 'search', rawInput: { path: home + '/../sibling' } } },
+    { label: 'tilde path', call: { toolCallId: 'b5', kind: 'read', rawInput: { filePath: '~/.ssh/id_rsa' } } },
+    { label: 'relative path to symlink escaping cwd', call: { toolCallId: 'b6', kind: 'search', rawInput: { path: 'escape-link' } } },
+    { label: 'symlink inside cwd escaping outside', call: { toolCallId: 'b7', kind: 'search', rawInput: { path: symInsideEscaping } } },
+    { label: 'symlink outside cwd', call: { toolCallId: 'b8', kind: 'read', rawInput: { filePath: symOutside } } },
+    { label: 'symlink ancestor outside cwd', call: { toolCallId: 'b9', kind: 'read', rawInput: { filePath: path.join(symDirOutside, 'widget.rs') } } },
+    { label: 'hard-linked file outside cwd', call: { toolCallId: 'b10', kind: 'read', rawInput: { filePath: hardLinked } } },
+    { label: 'non-existent file outside cwd', call: { toolCallId: 'b11', kind: 'read', rawInput: { filePath: path.join(siblingDir, 'missing.rs') } } },
+    { label: 'edit outside cwd', call: { toolCallId: 'b12', kind: 'edit', rawInput: { path: siblingFile, content: 'x' } } },
+    { label: 'delete outside cwd', call: { toolCallId: 'b13', kind: 'delete', rawInput: { path: siblingFile } } },
+    { label: 'move outside cwd', call: { toolCallId: 'b14', kind: 'move', rawInput: { from: path.join(home, 'a'), to: siblingFile } } },
+    { label: 'other kind outside cwd', call: { toolCallId: 'b15', kind: 'other', rawInput: { path: siblingFile } } },
+    { label: 'external MCP search outside cwd', call: { toolCallId: 'b16', kind: 'search', _meta: { is_mcp_tool_call: true, mcp: { server: 'fs', tool: 'grep' } }, rawInput: { path: siblingDir } } },
+    { label: 'search with symlink in named folder key', call: { toolCallId: 'b17', kind: 'search', rawInput: { path: siblingDir, dir: symDirOutside } } },
+    { label: 'SearchDirectory symlink with canonical location', call: { toolCallId: 'b18', kind: 'search', locations: [{ path: siblingDir }], rawInput: { SearchDirectory: symDirOutside, Pattern: '*' } } },
+    { label: 'unknown extra argument key on search', call: { toolCallId: 'b19', kind: 'search', locations: [{ path: siblingDir }], rawInput: { path: siblingDir, extraRoot: symDirOutside } } },
+    { label: 'traversing glob pattern with dotdot', call: { toolCallId: 'b20', kind: 'search', rawInput: { path: siblingDir, pattern: '../../.ssh/*' } } },
+    { label: 'absolute glob pattern', call: { toolCallId: 'b21', kind: 'search', rawInput: { path: siblingDir, glob: '/etc/*' } } },
+    { label: 'tilde glob pattern', call: { toolCallId: 'b22', kind: 'search', rawInput: { path: siblingDir, pattern: '~/*' } } },
+    { label: 'brace-expanded traversal glob', call: { toolCallId: 'b23', kind: 'search', rawInput: { path: siblingDir, pattern: '{../.ssh/*,*.rs}' } } },
+    { label: 'brace-expanded absolute glob', call: { toolCallId: 'b24', kind: 'search', rawInput: { path: siblingDir, include: ['{/etc/*,*.rs}'] } } },
+    { label: 'dir-only symlink outside cwd with no path/locations', call: { toolCallId: 'b25', kind: 'search', rawInput: { dir: symDirOutside, pattern: '*' } } },
+    { label: 'directory-only symlink outside cwd with no path/locations', call: { toolCallId: 'b26', kind: 'search', rawInput: { directory: symDirOutside, pattern: '*' } } },
+    { label: 'brace concatenation traversal .{.,x}/secret/*', call: { toolCallId: 'b27', kind: 'search', rawInput: { path: siblingDir, pattern: '.{.,x}/secret/*' } } },
+    { label: 'brace empty-branch traversal .{,x}/secret/*', call: { toolCallId: 'b28', kind: 'search', rawInput: { path: siblingDir, pattern: '.{,x}/secret/*' } } },
+    { label: 'nested brace glob', call: { toolCallId: 'b29', kind: 'search', rawInput: { path: siblingDir, pattern: '*.{rs,{ts,js}}' } } },
+    { label: 'bracket dot traversal [.][.]/secret/*', call: { toolCallId: 'b30', kind: 'search', rawInput: { path: siblingDir, pattern: '[.][.]/secret/*' } } },
+    { label: 'working_directory outside symlink with traversing pattern', call: { toolCallId: 'b31', kind: 'search', rawInput: { working_directory: symDirOutside, pattern: '../secret/*' } } },
+    { label: 'working_directory outside symlink with unknown extra arg', call: { toolCallId: 'b32', kind: 'search', rawInput: { working_directory: symDirOutside, extraFlag: true } } },
+  ];
+  for (const { label, call } of mustSkip) {
+    const rep = fakeRequest(r, s, call);
+    await until(() => rep.length === 1);
+    assert.equal(r.cards.at(-1)!.noReview, true, `${label} must stay noReview: true`);
+  }
+});
+
+test("Auto mode: explicit outside read/search is refused if its target is swapped for a symlink while waiting for review", async () => {
+  let release!: () => void;
+  const r = rig({ mode: 'auto', answer: () => new Promise((res) => (release = () => res({ decision: 'allow' }))) });
+  const s = r.start();
+  await ready(r, s);
+  const rootReal = fs.realpathSync(r.root);
+  const targetDir = path.join(rootReal, 'repo-a');
+  const secretDir = path.join(rootReal, 'secret-b');
+  fs.mkdirSync(targetDir);
+  fs.mkdirSync(secretDir);
+  const rep = fakeRequest(r, s, { toolCallId: 'swap1', kind: 'search', rawInput: { path: targetDir, pattern: '*' } });
+  await until(() => r.cards.length === 1);
+  assert.equal(r.cards[0].noReview, undefined);
+  // Swap targetDir for a symlink to secretDir while the card waits.
+  fs.rmdirSync(targetDir);
+  fs.symlinkSync(secretDir, targetDir);
+  release();
+  await until(() => rep.length === 1);
+  assert.deepEqual(rep[0], { outcome: { outcome: 'selected', optionId: 'reject' } });
+  assert.ok(events(r.outputs, 'system.note').some((e) => /changed while it waited/.test((e as { text: string }).text)));
+
+  // SearchDirectory is also tracked by placesNow() while waiting.
+  const searchDir = path.join(rootReal, 'repo-b');
+  fs.mkdirSync(searchDir);
+  const rep2 = fakeRequest(r, s, { toolCallId: 'swap2', kind: 'search', rawInput: { SearchDirectory: searchDir, Pattern: '*.rs' } });
+  await until(() => r.cards.length === 2);
+  assert.equal(r.cards[1].noReview, undefined);
+  fs.rmdirSync(searchDir);
+  fs.symlinkSync(secretDir, searchDir);
+  release();
+  await until(() => rep2.length === 1);
+  assert.deepEqual(rep2[0], { outcome: { outcome: 'selected', optionId: 'reject' } });
+
+  // dir-only outside search (no path/locations) is also tracked by placesNow() while waiting.
+  const dirOnly = path.join(rootReal, 'repo-c');
+  fs.mkdirSync(dirOnly);
+  const rep3 = fakeRequest(r, s, { toolCallId: 'swap3', kind: 'search', rawInput: { dir: dirOnly, pattern: '*' } });
+  await until(() => r.cards.length === 3);
+  assert.equal(r.cards[2].noReview, undefined);
+  fs.rmdirSync(dirOnly);
+  fs.symlinkSync(secretDir, dirOnly);
+  release();
+  await until(() => rep3.length === 1);
+  assert.deepEqual(rep3[0], { outcome: { outcome: 'selected', optionId: 'reject' } });
 });

@@ -100,7 +100,7 @@ function toolKind(acp: string | undefined): ToolKind {
 // Every file a permission request names, from what the agent says it touches
 // and from the tool's own arguments, as one could say less than the other.
 // A check takes all of them: more names only makes it stricter.
-const PATH_KEY = /path|file|dest|target|document|^to$|^from$/i;
+const PATH_KEY = /path|file|dest|target|document|searchdirectory|^to$|^from$/i;
 const TEXT_KEY = /^(?:target|replacement|code)?content$|^instruction$|^description$/i;
 const PATCH_KEY = /^(?:patch|diff)(?:_?text)?$/i;
 // The files a patch body names: unified diffs and the `*** Update File:` kind.
@@ -161,7 +161,26 @@ export function requestPaths(call: AcpToolCall): string[] {
 // is all there is. Any other shape might write somewhere nobody has found:
 // such a call can't be covered by "Always allow". Grok's requests say which
 // of its tools as `variant` ("Write"), which names no place.
-const PLAIN_EDIT_KEYS = new Set(['filepath', 'file_path', 'path', 'content', 'oldstring', 'newstring', 'old_string', 'new_string', 'diff', 'replaceall', 'replace_all', 'description', 'variant']);
+const PLAIN_EDIT_STRING_KEYS = new Set([
+  'filepath',
+  'file_path',
+  'path',
+  'targetfile',
+  'content',
+  'codecontent',
+  'oldstring',
+  'newstring',
+  'old_string',
+  'new_string',
+  'targetcontent',
+  'replacementcontent',
+  'diff',
+  'description',
+  'instruction',
+  'variant',
+]);
+const PLAIN_EDIT_BOOL_KEYS = new Set(['replaceall', 'replace_all', 'allowmultiple', 'overwrite', 'append']);
+const PLAIN_EDIT_NUMBER_KEYS = new Set(['startline', 'endline']);
 
 // Whether a patch among the arguments has a file header that can't be read
 // for certain: a quoted or escaped name, a name with spaces in it, a tab
@@ -195,7 +214,12 @@ const EDIT_VARIANTS = new Set(['Write', 'Edit', 'MultiEdit', 'StrReplace']);
 
 export function isPlainEdit(input: Record<string, unknown>): boolean {
   if (hasOddPatchHeader(input)) return false;
-  return Object.entries(input).every(([k, v]) => PLAIN_EDIT_KEYS.has(k.toLowerCase()) && (typeof v === 'string' || typeof v === 'boolean') && (k.toLowerCase() !== 'variant' || EDIT_VARIANTS.has(String(v))));
+  return Object.entries(input).every(([k, v]) => {
+    const lower = k.toLowerCase();
+    if (PLAIN_EDIT_NUMBER_KEYS.has(lower)) return typeof v === 'number' && Number.isInteger(v) && v >= 1;
+    if (PLAIN_EDIT_BOOL_KEYS.has(lower)) return typeof v === 'boolean';
+    return PLAIN_EDIT_STRING_KEYS.has(lower) && typeof v === 'string' && (lower !== 'variant' || EDIT_VARIANTS.has(v));
+  });
 }
 
 // Whether an edit's rawInput actually carries what it writes (new text, a
@@ -248,6 +272,18 @@ function singleReplacementMatches(oldText: string, newText: string, oldVal: stri
   return false;
 }
 
+// Character range [start, end) for 1-indexed inclusive line bounds in text.
+function lineRange(text: string, startLine?: number, endLine?: number): [number, number] | undefined {
+  if (startLine === undefined && endLine === undefined) return [0, text.length];
+  const starts: number[] = [0];
+  for (let i = 0; i < text.length; i++) if (text[i] === '\n') starts.push(i + 1);
+  const lineCount = text.length > 0 && text.endsWith('\n') ? starts.length - 1 : starts.length;
+  const from = startLine ?? 1;
+  const to = endLine ?? lineCount;
+  if (from < 1 || to < from || from > lineCount || to > lineCount) return undefined;
+  return [starts[from - 1], to < lineCount ? starts[to] : text.length];
+}
+
 // Whether every ACP content diff preview agrees with what rawInput says it
 // writes. Contradictory or unverifiable previews bypass Auto's reviewer.
 export function diffsAgreeWithInput(diffs: Record<string, unknown>[], input: Record<string, unknown>, cwd: string): boolean {
@@ -269,6 +305,9 @@ export function diffsAgreeWithInput(diffs: Record<string, unknown>[], input: Rec
   let oldVal: string | undefined;
   let newVal: string | undefined;
   let replaceAll = false;
+  let append = false;
+  let startLine: number | undefined;
+  let endLine: number | undefined;
   let fullCount = 0;
   let newCount = 0;
   let oldCount = 0;
@@ -287,14 +326,36 @@ export function diffsAgreeWithInput(diffs: Record<string, unknown>[], input: Rec
       if (typeof v !== 'string') return false;
       oldVal = v;
       oldCount++;
-    } else if (lower === 'replaceall' || lower === 'replace_all') {
-      replaceAll = v === true;
+    } else if (lower === 'replaceall' || lower === 'replace_all' || lower === 'allowmultiple') {
+      if (typeof v !== 'boolean') return false;
+      replaceAll = v;
+    } else if (lower === 'append') {
+      if (typeof v !== 'boolean') return false;
+      append = v;
+    } else if (lower === 'startline') {
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 1) return false;
+      startLine = v;
+    } else if (lower === 'endline') {
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 1) return false;
+      endLine = v;
     }
   }
-  if (fullCount === 1 && newCount === 0 && oldCount === 0) return newText === fullVal;
+  if (fullCount === 1 && newCount === 0 && oldCount === 0) {
+    if (startLine !== undefined || endLine !== undefined) return false;
+    return append ? oldText !== undefined && newText === oldText + fullVal : newText === fullVal;
+  }
   if (fullCount === 0 && newCount === 1 && oldCount === 1 && oldText !== undefined && oldVal !== undefined && newVal !== undefined) {
-    if (replaceAll) return oldVal !== '' && oldText.includes(oldVal) && oldText.replaceAll(oldVal, newVal) === newText;
-    return singleReplacementMatches(oldText, newText, oldVal, newVal);
+    const range = lineRange(oldText, startLine, endLine);
+    if (!range) return false;
+    const [rangeStart, rangeEnd] = range;
+    const suffixLen = oldText.length - rangeEnd;
+    if (newText.length < rangeStart + suffixLen) return false;
+    if (newText.slice(0, rangeStart) !== oldText.slice(0, rangeStart)) return false;
+    if (suffixLen > 0 && newText.slice(newText.length - suffixLen) !== oldText.slice(rangeEnd)) return false;
+    const oldSlice = oldText.slice(rangeStart, rangeEnd);
+    const newSlice = newText.slice(rangeStart, newText.length - suffixLen);
+    if (replaceAll) return oldVal !== '' && oldSlice.includes(oldVal) && oldSlice.replaceAll(oldVal, newVal) === newSlice;
+    return singleReplacementMatches(oldSlice, newSlice, oldVal, newVal);
   }
   return false;
 }
@@ -465,7 +526,7 @@ export class AcpNormalizer {
   // it, or when the call's own updates say it runs: one allowed without a
   // card may be run under another id (Antigravity's create_file, 20 Nov
   // 2026), and a row for the request would be left open, then failed.
-  noteCall(call: AcpToolCall): { id: string; row: string; paths: string[]; kind?: string; input: Record<string, unknown>; title?: string; name?: string } {
+  noteCall(call: AcpToolCall): { id: string; row: string; paths: string[]; kind?: string; input: Record<string, unknown>; title?: string; name?: string; hasPreview: boolean } {
     const id = typeof call.toolCallId === 'string' && call.toolCallId ? call.toolCallId : crypto.randomUUID();
     const t = this.tool(id);
     t.asked = true;
@@ -473,7 +534,10 @@ export class AcpNormalizer {
     const diffs = (Array.isArray(call.content) ? call.content : []).filter((c) => c?.type === 'diff');
     if (diffs.length) t.askedDiffs = diffs;
     t.askedFiles = namedFiles(call);
-    return { id, row: t.row, paths: [...t.paths], kind: t.acpKind, input: t.input, title: t.title, name: t.name };
+    const hasPreview =
+      t.diffed.size > 0 ||
+      [...t.output, ...(t.askedDiffs ?? [])].some((c) => c?.type === 'diff' && typeof c.path === 'string' && typeof c.newText === 'string');
+    return { id, row: t.row, paths: [...t.paths], kind: t.acpKind, input: t.input, title: t.title, name: t.name, hasPreview };
   }
 
   // How a request was answered: only one let go ahead can be the call an
