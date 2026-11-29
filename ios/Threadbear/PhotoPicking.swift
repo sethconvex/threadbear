@@ -20,6 +20,7 @@ import UniformTypeIdentifiers
     @ObservationIgnored var videoUpload: VideoUpload?
     /// Which connection the upload started on (`AppModel.startUpload`).
     @ObservationIgnored var uploadConnection = 0
+    @ObservationIgnored var uploadPairingEpoch = -1
     /// Live chunk progress for a video while uploading: `(done, total)`, nil once done.
     var uploadProgress: (done: Int, total: Int)?
 

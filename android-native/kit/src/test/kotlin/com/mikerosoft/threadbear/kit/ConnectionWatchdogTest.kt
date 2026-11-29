@@ -180,6 +180,42 @@ class ConnectionWatchdogTest {
         assertEquals(ConnectionWatchdog.Action.PROBE, w2.tick(veryAged, connected = true, now = t0.plusSeconds(15)))
     }
 
+    @Test fun liveDeliveryDuringProbeSupersedesStaleOrFailedProbe() {
+        val w = ConnectionWatchdog(isForeground = true)
+        w.connectionStarted(t0)
+        w.runnersDelivered(emptyList(), t0)
+
+        assertEquals(ConnectionWatchdog.Action.PROBE, w.tick(emptyList(), connected = true, now = t0.plusSeconds(300)))
+        val appeared = listOf(runner("m5", t0.plusSeconds(301)))
+        w.runnersDelivered(appeared, t0.plusSeconds(301))
+
+        // Slower probe finishes with the older empty list: no reconnect, no 5-min cooldown.
+        assertEquals(
+            ConnectionWatchdog.Action.NONE,
+            w.probeFinished(ConnectionWatchdog.ProbeResult.Answered(emptyList()), appeared, t0.plusSeconds(302)),
+        )
+        assertEquals(ConnectionWatchdog.Action.NONE, w.tick(appeared, connected = true, now = t0.plusSeconds(450)))
+        assertEquals(ConnectionWatchdog.Action.PROBE, w.tick(appeared, connected = true, now = t0.plusSeconds(451)))
+
+        // A failed/timed-out probe does not tear down a WebSocket that delivered live data mid-probe.
+        val fresh = listOf(runner("m5", t0.plusSeconds(452)))
+        w.runnersDelivered(fresh, t0.plusSeconds(452))
+        assertEquals(
+            ConnectionWatchdog.Action.NONE,
+            w.probeFinished(ConnectionWatchdog.ProbeResult.Failed, fresh, t0.plusSeconds(461)),
+        )
+
+        // Unauthorized still stops the watchdog even if a live delivery arrived mid-probe.
+        assertEquals(ConnectionWatchdog.Action.PROBE, w.tick(fresh, connected = true, now = t0.plusSeconds(602)))
+        val fresh2 = listOf(runner("m5", t0.plusSeconds(603)))
+        w.runnersDelivered(fresh2, t0.plusSeconds(603))
+        assertEquals(
+            ConnectionWatchdog.Action.NONE,
+            w.probeFinished(ConnectionWatchdog.ProbeResult.Unauthorized, fresh2, t0.plusSeconds(604)),
+        )
+        assertTrue(w.stoppedForAuth)
+    }
+
     @Test fun liveDeliveryDuringProbeDoesNotReinstateFiveMinuteCooldown() {
         val w = ConnectionWatchdog(isForeground = true)
         w.connectionStarted(t0)

@@ -13,11 +13,25 @@ import os
 public final class PhotoUpload: Sendable {
     private let task: Task<String, Error>
     private let discard: @Sendable (String) async -> Void
-    private let kept = OSAllocatedUnfairLock(initialState: false)
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    private struct State: Sendable {
+        var kept = false
+        var completed = false
+    }
 
     public init(upload: @escaping @Sendable () async throws -> String, discard: @escaping @Sendable (String) async -> Void) {
-        task = Task(priority: .userInitiated) { try await upload() }
+        let state = self.state
+        task = Task(priority: .userInitiated) {
+            let id = try await upload()
+            state.withLock { $0.completed = true }
+            return id
+        }
         self.discard = discard
+    }
+
+    public var isCompleted: Bool {
+        state.withLock { $0.completed }
     }
 
     public var storageId: String {
@@ -26,11 +40,11 @@ public final class PhotoUpload: Sendable {
 
     /// It's gone with a message, so it's the backend's to delete from here.
     public func keep() {
-        kept.withLock { $0 = true }
+        state.withLock { $0.kept = true }
     }
 
     deinit {
-        guard !kept.withLock({ $0 }) else { return }
+        guard !state.withLock({ $0.kept }) else { return }
         task.cancel()
         Task { [task, discard] in
             if let id = try? await task.value { await discard(id) }
@@ -49,6 +63,7 @@ public final class VideoUpload: Sendable {
 
     private struct State: Sendable {
         var kept = false
+        var completed = false
         var uploaded: [String] = []
     }
 
@@ -72,6 +87,7 @@ public final class VideoUpload: Sendable {
                     ids.append(id)
                     onProgress?(i + 1, chunkCount)
                 }
+                state.withLock { $0.completed = true }
                 return ids
             } catch {
                 // Clean up chunks that already uploaded on failure or cancellation.
@@ -84,6 +100,10 @@ public final class VideoUpload: Sendable {
                 throw error
             }
         }
+    }
+
+    public var isCompleted: Bool {
+        state.withLock { $0.completed }
     }
 
     public var storageIds: [String] {

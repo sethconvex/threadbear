@@ -225,7 +225,8 @@ class ThreadViewModel(private val model: AppModel, val threadId: String) : ViewM
         onSent: () -> Unit = {},
         onFailed: (String) -> Unit,
     ) {
-        if (model.backend.value == null) return
+        val pairingEpoch = model.currentPairingEpoch
+        if (model.liveBackend(pairingEpoch) == null) return
         val words = text.trim()
         if (words.isEmpty() && photos.isEmpty()) return
         val key = nextKey++
@@ -238,13 +239,13 @@ class ThreadViewModel(private val model: AppModel, val threadId: String) : ViewM
         viewModelScope.launch {
             try {
                 // Up already, as Send waits for them; one that failed gets a fresh try.
-                val uploaded = model.upload(photos)
-                val live = model.backend.value ?: throw TransportError.Server("Not connected.")
+                val uploaded = model.upload(photos, pairingEpoch)
+                val live = model.liveBackend(pairingEpoch) ?: throw TransportError.Server("Not connected.")
                 val id = live.send(threadId, words, answers, uploaded.images, uploaded.videos)
                 sent(photos)
                 onSent()
                 locals.update { list -> list.map { if (it.key == key) it.copy(commandId = id) else it } }
-                watch(key, id)
+                watch(key, id, pairingEpoch)
             } catch (e: CancellationException) {
                 // Left the thread mid-send: not a failure to report.
                 throw e
@@ -317,10 +318,10 @@ class ThreadViewModel(private val model: AppModel, val threadId: String) : ViewM
     }
 
     /** Until the runner has it: a refusal says why and gives the words back. */
-    private suspend fun watch(key: Long, commandId: String) {
+    private suspend fun watch(key: Long, commandId: String, pairingEpoch: Int) {
         val status = try {
             model.backend.flatMapLatest { b ->
-                if (b == null) flowOf(null)
+                if (b == null || model.currentPairingEpoch != pairingEpoch) flowOf(null)
                 else b.command(commandId).retryWhen { cause, _ -> cause !is TransportError.Unauthorized && run { delay(2000); true } }
             }.first { it == null || it.state != CommandState.PENDING }
         } catch (e: CancellationException) {

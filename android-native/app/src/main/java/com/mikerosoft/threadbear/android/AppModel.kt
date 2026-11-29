@@ -78,6 +78,9 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
 
     private val _backend = MutableStateFlow<PhoneBackend?>(null)
     val backend: StateFlow<PhoneBackend?> = _backend
+    private val _connection = MutableStateFlow(0)
+    /** Bumped on every client rebuild or pairing change so in-flight uploads wake immediately. */
+    val connection: StateFlow<Int> = _connection
     private val _pairing = MutableStateFlow<Pairing?>(null)
     val pairing: StateFlow<Pairing?> = _pairing
     private val _identity = MutableStateFlow<PhoneIdentity?>(null)
@@ -167,6 +170,7 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         _pairing.value = pairing
         val b = PhoneBackend(t, pairing.token, httpQuery = PhoneBackend.httpQueryFor(pairing.deploymentUrl))
         _backend.value = b
+        _connection.value += 1
         watchdog.connectionStarted(Instant.now(), automatic = automatic)
         askIdentity(b)
     }
@@ -550,6 +554,12 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
     }
     @Volatile private var pairingEpoch = 0
 
+    /** Bumped on every pairing change so uploads, sends and discards never cross servers. */
+    val currentPairingEpoch: Int get() = pairingEpoch
+
+    /** Returns the active backend only if the app is still on the same pairing. */
+    fun liveBackend(forPairing: Int): PhoneBackend? = if (pairingEpoch == forPairing) _backend.value else null
+
     /**
      * The thread open on screen with the app in front, or left ([open]
      * false): no push for it comes to this phone meanwhile (phone:setViewing).
@@ -579,6 +589,7 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         // opened are dropped, before anything else of the new pairing's.
         Push.pairingChanged(appContext, forget = forget)
         pairingEpoch++
+        _connection.value += 1
         _pushToken.value = null
         shell.pushToken.value = null
         if (forget) scope.launch { pushLock.withLock { Push.forget(appContext) } }

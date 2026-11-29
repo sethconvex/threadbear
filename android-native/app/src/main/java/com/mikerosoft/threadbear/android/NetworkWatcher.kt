@@ -46,6 +46,13 @@ class NetworkWatcher(context: Context, private val onChange: () -> Unit) {
         val cm = manager ?: return
         if (registered) return
         runCatching {
+            // Seed from the current active network so starting offline (activeHandle == null)
+            // immediately fires onChange() when connectivity arrives, while starting online
+            // ignores the matching initial onAvailable callback.
+            synchronized(this) {
+                activeHandle = cm.activeNetwork?.networkHandle
+                initialized = true
+            }
             cm.registerDefaultNetworkCallback(callback)
             registered = true
         }
@@ -55,6 +62,10 @@ class NetworkWatcher(context: Context, private val onChange: () -> Unit) {
         val cm = manager ?: return
         if (!registered) return
         registered = false
+        synchronized(this) {
+            initialized = false
+            activeHandle = null
+        }
         runCatching { cm.unregisterNetworkCallback(callback) }
     }
 }

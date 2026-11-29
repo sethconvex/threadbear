@@ -83,6 +83,8 @@ class PickedPhoto private constructor(val payload: Payload, val thumbnail: Image
         private set
     var videoUpload: VideoUpload? = null
         private set
+    var uploadConnection: Int = -1
+    var uploadPairingEpoch: Int = -1
 
     /** The upload's state and progress, as Compose state for the tile and Send. */
     var state by mutableStateOf(PhotoUpload.State.GOING)
@@ -175,26 +177,48 @@ val AppModel.canSendVideos: Boolean get() = apiVersion >= BackendApi.VIDEOS
 /**
  * Starts a photo or video on its way to file storage, if it isn't already.
  * Done as soon as it's picked, so that Send usually has nothing to wait for.
+ * An in-flight upload started on a superseded connection (or another pairing)
+ * is replaced so it won't hang on a wedged client or cross pairings.
  */
 fun AppModel.startUpload(photo: PickedPhoto) {
-    if (backend.value == null) return
+    val epoch = currentPairingEpoch
+    if (liveBackend(epoch) == null) return
+    val conn = connection.value
     when (val payload = photo.payload) {
         is PickedPhoto.Payload.Photo -> {
-            if (photo.upload != null) return
+            val existing = photo.upload
+            if (existing != null &&
+                photo.uploadPairingEpoch == epoch &&
+                (photo.uploadConnection == conn || existing.state.value == PhotoUpload.State.UP)
+            ) {
+                return
+            }
+            existing?.drop()
+            photo.uploadConnection = conn
+            photo.uploadPairingEpoch = epoch
             photo.attach(
                 PhotoUpload(
                     photoScope,
                     { progress ->
-                        val live = backend.value ?: throw TransportError.Server("Not connected.")
+                        val live = liveBackend(epoch) ?: throw TransportError.Server("Not connected.")
                         live.uploadPhoto(payload.jpeg, progress = progress)
                     },
-                    { id -> runCatching { backend.value?.discardPhoto(id) } },
+                    { id -> runCatching { liveBackend(epoch)?.discardPhoto(id) } },
                 ),
             )
         }
         is PickedPhoto.Payload.Video -> {
-            if (photo.videoUpload != null) return
+            val existing = photo.videoUpload
+            if (existing != null &&
+                photo.uploadPairingEpoch == epoch &&
+                (photo.uploadConnection == conn || existing.state.value == PhotoUpload.State.UP)
+            ) {
+                return
+            }
             val ranges = VideoPrep.chunkRanges(payload.byteCount) ?: return
+            existing?.drop()
+            photo.uploadConnection = conn
+            photo.uploadPairingEpoch = epoch
             val contentType = if (ranges.size == 1) "video/mp4" else "application/octet-stream"
             photo.attachVideo(
                 VideoUpload(
@@ -202,10 +226,10 @@ fun AppModel.startUpload(photo: PickedPhoto) {
                     chunkCount = ranges.size,
                     uploadChunk = { index, progress ->
                         val chunk = withContext(Dispatchers.IO) { VideoPrep.readChunk(payload.file, ranges[index]) }
-                        val live = backend.value ?: throw TransportError.Server("Not connected.")
+                        val live = liveBackend(epoch) ?: throw TransportError.Server("Not connected.")
                         live.uploadBytes(chunk, contentType, progress = progress)
                     },
-                    discard = { id -> runCatching { backend.value?.discardPhoto(id) } },
+                    discard = { id -> runCatching { liveBackend(epoch)?.discardPhoto(id) } },
                 ),
             )
         }
@@ -214,14 +238,56 @@ fun AppModel.startUpload(photo: PickedPhoto) {
 
 /** A failed tile tapped (or a retried new thread): one more go. */
 fun AppModel.retryUpload(photo: PickedPhoto) {
+    photo.upload?.drop()
+    photo.videoUpload?.drop()
+    photo.uploadConnection = -1
+    photo.uploadPairingEpoch = -1
     if (photo.isVideo) photo.attachVideo(null) else photo.attach(null)
     startUpload(photo)
 }
 
+private class ConnectionReplacedException : Exception()
+
+/**
+ * Awaits an upload while also waking immediately if [AppModel.freshConnection]
+ * replaces a wedged client or if the pairing changes, without hanging on a
+ * wedged FFI mutation.
+ */
+private suspend fun <T> AppModel.awaitUpload(
+    epoch: Int,
+    startedConnection: Int,
+    operation: suspend () -> T,
+): T {
+    if (currentPairingEpoch != epoch || connection.value != startedConnection) {
+        throw ConnectionReplacedException()
+    }
+    val outcome = CompletableDeferred<Result<T>>()
+    val opJob = photoScope.launch {
+        try {
+            outcome.complete(Result.success(operation()))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            outcome.complete(Result.failure(e))
+        }
+    }
+    val watchJob = photoScope.launch {
+        connection.first { it != startedConnection || currentPairingEpoch != epoch }
+        outcome.complete(Result.failure(ConnectionReplacedException()))
+    }
+    return try {
+        outcome.await().getOrThrow()
+    } finally {
+        opJob.cancel()
+        watchJob.cancel()
+    }
+}
+
 /** Waits for photos and videos to be up and returns their storage ids in order. */
-suspend fun AppModel.upload(photos: List<PickedPhoto>): UploadedMedia {
+suspend fun AppModel.upload(photos: List<PickedPhoto>, expectedEpoch: Int? = null): UploadedMedia {
+    val epoch = expectedEpoch ?: currentPairingEpoch
+    if (liveBackend(epoch) == null) throw TransportError.Server("Not connected.")
     if (photos.isEmpty()) return UploadedMedia(emptyList(), emptyList())
-    if (backend.value == null) throw TransportError.Server("Not connected.")
     var totalChunks = 0
     for (item in photos) {
         val payload = item.payload as? PickedPhoto.Payload.Video ?: continue
@@ -237,30 +303,83 @@ suspend fun AppModel.upload(photos: List<PickedPhoto>): UploadedMedia {
     val imageIds = mutableListOf<String>()
     val videos = mutableListOf<PhoneVideoUpload>()
     for (photo in photos) {
-        when (val payload = photo.payload) {
-            is PickedPhoto.Payload.Photo -> {
-                val upload = photo.upload ?: throw TransportError.Server("Not connected.")
-                val id = try {
-                    upload.storageId()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    retryUpload(photo)
-                    photo.upload?.storageId() ?: throw e
+        var normalRetries = 0
+        var reconnectRetries = 0
+        while (true) {
+            if (liveBackend(epoch) == null) throw TransportError.Server("Not connected.")
+            startUpload(photo)
+            val startedConnection = connection.value
+            when (val payload = photo.payload) {
+                is PickedPhoto.Payload.Photo -> {
+                    val upload = photo.upload ?: throw TransportError.Server("Not connected.")
+                    try {
+                        val id = awaitUpload(epoch, startedConnection) { upload.storageId() }
+                        if (currentPairingEpoch != epoch) throw TransportError.Server("Not connected.")
+                        imageIds += id
+                        break
+                    } catch (_: ConnectionReplacedException) {
+                        if (liveBackend(epoch) == null) {
+                            photo.upload?.drop()
+                            photo.attach(null)
+                            throw TransportError.Server("Not connected.")
+                        }
+                        if (upload.state.value == PhotoUpload.State.UP && photo.uploadPairingEpoch == epoch) {
+                            imageIds += upload.storageId()
+                            break
+                        }
+                        if (reconnectRetries >= 2) {
+                            photo.upload?.drop()
+                            photo.attach(null)
+                            throw TransportError.Server("Upload interrupted by reconnect.")
+                        }
+                        reconnectRetries++
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (normalRetries >= 1 || liveBackend(epoch) == null) {
+                            photo.upload?.drop()
+                            photo.attach(null)
+                            throw e
+                        }
+                        normalRetries++
+                        retryUpload(photo)
+                    }
                 }
-                imageIds += id
-            }
-            is PickedPhoto.Payload.Video -> {
-                val upload = photo.videoUpload ?: throw TransportError.Server("Not connected.")
-                val chunks = try {
-                    upload.storageIds()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    retryUpload(photo)
-                    photo.videoUpload?.storageIds() ?: throw e
+                is PickedPhoto.Payload.Video -> {
+                    val upload = photo.videoUpload ?: throw TransportError.Server("Not connected.")
+                    try {
+                        val chunks = awaitUpload(epoch, startedConnection) { upload.storageIds() }
+                        if (currentPairingEpoch != epoch) throw TransportError.Server("Not connected.")
+                        videos += PhoneVideoUpload(chunks = chunks, name = payload.name)
+                        break
+                    } catch (_: ConnectionReplacedException) {
+                        if (liveBackend(epoch) == null) {
+                            photo.videoUpload?.drop()
+                            photo.attachVideo(null)
+                            throw TransportError.Server("Not connected.")
+                        }
+                        if (upload.state.value == PhotoUpload.State.UP && photo.uploadPairingEpoch == epoch) {
+                            videos += PhoneVideoUpload(chunks = upload.storageIds(), name = payload.name)
+                            break
+                        }
+                        if (reconnectRetries >= 2) {
+                            photo.videoUpload?.drop()
+                            photo.attachVideo(null)
+                            throw TransportError.Server("Upload interrupted by reconnect.")
+                        }
+                        reconnectRetries++
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (normalRetries >= 1 || liveBackend(epoch) == null) {
+                            photo.videoUpload?.drop()
+                            photo.attachVideo(null)
+                            throw e
+                        }
+                        normalRetries++
+                        retryUpload(photo)
+                    }
                 }
-                videos += PhoneVideoUpload(chunks = chunks, name = payload.name)
             }
         }
     }

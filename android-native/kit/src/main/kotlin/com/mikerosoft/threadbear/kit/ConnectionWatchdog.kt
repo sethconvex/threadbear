@@ -192,9 +192,18 @@ class ConnectionWatchdog(isForeground: Boolean = true) {
         val sawLiveDelivery = deliveryDuringProbe
         isProbing = false
         deliveryDuringProbe = false
-        if (!sawLiveDelivery) {
-            lastProbeAt = now
+        if (result is ProbeResult.Unauthorized) {
+            authRejected()
+            return Action.NONE
         }
+        // A live delivery arrived while the probe was in flight, proving the
+        // WebSocket is alive: ignore the slower or failed probe result so we
+        // don't tear down a healthy socket, overwrite sawOnlineOnConnection,
+        // or reinstate the 5-minute probe cooldown.
+        if (sawLiveDelivery) {
+            return Action.NONE
+        }
+        lastProbeAt = now
         return when (result) {
             is ProbeResult.Unauthorized -> {
                 authRejected()

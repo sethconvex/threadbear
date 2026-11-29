@@ -376,39 +376,72 @@ final class AppModel {
         }
     }
 
+    /// Bumped each time a pairing changes (pair, unpair, startDemo, leaveDemo)
+    /// so in-flight uploads, sends and discards never cross onto another server.
+    var currentPairingEpoch: Int { connectionEpoch }
+
+    /// Returns the active backend only if the app is still on the same pairing.
+    func liveBackend(forPairing epoch: Int) -> (any Backend)? {
+        guard connectionEpoch == epoch, authProblem == nil else { return nil }
+        return backend
+    }
+
+    @ObservationIgnored private var connectionWaiters: [UUID: () -> Void] = [:]
+
+    private func notifyConnectionWaiters() {
+        let waiters = Array(connectionWaiters.values)
+        connectionWaiters.removeAll()
+        for wake in waiters { wake() }
+    }
+
     /// Starts a photo or video on its way to file storage, if it isn't already.
     /// Done as soon as it's picked, so that Send usually has nothing to wait for.
-    /// One started on a connection that's since been replaced (comingBack)
-    /// goes again, as its mutation may never answer.
+    /// An in-flight upload started on a superseded connection (or another pairing)
+    /// goes again, as its mutation may never answer on the old client.
     func startUpload(_ photo: PickedPhoto) {
         guard backend != nil else { return }
+        let epoch = connectionEpoch
         switch photo.payload {
         case .photo(let jpeg):
-            guard photo.upload == nil || photo.uploadConnection != connection else { return }
+            if let existing = photo.upload,
+               photo.uploadPairingEpoch == epoch,
+               photo.uploadConnection == connection || existing.isCompleted {
+                return
+            }
             photo.uploadConnection = connection
+            photo.uploadPairingEpoch = epoch
             photo.upload = PhotoUpload(
                 upload: { [weak self] in
-                    guard let live = await self?.backend else { throw TransportError.server("Not connected.") }
+                    guard let live = await self?.liveBackend(forPairing: epoch) else {
+                        throw TransportError.server("Not connected.")
+                    }
                     return try await live.uploadPhoto(jpeg)
                 },
                 discard: { [weak self] id in
-                    if let live = await self?.backend { try? await live.discardPhoto(id) }
+                    if let live = await self?.liveBackend(forPairing: epoch) { try? await live.discardPhoto(id) }
                 })
         case .video(let fileURL, _, _, let byteCount):
-            guard photo.videoUpload == nil || photo.uploadConnection != connection else { return }
+            if let existing = photo.videoUpload,
+               photo.uploadPairingEpoch == epoch,
+               photo.uploadConnection == connection || existing.isCompleted {
+                return
+            }
             guard let ranges = VideoPrep.chunkRanges(byteCount: byteCount) else { return }
             photo.uploadConnection = connection
+            photo.uploadPairingEpoch = epoch
             let contentType = ranges.count == 1 ? "video/mp4" : "application/octet-stream"
             photo.uploadProgress = (0, ranges.count)
             photo.videoUpload = VideoUpload(
                 chunkCount: ranges.count,
                 uploadChunk: { [weak self] index in
                     let chunk = try VideoPrep.readChunk(from: fileURL, range: ranges[index])
-                    guard let live = await self?.backend else { throw TransportError.server("Not connected.") }
+                    guard let live = await self?.liveBackend(forPairing: epoch) else {
+                        throw TransportError.server("Not connected.")
+                    }
                     return try await live.uploadBytes(chunk, contentType: contentType)
                 },
                 discard: { [weak self] id in
-                    if let live = await self?.backend { try? await live.discardPhoto(id) }
+                    if let live = await self?.liveBackend(forPairing: epoch) { try? await live.discardPhoto(id) }
                 },
                 onProgress: { [weak photo] done, total in
                     Task { @MainActor in
@@ -419,9 +452,76 @@ final class AppModel {
         }
     }
 
+    private struct ConnectionReplacedError: Error {}
+
+    nonisolated private final class UploadGate<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result: Result<T, Error>?
+        private var continuation: CheckedContinuation<Result<T, Error>, Never>?
+
+        func attach(_ continuation: CheckedContinuation<Result<T, Error>, Never>) {
+            lock.lock()
+            if let result {
+                lock.unlock()
+                continuation.resume(returning: result)
+                return
+            }
+            self.continuation = continuation
+            lock.unlock()
+        }
+
+        func finish(_ outcome: Result<T, Error>) {
+            lock.lock()
+            guard result == nil else { lock.unlock(); return }
+            result = outcome
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume(returning: outcome)
+        }
+    }
+
+    /// Awaits an upload task while also waking immediately if `freshConnection()`
+    /// replaces a wedged client or if the pairing changes, without blocking on an
+    /// unresponsive UniFFI call.
+    private func awaitUpload<T: Sendable>(
+        epoch: Int,
+        startedConnection: Int,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let gate = UploadGate<T>()
+        let waiterId = UUID()
+        connectionWaiters[waiterId] = { gate.finish(.failure(ConnectionReplacedError())) }
+        defer { connectionWaiters.removeValue(forKey: waiterId) }
+
+        if connectionEpoch != epoch || connection != startedConnection {
+            throw ConnectionReplacedError()
+        }
+
+        let opTask = Task {
+            do {
+                gate.finish(.success(try await operation()))
+            } catch {
+                gate.finish(.failure(error))
+            }
+        }
+        let outcome = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.attach(continuation)
+            }
+        } onCancel: {
+            opTask.cancel()
+            gate.finish(.failure(CancellationError()))
+        }
+        opTask.cancel()
+        return try outcome.get()
+    }
+
     /// Waits for photos and videos to be up and returns their storage ids in order.
-    func upload(_ photos: [PickedPhoto]) async throws -> (images: [String], videos: [PhoneVideoUpload]) {
-        guard backend != nil else { throw TransportError.server("Not connected.") }
+    func upload(_ photos: [PickedPhoto], forPairing expectedEpoch: Int? = nil) async throws -> (images: [String], videos: [PhoneVideoUpload]) {
+        let epoch = expectedEpoch ?? connectionEpoch
+        guard liveBackend(forPairing: epoch) != nil else { throw TransportError.server("Not connected.") }
+        if photos.isEmpty { return ([], []) }
         var totalChunks = 0
         for item in photos {
             if case let .video(_, _, _, byteCount) = item.payload {
@@ -439,42 +539,84 @@ final class AppModel {
         var imageIds: [String] = []
         var videos: [PhoneVideoUpload] = []
         for photo in photos {
-            switch photo.payload {
-            case .photo:
-                guard let upload = photo.upload else { continue }
-                do {
-                    imageIds.append(try await upload.storageId)
-                } catch {
-                    // It may have failed back when it was picked, with the signal
-                    // since come back, so a send gets one fresh try of its own.
-                    photo.upload = nil
-                    startUpload(photo)
+            var normalRetries = 0
+            var reconnectRetries = 0
+            while true {
+                guard liveBackend(forPairing: epoch) != nil else {
+                    throw TransportError.server("Not connected.")
+                }
+                startUpload(photo)
+                let startedConnection = connection
+                switch photo.payload {
+                case .photo:
+                    guard let upload = photo.upload else {
+                        throw TransportError.server("Not connected.")
+                    }
                     do {
-                        guard let again = photo.upload else { throw error }
-                        imageIds.append(try await again.storageId)
+                        let id = try await awaitUpload(epoch: epoch, startedConnection: startedConnection) {
+                            try await upload.storageId
+                        }
+                        guard connectionEpoch == epoch else { throw TransportError.server("Not connected.") }
+                        imageIds.append(id)
+                        break
+                    } catch is ConnectionReplacedError {
+                        guard liveBackend(forPairing: epoch) != nil else {
+                            photo.upload = nil
+                            throw TransportError.server("Not connected.")
+                        }
+                        if upload.isCompleted, photo.uploadPairingEpoch == epoch {
+                            imageIds.append(try await upload.storageId)
+                            break
+                        }
+                        photo.upload = nil
+                        guard reconnectRetries < 2 else { throw TransportError.server("Upload interrupted by reconnect.") }
+                        reconnectRetries += 1
+                        continue
+                    } catch is CancellationError {
+                        throw CancellationError()
                     } catch {
                         photo.upload = nil
-                        throw error
+                        guard normalRetries < 1, liveBackend(forPairing: epoch) != nil else { throw error }
+                        normalRetries += 1
+                        continue
                     }
-                }
-            case .video(_, let name, _, _):
-                guard let upload = photo.videoUpload else { continue }
-                do {
-                    let chunks = try await upload.storageIds
-                    videos.append(PhoneVideoUpload(chunks: chunks, name: name))
-                } catch {
-                    photo.videoUpload = nil
-                    startUpload(photo)
+                case .video(_, let name, _, _):
+                    guard let upload = photo.videoUpload else {
+                        throw TransportError.server("Not connected.")
+                    }
                     do {
-                        guard let again = photo.videoUpload else { throw error }
-                        let chunks = try await again.storageIds
+                        let chunks = try await awaitUpload(epoch: epoch, startedConnection: startedConnection) {
+                            try await upload.storageIds
+                        }
+                        guard connectionEpoch == epoch else { throw TransportError.server("Not connected.") }
                         videos.append(PhoneVideoUpload(chunks: chunks, name: name))
+                        break
+                    } catch is ConnectionReplacedError {
+                        guard liveBackend(forPairing: epoch) != nil else {
+                            photo.videoUpload = nil
+                            photo.uploadProgress = nil
+                            throw TransportError.server("Not connected.")
+                        }
+                        if upload.isCompleted, photo.uploadPairingEpoch == epoch {
+                            videos.append(PhoneVideoUpload(chunks: try await upload.storageIds, name: name))
+                            break
+                        }
+                        photo.videoUpload = nil
+                        photo.uploadProgress = nil
+                        guard reconnectRetries < 2 else { throw TransportError.server("Upload interrupted by reconnect.") }
+                        reconnectRetries += 1
+                        continue
+                    } catch is CancellationError {
+                        throw CancellationError()
                     } catch {
                         photo.videoUpload = nil
                         photo.uploadProgress = nil
-                        throw error
+                        guard normalRetries < 1, liveBackend(forPairing: epoch) != nil else { throw error }
+                        normalRetries += 1
+                        continue
                     }
                 }
+                break
             }
         }
         return (imageIds, videos)
@@ -561,6 +703,7 @@ final class AppModel {
     private var tasks: [Task<Void, Never>] = []
     @ObservationIgnored private var probeTask: Task<Void, Never>?
     @ObservationIgnored private var probeEpoch = 0
+    @ObservationIgnored private var liveRunnersEpoch = 0
     @ObservationIgnored private var watchdog = ConnectionWatchdog()
     @ObservationIgnored private var networkWatcher: NetworkWatcher?
     private(set) var apnsToken: String?
@@ -1175,6 +1318,8 @@ final class AppModel {
             // The Macs a secret may be sealed to: only these, from the QR
             // code the Mac drew, never ones the mirror names.
             RunnerKeyPins.pinFromPairing(pairing.runnerKeys, in: Self.runnerKeys(for: pairing))
+            connectionEpoch += 1
+            notifyConnectionWaiters()
             connect(backend, pairing: pairing)
         } catch {
             lastError = "The server didn't accept that token: \(error.localizedDescription)"
@@ -1187,6 +1332,8 @@ final class AppModel {
     /// the phone. Not remembered: a relaunch goes back to pairing.
     func startDemo() {
         lastError = nil
+        connectionEpoch += 1
+        notifyConnectionWaiters()
         connect(FakeBackend(), pairing: nil)
     }
 
@@ -1200,6 +1347,7 @@ final class AppModel {
         backend = nil
         commands.use(nil)
         connectionEpoch += 1
+        notifyConnectionWaiters()
         slidingOff = []
         sinking = []
         starting = []
@@ -1251,6 +1399,7 @@ final class AppModel {
         backend = nil
         commands.use(nil)
         connectionEpoch += 1
+        notifyConnectionWaiters()
         slidingOff = []
         sinking = []
         starting = []
@@ -1327,6 +1476,7 @@ final class AppModel {
         guard !isFake, let backend else { return }
         cancelProbe()
         let epoch = probeEpoch
+        let deliveredEpoch = liveRunnersEpoch
         probeTask = Task { [weak self] in
             let outcome = await Self.probeRunners(backend: backend, timeout: ConnectionWatchdog.probeTimeout)
             guard !Task.isCancelled, let self, self.probeEpoch == epoch, !self.isFake, self.authProblem == nil else { return }
@@ -1337,7 +1487,7 @@ final class AppModel {
             switch outcome {
             case let .answered(fresh):
                 action = self.watchdog.probeFinished(.answered(fresh), currentRunners: previous, at: now)
-                if ConnectionWatchdog.hasNewerRunners(fresh, than: previous) {
+                if self.liveRunnersEpoch == deliveredEpoch, ConnectionWatchdog.hasNewerRunners(fresh, than: previous) {
                     self.receiveRunners(fresh)
                 }
             case let .unauthorized(message):
@@ -1447,6 +1597,7 @@ final class AppModel {
         // than flashing the loading rows.
         loaded = kept
         connection += 1
+        notifyConnectionWaiters()
         return true
     }
 
@@ -1476,6 +1627,7 @@ final class AppModel {
             watchdog.reset()
         }
         tasks.append(follow(backend.runners()) { model, list in
+            model.liveRunnersEpoch += 1
             model.receiveRunners(list)
             if !model.isFake { model.watchdog.runnersDelivered(list, at: .now) }
         })

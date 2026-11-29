@@ -284,7 +284,8 @@ struct NewThreadView: View {
     }
 
     private func start() {
-        guard model.backend != nil else { return }
+        let pairingEpoch = model.currentPairingEpoch
+        guard model.liveBackend(forPairing: pairingEpoch) != nil else { return }
         dictation.stop()
         let message = words.message
         let typed = text
@@ -292,7 +293,7 @@ struct NewThreadView: View {
         starting = Task {
             defer { starting = nil }
             do {
-                let (images, videos) = try await model.upload(photos)
+                let (images, videos) = try await model.upload(photos, forPairing: pairingEpoch)
                 // Cancelled while the media was going up: no thread after all.
                 try Task.checkCancellation()
                 // Picked now if the sheet never got to (the runners or the
@@ -312,7 +313,7 @@ struct NewThreadView: View {
                     modelId: wireSettings.model,
                     effort: wireSettings.effort
                 )
-                guard let backend = model.backend else { throw TransportError.server("Not connected.") }
+                guard let backend = model.liveBackend(forPairing: pairingEpoch) else { throw TransportError.server("Not connected.") }
                 let commandId = try await backend.create(text: message, runnerId: draft.runnerId, cwd: nil, images: images,
                                                          videos: videos, settings: wireSettings)
                 model.sent(photos)

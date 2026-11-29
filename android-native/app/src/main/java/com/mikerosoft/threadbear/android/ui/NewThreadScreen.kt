@@ -168,7 +168,8 @@ fun NewThreadScreen(close: () -> Unit) {
     }
 
     fun start() {
-        if (model.backend.value == null) return
+        val pairingEpoch = model.currentPairingEpoch
+        if (model.liveBackend(pairingEpoch) == null) return
         if (starting != null) return
         dictation.stop()
         val message = box.message
@@ -176,7 +177,7 @@ fun NewThreadScreen(close: () -> Unit) {
         val photos = box.photos.toList()
         starting = scope.launch {
             try {
-                val uploaded = model.upload(photos)
+                val uploaded = model.upload(photos, pairingEpoch)
                 if (canChooseRunner && runnerId == null) runnerId = NewThreadChoices.runner(runners, Instant.now())?.runnerId
                 val draft = NewThreadDraft(
                     text = typed,
@@ -188,7 +189,7 @@ fun NewThreadScreen(close: () -> Unit) {
                     accountId = if (canChoosePoolAndLogin) accountId else null,
                     provider = if (canChoosePoolAndLogin) provider else null,
                 )
-                val live = model.backend.value ?: throw com.mikerosoft.threadbear.kit.TransportError.Server("Not connected.")
+                val live = model.liveBackend(pairingEpoch) ?: throw com.mikerosoft.threadbear.kit.TransportError.Server("Not connected.")
                 val commandId = live.create(message, draft.runnerId, null, uploaded.images, draft.settings, uploaded.videos)
                 // Keep local video files until ShellModel drops the draft (succeeded or dismissed) so failed starts can retry.
                 sent(photos, deleteLocal = false)

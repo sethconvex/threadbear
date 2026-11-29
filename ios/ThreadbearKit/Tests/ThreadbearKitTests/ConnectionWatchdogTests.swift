@@ -204,6 +204,39 @@ import Testing
         #expect(w2.tick(runners: veryAged, connected: true, at: t0.addingTimeInterval(15)) == .probe)
     }
 
+    @Test func liveDeliveryDuringProbeSupersedesStaleOrFailedProbe() {
+        var w = ConnectionWatchdog(isForeground: true)
+        w.connectionStarted(at: t0)
+        w.runnersDelivered([], at: t0)
+
+        // At t=300, probe starts reading [] from Convex; before it returns, a live
+        // delivery arrives with a newly registered runner [m5].
+        #expect(w.tick(runners: [], connected: true, at: t0.addingTimeInterval(300)) == .probe)
+        let appeared = [runner("m5", seenAt: t0.addingTimeInterval(301))]
+        w.runnersDelivered(appeared, at: t0.addingTimeInterval(301))
+
+        // Slower probe finishes with the older empty list: must NOT reconnect, must
+        // NOT wipe sawOnlineOnConnection, and must NOT set a 5-min cooldown.
+        #expect(w.probeFinished(.answered([]), currentRunners: appeared, at: t0.addingTimeInterval(302)) == .none)
+
+        // If live delivery freezes after t=301, next stall is caught at 301 + 150 = 451 (not 302 + 300).
+        #expect(w.tick(runners: appeared, connected: true, at: t0.addingTimeInterval(450)) == .none)
+        #expect(w.tick(runners: appeared, connected: true, at: t0.addingTimeInterval(451)) == .probe)
+
+        // Likewise, if a live heartbeat arrives while a probe is in flight and the HTTP probe fails/times out,
+        // the healthy WebSocket is NOT torn down.
+        let fresh = [runner("m5", seenAt: t0.addingTimeInterval(452))]
+        w.runnersDelivered(fresh, at: t0.addingTimeInterval(452))
+        #expect(w.probeFinished(.failed, currentRunners: fresh, at: t0.addingTimeInterval(461)) == .none)
+
+        // Unauthorized still stops the watchdog even if a live delivery arrived during the probe.
+        #expect(w.tick(runners: fresh, connected: true, at: t0.addingTimeInterval(602)) == .probe)
+        let fresh2 = [runner("m5", seenAt: t0.addingTimeInterval(603))]
+        w.runnersDelivered(fresh2, at: t0.addingTimeInterval(603))
+        #expect(w.probeFinished(.unauthorized, currentRunners: fresh2, at: t0.addingTimeInterval(604)) == .none)
+        #expect(w.stoppedForAuth)
+    }
+
     @Test func liveDeliveryDuringProbeDoesNotReinstateFiveMinuteCooldown() {
         var w = ConnectionWatchdog(isForeground: true)
         w.connectionStarted(at: t0)

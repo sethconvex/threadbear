@@ -220,11 +220,18 @@ public struct ConnectionWatchdog: Sendable {
         let sawLiveDelivery = deliveryDuringProbe
         isProbing = false
         deliveryDuringProbe = false
-        // Only start the 5-minute probe cooldown if no live heartbeat arrived while
-        // the probe was in flight; otherwise a fresh live delivery stays on the 150 s cadence.
-        if !sawLiveDelivery {
-            lastProbeAt = now
+        if case .unauthorized = result {
+            authRejected()
+            return .none
         }
+        // A live delivery arrived while the probe was in flight, proving the
+        // WebSocket is alive: ignore the slower or failed probe result so we
+        // don't tear down a healthy socket, overwrite sawOnlineOnConnection,
+        // or reinstate the 5-minute probe cooldown.
+        if sawLiveDelivery {
+            return .none
+        }
+        lastProbeAt = now
         switch result {
         case .unauthorized:
             authRejected()
