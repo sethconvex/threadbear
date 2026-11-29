@@ -755,15 +755,16 @@ ones (Acting on it, below).
 `Settings.quietInbox` is on), the
 runner makes a guess for its done card (`seq`, the turn's `needs` event,
 as loose ends use): `skip` (it could have gone straight to Archived) or
-not. A turn with `next` follow-ups, or with any loose end (a booked
-check-in counts), is never a skip, by rule, and no model is asked. A
-helper nobody's touched gets only that rule's guess, when it stays in
-the inbox; one that finishes clean archives itself and has none, and nor
-does another lab's review. Otherwise `models.generate` is asked (`strong`) Opus
-(or Codex when the pool's Claude logins are out of room) with `GUESS_SYSTEM`
-and the thread's title, who started it, Mike's latest message, any newer
-message that isn't his, and the reply (each clipped, as data between tagged
-lines). A model that can't run (no pool, a private folder, no room) or
+not. A turn with any loose end (uncommitted code, unmerged PRs, a booked
+check-in) is never a skip, by rule, and no model is asked. A helper nobody's
+touched that has no follow-ups archives itself (`settleQuietly`) and is not
+guessed, and nor is another lab's review. Otherwise `models.generate` is asked
+(`strong`) Opus (or Codex when the pool's Claude logins are out of room) with
+`GUESS_SYSTEM` (prompt 4: protects scheduled briefings/scorecards and short
+factual question answers, and judges suggested follow-ups in context rather
+than auto-showing them) and the thread's title, who started it, Mike's latest
+message, any newer message that isn't his, the reply, and any suggested `next`
+follow-ups (each clipped, as data between tagged lines). A model that can't run (no pool, a private folder, no room) or
 gives no clear answer has no guess. The guesses are kept on the thread's
 record as `inboxGuess: { seq, guesses: [{ by, skip, why }] }` (`by` is the
 model's id, or `"rule"`), which no summary carries.

@@ -52,8 +52,11 @@ export type InboxGuess = { seq: number; guesses: Guess[] };
 // this one caught 69 and hid 1 of his 8 "Glad I saw this" (a short "yes,
 // we're done" to his "anything else?"). It was written from those picks,
 // so the week after is the real test. 3 (25 Nov 2026): a reminder he set
-// himself is a show (the X bookmark note Opus hid, below).
-export const GUESS_PROMPT = 3;
+// himself is a show (the X bookmark note Opus hid, below). 4 (30 Nov 2026):
+// protect scheduled briefings/scorecards and short factual question answers,
+// and let the model judge suggested follow-ups instead of auto-showing them
+// (10 of 10 rule-forced follow-up shows in the 7-day check-in were skips).
+export const GUESS_PROMPT = 4;
 export const GUESS_SYSTEM = `You help the user of Threadbear, an app that runs AI coding agents in threads, keep their inbox short. A thread's agent has just finished a turn and says it needs nothing more from the user. Decide whether the user needs to read its reply, or whether the thread could have gone straight to the archive unread.
 
 The user runs many threads at once and archives most finished ones after a glance: about nine in ten, they later say they didn't need to see. Each one they open costs them a few seconds of reloading what it was about. So "skip" is the usual answer. Answer "show" only when the reply holds something they'd be sorry to have missed.
@@ -61,15 +64,17 @@ The user runs many threads at once and archives most finished ones after a glanc
 Answer "show" when:
 - The agent did NOT do what the user told it, changed the plan, or reversed something it told them before ("I didn't copy them in after all", "the earlier number was wrong").
 - The agent admits a mistake of its own that the user would want to know about.
-- The user asked a real question and the reply is a considered answer they're waiting on: an analysis, a recommendation, a comparison with numbers, an explanation of a trade-off. Not a reply that only says "yes, done" or "no, fixed it".
+- The user asked a question to find something out (even a short lookup, device or status check, or yes/no answer they're waiting on), or asked for an analysis, recommendation, comparison or explanation. Not a reply that only confirms an instruction ("yes, done", "no, fixed it").
+- A scheduled briefing, digest, review or scorecard whose whole point is showing the user numbers, metrics or an update to read (such as a weekly scorecard, daily brief or periodic summary), even when nothing is broken and no action is required.
 - Something is broken now and needs the user, or something they'll notice later went wrong (a post that failed, data lost, money spent, a release that didn't go out).
-- The reply asks or invites them to decide or do something soon.
+- The reply or its suggested follow-ups ask or invite them to decide or act on something meaningful soon.
 - The user started the thread as a reminder to themselves to look into something (a bookmarked post, a saved link): the reply is what they meant to come back to.
 
 Answer "skip" for:
 - Receipts: the user told the agent to do something and the reply says it's done, landed, merged, fixed or sent.
-- Reports from a schedule or another thread's agent when the job went normally, even if it fixed things, found small issues or ran into failures it dealt with itself.
+- Reports from a maintenance or housekeeping schedule (CI watch, sync, cleanup, parity checks, triage) or another thread's agent when the job went normally, even if it fixed things, found small issues or ran into failures it dealt with itself.
 - Small extras the agent did on its own (a memory note, a doc tweak, closing tabs, deleting a stale draft or schedule, telling another thread).
+- Optional "nice to have" follow-up checkboxes tacked onto a routine receipt when the main job is done and nothing really needs the user.
 - Minor caveats and leftovers that need nothing from the user: a limitation for later, a check that couldn't run, a CI failure on someone else's commit, an unreviewed edge case, a known rare bug.
 - Confirmations of the user's own last message or pick.
 
@@ -103,8 +108,8 @@ const isReminder = (rec: { startedBy?: { kind: string; label: string } }): boole
 const clip = (text: string, most: number): string => (text.length <= most ? text : `${text.slice(0, Math.floor(most * 0.6))}\n[... ${text.length - most} characters left out ...]\n${text.slice(-Math.floor(most * 0.4))}`);
 
 // What a model is shown: who started the thread, what was last said to
-// it, and the reply it finished with.
-export function guessPrompt(runner: Runner, st: ThreadState, reply: string, tag = crypto.randomBytes(9).toString('hex')): string {
+// it, the reply it finished with, and any suggested follow-ups on its done card.
+export function guessPrompt(runner: Runner, st: ThreadState, reply: string, next: readonly string[] = [], tag = crypto.randomBytes(9).toString('hex')): string {
   const { rec } = st;
   const { mike, other } = latestMessages(runner, st);
   const started = rec.startedBy ? `${rec.startedBy.kind}${rec.startedBy.label ? ` (${rec.startedBy.label})` : ''}` : 'the user';
@@ -115,6 +120,7 @@ export function guessPrompt(runner: Runner, st: ThreadState, reply: string, tag 
     mike ? piece("The user's latest message to it (an answer picked from the agent's choices shows as the question, then the pick):", clip(mike, ASKED_CHARS)) : 'The user has written nothing in it.',
     other ? piece(`A newer message, not from the user (from ${other.from}):`, clip(other.text, ASKED_CHARS)) : '',
     piece("The agent's reply:", clip(reply, REPLY_CHARS)),
+    next.length ? piece('Suggested follow-ups the agent offered on the done card:', clip(next.map((n) => `- ${n}`).join('\n'), ASKED_CHARS)) : '',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -156,33 +162,31 @@ function byLine(note: string): PutAwayBy | undefined {
 
 export const inboxGuessPart = {
   // After a turn that finished for good with nothing for Mike (beside
-  // settleQuietly). `reply`: what the agent said; `next`: whether it
-  // suggested follow-ups. Never throws, and changes nothing he can see.
-  async guessInbox(this: Runner, st: ThreadState, reply: string, next: boolean): Promise<void> {
+  // settleQuietly). `reply`: what the agent said; `next`: suggested follow-ups
+  // on the done card. Never throws.
+  async guessInbox(this: Runner, st: ThreadState, reply: string, next: readonly string[] = []): Promise<void> {
     const { rec, rt } = st;
     try {
       if (!quietInboxOn(this.cfg.home)) return;
       // Another lab's review of a change archives itself: nothing to learn.
       if (rec.reviewOf || rec.coordinatorHelperFor || this.coordinators?.forThread(rec.id)) return;
-      // So does a helper nobody's touched, when it finishes clean
-      // (quiet-inbox.ts). One that stays, for its follow-ups or something
-      // left open, is in his inbox like any other: the rule below says so.
+      // A helper nobody's touched with no follow-ups archives itself
+      // (quiet-inbox.ts). One that stays in the inbox for its follow-ups is
+      // judged by the model alongside Mike's own threads.
       const helper = this.helperNobodyTouched(st);
       const seq = this.looseEndsCard(st);
       if (seq === undefined) return;
+      const ends: LooseEnd[] = await (rt.looseEndsGather ?? this.gatherLooseEnds(st));
+      // Git took a moment: a new turn or him putting it away since means
+      // there's no done card to guess about, so no model is asked.
+      if (rt.deleted || this.stopping || this.looseEndsCard(st) !== seq) return;
       let guesses: Guess[];
-      // What Mike said always comes back (18 Nov): follow-ups to pick
-      // from, and anything left open. No model gets a say in those.
-      if (next) guesses = [{ by: 'rule', skip: false, why: 'It suggested follow-ups.' }];
-      else {
-        const ends: LooseEnd[] = await (rt.looseEndsGather ?? this.gatherLooseEnds(st));
-        // Git took a moment: a new turn or him putting it away since means
-        // there's no done card to guess about, so no model is asked.
-        if (rt.deleted || this.stopping || this.looseEndsCard(st) !== seq) return;
-        if (ends.length) guesses = [{ by: 'rule', skip: false, why: 'Something is still open or booked.' }];
-        else if (helper) return;
-        else guesses = await this.askInboxGuess(st, reply);
-      }
+      // Anything still open or booked always stays in the inbox by rule.
+      // Suggested follow-ups are passed to the model instead (30 Nov 2026:
+      // 10 of 10 rule-forced follow-up shows were skips).
+      if (ends.length) guesses = [{ by: 'rule', skip: false, why: 'Something is still open or booked.' }];
+      else if (helper && !next.length) return;
+      else guesses = await this.askInboxGuess(st, reply, next);
       // A new turn, or him putting it away, while the model thought: skip it.
       if (!guesses.length || rt.deleted || this.looseEndsCard(st) !== seq) return;
       rec.inboxGuess = { seq, guesses };
@@ -227,7 +231,7 @@ export const inboxGuessPart = {
           else if (e.type === 'turn.started' && e.turnId === done.turnId) reply = '';
         }
       }
-      void this.guessInbox(st, reply || rec.finished.reply || '', Boolean(done.next?.length));
+      void this.guessInbox(st, reply || rec.finished.reply || '', done.next ?? []);
     } catch (e) {
       this.log.warn('inbox guess catch-up failed', { threadId: rec.id, error: String(e) });
     }
@@ -236,10 +240,10 @@ export const inboxGuessPart = {
   // Asks the strong model (Opus, or Codex when Claude logins are out of room)
   // whether the user needed to read the reply. One that can't answer (no pool,
   // a private folder, no room) just has no guess.
-  async askInboxGuess(this: Runner, st: ThreadState, reply: string): Promise<Guess[]> {
+  async askInboxGuess(this: Runner, st: ThreadState, reply: string, next: readonly string[] = []): Promise<Guess[]> {
     const models = this.models;
     if (!models) return [];
-    const prompt = guessPrompt(this, st, reply);
+    const prompt = guessPrompt(this, st, reply, next);
     const res = await models.generate({ feature: INBOX_GUESS, cwd: st.rec.cwd, system: GUESS_SYSTEM, prompt, maxTokens: 200, strong: true });
     if (!res.ok) {
       this.log.info('inbox guess could not run', { threadId: st.rec.id, strong: true, reason: res.reason });

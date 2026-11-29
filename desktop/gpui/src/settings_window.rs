@@ -851,7 +851,7 @@ impl SettingsWindow {
             sections.push(section(
                 "settings-quiet-inbox",
                 "Quiet inbox",
-                "Threads another thread started already archive themselves when they finish clean. With this on, when one of your own threads finishes with nothing for you, Opus (or Codex when Claude logins are out of room) judges whether you needed to read the reply, and archives routine ones with a note saying why. Threads with follow-ups, anything left open, a star, a pending design review, ones you had open, ones you brought back, or X bookmark reminders stay in your inbox. Right-click an archived thread and pick Should Have Shown Me to bring it back.",
+                "Threads another thread started already archive themselves when they finish clean. With this on, when one of your own threads finishes with nothing for you, Opus (or Codex when Claude logins are out of room) judges whether you needed to read the reply, and archives routine ones with a note saying why. Threads with anything left open, a star, a pending design review, ones you had open, ones you brought back, or X bookmark reminders stay in your inbox. Right-click an archived thread and pick Should Have Shown Me to bring it back.",
                 "explain why Quiet inbox hid a thread, or turn it on or off for you.",
                 vec![row("Archive finished threads you didn't need to see", switch, cx)],
                 cx,

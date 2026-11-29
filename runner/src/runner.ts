@@ -575,7 +575,7 @@ export type Runtime = {
   // that result. Mid-turn the CLI usually folds the result into the turn
   // it's in and opens none, so once the wake grace passes with no turn
   // (or the CLI exits) it finishes after all (settlePendingFinish).
-  finishPending?: { seq: number; turnId: string; lastText?: string; next: boolean; owed?: { turnId: string; seq?: number; reply?: string } };
+  finishPending?: { seq: number; turnId: string; lastText?: string; next: string[]; owed?: { turnId: string; seq?: number; reply?: string } };
   // The helper's last result, held while a queued update, background job
   // or network retry could start another turn (settleHelperPending). Keep
   // its CLI for the same interval rather than evicting it for room.
@@ -3944,7 +3944,7 @@ export class Runner {
       delete rec.labReviewOwed;
       this.markDirty(st);
     }
-    if (done && !finished && !turn.local) rt.finishPending = { seq: ev.seq, turnId: turn.turnId, ...(turn.lastText !== undefined ? { lastText: turn.lastText } : {}), next: Boolean(said?.next?.length), ...(owed ? { owed } : {}) };
+    if (done && !finished && !turn.local) rt.finishPending = { seq: ev.seq, turnId: turn.turnId, ...(turn.lastText !== undefined ? { lastText: turn.lastText } : {}), next: said?.next ?? [], ...(owed ? { owed } : {}) };
     let review = finished && !rt.turn ? this.startLabReview(st, turn.turnId, turn.lastText) : undefined;
     if (!review && owed && finished && !rt.turn && !rec.labReviewOwed) review = this.startLabReview(st, owed.turnId, owed.reply, owed.seq);
     if (review) this.waitOnReview(st, review);
@@ -3986,7 +3986,7 @@ export class Runner {
       void settling;
       // And a guess at whether Mike needed to see it, only written down
       // (runner/inbox-guess.ts, Settings.quietInbox).
-      void this.guessInbox(st, turn.lastText ?? '', Boolean(said?.next?.length));
+      void this.guessInbox(st, turn.lastText ?? '', said?.next ?? []);
     }
     if (archive && !rt.turn && !rec.archivedAt && !this.stopping) {
       this.emit(st, { type: 'system.note', text: 'Archived, as the agent was asked to once it had finished.' });
@@ -4115,7 +4115,7 @@ export class Runner {
       this.markDirty(st);
       return;
     }
-    void this.settleQuietly(st, p.next);
+    void this.settleQuietly(st, Boolean(p.next.length));
     void this.guessInbox(st, p.lastText ?? '', p.next);
   }
 

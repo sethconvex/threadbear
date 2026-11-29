@@ -947,7 +947,7 @@ in `runner.json`, off by default).
 With Quiet inbox on, one of your own threads that finishes with nothing for
 you is archived too when a strong model (Opus, or Codex when your pool's
 Claude logins are out of room) judges you didn't need to read the reply, with
-a note in the thread giving its reason. Not one with follow-ups, anything left
+a note in the thread giving its reason. Not one with anything left
 open or a design review waiting for you, one you've starred, one you had open
 as it finished, one you've brought back out of the archive before, one you
 asked for as its own thread, or a reminder you set yourself (a thread an X

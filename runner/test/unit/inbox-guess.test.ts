@@ -120,13 +120,25 @@ test('off by default: no model is asked and nothing is archived or written', asy
   assert.deepEqual(h.lines(), []);
 });
 
-test('follow-ups are his to see, whatever a model would say: no model is asked', async () => {
-  const h = setup();
+test('suggested follow-ups are shown to the model rather than auto-forced to show', async () => {
+  const h = setup({ strong: '{"guess":"skip","why":"Just optional nice-to-haves after a routine receipt."}' });
   const id = mine(h);
   finish(h, id, { needs: 'nothing', next: ['Stop the Threadbear transcript jumping when a long reply arrives'] });
-  await until(() => h.lines().length === 1, 'the guess written down');
+  await until(() => Boolean(h.runner.get(id).quietlyArchived), 'the thread archived after the model judged the follow-ups');
+  assert.equal(h.asked.length, 1);
+  assert.match(h.asked[0].prompt, /Suggested follow-ups the agent offered on the done card:/);
+  assert.match(h.asked[0].prompt, /- Stop the Threadbear transcript jumping when a long reply arrives/);
+  assert.equal(h.lines()[0].prompt, 4);
+});
+
+test('a booked check-in or other loose end still forces show by rule with no model asked', async () => {
+  const h = setup();
+  const id = mine(h);
+  h.runner.schedulesFor = (t) => (t === id ? [{ id: 's1', title: 'Check deploy', text: '', whenText: '', paused: false, createdAt: '', updatedAt: '', runs: 0, threadId: t, nextRunAt: '2026-12-01T00:00:00Z' }] : []);
+  finish(h, id);
+  await until(() => h.lines().length === 1, 'the rule guess written down');
   await settle();
-  assert.deepEqual(h.lines()[0].guesses, [{ by: 'rule', skip: false, why: 'It suggested follow-ups.' }]);
+  assert.deepEqual(h.lines()[0].guesses, [{ by: 'rule', skip: false, why: 'Something is still open or booked.' }]);
   assert.equal(h.asked.length, 0);
   assert.equal(h.runner.get(id).archivedAt, undefined);
 });
@@ -149,15 +161,15 @@ test('a helper thread is not guessed: it archives itself already', async () => {
   assert.deepEqual(h.lines(), []);
 });
 
-test('a helper that stays in his inbox, for its follow-ups, is his to see by rule', async () => {
-  const h = setup();
+test('a helper that stays in his inbox for its follow-ups is judged by the model with those follow-ups', async () => {
+  const h = setup({ strong: '{"guess":"show","why":"The follow-up asks for a decision."}' });
   const parent = mine(h);
   const child = h.runner.create({ text: 'Fix the panel reload', accountId: 'claude-main', startedBy: { kind: 'thread', label: 'Agent', threadId: parent } }).thread.id;
   finish(h, child, { needs: 'nothing', next: ['Stop the Threadbear transcript jumping when a long reply arrives'] });
   await until(() => h.lines().length === 1, 'the guess written down');
   assert.equal(h.runner.get(child).archivedAt, undefined);
-  assert.deepEqual(h.lines()[0].guesses, [{ by: 'rule', skip: false, why: 'It suggested follow-ups.' }]);
-  assert.equal(h.asked.length, 0);
+  assert.equal(h.asked.length, 1);
+  assert.match(h.asked[0].prompt, /Stop the Threadbear transcript jumping when a long reply arrives/);
 });
 
 test("another lab's review of a change is not guessed", async () => {
@@ -227,18 +239,18 @@ test('a thread that finished on a runner handing over gets its guess from the ne
   assert.equal(h.lines().filter((l) => l.kind === 'guess').length, 1);
 });
 
-test('its follow-ups come across too: by rule, with no model asked', async () => {
+test('its follow-ups come across too on handover and are passed to the model', async () => {
   const h = setup({ quiet: false });
   const id = mine(h);
   finish(h, id, { needs: 'nothing', next: ['Stop the Threadbear transcript jumping when a long reply arrives'] });
   await settle();
   await h.runner.letGo(h.runner.threads.get(id)!);
   fs.writeFileSync(path.join(h.home, 'runner.json'), JSON.stringify({ quietInbox: true }));
-  const b = next(h.home, [id]);
+  const b = next(h.home, [id], '{"guess":"show","why":"Meaningful follow-up."}');
   b.runner.adopt(id);
   await until(() => h.lines().length === 1, 'the guess written down');
-  assert.deepEqual(h.lines()[0].guesses, [{ by: 'rule', skip: false, why: 'It suggested follow-ups.' }]);
-  assert.equal(b.asked.length, 0);
+  assert.equal(b.asked.length, 1);
+  assert.match(b.asked[0].prompt, /Stop the Threadbear transcript jumping when a long reply arrives/);
 });
 
 test("one that came across with its guess, or asking him something, isn't guessed again", async () => {
