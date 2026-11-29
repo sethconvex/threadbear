@@ -61,8 +61,8 @@ import com.mikerosoft.threadbear.android.LocalModel
 import com.mikerosoft.threadbear.android.LocalSnackbar
 import com.mikerosoft.threadbear.android.NewThreadDraft
 import com.mikerosoft.threadbear.android.PhotoDecoding
+import com.mikerosoft.threadbear.android.retryUpload
 import com.mikerosoft.threadbear.android.sent
-import com.mikerosoft.threadbear.android.startUpload
 import com.mikerosoft.threadbear.android.upload
 import com.mikerosoft.threadbear.kit.BackendApi
 import com.mikerosoft.threadbear.kit.NewThreadChoices
@@ -132,7 +132,7 @@ fun NewThreadScreen(close: () -> Unit) {
     LaunchedEffect(Unit) {
         if (retry != null) {
             box.restore(retry.text, retry.photos)
-            retry.photos.forEach(model::startUpload)
+            retry.photos.forEach(model::retryUpload)
         } else if (startText != null && box.text.text.isEmpty()) {
             box.restore(startText, emptyList())
         }
@@ -176,7 +176,7 @@ fun NewThreadScreen(close: () -> Unit) {
         val photos = box.photos.toList()
         starting = scope.launch {
             try {
-                val images = model.upload(photos)
+                val uploaded = model.upload(photos)
                 if (canChooseRunner && runnerId == null) runnerId = NewThreadChoices.runner(runners, Instant.now())?.runnerId
                 val draft = NewThreadDraft(
                     text = typed,
@@ -188,8 +188,9 @@ fun NewThreadScreen(close: () -> Unit) {
                     accountId = if (canChoosePoolAndLogin) accountId else null,
                     provider = if (canChoosePoolAndLogin) provider else null,
                 )
-                val commandId = backend.create(message, draft.runnerId, null, images, draft.settings)
-                sent(photos)
+                val commandId = backend.create(message, draft.runnerId, null, uploaded.images, draft.settings, uploaded.videos)
+                // Keep local video files until ShellModel drops the draft (succeeded or dismissed) so failed starts can retry.
+                sent(photos, deleteLocal = false)
                 model.shell.started(commandId, message, draft.runnerId, photos.size, draft)
                 close()
             } catch (e: CancellationException) {
@@ -239,7 +240,8 @@ fun NewThreadScreen(close: () -> Unit) {
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (photosOn) {
-                        PhotoMenu(box) { open -> LabelButton("Add a photo", ComposeLine.Photo, enabled = !busy && box.room > 0, onClick = open) }
+                        val videosOn = api >= BackendApi.VIDEOS
+                        PhotoMenu(box) { open -> LabelButton(if (videosOn) "Photo or video" else "Add a photo", ComposeLine.Photo, enabled = !busy && box.room > 0, onClick = open) }
                     }
                     Spacer(Modifier.weight(1f))
                     if (dictation.isHearing) ListeningBar(dictation, Modifier.width(200.dp))

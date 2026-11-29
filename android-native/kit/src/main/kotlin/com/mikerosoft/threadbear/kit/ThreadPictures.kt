@@ -21,14 +21,18 @@ data class ThreadPictures(val images: List<MessageImage> = emptyList()) {
     }
 
     /**
-     * The photos Mike sent with his message at `seq`, in their order, as the
-     * runner put them up (`src` picture:N, share-images.ts
+     * The photos and videos Mike sent with his message at `seq`, in their order,
+     * as the runner put them up (`src` picture:N and video:N, share-images.ts
      * pastedImagesInEvent). Empty when they stayed on the Mac.
      */
     fun pasted(seq: Int): List<MessageImage> =
-        images.mapNotNull { image -> if (image.seq != seq) null else pictureNumber(image.src)?.let { it to image } }
-            .sortedBy { it.first }
-            .map { it.second }
+        images.mapNotNull { image ->
+            if (image.seq != seq) return@mapNotNull null
+            pictureNumber(image.src)?.let { Triple(0, it, image) }
+                ?: videoNumber(image.src)?.let { Triple(1, it, image) }
+        }
+            .sortedWith(compareBy({ it.first }, { it.second }))
+            .map { it.third }
             // Each is a download and a bitmap: one message's are held to the
             // same count as its Markdown pictures (Daybreak finding 130).
             .take(MarkdownBlock.MAX_PICTURES)
@@ -80,6 +84,11 @@ data class ThreadPictures(val images: List<MessageImage> = emptyList()) {
         internal fun pictureNumber(src: String?): Int? {
             if (src == null || !src.startsWith("picture:")) return null
             return src.substring(8).toIntOrNull()?.takeIf { it > 0 }
+        }
+
+        internal fun videoNumber(src: String?): Int? {
+            if (src == null || !src.startsWith("video:")) return null
+            return src.substring(6).toIntOrNull()?.takeIf { it > 0 }
         }
 
         /**

@@ -229,15 +229,17 @@ class ThreadViewModel(private val model: AppModel, val threadId: String) : ViewM
         val words = text.trim()
         if (words.isEmpty() && photos.isEmpty()) return
         val key = nextKey++
-        // With photos, as the transcript will have it: "[1 picture]" for the ones no marker places.
+        // With photos/videos, as the transcript will have it: "[1 picture]" / "[1 video]" for unplaced ones.
+        val photoCount = photos.count { !it.isVideo }
+        val videoCount = photos.count { it.isVideo }
         val shown = if (photos.isEmpty()) words
-            else WaitingSends.mirrored(WaitingSend("", CommandState.PENDING, words, photos.size, 0.0))
+            else WaitingSends.mirrored(WaitingSend("", CommandState.PENDING, words, photoCount, 0.0, videoCount.takeIf { it > 0 }))
         locals.update { it + LocalSend(key, shown) }
         viewModelScope.launch {
             try {
                 // Up already, as Send waits for them; one that failed gets a fresh try.
-                val images = model.upload(photos)
-                val id = b.send(threadId, words, answers, images)
+                val uploaded = model.upload(photos)
+                val id = b.send(threadId, words, answers, uploaded.images, uploaded.videos)
                 sent(photos)
                 onSent()
                 locals.update { list -> list.map { if (it.key == key) it.copy(commandId = id) else it } }

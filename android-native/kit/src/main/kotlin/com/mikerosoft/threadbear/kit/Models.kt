@@ -610,7 +610,12 @@ object BackendApi {
     const val REVIEW_MARKS = 106
     /** From 107 the desktop-twin model picker (pools, usage, defaults, existing-thread settings). */
     const val MOBILE_PICKER = 107
+    /** From 114 a message or new thread can carry compressed or chunked videos (`videos`). */
+    const val VIDEOS = 114
 }
+
+/** One video queued with `phone:send` or `phone:create` (backend API 114). */
+data class PhoneVideoUpload(val chunks: List<String>, val name: String? = null)
 
 enum class CommandState { PENDING, TAKEN, DONE, FAILED }
 
@@ -733,6 +738,7 @@ data class WaitingSend(
     val text: String,
     val photos: Int = 0,
     val createdAt: Double,
+    val videos: Int? = null,
 ) {
     val id get() = commandId
     val canCancel get() = state == CommandState.PENDING
@@ -744,6 +750,7 @@ data class WaitingSend(
             text = o.needStr("text"),
             photos = o.num("photos")?.wholeCount() ?: 0,
             createdAt = o.needNum("createdAt"),
+            videos = o.num("videos")?.wholeCount()?.takeIf { it > 0 },
         )
     }
 }

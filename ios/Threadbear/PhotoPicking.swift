@@ -417,7 +417,9 @@ private struct CameraPicker: UIViewControllerRepresentable {
         case .video:
             picker.mediaTypes = [UTType.movie.identifier]
             picker.cameraCaptureMode = .video
-            picker.videoQuality = .typeMedium
+            // Capture full resolution so VideoExporter downscales cleanly to 720p/540p
+            // (.typeMedium captures 480x360, which leaves short recordings soft).
+            picker.videoQuality = .typeHigh
         }
         picker.delegate = context.coordinator
         return picker

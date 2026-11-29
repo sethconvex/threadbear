@@ -146,10 +146,26 @@ class PhoneBackend(private val transport: ConvexTransport, private val token: St
     suspend fun cancel(commandId: String): Boolean =
         (parseJson(transport.mutation("phone:cancel", args("commandId" to JsonPrimitive(commandId)))) as? JsonPrimitive)?.content == "true"
 
-    suspend fun send(threadId: String, text: String, answers: List<AskAnswer> = emptyList(), images: List<String> = emptyList()): String {
+    private fun videoArgs(videos: List<PhoneVideoUpload>): JsonArray = JsonArray(
+        videos.map { video ->
+            buildJsonObject {
+                put("chunks", JsonArray(video.chunks.map(::JsonPrimitive)))
+                video.name?.let { put("name", it) }
+            }
+        },
+    )
+
+    suspend fun send(
+        threadId: String,
+        text: String,
+        answers: List<AskAnswer> = emptyList(),
+        images: List<String> = emptyList(),
+        videos: List<PhoneVideoUpload> = emptyList(),
+    ): String {
         val a = mutableListOf<Pair<String, JsonElement>>("threadId" to JsonPrimitive(threadId), "text" to JsonPrimitive(text))
         // Only when there are some: an older backend refuses the fields.
         if (images.isNotEmpty()) a += "images" to JsonArray(images.map(::JsonPrimitive))
+        if (videos.isNotEmpty()) a += "videos" to videoArgs(videos)
         if (answers.isNotEmpty()) a += "answers" to JsonArray(answers.map {
             buildJsonObject { put("action", it.action); put("answer", it.answer) }
         })
@@ -270,8 +286,15 @@ class PhoneBackend(private val transport: ConvexTransport, private val token: St
     /** Every runner's logins with the models they offer (backend API 20), for the new thread pickers. */
     fun accounts(): Flow<List<PhoneAccount>> = live("phone:accounts", args()) { it.lossyList(PhoneAccount::read) }
 
-    /** `settings` (backend API 20 for effort, API 107 for pool/login/provider): the model/effort/pool it starts on; `images` (API 18) its photos. */
-    suspend fun create(text: String, runnerId: String?, cwd: String?, images: List<String>, settings: NewThreadSettings): String {
+    /** `settings` (backend API 20 for effort, API 107 for pool/login/provider): the model/effort/pool it starts on; `images` (API 18) its photos; `videos` (API 114) its videos. */
+    suspend fun create(
+        text: String,
+        runnerId: String?,
+        cwd: String?,
+        images: List<String>,
+        settings: NewThreadSettings,
+        videos: List<PhoneVideoUpload> = emptyList(),
+    ): String {
         val a = mutableListOf<Pair<String, JsonElement>>("text" to JsonPrimitive(text))
         settings.model?.let { a += "model" to JsonPrimitive(it) }
         settings.effort?.let { a += "effort" to JsonPrimitive(it) }
@@ -280,20 +303,26 @@ class PhoneBackend(private val transport: ConvexTransport, private val token: St
             a += "poolId" to JsonPrimitive(it)
             settings.provider?.let { p -> a += "provider" to JsonPrimitive(p) }
         }
-        // Only when there are some: a backend before API 18 refuses the field.
+        // Only when there are some: a backend before API 18/114 refuses the field.
         if (images.isNotEmpty()) a += "images" to JsonArray(images.map(::JsonPrimitive))
+        if (videos.isNotEmpty()) a += "videos" to videoArgs(videos)
         runnerId?.let { a += "runnerId" to JsonPrimitive(it) }
         cwd?.let { a += "cwd" to JsonPrimitive(it) }
         return command("phone:create", args(*a.toTypedArray()))
     }
 
     /** A photo's bytes into file storage (backend API 18): its storage id, for send or create. */
-    suspend fun uploadPhoto(jpeg: ByteArray, post: PhotoPost = HttpPhotoPost, progress: (Float) -> Unit = {}): String {
+    suspend fun uploadPhoto(jpeg: ByteArray, post: PhotoPost = HttpPhotoPost, progress: (Float) -> Unit = {}): String =
+        uploadBytes(jpeg, "image/jpeg", MediaPost { url, bytes, _, p -> post.post(url, bytes, p) }, progress)
+
+    /** A photo, video, or video chunk into file storage with the given Content-Type (backend API 114). */
+    suspend fun uploadBytes(bytes: ByteArray, contentType: String, post: MediaPost = HttpPhotoPost, progress: (Float) -> Unit = {}): String {
+        val label = if (contentType.startsWith("image/")) "photo" else "video"
         val url = (parseJson(transport.mutation("phone:imageUploadUrl", args())) as? JsonPrimitive)?.takeIf { it.isString }?.content
-            ?: throw TransportError.Server("Couldn't upload the photo.")
-        val body = post.post(url, jpeg, progress)
+            ?: throw TransportError.Server("Couldn't upload the $label.")
+        val body = post.post(url, bytes, contentType, progress)
         val answer = runCatching { parseJson(body) as? JsonObject }.getOrNull()
-        return answer?.str("storageId") ?: throw TransportError.Server("Couldn't upload the photo.")
+        return answer?.str("storageId") ?: throw TransportError.Server("Couldn't upload the $label.")
     }
 
     /** Takes back a photo that was uploaded and then never sent (backend API 25). */

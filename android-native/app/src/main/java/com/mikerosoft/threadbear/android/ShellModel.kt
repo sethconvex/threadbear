@@ -263,17 +263,18 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
         watchStarting(commandId)
     }
 
-    /** Gone from the list: a failed one dismissed, or tapped to try again. */
-    fun dropStarting(id: String) {
+    /** Gone from the list: a failed one dismissed, finished, or tapped to try again. */
+    fun dropStarting(id: String, keepFiles: Boolean = false) {
         startingJobs.remove(id)?.cancel()
-        drafts.remove(id)
+        val removed = drafts.remove(id)
+        if (!keepFiles) removed?.photos?.forEach { it.deleteLocalFile() }
         starting.update { list -> list.filter { it.id != id } }
     }
 
     /** A failed one back in New thread as it was. */
     fun retryStarting(row: StartingThread) {
         val draft = drafts[row.id] ?: NewThreadDraft(row.message, emptyList(), row.runnerId)
-        dropStarting(row.id)
+        dropStarting(row.id, keepFiles = true)
         retryDraft.value = draft
     }
 

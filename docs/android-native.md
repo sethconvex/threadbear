@@ -60,7 +60,7 @@ what the iPhone has.
 | SlashCommands.swift (the palette's logic) | `SlashCommands.kt` | 4 |
 | AgentHeader.swift, CardMentions.swift, ReviewAnswer.swift | same names, `.kt` | 4 |
 | PageSwipes.swift, Plans.swift | `PageSwipes.kt`, `Plans.kt` | 4 |
-| PhotoUpload | | 4 |
+| PhotoUpload, VideoPrep, VideoUpload | `PhotoUpload.kt`, `VideoPrep.kt` | 4, API 114 |
 | Pocket.swift, PocketIcon.swift | `Pocket.kt` | 5 |
 | InboxMoves.swift, Tucks.swift | `InboxMoves.kt`, `Tucks.kt` | 5 |
 | ThreadSearch (Inbox.swift) | `Search.kt` | 5 |

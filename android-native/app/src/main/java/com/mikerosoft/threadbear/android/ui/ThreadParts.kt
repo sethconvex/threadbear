@@ -290,15 +290,48 @@ private fun ReviewLines(review: ReviewAnswer) {
     }
 }
 
+private val VIDEO_FILE_PATTERN = Regex("""`((?:~|/)[^`\n]+\.(?:mp4|mov|m4v))`""", RegexOption.IGNORE_CASE)
+
+private data class InlineWordChip(
+    val start: Int,
+    val end: Int,
+    val title: String,
+    val icon: androidx.compose.ui.graphics.vector.ImageVector,
+    val threadTarget: String? = null,
+)
+
+private fun findWordChips(words: String): List<InlineWordChip> {
+    val mentions = CardMentions.find(words).map { m ->
+        InlineWordChip(
+            start = m.start,
+            end = m.end,
+            title = m.title,
+            icon = if (m.isThread) Line.Message else Line.FileText,
+            threadTarget = if (m.isThread) m.url.removePrefix("thread:") else null,
+        )
+    }
+    val all = mentions.toMutableList()
+    for (match in VIDEO_FILE_PATTERN.findAll(words)) {
+        val start = match.range.first
+        val end = match.range.last + 1
+        if (mentions.any { it.start < end && start < it.end }) continue
+        val path = match.groupValues[1]
+        val name = path.substringAfterLast('/')
+        if (name.isNotEmpty()) all += InlineWordChip(start, end, name, Line.Film)
+    }
+    return all.sortedBy { it.start }
+}
+
 /**
- * A message's words with its [Picture N] markers and Notion cards drawn as
- * chips, as the Mac draws them; a thread's chip opens it.
+ * A message's words with its [Picture N], [Video N], Notion cards and
+ * backticked local video file paths drawn as chips, as the Mac and iPhone draw
+ * them; a thread's chip opens it.
  */
 @Composable
 private fun ChipText(text: String) {
     val pieces = remember(text) { InlinePictures.pieces(text) }
-    val mentions = remember(text) { CardMentions.find(text) }
-    val hasChip = pieces.any { it is InlinePictures.Piece.Picture } || mentions.isNotEmpty()
+    val allWordChips = remember(text) { findWordChips(text) }
+    val hasChip = pieces.any { it is InlinePictures.Piece.Picture || it is InlinePictures.Piece.Video } || allWordChips.isNotEmpty()
     val style = MaterialTheme.typography.bodyLarge
     if (!hasChip) {
         Text(text, style = style)
@@ -310,17 +343,16 @@ private fun ChipText(text: String) {
         for (piece in pieces) when (piece) {
             is InlinePictures.Piece.Words -> {
                 var last = 0
-                for (mention in CardMentions.find(piece.text)) {
-                    append(piece.text.substring(last, mention.start))
+                for (item in findWordChips(piece.text)) {
+                    append(piece.text.substring(last, item.start))
                     val id = "c${chips.size}"
-                    val words = mention.title.take(28)
+                    val words = item.title.take(28)
                     chips[id] = InlineTextContent(Placeholder((words.length * 0.55 + 2.4).em, 1.45.em, PlaceholderVerticalAlign.TextCenter)) {
-                        val target = mention.url.removePrefix("thread:")
-                        Chip(mention.title, if (mention.isThread) Line.Message else Line.FileText,
-                            if (mention.isThread) ({ push(target) }) else null)
+                        val target = item.threadTarget
+                        Chip(item.title, item.icon, if (target != null) ({ push(target) }) else null)
                     }
-                    appendInlineContent(id, mention.title)
-                    last = mention.end
+                    appendInlineContent(id, item.title)
+                    last = item.end
                 }
                 append(piece.text.substring(last))
             }
@@ -331,6 +363,14 @@ private fun ChipText(text: String) {
                     Chip(words, Line.Photo, null)
                 }
                 appendInlineContent(id, InlinePictures.marker(piece.number))
+            }
+            is InlinePictures.Piece.Video -> {
+                val id = "c${chips.size}"
+                val words = "Video ${piece.number}"
+                chips[id] = InlineTextContent(Placeholder((words.length * 0.55 + 2.4).em, 1.45.em, PlaceholderVerticalAlign.TextCenter)) {
+                    Chip(words, Line.Film, null)
+                }
+                appendInlineContent(id, InlinePictures.videoMarker(piece.number))
             }
         }
     }
