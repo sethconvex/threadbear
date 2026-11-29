@@ -544,6 +544,10 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         watch { [unowned self] in lock.withLock { runnerList } }
     }
 
+    public func runnersSnapshot() async throws -> [PhoneRunner] {
+        lock.withLock { runnerList }
+    }
+
     public func pocket() -> AsyncThrowingStream<[PocketCard], Error> {
         watch { [unowned self] in lock.withLock { pocketCards } }
     }

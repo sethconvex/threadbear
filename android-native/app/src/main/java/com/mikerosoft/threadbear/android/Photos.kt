@@ -177,11 +177,20 @@ val AppModel.canSendVideos: Boolean get() = apiVersion >= BackendApi.VIDEOS
  * Done as soon as it's picked, so that Send usually has nothing to wait for.
  */
 fun AppModel.startUpload(photo: PickedPhoto) {
-    val b = backend.value ?: return
+    if (backend.value == null) return
     when (val payload = photo.payload) {
         is PickedPhoto.Payload.Photo -> {
             if (photo.upload != null) return
-            photo.attach(PhotoUpload(photoScope, { progress -> b.uploadPhoto(payload.jpeg, progress = progress) }, { runCatching { b.discardPhoto(it) } }))
+            photo.attach(
+                PhotoUpload(
+                    photoScope,
+                    { progress ->
+                        val live = backend.value ?: throw TransportError.Server("Not connected.")
+                        live.uploadPhoto(payload.jpeg, progress = progress)
+                    },
+                    { id -> runCatching { backend.value?.discardPhoto(id) } },
+                ),
+            )
         }
         is PickedPhoto.Payload.Video -> {
             if (photo.videoUpload != null) return
@@ -193,9 +202,10 @@ fun AppModel.startUpload(photo: PickedPhoto) {
                     chunkCount = ranges.size,
                     uploadChunk = { index, progress ->
                         val chunk = withContext(Dispatchers.IO) { VideoPrep.readChunk(payload.file, ranges[index]) }
-                        b.uploadBytes(chunk, contentType, progress = progress)
+                        val live = backend.value ?: throw TransportError.Server("Not connected.")
+                        live.uploadBytes(chunk, contentType, progress = progress)
                     },
-                    discard = { runCatching { b.discardPhoto(it) } },
+                    discard = { id -> runCatching { backend.value?.discardPhoto(id) } },
                 ),
             )
         }

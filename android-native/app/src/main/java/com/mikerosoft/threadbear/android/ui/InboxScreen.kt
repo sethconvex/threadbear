@@ -47,6 +47,9 @@ import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -55,6 +58,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -92,6 +96,7 @@ import com.mikerosoft.threadbear.kit.changedHeadings
 import com.mikerosoft.threadbear.kit.isInboxZero
 import java.time.Instant
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** Now, every few seconds: the rows' times and working clocks follow it. */
 @Composable
@@ -147,6 +152,9 @@ fun InboxScreen(
     var menu by remember { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var hibernating by remember { mutableStateOf<PhoneThread?>(null) }
+    var refreshing by remember { mutableStateOf(false) }
+    val refreshScope = rememberCoroutineScope()
+    val pullState = rememberPullToRefreshState()
 
     LaunchedEffect(inbox) { inbox?.let { shell.inboxArrived(it) } }
     LaunchedEffect(counts) { shell.countsArrived(counts?.hibernating) }
@@ -236,6 +244,29 @@ fun InboxScreen(
             return@Scaffold
         }
         val offline = RunnerOrder.offlineText(runners, now)
+        PullToRefreshBox(
+            isRefreshing = refreshing,
+            onRefresh = {
+                if (refreshing) return@PullToRefreshBox
+                refreshing = true
+                refreshScope.launch {
+                    try {
+                        model.reconnect()
+                    } finally {
+                        refreshing = false
+                    }
+                }
+            },
+            state = pullState,
+            modifier = Modifier.fillMaxSize(),
+            indicator = {
+                PullToRefreshDefaults.Indicator(
+                    state = pullState,
+                    isRefreshing = refreshing,
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = inner.calculateTopPadding()),
+                )
+            },
+        ) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = padding) {
             if (offline != null) item(key = "offline") { OfflineNote(offline) }
             items(starting, key = { "s:${it.id}" }) { row ->
@@ -293,6 +324,7 @@ fun InboxScreen(
                     else putAwayRows(list.filter { it.threadId !in back }, PhoneSection.ARCHIVED, rows)
                 }
             }
+        }
         }
     }
 

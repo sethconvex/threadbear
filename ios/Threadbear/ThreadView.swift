@@ -777,7 +777,7 @@ struct ThreadView: View {
     /// before it (the Mac's one message: each picked ask, then the rest),
     /// or the follow-ups ticked on the done card.
     private func send(_ text: String, photos: [PickedPhoto] = [], to thread: PhoneThread) async -> Bool {
-        guard let backend = model.backend else { return false }
+        guard model.backend != nil else { return false }
         let asks = thread.asks ?? []
         let answers = AskAnswer.answers(asks: asks, picks: picks).map(\.answer)
         let next = thread.next ?? []
@@ -792,6 +792,7 @@ struct ThreadView: View {
         guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !photos.isEmpty else { return false }
         do {
             let (images, videos) = try await model.upload(photos)
+            guard let backend = model.backend else { throw TransportError.server("Not connected.") }
             let id = try await backend.send(threadId: thread.threadId, text: message, answers: answers, images: images, videos: videos)
             model.sent(photos)
             sent = (id, nil)

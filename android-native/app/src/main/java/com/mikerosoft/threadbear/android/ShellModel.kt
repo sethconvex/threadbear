@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
@@ -184,16 +185,16 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
      * The Pocket's cards: from the file until the backend answers, so they
      * show with no signal, and saved each time they change.
      */
-    private val pocketCards: StateFlow<List<PocketCard>> = app.identity.flatMapLatest { me ->
-        val b = app.backend.value
-        when {
-            // Unpaired: nothing of the last server's stays on show.
-            b == null -> flowOf(emptyList<PocketCard>())
-            // Not known yet (offline at launch), or an older backend: the cards from the file.
-            me == null || (me.apiVersion ?: 0) < BackendApi.POCKET -> emptyFlow<List<PocketCard>>()
-            else -> b.pocket().retryWhen { cause, _ -> if (cause is TransportError.Unauthorized) false else { delay(2000); true } }.catch { }
-        }
-    }.onEach { cards ->
+    private val pocketCards: StateFlow<List<PocketCard>> = combine(app.backend, app.identity) { b, me -> b to me }
+        .flatMapLatest { (b, me) ->
+            when {
+                // Unpaired: nothing of the last server's stays on show.
+                b == null -> flowOf(emptyList<PocketCard>())
+                // Not known yet (offline at launch), or an older backend: the cards from the file.
+                me == null || (me.apiVersion ?: 0) < BackendApi.POCKET -> emptyFlow<List<PocketCard>>()
+                else -> b.pocket().retryWhen { cause, _ -> if (cause is TransportError.Unauthorized) false else { delay(2000); true } }.catch { }
+            }
+        }.onEach { cards ->
         pocketStore.save(cards)
         val ids = cards.map { it.id }.toSet()
         removing.update { it intersect ids }
@@ -282,20 +283,26 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
     private fun watchStarting(id: String) {
         startingJobs[id]?.cancel()
         startingJobs[id] = scope.launch {
-            while (true) {
-                val b = app.backend.value ?: return@launch
-                try {
-                    b.command(id).collect { status -> if (startingChanged(id, status)) throw Done() }
-                    // The subscription ended: the command's gone.
-                    startingChanged(id, null)
-                    return@launch
-                } catch (_: Done) {
-                    return@launch
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    delay(2000)
+            try {
+                app.backend.collectLatest { b ->
+                    if (b == null) return@collectLatest
+                    while (true) {
+                        try {
+                            b.command(id).collect { status -> if (startingChanged(id, status)) throw Done() }
+                            // The subscription ended: the command's gone.
+                            startingChanged(id, null)
+                            throw Done()
+                        } catch (e: Done) {
+                            throw e
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            delay(2000)
+                        }
+                    }
                 }
+            } catch (_: Done) {
+                Unit
             }
         }
     }

@@ -284,7 +284,7 @@ struct NewThreadView: View {
     }
 
     private func start() {
-        guard let backend = model.backend else { return }
+        guard model.backend != nil else { return }
         dictation.stop()
         let message = words.message
         let typed = text
@@ -312,6 +312,7 @@ struct NewThreadView: View {
                     modelId: wireSettings.model,
                     effort: wireSettings.effort
                 )
+                guard let backend = model.backend else { throw TransportError.server("Not connected.") }
                 let commandId = try await backend.create(text: message, runnerId: draft.runnerId, cwd: nil, images: images,
                                                          videos: videos, settings: wireSettings)
                 model.sent(photos)

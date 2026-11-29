@@ -381,14 +381,19 @@ final class AppModel {
     /// One started on a connection that's since been replaced (comingBack)
     /// goes again, as its mutation may never answer.
     func startUpload(_ photo: PickedPhoto) {
-        guard let backend else { return }
+        guard backend != nil else { return }
         switch photo.payload {
         case .photo(let jpeg):
             guard photo.upload == nil || photo.uploadConnection != connection else { return }
             photo.uploadConnection = connection
             photo.upload = PhotoUpload(
-                upload: { try await backend.uploadPhoto(jpeg) },
-                discard: { try? await backend.discardPhoto($0) })
+                upload: { [weak self] in
+                    guard let live = await self?.backend else { throw TransportError.server("Not connected.") }
+                    return try await live.uploadPhoto(jpeg)
+                },
+                discard: { [weak self] id in
+                    if let live = await self?.backend { try? await live.discardPhoto(id) }
+                })
         case .video(let fileURL, _, _, let byteCount):
             guard photo.videoUpload == nil || photo.uploadConnection != connection else { return }
             guard let ranges = VideoPrep.chunkRanges(byteCount: byteCount) else { return }
@@ -397,11 +402,14 @@ final class AppModel {
             photo.uploadProgress = (0, ranges.count)
             photo.videoUpload = VideoUpload(
                 chunkCount: ranges.count,
-                uploadChunk: { index in
+                uploadChunk: { [weak self] index in
                     let chunk = try VideoPrep.readChunk(from: fileURL, range: ranges[index])
-                    return try await backend.uploadBytes(chunk, contentType: contentType)
+                    guard let live = await self?.backend else { throw TransportError.server("Not connected.") }
+                    return try await live.uploadBytes(chunk, contentType: contentType)
                 },
-                discard: { try? await backend.discardPhoto($0) },
+                discard: { [weak self] id in
+                    if let live = await self?.backend { try? await live.discardPhoto(id) }
+                },
                 onProgress: { [weak photo] done, total in
                     Task { @MainActor in
                         photo?.uploadProgress = done >= total ? nil : (done, total)
@@ -551,11 +559,14 @@ final class AppModel {
     }
 
     private var tasks: [Task<Void, Never>] = []
+    @ObservationIgnored private var probeTask: Task<Void, Never>?
+    @ObservationIgnored private var probeEpoch = 0
+    @ObservationIgnored private var watchdog = ConnectionWatchdog()
+    @ObservationIgnored private var networkWatcher: NetworkWatcher?
     private(set) var apnsToken: String?
     /// Bumped each time the Convex connection is rebuilt (comingBack), so
     /// views holding live queries on the old one start them again.
     private(set) var connection = 0
-    private var backgroundedAt: Date?
     /// On the sample threads (FakeBackend) rather than a real deployment:
     /// the demo from the pair screen, or `-ThreadbearFake` for screenshots.
     private(set) var isFake = false
@@ -656,10 +667,14 @@ final class AppModel {
             }
         }
         #endif
+        if !args.contains("-ThreadbearFake") {
+            networkWatcher = NetworkWatcher { [weak self] in self?.networkChanged() }
+        }
         Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(15))
                 self?.now = .now
+                self?.watchdogTick()
             }
         }
     }
@@ -1149,7 +1164,11 @@ final class AppModel {
             lastError = "The server didn't take that pairing code: \(error.localizedDescription)"
             return
         }
-        let backend = ConvexBackend(transport: transport, token: pairing.token)
+        let backend = ConvexBackend(
+            transport: transport,
+            token: pairing.token,
+            queryHTTP: ConvexBackend.urlSessionQuery(deploymentURL: pairing.deploymentURL)
+        )
         do {
             _ = try await backend.me()
             PairingStore.save(pairing)
@@ -1175,6 +1194,7 @@ final class AppModel {
     /// token was refused) is left as it was.
     func leaveDemo() {
         stop()
+        watchdog.reset()
         pocket = []
         pocketSeenUpTo = UserDefaults.standard.string(forKey: "pocketSeenUpTo")
         backend = nil
@@ -1227,6 +1247,7 @@ final class AppModel {
         KeychainRunnerKeyStore.clearAll()
         pinnedThreads = []
         stop()
+        watchdog.reset()
         backend = nil
         commands.use(nil)
         connectionEpoch += 1
@@ -1251,7 +1272,10 @@ final class AppModel {
         loaded = []
     }
 
-    func wentToBackground() { backgroundedAt = .now }
+    func wentToBackground() {
+        cancelProbe()
+        watchdog.wentToBackground(at: .now)
+    }
 
     /// iOS suspends the app soon after it leaves the screen, and the
     /// WebSocket under convex-swift doesn't come back from that: the lists
@@ -1259,11 +1283,139 @@ final class AppModel {
     /// (opening a thread) waits forever, with no "Reconnecting…" because the
     /// client still thinks it's connected. Mike, 31 Oct: the inbox showed but
     /// no thread opened, and not one phone call had reached Convex in two
-    /// hours. So back from the background, a fresh client.
+    /// hours. So back from the background, a fresh client (or a probe if the
+    /// stay was brief and live updates look stale).
     func comingBack() {
-        defer { backgroundedAt = nil }
-        guard let since = backgroundedAt, Date.now.timeIntervalSince(since) > 5, !isFake else { return }
-        freshConnection()
+        guard !isFake, backend != nil, authProblem == nil else {
+            _ = watchdog.cameToForeground(runners: runners, connected: connected, at: .now)
+            return
+        }
+        let action = watchdog.cameToForeground(runners: runners, connected: connected, at: .now)
+        applyWatchdog(action, automatic: false)
+    }
+
+    private func networkChanged() {
+        guard !isFake, backend != nil, authProblem == nil else { return }
+        let action = watchdog.networkChanged(at: .now)
+        applyWatchdog(action, automatic: false)
+    }
+
+    private func watchdogTick() {
+        guard !isFake, backend != nil, authProblem == nil else { return }
+        let action = watchdog.tick(runners: runners, connected: connected, at: .now)
+        applyWatchdog(action, automatic: true)
+    }
+
+    private func applyWatchdog(_ action: ConnectionWatchdog.Action, automatic: Bool) {
+        switch action {
+        case .none:
+            break
+        case .reconnect:
+            _ = freshConnection(automatic: automatic)
+        case .probe:
+            runProbe()
+        }
+    }
+
+    private func cancelProbe() {
+        probeEpoch += 1
+        probeTask?.cancel()
+        probeTask = nil
+    }
+
+    private func runProbe() {
+        guard !isFake, let backend else { return }
+        cancelProbe()
+        let epoch = probeEpoch
+        probeTask = Task { [weak self] in
+            let outcome = await Self.probeRunners(backend: backend, timeout: ConnectionWatchdog.probeTimeout)
+            guard !Task.isCancelled, let self, self.probeEpoch == epoch, !self.isFake, self.authProblem == nil else { return }
+            self.probeTask = nil
+            let previous = self.runners
+            let now = Date.now
+            let action: ConnectionWatchdog.Action
+            switch outcome {
+            case let .answered(fresh):
+                action = self.watchdog.probeFinished(.answered(fresh), currentRunners: previous, at: now)
+                if ConnectionWatchdog.hasNewerRunners(fresh, than: previous) {
+                    self.receiveRunners(fresh)
+                }
+            case let .unauthorized(message):
+                _ = self.watchdog.probeFinished(.unauthorized, currentRunners: previous, at: now)
+                self.authProblem = message
+                self.commands.clear()
+                return
+            case .failed:
+                action = self.watchdog.probeFinished(.failed, currentRunners: previous, at: now)
+            }
+            self.applyWatchdog(action, automatic: true)
+        }
+    }
+
+    private enum ProbeOutcome: Sendable {
+        case answered([PhoneRunner])
+        case unauthorized(String)
+        case failed
+    }
+
+    /// Races a one-shot `phone:runners` query against `timeout` without waiting
+    /// on a wedged UniFFI call that ignores Swift task cancellation.
+    nonisolated private static func probeRunners(backend: any Backend, timeout: TimeInterval) async -> ProbeOutcome {
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var result: ProbeOutcome?
+            private var continuation: CheckedContinuation<ProbeOutcome, Never>?
+
+            func attach(_ continuation: CheckedContinuation<ProbeOutcome, Never>) {
+                lock.lock()
+                if let result {
+                    lock.unlock()
+                    continuation.resume(returning: result)
+                    return
+                }
+                self.continuation = continuation
+                lock.unlock()
+            }
+
+            func finish(_ outcome: ProbeOutcome) {
+                lock.lock()
+                guard result == nil else { lock.unlock(); return }
+                result = outcome
+                let cont = continuation
+                continuation = nil
+                lock.unlock()
+                cont?.resume(returning: outcome)
+            }
+        }
+
+        let gate = Gate()
+        let queryTask = Task {
+            do {
+                let list = try await backend.runnersSnapshot()
+                gate.finish(.answered(list))
+            } catch TransportError.unauthorized(let message) {
+                gate.finish(.unauthorized(message))
+            } catch {
+                gate.finish(.failed)
+            }
+        }
+        let timerTask = Task {
+            try? await Task.sleep(for: .seconds(timeout))
+            queryTask.cancel()
+            gate.finish(.failed)
+        }
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.attach(continuation)
+            }
+        } onCancel: {
+            queryTask.cancel()
+            timerTask.cancel()
+            gate.finish(.failed)
+        }
+        timerTask.cancel()
+        queryTask.cancel()
+        return result
     }
 
     /// Pulling the inbox down: a fresh Convex client, as coming back from the
@@ -1273,7 +1425,7 @@ final class AppModel {
     /// threads again, as there's no client to replace.
     func reconnect() async {
         let answered = inboxAnswers
-        guard freshConnection() else { return }
+        guard freshConnection(automatic: false) else { return }
         let giveUp = Date.now.addingTimeInterval(6)
         while inboxAnswers == answered, Date.now < giveUp { try? await Task.sleep(for: .milliseconds(50)) }
     }
@@ -1282,14 +1434,14 @@ final class AppModel {
     @ObservationIgnored private var inboxAnswers = 0
 
     @discardableResult
-    private func freshConnection() -> Bool {
+    private func freshConnection(automatic: Bool = false) -> Bool {
         guard authProblem == nil, let backend else { return false }
         let kept = loaded
         if isFake {
-            connect(backend, pairing: nil, registerPush: false)
+            connect(backend, pairing: nil, registerPush: false, automatic: automatic)
         } else {
             guard let pairing else { return false }
-            connect(ConvexBackend(deploymentURL: pairing.deploymentURL, token: pairing.token), pairing: pairing, registerPush: false)
+            connect(ConvexBackend(deploymentURL: pairing.deploymentURL, token: pairing.token), pairing: pairing, registerPush: false, automatic: automatic)
         }
         // What's on screen stays until the fresh answers replace it, rather
         // than flashing the loading rows.
@@ -1298,7 +1450,7 @@ final class AppModel {
         return true
     }
 
-    private func connect(_ backend: any Backend, pairing: Pairing?, registerPush: Bool = true) {
+    private func connect(_ backend: any Backend, pairing: Pairing?, registerPush: Bool = true, automatic: Bool = false) {
         stop()
         // Another deployment (or the demo) has its own pins.
         pinnedThreads = []
@@ -1307,6 +1459,8 @@ final class AppModel {
         // or let go when it's another pairing or the demo.
         if self.pairing?.deploymentURL != pairing?.deploymentURL || (backend is FakeBackend) != isFake { commands.use(nil) }
         commands.unauthorized = { [weak self] message in
+            self?.cancelProbe()
+            self?.watchdog.authRejected()
             self?.authProblem = message
             // Back to pairing: nothing waits on the refused token any more.
             self?.commands.clear()
@@ -1315,8 +1469,16 @@ final class AppModel {
         self.pairing = pairing
         isFake = backend is FakeBackend
         authProblem = nil
-        if !isFake { pocket = PocketStore.standard.load() }
-        tasks.append(follow(backend.runners()) { $0.receiveRunners($1) })
+        if !isFake {
+            watchdog.connectionStarted(at: .now, automatic: automatic)
+            pocket = PocketStore.standard.load()
+        } else {
+            watchdog.reset()
+        }
+        tasks.append(follow(backend.runners()) { model, list in
+            model.receiveRunners(list)
+            if !model.isFake { model.watchdog.runnersDelivered(list, at: .now) }
+        })
         tasks.append(follow(backend.projects()) { model, list in
             model.projects = Dictionary(list.map { (AppModel.projectKey(runnerId: $0.runnerId ?? "", id: $0.id), $0) }, uniquingKeysWith: { first, _ in first })
         })
@@ -1371,6 +1533,7 @@ final class AppModel {
     }
 
     private func stop() {
+        cancelProbe()
         tasks.forEach { $0.cancel() }
         tasks = []
         // Followed again on the new connection (connect), unless it's unpairing.
@@ -1395,6 +1558,8 @@ final class AppModel {
                     }
                     return
                 } catch TransportError.unauthorized(let message) {
+                    self?.cancelProbe()
+                    self?.watchdog.authRejected()
                     self?.authProblem = message
                     return
                 } catch {

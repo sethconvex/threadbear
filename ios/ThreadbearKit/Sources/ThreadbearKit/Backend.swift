@@ -13,6 +13,10 @@ public extension Backend {
     func reviewImages(threadId: String, sources: [String]) -> AsyncThrowingStream<[MessageImage], Error> {
         AsyncThrowingStream { $0.finish() }
     }
+    func runnersSnapshot() async throws -> [PhoneRunner] {
+        var iterator = runners().makeAsyncIterator()
+        return try await iterator.next() ?? []
+    }
     func send(threadId: String, text: String) async throws -> String {
         try await send(threadId: threadId, text: text, answers: [])
     }
@@ -48,6 +52,9 @@ public protocol Backend: Sendable {
     func reviewImages(threadId: String, sources: [String]) -> AsyncThrowingStream<[MessageImage], Error>
     func me() async throws -> PhoneIdentity
     func runners() -> AsyncThrowingStream<[PhoneRunner], Error>
+    /// One-shot read of `phone:runners` used by ConnectionWatchdog to verify
+    /// whether a silent WebSocket is stalled or the Macs are genuinely asleep.
+    func runnersSnapshot() async throws -> [PhoneRunner]
     /// Every runner's projects (not archived ones), with their icons from
     /// backend API 5, so a row can show its project the way the Mac does.
     func projects() -> AsyncThrowingStream<[PhoneProject], Error>
@@ -161,22 +168,29 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
     private let transport: any ConvexTransport
     private let token: String
     private let post: MediaPost
+    private let queryHTTP: HTTPQuery?
 
     /// POSTs a photo's bytes to an upload URL and returns the response body.
     public typealias PhotoPost = @Sendable (URL, Data) async throws -> Data
     /// POSTs bytes with a Content-Type header to an upload URL and returns the response body.
     public typealias MediaPost = @Sendable (URL, Data, String) async throws -> Data
+    /// Runs an uncached Convex HTTP `/api/query` request and returns the unwrapped `value` JSON.
+    public typealias HTTPQuery = @Sendable (String, [String: JSONValue]) async throws -> Data
 
     public init(transport: any ConvexTransport, token: String, post: @escaping PhotoPost) {
         self.transport = transport
         self.token = token
         self.post = { url, data, _ in try await post(url, data) }
+        self.queryHTTP = nil
     }
 
-    public init(transport: any ConvexTransport, token: String, postMedia: @escaping MediaPost = ConvexBackend.urlSessionPostMedia) {
+    public init(transport: any ConvexTransport, token: String,
+                postMedia: @escaping MediaPost = ConvexBackend.urlSessionPostMedia,
+                queryHTTP: HTTPQuery? = nil) {
         self.transport = transport
         self.token = token
         self.post = postMedia
+        self.queryHTTP = queryHTTP
     }
 
     public static let urlSessionPost: PhotoPost = { url, jpeg in
@@ -195,8 +209,69 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
         return data
     }
 
+    /// Uncached HTTP `POST /api/query` directly to Convex, bypassing `MobileConvexClient`'s
+    /// local subscription cache so liveness probes always perform a real server round trip.
+    public static func urlSessionQuery(deploymentURL: URL, timeout: TimeInterval = ConnectionWatchdog.probeTimeout) -> HTTPQuery {
+        let endpoint = deploymentURL.appendingPathComponent("api/query")
+        return { name, args in
+            var request = URLRequest(url: endpoint)
+            request.httpMethod = "POST"
+            request.timeoutInterval = timeout
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let body: JSONValue = .object(["path": .string(name), "args": .object(args), "format": .string("json")])
+            request.httpBody = Data(body.jsonString.utf8)
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await URLSession.shared.data(for: request)
+            } catch {
+                throw TransportError.network(error.localizedDescription)
+            }
+            guard let http = response as? HTTPURLResponse else {
+                throw TransportError.network("Server returned an unexpected status.")
+            }
+            return try Self.unwrapHTTPQuery(data, statusCode: http.statusCode)
+        }
+    }
+
+    /// Parses Convex's `/api/query` JSON envelope (`{"status":"success","value":...}` or `{"status":"error",...}`).
+    /// Accepts HTTP 200 and Convex's HTTP 560 function-error status.
+    static func unwrapHTTPQuery(_ data: Data, statusCode: Int = 200) throws -> Data {
+        guard statusCode == 200 || statusCode == 560 else {
+            throw TransportError.network("Server returned HTTP \(statusCode).")
+        }
+        let envelope: JSONValue
+        do {
+            envelope = try JSONValue.decode(data)
+        } catch {
+            throw TransportError.server("Couldn't read the server's answer: \(error)")
+        }
+        switch envelope["status"]?.string {
+        case "success":
+            guard let value = envelope["value"] else {
+                throw TransportError.server("Couldn't read the server's answer: missing value")
+            }
+            return Data(value.jsonString.utf8)
+        case "error":
+            if let errData = envelope["errorData"] {
+                let message = errData["message"]?.string ?? envelope["errorMessage"]?.string ?? "Server error"
+                switch errData["kind"]?.string {
+                case "auth": throw TransportError.unauthorized(message)
+                case "notFound": throw TransportError.notFound(message)
+                default: throw TransportError.server(message)
+                }
+            }
+            throw TransportError.server(envelope["errorMessage"]?.string ?? "Server error")
+        default:
+            throw TransportError.server("Couldn't read the server's answer.")
+        }
+    }
+
     public convenience init(deploymentURL: URL, token: String) {
-        self.init(transport: ConvexMobileTransport(deploymentURL: deploymentURL), token: token)
+        self.init(transport: ConvexMobileTransport(deploymentURL: deploymentURL),
+                  token: token,
+                  queryHTTP: Self.urlSessionQuery(deploymentURL: deploymentURL))
     }
 
     private func args(_ extra: [String: JSONValue] = [:]) -> [String: JSONValue] {
@@ -264,6 +339,15 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
 
     public func runners() -> AsyncThrowingStream<[PhoneRunner], Error> {
         live("phone:runners", [:], as: [PhoneRunner].self)
+    }
+
+    public func runnersSnapshot() async throws -> [PhoneRunner] {
+        let data = if let queryHTTP {
+            try await queryHTTP("phone:runners", args())
+        } else {
+            try await transport.query("phone:runners", args())
+        }
+        return try Self.decode([PhoneRunner].self, data)
     }
 
     public func projects() -> AsyncThrowingStream<[PhoneProject], Error> {

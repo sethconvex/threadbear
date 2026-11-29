@@ -225,7 +225,7 @@ class ThreadViewModel(private val model: AppModel, val threadId: String) : ViewM
         onSent: () -> Unit = {},
         onFailed: (String) -> Unit,
     ) {
-        val b = model.backend.value ?: return
+        if (model.backend.value == null) return
         val words = text.trim()
         if (words.isEmpty() && photos.isEmpty()) return
         val key = nextKey++
@@ -239,7 +239,8 @@ class ThreadViewModel(private val model: AppModel, val threadId: String) : ViewM
             try {
                 // Up already, as Send waits for them; one that failed gets a fresh try.
                 val uploaded = model.upload(photos)
-                val id = b.send(threadId, words, answers, uploaded.images, uploaded.videos)
+                val live = model.backend.value ?: throw TransportError.Server("Not connected.")
+                val id = live.send(threadId, words, answers, uploaded.images, uploaded.videos)
                 sent(photos)
                 onSent()
                 locals.update { list -> list.map { if (it.key == key) it.copy(commandId = id) else it } }
@@ -317,9 +318,11 @@ class ThreadViewModel(private val model: AppModel, val threadId: String) : ViewM
 
     /** Until the runner has it: a refusal says why and gives the words back. */
     private suspend fun watch(key: Long, commandId: String) {
-        val b = model.backend.value ?: return
         val status = try {
-            b.command(commandId).first { it == null || it.state != CommandState.PENDING }
+            model.backend.flatMapLatest { b ->
+                if (b == null) flowOf(null)
+                else b.command(commandId).retryWhen { cause, _ -> cause !is TransportError.Unauthorized && run { delay(2000); true } }
+            }.first { it == null || it.state != CommandState.PENDING }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {

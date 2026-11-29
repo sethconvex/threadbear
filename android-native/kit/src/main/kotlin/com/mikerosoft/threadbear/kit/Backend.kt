@@ -1,5 +1,8 @@
 package com.mikerosoft.threadbear.kit
 
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -8,6 +11,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.flow.transformWhile
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -22,7 +26,11 @@ import kotlinx.serialization.json.put
  * live; writes are commands the owning runner picks up, each answering a
  * command id to watch.
  */
-class PhoneBackend(private val transport: ConvexTransport, private val token: String) {
+class PhoneBackend(
+    private val transport: ConvexTransport,
+    private val token: String,
+    private val httpQuery: (suspend (String, Map<String, JsonElement>) -> String)? = null,
+) {
     val connected: StateFlow<Boolean> get() = transport.connected
 
     private fun args(vararg extra: Pair<String, JsonElement>): Map<String, JsonElement> =
@@ -62,6 +70,16 @@ class PhoneBackend(private val transport: ConvexTransport, private val token: St
         PhoneIdentity.read(parseJson(transport.query("phone:me", args())) as? JsonObject ?: throw TransportError.Server("No identity"))
 
     fun runners(): Flow<List<PhoneRunner>> = live("phone:runners", args()) { it.lossyList(PhoneRunner::read) }
+
+    /** One-shot `phone:runners` read for ConnectionWatchdog liveness probes (uncached HTTP when configured). */
+    suspend fun runnersSnapshot(): List<PhoneRunner> = try {
+        val raw = httpQuery?.invoke("phone:runners", args()) ?: transport.query("phone:runners", args())
+        parseJson(raw).lossyList(PhoneRunner::read)
+    } catch (e: TransportError) {
+        throw e
+    } catch (e: Exception) {
+        throw TransportError.Server("Couldn't read the server's answer: ${e.message}")
+    }
 
     fun projects(): Flow<List<PhoneProject>> = live("phone:projects", args()) { it.lossyList(PhoneProject::read) }
 
@@ -361,6 +379,75 @@ class PhoneBackend(private val transport: ConvexTransport, private val token: St
     /** New threads start on the first of these that's online (backend API 56). */
     suspend fun setRunnerOrder(runnerIds: List<String>) {
         transport.mutation("phone:setRunnerOrder", args("runnerIds" to JsonArray(runnerIds.map(::JsonPrimitive))))
+    }
+
+    companion object {
+        /**
+         * Uncached HTTP `POST <deploymentUrl>/api/query` directly to Convex,
+         * bypassing `MobileConvexClient`'s local subscription cache so liveness
+         * probes always perform a real server round trip.
+         */
+        fun httpQueryFor(
+            deploymentUrl: String,
+            timeoutMs: Int = ConnectionWatchdog.PROBE_TIMEOUT.toMillis().toInt(),
+        ): suspend (String, Map<String, JsonElement>) -> String {
+            val endpoint = deploymentUrl.trimEnd('/') + "/api/query"
+            return { name, args ->
+                withContext(Dispatchers.IO) {
+                    val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = timeoutMs
+                        readTimeout = timeoutMs
+                        useCaches = false
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                    }
+                    try {
+                        val payload = buildJsonObject {
+                            put("path", name)
+                            put("args", JsonObject(args))
+                            put("format", "json")
+                        }.toString().toByteArray(Charsets.UTF_8)
+                        conn.outputStream.use { it.write(payload) }
+                        val code = conn.responseCode
+                        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                        val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                        unwrapHttpQuery(body, code)
+                    } catch (e: TransportError) {
+                        throw e
+                    } catch (e: Exception) {
+                        throw TransportError.Network(e.message ?: "Network error")
+                    } finally {
+                        conn.disconnect()
+                    }
+                }
+            }
+        }
+
+        /**
+         * Parses Convex's `/api/query` JSON envelope (`{"status":"success","value":...}` or `{"status":"error",...}`).
+         * Accepts HTTP 200 and Convex's HTTP 560 function-error status.
+         */
+        internal fun unwrapHttpQuery(body: String, statusCode: Int = 200): String {
+            if (statusCode != 200 && statusCode != 560) {
+                throw TransportError.Network("Server returned HTTP $statusCode")
+            }
+            val o = parseJson(body) as? JsonObject ?: throw TransportError.Server("Couldn't read the server's answer.")
+            return when (o.str("status")) {
+                "success" -> {
+                    val value = o["value"] ?: throw TransportError.Server("Couldn't read the server's answer: missing value")
+                    value.toString()
+                }
+                "error" -> {
+                    val errData = o["errorData"]
+                    if (errData != null && errData !is JsonNull) {
+                        throw TransportError.fromConvexError(errData.toString())
+                    }
+                    throw TransportError.Server(o.str("errorMessage") ?: "Server error")
+                }
+                else -> throw TransportError.Server("Couldn't read the server's answer.")
+            }
+        }
     }
 }
 

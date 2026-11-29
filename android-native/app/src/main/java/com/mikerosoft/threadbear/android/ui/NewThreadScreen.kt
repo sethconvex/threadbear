@@ -168,7 +168,7 @@ fun NewThreadScreen(close: () -> Unit) {
     }
 
     fun start() {
-        val backend = model.backend.value ?: return
+        if (model.backend.value == null) return
         if (starting != null) return
         dictation.stop()
         val message = box.message
@@ -188,7 +188,8 @@ fun NewThreadScreen(close: () -> Unit) {
                     accountId = if (canChoosePoolAndLogin) accountId else null,
                     provider = if (canChoosePoolAndLogin) provider else null,
                 )
-                val commandId = backend.create(message, draft.runnerId, null, uploaded.images, draft.settings, uploaded.videos)
+                val live = model.backend.value ?: throw com.mikerosoft.threadbear.kit.TransportError.Server("Not connected.")
+                val commandId = live.create(message, draft.runnerId, null, uploaded.images, draft.settings, uploaded.videos)
                 // Keep local video files until ShellModel drops the draft (succeeded or dismissed) so failed starts can retry.
                 sent(photos, deleteLocal = false)
                 model.shell.started(commandId, message, draft.runnerId, photos.size, draft)

@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.mikerosoft.threadbear.kit.BackendApi
 import com.mikerosoft.threadbear.kit.CommandKey
+import com.mikerosoft.threadbear.kit.ConnectionWatchdog
 import com.mikerosoft.threadbear.kit.ModelPicker
 import com.mikerosoft.threadbear.kit.PendingCommand
 import com.mikerosoft.threadbear.kit.PendingCommands
@@ -37,6 +38,7 @@ import com.mikerosoft.threadbear.kit.TransportError
 import com.mikerosoft.threadbear.kit.WaitingSends
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -54,11 +56,13 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * The app's state, for as long as the process lives (the iPhone's
@@ -94,6 +98,10 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
     // Above init, which may connect: an initializer after it would set this
     // back to null once askIdentity had started.
     private var identityJob: Job? = null
+    private var foregroundJob: Job? = null
+    private var probeJob: Job? = null
+    private var inboxAnswers = 0
+    private val watchdog = ConnectionWatchdog(isForeground = false)
 
     /** The API version as a flow, 0 until phone:me has answered (backendAnd). */
     val apiVersions: StateFlow<Int> = _identity.map { it?.apiVersion ?: 0 }.stateIn(scope, SharingStarted.Eagerly, 0)
@@ -150,14 +158,137 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
     /** The backend's API version, 0 until phone:me has answered. */
     val apiVersion: Int get() = knownApi
 
-    private fun connect(pairing: Pairing) {
+    private fun connect(pairing: Pairing, automatic: Boolean = false) {
+        probeJob?.cancel()
+        probeJob = null
         transport?.close()
         val t = ConvexFfiTransport(pairing.deploymentUrl)
         transport = t
         _pairing.value = pairing
-        val b = PhoneBackend(t, pairing.token)
+        val b = PhoneBackend(t, pairing.token, httpQuery = PhoneBackend.httpQueryFor(pairing.deploymentUrl))
         _backend.value = b
+        watchdog.connectionStarted(Instant.now(), automatic = automatic)
         askIdentity(b)
+    }
+
+    /** Rebuilds the Convex client in place, keeping current lists on screen until fresh rows arrive. */
+    fun freshConnection(automatic: Boolean = false): Boolean {
+        val pairing = _pairing.value ?: return false
+        if (_backend.value == null) return false
+        connect(pairing, automatic = automatic)
+        return true
+    }
+
+    /** Pull-to-refresh on the inbox: rebuilds the client and waits for the inbox to answer (up to 6 s). */
+    suspend fun reconnect() {
+        val answered = inboxAnswers
+        if (!freshConnection(automatic = false)) return
+        val giveUp = System.currentTimeMillis() + 6_000L
+        while (inboxAnswers == answered && System.currentTimeMillis() < giveUp) delay(50)
+    }
+
+    fun wentToBackground() {
+        foregroundJob?.cancel()
+        foregroundJob = null
+        probeJob?.cancel()
+        probeJob = null
+        watchdog.wentToBackground(Instant.now())
+    }
+
+    fun cameToForeground() {
+        val action = watchdog.cameToForeground(runners.value, connected.value, Instant.now())
+        startForegroundWatch()
+        if (_backend.value != null) applyWatchdog(action, automatic = false)
+    }
+
+    fun networkChanged() {
+        scope.launch {
+            if (_backend.value == null) return@launch
+            val action = watchdog.networkChanged(Instant.now())
+            applyWatchdog(action, automatic = false)
+        }
+    }
+
+    private fun startForegroundWatch() {
+        foregroundJob?.cancel()
+        foregroundJob = scope.launch {
+            // Keep `phone:runners` subscribed across every screen while foregrounded
+            // so the watchdog hears heartbeats even outside Inbox/Thread.
+            launch { runners.collect { } }
+            while (true) {
+                delay(15_000L)
+                if (_backend.value != null) {
+                    val action = watchdog.tick(runners.value, connected.value, Instant.now())
+                    applyWatchdog(action, automatic = true)
+                }
+            }
+        }
+    }
+
+    private fun onRunnersDelivered(b: PhoneBackend, list: List<PhoneRunner>) {
+        if (_backend.value === b) {
+            watchdog.runnersDelivered(list, Instant.now())
+        }
+    }
+
+    private fun applyWatchdog(action: ConnectionWatchdog.Action, automatic: Boolean) {
+        when (action) {
+            ConnectionWatchdog.Action.NONE -> Unit
+            ConnectionWatchdog.Action.RECONNECT -> freshConnection(automatic = automatic)
+            ConnectionWatchdog.Action.PROBE -> runProbe()
+        }
+    }
+
+    private sealed class ProbeOutcome {
+        data class Answered(val runners: List<PhoneRunner>) : ProbeOutcome()
+        data class Unauthorized(val error: TransportError.Unauthorized) : ProbeOutcome()
+        data object Failed : ProbeOutcome()
+    }
+
+    private fun runProbe() {
+        val b = _backend.value ?: return
+        probeJob?.cancel()
+        probeJob = scope.launch {
+            val outcome = probeRunners(b)
+            if (_backend.value !== b) return@launch
+            probeJob = null
+            val result = when (outcome) {
+                is ProbeOutcome.Answered -> ConnectionWatchdog.ProbeResult.Answered(outcome.runners)
+                is ProbeOutcome.Unauthorized -> {
+                    report(outcome.error)
+                    ConnectionWatchdog.ProbeResult.Unauthorized
+                }
+                ProbeOutcome.Failed -> ConnectionWatchdog.ProbeResult.Failed
+            }
+            val action = watchdog.probeFinished(result, runners.value, Instant.now())
+            applyWatchdog(action, automatic = true)
+        }
+    }
+
+    /**
+     * Races an uncached HTTP `phone:runners` query against [ConnectionWatchdog.PROBE_TIMEOUT]
+     * without blocking on a wedged call, and defers auth error reporting until the caller
+     * verifies this backend is still active.
+     */
+    private suspend fun probeRunners(b: PhoneBackend): ProbeOutcome {
+        val deferred = CompletableDeferred<ProbeOutcome>()
+        val queryJob = scope.launch {
+            try {
+                deferred.complete(ProbeOutcome.Answered(b.runnersSnapshot()))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: TransportError.Unauthorized) {
+                deferred.complete(ProbeOutcome.Unauthorized(e))
+            } catch (_: Exception) {
+                deferred.complete(ProbeOutcome.Failed)
+            }
+        }
+        return try {
+            withTimeoutOrNull(ConnectionWatchdog.PROBE_TIMEOUT.toMillis()) { deferred.await() }
+                ?: ProbeOutcome.Failed
+        } finally {
+            queryJob.cancel()
+        }
     }
 
     /**
@@ -205,9 +336,11 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         }.stateIn(scope, SharingStarted.WhileSubscribed(5000), initial)
 
     val inbox: StateFlow<List<PhoneThread>?> = follow(null, { it in 1 until BackendApi.THREAD_CHANGES }) { b, older ->
-        if (older) b.threads(ThreadsView.INBOX) else b.inboxChanges()
+        (if (older) b.threads(ThreadsView.INBOX) else b.inboxChanges()).onEach { inboxAnswers++ }
     }
-    val runners: StateFlow<List<PhoneRunner>> = follow(emptyList()) { it.runners() }
+    val runners: StateFlow<List<PhoneRunner>> = follow(emptyList()) { b ->
+        b.runners().onEach { list -> onRunnersDelivered(b, list) }
+    }
     val projects: StateFlow<List<PhoneProject>> = follow(emptyList()) { it.projects() }
     val counts: StateFlow<PhoneCounts?> = follow(null) { it.counts() }
     val wakes: StateFlow<List<ScheduleWake>> = follow(emptyList()) { it.wakes() }
@@ -457,6 +590,9 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         commands.clear()
         pendingSettings.clear()
         shell.clear()
+        probeJob?.cancel()
+        probeJob = null
+        watchdog.reset()
         transport?.close()
         transport = null
         _backend.value = null
@@ -673,6 +809,11 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
     fun note(text: String) { _notes.tryEmit(text) }
 
     fun report(e: Throwable) {
+        if (e is TransportError.Unauthorized) {
+            probeJob?.cancel()
+            probeJob = null
+            watchdog.authRejected()
+        }
         val text = when (e) {
             is TransportError -> e.message ?: "Something went wrong"
             else -> e.message ?: "Something went wrong"
