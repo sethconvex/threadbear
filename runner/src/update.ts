@@ -148,7 +148,7 @@ export type UpdateDeps = {
   fetchOrigin?: (checkout: string) => Promise<OriginResult>;
   oldestMissing?: (checkout: string, prefix: string, since: string, ref: string) => Promise<number | undefined>;
   treeOf?: (dir: string, prefix: string, commit: string) => string | undefined;
-  deploy?: (runnerDir: string, home: string, logFile: string, follow: string, opts?: { skipChecks?: boolean }) => Promise<DeployResult>;
+  deploy?: (runnerDir: string, home: string, logFile: string, follow: string, opts?: { skipChecks?: boolean; from?: string }) => Promise<DeployResult>;
   // Whether a landing's check already passed what the build would check
   // (landChecked above), and where.
   landChecked?: (checkout: string, prefix: string, commit: string) => Promise<string | undefined>;
@@ -613,11 +613,12 @@ export function runBackendDeploy(repoDir: string, runnerDir: string, home: strin
   });
 }
 
-export function runDeploy(runnerDir: string, home: string, logFile: string, follow: string, opts: { skipChecks?: boolean } = {}): Promise<DeployResult> {
+export function runDeploy(runnerDir: string, home: string, logFile: string, follow: string, opts: { skipChecks?: boolean; from?: string } = {}): Promise<DeployResult> {
   return new Promise((resolve) => {
     const env: Record<string, string | undefined> = {};
     for (const [k, v] of Object.entries(process.env)) if (!/^THREADB(EAR|ARE)_/.test(k)) env[k] = v;
     env.THREADBEAR_DEPLOY_UPDATER = '1';
+    if (opts.from) env.THREADBEAR_DEPLOY_FROM = opts.from;
     let fd: number;
     try {
       fd = fs.openSync(logFile, 'w');
@@ -901,7 +902,7 @@ export class RunnerUpdater {
       log.info('building a release of main', { commit: main.short, subject: main.subject, ...(passed ? { checksLeftOut: passed } : {}) });
       await Promise.resolve().then(() => this.deps.beforeBuild?.()).catch((e: unknown) => log.warn('could not free disk before the build', { error: String(e) }));
       if (this.stopped) return decision;
-      let result = await (this.deps.deploy ?? runDeploy)(path.join(dir, release.prefix), home, updateLogPath(home), release.checkout, { skipChecks: Boolean(passed) });
+      let result = await (this.deps.deploy ?? runDeploy)(path.join(dir, release.prefix), home, updateLogPath(home), release.checkout, { skipChecks: Boolean(passed), from: release.id });
       if (this.stopped) return decision;
       // Counted per build tree, as failedAlready keys a failure, so a commit
       // that only fixes a test starts its own count (Codex, 9 Nov).

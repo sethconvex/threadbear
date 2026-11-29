@@ -616,6 +616,47 @@ fi
 APP_STAGED=0
 APP_SWAP_DIR="$STAGED_APP.install"
 APP_SWAP_TOOL=""
+# Reconciles any staged or pending swap under .staged.lock when keeping the
+# installed launcher. Copies each candidate helper out before running it so a
+# concurrent apply moving the bundle cannot cause exit 127, tries every
+# candidate if an older helper lacks `cancel` (exit 64), and falls back to
+# flock-serialized cleanup rather than unlocked rm -rf.
+cancel_staged_app() {
+  local cancel_dir="" candidate rc cancelled=0
+  cancel_dir="$(mktemp -d "${TMPDIR:-/tmp}/threadbear-cancel.XXXXXX")"
+  chmod 700 "$cancel_dir"
+  for candidate in "$RUNNER_APP" "$STAGED_APP.swap" "$STAGED_APP"; do
+    rm -f "$cancel_dir/replace-app"
+    if [ -x "$candidate/Contents/Helpers/replace-app" ] \
+      && /usr/bin/codesign --verify "$candidate" 2>/dev/null \
+      && cp -p "$candidate/Contents/Helpers/replace-app" "$cancel_dir/replace-app" 2>/dev/null \
+      && /usr/bin/codesign --verify "$cancel_dir/replace-app" 2>/dev/null; then
+      rc=0
+      "$cancel_dir/replace-app" cancel "$RUNNER_APP" "$STAGED_APP" >/dev/null 2>&1 || rc=$?
+      if [ "$rc" = 0 ]; then
+        cancelled=1
+        break
+      elif [ "$rc" = 64 ]; then
+        continue
+      else
+        rm -rf "$cancel_dir"
+        echo "Couldn't clear the staged $RUNNER_APP (exit $rc)." >&2
+        exit "$rc"
+      fi
+    fi
+  done
+  rm -rf "$cancel_dir"
+  if [ "$cancelled" = 0 ]; then
+    /usr/bin/perl -MFcntl=:DEFAULT,:flock -e '
+      my $lock = shift @ARGV;
+      sysopen(my $fh, $lock, O_CREAT | O_RDWR | O_NOFOLLOW, 0600) or die "open $lock: $!\n";
+      flock($fh, LOCK_EX) or die "flock $lock: $!\n";
+      my $rc = system("/bin/rm", "-rf", "--", @ARGV);
+      exit($rc == 0 ? 0 : 1);
+    ' "$STAGED_APP.lock" "$STAGED_APP" "$STAGED_APP.swap" "$STAGED_APP.swap.incoming"
+  fi
+}
+
 if [ "$LINUX" = 1 ]; then
   # No app on Linux: nothing there asks for privacy grants.
   :
@@ -623,29 +664,10 @@ else
   KEEP_APP=0
   if why="$(bash "$BUILD_LAUNCHER" --check "$RUNNER_APP")"; then
     # One staged (or already claimed in .staged.swap) before launcher/ went back
-    # to what's running is out of date. Reconcile under the swap lock when a
-    # verified helper is available so an abandoned .staged.swap can't install on
-    # the next start, then recheck $RUNNER_APP in case a concurrent apply won
-    # the lock and swapped an obsolete bundle into place.
-    CANCEL_TOOL=""
-    for candidate in "$RUNNER_APP" "$STAGED_APP.swap" "$STAGED_APP"; do
-      if [ -x "$candidate/Contents/Helpers/replace-app" ] && /usr/bin/codesign --verify "$candidate" 2>/dev/null; then
-        CANCEL_TOOL="$candidate/Contents/Helpers/replace-app"
-        break
-      fi
-    done
-    if [ -n "$CANCEL_TOOL" ]; then
-      rc=0
-      "$CANCEL_TOOL" cancel "$RUNNER_APP" "$STAGED_APP" >/dev/null 2>&1 || rc=$?
-      if [ "$rc" = 64 ]; then
-        rm -rf "$STAGED_APP" "$STAGED_APP.swap" "$STAGED_APP.swap.incoming"
-      elif [ "$rc" != 0 ]; then
-        echo "Couldn't clear the staged $RUNNER_APP (exit $rc)." >&2
-        exit "$rc"
-      fi
-    else
-      rm -rf "$STAGED_APP" "$STAGED_APP.swap" "$STAGED_APP.swap.incoming"
-    fi
+    # to what's running is out of date. Reconcile under the swap lock, then
+    # recheck $RUNNER_APP in case a concurrent apply won the lock and swapped an
+    # obsolete bundle into place.
+    cancel_staged_app
     if why="$(bash "$BUILD_LAUNCHER" --check "$RUNNER_APP")"; then
       echo "Keeping $RUNNER_APP, built from launcher/ as it is."
       KEEP_APP=1

@@ -1353,14 +1353,14 @@ test('runDeploy leaves the checks out only when asked to', async () => {
   fs.mkdirSync(path.join(root, 'runner', 'releases', 'r9'), { recursive: true });
   fs.symlinkSync(path.join('releases', 'r9'), path.join(root, 'runner', 'current'));
   const args = path.join(root, 'args.json');
-  fs.writeFileSync(path.join(root, 'scripts', 'deploy.mjs'), `import fs from 'node:fs';\nif (process.env.THREADBEAR_DEPLOY_UPDATER !== '1') process.exit(1);\nfs.writeFileSync(${JSON.stringify(args)}, JSON.stringify(process.argv.slice(2)));\n`);
-  const read = () => JSON.parse(fs.readFileSync(args, 'utf8')) as string[];
+  fs.writeFileSync(path.join(root, 'scripts', 'deploy.mjs'), `import fs from 'node:fs';\nif (process.env.THREADBEAR_DEPLOY_UPDATER !== '1') process.exit(1);\nfs.writeFileSync(${JSON.stringify(args)}, JSON.stringify({ argv: process.argv.slice(2), from: process.env.THREADBEAR_DEPLOY_FROM ?? null }));\n`);
+  const read = () => JSON.parse(fs.readFileSync(args, 'utf8')) as { argv: string[]; from: string | null };
   assert.deepEqual(await runDeploy(root, root, path.join(root, 'build.log'), root), { ok: true, id: 'r9' });
-  assert.deepEqual(read(), ['--no-restart', '--home', root, '--follow', root]);
-  await runDeploy(root, root, path.join(root, 'build.log'), root, { skipChecks: false });
-  assert.deepEqual(read(), ['--no-restart', '--home', root, '--follow', root]);
-  await runDeploy(root, root, path.join(root, 'build.log'), root, { skipChecks: true });
-  assert.deepEqual(read(), ['--no-restart', '--home', root, '--follow', root, '--skip-checks']);
+  assert.deepEqual(read(), { argv: ['--no-restart', '--home', root, '--follow', root], from: null });
+  await runDeploy(root, root, path.join(root, 'build.log'), root, { skipChecks: false, from: 'r8' });
+  assert.deepEqual(read(), { argv: ['--no-restart', '--home', root, '--follow', root], from: 'r8' });
+  await runDeploy(root, root, path.join(root, 'build.log'), root, { skipChecks: true, from: 'r8' });
+  assert.deepEqual(read(), { argv: ['--no-restart', '--home', root, '--follow', root, '--skip-checks'], from: 'r8' });
 });
 
 test("a build leaves its checks out when a landing passed them at that commit, and never on a machine following GitHub's main", async () => {

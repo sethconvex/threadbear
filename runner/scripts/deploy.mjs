@@ -1510,7 +1510,7 @@ async function deploy(c, v, waitMs) {
     fs.rmSync(path.join(c.releases, id), { recursive: true, force: true });
     throw e;
   }
-  const live = v['no-restart'] ? { running: null } : await liveRelease(c);
+  const live = await liveRelease(c);
   if (!v['no-restart']) {
     try {
       refuseWaiting(c, v, live);
@@ -1521,9 +1521,14 @@ async function deploy(c, v, waitMs) {
   }
   const state = readState(c.dir);
   const cur = currentId(c);
-  if (live.running && cur && cur !== live.running) say(`Replacing release ${cur}, which never started; the runner is on ${live.running}.`);
-  const before = { current: live.running ?? cur, previous: state.previous };
-  activate(c, id, live.running ?? cur, v['no-restart'] && process.env.THREADBEAR_DEPLOY_UPDATER === '1');
+  const automatic = Boolean(v['no-restart'] && process.env.THREADBEAR_DEPLOY_UPDATER === '1');
+  const envFrom = automatic && process.env.THREADBEAR_DEPLOY_FROM && releaseExists(c.dir, process.env.THREADBEAR_DEPLOY_FROM)
+    ? process.env.THREADBEAR_DEPLOY_FROM
+    : null;
+  const liveRunning = live.running ?? envFrom;
+  if (liveRunning && cur && cur !== liveRunning) say(`Replacing release ${cur}, which never started; the runner is on ${liveRunning}.`);
+  const before = { current: liveRunning ?? cur, previous: state.previous };
+  activate(c, id, liveRunning ?? cur, automatic);
   let code = 0;
   if (v['no-restart']) say('Not restarting (--no-restart).');
   else code = await restartAndCheck(c, v, id, before, waitMs);
