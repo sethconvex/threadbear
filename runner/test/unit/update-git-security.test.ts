@@ -114,6 +114,8 @@ test('a reused update clone repairs files whose cached index masked attribute or
   const clone = path.join(f.root, 'clone');
   execFileSync('git', ['clone', '-q', f.source, clone]);
   assert.ok(fs.readFileSync(path.join(clone, 'runner/start.cmd')).includes('\r\n'));
+  const future = Math.floor(Date.now() / 1000) + 10;
+  fs.utimesSync(path.join(clone, '.git/index'), future, future);
   f.advance();
   await syncClone(f.source, 'runner/', clone);
   assert.equal(fs.readFileSync(path.join(clone, 'runner/start.cmd'), 'utf8'), '@echo off\nexit /b 0\n');
