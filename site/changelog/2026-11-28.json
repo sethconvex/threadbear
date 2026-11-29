@@ -3,6 +3,20 @@
   "highlights": [
     {
       "kind": "added",
+      "title": "Drag pools into order",
+      "text": "Drag a pool onto another in Settings > Pools to change their order. Usage lists its pool cards in that same order.",
+      "credit": "Michael Tran",
+      "media": {
+        "type": "clip",
+        "src": "pool-order.mp4",
+        "poster": "pool-order.webp",
+        "width": 1240,
+        "height": 480,
+        "alt": "In Settings > Pools, dragging the Weekends pool onto Claude reorders the list with Weekends at the top, followed by Claude, Work, Codex, and Personal."
+      }
+    },
+    {
+      "kind": "added",
       "title": "OpenCode API spend on its row",
       "text": "The OpenCode row in Usage shows today's spend badge and weekly total, and opens to a seven-day chart breaking down cost by provider and model.",
       "media": {
@@ -15,10 +29,6 @@
     }
   ],
   "added": [
-    {
-      "text": "Drag a pool onto another in Settings > Pools to change their order, and Usage lists its pool cards in that same order.",
-      "credit": "Michael Tran"
-    },
     {
       "text": "Highlights tracks your thread's GitHub Actions workflow runs, and agents can wait for runs to finish before continuing.",
       "credit": "Ville Lahdenvuo-Malta"
