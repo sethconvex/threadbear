@@ -117,7 +117,29 @@ export function finishedArgs(args: Record<string, unknown> | undefined): Record<
   // The main Mac needs to bind a successful confirmation to this exact
   // request and claim. The queue only lets this call carry those three ids.
   if (args?.method === 'requests.confirmStart') return { method: args.method, params: args.params };
-  return Array.isArray(args?.images) ? { images: args.images } : {};
+  const out: Record<string, unknown> = {};
+  if (Array.isArray(args?.images)) out.images = args.images;
+  if (Array.isArray(args?.videos)) out.videos = args.videos;
+  return out;
+}
+
+/** Every stored file a command carries: its photos (`images`) and video chunks (`videos`). */
+export function commandStorageIds(args: Record<string, unknown> | undefined): Id<'_storage'>[] {
+  const out: Id<'_storage'>[] = [];
+  if (Array.isArray(args?.images)) {
+    for (const image of args.images as { storageId?: Id<'_storage'> }[]) {
+      if (image?.storageId) out.push(image.storageId);
+    }
+  }
+  if (Array.isArray(args?.videos)) {
+    for (const video of args.videos as { chunks?: { storageId?: Id<'_storage'> }[] }[]) {
+      if (!Array.isArray(video?.chunks)) continue;
+      for (const chunk of video.chunks) {
+        if (chunk?.storageId) out.push(chunk.storageId);
+      }
+    }
+  }
+  return out;
 }
 
 // A lapsed command's args (lapseCommands): its words go as a finished one's,
@@ -281,7 +303,7 @@ export async function storageInUse(ctx: QueryCtx | MutationCtx, storageId: Id<'_
     if ((budget.oldCommands ?? 0) > OLD_COMMANDS_READ) return true;
     for (const state of ['pending', 'taken'] as const) {
       for await (const c of ctx.db.query('commands').withIndex('by_state', (q) => q.eq('state', state))) {
-        if (Array.isArray(c.args?.images) && c.args.images.some((i: { storageId?: string }) => i?.storageId === storageId)) return true;
+        if (commandStorageIds(c.args).includes(storageId)) return true;
         if ((budget.oldCommands = (budget.oldCommands ?? 0) + docBytes(c)) > OLD_COMMANDS_READ) return true;
       }
     }
@@ -290,14 +312,20 @@ export async function storageInUse(ctx: QueryCtx | MutationCtx, storageId: Id<'_
 }
 const OLD_COMMANDS_READ = 2 * 1024 * 1024;
 
-// A command is over (finished, failed, cancelled, expired): its photos are no
-// longer on their way. Call before deleteIfUnused on them.
+// A command is over (finished, failed, cancelled, expired): its photos and
+// video chunks are no longer on their way. Call before deleteIfUnused on them.
 export const MAX_COMMAND_FILES = 6;
-// The most files any one command names: a review answer's mark cut-outs
-// (phone.ts respondReview, API 106) go past a message's 6.
+// The most files a review answer's mark cut-outs (phone.ts respondReview, API 106)
+// may carry. Video chunks on a send/create go past this (up to 24 chunks + 6
+// photos), so endCommandFiles drains every row for the command.
 export const MAX_FILES_PER_COMMAND = 20;
+const COMMAND_FILES_PAGE = 64;
 export async function endCommandFiles(ctx: MutationCtx, commandId: Id<'commands'>): Promise<void> {
-  for (const f of await ctx.db.query('commandFiles').withIndex('by_commandId', (q) => q.eq('commandId', commandId)).take(MAX_FILES_PER_COMMAND)) await ctx.db.delete(f._id);
+  for (;;) {
+    const batch = await ctx.db.query('commandFiles').withIndex('by_commandId', (q) => q.eq('commandId', commandId)).take(COMMAND_FILES_PAGE);
+    if (!batch.length) return;
+    for (const f of batch) await ctx.db.delete(f._id);
+  }
 }
 
 export async function uploadedBy(ctx: QueryCtx | MutationCtx, storageId: Id<'_storage'>): Promise<string | undefined> {
@@ -3517,13 +3545,18 @@ export const takeCommand = mutation({
   // attempt (API 85): the runner's id for this take, the same each time it
   // asks again after an error. Without one (an older runner) a second ask
   // gets false, as before.
-  args: { key: v.string(), commandId: v.id('commands'), attempt: v.optional(v.string()) },
+  // videos (API 114): set by runners that download and stitch `args.videos`.
+  // An older runner without it is answered false on a video command so it
+  // leaves the command pending instead of sending only the text and deleting
+  // the video chunks on finish.
+  args: { key: v.string(), commandId: v.id('commands'), attempt: v.optional(v.string()), videos: v.optional(v.boolean()) },
   returns: v.boolean(),
-  handler: async (ctx, { key, commandId, attempt }) => {
+  handler: async (ctx, { key, commandId, attempt, videos }) => {
     const caller = await runnerAuth(ctx, key, 'takeCommand');
     if (attempt !== undefined && !ATTEMPT.test(attempt)) throw new ConvexError({ kind: 'badArgs', message: 'attempt must be 8 to 64 letters, digits, - or _' });
     const c = await ctx.db.get(commandId);
     if (!c) return false;
+    if (Array.isArray(c.args?.videos) && c.args.videos.length > 0 && videos !== true) return false;
     // This same take, asked again: it committed, but its answer never reached
     // the runner (a dropped connection), which would otherwise drop the
     // command and leave it taken with nobody running it. The machine's
@@ -3546,7 +3579,7 @@ export const takeCommand = mutation({
         await command.send(ctx, commandId, { type: 'THREAD_ELSEWHERE' });
         await ctx.db.patch(commandId, { args: finishedArgs(c.args), note: t ? 'That thread is on another runner now.' : 'That thread has gone.' });
         await endCommandFiles(ctx, commandId);
-        for (const image of Array.isArray(c.args?.images) ? c.args.images : []) await deleteIfUnused(ctx, image.storageId);
+        for (const storageId of new Set(commandStorageIds(c.args))) await deleteIfUnused(ctx, storageId);
         return false;
       }
     }
@@ -3613,7 +3646,7 @@ export const finishCommand = mutation({
     // Only once nothing else names it: the same photo can be in another
     // runner's command, or in a picture row (deleteIfUnused).
     await endCommandFiles(ctx, commandId);
-    for (const image of Array.isArray(c.args?.images) ? c.args.images : []) await deleteIfUnused(ctx, image.storageId);
+    for (const storageId of new Set(commandStorageIds(c.args))) await deleteIfUnused(ctx, storageId);
     return null;
   },
 });
@@ -3667,7 +3700,7 @@ export const commandEnded = internalMutation({
     const note = why === 'lapsed' ? LAPSED_NOTE : c.takenAt !== undefined ? 'Its runner never finished it.' : 'No runner took it in time.';
     await ctx.db.patch(commandId, { args: why === 'lapsed' ? lapsedArgs(c.args) : finishedArgs(c.args), note });
     await endCommandFiles(ctx, commandId);
-    for (const image of Array.isArray(c.args?.images) ? c.args.images : []) await deleteIfUnused(ctx, image.storageId);
+    for (const storageId of new Set(commandStorageIds(c.args))) await deleteIfUnused(ctx, storageId);
     return null;
   },
 });
@@ -4012,8 +4045,8 @@ export const pruneOld = machines.internalMutation({
         // A finished command leaves through its machine (a lapsed one is
         // the one not final, as its runner's late answer could still come).
         await command.purge(machineCtx, c._id, { force: c.commandState.kind === 'lapsed' });
-        // Any record of its photos left from before endCommandFiles.
-        if (Array.isArray(c.args?.images) && c.args.images.length) await endCommandFiles(ctx, c._id);
+        // Any record of its photos or video chunks left from before endCommandFiles.
+        if (commandStorageIds(c.args).length) await endCommandFiles(ctx, c._id);
         left--;
       }
     }
@@ -4133,7 +4166,7 @@ export const pruneFiles = machines.internalMutation({
     // A taken one has lapsed long before (lapseCommands).
     for await (const c of ctx.db.query('commands').withIndex('by_state_created', (q) => q.eq('state', 'pending').lt('createdAt', now - COMMAND_KEEP_MS))) {
       if (full()) break;
-      charge(c, Array.isArray(c.args?.images) ? c.args.images.length : 0);
+      charge(c, commandStorageIds(c.args).length);
       await command.send(machineCtx, c._id, { type: 'EXPIRE' });
     }
     if (full()) await ctx.scheduler.runAfter(0, internal.sync.pruneFiles, {});

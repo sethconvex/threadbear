@@ -43,6 +43,13 @@ Feature: Settings
     When I press "Send tool output and diffs to your Convex deployment" in Settings
     Then Settings says full sync is on
 
+  @settings.general @swift-pending
+  Scenario: Turning on Quiet inbox changes the runner's setting
+    When I open Settings
+    Then Settings says Quiet inbox is off
+    When I press "Archive finished threads of yours when a model judges you didn't need to see the reply" in Settings
+    Then Settings says Quiet inbox is on
+
   @settings.models @swift-pending
   Scenario: A private folder can be taken off
     When I open Settings on "models"

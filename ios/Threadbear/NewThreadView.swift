@@ -164,7 +164,7 @@ struct NewThreadView: View {
             HStack {
                 if model.canSendPhotos {
                     PhotoMenu(words: words) {
-                        Label("Add a photo", systemImage: "photo")
+                        Label(model.canSendVideos ? "Photo or video" : "Add a photo", systemImage: "photo")
                             .font(.subheadline)
                     }
                 }
@@ -288,8 +288,8 @@ struct NewThreadView: View {
         starting = Task {
             defer { starting = nil }
             do {
-                let images = try await model.upload(photos)
-                // Cancelled while the photos were going up: no thread after all.
+                let (images, videos) = try await model.upload(photos)
+                // Cancelled while the media was going up: no thread after all.
                 try Task.checkCancellation()
                 // Picked now if the sheet never got to (the runners or the
                 // API version came in as Start was tapped).
@@ -309,7 +309,7 @@ struct NewThreadView: View {
                     effort: wireSettings.effort
                 )
                 let commandId = try await backend.create(text: message, runnerId: draft.runnerId, cwd: nil, images: images,
-                                                         settings: wireSettings)
+                                                         videos: videos, settings: wireSettings)
                 model.sent(photos)
                 model.started(commandId: commandId, message: message, draft: draft)
                 onStarted(commandId)

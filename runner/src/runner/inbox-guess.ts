@@ -22,9 +22,10 @@
 // nowhere. The check-in (the experiment's reminder) reads the file and asks
 // him what to do with it.
 //
-// With quietInboxMine on as well (23 Nov 2026), the strong model's skip
-// does archive the thread (quietArchive), and the app counts and lists
-// what it hid, each with "Should have shown me" (noteWrongHide).
+// With Settings.quietInbox on (started as experiment quietInboxMine on 23 Nov
+// 2026, graduated to a normal setting on 29 Nov; off by default), the strong
+// model's skip archives the thread (quietArchive), and an archived row offers
+// "Should have shown me" (noteWrongHide).
 //
 // Each method's `this` is the Runner; runner.ts puts them on its prototype.
 import crypto from 'node:crypto';
@@ -38,13 +39,9 @@ import { placeOf } from '../place.ts';
 import { latestMessages } from './card-review.ts';
 import { OPUS } from '../models/index.ts';
 import { quietArchivedNote } from '../place-notes.ts';
+import { quietInboxOn } from '../settings.ts';
 
 export const INBOX_GUESS = 'inboxGuess';
-// Acting on the guess (experiment quietInboxMine, part of the quiet inbox):
-// Mike, 23 Nov 2026, after the second prompt's replay (Opus caught 69 of
-// his 86 "Didn't need this" and hid none of his 7 "Glad I saw this"): turn
-// it on for real, and let him count and list what it hid.
-export const QUIET_INBOX_MINE = 'quietInboxMine';
 // In the runner's data folder: a line per guess and per archive.
 export const INBOX_GUESS_FILE = 'inbox-guess.jsonl';
 // The most of his message and of the reply a model is shown. A longer
@@ -186,7 +183,9 @@ export const inboxGuessPart = {
   async guessInbox(this: Runner, st: ThreadState, reply: string, next: boolean): Promise<void> {
     const { rec, rt } = st;
     try {
-      if (!experimentOn(this.cfg.home, INBOX_GUESS)) return;
+      const guessExp = experimentOn(this.cfg.home, INBOX_GUESS);
+      const quiet = quietInboxOn(this.cfg.home);
+      if (!guessExp && !quiet) return;
       // Another lab's review of a change archives itself: nothing to learn.
       if (rec.reviewOf || rec.coordinatorHelperFor || this.coordinators?.forThread(rec.id)) return;
       // So does a helper nobody's touched, when it finishes clean
@@ -207,7 +206,7 @@ export const inboxGuessPart = {
         if (rt.deleted || this.stopping || this.looseEndsCard(st) !== seq) return;
         if (ends.length) guesses = [{ by: 'rule', skip: false, why: 'Something is still open or booked.' }];
         else if (helper) return;
-        else guesses = await this.askInboxGuess(st, reply);
+        else guesses = await this.askInboxGuess(st, reply, !guessExp);
       }
       // A new turn, or him putting it away, while the models thought: the
       // archive's own line has what there was by then.
@@ -241,7 +240,7 @@ export const inboxGuessPart = {
       const seq = this.looseEndsCard(st);
       if (seq === undefined || rec.inboxGuess?.seq === seq) return;
       if (within !== undefined && this.clock.now() - Date.parse(rec.finished.at) > within) return;
-      if (!experimentOn(this.cfg.home, INBOX_GUESS)) return;
+      if (!experimentOn(this.cfg.home, INBOX_GUESS) && !quietInboxOn(this.cfg.home)) return;
       const log = this.store.log(rec.id);
       const done = log.read(seq, seq)[0];
       if (done?.type !== 'turn.completed') return;
@@ -260,15 +259,17 @@ export const inboxGuessPart = {
     }
   },
 
-  // A cheap model and a strong one, side by side, so the check-in can say
-  // whether the cheap one is good enough. One that can't answer (no pool,
-  // a private folder, no room) just has no guess.
-  async askInboxGuess(this: Runner, st: ThreadState, reply: string): Promise<Guess[]> {
+  // With only Settings.quietInbox on (no inboxGuess experiment), only the
+  // strong model is asked; with inboxGuess on, a cheap model and a strong one
+  // run side by side so the check-in can compare them. One that can't answer
+  // (no pool, a private folder, no room) just has no guess.
+  async askInboxGuess(this: Runner, st: ThreadState, reply: string, onlyStrong = false): Promise<Guess[]> {
     const models = this.models;
     if (!models) return [];
     const prompt = guessPrompt(this, st, reply);
+    const tiers = onlyStrong ? [true] : [false, true];
     const asked = await Promise.all(
-      [false, true].map(async (strong): Promise<Guess | undefined> => {
+      tiers.map(async (strong): Promise<Guess | undefined> => {
         const res = await models.generate({ feature: INBOX_GUESS, cwd: st.rec.cwd, system: GUESS_SYSTEM, prompt, maxTokens: 200, strong });
         if (!res.ok) {
           this.log.info('inbox guess could not run', { threadId: st.rec.id, strong, reason: res.reason });
@@ -282,11 +283,11 @@ export const inboxGuessPart = {
     return asked.filter((g): g is Guess => Boolean(g));
   },
 
-  // The quiet inbox for his own threads (experiment quietInboxMine): the
-  // strong model's skip archives the thread, as a helper's clean finish
-  // does (settleQuietly). Only Opus decides: Haiku alone, or a rule's
-  // guess (always a show), never archives. Not one he's starred, already
-  // looked at the done card of, or brought back out of the archive once
+  // Quiet inbox for your own threads (Settings.quietInbox): the strong
+  // model's skip archives the thread, as a helper's clean finish does
+  // (settleQuietly). Only Opus (or Codex answering for it) decides: Haiku
+  // alone, or a rule's guess (always a show), never archives. Not one starred,
+  // already looked at the done card of, or brought back out of the archive once
   // (keptOut, which "Should have shown me" sets too), nor a reminder he set
   // himself (isReminder), nor one he asked for as its own thread
   // (detached): those are his. A detached reply is often the answer he
@@ -294,7 +295,7 @@ export const inboxGuessPart = {
   // (26 Nov 2026, the perpetual spinach lookup).
   quietArchive(this: Runner, st: ThreadState, seq: number, guesses: Guess[]): void {
     const { rec, rt } = st;
-    if (!experimentOn(this.cfg.home, QUIET_INBOX_MINE)) return;
+    if (!quietInboxOn(this.cfg.home)) return;
     // Opus, or Codex answering for it (a pool whose Claude login is out of
     // room answers on another agent's default, labelled so in
     // models/index.ts). Other agents don't count.
@@ -346,13 +347,13 @@ export const inboxGuessPart = {
   // it back (sendTo, before the message moves it): a `revive` line saying
   // who put it away, when and why, so the quiet inbox's review can see the
   // threads he wanted back that no Archive menu pick would show. Written
-  // with or without quietInboxMine. The log is read after the send has
-  // gone on, so it never waits on this.
+  // when Settings.quietInbox or inboxGuess is on. The log is read after the
+  // send has gone on, so it never waits on this.
   noteRevive(this: Runner, st: ThreadState, text: string): void {
     const { rec } = st;
     try {
       const place = placeOf(rec);
-      if (place.kind === 'inbox' || !experimentOn(this.cfg.home, INBOX_GUESS)) return;
+      if (place.kind === 'inbox' || (!experimentOn(this.cfg.home, INBOX_GUESS) && !quietInboxOn(this.cfg.home))) return;
       const from = place.kind === 'archived' ? 'archived' : 'hibernated';
       const quiet = from === 'archived' ? rec.quietlyArchived : undefined;
       const byRecord: PutAwayBy | undefined = quiet ? 'quiet' : from === 'archived' ? (rec.archivedBy && BY[rec.archivedBy]) : hibernatedBy(rec);

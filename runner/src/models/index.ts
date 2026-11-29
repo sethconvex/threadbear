@@ -310,7 +310,7 @@ export class Models {
 
   // The pool's small-job providers in the order we try them: Mike's custom
   // `models.providers` order when set, else Claude first (small jobs are
-  // written for Haiku and Opus, and quietInboxMine acts only on Opus), then
+  // written for Haiku and Opus, and Quiet inbox acts on Opus or Codex), then
   // Codex, then any other small-job providers in the pool in pool order
   // (e.g. Grok, OpenCode). Never leaves the chosen pool, so separate pools
   // (e.g. work) stay isolated.

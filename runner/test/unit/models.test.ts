@@ -244,6 +244,15 @@ test("settings: spareWeek is on until turned off, and saved as runner.json's spa
   assert.throws(() => s.methods['settings.update']({ spareWeek: 'no' }), (e: RpcError) => e.code === ErrorCode.badParams);
 });
 
+test("settings: quietInbox is off until turned on, and saved as runner.json's quietInbox", () => {
+  const s = settingsSetup();
+  assert.equal(s.svc.get().quietInbox, false);
+  const r = s.methods['settings.update']({ quietInbox: true }) as { settings: { quietInbox: boolean } };
+  assert.equal(r.settings.quietInbox, true);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(s.home, 'runner.json'), 'utf8')).quietInbox, true);
+  assert.throws(() => s.methods['settings.update']({ quietInbox: 'yes' }), (e: RpcError) => e.code === ErrorCode.badParams);
+});
+
 test("settings: bringIn is every 5 days until changed, and keeps the rest of runner.json's releases", () => {
   const s = settingsSetup();
   assert.equal(s.svc.get().bringIn, 5);

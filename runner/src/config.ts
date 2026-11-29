@@ -265,6 +265,10 @@ export type RunnerJson = {
   // spareWeek: false stops the runner starting a thread by itself when a
   // login's week is about to go unused (spare-week.ts). On when absent.
   spareWeek?: boolean;
+  // quietInbox: true lets a strong model quietly archive your own finished
+  // threads when you didn't need to read the reply (runner/inbox-guess.ts).
+  // Off unless true.
+  quietInbox?: boolean;
   // bringIn: how often a fork's runner starts a thread to bring in Mike's
   // releases (bring-in.ts): every so many days, 'important' or 'off'.
   // checkup: false stops that thread offering Mike a check-up (checkup.ts).

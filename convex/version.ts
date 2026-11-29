@@ -534,4 +534,11 @@
 //    ask (Auto's safety check, a rule, a hook), which the phones, the website
 //    and another Mac's relay show under its title. A runner sends it only to
 //    a backend of 113 or later; an older phone ignores it.
-export const API_VERSION = 113;
+// 114: videos from the phone (docs/protocol/threads.md, "Videos from the
+//    phone"). phone:send and phone:create take optional `videos`
+//    ({ chunks: Id<'_storage'>[], name? }[]), each chunk uploaded through
+//    phone:imageUploadUrl and /phone/upload (1 chunk for compressed clips up
+//    to 10 MB, up to 12 chunks for larger ones). phone:waiting adds optional
+//    `videos` when non-zero. Older phones never send `videos`; a newer phone
+//    offers videos only from 114.
+export const API_VERSION = 114;

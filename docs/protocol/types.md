@@ -252,12 +252,11 @@ type ThreadSummary = {
                         // while archivedAt is set (Who archived a thread)
   archiveVerdict?: "worked" | "didntWork" | "notNeeded" | "didntNeedToSee" | "gladISaw" | "notSure" // how it went, Mike's
                         // pick from the done card's Archive menu
-  quietlyArchived?: { at: string, why: string } // archived by the quiet
-                        // inbox for Mike's own threads (experiment
-                        // quietInboxMine): when, and the strong model's one
-                        // line on why he didn't need to see it. Only while
-                        // archivedAt is set and archivedBy is "threadbear"
-                        // (threads.md, "Inbox guess")
+  quietlyArchived?: { at: string, why: string } // archived by Quiet inbox
+                        // for your own threads (Settings.quietInbox): when,
+                        // and the strong model's one line on why you didn't
+                        // need to see it. Only while archivedAt is set and
+                        // archivedBy is "threadbear" (threads.md, "Inbox guess")
   coordinatorProjectId?: string // Optional project coordinator. Nonempty project id;
                         // shown under Coordinators before Starred, even asleep.
                         // Archived still wins. Missing or malformed: ordinary thread.
@@ -735,6 +734,11 @@ type Settings = {
                         // about to go unused (runner/src/spare-week.ts);
                         // runner.json spareWeek, on unless false. Absent
                         // from an older runner: clients show no switch
+  quietInbox?: boolean  // archive your own finished threads when a strong
+                        // model judges you didn't need to read the reply
+                        // (runner/src/runner/inbox-guess.ts); runner.json
+                        // quietInbox, off unless true. Absent from an older
+                        // runner: clients show no switch
   fullSync: boolean     // full sync, as runner.json's sync.full says; it
                         // takes effect when the runner next starts
                         // (docs/convex-backend.md, "Full sync"; `tb settings full on|off`)

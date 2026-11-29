@@ -3129,13 +3129,17 @@ impl SidePane {
             // Its menu was the thread's, gone with it (⌘N): kept, it would
             // come back over the thread later as if just opened.
             self.menu = None;
+            let note = match section {
+                HIGHLIGHTS => "Pick a thread to see its Highlights.",
+                FILES => "Pick a thread to see its Files.",
+                PATCHES => "Pick a thread to see its Patches.",
+                BROWSER => "Pick a thread to see its Browser.",
+                _ => "Pick a thread to see this panel.",
+            };
             return v_flex()
                 .size_full()
                 .bg(bg)
-                .child(crate::files::pane_note(
-                    "Pick a thread to see its Highlights.",
-                    p,
-                ))
+                .child(crate::files::pane_note(note, p))
                 .into_any_element();
         };
         // A section the thread no longer has (a panel its patch took away).

@@ -779,17 +779,19 @@ public struct ThreadPictures: Sendable, Hashable {
         return matching.first { $0.seq == seq } ?? matching.last { $0.seq <= seq } ?? matching.last
     }
 
-    /// The photos Mike sent with his message at `seq`, in their order, as
-    /// the runner put them up (`src` picture:N, share-images.ts
+    /// The photos and videos Mike sent with his message at `seq`, in their order,
+    /// as the runner put them up (`src` picture:N and video:N, share-images.ts
     /// pastedImagesInEvent). Empty when they stayed on the Mac.
     public func pasted(seq: Int) -> [MessageImage] {
         images
-            .compactMap { image -> (Int, MessageImage)? in
-                guard image.seq == seq, let n = Self.pictureNumber(image.src) else { return nil }
-                return (n, image)
+            .compactMap { image -> (Int, Int, MessageImage)? in
+                guard image.seq == seq else { return nil }
+                if let n = Self.pictureNumber(image.src) { return (0, n, image) }
+                if let n = Self.videoNumber(image.src) { return (1, n, image) }
+                return nil
             }
-            .sorted { $0.0 < $1.0 }
-            .map(\.1)
+            .sorted { ($0.0, $0.1) < ($1.0, $1.1) }
+            .map(\.2)
             // Each is a download and a bitmap: one message's are held to the
             // same count as its Markdown pictures (Daybreak finding 130).
             .prefix(MarkdownBlock.maxPictures)
@@ -813,6 +815,11 @@ public struct ThreadPictures: Sendable, Hashable {
 
     static func pictureNumber(_ src: String?) -> Int? {
         guard let src, src.hasPrefix("picture:"), let n = Int(src.dropFirst(8)), n > 0 else { return nil }
+        return n
+    }
+
+    static func videoNumber(_ src: String?) -> Int? {
+        guard let src, src.hasPrefix("video:"), let n = Int(src.dropFirst(6)), n > 0 else { return nil }
         return n
     }
 
@@ -1014,6 +1021,18 @@ public struct PhoneIdentity: Codable, Sendable, Hashable {
 /// The App Store app meets backends of every age (everyone's Threadbear
 /// updates on its own schedule), so it says when one is too old rather than
 /// failing in odd ways. docs/setup-and-updates.md section 2.4.
+/// One video queued with `phone:send` or `phone:create` (backend API 114):
+/// 1 storage id for a compressed clip up to 10 MB, or up to 12 chunk storage ids.
+public struct PhoneVideoUpload: Codable, Sendable, Hashable {
+    public let chunks: [String]
+    public let name: String?
+
+    public init(chunks: [String], name: String? = nil) {
+        self.chunks = chunks
+        self.name = name
+    }
+}
+
 public enum BackendCompatibility {
     /// The lowest backend API version this app works with. Raise it only when
     /// the app starts relying on something a newer backend added.
@@ -1021,7 +1040,7 @@ public enum BackendCompatibility {
     /// The newest backend API this app knows. From 2 a thread's messages come
     /// from phone:messages (every message and tool line, paged in Convex);
     /// an older backend still gets phone:thread and the runner's paging.
-    public static let currentAPIVersion = 107
+    public static let currentAPIVersion = 114
     public static let messagePagesAPIVersion = 2
     /// From 79 phone:messages gives a login's notes to an app that asks.
     public static let loginNotesAPIVersion = 79
@@ -1056,6 +1075,9 @@ public enum BackendCompatibility {
     /// From 18 a message can carry photos (phone:imageUploadUrl). Older
     /// backends can't take them, so the phone doesn't offer them.
     public static let photosAPIVersion = 18
+    /// From 114 a message can carry compressed or chunked videos (`videos` on
+    /// phone:send and phone:create). Older backends refuse the field.
+    public static let videosAPIVersion = 114
     /// From 19 the Pocket (phone:pocket). Cards already saved on the phone
     /// still show on anything older, or with no signal.
     public static let pocketAPIVersion = 19

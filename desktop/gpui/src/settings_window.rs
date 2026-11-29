@@ -840,6 +840,23 @@ impl SettingsWindow {
                 );
             }
         }
+        if let Some(on) = settings.quiet_inbox {
+            let switch = self.switch(
+                "settings-quiet-inbox-switch",
+                on,
+                "Archive finished threads of yours when a model judges you didn't need to see the reply",
+                cx,
+                |this, on, cx| this.update(json!({ "quietInbox": on }), cx),
+            );
+            sections.push(section(
+                "settings-quiet-inbox",
+                "Quiet inbox",
+                "Threads another thread started already archive themselves when they finish clean. With this on, when one of your own threads finishes with nothing for you, Opus (or Codex when Claude logins are out of room) judges whether you needed to read the reply, and archives routine ones with a note saying why. Threads with follow-ups, anything left open, a star, a pending design review, ones you had open, ones you brought back, or X bookmark reminders stay in your inbox. Right-click an archived thread and pick Should Have Shown Me to bring it back.",
+                "explain why Quiet inbox hid a thread, or turn it on or off for you.",
+                vec![row("Archive finished threads you didn't need to see", switch, cx)],
+                cx,
+            ));
+        }
         // Why it's worth turning on, then what's in it, for anyone wary of
         // turning it on (the Swift app's, Mike, 29 Oct). This Mac's own
         // (activity.rs), but where the Swift app has it.
@@ -2322,6 +2339,7 @@ impl SettingsWindow {
             "keepAwake": settings.as_ref().and_then(|s| s.keep_awake),
             "fullSync": settings.as_ref().and_then(|s| s.full_sync),
             "spareWeek": settings.as_ref().and_then(|s| s.spare_week),
+            "quietInbox": settings.as_ref().and_then(|s| s.quiet_inbox),
             // Usage's switch for a model's own week, while a login has one.
             "modelWeeks": self.app.upgrade().and_then(|a| {
                 let a = a.read(cx);

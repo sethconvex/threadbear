@@ -85,8 +85,8 @@ export const WAIT_MOVES: Move[] = [
   { from: PUT_AWAY, to: 'done', on: 'the user wakes it and it has nothing for him' },
   { from: ['onThreads', 'appRestart', 'hibernating'], to: 'card', on: 'a card stays open while it hibernates and then wakes' },
   // The quiet inbox archives too (runner/src/runner/quiet-inbox.ts): a
-  // helper's finished thread, and with quietInboxMine one of Mike's a model
-  // guessed he didn't need to see.
+  // helper's finished thread, and with Settings.quietInbox one of yours a
+  // strong model guessed you didn't need to see.
   { from: '*', to: 'archived', on: 'the user archives it, or the quiet inbox does' },
   { from: ['archived'], to: 'needsYou', on: 'the user unarchives it' },
   { from: ['archived'], to: 'done', on: 'the user unarchives it' },

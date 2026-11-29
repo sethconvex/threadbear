@@ -16,7 +16,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type { ThreadState } from '../runner.ts';
-import { checkImages, oneLine, titleFrom, userMessage } from './messages.ts';
+import { checkImages, checkVideos, oneLine, titleFrom, userMessage } from './messages.ts';
+import type { PhoneVideoInput } from '../media.ts';
 import { effortTitle, explicitModelKind, modelRow, modelTitle, ModelListsPending, nativeModelProvider } from './models.ts';
 import { newRuntime } from './runtime.ts';
 import { providerInfo, providerName } from '../providers.ts';
@@ -27,6 +28,7 @@ export const newThreadsPart = {
   create(this: Runner, params: {
     text: string;
     images?: ImageRef[];
+    videos?: PhoneVideoInput[];
     cwd?: string;
     accountId?: string;
     poolId?: string;
@@ -57,8 +59,9 @@ export const newThreadsPart = {
     // runner/warm-start.ts): the thread is made under its id.
     warmId?: string;
   }): { thread: ThreadSummary; turnId: string } {
-    if (!params.text && !params.images?.length) throw new RpcError(ErrorCode.badParams, 'text or images required');
+    if (!params.text && !params.images?.length && !params.videos?.length) throw new RpcError(ErrorCode.badParams, 'text or images required');
     checkImages(params.images ?? []);
+    checkVideos(params.videos ?? []);
     const projectIds = params.projectIds ?? [];
     if (projectIds.length) {
       const projects = this.projects;
@@ -71,7 +74,7 @@ export const newThreadsPart = {
     if (params.starred) st.rec.starredAt = this.isoNow();
     if (spare) this.cli(st, { kind: 'claim', spare });
     if (projectIds.length) this.projects!.changeMembership(st.rec.id, { add: projectIds, by: 'mike' });
-    const turnId = this.sendTo(st, params.text ?? '', params.images ?? [], { origin: params.origin, wakeReason: params.wakeReason, scheduleId: params.scheduleId });
+    const turnId = this.sendTo(st, params.text ?? '', params.images ?? [], { origin: params.origin, wakeReason: params.wakeReason, scheduleId: params.scheduleId, ...(params.videos?.length ? { videos: params.videos } : {}) });
     // Under the first turn, so they read as part of starting it.
     for (const text of notes) this.emit(st, { type: 'system.note', text }, st.rt.turn?.turnId ?? turnId);
     // Kept on show by its shape, as moveLogin's is (is_login_note).
@@ -176,6 +179,8 @@ export const newThreadsPart = {
   // its folder, login, model and effort as create picks them.
   makeThread(this: Runner, params: {
     text: string;
+    images?: ImageRef[];
+    videos?: PhoneVideoInput[];
     cwd?: string;
     accountId?: string;
     poolId?: string;
@@ -227,6 +232,8 @@ export const newThreadsPart = {
   // (runner/warm-start.ts), under the ids given.
   draftRecord(this: Runner, params: {
     text: string;
+    images?: ImageRef[];
+    videos?: PhoneVideoInput[];
     cwd?: string;
     accountId?: string;
     poolId?: string;
@@ -289,7 +296,7 @@ export const newThreadsPart = {
     const id = params.id ?? ids?.id ?? crypto.randomUUID();
     const rec: ThreadRecord = {
       id,
-      title: params.title?.trim() ? cutSafely(params.title.trim(), 200) : titleFrom(params.text),
+      title: params.title?.trim() ? cutSafely(params.title.trim(), 200) : titleFrom(params.text, !params.images?.length && params.videos?.length ? 'Video' : 'Image'),
       titleSet: Boolean(params.title?.trim()),
       cwd,
       accountId,

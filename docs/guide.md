@@ -941,20 +941,21 @@ out of the archive, and so does one that failed or was stopped. So does one
 you asked for as its own thread, rather than as part of the work that
 started it: the reply is often what you wanted to read. Threads you
 started, and ones a tool or a schedule started, don't archive this way,
-unless you've turned on the experiment Quiet inbox for your threads.
+unless you turn on Settings > General > Quiet inbox (`"quietInbox": true`
+in `runner.json`, off by default).
 
-With that on (and Inbox guess, which it builds on), one of your own threads
-that finishes with nothing for you is archived too when a model judges you
-didn't need to read the reply, with a note in the thread giving its reason.
-Not one with follow-ups, anything left open or a design review waiting for
-you, one you've starred, one you
-had open as it finished, one you've brought back out of the archive
-before, or one you asked for as its own thread. To check what it hid, a
-daily thread lists the ones it archived the day before, each with the model's
-reason: tell it which you should have seen, and it brings them back and
-writes the misses down. Or right-click an
-archived thread and pick Should Have Shown Me, which brings it straight
-back to your inbox and tells the model it got that one wrong.
+With Quiet inbox on, one of your own threads that finishes with nothing for
+you is archived too when a strong model (Opus, or Codex when your pool's
+Claude logins are out of room) judges you didn't need to read the reply, with
+a note in the thread giving its reason. Not one with follow-ups, anything left
+open or a design review waiting for you, one you've starred, one you had open
+as it finished, one you've brought back out of the archive before, one you
+asked for as its own thread, or a reminder you set yourself (a thread an X
+bookmark started). Right-click an archived thread and pick Should Have Shown
+Me (or run `tb unarchive <id> --wrong-hide`) to bring it straight back to your
+inbox and record that Quiet inbox got that one wrong. Its decisions,
+corrections and revives (when you write to an archived or hibernating thread)
+are written to `inbox-guess.jsonl` in the runner's data folder.
 
 Back and Forward (⌘[ and ⌘], in the Go menu, or the ‹ and › beside the share
 icon at the top right of a thread) step through the threads and
@@ -1900,7 +1901,11 @@ no honey. The tooltip distinguishes a short block from an empty week and
 uses reset times from the provider, without burn-rate predictions.
 
 Threadbear learns these numbers from the threads it runs, so a login's bars
-fill in once it has run something.
+fill in once it has run something. When the newest reading behind a row is
+more than fifteen minutes old, the row says when it was taken ("Numbers from
+11:55 am"). Without Token Stats polling in the background, a reading only
+moves when one of the login's own turns runs, so usage spent in other apps
+shows up here only at the next one.
 
 At the top it shows what you've spent: tokens today (and what a usual day
 had spent by this time), in the last hour and over the last 7 days, with a
@@ -2258,7 +2263,7 @@ swipe. The search at the top of the inbox finds any thread, hibernating
 and archived ones too, by its title, last reply, project, the librarian's
 search words for it, or a word said anywhere in it. What a thread needs from you shows under its reply with the
 likely answers as buttons (type in the box to say something else; the one you tap spins until the runner has it, and the card comes back if it's refused). To add details to an answer, write them in the card's Add details box under the answers before you tap one: they go after your pick in the same message, as words typed in the Mac's message box do. On the website, pick on the card and write in the message box, and Send takes both.
-A thread that's done offers its suggested next steps and Archive, which takes you back to the inbox as its row slides away. Hibernate from a thread's ... menu does the same, with its row sinking towards the Hibernating heading. Clear the last thread from the inbox and the bear waves at you, the once. Pull the inbox down and let go to reconnect to your Mac's mirror, if the list ever looks stuck. A new thread from the phone or the website starts in your default folder; pick its model and effort under the message, or leave them on Default. With more than one runner it starts on the first one that's online in your order, so a sleeping Mac doesn't hold it up; pick another under Runner, or change the order in Settings > Runners > Change the order. The sheet closes as soon as you tap Start, and a row at the top of the inbox says Starting until that Mac has made the thread, which then opens. If it couldn't start, the row says why; tap it to open it again as you left it, photos and choices too. While a thread is working and nothing's typed, Send turns into Stop, as on the Mac, here and on the website; it spins until the turn has stopped. Anything typed while it works goes into that turn instead. Paste a photo straight into any message box, or add one with the photo button: it goes in where the cursor is as a chip, "Picture 1", as on the Mac, and pictures in your messages show as chips too. The photos you sent show over your message, where the Mac uploaded them for your website (on unless `"sync": { "pastedPictures": false }`); one that stayed on the Mac leaves a "[1 picture]" line instead. Pictures an agent puts in its reply or pins show in the thread, and animated GIFs play (one of hundreds of frames, or too big or fast to keep decoding, shows its first frame still, and Android plays four at once at most); tap one to see it full screen and pinch to zoom. An MP4 or MOV video an agent pins shows its first frame with a play button, and plays when you tap it. Anything over 10 MB, or from a thread that's been quiet for over two weeks, says it's on your Mac. Rename a thread from its ... menu or the menu when you press and hold its row: the new title shows straight away, and goes back with the error if your Mac can't take it. To point one thread at another, use Copy Thread ID in the same menus, and paste it into a message, here or on the Mac: it goes in as a link to that thread, with its title. When the Mac a thread runs on is asleep or offline, its message box says so, and what you send waits for it: each message shows faded with a Cancel under it until that Mac takes it, and Cancel puts its words back in the box. It can send notifications too,
+A thread that's done offers its suggested next steps and Archive, which takes you back to the inbox as its row slides away. Hibernate from a thread's ... menu does the same, with its row sinking towards the Hibernating heading. Clear the last thread from the inbox and the bear waves at you, the once. Pull the inbox down and let go to reconnect to your Mac's mirror, if the list ever looks stuck. A new thread from the phone or the website starts in your default folder; pick its model and effort under the message, or leave them on Default. With more than one runner it starts on the first one that's online in your order, so a sleeping Mac doesn't hold it up; pick another under Runner, or change the order in Settings > Runners > Change the order. The sheet closes as soon as you tap Start, and a row at the top of the inbox says Starting until that Mac has made the thread, which then opens. If it couldn't start, the row says why; tap it to open it again as you left it, photos and choices too. While a thread is working and nothing's typed, Send turns into Stop, as on the Mac, here and on the website; it spins until the turn has stopped. Anything typed while it works goes into that turn instead. Paste a photo straight into any message box, or add a photo or video with the `+` button: it goes in where the cursor is as a chip, "Picture 1" or "Video 1", as on the Mac, and pictures and videos in your messages show as chips too. Videos are compressed on the phone to MP4 with location metadata stripped; clips up to 10 MB upload in one go, and longer clips up to 108 MB split into 9 MB chunks that your Mac stitches back into the thread's `media/` folder. The photos (and videos up to 10 MB) you sent show over your message, where the Mac uploaded them for your website (on unless `"sync": { "pastedPictures": false }`); one that stayed on the Mac leaves a "[1 picture]" line or video file chip instead. Pictures an agent puts in its reply or pins show in the thread, and animated GIFs play (one of hundreds of frames, or too big or fast to keep decoding, shows its first frame still, and Android plays four at once at most); tap one to see it full screen and pinch to zoom. An MP4 or MOV video an agent pins shows its first frame with a play button, and plays when you tap it. Anything over 10 MB, or from a thread that's been quiet for over two weeks, says it's on your Mac. Rename a thread from its ... menu or the menu when you press and hold its row: the new title shows straight away, and goes back with the error if your Mac can't take it. To point one thread at another, use Copy Thread ID in the same menus, and paste it into a message, here or on the Mac: it goes in as a link to that thread, with its title. When the Mac a thread runs on is asleep or offline, its message box says so, and what you send waits for it: each message shows faded with a Cancel under it until that Mac takes it, and Cancel puts its words back in the box. It can send notifications too,
 though you don't need them for any of that. It pairs with your Mac by scanning a
 QR code: on the Mac, Settings (⌘,) > Phone & browser > Show the code, then
 scan it with Scan the code in the iPhone or Android app (not the Camera app:

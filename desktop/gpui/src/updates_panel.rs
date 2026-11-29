@@ -157,6 +157,9 @@ impl Threadbear {
     /// `runner.updates`: replaces the one from hello.
     pub(crate) fn runner_updates_changed(&mut self, params: &Value) {
         self.updates_panel.runner = RunnerUpdates::decode(&params["updates"]);
+        // The first upstream check can start after hello, so refresh this
+        // from runner.updates too (otherwise Updates from Mike goes missing).
+        (self.upstream_on, self.upstream_checkout) = rules::upstream_following(&params["updates"]);
     }
 
     /// The app's own update (app_update.rs).

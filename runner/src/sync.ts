@@ -31,7 +31,7 @@ import { RunnerStats, type MachineStats } from './runner-stats.ts';
 import { draftFromPhone, mergePhoneMarks, phoneReview, reviewStills } from './phone-reviews.ts';
 import { experimentOn } from './experiments.ts';
 import { imagesInEvent, PAGE_TYPE, pastedImagesInEvent, readReplyImage, readShareImage, readShareMedia, replyImagesInEvent, type ReplyImage, type ShareImage } from './share-images.ts';
-import { extForMediaType, sniffImage } from './media.ts';
+import { extForMediaType, MAX_PHONE_VIDEO_BYTES, readVideoInfo, sniffImage, type PhoneVideoInput } from './media.ts';
 import { makeFunctionReference } from 'convex/server';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
@@ -175,7 +175,8 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-export const BACKEND_API_VERSION = 113;
+export const BACKEND_API_VERSION = 114;
+export const PHONE_VIDEOS_API_VERSION = 114;
 // From this one an approval card on the thread's row carries `reason`, what
 // made it ask (Auto's safety check, a rule, a hook), so the phones and the
 // website say why as the Mac does (Ville's fork, 16 Nov 2026). An older
@@ -709,7 +710,7 @@ type Host = {
 // phoneCommands), so they can answer later; apply() waits for each.
 export type CommandHost = {
   // origin: absent for a message Mike sent from the main Mac (a command `from: "mac"`).
-  send(threadId: string, text: string, images: ImageRef[], opts: { origin?: 'phone'; answers?: AskAnswer[] }): unknown;
+  send(threadId: string, text: string, images: ImageRef[], opts: { origin?: 'phone'; answers?: AskAnswer[]; videos?: PhoneVideoInput[] }): unknown;
   confirmRequestStart?(threadId: string, approvalId: string, claim: string, release: boolean): unknown;
   respondApproval(p: { threadId: string; approvalId: string; decision: ApprovalDecision; message?: string; answers?: Record<string, string>; remote?: boolean }): unknown;
   answerSecret(p: { threadId: string; approvalId: string; secret?: string; decline?: boolean }): unknown;
@@ -733,7 +734,7 @@ export type CommandHost = {
   hibernateWhen?(p: { threadId: string; said: string }): unknown;
   // Seen up to the last event it has.
   markSeen(threadId: string): unknown;
-  create(p: { text: string; images?: ImageRef[]; cwd?: string; accountId?: string; poolId?: string; provider?: Provider; model?: string; effort?: EffortLevel; permissionMode?: PermissionMode; origin?: 'phone' }): { thread: ThreadSummary } | Promise<{ thread: ThreadSummary }>;
+  create(p: { text: string; images?: ImageRef[]; videos?: PhoneVideoInput[]; cwd?: string; accountId?: string; poolId?: string; provider?: Provider; model?: string; effort?: EffortLevel; permissionMode?: PermissionMode; origin?: 'phone' }): { thread: ThreadSummary } | Promise<{ thread: ThreadSummary }>;
   // Stops the thread's turn (a command from the main Mac, API 44).
   interrupt?(threadId: string, opts?: { byMike?: boolean }): unknown;
   share(threadId: string, p: { access: 'off' | 'link'; newLink?: boolean }): unknown;
@@ -964,6 +965,22 @@ export function convexUploader(fetchFn: typeof fetch = fetch): Upload {
 export function convexDownloader(fetchFn: typeof fetch = fetch): Download {
   return async (url) => {
     const res = await fetchFn(url, { signal: AbortSignal.timeout(POST_TIMEOUT_MS) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.byteLength > MAX_PHONE_IMAGE_BYTES) throw new Error('too big');
+    return bytes;
+  };
+}
+
+const VIDEO_CHUNK_TIMEOUT_MS = 2 * 60_000;
+const MAX_PHONE_VIDEOS = 6;
+const MAX_PHONE_VIDEO_CHUNKS = 12;
+
+export function phoneVideoDownloader(fetchFn: typeof fetch = fetch): Download {
+  return async (url) => {
+    const problem = credentialUrlProblem(url);
+    if (problem) throw new Error(`The video chunk URL ${problem}.`);
+    const res = await fetchFn(url, { redirect: 'error', signal: AbortSignal.timeout(VIDEO_CHUNK_TIMEOUT_MS) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const bytes = new Uint8Array(await res.arrayBuffer());
     if (bytes.byteLength > MAX_PHONE_IMAGE_BYTES) throw new Error('too big');
@@ -1229,10 +1246,11 @@ export function toPhoneAsk(a: OpenAsk): PhoneAsk {
 }
 
 // A phone send's `answers`, kept only when well formed.
-// A send or create's words, which can be empty when it carries photos.
+// A send or create's words, which can be empty when it carries photos or videos.
 function commandText(a: Record<string, unknown>): string {
   const text = typeof a.text === 'string' ? a.text : '';
-  if (!text.trim() && !(Array.isArray(a.images) && a.images.length)) throw new Error('nothing to send');
+  const hasMedia = (Array.isArray(a.images) && a.images.length > 0) || (Array.isArray(a.videos) && a.videos.length > 0);
+  if (!text.trim() && !hasMedia) throw new Error('nothing to send');
   return text;
 }
 
@@ -5110,10 +5128,16 @@ export class ConvexSync {
     }
     let taken: unknown;
     const withAttempt = (this.backendApiVersion ?? 0) >= COMMAND_ATTEMPT_API_VERSION;
+    const withVideos = (this.backendApiVersion ?? 0) >= PHONE_VIDEOS_API_VERSION && Array.isArray(c.args?.videos) && c.args.videos.length > 0;
     let attempt = this.attempts.get(c.commandId);
     if (withAttempt && !attempt) this.attempts.set(c.commandId, (attempt = crypto.randomUUID()));
     try {
-      taken = await this.post('mutation', 'sync:takeCommand', { key: this.deps.key, commandId: c.commandId, ...(withAttempt && attempt ? { attempt } : {}) });
+      taken = await this.post('mutation', 'sync:takeCommand', {
+        key: this.deps.key,
+        commandId: c.commandId,
+        ...(withAttempt && attempt ? { attempt } : {}),
+        ...(withVideos ? { videos: true } : {}),
+      });
       this.untaken.delete(c.commandId);
       this.attempts.delete(c.commandId);
     } catch (e) {
@@ -5225,15 +5249,24 @@ export class ConvexSync {
     }
   }
 
-  // Fetches a command's photos into inbox/ for as long as the send takes:
-  // the runner copies them into the thread's media folder as it takes the
-  // message, and a draining runner does the same on this Mac.
+  // Fetches a command's photos and (API 114) videos into inbox/ for as long as
+  // the send takes: the runner copies them into the thread's media folder as it
+  // takes the message, and a draining runner does the same on this Mac.
   private async withPhoneImages<T>(raw: unknown, send: (images: ImageRef[]) => T | Promise<T>): Promise<T> {
-    const wanted = Array.isArray(raw) ? (raw as { url?: unknown }[]) : [];
-    if (!wanted.length) return send([]);
+    return this.withPhoneMedia(raw, undefined, (images) => send(images));
+  }
+
+  private async withPhoneMedia<T>(rawImages: unknown, rawVideos: unknown, send: (images: ImageRef[], videos: PhoneVideoInput[]) => T | Promise<T>): Promise<T> {
+    const wanted = Array.isArray(rawImages) ? (rawImages as { url?: unknown }[]) : [];
+    const wantedVideos = Array.isArray(rawVideos) ? (rawVideos as { chunks?: unknown; name?: unknown }[]) : [];
+    if (!wanted.length && !wantedVideos.length) return send([], []);
+    if (wantedVideos.length > MAX_PHONE_VIDEOS) throw new Error(`at most ${MAX_PHONE_VIDEOS} videos`);
     const dir = paths.inbox(this.deps.home ?? os.tmpdir());
     const download = this.deps.download ?? convexDownloader();
+    const downloadVideoChunk = this.deps.download ?? phoneVideoDownloader();
     const images: ImageRef[] = [];
+    const videos: PhoneVideoInput[] = [];
+    const tempFiles: string[] = [];
     try {
       fs.mkdirSync(dir, { recursive: true });
       for (const { url } of wanted) {
@@ -5243,11 +5276,43 @@ export class ConvexSync {
         if (!info) throw new Error('that photo is not an image');
         const file = path.join(dir, `phone-${crypto.randomUUID()}.${extForMediaType(info.mediaType)}`);
         fs.writeFileSync(file, bytes);
+        tempFiles.push(file);
         images.push({ path: file, mediaType: info.mediaType });
       }
-      return await send(images);
+      for (const entry of wantedVideos) {
+        const chunks = Array.isArray(entry?.chunks) ? (entry.chunks as { url?: unknown }[]) : [];
+        if (!chunks.length || chunks.length > MAX_PHONE_VIDEO_CHUNKS) throw new Error('invalid video chunks');
+        const partFile = path.join(dir, `phone-video-${crypto.randomUUID()}.part`);
+        tempFiles.push(partFile);
+        const fd = fs.openSync(partFile, 'wx', 0o600);
+        let total = 0;
+        try {
+          for (const { url } of chunks) {
+            if (typeof url !== 'string') throw new Error('a video chunk has no address');
+            const chunk = Buffer.from(await downloadVideoChunk(url));
+            total += chunk.length;
+            if (total > MAX_PHONE_VIDEO_BYTES) throw new Error('that video is too big');
+            let offset = 0;
+            while (offset < chunk.length) {
+              offset += fs.writeSync(fd, chunk, offset, chunk.length - offset);
+            }
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
+        if (total === 0) throw new Error('that video is empty');
+        const info = readVideoInfo(partFile);
+        if (!info) throw new Error('that file is not a video');
+        const ext = info.mediaType === 'video/quicktime' ? 'mov' : 'mp4';
+        const videoFile = partFile.replace(/\.part$/, `.${ext}`);
+        fs.renameSync(partFile, videoFile);
+        tempFiles.push(videoFile);
+        const name = typeof entry?.name === 'string' && entry.name.trim() ? entry.name.trim() : undefined;
+        videos.push({ path: videoFile, ...(name ? { name } : {}) });
+      }
+      return await send(images, videos);
     } finally {
-      for (const { path: file } of images) fs.rmSync(file, { force: true });
+      for (const file of tempFiles) fs.rmSync(file, { force: true });
     }
   }
 
@@ -5293,7 +5358,13 @@ export class ConvexSync {
     switch (c.kind) {
       case 'send': {
         const text = commandText(a);
-        await this.withPhoneImages(a.images, (images) => host.send(needThread(), text, images, { ...origin, ...(phoneAnswers(a.answers) ? { answers: phoneAnswers(a.answers) } : {}) }));
+        await this.withPhoneMedia(a.images, a.videos, (images, videos) =>
+          host.send(needThread(), text, images, {
+            ...origin,
+            ...(phoneAnswers(a.answers) ? { answers: phoneAnswers(a.answers) } : {}),
+            ...(videos.length ? { videos } : {}),
+          }),
+        );
         return undefined;
       }
       case 'respond': {
@@ -5392,9 +5463,10 @@ export class ConvexSync {
         // Before anything is made: a mode it can't read refuses the
         // command rather than starting on full access.
         const mode = remoteCreateModeOf(a);
-        const { thread } = await this.withPhoneImages(a.images, (images) => host.create({
+        const { thread } = await this.withPhoneMedia(a.images, a.videos, (images, videos) => host.create({
           text,
           ...(images.length ? { images } : {}),
+          ...(videos.length ? { videos } : {}),
           ...(typeof a.cwd === 'string' ? { cwd: a.cwd } : {}),
           ...(typeof a.accountId === 'string' ? { accountId: a.accountId } : {}),
           ...(typeof a.poolId === 'string' ? { poolId: a.poolId } : {}),

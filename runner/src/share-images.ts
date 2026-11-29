@@ -345,7 +345,10 @@ export function replyImagesInEvent(e: PersistedEvent, cwd: string | undefined, h
 // asked for what they'd already pasted to go up, and backfills are what cost.
 export function pastedImagesInEvent(e: PersistedEvent): ReplyImage[] {
   if (e.type !== 'user.message') return [];
-  return (e.images ?? []).map((image, i) => ({ seq: e.seq, path: image.path, src: `picture:${i + 1}` }));
+  return [
+    ...(e.images ?? []).map((image, i) => ({ seq: e.seq, path: image.path, src: `picture:${i + 1}` })),
+    ...(e.videos ?? []).map((video, i) => ({ seq: e.seq, path: video.path, src: `video:${i + 1}` })),
+  ];
 }
 
 // Whether bytes are an HTML page: UTF-8 with no NULs, starting (past a BOM

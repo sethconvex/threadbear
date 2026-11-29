@@ -33,7 +33,7 @@ type Answer = string | ModelResult<string>;
 
 function setup(o: { on?: boolean; quiet?: boolean; cheap?: Answer; strong?: Answer; hold?: Promise<void> } = {}) {
   const home = tmpDir();
-  fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ experiments: { inboxGuess: o.on !== false, ...(o.quiet ? { quietInboxMine: true } : {}) } }));
+  fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ experiments: { inboxGuess: o.on !== false }, ...(o.quiet ? { quietInbox: true } : {}) }));
   const asked: GenerateParams[] = [];
   const models = {
     generate: async (p: GenerateParams): Promise<ModelResult<string>> => {
@@ -391,7 +391,7 @@ test('reading a model’s answer: only a clear skip or show counts', () => {
   assert.equal(readGuess('{"guess":"skip"}'), undefined, 'a guess with no reason is no use when it turns out wrong');
 });
 
-// ---- The quiet inbox for his own threads (experiment quietInboxMine) ----
+// ---- Quiet inbox for your own threads (Settings.quietInbox) ----
 
 const quietLines = (h: H) => h.lines().filter((l) => l.kind === 'quiet');
 
@@ -411,7 +411,23 @@ test("Opus's skip archives his finished thread quietly, says why, and marks it",
   assert.deepEqual({ ...quiet, at: undefined }, { at: undefined, kind: 'quiet', threadId: id, seq: guess.seq, why: 'A receipt for what he asked.' });
 });
 
-test("off without the experiment: Opus's skip is only written down", async () => {
+test('quietInbox works on its own without inboxGuess, asking only the strong model and noting revives', async () => {
+  const h = setup({ on: false, quiet: true, strong: '{"guess":"skip","why":"A receipt."}' });
+  const id = mine(h);
+  finish(h, id);
+  await until(() => Boolean(h.runner.get(id).quietlyArchived), 'the thread quietly archived');
+  assert.equal(h.asked.length, 1, 'only the strong model is asked without inboxGuess');
+  assert.equal(h.asked[0].strong, true);
+  assert.equal(h.lines().filter((l) => l.kind === 'quiet').length, 1);
+  // Writing to the archived thread still writes a revive line for the daily review.
+  h.runner.send(id, 'Actually, check one more file');
+  await until(() => h.lines().some((l) => l.kind === 'revive'), 'the revive line written');
+  const revive = h.lines().find((l) => l.kind === 'revive')!;
+  assert.equal(revive.putAwayBy, 'quiet');
+  assert.equal(revive.putAwayWhy, 'A receipt.');
+});
+
+test("off by default: Opus's skip is only written down", async () => {
   const h = setup({ strong: '{"guess":"skip","why":"A receipt."}' });
   const id = mine(h);
   finish(h, id);

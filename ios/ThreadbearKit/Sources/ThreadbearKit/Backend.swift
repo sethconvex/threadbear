@@ -21,12 +21,24 @@ public extension Backend {
         try await send(threadId: threadId, text: text, answers: answers, images: [])
     }
 
+    func send(threadId: String, text: String, answers: [AskAnswer], images: [String], videos: [PhoneVideoUpload]) async throws -> String {
+        try await send(threadId: threadId, text: text, answers: answers, images: images)
+    }
+
+    func uploadBytes(_ data: Data, contentType: String) async throws -> String {
+        try await uploadPhoto(data)
+    }
+
     func create(text: String, runnerId: String?, cwd: String?) async throws -> String {
         try await create(text: text, runnerId: runnerId, cwd: cwd, images: [])
     }
 
     func create(text: String, runnerId: String?, cwd: String?, images: [String]) async throws -> String {
         try await create(text: text, runnerId: runnerId, cwd: cwd, images: images, settings: NewThreadSettings())
+    }
+
+    func create(text: String, runnerId: String?, cwd: String?, images: [String], videos: [PhoneVideoUpload], settings: NewThreadSettings) async throws -> String {
+        try await create(text: text, runnerId: runnerId, cwd: cwd, images: images, settings: settings)
     }
 }
 
@@ -72,10 +84,14 @@ public protocol Backend: Sendable {
 
     /// `answers` (backend API 14): the open card's asks the message answers.
     /// `images` (backend API 18): storage ids from `uploadPhoto`.
+    /// `videos` (backend API 114): compressed or chunked videos from `uploadBytes`.
     func send(threadId: String, text: String, answers: [AskAnswer], images: [String]) async throws -> String
+    func send(threadId: String, text: String, answers: [AskAnswer], images: [String], videos: [PhoneVideoUpload]) async throws -> String
     /// Puts a JPEG in file storage on its way to the runner (backend API 18), and returns its
     /// storage id. The backend deletes it once the runner has its copy.
     func uploadPhoto(_ jpeg: Data) async throws -> String
+    /// Puts a photo, video, or video chunk in file storage with the given Content-Type (backend API 114).
+    func uploadBytes(_ data: Data, contentType: String) async throws -> String
     /// Takes back a photo that was uploaded and then never sent (backend API 25).
     func discardPhoto(_ storageId: String) async throws
     func respond(threadId: String, approvalId: String, decision: ApprovalOption) async throws -> String
@@ -101,6 +117,7 @@ public protocol Backend: Sendable {
     func share(threadId: String, request: ShareRequest) async throws -> String
     /// `settings` (backend API 20 for an effort): the model and effort it starts on.
     func create(text: String, runnerId: String?, cwd: String?, images: [String], settings: NewThreadSettings) async throws -> String
+    func create(text: String, runnerId: String?, cwd: String?, images: [String], videos: [PhoneVideoUpload], settings: NewThreadSettings) async throws -> String
     /// Every runner's logins with the models they offer (backend API 20), for the new thread pickers.
     func accounts() -> AsyncThrowingStream<[PhoneAccount], Error>
     /// A quick ask that's been answered (backend API 10): the runner makes it a thread with the
@@ -143,24 +160,37 @@ public protocol Backend: Sendable {
 public final class ConvexBackend: Backend, @unchecked Sendable {
     private let transport: any ConvexTransport
     private let token: String
-    private let post: PhotoPost
+    private let post: MediaPost
 
     /// POSTs a photo's bytes to an upload URL and returns the response body.
     public typealias PhotoPost = @Sendable (URL, Data) async throws -> Data
+    /// POSTs bytes with a Content-Type header to an upload URL and returns the response body.
+    public typealias MediaPost = @Sendable (URL, Data, String) async throws -> Data
 
-    public init(transport: any ConvexTransport, token: String, post: @escaping PhotoPost = ConvexBackend.urlSessionPost) {
+    public init(transport: any ConvexTransport, token: String, post: @escaping PhotoPost) {
         self.transport = transport
         self.token = token
-        self.post = post
+        self.post = { url, data, _ in try await post(url, data) }
+    }
+
+    public init(transport: any ConvexTransport, token: String, postMedia: @escaping MediaPost = ConvexBackend.urlSessionPostMedia) {
+        self.transport = transport
+        self.token = token
+        self.post = postMedia
     }
 
     public static let urlSessionPost: PhotoPost = { url, jpeg in
+        try await urlSessionPostMedia(url, jpeg, "image/jpeg")
+    }
+
+    public static let urlSessionPostMedia: MediaPost = { url, bytes, contentType in
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
-        let (data, response) = try await URLSession.shared.upload(for: request, from: jpeg)
+        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await URLSession.shared.upload(for: request, from: bytes)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            throw TransportError.server("Couldn't upload the photo.")
+            let label = contentType.hasPrefix("image/") ? "photo" : "video"
+            throw TransportError.server("Couldn't upload the \(label).")
         }
         return data
     }
@@ -364,22 +394,41 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
     public func connectionStates() -> AsyncStream<Bool> { transport.connectionStates() }
 
     public func uploadPhoto(_ jpeg: Data) async throws -> String {
+        try await uploadBytes(jpeg, contentType: "image/jpeg")
+    }
+
+    public func uploadBytes(_ data: Data, contentType: String) async throws -> String {
         let answer = try await transport.mutation("phone:imageUploadUrl", args())
         guard let url = URL(string: try Self.decode(String.self, answer)) else {
-            throw TransportError.server("Couldn't upload the photo.")
+            let label = contentType.hasPrefix("image/") ? "photo" : "video"
+            throw TransportError.server("Couldn't upload the \(label).")
         }
         struct Uploaded: Decodable { var storageId: String }
-        return try Self.decode(Uploaded.self, try await post(url, jpeg)).storageId
+        return try Self.decode(Uploaded.self, try await post(url, data, contentType)).storageId
     }
 
     public func discardPhoto(_ storageId: String) async throws {
         _ = try await transport.mutation("phone:discardImage", args(["storageId": .string(storageId)]))
     }
 
+    private static func videoArgs(_ videos: [PhoneVideoUpload]) -> JSONValue {
+        .array(videos.map { video in
+            var obj: [String: JSONValue] = ["chunks": .array(video.chunks.map { .string($0) })]
+            if let name = video.name { obj["name"] = .string(name) }
+            return .object(obj)
+        })
+    }
+
     public func send(threadId: String, text: String, answers: [AskAnswer], images: [String]) async throws -> String {
+        try await send(threadId: threadId, text: text, answers: answers, images: images, videos: [])
+    }
+
+    public func send(threadId: String, text: String, answers: [AskAnswer], images: [String], videos: [PhoneVideoUpload]) async throws -> String {
         var args: [String: JSONValue] = ["threadId": .string(threadId), "text": .string(text)]
         // Likewise: a backend before API 18 refuses it.
         if !images.isEmpty { args["images"] = .array(images.map { .string($0) }) }
+        // Only when there are some: a backend before API 114 refuses the field.
+        if !videos.isEmpty { args["videos"] = Self.videoArgs(videos) }
         // Only when there are some: a backend before API 14 refuses the field.
         if !answers.isEmpty {
             args["answers"] = .array(answers.map { .object(["action": .string($0.action), "answer": .string($0.answer)]) })
@@ -438,6 +487,10 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
     }
 
     public func create(text: String, runnerId: String?, cwd: String?, images: [String], settings: NewThreadSettings) async throws -> String {
+        try await create(text: text, runnerId: runnerId, cwd: cwd, images: images, videos: [], settings: settings)
+    }
+
+    public func create(text: String, runnerId: String?, cwd: String?, images: [String], videos: [PhoneVideoUpload], settings: NewThreadSettings) async throws -> String {
         var extra: [String: JSONValue] = ["text": .string(text)]
         if let accountId = settings.accountId { extra["accountId"] = .string(accountId) }
         if let poolId = settings.poolId {
@@ -447,6 +500,7 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
         if let model = settings.model { extra["model"] = .string(model) }
         if let effort = settings.effort { extra["effort"] = .string(effort) }
         if !images.isEmpty { extra["images"] = .array(images.map { .string($0) }) }
+        if !videos.isEmpty { extra["videos"] = Self.videoArgs(videos) }
         if let runnerId { extra["runnerId"] = .string(runnerId) }
         if let cwd { extra["cwd"] = .string(cwd) }
         return try await command("phone:create", extra)

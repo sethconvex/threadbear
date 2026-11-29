@@ -720,18 +720,27 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     }
 
     public func uploadPhoto(_ jpeg: Data) async throws -> String { UUID().uuidString }
+    public func uploadBytes(_ data: Data, contentType: String) async throws -> String { UUID().uuidString }
     public func discardPhoto(_ storageId: String) async throws {}
 
-    /// What the runner's mirror shows for a message with pictures (sync.ts
-    /// toMessageDoc): a line for the ones no [Picture N] marker places.
-    private static func withPictures(_ text: String, _ images: [String]) -> String {
-        let count = InlinePictures.unplaced(text, count: images.count)
-        guard count > 0 else { return text }
-        let note = count == 1 ? "[1 picture]" : "[\(count) pictures]"
+    /// What the runner's mirror shows for a message with pictures/videos (sync.ts
+    /// toMessageDoc): a line for the ones no [Picture N] / [Video N] marker places.
+    private static func withMedia(_ text: String, _ images: [String], _ videos: [PhoneVideoUpload]) -> String {
+        var notes: [String] = []
+        let photoCount = InlinePictures.unplaced(text, count: images.count)
+        if photoCount > 0 { notes.append(photoCount == 1 ? "[1 picture]" : "[\(photoCount) pictures]") }
+        let videoCount = InlinePictures.unplacedVideos(text, count: videos.count)
+        if videoCount > 0 { notes.append(videoCount == 1 ? "[1 video]" : "[\(videoCount) videos]") }
+        guard !notes.isEmpty else { return text }
+        let note = notes.joined(separator: " ")
         return text.isEmpty ? note : "\(text)\n\n\(note)"
     }
 
     public func send(threadId: String, text: String, answers: [AskAnswer], images: [String]) async throws -> String {
+        try await send(threadId: threadId, text: text, answers: answers, images: images, videos: [])
+    }
+
+    public func send(threadId: String, text: String, answers: [AskAnswer], images: [String], videos: [PhoneVideoUpload]) async throws -> String {
         // The runner's offline: it waits, as it would in Convex.
         let runnerId = lock.withLock { threadsById[threadId]?.runnerId }
         if let runnerId, WaitingSends.offlineRunner(runnerId, in: lock.withLock { runnerList }, at: .now) != nil {
@@ -739,11 +748,12 @@ public final class FakeBackend: Backend, @unchecked Sendable {
             mutate { s in
                 s.commands[id] = CommandStatus(state: .pending)
                 s.waitingByThread[threadId, default: []].append(WaitingSend(commandId: id, state: .pending, text: text, photos: images.count,
+                                                                            videos: videos.isEmpty ? nil : videos.count,
                                                                             createdAt: Date.now.timeIntervalSince1970 * 1000))
             }
             return id
         }
-        let text = Self.withPictures(text, images)
+        let text = Self.withMedia(text, images, videos)
         let id = answered { fake in
             fake.mutate { s in
                 s.waitingByThread[threadId] = nil
@@ -764,6 +774,7 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         if answerDelay > .zero, !answersFail {
             mutate { s in
                 s.waitingByThread[threadId, default: []].append(WaitingSend(commandId: id, state: .pending, text: text, photos: images.count,
+                                                                            videos: videos.isEmpty ? nil : videos.count,
                                                                             createdAt: Date.now.timeIntervalSince1970 * 1000))
             }
         }
@@ -1114,9 +1125,13 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     }()
 
     public func create(text: String, runnerId: String?, cwd: String?, images: [String], settings: NewThreadSettings) async throws -> String {
+        try await create(text: text, runnerId: runnerId, cwd: cwd, images: images, videos: [], settings: settings)
+    }
+
+    public func create(text: String, runnerId: String?, cwd: String?, images: [String], videos: [PhoneVideoUpload], settings: NewThreadSettings) async throws -> String {
         let id = UUID().uuidString.lowercased()
-        let title = text.isEmpty ? "Untitled" : String(text.prefix(48))
-        let text = Self.withPictures(text, images)
+        let title = text.isEmpty ? (images.isEmpty && !videos.isEmpty ? "Video" : "Untitled") : String(text.prefix(48))
+        let text = Self.withMedia(text, images, videos)
         // Pending for a moment, as a real runner takes a second or more to
         // make it, so the demo shows the inbox's Starting row.
         let commandId = "cmd_" + UUID().uuidString.prefix(8)

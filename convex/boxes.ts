@@ -26,7 +26,7 @@ import { FLY_SUSPEND_MAX_MB } from './boxProviders/fly';
 import { UNSTARTED, WAKES_FROM } from './boxHooks';
 import { MOVE_GOING } from './moves';
 import { BOX_KEY_DEAD, BOX_KEY_PREFIX, isThreadId, mayUseStorage } from './runnerAccess';
-import { deleteIfUnused, endCommandFiles, finishedArgs, MAX_RUNNER_UPLOAD_BYTES, uploadedBy } from './sync';
+import { commandStorageIds, deleteIfUnused, endCommandFiles, finishedArgs, MAX_RUNNER_UPLOAD_BYTES, uploadedBy } from './sync';
 import { HELD_BACK, scrubText } from './redaction';
 
 // A virtual runner's limits when it's made (runnerServices.limits).
@@ -1085,6 +1085,7 @@ async function failExpiredRun(ctx: MutationCtx, runnerId: string, commandId?: Id
     await commandMachine.send(ctx, c._id, { type: 'THREAD_ELSEWHERE' });
     await ctx.db.patch("commands", c._id, { args: finishedArgs(c.args), note: EXPIRED_NOTE });
     await endCommandFiles(ctx, c._id);
+    for (const storageId of new Set(commandStorageIds(c.args))) await deleteIfUnused(ctx, storageId);
   }
   if (batch.length > todo.length || batch.length > FAIL_BATCH) await ctx.scheduler.runAfter(0, internal.boxes.failExpired, { runnerId });
 }

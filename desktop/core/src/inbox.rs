@@ -49,8 +49,8 @@ pub struct AwaitingApp {
     pub commit: Option<String>,
 }
 
-/// Archived by the quiet inbox for Mike's own threads (`quietlyArchived`,
-/// experiment quietInboxMine): when, and the model's one line on why he
+/// Archived by Quiet inbox for your own threads (`quietlyArchived`,
+/// `Settings.quietInbox`): when, and the model's one line on why you
 /// didn't need to see it.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct QuietlyArchived {

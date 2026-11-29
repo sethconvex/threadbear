@@ -331,7 +331,7 @@
 				INFOPLIST_FILE = Threadbear/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Threadbear;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
-				INFOPLIST_KEY_NSCameraUsageDescription = "Threadbear uses the camera to scan the pairing code on your Mac, and to take photos you send to a thread.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Threadbear uses the camera to scan the pairing code on your Mac, and to take photos or record videos you send to a thread.";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Threadbear checks whether you're near a place on one of your Pocket cards, to bring that card to the front. Only the phone and Apple's map search see your location.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Threadbear listens after you tap Dictate on a new thread, press the button to Ask, or tap the mic in an Ask thread, to hear what you say.";
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Threadbear turns what you say into text for a new thread or your question to Ask, on the phone where it can.";
@@ -369,7 +369,7 @@
 				INFOPLIST_FILE = Threadbear/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Threadbear;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
-				INFOPLIST_KEY_NSCameraUsageDescription = "Threadbear uses the camera to scan the pairing code on your Mac, and to take photos you send to a thread.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Threadbear uses the camera to scan the pairing code on your Mac, and to take photos or record videos you send to a thread.";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Threadbear checks whether you're near a place on one of your Pocket cards, to bring that card to the front. Only the phone and Apple's map search see your location.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Threadbear listens after you tap Dictate on a new thread, press the button to Ask, or tap the mic in an Ask thread, to hear what you say.";
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Threadbear turns what you say into text for a new thread or your question to Ask, on the phone where it can.";

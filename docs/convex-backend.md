@@ -308,9 +308,9 @@ Queries:
   `slashCommands` command's answer, the thread's list.
 - `phone:waiting({ token, threadId })` (API 57) → the thread's `send`
   commands not yet finished, oldest first: `{ commandId, state: "pending" |
-  "taken", text, photos, createdAt }`. The phone shows each as a faded
-  message under the transcript, so several sent while the runner is asleep
-  don't look lost.
+  "taken", text, photos, videos?, createdAt }` (`videos`, API 114, only when
+  non-zero). The phone shows each as a faded message under the transcript, so
+  several sent while the runner is asleep don't look lost.
 - `phone:cancel({ token, commandId })` (API 57) → `true` if the send was
   still pending and is now `failed` with note "Cancelled" (its photos
   deleted), `false` once the runner has taken it. `sync:takeCommand` checks
@@ -342,7 +342,7 @@ refused with `{ kind: "tooMany" }` until it takes some. A `runnerId` the
 phone names must be one that has heartbeated (or `"any"`), else
 `{ kind: "notFound" }`:
 
-- `phone:send({ token, threadId, text, answers? })` (`answers`, API 14: the card's asks it answers, `{ action, answer }[]`)
+- `phone:send({ token, threadId, text, answers?, images?, videos? })` (`answers`, API 14: the card's asks it answers, `{ action, answer }[]`; `images`, API 18; `videos`, API 114: `{ chunks: Id<'_storage'>[], name? }[]`)
 - `phone:press({ token, threadId, buttonId })` (API 59) → commandId: a
   reply button's press (docs/protocol/events.md, "Reply buttons"), queued as a
   `press` command with `{ buttonId }`. Its `resultThreadId` is the thread
@@ -400,7 +400,7 @@ phone names must be one that has heartbeated (or `"any"`), else
   `runnerOrder` row. The phone's new thread sheet offers a runner, starting
   on the first one online in it.
 - `phone:create({ token, text, runnerId?, cwd?, accountId?, poolId?,
-  provider?, model?, effort?, images? })`.
+  provider?, model?, effort?, images?, videos? })`.
   With no `runnerId`, the first runner online and not draining in Mike's
   order (API 56); with no order, or none of it online, of the runners
   heartbeating with the owner key

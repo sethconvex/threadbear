@@ -187,6 +187,7 @@ final class AppModel {
     /// Where a shared thread's link goes: the website (ThreadSharing.site).
     var shareSite: URL? { ThreadSharing.site(said: siteSaid, deploymentURL: pairing?.deploymentURL) }
     var canSendPhotos: Bool { isFake || (apiVersion ?? 0) >= BackendCompatibility.photosAPIVersion }
+    var canSendVideos: Bool { isFake || (apiVersion ?? 0) >= BackendCompatibility.videosAPIVersion }
     /// Whether a secret card can be answered here (backend API 35, phone:secret).
     var canAnswerSecrets: Bool { isFake || (apiVersion ?? 0) >= BackendCompatibility.secretsAPIVersion }
     /// Whether messages waiting for their runner can be listed and cancelled
@@ -367,49 +368,109 @@ final class AppModel {
         }
     }
 
-    /// Starts a photo on its way to file storage, if it isn't already. Done
-    /// as soon as it's picked, so that Send usually has nothing to wait for.
+    /// Starts a photo or video on its way to file storage, if it isn't already.
+    /// Done as soon as it's picked, so that Send usually has nothing to wait for.
     /// One started on a connection that's since been replaced (comingBack)
     /// goes again, as its mutation may never answer.
     func startUpload(_ photo: PickedPhoto) {
-        guard let backend, photo.upload == nil || photo.uploadConnection != connection else { return }
-        let jpeg = photo.jpeg
-        photo.uploadConnection = connection
-        photo.upload = PhotoUpload(
-            upload: { try await backend.uploadPhoto(jpeg) },
-            discard: { try? await backend.discardPhoto($0) })
+        guard let backend else { return }
+        switch photo.payload {
+        case .photo(let jpeg):
+            guard photo.upload == nil || photo.uploadConnection != connection else { return }
+            photo.uploadConnection = connection
+            photo.upload = PhotoUpload(
+                upload: { try await backend.uploadPhoto(jpeg) },
+                discard: { try? await backend.discardPhoto($0) })
+        case .video(let fileURL, _, _, let byteCount):
+            guard photo.videoUpload == nil || photo.uploadConnection != connection else { return }
+            guard let ranges = VideoPrep.chunkRanges(byteCount: byteCount) else { return }
+            photo.uploadConnection = connection
+            let contentType = ranges.count == 1 ? "video/mp4" : "application/octet-stream"
+            photo.uploadProgress = (0, ranges.count)
+            photo.videoUpload = VideoUpload(
+                chunkCount: ranges.count,
+                uploadChunk: { index in
+                    let chunk = try VideoPrep.readChunk(from: fileURL, range: ranges[index])
+                    return try await backend.uploadBytes(chunk, contentType: contentType)
+                },
+                discard: { try? await backend.discardPhoto($0) },
+                onProgress: { [weak photo] done, total in
+                    Task { @MainActor in
+                        photo?.uploadProgress = done >= total ? nil : (done, total)
+                    }
+                }
+            )
+        }
     }
 
-    /// Waits for the photos to be up and returns the storage ids, in order.
-    func upload(_ photos: [PickedPhoto]) async throws -> [String] {
+    /// Waits for photos and videos to be up and returns their storage ids in order.
+    func upload(_ photos: [PickedPhoto]) async throws -> (images: [String], videos: [PhoneVideoUpload]) {
         guard backend != nil else { throw TransportError.server("Not connected.") }
+        var totalChunks = 0
+        for item in photos {
+            if case let .video(_, _, _, byteCount) = item.payload {
+                guard let ranges = VideoPrep.chunkRanges(byteCount: byteCount) else {
+                    throw TransportError.server("That video is too big to send.")
+                }
+                totalChunks += ranges.count
+            }
+        }
+        if totalChunks > VideoPrep.maxChunksPerMessage {
+            throw TransportError.server("Those videos together are too large for one message. Send them one at a time.")
+        }
         // All of them at once, whatever's left to go.
         photos.forEach(startUpload)
-        var ids: [String] = []
+        var imageIds: [String] = []
+        var videos: [PhoneVideoUpload] = []
         for photo in photos {
-            guard let upload = photo.upload else { continue }
-            do {
-                ids.append(try await upload.storageId)
-            } catch {
-                // It may have failed back when it was picked, with the signal
-                // since come back, so a send gets one fresh try of its own.
-                photo.upload = nil
-                startUpload(photo)
+            switch photo.payload {
+            case .photo:
+                guard let upload = photo.upload else { continue }
                 do {
-                    guard let again = photo.upload else { throw error }
-                    ids.append(try await again.storageId)
+                    imageIds.append(try await upload.storageId)
                 } catch {
+                    // It may have failed back when it was picked, with the signal
+                    // since come back, so a send gets one fresh try of its own.
                     photo.upload = nil
-                    throw error
+                    startUpload(photo)
+                    do {
+                        guard let again = photo.upload else { throw error }
+                        imageIds.append(try await again.storageId)
+                    } catch {
+                        photo.upload = nil
+                        throw error
+                    }
+                }
+            case .video(_, let name, _, _):
+                guard let upload = photo.videoUpload else { continue }
+                do {
+                    let chunks = try await upload.storageIds
+                    videos.append(PhoneVideoUpload(chunks: chunks, name: name))
+                } catch {
+                    photo.videoUpload = nil
+                    startUpload(photo)
+                    do {
+                        guard let again = photo.videoUpload else { throw error }
+                        let chunks = try await again.storageIds
+                        videos.append(PhoneVideoUpload(chunks: chunks, name: name))
+                    } catch {
+                        photo.videoUpload = nil
+                        photo.uploadProgress = nil
+                        throw error
+                    }
                 }
             }
         }
-        return ids
+        return (imageIds, videos)
     }
 
     /// They've gone with a message, so they're the backend's to delete now.
     func sent(_ photos: [PickedPhoto]) {
-        for photo in photos { photo.upload?.keep() }
+        for photo in photos {
+            photo.upload?.keep()
+            photo.videoUpload?.keep()
+            photo.uploadProgress = nil
+        }
     }
 
     // MARK: Starting threads
@@ -449,6 +510,11 @@ final class AppModel {
     /// deleted its copies with the failed command.
     func retryStarting(_ row: StartingThread) {
         dropStarting(row.id)
+        for photo in row.draft.photos {
+            photo.upload = nil
+            photo.videoUpload = nil
+            photo.uploadProgress = nil
+        }
         retryDraft = row.draft
     }
 

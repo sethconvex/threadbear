@@ -787,8 +787,8 @@ struct ThreadView: View {
             : answers.isEmpty ? text : AskAnswer.message(asks: asks, picks: picks, extra: extra)
         guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !photos.isEmpty else { return false }
         do {
-            let images = try await model.upload(photos)
-            let id = try await backend.send(threadId: thread.threadId, text: message, answers: answers, images: images)
+            let (images, videos) = try await model.upload(photos)
+            let id = try await backend.send(threadId: thread.threadId, text: message, answers: answers, images: images, videos: videos)
             model.sent(photos)
             sent = (id, nil)
             picks = [:]

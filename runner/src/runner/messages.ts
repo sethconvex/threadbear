@@ -34,6 +34,7 @@ export function userMessage(msg: QueuedSend): EventBody {
     type: 'user.message',
     text: msg.text,
     images: msg.images,
+    ...(msg.videos?.length ? { videos: msg.videos } : {}),
     ...(msg.origin ? { origin: msg.origin } : {}),
     ...(msg.wakeReason ? { wakeReason: msg.wakeReason } : {}),
     ...(msg.scheduleId ? { scheduleId: msg.scheduleId } : {}),
@@ -51,8 +52,18 @@ export function checkImages(images: ImageRef[]): void {
   }
 }
 
-export function titleFrom(text: string): string {
-  if (!(text ?? '').trim()) return 'Image';
+export function checkVideos(videos: { path: string }[]): void {
+  for (const video of videos) {
+    if (!video || typeof video.path !== 'string' || !fs.existsSync(video.path)) {
+      throw new RpcError(ErrorCode.badParams, `Video not found: ${video?.path}`);
+    }
+  }
+}
+
+export function titleFrom(text: string, fallback = 'Image'): string {
+  const trimmed = (text ?? '').trim();
+  if (!trimmed) return fallback;
+  if (/^(?:`[^`\n]+\.(?:mp4|mov|m4v)`\s*)+$/i.test(trimmed)) return 'Video';
   return firstLineSafely(text, LIMITS.titleChars);
 }
 

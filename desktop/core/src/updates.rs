@@ -1570,11 +1570,41 @@ pub fn dump_line(cli: &CliStatus) -> String {
     line
 }
 
+/// Whether this copy follows Mike's releases, and the release's checkout on
+/// a fork, from `updates` as hello or a `runner.updates` carries it. Read
+/// from both: a runner sends no `upstream` until its first check has
+/// started, which can be after hello.
+pub fn upstream_following(updates: &Value) -> (bool, Option<String>) {
+    let upstream = &updates["upstream"];
+    (
+        upstream["state"].as_str().is_some_and(|s| s != "off"),
+        upstream["checkout"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::{FixedOffset, Local};
     use serde_json::json;
+
+    #[test]
+    fn upstream_following_reads_a_later_update_as_well_as_hello() {
+        assert_eq!(upstream_following(&json!({})), (false, None));
+        assert_eq!(
+            upstream_following(&json!({ "upstream": { "state": "off" } })),
+            (false, None)
+        );
+        assert_eq!(
+            upstream_following(
+                &json!({ "upstream": { "state": "available", "checkout": "/x/threadbear" } })
+            ),
+            (true, Some("/x/threadbear".to_owned()))
+        );
+    }
 
     #[test]
     fn swift_changes_from_a_fork() {

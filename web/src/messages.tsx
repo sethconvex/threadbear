@@ -178,7 +178,7 @@ export function Worked({ ms, children }: { ms?: number; children: ReactNode }) {
 
 // A shared thread's picture (share:view): `src` for one written in a
 // message's Markdown, otherwise it goes after its row.
-export type Picture = { seq: number; src?: string; url: string; width?: number; height?: number };
+export type Picture = { seq: number; src?: string; url: string; mediaType?: string; width?: number; height?: number };
 
 // A message's text as Markdown, its links opening in a new tab. A picture
 // written as a path on Mike's Mac shows from `pictures` (src to URL) when
@@ -480,16 +480,20 @@ export function PlanCard({ m, rows, pictures, threadPath, button }: { m: PageMes
   );
 }
 
-// Pictures that go after a row: an attachment, or what a tool handed back.
+// Pictures and videos that go after a row: an attachment, or what a tool handed back.
 export function Pictures({ items }: { items: Picture[] }) {
   if (!items.length) return null;
   return (
     <div className="pictures">
-      {items.map((p) => (
-        <OutLink key={p.url} href={p.url}>
-          <img className="picture" src={p.url} alt="" loading="lazy" width={p.width} height={p.height} />
-        </OutLink>
-      ))}
+      {items.map((p) =>
+        p.mediaType?.startsWith('video/') ? (
+          <video key={p.url} className="picture" src={p.url} controls playsInline preload="metadata" width={p.width} height={p.height} />
+        ) : (
+          <OutLink key={p.url} href={p.url}>
+            <img className="picture" src={p.url} alt="" loading="lazy" width={p.width} height={p.height} />
+          </OutLink>
+        ),
+      )}
     </div>
   );
 }

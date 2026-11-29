@@ -145,9 +145,17 @@ the data dir (`<home>`, normally `~/Library/Application Support/Threadbear`):
   new one) and puts launch.mjs and the plist in
   place without stopping or loading anything, so it never waits for an
   idle moment; launchd picks them up the next time it starts the job (the
-  Mac restarting, logging in again). A full reinstall stops every runner
-  at once, handovers and all, and on Mike's Mac there was never a moment
-  with nothing busy (15 Nov). install-runner.sh refuses to run inside the
+  Mac restarting, logging in again). The swap helper takes the stage into
+  a fixed holding path and records its inode before atomically exchanging
+  it with the installed bundle. The next job start retries an interrupted
+  exchange or cleans up the displaced bundle if the exchange went through.
+  A full install keeps a private copy of the helper to roll back even if
+  the new launcher cannot start. For an earlier two-rename swap that left
+  the installed path empty, rerunning the installer restores the signed
+  `.<name>.old` bundle or a verified stage before validating the checkout.
+  A full reinstall stops every runner at once, handovers and all, and on
+  Mike's Mac there was never a moment with nothing busy (15 Nov).
+  install-runner.sh refuses to run inside the
   runner's process tree, so the script runs as a launchd job of its own,
   `<label>.reinstall`, from a one-shot plist in `<home>/runner/reinstall/`
   (a transient `systemd-run --user` unit on Linux), from the checkout the
@@ -624,10 +632,15 @@ rollback covers a release that doesn't come up.
   The check only runs here: a failure on a check host is treated as the
   code's, as before. The cloud box sat 13 hours behind main
   on 9 Nov after its watches had come back.
-- Nothing happens while a restart is pending, while `current` names a
-  release that hasn't started yet, from a runner run from a checkout, or
-  from a release built before `release.json` recorded its checkout (deploy
-  once by hand, or reinstall, to get one that does).
+- While `current` names a release that hasn't started, the updater waits
+  for its pending restart. The automatic deploy records `stagedUpdate` in
+  `<home>/runner/state.json` after the smoke test and backend deploy, just
+  before swapping `current`. If the deploy process stops after the swap,
+  the updater can finish recording the activation and request its restart
+  without rebuilding. A manually staged release waits for a restart to be
+  requested separately. The updater is off when run from a checkout or
+  a release built before `release.json` recorded its checkout (deploy once
+  by hand, or reinstall, to get one that does).
 - The updater passes `--follow <checkout>` to deploy.mjs, so each release
   it builds records the checkout it was following, not its own clone. A
   release that names the clone (built before 27 Oct's fix) can't see main

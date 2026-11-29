@@ -88,7 +88,7 @@ export type Play = {
   stopForHandover(): Promise<void>;
   /** The thread's login ran out and the runner moved it to another (runner/pools.ts moveLogin). */
   loginMoved(): void;
-  /** The quiet inbox archives the finished thread, as Opus guessed it a skip (runner/inbox-guess.ts quietArchive, experiment quietInboxMine). */
+  /** The quiet inbox archives the finished thread, as Opus guessed it a skip (runner/inbox-guess.ts quietArchive, Settings.quietInbox). */
   quietlyArchived(why: string): void;
   /** Alex brings it back with "Should have shown me" (threads.update's unarchive verdict). */
   shouldHaveShown(): void;
@@ -267,7 +267,7 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
         h.adapter.last.init();
       },
       quietlyArchived: (why) => {
-        fs.writeFileSync(path.join(h.cfg.home, 'runner.json'), JSON.stringify({ experiments: { quietInboxMine: true } }));
+        fs.writeFileSync(path.join(h.cfg.home, 'runner.json'), JSON.stringify({ quietInbox: true }));
         const st = h.runner.threads.get(thread.id)!;
         const seq = h.runner.looseEndsCard(st);
         if (seq === undefined) throw new Error('quietlyArchived: the thread has no done card');

@@ -970,7 +970,7 @@ export class RpcServer {
           upd.archivedBy = p.archivedBy;
         }
         if (p.verdict !== undefined) {
-          // An unarchive takes its own: "Should have shown me" (quietInboxMine).
+          // An unarchive takes its own: "Should have shown me" (Quiet inbox).
           if (p.archived === false) {
             if (!UNARCHIVE_VERDICTS.includes(p.verdict as UnarchiveVerdict)) throw bad(`with archived: false, verdict must be one of ${UNARCHIVE_VERDICTS.join(', ')}`);
             upd.verdict = p.verdict as UnarchiveVerdict;

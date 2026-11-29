@@ -31,6 +31,7 @@ import type { AgentApprovalRequest, ProjectControl, RemoteControl, ScheduleContr
 import type { RemoteThreads } from './thread-index.ts';
 import type { ToolApprovalAnswer } from './adapters/types.ts';
 import type { Scheduler } from './schedules.ts';
+import { copyVideoInto, placeVideoPaths } from './media.ts';
 import type { CommandHost } from './sync.ts';
 import type { DrainProjectOp, MembershipChange, Projects } from './projects.ts';
 import { processInfo } from './proc.ts';
@@ -1136,7 +1137,21 @@ export function phoneCommands(runner: Runner, remote?: Pick<Peers, 'owns' | 'cal
     });
   };
   return {
-    send: (id, text, images, o) => at(id, 'threads.send', { text, ...(images.length ? { images } : {}), origin: o.origin, ...(o.answers ? { answers: o.answers } : {}) }, () => runner.send(id, text, images, o)) as { turnId: string },
+    send: (id, text, images, o) => {
+      if (runner.has(id) || !remote?.owns(id)) return runner.send(id, text, images, o);
+      // Draining peer on this same Mac: copy any phone videos into the shared
+      // thread media folder and inline their paths before forwarding threads.send,
+      // so even an older draining runner handles them with no extra RPC surface.
+      let body = text;
+      let fallbackOpts = o;
+      if (o.videos?.length) {
+        const mediaDir = path.join(paths.threads(runner.cfg.home), id, 'media');
+        const saved = o.videos.map((v) => copyVideoInto(mediaDir, v.path, v.name));
+        body = placeVideoPaths(text, saved);
+        fallbackOpts = { ...o, videos: undefined };
+      }
+      return at(id, 'threads.send', { text: body, ...(images.length ? { images } : {}), origin: o.origin, ...(o.answers ? { answers: o.answers } : {}) }, () => runner.send(id, body, images, fallbackOpts)) as { turnId: string };
+    },
     confirmRequestStart: (id, approvalId, claim, release) =>
       at(id, 'drain.confirmRequestStart', { approvalId, claim, release }, () => runner.confirmRequestStart(id, approvalId, claim, release)),
     respondApproval: (p) => at(p.threadId, 'approvals.respond', { ...p }, () => runner.respondApproval(p)),
