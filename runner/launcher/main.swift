@@ -60,7 +60,7 @@ func verifies(_ app: String) throws -> Bool {
 }
 
 enum Action: String {
-  case apply, install, restore
+  case apply, install, restore, cancel
 }
 
 struct SwapRecord: Codable {
@@ -101,7 +101,23 @@ func updateApp(_ action: Action, installed: String, staged: String) throws -> Bo
 
   // A fresh full install keeps the app it is about to replace. Recovery
   // and rollback honor any outstanding backup from the interrupted swap.
-  try finishExchange(keepBackup: action != .install)
+  try finishExchange(keepBackup: action != .install && action != .cancel)
+  if action == .cancel {
+    var removed = false
+    if try identity(staged) != nil {
+      try files.removeItem(atPath: staged)
+      removed = true
+    }
+    if try identity(pending) != nil {
+      try files.removeItem(atPath: pending)
+      removed = true
+    }
+    if try identity(recordURL.path) != nil {
+      try files.removeItem(at: recordURL)
+      removed = true
+    }
+    return removed
+  }
   if action == .restore {
     // A retry after the exchange must not put the failed build back.
     let restoreRecord = URL(fileURLWithPath: installDir + "/restoring")
@@ -146,7 +162,7 @@ func updateApp(_ action: Action, installed: String, staged: String) throws -> Bo
 
 let args = CommandLine.arguments
 guard args.count == 4, let action = Action(rawValue: args[1]) else {
-  fputs("Usage: replace-app apply|install|restore <installed app> <staged app>\n", stderr)
+  fputs("Usage: replace-app apply|install|restore|cancel <installed app> <staged app>\n", stderr)
   exit(64)
 }
 do {

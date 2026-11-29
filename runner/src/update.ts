@@ -981,19 +981,33 @@ export class RunnerUpdater {
   private recoverActivation(running: string): 'staged' | 'requested' | undefined {
     const { home } = this.deps;
     const current = currentLink(home);
-    if (!current || current === running) return undefined;
+    if (!current) return undefined;
     const state = readState(home);
     const staged = state?.stagedUpdate;
-    if (!state || staged?.release !== current || staged.from !== running || state.rolledBack?.from === current) return undefined;
+    if (!state || staged?.release !== current || state.rolledBack?.from === current) return undefined;
+    const deployPid = readJsonSync<number>(path.join(home, 'runner', 'deploy.lock', 'pid'));
+    const deployAlive = Boolean(deployPid && Number.isInteger(deployPid) && deployPid > 0 && pidExists(deployPid));
+
+    // If the supervisor already booted the switched release before the old
+    // runner finished recording activation (launch.mjs sets state.current =
+    // current, leaving previous and activated stale), repair the bookkeeping
+    // here so a later rollback still goes back to staged.from.
+    if (current === running) {
+      if (deployAlive || state.activated?.release === running || !staged.from || staged.from === running) return undefined;
+      const next = { ...state, current: running, previous: staged.from, activated: { release: running, at: staged.at } };
+      atomicWriteFileSync(statePath(home), JSON.stringify(next, null, 2) + '\n');
+      return undefined;
+    }
+
+    if (staged.from !== running) return undefined;
     const release = readRelease(path.join(home, 'runner', 'releases', current));
     if (release?.id !== current || typeof release.commit !== 'string' || !releaseExists(home, current)) return undefined;
 
     // A pending restart may have been explicitly cancelled. If the link
     // could not be reverted, still honour the cancellation.
     if (this.releaseBuilt === current) return 'staged';
-    const deployPid = readJsonSync<number>(path.join(home, 'runner', 'deploy.lock', 'pid'));
-    if (deployPid && Number.isInteger(deployPid) && deployPid > 0 && pidExists(deployPid)) return 'staged';
-    if (state.current !== current) {
+    if (deployAlive) return 'staged';
+    if (state.current !== current || state.activated?.release !== current) {
       // The deploy reached the link swap but not the state write. Keep the
       // running release as the one to go back to, as activate would have.
       const next = { ...state, current, previous: running, activated: { release: current, at: staged.at } };

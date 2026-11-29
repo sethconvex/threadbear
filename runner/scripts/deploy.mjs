@@ -595,12 +595,13 @@ function activate(c, id, previous, automatic = false) {
   const state = readState(c.dir);
   const was = currentId(c);
   const at = new Date().toISOString();
-  const stagedUpdate = automatic && was ? { release: id, from: was, at } : undefined;
+  const from = previous ?? was;
+  const stagedUpdate = automatic && from ? { release: id, from, at } : undefined;
   // Only the updater expects to finish an activation interrupted here. A
   // manual reactivation of this same release must clear that evidence first.
   if (stagedUpdate || state.stagedUpdate?.release === id) writeState(c.dir, { ...state, stagedUpdate });
   pointCurrent(c.dir, id);
-  saveState(c, { ...state, current: id, previous: previous ?? was ?? state.previous, activated: { release: id, at }, stagedUpdate }, id);
+  saveState(c, { ...state, current: id, previous: from ?? state.previous, activated: { release: id, at }, stagedUpdate }, id);
   say(`current now points at ${id}${was ? ` (was ${was})` : ''}.`);
 }
 

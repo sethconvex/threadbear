@@ -410,6 +410,20 @@ test('the LaunchAgent executable stays runnable at each macOS launcher swap boun
     assert.ok(!verify(staged));
     boot(app, oldInode);
   });
+
+  await t.test('cancelling clears an abandoned pending swap so the next boot keeps the installed app', () => {
+    const { app, staged, oldInode } = bundles();
+    const pending = `${staged}.swap`;
+    fs.renameSync(staged, pending);
+    const incoming = fs.statSync(pending, { bigint: true });
+    fs.writeFileSync(`${pending}.incoming`, JSON.stringify({ incoming: `${incoming.dev}:${incoming.ino}`, keepPrevious: false }));
+    const r = spawnSync(helper(app), ['cancel', app, staged], { encoding: 'utf8', timeout: 10_000 });
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!fs.existsSync(pending));
+    assert.ok(!fs.existsSync(`${pending}.incoming`));
+    assert.equal(takeStagedApp(app, verify), false);
+    boot(app, oldInode);
+  });
 });
 
 test('install-runner.sh repairs a launcher stranded by the old swap before checking the checkout', () => {
@@ -459,6 +473,121 @@ test('install-runner.sh repairs a staged-only legacy failure even when the check
     assert.equal(boot.status, 0, boot.stderr);
   } finally {
     fs.writeFileSync(launchSource, pristine);
+  }
+});
+
+test('install-runner.sh --stage cancels an abandoned pending swap when keeping the installed launcher', () => {
+  const dir = fs.mkdtempSync(path.join(root, 'app-cancel-'));
+  const app = path.join(dir, 'Threadbear Runner.app');
+  const staged = path.join(dir, '.Threadbear Runner.app.staged');
+  const pending = `${staged}.swap`;
+  fs.cpSync(path.join(runnerDir(), path.basename(app)), app, { recursive: true });
+  fs.cpSync(app, pending, { recursive: true });
+  const incoming = fs.statSync(pending, { bigint: true });
+  fs.writeFileSync(`${pending}.incoming`, JSON.stringify({ incoming: `${incoming.dev}:${incoming.ino}`, keepPrevious: false }));
+  const r = sh('install-runner.sh', ['--stage', '--home', home, '--label', LABEL, '--runner-app', app]);
+  assert.equal(r.status, 0, out(r));
+  assert.match(r.stdout, /Keeping .*Threadbear Runner\.app/);
+  assert.ok(!fs.existsSync(pending), 'abandoned .staged.swap is removed');
+  assert.ok(!fs.existsSync(`${pending}.incoming`), 'abandoned .incoming marker is removed');
+});
+
+test('install-runner.sh --stage stages a fresh launcher if a concurrent swap wins before cancel acquires the lock', { timeout: 60_000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(root, 'app-cancel-race-'));
+  const app = path.join(dir, 'Threadbear Runner.app');
+  const staged = path.join(dir, '.Threadbear Runner.app.staged');
+  const pending = `${staged}.swap`;
+  const obsolete = path.join(dir, 'obsolete.app');
+  fs.cpSync(path.join(runnerDir(), path.basename(app)), app, { recursive: true });
+  fs.cpSync(app, obsolete, { recursive: true });
+  // Mark the obsolete bundle as built from older launcher sources.
+  const buildJson = path.join(obsolete, 'Contents', 'Resources', 'build.json');
+  const meta = JSON.parse(fs.readFileSync(buildJson, 'utf8'));
+  meta.sources = '0'.repeat(64);
+  fs.writeFileSync(buildJson, JSON.stringify(meta));
+
+  // Hold .staged.lock so replace-app cancel blocks right after the first --check passes.
+  const locker = spawn('/usr/bin/python3', [
+    '-c',
+    'import fcntl, sys; f = open(sys.argv[1], "wb"); fcntl.flock(f, fcntl.LOCK_EX); sys.stdout.write("locked\\n"); sys.stdout.flush(); sys.stdin.readline()',
+    `${staged}.lock`,
+  ], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const lockerClosed = new Promise<void>((resolve) => locker.once('close', () => resolve()));
+  const releaseLocker = async () => {
+    if (locker.exitCode === null && locker.signalCode === null) {
+      locker.stdin.end('\n');
+      const timer = setTimeout(() => locker.kill('SIGKILL'), 5_000);
+      await lockerClosed;
+      clearTimeout(timer);
+    }
+  };
+  let child: ReturnType<typeof spawn> | undefined;
+  let childClosed: Promise<number | null> | undefined;
+  let stdout = '';
+  let stderr = '';
+  let finished = false;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let buf = '';
+      const timer = setTimeout(() => reject(new Error('locker did not acquire lock in time')), 10_000);
+      locker.stdout.on('data', (d) => {
+        buf += String(d);
+        if (buf.includes('locked')) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      locker.once('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error(`locker exited early: ${code}`));
+      });
+    });
+
+    child = spawn('/bin/bash', [path.join(rdir, 'scripts', 'install-runner.sh'), '--stage', '--home', home, '--label', LABEL, '--runner-app', app], {
+      env: env(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stdout?.on('data', (d) => (stdout += String(d)));
+    child.stderr?.on('data', (d) => (stderr += String(d)));
+    childClosed = new Promise<number | null>((resolve) => child!.once('close', (code) => resolve(code)));
+
+    // Wait until replace-app cancel has started and is blocked on .staged.lock.
+    const deadline = Date.now() + 20_000;
+    let sawCancel = false;
+    while (Date.now() < deadline) {
+      const ps = spawnSync('/bin/ps', ['-axo', 'args='], { encoding: 'utf8' });
+      if (ps.stdout.includes(`replace-app cancel ${app} ${staged}`)) {
+        sawCancel = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(sawCancel, `replace-app cancel never started:\n${stdout}\n${stderr}`);
+
+    // Simulate a concurrent apply swapping the obsolete bundle into place under the lock.
+    fs.renameSync(app, pending);
+    fs.renameSync(obsolete, app);
+    await releaseLocker();
+
+    const code = await Promise.race([
+      childClosed,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`install-runner.sh timed out:\n${stdout}\n${stderr}`)), 30_000)),
+    ]);
+    finished = true;
+    assert.equal(code, 0, `stdout:\n${stdout}\nstderr:\n${stderr}`);
+    assert.doesNotMatch(stdout, /Keeping .*Threadbear Runner\.app/);
+    assert.ok(!fs.existsSync(pending), 'displaced bundle cleared by cancel');
+    assert.ok(fs.existsSync(staged), 'fresh launcher staged after recheck detected the swap');
+    const check = spawnSync('/bin/bash', [path.join(rdir, 'launcher', 'build-launcher.sh'), '--check', staged], { env: env(), encoding: 'utf8' });
+    assert.equal(check.status, 0, check.stderr);
+  } finally {
+    await releaseLocker();
+    if (child && childClosed && !finished && child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGTERM');
+      const timer = setTimeout(() => child?.kill('SIGKILL'), 5_000);
+      await childClosed;
+      clearTimeout(timer);
+    }
   }
 });
 

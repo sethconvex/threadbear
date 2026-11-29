@@ -405,6 +405,35 @@ test('a release that crash-looped is not recovered if the launcher could not swi
   assert.deepEqual(h.restarts, []);
 });
 
+test('a switched release that booted before state was saved repairs previous and activated on check', async () => {
+  const h = harness({ id: 'r2', tree: 'b+b+c+d' });
+  h.main = { commit: 'c2', short: 'c2', subject: 'Steering', tree: 'b+b+c+d' };
+  const dir = path.join(h.home, 'runner');
+  const at = '2026-11-25T12:00:00.000Z';
+  const current = path.join(dir, 'current');
+  fs.unlinkSync(current);
+  fs.symlinkSync(path.join('releases', 'r2'), current);
+  // launch.mjs updated state.current to r2 on boot, leaving previous and activated from before.
+  fs.writeFileSync(
+    path.join(dir, 'state.json'),
+    JSON.stringify({
+      current: 'r2',
+      previous: 'r0',
+      activated: { release: 'r1', at: '2026-11-24T12:00:00.000Z' },
+      stagedUpdate: { release: 'r2', from: 'r1', at },
+    }),
+  );
+
+  await h.u.check();
+
+  const state = readState(h.home);
+  assert.equal(state?.current, 'r2');
+  assert.equal(state?.previous, 'r1');
+  assert.deepEqual(state?.activated, { release: 'r2', at });
+  assert.equal(h.deploys, 0);
+  assert.deepEqual(h.restarts, []);
+});
+
 test('a failed build or backend deploy goes to a fix thread instead of the notice, and to the notice when that fails', async () => {
   const failures: UpdateFailure[] = [];
   let handle: () => boolean = () => true;

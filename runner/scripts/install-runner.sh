@@ -619,24 +619,55 @@ APP_SWAP_TOOL=""
 if [ "$LINUX" = 1 ]; then
   # No app on Linux: nothing there asks for privacy grants.
   :
-elif why="$(bash "$BUILD_LAUNCHER" --check "$RUNNER_APP")"; then
-  echo "Keeping $RUNNER_APP, built from launcher/ as it is."
-  # One staged before launcher/ went back to what's running is out of date.
-  rm -rf "$STAGED_APP"
-elif bash "$BUILD_LAUNCHER" --check "$STAGED_APP" >/dev/null; then
-  echo "$why A new one is already staged beside it."
-  APP_STAGED=1
 else
-  echo "$why"
-  if ! bash "$BUILD_LAUNCHER" "$STAGED_APP"; then
-    rm -rf "$STAGED_APP"
-    echo "Threadbear Runner.app didn't build, so nothing was changed." >&2
-    exit 1
+  KEEP_APP=0
+  if why="$(bash "$BUILD_LAUNCHER" --check "$RUNNER_APP")"; then
+    # One staged (or already claimed in .staged.swap) before launcher/ went back
+    # to what's running is out of date. Reconcile under the swap lock when a
+    # verified helper is available so an abandoned .staged.swap can't install on
+    # the next start, then recheck $RUNNER_APP in case a concurrent apply won
+    # the lock and swapped an obsolete bundle into place.
+    CANCEL_TOOL=""
+    for candidate in "$RUNNER_APP" "$STAGED_APP.swap" "$STAGED_APP"; do
+      if [ -x "$candidate/Contents/Helpers/replace-app" ] && /usr/bin/codesign --verify "$candidate" 2>/dev/null; then
+        CANCEL_TOOL="$candidate/Contents/Helpers/replace-app"
+        break
+      fi
+    done
+    if [ -n "$CANCEL_TOOL" ]; then
+      rc=0
+      "$CANCEL_TOOL" cancel "$RUNNER_APP" "$STAGED_APP" >/dev/null 2>&1 || rc=$?
+      if [ "$rc" = 64 ]; then
+        rm -rf "$STAGED_APP" "$STAGED_APP.swap" "$STAGED_APP.swap.incoming"
+      elif [ "$rc" != 0 ]; then
+        echo "Couldn't clear the staged $RUNNER_APP (exit $rc)." >&2
+        exit "$rc"
+      fi
+    else
+      rm -rf "$STAGED_APP" "$STAGED_APP.swap" "$STAGED_APP.swap.incoming"
+    fi
+    if why="$(bash "$BUILD_LAUNCHER" --check "$RUNNER_APP")"; then
+      echo "Keeping $RUNNER_APP, built from launcher/ as it is."
+      KEEP_APP=1
+    fi
   fi
-  # build-launcher.sh keeps what was at a path it builds over; a staged
-  # app it replaced isn't worth keeping.
-  rm -rf "$(dirname "$STAGED_APP")/.$(basename "$STAGED_APP").old"
-  APP_STAGED=1
+  if [ "$KEEP_APP" = 0 ]; then
+    if bash "$BUILD_LAUNCHER" --check "$STAGED_APP" >/dev/null; then
+      echo "$why A new one is already staged beside it."
+      APP_STAGED=1
+    else
+      echo "$why"
+      if ! bash "$BUILD_LAUNCHER" "$STAGED_APP"; then
+        rm -rf "$STAGED_APP"
+        echo "Threadbear Runner.app didn't build, so nothing was changed." >&2
+        exit 1
+      fi
+      # build-launcher.sh keeps what was at a path it builds over; a staged
+      # app it replaced isn't worth keeping.
+      rm -rf "$(dirname "$STAGED_APP")/.$(basename "$STAGED_APP").old"
+      APP_STAGED=1
+    fi
+  fi
 fi
 
 # Atomically exchanges the staged app with the installed one. The old one
