@@ -316,12 +316,15 @@ struct NewThreadView: View {
                 guard let backend = model.liveBackend(forPairing: pairingEpoch) else { throw TransportError.server("Not connected.") }
                 let commandId = try await backend.create(text: message, runnerId: draft.runnerId, cwd: nil, images: images,
                                                          videos: videos, settings: wireSettings)
+                try Task.checkCancellation()
+                guard model.currentPairingEpoch == pairingEpoch else { return }
                 model.sent(photos)
                 model.started(commandId: commandId, message: message, draft: draft)
                 onStarted(commandId)
                 dismiss()
             } catch is CancellationError {
             } catch {
+                guard !Task.isCancelled, model.currentPairingEpoch == pairingEpoch else { return }
                 model.report(error)
             }
         }

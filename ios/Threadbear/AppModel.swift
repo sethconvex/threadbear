@@ -398,9 +398,9 @@ final class AppModel {
     /// Done as soon as it's picked, so that Send usually has nothing to wait for.
     /// An in-flight upload started on a superseded connection (or another pairing)
     /// goes again, as its mutation may never answer on the old client.
-    func startUpload(_ photo: PickedPhoto) {
-        guard backend != nil else { return }
-        let epoch = connectionEpoch
+    func startUpload(_ photo: PickedPhoto, forPairing expectedEpoch: Int? = nil) {
+        let epoch = expectedEpoch ?? connectionEpoch
+        guard liveBackend(forPairing: epoch) != nil else { return }
         switch photo.payload {
         case .photo(let jpeg):
             if let existing = photo.upload,
@@ -535,7 +535,7 @@ final class AppModel {
             throw TransportError.server("Those videos together are too large for one message. Send them one at a time.")
         }
         // All of them at once, whatever's left to go.
-        photos.forEach(startUpload)
+        photos.forEach { startUpload($0, forPairing: epoch) }
         var imageIds: [String] = []
         var videos: [PhoneVideoUpload] = []
         for photo in photos {
@@ -545,7 +545,7 @@ final class AppModel {
                 guard liveBackend(forPairing: epoch) != nil else {
                     throw TransportError.server("Not connected.")
                 }
-                startUpload(photo)
+                startUpload(photo, forPairing: epoch)
                 let startedConnection = connection
                 switch photo.payload {
                 case .photo:

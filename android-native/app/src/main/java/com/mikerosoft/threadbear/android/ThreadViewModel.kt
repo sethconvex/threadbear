@@ -242,6 +242,10 @@ class ThreadViewModel(private val model: AppModel, val threadId: String) : ViewM
                 val uploaded = model.upload(photos, pairingEpoch)
                 val live = model.liveBackend(pairingEpoch) ?: throw TransportError.Server("Not connected.")
                 val id = live.send(threadId, words, answers, uploaded.images, uploaded.videos)
+                if (model.currentPairingEpoch != pairingEpoch) {
+                    locals.update { list -> list.filterNot { it.key == key } }
+                    return@launch
+                }
                 sent(photos)
                 onSent()
                 locals.update { list -> list.map { if (it.key == key) it.copy(commandId = id) else it } }
@@ -251,8 +255,10 @@ class ThreadViewModel(private val model: AppModel, val threadId: String) : ViewM
                 throw e
             } catch (e: Exception) {
                 locals.update { list -> list.filterNot { it.key == key } }
-                model.report(e)
-                onFailed(words)
+                if (model.currentPairingEpoch == pairingEpoch) {
+                    model.report(e)
+                    onFailed(words)
+                }
             }
         }
     }

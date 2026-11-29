@@ -191,6 +191,7 @@ fun NewThreadScreen(close: () -> Unit) {
                 )
                 val live = model.liveBackend(pairingEpoch) ?: throw com.mikerosoft.threadbear.kit.TransportError.Server("Not connected.")
                 val commandId = live.create(message, draft.runnerId, null, uploaded.images, draft.settings, uploaded.videos)
+                if (model.currentPairingEpoch != pairingEpoch) return@launch
                 // Keep local video files until ShellModel drops the draft (succeeded or dismissed) so failed starts can retry.
                 sent(photos, deleteLocal = false)
                 model.shell.started(commandId, message, draft.runnerId, photos.size, draft)
@@ -199,7 +200,7 @@ fun NewThreadScreen(close: () -> Unit) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                model.report(e)
+                if (model.currentPairingEpoch == pairingEpoch) model.report(e)
             } finally {
                 starting = null
             }

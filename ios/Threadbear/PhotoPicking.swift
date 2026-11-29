@@ -80,6 +80,7 @@ final class TextCursor {
     func add(_ loads: [@Sendable () async -> Data?], model: AppModel, inTurn: Bool = false) {
         let loads = Array(loads.prefix(room))
         guard !loads.isEmpty else { return }
+        let pairingEpoch = model.currentPairingEpoch
         adding.wrappedValue += loads.count
         let reading = loads.map { load in
             Task.detached(priority: .userInitiated) { () -> PhotoPrep.Prepared? in
@@ -97,9 +98,10 @@ final class TextCursor {
             for task in reading {
                 let prepared = await task.value
                 adding.wrappedValue -= 1
+                guard model.liveBackend(forPairing: pairingEpoch) != nil else { continue }
                 if let prepared {
                     let photo = PickedPhoto(prepared)
-                    model.startUpload(photo)
+                    model.startUpload(photo, forPairing: pairingEpoch)
                     insert([photo])
                 } else {
                     model.report(TransportError.server("Couldn't read that photo."))
@@ -115,6 +117,7 @@ final class TextCursor {
     func addPickerItems(_ items: [PhotosPickerItem], model: AppModel) {
         let items = Array(items.prefix(room))
         guard !items.isEmpty else { return }
+        let pairingEpoch = model.currentPairingEpoch
         adding.wrappedValue += items.count
         enum Ready: Sendable {
             case photo(PhotoPrep.Prepared)
@@ -148,14 +151,20 @@ final class TextCursor {
             for task in reading {
                 let result = await task.value
                 adding.wrappedValue -= 1
+                guard model.liveBackend(forPairing: pairingEpoch) != nil else {
+                    if case .video(let prepared) = result {
+                        try? FileManager.default.removeItem(at: prepared.fileURL)
+                    }
+                    continue
+                }
                 switch result {
                 case .photo(let prepared):
                     let item = PickedPhoto(prepared)
-                    model.startUpload(item)
+                    model.startUpload(item, forPairing: pairingEpoch)
                     insert([item])
                 case .video(let prepared):
                     let item = PickedPhoto(prepared)
-                    model.startUpload(item)
+                    model.startUpload(item, forPairing: pairingEpoch)
                     insert([item])
                 case .failed(let message):
                     model.report(TransportError.server(message))
@@ -170,6 +179,7 @@ final class TextCursor {
             try? FileManager.default.removeItem(at: url)
             return
         }
+        let pairingEpoch = model.currentPairingEpoch
         adding.wrappedValue += 1
         let preparing = Task.detached(priority: .userInitiated) { () -> Result<PreparedVideo, Error> in
             do {
@@ -181,10 +191,16 @@ final class TextCursor {
         Task {
             let result = await preparing.value
             adding.wrappedValue -= 1
+            guard model.liveBackend(forPairing: pairingEpoch) != nil else {
+                if case .success(let prepared) = result {
+                    try? FileManager.default.removeItem(at: prepared.fileURL)
+                }
+                return
+            }
             switch result {
             case .success(let prepared):
                 let item = PickedPhoto(prepared)
-                model.startUpload(item)
+                model.startUpload(item, forPairing: pairingEpoch)
                 insert([item])
             case .failure(let error):
                 model.report(error)

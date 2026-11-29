@@ -795,13 +795,17 @@ struct ThreadView: View {
             let (images, videos) = try await model.upload(photos, forPairing: pairingEpoch)
             guard let backend = model.liveBackend(forPairing: pairingEpoch) else { throw TransportError.server("Not connected.") }
             let id = try await backend.send(threadId: thread.threadId, text: message, answers: answers, images: images, videos: videos)
+            guard !Task.isCancelled, model.currentPairingEpoch == pairingEpoch else { return false }
             model.sent(photos)
             sent = (id, nil)
             picks = [:]
             if !answers.isEmpty { askNote = "" }
             nextPicks = []
             return true
+        } catch is CancellationError {
+            return false
         } catch {
+            guard !Task.isCancelled, model.currentPairingEpoch == pairingEpoch else { return false }
             model.report(error)
             return false
         }

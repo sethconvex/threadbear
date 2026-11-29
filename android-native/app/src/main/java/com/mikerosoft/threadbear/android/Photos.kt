@@ -94,12 +94,47 @@ class PickedPhoto private constructor(val payload: Payload, val thumbnail: Image
     var chunksDone by mutableStateOf<Pair<Int, Int>?>(null)
         private set
     private var watching: Job? = null
+    private var reconnectWatching: Job? = null
+    private var autoReconnectAttempts = 0
     private var kept = false
 
     val isUp get() = state == PhotoUpload.State.UP
 
+    fun resetReconnectAttempts() {
+        autoReconnectAttempts = 0
+    }
+
+    /**
+     * Watches for a connection rebuild while this attachment is still uploading
+     * (so a stalled pre-upload restarts automatically and re-enables Send/Start),
+     * or drops the upload if the pairing changes.
+     */
+    fun watchReconnect(model: AppModel, epoch: Int, startedConnection: Int) {
+        reconnectWatching?.cancel()
+        reconnectWatching = photoScope.launch {
+            model.connection.first { it != startedConnection || model.currentPairingEpoch != epoch }
+            if (kept) return@launch
+            if (model.currentPairingEpoch != epoch) {
+                upload?.drop()
+                videoUpload?.drop()
+                uploadConnection = -1
+                uploadPairingEpoch = -1
+                if (isVideo) attachVideo(null) else attach(null)
+                return@launch
+            }
+            if (state == PhotoUpload.State.UP) return@launch
+            if (autoReconnectAttempts >= 3) return@launch
+            autoReconnectAttempts += 1
+            model.startUpload(this@PickedPhoto, expectedEpoch = epoch)
+        }
+    }
+
     fun attach(next: PhotoUpload?) {
         watching?.cancel()
+        if (next == null) {
+            reconnectWatching?.cancel()
+            reconnectWatching = null
+        }
         if (next != null) kept = false
         upload = next
         videoUpload = null
@@ -111,12 +146,20 @@ class PickedPhoto private constructor(val payload: Payload, val thumbnail: Image
             val following = launch { next.progress.collect { progress = it } }
             next.state.first { state = it; it != PhotoUpload.State.GOING }
             progress = next.progress.value
+            if (state == PhotoUpload.State.UP) {
+                reconnectWatching?.cancel()
+                reconnectWatching = null
+            }
             following.cancel()
         }
     }
 
     fun attachVideo(next: VideoUpload?) {
         watching?.cancel()
+        if (next == null) {
+            reconnectWatching?.cancel()
+            reconnectWatching = null
+        }
         if (next != null) kept = false
         upload = null
         videoUpload = next
@@ -130,6 +173,10 @@ class PickedPhoto private constructor(val payload: Payload, val thumbnail: Image
             next.state.first { state = it; it != PhotoUpload.State.GOING }
             progress = next.progress.value
             chunksDone = null
+            if (state == PhotoUpload.State.UP) {
+                reconnectWatching?.cancel()
+                reconnectWatching = null
+            }
             followProgress.cancel()
             followChunks.cancel()
         }
@@ -139,6 +186,8 @@ class PickedPhoto private constructor(val payload: Payload, val thumbnail: Image
     fun release() {
         watching?.cancel()
         watching = null
+        reconnectWatching?.cancel()
+        reconnectWatching = null
     }
 
     /** Handed off to the backend on send/create so later composer disposal won't drop or delete it. */
@@ -180,8 +229,8 @@ val AppModel.canSendVideos: Boolean get() = apiVersion >= BackendApi.VIDEOS
  * An in-flight upload started on a superseded connection (or another pairing)
  * is replaced so it won't hang on a wedged client or cross pairings.
  */
-fun AppModel.startUpload(photo: PickedPhoto) {
-    val epoch = currentPairingEpoch
+fun AppModel.startUpload(photo: PickedPhoto, expectedEpoch: Int? = null) {
+    val epoch = expectedEpoch ?: currentPairingEpoch
     if (liveBackend(epoch) == null) return
     val conn = connection.value
     when (val payload = photo.payload) {
@@ -206,6 +255,7 @@ fun AppModel.startUpload(photo: PickedPhoto) {
                     { id -> runCatching { liveBackend(epoch)?.discardPhoto(id) } },
                 ),
             )
+            photo.watchReconnect(this, epoch, conn)
         }
         is PickedPhoto.Payload.Video -> {
             val existing = photo.videoUpload
@@ -232,18 +282,20 @@ fun AppModel.startUpload(photo: PickedPhoto) {
                     discard = { id -> runCatching { liveBackend(epoch)?.discardPhoto(id) } },
                 ),
             )
+            photo.watchReconnect(this, epoch, conn)
         }
     }
 }
 
 /** A failed tile tapped (or a retried new thread): one more go. */
-fun AppModel.retryUpload(photo: PickedPhoto) {
+fun AppModel.retryUpload(photo: PickedPhoto, expectedEpoch: Int? = null) {
     photo.upload?.drop()
     photo.videoUpload?.drop()
     photo.uploadConnection = -1
     photo.uploadPairingEpoch = -1
+    photo.resetReconnectAttempts()
     if (photo.isVideo) photo.attachVideo(null) else photo.attach(null)
-    startUpload(photo)
+    startUpload(photo, expectedEpoch)
 }
 
 private class ConnectionReplacedException : Exception()
@@ -299,7 +351,7 @@ suspend fun AppModel.upload(photos: List<PickedPhoto>, expectedEpoch: Int? = nul
         throw TransportError.Server("Those videos together are too large for one message. Send them one at a time.")
     }
     // All of them at once, whatever's left to go.
-    photos.forEach(::startUpload)
+    photos.forEach { startUpload(it, expectedEpoch = epoch) }
     val imageIds = mutableListOf<String>()
     val videos = mutableListOf<PhoneVideoUpload>()
     for (photo in photos) {
@@ -307,7 +359,7 @@ suspend fun AppModel.upload(photos: List<PickedPhoto>, expectedEpoch: Int? = nul
         var reconnectRetries = 0
         while (true) {
             if (liveBackend(epoch) == null) throw TransportError.Server("Not connected.")
-            startUpload(photo)
+            startUpload(photo, expectedEpoch = epoch)
             val startedConnection = connection.value
             when (val payload = photo.payload) {
                 is PickedPhoto.Payload.Photo -> {
@@ -342,7 +394,7 @@ suspend fun AppModel.upload(photos: List<PickedPhoto>, expectedEpoch: Int? = nul
                             throw e
                         }
                         normalRetries++
-                        retryUpload(photo)
+                        retryUpload(photo, expectedEpoch = epoch)
                     }
                 }
                 is PickedPhoto.Payload.Video -> {
@@ -377,7 +429,7 @@ suspend fun AppModel.upload(photos: List<PickedPhoto>, expectedEpoch: Int? = nul
                             throw e
                         }
                         normalRetries++
-                        retryUpload(photo)
+                        retryUpload(photo, expectedEpoch = epoch)
                     }
                 }
             }
@@ -545,15 +597,17 @@ class PhotoBox(val text: TextFieldState) {
     fun add(loads: List<suspend () -> PhotoDecoding.Prepared?>, model: AppModel, scope: CoroutineScope) {
         val take = loads.take(room)
         if (take.isEmpty()) return
+        val pairingEpoch = model.currentPairingEpoch
         adding += take.size
         val reading = take.map { load -> scope.async { load() } }
         scope.launch {
             for (task in reading) {
                 val prepared = try { task.await() } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
                 adding -= 1
+                if (model.liveBackend(pairingEpoch) == null) continue
                 if (prepared != null) {
                     val photo = PickedPhoto(prepared.jpeg, prepared.thumbnail)
-                    model.startUpload(photo)
+                    model.startUpload(photo, expectedEpoch = pairingEpoch)
                     insert(listOf(photo))
                 } else {
                     model.note("Couldn't read that photo.")
@@ -571,6 +625,7 @@ class PhotoBox(val text: TextFieldState) {
     fun addPickerUris(context: Context, uris: List<Uri>, model: AppModel, scope: CoroutineScope) {
         val take = uris.take(room)
         if (take.isEmpty()) return
+        val pairingEpoch = model.currentPairingEpoch
         val allowVideos = model.canSendVideos
         adding += take.size
         val reading = take.map { uri ->
@@ -616,9 +671,13 @@ class PhotoBox(val text: TextFieldState) {
                     val result = try { task.await() } catch (e: CancellationException) { throw e } catch (e: Exception) { Result.failure(e) }
                     adding -= 1
                     remaining -= 1
+                    if (model.liveBackend(pairingEpoch) == null) {
+                        result.getOrNull()?.deleteLocalFile()
+                        continue
+                    }
                     result.onSuccess { item ->
                         synchronized(guard) { inserted[idx] = true }
-                        model.startUpload(item)
+                        model.startUpload(item, expectedEpoch = pairingEpoch)
                         insert(listOf(item))
                     }.onFailure { err ->
                         model.note(err.message ?: "Couldn't read that attachment.")
@@ -646,6 +705,7 @@ class PhotoBox(val text: TextFieldState) {
             file.delete()
             return
         }
+        val pairingEpoch = model.currentPairingEpoch
         adding += 1
         val task = scope.async {
             try {
@@ -676,9 +736,13 @@ class PhotoBox(val text: TextFieldState) {
                 val result = try { task.await() } catch (e: CancellationException) { throw e } catch (e: Exception) { Result.failure(e) }
                 adding -= 1
                 decremented = true
+                if (model.liveBackend(pairingEpoch) == null) {
+                    result.getOrNull()?.deleteLocalFile()
+                    return@launch
+                }
                 result.onSuccess { item ->
                     synchronized(guard) { consumed = true }
-                    model.startUpload(item)
+                    model.startUpload(item, expectedEpoch = pairingEpoch)
                     insert(listOf(item))
                 }.onFailure { err ->
                     model.note(err.message ?: "Couldn't prepare that video.")
