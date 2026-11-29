@@ -1,6 +1,19 @@
 {
   "release": "2026-11-28",
-  "highlights": [],
+  "highlights": [
+    {
+      "kind": "added",
+      "title": "OpenCode API spend on its row",
+      "text": "The OpenCode row in Usage shows today's spend badge and weekly total, and opens to a seven-day chart breaking down cost by provider and model.",
+      "media": {
+        "type": "image",
+        "src": "opencode-spend.webp",
+        "width": 580,
+        "height": 490,
+        "alt": "The OpenCode row in Usage expanded to show a rounded $37 spend badge, today and weekly totals, a seven-day daily spend bar chart, and a breakdown across Google and OpenCode models."
+      }
+    }
+  ],
   "added": [
     {
       "text": "Drag a pool onto another in Settings > Pools to change their order, and Usage lists its pool cards in that same order.",
@@ -16,7 +29,6 @@
     },
     "File previews, folder browsers and pull requests open as normal dock panels tabbed beside Highlights or in side-by-side splits.",
     "Highlights shows each project as an inline brief with live state, open tasks, other threads, and compact links.",
-    "The OpenCode row in Usage shows today's and this week's spend, and opens to a seven-day chart breaking down cost by provider and model.",
     {
       "text": "On iPhone and Android, question cards have an Add details box so you can add extra instructions to your answer.",
       "credit": "Ville Lahdenvuo-Malta"
