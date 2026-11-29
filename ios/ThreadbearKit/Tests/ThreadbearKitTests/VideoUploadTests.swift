@@ -143,5 +143,12 @@ import Testing
             MessageImage(seq: 5, src: "picture:1", url: "https://store/p1", mediaType: "image/jpeg"),
         ])
         #expect(pics.pasted(seq: 5).map(\.url) == ["https://store/p1", "https://store/v1"])
+
+        // A mirrored video must not hide a missing photo's "[1 picture]" notice.
+        let videoOnly = ThreadPictures([
+            MessageImage(seq: 5, src: "video:1", url: "https://store/v1", mediaType: "video/mp4"),
+        ])
+        #expect(videoOnly.words(of: "hi\n\n[1 picture]", seq: 5) == "hi\n\n[1 picture]")
+        #expect(pics.words(of: "hi\n\n[1 picture]", seq: 5) == "hi")
     }
 }

@@ -183,6 +183,13 @@ class VideoUploadTest {
             MessageImage(seq = 5, src = "picture:1", url = "https://store/p1", mediaType = "image/jpeg"),
         ))
         assertEquals(listOf("https://store/p1", "https://store/v1"), pics.pasted(5).map { it.url })
+
+        // A mirrored video must not hide the missing-picture notice when the photo itself hasn't arrived yet.
+        val videoOnly = ThreadPictures(listOf(
+            MessageImage(seq = 5, src = "video:1", url = "https://store/v1", mediaType = "video/mp4"),
+        ))
+        assertEquals("hi\n\n[1 picture]", videoOnly.words("hi\n\n[1 picture]", 5))
+        assertEquals("hi", pics.words("hi\n\n[1 picture]", 5))
     }
 
     @Test

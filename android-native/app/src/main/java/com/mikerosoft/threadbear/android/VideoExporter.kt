@@ -7,18 +7,23 @@ import android.provider.OpenableColumns
 import androidx.annotation.OptIn
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Metadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.Presentation
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
+import androidx.media3.transformer.DefaultMuxer
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.Muxer
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
+import com.google.common.collect.ImmutableList
 import com.mikerosoft.threadbear.kit.PhotoPrep
 import com.mikerosoft.threadbear.kit.TransportError
 import com.mikerosoft.threadbear.kit.VideoPrep
@@ -30,6 +35,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * A compressed MP4 ready to upload from disk (either in one <= 10 MB POST or
@@ -61,6 +67,7 @@ object VideoExporter {
 
     private const val QUERY_MS = 5_000L
     private const val METADATA_MS = 20_000L
+    private const val TURN_WAIT_MS = 30_000L
 
     suspend fun prepareFromUri(context: Context, uri: Uri): PreparedVideo {
         val appContext = context.applicationContext
@@ -85,7 +92,8 @@ object VideoExporter {
     )
 
     private suspend fun prepare(context: Context, uri: Uri, rawName: String?): PreparedVideo {
-        val releaseTurn = PhotoPrep.takeTurn()
+        val releaseTurn = withTimeoutOrNull(TURN_WAIT_MS) { PhotoPrep.takeTurn() }
+            ?: throw TransportError.Server("Busy preparing other attachments; try again in a moment.")
         try {
             withContext(Dispatchers.IO) { pruneOld(context) }
             val meta = PhotoDecoding.within(METADATA_MS) { readMetadata(context, uri) }
@@ -200,6 +208,7 @@ object VideoExporter {
                         .setVideoMimeType(MimeTypes.VIDEO_H264)
                         .setAudioMimeType(MimeTypes.AUDIO_AAC)
                         .setEncoderFactory(encoderFactory)
+                        .setMuxerFactory(MetadataStrippingMuxerFactory())
                         .addListener(object : Transformer.Listener {
                             override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                                 if (cont.isActive) cont.resume(Unit)
@@ -231,5 +240,28 @@ object VideoExporter {
         } finally {
             if (!succeeded) outFile.delete()
         }
+    }
+}
+
+/**
+ * Wraps Media3's DefaultMuxer to strip container and track metadata (including
+ * Mp4LocationData / udta ©xyz GPS coordinates) before writing the exported MP4.
+ * Video orientation stays on `Format.rotationDegrees`, not in metadata entries.
+ */
+@OptIn(UnstableApi::class)
+private class MetadataStrippingMuxerFactory(
+    private val inner: Muxer.Factory = DefaultMuxer.Factory(),
+) : Muxer.Factory {
+    override fun create(path: String): Muxer = MetadataStrippingMuxer(inner.create(path))
+    override fun getSupportedSampleMimeTypes(trackType: Int): ImmutableList<String> =
+        inner.getSupportedSampleMimeTypes(trackType)
+}
+
+@OptIn(UnstableApi::class)
+private class MetadataStrippingMuxer(private val inner: Muxer) : Muxer by inner {
+    override fun addTrack(format: Format): Int = inner.addTrack(format.buildUpon().setMetadata(null).build())
+
+    override fun addMetadataEntry(metadataEntry: Metadata.Entry) {
+        // Intentionally dropped so GPS coordinates and device metadata never leave the phone.
     }
 }

@@ -41,10 +41,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -90,11 +92,13 @@ class PickedPhoto private constructor(val payload: Payload, val thumbnail: Image
     var chunksDone by mutableStateOf<Pair<Int, Int>?>(null)
         private set
     private var watching: Job? = null
+    private var kept = false
 
     val isUp get() = state == PhotoUpload.State.UP
 
     fun attach(next: PhotoUpload?) {
         watching?.cancel()
+        kept = false
         upload = next
         videoUpload = null
         state = PhotoUpload.State.GOING
@@ -111,6 +115,7 @@ class PickedPhoto private constructor(val payload: Payload, val thumbnail: Image
 
     fun attachVideo(next: VideoUpload?) {
         watching?.cancel()
+        kept = false
         upload = null
         videoUpload = next
         state = PhotoUpload.State.GOING
@@ -134,6 +139,15 @@ class PickedPhoto private constructor(val payload: Payload, val thumbnail: Image
         watching = null
     }
 
+    /** Handed off to the backend on send/create so later composer disposal won't drop or delete it. */
+    fun markSent(deleteLocal: Boolean) {
+        kept = true
+        upload?.keep()
+        videoUpload?.keep()
+        release()
+        if (deleteLocal) deleteLocalFile()
+    }
+
     /** Deletes any local exported video file once it's no longer needed for retries. */
     fun deleteLocalFile() {
         (payload as? Payload.Video)?.file?.delete()
@@ -141,6 +155,7 @@ class PickedPhoto private constructor(val payload: Payload, val thumbnail: Image
 
     /** Not sent after all: its copy taken back, and nothing left holding it. */
     fun abandon() {
+        if (kept) return
         upload?.drop()
         videoUpload?.drop()
         release()
@@ -244,10 +259,7 @@ suspend fun AppModel.upload(photos: List<PickedPhoto>): UploadedMedia {
 
 /** They've gone with a message, so they're the backend's to delete now. */
 fun sent(photos: List<PickedPhoto>, deleteLocal: Boolean = true) = photos.forEach {
-    it.upload?.keep()
-    it.videoUpload?.keep()
-    it.release()
-    if (deleteLocal) it.deleteLocalFile()
+    it.markSent(deleteLocal)
 }
 
 /**
@@ -423,8 +435,10 @@ class PhotoBox(val text: TextFieldState) {
 
     /**
      * Reads and prepares mixed photos and videos chosen from the visual media
-     * picker, keeping the picker's order.
+     * picker, keeping the picker's order. Any completed video export that is
+     * never inserted because the screen closed mid-batch is deleted immediately.
      */
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun addPickerUris(context: Context, uris: List<Uri>, model: AppModel, scope: CoroutineScope) {
         val take = uris.take(room)
         if (take.isEmpty()) return
@@ -435,7 +449,12 @@ class PhotoBox(val text: TextFieldState) {
                 val mime = PhotoDecoding.mimeType(context, uri)
                 if (allowVideos && mime?.startsWith("video/") == true) {
                     try {
-                        Result.success(PickedPhoto(VideoExporter.prepareFromUri(context, uri)))
+                        val prepared = VideoExporter.prepareFromUri(context, uri)
+                        if (!isActive) {
+                            prepared.file.delete()
+                            throw CancellationException()
+                        }
+                        Result.success(PickedPhoto(prepared))
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -448,21 +467,51 @@ class PhotoBox(val text: TextFieldState) {
                 }
             }
         }
+        val guard = Any()
+        val inserted = BooleanArray(reading.size)
+        var consumerClosed = false
+        // Only delete in invokeOnCompletion if the consumer loop has already exited (cancelled)
+        // without inserting this item; normal completions stay alive for the loop below.
+        reading.forEachIndexed { idx, task ->
+            task.invokeOnCompletion {
+                val orphan = synchronized(guard) { consumerClosed && !inserted[idx] }
+                if (orphan && !task.isCancelled) {
+                    runCatching { task.getCompleted().getOrNull()?.deleteLocalFile() }
+                }
+            }
+        }
         scope.launch {
-            for (task in reading) {
-                val result = try { task.await() } catch (e: CancellationException) { throw e } catch (e: Exception) { Result.failure(e) }
-                adding -= 1
-                result.onSuccess { item ->
-                    model.startUpload(item)
-                    insert(listOf(item))
-                }.onFailure { err ->
-                    model.note(err.message ?: "Couldn't read that attachment.")
+            var remaining = reading.size
+            try {
+                for ((idx, task) in reading.withIndex()) {
+                    val result = try { task.await() } catch (e: CancellationException) { throw e } catch (e: Exception) { Result.failure(e) }
+                    adding -= 1
+                    remaining -= 1
+                    result.onSuccess { item ->
+                        synchronized(guard) { inserted[idx] = true }
+                        model.startUpload(item)
+                        insert(listOf(item))
+                    }.onFailure { err ->
+                        model.note(err.message ?: "Couldn't read that attachment.")
+                    }
+                }
+            } finally {
+                synchronized(guard) { consumerClosed = true }
+                if (remaining > 0) adding = maxOf(0, adding - remaining)
+                for ((idx, task) in reading.withIndex()) {
+                    if (synchronized(guard) { inserted[idx] }) continue
+                    if (task.isCompleted && !task.isCancelled) {
+                        runCatching { task.getCompleted().getOrNull()?.deleteLocalFile() }
+                    } else {
+                        task.cancel()
+                    }
                 }
             }
         }
     }
 
     /** Compresses and adds a camera-recorded video file. */
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun addVideoFile(context: Context, file: File, name: String?, model: AppModel, scope: CoroutineScope) {
         if (room <= 0) {
             file.delete()
@@ -471,21 +520,50 @@ class PhotoBox(val text: TextFieldState) {
         adding += 1
         val task = scope.async {
             try {
-                Result.success(PickedPhoto(VideoExporter.prepareFromFile(context, file, name)))
+                val prepared = VideoExporter.prepareFromFile(context, file, name)
+                if (!isActive) {
+                    prepared.file.delete()
+                    throw CancellationException()
+                }
+                Result.success(PickedPhoto(prepared))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Result.failure(e)
             }
         }
+        val guard = Any()
+        var consumed = false
+        var consumerClosed = false
+        task.invokeOnCompletion {
+            val orphan = synchronized(guard) { consumerClosed && !consumed }
+            if (orphan && !task.isCancelled) {
+                runCatching { task.getCompleted().getOrNull()?.deleteLocalFile() }
+            }
+        }
         scope.launch {
-            val result = try { task.await() } catch (e: CancellationException) { throw e } catch (e: Exception) { Result.failure(e) }
-            adding -= 1
-            result.onSuccess { item ->
-                model.startUpload(item)
-                insert(listOf(item))
-            }.onFailure { err ->
-                model.note(err.message ?: "Couldn't prepare that video.")
+            var decremented = false
+            try {
+                val result = try { task.await() } catch (e: CancellationException) { throw e } catch (e: Exception) { Result.failure(e) }
+                adding -= 1
+                decremented = true
+                result.onSuccess { item ->
+                    synchronized(guard) { consumed = true }
+                    model.startUpload(item)
+                    insert(listOf(item))
+                }.onFailure { err ->
+                    model.note(err.message ?: "Couldn't prepare that video.")
+                }
+            } finally {
+                synchronized(guard) { consumerClosed = true }
+                if (!decremented) adding = maxOf(0, adding - 1)
+                if (!synchronized(guard) { consumed }) {
+                    if (task.isCompleted && !task.isCancelled) {
+                        runCatching { task.getCompleted().getOrNull()?.deleteLocalFile() }
+                    } else {
+                        task.cancel()
+                    }
+                }
             }
         }
     }

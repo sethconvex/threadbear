@@ -808,7 +808,10 @@ public struct ThreadPictures: Sendable, Hashable {
         let placed = Set(InlinePictures.pieces(text).compactMap { piece -> Int? in
             if case .picture(let n) = piece { n } else { nil }
         })
-        let unplaced = pasted(seq: seq).filter { !placed.contains(Self.pictureNumber($0.src) ?? 0) }
+        let unplaced = pasted(seq: seq).filter {
+            guard let n = Self.pictureNumber($0.src) else { return false }
+            return !placed.contains(n)
+        }
         guard unplaced.count >= count else { return text }
         return String(text[..<match.range.lowerBound])
     }

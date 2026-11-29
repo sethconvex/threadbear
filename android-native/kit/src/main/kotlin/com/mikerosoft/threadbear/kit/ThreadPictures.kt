@@ -47,7 +47,10 @@ data class ThreadPictures(val images: List<MessageImage> = emptyList()) {
         val match = PICTURES_LINE.find(text) ?: return text
         val count = match.groupValues[1].toIntOrNull() ?: return text
         val placed = InlinePictures.pieces(text).mapNotNull { (it as? InlinePictures.Piece.Picture)?.number }.toSet()
-        val unplaced = pasted(seq).filter { (pictureNumber(it.src) ?: 0) !in placed }
+        val unplaced = pasted(seq).filter {
+            val n = pictureNumber(it.src)
+            n != null && n !in placed
+        }
         if (unplaced.size < count) return text
         return text.substring(0, match.range.first)
     }
