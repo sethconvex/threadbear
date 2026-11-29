@@ -76,6 +76,21 @@ class ConnectionWatchdogTest {
         assertEquals(ConnectionWatchdog.Action.RECONNECT, w.networkChanged(t0.plusSeconds(3)))
         w.connectionStarted(t0.plusSeconds(3))
 
+        // Cooldown defers a network change during the first 2 s instead of dropping it,
+        // so the next tick after cooldown still reconnects if no live delivery arrived.
+        val offlineStart = ConnectionWatchdog(isForeground = true)
+        offlineStart.connectionStarted(t0)
+        assertEquals(ConnectionWatchdog.Action.NONE, offlineStart.networkChanged(t0.plusSeconds(1)))
+        assertEquals(ConnectionWatchdog.Action.NONE, offlineStart.tick(emptyList(), connected = false, now = t0.plusSeconds(1)))
+        assertEquals(ConnectionWatchdog.Action.RECONNECT, offlineStart.tick(emptyList(), connected = false, now = t0.plusSeconds(15)))
+
+        // If a live delivery arrives during the cooldown, the deferred reconnect is cleared.
+        val recovered = ConnectionWatchdog(isForeground = true)
+        recovered.connectionStarted(t0)
+        assertEquals(ConnectionWatchdog.Action.NONE, recovered.networkChanged(t0.plusSeconds(1)))
+        recovered.runnersDelivered(list, t0.plusSeconds(2))
+        assertEquals(ConnectionWatchdog.Action.NONE, recovered.tick(list, connected = true, now = t0.plusSeconds(15)))
+
         w.wentToBackground(t0.plusSeconds(10))
         assertEquals(ConnectionWatchdog.Action.NONE, w.networkChanged(t0.plusSeconds(11)))
         assertEquals(ConnectionWatchdog.Action.RECONNECT, w.cameToForeground(list, connected = true, now = t0.plusSeconds(13)))

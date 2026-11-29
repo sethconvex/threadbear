@@ -123,7 +123,22 @@ class PickedPhoto private constructor(val payload: Payload, val thumbnail: Image
                 return@launch
             }
             if (state == PhotoUpload.State.UP) return@launch
-            if (autoReconnectAttempts >= 3) return@launch
+            if (autoReconnectAttempts >= 3) {
+                // Stop waiting on the superseded client and surface the retry tile
+                // so Send/Start aren't left permanently disabled in GOING.
+                watching?.cancel()
+                watching = null
+                upload?.drop()
+                videoUpload?.drop()
+                upload = null
+                videoUpload = null
+                uploadConnection = -1
+                uploadPairingEpoch = -1
+                progress = 0f
+                chunksDone = null
+                state = PhotoUpload.State.FAILED
+                return@launch
+            }
             autoReconnectAttempts += 1
             model.startUpload(this@PickedPhoto, expectedEpoch = epoch)
         }

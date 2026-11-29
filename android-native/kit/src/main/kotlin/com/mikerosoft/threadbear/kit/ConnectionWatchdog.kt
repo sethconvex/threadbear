@@ -115,15 +115,18 @@ class ConnectionWatchdog(isForeground: Boolean = true) {
             pendingNetworkReconnect = true
             return Action.NONE
         }
-        pendingNetworkReconnect = false
         consecutiveAutoReconnects = 0
         val last = lastReconnectAt
         if (last != null) {
             val elapsed = Duration.between(last, now)
             if (!elapsed.isNegative && elapsed < NETWORK_RECONNECT_COOLDOWN) {
+                // Remember the network change so the next tick reconnects once cooldown
+                // expires if no live delivery arrived in the meantime.
+                pendingNetworkReconnect = true
                 return Action.NONE
             }
         }
+        pendingNetworkReconnect = false
         return Action.RECONNECT
     }
 
@@ -132,6 +135,7 @@ class ConnectionWatchdog(isForeground: Boolean = true) {
         // Live deliveries resumed: drop any earlier probe cooldown so a later stall
         // is still caught at ONLINE_STALL_AFTER (150 s), before the 180 s offline banner.
         lastProbeAt = null
+        pendingNetworkReconnect = false
         if (isProbing) deliveryDuringProbe = true
         consecutiveAutoReconnects = 0
         if (runners.any { it.isOnline(now) }) {
@@ -142,6 +146,19 @@ class ConnectionWatchdog(isForeground: Boolean = true) {
     fun tick(runners: List<PhoneRunner>, connected: Boolean, now: Instant): Action {
         val startedAt = connectionStartedAt ?: return Action.NONE
         if (!isForeground || isProbing || stoppedForAuth) return Action.NONE
+
+        if (pendingNetworkReconnect) {
+            val last = lastReconnectAt
+            val cooledDown = last == null || run {
+                val elapsed = Duration.between(last, now)
+                elapsed.isNegative || elapsed >= NETWORK_RECONNECT_COOLDOWN
+            }
+            if (cooledDown) {
+                pendingNetworkReconnect = false
+                return Action.RECONNECT
+            }
+            return Action.NONE
+        }
 
         val prevProbe = lastProbeAt
         if (prevProbe != null) {

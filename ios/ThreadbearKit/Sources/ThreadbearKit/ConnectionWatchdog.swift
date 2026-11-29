@@ -140,15 +140,18 @@ public struct ConnectionWatchdog: Sendable {
             pendingNetworkReconnect = true
             return .none
         }
-        pendingNetworkReconnect = false
         // A fresh network path gets a clean retry slate.
         consecutiveAutoReconnects = 0
         if let last = lastReconnectAt {
             let elapsed = now.timeIntervalSince(last)
             if elapsed >= 0 && elapsed < Self.networkReconnectCooldown {
+                // Remember the network change so the next tick reconnects once cooldown
+                // expires if no live delivery arrived in the meantime.
+                pendingNetworkReconnect = true
                 return .none
             }
         }
+        pendingNetworkReconnect = false
         return .reconnect
     }
 
@@ -158,6 +161,7 @@ public struct ConnectionWatchdog: Sendable {
         // Live deliveries resumed: drop any earlier probe cooldown so a later stall
         // is still caught at onlineStallAfter (150 s), before the 180 s offline banner.
         lastProbeAt = nil
+        pendingNetworkReconnect = false
         if isProbing { deliveryDuringProbe = true }
         consecutiveAutoReconnects = 0
         if runners.contains(where: { $0.isOnline(at: now) }) {
@@ -168,6 +172,21 @@ public struct ConnectionWatchdog: Sendable {
     /// Periodic foreground check (called on the app's 15 s clock tick).
     public mutating func tick(runners: [PhoneRunner], connected: Bool, at now: Date) -> Action {
         guard isForeground, !isProbing, !stoppedForAuth, let startedAt = connectionStartedAt else { return .none }
+
+        if pendingNetworkReconnect {
+            let cooledDown: Bool
+            if let last = lastReconnectAt {
+                let elapsed = now.timeIntervalSince(last)
+                cooledDown = elapsed < 0 || elapsed >= Self.networkReconnectCooldown
+            } else {
+                cooledDown = true
+            }
+            if cooledDown {
+                pendingNetworkReconnect = false
+                return .reconnect
+            }
+            return .none
+        }
 
         if let lastProbeAt {
             let sinceProbe = now.timeIntervalSince(lastProbeAt)

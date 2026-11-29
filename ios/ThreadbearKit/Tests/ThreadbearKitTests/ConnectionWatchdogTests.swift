@@ -80,6 +80,21 @@ import Testing
         #expect(w.networkChanged(at: t0.addingTimeInterval(3)) == .reconnect)
         w.connectionStarted(at: t0.addingTimeInterval(3))
 
+        // Cooldown defers a network change during the first 2 s instead of dropping it,
+        // so the next tick after cooldown still reconnects if no live delivery arrived.
+        var offlineStart = ConnectionWatchdog(isForeground: true)
+        offlineStart.connectionStarted(at: t0)
+        #expect(offlineStart.networkChanged(at: t0.addingTimeInterval(1)) == .none)
+        #expect(offlineStart.tick(runners: [], connected: false, at: t0.addingTimeInterval(1)) == .none)
+        #expect(offlineStart.tick(runners: [], connected: false, at: t0.addingTimeInterval(15)) == .reconnect)
+
+        // If a live delivery arrives during the cooldown, the deferred reconnect is cleared.
+        var recovered = ConnectionWatchdog(isForeground: true)
+        recovered.connectionStarted(at: t0)
+        #expect(recovered.networkChanged(at: t0.addingTimeInterval(1)) == .none)
+        recovered.runnersDelivered(list, at: t0.addingTimeInterval(2))
+        #expect(recovered.tick(runners: list, connected: true, at: t0.addingTimeInterval(15)) == .none)
+
         // Network switch during a short (< 5 s) background still reconnects on return.
         w.wentToBackground(at: t0.addingTimeInterval(10))
         #expect(w.networkChanged(at: t0.addingTimeInterval(11)) == .none)
