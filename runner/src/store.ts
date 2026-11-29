@@ -411,8 +411,8 @@ export type ThreadRecord = {
   worktree?: WorktreeRecord;
   // The done card's loose ends (runner/loose-ends.ts), for the card at seq.
   looseEnds?: { seq: number; ends: LooseEnd[]; at: string };
-  // The inboxGuess experiment's guesses for the done card `seq`
-  // (runner/inbox-guess.ts): written down, never acted on.
+  // Quiet inbox's guess for the done card `seq` (runner/inbox-guess.ts), kept
+  // until the next done card so a wrongHide line can include it.
   inboxGuess?: { seq: number; guesses: Array<{ by: string; skip: boolean; why: string; strong?: true }> };
   // Archived by Quiet inbox (Settings.quietInbox) for the done card `seq`, with
   // the strong model's why (runner/inbox-guess.ts). Cleared by any move that

@@ -1099,10 +1099,10 @@ impl ThreadPane {
                             archive_words.1,
                             cx,
                         )
-                        .on_click(move |ev, window, cx| {
+                        .on_click(move |_ev, window, cx| {
                             if let Some(app) = app.upgrade() {
-                                let (at, id) = (ev.position(), id.clone());
-                                app.update(cx, |app, cx| app.archive_from_card(id, at, window, cx));
+                                let id = id.clone();
+                                app.update(cx, |app, cx| app.toggle_archive_of(id, window, cx));
                             }
                         }),
                     ),

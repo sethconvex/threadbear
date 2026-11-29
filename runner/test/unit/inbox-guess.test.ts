@@ -1,7 +1,7 @@
-// The inboxGuess experiment (runner/inbox-guess.ts; docs/protocol/threads.md,
-// "Inbox guess"): a model guesses which finished threads Alex didn't need
-// to see, his pick from the done card's Archive menu says whether it was
-// right, and nothing is archived by the guess.
+// Quiet inbox for your own threads (runner/inbox-guess.ts; docs/protocol/threads.md,
+// "Inbox guess"): when Settings.quietInbox is on, a strong model guesses
+// whether you needed to read a finished thread's reply, and archives routine
+// ones with a note saying why.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -31,17 +31,17 @@ const settle = () => new Promise((r) => setTimeout(r, 150));
 
 type Answer = string | ModelResult<string>;
 
-function setup(o: { on?: boolean; quiet?: boolean; cheap?: Answer; strong?: Answer; hold?: Promise<void> } = {}) {
+function setup(o: { quiet?: boolean; strong?: Answer; hold?: Promise<void> } = {}) {
   const home = tmpDir();
-  fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ experiments: { inboxGuess: o.on !== false }, ...(o.quiet ? { quietInbox: true } : {}) }));
+  fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ quietInbox: o.quiet !== false }));
   const asked: GenerateParams[] = [];
   const models = {
     generate: async (p: GenerateParams): Promise<ModelResult<string>> => {
       if (p.feature !== 'inboxGuess') return { ok: false, reason: 'off', message: 'not the guess' };
       asked.push(p);
       if (o.hold) await o.hold;
-      const a = (p.strong ? o.strong : o.cheap) ?? '{"guess":"skip","why":"It only did what he picked."}';
-      return typeof a === 'string' ? { ok: true, value: a, model: p.strong ? 'claude-opus-5-5' : 'claude-haiku-5-5' } : a;
+      const a = o.strong ?? '{"guess":"skip","why":"It only did what he picked."}';
+      return typeof a === 'string' ? { ok: true, value: a, model: 'claude-opus-5-5' } : a;
     },
   };
   const h = makeHarness(home, {}, { models });
@@ -65,8 +65,9 @@ function finish(h: H, id: string, input: Record<string, unknown> = { needs: 'not
 
 const mine = (h: H, text = 'Turn it on for everyone') => h.runner.create({ text, accountId: 'claude-main' }).thread.id;
 const notes = (h: H, id: string) => h.events(id).filter((e) => e.type === 'system.note').map((e) => String(e.text));
+const quietLines = (h: H) => h.lines().filter((l) => l.kind === 'quiet');
 
-test('a finished thread of his own gets a guess from each model, written down and nothing more', async () => {
+test("a finished thread asks only the strong model, and Opus's show keeps it in the inbox", async () => {
   const h = setup({ strong: '{"guess":"show","why":"It landed past failing tests, which he may want to know."}' });
   const id = mine(h);
   finish(h, id);
@@ -76,22 +77,22 @@ test('a finished thread of his own gets a guess from each model, written down an
   assert.equal(line.threadId, id);
   assert.equal(typeof line.seq, 'number');
   assert.deepEqual(line.guesses, [
-    { by: 'claude-haiku-5-5', skip: true, why: 'It only did what he picked.' },
     { by: 'claude-opus-5-5', skip: false, why: 'It landed past failing tests, which he may want to know.', strong: true },
   ]);
-  // Each was shown what he asked and what came back, as data.
-  assert.equal(h.asked.length, 2);
+  // Only the strong model is asked, shown what he asked and what came back as data.
+  assert.equal(h.asked.length, 1);
+  assert.equal(h.asked[0].strong, true);
   assert.match(h.asked[0].prompt, /Turn it on for everyone/);
   assert.match(h.asked[0].prompt, /Landed on main, and the setting is gone\./);
   assert.equal(h.asked[0].cwd, h.runner.get(id).cwd, 'so a private folder is left alone');
-  // A guess, not an act: it's still in the inbox, and the thread says nothing of it.
   await settle();
   assert.equal(h.runner.get(id).archivedAt, undefined);
+  assert.deepEqual(quietLines(h), []);
   assert.deepEqual(notes(h, id), []);
 });
 
 test('a job that ended mid-turn and was read in it: guessed once the wake grace passes with no turn', async () => {
-  const h = setup();
+  const h = setup({ strong: '{"guess":"show","why":"Keep it visible."}' });
   const id = mine(h);
   const s = h.adapter.sessions.filter((x) => x.opts.threadId === id).at(-1)!;
   s.init();
@@ -109,15 +110,14 @@ test('a job that ended mid-turn and was read in it: guessed once the wake grace 
   assert.match(h.asked[0].prompt, /Landed on main\./);
 });
 
-test('off unless the experiment is on', async () => {
-  const h = setup({ on: false });
+test('off by default: no model is asked and nothing is archived or written', async () => {
+  const h = setup({ quiet: false });
   const id = mine(h);
   finish(h, id);
   await settle();
   assert.equal(h.asked.length, 0);
+  assert.equal(h.runner.get(id).archivedAt, undefined);
   assert.deepEqual(h.lines(), []);
-  h.runner.update({ threadId: id, archived: true });
-  assert.deepEqual(h.lines(), [], 'and his archives are not written down either');
 });
 
 test('follow-ups are his to see, whatever a model would say: no model is asked', async () => {
@@ -125,8 +125,10 @@ test('follow-ups are his to see, whatever a model would say: no model is asked',
   const id = mine(h);
   finish(h, id, { needs: 'nothing', next: ['Stop the Threadbear transcript jumping when a long reply arrives'] });
   await until(() => h.lines().length === 1, 'the guess written down');
+  await settle();
   assert.deepEqual(h.lines()[0].guesses, [{ by: 'rule', skip: false, why: 'It suggested follow-ups.' }]);
   assert.equal(h.asked.length, 0);
+  assert.equal(h.runner.get(id).archivedAt, undefined);
 });
 
 test('a thread that asks him something is not guessed', async () => {
@@ -137,7 +139,7 @@ test('a thread that asks him something is not guessed', async () => {
   assert.deepEqual(h.lines(), []);
 });
 
-test("a helper thread is not guessed: it archives itself already", async () => {
+test('a helper thread is not guessed: it archives itself already', async () => {
   const h = setup();
   const parent = mine(h);
   const child = h.runner.create({ text: 'Fix the panel reload', accountId: 'claude-main', startedBy: { kind: 'thread', label: 'Agent', threadId: parent } }).thread.id;
@@ -169,101 +171,6 @@ test("another lab's review of a change is not guessed", async () => {
   assert.equal(h.asked.length, 0);
 });
 
-test("his pick from Archive's menu is kept beside the guesses it answers", async () => {
-  const h = setup();
-  const id = mine(h);
-  finish(h, id);
-  await until(() => h.lines().length === 1, 'the guess written down');
-  h.runner.update({ threadId: id, archived: true, verdict: 'didntNeedToSee' });
-  const t = h.runner.get(id);
-  assert.equal(t.archiveVerdict, 'didntNeedToSee');
-  assert.ok(notes(h, id).includes("Archived by you: didn't need to see this."));
-  const line = h.lines()[1];
-  assert.equal(line.kind, 'archive');
-  assert.equal(line.threadId, id);
-  assert.equal(line.label, 'skip');
-  assert.equal(line.seq, h.lines()[0].seq, 'the same done card');
-  assert.deepEqual(line.guesses, h.lines()[0].guesses);
-});
-
-test('"Glad I saw this" is the other label, and a plain archive has none', async () => {
-  const h = setup();
-  const a = mine(h);
-  finish(h, a);
-  const b = mine(h, 'How is the daily brief made?');
-  finish(h, b);
-  await until(() => h.lines().length === 2, 'both guesses');
-  h.runner.update({ threadId: a, archived: true, verdict: 'gladISaw' });
-  h.runner.update({ threadId: b, archived: true });
-  const [glad, plain] = h.lines().slice(2);
-  assert.equal(glad.label, 'show');
-  assert.ok(notes(h, a).includes('Archived by you: glad to have seen this.'));
-  assert.equal(plain.kind, 'archive');
-  assert.equal(plain.threadId, b);
-  assert.equal('label' in plain, false);
-});
-
-test('"Not sure" is kept as unsure, so scoring can leave it out', async () => {
-  const h = setup();
-  const id = mine(h);
-  finish(h, id);
-  await until(() => h.lines().length === 1, 'the guess written down');
-  h.runner.update({ threadId: id, archived: true, verdict: 'notSure' });
-  assert.equal(h.runner.get(id).archiveVerdict, 'notSure');
-  assert.ok(notes(h, id).includes('Archived by you: not sure you needed to see this.'));
-  const line = h.lines()[1];
-  assert.equal(line.kind, 'archive');
-  assert.equal(line.label, 'unsure');
-  assert.deepEqual(line.guesses, h.lines()[0].guesses);
-});
-
-test('only his own archives of a finished thread are written down', async () => {
-  const h = setup();
-  const id = mine(h);
-  finish(h, id);
-  await until(() => h.lines().length === 1, 'the guess written down');
-  h.runner.update({ threadId: id, archived: true, archivedBy: 'agent' });
-  assert.equal(h.lines().length, 1, "an agent's archive says nothing about what he needed to see");
-  // One still waiting on him: archiving it says nothing about done threads.
-  const asking = mine(h);
-  finish(h, asking, { needs: 'you', asks: [{ question: 'Deploy it?' }] });
-  await settle();
-  h.runner.update({ threadId: asking, archived: true });
-  assert.equal(h.lines().length, 1);
-});
-
-test('a guess for an earlier done card is not passed off as one for the latest', async () => {
-  // The cheap model is out of room for the second turn: no guess for it.
-  let room = true;
-  const home = tmpDir();
-  fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ experiments: { inboxGuess: true } }));
-  const models = {
-    generate: async (p: GenerateParams): Promise<ModelResult<string>> =>
-      room && p.feature === 'inboxGuess' ? { ok: true, value: '{"guess":"skip","why":"A receipt."}', model: 'm' } : { ok: false, reason: 'no-room', message: 'none' },
-  };
-  const h = makeHarness(home, {}, { models });
-  const lines = () => fs.readFileSync(path.join(home, INBOX_GUESS_FILE), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
-  const id = h.runner.create({ text: 'Turn it on', accountId: 'claude-main' }).thread.id;
-  const end = (reply: string) => {
-    const s = h.adapter.sessions.filter((x) => x.opts.threadId === id).at(-1)!;
-    s.init();
-    s.out({ kind: 'event', event: { type: 'tool.call', itemId: `e${Math.random()}`, name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
-    s.text(`m${Math.random()}`, reply);
-    s.result('completed');
-  };
-  end('Done.');
-  await until(() => fs.existsSync(path.join(home, INBOX_GUESS_FILE)), 'the first guess');
-  room = false;
-  h.runner.send(id, 'And why did the tests fail?');
-  end('Because the Windows box was out of disk.');
-  await settle();
-  h.runner.update({ threadId: id, archived: true, verdict: 'gladISaw' });
-  const last = lines().at(-1)!;
-  assert.equal(last.kind, 'archive');
-  assert.equal(last.label, 'show');
-  assert.equal('guesses' in last, false, 'the first card’s guess is not this card’s');
-});
-
 // The runner a new release starts, on the same data folder: it loads every
 // thread but `skip` (the ones the old runner is still finishing), and
 // adopts each of those as it's handed over.
@@ -282,7 +189,7 @@ function next(home: string, skip: string[], answer = '{"guess":"skip","why":"A r
       generate: async (p: GenerateParams): Promise<ModelResult<string>> => {
         if (p.feature !== 'inboxGuess') return { ok: false, reason: 'off', message: 'not the guess' };
         asked.push(p);
-        return { ok: true, value: answer, model: p.strong ? 'claude-opus-5-5' : 'claude-haiku-5-5' };
+        return { ok: true, value: answer, model: 'claude-opus-5-5' };
       },
     },
   });
@@ -290,7 +197,7 @@ function next(home: string, skip: string[], answer = '{"guess":"skip","why":"A r
   return { runner, asked };
 }
 
-// A runner whose models never answer in time: the guess is still being
+// A runner whose model never answers in time: the guess is still being
 // made when the thread leaves it.
 function slow() {
   let answer: (() => void) | undefined;
@@ -299,41 +206,34 @@ function slow() {
 }
 
 test('a thread that finished on a runner handing over gets its guess from the new one', async () => {
-  // Seven of his first sixteen answers had no guess beside them (19 Nov):
-  // each thread had finished on the old runner during a release, and was
-  // handed over half a second later, before the models had answered.
   const h = slow();
   const id = mine(h);
   finish(h, id, { needs: 'nothing' }, 'Landed on main, and the setting is gone.');
-  await until(() => h.asked.length === 2, 'the old runner asking');
+  await until(() => h.asked.length === 1, 'the old runner asking');
   await h.runner.letGo(h.runner.threads.get(id)!);
   const b = next(h.home, [id]);
   assert.equal(b.asked.length, 0);
   b.runner.adopt(id);
-  await until(() => h.lines().length === 1, 'the guess written down');
-  const [line] = h.lines();
-  assert.equal(line.kind, 'guess');
-  assert.equal(line.threadId, id);
-  assert.deepEqual((line.guesses as Array<{ skip: boolean }>).map((g) => g.skip), [true, true]);
+  await until(() => Boolean(b.runner.get(id).quietlyArchived), 'the thread archived by the new runner');
+  const guess = h.lines().find((l) => l.kind === 'guess')!;
+  assert.equal(guess.threadId, id);
+  assert.deepEqual((guess.guesses as Array<{ skip: boolean }>).map((g) => g.skip), [true]);
   // From the log: what he asked and the whole reply.
   assert.match(b.asked[0].prompt, /Turn it on for everyone/);
   assert.match(b.asked[0].prompt, /Landed on main, and the setting is gone\./);
   // The old runner's answer, arriving after it let go, writes nothing.
   h.answer();
   await settle();
-  assert.equal(h.lines().length, 1);
-  // And his pick is kept beside it.
-  b.runner.update({ threadId: id, archived: true, verdict: 'didntNeedToSee' });
-  assert.deepEqual(h.lines()[1].guesses, line.guesses);
+  assert.equal(h.lines().filter((l) => l.kind === 'guess').length, 1);
 });
 
 test('its follow-ups come across too: by rule, with no model asked', async () => {
-  const h = setup({ on: false });
+  const h = setup({ quiet: false });
   const id = mine(h);
   finish(h, id, { needs: 'nothing', next: ['Stop the Threadbear transcript jumping when a long reply arrives'] });
   await settle();
   await h.runner.letGo(h.runner.threads.get(id)!);
-  fs.writeFileSync(path.join(h.home, 'runner.json'), JSON.stringify({ experiments: { inboxGuess: true } }));
+  fs.writeFileSync(path.join(h.home, 'runner.json'), JSON.stringify({ quietInbox: true }));
   const b = next(h.home, [id]);
   b.runner.adopt(id);
   await until(() => h.lines().length === 1, 'the guess written down');
@@ -342,7 +242,7 @@ test('its follow-ups come across too: by rule, with no model asked', async () =>
 });
 
 test("one that came across with its guess, or asking him something, isn't guessed again", async () => {
-  const h = setup();
+  const h = setup({ strong: '{"guess":"show","why":"He asked a question."}' });
   const guessed = mine(h);
   finish(h, guessed);
   await until(() => h.lines().length === 1, 'the guess written down');
@@ -360,15 +260,12 @@ test("one that came across with its guess, or asking him something, isn't guesse
 });
 
 test('a runner starting makes the guess a just-finished thread lost, and leaves older ones alone', async () => {
-  // Idle threads go to the new runner at once, with whatever was being
-  // worked out about them. Not every finished thread in the inbox, though:
-  // that would be a model call for each, at every start.
   const h = slow();
   const fresh = mine(h);
   finish(h, fresh);
   const old = mine(h, 'How is the daily brief made?');
   finish(h, old);
-  await until(() => h.asked.length === 4, 'the old runner asking');
+  await until(() => h.asked.length === 2, 'the old runner asking');
   const at = Date.parse(h.runner.threads.get(fresh)!.rec.finished!.at);
   await h.runner.letGo(h.runner.threads.get(fresh)!);
   await h.runner.letGo(h.runner.threads.get(old)!);
@@ -376,11 +273,11 @@ test('a runner starting makes the guess a just-finished thread lost, and leaves 
   const rec = JSON.parse(fs.readFileSync(file, 'utf8')) as { finished: { at: string } };
   rec.finished.at = new Date(at - GUESS_CATCH_UP_MS - 60_000).toISOString();
   fs.writeFileSync(file, JSON.stringify(rec));
-  const b = next(h.home, [], undefined, new FakeClock(at + 5_000));
+  const b = next(h.home, [], '{"guess":"show","why":"Keep it visible."}', new FakeClock(at + 5_000));
   await until(() => h.lines().length === 1, 'the guess written down');
   await settle();
   assert.deepEqual(h.lines().map((l) => l.threadId), [fresh]);
-  assert.equal(b.asked.length, 2);
+  assert.equal(b.asked.length, 1);
 });
 
 test('reading a model’s answer: only a clear skip or show counts', () => {
@@ -391,12 +288,8 @@ test('reading a model’s answer: only a clear skip or show counts', () => {
   assert.equal(readGuess('{"guess":"skip"}'), undefined, 'a guess with no reason is no use when it turns out wrong');
 });
 
-// ---- Quiet inbox for your own threads (Settings.quietInbox) ----
-
-const quietLines = (h: H) => h.lines().filter((l) => l.kind === 'quiet');
-
 test("Opus's skip archives his finished thread quietly, says why, and marks it", async () => {
-  const h = setup({ quiet: true, strong: '{"guess":"skip","why":"A receipt for what he asked."}' });
+  const h = setup({ strong: '{"guess":"skip","why":"A receipt for what he asked."}' });
   const id = mine(h);
   finish(h, id);
   await until(() => Boolean(h.runner.get(id).archivedAt), 'the thread archived');
@@ -411,69 +304,22 @@ test("Opus's skip archives his finished thread quietly, says why, and marks it",
   assert.deepEqual({ ...quiet, at: undefined }, { at: undefined, kind: 'quiet', threadId: id, seq: guess.seq, why: 'A receipt for what he asked.' });
 });
 
-test('quietInbox works on its own without inboxGuess, asking only the strong model and noting revives', async () => {
-  const h = setup({ on: false, quiet: true, strong: '{"guess":"skip","why":"A receipt."}' });
+test('strong model out of room archives nothing', async () => {
+  const h = setup({ strong: { ok: false, reason: 'no-room', message: 'none' } });
   const id = mine(h);
   finish(h, id);
-  await until(() => Boolean(h.runner.get(id).quietlyArchived), 'the thread quietly archived');
-  assert.equal(h.asked.length, 1, 'only the strong model is asked without inboxGuess');
-  assert.equal(h.asked[0].strong, true);
-  assert.equal(h.lines().filter((l) => l.kind === 'quiet').length, 1);
-  // Writing to the archived thread still writes a revive line for the daily review.
-  h.runner.send(id, 'Actually, check one more file');
-  await until(() => h.lines().some((l) => l.kind === 'revive'), 'the revive line written');
-  const revive = h.lines().find((l) => l.kind === 'revive')!;
-  assert.equal(revive.putAwayBy, 'quiet');
-  assert.equal(revive.putAwayWhy, 'A receipt.');
-});
-
-test("off by default: Opus's skip is only written down", async () => {
-  const h = setup({ strong: '{"guess":"skip","why":"A receipt."}' });
-  const id = mine(h);
-  finish(h, id);
-  await until(() => h.lines().length === 1, 'the guess written down');
   await settle();
   assert.equal(h.runner.get(id).archivedAt, undefined);
-  assert.deepEqual(quietLines(h), []);
+  assert.deepEqual(h.lines(), []);
 });
 
-test("Opus's show keeps it in the inbox, whatever Haiku said", async () => {
-  const h = setup({ quiet: true, cheap: '{"guess":"skip","why":"A receipt."}', strong: '{"guess":"show","why":"It changed the plan."}' });
-  const id = mine(h);
-  finish(h, id);
-  await until(() => h.lines().length === 1, 'the guess written down');
-  await settle();
-  assert.equal(h.runner.get(id).archivedAt, undefined);
-  assert.deepEqual(quietLines(h), []);
-});
-
-test('only Haiku answering archives nothing', async () => {
-  const h = setup({ quiet: true, strong: { ok: false, reason: 'no-room', message: 'none' } });
-  const id = mine(h);
-  finish(h, id);
-  await until(() => h.lines().length === 1, 'the guess written down');
-  assert.deepEqual((h.lines()[0].guesses as Array<{ by: string }>).map((g) => g.by), ['claude-haiku-5-5']);
-  await settle();
-  assert.equal(h.runner.get(id).archivedAt, undefined);
-});
-
-test('follow-ups (a rule) keep it in the inbox with no model asked', async () => {
-  const h = setup({ quiet: true });
-  const id = mine(h);
-  finish(h, id, { needs: 'nothing', next: ['Stop the Threadbear transcript jumping when a long reply arrives'] });
-  await until(() => h.lines().length === 1, 'the guess written down');
-  await settle();
-  assert.equal(h.runner.get(id).archivedAt, undefined);
-  assert.equal(h.asked.length, 0);
-});
-
-test('a new message while the models think: the card is stale, so nothing is archived', async () => {
+test('a new message while the model thinks: the card is stale, so nothing is archived', async () => {
   let answer: (() => void) | undefined;
   const hold = new Promise<void>((r) => (answer = r));
-  const h = setup({ quiet: true, hold });
+  const h = setup({ hold });
   const id = mine(h);
   finish(h, id);
-  await until(() => h.asked.length === 2, 'both models asked');
+  await until(() => h.asked.length === 1, 'the strong model asked');
   h.runner.send(id, 'And the other one too');
   answer!();
   await settle();
@@ -484,12 +330,12 @@ test('a new message while the models think: the card is stale, so nothing is arc
 test("one he's already looked at, starred, or once brought back is his to put away", async () => {
   let answer: (() => void) | undefined;
   const hold = new Promise<void>((r) => (answer = r));
-  const h = setup({ quiet: true, hold });
+  const h = setup({ hold });
   const seen = mine(h);
   finish(h, seen);
   const starred = mine(h, 'Look at the deploy');
   finish(h, starred);
-  await until(() => h.asked.length === 4, 'all four asked');
+  await until(() => h.asked.length === 2, 'both asked');
   h.runner.markSeen(seen, h.runner.get(seen).lastSeq);
   h.runner.update({ threadId: starred, starred: true });
   answer!();
@@ -500,11 +346,9 @@ test("one he's already looked at, starred, or once brought back is his to put aw
   assert.deepEqual(quietLines(h), []);
 });
 
-test("a thread he asked for as its own stays, even when Opus says skip", async () => {
-  const h = setup({ quiet: true, strong: '{"guess":"skip","why":"A report from another thread that went normally."}' });
+test('a thread he asked for as its own stays, even when Opus says skip', async () => {
+  const h = setup({ strong: '{"guess":"skip","why":"A report from another thread that went normally."}' });
   const parent = mine(h, 'The morning brief');
-  // create_thread's nested: false. helperNobodyTouched leaves it for this
-  // path; Quiet inbox for his own threads must not hide the answer.
   const own = h.runner.create({
     text: 'Where can I get perpetual spinach?',
     accountId: 'claude-main',
@@ -516,14 +360,13 @@ test("a thread he asked for as its own stays, even when Opus says skip", async (
   await settle();
   assert.equal(h.runner.get(own).archivedAt, undefined, 'a detached thread stays');
   assert.equal(quietLines(h).some((l) => l.threadId === own), false);
-  // His own thread still goes, so the experiment is what would have archived it.
   const his = mine(h, 'Land the panel');
   finish(h, his);
   await until(() => Boolean(h.runner.get(his).archivedAt), 'his own thread archived');
 });
 
 test('a reminder he set himself (an X bookmark) stays in the inbox, though its guess is still written down', async () => {
-  const h = setup({ quiet: true, strong: '{"guess":"skip","why":"A routine note on a post."}' });
+  const h = setup({ strong: '{"guess":"skip","why":"A routine note on a post."}' });
   const bookmark = h.runner.create({ text: 'I bookmarked this X post. Write me a short note on it.', accountId: 'claude-main', startedBy: { kind: 'tool', label: 'X bookmarks', icon: 'bookmark' } }).thread.id;
   finish(h, bookmark);
   await until(() => h.lines().length === 1, 'the guess written down');
@@ -537,7 +380,7 @@ test('a reminder he set himself (an X bookmark) stays in the inbox, though its g
 });
 
 test('"Should have shown me" brings it back, writes the wrong hide down, and clears the mark', async () => {
-  const h = setup({ quiet: true });
+  const h = setup();
   const id = mine(h);
   finish(h, id);
   await until(() => Boolean(h.runner.get(id).quietlyArchived), 'quietly archived');
@@ -565,7 +408,7 @@ test('"Should have shown me" brings it back, writes the wrong hide down, and cle
 });
 
 test('a plain unarchive or a new message clears the mark too, and Mike re-archiving it is his', async () => {
-  const h = setup({ quiet: true });
+  const h = setup();
   const a = mine(h);
   finish(h, a);
   const b = mine(h, 'Rename the panel');
@@ -583,8 +426,8 @@ test('a plain unarchive or a new message clears the mark too, and Mike re-archiv
   assert.equal(h.runner.get(c).archivedBy, 'mike');
 });
 
-test("Codex answering for Opus (a pool whose Claude login is out of room) archives it", async () => {
-  const h = setup({ quiet: true, strong: { ok: true, value: '{"guess":"skip","why":"A receipt."}', model: 'codex default on codex-1' } });
+test('Codex answering for Opus (a pool whose Claude login is out of room) archives it', async () => {
+  const h = setup({ strong: { ok: true, value: '{"guess":"skip","why":"A receipt."}', model: 'codex default on codex-1' } });
   const id = mine(h);
   finish(h, id);
   await until(() => Boolean(h.runner.get(id).quietlyArchived), 'quietly archived');
@@ -592,8 +435,8 @@ test("Codex answering for Opus (a pool whose Claude login is out of room) archiv
   assert.ok(notes(h, id).some((t) => t.includes('Codex judged you didn')), 'the note says Codex judged');
 });
 
-test("another agent answering for Opus (Grok) archives nothing", async () => {
-  const h = setup({ quiet: true, strong: { ok: true, value: '{"guess":"skip","why":"A receipt."}', model: 'grok default on grok-main' } });
+test('another agent answering for Opus (Grok) archives nothing', async () => {
+  const h = setup({ strong: { ok: true, value: '{"guess":"skip","why":"A receipt."}', model: 'grok default on grok-main' } });
   const id = mine(h);
   finish(h, id);
   await until(() => h.lines().length === 1, 'the guess written down');
@@ -602,7 +445,7 @@ test("another agent answering for Opus (Grok) archives nothing", async () => {
 });
 
 test('a design review waiting on his answer keeps it in the inbox', async () => {
-  const h = setup({ quiet: true });
+  const h = setup();
   const id = mine(h);
   h.runner.threads.get(id)!.rec.reviews = [{ status: 'pending' } as never];
   finish(h, id);
@@ -611,13 +454,13 @@ test('a design review waiting on his answer keeps it in the inbox', async () => 
   assert.equal(h.runner.get(id).archivedAt, undefined);
 });
 
-test('an edit under way while the models think archives nothing', async () => {
+test('an edit under way while the model thinks archives nothing', async () => {
   let answer: (() => void) | undefined;
   const hold = new Promise<void>((r) => (answer = r));
-  const h = setup({ quiet: true, hold });
+  const h = setup({ hold });
   const id = mine(h);
   finish(h, id);
-  await until(() => h.asked.length === 2, 'both models asked');
+  await until(() => h.asked.length === 1, 'the strong model asked');
   h.runner.threads.get(id)!.rt.editing = true;
   answer!();
   await until(() => h.lines().length === 1, 'the guess written down');
@@ -626,7 +469,7 @@ test('an edit under way while the models think archives nothing', async () => {
 });
 
 test('Mike writing to a quietly archived thread writes a revive line, and an agent’s send_message nothing', async () => {
-  const h = setup({ quiet: true, strong: '{"guess":"skip","why":"A receipt for what he asked."}' });
+  const h = setup({ strong: '{"guess":"skip","why":"A receipt for what he asked."}' });
   const id = mine(h);
   finish(h, id);
   await until(() => Boolean(h.runner.get(id).quietlyArchived), 'quietly archived');

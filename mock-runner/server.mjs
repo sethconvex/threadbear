@@ -528,12 +528,11 @@ const coordinatorRequest = process.env.TB_MOCK_COORDINATORS ? coordinatorDemo({
 }) : undefined;
 if (process.env.TB_MOCK_LIVE_PAGES) addLivePageDemo(process.env.TB_MOCK_LIVE_PAGES);
 // The experiments the mock's hello says are on: nested threads with
-// TB_MOCK_NESTED, and the done card's Archive menu with TB_MOCK_INBOX_GUESS.
+// TB_MOCK_NESTED, live pages with TB_MOCK_LIVE_PAGES, etc.
 function mockExperiments() {
   return [
     // TB_MOCK_NESTED_OFF keeps its demo threads with the experiment off.
     ...(process.env.TB_MOCK_NESTED && !process.env.TB_MOCK_NESTED_OFF ? ['nestedThreads'] : []),
-    ...(process.env.TB_MOCK_INBOX_GUESS ? ['inboxGuess'] : []),
     // A live page's card, with TB_MOCK_LIVE_PAGES (addLivePageDemo).
     ...(process.env.TB_MOCK_LIVE_PAGES ? ['livePages'] : []),
     // The Recipes view, with TB_MOCK_RECIPES (addRecipesDemo).

@@ -226,8 +226,8 @@ export type ThreadStatus = 'idle' | 'starting' | 'running' | 'waiting' | 'error'
 
 // Who archived a thread, and how Mike said it went (Who archived a thread).
 export type ArchivedBy = 'mike' | 'agent' | 'threadbear';
-// The last two are the inboxGuess experiment's (runner/inbox-guess.ts):
-// whether he needed to see the thread at all, from the Archive menu.
+// The last three were from the retired inboxGuess Archive menu (kept so older
+// archived threads still decode and render their verdicts).
 export type ArchiveVerdict = 'worked' | 'didntWork' | 'notNeeded' | 'didntNeedToSee' | 'gladISaw' | 'notSure';
 export const ARCHIVE_VERDICTS: readonly ArchiveVerdict[] = ['worked', 'didntWork', 'notNeeded', 'didntNeedToSee', 'gladISaw', 'notSure'];
 // Mike's word as he brings a thread back out of the archive: Quiet inbox

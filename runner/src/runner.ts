@@ -3985,7 +3985,7 @@ export class Runner {
       settling = this.settleQuietly(st, Boolean(said?.next?.length));
       void settling;
       // And a guess at whether Mike needed to see it, only written down
-      // (runner/inbox-guess.ts, experiment inboxGuess).
+      // (runner/inbox-guess.ts, Settings.quietInbox).
       void this.guessInbox(st, turn.lastText ?? '', Boolean(said?.next?.length));
     }
     if (archive && !rt.turn && !rec.archivedAt && !this.stopping) {
@@ -4866,9 +4866,6 @@ export class Runner {
         archiving = !rec.archivedAt;
         const by = params.archivedBy ?? 'mike';
         const verdict = by === 'mike' && params.verdict !== 'shouldHaveShown' ? params.verdict : undefined;
-        // His putting away a finished thread, with or without a pick from
-        // the Archive menu, is what the inbox guess is scored against.
-        if (archiving && by === 'mike') this.noteInboxArchive(st, this.looseEndsCard(st), verdict);
         // Said in the thread, for the agent or a sweeper reading it later.
         if (verdict && (archiving || verdict !== rec.archiveVerdict)) this.emit(st, { type: 'system.note', text: ARCHIVE_NOTES[verdict] });
         this.park(st, { kind: 'archive', by, ...(verdict ? { verdict } : {}) });

@@ -741,29 +741,29 @@ Shown Me. See "Inbox guess", "Acting on it".
 ## Inbox guess
 
 `runner/src/runner/inbox-guess.ts`: Quiet inbox for your own threads
-(`Settings.quietInbox`, off by default) and the `inboxGuess` experiment (18 Nov
-2026). About half the threads Mike archives from his inbox are ones he
-didn't need to see: he'd told the agent what to do, it did it, and the
-reply is a receipt he has to load back into his head to put away. A
-helper thread like that archives itself (A quiet inbox); his own don't, as
-a reply is often the thing he asked for and hiding one of those is the
-expensive mistake. With `inboxGuess` alone it collects what's needed to tell the
-two apart without archiving anything; with `Settings.quietInbox` on, the strong
-model's guess archives the thread (Acting on it, below).
+(`Settings.quietInbox`, off by default; started on top of the `inboxGuess`
+experiment from 18 Nov 2026, which was retired on 29 Nov once Quiet inbox
+became a normal setting). About half the threads Mike archives from his inbox
+are ones he didn't need to see: he'd told the agent what to do, it did it, and
+the reply is a receipt he has to load back into his head to put away. A helper
+thread like that archives itself (A quiet inbox); his own don't, as a reply is
+often the thing he asked for and hiding one of those is the expensive mistake.
+With `Settings.quietInbox` on, a strong model's guess archives the routine
+ones (Acting on it, below).
 
-**The guess.** When a turn finishes for good as in A quiet inbox (and either
-`Settings.quietInbox` or `inboxGuess` is on), the
+**The guess.** When a turn finishes for good as in A quiet inbox (and
+`Settings.quietInbox` is on), the
 runner makes a guess for its done card (`seq`, the turn's `needs` event,
 as loose ends use): `skip` (it could have gone straight to Archived) or
 not. A turn with `next` follow-ups, or with any loose end (a booked
 check-in counts), is never a skip, by rule, and no model is asked. A
 helper nobody's touched gets only that rule's guess, when it stays in
 the inbox; one that finishes clean archives itself and has none, and nor
-does another lab's review. Otherwise `models.generate` is asked with `GUESS_SYSTEM` and the
-thread's title, who started it, Mike's latest message, any newer message
-that isn't his, and the reply (each clipped, as data between tagged
-lines): (`strong`) Opus (or Codex when the pool's Claude logins are out of room),
-plus Haiku when `inboxGuess` is on as well. A model that can't run (no pool, a private folder, no room) or
+does another lab's review. Otherwise `models.generate` is asked (`strong`) Opus
+(or Codex when the pool's Claude logins are out of room) with `GUESS_SYSTEM`
+and the thread's title, who started it, Mike's latest message, any newer
+message that isn't his, and the reply (each clipped, as data between tagged
+lines). A model that can't run (no pool, a private folder, no room) or
 gives no clear answer has no guess. The guesses are kept on the thread's
 record as `inboxGuess: { seq, guesses: [{ by, skip, why }] }` (`by` is the
 model's id, or `"rule"`), which no summary carries.
@@ -781,26 +781,18 @@ the reply from the turn's last text. A runner that stopped between
 writing a guess and saving the thread leaves two lines for one card; the
 later one counts.
 
-**The label.** While the experiment is on, the GPUI app's done card
-Archive opens a menu for a thread on its own runner, "Didn't need this"
-(`verdict: "didntNeedToSee"`), "Glad I saw this" (`"gladISaw"`) or "Not
-sure" (`"notSure"`, for the in-between ones); each archives as ever, with the verdict's note. ⌘E, a row's box and a swipe
-archive with no verdict.
-
 **The file.** `<home>/inbox-guess.jsonl`, a line each:
 `{ at, kind: "guess", threadId, seq, prompt?, guesses }` when a guess is made
-(`prompt`: which `GUESS_SYSTEM` asked, from 2 on 22 Nov 2026; none is the first), and
-`{ at, kind: "archive", threadId, seq, label?: "skip" | "show" | "unsure", guesses? }`
-when Mike (`archivedBy: "mike"`) archives a thread whose last turn left a
-done card, `guesses` being that card's if there were any. An `unsure` label is left out of
-scoring: it's neither a thread to hide nor one a guess got wrong. Agents' and
-Threadbear's archives aren't written. How long he had a thread open
-before a plain archive is in the app's activity log, as a second, rougher
-signal.
+(`prompt`: which `GUESS_SYSTEM` asked, from 2 on 22 Nov 2026; none is the first),
+`{ at, kind: "quiet", threadId, seq, why }` when Quiet inbox archives a thread,
+`{ at, kind: "wrongHide", threadId, seq?, quiet, guesses? }` when a thread is
+brought back with `verdict: "shouldHaveShown"`, and
+`{ at, kind: "revive", threadId, from, putAwayBy, putAwayAt, putAwayWhy, text }`
+when you write to an archived or hibernating thread.
 
 **Acting on it.** `Settings.quietInbox` ("Quiet inbox", Settings > General >
 Quiet inbox, `"quietInbox": true` in `runner.json`; off by default; graduated
-from `quietInboxMine` on 29 Nov 2026, works on its own without `inboxGuess`).
+from `quietInboxMine` on 29 Nov 2026).
 After the guess line is written, the thread
 is archived when the strong model's guess (`strong: true` on it) is a skip
 and no rule's guess is among them. Opus, or Codex: a pool whose Claude
