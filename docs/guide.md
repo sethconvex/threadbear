@@ -2799,6 +2799,17 @@ then the Updates panel says they're waiting for that. If it doesn't work,
 the panel says why, with Try again and the log. A failed one isn't tried
 again by itself until a newer version comes along.
 
+Threadbear also clears its own stale build caches automatically so a full
+disk doesn't break saves, checks or runner updates. Every hour it removes
+git-ignored Cargo build folders (such as `desktop/target`) from spare and
+kept-archived worktrees, and from open threads idle for two days, plus
+week-old update, check and non-App-Store iOS build caches. When free space
+drops below 10 GiB (checked every ten minutes and before each runner update
+build), it clears non-busy build caches (including open worktrees idle for
+two hours) until 20 GiB is free. Anything with an active build lock, a live
+process inside it or a write in the last 30 minutes is skipped, and main
+checkouts, borrowed worktrees and your own files are never touched.
+
 ### Mike's updates
 
 Your copy is a fork of Mike's, and it doesn't change unless you say so.

@@ -925,8 +925,8 @@ output cannot renew image work. Rejected oversized output imports no images.
   own copy) and deleted threads after 30 days in the trash. Archived
   threads keep their pictures unless you set `"archivedMediaDays": <days>`
   in `runner.json`.
-- **Build cache cleanup** (`runner/src/build-cache-cleanup.ts`, the
-  `buildCacheCleanup` experiment): sweeps stale build output hourly (5
+- **Build cache cleanup** (`runner/src/build-cache-cleanup.ts`): sweeps stale
+  build output hourly (5
   minutes after start, then every hour) and checks free disk space every 10
   minutes and before each runner update build. Removes git-ignored Cargo
   `CACHEDIR.TAG` build folders (such as `desktop/target`) in spare and

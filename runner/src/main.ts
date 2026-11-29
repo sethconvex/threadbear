@@ -1153,12 +1153,11 @@ async function main(): Promise<void> {
     setInterval(() => void lookAtFailures(), 2 * 60_000).unref();
   }
   // Stale desktop, worktree, iPhone and local-check build caches cleared
-  // before the disk fills (build-cache-cleanup.ts, buildCacheCleanup experiment).
+  // before the disk fills (build-cache-cleanup.ts).
   const buildCacheCleaner = new BuildCacheCleaner({
     home: cfg.home,
     log,
     enabled: cfg.home === defaultHome() && !box,
-    on: () => experimentOn(cfg.home, 'buildCacheCleanup'),
     records: () => [...runner.threads.values()].map((t) => t.rec),
   });
   // Follows main once this release has been marked good (below).

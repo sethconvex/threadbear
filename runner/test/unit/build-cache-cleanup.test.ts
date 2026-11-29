@@ -91,15 +91,14 @@ test('hasCacheDirTag and findCargoBuildDirs detect Cargo caches only', () => {
   assert.deepEqual(findCargoBuildDirs(wt), ['desktop/target']);
 });
 
-test('does nothing when disabled or experiment is off', async () => {
+test('does nothing when disabled', async () => {
   const home = tmpDir('tb-cache-off-');
   const cacheRoot = path.join(home, 'caches');
   makeCargoDir(path.join(cacheRoot, 'check-desktop-target'), OLD);
   const off = new BuildCacheCleaner({
     home,
     log: nullLogger,
-    enabled: true,
-    on: () => false,
+    enabled: false,
     records: () => [],
     cacheRoot,
     sharedBuildsRoot: path.join(home, 'shared'),
@@ -178,7 +177,6 @@ test('worktrees: cleans spare, archived, and idle open worktrees while protectin
     home,
     log: nullLogger,
     enabled: true,
-    on: () => true,
     records: () => records,
     cacheRoot: path.join(base, 'empty-caches'),
     sharedBuildsRoot: path.join(base, 'empty-shared'),
@@ -194,7 +192,6 @@ test('worktrees: cleans spare, archived, and idle open worktrees while protectin
     home,
     log: nullLogger,
     enabled: true,
-    on: () => true,
     records: () => records,
     cacheRoot: path.join(base, 'empty-caches'),
     sharedBuildsRoot: path.join(base, 'empty-shared'),
@@ -226,7 +223,6 @@ test('worktrees: cleans spare, archived, and idle open worktrees while protectin
     home,
     log: nullLogger,
     enabled: true,
-    on: () => true,
     records: () => records,
     cacheRoot: path.join(base, 'empty-caches'),
     sharedBuildsRoot: path.join(base, 'empty-shared'),
@@ -292,7 +288,6 @@ test('shared caches: cleans stale update-desktop, update/build, ios-builds, chec
     home,
     log: nullLogger,
     enabled: true,
-    on: () => true,
     records: () => [],
     cacheRoot,
     sharedBuildsRoot,
@@ -349,7 +344,6 @@ test('update-desktop skips when lock is held by a live PID, and low-disk stops o
     home,
     log: nullLogger,
     enabled: true,
-    on: () => true,
     records: () => [],
     cacheRoot,
     sharedBuildsRoot,

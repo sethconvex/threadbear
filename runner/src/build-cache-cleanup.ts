@@ -1,5 +1,4 @@
-// Automatic cleanup for Threadbear's own build caches (the buildCacheCleanup
-// experiment, runner/src/experiments/buildCacheCleanup.md).
+// Automatic cleanup for Threadbear's own build caches.
 //
 // Desktop Rust targets, update build caches, iPhone derived data and check.sh's
 // shared cargo folders can add up to tens of gigabytes over a few days. Left
@@ -44,8 +43,6 @@ export type BuildCacheCleanerDeps = {
   log: Logger;
   // Real primary data dir only: dev runners and boxes don't own host caches.
   enabled: boolean;
-  // Read each time (experimentOn(home, 'buildCacheCleanup')).
-  on: () => boolean;
   records: () => ThreadSummaryLike[];
   // Overridable in tests.
   cacheRoot?: string;
@@ -228,7 +225,7 @@ export class BuildCacheCleaner {
 
   // Runs a sweep only when free disk is under LOW_DISK_FREE_BYTES.
   async ifLow(why: CleanupReason = 'low disk'): Promise<ClearedCache[]> {
-    if (!this.deps.enabled || !this.deps.on()) return [];
+    if (!this.deps.enabled) return [];
     const free = this.free();
     if (free === undefined || free >= LOW_DISK_FREE_BYTES) return [];
     return this.sweep(why);
@@ -236,7 +233,7 @@ export class BuildCacheCleaner {
 
   // Runs one sweep at a time; concurrent callers share the in-flight promise.
   sweep(why: CleanupReason): Promise<ClearedCache[]> {
-    if (!this.deps.enabled || !this.deps.on()) return Promise.resolve([]);
+    if (!this.deps.enabled) return Promise.resolve([]);
     if (this.activeSweep) return this.activeSweep;
     const run = this.runSweep(why).finally(() => {
       if (this.activeSweep === run) this.activeSweep = undefined;
