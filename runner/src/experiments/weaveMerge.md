@@ -13,8 +13,8 @@ Uses Ataraxy Labs' open-source `weave-driver` (tree-sitter entity-level merge) d
 
 ## Lives in
 
-`runner/src/weave-merge.ts` (`findWeaveDriver`, `weaveMergeArgs`), `runner/src/weave-driver-shim.ts`, `LandOptions.mergeDriver` and `mergeGit` in `runner/src/worktrees.ts`, `MergeDriverFlags` in `runner/src/format-replay.ts`, the `experimentOn(cfg.home, 'weaveMerge')` lookup in `runner/src/cli.ts`, and `runner/test/unit/weave-merge.test.ts`.
+`runner/src/weave-merge.ts` (`findWeaveDriver`, `weaveMergeArgs`), `LandOptions.mergeDriver` and `mergeGit` in `runner/src/worktrees.ts`, `MergeDriverFlags` in `runner/src/format-replay.ts`, the `experimentOn(cfg.home, 'weaveMerge')` lookup in `runner/src/cli.ts`, and `runner/test/unit/weave-merge.test.ts`.
 
 ## Taking it out
 
-Delete `runner/src/weave-merge.ts`, `runner/src/weave-driver-shim.ts`, `runner/test/unit/weave-merge.test.ts` and this file, remove `mergeDriver` and `mergeGit` from `runner/src/worktrees.ts`, remove `MergeDriverFlags` and `mergeRun` from `runner/src/format-replay.ts`, remove the `weaveMerge` lookup from `runner/src/cli.ts`, remove its paragraph from `docs/on-your-mac.md`, and run `npm run experiment-docs`.
+Delete `runner/src/weave-merge.ts`, `runner/test/unit/weave-merge.test.ts` and this file, remove `mergeDriver` and `mergeGit` from `runner/src/worktrees.ts`, remove `MergeDriverFlags` and `mergeRun` from `runner/src/format-replay.ts`, remove the `weaveMerge` lookup from `runner/src/cli.ts`, remove its paragraph from `docs/on-your-mac.md`, and run `npm run experiment-docs`.

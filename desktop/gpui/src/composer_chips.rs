@@ -333,17 +333,12 @@ impl Composer {
         if column == provider {
             return self.set_model(model, cx);
         }
-        if let Some(account) = data
-            .logins
-            .accounts
-            .iter()
-            .find(|a| a.provider_id() == column)
-        {
+        if let Some((account_id, model)) = unpooled_provider_switch(row, column, &data.logins) {
             let (id, guess_id, guess_provider, guess_model) = (
-                account.id.clone(),
-                account.id.clone(),
+                account_id.clone(),
+                account_id,
                 column.to_owned(),
-                model.clone(),
+                Some(model.clone()),
             );
             self.change_thread(
                 move |t| {
@@ -3949,4 +3944,53 @@ pub(crate) fn picker_click(
         return Ok(());
     }
     Err(format!("no item {title}"))
+}
+
+/// Target login and model for an unpooled provider switch: always names the
+/// picked row's model explicitly so a starred runner default isn't cleared
+/// onto the login's own default by a null `model` on the move.
+fn unpooled_provider_switch(
+    row: &PickerRow,
+    column: &str,
+    logins: &RunnerLogins,
+) -> Option<(String, String)> {
+    let account = logins.accounts.iter().find(|a| a.provider_id() == column)?;
+    Some((account.id.clone(), row.id.clone()))
+}
+
+#[cfg(test)]
+mod unpooled_switch_tests {
+    use super::unpooled_provider_switch;
+    use threadbear_core::logins::{Account, PickerRow, RunnerLogins};
+
+    #[test]
+    fn switching_provider_in_unpooled_mode_keeps_starred_model_explicit() {
+        let logins = RunnerLogins {
+            accounts: vec![
+                Account {
+                    id: "claude-1".into(),
+                    provider: "claude".into(),
+                    ..Default::default()
+                },
+                Account {
+                    id: "codex-1".into(),
+                    provider: "codex".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let starred = PickerRow {
+            id: "gpt-6.1-sol".into(),
+            title: "GPT 6.1 Sol".into(),
+            subtitle: None,
+            is_default: true,
+            is_selected: false,
+            is_older: false,
+        };
+        assert_eq!(
+            unpooled_provider_switch(&starred, "codex", &logins),
+            Some(("codex-1".into(), "gpt-6.1-sol".into()))
+        );
+    }
 }

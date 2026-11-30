@@ -3,8 +3,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { findWeaveDriver, weaveMergeArgs } from '../../src/weave-merge.ts';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { findWeaveDriver, WEAVE_SHIM_SOURCE, weaveMergeArgs } from '../../src/weave-merge.ts';
 import { land, git as worktreeGit } from '../../src/worktrees.ts';
 import { IS_WINDOWS } from '../../src/platform.ts';
 import { tmpDir } from '../helpers/fakes.ts';
@@ -129,11 +129,12 @@ test('findWeaveDriver checks absolute PATH dirs and user bin dirs, ignoring rela
   assert.equal(findWeaveDriver({ platform: 'linux', home: '/home/test', env: { PATH: '' }, executable: () => false }), undefined);
 });
 
-test('weaveMergeArgs quotes special characters, preserves POSIX backslashes, disables stats by default, and rejects invalid paths', () => {
+test('weaveMergeArgs quotes special characters, uses inline shim with no release file, preserves POSIX backslashes, disables stats by default, and rejects invalid paths', () => {
+  assert.equal(/['%\r\n\0]/.test(WEAVE_SHIM_SOURCE), false, 'inline shim must contain no single quotes, %, newlines, or NULs');
+
   const w = weaveMergeArgs("/Users/o'neil/my tools/weave-driver", {
     platform: 'darwin',
     nodePath: '/opt/node/bin/node',
-    shimPath: '/opt/tb/weave-driver-shim.ts',
   });
   assert.equal(w.args[0], '-c');
   assert.equal(w.args[1], 'merge.default=weave');
@@ -142,24 +143,24 @@ test('weaveMergeArgs quotes special characters, preserves POSIX backslashes, dis
   assert.equal(w.args[4], '-c');
   assert.equal(
     w.args[5],
-    `merge.weave.driver=exec '/opt/node/bin/node' '/opt/tb/weave-driver-shim.ts' '/Users/o'\\''neil/my tools/weave-driver' %O %A %B %L %P`,
+    `merge.weave.driver=exec '/opt/node/bin/node' --input-type=commonjs -e '${WEAVE_SHIM_SOURCE}' -- '/Users/o'\\''neil/my tools/weave-driver' %O %A %B %L %P`,
   );
   assert.deepEqual(w.env, { WEAVE_STATS: '0' });
 
   const withStats = weaveMergeArgs('/usr/local/bin/weave-driver', { platform: 'darwin', stats: true });
   assert.deepEqual(withStats.env, { WEAVE_STATS: '1' });
 
-  // POSIX paths preserve literal backslashes; Windows paths convert separators for Git Bash.
+  // POSIX paths preserve literal backslashes; Windows paths convert separators for Git Bash without altering inline JS escapes.
   const posixBs = weaveMergeArgs('/opt/weave\\tools/weave-driver', { platform: 'darwin' });
   assert.ok(posixBs.args[5]!.includes("'/opt/weave\\tools/weave-driver'"), posixBs.args[5]);
   const winBs = weaveMergeArgs('C:\\tools\\weave-driver.exe', { platform: 'win32' });
   assert.ok(winBs.args[5]!.includes("'C:/tools/weave-driver.exe'"), winBs.args[5]);
+  assert.ok(winBs.args[5]!.includes('\\n'), 'Windows driver command must keep JS \\n escapes intact');
 
   assert.throws(() => weaveMergeArgs('weave-driver', { platform: 'darwin' }));
   assert.throws(() => weaveMergeArgs('/usr/local/bin/weave-driver\n-c', { platform: 'darwin' }));
   assert.throws(() => weaveMergeArgs('/opt/%P/weave-driver', { platform: 'darwin' }));
   assert.throws(() => weaveMergeArgs('/usr/local/bin/weave-driver', { platform: 'darwin', nodePath: 'node' }));
-  assert.throws(() => weaveMergeArgs('/usr/local/bin/weave-driver', { platform: 'darwin', shimPath: '/opt/%O/shim.ts' }));
 });
 
 test('tb land with mergeDriver resolves non-overlapping additions while repo-configured drivers stay blocked', { skip: IS_WINDOWS }, async () => {
@@ -401,6 +402,10 @@ process.exit(1);
   const w = weaveMergeArgs(driver);
   const poisonedEnv = { ...w.env, PATH: `${evilBin}:${process.env.PATH ?? '/usr/bin:/bin'}` };
 
+  // Also put an invalid package.json in the repo to prove --input-type=commonjs ignores repo package.json.
+  fs.writeFileSync(path.join(main, 'package.json'), '{not valid json');
+  fs.writeFileSync(path.join(wt, 'package.json'), '{"type":"module"}');
+
   // Clean disjoint merge and line-conflicting semantic merge under poisoned PATH.
   fs.writeFileSync(path.join(main, 'clean.txt'), 'top\nmid1\nmid2\nmid3\nmid4\nbot\n');
   git(main, 'add', 'clean.txt');
@@ -419,16 +424,37 @@ process.exit(1);
   const conflictRes = await worktreeGit(wt, [...w.args, 'merge-tree', '--write-tree', 'main', 'thread/one'], poisonedEnv);
   assert.equal(conflictRes.ok, true, conflictRes.stderr);
 
-  // Also plant git and git-merge-file in evilBin and invoke the real git binary by absolute path
-  // to prove the shim resolves git merge-file strictly from GIT_EXEC_PATH, never PATH.
-  const realGit = path.join(git(main, '--exec-path'), 'git');
+  // Directly invoke the inline shim with ONLY evilBin (containing planted git and git-merge-file)
+  // on PATH — no real git on PATH at all — to falsifiably prove git comes strictly from GIT_EXEC_PATH.
   for (const helper of ['git', 'git-merge-file']) {
     fs.writeFileSync(path.join(evilBin, helper), `#!/bin/sh\necho ${helper} >> '${pwned}'\nexit 0\n`, { mode: 0o755 });
   }
-  execFileSync(realGit, ['-C', wt, ...w.args, 'merge-tree', '--write-tree', 'main', 'thread/one'], {
-    env: { ...process.env, ...poisonedEnv },
-    encoding: 'utf8',
-  });
+  const baseFile = path.join(root, 'shim-base.txt');
+  const oursFile = path.join(root, 'shim-ours.txt');
+  const theirsFile = path.join(root, 'shim-theirs.txt');
+  fs.writeFileSync(baseFile, 'top\nmid1\nmid2\nmid3\nmid4\nbot\n');
+  fs.writeFileSync(oursFile, 'top-ours\nmid1\nmid2\nmid3\nmid4\nbot\n');
+  fs.writeFileSync(theirsFile, 'top\nmid1\nmid2\nmid3\nmid4\nbot-theirs\n');
+
+  // 1. With empty GIT_EXEC_PATH and PATH=evilBin, shim must fail closed (129) without touching evilBin/git.
+  const emptyExecDir = path.join(root, 'empty-exec');
+  fs.mkdirSync(emptyExecDir);
+  const missingGit = spawnSync(
+    process.execPath,
+    ['--input-type=commonjs', '-e', WEAVE_SHIM_SOURCE, '--', driver, baseFile, oursFile, theirsFile, '7', 'clean.txt'],
+    { env: { PATH: evilBin, GIT_EXEC_PATH: emptyExecDir, TMPDIR: root }, encoding: 'utf8' },
+  );
+  assert.equal(missingGit.status, 129, missingGit.stderr);
+
+  // 2. With real GIT_EXEC_PATH and PATH=evilBin (no real git on PATH), shim must merge cleanly using GIT_EXEC_PATH.
+  const realExecPath = git(main, '--exec-path');
+  const viaExecPath = spawnSync(
+    process.execPath,
+    ['--input-type=commonjs', '-e', WEAVE_SHIM_SOURCE, '--', driver, baseFile, oursFile, theirsFile, '7', 'clean.txt'],
+    { env: { PATH: evilBin, GIT_EXEC_PATH: realExecPath, TMPDIR: root }, encoding: 'utf8' },
+  );
+  assert.equal(viaExecPath.status, 0, viaExecPath.stderr);
+  assert.equal(fs.readFileSync(oursFile, 'utf8'), 'top-ours\nmid1\nmid2\nmid3\nmid4\nbot-theirs\n');
 
   assert.equal(fs.existsSync(pwned), false, 'no planted PATH helper may run during merge');
 });

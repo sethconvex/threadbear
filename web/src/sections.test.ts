@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { archived, archiveShown, build, clampWidth, hibernating, isFiltering, isSnoozed, matches, neighbour, NO_FILTER, passes, placeChoices, readFolded, readOrder, readWidth, SECTIONS, shows, SIDEBAR_DEFAULT, SIDEBAR_MIN, urgency, wakeLine, wakesOf, type ThreadRow } from './sections.ts';
+import { archived, archiveShown, build, clampWidth, hibernating, isFiltering, isSnoozed, matches, neighbour, NO_FILTER, passes, placeChoices, readFolded, readOrder, readWidth, SECTIONS, shows, showsWorking, SIDEBAR_DEFAULT, SIDEBAR_MIN, urgency, wakeLine, wakesOf, type ThreadRow } from './sections.ts';
 
 const NOW = Date.parse('2026-11-05T10:00:00Z');
 let n = 0;
@@ -314,4 +314,20 @@ test('bad coordinator metadata keeps an ordinary thread visible', () => {
     assert.deepEqual(ids(split.inbox), [r.threadId]);
     assert.deepEqual(split.coordinators, []);
   }
+});
+
+test('showsWorking follows Running wait states even when status is idle, and keeps legacy fallback', () => {
+  for (const waitState of ['working', 'job', 'onThreads', 'landing', 'appRestart', 'sending']) {
+    assert.equal(showsWorking(row({ status: 'idle', waitState, working: 'Landing' })), true, waitState);
+  }
+  for (const waitState of ['card', 'review', 'needsYou', 'limit', 'done', 'scheduled', 'hibernating', 'archived']) {
+    assert.equal(showsWorking(row({ status: 'running', waitState })), false, waitState);
+  }
+  // Legacy rows without waitState.
+  assert.equal(showsWorking(row({ status: 'running' })), true);
+  assert.equal(showsWorking(row({ status: 'idle', working: 'sub-agents' })), true);
+  assert.equal(showsWorking(row({ status: 'running', needsYou: true })), false);
+  assert.equal(showsWorking(row({ status: 'waiting', working: 'a job' })), false);
+  assert.equal(showsWorking(row({ status: 'idle', working: 'Watching deployment', needs: 'you', asks: [{ ticked: false }], needsYou: false })), false);
+  assert.equal(showsWorking(row({ status: 'idle' })), false);
 });

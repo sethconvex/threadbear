@@ -153,7 +153,10 @@ class PickedPhoto private constructor(val payload: Payload, val thumbnail: Image
         if (next != null) kept = false
         upload = next
         videoUpload = null
-        state = PhotoUpload.State.GOING
+        // Detaching with null (a send-time failure, offline retry, or pairing
+        // change) leaves no upload running; keeping GOING would spin forever
+        // and leave Send/Start permanently disabled.
+        state = if (next == null) PhotoUpload.State.FAILED else PhotoUpload.State.GOING
         progress = 0f
         chunksDone = null
         if (next == null) return
@@ -178,7 +181,7 @@ class PickedPhoto private constructor(val payload: Payload, val thumbnail: Image
         if (next != null) kept = false
         upload = null
         videoUpload = next
-        state = PhotoUpload.State.GOING
+        state = if (next == null) PhotoUpload.State.FAILED else PhotoUpload.State.GOING
         progress = 0f
         chunksDone = next?.chunksDone?.value
         if (next == null) return
@@ -246,7 +249,12 @@ val AppModel.canSendVideos: Boolean get() = apiVersion >= BackendApi.VIDEOS
  */
 fun AppModel.startUpload(photo: PickedPhoto, expectedEpoch: Int? = null) {
     val epoch = expectedEpoch ?: currentPairingEpoch
-    if (liveBackend(epoch) == null) return
+    if (liveBackend(epoch) == null) {
+        if (photo.upload == null && photo.videoUpload == null) {
+            if (photo.isVideo) photo.attachVideo(null) else photo.attach(null)
+        }
+        return
+    }
     val conn = connection.value
     when (val payload = photo.payload) {
         is PickedPhoto.Payload.Photo -> {
@@ -280,7 +288,10 @@ fun AppModel.startUpload(photo: PickedPhoto, expectedEpoch: Int? = null) {
             ) {
                 return
             }
-            val ranges = VideoPrep.chunkRanges(payload.byteCount) ?: return
+            val ranges = VideoPrep.chunkRanges(payload.byteCount) ?: run {
+                photo.attachVideo(null)
+                return
+            }
             existing?.drop()
             photo.uploadConnection = conn
             photo.uploadPairingEpoch = epoch

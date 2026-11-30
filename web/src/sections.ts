@@ -79,6 +79,15 @@ export function stillWorking(r: ThreadRow): boolean {
   return state !== undefined && WAIT_SECTION[state] === 'running';
 }
 
+// Whether a sidebar or list row shows as working (spinner and its `working`
+// subtitle): matches the Running wait states when present, else falls back to
+// status/working for older runners before 23 Nov.
+export function showsWorking(r: ThreadRow): boolean {
+  const state = waitStateOf(r);
+  if (state !== undefined) return WAIT_SECTION[state] === 'running';
+  return (isBusy(r) || r.working !== undefined) && !r.needsYou && !needsAnswer(r) && !reviewWaiting(r) && !legacyWaitingOnMike(r);
+}
+
 // How much a state wants Mike, lowest first, as the runner's urgencyOf: 0
 // stuck on him (a card, a review), 1 asking him after a failed or stopped
 // turn, 2 asking him (read or not: Mike, 23 Nov) or out of usage, 3 done

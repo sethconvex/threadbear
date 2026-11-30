@@ -11,10 +11,54 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 export const WEAVE_MERGE = 'weaveMerge';
-const SHIM_PATH = fileURLToPath(new URL('./weave-driver-shim.ts', import.meta.url));
+
+// Inline CommonJS merge-driver shim passed to `node --input-type=commonjs -e`
+// so `tb land` has zero dependency on files inside its own release folder
+// (which `deploy.mjs` may prune during a long queued land) and never resolves
+// shell helpers (`mktemp`, `cat`, `rm`, `git`) from an inherited PATH.
+// Must contain no `'`, `%`, `\r`, `\n`, or `\0` because Git expands `%` tokens
+// in `merge.<name>.driver` and the source is single-quoted for `sh`.
+export const WEAVE_SHIM_SOURCE = [
+  'const { spawnSync } = require("node:child_process");',
+  'const fs = require("node:fs");',
+  'const os = require("node:os");',
+  'const path = require("node:path");',
+  'function resolveGit() {',
+  '  const dir = process.env.GIT_EXEC_PATH;',
+  '  if (!dir || !path.isAbsolute(dir)) return;',
+  '  const win = process.platform === "win32";',
+  '  const gitBin = path.join(dir, win ? "git.exe" : "git");',
+  '  try { if (fs.statSync(gitBin).isFile()) return { cmd: gitBin, prefix: ["merge-file"] }; } catch {}',
+  '  const mfBin = path.join(dir, win ? "git-merge-file.exe" : "git-merge-file");',
+  '  try { if (fs.statSync(mfBin).isFile()) return { cmd: mfBin, prefix: [] }; } catch {}',
+  '}',
+  'function main() {',
+  '  const [driver, base, ours, theirs, marker, file] = process.argv.slice(1);',
+  '  if (!driver || !base || !ours || !theirs || !marker || file === undefined) { process.stderr.write("weave-shim: missing merge driver arguments\\n"); return 129; }',
+  '  const git = resolveGit();',
+  '  if (!git) { process.stderr.write("weave-shim: could not locate git merge-file inside GIT_EXEC_PATH\\n"); return 129; }',
+  '  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tb-weave-"));',
+  '  const tmpOut = path.join(tmpDir, "merged");',
+  '  try {',
+  '    const fd = fs.openSync(tmpOut, "w", 0o600);',
+  '    let gm;',
+  '    try { gm = spawnSync(git.cmd, [...git.prefix, "-p", "--marker-size=" + marker, "--", ours, base, theirs], { stdio: ["ignore", fd, "pipe"], env: { ...process.env, LC_ALL: "C" }, encoding: "utf8" }); } finally { fs.closeSync(fd); }',
+  '    if (gm.error) { process.stderr.write("weave-shim: git merge-file failed: " + gm.error.message + "\\n"); return 129; }',
+  '    const gs = gm.status;',
+  '    const err = typeof gm.stderr === "string" ? gm.stderr : "";',
+  '    if (gs === 0) { fs.copyFileSync(tmpOut, ours); return 0; }',
+  '    if ((gs === 255 || gs === -1 || gs === 0xffffffff) && err.includes("Cannot merge binary files")) return 1;',
+  '    if (gs === null || gs < 0 || gs > 127) { if (err) process.stderr.write(err); return gs !== null && gs > 127 ? gs : 129; }',
+  '    const w = spawnSync(driver, [base, ours, theirs, marker, "./" + file], { stdio: "inherit" });',
+  '    if (!w.error && (w.status === 0 || w.status === 1)) return w.status;',
+  '    fs.copyFileSync(tmpOut, ours);',
+  '    return 1;',
+  '  } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }',
+  '}',
+  'try { process.exit(main()); } catch (e) { process.stderr.write("weave-shim: " + (e && e.message ? e.message : String(e)) + "\\n"); process.exit(129); }',
+].join(' ');
 
 export type MergeDriverSpec = {
   args: string[];
@@ -144,10 +188,11 @@ function quoteShellArg(file: string, platform: NodeJS.Platform): string {
 
 /**
  * Git `-c` flags and environment for running a merge/rebase/merge-tree through
- * a runner-vetted `weave-driver` binary via `weave-driver-shim.ts`:
- * - invokes `exec <node> <shim> <driver> %O %A %B %L %P` directly by absolute
- *   path so no shell helper (`mktemp`, `cat`, `rm`, `git`) is ever resolved
- *   from an inherited `PATH`;
+ * a runner-vetted `weave-driver` binary via an inline Node shim:
+ * - invokes `exec <node> --input-type=commonjs -e '<shim>' -- <driver> %O %A %B %L %P`
+ *   so no shell helper (`mktemp`, `cat`, `rm`, `git`) is ever resolved from an
+ *   inherited `PATH`, and no file inside the launching Threadbear release
+ *   folder is needed if deploys prune old releases during a queued land;
  * - the shim runs `git merge-file -p` (from `GIT_EXEC_PATH`) first so clean
  *   line-level merges (including files quoting literal conflict markers or
  *   non-UTF-8 text) land cleanly without invoking weave-driver, and binary
@@ -163,21 +208,18 @@ function quoteShellArg(file: string, platform: NodeJS.Platform): string {
  */
 export function weaveMergeArgs(
   driverPath: string,
-  opts: { stats?: boolean; platform?: NodeJS.Platform; nodePath?: string; shimPath?: string } = {},
+  opts: { stats?: boolean; platform?: NodeJS.Platform; nodePath?: string } = {},
 ): MergeDriverSpec {
   const platform = opts.platform ?? process.platform;
   const nodePath = opts.nodePath ?? process.execPath;
-  const shimPath = opts.shimPath ?? SHIM_PATH;
   if (!safeDriverPath(driverPath, platform)) {
     throw new Error(`Invalid weave-driver path: ${JSON.stringify(driverPath)}`);
   }
   if (!safeDriverPath(nodePath, opts.nodePath ? platform : process.platform)) {
     throw new Error(`Invalid node path: ${JSON.stringify(nodePath)}`);
   }
-  if (!safeDriverPath(shimPath, opts.shimPath ? platform : process.platform)) {
-    throw new Error(`Invalid weave shim path: ${JSON.stringify(shimPath)}`);
-  }
-  const cmd = `exec ${quoteShellArg(nodePath, platform)} ${quoteShellArg(shimPath, platform)} ${quoteShellArg(driverPath, platform)} %O %A %B %L %P`;
+  const shimQuoted = `'${WEAVE_SHIM_SOURCE.replace(/'/g, `'\\''`)}'`;
+  const cmd = `exec ${quoteShellArg(nodePath, platform)} --input-type=commonjs -e ${shimQuoted} -- ${quoteShellArg(driverPath, platform)} %O %A %B %L %P`;
   return {
     args: [
       '-c', 'merge.default=weave',

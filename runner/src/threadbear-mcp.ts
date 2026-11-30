@@ -1138,7 +1138,7 @@ export function buildThreadbearTools(
         ];
         const card = checkGuard(check, toThread ? await threadFolder(toThread) : runner ? (f ? path.resolve(expandHome(f)) : undefined) : where, caller);
         // Its title goes into the message each run, so it's on the card too.
-        await confirm('schedule_message', reasons, { text, ...(title ? { title } : {}), ...(when ? { when } : { cron }), ...(toThread ? { threadId: toThread } : { new_thread, folder: where, permissionMode: mode ?? 'full', ...(runner ? { runner } : {}), ...(acc ? { account: acc } : {}), ...(pl ? { pool: pl } : {}), ...(modelFallback ? { model, modelFallback } : {}) }), ...(check ? { check } : {}) }, extra?.signal);
+        await confirm('schedule_message', reasons, { text, ...(title ? { title } : {}), ...(when ? { when } : { cron }), ...(toThread ? { threadId: toThread } : { new_thread, folder: where, permissionMode: mode ?? 'full', ...(runner ? { runner } : {}), ...(acc ? { account: acc } : {}), ...(pl ? { pool: pl } : {}), ...(model ? { model } : {}), ...(modelFallback ? { modelFallback } : {}) }), ...(check ? { check } : {}) }, extra?.signal);
         if (reasons.length && new_thread && !runner) await sameFolder(f ?? '.', where!);
         // On another runner the folder and account are that machine's, so
         // they go as given and are checked there when it runs.

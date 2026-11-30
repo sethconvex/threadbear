@@ -74,8 +74,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.target.outputs.tag }}
         run: |
-          if gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx threadbear-mac-arm64.zip; then
-            echo "$TAG already has threadbear-mac-arm64.zip."
+          assets="$(gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+          if printf '%s\n' "$assets" | grep -qx threadbear-mac-arm64.zip \
+            && printf '%s\n' "$assets" | grep -qx threadbear-mac-arm64.sha256; then
+            echo "$TAG already has threadbear-mac-arm64.zip and threadbear-mac-arm64.sha256."
           else
             echo "yes=1" >> "$GITHUB_OUTPUT"
           fi
@@ -197,6 +199,6 @@ jobs:
             gh release create "$TAG" --verify-tag --title "$TAG" --notes "$notes" --latest="$latest" \
               || gh release view "$TAG" >/dev/null
           fi
-          gh release upload "$TAG" \
+          gh release upload "$TAG" --clobber \
             "$RUNNER_TEMP/out/threadbear-mac-arm64.zip" \
             "$RUNNER_TEMP/out/threadbear-mac-arm64.sha256"
