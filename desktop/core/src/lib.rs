@@ -85,6 +85,7 @@ pub mod sidebar;
 pub mod sign_in;
 pub mod slash;
 pub mod spelling;
+pub mod starred_models;
 pub mod starting_moves;
 pub mod swift_import;
 pub mod terminal;

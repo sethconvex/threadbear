@@ -1344,6 +1344,12 @@ export const appSchema = defineSchema({
   // sets it, so a runner key can never move itself up.
   runnerOrder: defineTable({ runnerIds: v.array(v.string()) }),
 
+  // One row: models Mike starred in the model picker ("<provider>:<id>", in
+  // the order starred, API 116). Synced across Mac, iPhone and Android.
+  // `rev` increases on each change so a delayed save reply never overwrites
+  // a newer live subscription snapshot from another device.
+  starredModels: defineTable({ models: v.array(v.string()), rev: v.optional(v.number()) }),
+
   accounts: defineTable({
     runnerId: v.string(),
     id: v.string(),

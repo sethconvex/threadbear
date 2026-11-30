@@ -612,6 +612,21 @@ object BackendApi {
     const val MOBILE_PICKER = 107
     /** From 114 a message or new thread can carry compressed or chunked videos (`videos`). */
     const val VIDEOS = 114
+    /** From 116 starred models in the model picker sync through Convex (`phone:starredModels`, `phone:setStarredModels`). */
+    const val STARRED_MODELS = 116
+}
+
+/** Synced model-picker favourites (`phone:starredModels`, `phone:setStarredModels`, API 116). */
+data class StarredModelsSnapshot(val models: List<String>, val rev: Int) {
+    companion object {
+        fun read(o: JsonObject): StarredModelsSnapshot {
+            val models = o.arr("models")
+                ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+                ?: throw BadRow("Missing models")
+            val rev = o.int("rev") ?: 1
+            return StarredModelsSnapshot(models, rev)
+        }
+    }
 }
 
 /** One video queued with `phone:send` or `phone:create` (backend API 114). */

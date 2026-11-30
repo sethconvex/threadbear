@@ -10,7 +10,7 @@ import { AUTH_SECRET, P256DH, endpointProblem } from './webPushEndpoint';
 import type { Doc, Id } from './_generated/dataModel';
 import { command as commandMachine, queued } from './machines';
 import { messageButton, runnerDefaults, threadFields, usagePool, views } from './schema';
-import { checkPhoneToken, hasLiveKey, pageLimit, readRunnerOrder, runnerStatsRows, saveRunnerOrder, sha256, watchRunnersFor } from './lib';
+import { checkPhoneToken, hasLiveKey, pageLimit, readRunnerOrder, readStarredModels, runnerStatsRows, saveRunnerOrder, saveStarredModels, sha256, watchRunnersFor } from './lib';
 import { API_VERSION } from './version';
 import { pushOff } from './pushHealth';
 import { imagesFrom, phoneImage, replyImagesFrom, siteUrl } from './share';
@@ -207,6 +207,26 @@ export const setRunnerOrder = mutation({
     await checkPhoneToken(ctx, token);
     await saveRunnerOrder(ctx, runnerIds);
     return null;
+  },
+});
+
+// Models starred in the model picker ("<provider>:<id>", API 116), shared with
+// the Mac app. Null until first saved so clients with local stars can seed once.
+export const starredModels = query({
+  args: { token: v.string() },
+  returns: v.union(v.object({ models: v.array(v.string()), rev: v.number() }), v.null()),
+  handler: async (ctx, { token }) => {
+    await checkPhoneToken(ctx, token);
+    return readStarredModels(ctx);
+  },
+});
+
+export const setStarredModels = mutation({
+  args: { token: v.string(), models: v.array(v.string()), onlyIfUnset: v.optional(v.boolean()) },
+  returns: v.object({ models: v.array(v.string()), rev: v.number() }),
+  handler: async (ctx, { token, models, onlyIfUnset }) => {
+    await checkPhoneToken(ctx, token);
+    return saveStarredModels(ctx, models, onlyIfUnset);
   },
 });
 

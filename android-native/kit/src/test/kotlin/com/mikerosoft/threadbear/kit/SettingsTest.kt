@@ -71,6 +71,32 @@ class SettingsTest {
         assertEquals("""["a","b"]""", t.calls[1].second["runnerIds"].toString())
     }
 
+    @Test fun starredModelsQueryAndMutationCarryWireArgs() = runTest {
+        val t = FakeTransport()
+        t.subs["phone:starredModels"] = listOf(
+            "null",
+            """{"models":["opencode:google/gemini-4-neon","codex:gpt-6.2-sol"],"rev":1}""",
+            """{"models":[],"rev":2}""",
+        )
+        t.mutations = { _, _ -> """{"models":["opencode:google/gemini-4-neon"],"rev":1}""" }
+        val b = PhoneBackend(t, "x")
+        val seen = mutableListOf<StarredModelsSnapshot?>()
+        b.starredModels().collect { seen.add(it) }
+        assertEquals(
+            listOf(
+                null,
+                StarredModelsSnapshot(listOf("opencode:google/gemini-4-neon", "codex:gpt-6.2-sol"), 1),
+                StarredModelsSnapshot(emptyList(), 2),
+            ),
+            seen,
+        )
+        val saved = b.setStarredModels(listOf("opencode:google/gemini-4-neon"), onlyIfUnset = true)
+        assertEquals(StarredModelsSnapshot(listOf("opencode:google/gemini-4-neon"), 1), saved)
+        assertEquals("phone:setStarredModels", t.calls.last().first)
+        assertEquals("""["opencode:google/gemini-4-neon"]""", t.calls.last().second["models"].toString())
+        assertEquals("true", t.calls.last().second["onlyIfUnset"].toString())
+    }
+
     @Test fun webPushRegistrationAndTheVapidKey() = runTest {
         val t = FakeTransport()
         t.mutations = { _, _ -> "null" }

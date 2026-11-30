@@ -2094,6 +2094,15 @@ async function dispatch(client, method, p) {
       for (const c of clients) if (c.authed && c.as === null) send(c, 'remoteThreads.updated', remoteThreads(c));
       return {};
     }
+    case 'starredModels.get': {
+      if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
+      return { models: null, synced: false };
+    }
+    case 'starredModels.set': {
+      if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
+      if (!Array.isArray(p.models) || !p.models.every((x) => typeof x === 'string')) throw rpcError(-32602, 'models must be a list of "<provider>:<id>" keys');
+      return { models: [...new Set(p.models)], synced: false };
+    }
     case 'runners.list':
       if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
       // With what each one's heartbeat says, for the Runners panel: mac-mini

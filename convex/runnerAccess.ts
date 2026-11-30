@@ -263,6 +263,10 @@ export const ACCESS: Record<string, Access> = {
   // itself first for his new threads from the phone.
   runnerOrder: 'owner',
   setRunnerOrder: 'owner',
+  // Starred models in the model picker (API 116): every runner can read them
+  // for its desktop app; only the main Mac's key (and paired phones) writes.
+  starredModels: 'shared',
+  setStarredModels: 'owner',
   threadIndexSince: 'owner',
   otherRunnersThreads: 'owner',
   addRunnerKey: 'owner',

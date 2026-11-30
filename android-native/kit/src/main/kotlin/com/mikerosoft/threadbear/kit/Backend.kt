@@ -381,6 +381,24 @@ class PhoneBackend(
         transport.mutation("phone:setRunnerOrder", args("runnerIds" to JsonArray(runnerIds.map(::JsonPrimitive))))
     }
 
+    /** Models starred in the model picker (backend API 116), live. Null until first saved. */
+    fun starredModels(): Flow<StarredModelsSnapshot?> = live("phone:starredModels", args()) { el ->
+        if (el is JsonNull) null
+        else StarredModelsSnapshot.read(el as? JsonObject ?: throw TransportError.Server("Couldn't read starred models"))
+    }
+
+    /** Saves starred model keys ("<provider>:<id>", backend API 116). */
+    suspend fun setStarredModels(models: List<String>, onlyIfUnset: Boolean = false): StarredModelsSnapshot {
+        val pairs = buildList {
+            add("models" to JsonArray(models.map(::JsonPrimitive)))
+            if (onlyIfUnset) add("onlyIfUnset" to JsonPrimitive(true))
+        }
+        val raw = transport.mutation("phone:setStarredModels", args(*pairs.toTypedArray()))
+        return StarredModelsSnapshot.read(
+            parseJson(raw) as? JsonObject ?: throw TransportError.Server("Couldn't read starred models"),
+        )
+    }
+
     companion object {
         /**
          * Uncached HTTP `POST <deploymentUrl>/api/query` directly to Convex,

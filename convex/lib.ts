@@ -220,6 +220,47 @@ export async function saveRunnerOrder(ctx: MutationCtx, runnerIds: string[]): Pr
   else await ctx.db.insert('runnerOrder', { runnerIds: ids });
 }
 
+const MAX_STARRED_MODELS = 100;
+const MAX_STARRED_MODEL_LEN = 200;
+
+function validStarredModelKey(key: string): boolean {
+  if (!key || key.length > MAX_STARRED_MODEL_LEN) return false;
+  // Reject ASCII control characters (including newlines, which Android's local
+  // storage uses as a separator) and require non-empty `<provider>:<id>`.
+  if (/[\u0000-\u001f\u007f]/.test(key)) return false;
+  const sep = key.indexOf(':');
+  return sep > 0 && sep < key.length - 1;
+}
+
+// Starred model picker keys ("<provider>:<id>", API 116): null until the first
+// save so a client with local favourites can seed once without overwriting a
+// later explicit clear (empty list). `rev` increases monotonically on writes so
+// stale mutation replies never overwrite a newer live subscription snapshot.
+export async function readStarredModels(ctx: QueryCtx): Promise<{ models: string[]; rev: number } | null> {
+  const row = await ctx.db.query('starredModels').first();
+  return row ? { models: row.models, rev: row.rev ?? 1 } : null;
+}
+
+export async function saveStarredModels(ctx: MutationCtx, models: string[], onlyIfUnset?: boolean): Promise<{ models: string[]; rev: number }> {
+  if (models.length > MAX_STARRED_MODELS || models.some((m) => !validStarredModelKey(m))) {
+    throw new ConvexError({ kind: 'invalid', message: 'models must be at most 100 "<provider>:<id>" keys of up to 200 characters' });
+  }
+  const deduped = [...new Set(models)];
+  const row = await ctx.db.query('starredModels').first();
+  if (row) {
+    const rev = row.rev ?? 1;
+    if (onlyIfUnset) return { models: row.models, rev };
+    if (row.models.length !== deduped.length || row.models.some((m, i) => m !== deduped[i])) {
+      const nextRev = rev + 1;
+      await ctx.db.patch('starredModels', row._id, { models: deduped, rev: nextRev });
+      return { models: deduped, rev: nextRev };
+    }
+    return { models: row.models, rev };
+  }
+  await ctx.db.insert('starredModels', { models: deduped, rev: 1 });
+  return { models: deduped, rev: 1 };
+}
+
 // A repo's address with nothing in it that could be a password or token
 // (runner/src/move-git.ts withoutCredentials, the same rule): what a move
 // stores about a thread's repo is for knowing which repo it is, and the

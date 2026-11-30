@@ -249,12 +249,129 @@ final class AppModel {
         didSet { UserDefaults.standard.set(recentSlashCommands, forKey: "recentSlashCommands") }
     }
     /// Models starred in the model picker, as `"<provider>:<id>"` keys, in the order starred.
-    var starredModels: [String] = UserDefaults.standard.stringArray(forKey: "starredModels") ?? [] {
-        didSet { UserDefaults.standard.set(starredModels, forKey: "starredModels") }
+    var starredModels: [String] = UserDefaults.standard.stringArray(forKey: "starredModels") ?? []
+    @ObservationIgnored private var starredSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var starredSeedRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var starredSaveToken: UInt64 = 0
+    @ObservationIgnored private var queuedStarredSave: (models: [String], onlyIfUnset: Bool)?
+    @ObservationIgnored private var lastServerStarred: [String]?
+    @ObservationIgnored private var lastServerStarredRev: Int = 0
+    @ObservationIgnored private var starredSeededConnection: Int?
+
+    private func resetStarredSync() {
+        starredSaveToken &+= 1
+        starredSaveTask?.cancel()
+        starredSaveTask = nil
+        starredSeedRetryTask?.cancel()
+        starredSeedRetryTask = nil
+        queuedStarredSave = nil
+        lastServerStarred = nil
+        lastServerStarredRev = 0
+        starredSeededConnection = nil
+    }
+
+    private func setLocalStarredModels(_ models: [String]) {
+        if starredModels != models { starredModels = models }
+        if !isFake { UserDefaults.standard.set(models, forKey: "starredModels") }
+    }
+
+    private func receiveStarredModels(_ remote: StarredModelsSnapshot?) {
+        if let snap = remote {
+            guard snap.rev >= lastServerStarredRev else { return }
+            lastServerStarredRev = snap.rev
+            lastServerStarred = snap.models
+            starredSeedRetryTask?.cancel()
+            starredSeedRetryTask = nil
+            if starredSaveTask == nil && queuedStarredSave == nil {
+                setLocalStarredModels(snap.models)
+            }
+        } else if lastServerStarredRev == 0, !isFake, !starredModels.isEmpty,
+                  starredSeededConnection != connection,
+                  starredSaveTask == nil, queuedStarredSave == nil {
+            starredSeededConnection = connection
+            enqueueStarredSave(starredModels, onlyIfUnset: true, rollbackTo: starredModels)
+        }
+    }
+
+    private func scheduleStarredSeedRetry() {
+        guard !isFake, lastServerStarred == nil, !starredModels.isEmpty else { return }
+        starredSeedRetryTask?.cancel()
+        let token = starredSaveToken
+        let conn = connection
+        starredSeedRetryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(15))
+            guard !Task.isCancelled, let self,
+                  self.starredSaveToken == token, self.connection == conn,
+                  self.lastServerStarred == nil, !self.starredModels.isEmpty,
+                  self.starredSaveTask == nil, self.queuedStarredSave == nil else { return }
+            self.starredSeedRetryTask = nil
+            self.starredSeededConnection = conn
+            self.enqueueStarredSave(self.starredModels, onlyIfUnset: true, rollbackTo: self.starredModels)
+        }
+    }
+
+    private func enqueueStarredSave(_ models: [String], onlyIfUnset: Bool, rollbackTo: [String]) {
+        guard let backend else { return }
+        starredSeedRetryTask?.cancel()
+        starredSeedRetryTask = nil
+        if starredSaveTask != nil {
+            if !(onlyIfUnset && queuedStarredSave?.onlyIfUnset == false) {
+                queuedStarredSave = (models, onlyIfUnset)
+            }
+            return
+        }
+        starredSaveToken &+= 1
+        let token = starredSaveToken
+        starredSaveTask = Task { [weak self] in
+            do {
+                let saved = try await backend.setStarredModels(models, onlyIfUnset: onlyIfUnset)
+                guard let self, self.starredSaveToken == token else { return }
+                self.starredSaveTask = nil
+                let resolved: [String]
+                if saved.rev >= self.lastServerStarredRev {
+                    self.lastServerStarredRev = saved.rev
+                    self.lastServerStarred = saved.models
+                    resolved = saved.models
+                } else {
+                    resolved = self.lastServerStarred ?? saved.models
+                }
+                if let next = self.queuedStarredSave {
+                    self.queuedStarredSave = nil
+                    self.enqueueStarredSave(next.models, onlyIfUnset: next.onlyIfUnset, rollbackTo: resolved)
+                } else {
+                    self.setLocalStarredModels(resolved)
+                }
+            } catch is CancellationError {
+                guard let self, self.starredSaveToken == token else { return }
+                self.starredSaveTask = nil
+            } catch {
+                guard let self, self.starredSaveToken == token else { return }
+                self.starredSaveTask = nil
+                if let next = self.queuedStarredSave {
+                    self.queuedStarredSave = nil
+                    self.enqueueStarredSave(next.models, onlyIfUnset: next.onlyIfUnset, rollbackTo: self.lastServerStarred ?? rollbackTo)
+                } else if onlyIfUnset {
+                    if let server = self.lastServerStarred {
+                        self.setLocalStarredModels(server)
+                    } else {
+                        self.starredSeededConnection = nil
+                        self.scheduleStarredSeedRetry()
+                    }
+                } else {
+                    self.setLocalStarredModels(self.lastServerStarred ?? rollbackTo)
+                    self.lastError = "Couldn't save starred models: \(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     func toggleStarredModel(provider: String, id: String) {
-        starredModels = ModelPicker.toggleStarred(starredModels, provider: provider, id: id)
+        let before = starredModels
+        let next = ModelPicker.toggleStarred(before, provider: provider, id: id)
+        setLocalStarredModels(next)
+        if backend != nil, isFake || (apiVersion ?? 0) >= BackendCompatibility.starredModelsAPIVersion {
+            enqueueStarredSave(next, onlyIfUnset: false, rollbackTo: lastServerStarred ?? before)
+        }
     }
 
     /// Asks the thread's runner for its commands when the palette opens,
@@ -1344,6 +1461,8 @@ final class AppModel {
         watchdog.reset()
         pocket = []
         pocketSeenUpTo = UserDefaults.standard.string(forKey: "pocketSeenUpTo")
+        resetStarredSync()
+        starredModels = UserDefaults.standard.stringArray(forKey: "starredModels") ?? []
         backend = nil
         commands.use(nil)
         connectionEpoch += 1
@@ -1390,6 +1509,9 @@ final class AppModel {
         pocket = []
         UserDefaults.standard.removeObject(forKey: "pocketSeenUpTo")
         pocketSeenUpTo = nil
+        resetStarredSync()
+        UserDefaults.standard.removeObject(forKey: "starredModels")
+        starredModels = []
         PairingStore.clear()
         // Pairing again keeps the runner keys its link carries afresh.
         KeychainRunnerKeyStore.clearAll()
@@ -1620,11 +1742,13 @@ final class AppModel {
         self.pairing = pairing
         isFake = backend is FakeBackend
         authProblem = nil
+        resetStarredSync()
         if !isFake {
             watchdog.connectionStarted(at: .now, automatic: automatic)
             pocket = PocketStore.standard.load()
         } else {
             watchdog.reset()
+            starredModels = []
         }
         tasks.append(follow(backend.runners()) { model, list in
             model.liveRunnersEpoch += 1
@@ -1672,6 +1796,11 @@ final class AppModel {
                 self.tasks.append(self.follow(backend.pocket()) { model, cards in
                     model.pocket = cards
                     if !model.isFake { PocketStore.standard.save(cards) }
+                })
+            }
+            if (identity.apiVersion ?? 0) >= BackendCompatibility.starredModelsAPIVersion, !Task.isCancelled, let self {
+                self.tasks.append(self.follow(backend.starredModels()) { model, remote in
+                    model.receiveStarredModels(remote)
                 })
             }
         })

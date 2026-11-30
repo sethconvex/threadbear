@@ -176,7 +176,7 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-export const BACKEND_API_VERSION = 115;
+export const BACKEND_API_VERSION = 116;
 export const PHONE_VIDEOS_API_VERSION = 114;
 // From this one an approval card on the thread's row carries `reason`, what
 // made it ask (Auto's safety check, a rule, a hook), so the phones and the
@@ -364,6 +364,17 @@ export const LINKS_API_VERSION = 28;
 export const INDEX_SINCE_API_VERSION = 29;
 // sync:runnerOrder and sync:setRunnerOrder, for the Mac's Settings > Runners.
 export const RUNNER_ORDER_API_VERSION = 58;
+// sync:starredModels and sync:setStarredModels, for model picker favourites shared across Mac and phones.
+export const STARRED_MODELS_API_VERSION = 116;
+export const MAX_STARRED_MODELS = 100;
+export const MAX_STARRED_MODEL_LEN = 200;
+
+export function validStarredModelKey(key: unknown): key is string {
+  if (typeof key !== 'string' || !key || key.length > MAX_STARRED_MODEL_LEN) return false;
+  if (/[\u0000-\u001f\u007f]/.test(key)) return false;
+  const sep = key.indexOf(':');
+  return sep > 0 && sep < key.length - 1;
+}
 // Virtual runners from the Mac (docs/virtual-runners.md, slice 5): boxes:runnerServices to watch, startThread with cwd, cloud tokens' states.
 export const VIRTUAL_RUNNERS_API_VERSION = 94;
 // Moving a thread to another runner (convex/moves.ts).
@@ -1945,6 +1956,12 @@ export class ConvexSync {
   private commandError?: string;
   private commandsState: 'off' | 'on' | 'error' = 'off';
   private index?: ThreadIndex;
+  private unsubStarredModels?: () => void;
+  private starredModelsVal?: string[] | null;
+  private starredModelsRev = 0;
+  private starredModelsHeard = false;
+  private starredSeedState: 'idle' | 'seeding' | 'done' = 'idle';
+  private starredSeedTimer?: TimerHandle;
   private heartbeatRefused?: string;
   private keyRejected = false;
   private restartAsked = false;
@@ -2157,6 +2174,14 @@ export class ConvexSync {
     this.unsub?.();
     this.unsubCommands?.();
     this.unsubCommands = undefined;
+    this.unsubStarredModels?.();
+    this.unsubStarredModels = undefined;
+    this.starredSeedTimer?.cancel();
+    this.starredSeedTimer = undefined;
+    this.starredModelsVal = undefined;
+    this.starredModelsRev = 0;
+    this.starredModelsHeard = false;
+    this.starredSeedState = 'idle';
     this.commandsState = 'off';
     this.index?.stop();
     this.flushTimer?.cancel();
@@ -2229,6 +2254,7 @@ export class ConvexSync {
       this.dirtyLists.add('accounts');
       this.scheduleFlush();
     }
+    if (v >= STARRED_MODELS_API_VERSION && this.running) this.watchStarredModels();
   }
 
   status(): SyncStatus {
@@ -2492,6 +2518,129 @@ export class ConvexSync {
     this.mustBeOn();
     if ((this.backendApiVersion ?? 0) < RUNNER_ORDER_API_VERSION) throw new Error('The backend is too old for a runner order: it needs deploying.');
     await this.backend('mutation', 'sync:setRunnerOrder', { key: this.deps.key, runnerIds });
+  }
+
+  /** starredModels.get: the latest synced model-picker favourites (API 116). */
+  starredModelsState(): { models: string[] | null; rev?: number; synced: boolean } {
+    return {
+      models: this.starredModelsHeard ? (this.starredModelsVal ?? null) : null,
+      ...(this.starredModelsRev > 0 ? { rev: this.starredModelsRev } : {}),
+      synced: this.starredModelsHeard,
+    };
+  }
+
+  private parseStarredPayload(value: unknown): { models: string[]; rev: number } | null {
+    if (value === null || value === undefined) return null;
+    if (Array.isArray(value)) {
+      return { models: value.filter((x): x is string => typeof x === 'string'), rev: 1 };
+    }
+    if (typeof value === 'object') {
+      const obj = value as { models?: unknown; rev?: unknown };
+      if (Array.isArray(obj.models)) {
+        const rev = typeof obj.rev === 'number' && Number.isFinite(obj.rev) && obj.rev > 0 ? obj.rev : 1;
+        return { models: obj.models.filter((x): x is string => typeof x === 'string'), rev };
+      }
+    }
+    return null;
+  }
+
+  private acceptStarredModels(models: string[], rev: number): boolean {
+    if (rev < this.starredModelsRev) return false;
+    const changed = !this.starredModelsHeard || rev > this.starredModelsRev || JSON.stringify(this.starredModelsVal) !== JSON.stringify(models);
+    this.starredModelsVal = models;
+    this.starredModelsRev = rev;
+    this.starredModelsHeard = true;
+    this.starredSeedState = 'done';
+    this.starredSeedTimer?.cancel();
+    this.starredSeedTimer = undefined;
+    if (changed) this.deps.publish?.({ method: 'starredModels.updated', params: { models, rev, synced: true } });
+    return true;
+  }
+
+  /** starredModels.set: saves model-picker favourites to Convex when sync is on and owned (API 116). */
+  async setStarredModels(models: string[], opts: { onlyIfUnset?: boolean } = {}): Promise<{ models: string[]; rev?: number; synced: boolean }> {
+    const deduped = [...new Set(models)];
+    if (this.off || !this.ownerKey() || (this.backendApiVersion ?? 0) < STARRED_MODELS_API_VERSION) {
+      return { models: deduped, synced: false };
+    }
+    const r = await this.backend('mutation', 'sync:setStarredModels', {
+      key: this.deps.key,
+      models: deduped,
+      ...(opts.onlyIfUnset ? { onlyIfUnset: true } : {}),
+    });
+    const parsed = this.parseStarredPayload(r) ?? { models: deduped, rev: Math.max(1, this.starredModelsRev) };
+    // Never let a delayed save reply overwrite a newer live subscription snapshot.
+    if (parsed.rev < this.starredModelsRev && Array.isArray(this.starredModelsVal)) {
+      return { models: this.starredModelsVal, rev: this.starredModelsRev, synced: true };
+    }
+    this.acceptStarredModels(parsed.models, parsed.rev);
+    return { models: parsed.models, rev: parsed.rev, synced: true };
+  }
+
+  // One-time seed for existing Mac favourites in gpui-prefs.json when the
+  // backend has no starredModels row yet (so phones see them without waiting
+  // for the Mac desktop app to reopen). Retries on transient errors until it commits.
+  private readLocalStarredModels(): string[] {
+    if (!this.deps.home) return [];
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(this.deps.home, 'gpui-prefs.json'), 'utf8')) as { starredModels?: unknown };
+      if (!Array.isArray(raw?.starredModels)) return [];
+      return [...new Set(raw.starredModels.filter(validStarredModelKey))].slice(0, MAX_STARRED_MODELS);
+    } catch {
+      return [];
+    }
+  }
+
+  private trySeedStarredModels(): void {
+    if (!this.running || !this.ownerKey() || this.starredSeedState !== 'idle' || this.starredModelsVal !== null) return;
+    const local = this.readLocalStarredModels();
+    if (!local.length) return;
+    this.starredSeedState = 'seeding';
+    this.starredSeedTimer?.cancel();
+    this.starredSeedTimer = undefined;
+    void this.setStarredModels(local, { onlyIfUnset: true }).then(
+      () => {
+        if (this.starredSeedState === 'seeding') this.starredSeedState = 'done';
+      },
+      (error) => {
+        this.deps.log.warn('seeding starred models failed', { error: String(error) });
+        if (!this.running || this.starredModelsVal !== null) return;
+        this.starredSeedState = 'idle';
+        this.starredSeedTimer = this.deps.clock.setTimeout(() => {
+          this.starredSeedTimer = undefined;
+          this.trySeedStarredModels();
+        }, 15_000);
+      },
+    );
+  }
+
+  private watchStarredModels(): void {
+    if (this.unsubStarredModels || !this.running || !this.subscriber || this.deps.box) return;
+    if ((this.backendApiVersion ?? 0) < STARRED_MODELS_API_VERSION) return;
+    this.unsubStarredModels = this.subscriber.subscribe(
+      'sync:starredModels',
+      { key: this.deps.key },
+      (value) => {
+        const parsed = this.parseStarredPayload(value);
+        if (parsed) {
+          this.acceptStarredModels(parsed.models, parsed.rev);
+          return;
+        }
+        // Ignore a null snapshot if we already accepted a committed revision.
+        if (this.starredModelsRev > 0) return;
+        const wasHeard = this.starredModelsHeard;
+        const prev = this.starredModelsVal;
+        this.starredModelsVal = null;
+        this.starredModelsHeard = true;
+        this.trySeedStarredModels();
+        if (!wasHeard || prev !== null) {
+          this.deps.publish?.({ method: 'starredModels.updated', params: { models: null, synced: true } });
+        }
+      },
+      (error) => {
+        this.deps.log.warn('the starred models subscription failed', { error: String(error) });
+      },
+    );
   }
 
   async listTokens(): Promise<Device[]> {

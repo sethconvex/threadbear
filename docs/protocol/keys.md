@@ -452,6 +452,8 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `otherRunnersList` | owner only | other runners' names, icons and when they were last heard |
 | `runnerOrder` | owner only | Mike's runner order, for the main Mac's Settings |
 | `setRunnerOrder` | owner only | a key that could move the order could put its own Mac first for Mike's phone's new threads |
+| `starredModels` | any runner | Mike's starred models in the model picker, shared with every desktop app |
+| `setStarredModels` | owner only | only the main Mac (and paired phones) changes Mike's starred models |
 | `otherRunnersThreads` | owner only | other runners' sidebars |
 | `threadIndexSince` | owner only | other runners' sidebars |
 | `issueToken` | owner only | a phone token reads everything and queues commands for every runner |

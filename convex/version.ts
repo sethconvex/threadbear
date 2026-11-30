@@ -543,4 +543,8 @@
 //    offers videos only from 114.
 // 115: owned schedules may treat their selected model as a preference and
 //    fall back to another login in the same pool.
-export const API_VERSION = 115;
+// 116: synced starred models across Mac and phones (`starredModels` table,
+//    phone:starredModels, phone:setStarredModels, sync:starredModels,
+//    sync:setStarredModels). Queries return null when unset (so a client with
+//    local stars can seed once with onlyIfUnset) and `{ models, rev }` once set.
+export const API_VERSION = 116;

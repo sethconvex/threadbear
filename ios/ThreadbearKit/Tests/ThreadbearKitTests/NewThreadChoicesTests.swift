@@ -77,4 +77,62 @@ import Testing
         let runners = try await stream.next()
         #expect(runners?.map(\.runnerId) == ["cloud", "mac", "mini"])
     }
+
+    @Test func fakeStarredModelsSyncAndRespectOnlyIfUnset() async throws {
+        let backend = FakeBackend(turnDelay: .zero)
+        let saved = try await backend.setStarredModels(["opencode:google/gemini-4-neon", "codex:gpt-6.2-sol", "codex:gpt-6.2-sol"])
+        #expect(saved == StarredModelsSnapshot(models: ["opencode:google/gemini-4-neon", "codex:gpt-6.2-sol"], rev: 2))
+        var stream = backend.starredModels().makeAsyncIterator()
+        let listed = try await stream.next()
+        #expect(listed == StarredModelsSnapshot(models: ["opencode:google/gemini-4-neon", "codex:gpt-6.2-sol"], rev: 2))
+        // FakeBackend starts with an initialized (empty) list, so onlyIfUnset keeps the saved list.
+        let kept = try await backend.setStarredModels(["claude:opus"], onlyIfUnset: true)
+        #expect(kept == StarredModelsSnapshot(models: ["opencode:google/gemini-4-neon", "codex:gpt-6.2-sol"], rev: 2))
+    }
+
+    @Test func convexStarredModelsDecodesNullAndListAndSendsWireArgs() async throws {
+        final class StarredTransport: ConvexTransport, @unchecked Sendable {
+            let lock = NSLock()
+            var mutations: [(String, [String: JSONValue])] = []
+            let payloads: [Data]
+            init(payloads: [Data]) { self.payloads = payloads }
+            func subscribe(_ name: String, _ args: [String: JSONValue]) -> AsyncThrowingStream<Data, Error> {
+                let payloads = self.payloads
+                return AsyncThrowingStream { c in
+                    for p in payloads { c.yield(p) }
+                    c.finish()
+                }
+            }
+            func query(_ name: String, _ args: [String: JSONValue]) async throws -> Data { Data("null".utf8) }
+            func mutation(_ name: String, _ args: [String: JSONValue]) async throws -> Data {
+                lock.withLock { mutations.append((name, args)) }
+                return Data(#"{"models":["opencode:google/gemini-4-neon"],"rev":1}"#.utf8)
+            }
+            func action(_ name: String, _ args: [String: JSONValue]) async throws -> Data { Data("null".utf8) }
+            func connectionStates() -> AsyncStream<Bool> { AsyncStream { $0.finish() } }
+        }
+
+        let transport = StarredTransport(payloads: [
+            Data("null".utf8),
+            Data(#"{"models":["opencode:google/gemini-4-neon","codex:gpt-6.2-sol"],"rev":1}"#.utf8),
+            Data(#"{"models":[],"rev":2}"#.utf8),
+        ])
+        let backend = ConvexBackend(transport: transport, token: "tb_x")
+        var seen: [StarredModelsSnapshot?] = []
+        for try await value in backend.starredModels() {
+            seen.append(value)
+        }
+        #expect(seen == [
+            nil,
+            StarredModelsSnapshot(models: ["opencode:google/gemini-4-neon", "codex:gpt-6.2-sol"], rev: 1),
+            StarredModelsSnapshot(models: [], rev: 2),
+        ])
+
+        let saved = try await backend.setStarredModels(["opencode:google/gemini-4-neon"], onlyIfUnset: true)
+        #expect(saved == StarredModelsSnapshot(models: ["opencode:google/gemini-4-neon"], rev: 1))
+        let call = transport.lock.withLock { transport.mutations.first }
+        #expect(call?.0 == "phone:setStarredModels")
+        #expect(call?.1["models"] == .array([.string("opencode:google/gemini-4-neon")]))
+        #expect(call?.1["onlyIfUnset"] == .bool(true))
+    }
 }

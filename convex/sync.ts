@@ -14,7 +14,7 @@ import { clear, command, machines } from './machines';
 import { CLEAR_RETRY_MS, clearStateFrom } from './clearStates';
 import { steppingFor } from './stepping';
 import { COMMAND_KEEP_MS as KEEP_MS, TAKEN_LEASE_MS as LEASE_MS } from './commandMachine';
-import { actAs, checkRunnerId, withoutCredentials, forbidden, hasAllowance, hasLiveKey, ownerFenced, SHARE_REKEY_DONE, SHARE_REKEY_STALE_MS, SHARE_REKEY_STARTED, isSeq, pageLimit, PRESENCE_FRESH_MS, presentAt, readRunnerOrder, runnerAuth, runnerStatsRows, saveRunnerOrder, sha256, watchRunnersFor, boxOfRunner, MACHINE_ID } from './lib';
+import { actAs, checkRunnerId, withoutCredentials, forbidden, hasAllowance, hasLiveKey, ownerFenced, SHARE_REKEY_DONE, SHARE_REKEY_STALE_MS, SHARE_REKEY_STARTED, isSeq, pageLimit, PRESENCE_FRESH_MS, presentAt, readRunnerOrder, readStarredModels, runnerAuth, runnerStatsRows, saveRunnerOrder, saveStarredModels, sha256, watchRunnersFor, boxOfRunner, MACHINE_ID } from './lib';
 import { scrubDoc, scrubEveryString, SCRUB_RULES_VERSION, HELD_BACK } from './redaction';
 import { dropHead, seedHeads, syncHead, syncHeads } from './projectHeads';
 import { dropNotes, putNotes, syncNotes } from './projectNotes';
@@ -4462,6 +4462,27 @@ export const setRunnerOrder = mutation({
     await runnerAuth(ctx, key, 'setRunnerOrder');
     await saveRunnerOrder(ctx, runnerIds);
     return null;
+  },
+});
+
+// API 116: models starred in the model picker (lib.ts readStarredModels),
+// shared across Mac desktop and phones. Any runner may read; only the owner
+// key (or a phone token via phone:setStarredModels) writes.
+export const starredModels = query({
+  args: { key: v.string() },
+  returns: v.union(v.object({ models: v.array(v.string()), rev: v.number() }), v.null()),
+  handler: async (ctx, { key }) => {
+    await runnerAuth(ctx, key, 'starredModels');
+    return readStarredModels(ctx);
+  },
+});
+
+export const setStarredModels = mutation({
+  args: { key: v.string(), models: v.array(v.string()), onlyIfUnset: v.optional(v.boolean()) },
+  returns: v.object({ models: v.array(v.string()), rev: v.number() }),
+  handler: async (ctx, { key, models, onlyIfUnset }) => {
+    await runnerAuth(ctx, key, 'setStarredModels');
+    return saveStarredModels(ctx, models, onlyIfUnset);
   },
 });
 

@@ -31,6 +31,7 @@ import com.mikerosoft.threadbear.kit.SectionFolds
 import com.mikerosoft.threadbear.kit.ShareAsk
 import com.mikerosoft.threadbear.kit.ShareLinks
 import com.mikerosoft.threadbear.kit.ShareSheet
+import com.mikerosoft.threadbear.kit.StarredModelsSnapshot
 import com.mikerosoft.threadbear.kit.ThreadChange
 import com.mikerosoft.threadbear.kit.ThreadSettingsChange
 import com.mikerosoft.threadbear.kit.ThreadsView
@@ -93,10 +94,131 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         prefs.getString("starredModels", null)?.split('\n')?.filter { it.isNotEmpty() } ?: emptyList(),
     )
         private set
+    private var starredSaveJob: Job? = null
+    private var starredSeedRetryJob: Job? = null
+    private var starredSaveToken: Long = 0L
+    private var queuedStarredSave: Pair<List<String>, Boolean>? = null
+    private var lastServerStarred: List<String>? = null
+    private var lastServerStarredRev: Int = 0
+    private var starredSeededConnection: Int? = null
+
+    private fun resetStarredSync() {
+        starredSaveToken++
+        starredSaveJob?.cancel()
+        starredSaveJob = null
+        starredSeedRetryJob?.cancel()
+        starredSeedRetryJob = null
+        queuedStarredSave = null
+        lastServerStarred = null
+        lastServerStarredRev = 0
+        starredSeededConnection = null
+    }
+
+    private fun setLocalStarredModels(models: List<String>) {
+        if (starredModels != models) starredModels = models
+        prefs.edit().putString("starredModels", models.joinToString("\n")).apply()
+    }
+
+    private fun receiveStarredModels(remote: StarredModelsSnapshot?) {
+        if (remote != null) {
+            if (remote.rev < lastServerStarredRev) return
+            lastServerStarredRev = remote.rev
+            lastServerStarred = remote.models
+            starredSeedRetryJob?.cancel()
+            starredSeedRetryJob = null
+            if (starredSaveJob == null && queuedStarredSave == null) {
+                setLocalStarredModels(remote.models)
+            }
+        } else if (lastServerStarredRev == 0 && starredModels.isNotEmpty() &&
+            starredSeededConnection != _connection.value &&
+            starredSaveJob == null && queuedStarredSave == null
+        ) {
+            starredSeededConnection = _connection.value
+            enqueueStarredSave(starredModels, onlyIfUnset = true, rollbackTo = starredModels)
+        }
+    }
+
+    private fun scheduleStarredSeedRetry() {
+        if (lastServerStarred != null || starredModels.isEmpty()) return
+        starredSeedRetryJob?.cancel()
+        val token = starredSaveToken
+        val conn = _connection.value
+        starredSeedRetryJob = scope.launch {
+            delay(15_000L)
+            if (starredSaveToken != token || _connection.value != conn ||
+                lastServerStarred != null || starredModels.isEmpty() ||
+                starredSaveJob != null || queuedStarredSave != null
+            ) {
+                return@launch
+            }
+            starredSeedRetryJob = null
+            starredSeededConnection = conn
+            enqueueStarredSave(starredModels, onlyIfUnset = true, rollbackTo = starredModels)
+        }
+    }
+
+    private fun enqueueStarredSave(models: List<String>, onlyIfUnset: Boolean, rollbackTo: List<String>) {
+        val b = _backend.value ?: return
+        starredSeedRetryJob?.cancel()
+        starredSeedRetryJob = null
+        if (starredSaveJob != null) {
+            val keepExistingUser = onlyIfUnset && queuedStarredSave?.second == false
+            if (!keepExistingUser) queuedStarredSave = models to onlyIfUnset
+            return
+        }
+        val token = ++starredSaveToken
+        starredSaveJob = scope.launch {
+            try {
+                val saved = b.setStarredModels(models, onlyIfUnset = onlyIfUnset)
+                if (starredSaveToken != token) return@launch
+                starredSaveJob = null
+                val resolved = if (saved.rev >= lastServerStarredRev) {
+                    lastServerStarredRev = saved.rev
+                    lastServerStarred = saved.models
+                    saved.models
+                } else {
+                    lastServerStarred ?: saved.models
+                }
+                val next = queuedStarredSave
+                if (next != null) {
+                    queuedStarredSave = null
+                    enqueueStarredSave(next.first, onlyIfUnset = next.second, rollbackTo = resolved)
+                } else {
+                    setLocalStarredModels(resolved)
+                }
+            } catch (e: CancellationException) {
+                if (starredSaveToken == token) starredSaveJob = null
+                throw e
+            } catch (e: Exception) {
+                if (starredSaveToken != token) return@launch
+                starredSaveJob = null
+                val next = queuedStarredSave
+                if (next != null) {
+                    queuedStarredSave = null
+                    enqueueStarredSave(next.first, onlyIfUnset = next.second, rollbackTo = lastServerStarred ?: rollbackTo)
+                } else if (onlyIfUnset) {
+                    val server = lastServerStarred
+                    if (server != null) {
+                        setLocalStarredModels(server)
+                    } else {
+                        starredSeededConnection = null
+                        scheduleStarredSeedRetry()
+                    }
+                } else {
+                    setLocalStarredModels(lastServerStarred ?: rollbackTo)
+                    note("Couldn't save starred models: ${e.message ?: "unknown error"}")
+                }
+            }
+        }
+    }
 
     fun toggleStarredModel(provider: String, id: String) {
-        starredModels = ModelPicker.toggleStarred(starredModels, provider, id)
-        prefs.edit().putString("starredModels", starredModels.joinToString("\n")).apply()
+        val before = starredModels
+        val next = ModelPicker.toggleStarred(before, provider, id)
+        setLocalStarredModels(next)
+        if (_backend.value != null && apiVersion >= BackendApi.STARRED_MODELS) {
+            enqueueStarredSave(next, onlyIfUnset = false, rollbackTo = lastServerStarred ?: before)
+        }
     }
     // Above init, which may connect: an initializer after it would set this
     // back to null once askIdentity had started.
@@ -164,6 +286,7 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
     private fun connect(pairing: Pairing, automatic: Boolean = false) {
         probeJob?.cancel()
         probeJob = null
+        resetStarredSync()
         transport?.close()
         val t = ConvexFfiTransport(pairing.deploymentUrl)
         transport = t
@@ -356,6 +479,14 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         .stateIn(scope, SharingStarted.Eagerly, false)
 
     init {
+        scope.launch {
+            backendAnd { it >= BackendApi.STARRED_MODELS }.flatMapLatest { (b, supported) ->
+                if (b == null || !supported) emptyFlow()
+                else b.starredModels().retryWhen { cause, _ ->
+                    if (cause is TransportError.Unauthorized) { report(cause); false } else { delay(2000); true }
+                }.catch { }
+            }.collect { remote -> receiveStarredModels(remote) }
+        }
         // Back online, or the socket came back: ask phone:me again (askIdentity).
         scope.launch {
             var was = false
@@ -603,6 +734,9 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         shell.clear()
         probeJob?.cancel()
         probeJob = null
+        resetStarredSync()
+        prefs.edit().remove("starredModels").apply()
+        starredModels = emptyList()
         watchdog.reset()
         transport?.close()
         transport = null

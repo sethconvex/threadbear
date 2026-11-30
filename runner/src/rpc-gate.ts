@@ -50,6 +50,7 @@ export const GATED_READS: ReadonlySet<string> = new Set([
   'instructions.get',
   'librarian.status',
   'settings.get',
+  'starredModels.get',
   'runner.status',
   'upstream.status',
   'clis.list',

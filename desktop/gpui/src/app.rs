@@ -202,6 +202,9 @@ pub struct Threadbear {
     /// `settings.updated`), with optimistic local edits serialized behind one
     /// in-flight update at a time.
     pub(crate) runner_settings_state: threadbear_core::runner_settings::RunnerSettingsState,
+    /// Synced model-picker favourites (`starredModels.get`, `starredModels.set`,
+    /// `starredModels.updated`, backend API 116).
+    pub(crate) starred_sync: threadbear_core::starred_models::StarredSync,
     /// The providers whose logins can run small jobs (titles, the
     /// librarian), from hello's `providers` (`ProviderInfo.smallJobs`).
     pub(crate) small_jobs: Vec<String>,
@@ -636,6 +639,7 @@ impl Threadbear {
             librarian_pokes: crate::home_page::Pokes::new(crate::home_page::Art::Librarian),
             usage,
             runner_settings_state: Default::default(),
+            starred_sync: Default::default(),
             small_jobs: vec!["claude".into()],
             settings_window: None,
             main_window: window.window_handle(),
@@ -1053,7 +1057,18 @@ impl Threadbear {
                 {
                     self.load_coordinators(cx);
                 }
+                if !connected {
+                    if let Some(rollback) = self.starred_sync.on_disconnected() {
+                        self.new_thread.prefs.starred_models = rollback;
+                        self.new_thread.save();
+                        self.show_error(
+                            "The runner disconnected before your starred models were saved.".into(),
+                            cx,
+                        );
+                    }
+                }
                 if connected {
+                    self.starred_sync.on_connected();
                     self.load_list(cx);
                     self.refresh_restart(cx);
                     self.load_projects(cx);
@@ -1063,6 +1078,7 @@ impl Threadbear {
                     self.coordinators.loading = false;
                     self.load_coordinators(cx);
                     self.load_runner_settings(cx);
+                    self.load_starred_models(cx);
                     self.load_schedules(cx);
                     self.load_remote(cx);
                     self.load_clis(cx);
@@ -1206,6 +1222,9 @@ impl Threadbear {
                     self.runner_settings_state
                         .on_updated(params["settings"].clone());
                     self.load_coordinators(cx);
+                }
+                "starredModels.updated" => {
+                    self.apply_starred_snapshot(&params, cx);
                 }
                 // A login appearing or going, its models once asked, its
                 // usage; and the pools after a save: both replace `hello`'s.
@@ -1575,6 +1594,105 @@ impl Threadbear {
                 if applied {
                     this.load_coordinators(cx);
                     cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads the synced model-picker favourites from the runner (`starredModels.get`).
+    pub(crate) fn load_starred_models(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = call(client, "starredModels.get", json!({})).await;
+            this.update(cx, |this, cx| {
+                if let Ok(v) = res {
+                    this.apply_starred_snapshot(&v, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_starred_snapshot(&mut self, value: &Value, cx: &mut Context<Self>) {
+        use threadbear_core::starred_models::{SnapshotEffect, StarredSnapshot};
+        let snapshot = StarredSnapshot::decode(value);
+        let effect = self
+            .starred_sync
+            .on_server_snapshot(snapshot, &self.new_thread.prefs.starred_models);
+        match effect {
+            SnapshotEffect::None => {}
+            SnapshotEffect::Apply(models) => {
+                if self.new_thread.prefs.starred_models != models {
+                    self.new_thread.prefs.starred_models = models;
+                    self.new_thread.save();
+                    cx.notify();
+                }
+            }
+            SnapshotEffect::Send(save) => self.send_starred_save(save, cx),
+        }
+    }
+
+    pub(crate) fn save_starred_models(&mut self, before: Vec<String>, cx: &mut Context<Self>) {
+        let models = self.new_thread.prefs.starred_models.clone();
+        if let Some(save) = self.starred_sync.queue_save(models, false, before) {
+            self.send_starred_save(save, cx);
+        }
+    }
+
+    fn send_starred_save(
+        &mut self,
+        save: threadbear_core::starred_models::StarredSave,
+        cx: &mut Context<Self>,
+    ) {
+        use threadbear_core::starred_models::SaveOutcome;
+        let client = self.client.clone();
+        let seq = save.seq;
+        let mut params = json!({ "models": save.models });
+        if save.only_if_unset {
+            params["onlyIfUnset"] = json!(true);
+        }
+        cx.spawn(async move |this, cx| {
+            let res = call(client, "starredModels.set", params).await;
+            this.update(cx, |this, cx| {
+                let outcome = match res {
+                    Ok(v) => {
+                        let synced = v["synced"].as_bool().unwrap_or(false);
+                        let rev = v["rev"].as_u64().unwrap_or(1);
+                        let saved = v["models"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_else(|| save.models.clone());
+                        this.starred_sync.on_save_ok(seq, synced, saved, rev)
+                    }
+                    Err(e) => {
+                        let unsupported = e.code == -32601;
+                        let outcome = this.starred_sync.on_save_err(seq, unsupported);
+                        if matches!(outcome, SaveOutcome::Rollback(_)) {
+                            this.show_error(
+                                format!("Couldn't save starred models: {}", e.message),
+                                cx,
+                            );
+                        }
+                        outcome
+                    }
+                };
+                match outcome {
+                    SaveOutcome::Done => {}
+                    SaveOutcome::Apply(models) | SaveOutcome::Rollback(models) => {
+                        if this.new_thread.prefs.starred_models != models {
+                            this.new_thread.prefs.starred_models = models;
+                            this.new_thread.save();
+                            cx.notify();
+                        }
+                    }
+                    SaveOutcome::SendNext(next) => this.send_starred_save(next, cx),
                 }
             })
             .ok();

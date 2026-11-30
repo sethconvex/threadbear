@@ -1043,7 +1043,7 @@ public enum BackendCompatibility {
     /// The newest backend API this app knows. From 2 a thread's messages come
     /// from phone:messages (every message and tool line, paged in Convex);
     /// an older backend still gets phone:thread and the runner's paging.
-    public static let currentAPIVersion = 114
+    public static let currentAPIVersion = 116
     public static let messagePagesAPIVersion = 2
     /// From 79 phone:messages gives a login's notes to an app that asks.
     public static let loginNotesAPIVersion = 79
@@ -1139,12 +1139,26 @@ public enum BackendCompatibility {
     /// and planEnded, phone:create takes poolId/provider, and phone:update can
     /// change a thread's pool, login, provider, model or effort.
     public static let mobilePickerAPIVersion = 107
+    /// From 116 starred models in the model picker sync through Convex
+    /// (`phone:starredModels`, `phone:setStarredModels`).
+    public static let starredModelsAPIVersion = 116
 
     /// The line to show, or nil when the backend is fine.
     public static func problem(_ identity: PhoneIdentity) -> String? {
         let version = identity.apiVersion ?? 0
         guard version < minimumAPIVersion else { return nil }
         return "Threadbear on your Mac is older than this app expects, so some things may not work. Update it on the Mac."
+    }
+}
+
+/// Synced model-picker favourites (`phone:starredModels`, `phone:setStarredModels`, API 116).
+public struct StarredModelsSnapshot: Codable, Sendable, Equatable {
+    public var models: [String]
+    public var rev: Int
+
+    public init(models: [String], rev: Int) {
+        self.models = models
+        self.rev = rev
     }
 }
 

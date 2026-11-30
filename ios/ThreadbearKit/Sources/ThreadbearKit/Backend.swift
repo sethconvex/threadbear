@@ -44,6 +44,14 @@ public extension Backend {
     func create(text: String, runnerId: String?, cwd: String?, images: [String], videos: [PhoneVideoUpload], settings: NewThreadSettings) async throws -> String {
         try await create(text: text, runnerId: runnerId, cwd: cwd, images: images, settings: settings)
     }
+
+    func starredModels() -> AsyncThrowingStream<StarredModelsSnapshot?, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func setStarredModels(_ models: [String], onlyIfUnset: Bool = false) async throws -> StarredModelsSnapshot {
+        StarredModelsSnapshot(models: models, rev: 1)
+    }
 }
 
 public protocol Backend: Sendable {
@@ -161,6 +169,11 @@ public protocol Backend: Sendable {
     /// Puts the runners in this order (backend API 57): new threads start on
     /// the first one online, and runners() lists them so.
     func setRunnerOrder(_ runnerIds: [String]) async throws
+    /// Models starred in the model picker (backend API 116), live.
+    /// Nil until first saved so a phone with local favourites can seed once.
+    func starredModels() -> AsyncThrowingStream<StarredModelsSnapshot?, Error>
+    /// Saves starred model keys ("<provider>:<id>", backend API 116).
+    func setStarredModels(_ models: [String], onlyIfUnset: Bool) async throws -> StarredModelsSnapshot
 }
 
 /// The real backend: convex/phone.ts, called with the phone token.
@@ -625,6 +638,17 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
 
     public func setRunnerOrder(_ runnerIds: [String]) async throws {
         _ = try await transport.mutation("phone:setRunnerOrder", args(["runnerIds": .array(runnerIds.map { .string($0) })]))
+    }
+
+    public func starredModels() -> AsyncThrowingStream<StarredModelsSnapshot?, Error> {
+        live("phone:starredModels", [:], as: StarredModelsSnapshot?.self)
+    }
+
+    public func setStarredModels(_ models: [String], onlyIfUnset: Bool = false) async throws -> StarredModelsSnapshot {
+        var extra: [String: JSONValue] = ["models": .array(models.map { .string($0) })]
+        if onlyIfUnset { extra["onlyIfUnset"] = .bool(true) }
+        let data = try await transport.mutation("phone:setStarredModels", args(extra))
+        return try Self.decode(StarredModelsSnapshot.self, data)
     }
 }
 

@@ -13,6 +13,7 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     private var runnerList: [PhoneRunner]
     private var scheduleList: [PhoneSchedule]
     private var pocketCards = FakeBackend.samplePocket
+    private var starredModelsSnapshot: StarredModelsSnapshot? = StarredModelsSnapshot(models: [], rev: 1)
     private var commands: [String: CommandStatus] = [:]
     /// Messages sent while the runner's offline (`runnerOnline: false`),
     /// by thread, as phone:waiting lists them.
@@ -550,6 +551,36 @@ public final class FakeBackend: Backend, @unchecked Sendable {
 
     public func pocket() -> AsyncThrowingStream<[PocketCard], Error> {
         watch { [unowned self] in lock.withLock { pocketCards } }
+    }
+
+    public func starredModels() -> AsyncThrowingStream<StarredModelsSnapshot?, Error> {
+        watch { [unowned self] in lock.withLock { starredModelsSnapshot } }
+    }
+
+    public func setStarredModels(_ models: [String], onlyIfUnset: Bool = false) async throws -> StarredModelsSnapshot {
+        var result = StarredModelsSnapshot(models: [], rev: 1)
+        mutate { s in
+            if onlyIfUnset, let existing = s.starredModelsSnapshot {
+                result = existing
+                return
+            }
+            var seen = Set<String>()
+            let deduped = models.filter { seen.insert($0).inserted }
+            if let existing = s.starredModelsSnapshot {
+                if existing.models == deduped {
+                    result = existing
+                    return
+                }
+                let next = StarredModelsSnapshot(models: deduped, rev: existing.rev + 1)
+                s.starredModelsSnapshot = next
+                result = next
+            } else {
+                let next = StarredModelsSnapshot(models: deduped, rev: 1)
+                s.starredModelsSnapshot = next
+                result = next
+            }
+        }
+        return result
     }
 
     public func removePocketCard(id: String) async throws {

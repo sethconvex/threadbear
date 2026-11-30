@@ -1768,7 +1768,7 @@ it turns up as a login and a pool, with its models in the picker. In the model p
 the left, and that provider's models on the right (search looks across
 every provider in the chosen pool). Hover any model and click its star to keep
 your favourites under the ★ tab at the top of the provider rail, across all
-providers in the active pool; each provider's default model is marked Default.
+providers in the active pool (synced across your Mac and phones); each provider's default model is marked Default.
 When any login isn't in a pool, a **No pool**
 tab appears after a divider so you can still pick its models and pin the thread
 directly to it (or choose a specific login from the inline pills at the foot,

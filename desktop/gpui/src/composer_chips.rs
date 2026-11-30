@@ -1893,8 +1893,10 @@ impl ModelPickerView {
             .and_then(|c| c.read(cx).app.upgrade())
         {
             app.update(cx, |app, cx| {
+                let before = app.new_thread.prefs.starred_models.clone();
                 toggle_starred_model(&mut app.new_thread.prefs.starred_models, &provider, &id);
                 crate::prefs::save(&app.new_thread.prefs);
+                app.save_starred_models(before, cx);
                 cx.notify();
             });
         }
