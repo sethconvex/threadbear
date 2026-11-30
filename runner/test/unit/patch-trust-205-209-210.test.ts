@@ -15,7 +15,7 @@ import { commandSha256 } from '../../src/patch-action-binding.ts';
 import { checkCardProblem, checkDigest, checkReach, liveCommandProblem, patchHash, PatchTrust } from '../../src/patch-trust.ts';
 import { actionRunProblem, applyLive, loadPatchSet, readPatchModule, runCommand, verifiedActionCommand, type LiveContext } from '../../src/patches.ts';
 import { prepareCheckSpawn, runCheck } from '../../src/schedule-check.ts';
-import { inspectPathEntry, isCompiledExecutable, isStandardRuntimeBinary, sanitizeExecutionPath } from '../../src/script-trust.ts';
+import { inspectPathEntry, isCompiledExecutable, isStandardRuntimeBinary, sanitizeExecutionPath, writeProblem } from '../../src/script-trust.ts';
 import { verifiedUrl } from '../../src/verified-imports.ts';
 
 const git = (cwd: string, ...args: string[]) =>
@@ -818,4 +818,45 @@ test('R3 regressions: Object.prototype.command accessor TOCTOU, indirect Functio
     { gitInit: true },
   );
   assert.ok(claudeCommands(fmSeqRepo, os.homedir(), { grants: true })?.incomplete, 'sequence-head `- env:` with relative PATH must fail closed');
+});
+
+test('writeProblem: somewhere write check distinguishes reached scripts from resolved PATH binaries', () => {
+  const top = fs.realpathSync(tmpDir('tb-write-top-'));
+  const outsideBin = path.join(os.homedir(), '.local', 'bin', 'git');
+  const repoScript = path.join(top, 'run.sh');
+
+  // Command that writes somewhere (e.g. git pull -q), but only reached outside resolved PATH binary
+  const outsideOnly = writeProblem(
+    {
+      written: [],
+      somewhere: 'the check line 1 (git)',
+      reached: [outsideBin],
+      resolvedBins: [outsideBin],
+    },
+    top,
+  );
+  assert.equal(outsideOnly, undefined, 'outside resolved PATH binary must not trigger somewhere check');
+
+  // Command that writes somewhere and reached a script (e.g. git pull -q && ./run.sh)
+  const inRepoReached = writeProblem(
+    {
+      written: [],
+      somewhere: 'the check line 1 (git)',
+      reached: [outsideBin, repoScript],
+      resolvedBins: [outsideBin],
+    },
+    top,
+  );
+  assert.ok(inRepoReached?.problem.includes('writes files where it works out as it runs'), 'reached script must trigger somewhere problem');
+});
+
+test('CI tool cache exemption: /usr/local/.ghcup is allowed under CI', { skip: IS_WINDOWS }, () => {
+  const dir = makeRepo({ 'file.txt': 'hello\n' });
+  const savedCi = process.env.CI;
+  try {
+    process.env.CI = 'true';
+    assert.ok(inspectPathEntry('/usr/local/.ghcup/bin', { home: os.homedir(), top: dir }).ok || !fs.existsSync('/usr/local/.ghcup/bin'));
+  } finally {
+    process.env.CI = savedCi;
+  }
 });
