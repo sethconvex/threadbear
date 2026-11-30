@@ -182,6 +182,7 @@ test('applyInWorktree commits dreamer updates cleanly, signs them, and still pro
   const vault = new MemoryVault({ dataDir, token: 'tok' });
   vault.writeUserRule('projects/p_tb/CREW.md', '# Crew\n- Run ./check.sh\n');
   vault.write('projects/p_tb/STATE.md', '# State\n- Old pending item.\n');
+  execFileSync('git', ['config', 'core.autocrlf', 'true'], { cwd: vault.dir });
 
   const res = vault.applyInWorktree({
     'projects/p_tb/STATE.md': '# State\n- Completed and live.\n',
@@ -190,8 +191,8 @@ test('applyInWorktree commits dreamer updates cleanly, signs them, and still pro
   });
   assert.equal(res.ok, true);
   assert.equal(res.committed, true);
-  assert.match(vault.read('projects/p_tb/STATE.md')!, /Completed and live/);
-  assert.match(vault.read('projects/p_tb/topics/decisions.md')!, /Fly Machines/);
+  assert.equal(vault.read('projects/p_tb/STATE.md'), '# State\n- Completed and live.\n');
+  assert.equal(vault.read('projects/p_tb/topics/decisions.md'), '# Decisions\n- Use Fly Machines.\n');
   // Tier-1 CREW.md was NOT overwritten; it was routed to proposals/.
   assert.match(vault.read('projects/p_tb/CREW.md')!, /Run \.\/check\.sh/);
   assert.equal(res.results.find((r) => r.path.includes('CREW.md'))?.outcome, 'proposed_tier1');

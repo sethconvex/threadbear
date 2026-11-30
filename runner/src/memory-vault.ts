@@ -202,7 +202,8 @@ const VAULT_GIT_IDENT: Record<string, string> = {
 };
 
 function gitRun(cwd: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
-  const res = untrustedGitRunSync(cwd, args, { env: VAULT_GIT_IDENT, timeoutMs: 15_000 });
+  // Signatures cover exact UTF-8 bytes. Git must check out the same LF bytes we wrote.
+  const res = untrustedGitRunSync(cwd, ['-c', 'core.autocrlf=false', '-c', 'core.eol=lf', ...args], { env: VAULT_GIT_IDENT, timeoutMs: 15_000 });
   return { ok: res.ok, stdout: res.stdout, stderr: res.stderr };
 }
 
