@@ -165,11 +165,23 @@ impl RecipeExample {
     }
 }
 
+/// One line under "What turning this on sets up" / "What it set up".
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecipeSetupItem {
+    pub kind: String,
+    pub title: String,
+    pub detail: Option<String>,
+}
+
 /// `recipes.get`'s answer: the summary and the page's parts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecipeDetail {
     pub recipe: Recipe,
     pub about: String,
+    /// What turning it on creates, reads or inserts (`## What it sets up`).
+    pub adds: Vec<RecipeSetupItem>,
+    /// Where its working files live on this Mac (None for habit-only recipes).
+    pub folder: Option<String>,
     /// Its made-up runs: `examples`, or from a runner before those, `example`
     /// as one reply.
     pub examples: Vec<RecipeExample>,
@@ -412,6 +424,87 @@ pub fn added(list: &[Recipe]) -> Vec<&Recipe> {
     list.iter().filter(|r| r.state.added()).collect()
 }
 
+/// Active recipes for the sidebar: on, or being set up.
+pub fn active(list: &[Recipe]) -> Vec<&Recipe> {
+    list.iter()
+        .filter(|r| matches!(r.state, RecipeState::On | RecipeState::SettingUp))
+        .collect()
+}
+
+/// Paused recipes for the sidebar: added, currently switched off.
+pub fn paused(list: &[Recipe]) -> Vec<&Recipe> {
+    list.iter()
+        .filter(|r| r.state == RecipeState::Off)
+        .collect()
+}
+
+/// Fluid gallery columns and safe card width: fills the available width with
+/// as many columns of at least `card_min` as fit, leaving 2 px of slack so
+/// rounding or zoom never pushes the last card in a row onto the next line.
+pub fn gallery_layout(width: f32, card_min: f32, gap: f32) -> (usize, f32) {
+    let usable = (width - 2.0).max(card_min.min(width.max(1.0)));
+    let cols = (((usable + gap) / (card_min + gap)).floor() as usize).max(1);
+    let card_w = ((usable - gap * (cols as f32 - 1.0)) / cols as f32)
+        .floor()
+        .max(1.0);
+    (cols, card_w)
+}
+
+/// Plain-English summary of what turning a recipe on will create or insert,
+/// used when the recipe file doesn't have a `## What it sets up` section.
+pub fn fallback_adds(recipe: &Recipe) -> Vec<RecipeSetupItem> {
+    let mut out = vec![];
+    if let Some(h) = &recipe.habit {
+        let tokens = h.bytes.div_ceil(4).max(1);
+        out.push(RecipeSetupItem {
+            kind: "habit".to_owned(),
+            title: "Adds an agent habit".to_owned(),
+            detail: Some(format!(
+                "Given to every thread while switched on (about {tokens} tokens); never edits CLAUDE.md or AGENTS.md"
+            )),
+        });
+    }
+    if let Some(exp) = &recipe.experiment {
+        out.push(RecipeSetupItem {
+            kind: "feature".to_owned(),
+            title: "Turns on a runner feature".to_owned(),
+            detail: Some(format!(
+                "Switches the {exp} runner feature on and off with this toggle"
+            )),
+        });
+    }
+    if !recipe.instant && recipe.experiment.is_none() {
+        let when = recipe
+            .when
+            .as_deref()
+            .map(|w| format!("{w} (an agent sets it up with you in a new thread)"))
+            .unwrap_or_else(|| "An agent sets up its schedule with you in a new thread".to_owned());
+        out.push(RecipeSetupItem {
+            kind: "schedule".to_owned(),
+            title: "Creates a recurring schedule".to_owned(),
+            detail: Some(when),
+        });
+        out.push(RecipeSetupItem {
+            kind: "folder".to_owned(),
+            title: "Creates a local folder".to_owned(),
+            detail: Some(format!(
+                "Keeps TASK.md and notes in ~/ThreadbearThreads/recipes/{}",
+                recipe.id
+            )),
+        });
+    }
+    out.push(RecipeSetupItem {
+        kind: "safety".to_owned(),
+        title: "Safe and reversible".to_owned(),
+        detail: Some(if recipe.instant {
+            "Switch off anytime to stop telling agents this habit at once".to_owned()
+        } else {
+            "Switch off to pause anytime, or remove it to delete its schedules while keeping its files".to_owned()
+        }),
+    });
+    out
+}
+
 /// The switch's guess while `recipes.setOn` is on its way. One still being
 /// set up stays so: the runner only records the choice.
 pub fn guess_on(recipe: &Recipe, on: bool) -> Recipe {
@@ -453,9 +546,23 @@ impl RecipeDetail {
             })
             .collect();
         runs.sort_by_key(|a| std::cmp::Reverse(a.at_ms));
+        let adds: Vec<RecipeSetupItem> = v["adds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                Some(RecipeSetupItem {
+                    kind: text(&item["kind"]).unwrap_or_else(|| "info".to_owned()),
+                    title: text(&item["title"])?,
+                    detail: text(&item["detail"]),
+                })
+            })
+            .collect();
         Some(RecipeDetail {
             recipe,
             about: text(&v["about"]).unwrap_or_default(),
+            adds,
+            folder: text(&v["folder"]),
             examples: {
                 let list: Vec<RecipeExample> = v["examples"]
                     .as_array()
@@ -900,5 +1007,61 @@ mod tests {
         assert_eq!(day_time(ms(2026, 11, 19, 21, 30), n), "yesterday 21:30");
         assert_eq!(day_time(ms(2026, 11, 22, 19, 0), n), "Sun 19:00");
         assert_eq!(day_time(ms(2026, 12, 4, 9, 0), n), "4 Dec 9:00");
+    }
+
+    #[test]
+    fn sidebar_splits_active_and_paused_and_grid_fills_without_wrapping() {
+        let v = json!([
+            summary("a", "on"),
+            summary("b", "settingUp"),
+            summary("c", "off"),
+            summary("d", "add"),
+        ]);
+        let list = Recipe::decode_list(&v);
+        assert_eq!(
+            active(&list)
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert_eq!(
+            paused(&list)
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c"]
+        );
+        // 1100px wide fits 4 cards cleanly with >= 2px slack so flex-wrap never wraps column 4.
+        let (cols, card_w) = gallery_layout(1100.0, 248.0, 16.0);
+        assert_eq!(cols, 4);
+        assert!(cols as f32 * card_w + (cols - 1) as f32 * 16.0 <= 1098.0);
+        // 820px fits 3 cards cleanly.
+        let (cols3, card_w3) = gallery_layout(820.0, 248.0, 16.0);
+        assert_eq!(cols3, 3);
+        assert!(cols3 as f32 * card_w3 + (cols3 - 1) as f32 * 16.0 <= 818.0);
+    }
+
+    #[test]
+    fn adds_decode_and_fallback_describes_routines_and_habits() {
+        let v = json!({
+            "id": "stay", "name": "Stay", "state": "add", "folder": "/tmp/stay",
+            "adds": [
+                { "kind": "schedule", "title": "Creates a recurring schedule", "detail": "Saturdays at 9:00" },
+                { "kind": "safety", "title": "Safe and reversible", "detail": "Never sends" }
+            ]
+        });
+        let d = RecipeDetail::decode(&v).unwrap();
+        assert_eq!(d.folder.as_deref(), Some("/tmp/stay"));
+        assert_eq!(d.adds.len(), 2);
+        assert_eq!(d.adds[0].kind, "schedule");
+        let h = habit("add", false, false);
+        let h_adds = fallback_adds(&h);
+        assert!(h_adds.iter().any(|x| x.kind == "habit"));
+        assert!(!h_adds.iter().any(|x| x.kind == "schedule"));
+        let r = Recipe::decode(&summary("daily", "add")).unwrap();
+        let r_adds = fallback_adds(&r);
+        assert!(r_adds.iter().any(|x| x.kind == "schedule"));
+        assert!(r_adds.iter().any(|x| x.kind == "folder"));
     }
 }

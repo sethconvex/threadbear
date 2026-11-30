@@ -23,6 +23,11 @@ it's something to look at, they open it in Threadbear's comparison window so I
 can flip between them. When the path's already clear, like a bug fix, they just
 get on with it.
 
+## What it sets up
+
+- Habit: Adds one short instruction to every thread (Claude and Codex alike) while switched on
+- Safe: Creates no schedules or files and never edits your CLAUDE.md or AGENTS.md; switch off to stop at once
+
 ## Example
 
 You: The settings page feels cluttered. Can you tidy it up?

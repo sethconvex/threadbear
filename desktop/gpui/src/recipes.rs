@@ -1,15 +1,18 @@
 // The Recipes view (docs/protocol/projects.md "Recipes"):
 // techniques worth keeping that an agent sets up for anyone. The sidebar
-// lists the ones added, each with its switch and how it's going; the main
-// panel shows them all as a gallery of cards, or one recipe's page: what it
-// does, an example of a run, what it set up, its last 30 days and its log.
+// groups the ones added into Active and Paused; the main panel shows them all
+// in a fluid grid with switches on each card, or one recipe's page: top
+// actions (Customise, On/Off, More), what it does, what it sets up, a mock
+// thread with its docked Needs you card, and once added its last 30 days and
+// log.
 //
 // Every click shows at once: the switch moves and goes back if the runner
-// says no; Add, New recipe, Change it and Remove spin and take no second
+// says no; Add, New recipe, Customise and Remove spin and take no second
 // click until the runner has answered, then open the thread it started.
 use crate::a11y::A11yRole as _;
 use crate::app::Threadbear;
 use crate::home_page::mode_header;
+use crate::icons;
 use crate::mac_switch::MacSwitch;
 use crate::shell::SidebarMode;
 use crate::sidebar::{icon, palette, tipped, Palette, LEADING, OUTER_INSET, TRAILING};
@@ -19,6 +22,7 @@ use crate::{call, style};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogButtonProps;
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
     WindowExt as _,
@@ -32,16 +36,19 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use threadbear_core::chrono::Local;
-use threadbear_core::recipes::{self as rules, Day, Recipe, RecipeDetail, RecipeState};
+use threadbear_core::recipes::{
+    self as rules, Day, Recipe, RecipeDetail, RecipeSetupItem, RecipeState,
+};
+use threadbear_core::tour::Intro;
 
 /// The gallery's cards: as many columns of at least this width as fit.
-const CARD_MIN: f32 = 236.;
-const CARD_MAX: f32 = 420.;
+const CARD_MIN: f32 = 248.;
 const CARD_GAP: f32 = 16.;
 const CARD_HEADER: f32 = 92.;
 const TILE: f32 = 52.;
-/// The example's little thread: its box scrolls inside this.
-const EXAMPLE_HEIGHT: f32 = 440.;
+/// Only the example's message body scrolls past this height; its Needs you
+/// card stays docked underneath so it is never clipped.
+const EXAMPLE_BODY_MAX: f32 = 280.;
 
 thread_local! {
     /// The gallery's width last frame, for this frame's columns.
@@ -335,8 +342,9 @@ impl Threadbear {
 
     // ------------------------------------------------------------ sidebar
 
-    /// The sidebar's view: New recipe, Browse recipes, then each one added
-    /// with its switch and how it's going.
+    /// The sidebar's view: New recipe, Browse recipes, then added recipes
+    /// grouped cleanly into Active and Paused (switches live on the cards and
+    /// each recipe's page).
     pub(crate) fn render_recipes_list(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let list = self.recipes.list.clone().unwrap_or_default();
@@ -351,11 +359,21 @@ impl Threadbear {
                     .child("Loading…"),
             );
         }
-        let added = rules::added(&list);
-        for recipe in &added {
-            rows = rows.child(self.render_recipe_row(recipe, &p, cx));
+        let active = rules::active(&list);
+        let paused = rules::paused(&list);
+        if !active.is_empty() {
+            rows = rows.child(sidebar_section_header("Active", active.len(), &p));
+            for recipe in &active {
+                rows = rows.child(self.render_recipe_row(recipe, false, &p, cx));
+            }
         }
-        if self.recipes.list.is_some() && added.is_empty() {
+        if !paused.is_empty() {
+            rows = rows.child(sidebar_section_header("Paused", paused.len(), &p));
+            for recipe in &paused {
+                rows = rows.child(self.render_recipe_row(recipe, true, &p, cx));
+            }
+        }
+        if self.recipes.list.is_some() && active.is_empty() && paused.is_empty() {
             rows = rows.child(div().pl(px(LEADING)).pr(px(TRAILING)).pt(px(10.)).text_size(px(style::size::SIDEBAR_PREVIEW)).line_height(px(17.)).text_color(p.secondary).child("None added yet. Browse them and add one, and an agent sets it up with you."));
         }
         let gallery_lit =
@@ -421,32 +439,28 @@ impl Threadbear {
             .into_any_element()
     }
 
-    /// One recipe added: its icon and name with the switch, and how it's
-    /// going (its runs are on its page). One still setting up links its thread.
+    /// One recipe added: compact single-line row (icon + name). One still
+    /// setting up keeps its setup-thread link underneath.
     fn render_recipe_row(
         &mut self,
         recipe: &Recipe,
+        muted: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = recipe.id.clone();
         let lit = self.home_page() == Some(SidebarMode::Recipes)
             && self.recipes.open.as_deref() == Some(id.as_str());
-        let status = recipe.status_line(Local::now());
-        let dot = match recipe.state {
-            RecipeState::On => Some(crate::activity_panels::system_green(cx)),
-            RecipeState::SettingUp => Some(style::control_accent(cx)),
-            _ => None,
-        };
-        let switch = self.recipe_switch(recipe, "row", cx);
+        let setting_up = recipe.state == RecipeState::SettingUp;
         let (hover, selected) = (p.hover, p.selected);
         let open_id = id.clone();
         let head = tipped!(
-            v_flex()
-                .gap(px(3.))
+            h_flex()
+                .items_center()
+                .gap(px(8.))
                 .pl(px(LEADING))
                 .pr(px(TRAILING))
-                .py(px(7.))
+                .py(px(6.))
                 .rounded(px(6.))
                 .when(lit, move |s| s.bg(selected))
                 .when(!lit, move |s| s.hover(move |s| s.bg(hover))),
@@ -458,46 +472,32 @@ impl Threadbear {
             this.show_recipes(Some(open_id.clone()), cx)
         }))
         .child(
-            h_flex()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(15.))
-                        .child(recipe.icon.clone()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(style::size::SIDEBAR_TITLE))
-                        .line_height(px(17.))
-                        .font_semibold()
-                        .text_color(p.fg)
-                        .child(recipe.name.clone()),
-                )
-                .child(switch),
+            div()
+                .flex_none()
+                .text_size(px(14.))
+                .child(recipe.icon.clone()),
         )
         .child(
-            h_flex()
-                .items_center()
-                .gap(px(6.))
-                .when_some(dot, |s, c| {
-                    s.child(div().flex_none().size(px(7.)).rounded_full().bg(c))
-                })
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(style::size::SIDEBAR_PREVIEW))
-                        .line_height(px(16.))
-                        .text_color(p.secondary)
-                        .child(status),
-                ),
-        );
-        let mut row = v_flex().pt(px(4.)).child(head);
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(style::size::SIDEBAR_TITLE))
+                .line_height(px(18.))
+                .when(!muted, |s| s.font_medium().text_color(p.fg))
+                .when(muted, |s| s.text_color(p.secondary))
+                .child(recipe.name.clone()),
+        )
+        .when(setting_up, |s| {
+            s.child(
+                div()
+                    .flex_none()
+                    .size(px(7.))
+                    .rounded_full()
+                    .bg(style::control_accent(cx)),
+            )
+        });
+        let mut row = v_flex().pt(px(2.)).child(head);
         // Setting up: its thread, to finish it.
         if let (RecipeState::SettingUp, Some(thread)) =
             (recipe.state, recipe.setup_thread_id.clone())
@@ -628,33 +628,53 @@ impl Threadbear {
             .open
             .clone()
             .and_then(|id| self.recipes.recipe(&id).cloned());
+        let is_page = page.is_some();
         let body = match page {
             Some(recipe) => self.render_recipe_page(recipe, cx),
             None => self.render_recipe_gallery(cx),
         };
+        let mut inner = v_flex()
+            .w_full()
+            .px(px(32.))
+            .pt(px(28.))
+            .pb(px(48.))
+            .gap(px(18.))
+            .child(body);
+        if is_page {
+            inner = inner.max_w(px(1180.));
+        }
         div()
             .id("recipes-home")
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.recipes.home_scroll)
-            .child(
-                h_flex().w_full().justify_center().child(
-                    v_flex()
-                        .w_full()
-                        .max_w(px(1180.))
-                        .px(px(32.))
-                        .pt(px(28.))
-                        .pb(px(48.))
-                        .gap(px(18.))
-                        .child(body),
-                ),
-            )
+            .child(h_flex().w_full().justify_center().child(inner))
             .into_any_element()
     }
 
     fn render_recipe_gallery(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let secondary = style::secondary_text(cx);
         let busy = self.recipes.busy.contains("new");
+        let help_btn = tipped!(
+            h_flex()
+                .items_center()
+                .gap(px(5.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(7.))
+                .text_size(px(style::size::LABEL))
+                .text_color(secondary)
+                .cursor_pointer()
+                .hover(|s| s.bg(style::hover_fill(cx))),
+            "recipes-help-home",
+            "Quick intro to how recipes work",
+            gpui_kit::Role::Button
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            this.tour_replay_intro(Intro::Recipes, window, cx);
+        }))
+        .child(icon("questionmark.circle", 13., secondary))
+        .child("How recipes work");
         let header = h_flex()
             .w_full()
             .items_start()
@@ -667,7 +687,22 @@ impl Threadbear {
                     .child(div().text_size(px(24.)).line_height(px(29.)).font_semibold().child("Recipes"))
                     .child(div().text_size(px(style::size::LABEL)).line_height(px(17.)).text_color(secondary).child("Techniques worth keeping. Add one and an agent sets it up with you; switch it off and on whenever you like.")),
             )
-            .child(div().mt(px(4.)).child(crate::projects_page::icon_push_button("recipes-new-home", "plus", "New recipe", "Write a recipe of your own with an agent", busy, cx, cx.listener(|this, _: &ClickEvent, _, cx| this.new_recipe(cx)))));
+            .child(
+                h_flex()
+                    .mt(px(4.))
+                    .items_center()
+                    .gap(px(8.))
+                    .child(help_btn)
+                    .child(crate::projects_page::icon_push_button(
+                        "recipes-new-home",
+                        "plus",
+                        "New recipe",
+                        "Write a recipe of your own with an agent",
+                        busy,
+                        cx,
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.new_recipe(cx)),
+                    )),
+            );
         let list = self.recipes.list.clone().unwrap_or_default();
         let body: AnyElement = if self.recipes.list.is_none() {
             div()
@@ -694,9 +729,7 @@ impl Threadbear {
     fn render_recipe_cards(&mut self, list: Vec<Recipe>, cx: &mut Context<Self>) -> AnyElement {
         let measured = GRID_WIDTH.with(|w| w.clone());
         let width = measured.get().max(CARD_MIN);
-        let columns = (((width + CARD_GAP) / (CARD_MIN + CARD_GAP)).floor() as usize).clamp(1, 3);
-        let card_width =
-            ((width - CARD_GAP * (columns as f32 - 1.)) / columns as f32).min(CARD_MAX);
+        let (_, card_width) = rules::gallery_layout(width, CARD_MIN, CARD_GAP);
         let mut grid = h_flex()
             .w_full()
             .flex_wrap()
@@ -731,9 +764,8 @@ impl Threadbear {
             .into_any_element()
     }
 
-    /// A card: its header with the icon on its edge, its name and tag, what
-    /// it does and how it's been going. A click opens its page; + Add sets it
-    /// up.
+    /// A card: its header with the icon on its edge, its name and switch (or
+    /// + Add), what it does and how it's been going. A click opens its page.
     fn render_recipe_card(
         &mut self,
         recipe: Recipe,
@@ -745,7 +777,7 @@ impl Threadbear {
         let border = style::card_border(cx);
         let secondary = style::secondary_text(cx);
         let faint = style::faint_text(cx);
-        let tag = self.recipe_tag(&recipe, "card", cx);
+        let control = self.recipe_card_control(&recipe, cx);
         let stat = recipe.stat_line();
         let open_id = id.clone();
         tipped!(
@@ -797,7 +829,7 @@ impl Threadbear {
                                 .font_semibold()
                                 .child(recipe.name.clone()),
                         )
-                        .child(tag),
+                        .child(control),
                 )
                 .child(
                     div()
@@ -822,8 +854,8 @@ impl Threadbear {
         .into_any_element()
     }
 
-    /// The card's tag: On, Off, Setting up, or the Add button.
-    fn recipe_tag(&mut self, recipe: &Recipe, place: &str, cx: &mut Context<Self>) -> AnyElement {
+    /// The card's right-side control: the switch once added, or + Add before.
+    fn recipe_card_control(&mut self, recipe: &Recipe, cx: &mut Context<Self>) -> AnyElement {
         let id = recipe.id.clone();
         match recipe.state {
             RecipeState::Add => {
@@ -850,7 +882,7 @@ impl Threadbear {
                         .font_medium()
                         .text_color(link)
                         .when(!busy, |s| s.cursor_pointer()),
-                    ElementId::Name(format!("recipe-add-{place}-{id}").into()),
+                    ElementId::Name(format!("recipe-add-card-{id}").into()),
                     tip
                 )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -864,163 +896,141 @@ impl Threadbear {
                 .child(if busy { "Adding" } else { "+ Add" })
                 .into_any_element()
             }
-            state => {
-                let (color, dot) = match state {
-                    RecipeState::On => (crate::activity_panels::system_green(cx), true),
-                    RecipeState::SettingUp => (style::control_accent(cx), true),
-                    _ => (style::faint_text(cx), false),
-                };
-                h_flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(5.))
-                    .text_size(px(style::size::LABEL))
-                    .text_color(color)
-                    .when(dot, |s| {
-                        s.child(div().size(px(7.)).rounded_full().bg(color))
-                    })
-                    .child(recipe.tag())
-                    .into_any_element()
-            }
+            RecipeState::SettingUp => h_flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(style::size::DETAIL))
+                        .text_color(style::control_accent(cx))
+                        .child("Setting up"),
+                )
+                .child(self.recipe_switch(recipe, "card", cx))
+                .into_any_element(),
+            RecipeState::On | RecipeState::Off => self.recipe_switch(recipe, "card", cx),
         }
     }
 
-    /// A recipe's page: the banner with its switch, the icon, its name and
-    /// byline; what it does, an example of a run and what it set up on the
-    /// left; its last 30 days and its log on the right.
+    /// A recipe's page (Option A — adaptive single page): clean banner, top
+    /// title + actions (Customise, On/Off, More), and a two-column body that
+    /// adapts to whether it's been added yet (before adding: About + What
+    /// turning this on sets up beside the example thread; once added: About +
+    /// What it set up + example beside its 30-day runs and log).
     fn render_recipe_page(&mut self, recipe: Recipe, cx: &mut Context<Self>) -> AnyElement {
         let id = recipe.id.clone();
         let detail = self.recipes.details.get(&id).cloned();
         let secondary = style::secondary_text(cx);
         let faint = style::faint_text(cx);
-        // The banner's corner: the switch once it's added, else Add.
-        let corner: AnyElement = if recipe.state == RecipeState::Add {
-            let busy = self.recipes.busy.contains(&format!("add:{id}"));
-            let add_id = id.clone();
-            div()
-                .id("recipe-page-add")
-                .test_support()
-                .child(
-                    Button::new("recipe-page-add-button")
-                        .label("Add")
-                        .primary()
-                        .small()
-                        .loading(busy)
-                        .disabled(busy)
-                        .tooltip(if recipe.instant {
-                            "Every thread's agent is told its habit from now on"
-                        } else {
-                            "An agent sets it up with you in a new thread"
-                        })
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.add_recipe(add_id.clone(), cx)),
-                        ),
-                )
-                .into_any_element()
-        } else {
-            let label = if recipe.state.switch_on() {
-                "On"
-            } else {
-                "Off"
-            };
-            let switch = self.recipe_switch(&recipe, "page", cx);
-            h_flex()
-                .items_center()
-                .gap(px(8.))
-                .px(px(12.))
-                .py(px(6.))
-                .rounded(px(10.))
-                .bg(hsla(0., 0., 0., 0.35))
-                .text_color(white())
-                .text_size(px(style::size::LABEL))
-                .child(label)
-                .child(switch)
-                .into_any_element()
-        };
         let banner = div()
             .relative()
             .w_full()
-            .h(px(170.))
+            .h(px(164.))
             .mb(px(30.))
             .child(header_fill(&recipe, 16.))
-            .child(div().absolute().top(px(16.)).right(px(16.)).child(corner))
             .child(
-                icon_tile(&recipe, 84., cx)
+                icon_tile(&recipe, 80., cx)
                     .absolute()
                     .left(px(24.))
-                    .bottom(px(-30.)),
+                    .bottom(px(-28.)),
             );
         let mut byline = recipe.byline();
-        if byline.is_empty() {
-            byline = if recipe.yours {
-                "Yours".to_owned()
-            } else {
-                String::new()
-            };
+        if byline.is_empty() && recipe.yours {
+            byline = "Yours".to_owned();
         }
-        let mut left = v_flex()
-            .flex_1()
-            .min_w_0()
-            .gap(px(10.))
+        let title_bar = h_flex()
+            .w_full()
+            .items_start()
+            .justify_between()
+            .gap(px(16.))
+            .pb(px(6.))
             .child(
-                div()
-                    .text_size(px(28.))
-                    .line_height(px(34.))
-                    .font_semibold()
-                    .child(recipe.name.clone()),
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(28.))
+                            .line_height(px(34.))
+                            .font_semibold()
+                            .child(recipe.name.clone()),
+                    )
+                    .when(!byline.is_empty(), |s| {
+                        s.child(
+                            div()
+                                .text_size(px(style::size::DETAIL))
+                                .text_color(faint)
+                                .child(byline.clone()),
+                        )
+                    }),
             )
-            .when(!byline.is_empty(), |s| {
-                s.child(
-                    div()
-                        .text_size(px(style::size::DETAIL))
-                        .text_color(faint)
-                        .child(byline.clone()),
-                )
-            });
-        match &detail {
+            .child(self.render_recipe_page_actions(&recipe, detail.as_ref(), cx));
+
+        let about_el = match &detail {
             Some(d) => {
                 let about = if d.about.is_empty() {
                     recipe.description.clone()
                 } else {
                     d.about.clone()
                 };
-                left = left.child(self.recipe_markdown(format!("recipe-about-{id}"), about, cx));
-                if !d.examples.is_empty() {
-                    // A habit doesn't run: its example is an exchange.
-                    let title = if recipe.instant {
-                        "What it looks like"
-                    } else {
-                        "What a run looks like"
-                    };
-                    left = left
-                        .child(section_title(title))
-                        .child(self.render_recipe_examples(&recipe, d, cx));
-                }
+                self.recipe_markdown(format!("recipe-about-{id}"), about, cx)
             }
-            None => {
-                left = left.child(
-                    div()
-                        .text_size(px(style::size::LABEL))
-                        .line_height(px(19.))
-                        .text_color(secondary)
-                        .child(recipe.description.clone()),
-                )
-            }
-        }
+            None => div()
+                .text_size(px(style::size::LABEL))
+                .line_height(px(19.))
+                .text_color(secondary)
+                .child(recipe.description.clone())
+                .into_any_element(),
+        };
+
+        let example_title = if recipe.instant {
+            "What it looks like"
+        } else {
+            "What a run looks like"
+        };
+        let example_block = detail.as_ref().filter(|d| !d.examples.is_empty()).map(|d| {
+            v_flex()
+                .w_full()
+                .gap(px(10.))
+                .child(section_title(example_title))
+                .child(self.render_recipe_examples(&recipe, d, cx))
+                .into_any_element()
+        });
+
+        let setup_heading = if recipe.state.added() {
+            "What it set up"
+        } else {
+            "What turning this on sets up"
+        };
+        let setup_el = self.render_recipe_setup(&recipe, detail.as_ref(), cx);
+
+        let mut left = v_flex().flex_1().min_w_0().gap(px(10.)).child(about_el);
+        left = left.child(section_title(setup_heading)).child(setup_el);
         if recipe.habit.is_some() {
             left = left
                 .child(section_title("What agents are told"))
                 .child(self.render_recipe_habit(&recipe, cx));
         }
-        // One that's only a habit sets nothing up and starts no threads.
-        if !recipe.instant {
-            left = left
-                .child(section_title("What it set up"))
-                .child(self.render_recipe_setup(&recipe, cx));
-        }
-        left = left.child(self.render_recipe_buttons(&recipe, cx));
-        let right =
-            (!recipe.instant).then(|| self.render_recipe_runs(&recipe, detail.as_ref(), cx));
+
+        let right: Option<AnyElement> = if !recipe.state.added() || recipe.instant {
+            // Newcomer view (not added yet) and habit-only recipes: put the
+            // example thread right beside About & What it sets up — no empty
+            // 0-runs dashboard taking up half the page.
+            example_block.map(|ex| {
+                v_flex()
+                    .w(relative(0.48))
+                    .flex_none()
+                    .child(ex)
+                    .into_any_element()
+            })
+        } else {
+            if let Some(ex) = example_block {
+                left = left.child(ex);
+            }
+            Some(self.render_recipe_runs(&recipe, detail.as_ref(), cx))
+        };
+
         // Back to the gallery, from Browse or the sidebar alike.
         let back = h_flex().w_full().pb(px(12.)).child(
             tipped!(
@@ -1047,6 +1057,7 @@ impl Threadbear {
             .w_full()
             .child(back)
             .child(banner)
+            .child(title_bar)
             .child(
                 h_flex()
                     .w_full()
@@ -1055,6 +1066,144 @@ impl Threadbear {
                     .child(left)
                     .children(right),
             )
+            .into_any_element()
+    }
+
+    /// Top action cluster right beside the recipe title: Customise, On/Off (or
+    /// Add), and More (Open folder, Remove) when added.
+    fn render_recipe_page_actions(
+        &mut self,
+        recipe: &Recipe,
+        detail: Option<&RecipeDetail>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = recipe.id.clone();
+        let changing = self.recipes.busy.contains(&format!("change:{id}"));
+        let change_id = id.clone();
+        let customise = div().id("recipe-change").test_support().child(
+            Button::new("recipe-change-button")
+                .icon(icons::symbol("pencil"))
+                .label("Customise")
+                .small()
+                .secondary()
+                .loading(changing)
+                .disabled(changing)
+                .tooltip(if recipe.yours {
+                    "Start a thread where an agent customises this recipe with you"
+                } else {
+                    "Start a thread where an agent makes a customised copy of this recipe for you"
+                })
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.change_recipe(change_id.clone(), cx)),
+                ),
+        );
+
+        if recipe.state == RecipeState::Add {
+            let busy = self.recipes.busy.contains(&format!("add:{id}"));
+            let add_id = id;
+            return h_flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .pt(px(4.))
+                .child(customise)
+                .child(
+                    div().id("recipe-page-add").test_support().child(
+                        Button::new("recipe-page-add-button")
+                            .label("Add recipe")
+                            .primary()
+                            .small()
+                            .loading(busy)
+                            .disabled(busy)
+                            .tooltip(if recipe.instant {
+                                "Every thread's agent is told its habit from now on"
+                            } else {
+                                "An agent sets it up with you in a new thread"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.add_recipe(add_id.clone(), cx)
+                            })),
+                    ),
+                )
+                .into_any_element();
+        }
+
+        let label = match recipe.state {
+            RecipeState::On => "On",
+            RecipeState::SettingUp => "Setting up",
+            _ => "Paused",
+        };
+        let switch = self.recipe_switch(recipe, "page", cx);
+        let switch_pill = h_flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(7.))
+            .bg(style::card_background(cx))
+            .border_1()
+            .border_color(style::card_border(cx))
+            .text_size(px(style::size::LABEL))
+            .text_color(style::label_text(cx))
+            .child(label)
+            .child(switch);
+
+        let removing = self.recipes.busy.contains(&format!("remove:{id}"));
+        let folder = detail
+            .and_then(|d| d.folder.clone())
+            .filter(|p| std::path::Path::new(p).exists());
+        let app = cx.entity().downgrade();
+        let remove_id = id;
+        let more =
+            div()
+                .id("recipe-more")
+                .test_support()
+                .child(crate::popup_host::dropdown_button(
+                    "recipe-more-menu",
+                    Button::new("recipe-more-button")
+                        .icon(icons::symbol("ellipsis"))
+                        .small()
+                        .secondary()
+                        .loading(removing)
+                        .disabled(removing)
+                        .tooltip("More recipe actions"),
+                    px(176.),
+                    move |mut menu: PopupMenu, _, _, _| {
+                        if let Some(path) = folder.clone() {
+                            menu = menu.item(
+                                PopupMenuItem::new("Open folder")
+                                    .icon(icons::symbol("folder"))
+                                    .on_click(move |_, _, cx| {
+                                        crate::open_gate::reveal(
+                                            &path,
+                                            crate::open_gate::Origin::ThisMac,
+                                            cx,
+                                        );
+                                    }),
+                            );
+                        }
+                        let (app, remove_id) = (app.clone(), remove_id.clone());
+                        menu.item(
+                            PopupMenuItem::new("Remove recipe")
+                                .icon(icons::symbol("trash"))
+                                .on_click(move |_, window, cx| {
+                                    let id = remove_id.clone();
+                                    app.update(cx, |this, cx| this.remove_recipe(id, window, cx))
+                                        .ok();
+                                }),
+                        )
+                    },
+                ));
+
+        h_flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .pt(px(4.))
+            .child(customise)
+            .child(switch_pill)
+            .child(more)
             .into_any_element()
     }
 
@@ -1072,8 +1221,9 @@ impl Threadbear {
     }
 
     /// Its made-up runs, one at a time, each as its thread would look: the
-    /// thread's title, what the user said, the agent's reply and its card,
-    /// in a box of its own that scrolls. Dots under it flip between them.
+    /// thread's title, what the user said and the agent's reply (scrolling
+    /// only if long), with its Needs you card docked cleanly at the bottom so
+    /// it is never clipped. Dots under it flip between examples.
     fn render_recipe_examples(
         &mut self,
         recipe: &Recipe,
@@ -1097,7 +1247,7 @@ impl Threadbear {
         let hairline = style::hairline(cx);
         // The thread's bar: its title, and what started it.
         let mut bar = v_flex()
-            .px(px(18.))
+            .px(px(16.))
             .py(px(10.))
             .gap(px(2.))
             .border_b_1()
@@ -1118,7 +1268,7 @@ impl Threadbear {
                     .child("Started by its schedule"),
             );
         }
-        let mut body = v_flex().px(px(18.)).pt(px(14.)).pb(px(18.)).gap(px(14.));
+        let mut body = v_flex().px(px(16.)).py(px(14.)).gap(px(12.));
         if let Some(you) = example.you.clone() {
             body = body.child(
                 h_flex().w_full().justify_end().child(
@@ -1147,10 +1297,7 @@ impl Threadbear {
                 .style(crate::rows::reading_style(cx)),
             );
         }
-        if let Some(card) = example.card {
-            body = body.child(example_card(card, cx));
-        }
-        let thread = v_flex()
+        let mut thread = v_flex()
             .w_full()
             .rounded(px(12.))
             .border_1()
@@ -1163,11 +1310,15 @@ impl Threadbear {
                     .id(ElementId::Name(
                         format!("recipe-example-scroll-{id}").into(),
                     ))
-                    .h(px(EXAMPLE_HEIGHT))
+                    .max_h(px(EXAMPLE_BODY_MAX))
                     .overflow_y_scroll()
                     .track_scroll(&self.recipes.example_scroll)
                     .child(body),
             );
+        // Docked cleanly outside the scroll region, like a real Threadbear ask card.
+        if let Some(card) = example.card {
+            thread = thread.child(example_card(card, cx));
+        }
         // Under it: the note, and the dots with a chevron each side.
         let mut nav = h_flex().items_center().gap(px(6.));
         if count > 1 {
@@ -1347,139 +1498,196 @@ impl Threadbear {
         col.child(foot).into_any_element()
     }
 
-    /// Its schedules and its experiment, or what adding it will do.
-    fn render_recipe_setup(&mut self, recipe: &Recipe, cx: &mut Context<Self>) -> AnyElement {
+    /// What turning this recipe on creates, reads or inserts — upgraded with
+    /// live schedules, experiment status and folder path once added.
+    fn render_recipe_setup(
+        &mut self,
+        recipe: &Recipe,
+        detail: Option<&RecipeDetail>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let secondary = style::secondary_text(cx);
+        let label = style::label_text(cx);
         let card_bg = style::card_background(cx);
-        let card = |title: String, line: String, symbol: &'static str| {
-            v_flex()
-                .gap(px(4.))
-                .p(px(14.))
-                .rounded(px(12.))
-                .bg(card_bg)
-                .child(
-                    h_flex()
-                        .gap(px(6.))
-                        .items_center()
-                        .child(icon(symbol, 13., secondary))
-                        .child(
-                            div()
-                                .text_size(px(style::size::CARD_TITLE))
-                                .font_semibold()
-                                .child(title),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(style::size::LABEL))
-                        .line_height(px(18.))
-                        .text_color(secondary)
-                        .child(line),
-                )
-        };
-        let mut col = v_flex().gap(px(10.));
-        let now = Local::now();
-        for s in &recipe.schedules {
-            let next = match (s.paused, s.next_run_ms) {
-                (true, _) => "paused".to_owned(),
-                (false, Some(at)) => {
-                    format!("next {}", threadbear_core::schedules::full_time(at, &Local))
-                }
-                (false, None) => "no more runs".to_owned(),
-            };
-            let line = if s.when_text.is_empty() {
-                next
-            } else {
-                format!("{} · {next}", s.when_text)
-            };
-            col = col.child(card(
-                format!(
-                    "A schedule: {}",
-                    if s.title.is_empty() {
-                        recipe.name.clone()
-                    } else {
-                        s.title.clone()
-                    }
-                ),
-                line,
-                "clock",
-            ));
-        }
-        let _ = now;
-        if let Some(exp) = &recipe.experiment {
-            let on = recipe.state.switch_on();
-            col = col.child(card(
-                "A runner feature".to_owned(),
-                format!(
-                    "The {exp} experiment, {} with this switch",
-                    if on { "on" } else { "off" }
-                ),
-                "gearshape",
-            ));
-        }
-        if recipe.schedules.is_empty() && recipe.experiment.is_none() {
-            let line = match recipe.state {
-                RecipeState::Add => {
-                    "Nothing yet. Adding it starts a thread where an agent sets it up with you."
-                }
-                RecipeState::SettingUp => "Nothing yet. Its setup thread is still at it.",
-                _ => "Nothing the runner knows of.",
-            };
-            col = col.child(
-                div()
-                    .text_size(px(style::size::LABEL))
-                    .text_color(secondary)
-                    .child(line),
-            );
-        }
-        col.into_any_element()
-    }
+        let border = style::card_border(cx);
+        let hairline = style::hairline(cx);
+        let green = crate::activity_panels::system_green(cx);
 
-    fn render_recipe_buttons(&mut self, recipe: &Recipe, cx: &mut Context<Self>) -> AnyElement {
-        let id = recipe.id.clone();
-        let changing = self.recipes.busy.contains(&format!("change:{id}"));
-        let removing = self.recipes.busy.contains(&format!("remove:{id}"));
-        let change_id = id.clone();
-        let mut row = h_flex().gap(px(8.)).pt(px(6.)).child(
-            div().id("recipe-change").test_support().child(
-                Button::new("recipe-change-button")
-                    .label("Change it with an agent")
-                    .small()
-                    .secondary()
-                    .loading(changing)
-                    .disabled(changing)
-                    .tooltip(if recipe.yours {
-                        "Start a thread where an agent changes it with you"
-                    } else {
-                        "Start a thread where an agent makes a changed copy of it, yours to keep"
-                    })
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.change_recipe(change_id.clone(), cx)
-                        }),
-                    ),
-            ),
-        );
+        let mut items: Vec<RecipeSetupItem> = vec![];
+        let adds = detail
+            .map(|d| d.adds.clone())
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| rules::fallback_adds(recipe));
+
         if recipe.state.added() {
-            let remove_id = id;
-            row = row.child(
-                div().id("recipe-remove").test_support().child(
-                    Button::new("recipe-remove-button")
-                        .label("Remove")
-                        .small()
-                        .secondary()
-                        .loading(removing)
-                        .disabled(removing)
-                        .tooltip(
-                            "Delete its schedules, stop its habit and take it back to the gallery. Its files stay",
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.remove_recipe(remove_id.clone(), window, cx)
-                        })),
-                ),
-            );
+            let mut has_live_schedule = false;
+            for s in &recipe.schedules {
+                has_live_schedule = true;
+                let next = match (s.paused, s.next_run_ms) {
+                    (true, _) => "paused".to_owned(),
+                    (false, Some(at)) => {
+                        format!("next {}", threadbear_core::schedules::full_time(at, &Local))
+                    }
+                    (false, None) => "no more runs".to_owned(),
+                };
+                let line = if s.when_text.is_empty() {
+                    next
+                } else {
+                    format!("{} · {next}", s.when_text)
+                };
+                items.push(RecipeSetupItem {
+                    kind: "schedule".to_owned(),
+                    title: format!(
+                        "Schedule: {}",
+                        if s.title.is_empty() {
+                            recipe.name.clone()
+                        } else {
+                            s.title.clone()
+                        }
+                    ),
+                    detail: Some(line),
+                });
+            }
+            if recipe.state == RecipeState::SettingUp && !has_live_schedule && !recipe.instant {
+                items.push(RecipeSetupItem {
+                    kind: "schedule".to_owned(),
+                    title: "Setting up its schedule".to_owned(),
+                    detail: Some(
+                        "Finish in its setup thread and the schedule will appear here.".to_owned(),
+                    ),
+                });
+            }
+            let has_live_feature = if let Some(exp) = &recipe.experiment {
+                let on = recipe.state.switch_on();
+                items.push(RecipeSetupItem {
+                    kind: "feature".to_owned(),
+                    title: "Runner feature".to_owned(),
+                    detail: Some(format!(
+                        "The {exp} feature, {} with this switch",
+                        if on { "on" } else { "off" }
+                    )),
+                });
+                true
+            } else {
+                false
+            };
+            let has_live_folder = if let Some(folder) = detail.and_then(|d| d.folder.as_ref()) {
+                let display = shorten_home(folder);
+                items.push(RecipeSetupItem {
+                    kind: "folder".to_owned(),
+                    title: format!("Local folder: {display}"),
+                    detail: adds
+                        .iter()
+                        .find(|a| a.kind == "folder")
+                        .and_then(|a| a.detail.clone()),
+                });
+                true
+            } else {
+                false
+            };
+            for item in adds {
+                if (item.kind == "schedule"
+                    && (has_live_schedule || recipe.state == RecipeState::SettingUp))
+                    || (item.kind == "feature" && has_live_feature)
+                    || (item.kind == "folder" && has_live_folder)
+                {
+                    continue;
+                }
+                items.push(item);
+            }
+        } else {
+            items = adds;
         }
-        row.into_any_element()
+
+        let mut card = v_flex()
+            .w_full()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(border)
+            .bg(card_bg)
+            .overflow_hidden();
+
+        for (idx, item) in items.into_iter().enumerate() {
+            let is_safety = item.kind == "safety";
+            let symbol = setup_item_symbol(&item.kind);
+            let mut row = h_flex()
+                .w_full()
+                .items_start()
+                .gap(px(10.))
+                .px(px(14.))
+                .py(px(10.))
+                .when(idx > 0, |s| s.border_t_1().border_color(hairline));
+            if is_safety {
+                row = row
+                    .bg(green.opacity(0.08))
+                    .child(
+                        div()
+                            .flex_none()
+                            .pt(px(2.))
+                            .child(icon("checkmark", 13., green)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(style::size::LABEL))
+                                    .font_semibold()
+                                    .text_color(green)
+                                    .child(item.title),
+                            )
+                            .when_some(item.detail, |s, d| {
+                                s.child(
+                                    div()
+                                        .text_size(px(style::size::DETAIL))
+                                        .line_height(px(17.))
+                                        .text_color(secondary)
+                                        .child(d),
+                                )
+                            }),
+                    );
+            } else {
+                row = row
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(24.))
+                            .rounded(px(6.))
+                            .bg(style::primary_opacity(cx, 0.06))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(symbol, 12., secondary)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(style::size::LABEL))
+                                    .font_semibold()
+                                    .text_color(label)
+                                    .child(item.title),
+                            )
+                            .when_some(item.detail, |s, d| {
+                                s.child(
+                                    div()
+                                        .text_size(px(style::size::DETAIL))
+                                        .line_height(px(17.))
+                                        .text_color(secondary)
+                                        .child(d),
+                                )
+                            }),
+                    );
+            }
+            card = card.child(row);
+        }
+
+        card.into_any_element()
     }
 
     /// The right of the page: the last 30 days, its numbers and its log.
@@ -1759,19 +1967,63 @@ fn icon_tile(recipe: &Recipe, size: f32, cx: &App) -> Div {
         .child(recipe.icon.clone())
 }
 
-/// An example's end card, as the thread's card draws an ask: its words, then
-/// its answers in a box of rows. Only to look at here.
+/// A sidebar group heading ("Active" / "Paused") with its count.
+fn sidebar_section_header(title: &'static str, count: usize, p: &Palette) -> impl IntoElement {
+    h_flex()
+        .items_center()
+        .justify_between()
+        .pl(px(LEADING))
+        .pr(px(TRAILING))
+        .pt(px(12.))
+        .pb(px(4.))
+        .text_size(px(style::size::DETAIL))
+        .font_semibold()
+        .text_color(p.secondary)
+        .child(title)
+        .child(div().font_normal().child(count.to_string()))
+}
+
+fn setup_item_symbol(kind: &str) -> &'static str {
+    match kind {
+        "schedule" => "clock",
+        "folder" => "folder",
+        "reads" => "powerplug",
+        "habit" => "sparkle",
+        "feature" => "gearshape",
+        "safety" => "checkmark",
+        _ => "doc.text",
+    }
+}
+
+fn shorten_home(path: &str) -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            if let Some(rest) = path.strip_prefix(&home) {
+                if rest.is_empty() || rest.starts_with('/') {
+                    return format!("~{rest}");
+                }
+            }
+        }
+    }
+    path.to_owned()
+}
+
+/// An example's end card, docked cleanly at the bottom of the mock thread like
+/// a real Threadbear Needs you card so it is never clipped by a scrollbox.
 fn example_card(card: rules::ExampleCard, cx: &App) -> Div {
     let label = style::label_text(cx);
     let secondary = style::secondary_text(cx);
+    let faint = style::faint_text(cx);
     let hairline = style::hairline(cx);
+    let orange = crate::activity_panels::system_orange(cx);
+    let accent = style::control_accent(cx);
     let mut rows = v_flex()
-        .mt(px(6.))
-        .rounded(px(3.))
+        .mt(px(8.))
+        .rounded(px(6.))
         .overflow_hidden()
         .bg(style::answer_rows_fill(cx))
         .border_1()
-        .border_color(style::primary_opacity(cx, 0.05));
+        .border_color(style::primary_opacity(cx, 0.06));
     for (n, option) in card.options.iter().enumerate() {
         rows = rows.child(
             h_flex()
@@ -1782,7 +2034,7 @@ fn example_card(card: rules::ExampleCard, cx: &App) -> Div {
                 .py(px(7.))
                 .when(n > 0, |s| {
                     s.border_t_1()
-                        .border_color(style::primary_opacity(cx, 0.055))
+                        .border_color(style::primary_opacity(cx, 0.06))
                 })
                 .child(
                     div()
@@ -1800,11 +2052,39 @@ fn example_card(card: rules::ExampleCard, cx: &App) -> Div {
                 ),
         );
     }
-    let mut boxed = v_flex()
-        .mt(px(4.))
-        .pt(px(12.))
-        .border_t_1()
-        .border_color(hairline)
+    let mut inner = v_flex()
+        .w_full()
+        .p(px(12.))
+        .rounded(px(10.))
+        .bg(style::code_background(cx))
+        .border_1()
+        .border_color(accent.opacity(0.45))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .pb(px(5.))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().size(px(7.)).rounded_full().bg(orange))
+                        .child(
+                            div()
+                                .text_size(px(style::size::DETAIL))
+                                .font_semibold()
+                                .text_color(orange)
+                                .child("Needs you"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(style::size::DETAIL))
+                        .text_color(faint)
+                        .child("Example card"),
+                ),
+        )
         .child(
             div()
                 .text_size(px(style::size::BODY))
@@ -1814,7 +2094,13 @@ fn example_card(card: rules::ExampleCard, cx: &App) -> Div {
                 .child(card.headline),
         );
     if !card.options.is_empty() {
-        boxed = boxed.child(rows);
+        inner = inner.child(rows);
     }
-    boxed
+    div()
+        .w_full()
+        .p(px(12.))
+        .border_t_1()
+        .border_color(hairline)
+        .bg(style::card_background(cx))
+        .child(inner)
 }

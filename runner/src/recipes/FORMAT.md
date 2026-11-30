@@ -40,6 +40,13 @@ color: #e0884a
 
 What it's for, and why it's worth having, in a short paragraph or two.
 
+## What it sets up
+
+- Schedule: Every day at 6:30 (you pick the time during setup)
+- Folder: Local folder for TASK.md and memory.md
+- Reads: Calendar, email and waiting threads
+- Safe: Read-only; pauses whenever you switch it off
+
 ## Example
 
 Title: Daily brief

@@ -99,6 +99,23 @@ test('recipes: a file gives its fields and sections, and needs a name, an icon a
   assert.equal(r.example, '**Today**');
   assert.equal(r.setup, 'Ask.');
   assert.equal(r.eachRun, 'Do it.');
+  const withAdds = parseRecipe(
+    recipeText(
+      { name: 'Stay in touch', icon: '👋', description: 'Drafts a note.' },
+      {
+        About: 'Why.',
+        'What it sets up': '- Schedule: Saturdays at 9:00\n- Folder: Private folder\n- Reads: Calendar\n- Safe: Never sends\n- Extra line',
+      },
+    ),
+    'stay/RECIPE.md',
+  );
+  assert.deepEqual(withAdds.adds, [
+    { kind: 'schedule', title: 'Creates a recurring schedule', detail: 'Saturdays at 9:00' },
+    { kind: 'folder', title: 'Creates a local folder', detail: 'Private folder' },
+    { kind: 'reads', title: 'Reads', detail: 'Calendar' },
+    { kind: 'safety', title: 'Safe and reversible', detail: 'Never sends' },
+    { kind: 'info', title: 'Extra line' },
+  ]);
   assert.throws(() => parseRecipe(recipeText({ icon: 'x', description: 'y' }), 'f'), /name/);
   assert.throws(() => parseRecipe('no fields here', 'f'), /---/);
   assert.equal(parseRecipe(recipeText({ name: 'n', icon: 'i', description: 'd', color: 'red' }), 'f').color, undefined, 'only #rrggbb');
@@ -111,6 +128,7 @@ test('recipes: every one that comes with Threadbear reads, can be set up, and ke
   for (const r of all) {
     assert.ok(/^[a-z0-9-]+$/.test(r.id), `${r.id}: a folder name in kebab-case`);
     assert.ok(r.about.length > 40, `${r.id}: says what it's for`);
+    assert.ok(r.adds.length >= 2, `${r.id}: lists what turning it on sets up`);
     assert.ok(r.example, `${r.id}: shows a made-up run`);
     // One that's only a habit has nothing to set up or run.
     if (!r.habit || r.setup) assert.ok(r.setup, `${r.id}: tells the agent how to set it up`);

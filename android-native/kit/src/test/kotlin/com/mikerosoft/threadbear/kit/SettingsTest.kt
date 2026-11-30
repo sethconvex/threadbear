@@ -120,10 +120,13 @@ class SettingsTest {
 
     @Test fun userPrefsQueryAndMutationCarryWireArgs() = runTest {
         val t = FakeTransport()
-        t.subs["phone:userPrefs"] = listOf(
-            "null",
-            """{"recentSlash":["commit"],"lastPicker":{"poolId":"convex","poolProviders":{"convex":"opencode"},"models":{"opencode":"google/gemini-4-neon"}},"accent":"fur","dictationWords":["Threadbear"],"revs":{"recentSlash":1,"lastPicker":1,"accent":1,"dictationWords":1}}""",
-        )
+        t.subscriptions = { name, _ ->
+            if (name != "phone:userPrefs") emptyList()
+            else listOf(
+                "null",
+                """{"recentSlash":["commit"],"lastPicker":{"poolId":"convex","poolProviders":{"convex":"opencode"},"models":{"opencode":"google/gemini-4-neon"}},"accent":"fur","dictationWords":["Threadbear"],"revs":{"recentSlash":1,"lastPicker":1,"accent":1,"dictationWords":1}}""",
+            )
+        }
         t.mutations = { _, _ -> """{"accent":"honey","revs":{"accent":2}}""" }
         val b = PhoneBackend(t, "x")
         val seen = mutableListOf<UserPrefsSnapshot?>()

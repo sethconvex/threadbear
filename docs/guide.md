@@ -2087,28 +2087,31 @@ what you had to correct, a weekly step back, a standup draft, the email
 watcher, or "Show a few options". What every agent should do to use
 Threadbear well is built in instead, not a recipe.
 
-Each recipe has a card with its picture, what it does and how often it has
-run. Open one to see what it's for, made-up examples of how it runs, what it
-set up, its runs over the last 30 days and a log of them:
+Each recipe has a card with its picture, its switch (or **+ Add**), what it
+does and how often it has run. The sidebar groups your added recipes into
+**Active** and **Paused**. Open a recipe to see what it's for, what turning it
+on sets up, made-up examples of how it runs, and once added, its runs over the
+last 30 days and a log of them:
 
-- **Scheduled recipes:** **Add** starts a thread in the recipe's own folder
-  where an agent sets it up with you around the tools and connectors you
-  have, and makes its schedule. From then on its switch pauses and resumes
+- **Scheduled recipes:** **Add recipe** starts a thread in the recipe's own
+  folder where an agent sets it up with you around the tools and connectors
+  you have, and makes its schedule. From then on its switch pauses and resumes
   that schedule (for one that wraps an experiment, such as the email
-  watcher, the switch is the experiment's). **Remove** deletes what it set
-  up while leaving its files behind.
+  watcher, the switch is the experiment's). **More > Remove recipe** deletes
+  what it set up while leaving its files behind.
 - **Habit recipes:** A recipe can be a way of working rather than a
   scheduled job, such as **Show a few options**. While it's on, every
   thread's agent is told its few lines beside your standing instructions,
-  with nothing written to your `CLAUDE.md` or `AGENTS.md`. **Add** switches
-  a habit on straight away with no setup, its page shows the exact words and
-  what they add to each thread, and if the file changes later you choose
-  when agents get the new wording.
+  with nothing written to your `CLAUDE.md` or `AGENTS.md`. **Add recipe**
+  switches a habit on straight away with no setup, its page shows the exact
+  words and what they add to each thread, and if the file changes later you
+  choose when agents get the new wording.
 - **Your own recipes:** **New recipe** starts a thread that writes one with
-  you; **Change it with an agent** edits one (making a copy in your recipes
-  folder for built-in recipes). Your own recipes and set-up working files
-  live in `~/ThreadbearThreads/recipes` (`"recipes": { "folder": "..." }`
-  in `runner.json` to change it). The format is `runner/src/recipes/FORMAT.md`.
+  you; **Customise** at the top of a recipe's page edits one (making a copy in
+  your recipes folder for built-in recipes). Your own recipes and set-up
+  working files live in `~/ThreadbearThreads/recipes`
+  (`"recipes": { "folder": "..." }` in `runner.json` to change it). The format
+  is `runner/src/recipes/FORMAT.md`.
 
 ## Open Anything
 <!-- slug: open-anything -->

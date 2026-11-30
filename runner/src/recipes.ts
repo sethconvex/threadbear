@@ -64,6 +64,8 @@ export type RecipeFile = {
   // count as its runs, as a schedule's threads do. The email watcher's is Email.
   runsFrom?: string;
   about: string;
+  // Plain list of what turning it on creates, reads or inserts (`## What it sets up`).
+  adds: RecipeSetupItem[];
   // Its made-up runs, drawn as a thread would be: the first is `example`.
   examples: RecipeExample[];
   example?: string;
@@ -85,6 +87,9 @@ export type RecipeFile = {
  * agent's reply, in Markdown.
  */
 export type RecipeExample = { title?: string; you?: string; reply: string; card?: { headline: string; options: string[] } };
+
+export type RecipeSetupKind = 'schedule' | 'folder' | 'reads' | 'habit' | 'feature' | 'safety' | 'info';
+export type RecipeSetupItem = { kind: RecipeSetupKind; title: string; detail?: string };
 
 export type RecipeState = 'add' | 'settingUp' | 'on' | 'off';
 
@@ -112,7 +117,15 @@ export type RecipeSummary = {
 };
 
 export type RecipeRun = { threadId: string; title: string; at: string; headline?: string; needsYou: boolean; seen: boolean; archived: boolean };
-export type RecipeDetail = RecipeSummary & { about: string; example?: string; examples: RecipeExample[]; file: string; runs: RecipeRun[] };
+export type RecipeDetail = RecipeSummary & {
+  about: string;
+  adds: RecipeSetupItem[];
+  folder?: string;
+  example?: string;
+  examples: RecipeExample[];
+  file: string;
+  runs: RecipeRun[];
+};
 
 // What recipes.json keeps for a recipe that's been added.
 type Kept = {
@@ -191,12 +204,46 @@ export function parseRecipe(text: string, file: string): Omit<RecipeFile, 'id' |
     experiment: opt(fields.experiment),
     runsFrom: opt(fields.runsfrom),
     about: sections.about ?? '',
+    adds: parseAdds(sections['what it sets up']),
     examples,
     example: examples[0]?.reply,
     setup: opt(sections['setting it up']),
     eachRun: opt(sections['each run']),
     habit,
   };
+}
+
+const SETUP_KINDS: Record<string, { kind: RecipeSetupKind; title: string }> = {
+  schedule: { kind: 'schedule', title: 'Creates a recurring schedule' },
+  folder: { kind: 'folder', title: 'Creates a local folder' },
+  reads: { kind: 'reads', title: 'Reads' },
+  habit: { kind: 'habit', title: 'Adds an agent habit' },
+  feature: { kind: 'feature', title: 'Turns on a runner feature' },
+  safe: { kind: 'safety', title: 'Safe and reversible' },
+  safety: { kind: 'safety', title: 'Safe and reversible' },
+};
+
+function parseAdds(text: string | undefined): RecipeSetupItem[] {
+  if (!text) return [];
+  const out: RecipeSetupItem[] = [];
+  for (const raw of text.split('\n')) {
+    const line = raw.trim().replace(/^[-*]\s+/, '').trim();
+    if (!line) continue;
+    const m = line.match(/^([a-zA-Z ]{2,24}):\s+(.+)$/);
+    if (m) {
+      const key = m[1].trim().toLowerCase();
+      const body = m[2].trim();
+      const known = SETUP_KINDS[key];
+      if (known) {
+        out.push({ kind: known.kind, title: known.title, detail: body });
+      } else {
+        out.push({ kind: 'info', title: m[1].trim(), detail: body });
+      }
+    } else {
+      out.push({ kind: 'info', title: line });
+    }
+  }
+  return out;
 }
 
 function parseExample(text: string): RecipeExample {
@@ -304,7 +351,17 @@ export class Recipes {
     const f = this.file(id);
     const threads = this.recentThreads();
     const s = this.summary(f, threads);
-    return { ...s, about: f.about, ...(f.example ? { example: f.example } : {}), examples: f.examples, file: f.file, runs: this.runs(f, s, threads) };
+    const folder = instant(f) ? undefined : path.join(this.deps.folder(), f.id);
+    return {
+      ...s,
+      about: f.about,
+      adds: f.adds,
+      ...(folder ? { folder } : {}),
+      ...(f.example ? { example: f.example } : {}),
+      examples: f.examples,
+      file: f.file,
+      runs: this.runs(f, s, threads),
+    };
   }
 
   /**
