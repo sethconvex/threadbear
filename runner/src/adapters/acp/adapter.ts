@@ -671,6 +671,11 @@ export class AcpSession implements AgentSession {
   private knownSubagents = new Set<string>();
   private lastIdleBySubagent = new Map<string, number>();
   private announcedDeadTasks = new Set<string>();
+  // Counts unattributed parent completion wakes while opencode.db is
+  // unavailable. Cleared when DB access recovers or when all eligible
+  // top-level sub-agents have accounted for their wakes, so we never guess
+  // which sibling finished first or drop live work on a failed poll.
+  private unattributedWakes = 0;
   private shellPollTimer?: NodeJS.Timeout;
   private isShellPidAlive: (pid: number) => boolean;
   private probeSubagentsFn: (ids: string[]) => OpencodeSubagentProbe;
@@ -2155,23 +2160,21 @@ export class AcpSession implements AgentSession {
     if (!entry && (!this.knownSubagents.has(child.id) || activeFrame)) {
       const wasKnown = this.knownSubagents.has(child.id);
       this.knownSubagents.add(child.id);
-      const probe = this.probeSubagentsFn([child.id]);
-      // Require a verifiable opencode.db liveness oracle (matching
-      // noteBackgroundShell's verifiable-PID rule): without it we cannot tell
-      // when concurrent or nested sub-agents finish without guessing wrong or
-      // stranding them in Running. Child frames still stay isolated via knownSubagents.
-      if (!probe.available && !probe.transient) return;
       const prevIdle = this.lastIdleBySubagent.get(child.id);
       const idleGate: IdleGate | undefined = prevIdle !== undefined ? { afterIdle: prevIdle } : undefined;
       // Avoid resurrecting a previously finished child from a late/stale frame
       // if the DB still shows it idle at the same previous timestamp.
-      if (wasKnown && prevIdle !== undefined && probe.available) {
-        const snap = probe.sessions.get(child.id);
-        if (snap && snap.timeIdle === prevIdle && (snap.timeBusy === undefined || snap.timeBusy <= prevIdle)) return;
+      if (wasKnown && prevIdle !== undefined) {
+        const probe = this.probeSubagentsFn([child.id]);
+        if (probe.available) {
+          const snap = probe.sessions.get(child.id);
+          if (snap && snap.timeIdle === prevIdle && (snap.timeBusy === undefined || snap.timeBusy <= prevIdle)) return;
+        }
       }
       // Nested sub-agent (depth > 1), resumed nested sub-agent, or one already
-      // running before this session attached: register it so it appears in
-      // Running and Highlights.
+      // running before this session attached: always register it (even if
+      // opencode.db is temporarily unavailable) so Running, Highlights, CLI
+      // retention, and DB recovery all work (Codex Finding #7).
       const parentId = child.parentId && child.parentId !== this.sessionId ? child.parentId : undefined;
       const description = child.title || 'sub-agent';
       entry = {
@@ -2290,6 +2293,7 @@ export class AcpSession implements AgentSession {
         },
       });
       if (removed) {
+        if (!this.backgroundSubagents.size) this.unattributedWakes = 0;
         this.stopPollIfIdle();
         this.emitBackgroundTasks();
       }
@@ -2310,12 +2314,6 @@ export class AcpSession implements AgentSession {
         ? (prevIdle !== undefined ? { afterIdle: prevIdle } : sub.startedAt !== undefined ? { atOrAfterIdle: sub.startedAt } : undefined)
         : undefined;
     const probe = this.probeSubagentsFn([sub.id]);
-    // Require a verifiable opencode.db liveness oracle (matching
-    // noteBackgroundShell's verifiable-PID rule): without it, concurrent and
-    // nested sub-agents cannot be attributed on wake without guessing the wrong
-    // child or stranding nested children in Running (Codex Findings #4 & #5).
-    // Child frames still stay isolated via knownSubagents above.
-    if (!probe.available && !probe.transient) return;
     const snap = probe.available ? probe.sessions.get(sub.id) : undefined;
     const snapModel = snap?.model ?? model;
     const snapAgentType = snap?.agentType ?? agentType;
@@ -2325,6 +2323,7 @@ export class AcpSession implements AgentSession {
       if (snap.timeIdle !== undefined) this.lastIdleBySubagent.set(sub.id, snap.timeIdle);
       const finalStatus = subagentStatusFromOutcome(snap.idleOutcome);
       const removed = this.backgroundSubagents.delete(sub.id);
+      if (!this.backgroundSubagents.size) this.unattributedWakes = 0;
       this.cancelChildPending(sub.id, true);
       // If this round already finished via an early child update + poll, enrich
       // its metadata without resetting status back to running.
@@ -2398,6 +2397,9 @@ export class AcpSession implements AgentSession {
       startedAt: this.now(),
       ...(idleGate ? { idleGate } : {}),
     };
+    // Resuming an already-tracked sub-agent while DB is unavailable means one
+    // prior unattributed completion has now been superseded by new work.
+    if (sub.resumed && prev && !probe.available && this.unattributedWakes > 0) this.unattributedWakes--;
     this.backgroundSubagents.set(sub.id, entry);
     this.sink.output({
       kind: 'subagent',
@@ -2451,6 +2453,7 @@ export class AcpSession implements AgentSession {
       const ids = [...this.backgroundSubagents.keys()];
       const probe = this.probeSubagentsFn(ids);
       if (probe.available) {
+        this.unattributedWakes = 0;
         const now = this.now();
         for (const id of ids) {
           const entry = this.backgroundSubagents.get(id);
@@ -2508,30 +2511,37 @@ export class AcpSession implements AgentSession {
           }
           if (changed) this.sink.output({ kind: 'subagent', update: patch });
         }
-      } else if (!probe.transient) {
-        // opencode.db became non-transiently unavailable after tracking began.
-        // Only an unambiguous single top-level sub-agent waking the parent with
-        // no open card or background shell can be marked completed; otherwise
-        // drop unverifiable tracking as stopped (without cancelling open child
-        // approval/question cards) so we never guess the wrong sibling or strand
-        // nested children in Running (Codex Findings #3, #4 & #5).
-        if (
-          opts.waking &&
-          ids.length === 1 &&
-          !this.hasChildPending(ids[0]) &&
-          !this.backgroundSubagents.get(ids[0])?.parentId &&
-          !shellsEnded &&
-          !this.backgroundShells.size
-        ) {
-          const id = ids[0];
-          this.backgroundSubagents.delete(id);
-          this.sink.output({ kind: 'subagent', update: { id, status: 'completed' } });
-          tasksChanged = true;
-        } else {
-          for (const id of ids) {
-            this.backgroundSubagents.delete(id);
-            this.sink.output({ kind: 'subagent', update: { id, status: 'stopped' } });
-            tasksChanged = true;
+      } else if (opts.waking && !probe.transient && !shellsEnded && !this.backgroundShells.size) {
+        // Without opencode.db, an unsolicited parent wake does not name which
+        // top-level sub-agent finished. Count wakes against eligible (non-blocked)
+        // top-level sub-agents: keep running work tracked on non-wake polls
+        // (#6), never guess a sibling on early wakes (#4/#8), and once every
+        // eligible top-level sub-agent has woken the parent, clear them along
+        // with their unblocked nested descendants (#5) without cancelling open
+        // child cards (#2).
+        const eligibleTop = ids.filter((id) => !this.hasChildPending(id) && !this.backgroundSubagents.get(id)?.parentId);
+        if (eligibleTop.length > 0) {
+          this.unattributedWakes++;
+          if (this.unattributedWakes >= eligibleTop.length) {
+            const toClear = new Set<string>(eligibleTop);
+            let added = true;
+            while (added) {
+              added = false;
+              for (const id of ids) {
+                if (toClear.has(id) || this.hasChildPending(id)) continue;
+                const parent = this.backgroundSubagents.get(id)?.parentId;
+                if (parent && toClear.has(parent)) {
+                  toClear.add(id);
+                  added = true;
+                }
+              }
+            }
+            for (const id of toClear) {
+              this.backgroundSubagents.delete(id);
+              this.sink.output({ kind: 'subagent', update: { id, status: 'completed' } });
+              tasksChanged = true;
+            }
+            this.unattributedWakes = 0;
           }
         }
       }
@@ -2785,6 +2795,7 @@ export class AcpSession implements AgentSession {
     this.knownSubagents.clear();
     this.lastIdleBySubagent.clear();
     this.announcedDeadTasks.clear();
+    this.unattributedWakes = 0;
     this.held = [];
     this.unreadRefusals.clear();
     this.cancelPending(false);

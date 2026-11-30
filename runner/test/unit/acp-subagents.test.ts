@@ -700,14 +700,17 @@ test('real SQLite opencode.db probe and threads.subagent transcript reading (wit
   }
 });
 
-test('unavailable opencode.db skips unverifiable tracking while still isolating child frames, and missing row in available DB clears after grace', async () => {
-  // 1) Missing DB at spawn: does not create unverifiable Running tasks (avoiding
-  // wrong-sibling guesses or stranded nested children), while still isolating
-  // child frames from the parent transcript and unsolicited turns.
+test('unavailable opencode.db at spawn still keeps Running/Highlights and recovers when DB returns, and missing row clears after grace', async () => {
+  // 1) Missing DB at spawn (#7): still tracks A in Running + Highlights, isolates child
+  // frames, and recovers seamlessly once DB access is restored.
+  let dbRestored = false;
   const rigNoDb = makeRig({
     pollMs: 20,
     settleMs: { endTurn: 40, text: 60, idle: 100 },
-    probeSubagents: () => ({ available: false, sessions: new Map() }),
+    probeSubagents: (ids) =>
+      dbRestored
+        ? { available: true, sessions: new Map(ids.map((id) => [id, { id, agentType: 'explore', timeBusy: 1000, timeIdle: 2000, idleOutcome: 'succeeded', toolUses: 1 }])) }
+        : { available: false, sessions: new Map() },
   });
   try {
     const { thread } = rigNoDb.h.runner.create({
@@ -716,15 +719,20 @@ test('unavailable opencode.db skips unverifiable tracking while still isolating 
       permissionMode: 'full',
     });
     await until(() => rigNoDb.h.runner.get(thread.id).status === 'idle');
-    assert.equal(rigNoDb.h.runner.get(thread.id).background, undefined);
-    assert.equal(rigNoDb.h.runner.get(thread.id).subagents, undefined);
+    assert.equal(rigNoDb.h.runner.get(thread.id).waitState, 'job');
+    assert.deepEqual(rigNoDb.h.runner.get(thread.id).background, [{ kind: 'agent', description: 'No DB A' }]);
+    assert.equal(rigNoDb.h.runner.get(thread.id).subagents?.[0].status, 'running');
 
-    // Child frames for ses_nodb_a (and nested ses_nodb_b) still stay out of parent transcript.
+    // Child frames still stay isolated from parent transcript and never open bogus parent turns.
     notifyAgent(rigNoDb.session(), '_test/childUpdate', { childId: 'ses_nodb_a', childTitle: 'No DB A', callId: 'c1', name: 'grep', title: 'No DB A: grep' });
     notifyAgent(rigNoDb.session(), '_test/childPermission', { childId: 'ses_nodb_a', childTitle: 'No DB A', callId: 'p1', name: 'shell', command: 'echo isolated' });
     await until(() => rigNoDb.readLog().some((m) => m.callId === 'ses_nodb_a:p1'));
     assert.equal(rigNoDb.h.events(thread.id).filter((e) => e.type === 'turn.started').length, 1);
     assert.equal(rigNoDb.h.events(thread.id).filter((e) => e.type === 'tool.call' && e.itemId.startsWith('ses_nodb_a:')).length, 0);
+
+    // Restoring DB access recovers exact polling and marks A completed.
+    dbRestored = true;
+    await until(() => rigNoDb.h.runner.get(thread.id).subagents?.[0].status === 'completed');
   } finally {
     await rigNoDb.close();
   }
@@ -961,13 +969,15 @@ test('nested background sub-agent spawned by child A is tracked immediately and 
   }
 });
 
-test('mid-run DB loss clears single, concurrent, and nested sub-agents without misattributing siblings or cancelling open cards', async () => {
-  // 1) Single top-level C: transient lock keeps C running; non-transient DB loss on wake marks C completed.
+test('DB-unavailable wake accounting handles failed polls (#6), out-of-order siblings (#2/#4/#8), nested descendants (#5), and DB loss (#3)', async () => {
+  // 1) Non-wake failed poll keeps live work tracked (#6), and wake after DB loss clears single child C (#3).
   let dbMode: 'ok' | 'transient' | 'gone' = 'ok';
+  let pollTicks = 0;
   const rigSingle = makeRig({
-    pollMs: 60_000,
+    pollMs: 20,
     settleMs: { endTurn: 40, text: 60, idle: 100 },
     probeSubagents: (ids) => {
+      pollTicks++;
       if (dbMode === 'transient') return { available: false, transient: true, sessions: new Map() };
       if (dbMode === 'gone') return { available: false, sessions: new Map() };
       return {
@@ -985,13 +995,20 @@ test('mid-run DB loss clears single, concurrent, and nested sub-agents without m
     await until(() => rigSingle.h.runner.get(thread.id).status === 'idle');
     assert.equal(rigSingle.h.runner.get(thread.id).subagents?.[0].status, 'running');
 
+    // Non-wake poll returning non-transient available:false must NOT drop live work (#6).
+    dbMode = 'gone';
+    const mark = pollTicks;
+    await until(() => pollTicks >= mark + 4);
+    assert.equal(rigSingle.h.runner.get(thread.id).subagents?.[0].status, 'running');
+    assert.equal(rigSingle.h.runner.get(thread.id).waitState, 'job');
+
     // Transient SQLite lock during a wake does NOT prematurely clear C.
     dbMode = 'transient';
     notifyAgent(rigSingle.session(), '_test/wake', { text: 'Interim wake during transient lock.' });
     await until(() => rigSingle.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2);
     assert.equal(rigSingle.h.runner.get(thread.id).subagents?.[0].status, 'running');
 
-    // Non-transient DB loss on C's wake clears unambiguous single child C as completed.
+    // Non-transient DB loss on C's wake clears unambiguous single child C as completed (#3).
     dbMode = 'gone';
     notifyAgent(rigSingle.session(), '_test/wake', { text: 'Child C finished after DB became unavailable.' });
     await until(() => rigSingle.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 3);
@@ -1001,72 +1018,110 @@ test('mid-run DB loss clears single, concurrent, and nested sub-agents without m
     await rigSingle.close();
   }
 
-  // 2) Concurrent siblings A + B (with A awaiting approval) when DB becomes unavailable mid-run:
-  // drops unverifiable tracking as stopped (never falsely marking A completed or cancelling A's card).
-  let sibDbAvailable = true;
-  const rigSibs = makeRig({
+  // 2) Concurrent siblings A + B, neither awaiting approval (#4/#8):
+  // A registered while DB works, DB lost, B registered before next poll, B finishes first.
+  // Wake 1 must NOT falsely mark A completed; Wake 2 clears both A and B.
+  let abDbAvailable = true;
+  const rigOrder = makeRig({
     pollMs: 60_000,
     settleMs: { endTurn: 40, text: 60, idle: 100 },
     probeSubagents: (ids) =>
-      sibDbAvailable
+      abDbAvailable
         ? { available: true, sessions: new Map(ids.map((id) => [id, { id, agentType: 'general', timeBusy: 1000, toolUses: 0 }])) }
         : { available: false, sessions: new Map() },
   });
   try {
-    const { thread } = rigSibs.h.runner.create({
+    const { thread } = rigOrder.h.runner.create({
+      text: `bg_subagent ${JSON.stringify({ sessionID: 'ses_ord_A', agent: 'general', description: 'Sibling A' })}`,
+      accountId: rigOrder.accountId,
+      permissionMode: 'full',
+    });
+    await until(() => rigOrder.h.runner.get(thread.id).status === 'idle');
+
+    // Lose DB access, then spawn sibling B (#8): B is still registered alongside A.
+    abDbAvailable = false;
+    rigOrder.h.runner.send(thread.id, `bg_subagent ${JSON.stringify({ sessionID: 'ses_ord_B', agent: 'explore', description: 'Sibling B' })}`);
+    await until(() => rigOrder.h.runner.get(thread.id).subagents?.length === 2 && rigOrder.h.runner.get(thread.id).status === 'idle');
+
+    // Wake 1 (B finishes first): neither A nor B is guessed/removed yet, thread stays Running for A.
+    notifyAgent(rigOrder.session(), '_test/wake', { text: 'Sibling B finished.' });
+    await until(() => rigOrder.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 3);
+    const afterWake1 = rigOrder.h.runner.get(thread.id);
+    assert.equal(afterWake1.waitState, 'job');
+    assert.equal(afterWake1.subagents?.find((s) => s.id === 'ses_ord_A')?.status, 'running');
+    assert.equal(afterWake1.subagents?.find((s) => s.id === 'ses_ord_B')?.status, 'running');
+
+    // Wake 2 (A finishes second): all 2 top-level wakes accounted for -> both A and B completed.
+    notifyAgent(rigOrder.session(), '_test/wake', { text: 'Sibling A finished.' });
+    await until(() => rigOrder.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 4);
+    const afterWake2 = rigOrder.h.runner.get(thread.id);
+    assert.equal(afterWake2.subagents?.find((s) => s.id === 'ses_ord_A')?.status, 'completed');
+    assert.equal(afterWake2.subagents?.find((s) => s.id === 'ses_ord_B')?.status, 'completed');
+    assert.equal(afterWake2.background, undefined);
+  } finally {
+    await rigOrder.close();
+  }
+
+  // 3) Concurrent siblings A + B with A awaiting approval (#2): B finishes first -> only B completed, A + card stay open.
+  const rigApproval = makeRig({
+    pollMs: 20,
+    settleMs: { endTurn: 40, text: 60, idle: 100 },
+    probeSubagents: () => ({ available: false, sessions: new Map() }),
+  });
+  try {
+    const { thread } = rigApproval.h.runner.create({
       text: `bg_subagent ${JSON.stringify({ sessionID: 'ses_wait_A', agent: 'general', description: 'Child A', askPermission: true })}`,
-      accountId: rigSibs.accountId,
+      accountId: rigApproval.accountId,
       permissionMode: 'ask',
     });
-    await until(() => rigSibs.h.runner.get(thread.id).status === 'waiting');
-    const cardA = rigSibs.h.events(thread.id).find((e): e is ApprovalRequestedEvent => e.type === 'approval.requested')!;
-    rigSibs.h.runner.respondApproval({ threadId: thread.id, approvalId: cardA.approvalId, decision: 'allow' });
-    await until(() => rigSibs.h.runner.get(thread.id).status === 'idle');
+    await until(() => rigApproval.h.runner.get(thread.id).status === 'waiting');
+    const cardA = rigApproval.h.events(thread.id).find((e): e is ApprovalRequestedEvent => e.type === 'approval.requested')!;
+    rigApproval.h.runner.respondApproval({ threadId: thread.id, approvalId: cardA.approvalId, decision: 'allow' });
+    await until(() => rigApproval.h.runner.get(thread.id).status === 'idle');
 
-    rigSibs.h.runner.send(thread.id, `bg_subagent ${JSON.stringify({ sessionID: 'ses_fin_B', agent: 'explore', description: 'Child B', askPermission: true })}`);
-    await until(() => rigSibs.h.runner.get(thread.id).status === 'waiting');
-    const cardB = rigSibs.h.events(thread.id).filter((e): e is ApprovalRequestedEvent => e.type === 'approval.requested').at(-1)!;
-    rigSibs.h.runner.respondApproval({ threadId: thread.id, approvalId: cardB.approvalId, decision: 'allow' });
-    await until(() => rigSibs.h.runner.get(thread.id).subagents?.length === 2 && rigSibs.h.runner.get(thread.id).status === 'idle');
+    rigApproval.h.runner.send(thread.id, `bg_subagent ${JSON.stringify({ sessionID: 'ses_fin_B', agent: 'explore', description: 'Child B', askPermission: true })}`);
+    await until(() => rigApproval.h.runner.get(thread.id).status === 'waiting');
+    const cardB = rigApproval.h.events(thread.id).filter((e): e is ApprovalRequestedEvent => e.type === 'approval.requested').at(-1)!;
+    rigApproval.h.runner.respondApproval({ threadId: thread.id, approvalId: cardB.approvalId, decision: 'allow' });
+    await until(() => rigApproval.h.runner.get(thread.id).subagents?.length === 2 && rigApproval.h.runner.get(thread.id).status === 'idle');
 
-    notifyAgent(rigSibs.session(), '_test/childPermission', {
+    notifyAgent(rigApproval.session(), '_test/childPermission', {
       childId: 'ses_wait_A',
       childTitle: 'Child A',
       callId: 'wait1',
       name: 'shell',
       command: 'echo wait-a',
     });
-    await until(() => rigSibs.h.runner.get(thread.id).status === 'waiting');
-    const pendingA = rigSibs.h.events(thread.id).filter((e): e is ApprovalRequestedEvent => e.type === 'approval.requested').at(-1)!;
+    await until(() => rigApproval.h.runner.get(thread.id).status === 'waiting');
+    const pendingA = rigApproval.h.events(thread.id).filter((e): e is ApprovalRequestedEvent => e.type === 'approval.requested').at(-1)!;
 
-    sibDbAvailable = false;
-    notifyAgent(rigSibs.session(), '_test/wake', { text: 'Child B finished.' });
-    await until(() => rigSibs.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 3);
+    notifyAgent(rigApproval.session(), '_test/wake', { text: 'Child B finished.' });
+    await until(() => rigApproval.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 3);
 
-    const afterLoss = rigSibs.h.runner.get(thread.id);
-    assert.equal(afterLoss.subagents?.find((s) => s.id === 'ses_wait_A')?.status, 'stopped');
-    assert.equal(afterLoss.subagents?.find((s) => s.id === 'ses_fin_B')?.status, 'stopped');
-    assert.equal(afterLoss.background, undefined);
+    const afterB = rigApproval.h.runner.get(thread.id);
+    assert.equal(afterB.subagents?.find((s) => s.id === 'ses_fin_B')?.status, 'completed');
+    assert.equal(afterB.subagents?.find((s) => s.id === 'ses_wait_A')?.status, 'running');
     assert.equal(
-      rigSibs.h.events(thread.id).some((e) => e.type === 'approval.resolved' && e.approvalId === pendingA.approvalId),
+      rigApproval.h.events(thread.id).some((e) => e.type === 'approval.resolved' && e.approvalId === pendingA.approvalId),
       false,
-      'DB loss must not cancel A pending approval card',
+      'fallback must not cancel A pending approval card when B wakes parent',
     );
-    rigSibs.h.runner.respondApproval({ threadId: thread.id, approvalId: pendingA.approvalId, decision: 'allow' });
-    await until(() => rigSibs.readLog().some((m) => m.callId === 'ses_wait_A:wait1'));
+
+    rigApproval.h.runner.respondApproval({ threadId: thread.id, approvalId: pendingA.approvalId, decision: 'allow' });
+    await until(() => rigApproval.readLog().some((m) => m.callId === 'ses_wait_A:wait1'));
+    notifyAgent(rigApproval.session(), '_test/wake', { text: 'Child A finished.' });
+    await until(() => rigApproval.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 4);
+    assert.equal(rigApproval.h.runner.get(thread.id).subagents?.find((s) => s.id === 'ses_wait_A')?.status, 'completed');
+    assert.equal(rigApproval.h.runner.get(thread.id).background, undefined);
   } finally {
-    await rigSibs.close();
+    await rigApproval.close();
   }
 
-  // 3) Nested A -> B when DB becomes unavailable mid-run: both A and nested B are cleared, never stranded.
-  let nestedDbAvailable = true;
+  // 4) Nested A -> B with DB unavailable (#5): B wakes A, then A wakes root -> both A and B cleared, never stranded.
   const rigNested = makeRig({
     pollMs: 20,
     settleMs: { endTurn: 40, text: 60, idle: 100 },
-    probeSubagents: (ids) =>
-      nestedDbAvailable
-        ? { available: true, sessions: new Map(ids.map((id) => [id, { id, agentType: 'explore', timeBusy: 1000, toolUses: 0 }])) }
-        : { available: false, sessions: new Map() },
+    probeSubagents: () => ({ available: false, sessions: new Map() }),
   });
   try {
     const { thread } = rigNested.h.runner.create({
@@ -1089,9 +1144,12 @@ test('mid-run DB loss clears single, concurrent, and nested sub-agents without m
     });
     await until(() => rigNested.h.runner.get(thread.id).subagents?.length === 2);
 
-    nestedDbAvailable = false;
-    await until(() => rigNested.h.runner.get(thread.id).subagents?.every((s) => s.status === 'stopped') === true);
-    assert.equal(rigNested.h.runner.get(thread.id).subagents?.find((s) => s.id === 'ses_nest_B')?.status, 'stopped');
+    // A finishes and wakes root after B finished -> both A and nested B complete cleanly.
+    notifyAgent(rigNested.session(), '_test/wake', { text: 'Parent A finished with B results.' });
+    await until(() => rigNested.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2);
+    assert.equal(rigNested.h.runner.get(thread.id).subagents?.find((s) => s.id === 'ses_nest_A')?.status, 'completed');
+    assert.equal(rigNested.h.runner.get(thread.id).subagents?.find((s) => s.id === 'ses_nest_B')?.status, 'completed');
+    assert.equal(rigNested.h.runner.get(thread.id).background, undefined);
   } finally {
     await rigNested.close();
   }
