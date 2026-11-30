@@ -250,7 +250,7 @@ export const handoversPart = {
   async letGo(this: Runner, st: ThreadState): Promise<void> {
     const { rt, rec } = st;
     const hadSession = runningSession(rt);
-    const hadCleanup = Boolean(rt.cleaning);
+    let hadCleanup = Boolean(rt.cleaning);
     rt.idleTimer?.cancel();
     rt.idleTimer = undefined;
     this.flushDeltas(st);
@@ -259,14 +259,22 @@ export const handoversPart = {
       this.releaseSession(st);
     }
     if (rt.closing) await rt.closing;
-    // An archive's worktree cleanup, started as the CLI went: its removedAt
-    // and note belong in the record saved below (THREADBEAR-16). Not for
-    // ever, as git can hang (a hook): past the limit the record goes as it
-    // is, and the adopting runner settles it (settleLostCleanups).
+    // An archive's worktree cleanup, started as the CLI went (or chained from
+    // an earlier sweep's endCleanup): its removedAt and note belong in the
+    // record saved below (THREADBEAR-16). Not for ever, as git can hang (a
+    // hook): past the limit the record goes as it is, and the adopting runner
+    // settles it (settleLostCleanups).
     if (rt.cleaning) {
+      hadCleanup = true;
       let timer: { cancel(): void } | undefined;
       const late = new Promise<void>((resolve) => (timer = this.clock.setTimeout(resolve, CLEANUP_WAIT_MS)));
-      const finished = await Promise.race([rt.cleaning.then(() => true), late.then(() => false)]);
+      let finished = true;
+      const active = () => rt.cleaning;
+      while (finished) {
+        const c = active();
+        if (!c) break;
+        finished = await Promise.race([c.then(() => true), late.then(() => false)]);
+      }
       timer?.cancel();
       if (!finished) this.log.warn('handed a thread over before its worktree cleanup finished', { threadId: rec.id });
     }

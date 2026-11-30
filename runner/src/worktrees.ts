@@ -235,7 +235,8 @@ async function makeWorktreeNow(opts: MakeWorktreeOptions): Promise<MadeWorktree>
         return done(spare);
       }
       // Couldn't be put right: it stays unlocked, out of the pool, for
-      // someone to look at, and the thread gets a new slot.
+      // someone to look at (and keeps its claim file's fresh mtime for the
+      // 24-hour quiet window), and the thread gets a new slot.
     }
   }
 

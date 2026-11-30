@@ -2948,21 +2948,7 @@ export class Runner {
     if (forStart === 'gone') return;
     if (!rt.session && rec.worktreePending) {
       forStart = undefined;
-      const preparing = this.prepareWorktree(st, msg.turnId);
-      const held: Promise<void> = preparing
-        .catch(() => undefined)
-        .finally(() => {
-          if (rt.preparing !== held) return;
-          rt.preparing = undefined;
-          // An archive that came meanwhile goes ahead now, and a handover
-          // that kept the thread for it looks again.
-          this.archiveWhenGone(st);
-          if (this.draining) this.queueHandoverCheck();
-          // A restart waiting for it hears through thread.updated.
-          this.markDirty(st);
-        });
-      rt.preparing = held;
-      await preparing;
+      await this.runPreparing(st, () => this.prepareWorktree(st, msg.turnId));
       if (gone()) return; // interrupted or deleted during setup
     }
     // Raised above its ceiling while it waited for any of the above: before
@@ -3001,20 +2987,9 @@ export class Runner {
       forStart = undefined;
       // Held as a new thread's worktree is, so an archive that comes
       // meanwhile waits for it rather than cleaning up under it.
-      const leaving = lent ? this.leaveLentFolder(st, msg.turnId, lent) : this.leaveRemovedWorktree(st, msg.turnId);
-      const held: Promise<void> = leaving
-        .then(() => undefined, () => undefined)
-        .finally(() => {
-          if (rt.preparing !== held) return;
-          rt.preparing = undefined;
-          this.archiveWhenGone(st);
-          if (this.draining) this.queueHandoverCheck();
-          this.markDirty(st);
-        });
-      rt.preparing = held;
       // The notice it leaves is on the record (agentNotice), so one stopped
       // meanwhile still has it for its next message.
-      await leaving;
+      await this.runPreparing(st, () => (lent ? this.leaveLentFolder(st, msg.turnId, lent) : this.leaveRemovedWorktree(st, msg.turnId)));
       if (gone()) return;
       if (this.heldAtDispatch(st, msg)) return;
     } else if (!rt.session) {
@@ -5026,7 +5001,7 @@ export class Runner {
     // list), once the session has let go of it: a turn is interrupted
     // first, then released, so that can take a moment. Resuming unarchives.
     if (archiving) {
-      rt.archivePending = true;
+      this.worktreeOp(st, { kind: 'requestArchive' });
       // Its worktree's cleanup is owed, and its teardown due again.
       this.slot(st, { kind: 'archived' });
       this.archiveWhenGone(st);
@@ -5046,7 +5021,7 @@ export class Runner {
     this.coordinators?.forget(threadId);
     const { rec, rt } = st;
     rt.deleted = true;
-    rt.trashed = true;
+    const trashed = this.worktreeOp(st, { kind: 'trash' }).out.trashAction!;
     this.threads.delete(threadId);
     this.waitedOnDeleted(threadId);
     this.settleHeldSoon(rec.startedBy?.threadId);
@@ -5070,9 +5045,9 @@ export class Runner {
     // Its worktree goes once the CLI has let go of the folder, and after an
     // archive's cleanup still running, rather than beside it (that one may
     // already have removed it).
-    // One still being made and set up is cleaned up by prepareWorktree.
-    if (rec.worktree && !rec.worktree.removedAt && !rt.preparing) {
-      const cleaning = rt.cleaning;
+    // One still being made and set up is cleaned up by runPreparing.
+    if (rec.worktree && !rec.worktree.removedAt && trashed.kind !== 'deferToPrepare') {
+      const cleaning = trashed.kind === 'chainAfterCleaning' ? trashed.wait : undefined;
       void Promise.resolve(ended ?? rt.closing)
         .catch(() => undefined)
         .then(() => cleaning)
@@ -5199,17 +5174,14 @@ export class Runner {
   // still running holds it the same way (runAction comes back here).
   archiveWhenGone(st: ThreadState): void {
     const { rec, rt } = st;
-    if (!rt.archivePending || rt.session || rt.closing || rt.deleted || rt.hooksRunning || rt.runningActions?.size || rt.preparing) return;
-    rt.archivePending = false;
+    if (rt.session || rt.closing || rt.deleted || rt.hooksRunning || rt.runningActions?.size) return;
+    if (!this.worktreeOp(st, { kind: 'takeArchive' }).out.archiveTaken) return;
     if (rec.archivedAt) {
       this.archiveNative(st);
-      if (rec.worktree && !rec.worktree.removedAt && !rt.cleaning) {
-        const cleaning = this.cleanUpWorktree(st)
-          .catch((e: unknown) => this.log.error('worktree cleanup failed', { threadId: rec.id, error: String(e) }))
-          .finally(() => {
-            if (rt.cleaning === cleaning) rt.cleaning = undefined;
-          });
-        rt.cleaning = cleaning;
+      if (rec.worktree && !rec.worktree.removedAt) {
+        void this.runCleaning(st, () =>
+          this.cleanUpWorktree(st).catch((e: unknown) => this.log.error('worktree cleanup failed', { threadId: rec.id, error: String(e) })),
+        );
       }
     }
   }
