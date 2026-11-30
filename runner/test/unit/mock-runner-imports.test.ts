@@ -15,6 +15,14 @@ const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../.
 // Value imports and re-exports, including side-effect imports; `import type`
 // and `export type` are erased and load nothing.
 const IMPORT = /^\s*(?:import|export)\s+(?!type\b)(?:[^;]*?\sfrom\s+)?['"]([^'"]+)['"]/gm;
+// import('x') and require('x') with a literal name, wherever they sit: a
+// top-level `await import('pkg')` fails at startup just the same, and one in
+// a function fails the moment a spec reaches it.
+const DYNAMIC = /\b(?:import|require)\s*\(\s*['"`]([^'"`]+)['"`]\s*\)/g;
+
+function specifiers(src: string): string[] {
+  return [...src.matchAll(IMPORT), ...src.matchAll(DYNAMIC)].map((m) => m[1]);
+}
 
 function packageOf(spec: string): string {
   const parts = spec.split('/');
@@ -30,8 +38,7 @@ test('the mock runner loads only packages mock-runner installs', () => {
   const missing: string[] = [];
   while (queue.length > 0) {
     const file = queue.shift()!;
-    for (const m of fs.readFileSync(file, 'utf8').matchAll(IMPORT)) {
-      const spec = m[1];
+    for (const spec of specifiers(fs.readFileSync(file, 'utf8'))) {
       if (spec.startsWith('.')) {
         const next = path.resolve(path.dirname(file), spec);
         if (!from.has(next)) {
@@ -46,4 +53,9 @@ test('the mock runner loads only packages mock-runner installs', () => {
     }
   }
   assert.deepEqual(missing, [], 'The mock runner would fail to start in CI. Cut the import chain (move the helper somewhere lighter) rather than adding the package to mock-runner.');
+});
+
+test('the scan sees dynamic imports and requires, not only static ones', () => {
+  assert.deepEqual(specifiers("await import('oxc-parser');\nconst w = require(\"ws\");\nimport('./x.ts');"), ['oxc-parser', 'ws', './x.ts']);
+  assert.deepEqual(specifiers("import type { A } from 'oxc-parser';\nimport fs from 'node:fs';"), ['node:fs']);
 });
