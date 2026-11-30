@@ -242,10 +242,10 @@ public struct InboxSections: Sendable, Equatable {
     /// `markSeen` can clear. Approvals (`needsAnswer` / `.card`) wait on an
     /// answer, and already-read design reviews (`reviewWaiting` / `.review`)
     /// keep `needsYou` true until answered so they must not send `markSeen`
-    /// again once read.
+    /// again once read unless a "Woke up" mark (`woke`) is still showing.
     public static func shouldMarkSeen(_ thread: PhoneThread) -> Bool {
         guard !needsAnswer(thread), thread.wait != .card else { return false }
-        return thread.unread || (thread.needsYou && !thread.reviewWaiting && thread.wait != .review)
+        return thread.unread || thread.woke != nil || (thread.needsYou && !thread.reviewWaiting && thread.wait != .review)
     }
 
     /// A hibernating row's "Until \"Convex I/O\" finishes", put first on
@@ -281,22 +281,30 @@ public struct InboxSections: Sendable, Equatable {
 /// threads.
 public struct MarkSeenGate: Sendable, Equatable {
     private var sentUnread = false
+    private var sentWoke = false
     private var sentNeedsYou = false
     public init() {}
 
     public mutating func shouldSend(for thread: PhoneThread?) -> Bool {
         guard let thread, !InboxSections.needsAnswer(thread), thread.wait != .card else {
             sentUnread = false
+            sentWoke = false
             sentNeedsYou = false
             return false
         }
         let wantsUnread = thread.unread
+        let wantsWoke = thread.woke != nil
         let wantsNeedsYou = thread.needsYou && !thread.reviewWaiting && thread.wait != .review
         var send = false
         if wantsUnread {
             if !sentUnread { send = true; sentUnread = true }
         } else {
             sentUnread = false
+        }
+        if wantsWoke {
+            if !sentWoke { send = true; sentWoke = true }
+        } else {
+            sentWoke = false
         }
         if wantsNeedsYou {
             if !sentNeedsYou { send = true; sentNeedsYou = true }

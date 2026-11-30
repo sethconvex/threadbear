@@ -170,10 +170,11 @@ data class InboxSections(
          * Whether opening or viewing this thread has unread or attention state
          * that `markSeen` can clear. Approvals (`needsAnswer`) wait on an answer,
          * and already-read design reviews (`reviewWaiting`) keep `needsYou` true
-         * until answered so they must not trigger `markSeen` again once read.
+         * until answered so they must not trigger `markSeen` again once read
+         * unless a "Woke up" mark (`woke`) is still showing.
          */
         fun shouldMarkSeen(t: PhoneThread): Boolean =
-            !needsAnswer(t) && (t.unread || (t.needsYou && !t.reviewWaiting))
+            !needsAnswer(t) && (t.unread || t.woke != null || (t.needsYou && !t.reviewWaiting))
 
         /**
          * Under Starred with a moon: put away by a snooze. With a wait state,
@@ -207,15 +208,18 @@ data class InboxSections(
  */
 class MarkSeenGate {
     private var sentUnread = false
+    private var sentWoke = false
     private var sentNeedsYou = false
 
     fun shouldSend(t: PhoneThread?): Boolean {
         if (t == null || InboxSections.needsAnswer(t)) {
             sentUnread = false
+            sentWoke = false
             sentNeedsYou = false
             return false
         }
         val wantsUnread = t.unread
+        val wantsWoke = t.woke != null
         val wantsNeedsYou = t.needsYou && !t.reviewWaiting
         var send = false
         if (wantsUnread) {
@@ -225,6 +229,14 @@ class MarkSeenGate {
             }
         } else {
             sentUnread = false
+        }
+        if (wantsWoke) {
+            if (!sentWoke) {
+                send = true
+                sentWoke = true
+            }
+        } else {
+            sentWoke = false
         }
         if (wantsNeedsYou) {
             if (!sentNeedsYou) {

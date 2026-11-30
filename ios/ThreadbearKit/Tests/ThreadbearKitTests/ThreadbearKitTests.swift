@@ -824,6 +824,14 @@ private func properties(of data: Data) -> [CFString: Any] {
     #expect(!ask(unreadReview))
     #expect(!ask(readReview))
 
+    // A read pending-review thread that woke quietly still sends markSeen once to clear woke, then stops.
+    var wokeReview = readReview
+    wokeReview.woke = Woke(at: now)
+    #expect(InboxSections.shouldMarkSeen(wokeReview))
+    #expect(ask(wokeReview))
+    #expect(!ask(wokeReview))
+    #expect(!ask(readReview))
+
     // Approval / card threads wait on an answer, not markSeen.
     let approval = PhoneThread(threadId: "a", title: "Card", status: .waiting, needsYou: true, unread: true, lastActivityAt: now)
     #expect(!InboxSections.shouldMarkSeen(approval))

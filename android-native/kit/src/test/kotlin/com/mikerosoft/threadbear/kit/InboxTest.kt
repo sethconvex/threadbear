@@ -275,6 +275,13 @@ class InboxTest {
         assertFalse(gate.shouldSend(unreadReview))
         assertFalse(gate.shouldSend(readReview))
 
+        // A read pending-review thread that woke quietly still sends markSeen once to clear woke, then stops.
+        val wokeReview = readReview.copy(woke = Woke(NOW))
+        assertTrue(InboxSections.shouldMarkSeen(wokeReview))
+        assertTrue(gate.shouldSend(wokeReview))
+        assertFalse(gate.shouldSend(wokeReview))
+        assertFalse(gate.shouldSend(readReview))
+
         // Even if needsYou stays true on an already-read thread without reviewWaiting, the gate fires once and never flip-flops.
         val sticky = thread("s", 1, needsYou = true).copy(unread = false)
         assertTrue(gate.shouldSend(sticky))
