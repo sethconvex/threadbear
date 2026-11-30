@@ -360,6 +360,14 @@ export const appSchema = defineSchema({
 
   // The box image main's workflow last promoted for a Fly app, by digest:
   // what a virtual runner that follows main boots (boxImage.ts). One row an app.
+  // One bounded cache and admission window for the public promotion endpoint.
+  boxImageVerification: defineTable({
+    keys: v.string(),
+    missingKids: v.array(v.object({ kid: v.string(), at: v.number() })),
+    fetchedAt: v.number(),
+    refreshToken: v.string(),
+    refreshAfter: v.number(),
+  }),
   boxImages: defineTable({
     app: v.string(),
     image: v.string(),

@@ -1924,6 +1924,7 @@ async function main(): Promise<void> {
       discard: (row) => runner.discardMove(row),
       sealKey: () => runner.secrets.publicKey(),
       open: (sealed, info) => runner.secrets.openBytes(sealed, info),
+      openFile: (sealed, plain, info) => runner.secrets.openFile(sealed, plain, info),
       runnerName: (id) => runnerNames.get(id) ?? (id === syncRunnerId ? (cfg.sync.name ?? defaultRunnerName()) : id),
     },
   }));

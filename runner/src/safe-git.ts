@@ -135,6 +135,8 @@ export type UntrustedGitOptions = {
   timeoutMs?: number;
   bytes?: boolean;
   input?: string | Buffer;
+  // A caller may tighten the final command's output cap.
+  maxOutputBytes?: number;
 };
 
 export const TRUSTED_SCOPES: ReadonlySet<string> = new Set(['system', 'global', 'unknown']); // 'unknown': Apple's own git config
@@ -717,9 +719,9 @@ function* checkTransfer(dir: string, sub: string, rest: readonly string[], entri
   return repos.length === 0 ? undefined : local ? 'local' : 'network';
 }
 
-function execGit(dir: string, args: readonly string[], env: NodeJS.ProcessEnv, timeoutMs: number, bytes = false, input?: string | Buffer): Promise<UntrustedGitResult> {
+function execGit(dir: string, args: readonly string[], env: NodeJS.ProcessEnv, timeoutMs: number, bytes = false, input?: string | Buffer, maxOutputBytes = 64 * 1024 * 1024): Promise<UntrustedGitResult> {
   return new Promise((resolve) => {
-    const child = execFile(gitProgram(), args as string[], { cwd: dir, env, maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs, killSignal: 'SIGKILL', encoding: 'buffer' }, (err, stdout, stderr) => {
+    const child = execFile(gitProgram(), args as string[], { cwd: dir, env, maxBuffer: Math.min(64 * 1024 * 1024, Math.max(1, maxOutputBytes)), timeout: timeoutMs, killSignal: 'SIGKILL', encoding: 'buffer' }, (err, stdout, stderr) => {
       const e = err as { code?: unknown; signal?: unknown } | null;
       const code = !e ? 0 : typeof e.code === 'number' ? e.code : e.signal ? -1 : 1;
       const out = Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout));
@@ -729,9 +731,9 @@ function execGit(dir: string, args: readonly string[], env: NodeJS.ProcessEnv, t
   });
 }
 
-function execGitSync(dir: string, args: readonly string[], env: NodeJS.ProcessEnv, timeoutMs: number, bytes = false, input?: string | Buffer): UntrustedGitResult {
+function execGitSync(dir: string, args: readonly string[], env: NodeJS.ProcessEnv, timeoutMs: number, bytes = false, input?: string | Buffer, maxOutputBytes = 64 * 1024 * 1024): UntrustedGitResult {
   try {
-    const out = execFileSync(gitProgram(), args as string[], { cwd: dir, env, maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs, killSignal: 'SIGKILL', input, stdio: ['pipe', 'pipe', 'pipe'] });
+    const out = execFileSync(gitProgram(), args as string[], { cwd: dir, env, maxBuffer: Math.min(64 * 1024 * 1024, Math.max(1, maxOutputBytes)), timeout: timeoutMs, killSignal: 'SIGKILL', input, stdio: ['pipe', 'pipe', 'pipe'] });
     return { ok: true, code: 0, stdout: out.toString('utf8'), stderr: '', ...(bytes ? { bytes: out } : {}) };
   } catch (error) {
     const e = error as { status?: number; stdout?: Buffer; stderr?: Buffer; message?: string };
@@ -880,7 +882,7 @@ export async function untrustedGit(dir: string, args: readonly string[], opts: U
   }
   if ('result' in step.value) return step.value.result;
   const s = step.value.run;
-  return execGit(s.cwd, s.args, s.env, s.timeoutMs, s.bytes, s.input);
+  return execGit(s.cwd, s.args, s.env, s.timeoutMs, s.bytes, s.input, opts.maxOutputBytes);
 }
 
 export function untrustedGitRunSync(dir: string, args: readonly string[], opts: UntrustedGitOptions = {}): UntrustedGitResult {
@@ -892,7 +894,7 @@ export function untrustedGitRunSync(dir: string, args: readonly string[], opts: 
   }
   if ('result' in step.value) return step.value.result;
   const s = step.value.run;
-  return execGitSync(s.cwd, s.args, s.env, s.timeoutMs, s.bytes, s.input);
+  return execGitSync(s.cwd, s.args, s.env, s.timeoutMs, s.bytes, s.input, opts.maxOutputBytes);
 }
 
 // What untrustedGit runs. `git submodule` isn't one: it runs git in each

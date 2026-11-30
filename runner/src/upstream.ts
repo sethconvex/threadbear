@@ -46,6 +46,7 @@ import path from 'node:path';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import { IS_WINDOWS } from './platform.ts';
+import { atomicWriteFileSync } from './fsutil.ts';
 import { killGroup } from './proc.ts';
 import { delegatePaths, readDelegateState, usableCert, REMIND_AHEAD_MS, RENEW_AHEAD_MS, renewDelegate, SIGN_MARGIN_MS, writeDelegateState } from './release-delegate.ts';
 import { ADD_DELAY_MS, applyKeyChanges, certVerifyArgs, KeysBusy, keysIn, readWeeklyRevoked, revokedPath, REVOKED_FILE, keyFilesHash, KEYS_EXTENSION, signatureCert, signedWithCert, signerKey, SIGNERS_FILE, weeklyRevokedPath, withAuthorities } from './release-keys.ts';
@@ -210,6 +211,7 @@ export type UpstreamDeps = {
   // much it may bring (STAGE_MAX_BYTES). Tests.
   fetchTimeoutMs?: number;
   stageMaxBytes?: number;
+  requestReleaseBuilds?: (repo: string, tag: string) => Promise<void>;
   // The Actions runs on a commit, from GitHub (githubRuns). Replaced in tests.
   ciRuns?: (repo: string, commit: string) => Promise<CiRun[]>;
   // One workflow's latest push runs on main, newest first, from GitHub
@@ -1382,6 +1384,15 @@ export class Upstream {
       this.deps.log.warn('releases.publish is on but releases.signingKey is missing', { signingKey: publish.signingKey });
       return undefined;
     }
+    const retried = new Set<string>();
+    const pendingRequests = Object.entries(this.releaseBuildRequests()).filter(([, state]) => state === 'pending');
+    if (pendingRequests.length) {
+      this.origin = this.url(await this.configuredUrl(checkout, 'origin'));
+      for (const [pending] of pendingRequests) {
+        await this.requestReleaseBuilds(pending);
+        retried.add(pending);
+      }
+    }
     this.renewMissed = false;
     if (publish.delegate && touchKey(publish.signingKey)) {
       await this.keepDelegate(checkout, asked).catch((e: unknown) => {
@@ -1426,7 +1437,10 @@ export class Upstream {
     // Named as forks take them (RELEASE_NAME): a release/latest isn't one.
     const tags = local.filter((t) => pushed.has(t) && RELEASE_NAME.test(t.slice(TAG_PREFIX.length)));
     this.pushedTags = new Set(tags);
-    if (tags.includes(tag)) return this.hold(undefined);
+    if (tags.includes(tag)) {
+      if (!retried.has(tag)) await this.requestReleaseBuilds(tag);
+      return this.hold(undefined);
+    }
     if (local.includes(tag)) {
       const oid = await this.git(checkout, ['rev-parse', '--verify', '--quiet', `refs/tags/${tag}`]).catch(() => '');
       if (oid && !(await this.dropTag(checkout, tag, oid))) {
@@ -1536,7 +1550,64 @@ export class Upstream {
     }
     this.deps.log.info('tagged a release', { tag, commit: tip });
     this.set({ ...this.st, published: { tag, at: new Date(now).toISOString() } });
+    await this.requestReleaseBuilds(tag);
     return tag;
+  }
+
+  // Dispatch only main's reviewed workflow definitions. A tag no longer starts
+  // a job holding signing secrets or a write token. Failed requests retry on
+  // the next hourly look; partial retries are safe (assets are skipped).
+  private async requestReleaseBuilds(tag: string): Promise<void> {
+    if (this.deps.localRemotes && !this.deps.requestReleaseBuilds) return;
+    const repo = repoKey(this.origin ?? "").replace(/^github\.com\//, "");
+    if (repo !== "mikecann/threadbear") return;
+    const file = path.join(this.deps.home, 'release-builds-requested.json');
+    const requested = this.releaseBuildRequests();
+    if (requested[tag] === 'requested') return;
+    requested[tag] = 'pending';
+    atomicWriteFileSync(file, JSON.stringify(requested), 0o600);
+    try {
+      if (this.deps.requestReleaseBuilds)
+        await this.deps.requestReleaseBuilds(repo, tag);
+      else {
+        for (const workflow of ["mac-release.yml"]) {
+          await new Promise<void>((resolve, reject) => {
+            execFile(
+              "gh",
+              [
+                "workflow",
+                "run",
+                workflow,
+                "--repo",
+                repo,
+                "--ref",
+                "main",
+                "-f",
+                `tag=${tag}`,
+              ],
+              { cwd: os.tmpdir(), env: { ...process.env, GH_PROMPT_DISABLED: '1' }, timeout: 30_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 },
+              (err) => (err ? reject(err) : resolve()),
+            );
+          });
+        }
+      }
+      requested[tag] = 'requested';
+      atomicWriteFileSync(file, JSON.stringify(Object.fromEntries(Object.entries(requested).slice(-32))), 0o600);
+      this.deps.log.info("requested release builds from main", { tag });
+    } catch (error) {
+      this.deps.log.warn(
+        "release builds could not be requested; retrying next look",
+        { tag, error: String(error).slice(0, 200) },
+      );
+    }
+  }
+
+  private releaseBuildRequests(): Record<string, 'pending' | 'requested'> {
+    try {
+      const raw: unknown = JSON.parse(fs.readFileSync(path.join(this.deps.home, 'release-builds-requested.json'), 'utf8'));
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+      return Object.fromEntries(Object.entries(raw).filter(([tag, state]) => /^release\/\d{4}-\d{2}-\d{2}$/.test(tag) && (state === 'pending' || state === 'requested')).slice(-32)) as Record<string, 'pending' | 'requested'>;
+    } catch { return {}; }
   }
 
   // The weekly key's certificate file to sign with (release-delegate.ts),
@@ -1925,7 +1996,7 @@ export async function verifiedRelease(checkout: string, home: string, name: stri
 // Whether ssh-keygen finds the signature good for the `git` namespace, by a
 // key in the pinned allowed-signers file (what `git verify-tag` does for an
 // SSH signature, without git choosing the verifier).
-async function sshVerified(signed: SignedTag, signers: string, revoked?: string): Promise<boolean> {
+export async function sshVerified(signed: SignedTag, signers: string, revoked?: string): Promise<boolean> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-release-sig-'));
   try {
     const sig = path.join(dir, 'tag.sig');

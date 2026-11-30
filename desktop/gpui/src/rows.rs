@@ -812,7 +812,7 @@ impl ThreadPane {
             // A PR's state before a link to it (pr_view.rs).
             .plugin(crate::pr_view::PrMarks)
             // A closed ```mermaid or ```html fence as what it shows (rich_boxes.rs).
-            .plugin(crate::rich_boxes::RichBoxes)
+            .plugin(crate::rich_boxes::RichBoxes::default())
             // A live page's card (live_pages.rs).
             .plugin(crate::live_pages::Cards)
     }

@@ -201,3 +201,21 @@ test("the thread's folder is found inside the repo when one of the paths is spel
   assert.ok(again.ok, !again.ok ? again.reason : '');
   if (again.ok) assert.equal(again.meta.subdir, 'app');
 });
+
+test('empty-tree DAG fanout is bounded before checkout even when it emits no files', async () => {
+  const { root, s, t } = repos();
+  const inputGit = (input: string, ...args: string[]) => execFileSync('git', ['-C', s, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { input, encoding: 'utf8' }).trim();
+  let tree = inputGit('', 'mktree');
+  for (let depth = 0; depth < 5; depth++) {
+    tree = inputGit(Array.from({ length: 100 }, (_, i) => `040000 tree ${tree}\td${i}\n`).join(''), 'mktree');
+  }
+  const head = inputGit('bounded move\n', 'commit-tree', tree);
+  git(s, 'update-ref', 'refs/threadbear/move/head', head);
+  const bundle = path.join(root, 'dag.bundle');
+  git(s, 'bundle', 'create', bundle, 'refs/threadbear/move/head');
+  const before = git(t, 'rev-parse', 'HEAD');
+  const result = await unpackGit(t, { branch: 'main', head, subdir: '' }, bundle);
+  assert.equal(result.ok, false);
+  assert.equal(git(t, 'rev-parse', 'HEAD'), before);
+  assert.equal(fs.existsSync(path.join(t, 'd0')), false);
+});

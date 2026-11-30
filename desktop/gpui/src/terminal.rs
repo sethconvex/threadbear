@@ -673,8 +673,6 @@ enum Note {
     Wakeup,
     Exited,
     Title(String),
-    /// A program put this on the clipboard (OSC 52; reading it back is off).
-    Copy(String),
     /// A program asked what colour one of its numbered colours is.
     Colour(
         usize,
@@ -731,13 +729,12 @@ impl EventListener for Listener {
             TermEvent::ResetTitle => {
                 let _ = shared.notes.send(Note::Title(String::new()));
             }
-            TermEvent::ClipboardStore(_, text) => {
-                let _ = shared.notes.send(Note::Copy(text));
-            }
             TermEvent::ColorRequest(index, format) => {
                 let _ = shared.notes.send(Note::Colour(index, format));
             }
-            TermEvent::ClipboardLoad(..) | TermEvent::Bell => {}
+            // PTY output is untrusted, including output from remote shells.
+            // Only the user's Copy action may change the OS clipboard.
+            TermEvent::ClipboardStore(..) | TermEvent::ClipboardLoad(..) | TermEvent::Bell => {}
         }
     }
 }
@@ -945,7 +942,6 @@ impl Session {
                 }
             }
             Note::Title(title) => self.title = title,
-            Note::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             Note::Colour(index, format) => {
                 let colours = crate::terminal_element::Colours::current(cx);
                 let (r, g, b) = colours.indexed(index);
@@ -2304,4 +2300,43 @@ pub(crate) fn automation(
     }
     window.render_frame(cx);
     Ok(dump(app.read(cx), cx))
+}
+
+#[cfg(test)]
+mod clipboard_output_tests {
+    use super::{Listener, Shared};
+    use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
+    use std::sync::{atomic::AtomicBool, Arc, Mutex, OnceLock};
+
+    #[test]
+    fn terminal_output_never_gets_a_clipboard_capability() {
+        let (notes, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            dirty: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
+            #[cfg(not(unix))]
+            reader_closed: AtomicBool::new(false),
+            sender: OnceLock::new(),
+            size: Mutex::new(WindowSize {
+                num_lines: 24,
+                num_cols: 80,
+                cell_width: 8,
+                cell_height: 16,
+            }),
+            notes,
+        });
+        let listener = Listener(shared);
+        for text in ["replace clipboard".to_owned(), "x".repeat(1024 * 1024)] {
+            listener.send_event(TermEvent::ClipboardStore(
+                alacritty_terminal::term::ClipboardType::Clipboard,
+                text,
+            ));
+        }
+        listener.send_event(TermEvent::ClipboardLoad(
+            alacritty_terminal::term::ClipboardType::Clipboard,
+            Arc::new(|_| panic!("terminal output must not read the clipboard")),
+        ));
+        assert!(incoming.try_recv().is_err());
+        // A background terminal has exactly the same listener and no clipboard note exists.
+    }
 }

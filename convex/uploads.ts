@@ -88,7 +88,7 @@ export function storedType(said: string | null): string {
  * "broken" if it fails partway. Never holds more than `max` (plus the chunk
  * that went over) in memory.
  */
-export async function readCapped(request: Request, max: number): Promise<Blob | 'tooBig' | 'broken'> {
+export async function readCapped(request: Pick<Request, 'headers' | 'body'>, max: number): Promise<Blob | 'tooBig' | 'broken'> {
   const type = storedType(request.headers.get('content-type'));
   if (!request.body) return new Blob([], { type });
   const reader = request.body.getReader();

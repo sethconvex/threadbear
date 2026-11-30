@@ -533,7 +533,7 @@ test('finding #6: healing never follows symlinked parent dirs or touches externa
 });
 
 test('finding #7: concurrent session B overwriting vault topic cannot poison running session A view', () => {
-  const root = tmp();
+  const root = tmp('tb-vault.snapshot with spaces-');
   const home = path.join(root, 'Users', 'alex');
   const repo = path.join(home, 'dev', 'me', 'app');
   fs.mkdirSync(repo, { recursive: true });
@@ -545,7 +545,7 @@ test('finding #7: concurrent session B overwriting vault topic cannot poison run
 
   // Session A starts and gets its own immutable verified snapshot path in briefFor.
   const briefA = vault.briefFor({ cwd: repo, home, projectIds: [] })!;
-  const m = /lives in ([^\s.]+)\./.exec(briefA);
+  const m = /lives in (.+)\. Indexes below/.exec(briefA);
   assert.ok(m, 'brief names session snapshot dir');
   const viewA = m![1]!;
   assert.notEqual(viewA, vault.dir, 'session reads from isolated snapshot, not mutable vault dir');

@@ -307,3 +307,14 @@ Feature: The Terminal
     Given the agent's last reply in "Export last quarter's invoices as CSV" holds a bash block "make report"
     When I open the thread "Export last quarter's invoices as CSV"
     Then the reply only offers to copy "make report"
+
+  @terminal.panel @windows-pending @swift-pending
+  Scenario: Output from a terminal program cannot replace the clipboard
+    Given the thread "Rename the Settings tabs" works in a folder of its own
+    When I open the thread "Rename the Settings tabs"
+    And I press ⌘J
+    And I type "echo keep-my-clipboard" and press Return in the Terminal
+    Then the Terminal shows the line "keep-my-clipboard"
+    When I select everything in the Terminal and copy it
+    And I type "printf '\033]52;c;cmVwbGFjZWQ=\007'" and press Return in the Terminal
+    Then the clipboard holds "keep-my-clipboard" among other lines

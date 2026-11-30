@@ -750,3 +750,93 @@ test("Mike asking for today's release tags the newest green commit at once, with
   assert.ok(git(w.mike, 'ls-remote', 'origin', `refs/tags/${tag}`));
   assert.equal(await up.publishOnce({ now: true }), undefined, 'once a day');
 });
+
+// The CI coordinator uses fresh main's trust files and immutable tag objects,
+// never the workflow YAML or key list supplied by a release tag.
+test("release builds reject unsigned, foreign-key, renamed, revoked and off-main tags", async () => {
+  const { verifyRelease } = await import("../../src/release-workflow.ts");
+  const w = world();
+  const remote = path.join(w.root, "mike.git");
+  fs.writeFileSync(
+    path.join(w.mike, "scripts/release-keys-revoked"),
+    "# none\n",
+  );
+  git(w.mike, "add", "scripts/release-keys-revoked");
+  const main = commit(w.mike, "main.txt", "current main");
+  signedTag(w.mike, "release/2026-10-02", w.mikeKey.priv);
+  git(w.mike, "tag", "release/2026-10-03");
+  git(w.mike, "tag", "-a", "-m", "unsigned", "release/2026-10-04");
+  const foreign = key(w.root, "foreign-ci");
+  signedTag(w.mike, "release/2026-10-05", foreign.priv);
+  git(
+    w.mike,
+    "update-ref",
+    "refs/tags/release/2026-10-06",
+    git(w.mike, "rev-parse", "release/2026-10-02"),
+  );
+  git(w.mike, "checkout", "-q", "-b", "side");
+  commit(w.mike, "side.txt", "unreviewed branch");
+  signedTag(w.mike, "release/2026-10-07", w.mikeKey.priv);
+  git(w.mike, "checkout", "-q", "main");
+  git(w.mike, "push", "-q", "origin", "main", "--tags");
+  const good = await verifyRelease(remote, "release/2026-10-02");
+  assert.equal(good.commit, main);
+  assert.equal(
+    good.tagOid,
+    git(w.mike, "rev-parse", "refs/tags/release/2026-10-02"),
+  );
+  assert.equal(good.main, main);
+  for (const n of ["03", "04", "05", "06", "07"])
+    await assert.rejects(verifyRelease(remote, `release/2026-10-${n}`));
+  fs.writeFileSync(
+    path.join(w.mike, "scripts/release-keys-revoked"),
+    fs.readFileSync(`${w.mikeKey.priv}.pub`, "utf8"),
+  );
+  git(w.mike, "add", "scripts/release-keys-revoked");
+  commit(w.mike, "revoke.txt", "revoke release key");
+  git(w.mike, "push", "-q", "origin", "main");
+  await assert.rejects(
+    verifyRelease(remote, "release/2026-10-02"),
+    /not trusted/,
+  );
+  await assert.rejects(
+    verifyRelease(remote, "release/2026-10-02\nevil"),
+    /Expected/,
+  );
+});
+
+test("publishing requests builds from trusted main and retries a failed dispatch without retagging", async () => {
+  const w = world();
+  asGitHub(w.mike, w.root);
+  const clock = new FakeClock(LATER);
+  const calls: string[] = [];
+  let fail = true;
+  let settled = true;
+  const up = upstreamFor(w.mike, w.home, clock, {
+    publish: { publish: true, signingKey: w.mikeKey.priv },
+    runningMainSettled: () => settled,
+    ciRuns: async () => [],
+    ciHistory: async () => [],
+    requestReleaseBuilds: async (repo: string, tag: string) => {
+      assert.equal(repo, "mikecann/threadbear");
+      calls.push(tag);
+      if (fail) throw new Error("offline");
+    },
+  });
+  commit(w.mike, "new-build.txt", "release build");
+  clock.advance(SETTLE_MS + 1);
+  // The existing publishing harness covers signature creation. Here an already
+  // published tag exercises recovery, including after restarting the runner.
+  const tag = tagFor(new Date(clock.now()));
+  signedTag(w.mike, tag, w.mikeKey.priv);
+  git(w.mike, "push", "-q", "origin", "main", "--tags");
+  await up.publishOnce();
+  assert.deepEqual(calls, [tag]);
+  settled = false;
+  clock.advance(24 * 60 * 60_000);
+  fail = false;
+  await up.publishOnce();
+  assert.deepEqual(calls, [tag, tag], "yesterday's pending request is retried without retagging");
+  await up.publishOnce();
+  assert.deepEqual(calls, [tag, tag]);
+});

@@ -79,7 +79,8 @@ pub(crate) const RESIZE_TIP: &str = "Drag to resize height, double-click to rese
 
 /// The kit's block plugin: a closed ```mermaid or ```html fence is drawn as
 /// its box; anything else, or one still streaming in, stays the kit's own.
-pub(crate) struct RichBoxes;
+#[derive(Default)]
+pub(crate) struct RichBoxes(std::sync::Mutex<HashSet<usize>>);
 
 #[derive(Clone)]
 struct RichRef(RichBlock);
@@ -99,6 +100,13 @@ impl MarkdownPlugin for RichBoxes {
         cx: &MarkdownParseContext<'_>,
     ) -> Option<MarkdownNode> {
         let block = closed_rich(node, cx.source())?;
+        let at = node.position()?.start.offset + cx.offset();
+        let mut accepted = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !accepted.contains(&at) && accepted.len() >= 4 {
+            return None;
+        }
+        accepted.insert(at);
+        drop(accepted);
         let source = cx.node_source(node).unwrap_or_default().to_owned();
         // A selection across the reply copies the block as its fenced source,
         // as the Swift box's copy text is.
@@ -151,6 +159,9 @@ pub(crate) fn blocks_in(text: &str) -> Vec<RichBlock> {
 }
 
 fn collect(node: &markdown::mdast::Node, text: &str, found: &mut Vec<RichBlock>) {
+    if found.len() >= 4 {
+        return;
+    }
     if let Some(block) = closed_rich(node, text) {
         found.push(block);
         return;
@@ -374,6 +385,16 @@ impl RichStore {
         let ready = web_runtime::runtime(cx).is_some_and(|r| r.read(cx).state == State::Ready);
         if !ready {
             self.asked.insert(key);
+            return;
+        }
+        if self.queue.len() >= 16 {
+            self.remember(
+                key,
+                Drawing::Failed(
+                    "Too many previews are waiting; show the source instead.".to_owned(),
+                ),
+                cx,
+            );
             return;
         }
         self.remember(key.clone(), Drawing::Queued, cx);

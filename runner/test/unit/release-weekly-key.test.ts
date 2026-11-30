@@ -503,3 +503,43 @@ test('a check that finds the release keys locked keeps nothing new and looks aga
   fs.rmSync(lock);
   assert.equal((await up.check()).release?.tag, 'release/2026-10-30');
 });
+
+
+test('the release build coordinator enforces a weekly certificate key-file binding', async () => {
+  const { verifyRelease } = await import('../../src/release-workflow.ts');
+  const w = world();
+  commitFile(w, 'scripts/release-keys-revoked', '# none\n', 'revocation list');
+  const k = weekly(w, 'ci-week', '20261029Z:20261106Z');
+  certTag(w.mike, 'release/2026-10-30', k.cert, '2026-10-30T10:00:00Z');
+  git(w.mike, 'push', '-q', 'origin', 'main', '--tags');
+  const remote = path.join(w.root, 'mike.git');
+  assert.equal((await verifyRelease(remote, 'release/2026-10-30')).commit, git(w.mike, 'rev-parse', 'HEAD'));
+  commitFile(w, 'scripts/release-keys-revoked', '# changed after certification\n', 'changed key file bytes');
+  certTag(w.mike, 'release/2026-10-31', k.cert, '2026-10-31T10:00:00Z');
+  git(w.mike, 'push', '-q', 'origin', 'main', '--tags');
+  await assert.rejects(verifyRelease(remote, 'release/2026-10-31'), /did not authorize these key files/);
+});
+
+
+test('a weekly build can verify an older commit without a revocation file', async () => {
+  const { verifyRelease } = await import('../../src/release-workflow.ts');
+  const w = world();
+  const k = weekly(w, 'ci-old-week', '20261029Z:20261106Z');
+  certTag(w.mike, 'release/2026-10-30', k.cert, '2026-10-30T10:00:00Z');
+  const before = git(w.mike, 'rev-parse', 'HEAD');
+  commitFile(w, 'scripts/release-keys-revoked', '# introduced later\n', 'introduce revocation list');
+  git(w.mike, 'push', '-q', 'origin', 'main', '--tags');
+  assert.equal((await verifyRelease(path.join(w.root, 'mike.git'), 'release/2026-10-30')).commit, before);
+});
+
+
+test('weekly build key-file binding fails closed on an unreadable oversized revocation blob', async () => {
+  const { verifyRelease } = await import('../../src/release-workflow.ts');
+  const w = world();
+  const k = weekly(w, 'ci-large-week', '20261029Z:20261106Z');
+  commitFile(w, 'scripts/release-keys-revoked', '#'.repeat(17 * 1024 * 1024), 'large unapproved revocation bytes');
+  certTag(w.mike, 'release/2026-10-31', k.cert, '2026-10-31T10:00:00Z');
+  commitFile(w, 'scripts/release-keys-revoked', '# current main\n', 'small current revocation list');
+  git(w.mike, 'push', '-q', 'origin', 'main', '--tags');
+  await assert.rejects(verifyRelease(path.join(w.root, 'mike.git'), 'release/2026-10-31'));
+});

@@ -1096,13 +1096,43 @@ export function phoneVideoDownloader(fetchFn: typeof fetch = fetch): Download {
 // A moving thread's chunk, from file storage: at most a runner key's
 // upload, as a chunk is one (src/move-pack.ts).
 const MOVE_CHUNK_MAX = 10 * 1024 * 1024;
+async function* moveStream(url: string, fetchFn: typeof fetch = fetch): AsyncGenerator<Uint8Array> {
+  const problem = credentialUrlProblem(url);
+  if (problem) throw new Error(`The chunk's URL ${problem}.`);
+  const res = await fetchFn(url, { redirect: 'error', signal: AbortSignal.timeout(60_000) });
+  if (!res.ok || !res.body) throw new Error(`Couldn't download the moved thread: HTTP ${res.status}`);
+  const reader = res.body.getReader();
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.length;
+      if (bytes > MOVE_CHUNK_MAX) throw new Error('A chunk of the moved thread is too big.');
+      yield value;
+    }
+  } finally { await reader.cancel().catch(() => undefined); }
+}
+
 async function moveDownload(url: string, fetchFn: typeof fetch = fetch): Promise<Buffer> {
   const problem = credentialUrlProblem(url);
   if (problem) throw new Error(`The chunk's URL ${problem}.`);
   const res = await fetchFn(url, { redirect: 'error', signal: AbortSignal.timeout(5 * 60_000) });
   if (!res.ok) throw new Error(`Couldn't download the moved thread: HTTP ${res.status}`);
-  const bytes = Buffer.from(await res.arrayBuffer());
-  if (bytes.length > MOVE_CHUNK_MAX) throw new Error("A chunk of the moved thread is bigger than one can be.");
+  const parts: Buffer[] = [];
+  let total = 0;
+  if (!res.body) throw new Error('The moved chunk has no body.');
+  const reader = res.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > MOVE_CHUNK_MAX) throw new Error("A chunk of the moved thread is bigger than one can be.");
+      parts.push(Buffer.from(value));
+    }
+  } finally { await reader.cancel().catch(() => undefined); }
+  const bytes = Buffer.concat(parts);
   return bytes;
 }
 
@@ -2984,6 +3014,7 @@ export class ConvexSync {
       call: (fn, args) => this.post(fn === 'moveChunks' ? 'query' : 'mutation', `moves:${fn}`, { key, ...args }),
       upload: (url, bytes) => this.upload(url, bytes, 'application/octet-stream'),
       download: (url) => moveDownload(url),
+      stream: (url) => moveStream(url),
     };
   }
 

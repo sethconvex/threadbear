@@ -84,3 +84,9 @@ Feature: Diagrams and pages in a reply
     Then the reply shows its mermaid block's source, asking about the web runtime
     When I choose Not now on the box
     Then the reply shows its mermaid block's source without asking
+
+  @rich.html @swift-pending
+  Scenario: A reply draws at most four rich blocks and keeps the rest as source
+    When I open the thread "Morning brief"
+    And a reply with twelve html pages streams in
+    Then the reply has four rich blocks

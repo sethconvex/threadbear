@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { untrustedGit } from './safe-git.ts';
+import { checkMoveGitBundle, checkMoveGitTree } from './move-git-budget.ts';
 
 // A full SHA-1 or SHA-256 commit id.
 export function isObjectId(v: unknown): v is string {
@@ -293,6 +294,8 @@ export async function unpackGit(worktree: string, meta: GitMeta, bundleFile?: st
   if (!isObjectId(meta.head) || (meta.wip !== undefined && !isObjectId(meta.wip))) return { ok: false, reason: "The move's git work didn't name its commits properly, so none of it was brought in." };
   const fetchBundle = () => run(worktree, ['fetch', '--quiet', '--no-tags', bundleFile!, `+${MOVE_REFS}*:${MOVE_REFS}*`], {}, 'bundle');
   if (bundleFile) {
+    try { await checkMoveGitBundle(bundleFile, meta.head.length / 2); }
+    catch (error) { return { ok: false, reason: `The moved Git bundle exceeds its budget: ${String(error)}` }; }
     let r = await fetchBundle();
     if (!r.ok) {
       // Most likely the commits it starts from: they're on origin.
@@ -305,6 +308,17 @@ export async function unpackGit(worktree: string, meta: GitMeta, bundleFile?: st
   }
   try {
     if (!(await out(worktree, ['rev-parse', '--verify', '--quiet', `${meta.head}^{commit}`]))) return { ok: false, reason: `This machine's copy of the repo doesn't have ${meta.head.slice(0, 12)}, and origin didn't either.` };
+    // Source-controlled Git content is another archive inside the move.
+    // Count full checkout sizes (not compressed object sizes) before Git writes.
+    for (const tip of [meta.head, ...(meta.wip ? [meta.wip] : [])]) {
+      const listed = await untrustedGit(worktree, ['ls-tree', '-r', '-t', '-l', '-z', tip], { timeoutMs: 5_000, maxOutputBytes: 2 * 1024 * 1024 });
+      if (!listed.ok) return { ok: false, reason: 'Could not bound the moved Git tree.' };
+      try {
+        const budget = checkMoveGitTree(listed.stdout);
+        const free = fs.statfsSync(worktree);
+        if (free.bavail * free.bsize < budget.bytes + 100 * 1024 * 1024 || (free.files > 0 && free.ffree < budget.files + budget.directories + 128)) throw new Error('not enough free disk space or file slots');
+      } catch (error) { return { ok: false, reason: `The moved Git tree exceeds its budget: ${String(error)}` }; }
+    }
     let r = await run(worktree, ['reset', '--quiet', '--hard', meta.head]);
     if (!r.ok) return { ok: false, reason: `Couldn't put the branch where it was: ${why(r)}` };
     if (meta.wip) {

@@ -75,6 +75,16 @@ When('a reply with an unfinished mermaid diagram streams in', async function (th
   await streamReply(this, 'an unfinished mermaid diagram');
 });
 
+When('a reply with twelve html pages streams in', async function (this: ThreadbearWorld) {
+  replies['twelve html pages'] = Array.from({ length: 12 }, (_, i) => `\`\`\`html\n<div>Card ${i + 1}</div>\n\`\`\``).join('\n\n');
+  await streamReply(this, 'twelve html pages');
+});
+
+Then('the reply has four rich blocks', async function (this: ThreadbearWorld) {
+  const row = await this.until('the streamed reply', streamed);
+  assert.equal(row.rich?.length, 4);
+});
+
 Then('the reply shows its {word} block drawn', async function (this: ThreadbearWorld, kind: string) {
   await this.until(`the ${kind} block drawn`, (d) => {
     const b = box(d, kind);

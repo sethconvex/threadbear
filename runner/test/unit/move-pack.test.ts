@@ -86,3 +86,73 @@ test('chunks join back into the bundle', () => {
   assert.deepEqual(Buffer.concat(parts), buf);
   assert.equal(chunks(Buffer.alloc(0)).length, 1);
 });
+
+test('streamed receive authenticates before parsing and leaves no complete in-memory copies', async () => {
+  const { receiveMove, sha256 } = await import('../../src/move-pack.ts');
+  const store = new SecretStore(path.join(tmp(), 'secrets'));
+  const packed = archive([{ path: 'thread/a', data: Buffer.alloc(4 * 1024 * 1024, 7) }]);
+  const sealed = sealBytes(store.publicKey(), packed, sealInfo('streamed'));
+  const receive = (data: Buffer, digest = sha256(data)) => receiveMove({
+    urls: ['one'], digest,
+    download: async function* () { for (let at = 0; at < data.length; at += 127) yield data.subarray(at, at + 127); },
+    openFile: (input, output) => store.openFile(input, output, sealInfo('streamed')),
+  });
+  const got = await receive(sealed);
+  assert.equal(got[0]!.data.length, 4 * 1024 * 1024);
+  assert.equal(got[0]!.data[0], 7);
+  const changed = Buffer.from(sealed); changed[60] ^= 1;
+  await assert.rejects(receive(changed), /couldn't be opened/);
+  await assert.rejects(receive(sealed, '0'.repeat(64)), /didn't arrive whole/);
+  assert.equal((await receive(sealed))[0]!.path, 'thread/a', 'a failure releases the receiver slot');
+});
+
+test('receiver charges sealed, expanded, file, directory and inode budgets before writes', async () => {
+  const { checkEntries, MAX_ENTRIES, MAX_FILE_BYTES, MAX_SEALED_BYTES, receiveMove, unarchiveFile } = await import('../../src/move-pack.ts');
+  const dir = tmp();
+  try {
+    const hugeHeader = [{ path: 'thread/huge', size: MAX_FILE_BYTES + 1 }];
+    const json = Buffer.from(JSON.stringify(hugeHeader)); const len = Buffer.alloc(4); len.writeUInt32BE(json.length);
+    const bomb = path.join(dir, 'bomb');
+    fs.writeFileSync(bomb, zlib.gzipSync(Buffer.concat([Buffer.from('TBMOVE1\n'), len, json])));
+    await assert.rejects(unarchiveFile(bomb), /bad file size/);
+    assert.throws(() => checkEntries(Array.from({ length: MAX_ENTRIES + 1 }, (_, i) => ({ path: `f${i}`, data: Buffer.alloc(0) }))), /too many files/);
+    assert.throws(() => checkEntries(Array.from({ length: 4096 }, (_, i) => ({ path: `a${i}/b/c/d`, data: Buffer.alloc(0) }))), /too many folders/);
+    const part = Buffer.alloc(1024 * 1024);
+    let opened = false;
+    await assert.rejects(receiveMove({ urls: Array(12).fill('x'), download: async function* () { for (let i = 0; i < 9; i++) yield part; }, openFile: async () => { opened = true; } }), /too big/);
+    assert.equal(opened, false, `actual bytes above ${MAX_SEALED_BYTES} never reach decryption`);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('metadata cannot amplify a bounded file into millions of heap objects', async () => {
+  const { parseMoveJSON } = await import('../../src/move-pack.ts');
+  assert.deepEqual(parseMoveJSON(Buffer.from('{"id":"t","title":"ok"}')), { id: 't', title: 'ok' });
+  assert.throws(() => parseMoveJSON(Buffer.from('['.repeat(65) + ']'.repeat(65))), /too complex/);
+  assert.throws(() => parseMoveJSON(Buffer.from('[' + '{},'.repeat(10_001) + '{}]')), /too complex/);
+  assert.throws(() => parseMoveJSON(Buffer.alloc(1024 * 1024 + 1)), /too big/);
+});
+
+test('nested Git objects and checkout paths have expansion and inode budgets too', async () => {
+  const { checkMoveGitBundle, checkMoveGitTree } = await import('../../src/move-git-budget.ts');
+  const { MAX_ENTRIES } = await import('../../src/move-pack.ts');
+  const sha = 'a'.repeat(40);
+  assert.deepEqual(checkMoveGitTree(`100644 blob ${sha} 12\ta/b\0`), { bytes: 12, files: 1, directories: 1 });
+  assert.throws(() => checkMoveGitTree(`100644 blob ${sha} 2147483648\tbig\0`), /file size/);
+  assert.throws(() => checkMoveGitTree(Array(MAX_ENTRIES + 1).fill(`100644 blob ${sha} 0\tf\0`).join('')), /too big/);
+  // A tiny pack claiming a 2 GiB blob is refused before zlib/index-pack runs.
+  const dir = tmp();
+  try {
+    const file = path.join(dir, 'move.bundle');
+    const header = Buffer.alloc(12); header.write('PACK'); header.writeUInt32BE(2, 4); header.writeUInt32BE(1, 8);
+    fs.writeFileSync(file, Buffer.concat([Buffer.from(`# v2 git bundle\n${sha} refs/threadbear/move/head\n\n`), header, Buffer.from([0xb0, 0x80, 0x80, 0x80, 0x40]), Buffer.alloc(20)]));
+    await assert.rejects(checkMoveGitBundle(file, 20), /expands too far/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Git directory budgets include empty trees and uninitialized submodules', async () => {
+  const { checkMoveGitTree } = await import('../../src/move-git-budget.ts');
+  const sha = 'a'.repeat(40);
+  assert.deepEqual(checkMoveGitTree(`040000 tree ${sha} -\ta\0`), { bytes: 0, files: 0, directories: 1 });
+  assert.deepEqual(checkMoveGitTree(`160000 commit ${sha} -\tmodule\0`), { bytes: 0, files: 0, directories: 1 });
+  assert.throws(() => checkMoveGitTree(Array.from({ length: 8193 }, (_, i) => `040000 tree ${sha} -\td${i}\0`).join('')), /too many folders/);
+});
