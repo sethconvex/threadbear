@@ -535,8 +535,6 @@ function mockExperiments() {
     ...(process.env.TB_MOCK_NESTED && !process.env.TB_MOCK_NESTED_OFF ? ['nestedThreads'] : []),
     // A live page's card, with TB_MOCK_LIVE_PAGES (addLivePageDemo).
     ...(process.env.TB_MOCK_LIVE_PAGES ? ['livePages'] : []),
-    // The Recipes view, with TB_MOCK_RECIPES (addRecipesDemo).
-    ...(process.env.TB_MOCK_RECIPES ? ['recipes'] : []),
     ...(process.env.TB_MOCK_COORDINATORS ? ['coordinators'] : []),
     // Agent Archive in the sidebar's search, with TB_MOCK_ARCHIVE (ARCHIVE_SESSIONS).
     ...(process.env.TB_MOCK_ARCHIVE ? ['archive'] : []),
@@ -648,7 +646,7 @@ async function archiveRequest(method, p) {
   };
 }
 
-// TB_MOCK_RECIPES: the recipes experiment on, with recipes in every state
+// TB_MOCK_RECIPES: seeds sample recipes in every state (and their demo runs)
 // (docs/protocol/projects.md, "Recipes"): three on with a month of made-up runs, one
 // off, the rest not added. The ones that come with Threadbear use their
 // header pictures from runner/src/recipes; the rest have colours only.
@@ -752,7 +750,6 @@ function needRecipe(id) {
   return r;
 }
 async function recipeRequest(client, method, p) {
-  if (!process.env.TB_MOCK_RECIPES) throw rpcError(-32601, 'Recipes is an experiment that is off');
   // A moment's wait, as a busy runner's, so the spinners show.
   await new Promise((r) => setTimeout(r, Number(process.env.TB_MOCK_RECIPES_MS ?? 400)));
   switch (method) {

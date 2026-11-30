@@ -95,6 +95,22 @@ When('the board flies to option {string}, shot {int}', async function (this: Thr
   await board(this, { canvasGo: id, canvasShot: shot - 1 });
 });
 
+When('I play option {string}, shot {int} on the board', async function (this: ThreadbearWorld, id: string, shot: number) {
+  await board(this, { canvasPlay: [id.charCodeAt(0) - 65, shot - 1] });
+});
+
+When('I stop media on the board', async function (this: ThreadbearWorld) {
+  await board(this, { canvasStop: true });
+});
+
+When('I interact with HTML option {string}, shot {int} on the board', async function (this: ThreadbearWorld, id: string, shot: number) {
+  await board(this, { canvasActivate: [id.charCodeAt(0) - 65, shot - 1] });
+});
+
+Then('the board activates HTML in place', async function (this: ThreadbearWorld) {
+  await untilBoard(this, 'HTML active in place', (s) => s.canvas?.playing === 'page');
+});
+
 Then('the board plays a clip in place', async function (this: ThreadbearWorld) {
   await untilBoard(this, 'a clip playing on the board', (s) => s.canvas?.playing === 'clip');
 });
@@ -182,7 +198,7 @@ Then('changing the HTML leaves a persistent dismissible media notice', async fun
     await untilBoard(this, 'the replaced page stopped', (s) => !s.canvas?.playing);
     await board(this, {canvasGo: 'B', canvasShot: 1});
     await sleep(750);
-    await this.app.do({cmd: 'click', review: reviewId(this), tip: 'Interact with B. One picker, shot 2 here, sealed and offline'});
+    await board(this, {canvasActivate: [1, 1]});
     await untilBoard(this, 'the temporary HTML running', (s) => s.canvas?.playing === 'page');
     fs.appendFileSync(page.path, '\n<!-- changed after activation -->');
     await untilBoard(this, 'the changed page stopped with a media notice', (s) => !s.canvas?.playing && !!s.canvas?.mediaNotice?.includes('page changed'));

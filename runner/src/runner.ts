@@ -89,6 +89,7 @@ import { isDirectory } from './fsutil.ts';
 import { commandFolders } from './tools.ts';
 import { copySessionTranscript, subagentTranscriptPath } from './transcripts.ts';
 import { readSubagentTranscript, SubagentTranscripts } from './adapters/claude/subagents.ts';
+import { defaultOpencodeDb, OpencodeSubagentTranscripts } from './adapters/acp/opencode-subagents.ts';
 import { fileContext } from './adapters/claude/normalize.ts';
 import type { Models } from './models/index.ts';
 import { LATE_CHECK_LOST, LATE_CHECK_QUEUED, LATE_NEWS_KEPT_MS, localWhen } from './wake-when.ts';
@@ -709,6 +710,8 @@ export type RunnerDeps = {
   copyTranscript?: typeof copySessionTranscript;
   // Where a sub-agent's transcript is (transcripts.ts); tests point it at a fixture.
   subagentTranscript?: typeof subagentTranscriptPath;
+  // Where OpenCode 2's SQLite DB is (opencode-subagents.ts); tests point it at a temp DB.
+  opencodeDbPath?: string;
   // Takes the Simulator panel's screenshot (patches.ts); tests pass a fake.
   screenshot?: Screenshot;
   // Where patches stop being looked for up the folder tree (the home folder).
@@ -846,6 +849,7 @@ export class Runner {
   defer: (fn: () => void) => void;
   copyTranscript: typeof copySessionTranscript;
   subagentTranscript: typeof subagentTranscriptPath;
+  opencodeDbPath?: string;
   screenshot: Screenshot;
   panelsRoot?: string;
   actionShell?: string[];
@@ -970,6 +974,7 @@ export class Runner {
     this.store = deps.store;
     this.copyTranscript = deps.copyTranscript ?? copySessionTranscript;
     this.subagentTranscript = deps.subagentTranscript ?? subagentTranscriptPath;
+    this.opencodeDbPath = deps.opencodeDbPath;
     this.screenshot = deps.screenshot ?? simctlScreenshot;
     this.panelsRoot = deps.panelsRoot;
     this.patchTrust = deps.patchTrust ?? new PatchTrust({ file: path.join(deps.config.home, 'patch-trust.json') });
@@ -2177,6 +2182,7 @@ export class Runner {
   }
 
   private subagentReads = new SubagentTranscripts();
+  private opencodeSubagentReads = new OpencodeSubagentTranscripts();
 
   // What a sub-agent has done so far, from the CLI's transcript of it or from
   // a hidden runner-managed coordinator helper's persisted event log.
@@ -2193,14 +2199,27 @@ export class Runner {
     const cwd = known?.cwd ?? rec.cwd;
     const account = this.accounts.get(known?.accountId ?? rec.accountId);
     const sessionId = known?.sessionId ?? rec.nativeSessionId;
-    const file = account && sessionId ? this.subagentTranscript(account.configDir, cwd, sessionId, subagentId) : null;
-    if (!file) throw new RpcError(ErrorCode.subagentNotFound, `There's no record of sub-agent ${subagentId} in this thread`);
     const ctx = fileContext(cwd, this.store.mediaDir(rec.id), path.join(this.store.blobsDir(rec.id), 'subagents'));
+    const isOpencode = account?.provider === 'opencode' || (!account && rec.provider === 'opencode');
     let read: ReturnType<typeof readSubagentTranscript>;
-    try {
-      read = this.subagentReads.read(file, ctx);
-    } catch (e) {
-      throw new RpcError(ErrorCode.subagentNotFound, `Couldn't read sub-agent ${subagentId}'s transcript: ${String(e)}`);
+    if (isOpencode) {
+      if (!sessionId) throw new RpcError(ErrorCode.subagentNotFound, `There's no record of sub-agent ${subagentId} in this thread`);
+      let opencodeRead: ReturnType<OpencodeSubagentTranscripts['read']>;
+      try {
+        opencodeRead = this.opencodeSubagentReads.read(this.opencodeDbPath ?? defaultOpencodeDb(), sessionId, subagentId, ctx);
+      } catch (e) {
+        throw new RpcError(ErrorCode.subagentNotFound, `Couldn't read sub-agent ${subagentId}'s transcript: ${String(e)}`);
+      }
+      if (!opencodeRead) throw new RpcError(ErrorCode.subagentNotFound, `There's no record of sub-agent ${subagentId} in this thread`);
+      read = opencodeRead;
+    } else {
+      const file = account && sessionId ? this.subagentTranscript(account.configDir, cwd, sessionId, subagentId) : null;
+      if (!file) throw new RpcError(ErrorCode.subagentNotFound, `There's no record of sub-agent ${subagentId} in this thread`);
+      try {
+        read = this.subagentReads.read(file, ctx);
+      } catch (e) {
+        throw new RpcError(ErrorCode.subagentNotFound, `Couldn't read sub-agent ${subagentId}'s transcript: ${String(e)}`);
+      }
     }
     const now = this.isoNow();
     const events = read.events.map((e, i) => ({ seq: i + 1, ts: e.ts ?? now, threadId, ...e.body }) as PersistedEvent);
@@ -5684,6 +5703,10 @@ export class Runner {
     if (u.summary) a.summary = u.summary;
     if (u.status) {
       if (u.status !== 'running' && a.status === 'running') a.endedAt = this.isoNow();
+      else if (u.status === 'running' && a.status !== 'running') {
+        delete a.endedAt;
+        if (!u.summary) delete a.summary;
+      }
       a.status = u.status;
     }
     if (a.status !== 'running') delete a.activity;

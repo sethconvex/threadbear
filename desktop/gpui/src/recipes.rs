@@ -1,4 +1,4 @@
-// The Recipes view (the `recipes` experiment, docs/protocol/projects.md "Recipes"):
+// The Recipes view (docs/protocol/projects.md "Recipes"):
 // techniques worth keeping that an agent sets up for anyone. The sidebar
 // lists the ones added, each with its switch and how it's going; the main
 // panel shows them all as a gallery of cards, or one recipe's page: what it
@@ -101,20 +101,9 @@ impl RecipesState {
 }
 
 impl Threadbear {
-    /// Whether the runner has the experiment on (hello's `experiments`).
-    pub(crate) fn recipes_on(&self) -> bool {
-        self.remote
-            .experiments
-            .iter()
-            .any(|e| e == rules::EXPERIMENT)
-    }
-
     /// After hello, on opening the view, and on `recipes.updated`: the list,
     /// then the page of the one open.
     pub(crate) fn load_recipes(&mut self, cx: &mut Context<Self>) {
-        if !self.recipes_on() {
-            return;
-        }
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let Ok(v) = call(client, "recipes.list", json!({})).await else {

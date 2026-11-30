@@ -534,7 +534,7 @@ schedule keeps `poolId` (and `provider`), so the run still picks its login.
 
 ## Recipes
 
-Behind the `recipes` experiment. A recipe is a technique someone found worth
+A recipe is a technique someone found worth
 keeping (a morning brief, a nightly look back, an email watcher), written so
 an agent can set it up for anyone: one `RECIPE.md`, with an optional header
 picture beside it. The format is in `runner/src/recipes/FORMAT.md`. The ones

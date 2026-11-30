@@ -581,8 +581,8 @@ impl Threadbear {
                 cx,
             ));
         }
-        // Recipes, with its experiment on (recipes.rs): how many are on.
-        if self.recipes_on() {
+        // Recipes (recipes.rs): how many are on.
+        {
             let mut button = view_button(RailButton::new(
                 "rail-recipes",
                 "book",
@@ -912,9 +912,7 @@ impl Threadbear {
             activity.push(json!({ "title": "Projects", "active": mode == SidebarMode::Projects }));
             activity.push(json!({ "title": "Librarian", "badge": self.librarian.status.as_ref().map(|s| s.pending_count()), "active": mode == SidebarMode::Librarian }));
         }
-        if self.recipes_on() {
-            activity.push(json!({ "title": "Recipes", "badge": self.recipes.list.as_ref().map(|l| threadbear_core::recipes::on_count(l)), "active": mode == SidebarMode::Recipes }));
-        }
+        activity.push(json!({ "title": "Recipes", "badge": self.recipes.list.as_ref().map(|l| threadbear_core::recipes::on_count(l)), "active": mode == SidebarMode::Recipes }));
         // The foot's panels, with their dots: `dot` the accent, `quietDot` the grey.
         if self.connectors_on() {
             let status = self.connectors_panel.status.as_ref();

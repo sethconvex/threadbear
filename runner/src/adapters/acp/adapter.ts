@@ -25,12 +25,13 @@ import { toolGuidance, type ToolDefinition } from '../codex/tools.ts';
 import { fileContext, truncateResultText, type NormalizerContext } from '../context.ts';
 import { formContent, formQuestions, type FormSchema } from '../elicitation.ts';
 import { acpCoordinatorTool, archiveReadTool, HELPER_REPORT, isHelperQuestionTool, threadbearToolName } from '../../coordinator-policy.ts';
-import type { AdapterOutput, AgentAdapter, AgentSession, BackgroundTask, QuestionAnswer, SessionSink, StartSessionOptions, ToolApprovalAnswer, TurnResult, UserInput } from '../types.ts';
+import type { AdapterOutput, AgentAdapter, AgentSession, BackgroundTask, QuestionAnswer, SessionSink, StartSessionOptions, SubagentUpdate, ToolApprovalAnswer, TurnResult, UserInput } from '../types.ts';
 import { SessionNotFoundError, SessionUsageLimitError } from '../types.ts';
 import { antigravityMcpSchemaDir, type AcpAgent } from './agents.ts';
 import { AcpExitedError, AcpProcess, AcpRpcError, AUTH_REQUIRED, DEFAULT_ACP_TIMINGS, failureNote, genericRpcMessage, isFatalExecutionError, laterFailure, outOfUsage, textFromUpdate, type AcpTimings, type InitializeResult, type RequestId } from './connection.ts';
 import { AcpMcpServer } from './mcp-http.ts';
-import { AcpNormalizer, absolutePath, diffsAgreeWithInput, hasEditContent, hasOddPatchHeader, isPlainEdit, isPlainObject, requestPaths, writesFiles, type AcpBackgroundShell, type AcpOutput, type AcpToolCall } from './normalize.ts';
+import { AcpNormalizer, absolutePath, childSessionOf, diffsAgreeWithInput, hasEditContent, hasOddPatchHeader, isPlainEdit, isPlainObject, requestPaths, writesFiles, type AcpBackgroundShell, type AcpOutput, type AcpSubagent, type AcpToolCall, type OpencodeChildSession } from './normalize.ts';
+import { defaultOpencodeDb, isOpencodeSubagentIdle, probeOpencodeSubagents, subagentStatusFromOutcome, type IdleGate, type OpencodeSubagentProbe } from './opencode-subagents.ts';
 
 // Where an execute call can say it runs (OpenCode's bash tool: workdir).
 const FOLDER_KEYS = ['workdir', 'cwd', 'workingDirectory', 'directory', 'dir'];
@@ -142,8 +143,10 @@ export type AcpAdapterDeps = {
   // Extra MCP servers for every session, for an agent that takes them
   // (AcpAgent.takesMcpServers): Agent Archive, read at each session's start.
   mcpServers?: () => Record<string, { command: string; args: string[] }>;
-  // Test overrides for background shell liveness polling and unsolicited turn settle windows.
+  // Test overrides for background liveness polling and unsolicited turn settle windows.
   shellPidAlive?: (pid: number) => boolean;
+  probeSubagents?: (ids: string[]) => OpencodeSubagentProbe;
+  opencodeDbPath?: string;
   backgroundShellPollMs?: number;
   unsolicitedSettleMs?: { endTurn?: number; endTurnWaitText?: number; text?: number; idle?: number; toolStall?: number };
 };
@@ -563,8 +566,28 @@ type Turn = {
   sawText?: boolean;
   lastActivity?: 'text' | 'other';
 };
+// How long a newly spawned OpenCode sub-agent may be absent from `session_v2`
+// before we assume it never started or was removed (WAL visibility grace).
+const SUBAGENT_MISSING_GRACE_MS = 5_000;
+
+type TrackedSubagent = {
+  id: string;
+  itemId?: string;
+  parentId?: string;
+  description: string;
+  agentType?: string;
+  model?: string;
+  activity?: string;
+  toolUses: number;
+  seenTools: Set<string>;
+  startedAt: number;
+  idleGate?: IdleGate;
+};
+
 // cancelled: what a cancelled turn answers it with (a form's differs).
-type Pending = { abort: AbortController; options: PermissionOption[]; cancelled?: unknown };
+// childId: set for an OpenCode child-session request, which belongs to that
+// background sub-agent rather than the parent turn.
+type Pending = { abort: AbortController; options: PermissionOption[]; cancelled?: unknown; childId?: string };
 type PermissionOption = { optionId?: string; kind?: string };
 
 export class AcpSession implements AgentSession {
@@ -640,12 +663,18 @@ export class AcpSession implements AgentSession {
   private mcpOwnsEndTurn = false;
   private openMcpCalls = new Map<string, Turn>();
   private suppressedToolIds = new Set<string>();
-  // Live background shells reported by OpenCode (shellID -> pid + label),
-  // polled until they exit so the thread stays Running and the CLI is kept live.
+  // Live background shells and sub-agents reported by OpenCode, polled until
+  // they exit so the thread stays Running, survives handovers and lists
+  // sub-agents in Highlights.
   private backgroundShells = new Map<string, { id: string; pid: number; description: string }>();
-  private announcedDeadShells = new Set<string>();
+  private backgroundSubagents = new Map<string, TrackedSubagent>();
+  private knownSubagents = new Set<string>();
+  private lastIdleBySubagent = new Map<string, number>();
+  private announcedDeadTasks = new Set<string>();
+  private subagentDbVerified = false;
   private shellPollTimer?: NodeJS.Timeout;
   private isShellPidAlive: (pid: number) => boolean;
+  private probeSubagentsFn: (ids: string[]) => OpencodeSubagentProbe;
   private exitPromise: Promise<void>;
   private resolveExit!: () => void;
 
@@ -655,13 +684,15 @@ export class AcpSession implements AgentSession {
     this.deps = deps;
     this.now = deps.now ?? Date.now;
     this.isShellPidAlive = deps.shellPidAlive ?? ownPidAlive;
+    const dbPath = deps.opencodeDbPath ?? defaultOpencodeDb(deps.env ?? process.env);
+    this.probeSubagentsFn = deps.probeSubagents ?? ((ids) => probeOpencodeSubagents(ids, dbPath));
     this.mode = opts.permissionMode;
     this.model = opts.model;
     this.effort = opts.effort;
     this.rules = new Set(opts.allowRules ?? []);
     this.exitPromise = new Promise((r) => (this.resolveExit = r));
     this.ctx = fileContext(opts.cwd, opts.mediaDir, opts.blobsDir);
-    this.normalizer = new AcpNormalizer(this.ctx, { movesAskedCalls: this.deps.agent.movesAskedCalls === true });
+    this.normalizer = new AcpNormalizer(this.ctx, { movesAskedCalls: this.deps.agent.movesAskedCalls === true, now: this.now });
     this.trusted = deps.agent.trusts?.(opts.cwd) ?? false;
     this.binary = binary;
     this.startRefusal = deps.agent.refuses?.({ cwd: opts.cwd, mode: 'ask', trusted: this.trusted, binary });
@@ -812,6 +843,7 @@ export class AcpSession implements AgentSession {
       return await this.proc.request<SessionResult>('session/load', params);
     } finally {
       this.replaying = false;
+      if (this.deps.agent.provider === 'opencode' && this.knownSubagents.size) this.seedReplayedSubagentIdles();
     }
   }
 
@@ -915,10 +947,22 @@ export class AcpSession implements AgentSession {
   private notification(method: string, params: unknown): void {
     if (this.guard && !this.replaying && this.checkGuard(method, params)) return;
     if (!this.replaying) this.noteFailure(method, params);
-    if (this.replaying || method !== 'session/update' || !isPlainObject(params)) return;
+    if (method !== 'session/update' || !isPlainObject(params)) return;
     if (this.sessionId && params.sessionId !== undefined && params.sessionId !== this.sessionId) return;
+    if (this.replaying) {
+      if (this.deps.agent.provider === 'opencode') this.noteReplayedSubagentId(params.update);
+      return;
+    }
     this.noteFrame(params.update);
     const update = this.mapInput(params.update);
+    const child = this.deps.agent.provider === 'opencode' ? this.childSession(params.update) : undefined;
+    if (child) {
+      if (isPlainObject(update) && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')) {
+        this.normalizer.noteChildCall(update as AcpToolCall);
+      }
+      this.noteChildUpdate(child, update);
+      return;
+    }
     if (isPlainObject(update)) {
       if (update.sessionUpdate === 'current_mode_update' && typeof update.currentModeId === 'string') this.currentMode = update.currentModeId;
       if (update.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) this.noteOptions({ configOptions: update.configOptions as ConfigOption[] });
@@ -1025,7 +1069,7 @@ export class AcpSession implements AgentSession {
     const quota = turn?.quota;
     if (!turn || !quota || this.state !== 'turn') return;
     if (turn.interrupted) return this.kill();
-    const kind = this.pending.size ? undefined : this.normalizer.hasRunningTools() ? 'tools' : 'idle';
+    const kind = this.hasMainPending() ? undefined : this.normalizer.hasRunningTools() ? 'tools' : 'idle';
     if (kind === quota.deadline?.kind) return;
     clearTimeout(quota.deadline?.timer);
     quota.deadline = undefined;
@@ -1252,7 +1296,7 @@ export class AcpSession implements AgentSession {
           continue;
         }
       }
-      if (o.kind === 'event' && o.event.type === 'tool.result' && (o.toolRefusal || o.backgroundShell)) {
+      if (o.kind === 'event' && o.event.type === 'tool.result' && (o.toolRefusal || o.backgroundShell || o.subagent)) {
         const { itemId, images } = o.event;
         if (o.toolRefusal) {
           this.sink.output({ kind: 'event', event: { type: 'tool.result', itemId, ok: false, text: o.toolRefusal, truncated: false, images } });
@@ -1261,6 +1305,7 @@ export class AcpSession implements AgentSession {
         }
       } else this.sink.output(o);
       if (o.backgroundShell) this.noteBackgroundShell(o.backgroundShell);
+      if (o.subagent) this.noteSubagent(o.subagent);
     }
   }
 
@@ -1317,13 +1362,15 @@ export class AcpSession implements AgentSession {
 
   private request(id: RequestId, method: string, params: unknown): void {
     if (method === 'session/request_permission' && !this.replaying) {
-      if (!this.turn && this.state === 'ready' && this.deps.agent.wakesAfterTasks) this.openUnsolicitedTurn();
       const p = (isPlainObject(params) ? params : {}) as { toolCall?: AcpToolCall; options?: PermissionOption[]; _meta?: unknown };
+      const child = this.deps.agent.provider === 'opencode' ? (this.childSession(p.toolCall) ?? this.childSession(p)) : undefined;
+      if (!child && !this.turn && this.state === 'ready' && this.deps.agent.wakesAfterTasks) this.openUnsolicitedTurn();
       // Its own frame counts in the call's history too, as sent.
       this.noteFrame(p.toolCall);
       const call = isPlainObject(p.toolCall) ? withoutHookNote(this.mapInput(p.toolCall) as AcpToolCall, p._meta) : p.toolCall;
+      if (child) this.noteChildUpdate(child, call, { active: true });
       // Never left unanswered: the turn would hang with session/prompt open.
-      this.permission(id, { ...p, toolCall: call }).catch((e: unknown) => {
+      this.permission(id, { ...p, toolCall: call }, child).catch((e: unknown) => {
         this.deps.log.error('acp permission handler threw', { threadId: this.opts.threadId, error: String(e) });
         this.pending.delete(id);
         this.proc.respond(id, { outcome: { outcome: 'cancelled' } });
@@ -1333,8 +1380,11 @@ export class AcpSession implements AgentSession {
       return;
     }
     if (method === 'elicitation/create' && !this.replaying) {
-      if (!this.turn && this.state === 'ready' && this.deps.agent.wakesAfterTasks) this.openUnsolicitedTurn();
-      this.form(id, isPlainObject(params) ? params : {}).catch((e: unknown) => {
+      const p = isPlainObject(params) ? params : {};
+      const child = this.deps.agent.provider === 'opencode' ? this.childSession(p) : undefined;
+      if (!child && !this.turn && this.state === 'ready' && this.deps.agent.wakesAfterTasks) this.openUnsolicitedTurn();
+      if (child) this.noteChildUpdate(child, p, { active: true });
+      this.form(id, p, child).catch((e: unknown) => {
         this.deps.log.error('acp form handler threw', { threadId: this.opts.threadId, error: String(e) });
         this.pending.delete(id);
         this.proc.respond(id, { action: 'cancel' });
@@ -1387,15 +1437,16 @@ export class AcpSession implements AgentSession {
     return name === tool || name === `${server}_${tool}` || name === `${server.replaceAll('-', '_')}_${tool}`;
   }
 
-  private async permission(id: RequestId, p: { toolCall?: AcpToolCall; options?: PermissionOption[] }): Promise<void> {
+  private async permission(id: RequestId, p: { toolCall?: AcpToolCall; options?: PermissionOption[] }, child?: OpencodeChildSession): Promise<void> {
     const options = Array.isArray(p.options) ? p.options : [];
     const frames = typeof p.toolCall?.toolCallId === 'string' && p.toolCall.toolCallId !== '' ? this.callFrames.get(p.toolCall.toolCallId) : undefined;
     const mcpCall = Boolean(frames?.mcp) || (p.toolCall !== undefined && isMcpFrame(p.toolCall));
     const coord = this.opts.coordinator;
     const mcpName = coord ? frames?.confirmedMcp?.values().next().value : p.toolCall ? this.deps.agent.mcpToolName?.(p.toolCall) : undefined;
     const ownMcp = Boolean(mcpName && this.ownTools.has(mcpName) && this.sameMcpTool(mcpName, frames));
-    const seen = this.normalizer.noteCall(p.toolCall ?? {});
-    this.emit(this.normalizer.flush());
+    const seen = child ? this.normalizer.noteChildCall(p.toolCall ?? {}) : this.normalizer.noteCall(p.toolCall ?? {});
+    const callId = child ? undefined : seen.id;
+    if (!child) this.emit(this.normalizer.flush());
     if (coord) {
       const unverifiable = 'The runner could not verify this coordinator operation.';
       const next = coord.role === 'helper' ? HELPER_REPORT : 'Delegate implementation to a helper with the coordinator tool (startHelper).';
@@ -1411,7 +1462,7 @@ export class AcpSession implements AgentSession {
       if (!frames || !namesAgree || frames.kinds.has('') || frames.kinds.size > 1 || frames.ids.size > 1 || (frames.confirmedMcp?.size ?? 0) > 1 ||
           (mcpName !== undefined && mcpId !== mcpName) || ((mcpCall || mcpName !== undefined) && frames.markedNative) ||
           (coord.role === 'coordinator' && frames.diffs.length > 0)) {
-        return this.answer(id, options, false, seen.id, `Threadbear blocked this tool call. ${inconsistent}`);
+        return this.answer(id, options, false, callId, `Threadbear blocked this tool call. ${inconsistent}`);
       }
       const kind = frames.kinds.values().next().value;
       // An unconfirmed external identity can't grant a scope exception,
@@ -1446,13 +1497,13 @@ export class AcpSession implements AgentSession {
       if (refused) {
         // ACP has no reason field for a rejected permission. Keep the
         // reason on our row even if the agent calls it a user decision.
-        return this.answer(id, options, false, seen.id, `Threadbear blocked this tool call. ${refused}`);
+        return this.answer(id, options, false, callId, `Threadbear blocked this tool call. ${refused}`);
       }
     }
     // Read at the moment it's asked, not when the turn began.
-    if (this.mode === 'full') return this.answer(id, options, true, seen.id);
+    if (this.mode === 'full') return this.answer(id, options, true, callId);
     // Agent Archive only reads, so its tools go ahead in any mode.
-    if (this.archiveRead(mcpName, frames)) return this.answer(id, options, true, seen.id);
+    if (this.archiveRead(mcpName, frames)) return this.answer(id, options, true, callId);
     // One of this session's own threadbear tools: its MCP server asks where
     // the tool needs it (tool-gate.ts), so a card here would be a second one.
     // Grok names the tool exactly, and a name it can't find doesn't run.
@@ -1461,12 +1512,12 @@ export class AcpSession implements AgentSession {
     // (Codex's eighth review, 20 Nov 2026).
     // A call with no id has no history to check, so it never goes ahead this
     // way (Codex's tenth review, 20 Nov 2026).
-    if (ownMcp) return this.answer(id, options, true, seen.id);
+    if (ownMcp) return this.answer(id, options, true, callId);
 
     const { kind } = seen;
     // A read of the thread's own files, for an agent whose own rules can't
     // say so (Antigravity asks before every tool).
-    if (kind === 'read' && p.toolCall && !mcpName && !mcpCall && this.readGoesAhead(p.toolCall, seen.paths)) return this.answer(id, options, true, seen.id);
+    if (kind === 'read' && p.toolCall && !mcpName && !mcpCall && this.readGoesAhead(p.toolCall, seen.paths)) return this.answer(id, options, true, callId);
     // Another MCP server's tool, whatever kind it says it is: never a local
     // command or edit, so no saved rule covers it and its card shows every
     // argument as an MCP tool's does. Grok's UseTool wrapper (even with an
@@ -1497,7 +1548,7 @@ export class AcpSession implements AgentSession {
     // card (cardInput): such a call is refused, never shown short.
     if (Object.hasOwn(input, '__proto__')) {
       this.sink.output({ kind: 'event', event: { type: 'system.note', text: "A tool call had an argument named __proto__, which a card can't show, so it was refused." } });
-      return this.answer(id, options, false, seen.id);
+      return this.answer(id, options, false, callId);
     }
     const command = !external && kind === 'execute' && typeof input.command === 'string' ? input.command : '';
     const argv = command ? shellWords(command) : null;
@@ -1604,7 +1655,7 @@ export class AcpSession implements AgentSession {
       // has no gate of its own for that; Codex's review, 29 Nov 2026).
       outside = reachesOut || !paths.every((f) => this.inFolder(f));
       const diffsHavePaths = allDiffs.every((d) => typeof d.path === 'string' && d.path.length > 0);
-      if (!code && !outside && diffsHavePaths && otherContent.length === 0 && this.rules.has(EDIT_RULE)) return this.answer(id, options, true, seen.id);
+      if (!code && !outside && diffsHavePaths && otherContent.length === 0 && this.rules.has(EDIT_RULE)) return this.answer(id, options, true, callId);
     } else if (checkPaths.length && kind !== 'read' && kind !== 'search' && kind !== 'fetch' && kind !== 'think') {
       // A kind that doesn't say what it does, naming a file that runs.
       codeBefore = this.runsAsCode(checkPaths);
@@ -1613,7 +1664,7 @@ export class AcpSession implements AgentSession {
       codeBefore = this.runsAsCode(codePaths);
     }
     // A saved rule doesn't stand in for a file that runs as code.
-    if (!code && rule && this.rules.has(rule)) return this.answer(id, options, true, seen.id);
+    if (!code && rule && this.rules.has(rule)) return this.answer(id, options, true, callId);
 
     const title = command
       ? firstLineSafely(command, 200, '…')
@@ -1666,6 +1717,7 @@ export class AcpSession implements AgentSession {
     // preview is shown on the row (or for move/delete); otherwise keep fullData
     // so the human card never hides the proposed write (Codex, 29 Nov 2026).
     const plainEdit =
+      !child &&
       edits &&
       !outside &&
       !relative &&
@@ -1749,11 +1801,12 @@ export class AcpSession implements AgentSession {
     const card = cardInput(shown, plainEdit ? ['paths'] : 'all');
     if (card.tooLong) {
       this.sink.output({ kind: 'event', event: { type: 'system.note', text: tooLongForCard(card.tooLong) } });
-      return this.answer(id, options, false, seen.id);
+      return this.answer(id, options, false, callId);
     }
     const editRule = edits && !code && !outside && allDiffs.every((d) => typeof d.path === 'string' && d.path.length > 0) && otherContent.length === 0 && paths.length > 0;
-    // The card names the call's row, so the row comes first.
-    this.emit(this.normalizer.showCall(seen.id));
+    // The card names the call's row, so the row comes first (not for a
+    // sub-agent's tool, which has no row in the parent transcript).
+    if (!child) this.emit(this.normalizer.showCall(seen.id));
     // What the call said and where its files are, to check again once it's
     // answered: an allow is for this, not for what it says or where its files
     // land by then (Codex's reviews, 27 Nov 2026: a frame during the card
@@ -1764,20 +1817,21 @@ export class AcpSession implements AgentSession {
     const placePaths = readSearchAbs.length ? [...new Set([...paths, ...readSearchAbs])] : paths;
     const placesNow = () => JSON.stringify([placePaths.map((f) => [this.diskPlace(f) ?? null, fileId(f)]), paths.every((f) => this.inFolder(f))]);
     const placed = placePaths.length ? placesNow() : '';
-    const pending: Pending = { abort: new AbortController(), options };
+    const pending: Pending = { abort: new AbortController(), options, ...(child ? { childId: child.id } : {}) };
     this.pending.set(id, pending);
     this.syncQuotaDeadline();
     this.syncUnsolicitedSettle();
+    const cardTitle = child?.title && !title.startsWith(`${child.title}: `) ? firstLineSafely(`${child.title}: ${title}`, 200, '…') : title;
     let a: ToolApprovalAnswer;
     try {
       a = await this.sink.requestApproval({
         // The row the call shows on, which may be an earlier request's
-        // (normalize.ts, askedFor).
-        toolUseId: typeof p.toolCall?.toolCallId === 'string' && p.toolCall.toolCallId !== '' ? seen.row : undefined,
+        // (normalize.ts, askedFor). Left out for a sub-agent's tool.
+        toolUseId: !child && typeof p.toolCall?.toolCallId === 'string' && p.toolCall.toolCallId !== '' ? seen.row : undefined,
         // As an MCP tool's, for anything else: a card whose arguments say
         // what it does can only be allowed where all of them are shown.
         name: shellCard ? 'shell' : edits ? 'apply_patch' : `mcp__acp__${external ? 'mcp' : (kind ?? 'tool')}`,
-        title: `${title}${code ? ` (${codeWriteNote(code)})` : ''}${outside || reachesOut ? " (outside this thread's folder)" : ''}`,
+        title: `${cardTitle}${code ? ` (${codeWriteNote(code)})` : ''}${outside || reachesOut ? " (outside this thread's folder)" : ''}`,
         input: card.input,
         wholeInput: shellCard ? shown : fullData!,
         ...(opaque ? { noReview: true as const } : {}),
@@ -1804,24 +1858,24 @@ export class AcpSession implements AgentSession {
     const codeRaised = () => codePaths.length > 0 && codeRank(this.runsAsCode(codePaths)) > codeRank(codeBefore);
     if (allow && !fullAllow && ((frames && frameState(frames) !== asked) || (placePaths.length && placesNow() !== placed) || codeRaised())) {
       this.sink.output({ kind: 'event', event: { type: 'system.note', text: `"${firstLineSafely(title, 80, '…')}" changed while it waited for an answer (what it says, or where its files are), so it wasn't run. The agent can ask again.` } });
-      return this.answer(id, options, false, seen.id);
+      return this.answer(id, options, false, callId);
     }
     // A link pointed somewhere else while the card waited: what was allowed
     // isn't where it would run now (Codex's second look, 10 Nov).
     if (allow && !fullAllow && !external && kind === 'execute' && (named.length ? JSON.stringify(resolve()) !== JSON.stringify(places) : realFolder(this.opts.cwd) !== baseReal)) {
       this.sink.output({ kind: 'event', event: { type: 'system.note', text: `The folder for "${firstLineSafely(command, 80, '…')}" changed while it waited for an answer, so it wasn't run. The agent can ask again.` } });
-      return this.answer(id, options, false, seen.id);
+      return this.answer(id, options, false, callId);
     }
     if (a.decision === 'allowAlways' && !code) {
       if (editRule) this.addRules([EDIT_RULE]);
       else if (rule) this.addRules([rule]);
     }
-    this.answer(id, options, allow, seen.id);
+    this.answer(id, options, allow, callId);
   }
 
   // A form the agent wants filled in (OpenCode 2's question tool), as
   // question cards. Only form mode is offered; a URL to open is declined.
-  private async form(id: RequestId, p: Record<string, unknown>): Promise<void> {
+  private async form(id: RequestId, p: Record<string, unknown>, child?: OpencodeChildSession): Promise<void> {
     const name = providerName(this.deps.agent.provider);
     const message = typeof p.message === 'string' ? p.message : '';
     if (p.mode !== 'form') {
@@ -1835,13 +1889,13 @@ export class AcpSession implements AgentSession {
       return void this.proc.respond(id, { action: 'decline' });
     }
     const questions: Question[] = built ? built.questions : [{ question: message || `${name} has a question`, header: name.slice(0, 30), multiSelect: false, options: [{ label: 'Accept' }, { label: 'Decline' }] }];
-    const pending: Pending = { abort: new AbortController(), options: [], cancelled: { action: 'cancel' } };
+    const pending: Pending = { abort: new AbortController(), options: [], cancelled: { action: 'cancel' }, ...(child ? { childId: child.id } : {}) };
     this.pending.set(id, pending);
     this.syncQuotaDeadline();
     this.syncUnsolicitedSettle();
     let a: QuestionAnswer;
     try {
-      a = await this.sink.requestQuestion({ toolUseId: typeof p.toolCallId === 'string' ? p.toolCallId : undefined, questions, signal: pending.abort.signal });
+      a = await this.sink.requestQuestion({ toolUseId: !child && typeof p.toolCallId === 'string' ? p.toolCallId : undefined, questions, signal: pending.abort.signal });
     } catch (e) {
       this.deps.log.warn('question request failed', { threadId: this.opts.threadId, error: String(e) });
       a = { answers: null };
@@ -1861,14 +1915,33 @@ export class AcpSession implements AgentSession {
     return kinds.includes(true) || (kinds.includes('unsure') ? 'unsure' : false);
   }
 
+  private hasMainPending(): boolean {
+    for (const p of this.pending.values()) if (!p.childId) return true;
+    return false;
+  }
+
   // Every open request answered as cancelled, which ACP requires of a
-  // client cancelling a turn. Cards close with it.
-  private cancelPending(respond: boolean): void {
-    for (const [id, p] of this.pending) {
+  // client cancelling a turn. Cards close with it. With mainOnly, a
+  // background sub-agent's pending approval card stays open when the parent
+  // turn is superseded.
+  private cancelPending(respond: boolean, opts: { mainOnly?: boolean } = {}): void {
+    for (const [id, p] of [...this.pending]) {
+      if (opts.mainOnly && p.childId) continue;
+      this.pending.delete(id);
       p.abort.abort();
       if (respond) this.proc.respond(id, p.cancelled ?? { outcome: { outcome: 'cancelled' } });
     }
-    this.pending.clear();
+  }
+
+  // Cancels any approval or question card belonging to a specific child
+  // sub-agent that has finished, failed, or disappeared.
+  private cancelChildPending(childId: string, respond: boolean): void {
+    for (const [id, p] of [...this.pending]) {
+      if (p.childId !== childId) continue;
+      this.pending.delete(id);
+      p.abort.abort();
+      if (respond) this.proc.respond(id, p.cancelled ?? { outcome: { outcome: 'cancelled' } });
+    }
   }
 
   // ---- Turns
@@ -1883,7 +1956,7 @@ export class AcpSession implements AgentSession {
     // OpenCode's session/prompt cancels any running background turn fiber, so
     // close an unsolicited turn immediately and dispatch the user's message.
     if (this.turn?.unsolicited) {
-      this.cancelPending(true);
+      this.cancelPending(true, { mainOnly: true });
       this.finishUnsolicitedTurn(this.turn, 'completed');
       return;
     }
@@ -1986,7 +2059,7 @@ export class AcpSession implements AgentSession {
       this.held = [];
       this.unreadRefusals.clear();
     }
-    this.reconcileBackgroundShells();
+    this.reconcileBackgroundWork();
     this.sendResult(turn, result);
     // After the result, not before it: the runner records a reading under
     // the login this CLI runs on (sessionAccountId), wherever the result
@@ -2000,13 +2073,143 @@ export class AcpSession implements AgentSession {
     this.sink.output({ kind: 'result', result: { ...result, ...(turn.id ? { answers: turn.id } : {}), answered, unreceived: [...(!turn.dispatched && turn.id ? [turn.id] : []), ...turn.dropped], queuedTurns: this.held.length, ...(this.normalizer.costUsd !== undefined ? { totalCostUsd: this.normalizer.costUsd } : {}) } });
   }
 
-  // ---- Background shells & agent-initiated background turns (OpenCode 2)
+  // ---- Background shells, sub-agents & agent-initiated background turns (OpenCode 2)
+
+  // Seeds knownSubagents during session/load replay without emitting events or
+  // starting polls, so prefix-only updates after resume are still recognized.
+  private noteReplayedSubagentId(u: unknown): void {
+    const meta = childSessionOf(u);
+    if (meta && meta.id !== this.sessionId) this.knownSubagents.add(meta.id);
+    if (!isPlainObject(u)) return;
+    const raw = isPlainObject(u.rawOutput) ? u.rawOutput : undefined;
+    const m = raw && isPlainObject(raw.metadata) ? raw.metadata : raw;
+    if (m && typeof m.shellID !== 'string' && typeof m.sessionID === 'string' && m.sessionID.trim() && m.sessionID.trim() !== this.sessionId) {
+      this.knownSubagents.add(m.sessionID.trim());
+    }
+  }
+
+  // Records the idle timestamp of already-finished replayed sub-agents once
+  // session/load completes, so stale frames aren't resurrected and resumed
+  // nested sub-agents inherit the exact prior idle gate.
+  private seedReplayedSubagentIdles(): void {
+    const ids = [...this.knownSubagents];
+    if (!ids.length) return;
+    const probe = this.probeSubagentsFn(ids);
+    if (!probe.available) return;
+    this.subagentDbVerified = true;
+    for (const id of ids) {
+      const snap = probe.sessions.get(id);
+      if (snap && isOpencodeSubagentIdle(snap) && snap.timeIdle !== undefined) {
+        this.lastIdleBySubagent.set(id, snap.timeIdle);
+      }
+    }
+  }
+
+  private childSession(u: unknown): OpencodeChildSession | undefined {
+    const meta = childSessionOf(u);
+    if (meta) return meta.id === this.sessionId ? undefined : meta;
+    if (!isPlainObject(u) || typeof u.toolCallId !== 'string') return undefined;
+    const sep = u.toolCallId.indexOf(':');
+    if (sep <= 0) return undefined;
+    const prefix = u.toolCallId.slice(0, sep);
+    if (prefix === this.sessionId) return undefined;
+    if (!this.knownSubagents.has(prefix) && !this.backgroundSubagents.has(prefix)) return undefined;
+    const tracked = this.backgroundSubagents.get(prefix);
+    return { id: prefix, ...(tracked?.description ? { title: tracked.description } : {}) };
+  }
+
+  private childToolActivity(child: OpencodeChildSession, update: unknown): { toolCallId?: string; activity?: string } {
+    if (!isPlainObject(update)) return {};
+    const toolCallId = typeof update.toolCallId === 'string' && update.toolCallId ? update.toolCallId : undefined;
+    const raw = isPlainObject(update.rawInput) ? update.rawInput : undefined;
+    let activity: string | undefined;
+    if (raw && typeof raw.command === 'string' && raw.command.trim()) {
+      activity = firstLineSafely(raw.command.trim(), 200, '…');
+    } else if (typeof update.title === 'string' && update.title.trim()) {
+      let t = update.title.trim();
+      if (child.title && t.startsWith(`${child.title}: `)) t = t.slice(child.title.length + 2).trim();
+      if (t) activity = firstLineSafely(t, 200, '…');
+    } else if (typeof update.name === 'string' && update.name.trim()) {
+      activity = firstLineSafely(update.name.trim(), 200, '…');
+    }
+    return { toolCallId, activity };
+  }
+
+  private noteChildUpdate(child: OpencodeChildSession, update: unknown, opts: { active?: boolean } = {}): void {
+    if (!this.deps.agent.wakesAfterTasks || this.state === 'closing' || this.state === 'closed') return;
+    let entry = this.backgroundSubagents.get(child.id);
+    const activeFrame =
+      opts.active === true ||
+      (isPlainObject(update) && (update.status === 'pending' || update.status === 'in_progress' || update.sessionUpdate === 'tool_call'));
+    if (!entry && (!this.knownSubagents.has(child.id) || activeFrame)) {
+      const wasKnown = this.knownSubagents.has(child.id);
+      const prevIdle = this.lastIdleBySubagent.get(child.id);
+      const idleGate: IdleGate | undefined = prevIdle !== undefined ? { afterIdle: prevIdle } : undefined;
+      // Avoid resurrecting a previously finished child from a late/stale frame
+      // if the DB still shows it idle at the same previous timestamp.
+      if (wasKnown && prevIdle !== undefined) {
+        const probe = this.probeSubagentsFn([child.id]);
+        if (probe.available) {
+          this.subagentDbVerified = true;
+          const snap = probe.sessions.get(child.id);
+          if (snap && snap.timeIdle === prevIdle && (snap.timeBusy === undefined || snap.timeBusy <= prevIdle)) return;
+        }
+      }
+      // Nested sub-agent (depth > 1), resumed nested sub-agent, or one already
+      // running before this session attached: register it so it appears in
+      // Running and Highlights.
+      const parentId = child.parentId && child.parentId !== this.sessionId ? child.parentId : undefined;
+      const description = child.title || 'sub-agent';
+      entry = {
+        id: child.id,
+        ...(parentId ? { parentId } : {}),
+        description,
+        toolUses: 0,
+        seenTools: new Set(),
+        startedAt: this.now(),
+        ...(idleGate ? { idleGate } : {}),
+      };
+      this.knownSubagents.add(child.id);
+      this.backgroundSubagents.set(child.id, entry);
+      this.sink.output({
+        kind: 'subagent',
+        update: {
+          id: entry.id,
+          ...(!wasKnown ? { started: true } : {}),
+          ...(parentId ? { parentId } : {}),
+          description,
+          status: 'running',
+          background: true,
+        },
+      });
+      this.emitBackgroundTasks();
+      this.ensureBackgroundPoll();
+    }
+    if (!entry) return;
+    const { toolCallId, activity } = this.childToolActivity(child, update);
+    const patch: SubagentUpdate = { id: entry.id };
+    let changed = false;
+    if (toolCallId && !entry.seenTools.has(toolCallId)) {
+      entry.seenTools.add(toolCallId);
+      if (entry.seenTools.size > entry.toolUses) {
+        entry.toolUses = entry.seenTools.size;
+        patch.toolUses = entry.toolUses;
+        changed = true;
+      }
+    }
+    if (activity && activity !== entry.activity) {
+      entry.activity = activity;
+      patch.activity = activity;
+      changed = true;
+    }
+    if (changed) this.sink.output({ kind: 'subagent', update: patch });
+  }
 
   private noteBackgroundShell(shell: AcpBackgroundShell): void {
     if (!this.deps.agent.wakesAfterTasks || this.state === 'closing' || this.state === 'closed') return;
     if (shell.status === 'ended') {
       if (this.backgroundShells.delete(shell.id)) {
-        if (!this.backgroundShells.size) this.stopShellPoll();
+        this.stopPollIfIdle();
         this.emitBackgroundTasks();
       }
       return;
@@ -2017,15 +2220,16 @@ export class AcpSession implements AgentSession {
     if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return;
     if (!this.isShellPidAlive(pid)) {
       if (this.backgroundShells.delete(shell.id)) {
-        if (!this.backgroundShells.size) this.stopShellPoll();
+        this.stopPollIfIdle();
         this.emitBackgroundTasks();
         return;
       }
       // The shell exited before its tool_call_update reached Threadbear.
       // OpenCode still wakes to deliver <background-result>, so report the
       // finished task transition once so the runner arms wake grace and wokeBy.
-      if (!this.announcedDeadShells.has(shell.id)) {
-        this.announcedDeadShells.add(shell.id);
+      const deadKey = `shell:${shell.id}`;
+      if (!this.announcedDeadTasks.has(deadKey)) {
+        this.announcedDeadTasks.add(deadKey);
         const task: BackgroundTask = { id: shell.id, type: 'opencode_shell', kind: 'shell', description: shell.description || 'shell' };
         this.sink.output({ kind: 'tasks', tasks: [...this.currentBackgroundTasks(), task] });
         this.emitBackgroundTasks();
@@ -2036,14 +2240,172 @@ export class AcpSession implements AgentSession {
     const next = { id: shell.id, pid, description: shell.description || 'shell' };
     this.backgroundShells.set(shell.id, next);
     if (!prev || prev.pid !== next.pid || prev.description !== next.description) this.emitBackgroundTasks();
-    this.ensureShellPoll();
+    this.ensureBackgroundPoll();
   }
 
-  private ensureShellPoll(): void {
-    if (this.shellPollTimer || !this.backgroundShells.size || this.state === 'closing' || this.state === 'closed') return;
+  private noteSubagent(sub: AcpSubagent): void {
+    if (!this.deps.agent.wakesAfterTasks || this.state === 'closing' || this.state === 'closed') return;
+    const wasKnown = this.knownSubagents.has(sub.id);
+    this.knownSubagents.add(sub.id);
+    const prev = this.backgroundSubagents.get(sub.id);
+    const description = sub.description || prev?.description || 'sub-agent';
+    const agentType = sub.agentType ?? prev?.agentType;
+    const model = sub.model ?? prev?.model;
+
+    if (sub.status !== 'running') {
+      const removed = this.backgroundSubagents.delete(sub.id);
+      this.cancelChildPending(sub.id, true);
+      const probe = this.probeSubagentsFn([sub.id]);
+      if (probe.available) {
+        this.subagentDbVerified = true;
+        const snap = probe.sessions.get(sub.id);
+        if (snap?.timeIdle !== undefined) this.lastIdleBySubagent.set(sub.id, snap.timeIdle);
+      }
+      this.sink.output({
+        kind: 'subagent',
+        update: {
+          id: sub.id,
+          ...(!wasKnown ? { started: true } : {}),
+          itemId: sub.itemId,
+          description,
+          ...(agentType ? { agentType } : {}),
+          ...(model ? { model } : {}),
+          status: sub.status,
+          background: true,
+        },
+      });
+      if (removed) {
+        this.stopPollIfIdle();
+        this.emitBackgroundTasks();
+      }
+      return;
+    }
+
+    const prevIdle = this.lastIdleBySubagent.get(sub.id);
+    // If a resumed round already finished via an early child update + poll
+    // before the parent's subagent tool result arrived, prevIdle is already
+    // >= sub.startedAt (this round's own completion), so do not gate on it or
+    // re-open the sub-agent as running (Round-2 Finding 1).
+    const resumedAlreadyDone = Boolean(sub.resumed && prevIdle !== undefined && sub.startedAt !== undefined && prevIdle >= sub.startedAt);
+    // Only follow-ups (sub.resumed) gate on an earlier round's time_idle; fresh
+    // spawns must never inherit a time_idle observed if an early child update +
+    // poll finished before the parent's subagent tool result arrived.
+    const idleGate: IdleGate | undefined =
+      sub.resumed && !resumedAlreadyDone
+        ? (prevIdle !== undefined ? { afterIdle: prevIdle } : sub.startedAt !== undefined ? { atOrAfterIdle: sub.startedAt } : undefined)
+        : undefined;
+    const probe = this.probeSubagentsFn([sub.id]);
+    if (probe.available) this.subagentDbVerified = true;
+    const snap = probe.available ? probe.sessions.get(sub.id) : undefined;
+    const snapModel = snap?.model ?? model;
+    const snapAgentType = snap?.agentType ?? agentType;
+    const snapToolUses = Math.max(prev?.toolUses ?? 0, snap?.toolUses ?? 0);
+
+    if (snap && isOpencodeSubagentIdle(snap, idleGate)) {
+      if (snap.timeIdle !== undefined) this.lastIdleBySubagent.set(sub.id, snap.timeIdle);
+      const finalStatus = subagentStatusFromOutcome(snap.idleOutcome);
+      const removed = this.backgroundSubagents.delete(sub.id);
+      this.cancelChildPending(sub.id, true);
+      // If this round already finished via an early child update + poll, enrich
+      // its metadata without resetting status back to running.
+      if (wasKnown && !removed && (!sub.resumed || resumedAlreadyDone)) {
+        this.sink.output({
+          kind: 'subagent',
+          update: {
+            id: sub.id,
+            itemId: sub.itemId,
+            description,
+            ...(snapAgentType ? { agentType: snapAgentType } : {}),
+            ...(snapModel ? { model: snapModel } : {}),
+            ...(snap.summary ? { summary: snap.summary } : {}),
+            ...(snapToolUses > 0 ? { toolUses: snapToolUses } : {}),
+          },
+        });
+        return;
+      }
+      this.sink.output({
+        kind: 'subagent',
+        update: {
+          id: sub.id,
+          ...(!wasKnown ? { started: true } : {}),
+          itemId: sub.itemId,
+          description,
+          ...(snapAgentType ? { agentType: snapAgentType } : {}),
+          ...(snapModel ? { model: snapModel } : {}),
+          status: 'running',
+          background: true,
+        },
+      });
+      this.sink.output({
+        kind: 'subagent',
+        update: {
+          id: sub.id,
+          status: finalStatus,
+          ...(snap.summary ? { summary: snap.summary } : {}),
+          ...(snapToolUses > 0 ? { toolUses: snapToolUses } : {}),
+        },
+      });
+      if (removed) {
+        this.stopPollIfIdle();
+        this.emitBackgroundTasks();
+        return;
+      }
+      // Sub-agent finished before its tool_call_update reached Threadbear.
+      // OpenCode still wakes with <background-result>, so report the finished
+      // task transition once so the runner arms wake grace and wokeBy.
+      const deadKey = `subagent:${sub.id}:${snap.timeIdle ?? 0}`;
+      if (!this.announcedDeadTasks.has(deadKey)) {
+        this.announcedDeadTasks.add(deadKey);
+        const task: BackgroundTask = { id: sub.id, type: 'opencode_subagent', kind: 'agent', description };
+        this.sink.output({ kind: 'tasks', tasks: [...this.currentBackgroundTasks(), task] });
+        this.emitBackgroundTasks();
+      }
+      return;
+    }
+
+    const entry: TrackedSubagent = {
+      id: sub.id,
+      itemId: sub.itemId,
+      ...(prev?.parentId ? { parentId: prev.parentId } : {}),
+      description,
+      ...(snapAgentType ? { agentType: snapAgentType } : {}),
+      ...(snapModel ? { model: snapModel } : {}),
+      ...(snap?.activity ?? prev?.activity ? { activity: snap?.activity ?? prev?.activity } : {}),
+      toolUses: snapToolUses,
+      seenTools: prev?.seenTools ?? new Set(),
+      startedAt: this.now(),
+      ...(idleGate ? { idleGate } : {}),
+    };
+    this.backgroundSubagents.set(sub.id, entry);
+    this.sink.output({
+      kind: 'subagent',
+      update: {
+        id: entry.id,
+        ...(!wasKnown ? { started: true } : {}),
+        itemId: entry.itemId,
+        ...(entry.parentId ? { parentId: entry.parentId } : {}),
+        description: entry.description,
+        ...(entry.agentType ? { agentType: entry.agentType } : {}),
+        ...(entry.model ? { model: entry.model } : {}),
+        status: 'running',
+        background: true,
+        ...(entry.activity ? { activity: entry.activity } : {}),
+        ...(entry.toolUses > 0 ? { toolUses: entry.toolUses } : {}),
+      },
+    });
+    if (!prev || prev.description !== entry.description) this.emitBackgroundTasks();
+    this.ensureBackgroundPoll();
+  }
+
+  private ensureBackgroundPoll(): void {
+    if (this.shellPollTimer || (!this.backgroundShells.size && !this.backgroundSubagents.size) || this.state === 'closing' || this.state === 'closed') return;
     const ms = Math.max(10, this.deps.backgroundShellPollMs ?? BACKGROUND_SHELL_POLL_MS);
-    this.shellPollTimer = setInterval(() => this.reconcileBackgroundShells(), ms);
+    this.shellPollTimer = setInterval(() => this.reconcileBackgroundWork(), ms);
     this.shellPollTimer.unref();
+  }
+
+  private stopPollIfIdle(): void {
+    if (!this.backgroundShells.size && !this.backgroundSubagents.size) this.stopShellPoll();
   }
 
   private stopShellPoll(): void {
@@ -2052,27 +2414,106 @@ export class AcpSession implements AgentSession {
     this.shellPollTimer = undefined;
   }
 
-  private reconcileBackgroundShells(): void {
-    if (this.state === 'closing' || this.state === 'closed' || !this.backgroundShells.size) return;
-    let changed = false;
+  private reconcileBackgroundWork(opts: { waking?: boolean } = {}): void {
+    if (this.state === 'closing' || this.state === 'closed') return;
+    let tasksChanged = false;
+    let shellsEnded = false;
     for (const [id, entry] of [...this.backgroundShells]) {
       if (!this.isShellPidAlive(entry.pid)) {
         this.backgroundShells.delete(id);
-        changed = true;
+        tasksChanged = true;
+        shellsEnded = true;
       }
     }
-    if (!changed) return;
-    if (!this.backgroundShells.size) this.stopShellPoll();
+    if (this.backgroundSubagents.size) {
+      const ids = [...this.backgroundSubagents.keys()];
+      const probe = this.probeSubagentsFn(ids);
+      if (probe.available) {
+        this.subagentDbVerified = true;
+        const now = this.now();
+        for (const id of ids) {
+          const entry = this.backgroundSubagents.get(id);
+          if (!entry) continue;
+          const snap = probe.sessions.get(id);
+          if (!snap) {
+            if (now - entry.startedAt >= SUBAGENT_MISSING_GRACE_MS) {
+              this.backgroundSubagents.delete(id);
+              this.cancelChildPending(id, true);
+              this.sink.output({ kind: 'subagent', update: { id, status: 'stopped' } });
+              tasksChanged = true;
+            }
+            continue;
+          }
+          // Once a resumed sub-agent starts round 2 (time_busy > time_idle),
+          // upgrade a wall-clock floor to the exact prior time_idle.
+          if (entry.idleGate?.atOrAfterIdle !== undefined && snap.timeIdle !== undefined && snap.timeBusy !== undefined && snap.timeBusy > snap.timeIdle) {
+            entry.idleGate = { afterIdle: snap.timeIdle };
+          }
+          const nextModel = snap.model ?? entry.model;
+          const nextToolUses = Math.max(entry.toolUses, snap.toolUses);
+          if (isOpencodeSubagentIdle(snap, entry.idleGate)) {
+            if (snap.timeIdle !== undefined) this.lastIdleBySubagent.set(id, snap.timeIdle);
+            this.backgroundSubagents.delete(id);
+            this.cancelChildPending(id, true);
+            this.sink.output({
+              kind: 'subagent',
+              update: {
+                id,
+                status: subagentStatusFromOutcome(snap.idleOutcome),
+                ...(nextModel && nextModel !== entry.model ? { model: nextModel } : {}),
+                ...(nextToolUses !== entry.toolUses ? { toolUses: nextToolUses } : {}),
+                ...(snap.summary ? { summary: snap.summary } : {}),
+              },
+            });
+            tasksChanged = true;
+            continue;
+          }
+          const patch: SubagentUpdate = { id };
+          let changed = false;
+          if (nextModel && nextModel !== entry.model) {
+            entry.model = nextModel;
+            patch.model = nextModel;
+            changed = true;
+          }
+          if (nextToolUses > entry.toolUses) {
+            entry.toolUses = nextToolUses;
+            patch.toolUses = nextToolUses;
+            changed = true;
+          }
+          if (snap.activity && snap.activity !== entry.activity) {
+            entry.activity = snap.activity;
+            patch.activity = snap.activity;
+            changed = true;
+          }
+          if (changed) this.sink.output({ kind: 'subagent', update: patch });
+        }
+      } else if (opts.waking && !probe.transient && !this.subagentDbVerified && !shellsEnded && !this.backgroundShells.size) {
+        // Fallback when opencode.db isn't available: complete the oldest
+        // unverified sub-agent on this wake (not all concurrent siblings) so
+        // the thread never sticks in Running without wiping out other running ones.
+        const oldest = ids[0];
+        if (oldest) {
+          this.backgroundSubagents.delete(oldest);
+          this.cancelChildPending(oldest, true);
+          this.sink.output({ kind: 'subagent', update: { id: oldest, status: 'completed' } });
+          tasksChanged = true;
+        }
+      }
+    }
+    if (!tasksChanged) return;
+    this.stopPollIfIdle();
     this.emitBackgroundTasks();
   }
 
   private currentBackgroundTasks(): BackgroundTask[] {
-    return [...this.backgroundShells.values()].map((s) => ({
-      id: s.id,
-      type: 'opencode_shell',
-      kind: 'shell',
-      description: s.description,
-    }));
+    const out: BackgroundTask[] = [];
+    for (const s of this.backgroundShells.values()) {
+      out.push({ id: s.id, type: 'opencode_shell', kind: 'shell', description: s.description });
+    }
+    for (const a of this.backgroundSubagents.values()) {
+      out.push({ id: a.id, type: 'opencode_subagent', kind: 'agent', description: a.description });
+    }
+    return out;
   }
 
   private emitBackgroundTasks(): void {
@@ -2081,9 +2522,9 @@ export class AcpSession implements AgentSession {
 
   private openUnsolicitedTurn(): void {
     if (this.state !== 'ready' || this.turn || !this.deps.agent.wakesAfterTasks) return;
-    // Prune any shell whose exit triggered this wake before cliTurn so the
-    // runner attaches wokeBy and does not carry a finished shell as live.
-    this.reconcileBackgroundShells();
+    // Prune any shell or sub-agent whose exit triggered this wake before cliTurn
+    // so the runner attaches wokeBy and does not carry finished work as live.
+    this.reconcileBackgroundWork({ waking: true });
     const turn: Turn = { startedAt: this.now(), interrupted: false, dropped: [], unsolicited: true, lastActivity: 'other' };
     this.turn = turn;
     this.chunkBuffer = '';
@@ -2098,7 +2539,7 @@ export class AcpSession implements AgentSession {
     clearTimeout(turn.settleTimer);
     turn.settleTimer = undefined;
     if (this.state !== 'turn') return;
-    if (this.pending.size > 0 || this.openMcpCalls.size > 0) return;
+    if (this.hasMainPending() || this.openMcpCalls.size > 0) return;
     const cfg = this.deps.unsolicitedSettleMs;
     const runningTools = this.normalizer.hasRunningTools();
     const ms = runningTools
@@ -2109,7 +2550,7 @@ export class AcpSession implements AgentSession {
       ? (cfg?.text ?? UNSOLICITED_TEXT_SETTLE_MS)
       : (cfg?.idle ?? UNSOLICITED_IDLE_SETTLE_MS);
     turn.settleTimer = setTimeout(() => {
-      if (this.turn === turn && this.state === 'turn' && !this.pending.size && !this.openMcpCalls.size && (runningTools || !this.normalizer.hasRunningTools())) {
+      if (this.turn === turn && this.state === 'turn' && !this.hasMainPending() && !this.openMcpCalls.size && (runningTools || !this.normalizer.hasRunningTools())) {
         this.finishUnsolicitedTurn(turn, 'completed');
       }
     }, ms);
@@ -2125,7 +2566,7 @@ export class AcpSession implements AgentSession {
     this.closeOpenMcpCalls('Stopped');
     this.emit(this.normalizer.closeOpen('Stopped'));
     this.suppressedToolIds.clear();
-    this.reconcileBackgroundShells();
+    this.reconcileBackgroundWork();
     this.turn = undefined;
     if (this.state === 'turn') this.state = 'ready';
     const result: TurnResult = { outcome, own: true, durationMs: Math.max(0, this.now() - turn.startedAt) };
@@ -2211,6 +2652,7 @@ export class AcpSession implements AgentSession {
     this.unreadRefusals.clear();
     const turn = this.turn;
     if (!turn) {
+      if (this.pending.size) this.cancelPending(true);
       if (dropped.length) this.sink.output({ kind: 'result', result: { outcome: 'interrupted', durationMs: 0, answers: dropped[0], answered: dropped, unreceived: dropped, queuedTurns: 0 } });
       return;
     }
@@ -2303,7 +2745,11 @@ export class AcpSession implements AgentSession {
     this.state = 'closed';
     this.stopShellPoll();
     this.backgroundShells.clear();
-    this.announcedDeadShells.clear();
+    this.backgroundSubagents.clear();
+    this.knownSubagents.clear();
+    this.lastIdleBySubagent.clear();
+    this.announcedDeadTasks.clear();
+    this.subagentDbVerified = false;
     this.held = [];
     this.unreadRefusals.clear();
     this.cancelPending(false);

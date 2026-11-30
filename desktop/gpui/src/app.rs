@@ -192,7 +192,7 @@ pub struct Threadbear {
     pub(crate) restoring_place: bool,
     /// The Librarian view (librarian.rs).
     pub(crate) librarian: crate::librarian::LibrarianState,
-    /// The Recipes view (recipes.rs), with the `recipes` experiment on.
+    /// The Recipes view (recipes.rs).
     pub(crate) recipes: crate::recipes::RecipesState,
     /// What the Librarian page's picture says when it's poked.
     pub(crate) librarian_pokes: crate::home_page::Pokes,
@@ -2158,9 +2158,7 @@ impl Threadbear {
         if self.mode == SidebarMode::Projects {
             sidebar["sections"] = self.projects_sidebar_dump();
         }
-        if self.recipes_on() {
-            sidebar["recipes"] = self.recipes_dump();
-        }
+        sidebar["recipes"] = self.recipes_dump();
         if self.archive_on() {
             sidebar["archive"] = self.archive_search_dump(cx);
         }

@@ -1,4 +1,4 @@
-// Recipes (the `recipes` experiment, docs/protocol/projects.md "Recipes"): techniques
+// Recipes (docs/protocol/projects.md "Recipes"): techniques
 // someone found worth keeping, which an agent sets up for anyone. This is the
 // model and the rules the Recipes view draws from: decoding the runner's
 // answers, the order of the list, what a card and a sidebar row say, the
@@ -7,9 +7,6 @@
 use crate::inbox::parse_ms;
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use serde_json::Value;
-
-/// The experiment that turns the view on (hello's `experiments`).
-pub const EXPERIMENT: &str = "recipes";
 
 /// How many days the page's strip and the stats cover.
 pub const DAYS: usize = 30;

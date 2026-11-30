@@ -668,9 +668,25 @@ a.lab-review-head:hover { color: var(--muted); }
 .rb-tag { font-size: 17px; color: var(--rb-muted); }
 .rb-star { color: #dbb354; }
 .rb-ring { box-sizing: border-box; border-radius: 14px; border: calc(2.5px / var(--s)) solid var(--picked); pointer-events: none; }
-.rb-shot { border-radius: 8px; overflow: hidden; background: var(--rb-shot); box-shadow: 0 0 0 calc(1px / var(--s)) var(--rb-edge); display: grid; place-items: center; }
-.rb-shot img, .rb-shot video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; pointer-events: none; }
-.rb-shot video { object-fit: cover; background: #000; }
+.rb-shot { position: relative; border-radius: 8px; overflow: hidden; background: var(--rb-shot); box-shadow: 0 0 0 calc(1px / var(--s)) var(--rb-edge); display: grid; place-items: center; }
+.rb-shot.interacting { box-shadow: 0 0 0 calc(2.5px / var(--s)) var(--mine), 0 12px 32px rgba(0, 0, 0, 0.35); }
+.rb-shot img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; pointer-events: none; }
+.rb-shot video, .rb-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+.rb-page-frame { position: absolute; left: 0; top: 0; border: 0; transform-origin: 0 0; background: #fff; }
+.rb-play-center { position: relative; z-index: 2; width: calc(58px / var(--s)); height: calc(58px / var(--s)); min-width: 52px; min-height: 52px; max-width: 110px; max-height: 110px; border-radius: 50%; border: calc(1.5px / var(--s)) solid rgba(255, 255, 255, 0.35); background: rgba(18, 18, 22, 0.72); color: #fff; display: grid; place-items: center; cursor: pointer; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); transition: transform 0.14s ease, background 0.14s ease; }
+.rb-play-center:hover { transform: scale(1.07); background: rgba(18, 18, 22, 0.88); }
+.rb-play-center svg { width: 42%; height: 42%; margin-left: 6%; }
+.rb-audio-bar { position: absolute; left: 16px; right: 16px; bottom: 16px; z-index: 2; display: flex; align-items: center; gap: 12px; padding: 10px 14px; border-radius: 12px; background: rgba(18, 18, 22, 0.84); color: #fff; backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
+.rb-audio-btn { width: 32px; height: 32px; border-radius: 16px; border: none; background: rgba(255, 255, 255, 0.14); color: #fff; display: grid; place-items: center; cursor: pointer; flex: none; font-size: 15px; }
+.rb-audio-btn:hover { background: rgba(255, 255, 255, 0.24); }
+.rb-audio-btn svg { width: 14px; height: 14px; }
+.rb-audio-track { flex: 1; height: 8px; border-radius: 4px; background: rgba(255, 255, 255, 0.22); overflow: hidden; cursor: pointer; }
+.rb-audio-fill { height: 100%; background: var(--mine); border-radius: 4px; }
+.rb-audio-time { font-size: 14px; font-variant-numeric: tabular-nums; color: rgba(255, 255, 255, 0.85); white-space: nowrap; }
+.rb-interact-toast { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 6; display: inline-flex; align-items: center; gap: 10px; padding: 6px 10px 6px 14px; border-radius: 999px; background: rgba(20, 22, 28, 0.88); color: #fff; font-size: 12px; font-weight: 500; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(108, 184, 255, 0.45); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+.rb-interact-toast button { border: none; border-radius: 999px; padding: 3px 10px; background: rgba(255, 255, 255, 0.16); color: #fff; font-size: 12px; font-weight: 600; cursor: pointer; }
+.rb-interact-toast button:hover { background: rgba(255, 255, 255, 0.28); }
+.rb-canvas.panning { cursor: grab; }
 .rb-still-note { color: var(--rb-faint); font-size: 24px; padding: 24px; text-align: center; }
 .rb-still-spin { width: 48px; height: 48px; }
 .rb-progress { position: absolute; left: 0; bottom: 0; height: calc(4px / var(--s)); background: var(--mine); }

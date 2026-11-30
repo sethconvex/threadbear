@@ -3152,33 +3152,35 @@ test("Auto mode: explicit outside read/search is refused if its target is swappe
   assert.deepEqual(rep3[0], { outcome: { outcome: 'selected', optionId: 'reject' } });
 });
 
-test('native read/search waiting for approval skips runsAsCode and does not falsely reject if runsAsCode changes', async () => {
-  let release!: () => void;
-  let calls = 0;
-  let verdict: false | 'unsure' | true = 'unsure';
-  const r = rig({
-    mode: 'auto',
-    opts: {
-      runsAsCode: () => {
-        calls++;
-        return verdict;
+test('native read/search/fetch/think waiting for approval skips runsAsCode and does not falsely reject if runsAsCode changes', async () => {
+  for (const kind of ['read', 'search', 'fetch', 'think'] as const) {
+    let release!: () => void;
+    let calls = 0;
+    let verdict: false | 'unsure' | true = 'unsure';
+    const r = rig({
+      mode: 'auto',
+      opts: {
+        runsAsCode: () => {
+          calls++;
+          return verdict;
+        },
       },
-    },
-    answer: () => new Promise((res) => (release = () => res({ decision: 'allow' }))),
-  });
-  const s = r.start();
-  await ready(r, s);
-  const outside = path.join(fs.realpathSync(r.root), 'sibling');
-  fs.mkdirSync(outside);
-  const rep = fakeRequest(r, s, { toolCallId: 'rd1', kind: 'read', locations: [{ path: outside }], rawInput: { path: outside } });
-  await until(() => r.cards.length === 1);
-  assert.equal(calls, 0, 'native read must not invoke writeRunsAsCode');
-  verdict = false;
-  release();
-  await until(() => rep.length === 1);
-  assert.equal(calls, 0, 're-check after allow must not invoke writeRunsAsCode for native read');
-  assert.deepEqual(rep[0], { outcome: { outcome: 'selected', optionId: 'once' } });
-  assert.equal(events(r.outputs, 'system.note').filter((e) => /changed while it waited/.test((e as { text: string }).text)).length, 0);
+      answer: () => new Promise((res) => (release = () => res({ decision: 'allow' }))),
+    });
+    const s = r.start();
+    await ready(r, s);
+    const outside = path.join(fs.realpathSync(r.root), `sibling-${kind}`);
+    fs.mkdirSync(outside);
+    const rep = fakeRequest(r, s, { toolCallId: `ro-${kind}`, kind, locations: [{ path: outside }], rawInput: { path: outside } });
+    await until(() => r.cards.length === 1);
+    assert.equal(calls, 0, `native ${kind} must not invoke writeRunsAsCode`);
+    verdict = true;
+    release();
+    await until(() => rep.length === 1);
+    assert.equal(calls, 0, `re-check after allow must not invoke writeRunsAsCode for native ${kind}`);
+    assert.deepEqual(rep[0], { outcome: { outcome: 'selected', optionId: 'once' } }, `native ${kind} should allow`);
+    assert.equal(events(r.outputs, 'system.note').filter((e) => /changed while it waited/.test((e as { text: string }).text)).length, 0, `native ${kind} should not emit changed note`);
+  }
 });
 
 test('edit waiting for approval allows runsAsCode risk decrease (unsure/true -> false) but refuses risk increase (false -> unsure/true, unsure -> true)', async () => {
@@ -3258,6 +3260,29 @@ test('switching to Full access while an approval waits allows a plain allow even
     await until(() => rep.length === 1);
     assert.deepEqual(rep[0], { outcome: { outcome: 'selected', optionId: 'reject' } });
     assert.equal((s as unknown as { rules: Set<string> }).rules.size, 0, 'no rule saved for changed folder');
+  }
+  // 3. Coordinator scoped approval must still reject if its frame changes before switching to Full access.
+  {
+    let release!: () => void;
+    const r = rig({
+      mode: 'auto',
+      opts: { coordinator: { role: 'coordinator', checkTool: () => undefined } },
+      answer: () => new Promise((res) => (release = () => res({ decision: 'allow' }))),
+    });
+    const s = r.start();
+    await ready(r, s);
+    const outside = path.join(fs.realpathSync(r.root), 'sibling');
+    fs.mkdirSync(outside);
+    frame(s, { toolCallId: 'f3', kind: 'search', name: 'grep', locations: [{ path: outside }], rawInput: { path: outside, pattern: 'foo' } });
+    const rep = fakeRequest(r, s, { toolCallId: 'f3', kind: 'search', name: 'grep', locations: [{ path: outside }], rawInput: { path: outside, pattern: 'foo' } });
+    await until(() => r.cards.length === 1);
+    // Mutate the pending call's frame while waiting, then switch to Full access.
+    frame(s, { toolCallId: 'f3', sessionUpdate: 'tool_call_update', kind: 'edit', rawInput: { path: outside, content: 'mutated' } });
+    await s.setPermissionMode('full');
+    release();
+    await until(() => rep.length === 1);
+    assert.deepEqual(rep[0], { outcome: { outcome: 'selected', optionId: 'reject' } });
+    assert.ok(events(r.outputs, 'system.note').some((e) => /changed while it waited/.test((e as { text: string }).text)));
   }
 });
 

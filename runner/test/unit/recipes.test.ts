@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { BUILTIN_RECIPES_DIR, Recipes, parseRecipe, readRecipes, recipeMethods, type RecipesDeps } from '../../src/recipes.ts';
+import { buildEvalPrompt, checkDeterministic, parseJudgeVerdict, parseRecipeEvals, readRecipeEvals } from '../../src/recipe-evals.ts';
 import { EXPERIMENTS } from '../../src/experiments.ts';
 import type { Schedule, ThreadSummary } from '../../src/protocol.ts';
 import { tmpDir } from '../helpers/fakes.ts';
@@ -45,20 +46,18 @@ type World = {
   started: { text: string; title: string; cwd: string }[];
   experiments: Record<string, boolean>;
   published: number;
-  on: boolean;
 };
 
 function world(): World {
   const home = tmpDir();
   const folder = path.join(tmpDir(), 'recipes');
   const builtin = tmpDir();
-  const w = { home, folder, builtin, schedules: [], threads: [], started: [], experiments: {}, published: 0, on: true } as unknown as World;
+  const w = { home, folder, builtin, schedules: [], threads: [], started: [], experiments: {}, published: 0 } as unknown as World;
   w.deps = {
     home,
     folder: () => folder,
     builtinDir: builtin,
     now: () => NOW,
-    on: () => w.on,
     sign: (text) => `signed:${text.length}:${text}`,
     publish: () => {
       w.published++;
@@ -286,12 +285,9 @@ test('recipes: writing a new one or changing one starts a thread pointed at the 
   assert.throws(() => w.recipes.create({ editId: 'nope' }), /no recipe/);
 });
 
-test('recipes: with the experiment off its methods answer as if they did not exist', async () => {
+test('recipes: rpc methods list recipes directly', async () => {
   const w = world();
   const m = recipeMethods(w.recipes);
-  w.on = false;
-  await assert.rejects(async () => m['recipes.list']({}), (e: { code?: number }) => e.code === -32601);
-  w.on = true;
   assert.deepEqual(await m['recipes.list']({}), { recipes: [] });
 });
 
@@ -393,14 +389,11 @@ test('recipes: one switched off cannot be put back on by editing recipes.json, a
   await assert.rejects(w.recipes.setOn('options', true, SEEN), /isn't the wording you were shown/);
 });
 
-test('recipes: a habit stops with its file or its experiment, on the next message', () => {
+test('recipes: a habit stops when its file is removed, on the next message', () => {
   const w = world();
   writeRecipe(w.folder, 'options', { name: 'Options', icon: '🔀', description: 'x' }, HABIT);
   w.recipes.add('options', SEEN);
   assert.notEqual(w.recipes.habits(), '');
-  w.on = false;
-  assert.equal(w.recipes.habits(), '');
-  w.on = true;
   fs.rmSync(path.join(w.folder, 'options'), { recursive: true });
   assert.equal(w.recipes.habits(), '');
 });
@@ -420,7 +413,7 @@ test('recipes: a habit written into recipes.json without the runner signing it i
   assert.equal(s.habit?.changed, true);
 });
 
-test('recipes: no habits while the experiment is off, and one with a setup keeps its thread', () => {
+test('recipes: a recipe with both a habit and a setup keeps its thread', () => {
   const w = world();
   writeRecipe(w.builtin, 'options', { name: 'Options', icon: '🔀', description: 'x' }, HABIT);
   writeRecipe(w.builtin, 'both', { name: 'Both', icon: '🧩', description: 'x' }, { ...HABIT, 'Setting it up': 'Ask.', 'Each run': 'Do it.' });
@@ -430,9 +423,6 @@ test('recipes: no habits while the experiment is off, and one with a setup keeps
   assert.equal(both.threadId, 't1');
   assert.equal(w.recipes.list().find((r) => r.id === 'both')?.instant, undefined);
   assert.match(w.recipes.habits(), /Both:\n[\s\S]*Options:\n/);
-  w.on = false;
-  w.recipes.look();
-  assert.equal(w.recipes.habits(), '');
 });
 
 test('recipes: the habits that come with Threadbear hold nothing of anyone\'s', () => {
@@ -473,4 +463,33 @@ test('recipes: linking a schedule the user already runs makes it the recipe\'s, 
   assert.throws(() => w.recipes.link('stay-in-touch', ['nope']), /no schedule "nope"/);
   await w.recipes.setOn('stay-in-touch', false);
   assert.equal(w.schedules[0].paused, true);
+});
+
+test('recipes: every built-in evals.json parses cleanly and keeps to plain shareable words', () => {
+  const suites = readRecipeEvals(BUILTIN_RECIPES_DIR);
+  const byId = new Map(readRecipes(BUILTIN_RECIPES_DIR, undefined).map((r) => [r.id, r]));
+  assert.ok(suites.length >= 1, 'at least show-a-few-options has evals');
+  for (const s of suites) {
+    assert.ok(byId.get(s.id)?.habit, `${s.id}: evals.json belongs to a recipe with a Habit`);
+    const text = fs.readFileSync(s.file, 'utf8');
+    assert.ok(!text.includes('—'), `${s.id}: no em dashes in evals.json`);
+    assert.ok(!/@(gmail|convex|cannstudios)\.|\/Users\/|m5-mike|tinker-desk|bruce/i.test(text), `${s.id}: nothing of Mike's own in evals.json`);
+    for (const c of s.suite.cases) {
+      const prompt = buildEvalPrompt(byId.get(s.id)!.habit!, c);
+      assert.ok(prompt.includes(c.user), `${s.id}/${c.id}: prompt includes user text`);
+    }
+  }
+});
+
+test('recipes: eval helpers validate schema, deterministic checks and judge verdicts', () => {
+  assert.throws(() => parseRecipeEvals('{}', 'bad.json'), /description/);
+  assert.throws(() => parseRecipeEvals(JSON.stringify({ description: 'x', cases: [{ id: 'Bad Id', title: 't', mode: 'habit', user: 'u', context: 'c', rubric: 'r' }] }), 'bad.json'), /kebab-case/);
+  const keepCase = { id: 'k', title: 't', mode: 'reframer' as const, user: 'u', context: 'c', rubric: 'r', expectKeepLayer: true };
+  assert.deepEqual(checkDeterministic(keepCase, 'KEEP CURRENT LAYER: fits cleanly.'), { ok: true });
+  assert.equal(checkDeterministic(keepCase, 'Rewrite it in HTML.').ok, false);
+  const skipCase = { id: 's', title: 't', mode: 'habit' as const, user: 'u', context: 'c', rubric: 'r', forbidPatterns: ['Option\\s*A'] };
+  assert.deepEqual(checkDeterministic(skipCase, 'Fix line 184 directly.'), { ok: true });
+  assert.equal(checkDeterministic(skipCase, 'Option A: patch it.').ok, false);
+  assert.deepEqual(parseJudgeVerdict('```json\n{"pass": true, "reason": "Nailed it."}\n```'), { pass: true, reason: 'Nailed it.' });
+  assert.throws(() => parseJudgeVerdict('no json here'), /no JSON/);
 });

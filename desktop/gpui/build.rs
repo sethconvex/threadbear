@@ -8,6 +8,8 @@
 )]
 fn main() {
     println!("cargo:rerun-if-changed=native/media_views.m");
+    println!("cargo:rerun-if-changed=native/canvas_webkit.m");
+    println!("cargo:rerun-if-changed=assets/review-canvas.html");
     println!("cargo:rerun-if-changed=native/menu_icons.m");
     println!("cargo:rerun-if-changed=native/popup_window.m");
     println!("cargo:rerun-if-changed=native/file_icons.m");
@@ -34,6 +36,11 @@ fn main() {
             .flag("-fobjc-arc")
             .flag("-Wno-deprecated-declarations")
             .compile("threadbear_media_views");
+        cc::Build::new()
+            .file("native/canvas_webkit.m")
+            .flag("-fobjc-arc")
+            .flag("-Wno-deprecated-declarations")
+            .compile("threadbear_canvas_webkit");
         cc::Build::new()
             .file("native/menu_icons.m")
             .flag("-fobjc-arc")
@@ -139,6 +146,8 @@ fn main() {
             "CoreGraphics",
             "QuickLookThumbnailing",
             "UniformTypeIdentifiers",
+            "WebKit",
+            "Network",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

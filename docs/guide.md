@@ -2067,6 +2067,38 @@ change it for you, so ask one to draft some and paste them in yourself. On
 Full access an agent that goes after the runner's own key could still get
 past this, as it could with anything on your Mac.
 
+## Recipes
+<!-- slug: recipes -->
+
+The book icon in the left rail opens Recipes: extra routines and ways of
+working you can switch on, such as a morning brief, a nightly look back at
+what you had to correct, a weekly step back, a standup draft, the email
+watcher, or "Show a few options". What every agent should do to use
+Threadbear well is built in instead, not a recipe.
+
+Each recipe has a card with its picture, what it does and how often it has
+run. Open one to see what it's for, made-up examples of how it runs, what it
+set up, its runs over the last 30 days and a log of them:
+
+- **Scheduled recipes:** **Add** starts a thread in the recipe's own folder
+  where an agent sets it up with you around the tools and connectors you
+  have, and makes its schedule. From then on its switch pauses and resumes
+  that schedule (for one that wraps an experiment, such as the email
+  watcher, the switch is the experiment's). **Remove** deletes what it set
+  up while leaving its files behind.
+- **Habit recipes:** A recipe can be a way of working rather than a
+  scheduled job, such as **Show a few options**. While it's on, every
+  thread's agent is told its few lines beside your standing instructions,
+  with nothing written to your `CLAUDE.md` or `AGENTS.md`. **Add** switches
+  a habit on straight away with no setup, its page shows the exact words and
+  what they add to each thread, and if the file changes later you choose
+  when agents get the new wording.
+- **Your own recipes:** **New recipe** starts a thread that writes one with
+  you; **Change it with an agent** edits one (making a copy in your recipes
+  folder for built-in recipes). Your own recipes and set-up working files
+  live in `~/ThreadbearThreads/recipes` (`"recipes": { "folder": "..." }`
+  in `runner.json` to change it). The format is `runner/src/recipes/FORMAT.md`.
+
 ## Open Anything
 <!-- slug: open-anything -->
 

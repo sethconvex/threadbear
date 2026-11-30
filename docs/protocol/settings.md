@@ -303,7 +303,7 @@ type StandingInstructions = {
   message, not in a fresh session's instructions, can fade in a compaction, as a
   project's joined line can.
 
-With the `recipes` experiment on, the habits of the recipes the user has
+The habits of the recipes the user has
 switched on are given after these, in the same message and the same note
 when either changes (projects.md, "Habits").
 

@@ -23,7 +23,40 @@ export type AcpBackgroundShell = {
   description?: string;
 };
 
-export type AcpOutput = AdapterOutput & { toolRefusal?: string; backgroundShell?: AcpBackgroundShell };
+// A background sub-agent reported by an ACP subagent tool result (OpenCode 2
+// returns metadata { sessionID, status: "running" } immediately and wakes the
+// parent session with <background-result kind="subagent"> when it goes idle).
+export type AcpSubagent = {
+  id: string;
+  itemId: string;
+  status: 'running' | 'completed' | 'failed' | 'stopped';
+  description?: string;
+  agentType?: string;
+  model?: string;
+  resumed?: boolean;
+  startedAt?: number;
+};
+
+export type OpencodeChildSession = {
+  id: string;
+  parentId?: string;
+  depth?: number;
+  title?: string;
+};
+
+export function childSessionOf(u: unknown): OpencodeChildSession | undefined {
+  if (!isPlainObject(u) || !isPlainObject(u._meta)) return undefined;
+  const raw = u._meta['opencode/child-session'];
+  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !raw.id.trim()) return undefined;
+  return {
+    id: raw.id.trim(),
+    ...(typeof raw.parentID === 'string' && raw.parentID.trim() ? { parentId: raw.parentID.trim() } : {}),
+    ...(typeof raw.depth === 'number' && Number.isInteger(raw.depth) ? { depth: raw.depth } : {}),
+    ...(typeof raw.title === 'string' && raw.title.trim() ? { title: raw.title.trim() } : {}),
+  };
+}
+
+export type AcpOutput = AdapterOutput & { toolRefusal?: string; backgroundShell?: AcpBackgroundShell; subagent?: AcpSubagent };
 
 export type AcpToolCall = {
   toolCallId?: string;
@@ -77,6 +110,7 @@ type Tool = {
   // both rows are already visible and their IDs can no longer be merged.
   approvalLink?: { kind: 'uses' | 'usedBy'; toolCallId: string };
   askedDiffs?: AcpToolContent[];
+  startedAt: number;
 };
 
 function toolKind(acp: string | undefined): ToolKind {
@@ -399,16 +433,23 @@ function useToolCall(u: AcpToolCall, t: Tool): { name: string; input: Record<str
 export class AcpNormalizer {
   private ctx: NormalizerContext;
   private tools = new Map<string, Tool>();
+  // Child-session tool frames (OpenCode sub-agents): kept separate from
+  // `this.tools` so they never emit parent rows, count in `hasRunningTools`,
+  // or close in `closeOpen`, while preserving merged frame history for
+  // permission checks (Finding 1, 30 Nov 2026).
+  private childTools = new Map<string, Tool>();
   private text?: { messageId?: string; itemId: string; text: string };
   private thought?: { messageId?: string; itemId: string; text: string };
   private lastAssistant = '';
   costUsd?: number;
 
   private movesAskedCalls: boolean;
+  private now: () => number;
 
-  constructor(ctx: NormalizerContext, o: { movesAskedCalls?: boolean } = {}) {
+  constructor(ctx: NormalizerContext, o: { movesAskedCalls?: boolean; now?: () => number } = {}) {
     this.ctx = ctx;
     this.movesAskedCalls = o.movesAskedCalls === true;
+    this.now = o.now ?? Date.now;
   }
 
   // The last reply's words, for a Plan first thread's plan card.
@@ -489,7 +530,7 @@ export class AcpNormalizer {
   private tool(id: string): Tool {
     let t = this.tools.get(id);
     if (!t) {
-      t = { id, row: id, emitted: false, done: false, input: {}, paths: [], namedPaths: [], output: [], diffed: new Set() };
+      t = { id, row: id, emitted: false, done: false, input: {}, paths: [], namedPaths: [], output: [], diffed: new Set(), startedAt: this.now() };
       this.tools.set(id, t);
       if (this.tools.size > 500) this.tools.delete(this.tools.keys().next().value!);
     }
@@ -538,6 +579,25 @@ export class AcpNormalizer {
     const hasPreview =
       t.diffed.size > 0 ||
       [...t.output, ...(t.askedDiffs ?? [])].some((c) => c?.type === 'diff' && typeof c.path === 'string' && typeof c.newText === 'string');
+    return { id, row: t.row, paths: [...t.paths], kind: t.acpKind, input: t.input, title: t.title, name: t.name, hasPreview };
+  }
+
+  // Merges a child-session tool frame (OpenCode sub-agent `tool_call`,
+  // `tool_call_update`, or `session/request_permission`) into `childTools`
+  // without registering a parent transcript row. Returns the full merged view
+  // across all frames seen for this child tool call.
+  noteChildCall(call: AcpToolCall): { id: string; row: string; paths: string[]; kind?: string; input: Record<string, unknown>; title?: string; name?: string; hasPreview: boolean } {
+    const id = typeof call.toolCallId === 'string' && call.toolCallId ? call.toolCallId : crypto.randomUUID();
+    let t = this.childTools.get(id);
+    if (!t) {
+      t = { id, row: id, emitted: false, done: false, input: {}, paths: [], namedPaths: [], output: [], diffed: new Set(), startedAt: this.now() };
+      this.childTools.set(id, t);
+      if (this.childTools.size > 500) this.childTools.delete(this.childTools.keys().next().value!);
+    }
+    this.merge(t, call);
+    const diffs = (Array.isArray(call.content) ? call.content : []).filter((c) => c?.type === 'diff');
+    if (diffs.length) t.askedDiffs = [...(t.askedDiffs ?? []), ...diffs];
+    const hasPreview = [...t.output, ...(t.askedDiffs ?? [])].some((c) => c?.type === 'diff' && typeof c.path === 'string' && typeof c.newText === 'string');
     return { id, row: t.row, paths: [...t.paths], kind: t.acpKind, input: t.input, title: t.title, name: t.name, hasPreview };
   }
 
@@ -695,11 +755,13 @@ export class AcpNormalizer {
     }
     const joined = texts.join('\n');
     const backgroundShell = backgroundShellOf(t, ok, joined);
+    const subagent = backgroundShell ? undefined : subagentOf(t, ok);
     out.push({
       kind: 'event',
       event: { type: 'tool.result', itemId: t.row, ok, ...truncateResultText(joined, t.row, this.ctx), images },
       ...(!ok && t.refusal ? { toolRefusal: t.refusal } : {}),
       ...(backgroundShell ? { backgroundShell } : {}),
+      ...(subagent ? { subagent } : {}),
     });
   }
 
@@ -790,6 +852,76 @@ function backgroundShellOf(t: Tool, ok: boolean, text: string): AcpBackgroundShe
     return { id: metaShellId, status: 'ended' };
   }
   return undefined;
+}
+
+const SUBAGENT_TOOL_NAMES = new Set(['subagent', 'task']);
+
+function subagentDescription(t: Tool, agentType: string | undefined): string {
+  const desc = typeof t.input.description === 'string' ? t.input.description.trim() : '';
+  if (desc) return firstLine(desc);
+  const prompt = typeof t.input.prompt === 'string' ? t.input.prompt.trim() : '';
+  if (prompt) return firstLine(prompt);
+  if (agentType) return firstLine(agentType);
+  return 'sub-agent';
+}
+
+function subagentStatusOf(status: string | undefined): AcpSubagent['status'] | undefined {
+  switch ((status ?? '').trim().toLowerCase()) {
+    case 'running':
+    case 'in_progress':
+      return 'running';
+    case 'completed':
+    case 'succeeded':
+    case 'idle':
+      return 'completed';
+    case 'failed':
+    case 'error':
+      return 'failed';
+    case 'interrupted':
+    case 'aborted':
+    case 'cancelled':
+    case 'canceled':
+    case 'stopped':
+      return 'stopped';
+    default:
+      return undefined;
+  }
+}
+
+function subagentOf(t: Tool, ok: boolean): AcpSubagent | undefined {
+  if (!ok) return undefined;
+  const raw = isPlainObject(t.rawOutput) ? t.rawOutput : undefined;
+  const meta = raw && isPlainObject(raw.metadata) ? raw.metadata : raw;
+  if (!meta || typeof meta.shellID === 'string') return undefined;
+  const id = typeof meta.sessionID === 'string' && meta.sessionID.trim() ? meta.sessionID.trim() : undefined;
+  const status = subagentStatusOf(typeof meta.status === 'string' ? meta.status : undefined);
+  if (!id || !status) return undefined;
+  const nameLower = (t.name ?? '').trim().toLowerCase();
+  const titleLower = (t.title ?? '').trim().toLowerCase();
+  const hasPrompt = typeof t.input.prompt === 'string' && t.input.prompt.trim().length > 0;
+  const looksLikeSubagent =
+    SUBAGENT_TOOL_NAMES.has(nameLower) ||
+    SUBAGENT_TOOL_NAMES.has(titleLower) ||
+    (t.acpKind !== 'execute' && hasPrompt && (t.acpKind === 'think' || id.startsWith('ses_')));
+  if (!looksLikeSubagent) return undefined;
+  const agentType =
+    typeof t.input.agent === 'string' && t.input.agent.trim()
+      ? t.input.agent.trim()
+      : typeof t.input.subagent_type === 'string' && t.input.subagent_type.trim()
+        ? t.input.subagent_type.trim()
+        : undefined;
+  const model = typeof t.input.model === 'string' && t.input.model.trim() ? t.input.model.trim() : undefined;
+  const resumed = typeof t.input.sessionID === 'string' && t.input.sessionID.trim().length > 0;
+  return {
+    id,
+    itemId: t.row,
+    status,
+    description: subagentDescription(t, agentType),
+    ...(agentType ? { agentType } : {}),
+    ...(model ? { model } : {}),
+    ...(resumed ? { resumed: true } : {}),
+    startedAt: t.startedAt,
+  };
 }
 
 // Whether a path someone reported is inside the given folder, resolved.

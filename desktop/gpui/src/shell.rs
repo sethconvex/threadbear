@@ -51,7 +51,7 @@ pub(crate) enum SidebarMode {
     Scheduled,
     Projects,
     Librarian,
-    /// The `recipes` experiment's view (recipes.rs).
+    /// The Recipes view (recipes.rs).
     Recipes,
 }
 

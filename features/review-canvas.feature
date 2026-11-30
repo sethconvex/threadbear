@@ -50,29 +50,26 @@ Feature: The review as a canvas
     And I click low in the review's reply box
     Then the review's reply box has the keys
 
-  # Mike, 24 Nov 2026: comparing music beds, each option a clip, a
-  # double-click took him off the board to the stage to hear one. A clip or
-  # a sound now plays where it sits, with its sound and controls, one at a time.
+  # Videos and sounds play inline on the HTML board with centered play controls
+  # (no top pills), one at a time.
   @review.canvas @review.media @swift-pending @windows-pending @linux-pending
   Scenario: A clip plays where it sits on the board
     Given the agent shows options with several shots each
     When I open that review
     And the board flies to option "C"
-    And I press "Play C. Account pools here" on the board
+    And I play option "C", shot 1 on the board
     Then the board plays a clip in place
-    When I press "Stop C. Account pools" on the board
+    When I stop media on the board
     Then nothing plays on the board
 
-  # A sound is its waveform with the pane's play bar along its bottom,
-  # started by Play (on the stage it waits, paused, as you step through).
   @review.canvas @review.media @swift-pending @windows-pending @linux-pending
   Scenario: A sound plays where it sits on the board
     Given the agent shows options with several shots each
     When I open that review
     And the board flies to option "B", shot 3
-    And I press "Play B. One picker, shot 3 here" on the board
+    And I play option "B", shot 3 on the board
     Then the board plays a sound in place
-    When I press "Stop B. One picker, shot 3" on the board
+    When I stop media on the board
     Then nothing plays on the board
 
   @review.canvas @review.nav @swift-pending
@@ -102,19 +99,16 @@ Feature: The review as a canvas
     When I press the "escape" key in the review
     Then the review is a board on stop 11 of 11
 
-
-  @review.canvas @review.media @swift-pending @web-runtime @windows-pending @linux-pending
-  Scenario: HTML stays a snapshot until Interact and marking restores it
-    Given the web runtime is installed
-    And the agent shows options with several shots each
+  @review.canvas @review.media @swift-pending @windows-pending @linux-pending
+  Scenario: Live HTML activates on click without top pills and marking exits interaction
+    Given the agent shows options with several shots each
     When I open that review
     And the board flies to option "B", shot 2
     Then nothing plays on the board
-    When I press "Interact with B. One picker, shot 2 here, sealed and offline" on the board
-    Then the board runs HTML in place
+    When I interact with HTML option "B", shot 2 on the board
+    Then the board activates HTML in place
     When I press "Circle a part (O)" on the board
     Then nothing plays on the board
-
 
   @review.canvas @review.media @swift-pending
   Scenario: Double-clicking HTML only looks closer and keeps its marks
@@ -123,75 +117,35 @@ Feature: The review as a canvas
     And I double-click HTML option "B", shot 2 on the board
     Then nothing plays on the board
 
-  @review.canvas @review.media @swift-pending @web-runtime @windows-pending @linux-pending
-  Scenario: HTML interaction scales with the card and stops before navigation
-    Given the web runtime is installed
-    And the agent shows options with several shots each
-    When I open that review
-    And the board flies to option "B", shot 2
-    And I press "Interact with B. One picker, shot 2 here, sealed and offline" on the board
-    Then the board runs HTML in place
-    And the live HTML keeps a desktop CSS viewport as the card scales
-    When I press the "escape" key in the review
-    Then nothing plays on the board
-    When I press "Interact with B. One picker, shot 2 here, sealed and offline" on the board
-    Then the board runs HTML in place
-    When I press "Next (→)" in the review
-    Then nothing plays on the board
-    When the board flies to option "B", shot 2
-    And I press "Interact with B. One picker, shot 2 here, sealed and offline" on the board
-    Then the board runs HTML in place
-    When the board flies to option "A"
-    Then nothing plays on the board
-    When the board flies to option "B", shot 2
-    And I press "Interact with B. One picker, shot 2 here, sealed and offline" on the board
-    Then the board runs HTML in place
-    When I press "See everything (0)" in the review
-    Then nothing plays on the board
-
-
-  @review.canvas @review.media @swift-pending @web-runtime @windows-pending @linux-pending
-  Scenario: Live HTML keeps native editing shortcuts and Stop returns the keys
-    Given the web runtime is installed
-    And the agent shows options with several shots each
-    When I open that review
-    And the board flies to option "B", shot 2
-    And I press "Interact with B. One picker, shot 2 here, sealed and offline" on the board
-    Then the board runs HTML in place
-    And HTML input owns editing shortcuts and Stop returns the keyboard
-
-
-  @review.canvas @review.media @swift-pending @web-runtime @windows-pending @linux-pending
-  Scenario: A changed HTML file stops with a media notice that survives polling
-    Given the web runtime is installed
-    And the agent shows options with several shots each
-    When I open that review
-    And the board flies to option "B", shot 2
-    And I press "Interact with B. One picker, shot 2 here, sealed and offline" on the board
-    Then the board runs HTML in place
-    And changing the HTML leaves a persistent dismissible media notice
-
   @review.canvas @review.media @swift-pending @windows-pending @linux-pending
-  Scenario: Declining the runtime restores the snapshot
+  Scenario: HTML interaction exits on Escape, tour steps, option jumps and See everything
     Given the agent shows options with several shots each
     When I open that review
     And the board flies to option "B", shot 2
-    And I press "Interact with B. One picker, shot 2 here, sealed and offline" on the board
-    And I press "Show the source, and don't ask again until Threadbear restarts" on the board
+    And I interact with HTML option "B", shot 2 on the board
+    Then the board activates HTML in place
+    When I press the "escape" key in the review
+    Then nothing plays on the board
+    When I interact with HTML option "B", shot 2 on the board
+    Then the board activates HTML in place
+    When I press "Next (→)" in the review
+    Then nothing plays on the board
+    When the board flies to option "B", shot 2
+    And I interact with HTML option "B", shot 2 on the board
+    Then the board activates HTML in place
+    When the board flies to option "A"
+    Then nothing plays on the board
+    When the board flies to option "B", shot 2
+    And I interact with HTML option "B", shot 2 on the board
+    Then the board activates HTML in place
+    When I press "See everything (0)" in the review
     Then nothing plays on the board
 
-
-  @review.canvas @review.media @swift-pending @web-runtime @windows-pending @linux-pending
-  Scenario: Initial HTML navigation preserves zoom without repainting the canvas
-    Given the web runtime is installed
-    And the agent shows options with several shots each
-    When I open that review
-    Then HTML initial load keeps its zoom without a GPUI repaint
-
-  @review.canvas @review.media @swift-pending @web-runtime @windows-pending @linux-pending
-  Scenario: HTML input shortcuts leave an existing reply draft untouched
-    Given the web runtime is installed
-    And the agent shows options with several shots each
+  @review.canvas @review.media @swift-pending @windows-pending @linux-pending
+  Scenario: A changed HTML file revokes live serving with a persistent dismissible media notice
+    Given the agent shows options with several shots each
     When I open that review
     And the board flies to option "B", shot 2
-    Then a live HTML input cannot edit or submit the focused reply draft
+    And I interact with HTML option "B", shot 2 on the board
+    Then the board activates HTML in place
+    And changing the HTML leaves a persistent dismissible media notice

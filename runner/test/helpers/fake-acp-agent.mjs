@@ -384,6 +384,64 @@ async function prompt(id, p) {
     }
     return send({ id, result: { stopReason: 'end_turn' } });
   }
+  else if (word === 'bg_subagent') {
+    const spec = JSON.parse(rest.join(' '));
+    const toolCallId = spec.toolCallId ?? `call-${Math.random().toString(36).slice(2)}`;
+    const childId = spec.sessionID ?? 'ses_child1';
+    const description = spec.description ?? 'Audit task';
+    const agent = spec.agent ?? 'explore';
+    const promptText = spec.prompt ?? 'Inspect files';
+    const rawInput = {
+      agent,
+      description,
+      prompt: promptText,
+      ...(spec.resumeSessionID ? { sessionID: spec.resumeSessionID } : {}),
+      ...(spec.model ? { model: spec.model } : {}),
+    };
+    if (spec.askPermission) {
+      update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId, name: 'subagent', title: 'subagent', kind: 'think', status: 'pending', rawInput });
+      const ans = await ask('session/request_permission', {
+        sessionId: p.sessionId,
+        toolCall: { toolCallId, name: 'subagent', title: 'subagent', kind: 'think', status: 'pending', rawInput },
+        options: [
+          { optionId: 'once', kind: 'allow_once', name: 'Allow once' },
+          { optionId: 'no', kind: 'reject_once', name: 'Reject' },
+        ],
+      });
+      if (ans?.outcome?.outcome !== 'selected' || ans.outcome.optionId !== 'once') {
+        update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'failed' });
+        return send({ id, result: { stopReason: 'end_turn' } });
+      }
+    } else {
+      update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId, name: 'subagent', title: 'subagent', kind: 'think', status: 'in_progress', rawInput });
+    }
+    const meta = { sessionID: childId, status: spec.status ?? 'running', truncated: false };
+    update(p.sessionId, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId,
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: `The subagent is working in the background (sessionID: ${childId}).` } }],
+      rawOutput: { metadata: meta },
+    });
+    if (spec.childTool) {
+      const ct = spec.childTool;
+      const childMeta = { 'opencode/child-session': { id: childId, parentID: p.sessionId, depth: 1, title: description } };
+      update(p.sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: `${childId}:${ct.id ?? 'c1'}`,
+        name: ct.name ?? 'shell',
+        title: `${description}: ${ct.title ?? ct.command ?? 'shell'}`,
+        kind: ct.kind ?? 'execute',
+        status: 'in_progress',
+        rawInput: ct.rawInput ?? { command: ct.command ?? 'echo hi' },
+        _meta: childMeta,
+      });
+    }
+    if (spec.reply !== false) {
+      update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: spec.reply ?? 'Subagent launched in the background.' } });
+    }
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
   else if (word === 'codemode_end_turn' || word === 'codemode_end_turn_retry' || word === 'direct_end_turn') {
     const server = (s.mcpServers ?? []).find((m) => m.name === 'threadbear' && m.type === 'http');
     const calls = word === 'codemode_end_turn_retry' ? rest.join(' ').split(' || ').map((x) => JSON.parse(x)) : [JSON.parse(rest.join(' '))];
@@ -790,6 +848,57 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         openedWakeGates.add(key);
       }
     }
+    return;
+  }
+  if (m.method === '_test/childUpdate') {
+    const p = m.params ?? {};
+    const sid = p.sessionId;
+    const childMeta = { 'opencode/child-session': { id: p.childId, parentID: p.parentId ?? sid, depth: p.depth ?? 1, title: p.childTitle ?? 'Sub-agent' } };
+    update(sid, {
+      sessionUpdate: p.sessionUpdate ?? 'tool_call',
+      toolCallId: `${p.childId}:${p.callId ?? 'c1'}`,
+      name: p.name ?? 'grep',
+      title: p.title ?? `${p.childTitle ?? 'Sub-agent'}: ${p.name ?? 'grep'}`,
+      kind: p.kind ?? 'search',
+      status: p.status ?? 'in_progress',
+      rawInput: p.rawInput ?? { pattern: 'foo' },
+      ...(p.omitMeta ? {} : { _meta: childMeta }),
+    });
+    return;
+  }
+  if (m.method === '_test/childPermission') {
+    const p = m.params ?? {};
+    const sid = p.sessionId;
+    const childMeta = { 'opencode/child-session': { id: p.childId, parentID: p.parentId ?? sid, depth: p.depth ?? 1, title: p.childTitle ?? 'Sub-agent' } };
+    void (async () => {
+      const toolCall = p.minimal
+        ? {
+            toolCallId: `${p.childId}:${p.callId ?? 'p1'}`,
+            title: p.title ?? 'bash',
+            ...(p.metaOnParams ? {} : { _meta: childMeta }),
+          }
+        : {
+            toolCallId: `${p.childId}:${p.callId ?? 'p1'}`,
+            name: p.name ?? 'shell',
+            title: p.title ?? p.command ?? 'shell',
+            kind: p.kind ?? 'execute',
+            status: 'pending',
+            ...(p.locations ? { locations: p.locations } : {}),
+            ...(p.content ? { content: p.content } : {}),
+            rawInput: p.rawInput ?? { command: p.command ?? 'echo child' },
+            ...(p.metaOnParams ? {} : { _meta: childMeta }),
+          };
+      const ans = await ask('session/request_permission', {
+        sessionId: sid,
+        toolCall,
+        ...(p.metaOnParams ? { _meta: childMeta } : {}),
+        options: [
+          { optionId: 'once', kind: 'allow_once', name: 'Allow once' },
+          { optionId: 'no', kind: 'reject_once', name: 'Reject' },
+        ],
+      });
+      log({ childPermissionAnswer: ans, callId: toolCall.toolCallId });
+    })();
     return;
   }
   if (m.method === '_test/wake') {

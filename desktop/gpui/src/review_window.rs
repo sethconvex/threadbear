@@ -36,6 +36,8 @@ use threadbear_core::review::{
 
 mod band;
 mod canvas;
+#[cfg(target_os = "macos")]
+mod html_canvas;
 mod parts;
 pub(crate) use band::inline_note;
 mod reply_pictures;
@@ -74,13 +76,15 @@ pub(crate) fn edit_page_command(handle: AnyWindowHandle, command: &str, cx: &App
         .values()
         .find(|(w, _)| *w == handle)?;
     let review = view.read(cx);
-    Some(review.stage.page.as_ref().is_some_and(|(_, page)| {
-        if page.hidden() || !page.has_keyboard() {
-            return false;
-        }
-        page.edit(command);
-        true
-    }))
+    Some(
+        review.stage.page.as_ref().is_some_and(|(_, page)| {
+            if page.hidden() || !page.has_keyboard() {
+                return false;
+            }
+            page.edit(command);
+            true
+        }) || review.canvas_edit_command(command),
+    )
 }
 
 /// Runs before GPUI dispatches command/control keys through its last frame's
@@ -592,7 +596,11 @@ impl ReviewWindow {
             window,
             |this, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => this.reply_to_draft(window, cx),
-                InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                InputEvent::Focus => {
+                    crate::web_panels::keyboard_to_app(window);
+                    cx.notify();
+                }
+                InputEvent::Blur => cx.notify(),
                 _ => {}
             },
         )];
@@ -626,6 +634,7 @@ impl ReviewWindow {
         let poll = cx.spawn(async move |this, cx| loop {
             let waiting = this.update(cx, |this, cx| {
                 this.refresh(cx);
+                this.canvas_check_changed(cx);
                 this.session.review().is_pending()
             });
             if !matches!(waiting, Ok(true)) {
@@ -964,6 +973,7 @@ impl ReviewWindow {
         }
         self.closed = true;
         self.canvas_stop_playing(cx);
+        self.canvas_close_html();
         self.drop_page(cx);
         // Its clips stop and go with it.
         crate::media_view::close_window(self.handle.window_id());
@@ -1110,6 +1120,7 @@ impl ReviewWindow {
             .page
             .as_ref()
             .is_some_and(|(_, page)| !page.hidden() && page.has_keyboard())
+            || self.canvas_has_keys()
     }
 
     /// Only GPUI focus moves: the browser retains AppKit's first responder.
@@ -1124,6 +1135,7 @@ impl ReviewWindow {
         if let Some(c) = self.canvas.as_mut() {
             c.playing.stop();
         }
+        self.html_canvas_command(serde_json::json!({ "kind": "stopActive" }));
         self.drop_page(cx);
         cx.notify();
     }
@@ -2109,6 +2121,8 @@ pub(crate) async fn automation(
                 if cmd["canvasFocusPage"].as_bool() == Some(true) {
                     if let Some((_, page)) = &v.stage.page {
                         page.focus();
+                    } else {
+                        v.canvas_focus_html();
                     }
                 }
                 if let Some(at) = cmd["canvasDoubleClick"].as_array() {
@@ -2118,6 +2132,33 @@ pub(crate) async fn automation(
                     ) {
                         v.script_canvas_double_click(option as usize, shot as usize, cx);
                     }
+                }
+                if let Some(at) = cmd["canvasPlay"].as_array() {
+                    if let (Some(option), Some(shot)) = (
+                        at.first().and_then(Value::as_u64),
+                        at.get(1).and_then(Value::as_u64),
+                    ) {
+                        v.html_canvas_command(json!({
+                            "kind": "playMedia",
+                            "option": option,
+                            "shot": shot,
+                        }));
+                    }
+                }
+                if let Some(at) = cmd["canvasActivate"].as_array() {
+                    if let (Some(option), Some(shot)) = (
+                        at.first().and_then(Value::as_u64),
+                        at.get(1).and_then(Value::as_u64),
+                    ) {
+                        v.html_canvas_command(json!({
+                            "kind": "activateCard",
+                            "option": option,
+                            "shot": shot,
+                        }));
+                    }
+                }
+                if cmd["canvasStop"].as_bool() == Some(true) {
+                    v.canvas_stop_playing(cx);
                 }
                 if let Some(factor) = cmd["canvasZoom"].as_f64() {
                     v.script_canvas_zoom(factor as f32, cx);
