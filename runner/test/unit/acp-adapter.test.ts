@@ -2155,14 +2155,18 @@ test("Cursor's plan is polled from Cursor's dashboard, and with no API key it's 
 const archive = () => ({ 'agent-archive': { command: '/bin/node', args: ['archive.js', 'mcp'] } });
 const archiveMeta = { is_mcp_tool_call: true, mcp: { server: 'agent-archive', tool: 'search_archive' } };
 
-test('Antigravity gets Agent Archive as a stdio server; OpenCode does not', async () => {
+test('Antigravity and OpenCode get Agent Archive as a stdio server; Cursor does not', async () => {
   const r = agy({ mcpServers: archive });
   await ready(r, r.start());
   const servers = r.log().find((l) => l.newSession)?.newSession as { mcpServers: Record<string, unknown>[] };
   assert.deepEqual(servers.mcpServers.find((m) => m.name === 'agent-archive'), { name: 'agent-archive', command: '/bin/node', args: ['archive.js', 'mcp'], env: [] });
   const o = rig({ mcpServers: archive });
   await ready(o, o.start());
-  const other = o.log().find((l) => l.newSession)?.newSession as { mcpServers: Record<string, unknown>[] };
+  const oc = o.log().find((l) => l.newSession)?.newSession as { mcpServers: Record<string, unknown>[] };
+  assert.deepEqual(oc.mcpServers.find((m) => m.name === 'agent-archive'), { name: 'agent-archive', command: '/bin/node', args: ['archive.js', 'mcp'], env: [] });
+  const cur = rig({ agent: ACP_AGENTS.cursor, env: { FAKE_ACP_NAME: 'Cursor' }, mcpServers: archive });
+  await ready(cur, cur.start());
+  const other = cur.log().find((l) => l.newSession)?.newSession as { mcpServers: Record<string, unknown>[] };
   assert.equal(other.mcpServers.some((m) => m.name === 'agent-archive'), false);
 });
 

@@ -471,6 +471,12 @@ output cannot renew image work. Rejected oversized output imports no images.
   that login's own config folder. It reads only whether the login is signed
   in and when its sign-in ends. The CLI answers from its own files without
   going online, and the runner never reads the Keychain or the tokens.
+- **Extra Claude logins share `~/.claude`** (`runner/src/claude-home-share.ts`):
+  before each Claude thread starts on a login other than `~/.claude` itself
+  (`claude-1`...), the runner links that login's `CLAUDE.md`, `skills` and
+  matching `projects/<slug>/memory` folder to `~/.claude`'s, never replacing a
+  real file or folder the login owns itself, and leaving sign-in files and
+  transcripts alone.
 - **Extra Codex logins share `~/.codex`** (`runner/src/codex-home-share.ts`):
   before each Codex thread starts on a login other than `~/.codex` itself
   (`codex-1`...), the runner links that login's `AGENTS.md`, `hooks.json`,
@@ -1058,6 +1064,16 @@ output cannot renew image work. Rejected oversized output imports no images.
   to your main Mac, which saves them under `memory-offers/` in its data folder.
   It keeps the main Mac's copy in `memory-cache/` and what it last synced in `memory-sync.json` there
   (`runner/src/memory-sync.ts`).
+- With the Memory vault experiment on (`memoryVault`, off unless you turn it
+  on): keeps one git-backed Markdown memory store in `memory-vault/` in the
+  data folder (`global/`, `projects/<id>/` and `repos/<folder>/`), seeded once
+  from existing `~/.claude/projects/*/memory/` files and `projects.json` notes,
+  and injects a cache-stable index brief into every provider's fresh sessions.
+  Agent writes to Tier-1 rule files (`RULES.md`, `CREW.md`, `COORDINATOR.md`)
+  save as proposals under `memory-vault-proposals/`, and untrusted or remote
+  writes quarantine under `memory-offers/`. On backend API 117 and newer,
+  `memory-sync.ts` syncs `vault/...` files across runners through Convex
+  (`runner/src/memory-vault.ts`, `runner/src/memory-sync.ts`).
 - Token Stats' files, if you have that app, and any logins you've added
   under `accounts` in its data folder (`claude-1`, `codex-1`...). With the
   claudeLogins experiment on, also each folder listed in runner.json's

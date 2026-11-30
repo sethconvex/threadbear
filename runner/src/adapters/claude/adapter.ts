@@ -26,6 +26,7 @@ import { stripModelSuffix } from '../../accounts.ts';
 import { END_TURN_FULL_NAME, END_TURN_NUDGE, endTurnMessageStands, endTurnWantsReply, needsFromTool, ONE_REPLY_END_TURN_NUDGE, ONE_REPLY_WRITE_NUDGE, missingLinksNudge, owedReplyAfterCompact, replyAsks, replyAsksNudge, WakeRead } from '../../needs.ts';
 import { missingFileLinks } from '../../highlights.ts';
 import { CLAUDE_COORDINATOR_BUILTINS, HELPER_REPORT, coordinatorTool, isHelperQuestionTool } from './coordinator.ts';
+import { shareClaudeHome } from '../../claude-home-share.ts';
 
 // Variables a parent Claude Code session sets for its own children. If the
 // runner was started from inside one (tests, a terminal in T3), they would
@@ -146,6 +147,9 @@ export type ClaudeAdapterDeps = {
   neverAsk?: Set<string>;
   // One reply (needs.ts), read when a session starts, as its end_turn is.
   oneReply?: () => boolean;
+  // ~/.claude: an extra local Claude login shares CLAUDE.md, skills/ and
+  // projects/<slug>/memory/ from here before starting a session (claude-home-share.ts).
+  claudeMainDir?: string;
 };
 
 export class ClaudeAdapter implements AgentAdapter {
@@ -475,6 +479,11 @@ class ClaudeSession implements AgentSession {
 
   start(): void {
     const { opts, deps } = this;
+    if (deps.claudeMainDir) {
+      const report = shareClaudeHome(deps.claudeMainDir, opts.account.configDir, { cwd: opts.cwd });
+      if (report.changes.length) deps.log.info('claude login shared with ~/.claude', { account: opts.account.id, changes: report.changes });
+      if (report.skipped.length) deps.log.debug('claude login: left as it was', { account: opts.account.id, skipped: report.skipped });
+    }
     const env = cliEnv(opts.account);
     this.oneReply = deps.oneReply?.() === true;
     const untrusted = opts.untrustedProjectSettings;

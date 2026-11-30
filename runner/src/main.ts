@@ -42,6 +42,7 @@ import { KeepAwake } from './keep-awake.ts';
 import { experimentOn } from './experiments.ts';
 import { AgentArchive, ARCHIVE_EXPERIMENT, ARCHIVE_MCP_NAME, archiveMcpServer, archiveMethods } from './agent-archive.ts';
 import { MemorySync } from './memory-sync.ts';
+import { MemoryVault, VAULT_EXPERIMENT } from './memory-vault.ts';
 import { Reinstaller } from './reinstall.ts';
 import { MacScreen } from './mac-screen.ts';
 import { Projects, drainProjectMethods, projectMethods } from './projects.ts';
@@ -459,6 +460,7 @@ async function main(): Promise<void> {
     oneReply: () => cfg.oneReply,
     alwaysAsk: ALWAYS_ASK_TOOLS,
     neverAsk: NEVER_ASK_TOOLS,
+    claudeMainDir: cfg.claudeMainDir,
   });
   // The threadbear tools for an agent that isn't given them in-process.
   // What Codex and ACP agents get beside the tools: the rich blocks, and
@@ -519,6 +521,8 @@ async function main(): Promise<void> {
   // Set once Recipes is made, further down.
   let recipesHabits: (() => string) | undefined;
   const instructions = new InstructionsStore({ home: cfg.home, token, publish: (n) => runner.publish(n) });
+  // Unified git-backed Markdown Memory Vault (memory-vault.ts, memoryVault experiment).
+  const memoryVault = new MemoryVault({ dataDir: cfg.home, log });
   // Not in box mode: its spawn gate (spawn-gate.ts) holds processes on the
   // main thread only, and the look runs git.
   const trustWorker = box ? undefined : new TrustOffThread();
@@ -537,6 +541,16 @@ async function main(): Promise<void> {
     // His own, then the habits of the recipes that are on (recipes.ts): both
     // are for every thread, and a change to either is news the same way.
     standingInstructions: () => [instructions.given().trim(), recipesHabits?.() ?? ''].filter(Boolean).join('\n\n'),
+    memoryBrief: (rec, role) => {
+      if (!experimentOn(cfg.home, VAULT_EXPERIMENT)) return undefined;
+      memoryVault.importLegacyOnce({
+        home: os.homedir(),
+        claudeDirs: runner.safeAccounts().filter((a) => a.provider === 'claude').map((a) => a.configDir),
+        projects: projects.list({ archived: true }),
+        standingInstructions: instructions.given(),
+      });
+      return memoryVault.briefFor({ cwd: rec.cwd, home: os.homedir(), projectIds: projects.briefIds(rec), role });
+    },
     projects,
     atMac: () => atMac,
     config: cfg,
@@ -904,16 +918,35 @@ async function main(): Promise<void> {
     if (scheduler.forMove(id).some((sc) => sc.check)) leftBehind.push("its schedules' shell checks");
     return { ...info, leftBehind };
   };
-  // Shared memory (memory-sync.ts, the sharedMemory experiment): the main
-  // Mac's global CLAUDE.md and memory folders, on every runner.
+  // Shared memory (memory-sync.ts, the sharedMemory & memoryVault experiments):
+  // the main Mac's global CLAUDE.md, memory folders and Memory Vault, on every runner.
   const memorySync = new MemorySync({
     home: os.homedir(),
     dataDir: cfg.home,
     on: () => experimentOn(cfg.home, 'sharedMemory'),
+    vault: {
+      on: () => experimentOn(cfg.home, VAULT_EXPERIMENT),
+      dir: memoryVault.dir,
+      scan: () => {
+        memoryVault.importLegacyOnce({
+          home: os.homedir(),
+          claudeDirs: runner.safeAccounts().filter((a) => a.provider === 'claude').map((a) => a.configDir),
+          projects: projects.list({ archived: true }),
+          standingInstructions: instructions.given(),
+        });
+        return memoryVault.scanForSync();
+      },
+      apply: (p, text) => memoryVault.applySynced(p, text),
+    },
     claudeDirs: () => runner.safeAccounts().filter((a) => a.provider === 'claude').map((a) => a.configDir),
     codexDirs: () => runner.safeAccounts().filter((a) => a.provider === 'codex').map((a) => a.configDir),
     scrub: (text) => redactSecrets(scrubber.known.mask(text)).text,
     log,
+  });
+  // Keep each project's vault files in step whenever projects.json changes.
+  runner.onNotification((n) => {
+    if (n.method !== 'projects.updated' || !experimentOn(cfg.home, VAULT_EXPERIMENT)) return;
+    for (const p of projects.list()) memoryVault.syncProject(p);
   });
   // Made once the fixers are (below); the first heartbeats can come before.
   // Off with followMain, like the rest of following main.

@@ -23,7 +23,7 @@ import type { Logger } from './log.ts';
 
 // The same rule as convex/memorySync.ts MEMORY_PATH (memory-sync.test.ts
 // holds them to each other). Releases carry runner/ alone, so it's a copy.
-export const MEMORY_PATH = /^(?:global\/CLAUDE\.md|memory\/~(?:-[A-Za-z0-9-]*)?\/[A-Za-z0-9][A-Za-z0-9._-]*\.md)$/;
+export const MEMORY_PATH = /^(?:global\/CLAUDE\.md|memory\/~(?:-[A-Za-z0-9-]*)?\/[A-Za-z0-9][A-Za-z0-9._-]*\.md|vault\/(?:global\/(?:RULES|MEMORY)\.md|global\/topics\/[A-Za-z0-9][A-Za-z0-9._-]*\.md|projects\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\/(?:GOALS|STATE|CREW|COORDINATOR|MEMORY)\.md|projects\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\/topics\/[A-Za-z0-9][A-Za-z0-9._-]*\.md|repos\/~(?:-[A-Za-z0-9-]*)?\/(?:MEMORY\.md|topics\/[A-Za-z0-9][A-Za-z0-9._-]*\.md)))$/;
 export const MAX_MEMORY_PATH = 240;
 export const MAX_MEMORY_FILE = 128 * 1024;
 // One call's files, by count and by bytes of text (the backend refuses more,
@@ -33,6 +33,8 @@ export const MEMORY_BATCH_BYTES = 1024 * 1024;
 export const GLOBAL_PATH = 'global/CLAUDE.md';
 export const MEMORY_TICK_MS = 60_000;
 export const MEMORY_API_VERSION = 84;
+// API 117: backend accepts `vault/...` paths for the unified Memory Vault.
+export const VAULT_SYNC_API_VERSION = 117;
 // The most the main Mac keeps in memory-offers/ before it stops taking more.
 // Another runner's key can send offers as fast as it likes, so they can't be
 // allowed to fill the main Mac's disk; past this they wait in the backend,
@@ -47,11 +49,20 @@ export type MemoryOffer = { id: string; runnerId: string; path: string; hash: st
 export type MemoryBackend = {
   // This runner holds the owner key: the main Mac, whose files are the ones shared.
   readonly owner: boolean;
+  // Backend accepts `vault/...` paths (API 116).
+  readonly vaultSync?: boolean;
   put(files: MemoryPut[]): Promise<number>;
   since(after: number): Promise<{ rows: MemoryRow[]; more: boolean; seq: number }>;
   offer(files: { path: string; hash: string; text: string }[]): Promise<void>;
   offers(): Promise<MemoryOffer[]>;
   take(taken: { id: string; hash: string }[]): Promise<void>;
+};
+
+export type MemoryVaultSync = {
+  on: () => boolean;
+  dir: string;
+  scan: () => Map<string, string>;
+  apply: (vaultPrefixedPath: string, text: string | undefined) => boolean;
 };
 
 export type MemorySyncDeps = {
@@ -60,6 +71,8 @@ export type MemorySyncDeps = {
   // memory-offers/ on the main Mac.
   dataDir: string;
   on: () => boolean;
+  // Unified Memory Vault (memory-vault.ts, memoryVault experiment).
+  vault?: MemoryVaultSync;
   // Each Claude login's config dir (~/.claude for claude-main), and each
   // Codex one's (CODEX_HOME), as the runner knows them now.
   claudeDirs: () => string[];
@@ -368,7 +381,8 @@ export class MemorySync {
 
   // One pass. Exposed for tests.
   async tick(): Promise<void> {
-    if (this.running || this.stopped || !this.backend || !this.deps.on()) return;
+    const active = this.deps.on() || Boolean(this.deps.vault?.on() && this.backend?.vaultSync);
+    if (this.running || this.stopped || !this.backend || !active) return;
     this.running = true;
     try {
       if (this.backend.owner) {
@@ -393,7 +407,13 @@ export class MemorySync {
   // ---- the main Mac
 
   private async putUp(): Promise<void> {
-    const local = scanLocal(this.deps.home, this.deps.claudeDirs());
+    const local = this.deps.on() ? scanLocal(this.deps.home, this.deps.claudeDirs()) : new Map<string, string>();
+    const vaultActive = Boolean(this.deps.vault?.on() && this.backend?.vaultSync);
+    if (vaultActive) {
+      for (const [p, text] of this.deps.vault!.scan()) {
+        if (memoryPathOk(p)) local.set(p, text);
+      }
+    }
     const changes: MemoryPut[] = [];
     for (const [p, raw] of local) {
       const text = this.deps.scrub(raw);
@@ -401,6 +421,9 @@ export class MemorySync {
       if (this.manifest.files[p] !== hash) changes.push({ path: p, hash, text });
     }
     for (const p of Object.keys(this.manifest.files)) {
+      // Only mark gone for a namespace we actually scanned this pass.
+      if (p.startsWith('vault/') && !vaultActive) continue;
+      if (!p.startsWith('vault/') && !this.deps.on()) continue;
       if (!local.has(p)) changes.push({ path: p, hash: sha256(''), gone: true });
     }
     for (const batch of batches(changes)) {
@@ -483,7 +506,16 @@ export class MemorySync {
     const { home } = this.deps;
     const claude = this.deps.claudeDirs();
     const codex = this.deps.codexDirs();
-    const roots = uniq([...claudeDirsOf(home, claude), ...[path.join(home, '.codex'), ...codex].filter(isDirectory), path.join(home, '.agents')].map(real), (r) => r);
+    const vaultSync = this.deps.vault?.on() && this.backend?.vaultSync ? this.deps.vault : undefined;
+    const roots = uniq(
+      [
+        ...claudeDirsOf(home, claude),
+        ...[path.join(home, '.codex'), ...codex].filter(isDirectory),
+        path.join(home, '.agents'),
+        ...(vaultSync ? [vaultSync.dir] : []),
+      ].map(real),
+      (r) => r,
+    );
     const offers: { file: string; path: string; text: string; hash: string }[] = [];
     const writes: { file: string; path: string; text: string; hash: string; expect: string | undefined }[] = [];
     const deletes: { file: string; expect: string }[] = [];
@@ -498,7 +530,15 @@ export class MemorySync {
     for (const [p, want] of Object.entries(this.manifest.files)) {
       const text = this.cached(p);
       if (text === undefined) continue;
-      for (const file of targetsOf(p, home, claude, codex)) {
+      let dests: string[];
+      if (p.startsWith('vault/')) {
+        if (!vaultSync) continue;
+        dests = [path.join(vaultSync.dir, ...p.slice('vault/'.length).split('/'))];
+      } else {
+        if (!this.deps.on()) continue;
+        dests = targetsOf(p, home, claude, codex);
+      }
+      for (const file of dests) {
         const at = real(file);
         handled.add(at);
         if (!inside(at, roots)) continue;
@@ -562,9 +602,15 @@ export class MemorySync {
       }
     }
 
-    // Anything else here: new memories, and a global file the main Mac doesn't have.
-    const local = memoryFiles(home, claudeDirsOf(home, claude));
-    if (this.manifest.files[GLOBAL_PATH] === undefined) local.set(GLOBAL_PATH, targetsOf(GLOBAL_PATH, home, claude, codex));
+    // Anything else here: new memories, new local vault files, and a global file the main Mac doesn't have.
+    const local = this.deps.on() ? memoryFiles(home, claudeDirsOf(home, claude)) : new Map<string, string[]>();
+    if (this.deps.on() && this.manifest.files[GLOBAL_PATH] === undefined) local.set(GLOBAL_PATH, targetsOf(GLOBAL_PATH, home, claude, codex));
+    if (vaultSync) {
+      for (const p of vaultSync.scan().keys()) {
+        const f = path.join(vaultSync.dir, ...p.slice('vault/'.length).split('/'));
+        local.set(p, [f]);
+      }
+    }
     for (const [p, files] of local) {
       for (const file of files) {
         const at = real(file);

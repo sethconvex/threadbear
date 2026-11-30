@@ -547,4 +547,7 @@
 //    phone:starredModels, phone:setStarredModels, sync:starredModels,
 //    sync:setStarredModels). Queries return null when unset (so a client with
 //    local stars can seed once with onlyIfUnset) and `{ models, rev }` once set.
-export const API_VERSION = 116;
+// 117: shared memory accepts `vault/...` paths for the unified git-backed
+//    Memory Vault (memoryVault experiment). Older backends reject them, so
+//    runners upload `vault/...` paths only from 117.
+export const API_VERSION = 117;

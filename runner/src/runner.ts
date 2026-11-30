@@ -750,6 +750,8 @@ export type RunnerDeps = {
   projects?: Projects;
   /** Mike's standing instructions for every session (instructions.ts); '' for none. */
   standingInstructions?: () => string;
+  /** Unified Memory Vault brief (memory-vault.ts, memoryVault experiment). */
+  memoryBrief?: (rec: ThreadRecord, role: 'normal' | 'helper' | 'coordinator') => string | undefined;
   // A completed turn asked Mike to Restart to Update, by end_turn or in its
   // closing "What I need from you" (app-restarts.ts signs the thread up).
   appRestartAsked?: (threadId: string) => void;
@@ -867,6 +869,7 @@ export class Runner {
   models?: Pick<Models, 'generate'>;
   projects?: Projects;
   standingInstructions?: () => string;
+  memoryBrief?: (rec: ThreadRecord, role: 'normal' | 'helper' | 'coordinator') => string | undefined;
   coordinators?: Coordinators;
   activity = new Set<(a: ThreadActivity) => void>();
   patchCache: PatchCache = new Map();
@@ -998,6 +1001,7 @@ export class Runner {
     this.models = deps.models;
     this.projects = deps.projects;
     this.standingInstructions = deps.standingInstructions;
+    this.memoryBrief = deps.memoryBrief;
     this.appRestartAsked = deps.appRestartAsked;
     this.awaitingAppRestart = deps.awaitingAppRestart;
     this.appRestartWant = deps.appRestartWant;
@@ -6016,6 +6020,11 @@ export class Runner {
       rec.projectsTold = this.projects.briefIds(rec);
       const brief = this.projects.brief(rec);
       if (brief) parts.push(brief);
+    }
+    if (this.memoryBrief) {
+      const role = this.coordinators?.forThread(rec.id) ? 'coordinator' : this.coordinators?.helperOwner(rec.id) ? 'helper' : 'normal';
+      const vaultBrief = this.memoryBrief(rec, role);
+      if (vaultBrief) parts.push(vaultBrief);
     }
     // Where its worktree is and how its work gets to main.
     if (rec.worktree && !rec.worktree.removedAt) parts.push(worktreeInstructions(rec.worktree));

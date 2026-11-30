@@ -498,6 +498,24 @@ export const ACP_AGENTS: Record<AcpProvider, AcpAgent> = {
     env: opencodeEnv,
     identifies: (init) => /opencode/i.test(init.agentInfo?.name ?? '') || Boolean(init.authMethods?.some((m) => m.id === 'opencode-login')),
     modeFor: (mode) => (mode === 'plan' ? 'plan' : 'build'),
+    takesMcpServers: true,
+    mcpConfigFiles: (home, cwd) => [
+      path.join(home, '.config', 'opencode', 'opencode.json'),
+      path.join(home, '.config', 'opencode', 'opencode.jsonc'),
+      path.join(cwd, 'opencode.json'),
+      path.join(cwd, 'opencode.jsonc'),
+    ],
+    mcpToolName(call) {
+      const meta = (call as { _meta?: unknown })._meta;
+      if (meta && typeof meta === 'object') {
+        const m = meta as Record<string, unknown>;
+        const mcp = m.mcp as Record<string, unknown> | undefined;
+        if (mcp && typeof mcp.server === 'string' && typeof mcp.tool === 'string' && mcp.server.trim() && mcp.tool.trim()) {
+          return `${mcp.server}__${mcp.tool}`;
+        }
+      }
+      return undefined;
+    },
     probesModelEfforts: true,
     wakesAfterTasks: true,
   },
