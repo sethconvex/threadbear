@@ -175,7 +175,9 @@ export const SCENARIOS: Scenario[] = [
     // Review by another lab (runner/lab-review.ts): the turn that answered
     // the reviewer's findings carries the ledger to its done card.
     name: "a done card with another lab's review findings and what was done about each",
-    shows: ['Fixed the refresh bug.', 'Drops the session on refresh.', 'Logs the token.'],
+    // All surfaces initially fold the findings behind this heading. The route
+    // scenario test checks that the full ledger survives for expansion.
+    shows: ['Fixed the refresh bug.', 'Reviewed by Codex: all answered'],
     play: (p) => {
       p.reviewed({
         reviewer: 'Codex (codex-1)', independent: true, rounds: 1, threadId: 'review-1', passed: false,
