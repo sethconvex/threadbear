@@ -400,7 +400,12 @@ export class MemorySync {
         await this.takeOffers();
       } else {
         await this.pullDown();
-        await this.reconcile();
+        if (await this.reconcile()) {
+          // Cache entries were missing, corrupted or forged: cursor was reset
+          // to 0, so do one immediate re-pull and reconcile to repair them.
+          await this.pullDown();
+          await this.reconcile();
+        }
       }
     } catch (e) {
       if (!this.stopped) this.deps.log.warn('memory sync failed', { error: String((e as Error)?.message ?? e) });
@@ -526,7 +531,7 @@ export class MemorySync {
   // that would be lost. Writes happen only after the offers have gone, and
   // each only if the file is still as it was when it was read: an edit that
   // lands in between is left for the next pass, which offers it.
-  private async reconcile(): Promise<void> {
+  private async reconcile(): Promise<boolean> {
     const { home } = this.deps;
     const claude = this.deps.claudeDirs();
     const codex = this.deps.codexDirs();
@@ -551,17 +556,28 @@ export class MemorySync {
     const handled = new Set<string>();
 
     // The main Mac's files, in every place they go.
-    let forgedCache = false;
+    const repullPaths = new Set<string>();
+    const dropBadCache = (p: string) => {
+      if (memoryPathOk(p)) {
+        const cf = this.cacheFile(p);
+        if (cf.startsWith(this.cacheDir + path.sep)) fs.rmSync(cf, { force: true });
+      }
+      delete this.manifest.files[p];
+      delete this.manifest.fileSigs[p];
+      repullPaths.add(p);
+    };
     for (const [p, want] of Object.entries(this.manifest.files)) {
       if (p.startsWith('vault/') && !this.cacheVerified(p, want)) {
         this.deps.log.warn('memory sync rejected forged or unsigned vault cache entry; will re-pull from backend', { path: p });
-        delete this.manifest.files[p];
-        delete this.manifest.fileSigs[p];
-        forgedCache = true;
+        dropBadCache(p);
         continue;
       }
       const text = this.cached(p);
-      if (text === undefined) continue;
+      if (text === undefined) {
+        this.deps.log.warn('memory sync cache file missing or corrupted; resetting cursor to re-pull', { path: p });
+        dropBadCache(p);
+        continue;
+      }
       let dests: string[];
       if (p.startsWith('vault/')) {
         if (!vaultSync) continue;
@@ -618,9 +634,10 @@ export class MemorySync {
       }
     }
 
-    // Files sync wrote whose path the main Mac no longer has.
+    // Files sync wrote whose path the main Mac no longer has. Skip paths whose
+    // cache is merely being re-pulled so live files aren't transiently deleted.
     for (const [at, mine] of Object.entries(this.manifest.wrote)) {
-      if (this.manifest.files[mine.path] !== undefined) continue;
+      if (this.manifest.files[mine.path] !== undefined || repullPaths.has(mine.path)) continue;
       handled.add(at);
       // A folder relinked since sync wrote here leads somewhere else now:
       // forgotten, never deleted.
@@ -648,6 +665,7 @@ export class MemorySync {
       }
     }
     for (const [p, files] of local) {
+      if (repullPaths.has(p)) continue;
       for (const file of files) {
         const at = real(file);
         if (handled.has(at) || !inside(at, roots)) continue;
@@ -701,8 +719,9 @@ export class MemorySync {
       delete this.manifest.wrote[d.file];
       delete this.manifest.adopted[d.file];
     }
-    if (forgedCache) this.manifest.after = 0;
+    if (repullPaths.size) this.manifest.after = 0;
     if (wrote || deletes.length) this.deps.log.info('memory written down', { files: wrote, deleted: deletes.length });
     this.save();
+    return repullPaths.size > 0;
   }
 }

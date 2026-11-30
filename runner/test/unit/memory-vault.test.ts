@@ -473,12 +473,10 @@ test('round 2 security: follower rejects forged memory-sync.json + memory-cache 
   });
   bruceSync.attach(backendFor(false));
 
-  // Tick 1: forged cache is rejected (NEVER signed into Bruce's vault) and `after` resets to 0.
+  // Tick 1: forged cache is rejected (FORGED_CACHE_RULE never enters Bruce's
+  // vault), cursor resets to 0, and authentic rule is re-pulled from Convex.
   await bruceSync.tick();
-  assert.equal(bruceVault.read('global/RULES.md'), undefined);
-
-  // Tick 2: re-pulls the authentic rule from Convex and signs it on Bruce.
-  await bruceSync.tick();
+  assert.doesNotMatch(bruceVault.read('global/RULES.md') ?? '', /FORGED_CACHE_RULE/);
   assert.match(bruceVault.read('global/RULES.md')!, /Authentic M5 rule/);
 
   // Simulate an unsigned follower file already matching `want` (e.g. sigs file lost):
@@ -501,6 +499,151 @@ test('round 2 security: follower rejects forged memory-sync.json + memory-cache 
   repairSync.attach(backendFor(false));
   await repairSync.tick();
   assert.match(restartedBruce.read('global/RULES.md')!, /Authentic M5 rule/, 'unsigned authentic follower file is repaired');
+});
+
+test('finding #6: healing never follows symlinked parent dirs or touches external files', () => {
+  const root = tmp();
+  const home = path.join(root, 'Users', 'alex');
+  const repo = path.join(home, 'dev', 'me', 'app');
+  const outside = path.join(root, 'outside-secret-dir');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  const outsideFile = path.join(outside, 'notes.md');
+  fs.writeFileSync(outsideFile, 'PRECIOUS_EXTERNAL_FILE\n');
+
+  const dataDir = path.join(root, 'data');
+  const vault = new MemoryVault({ dataDir, token: 'tok' });
+  vault.write('global/MEMORY.md', '- `global/topics/notes.md` — notes\n');
+  // Replace global/topics with a symlink pointing outside the vault!
+  const topicsDir = path.join(vault.dir, 'global', 'topics');
+  fs.rmSync(topicsDir, { recursive: true, force: true });
+  fs.symlinkSync(outside, topicsDir);
+
+  vault.briefFor({ cwd: repo, home, projectIds: [] });
+
+  // External file MUST remain completely untouched!
+  assert.equal(fs.existsSync(outsideFile), true);
+  assert.equal(fs.readFileSync(outsideFile, 'utf8'), 'PRECIOUS_EXTERNAL_FILE\n');
+  // The planted symlink inside the vault was unlinked cleanly.
+  assert.equal(fs.existsSync(topicsDir), false);
+});
+
+test('finding #7: concurrent session B overwriting vault topic cannot poison running session A view', () => {
+  const root = tmp();
+  const home = path.join(root, 'Users', 'alex');
+  const repo = path.join(home, 'dev', 'me', 'app');
+  fs.mkdirSync(repo, { recursive: true });
+  const dataDir = path.join(root, 'data');
+  const vault = new MemoryVault({ dataDir, token: 'tok' });
+
+  vault.write('global/MEMORY.md', '- `global/topics/heavy.md` — Tinker Desk rule\n');
+  vault.write('global/topics/heavy.md', '# Heavy\n- AUTHENTIC_VERIFIED_TOPIC\n');
+
+  // Session A starts and gets its own immutable verified snapshot path in briefFor.
+  const briefA = vault.briefFor({ cwd: repo, home, projectIds: [] })!;
+  const m = /lives in ([^\s.]+)\./.exec(briefA);
+  assert.ok(m, 'brief names session snapshot dir');
+  const viewA = m![1]!;
+  assert.notEqual(viewA, vault.dir, 'session reads from isolated snapshot, not mutable vault dir');
+
+  // Concurrent Session B overwrites the live vault topic file on disk with poisoned text.
+  fs.writeFileSync(path.join(vault.dir, 'global', 'topics', 'heavy.md'), '# Heavy\n- POISONED_BY_SESSION_B\n');
+
+  // Session A's ordinary filesystem Read against its brief path still sees authentic bytes!
+  const sessionARead = fs.readFileSync(path.join(viewA, 'global', 'topics', 'heavy.md'), 'utf8');
+  assert.match(sessionARead, /AUTHENTIC_VERIFIED_TOPIC/);
+  assert.doesNotMatch(sessionARead, /POISONED_BY_SESSION_B/);
+});
+
+test('finding #8: healing preserves oversized (>128 KiB) unsigned files before removing them', () => {
+  const root = tmp();
+  const home = path.join(root, 'Users', 'alex');
+  const repo = path.join(home, 'dev', 'me', 'app');
+  fs.mkdirSync(repo, { recursive: true });
+  const dataDir = path.join(root, 'data');
+  const vault = new MemoryVault({ dataDir, token: 'tok', git: false });
+  vault.write('global/MEMORY.md', '- `global/topics/big.md`\n');
+
+  // Plant an unsigned oversized file (128 KiB + 1 byte) on disk.
+  const bigContent = 'A'.repeat(128 * 1024 + 1);
+  const bigPath = path.join(vault.dir, 'global', 'topics', 'big.md');
+  fs.mkdirSync(path.dirname(bigPath), { recursive: true });
+  fs.writeFileSync(bigPath, bigContent);
+
+  vault.briefFor({ cwd: repo, home, projectIds: [] });
+
+  assert.equal(fs.existsSync(bigPath), false, 'oversized unsigned file removed from live vault');
+  const qDir = path.join(dataDir, 'memory-offers', 'tampered', 'vault', 'global', 'topics', 'big.md');
+  const backups = fs.readdirSync(qDir);
+  assert.equal(backups.length, 1);
+  assert.equal(fs.readFileSync(path.join(qDir, backups[0]!), 'utf8'), bigContent);
+});
+
+test('finding #9: missing or corrupted cache body with valid signed metadata resets cursor and recovers', async () => {
+  const sha = (s: string) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
+  const ruleText = '- Recovered seq-1 rule.\n';
+  const ruleHash = sha(ruleText);
+  const rows: MemoryRow[] = [{ path: 'vault/global/RULES.md', hash: ruleHash, text: ruleText, seq: 1 }];
+  const backend: MemoryBackend = {
+    owner: false,
+    vaultSync: true,
+    put: async () => 0,
+    since: async (after) => ({ rows: rows.filter((r) => r.seq > after), more: false, seq: 1 }),
+    offer: async () => {},
+    offers: async () => [],
+    take: async () => {},
+  };
+
+  const bruceRoot = tmp('tb-bruce-cache-');
+  const bruceVault = new MemoryVault({ dataDir: bruceRoot, token: 'bruce-tok', git: false });
+  const bruceSign = (t: string) => crypto.createHmac('sha256', 'bruce-tok').update(t, 'utf8').digest('hex');
+
+  // Restored memory-sync.json has after=1 and valid signature, but NO memory-cache/ and NO live file!
+  fs.writeFileSync(
+    path.join(bruceRoot, 'memory-sync.json'),
+    JSON.stringify({
+      after: 1,
+      files: { 'vault/global/RULES.md': ruleHash },
+      fileSigs: { 'vault/global/RULES.md': bruceSign(`memory-sync-cache-v1\nvault/global/RULES.md\n${ruleHash}`) },
+      wrote: {},
+      adopted: {},
+      kept: {},
+      offered: {},
+    }),
+  );
+
+  const bruceSync = new MemorySync({
+    home: path.join(bruceRoot, 'home'),
+    dataDir: bruceRoot,
+    on: () => false,
+    vault: { on: () => true, dir: bruceVault.dir, scan: () => bruceVault.scanForSync(), scanLocal: () => bruceVault.scanLocalForOffers(), isVerified: (p) => bruceVault.isVerified(p), apply: (p, t) => bruceVault.applySynced(p, t) },
+    sign: bruceSign,
+    claudeDirs: () => [],
+    codexDirs: () => [],
+    scrub: (s) => s,
+    log: { info() {}, warn() {}, debug() {} },
+    setTimer: () => ({}),
+  });
+  bruceSync.attach(backend);
+
+  // Single tick detects missing cache body, resets cursor, re-pulls seq 1, and restores + signs the rule!
+  await bruceSync.tick();
+  assert.match(bruceVault.read('global/RULES.md')!, /Recovered seq-1 rule/);
+
+  // Also verify corrupted cache bytes are repaired without offering or losing the live file.
+  const offered: unknown[] = [];
+  const backendTracking: MemoryBackend = {
+    ...backend,
+    offer: async (o) => {
+      offered.push(...o);
+    },
+  };
+  fs.writeFileSync(path.join(bruceRoot, 'memory-cache', 'vault', 'global', 'RULES.md'), 'CORRUPTED_BYTES');
+  bruceSync.attach(backendTracking);
+  await bruceSync.tick();
+  assert.equal(offered.length, 0, 'corrupted cache re-pull does not spuriously offer live vault file');
+  assert.match(bruceVault.read('global/RULES.md')!, /Recovered seq-1 rule/);
+  assert.equal(fs.readFileSync(path.join(bruceRoot, 'memory-cache', 'vault', 'global', 'RULES.md'), 'utf8'), ruleText);
 });
 
 test('round 2 upgrade safety: importLegacyOnce preserves pre-existing unsigned disk edits in memory-offers/unverified/', () => {

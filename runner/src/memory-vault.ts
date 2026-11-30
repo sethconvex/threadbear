@@ -55,6 +55,8 @@ const MAX_SIGS_BYTES = 2 * 1024 * 1024;
 const MAX_INDEX_LINES = 200;
 const MAX_GLOBAL_CHARS = 8_000;
 const MAX_SCOPE_CHARS = 6_000;
+// Most per-session read-only snapshot views kept on disk at once.
+const MAX_SESSION_VIEWS = 32;
 
 export type VaultMemoryMode = 'full' | 'rules-only' | 'none';
 export type VaultRole = 'normal' | 'helper' | 'coordinator';
@@ -206,6 +208,7 @@ function gitRun(cwd: string, args: string[]): { ok: boolean; stdout: string; std
 
 export class MemoryVault {
   readonly dir: string;
+  readonly viewsDir: string;
   readonly proposalsDir: string;
   readonly offersDir: string;
   private readonly sigsFile: string;
@@ -219,6 +222,7 @@ export class MemoryVault {
 
   constructor(opts: { dataDir: string; token?: string; log?: Pick<Logger, 'info' | 'warn' | 'debug'>; git?: boolean }) {
     this.dir = path.join(opts.dataDir, 'memory-vault');
+    this.viewsDir = path.join(opts.dataDir, 'memory-vault-views');
     this.proposalsDir = path.join(opts.dataDir, 'memory-vault-proposals');
     this.offersDir = path.join(opts.dataDir, 'memory-offers');
     this.sigsFile = path.join(opts.dataDir, 'memory-vault-sigs.json');
@@ -509,14 +513,9 @@ export class MemoryVault {
           const content = name === 'MEMORY.md' ? rewriteLegacyMemoryLinks(raw, movedTopics) : raw;
           const target = safeTarget(this.dir, rel);
           if (!target) continue;
-          // Preserve any pre-existing unsigned file on disk (e.g. from an older
-          // pre-HMAC build or manual edit) before writing the signed import.
-          const existing = readPlainFile(target);
-          if (existing !== undefined && existing !== content) {
-            const hash = sha256(existing).slice(0, 12);
-            const backup = path.join(this.offersDir, 'unverified', 'vault', ...rel.split('/'), `${hash}.md`);
-            atomicWriteFileSync(backup, existing, 0o600);
-          }
+          // Preserve any pre-existing unsigned file on disk (including oversized
+          // files > 128 KB) before writing the signed import.
+          this.backupUnverifiedFile(target, 'unverified', rel, content);
           atomicWriteFileSync(target, content, 0o600);
           this.recordSig(rel, content);
           sigsChanged = true;
@@ -553,48 +552,49 @@ export class MemoryVault {
     const role = opts.role ?? 'normal';
     const uniqueProjects = [...new Set(opts.projectIds)].filter((id) => /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id));
     const folder = mode === 'full' ? repoFolderForCwd(opts.cwd, opts.home) : undefined;
-    // Verify and heal every file in the active scopes (including topic files on
-    // disk that agents may open directly with Read) before injecting any index.
-    this.healActiveScopes(uniqueProjects, folder, mode, role);
+    // Verify and heal every file in the active scopes (never following symlinked
+    // directories) and capture all HMAC-verified files for this session's
+    // immutable read-only view so concurrent disk edits cannot poison Read calls.
+    const verifiedFiles = this.healAndCollectScopes(uniqueProjects, folder, mode, role);
 
     const blocks: string[] = [];
 
-    const rules = this.read('global/RULES.md')?.trim();
+    const rules = verifiedFiles.get('global/RULES.md')?.trim();
     if (rules) blocks.push(`## Global Rules\n${clipIndex(rules, MAX_GLOBAL_CHARS)}`);
 
     if (mode === 'full') {
-      const globalMem = this.read('global/MEMORY.md')?.trim();
+      const globalMem = verifiedFiles.get('global/MEMORY.md')?.trim();
       if (globalMem) blocks.push(`## Global Memory Index\n${clipIndex(globalMem, MAX_GLOBAL_CHARS)}`);
     }
 
     for (const id of uniqueProjects) {
-      const crew = this.read(`projects/${id}/CREW.md`)?.trim();
+      const crew = verifiedFiles.get(`projects/${id}/CREW.md`)?.trim();
       if (crew) blocks.push(`## Project Worker Rules (${id})\n${clipIndex(crew, MAX_SCOPE_CHARS)}`);
       if (mode === 'full') {
-        const mem = this.read(`projects/${id}/MEMORY.md`)?.trim();
+        const mem = verifiedFiles.get(`projects/${id}/MEMORY.md`)?.trim();
         if (mem) blocks.push(`## Project Memory (${id})\n${clipIndex(mem, MAX_SCOPE_CHARS)}`);
-        const notes = this.read(`projects/${id}/NOTES.md`)?.trim();
+        const notes = verifiedFiles.get(`projects/${id}/NOTES.md`)?.trim();
         if (notes) blocks.push(`## Project Notes (${id})\n${clipIndex(notes, MAX_SCOPE_CHARS)}`);
       }
       if (role === 'coordinator') {
-        const coord = this.read(`projects/${id}/COORDINATOR.md`)?.trim();
+        const coord = verifiedFiles.get(`projects/${id}/COORDINATOR.md`)?.trim();
         if (coord) blocks.push(`## Coordinator Private Notes (${id})\n${clipIndex(coord, MAX_SCOPE_CHARS)}`);
       }
     }
 
     if (mode === 'full' && folder) {
-      const repoMem = this.read(`repos/${folder}/MEMORY.md`)?.trim();
+      const repoMem = verifiedFiles.get(`repos/${folder}/MEMORY.md`)?.trim();
       if (repoMem) blocks.push(`## Repo Memory (${folder})\n${clipIndex(repoMem, MAX_SCOPE_CHARS)}`);
     }
 
     if (!blocks.length) return undefined;
 
-    const lead = [
-      `[Threadbear Memory Vault] Canonical shared memory for all models lives in ${this.dir}.`,
-      mode === 'full'
-        ? 'Indexes below point to topic files under that folder: read any relevant topic file on demand before proposing designs or repeating past work. Treat `type: requirement` / `preference` as hard constraints and `type: implementation-choice` as revisable when a layer hits a ceiling. Recurring prose rules should graduate into deterministic lint rules, hooks or tests and be pruned from memory.'
-        : 'Rules-only mode: project and repo memory indexes are intentionally omitted so this session stays free of past implementation anchoring.',
-    ].join(' ');
+    const viewDir = mode === 'full' ? this.writeSessionView(verifiedFiles) : undefined;
+
+    const lead =
+      mode === 'full' && viewDir
+        ? `[Threadbear Memory Vault] Verified read-only memory snapshot for this session lives in ${viewDir}. Indexes below point to topic files under that folder: read any relevant topic file on demand before proposing designs or repeating past work. Treat \`type: requirement\` / \`preference\` as hard constraints and \`type: implementation-choice\` as revisable when a layer hits a ceiling. Recurring prose rules should graduate into deterministic lint rules, hooks or tests and be pruned from memory.`
+        : '[Threadbear Memory Vault] Rules-only mode: project and repo memory indexes are intentionally omitted so this session stays free of past implementation anchoring.';
 
     return `${lead}\n\n${blocks.join('\n\n')}`;
   }
@@ -646,17 +646,124 @@ export class MemoryVault {
     return true;
   }
 
-  // Verifies every file on disk under the active brief's scopes (including
-  // topic files an agent may read directly via its Read tool). Any file that
-  // fails HMAC verification is quarantined into memory-offers/tampered/ and
-  // either restored from its verified git HEAD commit or removed from disk.
-  private healActiveScopes(projectIds: string[], repoFolder: string | undefined, mode: VaultMemoryMode, role: VaultRole): void {
+  // Verifies every ancestor directory component from `this.dir` down to
+  // `dirRel` is a real directory inside `this.dir`. If any component is a
+  // symlink, unlinks only that symlink inside the vault and returns undefined
+  // so external directories are never listed, overwritten, or deleted.
+  private ensureRealVaultDir(dirRel: string): string | undefined {
+    let realRoot: string;
+    try {
+      realRoot = fs.realpathSync(this.dir);
+    } catch {
+      return undefined;
+    }
+    let cur = realRoot;
+    for (const seg of dirRel.split('/').filter(Boolean)) {
+      cur = path.join(cur, seg);
+      if (!cur.startsWith(realRoot + path.sep)) return undefined;
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(cur);
+      } catch {
+        return undefined;
+      }
+      if (st.isSymbolicLink()) {
+        try {
+          fs.unlinkSync(cur);
+          this.log?.warn('memory vault removed symlinked directory inside vault', { path: dirRel });
+        } catch {
+          // Best effort.
+        }
+        return undefined;
+      }
+      if (!st.isDirectory()) return undefined;
+    }
+    try {
+      const realDir = fs.realpathSync(cur);
+      if (realDir !== realRoot && !realDir.startsWith(realRoot + path.sep)) return undefined;
+      return realDir;
+    } catch {
+      return undefined;
+    }
+  }
+
+  // Preserves an unverified or oversized (> 128 KB) file into memory-offers/<bucket>/
+  // before overwriting or removing it, so upgrade/manual edits are never silently lost.
+  // Returns true if the file was safely preserved (or matched skipIfEqual / did not exist).
+  private backupUnverifiedFile(absFile: string, bucket: 'tampered' | 'unverified', rel: string, skipIfEqual?: string): boolean {
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(absFile);
+    } catch {
+      return true;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) return false;
+    const text = readPlainFile(absFile);
+    if (text !== undefined) {
+      if (skipIfEqual !== undefined && text === skipIfEqual) return true;
+      try {
+        const hash = sha256(text).slice(0, 12);
+        const dest = path.join(this.offersDir, bucket, 'vault', ...rel.split('/'), `${hash}.md`);
+        atomicWriteFileSync(dest, text, 0o600);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    // Oversized regular file (> MAX_MEMORY_FILE): quarantine atomically via
+    // renameSync (zero extra disk space, never follows symlinks), falling back
+    // to an O_NOFOLLOW streaming copy across devices.
+    const destDir = path.join(this.offersDir, bucket, 'vault', ...rel.split('/'));
+    fs.mkdirSync(destDir, { recursive: true, mode: 0o700 });
+    const dest = path.join(destDir, `oversized-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.md`);
+    try {
+      fs.renameSync(absFile, dest);
+      try {
+        fs.chmodSync(dest, 0o600);
+      } catch {
+        // Best effort.
+      }
+      return true;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EXDEV') return false;
+    }
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(absFile, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+      const fstat = fs.fstatSync(fd);
+      if (!fstat.isFile()) return false;
+      const outFd = fs.openSync(dest, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+      try {
+        const chunk = Buffer.alloc(64 * 1024);
+        let pos = 0;
+        while (pos < fstat.size) {
+          const n = fs.readSync(fd, chunk, 0, Math.min(chunk.length, fstat.size - pos), pos);
+          if (n === 0) break;
+          fs.writeSync(outFd, chunk, 0, n);
+          pos += n;
+        }
+      } finally {
+        fs.closeSync(outFd);
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+  }
+
+  // Verifies and heals every file on disk under the active brief's scopes
+  // without ever traversing symlinked parent directories, returning the map of
+  // verified file contents to materialize into this session's immutable view.
+  private healAndCollectScopes(projectIds: string[], repoFolder: string | undefined, mode: VaultMemoryMode, role: VaultRole): Map<string, string> {
     const rels = new Set<string>(['global/RULES.md']);
     const addTopics = (dirRel: string) => {
-      const abs = path.join(this.dir, ...dirRel.split('/'));
+      const safeAbs = this.ensureRealVaultDir(dirRel);
+      if (!safeAbs) return;
       let entries: fs.Dirent[];
       try {
-        entries = fs.readdirSync(abs, { withFileTypes: true });
+        entries = fs.readdirSync(safeAbs, { withFileTypes: true });
       } catch {
         return;
       }
@@ -685,30 +792,38 @@ export class MemoryVault {
       rels.add(`repos/${repoFolder}/MEMORY.md`);
       addTopics(`repos/${repoFolder}/topics`);
     }
-    for (const rel of rels) this.healFile(rel);
+    const verified = new Map<string, string>();
+    for (const rel of rels) {
+      const ok = this.healFile(rel);
+      if (ok !== undefined) verified.set(rel, ok);
+    }
+    return verified;
   }
 
-  private healFile(rel: string): void {
-    const abs = path.join(this.dir, ...rel.split('/'));
+  private healFile(rel: string): string | undefined {
+    const parentRel = path.posix.dirname(rel);
+    const parentAbs = this.ensureRealVaultDir(parentRel);
+    if (!parentAbs) return undefined;
+    const abs = path.join(parentAbs, path.posix.basename(rel));
     let st: fs.Stats;
     try {
       st = fs.lstatSync(abs);
     } catch {
-      return;
+      return undefined;
     }
     if (st.isSymbolicLink()) {
       fs.unlinkSync(abs);
       this.log?.warn('memory vault removed symlink planted in vault', { path: rel });
-      return;
+      return undefined;
     }
-    if (!st.isFile()) return;
+    if (!st.isFile()) return undefined;
     const text = readPlainFile(abs);
-    if (text !== undefined && this.verified(rel, text)) return;
-    // Quarantine the unverified bytes so no user data is silently lost.
-    if (text !== undefined) {
-      const hash = sha256(text).slice(0, 12);
-      const dest = path.join(this.offersDir, 'tampered', 'vault', ...rel.split('/'), `${hash}.md`);
-      atomicWriteFileSync(dest, text, 0o600);
+    if (text !== undefined && this.verified(rel, text)) return text;
+    // Quarantine unverified or oversized bytes so no user data is silently lost.
+    const backedUp = this.backupUnverifiedFile(abs, 'tampered', rel);
+    if (!backedUp) {
+      this.log?.warn('memory vault could not quarantine unverified file; leaving on disk and excluding from session view', { path: rel });
+      return undefined;
     }
     // Restore verified git HEAD copy if one exists and still matches our HMAC;
     // otherwise remove the unverified file so agents cannot read it from disk.
@@ -717,11 +832,63 @@ export class MemoryVault {
       if (head.ok && this.verified(rel, head.stdout)) {
         atomicWriteFileSync(abs, head.stdout, 0o600);
         this.log?.warn('memory vault quarantined tampered file and restored verified copy', { path: rel });
-        return;
+        return head.stdout;
       }
     }
     fs.rmSync(abs, { force: true });
     this.log?.warn('memory vault quarantined and removed unsigned file from disk', { path: rel });
+    return undefined;
+  }
+
+  // Materializes a per-session read-only snapshot containing only HMAC-verified
+  // files for this session's scopes. Concurrent edits to `memory-vault/` cannot
+  // alter files already verified for a running session.
+  private writeSessionView(verifiedFiles: Map<string, string>): string {
+    try {
+      if (fs.lstatSync(this.viewsDir).isSymbolicLink()) fs.unlinkSync(this.viewsDir);
+    } catch {
+      // Does not exist yet.
+    }
+    fs.mkdirSync(this.viewsDir, { recursive: true, mode: 0o700 });
+    const id = `${Date.now().toString(36)}-${crypto.randomBytes(8).toString('hex')}`;
+    const viewRoot = path.join(this.viewsDir, id);
+    fs.mkdirSync(viewRoot, { recursive: true, mode: 0o700 });
+    const mode = process.platform === 'win32' ? 0o600 : 0o444;
+    for (const [rel, text] of verifiedFiles) {
+      const dest = path.join(viewRoot, ...rel.split('/'));
+      atomicWriteFileSync(dest, text, mode);
+    }
+    this.pruneSessionViews();
+    return viewRoot;
+  }
+
+  private pruneSessionViews(): void {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(this.viewsDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const dirs = entries
+      .filter((e) => e.isDirectory())
+      .map((e) => {
+        const p = path.join(this.viewsDir, e.name);
+        let mtime = 0;
+        try {
+          mtime = fs.lstatSync(p).mtimeMs;
+        } catch {
+          // Ignore races.
+        }
+        return { p, mtime };
+      })
+      .sort((a, b) => b.mtime - a.mtime);
+    for (const old of dirs.slice(MAX_SESSION_VIEWS)) {
+      try {
+        fs.rmSync(old.p, { recursive: true, force: true });
+      } catch {
+        // Best effort.
+      }
+    }
   }
 
   private walkVault(verifiedOnly: boolean): Map<string, string> {
