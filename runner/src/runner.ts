@@ -4737,6 +4737,7 @@ export class Runner {
       for (const text of checked.notes) this.emit(st, { type: 'system.note', text }, rt.turn?.turnId);
     }
     if (params.model !== undefined || providerChanged || model !== rec.model) {
+      delete rec.modelFallback;
       if (account && model && model === params.model) rec.explicitModel = explicitModelKind(account, model);
       else delete rec.explicitModel;
     }

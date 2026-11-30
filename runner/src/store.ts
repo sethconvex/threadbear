@@ -90,6 +90,7 @@ function listOf(v: unknown, kind: 'object' | 'string' | 'number'): unknown[] | u
 export function normaliseRecord(rec: Record<string, unknown>, trackChanged = true): boolean {
   const before = trackChanged ? JSON.stringify(rec) : undefined;
   if (!rec.model || (rec.explicitModel !== 'pickerId' && rec.explicitModel !== 'modelId' && rec.explicitModel !== 'unresolved')) delete rec.explicitModel;
+  if (rec.modelFallback !== true || !rec.explicitModel) delete rec.modelFallback;
   for (const k of OBJECTS) if (rec[k] !== undefined && !isObject(rec[k])) delete rec[k];
   for (const [k, kind] of [...OBJECT_LISTS.map((k) => [k, 'object'] as const), ...STRING_LISTS.map((k) => [k, 'string'] as const), ...NUMBER_LISTS.map((k) => [k, 'number'] as const)]) {
     if (rec[k] === undefined) continue;
@@ -205,6 +206,8 @@ export type ThreadRecord = {
   // The requested model survived validation. Defaults and older records
   // that didn't save its origin keep the usual pool spillover.
   explicitModel?: 'pickerId' | 'modelId' | 'unresolved';
+  // The schedule opted in to treating the explicit model as a preference.
+  modelFallback?: true;
   effort?: EffortLevel;
   modelInUse?: string; // full id the CLI ran the last turn on
   effortInUse?: EffortLevel; // the level the CLI reported for the last turn

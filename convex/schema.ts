@@ -1265,6 +1265,8 @@ export const appSchema = defineSchema({
     provider: v.optional(v.string()),
     // Since API 100: each thread it starts begins starred.
     starThreads: v.optional(v.boolean()),
+    // Since API 115: a scheduled model can fall back within its named pool.
+    modelFallback: v.optional(v.boolean()),
     claim: v.optional(v.object({ holder: v.string(), until: v.number() })),
     runRequestedAt: v.optional(v.string()),
     // When what a runner reads last changed (API 48), for sync:schedulesSince.

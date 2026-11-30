@@ -1095,6 +1095,8 @@ export type Schedule = {
   // threads on, as the picker's heading had it (else the model's kind).
   provider?: Provider;
   model?: string;
+  // With a named pool and model: use the rest of the pool if this model runs out.
+  modelFallback?: boolean;
   effort?: EffortLevel;
   permissionMode?: PermissionMode;
   // Each thread it starts begins starred (the Starred section above the

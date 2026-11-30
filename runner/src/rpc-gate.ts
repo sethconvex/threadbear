@@ -374,7 +374,7 @@ export class CallerGate {
     // has a check. A login another runner doesn't have is saved as given and
     // stops the schedule quietly, like a delete (OpenCode's review of the
     // Daybreak finding 138 fix).
-    const changes = ['text', 'title', 'at', 'cron', 'cwd', 'timezone', 'accountId', 'poolId', 'provider', 'model', 'effort'].some((k) => p[k] !== undefined) || (p.paused === false && sc.paused);
+    const changes = ['text', 'title', 'at', 'cron', 'cwd', 'timezone', 'accountId', 'poolId', 'provider', 'model', 'modelFallback', 'effort'].some((k) => p[k] !== undefined) || (p.paused === false && sc.paused);
     if (changes && (above(was, caller) || sc.check)) throw needs(`changing the schedule "${sc.title}"`, 'update_schedule');
     // Lowering one above the caller, or taking its check off, is free for a
     // schedule the caller could have made, but on Mike's it takes away what he

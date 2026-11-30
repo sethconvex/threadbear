@@ -142,6 +142,7 @@ export type CreateScheduleParams = {
   // With poolId: the kind of login in a pool of several kinds.
   provider?: Provider;
   model?: string;
+  modelFallback?: boolean;
   effort?: EffortLevel;
   permissionMode?: PermissionMode;
   // Each new thread starts starred. Only without threadId.
@@ -182,6 +183,7 @@ export type UpdateScheduleParams = {
   // it, so it never sends a model to a login of another kind.
   provider?: Provider | null;
   model?: string | null;
+  modelFallback?: boolean;
   effort?: EffortLevel | null;
   permissionMode?: PermissionMode;
   starThreads?: boolean;
@@ -922,6 +924,7 @@ export class Scheduler {
     const away = runnerId !== this.self.id;
     if (p.accountId && p.poolId) throw bad('Give accountId or poolId, not both: a pool picks the login.');
     if (p.provider && !p.poolId) throw bad('provider is for a schedule with a poolId: a login has its own.');
+    if (p.modelFallback && (p.threadId || !p.poolId || !p.model?.trim())) throw bad('modelFallback needs a named pool and model on a new-thread schedule.');
     if (away && p.threadId) throw bad("A schedule that sends to a thread runs on that thread's runner; leave runnerId out.");
     if (p.threadId && p.starThreads) throw bad("starThreads is for a schedule that starts a new thread each time; star the thread itself instead.");
     const now = this.iso();
@@ -962,6 +965,7 @@ export class Scheduler {
       if (p.permissionMode) rec.permissionMode = p.permissionMode;
       if (p.starThreads) rec.starThreads = true;
     }
+    if (p.modelFallback) rec.modelFallback = true;
     if (p.check?.trim()) rec.check = checkedCheck(p.check);
     if (p.checkTimeoutSecs !== undefined) rec.checkTimeoutSecs = checkedTimeout(p.checkTimeoutSecs);
     if (p.createdBy) rec.createdBy = p.createdBy;
@@ -1070,13 +1074,16 @@ export class Scheduler {
         if (p.provider) throw bad('provider is for a schedule with a poolId: a login has its own.');
         delete rec.provider;
       }
+      if (p.modelFallback && (!rec.poolId || !rec.model?.trim())) throw bad('modelFallback needs a named pool and model on a new-thread schedule.');
+      if (p.modelFallback === true) rec.modelFallback = true;
+      else if (p.modelFallback === false || !rec.poolId || !rec.model?.trim()) delete rec.modelFallback;
       if (p.effort !== undefined) setOrDelete(rec, 'effort', p.effort);
       if (p.permissionMode !== undefined) rec.permissionMode = p.permissionMode;
       if (p.starThreads === true) rec.starThreads = true;
       else if (p.starThreads === false) delete rec.starThreads;
     } else if (p.starThreads) {
       throw bad("starThreads is for a schedule that starts a new thread each time; star the thread itself instead.");
-    } else if ([p.cwd, p.accountId, p.poolId, p.provider, p.model, p.effort, p.permissionMode].some((x) => x !== undefined)) {
+    } else if ([p.cwd, p.accountId, p.poolId, p.provider, p.model, p.modelFallback, p.effort, p.permissionMode].some((x) => x !== undefined)) {
       throw bad("This schedule sends to a thread, so it has no folder, account or model of its own; change the thread's.");
     }
     rec.updatedAt = this.iso();
@@ -1935,6 +1942,7 @@ export class Scheduler {
         poolId: rec.poolId,
         ...(rec.poolId && rec.provider ? { provider: rec.provider } : {}),
         model: rec.model,
+        modelFallback: rec.modelFallback,
         effort: rec.effort,
         permissionMode: rec.permissionMode,
         ...(rec.starThreads ? { starred: true } : {}),
@@ -2200,6 +2208,7 @@ export function scheduleMethods(s: Scheduler): Record<string, (p: Record<string,
         poolId: str(p, 'poolId'),
         provider: provider(p.provider) ?? undefined,
         model: str(p, 'model'),
+        modelFallback: bool(p, 'modelFallback'),
         effort: effort(p.effort) ?? undefined,
         permissionMode: mode(p.permissionMode),
         starThreads: bool(p, 'starThreads'),
@@ -2225,6 +2234,7 @@ export function scheduleMethods(s: Scheduler): Record<string, (p: Record<string,
       if (p.timezone !== undefined) upd.timezone = p.timezone === null ? null : str(p, 'timezone');
       if (p.poolId !== undefined) upd.poolId = p.poolId === null ? null : str(p, 'poolId');
       if (p.model !== undefined) upd.model = p.model === null ? null : str(p, 'model');
+      if (p.modelFallback !== undefined) upd.modelFallback = bool(p, 'modelFallback');
       if (p.provider !== undefined) upd.provider = provider(p.provider);
       if (p.effort !== undefined) upd.effort = effort(p.effort);
       if (p.permissionMode !== undefined) upd.permissionMode = mode(p.permissionMode);

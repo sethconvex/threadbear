@@ -838,7 +838,8 @@ export function buildThreadbearTools(
   const scheduleLine = async (sc: Schedule): Promise<string> => {
     const state = sc.finishedAt ? 'done' : sc.paused ? 'paused' : sc.nextRunAt ? `next ${relativeFuture(sc.nextRunAt, now())} (${sc.nextRunAt})` : 'no more runs';
     // A new-thread one says what it runs on, so a change to it shows.
-    const on = [sc.accountId, sc.poolId && `${sc.poolId} pool${sc.provider ? ` (${sc.provider})` : ''}`, sc.model, sc.effort, sc.permissionMode && sc.permissionMode !== 'full' ? sc.permissionMode : undefined].filter(Boolean).join(', ');
+    const model = sc.model && (sc.modelFallback ? `${sc.model} preferred` : sc.model);
+    const on = [sc.accountId, sc.poolId && `${sc.poolId} pool${sc.provider ? ` (${sc.provider})` : ''}`, model, sc.effort, sc.permissionMode && sc.permissionMode !== 'full' ? sc.permissionMode : undefined].filter(Boolean).join(', ');
     const target = sc.threadId ? (sc.threadId === selfId ? 'this thread' : `thread ${sc.threadId.slice(0, 8)} ${await titleOf(sc.threadId)}`) : `a new thread in ${sc.cwd ?? 'its default folder'}${on ? ` (${on})` : ''}`;
     const last = sc.lastRun && sc.lastRun.outcome !== 'sent' ? `; last run ${sc.lastRun.outcome}: ${sc.lastRun.note ?? ''}` : '';
     const checked = sc.check ? `; check: ${sc.check.length > 80 ? sc.check.slice(0, 80) + '…' : sc.check}${sc.checkTimeoutSecs ? ` (up to ${sc.checkTimeoutSecs} s)` : ''}` : '';
@@ -1098,9 +1099,10 @@ export function buildThreadbearTools(
         ...thisOrOther,
         new_thread: z.boolean().optional().describe('Start a new thread each time instead of sending to a thread.'),
         folder: z.string().optional().describe("With new_thread: its working folder. Default: this thread's folder."),
-        account: z.string().optional().describe('With new_thread: account id or email (Claude or Codex; see list_accounts). Default: the one with the most room, on the provider last used.'),
-        pool: z.string().optional().describe('With new_thread, instead of account: pool id or title (list_accounts); each run starts on its login with the most room.'),
+        account: z.string().optional().describe('With new_thread: account id or email (list_accounts).'),
+        pool: z.string().optional().describe('With new_thread: pool id or title instead of account (list_accounts).'),
         model: z.string().optional().describe("With new_thread: model id, one of the account's (list_accounts shows them)."),
+        modelFallback: z.boolean().optional().describe('With pool and model: let the pool pick another model if needed.'),
         effort: effortEnum.optional().describe('With new_thread: reasoning effort (ultra is Codex only).'),
         permissionMode: z.enum(['full', 'ask', 'auto']).optional().describe('With new_thread: "full" (default), "ask" or "auto".'),
         star: z.boolean().optional().describe('With new_thread: each thread starts starred, above the Inbox.'),
@@ -1110,11 +1112,11 @@ export function buildThreadbearTools(
           .describe("With new_thread: the runner (machine) it runs on, by name, e.g. studio-mac. Default: this thread's runner. Only when the user asks for another machine; the folder and account are then that machine's (a path there, or left out for its default)."),
         ...checkArg(false),
       },
-      handle(async ({ text, when, cron, timezone, title, threadId, id: alias, new_thread, folder: f, account: acc, pool: pl, model, effort, permissionMode, star, runner, ...rest }, extra) => {
+      handle(async ({ text, when, cron, timezone, title, threadId, id: alias, new_thread, folder: f, account: acc, pool: pl, model, modelFallback, effort, permissionMode, star, runner, ...rest }, extra) => {
         const { check, checkTimeoutSecs } = rest as { check?: string; checkTimeoutSecs?: number };
         if ((when === undefined) === (cron === undefined)) throw new Error('Give exactly one of when (once) and cron (repeating).');
         if (runner && !new_thread) throw new Error("runner is for new_thread schedules; one that sends to a thread runs on that thread's runner.");
-        if (!new_thread && (f || acc || pl || model || effort || permissionMode || star)) throw new Error('folder, account, pool, model, effort, permissionMode and star are for new_thread schedules; a thread keeps its own.');
+        if (!new_thread && (f || acc || pl || model || modelFallback || effort || permissionMode || star)) throw new Error('Folder, login, model and thread settings are for new_thread schedules.');
         // From a thread not in full mode, new threads get its mode unless
         // the call says otherwise, and anything above it asks (raising access).
         const caller = await restricted();
@@ -1133,7 +1135,7 @@ export function buildThreadbearTools(
         ];
         const card = checkGuard(check, toThread ? await threadFolder(toThread) : runner ? (f ? path.resolve(expandHome(f)) : undefined) : where, caller);
         // Its title goes into the message each run, so it's on the card too.
-        await confirm('schedule_message', reasons, { text, ...(title ? { title } : {}), ...(when ? { when } : { cron }), ...(toThread ? { threadId: toThread } : { new_thread, folder: where, permissionMode: mode ?? 'full', ...(runner ? { runner } : {}), ...(acc ? { account: acc } : {}), ...(pl ? { pool: pl } : {}) }), ...(check ? { check } : {}) }, extra?.signal);
+        await confirm('schedule_message', reasons, { text, ...(title ? { title } : {}), ...(when ? { when } : { cron }), ...(toThread ? { threadId: toThread } : { new_thread, folder: where, permissionMode: mode ?? 'full', ...(runner ? { runner } : {}), ...(acc ? { account: acc } : {}), ...(pl ? { pool: pl } : {}), ...(modelFallback ? { model, modelFallback } : {}) }), ...(check ? { check } : {}) }, extra?.signal);
         if (reasons.length && new_thread && !runner) await sameFolder(f ?? '.', where!);
         // On another runner the folder and account are that machine's, so
         // they go as given and are checked there when it runs.
@@ -1148,6 +1150,7 @@ export function buildThreadbearTools(
           ...(when !== undefined ? { at: parseWhen(when, now()) } : { cron }),
           timezone,
           ...target,
+          modelFallback,
           ...(new_thread && star ? { starThreads: true } : {}),
           ...(check?.trim() ? { check, ...card } : {}),
           ...(checkTimeoutSecs !== undefined ? { checkTimeoutSecs } : {}),
@@ -1169,7 +1172,7 @@ export function buildThreadbearTools(
     ),
     tool(
       'update_schedule',
-      'Changes a schedule: its message, title or time, or pauses and resumes it. Setting when makes it a one-off, setting cron makes it repeat. A new_thread one also takes schedule_message\'s folder, account or pool, model, effort, permissionMode and star (null pool, model or effort: the default).',
+      'Changes a schedule or pauses and resumes it. Setting when makes it a one-off and cron makes it repeat. New-thread schedules also take schedule_message\'s folder, account or pool, model, modelFallback, effort, permissionMode and star (null pool, model or effort: the default).',
       {
         scheduleId: z.string().describe('Schedule id or a unique prefix (list_schedules shows them).'),
         text: z.string().optional(),
@@ -1182,12 +1185,13 @@ export function buildThreadbearTools(
         account: z.string().optional(),
         pool: z.string().nullable().optional(),
         model: z.string().nullable().optional(),
+        modelFallback: z.boolean().optional(),
         effort: effortEnum.nullable().optional(),
         permissionMode: z.enum(['full', 'ask', 'auto']).optional(),
         star: z.boolean().optional(),
         ...checkArg(true),
       },
-      handle(async ({ scheduleId, text, title, when, cron, timezone, paused, folder: f, account: acc, pool: pl, model, effort, permissionMode, star, ...rest }, extra) => {
+      handle(async ({ scheduleId, text, title, when, cron, timezone, paused, folder: f, account: acc, pool: pl, model, modelFallback, effort, permissionMode, star, ...rest }, extra) => {
         const { check, checkTimeoutSecs } = rest as { check?: string | null; checkTimeoutSecs?: number | null };
         const s = mustSchedules();
         const current = await s.find(scheduleId);
@@ -1216,7 +1220,7 @@ export function buildThreadbearTools(
           // on which login or model, or that it runs again; not pausing it. A
           // login another runner doesn't have stops it quietly, like a delete
           // (OpenCode's review of the Daybreak finding 138 fix).
-          const changes = [text, title, when, cron, f, timezone, acc, pl, model, effort].some((x) => x !== undefined) || (paused === false && current.paused);
+          const changes = [text, title, when, cron, f, timezone, acc, pl, model, modelFallback, effort].some((x) => x !== undefined) || (paused === false && current.paused);
           const reasons = [
             ...(raised ? [`Switch the schedule "${current.title}" to ${MODE_NAMES[permissionMode!]}`] : changes && above(will, caller) ? [`Change the schedule "${current.title}", whose runs have ${accessName(will)}${newFolder ? `, to run in ${newFolder}` : ''}`] : []),
             ...(changes && current.check && check === undefined ? [`Change the schedule "${current.title}", which runs a shell command as you first`] : []),
@@ -1241,7 +1245,7 @@ export function buildThreadbearTools(
           // Moving it re-approves its check there too (passed along below).
           const checkNow = typeof check === 'string' ? check : newFolder !== undefined ? current.check : undefined;
           card = checkGuard(checkNow, current.threadId ? await threadFolder(current.threadId) : (newFolder ?? (current.cwd ? path.resolve(expandHome(current.cwd)) : undefined)), caller);
-          await confirm('update_schedule', reasons, { scheduleId: current.id, ...Object.fromEntries(Object.entries({ text, title, when, cron, timezone, paused, folder: newFolder, account: acc, pool: pl, model, effort, permissionMode, check: check ?? carried, checkTimeoutSecs }).filter(([, v]) => v !== undefined)) }, extra?.signal);
+          await confirm('update_schedule', reasons, { scheduleId: current.id, ...Object.fromEntries(Object.entries({ text, title, when, cron, timezone, paused, folder: newFolder, account: acc, pool: pl, model, modelFallback, effort, permissionMode, check: check ?? carried, checkTimeoutSecs }).filter(([, v]) => v !== undefined)) }, extra?.signal);
           if (reasons.length && f !== undefined) await sameFolder(f, newFolder!);
         }
         // A schedule on another runner checks its account and pool there, so
@@ -1269,6 +1273,7 @@ export function buildThreadbearTools(
           accountId,
           poolId,
           model,
+          modelFallback,
           effort,
           permissionMode,
           ...(star !== undefined ? { starThreads: star } : {}),

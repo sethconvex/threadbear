@@ -541,4 +541,6 @@
 //    to 10 MB, up to 12 chunks for larger ones). phone:waiting adds optional
 //    `videos` when non-zero. Older phones never send `videos`; a newer phone
 //    offers videos only from 114.
-export const API_VERSION = 114;
+// 115: owned schedules may treat their selected model as a preference and
+//    fall back to another login in the same pool.
+export const API_VERSION = 115;

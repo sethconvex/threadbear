@@ -1415,7 +1415,9 @@ whichever of that pool's logins it would pick then; ask an agent to put
 it on another pool or one login. Its model and effort start as the
 composer's too, and you can change them in the schedule's editor (click it
 in the list). In a pool with logins of several kinds, each run starts on
-the kind you picked its model under. Tick **Star each new thread** in its
+the kind you picked its model under. For a schedule with a named pool and
+model, an agent can let it fall back to another model in that pool when
+the selected model runs out of room. Tick **Star each new thread** in its
 editor (or ask the agent setting it up) and each thread it starts lands in
 Starred, above the Inbox, as a daily brief might. Click a heading to fold it away (Done starts folded); a
 folded one shows how many are under it. Its page

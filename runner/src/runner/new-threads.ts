@@ -35,6 +35,7 @@ export const newThreadsPart = {
     provider?: Provider;
     onlyProvider?: Provider;
     model?: string;
+    modelFallback?: boolean;
     effort?: EffortLevel;
     permissionMode?: PermissionMode;
     title?: string;
@@ -187,6 +188,7 @@ export const newThreadsPart = {
     provider?: Provider;
     onlyProvider?: Provider;
     model?: string;
+    modelFallback?: boolean;
     effort?: EffortLevel;
     permissionMode?: PermissionMode;
     title?: string;
@@ -240,6 +242,7 @@ export const newThreadsPart = {
     provider?: Provider;
     onlyProvider?: Provider;
     model?: string;
+    modelFallback?: boolean;
     effort?: EffortLevel;
     permissionMode?: PermissionMode;
     title?: string;
@@ -266,9 +269,14 @@ export const newThreadsPart = {
     // keepAccount pins new threads to its own account.
     let poolId: string | undefined;
     let accountId = params.accountId;
+    let model = params.model;
+    const modelFallback = Boolean(params.origin === 'schedule' && params.poolId && params.model && params.modelFallback && !accountId);
     if (accountId === undefined && (params.poolId !== undefined || !peekRunnerJson(this.cfg.home).defaults?.keepAccount)) {
-      const picked = this.pickForNew({ poolId: params.poolId, cwd, model: params.model, provider: params.provider, onlyProvider: params.onlyProvider });
-      if (picked) ({ poolId, accountId } = picked);
+      const picked = this.pickForNew({ poolId: params.poolId, cwd, model, modelFallback, provider: params.provider, onlyProvider: params.onlyProvider });
+      if (picked) {
+        ({ poolId, accountId } = picked);
+        if (picked.useDefaultModel) model = undefined;
+      }
     }
     // A schedule pinned to a signed-out login runs this time on a pool
     // holding it (pools.ts, standInFor), saying so as a pool move would.
@@ -287,7 +295,7 @@ export const newThreadsPart = {
     const account = this.accounts.get(accountId);
     if (!account) throw new RpcError(ErrorCode.accountNotFound, `No account called ${accountId}`);
     this.checkProvider(account);
-    if (params.model && account.models === undefined && account.provider !== 'claude' && account.provider !== 'codex') throw new ModelListsPending([account]);
+    if (model && account.models === undefined && account.provider !== 'claude' && account.provider !== 'codex') throw new ModelListsPending([account]);
     if (!isDirectory(cwd)) throw new RpcError(ErrorCode.badParams, `Folder not found: ${cwd}`);
     // A folder the old sandbox experiment shut threads in (config.ts).
     const retired = this.retiredSandbox(cwd);
@@ -318,10 +326,17 @@ export const newThreadsPart = {
       pendingApprovals: [],
       ...(params.coordinatorHelperFor ? { coordinatorHelperFor: params.coordinatorHelperFor } : {}),
     };
-    const checked = this.checkSettings(account, params.model || this.defaultModelFor(account.provider), params.effort ?? this.defaultEffortFor(account.provider));
+    const checked = this.checkSettings(account, model || this.defaultModelFor(account.provider), params.effort ?? this.defaultEffortFor(account.provider));
+    if (modelFallback && !model) {
+      const uses = checked.model ?? account.defaultModel;
+      checked.notes.unshift(`${params.model} is unavailable in the schedule's pool, so this run uses ${uses ? modelTitle(account, uses) : "the account's default model"}.`);
+    }
     if (checked.model) {
       rec.model = checked.model;
-      if (params.model === checked.model) rec.explicitModel = explicitModelKind(account, checked.model);
+      if (model === checked.model) {
+        rec.explicitModel = explicitModelKind(account, checked.model);
+        if (modelFallback) rec.modelFallback = true;
+      }
     }
     if (checked.effort) rec.effort = checked.effort;
     // Whether the first turn should look for a worktree patch. Reading the
