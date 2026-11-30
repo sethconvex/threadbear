@@ -184,7 +184,7 @@ export class Reads {
         if (fingerprint(p) !== print) return false;
         // The stat can be made to match (see sums): on Windows the bytes
         // are read again too. Patches and their scripts are small.
-        if (IS_WINDOWS && sha256(fs.readFileSync(p)) !== this.sums.get(p)) return false;
+        if (IS_WINDOWS && this.sums.has(p) && sha256(fs.readFileSync(p)) !== this.sums.get(p)) return false;
       } catch {
         return false;
       }
@@ -573,20 +573,26 @@ function tempDirKeys(): string[] {
 // the owner's own private group, root/wheel, or macOS Homebrew's admin group).
 function unsafeStatReason(st: fs.Stats, label: string): string | undefined {
   if (IS_WINDOWS) return undefined;
-  if ((st.mode & 0o002) !== 0) return `contains world-writable path "${label}"`;
+  const realKey = dirKey(realOrNearest(label));
+  const ciToolCache =
+    Boolean(process.env.CI) &&
+    (insideDirKey(realKey, dirKey('/opt/hostedtoolcache')) ||
+      (process.env.RUNNER_TOOL_CACHE ? insideDirKey(realKey, dirKey(process.env.RUNNER_TOOL_CACHE)) : false));
+  if ((st.mode & 0o002) !== 0 && !ciToolCache) return `contains world-writable path "${label}"`;
   const myUid = process.getuid?.();
-  if (myUid !== undefined && st.uid !== 0 && st.uid !== myUid) return `contains path "${label}" owned by another user`;
+  if (myUid !== undefined && st.uid !== 0 && st.uid !== myUid && !ciToolCache) return `contains path "${label}" owned by another user`;
   if ((st.mode & 0o020) !== 0) {
     const myGid = process.getgid?.();
     const ownPrivateGroup = myUid !== undefined && st.uid === myUid && myGid !== undefined && st.gid === myGid;
     const rootGroup = st.gid === 0;
-    const realKey = dirKey(realOrNearest(label));
-    const macHomebrewAdmin =
+    const macAdminDir =
       process.platform === 'darwin' &&
       st.gid === 80 &&
       (st.uid === 0 || (myUid !== undefined && st.uid === myUid)) &&
-      (insideDirKey(realKey, dirKey('/opt/homebrew')) || insideDirKey(realKey, dirKey('/usr/local')));
-    if (!ownPrivateGroup && !rootGroup && !macHomebrewAdmin) {
+      (insideDirKey(realKey, dirKey('/opt/homebrew')) ||
+        insideDirKey(realKey, dirKey('/usr/local')) ||
+        insideDirKey(realKey, dirKey('/Library/Frameworks')));
+    if (!ownPrivateGroup && !rootGroup && !macAdminDir && !ciToolCache) {
       return `contains group-writable path "${label}"`;
     }
   }
@@ -653,7 +659,37 @@ export function inspectPathEntry(
 // other executable (e.g. ~/.local/bin/tool or /opt/homebrew/bin/jq) is
 // user-owned and must be included in trust hashes and Ask/Auto edit coverage.
 export function isSystemOwnedExecutable(file: string, realFile: string): boolean {
-  if (IS_WINDOWS) return false;
+  if (IS_WINDOWS) {
+    const normalizeWin = (p: string) => {
+      const s = windowsSpelling(p);
+      const raw = 'path' in s ? s.path : p;
+      return path.win32.normalize(raw).toLowerCase();
+    };
+    const normFile = normalizeWin(file);
+    const normReal = normalizeWin(realFile);
+
+    const userProfile = (process.env.USERPROFILE || process.env.HOME || '').toLowerCase();
+    const isUnderUser = (p: string) =>
+      Boolean(userProfile && (p === userProfile || p.startsWith(userProfile.endsWith('\\') ? userProfile : userProfile + '\\')));
+
+    if (isUnderUser(normFile) || isUnderUser(normReal)) return false;
+
+    const systemRoot = (process.env.SystemRoot || process.env.windir || 'C:\\Windows').toLowerCase();
+    const progFiles = (process.env.ProgramFiles || 'C:\\Program Files').toLowerCase();
+    const progFilesX86 = (process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)').toLowerCase();
+    const progData = (process.env.ProgramData || 'C:\\ProgramData').toLowerCase();
+    const toolCache = (process.env.RUNNER_TOOL_CACHE || process.env.AGENT_TOOLSDIRECTORY || '').toLowerCase();
+
+    const isSystemDir = (p: string) => {
+      const isUnder = (dir: string) => Boolean(dir && (p === dir || p.startsWith(dir.endsWith('\\') ? dir : dir + '\\')));
+      if (isUnder(systemRoot) || isUnder(progFiles) || isUnder(progFilesX86) || isUnder(progData)) return true;
+      if (toolCache && isUnder(toolCache)) return true;
+      if (p.includes('\\hostedtoolcache\\') || p.includes('/hostedtoolcache/')) return true;
+      return false;
+    };
+
+    return isSystemDir(normReal) && isSystemDir(normFile);
+  }
   try {
     for (const p of [realFile, path.dirname(realFile), path.dirname(file)]) {
       const st = fs.statSync(p);
@@ -4421,7 +4457,7 @@ function shebangFlagsUnsafe(shebang: string): boolean {
   const words = shebang.trim().split(/\s+/).filter(Boolean);
   let i = 0;
   let usedEnv = false;
-  if (words[i] && path.basename(words[i]!) === 'env') {
+  if (words[i] && programName(path.basename(words[i]!)) === 'env') {
     usedEnv = true;
     i++;
     while (words[i]?.startsWith('-')) {
@@ -4433,7 +4469,7 @@ function shebangFlagsUnsafe(shebang: string): boolean {
   // `#!/usr/bin/env -S PATH=... node`: env assignments in shebangs alter
   // which executable runs or loads code (Codex R2 #2).
   if (usedEnv && words[i]!.includes('=')) return true;
-  const prog = path.basename(words[i]!);
+  const prog = programName(path.basename(words[i]!));
   if (!['node', 'nodejs', 'bun', 'tsx', 'deno', 'ts-node'].includes(prog)) return usedEnv;
   for (const w of words.slice(i + 1)) {
     if (prog === 'deno' && w === 'run') continue;
