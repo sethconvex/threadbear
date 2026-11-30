@@ -905,12 +905,17 @@ type OpenAsk = Ask & { ticked?: true }
 
 ## The reply phase
 
-How the runner reads a turn around `end_turn` (`runner/src/reply-phase.ts`, 20 Nov 2026; its header lists every event and phase). Nothing changes on the wire. A turn starts `working`. An accepted call (`Noted: this thread`) moves it to `replying` when the result says "Now write your reply" (text after it is the reply, `final: true`), else to `ended` (text after it is dropped, except a narration's real message or the message bullets stood for). The Stop hook sending it back for a card under a reply (`endTurnNudge` with `reopen`) makes it `reopened`: words are dropped, and the next taken call is that card, restating the reply under it. A message steered in, or a queued CLI turn starting, resets the phase to `working` (dropping any earlier `end_turn`, card, headline, summary, reply or nudge, keeping only `endTurnBy`, so the answer can't inherit an earlier `needs: "nothing"`). A background job's notice the agent has read opens it (`open`), as does Codex's bullets form (`Noted. Now write your final answer`). A refused repeat or unread-message refusal restores the previous call's arguments; `ARCHIVE_ADDED` and `SNOOZE_ADDED` add only that. The turn's end reads `turnNeeds` (the reply's "What I need from you", else the call, else the last text's section); Stop, error or exit leaves no card.
+How the runner reads a turn around `end_turn` (`runner/src/reply-phase.ts`, 20 Nov 2026; its header lists every event and phase). Nothing changes on the wire. A turn starts `working`. An accepted call (`Noted: this thread`) moves it to `replying` when the result says "Now write your reply" (text after it is the reply, `final: true`), else to `ended` (text after it is dropped, except a narration's real message or the message bullets stood for). An ACP `nextPrompt` unread-message refusal (when a queued user message cannot join the prompt already running) moves `working` to `yielding`: closing text, thinking and deltas written just to finish that prompt are dropped until the queued prompt rolls over (`working`) or a later `end_turn` is taken; another steered message arriving while that prompt is still winding down keeps it `yielding`. The Stop hook sending it back for a card under a reply (`endTurnNudge` with `reopen`) makes it `reopened`: words are dropped, and the next taken call is that card, restating the reply under it. A message steered in, or a queued CLI turn starting, resets the phase to `working` (dropping any earlier `end_turn`, card, headline, summary, reply or nudge, keeping only `endTurnBy`, so the answer can't inherit an earlier `needs: "nothing"`). A background job's notice the agent has read opens it (`open`), as does Codex's bullets form (`Noted. Now write your final answer`). A refused repeat or unread-message refusal restores the previous call's arguments; `ARCHIVE_ADDED` and `SNOOZE_ADDED` add only that. The turn's end reads `turnNeeds` (the reply's "What I need from you", else the call, else the last text's section); Stop, error or exit leaves no card.
 
 ```mermaid
 stateDiagram-v2
   direction LR
   [*] --> working
+  working --> yielding: refused, unread (nextPrompt)
+  yielding --> working: queued prompt starts
+  yielding --> replying: accepted, "Now write your reply"
+  yielding --> ended: accepted, bullets or "your message above is the reply"
+  yielding --> open: Codex's "Noted. Now write"
   working --> replying: accepted, "Now write your reply"
   working --> ended: accepted, bullets or "your message above is the reply"
   working --> open: Codex's "Noted. Now write"
@@ -930,6 +935,7 @@ stateDiagram-v2
   ended --> ended: refused, archive or snooze added
   replying --> replying: text (the reply)
   working --> [*]: turn ends (card from the call or the text)
+  yielding --> [*]: turn ends
   ended --> [*]: turn ends
   replying --> [*]: turn ends
   reopened --> [*]: turn ends

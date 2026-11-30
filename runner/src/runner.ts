@@ -96,7 +96,7 @@ import type { Models } from './models/index.ts';
 import { LATE_CHECK_LOST, LATE_CHECK_QUEUED, LATE_NEWS_KEPT_MS, localWhen } from './wake-when.ts';
 import { parseWhen } from './when.ts';
 import { SERVER_NAME } from './threadbear-mcp.ts';
-import { archiveFromTool, bylineFromTool, END_TURN_TOOL, endTurnTaken, needsFromText, openAskState, runsFromTool, snoozeFromTool, waitForFromTool, WakeRead } from './needs.ts';
+import { archiveFromTool, bylineFromTool, END_TURN_TOOL, endTurnRefusedUnreadNextPrompt, endTurnTaken, needsFromText, openAskState, runsFromTool, snoozeFromTool, waitForFromTool, WakeRead } from './needs.ts';
 import { dropsStream, replyTurn, turnNeeds, type ReplyEvent, type ReplyMove, type ReplyOut } from './reply-phase.ts';
 import { cliHears, cliOf, cliRuntime, runningSession, STALE, type CliEvent, type CliMove } from './cli-session.ts';
 import type { Needs } from './needs.ts';
@@ -443,6 +443,9 @@ export type Turn = {
   // missingLinksNudge): that end_turn asks for a whole new reply, which the
   // apps show in the first one's place, as they do after any later card.
   replyRewrite?: boolean;
+  // An ACP end_turn was refused for a queued user message (nextPrompt):
+  // closing yield text, thinking and deltas are dropped until rollover.
+  yielding?: boolean;
   // Whether the agent has read a background task's notification that came
   // into the turn (needs.ts, WakeRead).
   wake?: WakeRead;
@@ -2707,7 +2710,7 @@ export class Runner {
     // end_turn, card, headline or archive is cleared so his message can't
     // inherit it. Shells started before a taken end_turn were already cleared
     // when that call was taken, so shells started after a wake stay intact.
-    this.reply(st, { kind: 'message' });
+    this.reply(st, { kind: 'message', steered: true });
     this.markDirty(st);
     // A change reaches a running turn too, or a clear could wait out as many
     // messages as were sent into it (Codex review).
@@ -2922,6 +2925,7 @@ export class Runner {
     }
     const input = command ? { id: msg.turnId, text: msg.text, images: msg.images } : this.withInterruptedMessages(st, msg, this.forAgent(msg));
     let text = input.text;
+    let images = input.images;
     // Claude's CLI starts a new session for /clear, which the runner follows
     // (its next init), but says nothing.
     if (command && rec.provider === 'claude' && /^\/clear\b/i.test(msg.text.trim())) {
@@ -3047,7 +3051,9 @@ export class Runner {
         // The new session gets the conversation's messages, not what went
         // in front of one: why the thread last woke is told again.
         this.retellWakeNews(rec);
-        text = this.handoffNote(st, account) + text;
+        const handoff = this.handoffNote(st, account, text, images);
+        text = handoff.text;
+        images = handoff.images;
         // A quick ask's thread never had a session, so nothing to say.
         if (!rec.handoff.quickAsk) this.emit(st, { type: 'system.note', text: `Started a new session in ${rec.cwd} on ${account.title}.` }, msg.turnId);
         rec.nativeSessionId = crypto.randomUUID();
@@ -3073,8 +3079,8 @@ export class Runner {
     }
     // Kept for the next message when this one is a command, as the news is.
     if (rt.turn) rt.turn.dispatched = true;
-    if (command) rt.session!.send({ ...input, text });
-    else if (!this.compactFirst(st, msg, () => this.sendWithInstructionsNews(st, { ...input, text }))) this.sendWithInstructionsNews(st, { ...input, text });
+    if (command) rt.session!.send({ ...input, text, images });
+    else if (!this.compactFirst(st, msg, () => this.sendWithInstructionsNews(st, { ...input, text, images }))) this.sendWithInstructionsNews(st, { ...input, text, images });
     if (msg.reviewId && !rec.reviewDeliveries?.includes(msg.reviewId)) {
       (rec.reviewDeliveries ??= []).push(msg.reviewId);
       // A persisted transcript row is not proof of dispatch: both initial
@@ -3283,7 +3289,8 @@ export class Runner {
           if (out?.tookCard) this.log.info('took the card from the reply', { threadId: rec.id, needs: out.tookCard.needs, asks: out.tookCard.asks?.length ?? 0 });
           if (out?.route === 'dropped') {
             rt.inProgress.delete(ev.itemId);
-            this.log.info('dropped text after end_turn', { threadId: rec.id, chars: ev.text.length });
+            rt.pendingDeltas.delete(ev.itemId);
+            this.log.info(rt.turn?.yielding ? 'dropped yield text before next prompt' : 'dropped text after end_turn', { threadId: rec.id, chars: ev.text.length });
             break;
           }
           if (out?.route === 'summaryReplaced') {
@@ -3309,9 +3316,11 @@ export class Runner {
             (rt.turn.endTurnShells ??= new Map()).set(ev.itemId, new Set(rt.turn.shellsStarted));
             this.reply(st, { kind: 'call', itemId: ev.itemId, input: ev.input, by: leastAuthority(rt.turn.endTurnBy, this.authorityNow(rec.id)) });
           }
+          let wasOwnEndTurn = false;
           if (ev.type === 'tool.result') {
             const preShells = rt.turn.endTurnShells?.get(ev.itemId);
             if (preShells !== undefined) {
+              wasOwnEndTurn = true;
               rt.turn.endTurnShells!.delete(ev.itemId);
               // Shells started before an accepted end_turn (e.g. a dev server
               // left for Mike) are accounted for by it — even if steer()
@@ -3326,7 +3335,7 @@ export class Runner {
               }
             }
           }
-          if (ev.type === 'tool.result' && ev.itemId === rt.turn.endTurnCall) {
+          if (ev.type === 'tool.result' && (ev.itemId === rt.turn.endTurnCall || (wasOwnEndTurn && !ev.ok && endTurnRefusedUnreadNextPrompt(ev)))) {
             const res = this.reply(st, { kind: 'result', itemId: ev.itemId, ok: ev.ok, text: ev.text });
             ended = res?.ok ? res.out : undefined;
             if (ended?.headline) rec.preview = oneLine(ended.headline, LIMITS.previewChars);
@@ -4514,6 +4523,7 @@ export class Runner {
             const input = this.withInterruptedMessages(st, { turnId: turn.turnId, text: first.text, images: first.images, origin: first.origin }, this.forAgent(first));
             const command = this.commandPlan(st, first.text);
             let text = command ? first.text : input.text;
+            let images = input.images;
             // What it was told of presses went with the session that's gone:
             // a new one hears all it was told, the old one going on only this
             // turn's (Codex's second look).
@@ -4530,13 +4540,15 @@ export class Runner {
                 rec.handoff.lost = true;
                 this.retellPressesFrom(rec, 0, true);
               } else {
-                text = this.handoffNote(st, account) + text;
+                const handoff = this.handoffNote(st, account, text, images);
+                text = handoff.text;
+                images = handoff.images;
                 delete rec.handoff;
               }
             }
             rt.carried = undefined;
             this.startSession(st, account);
-            rt.session!.send({ ...input, text });
+            rt.session!.send({ ...input, text, images });
             // Messages sent into the turn before the CLI went go again, in
             // order, matched to their ids when the counts agree.
             if (msgs.length === turn.messages.length) {

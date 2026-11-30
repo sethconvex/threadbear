@@ -1558,6 +1558,7 @@ export class WakeRead {
 // A sub-agent's end_turn mustn't use the refusal up, so only a call that
 // has reached the thread's events is checked (threadbear-mcp.ts).
 export const UNREAD_MESSAGE = 'Not ended: the user sent a message while you were writing this call, and you have not read it yet.';
+export const UNREAD_MESSAGE_NEXT_PROMPT = `${UNREAD_MESSAGE} This CLI cannot add it to the prompt already running, and it does not come with this result.`;
 export type UnreadRefusal = 'withResult' | 'nextPrompt';
 export function unreadMessageRefusal(kind: UnreadRefusal = 'withResult'): string {
   // Not "answer it": with one reply the answer comes after end_turn, and
@@ -1565,7 +1566,7 @@ export function unreadMessageRefusal(kind: UnreadRefusal = 'withResult'): string
   // ACP sessions cannot attach a queued message to a prompt already running,
   // so telling them it comes with this result would loop on end_turn.
   if (kind === 'nextPrompt') {
-    return `${UNREAD_MESSAGE} This CLI cannot add it to the prompt already running, and it does not come with this result. Do not call end_turn again in this response. Finish this response without end_turn; the message will be your next input. Read it and do any work it asks for, then call end_turn as you normally would, for the turn as a whole.`;
+    return `${UNREAD_MESSAGE_NEXT_PROMPT} Do not call end_turn again in this response. Finish this response with no text and without end_turn; the message will be your next input. Read it and do any work it asks for, then call end_turn as you normally would, for the turn as a whole.`;
   }
   return `${UNREAD_MESSAGE} It comes with this result. Read it and do any work it asks for, then call end_turn again as you normally would, for the turn as a whole.`;
 }
@@ -1574,6 +1575,13 @@ export function unreadMessageRefusal(kind: UnreadRefusal = 'withResult'): string
 // so the runner doesn't keep it for a turn that ends with no other (runner.ts).
 export function endTurnRefusedUnread(result: { text: string }): boolean {
   return result.text.startsWith(UNREAD_MESSAGE);
+}
+
+// The ACP nextPrompt variant: the model must finish this prompt without
+// replying so the queued user message runs next; any closing yield text it
+// emits anyway is dropped (reply-phase.ts, yielding).
+export function endTurnRefusedUnreadNextPrompt(result: { text: string }): boolean {
+  return result.text.startsWith(UNREAD_MESSAGE_NEXT_PROMPT);
 }
 
 export function endedThisTurn(events: PersistedEvent[], serverName = 'threadbear'): boolean {

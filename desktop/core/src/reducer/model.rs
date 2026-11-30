@@ -1915,6 +1915,29 @@ impl TranscriptModel {
         tool.result.as_ref().map(|r| r.ok).unwrap_or(true)
     }
 
+    /// An end_turn call refused with the ACP `nextPrompt` unread-message error
+    /// (`UNREAD_MESSAGE_NEXT_PROMPT`). On ACP sessions the model yields with a
+    /// stub line so the next prompt can run; that stub is not a reply. Non-ACP
+    /// `withResult` refusals hand the follow-up message right back with the tool
+    /// result so text written after them may be a genuine reply.
+    fn is_refused_unread_next_prompt(row: &Row) -> bool {
+        let RowContent::Tool(tool) = &row.content else {
+            return false;
+        };
+        let Some(name) = tool.call.as_ref().map(|c| c.name.as_str()) else {
+            return false;
+        };
+        if !name.starts_with("mcp__threadbear") || !name.ends_with("__end_turn") {
+            return false;
+        }
+        tool.result.as_ref().is_some_and(|r| {
+            !r.ok
+                && r.text.starts_with("Not ended: the user sent a message")
+                && r.text
+                    .contains("This CLI cannot add it to the prompt already running")
+        })
+    }
+
     /// `is_work_row`, plus a summarized turn's own messages, which fold into
     /// its work under the summary.
     fn is_work(&self, row: &Row) -> bool {
@@ -2141,20 +2164,47 @@ impl TranscriptModel {
     /// (`reply(of:)` in the Swift has the full history of each rule here.)
     fn reply_of(&self, turn: &[usize]) -> HashSet<usize> {
         let mut out = HashSet::new();
+        // Result seqs of any ACP nextPrompt UNREAD_MESSAGE refusals in this
+        // turn: a steered user message can split the tool.call row into an
+        // earlier segment while its refusal result (and yield stub) land in
+        // the next segment.
+        let next_prompt_refusals: Vec<i64> = turn
+            .iter()
+            .copied()
+            .filter(|&k| Self::is_refused_unread_next_prompt(&self.items[k]))
+            .map(|k| {
+                self.result_seqs
+                    .get(&self.items[k].id)
+                    .copied()
+                    .unwrap_or(self.items[k].seq)
+            })
+            .collect();
         let segments = self.reply_segments(turn);
         let last_seg = segments.len().saturating_sub(1);
-        for (i, seg) in segments.into_iter().enumerate() {
-            out.extend(self.reply_of_segment(seg, i == last_seg));
+        let mut prev_seg_last_seq = i64::MIN;
+        for (i, (seg, starts_new_part)) in segments.into_iter().enumerate() {
+            out.extend(self.reply_of_segment(
+                seg,
+                i == last_seg,
+                starts_new_part,
+                prev_seg_last_seq,
+                &next_prompt_refusals,
+            ));
+            if let Some(&last_k) = seg.last() {
+                prev_seg_last_seq = self.items[last_k].seq;
+            }
         }
         out
     }
 
     /// Splits a turn into reply segments at visible (non-runner) steered user
     /// messages and at queued CLI part rollovers (`TextItem.part` increases).
-    fn reply_segments<'a>(&self, turn: &'a [usize]) -> Vec<&'a [usize]> {
-        let mut cuts: Vec<usize> = Vec::new();
+    /// Returns each segment paired with whether it started at a part rollover.
+    fn reply_segments<'a>(&self, turn: &'a [usize]) -> Vec<(&'a [usize], bool)> {
+        let mut cuts: Vec<(usize, bool)> = Vec::new();
         let mut cur_part: u32 = 0;
         let mut last_in_part: Option<usize> = None;
+        let mut has_step_since_cut = false;
         for (p, &k) in turn.iter().enumerate() {
             if p > 0
                 && matches!(
@@ -2162,40 +2212,65 @@ impl TranscriptModel {
                     RowContent::User(u) if !u.is_from_runner()
                 )
             {
-                cuts.push(p);
+                cuts.push((p, false));
                 last_in_part = None;
+                has_step_since_cut = false;
                 continue;
             }
             if let Some(t) = self.text_item(k) {
                 if t.part > cur_part {
                     if let Some(last) = last_in_part {
-                        cuts.push(last + 1);
+                        cuts.push((last + 1, true));
+                        has_step_since_cut = false;
+                    } else if !has_step_since_cut {
+                        cuts.push((p, true));
                     }
                     cur_part = t.part;
                 }
                 last_in_part = Some(p);
             } else if matches!(&self.items[k].content, RowContent::Tool(tool) if Self::is_taken_end_turn(tool))
+                || (last_in_part.is_none() && Self::is_refused_unread_next_prompt(&self.items[k]))
             {
                 last_in_part = Some(p);
+            } else if Self::is_real_step(&self.items[k]) {
+                has_step_since_cut = true;
             }
         }
-        cuts.sort_unstable();
-        cuts.dedup();
-        let mut segments = Vec::with_capacity(cuts.len() + 1);
+        cuts.sort_unstable_by_key(|&(pos, _)| pos);
+        let mut deduped: Vec<(usize, bool)> = Vec::with_capacity(cuts.len());
+        for (pos, is_part) in cuts {
+            if let Some(last) = deduped.last_mut() {
+                if last.0 == pos {
+                    last.1 |= is_part;
+                    continue;
+                }
+            }
+            deduped.push((pos, is_part));
+        }
+        let mut segments = Vec::with_capacity(deduped.len() + 1);
         let mut start = 0;
-        for cut in cuts {
+        let mut start_is_part = false;
+        for (cut, is_part) in deduped {
             if cut > start && cut < turn.len() {
-                segments.push(&turn[start..cut]);
+                segments.push((&turn[start..cut], start_is_part));
                 start = cut;
+                start_is_part = is_part;
             }
         }
         if start < turn.len() {
-            segments.push(&turn[start..]);
+            segments.push((&turn[start..], start_is_part));
         }
         segments
     }
 
-    fn reply_of_segment(&self, seg: &[usize], is_last: bool) -> HashSet<usize> {
+    fn reply_of_segment(
+        &self,
+        seg: &[usize],
+        is_last: bool,
+        starts_new_part: bool,
+        prev_seg_last_seq: i64,
+        next_prompt_refusals: &[i64],
+    ) -> HashSet<usize> {
         let text = |k: usize| self.text_item(k);
         // Within a segment, a runner message (e.g. "the app restarted") starts
         // a fresh answer, so only an end_turn after it ends this one.
@@ -2261,15 +2336,44 @@ impl TranscriptModel {
             .max()
             .unwrap_or(i64::MIN);
         let last_step = steps.last().copied();
-        let final_words: Vec<usize> = before_end
-            .iter()
-            .copied()
-            .filter(|&k| {
-                text(k).is_some_and(|t| !t.is_summary)
-                    && last_step.is_none_or(|last| k > last)
-                    && self.items[k].seq > last_result
-            })
-            .collect();
+        // A segment (or pre-end_turn prefix) whose latest step was an ACP
+        // nextPrompt UNREAD_MESSAGE refusal was held back so the next queued
+        // prompt could run; any closing yield text after it folds with work.
+        // Matching by result seq across the turn also catches a steer arriving
+        // between end_turn's call row and its refusal result.
+        let last_step_seq = last_step
+            .map(|last| self.items[last].seq.max(last_result))
+            .unwrap_or(i64::MIN);
+        let end_seq = seg.get(end).map(|&k| self.items[k].seq).unwrap_or(i64::MAX);
+        let seg_first_seq = before_end
+            .first()
+            .map(|&k| self.items[k].seq)
+            .unwrap_or(i64::MAX);
+        let seg_last_seq = before_end
+            .last()
+            .map(|&k| self.items[k].seq)
+            .unwrap_or(i64::MIN);
+        let refused_unread = next_prompt_refusals.iter().any(|&r_seq| {
+            let after_prev = if starts_new_part {
+                r_seq >= seg_first_seq
+            } else {
+                r_seq > prev_seg_last_seq
+            };
+            after_prev && r_seq <= seg_last_seq && r_seq > last_step_seq && r_seq < end_seq
+        });
+        let final_words: Vec<usize> = if refused_unread {
+            Vec::new()
+        } else {
+            before_end
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    text(k).is_some_and(|t| !t.is_summary)
+                        && last_step.is_none_or(|last| k > last)
+                        && self.items[k].seq > last_result
+                })
+                .collect()
+        };
         // The last card's own summary: one a wake replaced says what was true
         // before it (from Codex's review).
         let summary_start = if end < seg.len() { end } else { fresh };
@@ -2325,11 +2429,15 @@ impl TranscriptModel {
             return final_words.into_iter().collect();
         }
         // Earlier segments (before a steered user or queued rollover) must not
-        // fall back to pre-tool working text or pre-restart summaries.
+        // fall back to pre-tool working text or pre-restart summaries. When
+        // `before_end` was suppressed by a nextPrompt refusal, never fall back
+        // into `before_end` either (e.g. if the next prompt crashed after
+        // accepting end_turn without writing a reply).
         if !is_last {
             return HashSet::new();
         }
-        match seg.iter().rev().find(|&&k| text(k).is_some()) {
+        let fallback_slice = if refused_unread { &seg[end..] } else { seg };
+        match fallback_slice.iter().rev().find(|&&k| text(k).is_some()) {
             Some(&k) => HashSet::from([k]),
             None => HashSet::new(),
         }

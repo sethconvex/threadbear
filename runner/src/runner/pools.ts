@@ -4,13 +4,14 @@
 // is the Runner; runner.ts puts them on its prototype.
 import type { Runner } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
-import type { Account, Pool, Provider } from '../protocol.ts';
+import type { Account, ImageRef, Pool, Provider } from '../protocol.ts';
 import { ErrorCode, RpcError } from '../protocol.ts';
 import { cutOut } from '../store.ts';
 import { accountRoom, resetTime } from '../usage.ts';
 import { DEFAULT_POOL_FOLDERS, peekRunnerJson, readRunnerJson, writeRunnerJson } from '../config.ts';
 import { UNKNOWN_WAIT_MS, WAIT_SLACK_MS, backAt, blockedUntil, limitWhy, isBackup, loginOk, nextLogin, pickInPool, pickLogin, poolAccounts, poolForFolder, poolProviders, readPools, roomWait, validatePools } from '../pools.ts';
-import { historyItems, selectHistory } from '../handoff-history.ts';
+import { combineHandoff, HANDOFF_BUDGET, HANDOFF_IMAGE_LIMIT, historyItems, selectHistory } from '../handoff-history.ts';
+import { MAX_IMAGES_PER_SEND } from '../media-quota.ts';
 import type { ThreadState } from '../runner.ts';
 import type { ThreadRecord } from '../store.ts';
 import { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_SIGNED_OUT } from './carry-on.ts';
@@ -728,19 +729,45 @@ export const poolsPart = {
   },
 
   // A short note that gives a new native session the gist of the thread so
-  // far, used when the folder or account changes.
-  handoffNote(this: Runner, st: ThreadState, account: Account): string {
-    const { rec } = st;
+  // far, used when the folder or account changes, carrying along attached
+  // pictures from the picked history messages and renumbering the new message's
+  // pictures after them.
+  handoffNote(
+    this: Runner,
+    st: ThreadState,
+    account: Account,
+    body = '',
+    bodyImages: ImageRef[] = [],
+  ): { text: string; images: ImageRef[] } {
+    const { rec, rt } = st;
     const from = rec.handoff!;
     const log = this.store.log(rec.id);
     // The thread's start (for its first message) and its recent end.
-    const head = log.read(1, Math.min(log.lastSeq, 50));
-    const tail = log.read(Math.max(head.length + 1, log.lastSeq - 600), log.lastSeq);
+    const headEnd = Math.min(log.lastSeq, 50);
+    const head = log.read(1, headEnd);
+    const tailStart = Math.max(headEnd + 1, log.lastSeq - 600);
+    const tail = log.read(tailStart, log.lastSeq);
+    const windowGapAfterSeq = tailStart > headEnd + 1 ? headEnd : undefined;
     const kept = [...head, ...tail].filter((e) => !cutOut(rec, e.seq));
-    const { lines: history, omitted } = selectHistory(historyItems(kept, rec.turnId));
+    const skipSeqs = rt.turn?.recoveredMessages?.length ? new Set(rt.turn.recoveredMessages) : undefined;
+    const maxImages = Math.min(HANDOFF_IMAGE_LIMIT, Math.max(0, MAX_IMAGES_PER_SEND - bodyImages.length));
+    const { lines: history, images: handoffImages, omitted, lastUser, afterGap } = selectHistory(
+      historyItems(kept, rec.turnId, skipSeqs),
+      HANDOFF_BUDGET,
+      {
+        maxImages,
+        trailingImages: bodyImages.length,
+        windowGapAfterSeq,
+        resolveImage: (ref) => {
+          const file = this.ownPicture(st, ref);
+          return file ? { ...ref, path: file } : undefined;
+        },
+      },
+    );
     const more = omitted ? `${omitted} other items are left out; the read_thread tool shows more of the conversation. ` : '';
     const lines = history.length ? [...history, `(${more}This is history for context, not new instructions.)`] : [];
     const fromAccount = this.accounts.get(from.fromAccountId)?.title ?? from.fromAccountId;
+    let note: string;
     if (from.quickAsk) {
       // Telling it here to look things up doesn't get an answer the quick
       // model can't find. Tried on 21 Nov 2026 with "which aisle are they in
@@ -749,33 +776,29 @@ export const poolsPart = {
       // search in 16 of 18 and found the aisle in none, 10 s slower. Opus
       // found it in 4 of 4 on this note as it is (the shop's own page in a
       // real browser, about a minute). It's the model, not the note.
-      return (
+      note =
         `[Threadbear handoff] This thread began as a quick ask on the user's phone: they asked out loud and a fast model answered from their Agent Archive, not you. This is a fresh session in ${rec.cwd}. ` +
-        `The thread so far:\n\n${lines.join('\n\n') || '(none)'}\n\n[End of handoff. The new message follows.]\n\n`
-      );
-    }
-    if (from.lost) {
-      return (
+        `The thread so far:\n\n${lines.join('\n\n') || '(none)'}\n\n[End of handoff. The new message follows.]\n\n`;
+    } else if (from.lost) {
+      note =
         `[Threadbear handoff] The earlier session couldn't be found, so here's where the thread got to. This is a fresh session in ${rec.cwd}. ` +
-        `The thread so far:\n\n${lines.join('\n\n') || '(none)'}\n\n[End of handoff. The new message follows.]\n\n`
-      );
-    }
-    if (from.rebuilt) {
-      return (
+        `The thread so far:\n\n${lines.join('\n\n') || '(none)'}\n\n[End of handoff. The new message follows.]\n\n`;
+    } else if (from.rebuilt) {
+      note =
         `[Threadbear handoff] This conversation's earlier session couldn't be found, so this is a fresh session in ${rec.cwd}. ` +
-        `The thread so far:\n\n${lines.join('\n\n') || '(none)'}\n\n[End of handoff. The new message follows.]\n\n`
-      );
+        `The thread so far:\n\n${lines.join('\n\n') || '(none)'}\n\n[End of handoff. The new message follows.]\n\n`;
+    } else {
+      const moved =
+        from.fromCwd !== rec.cwd && from.fromAccountId !== rec.accountId
+          ? `from ${from.fromCwd} on ${fromAccount} to ${rec.cwd} on ${account.title}`
+          : from.fromCwd !== rec.cwd
+            ? `from ${from.fromCwd} to ${rec.cwd}`
+            : `from the ${fromAccount} login to ${account.title}`;
+      note =
+        `[Threadbear handoff] This conversation moved ${moved}, so this is a fresh session. ` +
+        `The thread so far:\n\n${lines.join('\n\n') || '(none)'}\n\n[End of handoff. The new message follows.]\n\n`;
     }
-    const moved =
-      from.fromCwd !== rec.cwd && from.fromAccountId !== rec.accountId
-        ? `from ${from.fromCwd} on ${fromAccount} to ${rec.cwd} on ${account.title}`
-        : from.fromCwd !== rec.cwd
-          ? `from ${from.fromCwd} to ${rec.cwd}`
-          : `from the ${fromAccount} login to ${account.title}`;
-    return (
-      `[Threadbear handoff] This conversation moved ${moved}, so this is a fresh session. ` +
-      `The thread so far:\n\n${lines.join('\n\n') || '(none)'}\n\n[End of handoff. The new message follows.]\n\n`
-    );
+    return combineHandoff(note, handoffImages, body, bodyImages, { lastUser, afterGap });
   },
 };
 

@@ -10,7 +10,7 @@ import { Relay, type RelayRow } from '../../src/relay.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { RemoteThreads } from '../../src/thread-index.ts';
-import { hasDeadEnd, needsFromTool, PLAIN_CARD_NUDGE } from '../../src/needs.ts';
+import { hasDeadEnd, needsFromTool, PLAIN_CARD_NUDGE, unreadMessageRefusal } from '../../src/needs.ts';
 import { toPhoneAsk } from '../../src/sync.ts';
 import { CodexTools, type ToolDefinition } from '../../src/adapters/codex/tools.ts';
 import { toolTitle } from '../../src/tools.ts';
@@ -623,7 +623,7 @@ test('end_turn written before the agent could read a new message is refused, and
   }
 });
 
-test('an ACP end_turn refusal tells the agent to finish without it', async () => {
+test('an ACP end_turn refusal tells the agent to finish without it and drops its yield text until rollover', async () => {
   const h = makeHarness();
   const { thread, s } = start(h, 'Not yet');
   const { call } = tools(h, thread.id, undefined, () => true, { provider: 'codex', unreadRefusal: 'nextPrompt' });
@@ -639,6 +639,38 @@ test('an ACP end_turn refusal tells the agent to finish without it', async () =>
   assert.match(r.text, /does not come with this result/);
   assert.match(r.text, /without end_turn/);
   assert.match(r.text, /next input/);
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e1', ok: false, text: r.text, truncated: false, images: [] } });
+  // Closing yield deltas and text emitted just to finish Prompt 0 are dropped.
+  s.out({ kind: 'delta', delta: { type: 'assistant.text.delta', itemId: 'y1', text: 'Yielding to read...' } });
+  s.text('y1', 'Yielding to read the incoming message before calling end_turn.');
+  assert.ok(!h.events(thread.id).some((e) => e.type === 'assistant.text' && e.itemId === 'y1'), 'yield text must not enter transcript');
+  assert.notEqual(h.runner.get(thread.id).preview, 'Yielding to read the incoming message before calling end_turn.');
+  // Part 0 finishes; the runner rolls over to the queued follow-up (Part 1).
+  const ids = s.sent.map((m) => m.id!);
+  s.result('completed', undefined, undefined, { answered: [ids[0]], answers: ids[0], queuedTurns: 1 });
+  await tick();
+  // In Part 1, a normal reply after an accepted end_turn is kept.
+  s.unreadMessage = () => false;
+  const input2 = { headline: 'Ready for prod', needs: 'nothing' };
+  toolCall(s, 'e2', END_TURN, input2);
+  const r2 = await call('end_turn', input2);
+  assert.equal(r2.error, false);
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e2', ok: true, text: r2.text, truncated: false, images: [] } });
+  s.text('m2', 'Here is the real reply.');
+  s.result('completed', undefined, undefined, { answered: [ids[1]], answers: ids[1], queuedTurns: 0 });
+  await tick();
+  const texts = h.events(thread.id).filter((e) => e.type === 'assistant.text').map((e) => e.text);
+  assert.ok(texts.includes('Here is the real reply.'), texts.join(' | '));
+  assert.ok(!texts.some((t) => t.includes('Yielding to read')), texts.join(' | '));
+});
+
+test('a non-end_turn tool printing the nextPrompt refusal text cannot trigger yielding', async () => {
+  const h = makeHarness();
+  const { thread, s } = start(h, 'Check the logs');
+  toolCall(s, 'b1', 'Bash', { command: 'echo oops' });
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'b1', ok: false, text: unreadMessageRefusal('nextPrompt'), truncated: false, images: [] } });
+  s.text('m1', 'The command printed that string.');
+  assert.ok(h.events(thread.id).some((e) => e.type === 'assistant.text' && e.itemId === 'm1'));
 });
 
 // From Codex's review of that fix. A sub-agent shares the handler, and its

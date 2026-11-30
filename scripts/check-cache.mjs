@@ -420,7 +420,8 @@ function blankStrings(text) {
     } else if (c === ')') {
       afterCtrlClose = parenCtrl.length ? parenCtrl.pop() : false;
       prev = c; resetWord();
-    } else if (c === '.') {
+    } else if (c === '.' || c === '#') {
+      // Property names (`obj.do`) and private fields (`this.#do`) are never keywords.
       prev = c; resetWord(); afterDot = true; afterCtrlClose = false;
     } else if (/[A-Za-z0-9_$]/.test(c)) {
       if (afterDot || inMemberIdent) {
@@ -802,9 +803,9 @@ export function makeReader(root, tree) {
               if (!parsed) return false;
               const tail = codeText.slice(parsed.end + 1);
               if (c === '{' || c === '[') {
-                if (/^\s*(?:=(?!=)|=>|\b(?:in|of)\b)/.test(tail)) return false;
+                if (/^\s*(?:=(?!=)|=>|:|!|\b(?:in|of)\b)/.test(tail)) return false;
                 const head = codeText.slice(Math.max(0, i - 20), i);
-                if (c === '{' && /\bimport\s*$/.test(head)) return false;
+                if (/\b(?:const|let|var|import)\s*$/.test(head)) return false;
               } else if (c === '(') {
                 if (/^\s*(?:\{|=>|:)/.test(tail)) return false;
                 const head = codeText.slice(Math.max(0, i - 20), i);
