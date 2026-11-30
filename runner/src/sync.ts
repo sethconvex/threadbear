@@ -11,6 +11,7 @@
 // key the deployment's RUNNER_KEY was set to (`npx convex env set`).
 // THREADBEAR_SYNC=off turns it off whatever runner.json says, which
 // check.sh sets so no test runner ever writes to the real project.
+import { CommandIntake } from './command-intake.ts';
 import { MEMORY_API_VERSION, type MemoryBackend, type MemoryOffer, type MemoryRow } from './memory-sync.ts';
 import { wellFormedJson } from './well-formed-json.ts';
 import { moveInfoFrom, type MoveInfo, type MovePreview, type MoveRow, type MovesBackend } from './moves.ts';
@@ -1929,28 +1930,16 @@ export class ConvexSync {
   private lastSyncAt?: number;
   private written = 0;
   private messagesWritten = 0;
-  // Commands.
+  // Commands: explicit per-command intake state machine (command-intake.ts)
+  // replacing inFlight / untaken / attempts / unfinished / finishing.
   private unsubCommands?: () => void;
-  private inFlight = new Set<string>();
-  // A command whose take failed before the backend answered (an outage, or
-  // .env files still being read), tried again with the next heartbeat: the
-  // pending list doesn't change by itself, so nothing else brings it round.
-  private untaken = new Map<string, Command>();
-  // Each command's take id while it's being taken (API 85): asked again
-  // after an error, the same id gets true if the first ask had in fact
-  // taken it, where any other ask gets false and the command was dropped.
-  private attempts = new Map<string, string>();
+  private intake = new CommandIntake<Command>();
   // Each thread's command being applied, so the next one for that thread
   // waits for it: every update of the pending list starts its own run of
   // takeCommands, and a text sent after a photo reached the agent first
   // while the photo downloaded (13 Nov 2026, the implicit state machines
   // scan). Other threads' commands don't wait.
   private applying = new Map<string, Promise<unknown>>();
-  // A command applied here whose finishCommand failed, tried again with
-  // each heartbeat: otherwise it stays "taken", which nothing reaps for 14
-  // days, and the phone shows "Sending…" with no Cancel all that time.
-  // `deferred`: a box's finish held back while its save goes (finishCommand).
-  private unfinished = new Map<string, { args: Record<string, unknown>; tries: number; deferred?: boolean }>();
   private applied = 0;
   private failed = 0;
   private commandError?: string;
@@ -2967,11 +2956,10 @@ export class ConvexSync {
       // First any send already going (a first try, or a heartbeat's retry),
       // then each still waiting, one at a time per command (finishCommand),
       // so the barrier never races another send of the same finish.
-      await Promise.all([...this.finishing.values()]);
-      for (const [commandId, u] of [...this.unfinished]) {
-        if (u.deferred) continue;
-        await this.finishCommand(commandId, u.args, { retry: true });
-        if (this.unfinished.has(commandId)) throw new Error("A command's finish didn't go up before the thread's save.");
+      await Promise.all(this.intake.activeFinishPromises());
+      for (const { commandId, args } of this.intake.nonDeferredRetryFinishes()) {
+        await this.finishCommand(commandId, args, { retry: true });
+        if (this.intake.hasUnfinished(commandId)) throw new Error("A command's finish didn't go up before the thread's save.");
       }
       return;
     }
@@ -5327,23 +5315,30 @@ export class ConvexSync {
   // an earlier update of the same list) already has it.
   private async takeCommands(commands: Command[]): Promise<void> {
     const runs: Promise<void>[] = [];
-    for (const c of commands) {
-      if (!this.running || this.inFlight.has(c.commandId)) continue;
-      this.inFlight.add(c.commandId);
+    const ordered = [...commands].sort((a, b) => a.createdAt - b.createdAt);
+    for (const c of ordered) {
+      if (!this.running || !this.intake.enter(c)) continue;
       // Its place in its thread's line is kept from here, before the take:
       // a slow answer to an earlier command's take let a later one for the
       // same thread go first (Codex's review). Other threads' don't wait.
-      runs.push(this.inOrder(c.threadId ?? '', () => this.takeAndRun(c)).finally(() => this.inFlight.delete(c.commandId)));
+      runs.push(
+        this.inOrder(c.threadId ?? '', () =>
+          this.takeAndRun(c).finally(() => this.intake.abandonInProgress(c.commandId)),
+        ),
+      );
     }
     await Promise.all(runs);
   }
 
   private async takeAndRun(c: Command): Promise<void> {
-    if (!this.running) return;
+    if (!this.running) {
+      this.intake.abandonInProgress(c.commandId);
+      return;
+    }
     // An earlier command for this thread whose take failed goes again with
     // the next heartbeat: this one waits to go after it (Codex's review).
-    if (c.threadId && [...this.untaken.values()].some((u) => u.threadId === c.threadId && u.commandId !== c.commandId && u.createdAt < c.createdAt)) {
-      this.untaken.set(c.commandId, c);
+    if (c.threadId && this.intake.hasEarlierRetryTake(c.threadId, c.commandId, c.createdAt)) {
+      this.intake.deferTake(c.commandId);
       return;
     }
     // Not before a heartbeat this start has said which backend it is: a
@@ -5351,14 +5346,13 @@ export class ConvexSync {
     // without an attempt is the one a lost answer drops (Codex's review).
     // The heartbeat's answer brings it round (retryCommands).
     if (!this.backendHeard) {
-      this.untaken.set(c.commandId, c);
+      this.intake.deferTake(c.commandId);
       return;
     }
     let taken: unknown;
     const withAttempt = (this.backendApiVersion ?? 0) >= COMMAND_ATTEMPT_API_VERSION;
     const withVideos = (this.backendApiVersion ?? 0) >= PHONE_VIDEOS_API_VERSION && Array.isArray(c.args?.videos) && c.args.videos.length > 0;
-    let attempt = this.attempts.get(c.commandId);
-    if (withAttempt && !attempt) this.attempts.set(c.commandId, (attempt = crypto.randomUUID()));
+    const attempt = withAttempt ? this.intake.ensureAttempt(c.commandId, () => crypto.randomUUID()) : undefined;
     try {
       taken = await this.post('mutation', 'sync:takeCommand', {
         key: this.deps.key,
@@ -5366,16 +5360,14 @@ export class ConvexSync {
         ...(withAttempt && attempt ? { attempt } : {}),
         ...(withVideos ? { videos: true } : {}),
       });
-      this.untaken.delete(c.commandId);
-      this.attempts.delete(c.commandId);
     } catch (e) {
       // Still pending, or taken by this very ask with its answer lost: the
       // next heartbeat asks again with the same attempt.
-      if (!refusedForGood(e)) this.untaken.set(c.commandId, c);
-      else this.attempts.delete(c.commandId);
+      this.intake.takeFailed(c.commandId, refusedForGood(e));
       this.deps.log.debug('phone command not taken', { commandId: c.commandId, error: String(e) });
       return;
     }
+    this.intake.takeResolved(c.commandId, taken === true);
     if (taken === true) {
       this.deps.box?.taken?.(c.kind);
       await this.runTaken(c);
@@ -5410,7 +5402,7 @@ export class ConvexSync {
     // outcome is known (retryCommands), so it can't mark the box as working
     // between the save's copy and boxSaved.
     if (c.kind !== 'save' && this.deps.box?.saving?.()) {
-      this.unfinished.set(c.commandId, { args, tries: 0, deferred: true });
+      this.intake.deferFinishForSave(c.commandId, args);
       return;
     }
     await this.finishCommand(c.commandId, args);
@@ -5434,46 +5426,34 @@ export class ConvexSync {
   // One finish of a command at a time: a retry (a heartbeat's, or a save's
   // barrier) waits for one already going, and doesn't send again if it
   // went. `retry`: sent only while it's still waiting to go.
-  private finishing = new Map<string, Promise<void>>();
   private finishCommand(commandId: string, args: Record<string, unknown>, opts: { retry?: boolean } = {}): Promise<void> {
-    const before = this.finishing.get(commandId);
-    const run = (before ?? Promise.resolve()).then(() => (opts.retry && !this.unfinished.has(commandId) ? undefined : this.finishOnce(commandId, args)));
-    this.finishing.set(commandId, run);
-    void run.finally(() => {
-      if (this.finishing.get(commandId) === run) this.finishing.delete(commandId);
-    });
-    return run;
-  }
-
-  private async finishOnce(commandId: string, args: Record<string, unknown>): Promise<void> {
-    try {
-      await this.post('mutation', 'sync:finishCommand', args);
-      this.unfinished.delete(commandId);
-    } catch (e) {
-      const tries = (this.unfinished.get(commandId)?.tries ?? 0) + 1;
-      // A refusal won't change, and after an hour of heartbeats the backend
-      // is long past caring (the phone has given up on it too).
-      if (refusedForGood(e) || tries > FINISH_TRIES) {
-        this.unfinished.delete(commandId);
-        this.deps.log.warn('could not say how a phone command went', { commandId, tries, error: String(e) });
-      } else {
-        this.unfinished.set(commandId, { args, tries });
-        this.deps.log.debug('could not say how a phone command went yet', { commandId, tries, error: String(e) });
-      }
-    }
+    return this.intake.runFinish(
+      commandId,
+      args,
+      async () => {
+        await this.post('mutation', 'sync:finishCommand', args);
+      },
+      {
+        retry: opts.retry,
+        maxTries: FINISH_TRIES,
+        isPermanent: refusedForGood,
+        onFailed: (e, tries, dropped) => {
+          if (dropped) this.deps.log.warn('could not say how a phone command went', { commandId, tries, error: String(e) });
+          else this.deps.log.debug('could not say how a phone command went yet', { commandId, tries, error: String(e) });
+        },
+      },
+    );
   }
 
   // With each heartbeat that got through: the backend is answering again.
   private retryCommands(): void {
-    for (const [commandId, { args, deferred }] of [...this.unfinished]) {
-      if (this.inFlight.has(commandId) || this.finishing.has(commandId)) continue;
-      if (deferred && this.deps.box?.saving?.()) continue;
+    const boxSaving = Boolean(this.deps.box?.saving?.());
+    for (const { commandId, args } of this.intake.retryableFinishes(boxSaving)) {
       void this.finishCommand(commandId, args, { retry: true });
     }
-    if (this.untaken.size && this.deps.commands) {
-      const again = [...this.untaken.values()].sort((a, b) => a.createdAt - b.createdAt);
-      this.untaken.clear();
-      void this.takeCommands(again);
+    if (this.deps.commands) {
+      const again = this.intake.retryableTakes();
+      if (again.length) void this.takeCommands(again);
     }
   }
 

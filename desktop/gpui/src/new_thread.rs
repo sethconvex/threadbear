@@ -382,8 +382,10 @@ impl Threadbear {
         thread.runner_id = runner.clone();
         if runner.is_some() {
             // A relayed one waits for the sidebar table's row, listed as
-            // that runner's meanwhile.
-            self.remote.made.insert(thread.id.clone());
+            // that runner's meanwhile (with bounded TTL).
+            self.remote
+                .made
+                .note_created(thread.id.clone(), crate::now_ms());
         }
         let id = thread.id.clone();
         self.threads.insert(id.clone(), std::sync::Arc::new(thread));

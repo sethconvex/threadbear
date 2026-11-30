@@ -14,7 +14,8 @@ use std::collections::{HashMap, HashSet};
 use threadbear_core::inbox::ThreadSummary;
 use threadbear_core::logins::RunnerLogins;
 use threadbear_core::remote::{
-    self, RecentUpdates, RemoteRunner, RemoteThreads, RunnerBox, RunnerInfo, VirtualRunner,
+    self, PendingRemote, RecentUpdates, RemoteRunner, RemoteThreads, RunnerBox, RunnerInfo,
+    VirtualRunner,
 };
 
 /// What the app knows of the other runners; the app holds one of these.
@@ -30,8 +31,8 @@ pub(crate) struct RemoteState {
     /// nil until then, as for `RemoteRunners.logins(for:)`.
     pub(crate) logins: HashMap<String, RunnerLogins>,
     /// Threads made or moved here whose destination has not listed them
-    /// yet. Keep their destination until its first authoritative row arrives.
-    pub(crate) made: HashSet<String>,
+    /// yet, with bounded TTLs (`PendingRemote`).
+    pub(crate) made: PendingRemote,
     /// Logins being fetched, so one's asked for once.
     pub(crate) fetching: HashSet<String>,
     /// When each runner's logins last came: they carry how much room each
@@ -115,8 +116,10 @@ impl Threadbear {
             .iter()
             .find(|r| r.is_self)
             .map(|r| r.id.clone());
-        let here = remote::moving_to(&kept).is_some_and(|to| Some(to) == self_id.as_deref());
-        self.remote.made.insert(id.to_owned());
+        let here = remote::moving_to(&kept).is_some_and(|dest| Some(dest) == self_id.as_deref());
+        self.remote
+            .made
+            .note_moved_away(id.to_owned(), crate::now_ms());
         self.kept.forget(id, cx);
         let panes: Vec<_> = self
             .pane
@@ -303,7 +306,7 @@ impl Threadbear {
             let now = crate::now_ms();
             self.starting_moves.dress(&mut summary, now);
             if fresh {
-                self.pending_updates.dress(&mut summary, now);
+                self.pending_updates.dress_remote_index(&mut summary, now);
             } else {
                 self.pending_updates.overlay_only(&mut summary, now);
             }
@@ -331,20 +334,27 @@ impl Threadbear {
             // way, not through thread.updated (Codex's review, 18 Nov).
             self.note_failed_move(before.as_deref(), &summary, cx);
         }
+        // Expire pending placeholders AFTER matching incoming index rows so a
+        // destination row arriving right at TTL is still accepted while waiting.
+        let expired_made = if self.remote.index.can_remove_missing() {
+            self.remote.made.expire(crate::now_ms())
+        } else {
+            HashSet::new()
+        };
         let gone: Vec<String> = self
             .threads
             .values()
             .map(|t| &**t)
             .filter(|t| {
                 self.remote.index.can_remove_missing()
-                    && t.runner_id.is_some()
+                    && (t.runner_id.is_some() || expired_made.contains(&t.id))
                     && !listed.contains(&t.id)
                     && !self.remote.made.contains(&t.id)
             })
             .map(|t| t.id.clone())
             .collect();
         for id in gone {
-            if !self.moved_away(&id, cx) {
+            if expired_made.contains(&id) || !self.moved_away(&id, cx) {
                 self.threads.remove(&id);
                 self.failed_on_account.remove(&id);
                 self.pending_updates.forget(&id);

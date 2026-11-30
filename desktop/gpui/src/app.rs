@@ -157,7 +157,7 @@ pub struct Threadbear {
     pub(crate) anything: Option<crate::open_anything::OpenAnything>,
     pub(crate) anything_recent: Vec<String>,
     pub(crate) anything_panels_shown: std::collections::HashSet<String>,
-    pub(crate) share_busy: bool,
+    pub(crate) share_busy: HashSet<String>,
     /// Threads whose login, pool ("moving/<id>") or folder
     /// ("movingFolder/<id>") change hasn't landed: those can't be guessed,
     /// so the composer's chips that show them spin until the runner answers
@@ -620,7 +620,7 @@ impl Threadbear {
             anything: None,
             anything_recent,
             anything_panels_shown: Default::default(),
-            share_busy: false,
+            share_busy: HashSet::new(),
             chip_busy: Default::default(),
             starting_moves: Default::default(),
             pending_updates: Default::default(),
@@ -1448,19 +1448,26 @@ impl Threadbear {
                         let reload: std::collections::HashSet<_> = confirmed
                             .iter()
                             .filter(|id| {
-                                this.remote.made.contains(*id)
+                                this.remote.made.contains(id)
                                     || before.get(*id).is_some_and(|t| t.is_remote())
                             })
                             .cloned()
                             .collect();
-                        this.remote.made.retain(|id| !confirmed.contains(id));
+                        this.remote.made.retain_unconfirmed(&confirmed);
+                        let expired_made = this.remote.made.expire(now);
+                        for id in &expired_made {
+                            this.threads.remove(id);
+                            this.failed_on_account.remove(id);
+                            this.pending_updates.forget(id);
+                        }
                         // A destination's first index row can lag behind a
                         // reconnect. Keep known remote rows until the remote
-                        // index reconciles them, including moves in flight.
-                        for old in before
-                            .values()
-                            .filter(|t| t.is_remote() || this.remote.made.contains(&t.id))
-                        {
+                        // index reconciles them, including moves in flight,
+                        // except placeholders whose TTL just expired.
+                        for old in before.values().filter(|t| {
+                            !expired_made.contains(&t.id)
+                                && (t.is_remote() || this.remote.made.contains(&t.id))
+                        }) {
                             this.threads
                                 .entry(old.id.clone())
                                 .or_insert_with(|| old.clone());

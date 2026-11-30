@@ -714,7 +714,7 @@ impl Threadbear {
         let on = share_is_on(thread);
         let link = self.share_link(thread);
         let id = thread.id.clone();
-        let busy = self.share_busy;
+        let busy = self.share_busy.contains(&id);
         let (secondary, bg, border) = (
             style::secondary_text(cx),
             cx.theme().popover,
@@ -748,7 +748,7 @@ impl Threadbear {
                 .when(selected, |s| s.bg(style::primary_opacity(cx, 0.08)))
                 .text_size(px(style::size::LABEL))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if !this.share_busy {
+                    if !this.share_busy.contains(&id) {
                         this.set_share(id.clone(), access, false, cx);
                     }
                 }))
@@ -794,7 +794,7 @@ impl Threadbear {
                     "arrow.triangle.2.circlepath",
                     "Make a new link. The old one stops working.",
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if !this.share_busy {
+                        if !this.share_busy.contains(&id_for_new) {
                             this.set_share(id_for_new.clone(), "link", true, cx)
                         }
                     }),
@@ -928,26 +928,40 @@ impl Threadbear {
         new_link: bool,
         cx: &mut Context<Self>,
     ) {
-        // One at a time: a second New link while the first is on its way
-        // made two, and the link shown first stopped working.
-        if self.share_busy {
+        // One at a time per thread: a second New link while the first is on its
+        // way made two, and the link shown first stopped working.
+        if !self.share_busy.insert(id.clone()) {
             return;
         }
         let params = json!({ "threadId": id, "access": access, "newLink": new_link });
         let going = crate::call_action(self.client.clone(), "threads.share", params);
-        self.share_busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = going.await;
             this.update(cx, |this, cx| {
-                this.share_busy = false;
+                this.share_busy.remove(&id);
                 match res {
                     Ok(v) => {
-                        // Another runner's thread stays that runner's,
-                        // shared (the relay answers for it; 23 Nov review).
-                        if let Ok(t) = serde_json::from_value::<ThreadSummary>(v["thread"].clone())
+                        // Apply ONLY the share field (shielded in Settling on
+                        // remote threads) so a slow reply can't overwrite an
+                        // already-settled archive/star/title.
+                        if let Ok(reply) =
+                            serde_json::from_value::<ThreadSummary>(v["thread"].clone())
                         {
-                            this.store_reply_summary(t);
+                            if let Some(current) = this.threads.get(&id).cloned() {
+                                if let Some(val) = this.pending_updates.confirm_untracked_share(
+                                    &current,
+                                    &reply,
+                                    crate::now_ms(),
+                                ) {
+                                    if let Some(t) =
+                                        this.threads.get_mut(&id).map(std::sync::Arc::make_mut)
+                                    {
+                                        threadbear_core::pending_updates::apply_fields(t, &[val]);
+                                    }
+                                    this.notify_panes_summary(&id, cx);
+                                }
+                            }
                         }
                     }
                     Err(e) => this.show_error(e.message, cx),

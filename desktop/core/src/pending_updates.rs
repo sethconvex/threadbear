@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::inbox::{parse_ms, QuietlyArchived, ThreadSummary};
+use crate::inbox::{parse_ms, Project, QuietlyArchived, ThreadSummary};
 
 /// How long a confirmed update shields against stale snapshots on Desktop
 /// while the remote runner's `ThreadIndex` (1 s batch) catches up or a local
@@ -57,10 +57,12 @@ pub enum Field {
     Cwd,
     CarryOnAtReset,
     WaitingForRoom,
+    Projects,
+    Share,
 }
 
 impl Field {
-    pub const ALL: [Field; 13] = [
+    pub const ALL: [Field; 15] = [
         Field::Archived,
         Field::Starred,
         Field::Snooze,
@@ -74,6 +76,8 @@ impl Field {
         Field::Cwd,
         Field::CarryOnAtReset,
         Field::WaitingForRoom,
+        Field::Projects,
+        Field::Share,
     ];
 
     /// Whether changing this field can move the thread's sidebar section or
@@ -124,6 +128,8 @@ impl Field {
             Field::Cwd => FieldValue::Cwd(t.cwd.clone()),
             Field::CarryOnAtReset => FieldValue::CarryOnAtReset(t.carry_on_at_reset),
             Field::WaitingForRoom => FieldValue::WaitingForRoom(t.waiting_for_room.clone()),
+            Field::Projects => FieldValue::Projects(t.projects.clone()),
+            Field::Share => FieldValue::Share(t.share.clone()),
         }
     }
 
@@ -213,6 +219,8 @@ pub enum FieldValue {
     Cwd(String),
     CarryOnAtReset(bool),
     WaitingForRoom(Option<Value>),
+    Projects(Option<Vec<Project>>),
+    Share(Option<Value>),
 }
 
 impl FieldValue {
@@ -231,6 +239,8 @@ impl FieldValue {
             FieldValue::Cwd(_) => Field::Cwd,
             FieldValue::CarryOnAtReset(_) => Field::CarryOnAtReset,
             FieldValue::WaitingForRoom(_) => Field::WaitingForRoom,
+            FieldValue::Projects(_) => Field::Projects,
+            FieldValue::Share(_) => Field::Share,
         }
     }
 
@@ -285,6 +295,8 @@ impl FieldValue {
             FieldValue::Cwd(v) => t.cwd = v.clone(),
             FieldValue::CarryOnAtReset(v) => t.carry_on_at_reset = *v,
             FieldValue::WaitingForRoom(v) => t.waiting_for_room = v.clone(),
+            FieldValue::Projects(v) => t.projects = v.clone(),
+            FieldValue::Share(v) => t.share = v.clone(),
         }
     }
 
@@ -368,6 +380,16 @@ impl FieldValue {
             (_, c) => c,
         }
     }
+}
+
+fn normalized_projects(list: Option<&[Project]>) -> Vec<(&str, bool)> {
+    let mut v: Vec<(&str, bool)> = list
+        .unwrap_or(&[])
+        .iter()
+        .map(|p| (p.id.as_str(), p.pinned))
+        .collect();
+    v.sort();
+    v
 }
 
 /// Whether an authoritative incoming field value reflects `target`.
@@ -455,6 +477,10 @@ pub fn matches_value(
         (FieldValue::WaitingForRoom(a), FieldValue::WaitingForRoom(b)) => {
             a.is_some() == b.is_some()
         }
+        (FieldValue::Projects(a), FieldValue::Projects(b)) => {
+            normalized_projects(a.as_deref()) == normalized_projects(b.as_deref())
+        }
+        (FieldValue::Share(a), FieldValue::Share(b)) => a == b,
         _ => false,
     }
 }
@@ -1077,6 +1103,80 @@ impl PendingUpdates {
         applied
     }
 
+    /// Applies ONLY `Field::Share` from a `threads.share` reply (shielding it
+    /// in `Settling` on both local and remote threads so neither an in-flight
+    /// `threads.list` nor a stale `thread.updated` can revert it) without
+    /// overwriting unrelated already-settled fields.
+    pub fn confirm_untracked_share(
+        &mut self,
+        current: &ThreadSummary,
+        reply: &ThreadSummary,
+        now_ms: i64,
+    ) -> Option<FieldValue> {
+        let val = Field::Share.read(reply);
+        if Field::Share.read(current) == val {
+            return None;
+        }
+        self.next_token += 1;
+        let token = self.next_token;
+        self.by_thread
+            .entry(current.id.clone())
+            .or_default()
+            .insert(
+                Field::Share,
+                State::Settling {
+                    token,
+                    value: val.clone(),
+                    expires_at: now_ms + SETTLE_MS,
+                    saw_different: true,
+                    put_away: false,
+                    was_snoozed: None,
+                    suppressed: None,
+                },
+            );
+        Some(val)
+    }
+
+    /// Applies ONLY `Field::Projects` from a non-optimistic `threads.setProjects`
+    /// reply (`begin` returned `None`), refusing to overwrite any active newer
+    /// override on `Field::Projects` and shielding the change in `Settling`.
+    pub fn confirm_untracked_projects(
+        &mut self,
+        current: &ThreadSummary,
+        reply: &ThreadSummary,
+        now_ms: i64,
+    ) -> Option<FieldValue> {
+        if self
+            .by_thread
+            .get(&current.id)
+            .is_some_and(|f| f.contains_key(&Field::Projects))
+        {
+            return None;
+        }
+        let val = Field::Projects.read(reply);
+        if matches_value(&Field::Projects.read(current), &val, false, None) {
+            return None;
+        }
+        self.next_token += 1;
+        let token = self.next_token;
+        self.by_thread
+            .entry(current.id.clone())
+            .or_default()
+            .insert(
+                Field::Projects,
+                State::Settling {
+                    token,
+                    value: val.clone(),
+                    expires_at: now_ms + SETTLE_MS,
+                    saw_different: true,
+                    put_away: false,
+                    was_snoozed: None,
+                    suppressed: None,
+                },
+            );
+        Some(val)
+    }
+
     /// Fails the request identified by `token`, returning every field value
     /// that must be rolled back on `self.threads[thread_id]`.
     pub fn fail(&mut self, thread_id: &str, token: u64, now_ms: i64) -> Vec<FieldValue> {
@@ -1157,16 +1257,38 @@ impl PendingUpdates {
     }
 
     /// Reconciles an incoming authoritative summary (`thread.updated`,
-    /// `remoteThreads.updated`, `threads.list`, `remoteThreads.list`, or
-    /// another call's reply) against active overrides, overlaying any still-
-    /// pending or settling fields and dropping stale `wait_state`.
+    /// `threads.list`, or another call's reply) against active overrides,
+    /// overlaying any still-pending or settling fields and dropping stale
+    /// `wait_state`.
     pub fn dress(&mut self, summary: &mut ThreadSummary, now_ms: i64) {
+        self.dress_with(summary, now_ms, false);
+    }
+
+    /// Reconciles a fresh `remoteThreads.list` / `remoteThreads.updated` row:
+    /// `ThreadIndex` never carries `share` (`keep_local_marks` copies `old.share`),
+    /// so `Field::Share` is overlaid read-only without advancing `Observe` and
+    /// prematurely disarming its `Settling` shield.
+    pub fn dress_remote_index(&mut self, summary: &mut ThreadSummary, now_ms: i64) {
+        self.dress_with(summary, now_ms, true);
+    }
+
+    fn dress_with(&mut self, summary: &mut ThreadSummary, now_ms: i64, omit_share_observe: bool) {
         let Some(fields) = self.by_thread.get_mut(&summary.id) else {
             return;
         };
         let keys: Vec<Field> = fields.keys().copied().collect();
         let mut clears_wait = false;
         for field in keys {
+            if omit_share_observe && field == Field::Share {
+                if let Some(st) = fields.get(&field) {
+                    let expired =
+                        matches!(st, State::Settling { expires_at, .. } if now_ms >= *expires_at);
+                    if !expired {
+                        st.value().apply(summary);
+                    }
+                }
+                continue;
+            }
             let cur = fields.remove(&field);
             let incoming = field.read(summary);
             let (next, effect) = State::next(
@@ -1920,5 +2042,97 @@ mod tests {
             p.state_of("t1", Field::Archived),
             Some(State::Settling { .. })
         ));
+    }
+
+    #[test]
+    fn project_membership_updates_survive_stale_snapshots_and_do_not_clobber_archive() {
+        let mut p = PendingUpdates::default();
+        let t0 = thread("t1");
+        let mut t_proj = t0.clone();
+        t_proj.projects = Some(vec![Project {
+            id: "p_1".into(),
+            title: "Threadbear".into(),
+            by: "mike".into(),
+            pinned: true,
+            why: None,
+        }]);
+        let tok_proj = p.begin(&t0, &t_proj, false).unwrap();
+
+        // Stale snapshot without projects cannot strip the optimistic project tag.
+        let mut stale = t0.clone();
+        p.dress(&mut stale, 1_000);
+        assert_eq!(stale.projects.as_deref().map(<[_]>::len), Some(1));
+
+        // Meanwhile Archive confirms and settles to Idle first.
+        let mut t_archived = t_proj.clone();
+        t_archived.archived_at = Some("2026-11-30T01:59:00Z".into());
+        let tok_arch = p.begin(&t_proj, &t_archived, false).unwrap();
+        p.confirm("t1", tok_arch, Some(&t_archived), Some(&t_archived), 1_500);
+        p.dress(&mut t_archived.clone(), 1_600);
+
+        // Late setProjects reply (missing archived_at) only applies Projects!
+        let out = p.confirm("t1", tok_proj, Some(&t_archived), Some(&t_proj), 2_000);
+        apply_fields(&mut t_archived, &out.applied);
+        assert!(t_archived.is_archived(), "settled archive stays intact");
+        assert_eq!(t_archived.projects.as_deref().map(<[_]>::len), Some(1));
+    }
+
+    #[test]
+    fn confirm_untracked_share_updates_share_without_clobbering_archive() {
+        let mut p = PendingUpdates::default();
+        let mut current = thread("t1");
+        current.archived_at = Some("2026-11-30T01:59:00Z".into());
+
+        let mut reply = thread("t1");
+        reply.archived_at = None;
+        reply.share = Some(json!({ "access": "link", "slug": "abc123" }));
+
+        let val = p
+            .confirm_untracked_share(&current, &reply, 1_000)
+            .expect("share changed");
+        apply_fields(&mut current, &[val]);
+        assert_eq!(current.share.as_ref().unwrap()["slug"], "abc123");
+        assert!(current.is_archived(), "settled archive stays intact");
+        assert!(matches!(
+            p.state_of("t1", Field::Share),
+            Some(State::Settling { .. })
+        ));
+
+        // A remoteThreads.updated row (which omits `share` and inherits `old.share`
+        // via keep_local_marks) must NOT disarm Field::Share's Settling shield.
+        let mut idx_row = current.clone();
+        p.dress_remote_index(&mut idx_row, 1_500);
+        assert!(
+            matches!(p.state_of("t1", Field::Share), Some(State::Settling { .. })),
+            "ThreadIndex row must not disarm Field::Share Settling"
+        );
+    }
+
+    #[test]
+    fn untracked_projects_reply_does_not_clobber_newer_pending_projects() {
+        let mut p = PendingUpdates::default();
+        let t0 = thread("t1");
+        let mut t_new = t0.clone();
+        t_new.projects = Some(vec![Project {
+            id: "p_2".into(),
+            title: "Other".into(),
+            by: "mike".into(),
+            pinned: true,
+            why: None,
+        }]);
+        let _tok = p.begin(&t0, &t_new, false).unwrap();
+
+        // Stale untracked reply arrives while _tok owns Field::Projects -> ignored!
+        let mut stale_reply = t0.clone();
+        stale_reply.projects = Some(vec![Project {
+            id: "p_1".into(),
+            title: "Stale".into(),
+            by: "mike".into(),
+            pinned: true,
+            why: None,
+        }]);
+        assert!(p
+            .confirm_untracked_projects(&t_new, &stale_reply, 1_000)
+            .is_none());
     }
 }
