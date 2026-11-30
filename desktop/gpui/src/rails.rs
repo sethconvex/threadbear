@@ -33,6 +33,9 @@ pub(crate) struct RailButton {
     pub(crate) badge: Option<usize>,
     pub(crate) dot: bool,
     pub(crate) quiet_dot: bool,
+    /// Small accent blue star in the bottom-right corner when something inside
+    /// needs action (shown even alongside a count badge).
+    pub(crate) star: bool,
     pub(crate) active: bool,
     /// Its key, shown beside it while ⌘ is held (key_hints.rs).
     pub(crate) hint: Option<String>,
@@ -57,6 +60,7 @@ impl RailButton {
             badge: None,
             dot: false,
             quiet_dot: false,
+            star: false,
             active,
             hint: None,
             view: false,
@@ -416,6 +420,26 @@ fn rail_button(
             None => el.child(dot),
         };
     }
+    if button.star {
+        let accent = style::control_accent(cx);
+        el = el.child(
+            div()
+                .absolute()
+                .bottom(px(-1.))
+                .right(px(-2.))
+                .size(px(12.))
+                .rounded_full()
+                .bg(background)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    icons::symbol("star.fill")
+                        .with_size(px(9.))
+                        .text_color(accent),
+                ),
+        );
+    }
     // Its key to the right while ⌘ is held (`shortcutHint(_, .after)`).
     el.children(crate::key_hints::hint(
         button.hint,
@@ -581,21 +605,39 @@ impl Threadbear {
                 cx,
             ));
         }
-        // Recipes (recipes.rs): how many are on.
+        // Recipes (recipes.rs): how many are on, plus a blue star when any
+        // recipe needs attention (e.g. updated habit wording to approve).
         {
+            let attention = self
+                .recipes
+                .list
+                .as_ref()
+                .map_or(0, |l| threadbear_core::recipes::attention_count(l));
             let mut button = view_button(RailButton::new(
                 "rail-recipes",
                 "book",
                 "Recipes",
                 mode == SidebarMode::Recipes,
             ));
-            button.tip = "Recipes: techniques worth keeping, set up for you by an agent".into();
+            button.tip = if attention > 0 {
+                format!(
+                    "Recipes: {} waiting for your approval",
+                    if attention == 1 {
+                        "1 recipe has updated wording".to_owned()
+                    } else {
+                        format!("{attention} recipes have updated wording")
+                    }
+                )
+            } else {
+                "Recipes: techniques worth keeping, set up for you by an agent".into()
+            };
             button.badge = self
                 .recipes
                 .list
                 .as_ref()
                 .map(|l| threadbear_core::recipes::on_count(l))
                 .filter(|n| *n > 0);
+            button.star = attention > 0;
             views.push(rail_button(
                 button,
                 |this, window, cx| {
@@ -912,7 +954,12 @@ impl Threadbear {
             activity.push(json!({ "title": "Projects", "active": mode == SidebarMode::Projects }));
             activity.push(json!({ "title": "Librarian", "badge": self.librarian.status.as_ref().map(|s| s.pending_count()), "active": mode == SidebarMode::Librarian }));
         }
-        activity.push(json!({ "title": "Recipes", "badge": self.recipes.list.as_ref().map(|l| threadbear_core::recipes::on_count(l)), "active": mode == SidebarMode::Recipes }));
+        activity.push(json!({
+            "title": "Recipes",
+            "badge": self.recipes.list.as_ref().map(|l| threadbear_core::recipes::on_count(l)),
+            "star": self.recipes.list.as_ref().is_some_and(|l| threadbear_core::recipes::attention_count(l) > 0),
+            "active": mode == SidebarMode::Recipes,
+        }));
         // The foot's panels, with their dots: `dot` the accent, `quietDot` the grey.
         if self.connectors_on() {
             let status = self.connectors_panel.status.as_ref();

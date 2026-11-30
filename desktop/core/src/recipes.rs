@@ -334,6 +334,12 @@ impl Recipe {
         self.state.switch_on() && self.habit.as_ref().is_some_and(|h| h.changed || !h.given)
     }
 
+    /// Whether this recipe has something waiting for the user to action
+    /// (for example, updated habit wording waiting for approval).
+    pub fn needs_attention(&self) -> bool {
+        self.habit_stale()
+    }
+
     /// The next run of its schedules that aren't paused.
     pub fn next_run_ms(&self) -> Option<i64> {
         self.schedules
@@ -417,6 +423,42 @@ pub fn sort(list: &mut [Recipe]) {
 /// How many are on, for the sidebar's heading ("4 on").
 pub fn on_count(list: &[Recipe]) -> usize {
     list.iter().filter(|r| r.state == RecipeState::On).count()
+}
+
+/// How many recipes have something waiting for the user to action (e.g.
+/// updated habit wording to review), for the left rail's blue star.
+pub fn attention_count(list: &[Recipe]) -> usize {
+    list.iter().filter(|r| r.needs_attention()).count()
+}
+
+/// Compact summary shown beside the collapsed "What it set up" heading.
+pub fn setup_summary(recipe: &Recipe, adds: &[RecipeSetupItem]) -> String {
+    let mut parts: Vec<&'static str> = vec![];
+    let mut push = |label: &'static str| {
+        if !parts.contains(&label) {
+            parts.push(label);
+        }
+    };
+    if !recipe.schedules.is_empty() {
+        push("Schedule");
+    }
+    if recipe.experiment.is_some() {
+        push("Runner feature");
+    }
+    if recipe.habit.is_some() {
+        push("Agent habit");
+    }
+    for item in adds {
+        match item.kind.as_str() {
+            "schedule" => push("Schedule"),
+            "folder" => push("Local folder"),
+            "reads" => push("Reads"),
+            "habit" => push("Agent habit"),
+            "feature" => push("Runner feature"),
+            _ => {}
+        }
+    }
+    parts.join(" · ")
 }
 
 /// The sidebar's rows: the recipes the user has added.
@@ -1063,5 +1105,11 @@ mod tests {
         let r_adds = fallback_adds(&r);
         assert!(r_adds.iter().any(|x| x.kind == "schedule"));
         assert!(r_adds.iter().any(|x| x.kind == "folder"));
+        assert_eq!(setup_summary(&r, &r_adds), "Schedule · Local folder");
+        let stale = habit("on", true, true);
+        let ok = habit("on", true, false);
+        assert!(stale.needs_attention());
+        assert!(!ok.needs_attention());
+        assert_eq!(attention_count(&[stale, ok]), 1);
     }
 }

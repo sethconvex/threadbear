@@ -73,6 +73,9 @@ pub(crate) struct RecipesState {
     example_at: HashMap<String, usize>,
     /// Inside the example's little thread.
     example_scroll: ScrollHandle,
+    /// Whether "What it set up" is expanded, by recipe id (defaults to
+    /// collapsed once added, expanded before adding).
+    setup_expanded: HashMap<String, bool>,
 }
 
 impl RecipesState {
@@ -86,6 +89,7 @@ impl RecipesState {
             home_scroll: ScrollHandle::new(),
             example_at: HashMap::new(),
             example_scroll: ScrollHandle::new(),
+            setup_expanded: HashMap::new(),
         }
     }
 
@@ -452,6 +456,8 @@ impl Threadbear {
         let lit = self.home_page() == Some(SidebarMode::Recipes)
             && self.recipes.open.as_deref() == Some(id.as_str());
         let setting_up = recipe.state == RecipeState::SettingUp;
+        let attention = recipe.needs_attention();
+        let accent = style::control_accent(cx);
         let (hover, selected) = (p.hover, p.selected);
         let open_id = id.clone();
         let head = tipped!(
@@ -488,14 +494,17 @@ impl Threadbear {
                 .when(muted, |s| s.text_color(p.secondary))
                 .child(recipe.name.clone()),
         )
-        .when(setting_up, |s| {
+        .when(attention, |s| {
             s.child(
                 div()
+                    .id(ElementId::Name(format!("recipe-row-star-{id}").into()))
                     .flex_none()
-                    .size(px(7.))
-                    .rounded_full()
-                    .bg(style::control_accent(cx)),
+                    .tip("Updated wording waiting for your approval")
+                    .child(icon("star.fill", 11., accent)),
             )
+        })
+        .when(!attention && setting_up, |s| {
+            s.child(div().flex_none().size(px(7.)).rounded_full().bg(accent))
         });
         let mut row = v_flex().pt(px(2.)).child(head);
         // Setting up: its thread, to finish it.
@@ -778,6 +787,8 @@ impl Threadbear {
         let secondary = style::secondary_text(cx);
         let faint = style::faint_text(cx);
         let control = self.recipe_card_control(&recipe, cx);
+        let attention = recipe.needs_attention();
+        let accent = style::control_accent(cx);
         let stat = recipe.stat_line();
         let open_id = id.clone();
         tipped!(
@@ -829,6 +840,15 @@ impl Threadbear {
                                 .font_semibold()
                                 .child(recipe.name.clone()),
                         )
+                        .when(attention, |s| {
+                            s.child(
+                                div()
+                                    .id(ElementId::Name(format!("recipe-card-star-{id}").into()))
+                                    .flex_none()
+                                    .tip("Updated wording waiting for your approval")
+                                    .child(icon("star.fill", 12., accent)),
+                            )
+                        })
                         .child(control),
                 )
                 .child(
@@ -998,18 +1018,34 @@ impl Threadbear {
                 .into_any_element()
         });
 
-        let setup_heading = if recipe.state.added() {
-            "What it set up"
-        } else {
-            "What turning this on sets up"
-        };
-        let setup_el = self.render_recipe_setup(&recipe, detail.as_ref(), cx);
-
-        let mut left = v_flex().flex_1().min_w_0().gap(px(10.)).child(about_el);
-        left = left.child(section_title(setup_heading)).child(setup_el);
+        let mut left = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(10.))
+            .child(about_el)
+            .child(self.render_recipe_setup_section(&recipe, detail.as_ref(), cx));
         if recipe.habit.is_some() {
+            let stale = recipe.habit_stale();
+            let accent = style::control_accent(cx);
+            let habit_heading: AnyElement = if stale {
+                h_flex()
+                    .pt(px(10.))
+                    .items_center()
+                    .gap(px(6.))
+                    .child(icon("star.fill", 12., accent))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .line_height(px(20.))
+                            .font_semibold()
+                            .child("What agents are told"),
+                    )
+                    .into_any_element()
+            } else {
+                section_title("What agents are told").into_any_element()
+            };
             left = left
-                .child(section_title("What agents are told"))
+                .child(habit_heading)
                 .child(self.render_recipe_habit(&recipe, cx));
         }
 
@@ -1464,38 +1500,146 @@ impl Threadbear {
         }
         col = col.child(quote(habit.text));
         let line = recipe.habit_line().unwrap_or_default();
-        let mut foot = h_flex().items_center().gap(px(10.)).child(
+        if stale {
+            let accent = style::control_accent(cx);
+            let label = style::label_text(cx);
+            let busy = self.recipes.busy.contains(&format!("on:{id}"));
+            let take_id = id;
+            let callout = h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(10.))
+                .px(px(12.))
+                .py(px(9.))
+                .rounded(px(10.))
+                .bg(accent.opacity(0.11))
+                .border_1()
+                .border_color(accent.opacity(0.35))
+                .child(div().flex_none().child(icon("star.fill", 12., accent)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(style::size::DETAIL))
+                        .line_height(px(16.))
+                        .text_color(label)
+                        .child(line),
+                )
+                .child(
+                    div().id("recipe-habit-take").test_support().child(
+                        Button::new("recipe-habit-take-button")
+                            .label("Use the new wording")
+                            .small()
+                            .primary()
+                            .loading(busy)
+                            .disabled(busy)
+                            .tooltip("Tell every thread's agent this wording from now on")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_recipe_on(take_id.clone(), true, cx)
+                            })),
+                    ),
+                );
+            return col.child(callout).into_any_element();
+        }
+        let foot = h_flex().items_center().gap(px(10.)).child(
             div()
                 .flex_1()
                 .min_w_0()
                 .text_size(px(style::size::DETAIL))
                 .line_height(px(16.))
-                .text_color(if stale {
-                    crate::activity_panels::system_orange(cx)
-                } else {
-                    faint
-                })
+                .text_color(faint)
                 .child(line),
         );
-        if stale {
-            let busy = self.recipes.busy.contains(&format!("on:{id}"));
-            let take_id = id;
-            foot = foot.child(
-                div().id("recipe-habit-take").test_support().child(
-                    Button::new("recipe-habit-take-button")
-                        .label("Use the new wording")
-                        .small()
-                        .secondary()
-                        .loading(busy)
-                        .disabled(busy)
-                        .tooltip("Tell every thread's agent this wording from now on")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_recipe_on(take_id.clone(), true, cx)
-                        })),
-                ),
-            );
-        }
         col.child(foot).into_any_element()
+    }
+
+    /// Collapsible "What it set up" section: collapsed by default once a
+    /// recipe is added, expanded by default before adding so newcomers see
+    /// what turning it on creates.
+    fn render_recipe_setup_section(
+        &mut self,
+        recipe: &Recipe,
+        detail: Option<&RecipeDetail>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = recipe.id.clone();
+        let secondary = style::secondary_text(cx);
+        let faint = style::faint_text(cx);
+        let heading = if recipe.state.added() {
+            "What it set up"
+        } else {
+            "What turning this on sets up"
+        };
+        let expanded = self
+            .recipes
+            .setup_expanded
+            .get(&id)
+            .copied()
+            .unwrap_or(!recipe.state.added());
+        let adds_for_summary = detail
+            .map(|d| d.adds.clone())
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| rules::fallback_adds(recipe));
+        let summary = rules::setup_summary(recipe, &adds_for_summary);
+        let toggle_id = id.clone();
+        let header = tipped!(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(6.))
+                .pt(px(10.))
+                .pb(px(2.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(style::hover_fill(cx))),
+            ElementId::Name(format!("recipe-setup-toggle-{id}").into()),
+            if expanded {
+                "Collapse setup details"
+            } else {
+                "Expand setup details"
+            },
+            gpui_kit::Role::Button
+        )
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.recipes
+                .setup_expanded
+                .insert(toggle_id.clone(), !expanded);
+            cx.notify();
+        }))
+        .child(icon(
+            if expanded {
+                "chevron.down"
+            } else {
+                "chevron.right"
+            },
+            11.,
+            secondary,
+        ))
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(16.))
+                .line_height(px(20.))
+                .font_semibold()
+                .child(heading),
+        )
+        .when(!expanded && !summary.is_empty(), |s| {
+            s.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .pl(px(4.))
+                    .text_size(px(style::size::DETAIL))
+                    .text_color(faint)
+                    .child(summary),
+            )
+        });
+        let mut section = v_flex().w_full().gap(px(10.)).child(header);
+        if expanded {
+            section = section.child(self.render_recipe_setup(recipe, detail, cx));
+        }
+        section.into_any_element()
     }
 
     /// What turning this recipe on creates, reads or inserts — upgraded with
@@ -1837,11 +1981,12 @@ impl Threadbear {
     /// page that's open.
     #[cfg(feature = "automation")]
     pub(crate) fn recipes_dump(&self) -> Value {
-        let row = |r: &Recipe| json!({ "id": r.id, "name": r.name, "state": r.state.name(), "status": r.status_line(Local::now()), "tag": r.tag(), "stat": r.stat_line(), "habit": r.habit_line() });
+        let row = |r: &Recipe| json!({ "id": r.id, "name": r.name, "state": r.state.name(), "status": r.status_line(Local::now()), "tag": r.tag(), "stat": r.stat_line(), "habit": r.habit_line(), "needsAttention": r.needs_attention() });
         let list = self.recipes.list.clone().unwrap_or_default();
         json!({
             "loaded": self.recipes.list.is_some(),
             "onCount": rules::on_count(&list),
+            "attentionCount": rules::attention_count(&list),
             "sidebar": rules::added(&list).into_iter().map(row).collect::<Vec<_>>(),
             "cards": list.iter().map(row).collect::<Vec<_>>(),
             "open": self.recipes.open,
