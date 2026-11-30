@@ -8,7 +8,7 @@ import path from 'node:path';
 import type { Account, PermissionMode, Provider } from '../../protocol.ts';
 import type { AcpToolCall } from './normalize.ts';
 import type { InitializeResult } from './connection.ts';
-import { exeName } from '../../platform.ts';
+import { isExecutableFile, onPath } from '../../platform.ts';
 import { grokGuardDir, grokTrusts, guardPluginName } from './grok-guard.ts';
 import { GROK_BILLING_METHOD, grokLimits } from './grok-billing.ts';
 import { agyLimits } from './agy-usage.ts';
@@ -128,31 +128,6 @@ export type AcpAgent = {
   // delivers <background-result> over its background ACP turn fiber).
   wakesAfterTasks?: boolean;
 };
-
-function isExecutableFile(file: string): boolean {
-  try {
-    fs.accessSync(file, fs.constants.X_OK);
-    return fs.statSync(file).isFile();
-  } catch {
-    return false;
-  }
-}
-
-// Also config.ts's, for a claude from npm or Homebrew. Relative PATH folders
-// never count: a thread's folder must not supply the runner's CLI.
-// On Windows the PATH is split on ; and a program is name.exe (a .cmd shim
-// can't be started without a shell, so it never counts).
-export function onPath(name: string, pathEnv: string, platform: NodeJS.Platform = process.platform): string | undefined {
-  const win = platform === 'win32';
-  const P = win ? path.win32 : path.posix;
-  for (const entry of pathEnv.split(win ? ';' : ':')) {
-    const dir = win ? entry.trim().replace(/^"(.*)"$/, '$1') : entry;
-    if (!P.isAbsolute(dir)) continue;
-    const file = P.join(dir, exeName(name, platform));
-    if (isExecutableFile(file)) return file;
-  }
-  return undefined;
-}
 
 // Cursor's CLI installs as ~/.local/bin/agent, a link into
 // ~/.local/share/cursor-agent/versions/<v>/cursor-agent. `agent` is a generic

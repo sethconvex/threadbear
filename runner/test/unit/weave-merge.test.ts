@@ -539,7 +539,14 @@ process.exit(1);
   assert.equal(symRes.code, 1);
   assert.equal(fs.readFileSync(targetFile, 'utf8'), 'untouched', 'O_NOFOLLOW must prevent writing through a logPath symlink');
 
-  // 4. Omitting logPath clears any inherited THREADBEAR_WEAVE_LOG so dry runs / tests never write to it.
+  // 4. FIFO with no reader at logPath must never block or fail the merge (O_NONBLOCK + isFile check).
+  const fifoLog = path.join(root, 'fifo-log.jsonl');
+  execFileSync('mkfifo', [fifoLog]);
+  const wFifo = weaveMergeArgs({ driver, logPath: fifoLog, repo: 'demo-repo' });
+  const fifoRes = await worktreeGit(main, [...wFifo.args, 'merge-tree', '--write-tree', `--merge-base=${baseSha}`, 'main', 'topic/cases'], wFifo.env);
+  assert.equal(fifoRes.code, 1);
+
+  // 5. Omitting logPath clears any inherited THREADBEAR_WEAVE_LOG so dry runs / tests never write to it.
   const inheritedLog = path.join(root, 'inherited.jsonl');
   const prevLogEnv = process.env.THREADBEAR_WEAVE_LOG;
   process.env.THREADBEAR_WEAVE_LOG = inheritedLog;
@@ -551,6 +558,94 @@ process.exit(1);
     if (prevLogEnv === undefined) delete process.env.THREADBEAR_WEAVE_LOG;
     else process.env.THREADBEAR_WEAVE_LOG = prevLogEnv;
   }
+});
+
+test('tb land buffers speculative group merges so failed/retried groups do not double-count resolved entries', { skip: IS_WINDOWS }, async () => {
+  const root = tmpDir();
+  const main = path.join(root, 'repo');
+  const wtB = path.join(root, 'wt-b');
+  const wtC = path.join(root, 'wt-c');
+  const wtA = path.join(root, 'wt-a');
+  fs.mkdirSync(main);
+  git(main, 'init', '-q', '-b', 'main');
+  git(main, 'config', 'user.name', 'Test');
+  git(main, 'config', 'user.email', 'test@example.invalid');
+  fs.writeFileSync(path.join(main, 'app.ts'), 'export function alpha(): number {\n  return 1;\n}\n');
+  git(main, 'add', '.');
+  git(main, 'commit', '-qm', 'base');
+  const baseSha = git(main, 'rev-parse', 'HEAD');
+
+  // Branch B (good): adds beta to app.ts.
+  git(main, 'worktree', 'add', '-q', '-b', 'thread/b', wtB, 'main');
+  fs.writeFileSync(path.join(wtB, 'app.ts'), 'export function alpha(): number {\n  return 1;\n}\n\nexport function beta(): number {\n  return 2;\n}\n');
+  git(wtB, 'commit', '-qam', 'add beta');
+  const commitB = git(wtB, 'rev-parse', 'HEAD');
+
+  // Branch C (bad): adds an unrelated file that breaks the check.
+  git(main, 'worktree', 'add', '-q', '-b', 'thread/c', wtC, 'main');
+  fs.writeFileSync(path.join(wtC, 'broken.flag'), 'fail\n');
+  git(wtC, 'add', 'broken.flag');
+  git(wtC, 'commit', '-qm', 'add broken flag');
+  const commitC = git(wtC, 'rev-parse', 'HEAD');
+
+  // Branch A (good holder): adds gamma to app.ts (conflicts line-wise with B, resolved by driver).
+  git(main, 'worktree', 'add', '-q', '-b', 'thread/a', wtA, 'main');
+  fs.writeFileSync(path.join(wtA, 'app.ts'), 'export function alpha(): number {\n  return 1;\n}\n\nexport function gamma(): number {\n  return 3;\n}\n');
+  git(wtA, 'commit', '-qam', 'add gamma');
+
+  const driver = path.join(root, 'fake-weave');
+  fs.writeFileSync(driver, `#!${process.execPath}
+const fs = require('node:fs');
+const [base, ours, theirs] = process.argv.slice(2);
+const b = fs.readFileSync(base, 'utf8');
+const o = fs.readFileSync(ours, 'utf8');
+const t = fs.readFileSync(theirs, 'utf8');
+if (o.startsWith(b) && t.startsWith(b)) {
+  fs.writeFileSync(ours, b + o.slice(b.length) + t.slice(b.length));
+  process.exit(0);
+}
+process.exit(1);
+`, { mode: 0o755 });
+
+  // Place B and C in the landing queue as carried entries (already waiting with same check) so
+  // A first stacks [B, C, A] (resolving app.ts), fails the check because of C, halves to [B, A]
+  // (resolving app.ts a second time!), and lands [B, A].
+  const common = path.resolve(main, git(main, 'rev-parse', '--git-common-dir'));
+  const qDir = path.join(common, 'threadbear-land-queue');
+  fs.mkdirSync(qDir, { recursive: true });
+  const checkCmd = 'test ! -f broken.flag';
+  const now = Date.now();
+  fs.writeFileSync(path.join(qDir, '0001-b.json'), JSON.stringify({
+    id: '0001-b', branch: 'thread/b', path: wtB, base: baseSha, commit: commitB,
+    check: checkCmd, checkFrom: '', pid: 999999, at: now - 2000, inCheckAt: now - 1000,
+  }));
+  fs.writeFileSync(path.join(qDir, '0002-c.json'), JSON.stringify({
+    id: '0002-c', branch: 'thread/c', path: wtC, base: baseSha, commit: commitC,
+    check: checkCmd, checkFrom: '', pid: 999999, at: now - 1000, inCheckAt: now - 500,
+  }));
+
+  const logPath = path.join(root, 'weave-merges.jsonl');
+  const out: string[] = [];
+  const err: string[] = [];
+  const code = await land(
+    { path: wtA, branch: 'thread/a', mainCheckout: main, check: checkCmd },
+    { out: (l) => out.push(l), err: (l) => err.push(l), mergeDriver: { driver, logPath, repo: 'group-repo' } },
+  );
+  assert.equal(code, 0, err.join('\n'));
+  const output = out.join('\n');
+  assert.match(output, /The check failed with 3 landings together/, output);
+  assert.match(output, /In the same check, and landed with it: thread\/b\./, output);
+  const merged = fs.readFileSync(path.join(main, 'app.ts'), 'utf8');
+  assert.match(merged, /function alpha/);
+  assert.match(merged, /function beta/);
+  assert.match(merged, /function gamma/);
+
+  // Even though [B, C, A] failed and retried as [B, A], only the accepted landing's single resolution is logged.
+  const entries = fs.readFileSync(logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { outcome: string; file: string; repo?: string });
+  assert.equal(entries.length, 1, `expected exactly 1 accepted resolved entry, got ${JSON.stringify(entries)}`);
+  assert.equal(entries[0]!.outcome, 'resolved');
+  assert.equal(entries[0]!.file, 'app.ts');
+  assert.equal(entries[0]!.repo, 'group-repo');
 });
 
 test('real weave-driver (when installed) merges TS functions, preserves conflict-marker docs & non-UTF-8 merges, handles --help, and leaves HOME stats untouched', { skip: IS_WINDOWS || !findWeaveDriver() }, async () => {

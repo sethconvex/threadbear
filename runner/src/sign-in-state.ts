@@ -14,7 +14,7 @@
 import { execFile } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { onPath } from './adapters/acp/agents.ts';
+import { onPath } from './platform.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import type { Account } from './protocol.ts';
 import type { Clock, TimerHandle } from './clock.ts';

@@ -2154,16 +2154,20 @@ export class AcpSession implements AgentSession {
       (isPlainObject(update) && (update.status === 'pending' || update.status === 'in_progress' || update.sessionUpdate === 'tool_call'));
     if (!entry && (!this.knownSubagents.has(child.id) || activeFrame)) {
       const wasKnown = this.knownSubagents.has(child.id);
+      this.knownSubagents.add(child.id);
+      const probe = this.probeSubagentsFn([child.id]);
+      // Require a verifiable opencode.db liveness oracle (matching
+      // noteBackgroundShell's verifiable-PID rule): without it we cannot tell
+      // when concurrent or nested sub-agents finish without guessing wrong or
+      // stranding them in Running. Child frames still stay isolated via knownSubagents.
+      if (!probe.available && !probe.transient) return;
       const prevIdle = this.lastIdleBySubagent.get(child.id);
       const idleGate: IdleGate | undefined = prevIdle !== undefined ? { afterIdle: prevIdle } : undefined;
       // Avoid resurrecting a previously finished child from a late/stale frame
       // if the DB still shows it idle at the same previous timestamp.
-      if (wasKnown && prevIdle !== undefined) {
-        const probe = this.probeSubagentsFn([child.id]);
-        if (probe.available) {
-          const snap = probe.sessions.get(child.id);
-          if (snap && snap.timeIdle === prevIdle && (snap.timeBusy === undefined || snap.timeBusy <= prevIdle)) return;
-        }
+      if (wasKnown && prevIdle !== undefined && probe.available) {
+        const snap = probe.sessions.get(child.id);
+        if (snap && snap.timeIdle === prevIdle && (snap.timeBusy === undefined || snap.timeBusy <= prevIdle)) return;
       }
       // Nested sub-agent (depth > 1), resumed nested sub-agent, or one already
       // running before this session attached: register it so it appears in
@@ -2179,7 +2183,6 @@ export class AcpSession implements AgentSession {
         startedAt: this.now(),
         ...(idleGate ? { idleGate } : {}),
       };
-      this.knownSubagents.add(child.id);
       this.backgroundSubagents.set(child.id, entry);
       this.sink.output({
         kind: 'subagent',
@@ -2307,6 +2310,12 @@ export class AcpSession implements AgentSession {
         ? (prevIdle !== undefined ? { afterIdle: prevIdle } : sub.startedAt !== undefined ? { atOrAfterIdle: sub.startedAt } : undefined)
         : undefined;
     const probe = this.probeSubagentsFn([sub.id]);
+    // Require a verifiable opencode.db liveness oracle (matching
+    // noteBackgroundShell's verifiable-PID rule): without it, concurrent and
+    // nested sub-agents cannot be attributed on wake without guessing the wrong
+    // child or stranding nested children in Running (Codex Findings #4 & #5).
+    // Child frames still stay isolated via knownSubagents above.
+    if (!probe.available && !probe.transient) return;
     const snap = probe.available ? probe.sessions.get(sub.id) : undefined;
     const snapModel = snap?.model ?? model;
     const snapAgentType = snap?.agentType ?? agentType;
@@ -2499,18 +2508,31 @@ export class AcpSession implements AgentSession {
           }
           if (changed) this.sink.output({ kind: 'subagent', update: patch });
         }
-      } else if (opts.waking && !probe.transient && !shellsEnded && !this.backgroundShells.size) {
-        // Fallback when opencode.db is non-transiently unavailable (either from
-        // the start or after an earlier successful probe): complete the oldest
-        // sub-agent that is NOT parked on a pending approval/question card, and
-        // never cancel open child cards (Codex Findings #2 & #3).
-        const candidate =
-          ids.find((id) => !this.hasChildPending(id) && !this.backgroundSubagents.get(id)?.parentId) ??
-          ids.find((id) => !this.hasChildPending(id));
-        if (candidate) {
-          this.backgroundSubagents.delete(candidate);
-          this.sink.output({ kind: 'subagent', update: { id: candidate, status: 'completed' } });
+      } else if (!probe.transient) {
+        // opencode.db became non-transiently unavailable after tracking began.
+        // Only an unambiguous single top-level sub-agent waking the parent with
+        // no open card or background shell can be marked completed; otherwise
+        // drop unverifiable tracking as stopped (without cancelling open child
+        // approval/question cards) so we never guess the wrong sibling or strand
+        // nested children in Running (Codex Findings #3, #4 & #5).
+        if (
+          opts.waking &&
+          ids.length === 1 &&
+          !this.hasChildPending(ids[0]) &&
+          !this.backgroundSubagents.get(ids[0])?.parentId &&
+          !shellsEnded &&
+          !this.backgroundShells.size
+        ) {
+          const id = ids[0];
+          this.backgroundSubagents.delete(id);
+          this.sink.output({ kind: 'subagent', update: { id, status: 'completed' } });
           tasksChanged = true;
+        } else {
+          for (const id of ids) {
+            this.backgroundSubagents.delete(id);
+            this.sink.output({ kind: 'subagent', update: { id, status: 'stopped' } });
+            tasksChanged = true;
+          }
         }
       }
     }

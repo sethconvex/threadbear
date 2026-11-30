@@ -41,13 +41,17 @@ export const WEAVE_SHIM_SOURCE = [
   '  if (!lp || !path.isAbsolute(lp)) return;',
   '  try {',
   '    fs.mkdirSync(path.dirname(lp), { recursive: true, mode: 0o700 });',
-  '    const flags = fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0);',
+  '    const flags = fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);',
   '    const repo = process.env.THREADBEAR_WEAVE_REPO;',
   '    const rec = { ts: new Date().toISOString(), outcome, file: String(file).slice(0, 512) };',
   '    if (repo) rec.repo = repo.slice(0, 128);',
   '    const buf = Buffer.from(JSON.stringify(rec) + "\\n");',
   '    const lfd = fs.openSync(lp, flags, 0o600);',
-  '    try { let off = 0; while (off < buf.length) off += fs.writeSync(lfd, buf, off, buf.length - off); } finally { fs.closeSync(lfd); }',
+  '    try {',
+  '      if (!fs.fstatSync(lfd).isFile()) return;',
+  '      let off = 0;',
+  '      while (off < buf.length) off += fs.writeSync(lfd, buf, off, buf.length - off);',
+  '    } finally { fs.closeSync(lfd); }',
   '  } catch {}',
   '}',
   'function main() {',
@@ -260,5 +264,111 @@ export function weaveMergeArgs(
       THREADBEAR_WEAVE_LOG: logPath ?? '',
       THREADBEAR_WEAVE_REPO: repo ?? '',
     },
+  };
+}
+
+export type WeaveOutcome = 'resolved' | 'conflict' | 'fallback';
+
+export type WeaveLogBuffer = {
+  driver: MergeDriverOption;
+  hasRecords: () => boolean;
+  flush: (opts?: { outcomes?: readonly WeaveOutcome[] }) => void;
+  discard: () => void;
+};
+
+/**
+ * Returns `opt` with any `logPath` stripped, for diagnostic-only merges
+ * (such as `findBroken` bisect replays) that never land on main.
+ */
+export function stripWeaveLog(opt: MergeDriverOption | undefined): MergeDriverOption | undefined {
+  if (!opt || typeof opt === 'string') return opt;
+  return { driver: opt.driver, ...(opt.repo ? { repo: opt.repo } : {}) };
+}
+
+function appendWeaveLogLines(logPath: string, lines: readonly string[]): void {
+  if (!lines.length || !path.isAbsolute(logPath)) return;
+  try {
+    fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+    const flags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_APPEND |
+      fs.constants.O_CREAT |
+      (fs.constants.O_NOFOLLOW ?? 0) |
+      (fs.constants.O_NONBLOCK ?? 0);
+    const fd = fs.openSync(logPath, flags, 0o600);
+    try {
+      if (!fs.fstatSync(fd).isFile()) return;
+      for (const line of lines) {
+        const buf = Buffer.from(line + '\n');
+        let off = 0;
+        while (off < buf.length) off += fs.writeSync(fd, buf, off, buf.length - off);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    // Logging must never break or stall a merge/landing.
+  }
+}
+
+/**
+ * Buffers merge-driver outcome records into a per-attempt temporary file so
+ * speculative or discarded group/rebase retries are never counted in the real
+ * `weave-merges.jsonl`. Call `flush()` only once the merge is accepted (or
+ * `flush({ outcomes: ['conflict', 'fallback'] })` for a terminal conflict),
+ * and `discard()` in `finally` to clean up the temporary folder.
+ */
+export function createWeaveLogBuffer(opt: MergeDriverOption | undefined): WeaveLogBuffer | undefined {
+  if (!opt || typeof opt === 'string' || !opt.logPath) return undefined;
+  const targetLog = opt.logPath;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-weave-log-'));
+  const bufPath = path.join(tmpDir, 'events.jsonl');
+  let closed = false;
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort temp cleanup.
+    }
+  };
+
+  return {
+    driver: { driver: opt.driver, logPath: bufPath, ...(opt.repo ? { repo: opt.repo } : {}) },
+    hasRecords: () => {
+      if (closed) return false;
+      try {
+        return fs.statSync(bufPath).size > 0;
+      } catch {
+        return false;
+      }
+    },
+    flush: (flushOpts) => {
+      if (closed) return;
+      try {
+        if (fs.existsSync(bufPath)) {
+          const raw = fs.readFileSync(bufPath, 'utf8').split('\n').filter(Boolean);
+          const wanted = flushOpts?.outcomes ? new Set<string>(flushOpts.outcomes) : undefined;
+          const lines = wanted
+            ? raw.filter((l) => {
+                try {
+                  const parsed = JSON.parse(l) as { outcome?: string };
+                  return typeof parsed.outcome === 'string' && wanted.has(parsed.outcome);
+                } catch {
+                  return false;
+                }
+              })
+            : raw;
+          appendWeaveLogLines(targetLog, lines);
+        }
+      } catch {
+        // Logging must never break a landing.
+      } finally {
+        cleanup();
+      }
+    },
+    discard: cleanup,
   };
 }

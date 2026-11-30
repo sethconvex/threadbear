@@ -8,8 +8,11 @@ import { diffLines } from '../../diff.ts';
 import { displayPath, truncateInput } from '../../tools.ts';
 import { firstLineSafely } from '../../safe-cut.ts';
 import { isCodeModeVisualCall } from '../../visual-tool.ts';
+import { isPlainObject } from './plain-object.ts';
 import { truncateResultText, type NormalizerContext } from '../context.ts';
 import type { AdapterOutput } from '../types.ts';
+
+export { isPlainObject };
 
 // The reason to show for a denied call. Keep the provider's result intact
 // in the adapter, which also reads it for executor and quota failures.
@@ -401,9 +404,6 @@ export function writesFiles(kind: string | undefined): boolean {
   return kind === 'edit' || kind === 'delete' || kind === 'move';
 }
 
-export function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
-}
 
 const firstLine = (s: string): string => firstLineSafely(s, 200, '…');
 

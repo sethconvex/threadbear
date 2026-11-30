@@ -36,7 +36,7 @@ import type { UsageWindow, UsageWindowKind } from '../../protocol.ts';
 import type { AdapterOutput } from '../types.ts';
 import { MIN_ROOM_PERCENT } from '../../usage.ts';
 import { FUNDED_DETAIL } from './grok-billing.ts';
-import { isPlainObject } from './normalize.ts';
+import { isPlainObject } from './plain-object.ts';
 
 type Limits = Extract<AdapterOutput, { kind: 'limits' }>;
 
