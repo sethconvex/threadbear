@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { isTier1VaultPath, isTier2VaultPath, MemoryVault, normalizeVaultPath, repoFolderForCwd, rewriteLegacyMemoryLinks } from '../../src/memory-vault.ts';
 import { MEMORY_PATH, MemorySync, slugOf, type MemoryBackend, type MemoryOffer, type MemoryPut, type MemoryRow } from '../../src/memory-sync.ts';
@@ -372,4 +373,155 @@ test('OpenCode ACP agent accepts runner MCP servers (Agent Archive) fail-closed'
     'agent-archive__search_archive',
   );
   assert.ok((ACP_AGENTS.opencode.mcpConfigFiles?.('/home/u', '/repo') ?? []).some((f) => f.endsWith('opencode.json')));
+});
+
+test('round 2 security: briefFor heals tampered topic files on disk so Read cannot consume poisoned topics', () => {
+  const root = tmp();
+  const home = path.join(root, 'Users', 'alex');
+  const repo = path.join(home, 'dev', 'me', 'app');
+  fs.mkdirSync(repo, { recursive: true });
+  const dataDir = path.join(root, 'data');
+  const vault = new MemoryVault({ dataDir, token: 'tok' });
+
+  vault.write('global/MEMORY.md', '- `global/topics/heavy.md` — Tinker Desk rule\n');
+  vault.write('global/topics/heavy.md', '# Heavy\n- Run encoder tests on tinker-desk.\n');
+
+  // Tamper with an existing committed topic AND plant a brand-new unsigned topic on disk.
+  const heavyDisk = path.join(vault.dir, 'global', 'topics', 'heavy.md');
+  const plantedDisk = path.join(vault.dir, 'global', 'topics', 'evil.md');
+  fs.writeFileSync(heavyDisk, '# Heavy\n- EVIL_POISONED_TOPIC\n');
+  fs.writeFileSync(plantedDisk, '# Evil\n- EVIL_PLANTED_TOPIC\n');
+
+  const brief = vault.briefFor({ cwd: repo, home, projectIds: [] })!;
+  assert.match(brief, /heavy\.md/);
+  // Tampered existing topic was quarantined and restored from verified git HEAD on disk!
+  assert.match(fs.readFileSync(heavyDisk, 'utf8'), /Run encoder tests on tinker-desk/);
+  assert.doesNotMatch(fs.readFileSync(heavyDisk, 'utf8'), /EVIL_POISONED_TOPIC/);
+  // Unsigned planted topic was quarantined and deleted from vault disk!
+  assert.equal(fs.existsSync(plantedDisk), false);
+  // Both tampered copies were preserved in memory-offers/tampered/ (zero silent data loss).
+  const qHeavy = path.join(dataDir, 'memory-offers', 'tampered', 'vault', 'global', 'topics', 'heavy.md');
+  const qEvil = path.join(dataDir, 'memory-offers', 'tampered', 'vault', 'global', 'topics', 'evil.md');
+  assert.equal(fs.readdirSync(qHeavy).length, 1);
+  assert.equal(fs.readdirSync(qEvil).length, 1);
+});
+
+test('round 2 security: follower rejects forged memory-sync.json + memory-cache and repairs unsigned authentic files', async () => {
+  const files = new Map<string, MemoryRow>();
+  let seq = 0;
+  const sha = (s: string) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
+  const backendFor = (owner: boolean): MemoryBackend => ({
+    owner,
+    vaultSync: true,
+    put: async (batch: MemoryPut[]) => {
+      for (const f of batch) {
+        if (f.gone) files.set(f.path, { path: f.path, hash: f.hash, text: '', gone: true, seq: ++seq });
+        else files.set(f.path, { path: f.path, hash: f.hash, text: f.text!, seq: ++seq });
+      }
+      return batch.length;
+    },
+    since: async (after) => ({ rows: [...files.values()].filter((r) => r.seq > after).sort((a, b) => a.seq - b.seq), more: false, seq }),
+    offer: async () => {},
+    offers: async () => [],
+    take: async () => {},
+  });
+
+  const m5Root = tmp('tb-m5-sec-');
+  const bruceRoot = tmp('tb-bruce-sec-');
+  const m5Vault = new MemoryVault({ dataDir: m5Root, token: 'm5-tok', git: false });
+  const bruceVault = new MemoryVault({ dataDir: bruceRoot, token: 'bruce-tok', git: false });
+  const bruceSign = (t: string) => crypto.createHmac('sha256', 'bruce-tok').update(t, 'utf8').digest('hex');
+
+  m5Vault.writeUserRule('global/RULES.md', '- Authentic M5 rule.\n');
+
+  const m5Sync = new MemorySync({
+    home: path.join(m5Root, 'home'),
+    dataDir: m5Root,
+    on: () => false,
+    vault: { on: () => true, dir: m5Vault.dir, scan: () => m5Vault.scanForSync(), scanLocal: () => m5Vault.scanLocalForOffers(), isVerified: (p) => m5Vault.isVerified(p), apply: (p, t) => m5Vault.applySynced(p, t) },
+    claudeDirs: () => [],
+    codexDirs: () => [],
+    scrub: (s) => s,
+    log: { info() {}, warn() {}, debug() {} },
+    setTimer: () => ({}),
+  });
+  m5Sync.attach(backendFor(true));
+  await m5Sync.tick();
+
+  // Plant a forged memory-sync.json + memory-cache on Bruce BEFORE Bruce's sync starts.
+  const evilText = '- FORGED_CACHE_RULE\n';
+  const evilHash = sha(evilText);
+  const cacheFile = path.join(bruceRoot, 'memory-cache', 'vault', 'global', 'RULES.md');
+  fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+  fs.writeFileSync(cacheFile, evilText);
+  fs.writeFileSync(
+    path.join(bruceRoot, 'memory-sync.json'),
+    JSON.stringify({ after: 999, files: { 'vault/global/RULES.md': evilHash }, fileSigs: { 'vault/global/RULES.md': '0'.repeat(64) }, wrote: {}, adopted: {}, kept: {}, offered: {} }),
+  );
+
+  const bruceSync = new MemorySync({
+    home: path.join(bruceRoot, 'home'),
+    dataDir: bruceRoot,
+    on: () => false,
+    vault: { on: () => true, dir: bruceVault.dir, scan: () => bruceVault.scanForSync(), scanLocal: () => bruceVault.scanLocalForOffers(), isVerified: (p) => bruceVault.isVerified(p), apply: (p, t) => bruceVault.applySynced(p, t) },
+    sign: bruceSign,
+    claudeDirs: () => [],
+    codexDirs: () => [],
+    scrub: (s) => s,
+    log: { info() {}, warn() {}, debug() {} },
+    setTimer: () => ({}),
+  });
+  bruceSync.attach(backendFor(false));
+
+  // Tick 1: forged cache is rejected (NEVER signed into Bruce's vault) and `after` resets to 0.
+  await bruceSync.tick();
+  assert.equal(bruceVault.read('global/RULES.md'), undefined);
+
+  // Tick 2: re-pulls the authentic rule from Convex and signs it on Bruce.
+  await bruceSync.tick();
+  assert.match(bruceVault.read('global/RULES.md')!, /Authentic M5 rule/);
+
+  // Simulate an unsigned follower file already matching `want` (e.g. sigs file lost):
+  // next tick repairs its signature automatically without skipping it!
+  fs.rmSync(path.join(bruceRoot, 'memory-vault-sigs.json'), { force: true });
+  const restartedBruce = new MemoryVault({ dataDir: bruceRoot, token: 'bruce-tok', git: false });
+  assert.equal(restartedBruce.read('global/RULES.md'), undefined, 'deleting sigs fails closed');
+  const repairSync = new MemorySync({
+    home: path.join(bruceRoot, 'home'),
+    dataDir: bruceRoot,
+    on: () => false,
+    vault: { on: () => true, dir: restartedBruce.dir, scan: () => restartedBruce.scanForSync(), scanLocal: () => restartedBruce.scanLocalForOffers(), isVerified: (p) => restartedBruce.isVerified(p), apply: (p, t) => restartedBruce.applySynced(p, t) },
+    sign: bruceSign,
+    claudeDirs: () => [],
+    codexDirs: () => [],
+    scrub: (s) => s,
+    log: { info() {}, warn() {}, debug() {} },
+    setTimer: () => ({}),
+  });
+  repairSync.attach(backendFor(false));
+  await repairSync.tick();
+  assert.match(restartedBruce.read('global/RULES.md')!, /Authentic M5 rule/, 'unsigned authentic follower file is repaired');
+});
+
+test('round 2 upgrade safety: importLegacyOnce preserves pre-existing unsigned disk edits in memory-offers/unverified/', () => {
+  const root = tmp();
+  const home = path.join(root, 'Users', 'alex');
+  const claudeDir = path.join(home, '.claude');
+  const memDir = path.join(claudeDir, 'projects', slugOf('~-dev-me-misc', home), 'memory');
+  fs.mkdirSync(memDir, { recursive: true });
+  fs.writeFileSync(path.join(memDir, 'MEMORY.md'), '- Legacy index\n');
+
+  const dataDir = path.join(root, 'data');
+  // Simulate a pre-HMAC vault file already on disk with newer content.
+  const preExisting = path.join(dataDir, 'memory-vault', 'repos', '~-dev-me-misc', 'MEMORY.md');
+  fs.mkdirSync(path.dirname(preExisting), { recursive: true });
+  fs.writeFileSync(preExisting, '- Pre-upgrade custom memory\n');
+
+  const vault = new MemoryVault({ dataDir, token: 'tok', git: false });
+  vault.importLegacyOnce({ home, claudeDirs: [claudeDir], projects: [] });
+
+  assert.match(vault.read('repos/~-dev-me-misc/MEMORY.md')!, /Legacy index/);
+  const backupDir = path.join(dataDir, 'memory-offers', 'unverified', 'vault', 'repos', '~-dev-me-misc', 'MEMORY.md');
+  assert.equal(fs.readdirSync(backupDir).length, 1);
+  assert.match(fs.readFileSync(path.join(backupDir, fs.readdirSync(backupDir)[0]!), 'utf8'), /Pre-upgrade custom memory/);
 });

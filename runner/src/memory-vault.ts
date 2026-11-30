@@ -509,6 +509,14 @@ export class MemoryVault {
           const content = name === 'MEMORY.md' ? rewriteLegacyMemoryLinks(raw, movedTopics) : raw;
           const target = safeTarget(this.dir, rel);
           if (!target) continue;
+          // Preserve any pre-existing unsigned file on disk (e.g. from an older
+          // pre-HMAC build or manual edit) before writing the signed import.
+          const existing = readPlainFile(target);
+          if (existing !== undefined && existing !== content) {
+            const hash = sha256(existing).slice(0, 12);
+            const backup = path.join(this.offersDir, 'unverified', 'vault', ...rel.split('/'), `${hash}.md`);
+            atomicWriteFileSync(backup, existing, 0o600);
+          }
           atomicWriteFileSync(target, content, 0o600);
           this.recordSig(rel, content);
           sigsChanged = true;
@@ -543,6 +551,12 @@ export class MemoryVault {
     if (!isDirectory(this.dir)) return undefined;
 
     const role = opts.role ?? 'normal';
+    const uniqueProjects = [...new Set(opts.projectIds)].filter((id) => /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id));
+    const folder = mode === 'full' ? repoFolderForCwd(opts.cwd, opts.home) : undefined;
+    // Verify and heal every file in the active scopes (including topic files on
+    // disk that agents may open directly with Read) before injecting any index.
+    this.healActiveScopes(uniqueProjects, folder, mode, role);
+
     const blocks: string[] = [];
 
     const rules = this.read('global/RULES.md')?.trim();
@@ -553,7 +567,6 @@ export class MemoryVault {
       if (globalMem) blocks.push(`## Global Memory Index\n${clipIndex(globalMem, MAX_GLOBAL_CHARS)}`);
     }
 
-    const uniqueProjects = [...new Set(opts.projectIds)].filter((id) => /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id));
     for (const id of uniqueProjects) {
       const crew = this.read(`projects/${id}/CREW.md`)?.trim();
       if (crew) blocks.push(`## Project Worker Rules (${id})\n${clipIndex(crew, MAX_SCOPE_CHARS)}`);
@@ -569,12 +582,9 @@ export class MemoryVault {
       }
     }
 
-    if (mode === 'full') {
-      const folder = repoFolderForCwd(opts.cwd, opts.home);
-      if (folder) {
-        const repoMem = this.read(`repos/${folder}/MEMORY.md`)?.trim();
-        if (repoMem) blocks.push(`## Repo Memory (${folder})\n${clipIndex(repoMem, MAX_SCOPE_CHARS)}`);
-      }
+    if (mode === 'full' && folder) {
+      const repoMem = this.read(`repos/${folder}/MEMORY.md`)?.trim();
+      if (repoMem) blocks.push(`## Repo Memory (${folder})\n${clipIndex(repoMem, MAX_SCOPE_CHARS)}`);
     }
 
     if (!blocks.length) return undefined;
@@ -607,6 +617,12 @@ export class MemoryVault {
     return this.walkVault(false);
   }
 
+  /** Returns true when a `vault/<rel>` file exists on disk and passes HMAC verification. */
+  isVerified(vaultPrefixedPath: string): boolean {
+    if (!vaultPrefixedPath.startsWith('vault/')) return false;
+    return this.read(vaultPrefixedPath.slice('vault/'.length)) !== undefined;
+  }
+
   /** Applies a synced vault file from the main Mac on a follower runner and signs it locally. */
   applySynced(vaultPrefixedPath: string, text: string | undefined): boolean {
     if (!vaultPrefixedPath.startsWith('vault/')) return false;
@@ -628,6 +644,84 @@ export class MemoryVault {
     this.recordSig(rel, text);
     this.saveSigs();
     return true;
+  }
+
+  // Verifies every file on disk under the active brief's scopes (including
+  // topic files an agent may read directly via its Read tool). Any file that
+  // fails HMAC verification is quarantined into memory-offers/tampered/ and
+  // either restored from its verified git HEAD commit or removed from disk.
+  private healActiveScopes(projectIds: string[], repoFolder: string | undefined, mode: VaultMemoryMode, role: VaultRole): void {
+    const rels = new Set<string>(['global/RULES.md']);
+    const addTopics = (dirRel: string) => {
+      const abs = path.join(this.dir, ...dirRel.split('/'));
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(abs, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const e of entries) {
+        if (!e.name.endsWith('.md') || e.name.startsWith('.')) continue;
+        const r = `${dirRel}/${e.name}`;
+        if (normalizeVaultPath(r)) rels.add(r);
+      }
+    };
+    if (mode === 'full') {
+      rels.add('global/MEMORY.md');
+      addTopics('global/topics');
+    }
+    for (const id of projectIds) {
+      rels.add(`projects/${id}/CREW.md`);
+      if (role === 'coordinator') rels.add(`projects/${id}/COORDINATOR.md`);
+      if (mode === 'full') {
+        rels.add(`projects/${id}/GOALS.md`);
+        rels.add(`projects/${id}/STATE.md`);
+        rels.add(`projects/${id}/NOTES.md`);
+        rels.add(`projects/${id}/MEMORY.md`);
+        addTopics(`projects/${id}/topics`);
+      }
+    }
+    if (mode === 'full' && repoFolder) {
+      rels.add(`repos/${repoFolder}/MEMORY.md`);
+      addTopics(`repos/${repoFolder}/topics`);
+    }
+    for (const rel of rels) this.healFile(rel);
+  }
+
+  private healFile(rel: string): void {
+    const abs = path.join(this.dir, ...rel.split('/'));
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(abs);
+    } catch {
+      return;
+    }
+    if (st.isSymbolicLink()) {
+      fs.unlinkSync(abs);
+      this.log?.warn('memory vault removed symlink planted in vault', { path: rel });
+      return;
+    }
+    if (!st.isFile()) return;
+    const text = readPlainFile(abs);
+    if (text !== undefined && this.verified(rel, text)) return;
+    // Quarantine the unverified bytes so no user data is silently lost.
+    if (text !== undefined) {
+      const hash = sha256(text).slice(0, 12);
+      const dest = path.join(this.offersDir, 'tampered', 'vault', ...rel.split('/'), `${hash}.md`);
+      atomicWriteFileSync(dest, text, 0o600);
+    }
+    // Restore verified git HEAD copy if one exists and still matches our HMAC;
+    // otherwise remove the unverified file so agents cannot read it from disk.
+    if (this.gitEnabled && isDirectory(path.join(this.dir, '.git'))) {
+      const head = gitRun(this.dir, ['show', `HEAD:${rel}`]);
+      if (head.ok && this.verified(rel, head.stdout)) {
+        atomicWriteFileSync(abs, head.stdout, 0o600);
+        this.log?.warn('memory vault quarantined tampered file and restored verified copy', { path: rel });
+        return;
+      }
+    }
+    fs.rmSync(abs, { force: true });
+    this.log?.warn('memory vault quarantined and removed unsigned file from disk', { path: rel });
   }
 
   private walkVault(verifiedOnly: boolean): Map<string, string> {

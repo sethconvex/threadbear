@@ -936,8 +936,10 @@ async function main(): Promise<void> {
         return memoryVault.scanForSync();
       },
       scanLocal: () => memoryVault.scanLocalForOffers(),
+      isVerified: (p) => memoryVault.isVerified(p),
       apply: (p, text) => memoryVault.applySynced(p, text),
     },
+    sign: (text) => crypto.createHmac('sha256', token).update(text, 'utf8').digest('hex'),
     claudeDirs: () => runner.safeAccounts().filter((a) => a.provider === 'claude').map((a) => a.configDir),
     codexDirs: () => runner.safeAccounts().filter((a) => a.provider === 'codex').map((a) => a.configDir),
     scrub: (text) => redactSecrets(scrubber.known.mask(text)).text,

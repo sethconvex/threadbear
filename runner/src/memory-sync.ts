@@ -63,6 +63,7 @@ export type MemoryVaultSync = {
   dir: string;
   scan: () => Map<string, string>;
   scanLocal?: () => Map<string, string>;
+  isVerified?: (vaultPrefixedPath: string) => boolean;
   apply: (vaultPrefixedPath: string, text: string | undefined) => boolean;
 };
 
@@ -74,6 +75,10 @@ export type MemorySyncDeps = {
   on: () => boolean;
   // Unified Memory Vault (memory-vault.ts, memoryVault experiment).
   vault?: MemoryVaultSync;
+  // HMAC signer keyed by the runner's startup token: authenticates pulled
+  // vault cache entries so a forged memory-sync.json + memory-cache/ on a
+  // follower can never be signed into live vault rules.
+  sign?: (text: string) => string;
   // Each Claude login's config dir (~/.claude for claude-main), and each
   // Codex one's (CODEX_HOME), as the runner knows them now.
   claudeDirs: () => string[];
@@ -91,6 +96,9 @@ type Manifest = {
   // Main Mac: each path's hash as last put up. Others: as the main Mac has it
   // now, which is what memory-cache/ holds.
   files: Record<string, string>;
+  // Receivers: HMAC over `(path, hash)` for entries pulled from Convex, so a
+  // local edit to memory-sync.json + memory-cache/ cannot forge vault rules.
+  fileSigs: Record<string, string>;
   // Others, by file on disk: the path it holds and the hash sync last wrote
   // there. A file whose hash still matches is sync's to replace or delete.
   wrote: Record<string, { path: string; hash: string }>;
@@ -338,6 +346,7 @@ export class MemorySync {
     this.manifest = {
       after: typeof m?.after === 'number' ? m.after : 0,
       files: obj(m?.files),
+      fileSigs: obj(m?.fileSigs),
       wrote: obj(m?.wrote),
       adopted: obj(m?.adopted),
       kept: obj(m?.kept),
@@ -482,9 +491,11 @@ export class MemorySync {
           if (row.gone) {
             fs.rmSync(this.cacheFile(row.path), { force: true });
             delete this.manifest.files[row.path];
-          } else {
+            delete this.manifest.fileSigs[row.path];
+          } else if (sha256(row.text) === row.hash) {
             atomicWriteFileSync(this.cacheFile(row.path), row.text, 0o600);
             this.manifest.files[row.path] = row.hash;
+            if (this.deps.sign) this.manifest.fileSigs[row.path] = this.deps.sign(`memory-sync-cache-v1\n${row.path}\n${row.hash}`);
           }
         }
         this.manifest.after = row.seq;
@@ -494,9 +505,21 @@ export class MemorySync {
     }
   }
 
+  private cacheVerified(p: string, hash: string): boolean {
+    if (!this.deps.sign) return true;
+    const got = this.manifest.fileSigs[p];
+    if (typeof got !== 'string' || !got) return false;
+    const want = Buffer.from(this.deps.sign(`memory-sync-cache-v1\n${p}\n${hash}`), 'utf8');
+    const actual = Buffer.from(got, 'utf8');
+    return actual.length === want.length && crypto.timingSafeEqual(actual, want);
+  }
+
   private cached(p: string): string | undefined {
+    const hash = this.manifest.files[p];
+    if (!hash) return undefined;
+    if (p.startsWith('vault/') && !this.cacheVerified(p, hash)) return undefined;
     const s = look(this.cacheFile(p));
-    return s.state === 'text' && s.hash === this.manifest.files[p] ? s.text : undefined;
+    return s.state === 'text' && s.hash === hash ? s.text : undefined;
   }
 
   // Makes every login match the main Mac's files, offering first anything
@@ -528,7 +551,15 @@ export class MemorySync {
     const handled = new Set<string>();
 
     // The main Mac's files, in every place they go.
+    let forgedCache = false;
     for (const [p, want] of Object.entries(this.manifest.files)) {
+      if (p.startsWith('vault/') && !this.cacheVerified(p, want)) {
+        this.deps.log.warn('memory sync rejected forged or unsigned vault cache entry; will re-pull from backend', { path: p });
+        delete this.manifest.files[p];
+        delete this.manifest.fileSigs[p];
+        forgedCache = true;
+        continue;
+      }
       const text = this.cached(p);
       if (text === undefined) continue;
       let dests: string[];
@@ -562,6 +593,10 @@ export class MemorySync {
         if (seen.hash === want) {
           if (!mine) this.manifest.adopted[at] = true;
           this.manifest.wrote[at] = { path: p, hash: want };
+          // Repair an authentic follower vault file whose HMAC signature is missing.
+          if (p.startsWith('vault/') && vaultSync?.isVerified && !vaultSync.isVerified(p)) {
+            writes.push({ file: at, path: p, text, hash: want, expect: seen.hash });
+          }
           continue;
         }
         if (!mine) {
@@ -666,6 +701,7 @@ export class MemorySync {
       delete this.manifest.wrote[d.file];
       delete this.manifest.adopted[d.file];
     }
+    if (forgedCache) this.manifest.after = 0;
     if (wrote || deletes.length) this.deps.log.info('memory written down', { files: wrote, deleted: deletes.length });
     this.save();
   }
