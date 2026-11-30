@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { findWeaveDriver, WEAVE_SHIM_SOURCE, weaveMergeArgs } from '../../src/weave-merge.ts';
+import { createWeaveLogBuffer, findWeaveDriver, WEAVE_SHIM_SOURCE, weaveMergeArgs } from '../../src/weave-merge.ts';
 import { land, git as worktreeGit } from '../../src/worktrees.ts';
 import { IS_WINDOWS } from '../../src/platform.ts';
 import { tmpDir } from '../helpers/tmp.ts';
@@ -646,6 +646,195 @@ process.exit(1);
   assert.equal(entries[0]!.outcome, 'resolved');
   assert.equal(entries[0]!.file, 'app.ts');
   assert.equal(entries[0]!.repo, 'group-repo');
+});
+
+test('createWeaveLogBuffer never throws on unusable TMPDIR, and retained prepare rebases stay logged across retries and format-replay fallbacks', { skip: IS_WINDOWS }, async () => {
+  // 1. Unusable TMPDIR (/dev/null) must not throw from createWeaveLogBuffer or abort a clean fast-forward landing.
+  const root = tmpDir();
+  const main = path.join(root, 'repo');
+  const wt = path.join(root, 'wt');
+  fs.mkdirSync(main);
+  git(main, 'init', '-q', '-b', 'main');
+  git(main, 'config', 'user.name', 'Test');
+  git(main, 'config', 'user.email', 'test@example.invalid');
+  fs.writeFileSync(path.join(main, 'app.ts'), 'export function alpha(): number {\n  return 1;\n}\n');
+  fs.writeFileSync(path.join(main, 'other.ts'), 'export function one(): number {\n  return 1;\n}\n');
+  git(main, 'add', '.');
+  git(main, 'commit', '-qm', 'base');
+
+  git(main, 'worktree', 'add', '-q', '-b', 'thread/ff', wt, 'main');
+  fs.writeFileSync(path.join(wt, 'clean.txt'), 'ok\n');
+  git(wt, 'add', 'clean.txt');
+  git(wt, 'commit', '-qm', 'clean commit');
+
+  const driver = path.join(root, 'fake-weave');
+  fs.writeFileSync(driver, `#!${process.execPath}
+const fs = require('node:fs');
+const [base, ours, theirs] = process.argv.slice(2);
+const b = fs.readFileSync(base, 'utf8');
+const o = fs.readFileSync(ours, 'utf8');
+const t = fs.readFileSync(theirs, 'utf8');
+if (o.startsWith(b) && t.startsWith(b)) {
+  fs.writeFileSync(ours, b + o.slice(b.length) + t.slice(b.length));
+  process.exit(0);
+}
+process.exit(1);
+`, { mode: 0o755 });
+
+  const logPath = path.join(root, 'weave-merges.jsonl');
+  const prevTmp = process.env.TMPDIR;
+  process.env.TMPDIR = '/dev/null';
+  try {
+    const buf = createWeaveLogBuffer({ driver, logPath, repo: 'tmp-test' });
+    assert.ok(buf);
+    assert.equal(typeof buf.driver === 'object' && buf.driver.logPath, undefined, 'fallback buffer must strip logPath');
+    const ffErr: string[] = [];
+    const ffCode = await land(
+      { path: wt, branch: 'thread/ff', mainCheckout: main },
+      { out: () => {}, err: (l) => ffErr.push(l), mergeDriver: { driver, logPath, repo: 'tmp-test' } },
+    );
+    assert.equal(ffCode, 0, ffErr.join('\n'));
+  } finally {
+    if (prevTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prevTmp;
+  }
+
+  // 2. Retained prepare() resolutions survive a failed check and subsequent main advance + retry.
+  const wt2 = path.join(root, 'wt2');
+  git(main, 'worktree', 'add', '-q', '-b', 'thread/two', wt2, 'main');
+  fs.writeFileSync(path.join(wt2, 'app.ts'), 'export function alpha(): number {\n  return 1;\n}\n\nexport function beta(): number {\n  return 2;\n}\n');
+  fs.writeFileSync(path.join(wt2, 'other.ts'), 'export function one(): number {\n  return 1;\n}\n\nexport function two(): number {\n  return 2;\n}\n');
+  git(wt2, 'commit', '-qam', 'edit app and other');
+
+  // Main advances in app.ts first.
+  fs.writeFileSync(path.join(main, 'app.ts'), 'export function alpha(): number {\n  return 1;\n}\n\nexport function gamma(): number {\n  return 3;\n}\n');
+  git(main, 'commit', '-qam', 'main edits app');
+
+  // First tb land rebases thread/two (resolving app.ts on the branch!), then check fails.
+  const passFlag = path.join(root, 'check-pass');
+  const checkCmd = `test -f '${passFlag}'`;
+  const firstCode = await land(
+    { path: wt2, branch: 'thread/two', mainCheckout: main, check: checkCmd },
+    { out: () => {}, err: () => {}, mergeDriver: { driver, logPath, repo: 'retain-repo' } },
+  );
+  assert.equal(firstCode, 1);
+
+  // Main now advances in other.ts, check is fixed, and second tb land resolves other.ts and lands.
+  fs.writeFileSync(path.join(main, 'other.ts'), 'export function one(): number {\n  return 1;\n}\n\nexport function three(): number {\n  return 3;\n}\n');
+  git(main, 'commit', '-qam', 'main edits other');
+  fs.writeFileSync(passFlag, 'ok\n');
+
+  const secondErr: string[] = [];
+  const secondCode = await land(
+    { path: wt2, branch: 'thread/two', mainCheckout: main, check: checkCmd },
+    { out: () => {}, err: (l) => secondErr.push(l), mergeDriver: { driver, logPath, repo: 'retain-repo' } },
+  );
+  assert.equal(secondCode, 0, secondErr.join('\n'));
+
+  const retained = fs.readFileSync(logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { outcome: string; file: string; repo?: string });
+  assert.deepEqual(
+    retained.map((r) => `${r.outcome}:${r.file}`),
+    ['resolved:app.ts', 'resolved:other.ts'],
+    `both retained rebase resolutions must be logged once each: ${JSON.stringify(retained)}`,
+  );
+
+  // 3. Formatted replay fallback (carryAcross resolves commit 1 then throws on commit 2 -> plain replay):
+  // must not double-count commit 1's resolution.
+  const fmtRoot = tmpDir();
+  const fmtMain = path.join(fmtRoot, 'repo');
+  const fmtB = path.join(fmtRoot, 'wt-b');
+  const fmtA = path.join(fmtRoot, 'wt-a');
+  fs.mkdirSync(fmtMain);
+  git(fmtMain, 'init', '-q', '-b', 'main');
+  git(fmtMain, 'config', 'user.name', 'Test');
+  git(fmtMain, 'config', 'user.email', 'test@example.invalid');
+  fs.mkdirSync(path.join(fmtMain, 'src'));
+  fs.writeFileSync(path.join(fmtMain, 'src', 'app.ts'), 'export function alpha(): number {\n  return 1;\n}\n');
+  fs.writeFileSync(path.join(fmtMain, 'src', 'fmt.txt'), 'hello\n');
+  git(fmtMain, 'add', '.');
+  git(fmtMain, 'commit', '-qm', 'base');
+  const fmtBase = git(fmtMain, 'rev-parse', 'HEAD');
+
+  // Branch B (starts before the format commit): commit 1 edits src/app.ts, commit 2 adds trigger-fail.txt.
+  git(fmtMain, 'worktree', 'add', '-q', '-b', 'thread/fb', fmtB, fmtBase);
+  fs.writeFileSync(path.join(fmtB, 'src', 'app.ts'), 'export function alpha(): number {\n  return 1;\n}\n\nexport function beta(): number {\n  return 2;\n}\n');
+  git(fmtB, 'commit', '-qam', 'branch edit app');
+  fs.writeFileSync(path.join(fmtB, 'src', 'trigger-fail.txt'), 'boom\n');
+  git(fmtB, 'add', 'src/trigger-fail.txt');
+  git(fmtB, 'commit', '-qm', 'branch trigger fail');
+  const commitFB = git(fmtB, 'rev-parse', 'HEAD');
+
+  // Main gets a format-tool commit (changing ONLY files inside src/) whose command succeeds on base and commit 1,
+  // but fails on commit 2 (trigger-fail.txt).
+  fs.writeFileSync(path.join(fmtMain, 'src', 'fmt.txt'), 'hello formatted\n');
+  git(fmtMain, 'add', 'src/fmt.txt');
+  git(fmtMain, 'commit', '-qm', 'format src');
+  const fmtCommit = git(fmtMain, 'rev-parse', 'HEAD');
+  // Main also edits src/app.ts and records the format commit in .git-blame-ignore-revs.
+  const ignoreRevs = [
+    '# format-subject: format src',
+    '# format-tool: test ! -f src/trigger-fail.txt',
+    '# format-paths: src',
+    fmtCommit,
+  ].join('\n') + '\n';
+  fs.writeFileSync(path.join(fmtMain, 'src', 'app.ts'), 'export function alpha(): number {\n  return 1;\n}\n\nexport function gamma(): number {\n  return 3;\n}\n');
+  fs.writeFileSync(path.join(fmtMain, '.git-blame-ignore-revs'), ignoreRevs);
+  git(fmtMain, 'add', '.');
+  git(fmtMain, 'commit', '-qm', 'main edits app and records format sha');
+  const fmtMainTip = git(fmtMain, 'rev-parse', 'HEAD');
+
+  // Branch A (holder, already on fmtMainTip): adds an unrelated file so it stacks queued B via replayFormatted.
+  git(fmtMain, 'worktree', 'add', '-q', '-b', 'thread/fa', fmtA, fmtMainTip);
+  fs.writeFileSync(path.join(fmtA, 'holder.txt'), 'holder\n');
+  git(fmtA, 'add', 'holder.txt');
+  git(fmtA, 'commit', '-qm', 'holder commit');
+
+  const fmtDriverCalls = path.join(fmtRoot, 'driver-calls');
+  const fmtDriver = path.join(fmtRoot, 'counting-weave');
+  fs.writeFileSync(fmtDriver, `#!${process.execPath}
+const fs = require('node:fs');
+const [base, ours, theirs, , filePath] = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(fmtDriverCalls)}, filePath + '\\n');
+const b = fs.readFileSync(base, 'utf8');
+const o = fs.readFileSync(ours, 'utf8');
+const t = fs.readFileSync(theirs, 'utf8');
+if (o.startsWith(b) && t.startsWith(b)) {
+  fs.writeFileSync(ours, b + o.slice(b.length) + t.slice(b.length));
+  process.exit(0);
+}
+process.exit(1);
+`, { mode: 0o755 });
+
+  const fmtCommon = path.resolve(fmtMain, git(fmtMain, 'rev-parse', '--git-common-dir'));
+  const fmtQ = path.join(fmtCommon, 'threadbear-land-queue');
+  fs.mkdirSync(fmtQ, { recursive: true });
+  const fmtNow = Date.now();
+  fs.writeFileSync(path.join(fmtQ, '0001-fb.json'), JSON.stringify({
+    id: '0001-fb', branch: 'thread/fb', path: fmtB, base: fmtBase, commit: commitFB,
+    check: null, checkFrom: '', pid: 999999, at: fmtNow - 2000, inCheckAt: fmtNow - 1000,
+  }));
+
+  const fmtLog = path.join(fmtRoot, 'weave-merges.jsonl');
+  const fmtOut: string[] = [];
+  const fmtErr: string[] = [];
+  const fmtCode = await land(
+    { path: fmtA, branch: 'thread/fa', mainCheckout: fmtMain },
+    { out: (l) => fmtOut.push(l), err: (l) => fmtErr.push(l), mergeDriver: { driver: fmtDriver, logPath: fmtLog, repo: 'fmt-repo' } },
+  );
+  assert.equal(fmtCode, 0, fmtErr.join('\n'));
+  assert.match(fmtOut.join('\n'), /In the same check, and landed with it: thread\/fb\./, fmtOut.join('\n'));
+  const fmtMerged = fs.readFileSync(path.join(fmtMain, 'src', 'app.ts'), 'utf8');
+  assert.match(fmtMerged, /function beta/);
+  assert.match(fmtMerged, /function gamma/);
+
+  // Prove the driver genuinely ran TWICE (carryAcross commit 1 before commit 2 threw, then fallback replay),
+  // while the log recorded only the accepted fallback replay ONCE.
+  const calls = fs.readFileSync(fmtDriverCalls, 'utf8').trim().split('\n');
+  assert.equal(calls.length, 2, `expected driver to run twice (carryAcross + fallback replay), got ${JSON.stringify(calls)}`);
+  const fmtEntries = fs.readFileSync(fmtLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { outcome: string; file: string; repo?: string });
+  assert.equal(fmtEntries.length, 1, `carryAcross throw + replay fallback must log app.ts once, got ${JSON.stringify(fmtEntries)}`);
+  assert.equal(fmtEntries[0]!.outcome, 'resolved');
+  assert.equal(fmtEntries[0]!.file, 'src/app.ts');
 });
 
 test('real weave-driver (when installed) merges TS functions, preserves conflict-marker docs & non-UTF-8 merges, handles --help, and leaves HOME stats untouched', { skip: IS_WINDOWS || !findWeaveDriver() }, async () => {

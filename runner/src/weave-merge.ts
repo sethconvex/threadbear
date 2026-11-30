@@ -271,7 +271,6 @@ export type WeaveOutcome = 'resolved' | 'conflict' | 'fallback';
 
 export type WeaveLogBuffer = {
   driver: MergeDriverOption;
-  hasRecords: () => boolean;
   flush: (opts?: { outcomes?: readonly WeaveOutcome[] }) => void;
   discard: () => void;
 };
@@ -321,7 +320,17 @@ function appendWeaveLogLines(logPath: string, lines: readonly string[]): void {
 export function createWeaveLogBuffer(opt: MergeDriverOption | undefined): WeaveLogBuffer | undefined {
   if (!opt || typeof opt === 'string' || !opt.logPath) return undefined;
   const targetLog = opt.logPath;
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-weave-log-'));
+  let tmpDir: string;
+  try {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-weave-log-'));
+  } catch {
+    // Logging setup must never abort a landing; disable logging for this attempt.
+    return {
+      driver: stripWeaveLog(opt)!,
+      flush: () => {},
+      discard: () => {},
+    };
+  }
   const bufPath = path.join(tmpDir, 'events.jsonl');
   let closed = false;
 
@@ -337,14 +346,6 @@ export function createWeaveLogBuffer(opt: MergeDriverOption | undefined): WeaveL
 
   return {
     driver: { driver: opt.driver, logPath: bufPath, ...(opt.repo ? { repo: opt.repo } : {}) },
-    hasRecords: () => {
-      if (closed) return false;
-      try {
-        return fs.statSync(bufPath).size > 0;
-      } catch {
-        return false;
-      }
-    },
     flush: (flushOpts) => {
       if (closed) return;
       try {
