@@ -12,9 +12,9 @@ import {
   OPEN_WORKTREE_IDLE_MS,
   OPEN_WORKTREE_LOW_IDLE_MS,
   QUIET_WINDOW_MS,
-  renameUnderLock,
   SHARED_CACHE_MAX_AGE_MS,
   TARGET_DISK_FREE_BYTES,
+  withFileLocks,
   type ThreadSummaryLike,
 } from '../../src/build-cache-cleanup.ts';
 import { nullLogger } from '../../src/log.ts';
@@ -80,6 +80,16 @@ function makeGitRepoWithSlots() {
     return { wt, admin };
   };
   return { base, main, addSlot, runGit };
+}
+
+function mockLocks(isHeld: (file: string) => boolean) {
+  return {
+    lockHeld: async (file: string) => isHeld(file),
+    withLocks: async (locks: string[], fn: () => boolean | Promise<boolean>) => {
+      if (locks.some(isHeld)) return false;
+      return Boolean(await fn());
+    },
+  };
 }
 
 test('hasCacheDirTag and findCargoBuildDirs detect Cargo caches only', () => {
@@ -201,7 +211,7 @@ test('worktrees: cleans spare, archived, and idle open worktrees while protectin
     now: () => NOW,
     freeBytes: () => 50 * 1024 ** 3,
     cwds: async () => [path.join(busyCwd.wt, 'desktop')],
-    lockHeld: async (file) => file === cargoLock,
+    ...mockLocks((file) => file === cargoLock),
   });
 
   const cleared = await cleaner.sweep('hourly');
@@ -232,7 +242,7 @@ test('worktrees: cleans spare, archived, and idle open worktrees while protectin
     now: () => NOW,
     freeBytes: () => LOW_DISK_FREE_BYTES - 1,
     cwds: async () => [path.join(busyCwd.wt, 'desktop')],
-    lockHeld: async (file) => file === cargoLock,
+    ...mockLocks((file) => file === cargoLock),
   });
   const lowCleared = await lowCleaner.ifLow('low disk');
   assert.equal(lowCleared.length, 1);
@@ -296,11 +306,7 @@ test('shared caches: cleans stale update-desktop, update/build, ios-builds, chec
     sharedBuildsRoot,
     now: () => NOW,
     freeBytes: () => 50 * 1024 ** 3,
-    lockHeld: async (file) => file === `${s2}.lock`,
-    moveUnderLock: async (_lock, from, to) => {
-      fs.renameSync(from, to);
-      return true;
-    },
+    ...mockLocks((file) => file === `${s2}.lock`),
   });
 
   const cleared = await cleaner.sweep('hourly');
@@ -352,11 +358,7 @@ test('update-desktop skips when lock is held by a live PID, and low-disk stops o
     sharedBuildsRoot,
     now: () => NOW,
     freeBytes: () => (fs.existsSync(iosDd) ? LOW_DISK_FREE_BYTES - 1 : TARGET_DISK_FREE_BYTES),
-    lockHeld: async () => false,
-    moveUnderLock: async (_lock, from, to) => {
-      fs.renameSync(from, to);
-      return true;
-    },
+    ...mockLocks(() => false),
   });
 
   const cleared = await cleaner.ifLow('low disk');
@@ -366,7 +368,7 @@ test('update-desktop skips when lock is held by a live PID, and low-disk stops o
   assert.equal(fs.existsSync(s1), true, 'stopped once free disk reached target');
 });
 
-test('findCargoLockFiles and cargoTargetBusy protect profile-specific and target-triple Cargo locks', async () => {
+test('Cargo targets hold all profile/triple locks simultaneously across re-check and rename', async () => {
   const base = tmpDir('tb-cache-cargo-locks-');
   const home = path.join(base, 'home');
   const cacheRoot = path.join(base, 'caches');
@@ -386,7 +388,8 @@ test('findCargoLockFiles and cargoTargetBusy protect profile-specific and target
   const found = new Set(findCargoLockFiles(checkTarget));
   assert.deepEqual(found, new Set([profileLock, tripleLock]));
 
-  // Paused Cargo build holding check-desktop-target/debug/.cargo-lock stays intact under low disk.
+  // Both locks are requested together in one atomic lock call; holding either aborts.
+  const requestedSets: string[][] = [];
   const cleanerProfile = new BuildCacheCleaner({
     home,
     log: nullLogger,
@@ -396,10 +399,15 @@ test('findCargoLockFiles and cargoTargetBusy protect profile-specific and target
     sharedBuildsRoot: path.join(base, 'empty-shared'),
     now: () => NOW,
     freeBytes: () => LOW_DISK_FREE_BYTES - 1,
-    lockHeld: async (file) => file === profileLock,
+    withLocks: async (locks, fn) => {
+      requestedSets.push([...locks].sort());
+      if (locks.includes(profileLock)) return false;
+      return Boolean(await fn());
+    },
   });
   assert.deepEqual(await cleanerProfile.ifLow('low disk'), []);
   assert.equal(fs.existsSync(checkTarget), true, 'profile lock protects check-desktop-target');
+  assert.deepEqual(requestedSets, [[tripleLock, profileLock].sort()]);
 
   // Same for a target-triple lock (<target>/<triple>/<profile>/.cargo-lock).
   const cleanerTriple = new BuildCacheCleaner({
@@ -411,13 +419,34 @@ test('findCargoLockFiles and cargoTargetBusy protect profile-specific and target
     sharedBuildsRoot: path.join(base, 'empty-shared'),
     now: () => NOW,
     freeBytes: () => LOW_DISK_FREE_BYTES - 1,
-    lockHeld: async (file) => file === tripleLock,
+    ...mockLocks((file) => file === tripleLock),
   });
   assert.deepEqual(await cleanerTriple.ifLow('low disk'), []);
   assert.equal(fs.existsSync(checkTarget), true, 'target-triple lock protects check-desktop-target');
+
+  // If a new profile lock appears before our locks are acquired, re-scan inside the lock aborts.
+  const benchDir = path.join(checkTarget, 'bench');
+  const cleanerNewLock = new BuildCacheCleaner({
+    home,
+    log: nullLogger,
+    enabled: true,
+    records: () => [],
+    cacheRoot,
+    sharedBuildsRoot: path.join(base, 'empty-shared'),
+    now: () => NOW,
+    freeBytes: () => LOW_DISK_FREE_BYTES - 1,
+    withLocks: async (_locks, fn) => {
+      fs.mkdirSync(benchDir, { recursive: true });
+      fs.writeFileSync(path.join(benchDir, '.cargo-lock'), '');
+      setMtimeRecursive(checkTarget, OLD);
+      return Boolean(await fn());
+    },
+  });
+  assert.deepEqual(await cleanerNewLock.ifLow('low disk'), []);
+  assert.equal(fs.existsSync(checkTarget), true, 'new unlocked profile lock aborts deletion');
 });
 
-test('ios-builds holds build.lock across rename and stops mid-pass once free disk hits target', async () => {
+test('ios-builds rechecks freshness inside build.lock and stops mid-pass once free disk hits target', async () => {
   const base = tmpDir('tb-cache-ios-lock-');
   const home = path.join(base, 'home');
   const cacheRoot = path.join(base, 'caches');
@@ -452,10 +481,9 @@ test('ios-builds holds build.lock across rename and stops mid-pass once free dis
       lockAcquired = true;
       return held;
     },
-    moveUnderLock: async (lock, from, to) => {
-      if (lock === buildLock && lockAcquired) return false;
-      fs.renameSync(from, to);
-      return true;
+    withLocks: async (locks, fn) => {
+      if (locks.includes(buildLock) && lockAcquired) return false;
+      return Boolean(await fn());
     },
   });
   assert.deepEqual(await interleaved.ifLow('low disk'), []);
@@ -463,7 +491,40 @@ test('ios-builds holds build.lock across rename and stops mid-pass once free dis
   assert.equal(fs.existsSync(dd2), true);
   assert.equal(fs.existsSync(dd3), true);
 
-  // Case B: deleting one iOS cache reaches TARGET_DISK_FREE_BYTES; remaining two stay intact.
+  // Case B: install-phone.sh finishes a build into dd-1 and releases build.lock before we acquire it.
+  // Rechecking mtime inside build.lock preserves the fresh build products.
+  let builtBeforeLock = false;
+  const rebuiltBeforeLock = new BuildCacheCleaner({
+    home,
+    log: nullLogger,
+    enabled: true,
+    records: () => [],
+    cacheRoot,
+    sharedBuildsRoot: path.join(base, 'empty-shared'),
+    now: () => NOW,
+    freeBytes: () => LOW_DISK_FREE_BYTES - 1,
+    lockHeld: async () => false,
+    withLocks: async (_locks, fn) => {
+      if (!builtBeforeLock) {
+        builtBeforeLock = true;
+        setMtimeRecursive(dd1, NOW);
+      }
+      return Boolean(await fn());
+    },
+  });
+  const afterRebuild = await rebuiltBeforeLock.ifLow('low disk');
+  assert.equal(fs.existsSync(dd1), true, 'freshly rebuilt dd-1 is preserved by inside-lock recheck');
+  assert.equal(afterRebuild.length, 2, 'only the two still-stale caches were cleared');
+
+  // Re-create dd2 and dd3 for Case C.
+  setMtimeRecursive(dd1, QUIET);
+  for (const d of [dd2, dd3]) {
+    fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(d, 'x'), '1');
+    setMtimeRecursive(d, QUIET);
+  }
+
+  // Case C: deleting one iOS cache reaches TARGET_DISK_FREE_BYTES; remaining two stay intact.
   const stopMidPass = new BuildCacheCleaner({
     home,
     log: nullLogger,
@@ -476,11 +537,7 @@ test('ios-builds holds build.lock across rename and stops mid-pass once free dis
       const remaining = [dd1, dd2, dd3].filter((d) => fs.existsSync(d)).length;
       return remaining === 3 ? LOW_DISK_FREE_BYTES - 1 : TARGET_DISK_FREE_BYTES;
     },
-    lockHeld: async () => false,
-    moveUnderLock: async (_lock, from, to) => {
-      fs.renameSync(from, to);
-      return true;
-    },
+    ...mockLocks(() => false),
   });
   const cleared = await stopMidPass.ifLow('low disk');
   assert.equal(cleared.length, 1, 'stops deleting within ios-builds once target free space is reached');
@@ -488,36 +545,113 @@ test('ios-builds holds build.lock across rename and stops mid-pass once free dis
   assert.equal(surviving.length, 2, 'two of three iOS caches stay intact');
 });
 
-test('renameUnderLock refuses to move while another process holds the real OS lock', async (t) => {
+test('update-desktop and swift update stop after leftover removal reaches free-space target', async () => {
+  const base = tmpDir('tb-cache-update-leftover-');
+  const home = path.join(base, 'home');
+  const cacheRoot = path.join(base, 'caches');
+  fs.mkdirSync(home, { recursive: true });
+
+  // update-desktop has an interrupted clearing leftover and an eligible target.
+  const udDir = path.join(cacheRoot, 'update-desktop');
+  const udLeftover = path.join(udDir, '.threadbear-clearing-target-old');
+  const udTarget = path.join(udDir, 'target');
+  fs.mkdirSync(udLeftover, { recursive: true });
+  setMtimeRecursive(udLeftover, OLD);
+  makeCargoDir(udTarget, OLD);
+
+  // update (Swift) also has a leftover and an eligible build dir.
+  const swDir = path.join(cacheRoot, 'update');
+  const swLeftover = path.join(swDir, '.threadbear-clearing-build-old');
+  const swBuild = path.join(swDir, 'build');
+  fs.mkdirSync(swLeftover, { recursive: true });
+  setMtimeRecursive(swLeftover, OLD);
+  fs.mkdirSync(swBuild, { recursive: true });
+  fs.writeFileSync(path.join(swBuild, 'a'), '1');
+  setMtimeRecursive(swBuild, OLD);
+
+  // Removing udLeftover raises free space to TARGET_DISK_FREE_BYTES; udTarget must stay.
+  const cleanerDesktop = new BuildCacheCleaner({
+    home,
+    log: nullLogger,
+    enabled: true,
+    records: () => [],
+    cacheRoot,
+    sharedBuildsRoot: path.join(base, 'empty-shared'),
+    now: () => NOW,
+    freeBytes: () => (fs.existsSync(udLeftover) ? LOW_DISK_FREE_BYTES - 1 : TARGET_DISK_FREE_BYTES),
+    ...mockLocks(() => false),
+  });
+  assert.deepEqual(await cleanerDesktop.ifLow('low disk'), []);
+  assert.equal(fs.existsSync(udLeftover), false, 'leftover was removed');
+  assert.equal(fs.existsSync(udTarget), true, 'update-desktop/target preserved once leftover freed target space');
+  assert.equal(fs.existsSync(swBuild), true);
+
+  // Same for Swift update: removing swLeftover reaches target so swBuild stays.
+  const cleanerSwift = new BuildCacheCleaner({
+    home,
+    log: nullLogger,
+    enabled: true,
+    records: () => [],
+    cacheRoot,
+    sharedBuildsRoot: path.join(base, 'empty-shared'),
+    now: () => NOW,
+    freeBytes: () => (fs.existsSync(swLeftover) ? LOW_DISK_FREE_BYTES - 1 : TARGET_DISK_FREE_BYTES),
+    ...mockLocks(() => false),
+  });
+  // Keep udTarget fresh so only update/ is eligible for this check.
+  setMtimeRecursive(udTarget, NOW);
+  assert.deepEqual(await cleanerSwift.ifLow('low disk'), []);
+  assert.equal(fs.existsSync(swLeftover), false, 'swift leftover was removed');
+  assert.equal(fs.existsSync(swBuild), true, 'update/build preserved once leftover freed target space');
+});
+
+test('withFileLocks holds multiple OS locks simultaneously and rejects when any lock is held', async (t) => {
   if (process.platform !== 'darwin' && process.platform !== 'linux') {
     t.skip('OS flock/lockf test only runs on darwin/linux');
     return;
   }
   const base = tmpDir('tb-cache-real-lock-');
-  const lockFile = path.join(base, 'build.lock');
-  const from = path.join(base, 'dd-device');
-  const to = path.join(base, '.threadbear-clearing-dd-device');
-  fs.mkdirSync(from, { recursive: true });
+  const lock1 = path.join(base, 'debug.lock');
+  const lock2 = path.join(base, 'release.lock');
+  fs.writeFileSync(lock1, '');
+  fs.writeFileSync(lock2, '');
 
-  const holdCmd: [string, string[]] =
+  const holdCmd = (lockFile: string): [string, string[]] =>
     process.platform === 'darwin'
       ? ['/usr/bin/lockf', ['-k', lockFile, '/bin/sh', '-c', 'echo ready; read _']]
       : ['flock', [lockFile, '/bin/sh', '-c', 'echo ready; read _']];
-  const holder = spawn(holdCmd[0], holdCmd[1], { stdio: ['pipe', 'pipe', 'ignore'] });
+  const probeLocked = (lockFile: string) =>
+    process.platform === 'darwin'
+      ? spawnSync('/usr/bin/lockf', ['-k', '-s', '-t', '0', lockFile, 'true']).status !== 0
+      : spawnSync('flock', ['-n', lockFile, 'true']).status !== 0;
+
+  // Holding the second lock blocks acquiring [lock1, lock2].
+  const [bin, args] = holdCmd(lock2);
+  const holder = spawn(bin, args, { stdio: ['pipe', 'pipe', 'ignore'] });
   try {
     await new Promise<void>((resolve, reject) => {
       holder.stdout.once('data', () => resolve());
       holder.once('error', reject);
       holder.once('exit', (code) => reject(new Error(`lock holder exited early: ${code}`)));
     });
-    assert.equal(await renameUnderLock(lockFile, from, to), false);
-    assert.equal(fs.existsSync(from), true, 'held OS lock prevents rename');
+    let ran = false;
+    assert.equal(await withFileLocks([lock1, lock2], () => {
+      ran = true;
+      return true;
+    }), false);
+    assert.equal(ran, false, 'callback never runs when any lock is held');
   } finally {
     holder.stdin.end();
     await new Promise<void>((resolve) => holder.once('exit', () => resolve()));
   }
 
-  assert.equal(await renameUnderLock(lockFile, from, to), true);
-  assert.equal(fs.existsSync(from), false);
-  assert.equal(fs.existsSync(to), true);
+  // Once released, both locks are held simultaneously while fn runs and released after.
+  let bothHeldInside = false;
+  assert.equal(await withFileLocks([lock1, lock2], () => {
+    bothHeldInside = probeLocked(lock1) && probeLocked(lock2);
+    return true;
+  }), true);
+  assert.equal(bothHeldInside, true, 'both locks held concurrently inside callback');
+  assert.equal(probeLocked(lock1), false, 'lock1 released');
+  assert.equal(probeLocked(lock2), false, 'lock2 released');
 });

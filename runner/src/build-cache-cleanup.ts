@@ -6,7 +6,7 @@
 // saves and runner updates. This sweeps idle and stale caches hourly, and
 // sweeps aggressively whenever free disk drops below 10 GiB (checked every 10
 // minutes and right before each runner update build).
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -51,7 +51,7 @@ export type BuildCacheCleanerDeps = {
   freeBytes?: () => number | undefined;
   cwds?: () => Promise<string[] | undefined>;
   lockHeld?: (file: string) => Promise<boolean | undefined>;
-  moveUnderLock?: (lock: string, from: string, to: string) => Promise<boolean>;
+  withLocks?: (locks: string[], fn: () => boolean | Promise<boolean>) => Promise<boolean>;
 };
 
 export function defaultCacheRoot(): string {
@@ -118,16 +118,111 @@ export function lockHeldByOther(file: string): Promise<boolean | undefined> {
   });
 }
 
-// Renames `from` to `to` while holding the flock on `lock` without waiting.
-export function renameUnderLock(lock: string, from: string, to: string): Promise<boolean> {
-  const cmd: [string, string[]] | undefined =
-    process.platform === 'darwin' ? ['/usr/bin/lockf', ['-k', '-s', '-t', '0', lock, 'mv', '--', from, to]]
-    : process.platform === 'linux' ? ['flock', ['-n', lock, 'mv', '--', from, to]]
-    : undefined;
-  if (!cmd) return Promise.resolve(false);
-  return new Promise((resolve) => {
-    execFile(cmd[0], cmd[1], { timeout: 60_000 }, (err) => resolve(!err && !fs.existsSync(from)));
+const MAX_SIMULTANEOUS_LOCKS = 32;
+const LOCK_ACQUIRE_TIMEOUT_MS = 10_000;
+
+// Acquires non-blocking exclusive BSD flocks on every file in `locks` at once,
+// runs `fn` while all of them stay held, and releases them when `fn` settles.
+// Returns false if any lock is held, the platform lacks lockf/flock, or `fn`
+// returns false.
+export async function withFileLocks(locks: string[], fn: () => boolean | Promise<boolean>): Promise<boolean> {
+  const unique = [...new Set(locks)].sort();
+  if (!unique.length) return Boolean(await fn());
+  if (unique.length > MAX_SIMULTANEOUS_LOCKS) return false;
+
+  let cmd: string;
+  let args: string[];
+  const tail = ['/bin/sh', '-c', 'echo ok; read _'];
+  if (process.platform === 'darwin') {
+    cmd = '/usr/bin/lockf';
+    args = [];
+    for (let i = 0; i < unique.length; i++) {
+      if (i > 0) args.push('/usr/bin/lockf');
+      args.push('-k', '-s', '-t', '0', unique[i]!);
+    }
+    args.push(...tail);
+  } else if (process.platform === 'linux') {
+    cmd = 'flock';
+    args = [];
+    for (let i = 0; i < unique.length; i++) {
+      if (i > 0) args.push('flock');
+      args.push('-n', unique[i]!);
+    }
+    args.push(...tail);
+  } else {
+    return false;
+  }
+
+  const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'ignore'] });
+  let exited = false;
+  const markExited = () => {
+    exited = true;
+  };
+  child.once('exit', markExited);
+  child.once('error', markExited);
+  child.stdin.on('error', () => undefined);
+
+  const release = async () => {
+    try {
+      child.stdin.end();
+    } catch {
+      // already closed
+    }
+    if (exited || child.exitCode !== null || child.signalCode !== null) return;
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        clearTimeout(killTimer);
+        child.off('exit', finish);
+        child.off('error', finish);
+        resolve();
+      };
+      const killTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // already gone
+        }
+        finish();
+      }, 2_000);
+      killTimer.unref();
+      child.once('exit', finish);
+      child.once('error', finish);
+    });
+  };
+
+  const acquired = await new Promise<boolean>((resolve) => {
+    let out = '';
+    let settled = false;
+    const done = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.stdout.off('data', onData);
+      child.off('error', onFail);
+      child.off('exit', onFail);
+      resolve(ok);
+    };
+    const onData = (chunk: Buffer) => {
+      out += chunk.toString('utf8');
+      if (out.includes('ok\n')) done(true);
+    };
+    const onFail = () => done(false);
+    const timer = setTimeout(() => done(false), LOCK_ACQUIRE_TIMEOUT_MS);
+    timer.unref();
+    child.stdout.on('data', onData);
+    child.once('error', onFail);
+    child.once('exit', onFail);
   });
+
+  if (!acquired) {
+    await release();
+    return false;
+  }
+  try {
+    return Boolean(await fn());
+  } finally {
+    await release();
+  }
 }
 
 // Most recent mtime in `dir` up to two levels deep. A Cargo target holds
@@ -260,6 +355,10 @@ export class BuildCacheCleaner {
     return (this.deps.lockHeld ?? lockHeldByOther)(file);
   }
 
+  private acquireLocks(locks: string[], fn: () => boolean | Promise<boolean>): Promise<boolean> {
+    return (this.deps.withLocks ?? withFileLocks)(locks, fn);
+  }
+
   // Runs a sweep only when free disk is under LOW_DISK_FREE_BYTES.
   async ifLow(why: CleanupReason = 'low disk'): Promise<ClearedCache[]> {
     if (!this.deps.enabled) return [];
@@ -327,27 +426,39 @@ export class BuildCacheCleaner {
     }
   }
 
-  private async cargoTargetBusy(dir: string): Promise<boolean> {
-    if (this.now() - latestMtime(dir) < QUIET_WINDOW_MS) return true;
+  // Acquires every existing Cargo `.cargo-lock` in `dir` at once, re-verifies
+  // that `dir` is still quiet, eligible and has no newly created lock file,
+  // renames it aside while holding all locks, then deletes it after release.
+  private async cleanCargoTarget(
+    dir: string,
+    stillSafe: () => boolean,
+    why: string,
+    cleared: ClearedCache[],
+  ): Promise<boolean> {
+    if (!isRealDir(dir) || !hasCacheDirTag(dir) || !stillSafe()) return false;
+    if (this.now() - latestMtime(dir) < QUIET_WINDOW_MS) return false;
     const locks = findCargoLockFiles(dir);
-    if (!locks) return true;
-    for (const lock of locks) {
-      if ((await this.isLockHeld(lock)) !== false) return true;
-    }
-    return false;
-  }
-
-  private async renameAndRemove(dir: string, stillSafe: () => boolean, why: string, cleared: ClearedCache[]): Promise<boolean> {
-    if (!isRealDir(dir) || !stillSafe()) return false;
-    const parent = path.dirname(dir);
-    const aside = path.join(parent, `${CLEARING_PREFIX}${path.basename(dir)}-${this.now()}-${process.pid}`);
-    try {
-      fs.renameSync(dir, aside);
-    } catch {
-      return false;
-    }
+    if (!locks) return false;
+    const lockedSet = new Set(locks);
+    let moved: string | undefined;
+    const ok = await this.acquireLocks(locks, () => {
+      if (!isRealDir(dir) || !hasCacheDirTag(dir) || !stillSafe()) return false;
+      if (this.now() - latestMtime(dir) < QUIET_WINDOW_MS) return false;
+      const currentLocks = findCargoLockFiles(dir);
+      if (!currentLocks || currentLocks.some((l) => !lockedSet.has(l))) return false;
+      const parent = path.dirname(dir);
+      const aside = path.join(parent, `${CLEARING_PREFIX}${path.basename(dir)}-${this.now()}-${process.pid}`);
+      try {
+        fs.renameSync(dir, aside);
+        moved = aside;
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (!ok || !moved) return false;
     cleared.push({ path: dir, why });
-    await fs.promises.rm(aside, { recursive: true, force: true }).catch(() => undefined);
+    await fs.promises.rm(moved, { recursive: true, force: true }).catch(() => undefined);
     return true;
   }
 
@@ -420,6 +531,7 @@ export class BuildCacheCleaner {
         if (!isRealDir(wt)) continue;
         await this.removeLeftovers(wt);
         for (const sub of childRealDirs(wt)) await this.removeLeftovers(path.join(wt, sub));
+        if (stop()) return;
 
         const kept = keeps.get(main);
         const dirs = findCargoBuildDirs(wt).filter((rel) => !kept?.has(rel));
@@ -436,8 +548,7 @@ export class BuildCacheCleaner {
           if (stop()) return;
           const dir = path.join(wt, rel);
           if (!(await git(wt, ['check-ignore', '-q', '--', rel])).ok) continue;
-          if (await this.cargoTargetBusy(dir)) continue;
-          await this.renameAndRemove(dir, () => match.still(admin), match.why, cleared);
+          await this.cleanCargoTarget(dir, () => !stop() && match.still(admin), match.why, cleared);
         }
       }
     }
@@ -454,13 +565,11 @@ export class BuildCacheCleaner {
       if (stop()) return;
       if (name === 'check-desktop-target') {
         const dir = path.join(root, name);
-        if (isRealDir(dir) && hasCacheDirTag(dir) && stale(dir) && !(await this.cargoTargetBusy(dir))) {
-          await this.renameAndRemove(dir, () => true, why, cleared);
-        }
+        await this.cleanCargoTarget(dir, () => !stop() && stale(dir), why, cleared);
       } else if (name === 'update-desktop') {
-        await this.cleanUpdateDesktop(path.join(root, name), stale, why, cleared);
+        await this.cleanUpdateDesktop(path.join(root, name), stale, why, cleared, stop);
       } else if (name === 'update') {
-        await this.cleanSwiftUpdate(path.join(root, name), stale, why, cleared);
+        await this.cleanSwiftUpdate(path.join(root, name), stale, why, cleared, stop);
       } else if (name === 'ios-builds') {
         await this.cleanIosBuilds(root, path.join(root, name), stale, why, cleared, stop);
       }
@@ -479,6 +588,7 @@ export class BuildCacheCleaner {
     const lockFile = path.join(cacheRoot, 'build.lock');
     if ((await this.isLockHeld(lockFile)) !== false) return;
     await this.removeLeftovers(dir);
+    if (stop()) return;
     let names: string[];
     try {
       names = fs.readdirSync(dir).filter((n) => !n.startsWith('.') && n !== 'appstore');
@@ -490,22 +600,45 @@ export class BuildCacheCleaner {
       const sub = path.join(dir, n);
       if (!isRealDir(sub) || !stale(sub)) continue;
       if (this.now() - latestMtime(sub) < QUIET_WINDOW_MS) continue;
-      const aside = path.join(dir, `${CLEARING_PREFIX}${n}-${this.now()}-${process.pid}`);
-      if (!(await (this.deps.moveUnderLock ?? renameUnderLock)(lockFile, sub, aside))) {
-        if ((await this.isLockHeld(lockFile)) !== false) return;
+      let moved: string | undefined;
+      let ranInsideLock = false;
+      const ok = await this.acquireLocks([lockFile], () => {
+        ranInsideLock = true;
+        if (stop() || !isRealDir(sub) || !stale(sub)) return false;
+        if (this.now() - latestMtime(sub) < QUIET_WINDOW_MS) return false;
+        const aside = path.join(dir, `${CLEARING_PREFIX}${n}-${this.now()}-${process.pid}`);
+        try {
+          fs.renameSync(sub, aside);
+          moved = aside;
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      if (!ok || !moved) {
+        if (!ranInsideLock) return;
         continue;
       }
       cleared.push({ path: sub, why });
-      await fs.promises.rm(aside, { recursive: true, force: true }).catch(() => undefined);
+      await fs.promises.rm(moved, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 
   // desktop/scripts/stage-update.sh holds update-desktop/lock (a dir with a pid
   // file) while building into update-desktop/target.
-  private async cleanUpdateDesktop(cacheDir: string, stale: (d: string) => boolean, why: string, cleared: ClearedCache[]): Promise<void> {
-    const target = path.join(cacheDir, 'target');
-    if (!isRealDir(target) || !hasCacheDirTag(target) || !stale(target) || (await this.cargoTargetBusy(target))) return;
+  private async cleanUpdateDesktop(
+    cacheDir: string,
+    stale: (d: string) => boolean,
+    why: string,
+    cleared: ClearedCache[],
+    stop: () => boolean,
+  ): Promise<void> {
+    if (!isRealDir(cacheDir)) return;
     await this.removeLeftovers(cacheDir);
+    if (stop()) return;
+    const target = path.join(cacheDir, 'target');
+    if (!isRealDir(target) || !hasCacheDirTag(target) || !stale(target)) return;
+    if (this.now() - latestMtime(target) < QUIET_WINDOW_MS) return;
     const lock = path.join(cacheDir, 'lock');
     const holder = Number(readSmallText(path.join(lock, 'pid'))?.trim());
     if (fs.existsSync(lock)) {
@@ -520,11 +653,24 @@ export class BuildCacheCleaner {
     }
     let moved: string | undefined;
     try {
-      fs.writeFileSync(path.join(lock, 'pid'), `${process.pid}
-`);
-      if (isRealDir(target)) {
-        moved = path.join(cacheDir, `${CLEARING_PREFIX}target-${this.now()}-${process.pid}`);
-        fs.renameSync(target, moved);
+      fs.writeFileSync(path.join(lock, 'pid'), `${process.pid}\n`);
+      const cargoLocks = findCargoLockFiles(target);
+      if (cargoLocks) {
+        const lockedSet = new Set(cargoLocks);
+        await this.acquireLocks(cargoLocks, () => {
+          if (stop() || !isRealDir(target) || !hasCacheDirTag(target) || !stale(target)) return false;
+          if (this.now() - latestMtime(target) < QUIET_WINDOW_MS) return false;
+          const currentLocks = findCargoLockFiles(target);
+          if (!currentLocks || currentLocks.some((l) => !lockedSet.has(l))) return false;
+          const aside = path.join(cacheDir, `${CLEARING_PREFIX}target-${this.now()}-${process.pid}`);
+          try {
+            fs.renameSync(target, aside);
+            moved = aside;
+            return true;
+          } catch {
+            return false;
+          }
+        });
       }
     } catch {
       moved = undefined;
@@ -538,10 +684,18 @@ export class BuildCacheCleaner {
 
   // app/stage-update.sh holds update/lock (a dir, considered stale after 60m)
   // while building into update/build.
-  private async cleanSwiftUpdate(cacheDir: string, stale: (d: string) => boolean, why: string, cleared: ClearedCache[]): Promise<void> {
+  private async cleanSwiftUpdate(
+    cacheDir: string,
+    stale: (d: string) => boolean,
+    why: string,
+    cleared: ClearedCache[],
+    stop: () => boolean,
+  ): Promise<void> {
+    if (!isRealDir(cacheDir)) return;
+    await this.removeLeftovers(cacheDir);
+    if (stop()) return;
     const buildDir = path.join(cacheDir, 'build');
     if (!isRealDir(buildDir) || !stale(buildDir) || this.now() - latestMtime(buildDir) < QUIET_WINDOW_MS) return;
-    await this.removeLeftovers(cacheDir);
     const lock = path.join(cacheDir, 'lock');
     if (fs.existsSync(lock)) {
       if (this.now() - mtimeMs(lock) < HOUR) return;
@@ -554,7 +708,7 @@ export class BuildCacheCleaner {
     }
     let moved: string | undefined;
     try {
-      if (isRealDir(buildDir)) {
+      if (!stop() && isRealDir(buildDir) && stale(buildDir) && this.now() - latestMtime(buildDir) >= QUIET_WINDOW_MS) {
         moved = path.join(cacheDir, `${CLEARING_PREFIX}build-${this.now()}-${process.pid}`);
         fs.renameSync(buildDir, moved);
       }
@@ -588,11 +742,23 @@ export class BuildCacheCleaner {
       if (!isRealDir(dir)) continue;
       const age = this.now() - latestMtime(dir);
       if (!(low || age >= SHARED_CACHE_MAX_AGE_MS) || age < QUIET_WINDOW_MS) continue;
-      if ((await this.isLockHeld(`${dir}.lock`)) !== false) continue;
-      const aside = path.join(root, `${CLEARING_PREFIX}${name}-${this.now()}-${process.pid}`);
-      if (!(await (this.deps.moveUnderLock ?? renameUnderLock)(`${dir}.lock`, dir, aside))) continue;
+      let moved: string | undefined;
+      const ok = await this.acquireLocks([`${dir}.lock`], () => {
+        if (stop() || !isRealDir(dir)) return false;
+        const innerAge = this.now() - latestMtime(dir);
+        if (!(low || innerAge >= SHARED_CACHE_MAX_AGE_MS) || innerAge < QUIET_WINDOW_MS) return false;
+        const aside = path.join(root, `${CLEARING_PREFIX}${name}-${this.now()}-${process.pid}`);
+        try {
+          fs.renameSync(dir, aside);
+          moved = aside;
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      if (!ok || !moved) continue;
       cleared.push({ path: dir, why });
-      await fs.promises.rm(aside, { recursive: true, force: true }).catch(() => undefined);
+      await fs.promises.rm(moved, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 
