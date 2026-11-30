@@ -182,7 +182,7 @@ export async function sweepBorrows(mainCheckout: string, opts: SweepOptions, hoo
     const CHANGED = 'it changed while it was looked at';
     const recordFile = path.join(admin, BORROW_FILE);
     let reclaim: BorrowReclaimState = initBorrowReclaim({ why, scratch, ...(record !== undefined ? { record } : {}) });
-    const abortReclaim = async (reason: string, optsRollback?: { recreateBranch?: boolean; skipBranchRestore?: boolean; allowReopenedThread?: boolean }) => {
+    const abortReclaim = async (reason: string, optsRollback?: { recreateBranch?: boolean; skipBranchRestore?: boolean }) => {
       reclaim = moveBorrowReclaim(reclaim, { kind: 'abort', reason });
       const plan = rollbackPlanOf(reclaim, { recreateBranch: optsRollback?.recreateBranch });
       let restoredRecord = !plan.restoreRecord;
@@ -201,9 +201,10 @@ export async function sweepBorrows(mainCheckout: string, opts: SweepOptions, hoo
         }
       }
       if (plan.restoreBranch && !optsRollback?.skipBranchRestore && restoredRecord) {
-        const here = optsRollback?.allowReopenedThread
-          ? stillExclusivelyOurs(plan.restoreBranch.expectedHead)
-          : still(plan.restoreBranch.expectedHead);
+        // Rollback guards against concurrent ownership/HEAD changes, never
+        // against the borrowing thread reopening: putting the branch back is
+        // what leaves the reopened thread on its branch instead of detached.
+        const here = stillExclusivelyOurs(plan.restoreBranch.expectedHead);
         if (here) {
           const args = plan.restoreBranch.mode === 'recreate' ? ['checkout', '-q', '-B', plan.restoreBranch.branch] : ['checkout', '-q', plan.restoreBranch.branch];
           await git(here, args);
@@ -297,7 +298,7 @@ export async function sweepBorrows(mainCheckout: string, opts: SweepOptions, hoo
       if (threadReopened() && stillExclusivelyOurs(tip)) {
         // The checkout is still exclusively ours; only the borrowing thread
         // reopened, so put its branch back instead of leaving it detached.
-        await abortReclaim(CHANGED, { recreateBranch: true, allowReopenedThread: true });
+        await abortReclaim(CHANGED, { recreateBranch: true });
       } else {
         // Ownership or HEAD changed concurrently (e.g. locked as spare or
         // re-borrowed): fail closed and do NOT touch the checkout.

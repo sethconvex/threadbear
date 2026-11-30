@@ -439,3 +439,24 @@ test('a borrowing thread reopened after branch -D gets its borrow branch restore
   assert.deepEqual(r.reclaimed, []);
   assert.equal(branchOf(wt), branch, 'reopened thread gets its borrow branch back');
 });
+
+test('a borrowing thread that reopens and writes an edit right before detach keeps its branch checked out and alive', async () => {
+  const { main } = makeRepo();
+  addBorrowScript(main);
+  const wt = borrow(main, 'THREADBEAR_THREAD_ID=t-reopen-edit');
+  const branch = branchOf(wt);
+  let calls = 0;
+
+  const r = await sweepBorrows(main, opts({
+    thread: () => {
+      calls++;
+      if (calls === 2) write(wt, { 'reopened-edit.txt': 'first edit after reopen\n' });
+      return calls <= 2 ? 'archived' : 'open';
+    },
+  }));
+  assert.deepEqual(r.reclaimed, []);
+  assert.ok(r.skipped.some((s) => s.path === wt && s.why === 'it has changes or untracked files'));
+  assert.equal(branchOf(wt), branch, 'branch restored instead of detached HEAD');
+  assert.ok(sh(main, `git rev-parse --verify refs/heads/${branch}`), 'branch ref not deleted by orphan-branch pass');
+  assert.equal(fs.readFileSync(path.join(wt, 'reopened-edit.txt'), 'utf8'), 'first edit after reopen\n');
+});
