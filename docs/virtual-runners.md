@@ -685,7 +685,7 @@ The third slice (19 Nov 2026), the runner's **box mode**
 (`runner/src/box-mode.ts`, `box-save.ts`, `clock-jump.ts`; docs/protocol/boxes.md
 "Box mode"), with tests in `runner/test/unit/box-mode.test.ts` (the real
 runner entry point among them), `box-save.test.ts` and
-`clock-jump.test.ts`:
+`runner-misc.test.ts` (`clock-jump`):
 
 - **Starting.** `THREADBEAR_BOX_BOOT` set means box mode. The boot token
   is read and taken out of the environment first, then traded at

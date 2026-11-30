@@ -26,6 +26,7 @@ agent-write-trust.test.ts
 background.test.ts
 box-mode.test.ts
 box-save.test.ts
+check-cache-run.test.ts
 check-cache.test.ts
 check-mock-swift-tests.test.ts
 check-only.test.ts
@@ -46,10 +47,14 @@ hangup-guard.test.ts
 highlights.test.ts
 home-patch-edits.test.ts
 instructions.test.ts
+land-alone-hosts.test.ts
 land-alone.test.ts
+land-culprit-fixes.test.ts
 land-culprit.test.ts
 land-gate.test.ts
 land-push.test.ts
+land-queue-carry.test.ts
+land-queue-recovery.test.ts
 land-queue.test.ts
 land-times.test.ts
 launch-staged-app.test.ts
@@ -105,6 +110,7 @@ update.test.ts
 updates.test.ts
 upstream-refs.test.ts
 web-runtime-update.test.ts
+worktrees-borrows.test.ts
 worktrees-cleanup.test.ts
 worktrees-landing.test.ts
 worktrees-new.test.ts

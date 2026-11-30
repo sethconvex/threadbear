@@ -460,14 +460,6 @@
       "count": 1
     }
   },
-  "runner/test/unit/awake-timer.test.ts": {
-    "@typescript-eslint/no-explicit-any": {
-      "count": 1
-    },
-    "mikecann-lint/no-sleep-in-tests": {
-      "count": 3
-    }
-  },
   "runner/test/unit/backend-limits.test.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 28
@@ -582,11 +574,6 @@
   "runner/test/unit/models.test.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 21
-    }
-  },
-  "runner/test/unit/move-approval.test.ts": {
-    "@typescript-eslint/no-explicit-any": {
-      "count": 2
     }
   },
   "runner/test/unit/move-credentials.test.ts": {
@@ -765,6 +752,11 @@
       "count": 1
     }
   },
+  "runner/test/unit/runner-misc.test.ts": {
+    "mikecann-lint/no-sleep-in-tests": {
+      "count": 3
+    }
+  },
   "runner/test/unit/runner-network.test.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 3
@@ -892,9 +884,6 @@
     }
   },
   "runner/test/unit/worktrees-landing.test.ts": {
-    "@typescript-eslint/no-explicit-any": {
-      "count": 1
-    },
     "mikecann-lint/no-sleep-in-tests": {
       "count": 1
     }
