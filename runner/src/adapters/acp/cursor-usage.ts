@@ -23,14 +23,19 @@
 // The included usage is the window, its period from GetPlanInfo (or the
 // cycle's length when that says nothing). Auto and API are shown as windows
 // of their own only when Cursor reports both, and never decide the login's
-// room. `blocked` is left out: Cursor can carry on past its included usage
-// (on-demand spend, Auto). A turn that fails with a 402 or an out-of-usage
-// message marks the login as for any ACP agent (connection.ts, outOfUsage);
-// Cursor's own failure hasn't been seen.
+// room. When included usage runs out (under MIN_ROOM_PERCENT) while on-demand
+// spending or bonus credits still have room, the window holds MIN_ROOM_PERCENT
+// with FUNDED_DETAIL (as grok-billing.ts does) and blocked: false so pools
+// keep using the login instead of waiting until the next cycle reset. Without
+// extra spend, remainingPercent drops to 0 so pools move off it; a turn that
+// fails with a 402 or an out-of-usage message also marks the login through the
+// existing ACP check (connection.ts, outOfUsage).
 import fs from 'node:fs';
 import path from 'node:path';
 import type { UsageWindow, UsageWindowKind } from '../../protocol.ts';
 import type { AdapterOutput } from '../types.ts';
+import { MIN_ROOM_PERCENT } from '../../usage.ts';
+import { FUNDED_DETAIL } from './grok-billing.ts';
 import { isPlainObject } from './normalize.ts';
 
 type Limits = Extract<AdapterOutput, { kind: 'limits' }>;
@@ -89,6 +94,47 @@ function period(plan: Record<string, unknown>, usage: Record<string, unknown>): 
   return { kind: 'other', title: 'Included' };
 }
 
+// Whether Cursor still has spending room past its included plan usage
+// (bonus credits, an individual or pooled on-demand spend limit with room
+// left, or uncapped on-demand spending). Protobuf JSON can serialize inactive
+// limits as 0, so a 0 pooled limit on a 'user' account does not mask remaining
+// individual spend (and vice versa).
+function hasExtraSpend(usage: Record<string, unknown>, pu: Record<string, unknown>): boolean {
+  if (pu.remainingBonus === true) return true;
+  const sl = isPlainObject(usage.spendLimitUsage) ? usage.spendLimitUsage : undefined;
+  if (!sl) return usage.onDemandEnabled === true;
+
+  const indLim = num(sl.individualLimit);
+  const indUsed = num(sl.individualUsed) ?? 0;
+  const indRem = num(sl.individualRemaining);
+  const indHasRoom = indRem !== undefined ? indRem > 0 : indLim !== undefined && indLim > 0 && indUsed < indLim;
+  const indExhausted =
+    (indLim !== undefined && indLim > 0 && !indHasRoom) ||
+    (indRem !== undefined && indRem <= 0 && (indLim === undefined || indLim > 0) && indUsed > 0);
+
+  const poolLim = num(sl.pooledLimit);
+  const poolUsed = num(sl.pooledUsed) ?? 0;
+  const poolRem = num(sl.pooledRemaining);
+  const poolHasRoom = poolRem !== undefined ? poolRem > 0 : poolLim !== undefined && poolLim > 0 && poolUsed < poolLim;
+  const poolExhausted =
+    (poolLim !== undefined && poolLim > 0 && !poolHasRoom) ||
+    (poolRem !== undefined && poolRem <= 0 && (poolLim === undefined || poolLim > 0) && poolUsed > 0);
+
+  if (indExhausted || poolExhausted) return false;
+  const limitType = typeof sl.limitType === 'string' ? sl.limitType.toLowerCase() : '';
+  if (limitType === 'user' || limitType === 'individual') {
+    if (indHasRoom) return true;
+  } else if (limitType === 'team') {
+    if (poolHasRoom) return true;
+  } else if (indHasRoom || poolHasRoom) {
+    return true;
+  }
+
+  const totalSpend = num(sl.totalSpend);
+  if (totalSpend !== undefined && totalSpend > 0) return true;
+  return sl.enabled === true || usage.onDemandEnabled === true;
+}
+
 // The reading from the three answers, or undefined when the usage answer has
 // no share used (an Enterprise team's spend, or a shape this doesn't know).
 export function cursorLimits(usage: unknown, planAnswer?: unknown, me?: unknown): Limits | undefined {
@@ -103,7 +149,13 @@ export function cursorLimits(usage: unknown, planAnswer?: unknown, me?: unknown)
   const shape = period(plan, usage);
   const resetsAt = msIso(plan.includedUsageResetsAt) ?? msIso(usage.billingCycleEnd);
   const at = (w: UsageWindow): UsageWindow => (resetsAt ? { ...w, resetsAt } : w);
-  const windows: UsageWindow[] = [at({ kind: shape.kind, title: shape.title, remainingPercent: clamp(100 - used) })];
+  const main = at({ kind: shape.kind, title: shape.title, remainingPercent: clamp(100 - used) });
+  const funded = main.remainingPercent < MIN_ROOM_PERCENT && hasExtraSpend(usage, pu);
+  if (funded) {
+    main.remainingPercent = MIN_ROOM_PERCENT;
+    main.detail = FUNDED_DETAIL;
+  }
+  const windows: UsageWindow[] = [main];
   const aside: string[] = [];
   const auto = num(pu.autoPercentUsed);
   const api = num(pu.apiPercentUsed);
@@ -116,6 +168,7 @@ export function cursorLimits(usage: unknown, planAnswer?: unknown, me?: unknown)
     }
   }
   const out: Limits = { kind: 'limits', windows };
+  if (funded) out.blocked = false;
   if (aside.length) out.aside = aside;
   if (typeof plan.planName === 'string' && plan.planName.trim()) out.plan = plan.planName.trim();
   if (isPlainObject(me) && typeof me.email === 'string' && me.email.includes('@')) out.email = me.email.trim();

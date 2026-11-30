@@ -8,6 +8,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { CURSOR_API, cursorApiKey, cursorLimits, readCursorUsage } from '../../src/adapters/acp/cursor-usage.ts';
+import { FUNDED_DETAIL } from '../../src/adapters/acp/grok-billing.ts';
+import { loginOk, nextLogin, pickInPool } from '../../src/pools.ts';
+import type { Account, Pool } from '../../src/protocol.ts';
 
 // A Super plan's answers on 29 Nov 2026 (ids and email replaced).
 const USAGE = {
@@ -55,10 +58,58 @@ test('no share used falls back to included spend over the limit, as the CLI does
   assert.equal(cursorLimits(null), undefined);
 });
 
-test('over 100% used reads as 0% left, and blocked is never set', () => {
+test('over 100% used with no on-demand spend reads as 0% left, and blocked is not set', () => {
   const l = cursorLimits({ ...USAGE, planUsage: { totalPercentUsed: 130 } }, PLAN);
   assert.equal(l?.windows[0]?.remainingPercent, 0);
   assert.equal(l?.blocked, undefined);
+});
+
+test('weekly included usage at 100% with on-demand spending room stays usable in pools', () => {
+  const funded = cursorLimits(
+    {
+      ...USAGE,
+      planUsage: { totalPercentUsed: 100 },
+      spendLimitUsage: { limitType: 'user', individualLimit: 5000, individualUsed: 1200, individualRemaining: 3800, pooledLimit: 0, pooledUsed: 0, pooledRemaining: 0 },
+    },
+    PLAN,
+  );
+  assert.equal(funded?.windows[0]?.remainingPercent, 1);
+  assert.equal(funded?.windows[0]?.detail, FUNDED_DETAIL);
+  assert.equal(funded?.blocked, false);
+
+  const account: Account = {
+    id: 'cursor-main',
+    provider: 'cursor',
+    title: 'Cursor',
+    configDir: '/x',
+    usage: { windows: funded!.windows, blocked: funded!.blocked, readAt: '2026-11-29T00:00:00Z', source: 'live' },
+  };
+  const pool: Pool = { id: 'p', title: 'Main', accountIds: ['cursor-main'] };
+  assert.equal(loginOk(account), true);
+  assert.equal(pickInPool(pool, [account], { provider: 'cursor', now: Date.parse('2026-11-29T00:00:00Z') }), 'cursor-main');
+  const next = nextLogin(pool, [account], { provider: 'cursor', accountId: 'other', modelFallback: false } as never, Date.parse('2026-11-29T00:00:00Z'));
+  assert.deepEqual(next, { accountId: 'cursor-main', provider: 'cursor' });
+
+  // Team pooled room and remaining bonus credits also keep the account usable.
+  const pooled = cursorLimits(
+    { ...USAGE, planUsage: { totalPercentUsed: 100 }, spendLimitUsage: { limitType: 'team', pooledLimit: 20000, pooledUsed: 5000, pooledRemaining: 15000 } },
+    PLAN,
+  );
+  assert.equal(pooled?.windows[0]?.remainingPercent, 1);
+  assert.equal(pooled?.windows[0]?.detail, FUNDED_DETAIL);
+
+  const bonus = cursorLimits({ ...USAGE, planUsage: { totalPercentUsed: 100, remainingBonus: true } }, PLAN);
+  assert.equal(bonus?.windows[0]?.remainingPercent, 1);
+  assert.equal(bonus?.windows[0]?.detail, FUNDED_DETAIL);
+
+  // An exhausted on-demand cap drops to 0% and is excluded from pools.
+  const exhausted = cursorLimits(
+    { ...USAGE, planUsage: { totalPercentUsed: 100 }, spendLimitUsage: { limitType: 'user', individualLimit: 5000, individualUsed: 5000, individualRemaining: 0, totalSpend: 5000 } },
+    PLAN,
+  );
+  assert.equal(exhausted?.windows[0]?.remainingPercent, 0);
+  assert.equal(exhausted?.windows[0]?.detail, undefined);
+  assert.equal(loginOk({ ...account, usage: { windows: exhausted!.windows, readAt: '2026-11-29T00:00:00Z', source: 'live' } }), false);
 });
 
 function tmpHome(key?: string): string {

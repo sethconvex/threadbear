@@ -5,11 +5,12 @@ import path from 'node:path';
 import test from 'node:test';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
-import { UNKNOWN_WAIT_MS, loginOk } from '../../src/pools.ts';
+import { UNKNOWN_WAIT_MS, WAIT_SLACK_MS, loginOk } from '../../src/pools.ts';
 import { poolsPart } from '../../src/runner/pools.ts';
 import type { Runner } from '../../src/runner.ts';
-import type { Account } from '../../src/protocol.ts';
+import type { Account, Pool } from '../../src/protocol.ts';
 import { UsageStore, accountRoom, type UsageReading } from '../../src/usage.ts';
+import { FakeAccounts, makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 
 function fakeRunner(accounts: unknown[], now: number) {
   let reading: UsageReading | undefined;
@@ -116,4 +117,86 @@ test('a Claude 5-hour small-job limit does not shorten an existing longer block'
   poolsPart.noteRanDry.call(f.runner as unknown as Runner, 'claude-main', "claude: You've hit your 5-hour limit");
   assert.equal(f.runner.ranDry.get('claude-main'), weeklyReset);
   assert.equal(f.reading(), undefined, 'already-blocked usage is not overwritten with a shorter block');
+});
+
+test('a full Claude turn hitting the 5-hour limit without a rate_limit_event blocks until the 5-hour reset, not the tighter weekly reset', async () => {
+  const home = tmpDir();
+  const now = Date.parse('2026-11-30T02:00:00.000Z');
+  const shortReset = '2026-11-30T06:00:00.000Z';
+  const weeklyReset = '2026-12-04T03:00:00.000Z';
+  const clock = new FakeClock(now);
+  const store = new UsageStore({ limitsFile: path.join(home, 'limits.json'), dataDir: home, clock, log: nullLogger });
+  const base: Account = { id: 'claude-main', provider: 'claude', title: 'main@example.com', configDir: path.join(home, 'claude-main') };
+  store.record('claude-main', {
+    windows: [
+      { kind: 'five_hour', title: '5-hour', remainingPercent: 87, resetsAt: shortReset },
+      { kind: 'weekly', title: 'Weekly', remainingPercent: 57, resetsAt: weeklyReset },
+    ],
+    blocked: false,
+  });
+  const fake = new FakeAccounts([base]);
+  const liveAccounts = {
+    list: () => fake.list().map((a) => ({ ...a, usage: store.usageFor(a) })),
+    get: (id: string) => {
+      const a = fake.get(id);
+      return a ? { ...a, usage: store.usageFor(a) } : undefined;
+    },
+    learn: () => false,
+    onChange: () => () => {},
+  };
+  const pool: Pool = { id: 'claude', title: 'Main', accountIds: ['claude-main'] };
+  const h = makeHarness(home, { pools: [pool] }, { accounts: liveAccounts, usage: store, clock });
+  try {
+    const { thread } = h.runner.create({ text: 'Check this', poolId: 'claude' });
+    const s = h.adapter.last;
+    s.init();
+    s.result('failed', undefined, "You've hit your 5-hour limit", { errorKind: 'usageLimit' });
+    await tick();
+
+    assert.equal(h.runner.ranDry.get('claude-main'), Date.parse(shortReset));
+    const after = h.runner.get(thread.id);
+    assert.equal(after.waitingForRoom?.until, new Date(Date.parse(shortReset) + WAIT_SLACK_MS).toISOString());
+    const stored = store.usageFor(base);
+    assert.equal(stored?.blocked, true);
+    assert.equal(stored?.windows.find((w) => w.kind === 'five_hour')?.remainingPercent, 0);
+  } finally {
+    await h.runner.shutdown();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a pinned Claude thread hitting the 5-hour limit waits for the 5-hour reset rather than the tighter weekly reset', async () => {
+  const home = tmpDir();
+  const now = Date.parse('2026-11-30T02:00:00.000Z');
+  const shortReset = '2026-11-30T06:00:00.000Z';
+  const weeklyReset = '2026-12-04T03:00:00.000Z';
+  const clock = new FakeClock(now);
+  const base: Account = {
+    id: 'claude-main',
+    provider: 'claude',
+    title: 'main@example.com',
+    configDir: path.join(home, 'claude-main'),
+    usage: {
+      windows: [
+        { kind: 'five_hour', title: '5-hour', remainingPercent: 87, resetsAt: shortReset },
+        { kind: 'weekly', title: 'Weekly', remainingPercent: 57, resetsAt: weeklyReset },
+      ],
+      readAt: new Date(now).toISOString(),
+      source: 'live',
+    },
+  };
+  const h = makeHarness(home, {}, { accounts: new FakeAccounts([base]), clock });
+  try {
+    const { thread } = h.runner.create({ text: 'Pinned work', accountId: 'claude-main' });
+    const s = h.adapter.last;
+    s.init();
+    s.result('failed', undefined, "You've hit your 5-hour limit", { errorKind: 'usageLimit' });
+    await tick();
+
+    assert.equal(h.runner.ranDry.get('claude-main'), undefined, 'pinned thread does not mark ranDry');
+    assert.equal(h.runner.get(thread.id).waitingForRoom?.until, new Date(Date.parse(shortReset) + WAIT_SLACK_MS).toISOString());
+  } finally {
+    await h.runner.shutdown();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

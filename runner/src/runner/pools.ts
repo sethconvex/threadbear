@@ -17,6 +17,17 @@ import { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_SIGNED_OUT } from './carry-on.t
 import { exhaustedModelWindow, isExhaustedModelWindow, modelAccounts, modelRow, modelTitle, ModelListsPending, nativeModelProvider, pickerModelRow } from './models.ts';
 import { providerName } from '../providers.ts';
 
+// A Claude 5-hour rejection ("You've hit your 5-hour limit") should wait on
+// the 5-hour window's reset instead of letting blockedUntil pick a tighter
+// weekly window (which would block the login for days).
+function claudeFiveHourLimit(account: Account, now: number, message: string): { until: number; resetsAt?: string } | undefined {
+  if (account.provider !== 'claude' || !/\b5[- ]hour limit\b/i.test(message)) return undefined;
+  const fiveHour = account.usage?.windows.find((w) => w.kind === 'five_hour');
+  const end = Date.parse(fiveHour?.resetsAt ?? '');
+  if (Number.isFinite(end) && end > now) return { until: end, resetsAt: fiveHour!.resetsAt };
+  return { until: now + UNKNOWN_WAIT_MS };
+}
+
 export const poolsPart = {
   // The pools in force: runner.json's, else the built-in ones from the
   // logins found.
@@ -50,42 +61,12 @@ export const poolsPart = {
   },
 
   // A small-model call found this login out of room: the same as a turn
-  // that did. When Claude explicitly names its 5-hour limit, block until that
-  // window's reset instead of letting blockedUntil pick a tighter weekly
-  // window (which would block the login for days).
+  // that did.
   noteRanDry(this: Runner, accountId: string, message = ''): void {
     const account = this.safeAccounts().find((a) => a.id === accountId);
     if (!account) return;
-    if (account.provider === 'claude' && /\b5[- ]hour limit\b/i.test(message)) {
-      const now = this.clock.now();
-      const fiveHour = account.usage?.windows.find((w) => w.kind === 'five_hour');
-      const end = Date.parse(fiveHour?.resetsAt ?? '');
-      const hasReset = Number.isFinite(end) && end > now;
-      const until = hasReset ? end : now + UNKNOWN_WAIT_MS;
-      const prev = this.ranDry.get(accountId) ?? 0;
-      const stillDry = prev > now && this.dryRoom.has(accountId);
-      this.ranDry.set(accountId, Math.max(prev, until));
-      this.readBack.delete(accountId);
-      if (!stillDry) this.dryRoom.set(accountId, account.usage?.blocked ? 0 : (accountRoom(account) ?? Infinity));
-      if (!account.usage?.blocked) {
-        try {
-          // Only write a 0% five-hour window when we have its real future
-          // reset time; a synthetic 0% window without resetsAt never expires
-          // in UsageStore and would pin accountRoom() to 0 indefinitely.
-          this.usage?.record(
-            accountId,
-            hasReset
-              ? { blocked: true, windows: [{ kind: 'five_hour', title: '5-hour', remainingPercent: 0, resetsAt: fiveHour!.resetsAt }] }
-              : { blocked: true, windows: [], blockedUntil: until },
-          );
-        } catch (e) {
-          this.log.warn('could not record a usage limit', { accountId, error: String(e) });
-        }
-      }
-      this.armRoomTimer();
-      return;
-    }
-    this.markRanDry(account);
+    this.markRanDry(account, message);
+    this.armRoomTimer();
   },
 
   // pools.save: replaces the whole list (an empty one goes back to the
@@ -310,7 +291,7 @@ export const poolsPart = {
   // itself; a pool with nothing left waits. A pinned thread never moves:
   // it waits for its own login to reset and carries on then. Either wait
   // is skipped when Mike turned carrying on off (carryOnAtReset).
-  onUsageLimit(this: Runner, st: ThreadState, turnId: string): void {
+  onUsageLimit(this: Runner, st: ThreadState, turnId: string, limitMessage = ''): void {
     const { rec } = st;
     // So turning carrying on back on later knows this turn stopped at a limit.
     // The login the turn ran on. If Mike moved the thread off it mid-turn,
@@ -319,7 +300,7 @@ export const poolsPart = {
     const ranOn = st.rt.sessionAccountId ?? rec.accountId;
     if (ranOn !== rec.accountId) {
       const old = this.usableAccounts().find((a) => a.id === ranOn);
-      if (old) this.markRanDry(old);
+      if (old) this.markRanDry(old, limitMessage);
       return;
     }
     rec.limitHitTurn = turnId;
@@ -327,18 +308,19 @@ export const poolsPart = {
     const pool = this.poolById(rec.poolId);
     if (!pool) {
       if (this.bucket(rec) !== 'inbox' || rec.queue.length || rec.carryOnAtReset === false) return;
-      this.waitForOwnLogin(st, 'hit its usage limit.');
+      this.waitForOwnLogin(st, 'hit its usage limit.', limitMessage);
       return;
     }
     const now = this.clock.now();
     const was = this.usableAccounts().find((a) => a.id === rec.accountId);
     const model = rec.model ?? st.rt.sessionModel ?? was?.defaultModel;
     const modelLimit = rec.modelFallback && model && was && loginOk(was) ? exhaustedModelWindow(was, model, now) : undefined;
-    if (was && !modelLimit) this.markRanDry(was);
+    if (was && !modelLimit) this.markRanDry(was, limitMessage);
     if (this.bucket(rec) !== 'inbox') return;
     // A message sent meanwhile goes next; the before-a-turn check moves it.
     if (rec.queue.length) return;
     const accounts = this.poolTurnAccounts(rec, pool);
+    const after = accounts.find((a) => a.id === rec.accountId) ?? was;
     const title = was?.title ?? rec.accountId;
     const waits = rec.carryOnAtReset !== false;
     // A carry-on that runs dry too moves on again while another login has
@@ -354,7 +336,7 @@ export const poolsPart = {
       }
       return;
     }
-    this.moveLogin(st, accounts.find((a) => a.id === next.accountId)!, `${title} ${modelLimit ? `hit its ${modelLimit.title} limit` : was ? limitWhy(was, now, true) : 'hit its usage limit'}`);
+    this.moveLogin(st, accounts.find((a) => a.id === next.accountId)!, `${title} ${modelLimit ? `hit its ${modelLimit.title} limit` : after ? limitWhy(after, now, true) : 'hit its usage limit'}`);
     this.carryOn(st, CARRY_ON_MOVED);
   },
 
@@ -389,16 +371,19 @@ export const poolsPart = {
     this.carryOn(st, CARRY_ON_SIGNED_OUT);
   },
 
-  // A login a turn found at its limit counts as blocked until its window
-  // resets (30 minutes when none says), here and in the UsageStore, which
-  // tells clients. The reading may already say so.
-  markRanDry(this: Runner, account: Account): void {
+  // A login a turn or small job found at its limit counts as blocked until its
+  // window resets (30 minutes when none says), here and in the UsageStore,
+  // which tells clients. The reading may already say so.
+  markRanDry(this: Runner, account: Account, message = ''): void {
     const now = this.clock.now();
-    const until = blockedUntil(account, now);
+    const shortLimit = claudeFiveHourLimit(account, now, message);
+    const until = shortLimit ? shortLimit.until : blockedUntil(account, now);
+    const prev = this.ranDry.get(account.id) ?? 0;
     // Still dry from an earlier turn: its block (which this turn's reading
     // may show as the account's own) isn't a new reading of its room.
-    const stillDry = (this.ranDry.get(account.id) ?? 0) > now && this.dryRoom.has(account.id);
-    this.ranDry.set(account.id, until);
+    const stillDry = prev > now && this.dryRoom.has(account.id);
+    // Never shorten an existing longer block (e.g. a weekly limit already in effect).
+    this.ranDry.set(account.id, shortLimit ? Math.max(prev, until) : until);
     this.readBack.delete(account.id);
     // The room it read as when it ran dry, so only a reading with more than
     // that counts as back (recordReading): a provider can refuse (a 402)
@@ -410,7 +395,15 @@ export const poolsPart = {
     if (!stillDry) this.dryRoom.set(account.id, account.usage?.blocked ? 0 : (accountRoom(account) ?? Infinity));
     if (account.usage?.blocked) return;
     try {
-      this.usage?.record(account.id, { windows: [], blocked: true, blockedUntil: until });
+      // Only write a 0% five-hour window when we have its real future reset
+      // time; a synthetic 0% window without resetsAt never expires in
+      // UsageStore and would pin accountRoom() to 0 indefinitely.
+      this.usage?.record(
+        account.id,
+        shortLimit?.resetsAt
+          ? { blocked: true, windows: [{ kind: 'five_hour', title: '5-hour', remainingPercent: 0, resetsAt: shortLimit.resetsAt }] }
+          : { windows: [], blocked: true, blockedUntil: until },
+      );
     } catch (e) {
       this.log.warn('could not record a usage limit', { accountId: account.id, error: String(e) });
     }
@@ -465,7 +458,7 @@ export const poolsPart = {
   // at its limit resets plus a minute, or UNKNOWN_WAIT_MS when no reading
   // says when. Not marked ran-dry: a pinned thread's limit is its own
   // business, and the pool code goes by the login's reading.
-  waitForOwnLogin(this: Runner, st: ThreadState, why: string): void {
+  waitForOwnLogin(this: Runner, st: ThreadState, why: string, limitMessage = ''): void {
     const { rec } = st;
     const now = this.clock.now();
     const account = this.usableAccounts().find((a) => a.id === rec.accountId);
@@ -473,8 +466,11 @@ export const poolsPart = {
     // its limit box lets Mike move it.
     if (account?.planEnded) return;
     // backAt when the reading says it's out; else (the turn found out
-    // first) the tightest window's reset, or UNKNOWN_WAIT_MS.
-    const at = account ? (backAt(account, now) ?? blockedUntil(account, now)) : now + UNKNOWN_WAIT_MS;
+    // first) the named 5-hour reset or the tightest window's reset, or UNKNOWN_WAIT_MS.
+    const shortLimit = account ? claudeFiveHourLimit(account, now, limitMessage) : undefined;
+    const at = account
+      ? (backAt(account, now) ?? (shortLimit ? shortLimit.until : blockedUntil(account, now)))
+      : now + UNKNOWN_WAIT_MS;
     this.startWait(st, { waitUntil: new Date(at + WAIT_SLACK_MS).toISOString(), accountId: rec.accountId }, `${account?.title ?? rec.accountId} ${why}`);
   },
 

@@ -3922,7 +3922,7 @@ export class Runner {
     this.dropPendingFinish(st);
     const holdQueue = Boolean(rec.queue.length && (archive || snooze || waitFor || forRuns || forApp));
     const loginBefore = rec.accountId;
-    this.endTurn(st, ev.seq, outcome === 'failed' ? 'error' : 'idle', outcome, limitHit, netLost, holdQueue, signedOut);
+    this.endTurn(st, ev.seq, outcome === 'failed' ? 'error' : 'idle', outcome, limitHit, netLost, holdQueue, signedOut, limitHit ? r.error : undefined);
     if (rec.coordinatorHelperFor) {
       if (rt.turn) this.coordinators?.noteHelperTurn(rec.id, rt.turn.turnId);
       else {
@@ -4188,7 +4188,7 @@ export class Runner {
     this.markDirty(st);
   }
 
-  endTurn(st: ThreadState, completedSeq: number, status: ThreadStatus, outcome?: TurnOutcome, limitHit?: string, netLost?: string, holdQueue = false, signedOut?: string): void {
+  endTurn(st: ThreadState, completedSeq: number, status: ThreadStatus, outcome?: TurnOutcome, limitHit?: string, netLost?: string, holdQueue = false, signedOut?: string, limitMessage?: string): void {
     const { rec, rt } = st;
     const finished = rt.turn;
     rt.turn?.interruptTimer?.cancel();
@@ -4224,7 +4224,7 @@ export class Runner {
     for (const w of waiters) w();
     // completeTurn applies the requested wait before older queued inputs
     // can start another turn. The inputs remain durable for a later wake.
-    if (!holdQueue) this.afterTurn(st, limitHit, netLost, signedOut);
+    if (!holdQueue) this.afterTurn(st, limitHit, netLost, signedOut, limitMessage);
   }
 
   // A turn that ended without a result from the CLI (spawn failure, crash).
@@ -4290,7 +4290,7 @@ export class Runner {
       if (limit) body.errorKind = 'usageLimit';
     }
     const ev = this.emit(st, body, turn.turnId);
-    this.endTurn(st, ev.seq, interrupted ? 'idle' : 'error', interrupted ? 'interrupted' : 'failed', limit ? turn.turnId : undefined);
+    this.endTurn(st, ev.seq, interrupted ? 'idle' : 'error', interrupted ? 'interrupted' : 'failed', limit ? turn.turnId : undefined, undefined, false, undefined, limit ? message : undefined);
     // A coordinator's helper whose CLI died, wouldn't start or was stopped:
     // its coordinator hears, as it does when a helper's turn ends
     // (completeTurn). Before, the run stayed "running" for good: the
@@ -4309,11 +4309,11 @@ export class Runner {
     if (!interrupted) this.releaseFailedReview(st, message, turn.lastText);
   }
 
-  afterTurn(st: ThreadState, limitHit?: string, netLost?: string, signedOut?: string): void {
+  afterTurn(st: ThreadState, limitHit?: string, netLost?: string, signedOut?: string, limitMessage?: string): void {
     if (this.stopping) return;
     if (limitHit) {
       try {
-        this.onUsageLimit(st, limitHit);
+        this.onUsageLimit(st, limitHit, limitMessage);
       } catch (e) {
         this.log.error('could not move a thread off a login at its limit', { threadId: st.rec.id, error: String(e) });
       }
