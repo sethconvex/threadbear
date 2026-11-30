@@ -15,7 +15,11 @@ import { openThreadFolders, runnerHomes } from '../lived-in.ts';
 import { claimsOf, readSlots, writeSlot, type SlotEvent, type SlotMove } from '../slot.ts';
 import type { Logger } from '../log.ts';
 import { automaticTrust, findWorktreePatch, isInside, readWorktreePatch, runCommand, type PatchSet, type WorktreePatch, worktreePatchFiles } from '../patches.ts';
+import { repoTop } from '../module-scan.ts';
+import { sanitizeExecutionEnv } from '../script-trust.ts';
+import { plainShell } from '../system-tools.ts';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { ThreadState } from '../runner.ts';
 
@@ -127,10 +131,12 @@ export const worktreesPart = {
         return;
       }
     }
+    const rawEnv = { ...process.env, ...threadEnv(rec.id, this.cfg.home) };
+    const env = setup.run ? sanitizeExecutionEnv(rawEnv, { home: os.homedir(), top: repoTop(realpath(made.worktree.path)) }) : rawEnv;
     const outcome = await runCommand(setup.run ?? setup.command, {
       cwd: made.worktree.path,
-      env: { ...process.env, ...threadEnv(rec.id, this.cfg.home) },
-      shell: this.actionShell,
+      env,
+      shell: setup.run ? (this.actionShell ?? plainShell()) : this.actionShell,
       timeoutMs: this.actionTimeoutMs,
       background: this.backgroundJobs,
     });
@@ -266,10 +272,12 @@ export const worktreesPart = {
       this.log.warn("didn't run a worktree's teardown: its folder changed", { threadId: rec.id, path: w.path });
       return;
     }
+    const rawEnv = { ...process.env, ...threadEnv(rec.id, this.cfg.home) };
+    const env = found.run ? sanitizeExecutionEnv(rawEnv, { home: os.homedir(), top: repoTop(realpath(cwd)) }) : rawEnv;
     const outcome = await runCommand(found.run ?? found.command, {
       cwd,
-      env: { ...process.env, ...threadEnv(rec.id, this.cfg.home) },
-      shell: this.actionShell,
+      env,
+      shell: found.run ? (this.actionShell ?? plainShell()) : this.actionShell,
       timeoutMs: this.actionTimeoutMs,
       background: this.backgroundJobs,
       // The cleanup, and everything waiting on it, waits for this: nothing
