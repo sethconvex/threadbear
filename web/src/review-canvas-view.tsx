@@ -383,6 +383,8 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
       } else {
         at = Math.max(0, stops.findIndex((s) => s.lit.kind === 'start'));
       }
+      stopRef.current = at;
+      roamingRef.current = false;
       setStop(at);
       setRoaming(false);
     }
@@ -524,6 +526,12 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
       const list = stopsRef.current;
       const s = list[i];
       if (!s) return;
+      // The refs now, not after the re-render: moves queued before the stops
+      // existed run back to back (pendingNav) and each reads stopRef. On a
+      // slow Mac a fly-to and three Nexts all started from 0 and landed on
+      // the same stop (desktop.yml, 30 Nov 2026).
+      stopRef.current = i;
+      roamingRef.current = false;
       setStop(i);
       setRoaming(false);
       fly(cameraFor(s));

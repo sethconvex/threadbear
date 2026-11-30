@@ -21,6 +21,38 @@ private struct PocketBadge: View {
     }
 }
 
+/// The Pocket toolbar button's icon and count badge.
+/// A frame with room for the badge: the toolbar clips a button's label to its
+/// bounds, so an offset badge lost its top. Flattened with drawingGroup() so
+/// iOS 26+'s glass toolbar doesn't composite the symbol over or through the
+/// badge, with a small cutout so the badge sits cleanly above the icon.
+private struct PocketToolbarIcon: View {
+    var count: Int
+    var hasNew: Bool
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Image(systemName: "wallet.pass")
+                .frame(width: 44, height: 36)
+                .overlay(alignment: .topTrailing) {
+                    if count > 0 {
+                        PocketBadge(count: count, hasNew: hasNew)
+                            .hidden()
+                            .background {
+                                Capsule()
+                                    .inset(by: -1.5)
+                                    .fill(.black)
+                            }
+                            .blendMode(.destinationOut)
+                    }
+                }
+                .compositingGroup()
+            PocketBadge(count: count, hasNew: hasNew)
+        }
+        .drawingGroup()
+    }
+}
+
 struct InboxView: View {
     @Environment(AppModel.self) private var model
     @Environment(QuickAskModel.self) private var quick
@@ -138,14 +170,7 @@ struct InboxView: View {
                     if model.showsPocket {
                         ToolbarItem(placement: .topBarTrailing) {
                             Button { pocketOpen = true } label: {
-                                // A frame with room for the badge: the toolbar clips a
-                                // button's label to its bounds, so an offset badge lost its top.
-                                Image(systemName: "wallet.pass")
-                                    .frame(width: 44, height: 36)
-                                    .overlay(alignment: .topTrailing) {
-                                        PocketBadge(count: model.pocket.count, hasNew: model.pocketHasNew)
-                                    }
-                                    .compositingGroup()
+                                PocketToolbarIcon(count: model.pocket.count, hasNew: model.pocketHasNew)
                             }
                             .accessibilityLabel("Pocket")
                             .accessibilityValue(pocketValue)
