@@ -332,6 +332,13 @@ export function MessageText({
             }
             return <>{children}</>;
           },
+          table: ({ children, ...p }) => (
+            <div className="md-table-slot">
+              <div className="md-table-scroll">
+                <table {...p}>{children}</table>
+              </div>
+            </div>
+          ),
           // Only the thread's own stored pictures are drawn; any other web
           // address is a link, never fetched by the page (picture-src.ts).
           img: ({ src, alt }) => {
