@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeHarness, tick } from '../helpers/fakes.ts';
 import { buildThreadbearTools, type RemoteControl, type ThreadControl, type ScheduleControl } from '../../src/threadbear-mcp.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import type { PermissionMode } from '../../src/protocol.ts';
 
 function setup(mode: PermissionMode = 'ask') {

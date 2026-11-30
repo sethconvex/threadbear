@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { findWorktreePatch, loadPatchSet } from '../../src/patches.ts';
 import { actionCommandProblem, namedPaths, patchHash, PatchTrust, scanModule } from '../../src/patch-trust.ts';
 import { reachOf } from '../../src/script-trust.ts';

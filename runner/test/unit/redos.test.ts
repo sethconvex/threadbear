@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { parseEnvValue, readEnvValue } from '../../src/patches.ts';
 import { FolderCache } from '../../src/folder-cache.ts';
 import { KnownValues, looksRandom, parseEnvFile, valuesOfVariable } from '../../src/secret-values.ts';

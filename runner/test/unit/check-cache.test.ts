@@ -639,3 +639,139 @@ test('the script runs from a folder with a space in its name', () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('runtime stat/release joins, deploy-git, and scoped git reads stay narrow while soundness edge cases still invalidate', () => {
+  const root = tmp('narrow');
+  try {
+    const put = writer(root);
+    put('runner/src/main.ts', "import { x } from './deep.ts';\nexport const m = x;\n");
+    put('runner/src/deep.ts', 'export const x = 1;\n');
+    put('runner/src/dyn.ts', 'export const d = 1;\n');
+    put('runner/src/release.ts', "export const has = (home: string, id: string) => fs.existsSync(path.join(home, 'runner', 'releases', id, 'src', 'main.ts'));\n");
+    put('runner/src/restart.ts', "export const bin = (current: string) => fs.statSync(path.join(current, 'bin', 'tb')).isFile();\n");
+    put('runner/bin/tb', '#!/usr/bin/env node\nimport "../src/main.ts";\n', 0o755);
+    put('runner/src/patches.ts', "export const isConvex = (dir: string) => dirs.isDir(path.join(dir, 'convex'));\nexport const wave = (out: string) => path.join(out, 'wave.png');\n");
+    // Soundness checks from Codex's review (30 Nov 2026):
+    // 1. Dynamic import().valueOf() is a real runtime import.
+    put('runner/src/dyn-val.ts', "export const load = async () => await import('./dyn.ts').valueOf();\n");
+    // 2. Later literal run after a dynamic subdir in join() still counts.
+    put('runner/src/sub-load.ts', "export const load = (sub: string) => import(path.join(import.meta.dirname, '..', sub, 'src', 'dyn.ts'));\n");
+    // 3. Non-stat bare-folder join in app code (readdirSync(join(root, 'shared'))) still hashes shared/,
+    // and dirname aliases (`const here = import.meta.dirname; join(here, 'templates')`) still hash adjacent folders.
+    put('runner/src/read-shared.ts', "export const list = (r: string) => fs.readdirSync(path.join(r, 'shared'));\n");
+    put('runner/src/widget.ts', "const here = import.meta.dirname;\nexport const load = () => fs.readdirSync(path.join(here, 'templates'));\n");
+    put('runner/src/templates/a.txt', 'v1\n');
+    // 4. Bare adjacent executable name in a test still follows its imports.
+    put('runner/test/unit/go.mjs', "import '../../src/dyn.ts';\n");
+    put('convex/schema.ts', 'export const s = 1;\n');
+    put('shared/a.json', '{}\n');
+    put('desktop/gpui/wave.png', 'png\n');
+    put('ios/App.swift', 'let x = 1\n');
+    put('site/other.txt', 'other\n');
+    put('.claude/settings.json', '{}\n');
+    put('runner/test/unit/rel.test.ts', "import '../../src/release.ts';\nimport '../../src/restart.ts';\nimport '../../src/patches.ts';\n");
+    put('runner/test/unit/dyn-val.test.ts', "import '../../src/dyn-val.ts';\n");
+    put('runner/test/unit/sub-load.test.ts', "import '../../src/sub-load.ts';\n");
+    put('runner/test/unit/read-shared.test.ts', "import '../../src/read-shared.ts';\n");
+    put('runner/test/unit/widget.test.ts', "import '../../src/widget.ts';\n");
+    put('runner/test/unit/bare-exec.test.ts', "spawnSync(process.execPath, ['go.mjs'], { cwd: import.meta.dirname });\n");
+    // Fixture string containing cwd: REPO and rmSync(root) on a temp var don't
+    // make the test read the whole checkout.
+    put('runner/test/unit/str.test.ts', [
+      "const root = path.resolve(import.meta.dirname, '../../..');",
+      'const fixture = "spawnSync(\'git\', [\'grep\'], { cwd: REPO }); pc.check(ROOT);";',
+      'fs.rmSync(root, { recursive: true, force: true });',
+      "fs.mkdirSync(path.join(root, 'convex'), { recursive: true });",
+    ].join('\n') + '\n');
+    // Scoped git read on ios/ depends on ios/ (including new files there), not site/.
+    // Scoped git read on an ancestor dir (`-- runner`) still hashes runner/ descendants.
+    put('runner/test/unit/scoped.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nspawnSync('git', ['grep', '-l', '-e', pat, '--', 'ios', ':!ios/skip'], { cwd: REPO });\n");
+    put('runner/test/unit/scoped-runner.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nspawnSync('git', ['grep', 'needle', '--', 'runner'], { cwd: REPO });\n");
+    // Unscoped / tricky git reads still read everything:
+    // -- ., only exclusions, variable pathspec, grep with no pattern or unknown flag (-A 1) or spread or bare dynamic pattern,
+    // ls-tree on a subdir tree-ish (HEAD:runner), ls-files with --exclude-from=,
+    // cwd: REPO + '/runner', and regex literal after if (...) / if (...) {} / else if (...) / else/**/if (...).
+    put('runner/test/unit/dot.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nspawnSync('git', ['grep', 'x', '--', '.'], { cwd: REPO });\n");
+    put('runner/test/unit/excl.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nspawnSync('git', ['grep', 'x', '--', ':!ios'], { cwd: REPO });\n");
+    put('runner/test/unit/spread.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nspawnSync('git', ['-C', REPO, 'ls-tree', 'HEAD', '--', ...paths]);\n");
+    put('runner/test/unit/grep-nopat.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nspawnSync('git', ['grep', '--', 'ios'], { cwd: REPO });\n");
+    put('runner/test/unit/grep-ctx.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nspawnSync('git', ['grep', '-A', '1', '--', 'ios'], { cwd: REPO });\n");
+    put('runner/test/unit/grep-spread.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nconst flags = ['-A', '1'];\nspawnSync('git', ['grep', ...flags, '--', 'ios'], { cwd: REPO });\n");
+    put('runner/test/unit/grep-dynpat.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nconst pattern = '-i';\nspawnSync('git', ['grep', pattern, '--', 'ios'], { cwd: REPO });\n");
+    put('runner/test/unit/lstree-sub.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nspawnSync('git', ['-C', REPO, 'ls-tree', '-r', 'HEAD:runner', '--', 'scripts']);\n");
+    put('runner/test/unit/lsfiles-excl.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nspawnSync('git', ['ls-files', '--others', '--exclude-from=rules', '--', 'ios'], { cwd: REPO });\n");
+    put('runner/test/unit/cwd-expr.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nspawnSync('git', ['ls-files', '--', 'ios'], { cwd: REPO + '/runner' });\n");
+    put('runner/test/unit/regex-ctrl.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nif (true) /\"/.test('x'); spawnSync('git', ['grep', 'ios'], { cwd: REPO });\n");
+    put('runner/test/unit/regex-block.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nif (true) {} /\"/.test('x'); spawnSync('git', ['grep', 'ios'], { cwd: REPO }); const s = \"\";\n");
+    put('runner/test/unit/regex-elseif.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nif (false) {} else if (true) /\"/.test('x'); spawnSync('git', ['grep', 'needle'], { cwd: REPO }); const s = \"\";\n");
+    put('runner/test/unit/regex-comment.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nif (false) {} else/**/if (true) /\"/.test('x'); spawnSync('git', ['grep', 'needle'], { cwd: REPO }); const s = \"\";\n");
+    // runner/scripts/deploy-git.mjs (code side) naming ['launch.mjs'] does not
+    // pull launch.mjs -> main.ts; `$base/src` in a top-level script doesn't pull runner/src/.
+    put('runner/launch.mjs', "spawn(process.execPath, [path.join(root, 'src', 'main.ts')]);\n");
+    put('runner/scripts/deploy-git.mjs', "export const names = ['launch.mjs'];\n");
+    put('scripts/remote.sh', 'cp -R "$ROOT/scripts" "$base/src"\n');
+    put('runner/test/unit/helper-user.test.ts', "import '../../scripts/deploy-git.mjs';\nconst r = path.join(ROOT, 'scripts', 'remote.sh');\n");
+    put('runner/test/helpers/clean-env.ts', '');
+    put('check.sh', '');
+    const files = [
+      'test/unit/rel.test.ts', 'test/unit/dyn-val.test.ts', 'test/unit/sub-load.test.ts', 'test/unit/read-shared.test.ts',
+      'test/unit/widget.test.ts', 'test/unit/bare-exec.test.ts', 'test/unit/str.test.ts', 'test/unit/scoped.test.ts',
+      'test/unit/scoped-runner.test.ts', 'test/unit/dot.test.ts', 'test/unit/excl.test.ts', 'test/unit/spread.test.ts',
+      'test/unit/grep-nopat.test.ts', 'test/unit/grep-ctx.test.ts', 'test/unit/grep-spread.test.ts', 'test/unit/grep-dynpat.test.ts',
+      'test/unit/lstree-sub.test.ts', 'test/unit/lsfiles-excl.test.ts', 'test/unit/cwd-expr.test.ts', 'test/unit/regex-ctrl.test.ts',
+      'test/unit/regex-block.test.ts', 'test/unit/regex-elseif.test.ts', 'test/unit/regex-comment.test.ts', 'test/unit/helper-user.test.ts',
+    ];
+    const wild = [
+      'test/unit/dot.test.ts', 'test/unit/excl.test.ts', 'test/unit/spread.test.ts', 'test/unit/grep-nopat.test.ts',
+      'test/unit/grep-ctx.test.ts', 'test/unit/grep-spread.test.ts', 'test/unit/grep-dynpat.test.ts', 'test/unit/lstree-sub.test.ts',
+      'test/unit/lsfiles-excl.test.ts', 'test/unit/cwd-expr.test.ts', 'test/unit/regex-ctrl.test.ts', 'test/unit/regex-block.test.ts',
+      'test/unit/regex-elseif.test.ts', 'test/unit/regex-comment.test.ts',
+    ];
+    const keys = () => testKeys(root, treeOf(root), files) as Map<string, string>;
+    const before = keys();
+    const changed = (rel: string, text: string) => {
+      const abs = path.join(root, rel);
+      const old = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : undefined;
+      put(rel, text);
+      const after = keys();
+      if (old === undefined) fs.rmSync(abs); else put(rel, old);
+      return files.filter((f) => after.get(f) !== before.get(f));
+    };
+    assert.deepEqual(changed('runner/src/deep.ts', 'export const x = 2;\n'), ['test/unit/scoped-runner.test.ts', ...wild], 'release/restart stat/release joins, deploy-git, and $base/src do not pull in main.ts/runner/src; scoped -- runner catches runner/src');
+    assert.deepEqual(changed('runner/src/dyn.ts', 'export const d = 2;\n'), ['test/unit/dyn-val.test.ts', 'test/unit/sub-load.test.ts', 'test/unit/bare-exec.test.ts', 'test/unit/scoped-runner.test.ts', ...wild], 'dynamic import().valueOf(), second join run, and bare adjacent script imports all invalidate');
+    assert.deepEqual(changed('shared/a.json', '{"a":1}\n'), ['test/unit/read-shared.test.ts', ...wild], 'non-stat bare-folder join in app code hashes shared/');
+    assert.deepEqual(changed('runner/src/templates/a.txt', 'v2\n'), ['test/unit/widget.test.ts', 'test/unit/scoped-runner.test.ts', ...wild], 'dirname alias join in app code hashes adjacent folder');
+    assert.deepEqual(changed('convex/schema.ts', 'export const s = 2;\n'), wild, 'isDir(join(dir, convex)) and mkdirSync do not pull in convex/');
+    assert.deepEqual(changed('desktop/gpui/wave.png', 'png2\n'), wild, 'distant bare asset name in app code does not match desktop/');
+    assert.deepEqual(changed('site/other.txt', 'other2\n'), wild, 'string fixtures, rmSync and scoped git grep do not depend on site/; regex-ctrl/grep-nopat/lstree-sub stay wildcard');
+    assert.deepEqual(changed('ios/App.swift', 'let x = 2\n'), ['test/unit/scoped.test.ts', ...wild], 'scoped git grep depends on ios/');
+    assert.deepEqual(changed('ios/New.swift', 'let y = 1\n'), ['test/unit/scoped.test.ts', ...wild], 'scoped git grep catches a new file in ios/');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('desktop lint skips runner/src changes and desktop core tests keys on mock-runner closure', () => {
+  const root = tmp('desktop-step');
+  try {
+    const put = writer(root);
+    put('desktop/core/src/lib.rs', 'pub fn x() {}\n');
+    put('mock-runner/server.mjs', "import '../runner/src/used.ts';\n");
+    put('runner/src/used.ts', 'export const u = 1;\n');
+    put('runner/src/unused.ts', 'export const z = 1;\n');
+    put('check.sh', '');
+    const t0 = treeOf(root);
+    const lint0 = stepKey(t0, 'desktop lint', ['cargo'], { root });
+    const core0 = stepKey(t0, 'desktop core tests', ['cargo'], { root });
+    put('runner/src/unused.ts', 'export const z = 2;\n');
+    const tUnused = treeOf(root);
+    assert.equal(stepKey(tUnused, 'desktop lint', ['cargo'], { root }), lint0);
+    assert.equal(stepKey(tUnused, 'desktop core tests', ['cargo'], { root }), core0);
+    put('runner/src/used.ts', 'export const u = 2;\n');
+    const tUsed = treeOf(root);
+    assert.equal(stepKey(tUsed, 'desktop lint', ['cargo'], { root }), lint0);
+    assert.notEqual(stepKey(tUsed, 'desktop core tests', ['cargo'], { root }), core0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

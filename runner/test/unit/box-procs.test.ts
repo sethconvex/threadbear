@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { BoxProcesses, listProcs, type Proc } from '../../src/box-procs.ts';
 
 const P = (pid: number, ppid: number, start = String(pid), alive = true): Proc => ({ pid, ppid, start, alive });

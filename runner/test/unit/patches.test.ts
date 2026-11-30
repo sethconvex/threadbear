@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { makePng } from '../helpers/png.ts';
 import { checkPanel } from '../helpers/protocol-check.ts';
 import { CONVEX_DASHBOARD, CONVEX_LOCAL_DASHBOARD, convexDashboardUrl, convexSelfHostedDashboard, parseEnvValue, projectPanels, renderPanel } from '../../src/patches.ts';

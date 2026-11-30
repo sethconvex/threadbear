@@ -576,7 +576,9 @@ ok    runner unit tests      94s  (skipped 301 test files that passed with what 
   a toolchain, and a pass isn't recorded under a version that couldn't be
   read). The TypeScript checks and lint read every code file, as
   tsc follows imports out of runner/ and lint's type-aware rules read what
-  a file imports.
+  a file imports. `desktop format`, `desktop lint` and the desktop check/build
+  steps key only on Rust and built-in assets (not `runner/src/`), while
+  `desktop core tests` keys on `mock-runner/*.mjs`'s actual closure.
 - A test file's key holds its imports, followed all the way, and what the
   code it reaches reads at run time: a folder or file beside it
   (`path.join(import.meta.dirname, 'experiments')`), a script it starts
@@ -586,8 +588,10 @@ ok    runner unit tests      94s  (skipped 301 test files that passed with what 
   (`path.join(ROOT, 'docs', 'protocol')`), the folders a test goes through
   by name, bare names in a script's loop, and the names in data a test
   reads (AGENTS.md's). A test that runs a command in the checkout itself
-  (`git grep` with `cwd: REPO`) reads everything. Comment lines, and
-  another test file named, don't count. Every key also holds the runner's
+  (`git grep` with `cwd: REPO`) reads everything, except literal `git`
+  `ls-files`/`ls-tree`/`grep` calls scoped to specific literal pathspecs after
+  `--`, which depend only on those paths. Comment lines, fixture strings, and
+  another test file named don't count. Every key also holds the runner's
   packages and lockfile, the test helpers every file loads, git's and npm's
   settings files, check.sh and check-cache.mjs: changing the check reruns
   everything. `import type` doesn't count: Node strips it, and the
@@ -631,11 +635,12 @@ ok    runner unit tests      94s  (skipped 301 test files that passed with what 
   them by name, and a long file late in the alphabet held the run up). A
   file's time only orders the run: it never skips anything.
 
-The runner's code imports itself densely (a test file reaches about 280
-files on median), so a change to `runner/src` still reruns about two
-thirds of the test files, and one to `convex/` most of them. A change to
-desktop/, features/ or the site reruns a few dozen, mostly the tooling
-tests whose scripts name those folders. This took the place of
+A runner unit test file reaches about 248 files on median (down from ~592
+before `release.ts`/`restart.ts`/`patches.ts` false edges and `tmp.ts` /
+`worktrees-git.ts` helper splits), so a typical commit reruns ~35% of runner
+unit tests rather than ~72%, and `convex/` edits no longer invalidate `runner.ts`
+tests. A change to desktop/, features/ or the site reruns a few dozen, mostly
+the tooling tests whose scripts name those folders. This took the place of
 `runner/test/tooling-tests.mjs`, which left the slow tooling tests out of
 `--quick` when nothing they read changed: a pass record covers that, once
 each has passed with those files on that machine.

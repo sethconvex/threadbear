@@ -19,7 +19,7 @@ import {
 import { fileContext, type NormalizerContext } from '../../src/adapters/context.ts';
 import type { AdapterOutput } from '../../src/adapters/types.ts';
 import { checkEvent } from '../helpers/protocol-check.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { makePng } from '../helpers/png.ts';
 import { TINY_PNG_B64, leaks, localNames, sanitizeRecords, toNdjson, type Rec } from '../../scripts/sanitize-codex-recording.ts';
 

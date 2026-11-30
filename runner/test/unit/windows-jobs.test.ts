@@ -9,7 +9,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { nullLogger } from '../../src/log.ts';
 import { ProcessRegistry, approxStartTime, helperJobs, newJobName, pidExists, processInfo, type JobControl } from '../../src/proc.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { onlyOnWindows } from '../helpers/platform.ts';
 import { PATIENCE_MS } from '../helpers/patience.ts';
 

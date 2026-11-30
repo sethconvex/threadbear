@@ -1,4 +1,5 @@
 import type { SpareWeek } from './spare-week.ts';
+import type { SharedPools } from './shared-pools.ts';
 import { HELD_EXTRA } from './schedule-check.ts';
 // The thread manager: owns threads, turns, the event log, approvals, idle
 // release and snoozes. Providers plug in through AgentAdapter; the WebSocket
@@ -943,7 +944,7 @@ export class Runner {
   // Pools shared through the backend (shared-pools.ts); main.ts sets it
   // when sync is on. Without it, or until it has a list, the pools are
   // runner.json's or the built-in ones.
-  sharedPools?: import('./shared-pools.ts').SharedPools;
+  sharedPools?: SharedPools;
   ranDry = new Map<string, number>();
   // Logins limit-recheck.ts read back with room after a turn ran them dry
   // (recordReading). A pool thread waiting on its own one carries on there

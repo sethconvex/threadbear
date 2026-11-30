@@ -20,7 +20,7 @@ import {
 import { nullLogger } from '../../src/log.ts';
 import { LANDING_MARKER } from '../../src/slot.ts';
 import { SPARE } from '../../src/worktrees.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 const TAG = 'Signature: 8a477f597d28d172789f06886806bc55\n# Created by cargo\n';
 const NOW = Date.parse('2026-11-26T12:00:00Z');

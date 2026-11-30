@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 // @ts-expect-error launch.mjs is plain JS with no types
 import { stagedAppPath, takeStagedApp } from '../../launch.mjs';
 import { stagedAppPath as stagedAppPathTs } from '../../src/reinstall.ts';

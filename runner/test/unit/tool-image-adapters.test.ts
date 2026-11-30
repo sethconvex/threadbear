@@ -6,7 +6,7 @@ import { fileContext } from '../../src/adapters/context.ts';
 import { ClaudeNormalizer } from '../../src/adapters/claude/normalize.ts';
 import { CodexNormalizer } from '../../src/adapters/codex/normalize.ts';
 import { makePng } from '../helpers/png.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 const png = makePng(2, 2).toString('base64');
 const size = Buffer.from(png, 'base64').length;

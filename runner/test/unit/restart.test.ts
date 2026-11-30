@@ -11,7 +11,7 @@ import { ProcessRegistry } from '../../src/proc.ts';
 import { nullLogger } from '../../src/log.ts';
 import { RpcError } from '../../src/protocol.ts';
 import { checkSequence } from '../helpers/protocol-check.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { IS_WINDOWS, NO_LINKS_ON_WINDOWS, SHELL, sleepCommand } from '../helpers/platform.ts';
 
 const MIN = 60_000;

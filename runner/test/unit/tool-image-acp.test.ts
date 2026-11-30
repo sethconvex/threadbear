@@ -5,7 +5,7 @@ import { ACP_AGENTS } from '../../src/adapters/acp/agents.ts';
 import { ProcessRegistry } from '../../src/proc.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { AdapterOutput, SessionSink } from '../../src/adapters/types.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { makePng } from '../helpers/png.ts';
 import { patiently } from '../helpers/patience.ts';
 import { testSkippedOnWindows } from '../helpers/platform.ts';

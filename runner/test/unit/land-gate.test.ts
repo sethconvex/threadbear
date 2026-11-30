@@ -5,11 +5,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { CANCELLED_LOOKED_AT, FRESH_MS, filesThatRunIt, holdingWorkflows, keptVerdict, lastVerdict, pushPaths, STALE_MS, watchedWorkflows, type Gh } from '../../src/land-gate.ts';
 import { sayRedOnLanding } from '../../src/red-watch.ts';
 import { land } from '../../src/worktrees.ts';
-import { capture, commit, makeBranch, makeRepo, sh } from '../helpers/worktrees-harness.ts';
+import { capture, commit, makeBranch, makeRepo, sh } from '../helpers/worktrees-git.ts';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 

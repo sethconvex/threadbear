@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { IS_WINDOWS } from '../../src/platform.ts';
 const api = await import(pathToFileURL(path.resolve(import.meta.dirname, '../../scripts/deploy-git.mjs')).href);
 // @ts-expect-error: setup is a built-ins-only mjs.

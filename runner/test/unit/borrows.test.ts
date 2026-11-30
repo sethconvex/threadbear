@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { BORROW_FILE, readBorrower, sweepBorrows, type SweepOptions } from '../../src/borrows.ts';
-import { addBorrowScript, commit, isLocked, makeRepo, sh, write } from '../helpers/worktrees-harness.ts';
+import { addBorrowScript, commit, isLocked, makeRepo, sh, write } from '../helpers/worktrees-git.ts';
 
 const DAY = 24 * 3_600_000;
 // borrow-worktree.sh is bash, and on Windows the sweep can't list processes'

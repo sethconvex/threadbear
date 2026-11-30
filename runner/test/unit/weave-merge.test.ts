@@ -7,7 +7,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { findWeaveDriver, WEAVE_SHIM_SOURCE, weaveMergeArgs } from '../../src/weave-merge.ts';
 import { land, git as worktreeGit } from '../../src/worktrees.ts';
 import { IS_WINDOWS } from '../../src/platform.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 function git(dir: string, ...args: string[]): string {
   return execFileSync('git', ['-C', dir, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgSign=false', ...args], {

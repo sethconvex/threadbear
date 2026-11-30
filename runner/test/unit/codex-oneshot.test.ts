@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { codexAsker, codexExecArgs, isCodexUsageLimit, readCodexReply } from '../../src/models/codex-oneshot.ts';
 import type { Account } from '../../src/protocol.ts';
 import { skipOnWindows } from '../helpers/platform.ts';

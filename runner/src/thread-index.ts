@@ -11,6 +11,7 @@
 // re-runs every watching query.
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
+import type { ThreadMoving } from './moves.ts';
 import type { ThreadSummary } from './protocol.ts';
 import type { Notification } from './runner.ts';
 import { digest, formatDigest, keepUsedSchemas, parseDigest, projectByShape, schemaId, stableStringify, type DeepShape, type FieldShape } from './sync-cache.ts';
@@ -64,7 +65,7 @@ export type RemoteRunner = { id: string; name: string; icon?: string; online: bo
 export type VirtualRunner = { id: string; name: string; provider: string };
 // `moving`: set by the main Mac's runner for a move it knows of (main.ts
 // remoteMoving), never by the backend's rows.
-export type RemoteThread = IndexRow & { runnerId: string; moving?: import('./moves.ts').ThreadMoving };
+export type RemoteThread = IndexRow & { runnerId: string; moving?: ThreadMoving };
 // `order`: Mike's runner order (backend API 58), every runner's id, this
 // one's too, for the app's Settings > Runners. Left out before it's heard.
 export type RemoteThreads = { runners: RemoteRunner[]; threads: RemoteThread[]; order?: string[]; ready?: boolean; services?: VirtualRunner[] };

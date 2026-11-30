@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { readToken } from '../../src/config.ts';
 import { RunnerClient } from '../../src/client.ts';
 import { patiently } from '../helpers/patience.ts';

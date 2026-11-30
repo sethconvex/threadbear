@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { land, landLimits, onlyFailed, onlyRan, type LandTarget } from '../../src/worktrees.ts';
 import { LAND_TIMES_FILE, typicalCheckSeconds, waiting } from '../../src/land-queue.ts';
 import { passedLandCheck } from '../../src/update.ts';
-import { capture, commit, holdUntil, makeBranch, makeRepo, sh, until, write } from '../helpers/worktrees-harness.ts';
+import { capture, commit, holdUntil, makeBranch, makeRepo, sh, until, write } from '../helpers/worktrees-git.ts';
 
 // A waiting landing looks for having been left out this often.
 landLimits.goneMs = 50;

@@ -13,7 +13,7 @@ import { ClaudeNormalizer, rateLimitReading } from '../../src/adapters/claude/no
 import type { AdapterOutput } from '../../src/adapters/types.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { noFileWatches } from '../helpers/patience.ts';
 
 const FIX = path.join(import.meta.dirname, '..', 'fixtures');

@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { SHELL } from '../helpers/platform.ts';
 import { IS_WINDOWS } from '../../src/platform.ts';
 import { claudeCommands } from '../../src/claude-trust.ts';

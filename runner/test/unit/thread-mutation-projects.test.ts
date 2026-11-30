@@ -5,7 +5,7 @@ import { Projects } from '../../src/projects.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
 import { buildThreadbearTools, type ProjectControl } from '../../src/threadbear-mcp.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 for (const mode of ['ask', 'auto'] as const) {
   test(`${mode}: leaving a higher-access project needs a human card and executes only the shown change`, async () => {
