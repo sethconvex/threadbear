@@ -179,15 +179,16 @@ fun NewThreadScreen(close: () -> Unit) {
             try {
                 val uploaded = model.upload(photos, pairingEpoch)
                 if (canChooseRunner && runnerId == null) runnerId = NewThreadChoices.runner(runners, Instant.now())?.runnerId
+                val resolved = pickerContext.resolvedNewThreadSettings(draftSettings)
                 val draft = NewThreadDraft(
                     text = typed,
                     photos = photos,
                     runnerId = if (canChooseRunner) runnerId else null,
-                    modelId = modelId,
-                    effort = effort,
-                    poolId = if (canChoosePoolAndLogin) poolId else null,
-                    accountId = if (canChoosePoolAndLogin) accountId else null,
-                    provider = if (canChoosePoolAndLogin) provider else null,
+                    modelId = resolved.model,
+                    effort = resolved.effort,
+                    poolId = if (canChoosePoolAndLogin) resolved.poolId else null,
+                    accountId = if (canChoosePoolAndLogin) resolved.accountId else null,
+                    provider = if (canChoosePoolAndLogin) resolved.provider else null,
                 )
                 val live = model.liveBackend(pairingEpoch) ?: throw com.mikerosoft.threadbear.kit.TransportError.Server("Not connected.")
                 val commandId = live.create(message, draft.runnerId, null, uploaded.images, draft.settings, uploaded.videos)
@@ -297,13 +298,36 @@ fun NewThreadScreen(close: () -> Unit) {
             onToggleStar = { prov, id -> model.toggleStarredModel(prov, id) },
             onDismiss = { pickerOpen = false },
             onPickModel = { row, column, pickedProvider ->
-                applySettings(pickerContext.draftForPickingModel(draftSettings, row, column, pickedProvider))
+                val next = pickerContext.draftForPickingModel(draftSettings, row, column, pickedProvider)
+                applySettings(next)
+                model.rememberNewThreadPicker(
+                    poolId = if (column == com.mikerosoft.threadbear.kit.ModelPicker.UNPOOLED_COLUMN) null else column,
+                    provider = pickedProvider,
+                    modelId = row.id,
+                    effort = next.effort,
+                )
             },
             onPickEffort = { level ->
-                applySettings(pickerContext.draftForEffort(draftSettings, level))
+                val next = pickerContext.draftForEffort(draftSettings, level)
+                applySettings(next)
+                model.rememberNewThreadPicker(
+                    poolId = pickerContext.poolId,
+                    provider = pickerContext.provider,
+                    modelId = null,
+                    effort = level,
+                )
             },
             onPickLogin = { pickedAccountId, column ->
-                applySettings(pickerContext.draftForLogin(draftSettings, pickedAccountId, column))
+                val next = pickerContext.draftForLogin(draftSettings, pickedAccountId, column)
+                applySettings(next)
+                if (pickedAccountId == null && column != com.mikerosoft.threadbear.kit.ModelPicker.UNPOOLED_COLUMN) {
+                    model.rememberNewThreadPicker(
+                        poolId = column,
+                        provider = next.provider,
+                        modelId = null,
+                        effort = null,
+                    )
+                }
             },
         )
     }

@@ -117,4 +117,28 @@ class SettingsTest {
         b.registerDevice("fcm", "production", "android", "k")
         assertEquals(null, t.calls[2].second["webPush"])
     }
+
+    @Test fun userPrefsQueryAndMutationCarryWireArgs() = runTest {
+        val t = FakeTransport()
+        t.subs["phone:userPrefs"] = listOf(
+            "null",
+            """{"recentSlash":["commit"],"lastPicker":{"poolId":"convex","poolProviders":{"convex":"opencode"},"models":{"opencode":"google/gemini-4-neon"}},"accent":"fur","dictationWords":["Threadbear"],"revs":{"recentSlash":1,"lastPicker":1,"accent":1,"dictationWords":1}}""",
+        )
+        t.mutations = { _, _ -> """{"accent":"honey","revs":{"accent":2}}""" }
+        val b = PhoneBackend(t, "x")
+        val seen = mutableListOf<UserPrefsSnapshot?>()
+        b.userPrefs().collect { seen.add(it) }
+        assertEquals(2, seen.size)
+        assertNull(seen[0])
+        assertEquals("fur", seen[1]?.accent)
+        assertEquals("convex", seen[1]?.lastPicker?.poolId)
+        assertEquals(listOf("commit"), seen[1]?.recentSlash)
+        assertEquals(listOf("Threadbear"), seen[1]?.dictationWords)
+
+        val saved = b.setUserPrefs(UserPrefsPatch(accent = "honey"), onlyIfUnset = true)
+        assertEquals("honey", saved.accent)
+        assertEquals(2, saved.rev("accent"))
+        assertEquals("phone:setUserPrefs", t.calls.last().first)
+        assertEquals("true", t.calls.last().second["onlyIfUnset"].toString())
+    }
 }

@@ -399,6 +399,24 @@ class PhoneBackend(
         )
     }
 
+    /** Cross-device user preferences (backend API 118), live. Null until any field is saved. */
+    fun userPrefs(): Flow<UserPrefsSnapshot?> = live("phone:userPrefs", args()) { el ->
+        if (el is JsonNull) null
+        else UserPrefsSnapshot.read(el as? JsonObject ?: throw TransportError.Server("Couldn't read user preferences"))
+    }
+
+    /** Patches cross-device user preferences (backend API 118). */
+    suspend fun setUserPrefs(patch: UserPrefsPatch, onlyIfUnset: Boolean = false): UserPrefsSnapshot {
+        val pairs = buildList {
+            add("patch" to patch.toJson())
+            if (onlyIfUnset) add("onlyIfUnset" to JsonPrimitive(true))
+        }
+        val raw = transport.mutation("phone:setUserPrefs", args(*pairs.toTypedArray()))
+        return UserPrefsSnapshot.read(
+            parseJson(raw) as? JsonObject ?: throw TransportError.Server("Couldn't read user preferences"),
+        )
+    }
+
     companion object {
         /**
          * Uncached HTTP `POST <deploymentUrl>/api/query` directly to Convex,

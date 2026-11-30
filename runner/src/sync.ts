@@ -176,7 +176,7 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-export const BACKEND_API_VERSION = 117;
+export const BACKEND_API_VERSION = 118;
 export const PHONE_VIDEOS_API_VERSION = 114;
 // From this one an approval card on the thread's row carries `reason`, what
 // made it ask (Auto's safety check, a rule, a hook), so the phones and the
@@ -366,8 +366,100 @@ export const INDEX_SINCE_API_VERSION = 29;
 export const RUNNER_ORDER_API_VERSION = 58;
 // sync:starredModels and sync:setStarredModels, for model picker favourites shared across Mac and phones.
 export const STARRED_MODELS_API_VERSION = 116;
+// sync:userPrefs and sync:setUserPrefs, for cross-device user preferences (recentSlash, lastPicker, accent, dictationWords).
+export const USER_PREFS_API_VERSION = 118;
 export const MAX_STARRED_MODELS = 100;
 export const MAX_STARRED_MODEL_LEN = 200;
+
+export const USER_PREF_ACCENTS = ['system', 'fur', 'honey', 'berry', 'rose', 'plum', 'sky', 'moss', 'slate'] as const;
+const USER_PREF_ACCENT_SET = new Set<string>(USER_PREF_ACCENTS);
+const USER_PREF_FIELDS = ['recentSlash', 'lastPicker', 'accent', 'dictationWords'] as const;
+
+export type LastPickerPrefs = {
+  poolId?: string;
+  poolProviders?: Record<string, string>;
+  models?: Record<string, string>;
+  efforts?: Record<string, string>;
+};
+
+export type UserPrefsPatch = {
+  recentSlash?: string[];
+  lastPicker?: LastPickerPrefs;
+  accent?: string;
+  dictationWords?: string[];
+};
+
+export type UserPrefsSnapshot = UserPrefsPatch & {
+  revs: Record<string, number>;
+};
+
+function validPrefStr(v: unknown, maxLen: number): v is string {
+  return typeof v === 'string' && v.length > 0 && v.length <= maxLen && !/[\u0000-\u001f\u007f]/.test(v);
+}
+
+function parsePrefMap(raw: unknown, maxKey: number, maxVal: number, label: string): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${label} must be an object`);
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length > 50) throw new Error(`${label} must have at most 50 entries`);
+  const out: Record<string, string> = {};
+  for (const [k, val] of entries) {
+    if (!validPrefStr(k, maxKey) || !validPrefStr(val, maxVal)) throw new Error(`invalid entry in ${label}`);
+    out[k] = val;
+  }
+  return out;
+}
+
+export function validateUserPrefsPatch(raw: unknown): UserPrefsPatch {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('patch must be an object');
+  const obj = raw as Record<string, unknown>;
+  const out: UserPrefsPatch = {};
+  if (obj.recentSlash !== undefined) {
+    if (!Array.isArray(obj.recentSlash) || obj.recentSlash.length > 30 || !obj.recentSlash.every((c) => validPrefStr(c, 100))) {
+      throw new Error('recentSlash must be at most 30 commands of up to 100 characters');
+    }
+    out.recentSlash = [...new Set(obj.recentSlash)];
+  }
+  if (obj.lastPicker !== undefined) {
+    if (!obj.lastPicker || typeof obj.lastPicker !== 'object' || Array.isArray(obj.lastPicker)) {
+      throw new Error('lastPicker must be an object');
+    }
+    const lp = obj.lastPicker as Record<string, unknown>;
+    const cleaned: LastPickerPrefs = {};
+    if (lp.poolId !== undefined) {
+      if (!validPrefStr(lp.poolId, 100)) throw new Error('lastPicker.poolId is invalid');
+      cleaned.poolId = lp.poolId;
+    }
+    if (lp.poolProviders !== undefined) cleaned.poolProviders = parsePrefMap(lp.poolProviders, 100, 50, 'lastPicker.poolProviders');
+    if (lp.models !== undefined) cleaned.models = parsePrefMap(lp.models, 50, 200, 'lastPicker.models');
+    if (lp.efforts !== undefined) cleaned.efforts = parsePrefMap(lp.efforts, 50, 30, 'lastPicker.efforts');
+    out.lastPicker = cleaned;
+  }
+  if (obj.accent !== undefined) {
+    if (typeof obj.accent !== 'string' || !USER_PREF_ACCENT_SET.has(obj.accent)) {
+      throw new Error(`accent must be one of ${USER_PREF_ACCENTS.join(', ')}`);
+    }
+    out.accent = obj.accent;
+  }
+  if (obj.dictationWords !== undefined) {
+    if (!Array.isArray(obj.dictationWords) || obj.dictationWords.length > 200) {
+      throw new Error('dictationWords must be at most 200 words');
+    }
+    const seen = new Set<string>();
+    const words: string[] = [];
+    for (const item of obj.dictationWords) {
+      if (typeof item !== 'string') throw new Error('dictationWords entries must be strings');
+      const w = item.trim();
+      if (!validPrefStr(w, 80)) throw new Error('dictationWords entries must be 1 to 80 printable characters');
+      const lower = w.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        words.push(w);
+      }
+    }
+    out.dictationWords = words;
+  }
+  return out;
+}
 
 export function validStarredModelKey(key: unknown): key is string {
   if (typeof key !== 'string' || !key || key.length > MAX_STARRED_MODEL_LEN) return false;
@@ -1962,6 +2054,11 @@ export class ConvexSync {
   private starredModelsHeard = false;
   private starredSeedState: 'idle' | 'seeding' | 'done' = 'idle';
   private starredSeedTimer?: TimerHandle;
+  private unsubUserPrefs?: () => void;
+  private userPrefsVal?: UserPrefsSnapshot | null;
+  private userPrefsHeard = false;
+  private userPrefsSeedState: 'idle' | 'seeding' | 'done' = 'idle';
+  private userPrefsSeedTimer?: TimerHandle;
   private heartbeatRefused?: string;
   private keyRejected = false;
   private restartAsked = false;
@@ -2182,6 +2279,13 @@ export class ConvexSync {
     this.starredModelsRev = 0;
     this.starredModelsHeard = false;
     this.starredSeedState = 'idle';
+    this.unsubUserPrefs?.();
+    this.unsubUserPrefs = undefined;
+    this.userPrefsSeedTimer?.cancel();
+    this.userPrefsSeedTimer = undefined;
+    this.userPrefsVal = undefined;
+    this.userPrefsHeard = false;
+    this.userPrefsSeedState = 'idle';
     this.commandsState = 'off';
     this.index?.stop();
     this.flushTimer?.cancel();
@@ -2255,6 +2359,7 @@ export class ConvexSync {
       this.scheduleFlush();
     }
     if (v >= STARRED_MODELS_API_VERSION && this.running) this.watchStarredModels();
+    if (v >= USER_PREFS_API_VERSION && this.running) this.watchUserPrefs();
   }
 
   status(): SyncStatus {
@@ -2639,6 +2744,194 @@ export class ConvexSync {
       },
       (error) => {
         this.deps.log.warn('the starred models subscription failed', { error: String(error) });
+      },
+    );
+  }
+
+  /** userPrefs.get: the latest synced cross-device preferences (API 118). */
+  userPrefsState(): { prefs: UserPrefsSnapshot | null; synced: boolean } {
+    return {
+      prefs: this.userPrefsHeard ? (this.userPrefsVal ?? null) : null,
+      synced: this.userPrefsHeard,
+    };
+  }
+
+  private parseUserPrefsPayload(value: unknown): UserPrefsSnapshot | null {
+    if (value === null || value === undefined || typeof value !== 'object' || Array.isArray(value)) return null;
+    const obj = value as Record<string, unknown>;
+    const revs: Record<string, number> = {};
+    if (obj.revs && typeof obj.revs === 'object' && !Array.isArray(obj.revs)) {
+      for (const [k, v] of Object.entries(obj.revs as Record<string, unknown>)) {
+        if (typeof v === 'number' && Number.isFinite(v) && v > 0) revs[k] = v;
+      }
+    }
+    const out: UserPrefsSnapshot = { revs };
+    if (Array.isArray(obj.recentSlash)) {
+      out.recentSlash = obj.recentSlash.filter((x): x is string => typeof x === 'string');
+      if (!(out.revs.recentSlash! > 0)) out.revs.recentSlash = 1;
+    }
+    if (obj.lastPicker && typeof obj.lastPicker === 'object' && !Array.isArray(obj.lastPicker)) {
+      const lp = obj.lastPicker as Record<string, unknown>;
+      const parsed: LastPickerPrefs = {};
+      if (typeof lp.poolId === 'string' && lp.poolId) parsed.poolId = lp.poolId;
+      for (const mapKey of ['poolProviders', 'models', 'efforts'] as const) {
+        const m = lp[mapKey];
+        if (m && typeof m === 'object' && !Array.isArray(m)) {
+          const clean: Record<string, string> = {};
+          for (const [k, v] of Object.entries(m as Record<string, unknown>)) {
+            if (typeof v === 'string' && k && v) clean[k] = v;
+          }
+          parsed[mapKey] = clean;
+        }
+      }
+      out.lastPicker = parsed;
+      if (!(out.revs.lastPicker! > 0)) out.revs.lastPicker = 1;
+    }
+    if (typeof obj.accent === 'string' && USER_PREF_ACCENT_SET.has(obj.accent)) {
+      out.accent = obj.accent;
+      if (!(out.revs.accent! > 0)) out.revs.accent = 1;
+    }
+    if (Array.isArray(obj.dictationWords)) {
+      out.dictationWords = obj.dictationWords.filter((x): x is string => typeof x === 'string');
+      if (!(out.revs.dictationWords! > 0)) out.revs.dictationWords = 1;
+    }
+    return out;
+  }
+
+  private mergeUserPrefs(incoming: UserPrefsSnapshot): UserPrefsSnapshot {
+    const cur = this.userPrefsVal ?? { revs: {} as Record<string, number> };
+    const next: UserPrefsSnapshot = { ...cur, revs: { ...cur.revs } };
+    let changed = !this.userPrefsHeard || this.userPrefsVal === null || this.userPrefsVal === undefined;
+    for (const field of USER_PREF_FIELDS) {
+      const incRev = incoming.revs[field] ?? 0;
+      const curRev = next.revs[field] ?? 0;
+      if (incoming[field] !== undefined && incRev >= curRev) {
+        if (incRev > curRev || JSON.stringify(next[field]) !== JSON.stringify(incoming[field])) {
+          (next as Record<string, unknown>)[field] = incoming[field];
+          next.revs[field] = incRev;
+          changed = true;
+        }
+      }
+    }
+    this.userPrefsVal = next;
+    this.userPrefsHeard = true;
+    if (changed) this.deps.publish?.({ method: 'userPrefs.updated', params: { prefs: next, synced: true } });
+    return next;
+  }
+
+  /** userPrefs.set: patches cross-device preferences in Convex when sync is on and owned (API 118). */
+  async setUserPrefs(patch: UserPrefsPatch, opts: { onlyIfUnset?: boolean } = {}): Promise<{ prefs: UserPrefsSnapshot; synced: boolean }> {
+    const cleaned = validateUserPrefsPatch(patch);
+    if (this.off || !this.ownerKey() || (this.backendApiVersion ?? 0) < USER_PREFS_API_VERSION) {
+      return { prefs: { ...cleaned, revs: {} }, synced: false };
+    }
+    const r = await this.backend('mutation', 'sync:setUserPrefs', {
+      key: this.deps.key,
+      patch: cleaned,
+      ...(opts.onlyIfUnset ? { onlyIfUnset: true } : {}),
+    });
+    const parsed = this.parseUserPrefsPayload(r);
+    if (!parsed) {
+      return { prefs: this.userPrefsVal ?? { ...cleaned, revs: {} }, synced: true };
+    }
+    const merged = this.mergeUserPrefs(parsed);
+    return { prefs: merged, synced: true };
+  }
+
+  private readLocalUserPrefsSeed(current: UserPrefsSnapshot | null): UserPrefsPatch {
+    if (!this.deps.home) return {};
+    const revs = current?.revs ?? {};
+    const seed: UserPrefsPatch = {};
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(this.deps.home, 'gpui-prefs.json'), 'utf8')) as Record<string, unknown>;
+      if (!(revs.recentSlash! > 0) && Array.isArray(raw.recentSlash)) {
+        const list = [...new Set(raw.recentSlash.filter((x): x is string => validPrefStr(x, 100)))].slice(0, 30);
+        if (list.length) seed.recentSlash = list;
+      }
+      if (!(revs.lastPicker! > 0)) {
+        const lp: LastPickerPrefs = {};
+        if (validPrefStr(raw.lastPool, 100)) lp.poolId = raw.lastPool;
+        const cleanMap = (v: unknown, maxK: number, maxV: number) => {
+          if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+          const out: Record<string, string> = {};
+          for (const [k, val] of Object.entries(v as Record<string, unknown>).slice(0, 50)) {
+            if (validPrefStr(k, maxK) && validPrefStr(val, maxV)) out[k] = val;
+          }
+          return Object.keys(out).length ? out : undefined;
+        };
+        const pp = cleanMap(raw.lastPoolProviders, 100, 50);
+        if (pp) lp.poolProviders = pp;
+        const ms = cleanMap(raw.lastModels, 50, 200);
+        if (ms) lp.models = ms;
+        const es = cleanMap(raw.lastEfforts, 50, 30);
+        if (es) lp.efforts = es;
+        if (lp.poolId || lp.poolProviders || lp.models || lp.efforts) seed.lastPicker = lp;
+      }
+    } catch {
+      // gpui-prefs.json may not exist yet.
+    }
+    if (!(revs.accent! > 0)) {
+      try {
+        const settings = JSON.parse(fs.readFileSync(path.join(this.deps.home, 'desktop-settings.json'), 'utf8')) as { accent?: unknown };
+        if (typeof settings.accent === 'string' && USER_PREF_ACCENT_SET.has(settings.accent)) {
+          seed.accent = settings.accent;
+        }
+      } catch {
+        // desktop-settings.json may not exist yet.
+      }
+    }
+    return seed;
+  }
+
+  private trySeedUserPrefs(): void {
+    if (!this.running || !this.ownerKey() || this.userPrefsSeedState !== 'idle') return;
+    const seed = this.readLocalUserPrefsSeed(this.userPrefsVal ?? null);
+    if (!Object.keys(seed).length) return;
+    this.userPrefsSeedState = 'seeding';
+    this.userPrefsSeedTimer?.cancel();
+    this.userPrefsSeedTimer = undefined;
+    void this.setUserPrefs(seed, { onlyIfUnset: true }).then(
+      () => {
+        if (this.userPrefsSeedState === 'seeding') this.userPrefsSeedState = 'done';
+      },
+      (error) => {
+        this.deps.log.warn('seeding user prefs failed', { error: String(error) });
+        if (!this.running) return;
+        this.userPrefsSeedState = 'idle';
+        this.userPrefsSeedTimer = this.deps.clock.setTimeout(() => {
+          this.userPrefsSeedTimer = undefined;
+          this.trySeedUserPrefs();
+        }, 15_000);
+      },
+    );
+  }
+
+  private watchUserPrefs(): void {
+    if (this.unsubUserPrefs || !this.running || !this.subscriber || this.deps.box) return;
+    if ((this.backendApiVersion ?? 0) < USER_PREFS_API_VERSION) return;
+    this.unsubUserPrefs = this.subscriber.subscribe(
+      'sync:userPrefs',
+      { key: this.deps.key },
+      (value) => {
+        const parsed = this.parseUserPrefsPayload(value);
+        if (parsed) {
+          this.mergeUserPrefs(parsed);
+          this.trySeedUserPrefs();
+          return;
+        }
+        // Ignore null if we already merged committed revisions.
+        if (this.userPrefsVal && Object.keys(this.userPrefsVal.revs).length > 0) return;
+        const wasHeard = this.userPrefsHeard;
+        const prev = this.userPrefsVal;
+        this.userPrefsVal = null;
+        this.userPrefsHeard = true;
+        this.trySeedUserPrefs();
+        if (!wasHeard || prev !== null) {
+          this.deps.publish?.({ method: 'userPrefs.updated', params: { prefs: null, synced: true } });
+        }
+      },
+      (error) => {
+        this.deps.log.warn('the user prefs subscription failed', { error: String(error) });
       },
     );
   }

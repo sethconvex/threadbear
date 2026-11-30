@@ -9,8 +9,8 @@ import { internal } from './_generated/api';
 import { AUTH_SECRET, P256DH, endpointProblem } from './webPushEndpoint';
 import type { Doc, Id } from './_generated/dataModel';
 import { command as commandMachine, queued } from './machines';
-import { messageButton, runnerDefaults, threadFields, usagePool, views } from './schema';
-import { checkPhoneToken, hasLiveKey, pageLimit, readRunnerOrder, readStarredModels, runnerStatsRows, saveRunnerOrder, saveStarredModels, sha256, watchRunnersFor } from './lib';
+import { messageButton, runnerDefaults, threadFields, usagePool, userPrefsPatch, userPrefsSnapshot, views } from './schema';
+import { checkPhoneToken, hasLiveKey, pageLimit, readRunnerOrder, readStarredModels, readUserPrefs, runnerStatsRows, saveRunnerOrder, saveStarredModels, saveUserPrefs, sha256, watchRunnersFor } from './lib';
 import { API_VERSION } from './version';
 import { pushOff } from './pushHealth';
 import { imagesFrom, phoneImage, replyImagesFrom, siteUrl } from './share';
@@ -227,6 +227,26 @@ export const setStarredModels = mutation({
   handler: async (ctx, { token, models, onlyIfUnset }) => {
     await checkPhoneToken(ctx, token);
     return saveStarredModels(ctx, models, onlyIfUnset);
+  },
+});
+
+// Cross-device user preferences (API 118): recent slash commands, last-used
+// picker picks, accent colour, dictation custom words.
+export const userPrefs = query({
+  args: { token: v.string() },
+  returns: v.union(userPrefsSnapshot, v.null()),
+  handler: async (ctx, { token }) => {
+    await checkPhoneToken(ctx, token);
+    return readUserPrefs(ctx);
+  },
+});
+
+export const setUserPrefs = mutation({
+  args: { token: v.string(), patch: userPrefsPatch, onlyIfUnset: v.optional(v.boolean()) },
+  returns: userPrefsSnapshot,
+  handler: async (ctx, { token, patch, onlyIfUnset }) => {
+    await checkPhoneToken(ctx, token);
+    return saveUserPrefs(ctx, patch, onlyIfUnset);
   },
 });
 

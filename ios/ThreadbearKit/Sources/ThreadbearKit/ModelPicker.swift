@@ -750,6 +750,7 @@ public struct ModelPickerContext: Sendable, Hashable {
         settings: NewThreadSettings,
         runner: PhoneRunner?,
         accounts: [PhoneAccount],
+        remembered: LastPickerPrefs? = nil,
         now: Date = .now
     ) -> ModelPickerContext {
         let runnerId = runner?.runnerId
@@ -759,7 +760,8 @@ public struct ModelPickerContext: Sendable, Hashable {
         let pools = runner?.usagePools ?? []
         let defaults = runner?.defaults
 
-        // Resolve pool & account & provider from explicit draft settings, else runner defaults.
+        // Resolve pool & account & provider from explicit draft settings, then
+        // synced last-used picker picks, then runner defaults.
         let resolvedPoolId: String?
         let resolvedAccountId: String
         let resolvedProvider: String
@@ -771,13 +773,15 @@ public struct ModelPickerContext: Sendable, Hashable {
             resolvedProvider = settings.provider ?? account.providerId
         } else if !pools.isEmpty {
             let pool = settings.poolId.flatMap { id in pools.first { $0.id == id } }
+                ?? remembered?.poolId.flatMap { id in pools.first { $0.id == id } }
                 ?? defaults?.poolId.flatMap { id in pools.first { $0.id == id } }
                 ?? pools.first
             resolvedPoolId = pool?.id
             let poolProvs = pool.map { ModelPicker.poolProviders($0, accounts: runnerAccounts) } ?? []
+            let rememberedPoolProvider = pool.flatMap { remembered?.poolProviders?[$0.id] }
             let defaultAccountProvider = defaults?.accountId
                 .flatMap { id in runnerAccounts.first { $0.id == id }?.providerId }
-            let provider = [settings.provider, defaultAccountProvider, poolProvs.first]
+            let provider = [settings.provider, rememberedPoolProvider, defaultAccountProvider, poolProvs.first]
                 .compactMap { $0 }
                 .first { p in poolProvs.isEmpty || poolProvs.contains(p) }
                 ?? "claude"
@@ -793,6 +797,32 @@ public struct ModelPickerContext: Sendable, Hashable {
             resolvedProvider = settings.provider ?? account?.providerId ?? "claude"
         }
 
+        // Only apply a remembered model when it's offered on the resolved login (or choices aren't loaded yet).
+        let providerChoices: [PhoneModelChoice] = {
+            if let own = runnerAccounts.first(where: { $0.id == resolvedAccountId && !$0.models.isEmpty }) {
+                return own.models
+            }
+            if let pid = resolvedPoolId, let pool = pools.first(where: { $0.id == pid }),
+               let first = ModelPicker.poolLogins(pool, accounts: runnerAccounts, provider: resolvedProvider).first(where: { !$0.models.isEmpty }) {
+                return first.models
+            }
+            return runnerAccounts.first(where: { $0.providerId == resolvedProvider && !$0.models.isEmpty })?.models ?? []
+        }()
+        let rememberedModel: String? = {
+            guard settings.model == nil, let m = remembered?.models?[resolvedProvider], !m.isEmpty else { return nil }
+            if providerChoices.isEmpty || providerChoices.contains(where: { $0.id == m || $0.model == m }) {
+                return m
+            }
+            return nil
+        }()
+        let resolvedModel = settings.model ?? rememberedModel
+        let rememberedEffort: String? = {
+            guard settings.effort == nil, let e = remembered?.efforts?[resolvedProvider], !e.isEmpty else { return nil }
+            let effective = ModelPicker.resolvedModel([resolvedModel, defaults?.models?[resolvedProvider], runnerAccounts.first(where: { $0.id == resolvedAccountId })?.defaultModel])
+            let levels = ModelPicker.effortLevels(for: effective, choices: providerChoices, provider: resolvedProvider)
+            return levels.contains(e) ? e : nil
+        }()
+
         return ModelPickerContext(
             pools: pools,
             accounts: runnerAccounts,
@@ -800,11 +830,31 @@ public struct ModelPickerContext: Sendable, Hashable {
             accountId: resolvedAccountId,
             provider: resolvedProvider,
             poolId: resolvedPoolId,
-            model: settings.model,
+            model: resolvedModel,
             modelInUse: nil,
-            effort: settings.effort,
+            effort: settings.effort ?? rememberedEffort,
             effortInUse: nil,
             isNew: true
+        )
+    }
+
+    /// Resolves a new-thread draft with the synced last-used picks currently shown by the chip.
+    public func resolvedNewThreadSettings(draft: NewThreadSettings) -> NewThreadSettings {
+        if let accountId = draft.accountId {
+            return NewThreadSettings(
+                poolId: nil,
+                accountId: accountId,
+                provider: draft.provider ?? provider,
+                model: draft.model ?? model,
+                effort: draft.effort ?? effort
+            )
+        }
+        return NewThreadSettings(
+            poolId: draft.poolId ?? poolId,
+            accountId: nil,
+            provider: draft.provider ?? (poolId != nil ? provider : nil),
+            model: draft.model ?? model,
+            effort: draft.effort ?? effort
         )
     }
 

@@ -267,6 +267,10 @@ export const ACCESS: Record<string, Access> = {
   // for its desktop app; only the main Mac's key (and paired phones) writes.
   starredModels: 'shared',
   setStarredModels: 'owner',
+  // Cross-device user preferences (API 118): every runner can read them for
+  // its desktop app; only the main Mac's key (and paired phones) writes.
+  userPrefs: 'shared',
+  setUserPrefs: 'owner',
   threadIndexSince: 'owner',
   otherRunnersThreads: 'owner',
   addRunnerKey: 'owner',

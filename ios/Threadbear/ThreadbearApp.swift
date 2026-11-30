@@ -22,11 +22,15 @@ struct ThreadbearApp: App {
             RootView()
                 .environment(model)
                 .environment(quick)
+                .tint(model.accentColor)
                 // Every link in the app: a web page opens, another app's
                 // link asks first (LinkGate).
                 .linksThroughGate()
                 .onAppear {
                     delegate.model = model
+                    DictationWords.shared.onUserChange = { [model] before, after in
+                        model.saveDictationWords(before: before, after: after)
+                    }
                     delegate.pushTaps.open = { [model] threadId in model.openThreadId = threadId }
                     quick.keep = { [model] record in try await model.keepQuickAsk(record) }
                     quick.sendFollowUp = { [model] threadId, text in

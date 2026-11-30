@@ -5,16 +5,23 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.mikerosoft.threadbear.kit.AccentChoice
 import com.mikerosoft.threadbear.kit.BackendApi
 import com.mikerosoft.threadbear.kit.CommandKey
 import com.mikerosoft.threadbear.kit.ConnectionWatchdog
+import com.mikerosoft.threadbear.kit.LastPickerPrefs
 import com.mikerosoft.threadbear.kit.ModelPicker
 import com.mikerosoft.threadbear.kit.PendingCommand
 import com.mikerosoft.threadbear.kit.PendingCommands
 import com.mikerosoft.threadbear.kit.InboxSections
 import com.mikerosoft.threadbear.kit.ModelPickerContext
 import com.mikerosoft.threadbear.kit.NewThreadSettings
+import com.mikerosoft.threadbear.kit.SlashPalette
+import com.mikerosoft.threadbear.kit.UserPrefsPatch
+import com.mikerosoft.threadbear.kit.UserPrefsSnapshot
 import com.mikerosoft.threadbear.kit.WaitGuess
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import com.mikerosoft.threadbear.kit.Pairing
 import com.mikerosoft.threadbear.kit.PairingRequest
 import com.mikerosoft.threadbear.kit.PairingSource
@@ -220,6 +227,320 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
             enqueueStarredSave(next, onlyIfUnset = false, rollbackTo = lastServerStarred ?: before)
         }
     }
+
+    // Cross-device user preferences (API 118): recent slash commands, last-used picker choices, accent colour.
+    private val _recentSlash = MutableStateFlow(loadInitialRecentSlash(context))
+    val recentSlash: StateFlow<List<String>> = _recentSlash
+    var lastPickerPrefs by mutableStateOf(loadLocalLastPicker())
+        private set
+    var accentChoice by mutableStateOf(AccentChoice.fromName(prefs.getString("accentChoice", null)))
+        private set
+    private var userPrefsSaveJob: Job? = null
+    private var userPrefsSeedRetryJob: Job? = null
+    private var userPrefsSaveToken: Long = 0L
+    private var inFlightUserPrefsPatch: UserPrefsPatch? = null
+    private var inFlightUserPrefsOnlyIfUnset: Boolean = false
+    private var queuedUserPrefsSave: Pair<UserPrefsPatch, Boolean>? = null
+    private var rollbackUserPrefsBaseline = UserPrefsPatch()
+    private var lastServerUserPrefs = UserPrefsSnapshot()
+    private var userPrefsSeededConnection: Int? = null
+    private var pendingReconnectUserPrefs: Pair<UserPrefsPatch, UserPrefsPatch>? = null
+
+    private fun loadInitialRecentSlash(context: Context): List<String> {
+        if (prefs.contains("recentSlashCommands")) {
+            return prefs.getString("recentSlashCommands", null)?.split('\n')?.filter { it.isNotEmpty() } ?: emptyList()
+        }
+        val legacyPrefs = context.getSharedPreferences("thread", Context.MODE_PRIVATE)
+        val legacy = legacyPrefs.getString("recentSlashCommands", null)?.split('\n')?.filter { it.isNotEmpty() }
+        if (legacy != null) {
+            prefs.edit().putString("recentSlashCommands", legacy.joinToString("\n")).apply()
+            legacyPrefs.edit().remove("recentSlashCommands").apply()
+            return legacy
+        }
+        return emptyList()
+    }
+
+    private fun loadLocalLastPicker(): LastPickerPrefs {
+        val raw = prefs.getString("lastPickerPrefs", null) ?: return LastPickerPrefs()
+        return runCatching {
+            val el = Json.parseToJsonElement(raw) as? JsonObject ?: return LastPickerPrefs()
+            LastPickerPrefs.read(el)
+        }.getOrDefault(LastPickerPrefs())
+    }
+
+    private fun capturePendingUserPrefs(): Pair<UserPrefsPatch, UserPrefsPatch>? {
+        var combined = UserPrefsPatch()
+        inFlightUserPrefsPatch?.let { if (!inFlightUserPrefsOnlyIfUnset) combined = combined.merge(it) }
+        queuedUserPrefsSave?.let { (q, only) -> if (!only) combined = combined.merge(q) }
+        return if (combined.isEmpty) null else combined to rollbackUserPrefsBaseline
+    }
+
+    private fun resetUserPrefsSync(preservePending: Boolean = false) {
+        val pending = if (preservePending) capturePendingUserPrefs() else null
+        userPrefsSaveToken++
+        userPrefsSaveJob?.cancel()
+        userPrefsSaveJob = null
+        userPrefsSeedRetryJob?.cancel()
+        userPrefsSeedRetryJob = null
+        inFlightUserPrefsPatch = null
+        inFlightUserPrefsOnlyIfUnset = false
+        queuedUserPrefsSave = null
+        rollbackUserPrefsBaseline = UserPrefsPatch()
+        lastServerUserPrefs = UserPrefsSnapshot()
+        userPrefsSeededConnection = null
+        pendingReconnectUserPrefs = pending
+    }
+
+    private fun clearLocalSyncedPrefs() {
+        prefs.edit()
+            .remove("starredModels")
+            .remove("recentSlashCommands")
+            .remove("lastPickerPrefs")
+            .remove("accentChoice")
+            .apply()
+        appContext.getSharedPreferences("thread", Context.MODE_PRIVATE)
+            .edit().remove("recentSlashCommands").apply()
+        starredModels = emptyList()
+        _recentSlash.value = emptyList()
+        lastPickerPrefs = LastPickerPrefs()
+        accentChoice = AccentChoice.SYSTEM
+    }
+
+    private fun setLocalRecentSlash(list: List<String>) {
+        if (_recentSlash.value != list) _recentSlash.value = list
+        prefs.edit().putString("recentSlashCommands", list.joinToString("\n")).apply()
+    }
+
+    private fun setLocalLastPicker(lp: LastPickerPrefs) {
+        if (lastPickerPrefs != lp) lastPickerPrefs = lp
+        prefs.edit().putString("lastPickerPrefs", lp.toJson().toString()).apply()
+    }
+
+    private fun setLocalAccent(choice: AccentChoice) {
+        if (accentChoice != choice) accentChoice = choice
+        prefs.edit().putString("accentChoice", choice.wire).apply()
+    }
+
+    private fun userPrefFieldPending(field: String): Boolean =
+        (inFlightUserPrefsPatch?.hasField(field) == true) ||
+            (queuedUserPrefsSave?.first?.hasField(field) == true)
+
+    private fun mergeServerUserPrefs(incoming: UserPrefsSnapshot, applyUnpending: Boolean) {
+        var cur = lastServerUserPrefs
+        val revs = cur.revs.toMutableMap()
+        incoming.recentSlash?.let { list ->
+            val r = incoming.rev("recentSlash")
+            if (r >= cur.rev("recentSlash")) {
+                revs["recentSlash"] = r
+                cur = cur.copy(recentSlash = list, revs = revs.toMap())
+                if (applyUnpending && !userPrefFieldPending("recentSlash")) setLocalRecentSlash(list)
+            }
+        }
+        incoming.lastPicker?.let { lp ->
+            val r = incoming.rev("lastPicker")
+            if (r >= cur.rev("lastPicker")) {
+                revs["lastPicker"] = r
+                cur = cur.copy(lastPicker = lp, revs = revs.toMap())
+                if (applyUnpending && !userPrefFieldPending("lastPicker")) setLocalLastPicker(lp)
+            }
+        }
+        incoming.accent?.let { name ->
+            val r = incoming.rev("accent")
+            if (r >= cur.rev("accent")) {
+                revs["accent"] = r
+                cur = cur.copy(accent = name, revs = revs.toMap())
+                if (applyUnpending && !userPrefFieldPending("accent")) setLocalAccent(AccentChoice.fromName(name))
+            }
+        }
+        incoming.dictationWords?.let { words ->
+            val r = incoming.rev("dictationWords")
+            if (r >= cur.rev("dictationWords")) {
+                revs["dictationWords"] = r
+                cur = cur.copy(dictationWords = words, revs = revs.toMap())
+            }
+        }
+        lastServerUserPrefs = cur
+    }
+
+    private fun buildLocalUserPrefsSeed(): UserPrefsPatch = UserPrefsPatch(
+        recentSlash = if (lastServerUserPrefs.rev("recentSlash") == 0 && _recentSlash.value.isNotEmpty()) _recentSlash.value else null,
+        lastPicker = if (lastServerUserPrefs.rev("lastPicker") == 0 && !lastPickerPrefs.isEmpty) lastPickerPrefs else null,
+        accent = if (lastServerUserPrefs.rev("accent") == 0 && accentChoice != AccentChoice.SYSTEM) accentChoice.wire else null,
+    )
+
+    private fun receiveUserPrefs(remote: UserPrefsSnapshot?) {
+        if (remote != null) {
+            mergeServerUserPrefs(remote, applyUnpending = true)
+        }
+        if (userPrefsSeededConnection != _connection.value &&
+            userPrefsSaveJob == null && queuedUserPrefsSave == null
+        ) {
+            val seed = buildLocalUserPrefsSeed()
+            if (!seed.isEmpty) {
+                userPrefsSeededConnection = _connection.value
+                enqueueUserPrefsSave(seed, onlyIfUnset = true, baseline = seed)
+            }
+        }
+    }
+
+    private fun scheduleUserPrefsSeedRetry() {
+        if (buildLocalUserPrefsSeed().isEmpty) return
+        userPrefsSeedRetryJob?.cancel()
+        val token = userPrefsSaveToken
+        val conn = _connection.value
+        userPrefsSeedRetryJob = scope.launch {
+            delay(15_000L)
+            if (userPrefsSaveToken != token || _connection.value != conn ||
+                userPrefsSaveJob != null || queuedUserPrefsSave != null
+            ) return@launch
+            userPrefsSeedRetryJob = null
+            val latestSeed = buildLocalUserPrefsSeed()
+            if (latestSeed.isEmpty) return@launch
+            userPrefsSeededConnection = conn
+            enqueueUserPrefsSave(latestSeed, onlyIfUnset = true, baseline = latestSeed)
+        }
+    }
+
+    private fun reconcileUserPrefsFields(fields: UserPrefsPatch, fallback: UserPrefsPatch?) {
+        if (fields.recentSlash != null) {
+            (lastServerUserPrefs.recentSlash ?: fallback?.recentSlash)?.let(::setLocalRecentSlash)
+        }
+        if (fields.lastPicker != null) {
+            (lastServerUserPrefs.lastPicker ?: fallback?.lastPicker)?.let(::setLocalLastPicker)
+        }
+        if (fields.accent != null) {
+            (lastServerUserPrefs.accent ?: fallback?.accent)?.let { setLocalAccent(AccentChoice.fromName(it)) }
+        }
+    }
+
+    private fun enqueueUserPrefsSave(patch: UserPrefsPatch, onlyIfUnset: Boolean, baseline: UserPrefsPatch) {
+        val b = _backend.value ?: return
+        if (patch.isEmpty) return
+        userPrefsSeedRetryJob?.cancel()
+        userPrefsSeedRetryJob = null
+        if (userPrefsSaveJob != null) {
+            rollbackUserPrefsBaseline = rollbackUserPrefsBaseline.fillMissing(baseline)
+            val existing = queuedUserPrefsSave
+            queuedUserPrefsSave = when {
+                existing == null -> patch to onlyIfUnset
+                onlyIfUnset && !existing.second -> existing
+                !onlyIfUnset && existing.second -> patch to false
+                else -> existing.first.merge(patch) to existing.second
+            }
+            return
+        }
+        val token = ++userPrefsSaveToken
+        inFlightUserPrefsPatch = patch
+        inFlightUserPrefsOnlyIfUnset = onlyIfUnset
+        rollbackUserPrefsBaseline = baseline
+        userPrefsSaveJob = scope.launch {
+            try {
+                val saved = b.setUserPrefs(patch, onlyIfUnset = onlyIfUnset)
+                if (userPrefsSaveToken != token) return@launch
+                userPrefsSaveJob = null
+                inFlightUserPrefsPatch = null
+                inFlightUserPrefsOnlyIfUnset = false
+                mergeServerUserPrefs(saved, applyUnpending = false)
+                val next = queuedUserPrefsSave
+                if (next != null) {
+                    val unqueued = patch.withoutFieldsIn(next.first)
+                    if (!unqueued.isEmpty) {
+                        reconcileUserPrefsFields(unqueued, fallback = null)
+                    }
+                    val keepBaseline = rollbackUserPrefsBaseline
+                    queuedUserPrefsSave = null
+                    enqueueUserPrefsSave(next.first, onlyIfUnset = next.second, baseline = keepBaseline)
+                } else {
+                    rollbackUserPrefsBaseline = UserPrefsPatch()
+                    reconcileUserPrefsFields(patch, fallback = null)
+                    if (userPrefsSeededConnection == null && !buildLocalUserPrefsSeed().isEmpty) {
+                        scheduleUserPrefsSeedRetry()
+                    }
+                }
+            } catch (e: CancellationException) {
+                if (userPrefsSaveToken == token) {
+                    userPrefsSaveJob = null
+                    inFlightUserPrefsPatch = null
+                    inFlightUserPrefsOnlyIfUnset = false
+                }
+                throw e
+            } catch (e: Exception) {
+                if (userPrefsSaveToken != token) return@launch
+                userPrefsSaveJob = null
+                inFlightUserPrefsPatch = null
+                inFlightUserPrefsOnlyIfUnset = false
+                val keepBaseline = rollbackUserPrefsBaseline
+                val next = queuedUserPrefsSave
+                if (next != null) {
+                    val unqueued = patch.withoutFieldsIn(next.first)
+                    if (!unqueued.isEmpty) {
+                        if (onlyIfUnset) {
+                            reconcileUserPrefsFields(unqueued, fallback = null)
+                            if (!buildLocalUserPrefsSeed().isEmpty) {
+                                userPrefsSeededConnection = null
+                            }
+                        } else {
+                            reconcileUserPrefsFields(unqueued, fallback = keepBaseline)
+                            note("Couldn't save preferences: ${e.message ?: "unknown error"}")
+                        }
+                    }
+                    queuedUserPrefsSave = null
+                    enqueueUserPrefsSave(next.first, onlyIfUnset = next.second, baseline = keepBaseline)
+                } else if (onlyIfUnset) {
+                    rollbackUserPrefsBaseline = UserPrefsPatch()
+                    reconcileUserPrefsFields(patch, fallback = null)
+                    if (!buildLocalUserPrefsSeed().isEmpty) {
+                        userPrefsSeededConnection = null
+                        scheduleUserPrefsSeedRetry()
+                    }
+                } else {
+                    rollbackUserPrefsBaseline = UserPrefsPatch()
+                    reconcileUserPrefsFields(patch, fallback = keepBaseline)
+                    note("Couldn't save preferences: ${e.message ?: "unknown error"}")
+                }
+            }
+        }
+    }
+
+    fun recordSlashCommand(name: String) {
+        val before = _recentSlash.value
+        val next = SlashPalette.used(name, before)
+        setLocalRecentSlash(next)
+        if (next != before && _backend.value != null && apiVersion >= BackendApi.USER_PREFS) {
+            enqueueUserPrefsSave(UserPrefsPatch(recentSlash = next), onlyIfUnset = false, baseline = UserPrefsPatch(recentSlash = before))
+        }
+    }
+
+    fun rememberNewThreadPicker(poolId: String?, provider: String?, modelId: String?, effort: String?) {
+        val before = lastPickerPrefs
+        var nextPool = before.poolId
+        val nextPP = before.poolProviders.toMutableMap()
+        val nextModels = before.models.toMutableMap()
+        val nextEfforts = before.efforts.toMutableMap()
+        if (!poolId.isNullOrEmpty()) {
+            nextPool = poolId
+            if (!provider.isNullOrEmpty()) nextPP[poolId] = provider
+        }
+        if (!provider.isNullOrEmpty()) {
+            if (!modelId.isNullOrEmpty()) nextModels[provider] = modelId
+            if (!effort.isNullOrEmpty()) nextEfforts[provider] = effort
+        }
+        val next = LastPickerPrefs(nextPool, nextPP, nextModels, nextEfforts)
+        if (next == before) return
+        setLocalLastPicker(next)
+        if (_backend.value != null && apiVersion >= BackendApi.USER_PREFS) {
+            enqueueUserPrefsSave(UserPrefsPatch(lastPicker = next), onlyIfUnset = false, baseline = UserPrefsPatch(lastPicker = before))
+        }
+    }
+
+    fun chooseAccent(choice: AccentChoice) {
+        val before = accentChoice
+        if (choice == before) return
+        setLocalAccent(choice)
+        if (_backend.value != null && apiVersion >= BackendApi.USER_PREFS) {
+            enqueueUserPrefsSave(UserPrefsPatch(accent = choice.wire), onlyIfUnset = false, baseline = UserPrefsPatch(accent = before.wire))
+        }
+    }
     // Above init, which may connect: an initializer after it would set this
     // back to null once askIdentity had started.
     private var identityJob: Job? = null
@@ -284,9 +605,16 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
     val apiVersion: Int get() = knownApi
 
     private fun connect(pairing: Pairing, automatic: Boolean = false) {
+        val prevUrl = _pairing.value?.deploymentUrl ?: prefs.getString("syncedPrefsDeploymentURL", null)
+        val sameDeployment = prevUrl != null && prevUrl == pairing.deploymentUrl
         probeJob?.cancel()
         probeJob = null
         resetStarredSync()
+        resetUserPrefsSync(preservePending = sameDeployment)
+        if (prevUrl != null && prevUrl != pairing.deploymentUrl) {
+            clearLocalSyncedPrefs()
+        }
+        prefs.edit().putString("syncedPrefsDeploymentURL", pairing.deploymentUrl).apply()
         transport?.close()
         val t = ConvexFfiTransport(pairing.deploymentUrl)
         transport = t
@@ -486,6 +814,20 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
                     if (cause is TransportError.Unauthorized) { report(cause); false } else { delay(2000); true }
                 }.catch { }
             }.collect { remote -> receiveStarredModels(remote) }
+        }
+        scope.launch {
+            backendAnd { it >= BackendApi.USER_PREFS }.flatMapLatest { (b, supported) ->
+                if (b == null || !supported) emptyFlow()
+                else {
+                    pendingReconnectUserPrefs?.let { (patch, baseline) ->
+                        pendingReconnectUserPrefs = null
+                        enqueueUserPrefsSave(patch, onlyIfUnset = false, baseline = baseline)
+                    }
+                    b.userPrefs().retryWhen { cause, _ ->
+                        if (cause is TransportError.Unauthorized) { report(cause); false } else { delay(2000); true }
+                    }.catch { }
+                }
+            }.collect { remote -> receiveUserPrefs(remote) }
         }
         // Back online, or the socket came back: ask phone:me again (askIdentity).
         scope.launch {
@@ -735,8 +1077,9 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         probeJob?.cancel()
         probeJob = null
         resetStarredSync()
-        prefs.edit().remove("starredModels").apply()
-        starredModels = emptyList()
+        resetUserPrefsSync()
+        clearLocalSyncedPrefs()
+        prefs.edit().remove("syncedPrefsDeploymentURL").apply()
         watchdog.reset()
         transport?.close()
         transport = null
@@ -795,26 +1138,11 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         accountList: List<PhoneAccount> = accounts.value,
     ): ModelPickerContext {
         val r = runner(runnerId, runnerList)
-        val scoped = accountsForRunner(r?.runnerId ?: runnerId, accountList)
-        val defaults = r?.defaults
-        val effectiveAccountId = settings.accountId ?: defaults?.accountId.orEmpty()
-        val effectivePoolId = if (settings.accountId != null) null else (settings.poolId ?: defaults?.poolId)
-        val effectiveProvider = settings.provider
-            ?: scoped.firstOrNull { it.id == effectiveAccountId }?.provider
-            ?: scoped.firstOrNull()?.provider
-            ?: "claude"
-        return ModelPickerContext(
-            pools = r?.usagePools.orEmpty(),
-            accounts = scoped,
-            defaults = defaults,
-            accountId = effectiveAccountId,
-            provider = effectiveProvider,
-            poolId = effectivePoolId,
-            model = settings.model,
-            modelInUse = null,
-            effort = settings.effort,
-            effortInUse = null,
-            isNew = true,
+        return ModelPickerContext.forNewThread(
+            settings = settings,
+            runner = r,
+            accounts = accountList,
+            remembered = lastPickerPrefs,
         )
     }
 

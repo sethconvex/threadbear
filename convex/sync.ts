@@ -7,14 +7,14 @@ import { ConvexError, v } from 'convex/values';
 import { internalMutation, internalQuery, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
-import { messageButton, resetHint, runnerDefaults, threadFields, updateFailedValidator, usagePool, usageResets, views } from './schema';
+import { messageButton, resetHint, runnerDefaults, threadFields, updateFailedValidator, usagePool, usageResets, userPrefsPatch, userPrefsSnapshot, views } from './schema';
 import { API_VERSION } from './version';
 import { endpointProblem } from './webPushEndpoint';
 import { clear, command, machines } from './machines';
 import { CLEAR_RETRY_MS, clearStateFrom } from './clearStates';
 import { steppingFor } from './stepping';
 import { COMMAND_KEEP_MS as KEEP_MS, TAKEN_LEASE_MS as LEASE_MS } from './commandMachine';
-import { actAs, checkRunnerId, withoutCredentials, forbidden, hasAllowance, hasLiveKey, ownerFenced, SHARE_REKEY_DONE, SHARE_REKEY_STALE_MS, SHARE_REKEY_STARTED, isSeq, pageLimit, PRESENCE_FRESH_MS, presentAt, readRunnerOrder, readStarredModels, runnerAuth, runnerStatsRows, saveRunnerOrder, saveStarredModels, sha256, watchRunnersFor, boxOfRunner, MACHINE_ID } from './lib';
+import { actAs, checkRunnerId, withoutCredentials, forbidden, hasAllowance, hasLiveKey, ownerFenced, SHARE_REKEY_DONE, SHARE_REKEY_STALE_MS, SHARE_REKEY_STARTED, isSeq, pageLimit, PRESENCE_FRESH_MS, presentAt, readRunnerOrder, readStarredModels, readUserPrefs, runnerAuth, runnerStatsRows, saveRunnerOrder, saveStarredModels, saveUserPrefs, sha256, watchRunnersFor, boxOfRunner, MACHINE_ID } from './lib';
 import { scrubDoc, scrubEveryString, SCRUB_RULES_VERSION, HELD_BACK } from './redaction';
 import { dropHead, seedHeads, syncHead, syncHeads } from './projectHeads';
 import { dropNotes, putNotes, syncNotes } from './projectNotes';
@@ -4483,6 +4483,27 @@ export const setStarredModels = mutation({
   handler: async (ctx, { key, models, onlyIfUnset }) => {
     await runnerAuth(ctx, key, 'setStarredModels');
     return saveStarredModels(ctx, models, onlyIfUnset);
+  },
+});
+
+// API 118: cross-device user preferences (recent slash commands, last-used
+// new-thread picker choices, accent colour, dictation words). Any runner may
+// read; only the owner key (or a phone token via phone:setUserPrefs) writes.
+export const userPrefs = query({
+  args: { key: v.string() },
+  returns: v.union(userPrefsSnapshot, v.null()),
+  handler: async (ctx, { key }) => {
+    await runnerAuth(ctx, key, 'userPrefs');
+    return readUserPrefs(ctx);
+  },
+});
+
+export const setUserPrefs = mutation({
+  args: { key: v.string(), patch: userPrefsPatch, onlyIfUnset: v.optional(v.boolean()) },
+  returns: userPrefsSnapshot,
+  handler: async (ctx, { key, patch, onlyIfUnset }) => {
+    await runnerAuth(ctx, key, 'setUserPrefs');
+    return saveUserPrefs(ctx, patch, onlyIfUnset);
   },
 });
 

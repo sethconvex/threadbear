@@ -107,13 +107,36 @@ struct NewThreadView: View {
                         model.toggleStarredModel(provider: provider, id: id)
                     },
                     onPickModel: { row, column, provider in
-                        settings = pickerContext.draftForPickingModel(settings, row: row, column: column, provider: provider)
+                        let next = pickerContext.draftForPickingModel(settings, row: row, column: column, provider: provider)
+                        settings = next
+                        model.rememberNewThreadPicker(
+                            poolId: column == ModelPicker.unpooledColumn ? nil : column,
+                            provider: provider,
+                            modelId: row.id,
+                            effort: next.effort
+                        )
                     },
                     onPickEffort: { level in
-                        settings = pickerContext.draftForEffort(settings, level: level)
+                        let next = pickerContext.draftForEffort(settings, level: level)
+                        settings = next
+                        model.rememberNewThreadPicker(
+                            poolId: pickerContext.poolId,
+                            provider: pickerContext.provider,
+                            modelId: nil,
+                            effort: level
+                        )
                     },
                     onPickLogin: { accountId, column in
-                        settings = pickerContext.draftForLogin(settings, accountId: accountId, column: column)
+                        let next = pickerContext.draftForLogin(settings, accountId: accountId, column: column)
+                        settings = next
+                        if accountId == nil, column != ModelPicker.unpooledColumn {
+                            model.rememberNewThreadPicker(
+                                poolId: column,
+                                provider: next.provider,
+                                modelId: nil,
+                                effort: nil
+                            )
+                        }
                     }
                 )
             }
@@ -300,9 +323,10 @@ struct NewThreadView: View {
                 // API version came in as Start was tapped).
                 if model.canChooseRunner, runnerId == nil { pickRunner() }
                 // Taken once: the chips can still change while the request goes.
+                let resolved = pickerContext.resolvedNewThreadSettings(draft: settings)
                 let wireSettings = model.canChangeThreadSettings
-                    ? settings
-                    : NewThreadSettings(model: settings.model, effort: settings.effort)
+                    ? resolved
+                    : NewThreadSettings(model: resolved.model, effort: resolved.effort)
                 let draft = NewThreadDraft(
                     text: typed,
                     photos: photos,

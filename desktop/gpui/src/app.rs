@@ -205,6 +205,9 @@ pub struct Threadbear {
     /// Synced model-picker favourites (`starredModels.get`, `starredModels.set`,
     /// `starredModels.updated`, backend API 116).
     pub(crate) starred_sync: threadbear_core::starred_models::StarredSync,
+    /// Synced cross-device user preferences (`userPrefs.get`, `userPrefs.set`,
+    /// `userPrefs.updated`, backend API 118).
+    pub(crate) user_prefs_sync: threadbear_core::user_prefs::UserPrefsSync,
     /// The providers whose logins can run small jobs (titles, the
     /// librarian), from hello's `providers` (`ProviderInfo.smallJobs`).
     pub(crate) small_jobs: Vec<String>,
@@ -640,6 +643,7 @@ impl Threadbear {
             usage,
             runner_settings_state: Default::default(),
             starred_sync: Default::default(),
+            user_prefs_sync: Default::default(),
             small_jobs: vec!["claude".into()],
             settings_window: None,
             main_window: window.window_handle(),
@@ -1066,9 +1070,18 @@ impl Threadbear {
                             cx,
                         );
                     }
+                    let rollback = self.user_prefs_sync.on_disconnected();
+                    if !rollback.is_empty() {
+                        self.apply_user_prefs_patch(rollback, cx);
+                        self.show_error(
+                            "The runner disconnected before your preferences were saved.".into(),
+                            cx,
+                        );
+                    }
                 }
                 if connected {
                     self.starred_sync.on_connected();
+                    self.user_prefs_sync.on_connected();
                     self.load_list(cx);
                     self.refresh_restart(cx);
                     self.load_projects(cx);
@@ -1079,6 +1092,7 @@ impl Threadbear {
                     self.load_coordinators(cx);
                     self.load_runner_settings(cx);
                     self.load_starred_models(cx);
+                    self.load_user_prefs(cx);
                     self.load_schedules(cx);
                     self.load_remote(cx);
                     self.load_clis(cx);
@@ -1225,6 +1239,9 @@ impl Threadbear {
                 }
                 "starredModels.updated" => {
                     self.apply_starred_snapshot(&params, cx);
+                }
+                "userPrefs.updated" => {
+                    self.apply_user_prefs_snapshot(&params, cx);
                 }
                 // A login appearing or going, its models once asked, its
                 // usage; and the pools after a save: both replace `hello`'s.
@@ -1700,6 +1717,143 @@ impl Threadbear {
         .detach();
     }
 
+    /// Reads synced cross-device preferences from the runner (`userPrefs.get`).
+    pub(crate) fn load_user_prefs(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = call(client, "userPrefs.get", json!({})).await;
+            this.update(cx, |this, cx| {
+                if let Ok(v) = res {
+                    this.apply_user_prefs_snapshot(&v, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn local_user_prefs_patch(&self) -> threadbear_core::user_prefs::UserPrefsPatch {
+        use threadbear_core::user_prefs::{LastPickerPrefs, UserPrefsPatch};
+        let last_picker = LastPickerPrefs::from_remembered(&self.new_thread.prefs.remembered);
+        UserPrefsPatch {
+            recent_slash: Some(self.new_thread.prefs.recent_slash.clone()),
+            last_picker: (!last_picker.is_empty()).then_some(last_picker),
+            accent: Some(
+                self.settings
+                    .saved
+                    .accent
+                    .clone()
+                    .unwrap_or_else(|| "system".to_owned()),
+            ),
+            dictation_words: None,
+        }
+    }
+
+    pub(crate) fn apply_user_prefs_snapshot(&mut self, value: &Value, cx: &mut Context<Self>) {
+        use threadbear_core::user_prefs::UserPrefsSnapshot;
+        let (synced, snapshot) = UserPrefsSnapshot::decode_envelope(value);
+        let local = self.local_user_prefs_patch();
+        let effect = self
+            .user_prefs_sync
+            .on_server_snapshot(synced, snapshot, &local);
+        if !effect.apply.is_empty() {
+            self.apply_user_prefs_patch(effect.apply, cx);
+        }
+        if let Some(save) = effect.send {
+            self.send_user_prefs_save(save, cx);
+        }
+    }
+
+    fn apply_user_prefs_patch(
+        &mut self,
+        patch: threadbear_core::user_prefs::UserPrefsPatch,
+        cx: &mut Context<Self>,
+    ) {
+        let mut prefs_changed = false;
+        if let Some(recent) = patch.recent_slash {
+            if self.new_thread.prefs.recent_slash != recent {
+                self.new_thread.prefs.recent_slash = recent;
+                prefs_changed = true;
+            }
+        }
+        if let Some(lp) = patch.last_picker {
+            if lp.apply_to_remembered(&mut self.new_thread.prefs.remembered) {
+                prefs_changed = true;
+            }
+        }
+        if prefs_changed {
+            self.new_thread.save();
+            cx.notify();
+        }
+        if let Some(accent_name) = patch.accent {
+            let accent = crate::style::Accent::from_name(&accent_name);
+            let saved_val =
+                (accent != crate::style::Accent::System).then(|| accent.name().to_owned());
+            if self.settings.saved.accent != saved_val || crate::style::accent_choice() != accent {
+                crate::style::set_accent_choice(accent, cx);
+                self.settings.saved.accent = saved_val;
+                self.settings.save();
+                cx.refresh_windows();
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn save_user_prefs(
+        &mut self,
+        patch: threadbear_core::user_prefs::UserPrefsPatch,
+        baseline: threadbear_core::user_prefs::UserPrefsPatch,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(save) = self.user_prefs_sync.queue_save(patch, false, baseline) {
+            self.send_user_prefs_save(save, cx);
+        }
+    }
+
+    fn send_user_prefs_save(
+        &mut self,
+        save: threadbear_core::user_prefs::PrefsSave,
+        cx: &mut Context<Self>,
+    ) {
+        use threadbear_core::user_prefs::UserPrefsSnapshot;
+        let client = self.client.clone();
+        let seq = save.seq;
+        let mut params = json!({ "patch": save.patch.to_json() });
+        if save.only_if_unset {
+            params["onlyIfUnset"] = json!(true);
+        }
+        cx.spawn(async move |this, cx| {
+            let res = call(client, "userPrefs.set", params).await;
+            this.update(cx, |this, cx| {
+                let effect = match res {
+                    Ok(v) => {
+                        let (synced, snapshot) = UserPrefsSnapshot::decode_envelope(&v);
+                        this.user_prefs_sync.on_save_ok(seq, synced, snapshot)
+                    }
+                    Err(e) => {
+                        let unsupported = e.code == -32601;
+                        let effect = this.user_prefs_sync.on_save_err(seq, unsupported);
+                        if effect.failed_user_save {
+                            this.show_error(
+                                format!("Couldn't save preferences: {}", e.message),
+                                cx,
+                            );
+                        }
+                        effect
+                    }
+                };
+                if !effect.apply.is_empty() {
+                    this.apply_user_prefs_patch(effect.apply, cx);
+                }
+                if let Some(next) = effect.send {
+                    this.send_user_prefs_save(next, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// `updateSettings`: shown at once; queued behind any in-flight update so
     /// the runner applies edits in order and an earlier reply cannot overwrite
     /// a newer local change. `change` is what `settings.update` takes.
@@ -1814,10 +1968,28 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        use threadbear_core::user_prefs::UserPrefsPatch;
+        let before = self
+            .settings
+            .saved
+            .accent
+            .clone()
+            .unwrap_or_else(|| "system".to_owned());
         crate::style::set_accent_choice(accent, cx);
         self.settings.saved.accent =
             (accent != crate::style::Accent::System).then(|| accent.name().to_owned());
         self.look_changed(window, cx);
+        self.save_user_prefs(
+            UserPrefsPatch {
+                accent: Some(accent.name().to_owned()),
+                ..Default::default()
+            },
+            UserPrefsPatch {
+                accent: Some(before),
+                ..Default::default()
+            },
+            cx,
+        );
     }
 
     /// Appearance's Spacing: Compact or Roomy.

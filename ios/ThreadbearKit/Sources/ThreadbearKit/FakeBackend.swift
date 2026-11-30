@@ -14,6 +14,7 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     private var scheduleList: [PhoneSchedule]
     private var pocketCards = FakeBackend.samplePocket
     private var starredModelsSnapshot: StarredModelsSnapshot? = StarredModelsSnapshot(models: [], rev: 1)
+    private var userPrefsSnapshot: UserPrefsSnapshot? = UserPrefsSnapshot(revs: [:])
     private var commands: [String: CommandStatus] = [:]
     /// Messages sent while the runner's offline (`runnerOnline: false`),
     /// by thread, as phone:waiting lists them.
@@ -579,6 +580,44 @@ public final class FakeBackend: Backend, @unchecked Sendable {
                 s.starredModelsSnapshot = next
                 result = next
             }
+        }
+        return result
+    }
+
+    public func userPrefs() -> AsyncThrowingStream<UserPrefsSnapshot?, Error> {
+        watch { [unowned self] in lock.withLock { userPrefsSnapshot } }
+    }
+
+    public func setUserPrefs(_ patch: UserPrefsPatch, onlyIfUnset: Bool = false) async throws -> UserPrefsSnapshot {
+        var result = UserPrefsSnapshot()
+        mutate { s in
+            var cur = s.userPrefsSnapshot ?? UserPrefsSnapshot()
+            if let v = patch.recentSlash, !(onlyIfUnset && cur.rev(for: "recentSlash") > 0) {
+                if cur.recentSlash != v || cur.rev(for: "recentSlash") == 0 {
+                    cur.recentSlash = v
+                    cur.revs["recentSlash"] = cur.rev(for: "recentSlash") + 1
+                }
+            }
+            if let v = patch.lastPicker, !(onlyIfUnset && cur.rev(for: "lastPicker") > 0) {
+                if cur.lastPicker != v || cur.rev(for: "lastPicker") == 0 {
+                    cur.lastPicker = v
+                    cur.revs["lastPicker"] = cur.rev(for: "lastPicker") + 1
+                }
+            }
+            if let v = patch.accent, !(onlyIfUnset && cur.rev(for: "accent") > 0) {
+                if cur.accent != v || cur.rev(for: "accent") == 0 {
+                    cur.accent = v
+                    cur.revs["accent"] = cur.rev(for: "accent") + 1
+                }
+            }
+            if let v = patch.dictationWords, !(onlyIfUnset && cur.rev(for: "dictationWords") > 0) {
+                if cur.dictationWords != v || cur.rev(for: "dictationWords") == 0 {
+                    cur.dictationWords = v
+                    cur.revs["dictationWords"] = cur.rev(for: "dictationWords") + 1
+                }
+            }
+            s.userPrefsSnapshot = cur
+            result = cur
         }
         return result
     }

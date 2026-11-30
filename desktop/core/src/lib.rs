@@ -98,6 +98,7 @@ pub mod thread_panels;
 pub mod transcript;
 pub mod updates;
 pub mod usage;
+pub mod user_prefs;
 pub mod wait_for;
 pub mod web_runtime;
 pub mod zoom;

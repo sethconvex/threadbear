@@ -90,7 +90,7 @@ import { SettingsService, modelMethods, settingsMethods } from './settings.ts';
 import { SelfProfiler, profileMethods, watchStalls } from './self-profile.ts';
 import { TrustOffThread } from './trust-off-thread.ts';
 import { InstructionsStore, instructionsMethods } from './instructions.ts';
-import { ConvexSync, convexPoster, convexUploader, defaultRunnerName, ensureRunnerId, keyRejected, readSyncKey, LIVE_REQUEST_API_VERSION, SHARE_LOGINS_API_VERSION, MAX_STARRED_MODELS, validStarredModelKey } from './sync.ts';
+import { ConvexSync, convexPoster, convexUploader, defaultRunnerName, ensureRunnerId, keyRejected, readSyncKey, LIVE_REQUEST_API_VERSION, SHARE_LOGINS_API_VERSION, MAX_STARRED_MODELS, validStarredModelKey, validateUserPrefsPatch } from './sync.ts';
 import { BOX_NO_SCHEDULES, BoxFolderBroken, bootBox, readBoxSecrets, enterBoxEnv, markSetUp, prepareBoxFolder, readBoxBoot, repoFolderName, setBaseline, setSaveHold, type ActionPost, type BoxSecrets } from './box-mode.ts';
 import { BoxProcesses } from './box-procs.ts';
 import { asSave, closeSpawns, installSpawnGate, openSpawns } from './spawn-gate.ts';
@@ -1547,6 +1547,22 @@ async function main(): Promise<void> {
       throw new RpcError(ErrorCode.badParams, 'onlyIfUnset must be a boolean');
     }
     return sync.setStarredModels(models, onlyIfUnset ? { onlyIfUnset: true } : {});
+  };
+  // Cross-device user preferences (docs/protocol/connection.md, backend API 118).
+  methods['userPrefs.get'] = () => sync.userPrefsState();
+  methods['userPrefs.set'] = async (p) => {
+    const params = p as { patch?: unknown; onlyIfUnset?: unknown } | undefined;
+    let patch;
+    try {
+      patch = validateUserPrefsPatch(params?.patch);
+    } catch (e) {
+      throw new RpcError(ErrorCode.badParams, e instanceof Error ? e.message : String(e));
+    }
+    const onlyIfUnset = params?.onlyIfUnset;
+    if (onlyIfUnset !== undefined && typeof onlyIfUnset !== 'boolean') {
+      throw new RpcError(ErrorCode.badParams, 'onlyIfUnset must be a boolean');
+    }
+    return sync.setUserPrefs(patch, onlyIfUnset ? { onlyIfUnset: true } : {});
   };
   // A file here, for a Mac app showing one of this runner's threads from
   // another Mac (files.ts).

@@ -185,6 +185,7 @@ export type Notification =
   | { method: 'clis.updated'; params: { clis: CliStatus[] } }
   | { method: 'settings.updated'; params: { settings: Settings } }
   | { method: 'starredModels.updated'; params: { models: string[] | null; rev?: number; synced: boolean } }
+  | { method: 'userPrefs.updated'; params: { prefs: import('./sync.ts').UserPrefsSnapshot | null; synced: boolean } }
   | { method: 'instructions.updated'; params: { instructions: import('./instructions.ts').StandingInstructions } }
   | { method: 'runner.updates'; params: { updates: RunnerUpdates } }
   | { method: 'projects.updated'; params: { projects: Project[] } }

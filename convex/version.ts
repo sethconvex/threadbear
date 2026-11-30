@@ -550,4 +550,8 @@
 // 117: shared memory accepts `vault/...` paths for the unified git-backed
 //    Memory Vault (memoryVault experiment). Older backends reject them, so
 //    runners upload `vault/...` paths only from 117.
-export const API_VERSION = 117;
+// 118: synced cross-device user preferences (`userPrefs` table,
+//    phone:userPrefs, phone:setUserPrefs, sync:userPrefs, sync:setUserPrefs)
+//    carrying `recentSlash`, `lastPicker`, `accent` and `dictationWords` with
+//    per-field monotonic `revs` and per-field `onlyIfUnset` seeding.
+export const API_VERSION = 118;

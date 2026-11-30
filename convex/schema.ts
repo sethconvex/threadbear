@@ -51,6 +51,26 @@ export const runnerDefaults = v.object({
   models: v.optional(v.record(v.string(), v.string())),
   efforts: v.optional(v.record(v.string(), v.string())),
 });
+// API 118: last-used new-thread picker choices synced across Mac and phones.
+export const lastPickerPrefs = v.object({
+  poolId: v.optional(v.string()),
+  poolProviders: v.optional(v.record(v.string(), v.string())),
+  models: v.optional(v.record(v.string(), v.string())),
+  efforts: v.optional(v.record(v.string(), v.string())),
+});
+export const userPrefsPatch = v.object({
+  recentSlash: v.optional(v.array(v.string())),
+  lastPicker: v.optional(lastPickerPrefs),
+  accent: v.optional(v.string()),
+  dictationWords: v.optional(v.array(v.string())),
+});
+export const userPrefsSnapshot = v.object({
+  recentSlash: v.optional(v.array(v.string())),
+  lastPicker: v.optional(lastPickerPrefs),
+  accent: v.optional(v.string()),
+  dictationWords: v.optional(v.array(v.string())),
+  revs: v.record(v.string(), v.number()),
+});
 // API 104: a Codex login's usage resets (with when they were read, so the
 // newest read wins on every runner) and the hint to use one
 // (docs/protocol/settings.md, "Telling Mike about resets").
@@ -1349,6 +1369,17 @@ export const appSchema = defineSchema({
   // `rev` increases on each change so a delayed save reply never overwrites
   // a newer live subscription snapshot from another device.
   starredModels: defineTable({ models: v.array(v.string()), rev: v.optional(v.number()) }),
+
+  // One row: cross-device user preferences synced across Mac, iPhone and
+  // Android (API 118): recent slash commands, last-used new-thread picker
+  // choices, accent colour, and dictation custom words, with per-field `revs`.
+  userPrefs: defineTable({
+    recentSlash: v.optional(v.array(v.string())),
+    lastPicker: v.optional(lastPickerPrefs),
+    accent: v.optional(v.string()),
+    dictationWords: v.optional(v.array(v.string())),
+    revs: v.optional(v.record(v.string(), v.number())),
+  }),
 
   accounts: defineTable({
     runnerId: v.string(),

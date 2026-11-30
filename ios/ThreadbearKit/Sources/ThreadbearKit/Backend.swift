@@ -52,6 +52,14 @@ public extension Backend {
     func setStarredModels(_ models: [String], onlyIfUnset: Bool = false) async throws -> StarredModelsSnapshot {
         StarredModelsSnapshot(models: models, rev: 1)
     }
+
+    func userPrefs() -> AsyncThrowingStream<UserPrefsSnapshot?, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func setUserPrefs(_ patch: UserPrefsPatch, onlyIfUnset: Bool = false) async throws -> UserPrefsSnapshot {
+        UserPrefsSnapshot(recentSlash: patch.recentSlash, lastPicker: patch.lastPicker, accent: patch.accent, dictationWords: patch.dictationWords, revs: [:])
+    }
 }
 
 public protocol Backend: Sendable {
@@ -174,6 +182,10 @@ public protocol Backend: Sendable {
     func starredModels() -> AsyncThrowingStream<StarredModelsSnapshot?, Error>
     /// Saves starred model keys ("<provider>:<id>", backend API 116).
     func setStarredModels(_ models: [String], onlyIfUnset: Bool) async throws -> StarredModelsSnapshot
+    /// Cross-device user preferences (backend API 118), live. Nil until any field is saved.
+    func userPrefs() -> AsyncThrowingStream<UserPrefsSnapshot?, Error>
+    /// Patches cross-device user preferences (backend API 118).
+    func setUserPrefs(_ patch: UserPrefsPatch, onlyIfUnset: Bool) async throws -> UserPrefsSnapshot
 }
 
 /// The real backend: convex/phone.ts, called with the phone token.
@@ -649,6 +661,17 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
         if onlyIfUnset { extra["onlyIfUnset"] = .bool(true) }
         let data = try await transport.mutation("phone:setStarredModels", args(extra))
         return try Self.decode(StarredModelsSnapshot.self, data)
+    }
+
+    public func userPrefs() -> AsyncThrowingStream<UserPrefsSnapshot?, Error> {
+        live("phone:userPrefs", [:], as: UserPrefsSnapshot?.self)
+    }
+
+    public func setUserPrefs(_ patch: UserPrefsPatch, onlyIfUnset: Bool = false) async throws -> UserPrefsSnapshot {
+        var extra: [String: JSONValue] = ["patch": patch.toJSONValue()]
+        if onlyIfUnset { extra["onlyIfUnset"] = .bool(true) }
+        let data = try await transport.mutation("phone:setUserPrefs", args(extra))
+        return try Self.decode(UserPrefsSnapshot.self, data)
     }
 }
 

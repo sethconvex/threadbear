@@ -1043,7 +1043,7 @@ public enum BackendCompatibility {
     /// The newest backend API this app knows. From 2 a thread's messages come
     /// from phone:messages (every message and tool line, paged in Convex);
     /// an older backend still gets phone:thread and the runner's paging.
-    public static let currentAPIVersion = 116
+    public static let currentAPIVersion = 118
     public static let messagePagesAPIVersion = 2
     /// From 79 phone:messages gives a login's notes to an app that asks.
     public static let loginNotesAPIVersion = 79
@@ -1142,6 +1142,9 @@ public enum BackendCompatibility {
     /// From 116 starred models in the model picker sync through Convex
     /// (`phone:starredModels`, `phone:setStarredModels`).
     public static let starredModelsAPIVersion = 116
+    /// From 118 cross-device user preferences sync through Convex
+    /// (`phone:userPrefs`, `phone:setUserPrefs`).
+    public static let userPrefsAPIVersion = 118
 
     /// The line to show, or nil when the backend is fine.
     public static func problem(_ identity: PhoneIdentity) -> String? {
@@ -1159,6 +1162,163 @@ public struct StarredModelsSnapshot: Codable, Sendable, Equatable {
     public init(models: [String], rev: Int) {
         self.models = models
         self.rev = rev
+    }
+}
+
+/// Wayne Sutton's bear accent colours (matching desktop `style::Accent`), synced via `userPrefs.accent`.
+public enum AccentChoice: String, CaseIterable, Codable, Sendable, Identifiable {
+    case system, fur, honey, berry, rose, plum, sky, moss, slate
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .system: "System Blue"
+        case .fur: "Fur"
+        case .honey: "Honey"
+        case .berry: "Berry"
+        case .rose: "Rose"
+        case .plum: "Plum"
+        case .sky: "Sky"
+        case .moss: "Moss"
+        case .slate: "Slate"
+        }
+    }
+
+    /// 24-bit RGB hex matching desktop `style::Accent::rgb`, or nil for the system default.
+    public var rgb: UInt32? {
+        switch self {
+        case .system: nil
+        case .fur: 0xD69454
+        case .honey: 0xE0A33A
+        case .berry: 0xC2414B
+        case .rose: 0xD9668C
+        case .plum: 0x8A5CC2
+        case .sky: 0x3E8ED0
+        case .moss: 0x5E9B4F
+        case .slate: 0x6B7280
+        }
+    }
+
+    public static func fromName(_ name: String?) -> AccentChoice {
+        guard let name else { return .system }
+        return AccentChoice(rawValue: name) ?? .system
+    }
+}
+
+/// Last-used new-thread picker choices synced across Mac and phones (`userPrefs.lastPicker`, API 118).
+public struct LastPickerPrefs: Codable, Sendable, Equatable {
+    public var poolId: String?
+    public var poolProviders: [String: String]?
+    public var models: [String: String]?
+    public var efforts: [String: String]?
+
+    public init(poolId: String? = nil, poolProviders: [String: String]? = nil, models: [String: String]? = nil, efforts: [String: String]? = nil) {
+        self.poolId = poolId?.isEmpty == false ? poolId : nil
+        self.poolProviders = poolProviders?.isEmpty == false ? poolProviders : nil
+        self.models = models?.isEmpty == false ? models : nil
+        self.efforts = efforts?.isEmpty == false ? efforts : nil
+    }
+
+    public var isEmpty: Bool {
+        poolId == nil && (poolProviders?.isEmpty ?? true) && (models?.isEmpty ?? true) && (efforts?.isEmpty ?? true)
+    }
+
+    public func toJSONValue() -> JSONValue {
+        var obj: [String: JSONValue] = [:]
+        if let poolId, !poolId.isEmpty { obj["poolId"] = .string(poolId) }
+        if let poolProviders, !poolProviders.isEmpty {
+            obj["poolProviders"] = .object(poolProviders.mapValues(JSONValue.string))
+        }
+        if let models, !models.isEmpty {
+            obj["models"] = .object(models.mapValues(JSONValue.string))
+        }
+        if let efforts, !efforts.isEmpty {
+            obj["efforts"] = .object(efforts.mapValues(JSONValue.string))
+        }
+        return .object(obj)
+    }
+}
+
+/// Partial update to cross-device user preferences (`phone:setUserPrefs`, API 118).
+public struct UserPrefsPatch: Sendable, Equatable {
+    public var recentSlash: [String]?
+    public var lastPicker: LastPickerPrefs?
+    public var accent: String?
+    public var dictationWords: [String]?
+
+    public init(recentSlash: [String]? = nil, lastPicker: LastPickerPrefs? = nil, accent: String? = nil, dictationWords: [String]? = nil) {
+        self.recentSlash = recentSlash
+        self.lastPicker = lastPicker
+        self.accent = accent
+        self.dictationWords = dictationWords
+    }
+
+    public var isEmpty: Bool {
+        recentSlash == nil && lastPicker == nil && accent == nil && dictationWords == nil
+    }
+
+    public mutating func merge(_ other: UserPrefsPatch) {
+        if let v = other.recentSlash { recentSlash = v }
+        if let v = other.lastPicker { lastPicker = v }
+        if let v = other.accent { accent = v }
+        if let v = other.dictationWords { dictationWords = v }
+    }
+
+    public mutating func fillMissing(from baseline: UserPrefsPatch) {
+        if recentSlash == nil { recentSlash = baseline.recentSlash }
+        if lastPicker == nil { lastPicker = baseline.lastPicker }
+        if accent == nil { accent = baseline.accent }
+        if dictationWords == nil { dictationWords = baseline.dictationWords }
+    }
+
+    public func hasField(_ field: String) -> Bool {
+        switch field {
+        case "recentSlash": recentSlash != nil
+        case "lastPicker": lastPicker != nil
+        case "accent": accent != nil
+        case "dictationWords": dictationWords != nil
+        default: false
+        }
+    }
+
+    public func withoutFields(in other: UserPrefsPatch) -> UserPrefsPatch {
+        UserPrefsPatch(
+            recentSlash: other.recentSlash == nil ? recentSlash : nil,
+            lastPicker: other.lastPicker == nil ? lastPicker : nil,
+            accent: other.accent == nil ? accent : nil,
+            dictationWords: other.dictationWords == nil ? dictationWords : nil
+        )
+    }
+
+    public func toJSONValue() -> JSONValue {
+        var obj: [String: JSONValue] = [:]
+        if let recentSlash { obj["recentSlash"] = .array(recentSlash.map(JSONValue.string)) }
+        if let lastPicker { obj["lastPicker"] = lastPicker.toJSONValue() }
+        if let accent { obj["accent"] = .string(accent) }
+        if let dictationWords { obj["dictationWords"] = .array(dictationWords.map(JSONValue.string)) }
+        return .object(obj)
+    }
+}
+
+/// Cross-device user preferences snapshot (`phone:userPrefs`, `phone:setUserPrefs`, API 118).
+public struct UserPrefsSnapshot: Codable, Sendable, Equatable {
+    public var recentSlash: [String]?
+    public var lastPicker: LastPickerPrefs?
+    public var accent: String?
+    public var dictationWords: [String]?
+    public var revs: [String: Int]
+
+    public init(recentSlash: [String]? = nil, lastPicker: LastPickerPrefs? = nil, accent: String? = nil, dictationWords: [String]? = nil, revs: [String: Int] = [:]) {
+        self.recentSlash = recentSlash
+        self.lastPicker = lastPicker
+        self.accent = accent
+        self.dictationWords = dictationWords
+        self.revs = revs
+    }
+
+    public func rev(for field: String) -> Int {
+        revs[field] ?? 0
     }
 }
 

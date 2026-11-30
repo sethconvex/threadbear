@@ -135,4 +135,88 @@ import Testing
         #expect(call?.1["models"] == .array([.string("opencode:google/gemini-4-neon")]))
         #expect(call?.1["onlyIfUnset"] == .bool(true))
     }
+
+    @Test func convexUserPrefsDecodesAndSendsPartialPatches() async throws {
+        final class PrefsTransport: ConvexTransport, @unchecked Sendable {
+            let lock = NSLock()
+            var mutations: [(String, [String: JSONValue])] = []
+            let payloads: [Data]
+            init(payloads: [Data]) { self.payloads = payloads }
+            func subscribe(_ name: String, _ args: [String: JSONValue]) -> AsyncThrowingStream<Data, Error> {
+                let payloads = self.payloads
+                return AsyncThrowingStream { c in
+                    for p in payloads { c.yield(p) }
+                    c.finish()
+                }
+            }
+            func query(_ name: String, _ args: [String: JSONValue]) async throws -> Data { Data("null".utf8) }
+            func mutation(_ name: String, _ args: [String: JSONValue]) async throws -> Data {
+                lock.withLock { mutations.append((name, args)) }
+                return Data(#"{"accent":"honey","revs":{"accent":2}}"#.utf8)
+            }
+            func action(_ name: String, _ args: [String: JSONValue]) async throws -> Data { Data("null".utf8) }
+            func connectionStates() -> AsyncStream<Bool> { AsyncStream { $0.finish() } }
+        }
+
+        let transport = PrefsTransport(payloads: [
+            Data("null".utf8),
+            Data(#"{"recentSlash":["commit"],"lastPicker":{"poolId":"convex","poolProviders":{"convex":"opencode"},"models":{"opencode":"google/gemini-4-neon"}},"accent":"fur","dictationWords":["Threadbear"],"revs":{"recentSlash":1,"lastPicker":1,"accent":1,"dictationWords":1}}"#.utf8),
+        ])
+        let backend = ConvexBackend(transport: transport, token: "tb_x")
+        var seen: [UserPrefsSnapshot?] = []
+        for try await value in backend.userPrefs() {
+            seen.append(value)
+        }
+        #expect(seen.count == 2)
+        #expect(seen[0] == nil)
+        #expect(seen[1]?.accent == "fur")
+        #expect(seen[1]?.lastPicker?.poolId == "convex")
+        #expect(seen[1]?.recentSlash == ["commit"])
+        #expect(seen[1]?.dictationWords == ["Threadbear"])
+
+        let saved = try await backend.setUserPrefs(UserPrefsPatch(accent: "honey"), onlyIfUnset: true)
+        #expect(saved.accent == "honey")
+        #expect(saved.rev(for: "accent") == 2)
+        let call = transport.lock.withLock { transport.mutations.first }
+        #expect(call?.0 == "phone:setUserPrefs")
+        #expect(call?.1["onlyIfUnset"] == .bool(true))
+    }
+
+    @Test func newThreadPickerHonorsSyncedLastPickerChoices() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let pools = [
+            PhoneUsagePool(id: "main", title: "Main", accountIds: ["claude-1"]),
+            PhoneUsagePool(id: "convex", title: "Convex", accountIds: ["opencode-main"]),
+        ]
+        let accounts = [
+            PhoneAccount(id: "claude-1", runnerId: "mac", provider: "claude", title: "1", defaultModel: "opus",
+                         models: [PhoneModelChoice(id: "opus", title: "Opus")]),
+            PhoneAccount(id: "opencode-main", runnerId: "mac", provider: "opencode", title: "OpenCode",
+                         models: [PhoneModelChoice(id: "google/gemini-4-neon", title: "Gemini 4 Neon")]),
+        ]
+        let runner = PhoneRunner(
+            runnerId: "mac", name: "Mac", lastSeenAt: now,
+            usagePools: pools,
+            defaults: PhoneRunnerDefaults(poolId: "main", accountId: "claude-1", models: ["claude": "opus"])
+        )
+        let remembered = LastPickerPrefs(
+            poolId: "convex",
+            poolProviders: ["convex": "opencode"],
+            models: ["opencode": "google/gemini-4-neon"]
+        )
+        let ctx = ModelPickerContext.forNewThread(
+            settings: NewThreadSettings(),
+            runner: runner,
+            accounts: accounts,
+            remembered: remembered,
+            now: now
+        )
+        #expect(ctx.poolId == "convex")
+        #expect(ctx.provider == "opencode")
+        #expect(ctx.effectiveModel == "google/gemini-4-neon")
+        let wire = ctx.resolvedNewThreadSettings(draft: NewThreadSettings())
+        #expect(wire.poolId == "convex")
+        #expect(wire.provider == "opencode")
+        #expect(wire.model == "google/gemini-4-neon")
+    }
 }

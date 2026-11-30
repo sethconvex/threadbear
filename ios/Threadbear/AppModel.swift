@@ -211,7 +211,13 @@ final class AppModel {
     }
 
     func newThreadPickerContext(settings: NewThreadSettings, runnerId: String?) -> ModelPickerContext {
-        ModelPickerContext.forNewThread(settings: settings, runner: runner(for: runnerId), accounts: accounts, now: now)
+        ModelPickerContext.forNewThread(
+            settings: settings,
+            runner: runner(for: runnerId),
+            accounts: accounts,
+            remembered: lastPickerPrefs,
+            now: now
+        )
     }
 
     func isChangingSettings(_ threadId: String) -> Bool {
@@ -244,9 +250,329 @@ final class AppModel {
     /// Why a thread's list didn't come: its runner is away, or it failed.
     var slashCommandsProblem: [String: String] = [:]
     @ObservationIgnored private var slashLoading: Set<String> = []
-    /// The commands picked from the palette lately, newest first.
-    var recentSlashCommands: [String] = UserDefaults.standard.stringArray(forKey: "recentSlashCommands") ?? [] {
-        didSet { UserDefaults.standard.set(recentSlashCommands, forKey: "recentSlashCommands") }
+    /// The commands picked from the palette lately, newest first (synced via `userPrefs.recentSlash`).
+    var recentSlashCommands: [String] = UserDefaults.standard.stringArray(forKey: "recentSlashCommands") ?? []
+    /// Last-used new-thread picker choices (synced via `userPrefs.lastPicker`).
+    var lastPickerPrefs: LastPickerPrefs = AppModel.loadLocalLastPicker()
+    /// App-wide accent colour (synced via `userPrefs.accent`).
+    var accentChoice: AccentChoice = AccentChoice.fromName(UserDefaults.standard.string(forKey: "accentChoice"))
+    var accentColor: Color? { accentChoice.swiftUIColor }
+
+    @ObservationIgnored private var userPrefsSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var userPrefsSeedRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var userPrefsSaveToken: UInt64 = 0
+    @ObservationIgnored private var inFlightUserPrefsPatch: UserPrefsPatch?
+    @ObservationIgnored private var inFlightUserPrefsOnlyIfUnset = false
+    @ObservationIgnored private var queuedUserPrefsSave: (patch: UserPrefsPatch, onlyIfUnset: Bool)?
+    @ObservationIgnored private var rollbackUserPrefsBaseline = UserPrefsPatch()
+    @ObservationIgnored private var lastServerUserPrefs = UserPrefsSnapshot()
+    @ObservationIgnored private var userPrefsSeededConnection: Int?
+    @ObservationIgnored private var pendingReconnectUserPrefs: (patch: UserPrefsPatch, baseline: UserPrefsPatch)?
+
+    private static func loadLocalLastPicker() -> LastPickerPrefs {
+        guard let data = UserDefaults.standard.data(forKey: "lastPickerPrefs"),
+              let decoded = try? JSONDecoder().decode(LastPickerPrefs.self, from: data) else {
+            return LastPickerPrefs()
+        }
+        return decoded
+    }
+
+    private func capturePendingUserPrefs() -> (patch: UserPrefsPatch, baseline: UserPrefsPatch)? {
+        var combined = UserPrefsPatch()
+        if let inFlight = inFlightUserPrefsPatch, !inFlightUserPrefsOnlyIfUnset {
+            combined.merge(inFlight)
+        }
+        if let queued = queuedUserPrefsSave, !queued.onlyIfUnset {
+            combined.merge(queued.patch)
+        }
+        guard !combined.isEmpty else { return nil }
+        return (combined, rollbackUserPrefsBaseline)
+    }
+
+    private func resetUserPrefsSync(preservePending: Bool = false) {
+        let pending = preservePending ? capturePendingUserPrefs() : nil
+        userPrefsSaveToken &+= 1
+        userPrefsSaveTask?.cancel()
+        userPrefsSaveTask = nil
+        userPrefsSeedRetryTask?.cancel()
+        userPrefsSeedRetryTask = nil
+        inFlightUserPrefsPatch = nil
+        inFlightUserPrefsOnlyIfUnset = false
+        queuedUserPrefsSave = nil
+        rollbackUserPrefsBaseline = UserPrefsPatch()
+        lastServerUserPrefs = UserPrefsSnapshot()
+        userPrefsSeededConnection = nil
+        pendingReconnectUserPrefs = pending
+    }
+
+    private func clearLocalSyncedPrefs() {
+        UserDefaults.standard.removeObject(forKey: "starredModels")
+        starredModels = []
+        UserDefaults.standard.removeObject(forKey: "recentSlashCommands")
+        UserDefaults.standard.removeObject(forKey: "lastPickerPrefs")
+        UserDefaults.standard.removeObject(forKey: "accentChoice")
+        DictationWords.shared.resetForUnpair()
+        recentSlashCommands = []
+        lastPickerPrefs = LastPickerPrefs()
+        accentChoice = .system
+    }
+
+    private func setLocalRecentSlash(_ list: [String]) {
+        if recentSlashCommands != list { recentSlashCommands = list }
+        if !isFake { UserDefaults.standard.set(list, forKey: "recentSlashCommands") }
+    }
+
+    private func setLocalLastPicker(_ lp: LastPickerPrefs) {
+        if lastPickerPrefs != lp { lastPickerPrefs = lp }
+        if !isFake, let data = try? JSONEncoder().encode(lp) {
+            UserDefaults.standard.set(data, forKey: "lastPickerPrefs")
+        }
+    }
+
+    private func setLocalAccent(_ choice: AccentChoice) {
+        if accentChoice != choice { accentChoice = choice }
+        if !isFake { UserDefaults.standard.set(choice.rawValue, forKey: "accentChoice") }
+    }
+
+    private func userPrefFieldPending(_ field: String) -> Bool {
+        (inFlightUserPrefsPatch?.hasField(field) == true)
+            || (queuedUserPrefsSave?.patch.hasField(field) == true)
+    }
+
+    private func mergeServerUserPrefs(_ incoming: UserPrefsSnapshot, applyUnpending: Bool) {
+        if let list = incoming.recentSlash, incoming.rev(for: "recentSlash") >= lastServerUserPrefs.rev(for: "recentSlash") {
+            lastServerUserPrefs.revs["recentSlash"] = incoming.rev(for: "recentSlash")
+            lastServerUserPrefs.recentSlash = list
+            if applyUnpending && !userPrefFieldPending("recentSlash") { setLocalRecentSlash(list) }
+        }
+        if let lp = incoming.lastPicker, incoming.rev(for: "lastPicker") >= lastServerUserPrefs.rev(for: "lastPicker") {
+            lastServerUserPrefs.revs["lastPicker"] = incoming.rev(for: "lastPicker")
+            lastServerUserPrefs.lastPicker = lp
+            if applyUnpending && !userPrefFieldPending("lastPicker") { setLocalLastPicker(lp) }
+        }
+        if let name = incoming.accent, incoming.rev(for: "accent") >= lastServerUserPrefs.rev(for: "accent") {
+            lastServerUserPrefs.revs["accent"] = incoming.rev(for: "accent")
+            lastServerUserPrefs.accent = name
+            if applyUnpending && !userPrefFieldPending("accent") { setLocalAccent(AccentChoice.fromName(name)) }
+        }
+        if let words = incoming.dictationWords, incoming.rev(for: "dictationWords") >= lastServerUserPrefs.rev(for: "dictationWords") {
+            lastServerUserPrefs.revs["dictationWords"] = incoming.rev(for: "dictationWords")
+            lastServerUserPrefs.dictationWords = words
+            if applyUnpending && !userPrefFieldPending("dictationWords") && !isFake {
+                DictationWords.shared.applySynced(words)
+            }
+        }
+    }
+
+    private func buildLocalUserPrefsSeed() -> UserPrefsPatch {
+        var seed = UserPrefsPatch()
+        if lastServerUserPrefs.rev(for: "recentSlash") == 0, !recentSlashCommands.isEmpty {
+            seed.recentSlash = recentSlashCommands
+        }
+        if lastServerUserPrefs.rev(for: "lastPicker") == 0, !lastPickerPrefs.isEmpty {
+            seed.lastPicker = lastPickerPrefs
+        }
+        if lastServerUserPrefs.rev(for: "accent") == 0, accentChoice != .system {
+            seed.accent = accentChoice.rawValue
+        }
+        if lastServerUserPrefs.rev(for: "dictationWords") == 0, DictationWords.shared.hasCustomSavedWords {
+            seed.dictationWords = DictationWords.shared.words
+        }
+        return seed
+    }
+
+    private func receiveUserPrefs(_ remote: UserPrefsSnapshot?) {
+        if let snap = remote {
+            mergeServerUserPrefs(snap, applyUnpending: true)
+        }
+        guard !isFake, userPrefsSeededConnection != connection,
+              userPrefsSaveTask == nil, queuedUserPrefsSave == nil else { return }
+        let seed = buildLocalUserPrefsSeed()
+        if !seed.isEmpty {
+            userPrefsSeededConnection = connection
+            enqueueUserPrefsSave(seed, onlyIfUnset: true, baseline: seed)
+        }
+    }
+
+    private func scheduleUserPrefsSeedRetry() {
+        guard !isFake else { return }
+        let seed = buildLocalUserPrefsSeed()
+        guard !seed.isEmpty else { return }
+        userPrefsSeedRetryTask?.cancel()
+        let token = userPrefsSaveToken
+        let conn = connection
+        userPrefsSeedRetryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(15))
+            guard !Task.isCancelled, let self,
+                  self.userPrefsSaveToken == token, self.connection == conn,
+                  self.userPrefsSaveTask == nil, self.queuedUserPrefsSave == nil else { return }
+            self.userPrefsSeedRetryTask = nil
+            let latestSeed = self.buildLocalUserPrefsSeed()
+            guard !latestSeed.isEmpty else { return }
+            self.userPrefsSeededConnection = conn
+            self.enqueueUserPrefsSave(latestSeed, onlyIfUnset: true, baseline: latestSeed)
+        }
+    }
+
+    private func reconcileUserPrefsFields(_ fields: UserPrefsPatch, fallback: UserPrefsPatch?) {
+        if fields.recentSlash != nil, let list = lastServerUserPrefs.recentSlash ?? fallback?.recentSlash {
+            setLocalRecentSlash(list)
+        }
+        if fields.lastPicker != nil, let lp = lastServerUserPrefs.lastPicker ?? fallback?.lastPicker {
+            setLocalLastPicker(lp)
+        }
+        if fields.accent != nil, let name = lastServerUserPrefs.accent ?? fallback?.accent {
+            setLocalAccent(AccentChoice.fromName(name))
+        }
+        if fields.dictationWords != nil, let words = lastServerUserPrefs.dictationWords ?? fallback?.dictationWords, !isFake {
+            DictationWords.shared.applySynced(words)
+        }
+    }
+
+    private func enqueueUserPrefsSave(_ patch: UserPrefsPatch, onlyIfUnset: Bool, baseline: UserPrefsPatch) {
+        guard let backend, !patch.isEmpty else { return }
+        userPrefsSeedRetryTask?.cancel()
+        userPrefsSeedRetryTask = nil
+        if userPrefsSaveTask != nil {
+            rollbackUserPrefsBaseline.fillMissing(from: baseline)
+            if var existing = queuedUserPrefsSave {
+                if onlyIfUnset && !existing.onlyIfUnset { return }
+                if !onlyIfUnset && existing.onlyIfUnset {
+                    queuedUserPrefsSave = (patch, false)
+                } else {
+                    existing.patch.merge(patch)
+                    queuedUserPrefsSave = existing
+                }
+            } else {
+                queuedUserPrefsSave = (patch, onlyIfUnset)
+            }
+            return
+        }
+        userPrefsSaveToken &+= 1
+        let token = userPrefsSaveToken
+        inFlightUserPrefsPatch = patch
+        inFlightUserPrefsOnlyIfUnset = onlyIfUnset
+        rollbackUserPrefsBaseline = baseline
+        userPrefsSaveTask = Task { [weak self] in
+            do {
+                let saved = try await backend.setUserPrefs(patch, onlyIfUnset: onlyIfUnset)
+                guard let self, self.userPrefsSaveToken == token else { return }
+                self.userPrefsSaveTask = nil
+                self.inFlightUserPrefsPatch = nil
+                self.inFlightUserPrefsOnlyIfUnset = false
+                self.mergeServerUserPrefs(saved, applyUnpending: false)
+                if let next = self.queuedUserPrefsSave {
+                    let unqueued = patch.withoutFields(in: next.patch)
+                    if !unqueued.isEmpty {
+                        self.reconcileUserPrefsFields(unqueued, fallback: nil)
+                    }
+                    let keepBaseline = self.rollbackUserPrefsBaseline
+                    self.queuedUserPrefsSave = nil
+                    self.enqueueUserPrefsSave(next.patch, onlyIfUnset: next.onlyIfUnset, baseline: keepBaseline)
+                } else {
+                    self.rollbackUserPrefsBaseline = UserPrefsPatch()
+                    self.reconcileUserPrefsFields(patch, fallback: nil)
+                    if self.userPrefsSeededConnection == nil, !self.buildLocalUserPrefsSeed().isEmpty {
+                        self.scheduleUserPrefsSeedRetry()
+                    }
+                }
+            } catch is CancellationError {
+                guard let self, self.userPrefsSaveToken == token else { return }
+                self.userPrefsSaveTask = nil
+                self.inFlightUserPrefsPatch = nil
+                self.inFlightUserPrefsOnlyIfUnset = false
+            } catch {
+                guard let self, self.userPrefsSaveToken == token else { return }
+                self.userPrefsSaveTask = nil
+                self.inFlightUserPrefsPatch = nil
+                self.inFlightUserPrefsOnlyIfUnset = false
+                let keepBaseline = self.rollbackUserPrefsBaseline
+                if let next = self.queuedUserPrefsSave {
+                    let unqueued = patch.withoutFields(in: next.patch)
+                    if !unqueued.isEmpty {
+                        if onlyIfUnset {
+                            self.reconcileUserPrefsFields(unqueued, fallback: nil)
+                            if !self.buildLocalUserPrefsSeed().isEmpty {
+                                self.userPrefsSeededConnection = nil
+                            }
+                        } else {
+                            self.reconcileUserPrefsFields(unqueued, fallback: keepBaseline)
+                            self.lastError = "Couldn't save preferences: \(error.localizedDescription)"
+                        }
+                    }
+                    self.queuedUserPrefsSave = nil
+                    self.enqueueUserPrefsSave(next.patch, onlyIfUnset: next.onlyIfUnset, baseline: keepBaseline)
+                } else if onlyIfUnset {
+                    self.rollbackUserPrefsBaseline = UserPrefsPatch()
+                    self.reconcileUserPrefsFields(patch, fallback: nil)
+                    if !self.buildLocalUserPrefsSeed().isEmpty {
+                        self.userPrefsSeededConnection = nil
+                        self.scheduleUserPrefsSeedRetry()
+                    }
+                } else {
+                    self.rollbackUserPrefsBaseline = UserPrefsPatch()
+                    self.reconcileUserPrefsFields(patch, fallback: keepBaseline)
+                    self.lastError = "Couldn't save preferences: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func canSyncUserPrefs() -> Bool {
+        backend != nil && (isFake || (apiVersion ?? 0) >= BackendCompatibility.userPrefsAPIVersion)
+    }
+
+    func recordSlashCommand(_ name: String) {
+        let before = recentSlashCommands
+        let next = SlashPalette.used(name, recent: before)
+        setLocalRecentSlash(next)
+        if next != before, canSyncUserPrefs() {
+            enqueueUserPrefsSave(UserPrefsPatch(recentSlash: next), onlyIfUnset: false, baseline: UserPrefsPatch(recentSlash: before))
+        }
+    }
+
+    func rememberNewThreadPicker(poolId: String?, provider: String?, modelId: String?, effort: String?) {
+        let before = lastPickerPrefs
+        var next = before
+        if let poolId, !poolId.isEmpty {
+            next.poolId = poolId
+            if let provider, !provider.isEmpty {
+                var pp = next.poolProviders ?? [:]
+                pp[poolId] = provider
+                next.poolProviders = pp
+            }
+        }
+        if let provider, !provider.isEmpty {
+            if let modelId, !modelId.isEmpty {
+                var ms = next.models ?? [:]
+                ms[provider] = modelId
+                next.models = ms
+            }
+            if let effort, !effort.isEmpty {
+                var es = next.efforts ?? [:]
+                es[provider] = effort
+                next.efforts = es
+            }
+        }
+        guard next != before else { return }
+        setLocalLastPicker(next)
+        if canSyncUserPrefs() {
+            enqueueUserPrefsSave(UserPrefsPatch(lastPicker: next), onlyIfUnset: false, baseline: UserPrefsPatch(lastPicker: before))
+        }
+    }
+
+    func setAccentChoice(_ choice: AccentChoice) {
+        let before = accentChoice
+        guard choice != before else { return }
+        setLocalAccent(choice)
+        if canSyncUserPrefs() {
+            enqueueUserPrefsSave(UserPrefsPatch(accent: choice.rawValue), onlyIfUnset: false, baseline: UserPrefsPatch(accent: before.rawValue))
+        }
+    }
+
+    func saveDictationWords(before: [String], after: [String]) {
+        guard !isFake, canSyncUserPrefs() else { return }
+        enqueueUserPrefsSave(UserPrefsPatch(dictationWords: after), onlyIfUnset: false, baseline: UserPrefsPatch(dictationWords: before))
     }
     /// Models starred in the model picker, as `"<provider>:<id>"` keys, in the order starred.
     var starredModels: [String] = UserDefaults.standard.stringArray(forKey: "starredModels") ?? []
@@ -1463,6 +1789,10 @@ final class AppModel {
         pocketSeenUpTo = UserDefaults.standard.string(forKey: "pocketSeenUpTo")
         resetStarredSync()
         starredModels = UserDefaults.standard.stringArray(forKey: "starredModels") ?? []
+        resetUserPrefsSync()
+        recentSlashCommands = UserDefaults.standard.stringArray(forKey: "recentSlashCommands") ?? []
+        lastPickerPrefs = Self.loadLocalLastPicker()
+        accentChoice = AccentChoice.fromName(UserDefaults.standard.string(forKey: "accentChoice"))
         backend = nil
         commands.use(nil)
         connectionEpoch += 1
@@ -1510,8 +1840,9 @@ final class AppModel {
         UserDefaults.standard.removeObject(forKey: "pocketSeenUpTo")
         pocketSeenUpTo = nil
         resetStarredSync()
-        UserDefaults.standard.removeObject(forKey: "starredModels")
-        starredModels = []
+        resetUserPrefsSync()
+        clearLocalSyncedPrefs()
+        UserDefaults.standard.removeObject(forKey: "syncedPrefsDeploymentURL")
         PairingStore.clear()
         // Pairing again keeps the runner keys its link carries afresh.
         KeychainRunnerKeyStore.clearAll()
@@ -1739,16 +2070,30 @@ final class AppModel {
             self?.commands.clear()
         }
         commands.use(backend)
+        let previousURL = self.pairing?.deploymentURL.absoluteString
+            ?? UserDefaults.standard.string(forKey: "syncedPrefsDeploymentURL")
+        let nextURL = pairing?.deploymentURL.absoluteString
+        let sameDeployment = !isFake && nextURL != nil && nextURL == previousURL
         self.pairing = pairing
         isFake = backend is FakeBackend
         authProblem = nil
         resetStarredSync()
+        resetUserPrefsSync(preservePending: sameDeployment)
         if !isFake {
+            if let nextURL, let previousURL, nextURL != previousURL {
+                clearLocalSyncedPrefs()
+            }
+            if let nextURL {
+                UserDefaults.standard.set(nextURL, forKey: "syncedPrefsDeploymentURL")
+            }
             watchdog.connectionStarted(at: .now, automatic: automatic)
             pocket = PocketStore.standard.load()
         } else {
             watchdog.reset()
             starredModels = []
+            recentSlashCommands = []
+            lastPickerPrefs = LastPickerPrefs()
+            accentChoice = .system
         }
         tasks.append(follow(backend.runners()) { model, list in
             model.liveRunnersEpoch += 1
@@ -1801,6 +2146,15 @@ final class AppModel {
             if (identity.apiVersion ?? 0) >= BackendCompatibility.starredModelsAPIVersion, !Task.isCancelled, let self {
                 self.tasks.append(self.follow(backend.starredModels()) { model, remote in
                     model.receiveStarredModels(remote)
+                })
+            }
+            if (identity.apiVersion ?? 0) >= BackendCompatibility.userPrefsAPIVersion, !Task.isCancelled, let self {
+                if let pending = self.pendingReconnectUserPrefs {
+                    self.pendingReconnectUserPrefs = nil
+                    self.enqueueUserPrefsSave(pending.patch, onlyIfUnset: false, baseline: pending.baseline)
+                }
+                self.tasks.append(self.follow(backend.userPrefs()) { model, remote in
+                    model.receiveUserPrefs(remote)
                 })
             }
         })

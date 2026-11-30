@@ -1032,6 +1032,26 @@ data class ModelPickerContext(
         }
     }
 
+    /** Resolves a new-thread draft with the synced last-used picks currently shown by the chip. */
+    fun resolvedNewThreadSettings(draft: NewThreadSettings): NewThreadSettings =
+        if (draft.accountId != null) {
+            NewThreadSettings(
+                model = draft.model ?: model,
+                effort = draft.effort ?: effort,
+                poolId = null,
+                accountId = draft.accountId,
+                provider = draft.provider ?: provider,
+            )
+        } else {
+            NewThreadSettings(
+                model = draft.model ?: model,
+                effort = draft.effort ?: effort,
+                poolId = draft.poolId ?: poolId,
+                accountId = null,
+                provider = draft.provider ?: if (poolId != null) provider else null,
+            )
+        }
+
     companion object {
         fun forThread(thread: PhoneThread, runner: PhoneRunner?, accounts: List<PhoneAccount>): ModelPickerContext {
             val runnerAccounts = accounts.filter { it.runnerId == null || it.runnerId == thread.runnerId }
@@ -1054,6 +1074,7 @@ data class ModelPickerContext(
             settings: NewThreadSettings,
             runner: PhoneRunner?,
             accounts: List<PhoneAccount>,
+            remembered: LastPickerPrefs? = null,
             now: Instant = Instant.now(),
         ): ModelPickerContext {
             val runnerId = runner?.runnerId
@@ -1072,12 +1093,14 @@ data class ModelPickerContext(
                 resolvedProvider = settings.provider ?: explicitAccount.providerId
             } else if (pools.isNotEmpty()) {
                 val pool = settings.poolId?.let { id -> pools.firstOrNull { it.id == id } }
+                    ?: remembered?.poolId?.let { id -> pools.firstOrNull { it.id == id } }
                     ?: defaults?.poolId?.let { id -> pools.firstOrNull { it.id == id } }
                     ?: pools.firstOrNull()
                 resolvedPoolId = pool?.id
                 val poolProvs = pool?.let { ModelPicker.poolProviders(it, runnerAccounts) } ?: emptyList()
+                val rememberedPoolProvider = pool?.let { remembered?.poolProviders?.get(it.id) }
                 val defaultAccountProvider = defaults?.accountId?.let { id -> runnerAccounts.firstOrNull { it.id == id }?.providerId }
-                val provider = listOfNotNull(settings.provider, defaultAccountProvider, poolProvs.firstOrNull())
+                val provider = listOfNotNull(settings.provider, rememberedPoolProvider, defaultAccountProvider, poolProvs.firstOrNull())
                     .firstOrNull { p -> poolProvs.isEmpty() || p in poolProvs }
                     ?: "claude"
                 resolvedProvider = provider
@@ -1093,16 +1116,40 @@ data class ModelPickerContext(
                 resolvedProvider = settings.provider ?: account?.providerId ?: "claude"
             }
 
+            val prov = resolvedProvider.ifEmpty { "claude" }
+            val providerChoices = runnerAccounts.firstOrNull { it.id == resolvedAccountId && it.models.isNotEmpty() }?.models
+                ?: resolvedPoolId?.let { pid ->
+                    pools.firstOrNull { it.id == pid }?.let { pool ->
+                        ModelPicker.poolLogins(pool, runnerAccounts, prov).firstOrNull { it.models.isNotEmpty() }?.models
+                    }
+                }
+                ?: runnerAccounts.firstOrNull { it.providerId == prov && it.models.isNotEmpty() }?.models
+                ?: emptyList()
+            val rememberedModel = if (settings.model == null) {
+                remembered?.models?.get(prov)?.takeIf { m ->
+                    m.isNotEmpty() && (providerChoices.isEmpty() || providerChoices.any { it.id == m || it.model == m })
+                }
+            } else null
+            val resolvedModel = settings.model ?: rememberedModel
+            val rememberedEffort = if (settings.effort == null) {
+                remembered?.efforts?.get(prov)?.takeIf { e ->
+                    val effModel = ModelPicker.resolvedModel(
+                        listOf(resolvedModel, defaults?.models?.get(prov), runnerAccounts.firstOrNull { it.id == resolvedAccountId }?.defaultModel),
+                    )
+                    e.isNotEmpty() && e in ModelPicker.effortLevels(effModel, providerChoices, prov)
+                }
+            } else null
+
             return ModelPickerContext(
                 pools = pools,
                 accounts = runnerAccounts,
                 defaults = defaults,
                 accountId = resolvedAccountId,
-                provider = resolvedProvider.ifEmpty { "claude" },
+                provider = prov,
                 poolId = resolvedPoolId,
-                model = settings.model,
+                model = resolvedModel,
                 modelInUse = null,
-                effort = settings.effort,
+                effort = settings.effort ?: rememberedEffort,
                 effortInUse = null,
                 isNew = true,
             )

@@ -48,7 +48,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) handle(intent)
         setContent {
-            ThreadbearTheme {
+            ThreadbearTheme(accent = model.accentChoice) {
                 val snackbar = remember { SnackbarHostState() }
                 CompositionLocalProvider(LocalModel provides model, LocalSnackbar provides snackbar) {
                     Root(model, openThread)
