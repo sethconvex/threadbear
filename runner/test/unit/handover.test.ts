@@ -8,7 +8,6 @@ import assert from 'node:assert/strict';
 import { openCardEvents, phoneCommands, primaryRemote, runnerAlive, ThreadRouter, type PeerClient } from '../../src/handover.ts';
 import type { PersistedEvent } from '../../src/protocol.ts';
 import { FakeAccounts, FakeAdapter, makeHarness, testConfig, tick, type Harness } from '../helpers/fakes.ts';
-import { skipOnWindows } from '../helpers/platform.ts';
 import { Runner, SAVE_RETRY_MS, type Notification } from '../../src/runner.ts';
 import { ThreadStore } from '../../src/store.ts';
 import { FakeClock } from '../../src/clock.ts';
@@ -615,16 +614,12 @@ test('a handed-over thread from before `asked` learns it from its log', () => {
   assert.equal(b.runner.adopt(t.id)?.asked, 'busy one');
 });
 
-test('Peers: the bearer header goes only to a draining runner whose own drain file says it predates the challenge', async () => {
-  // docs/protocol/connection.md, "Before the challenge": the first handover onto a
-  // release with the challenge is from one without it, which can't answer
-  // one. The drain file, in this runner's own data dir, is what says so;
-  // one from a challenge runner gets the challenge.
+test('Peers use the same connector with or without the drain auth marker', async () => {
   const h = makeHarness();
   const { writeDrainInfo, Peers } = await import('../../src/handover.ts');
   writeDrainInfo(h.home, { pid: 454545, port: 1, version: 'old', since: new Date().toISOString(), threads: ['t-old'] });
   writeDrainInfo(h.home, { pid: 464646, port: 2, version: 'new', since: new Date().toISOString(), threads: ['t-new'], auth: 'challenge' });
-  const asked: [number, boolean][] = [];
+  const attempts: [number, string][] = [];
   const client = (threads: string[]) => ({
     call: async (method: string) => (method === 'drain.hello' ? { threads } : method === 'threads.list' ? { threads: threads.map((id) => ({ id, title: id, lastActivityAt: '' })) } : {}),
     onNotification: () => () => {},
@@ -634,59 +629,35 @@ test('Peers: the bearer header goes only to a draining runner whose own drain fi
   const peers = new Peers({
     home: h.home, token: 't', log: nullLogger, sweep: async () => {}, alive: () => true,
     runner: { adopt: () => undefined, publish: () => {}, waitedOnDeleted: () => {} },
-    connect: async (port, _token, legacy) => (asked.push([port, legacy]), client(port === 1 ? ['t-old'] : ['t-new']) as any),
+    connect: async (port, token) => {
+      attempts.push([port, token]);
+      return client(port === 1 ? ['t-old'] : ['t-new']) as unknown as PeerClient;
+    },
   });
   await peers.connectAll();
   peers.startAdopting();
-  assert.deepEqual(asked, [[1, true], [2, false]]);
+  assert.deepEqual(attempts, [[1, 't'], [2, 't']]);
   peers.close();
 });
 
-test('connectDrain: the bearer header goes only over a socket whose other end is the draining runner itself', skipOnWindows("a handover finds a socket's owner with lsof, which Windows hasn't got"), async () => {
-  const { connectDrain, socketOwnedBy } = await import('../../src/handover.ts');
-  const { WebSocketServer } = await import('ws');
-  const { spawn } = await import('node:child_process');
-  // The listener is this test's process, so it plays the old draining
-  // runner whose pid the drain file names.
-  const seen: (string | undefined)[] = [];
-  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
-  await new Promise<void>((r) => wss.once('listening', () => r()));
-  wss.on('connection', (ws, req) => {
-    seen.push(req.headers.authorization);
-    ws.on('message', (d) => ws.send(JSON.stringify({ jsonrpc: '2.0', id: JSON.parse(d.toString()).id, result: { ok: true } })));
-  });
-  const port = (wss.address() as { port: number }).port;
-  const c = await connectDrain(port, 'tok', true, process.pid);
-  assert.deepEqual(await c.call('drain.hello'), { ok: true });
-  c.close();
-  assert.deepEqual(seen, ['Bearer tok']);
-
-  // The drain file's pid is alive and ours, but something else has its port
-  // (here, this process for a sleep's pid): nothing is sent.
-  const other = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
-  try {
-    await assert.rejects(connectDrain(port, 'tok', true, other.pid!, { attempts: 2 }), /isn't process/);
-    // Someone else's process: refused before it even connects.
-    await assert.rejects(socketOwnedBy(port, process.pid, { uidOf: async () => 0 }), /isn't this user's/);
-    await new Promise((r) => setTimeout(r, 100));
-    assert.deepEqual(seen, ['Bearer tok'], 'no request reached the listener');
-  } finally {
-    other.kill();
-  }
-  for (const ws of wss.clients) ws.terminate();
-  await new Promise<void>((r) => wss.close(() => r()));
-});
-
-test('connectDrain: a challenge draining runner is reached by the challenge, bound to its kind of server', async () => {
+test('connectDrain authenticates a drain server and rejects a primary', async (t) => {
   const { connectDrain } = await import('../../src/handover.ts');
   const { RpcServer } = await import('../../src/rpc.ts');
   const h = makeHarness();
-  const server = new RpcServer({ host: '127.0.0.1', port: 0, token: 'tok', runner: h.runner, log: nullLogger, onlyOwn: true });
-  const { port } = await server.listen();
-  const c = await connectDrain(port, 'tok', false, 1);
-  assert.equal((await c.call('hello', { client: 't', version: '1' })).protocol, 1);
-  c.close();
-  await server.close();
+  const opts = { host: '127.0.0.1', port: 0, token: 'tok', runner: h.runner, log: nullLogger };
+  const drain = new RpcServer({ ...opts, onlyOwn: true });
+  const drainPort = (await drain.listen()).port;
+  t.after(() => drain.close());
+  const primary = new RpcServer(opts);
+  const primaryPort = (await primary.listen()).port;
+  t.after(() => primary.close());
+  const client = await connectDrain(drainPort, 'tok');
+  try {
+    assert.equal((await client.call('hello', { client: 't', version: '1' })).protocol, 1);
+    await assert.rejects(connectDrain(primaryPort, 'tok'));
+  } finally {
+    client.close();
+  }
 });
 
 test('a draining runner settles coordinator waits without withholding transcript events', async (t) => {
@@ -706,14 +677,14 @@ test('a draining runner settles coordinator waits without withholding transcript
   const { port } = await server.listen();
   t.after(() => server.close());
   writeDrainInfo(h.home, { pid: 424222, port, version: 'old', since: new Date().toISOString(), threads: keeps, auth: 'challenge' });
-  const legacy = await connectDrain(port, 'tok', false, 424222);
+  const legacy = await connectDrain(port, 'tok');
   t.after(() => legacy.close());
   await legacy.call('drain.hello', {});
   for (const threadId of keeps) await legacy.call('threads.subscribe', { threadId });
   const oldWire: Array<{ method: string; params: Record<string, unknown> }> = [];
   legacy.onNotification((method, params) => oldWire.push({ method, params }));
 
-  const incoming = await connectDrain(port, 'tok', false, 424222);
+  const incoming = await connectDrain(port, 'tok');
   const published: Notification[] = [];
   const reports: string[] = [];
   const peers = new Peers({ home: h.home, token: 'tok', log: nullLogger, alive: () => true, connect: async () => incoming,
@@ -1502,13 +1473,13 @@ test("Peers.openCards: each thread's open cards from its draining runner, all at
   writeDrainInfo(h.home, { pid: 484848, port: 2, version: 'old', since, threads: ['t-hung', 't-a', 't-b'] });
   const ts = '2026-11-13T00:00:00.000Z';
   const asked: string[] = [];
-  const clientFor = (pid: number, threads: string[]) => ({
+  const clientFor = (port: number, threads: string[]) => ({
     call: async (method: string, p: any) => {
       if (method === 'drain.hello') return { threads, version: 'old' };
       if (method === 'threads.list') return { threads: threads.map((id) => ({ id, title: id, status: 'waiting', lastActivityAt: ts })) };
       if (method !== 'threads.subscribe') asked.push(`${method} ${p.threadId}`);
       // The first runner has stopped answering, and so has one thread on the second.
-      if (method === 'drain.openCards' && (pid === 474747 || p.threadId === 't-hung')) return new Promise(() => {});
+      if (method === 'drain.openCards' && (port === 1 || p.threadId === 't-hung')) return new Promise(() => {});
       if (method === 'drain.openCards') return { events: p.threadId === 't-a' ? [{ type: 'question.requested', seq: 9, ts, approvalId: 'q-a', questions: [] }] : [] };
       return {};
     },
@@ -1516,7 +1487,7 @@ test("Peers.openCards: each thread's open cards from its draining runner, all at
     waitClosed: () => new Promise<never>(() => {}),
     close: () => {},
   });
-  const connect = async (_port: number, _token: string, _legacy: boolean, pid: number) => clientFor(pid, pid === 474747 ? ['t-gone'] : ['t-hung', 't-a', 't-b']) as any;
+  const connect = async (port: number) => clientFor(port, port === 1 ? ['t-gone'] : ['t-hung', 't-a', 't-b']) as unknown as PeerClient;
   const peers = new Peers({ home: h.home, token: 't', log: nullLogger, runner: { adopt: () => undefined, publish: () => {}, waitedOnDeleted: () => {} }, sweep: async () => {}, connect, alive: () => true });
   await peers.connectAll();
   peers.startAdopting();
@@ -1596,15 +1567,15 @@ test("Peers.openCards: a draining runner from the morning of 13 Nov, answering e
   writeDrainInfo(h.home, { pid: 535353, port: 3, version: 'new', since, threads: ['n2', 'odd'] });
   const ts = '2026-11-13T00:00:00.000Z';
   const card = (approvalId: string, seq: number) => ({ type: 'question.requested', seq, ts, approvalId, questions: [] });
-  const threadsOf: Record<number, string[]> = { 515151: ['n1'], 525252: ['m1', 'm2', 'm3'], 535353: ['n2', 'odd'] };
-  const clientFor = (pid: number) => ({
+  const threadsOf: Record<number, string[]> = { 1: ['n1'], 2: ['m1', 'm2', 'm3'], 3: ['n2', 'odd'] };
+  const clientFor = (port: number) => ({
     call: async (method: string, p: any) => {
-      const threads = threadsOf[pid]!;
+      const threads = threadsOf[port]!;
       if (method === 'drain.hello') return { threads, version: 'x' };
       if (method === 'threads.list') return { threads: threads.map((id) => ({ id, title: id, status: 'waiting', lastActivityAt: ts })) };
       if (method === 'drain.openCards') {
         // The morning's: params ignored, every thread's cards (m3 had none).
-        if (pid === 525252) return { threads: [{ threadId: 'm1', events: [card('q-m1', 4)] }, { threadId: 'm2', events: [card('q-m2', 7), { junk: true }] }] };
+        if (port === 2) return { threads: [{ threadId: 'm1', events: [card('q-m1', 4)] }, { threadId: 'm2', events: [card('q-m2', 7), { junk: true }] }] };
         if (p.threadId === 'odd') return { something: 'else' };
         return { events: [card(`q-${p.threadId}`, 3)] };
       }
@@ -1614,7 +1585,7 @@ test("Peers.openCards: a draining runner from the morning of 13 Nov, answering e
     waitClosed: () => new Promise<never>(() => {}),
     close: () => {},
   });
-  const connect = async (_port: number, _token: string, _legacy: boolean, pid: number) => clientFor(pid) as any;
+  const connect = async (port: number) => clientFor(port) as unknown as PeerClient;
   const peers = new Peers({ home: h.home, token: 't', log: nullLogger, runner: { adopt: () => undefined, publish: () => {}, waitedOnDeleted: () => {} }, sweep: async () => {}, connect, alive: () => true });
   await peers.connectAll();
   peers.startAdopting();

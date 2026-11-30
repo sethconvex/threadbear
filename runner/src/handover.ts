@@ -11,11 +11,8 @@
 //   a thread wherever it is.
 import type { StartRequest } from './cross-runner.ts';
 import type { SecretAnswer, SecretRequest } from './runner/approvals.ts';
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { RUNNER_VERSION, paths } from './config.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import type { Logger } from './log.ts';
@@ -38,8 +35,7 @@ import { processInfo } from './proc.ts';
 import { IS_WINDOWS } from './platform.ts';
 
 // `auth: 'challenge'`: this runner answers the RPC's auth challenge
-// (docs/protocol/connection.md, "Auth"). A drain file without it is from an older
-// runner, which only knows the bearer header.
+// Older primary runners read this marker to choose the challenge.
 export type DrainInfo = { pid: number; port: number; version: string; release?: string; since: string; threads: string[]; auth?: 'challenge' };
 export type Bucket = 'inbox' | 'snoozed' | 'archived';
 export const ALL_BUCKETS: Bucket[] = ['inbox', 'snoozed', 'archived'];
@@ -237,7 +233,7 @@ export type PeersDeps = {
   // Stops the process groups a dead draining runner left.
   sweep: (pid: number) => Promise<void>;
   // Tests replace these.
-  connect?: (port: number, token: string, legacyHeader: boolean, pid: number) => Promise<PeerClient>;
+  connect?: (port: number, token: string) => Promise<PeerClient>;
   alive?: (pid: number) => boolean;
   now?: () => number;
   // How long a draining runner that has closed its connection gets to
@@ -399,18 +395,13 @@ export class Peers {
   }
 
   private async connect(info: DrainInfo, hardUntil: number): Promise<{ peer: Peer } | Failure> {
-    const connect = this.deps.connect ?? ((port: number, token: string, legacy: boolean, pid: number) => connectDrain(port, token, legacy, pid));
+    const connect = this.deps.connect ?? connectDrain;
     // Long enough for the auth wait, short enough that a stuck call leaves
     // time to try again.
     const attemptUntil = Math.min(Date.now() + (this.deps.attemptMs ?? ATTEMPT_MS), hardUntil);
     const left = () => Math.max(1, attemptUntil - Date.now());
     let client: PeerClient;
-    // The one place a new client may still send the token (docs/
-    // protocol/connection.md, "Before the challenge"): a draining runner from before
-    // the challenge can't answer one, and it's the drain file, in this
-    // runner's own data dir, that says so, never the server. Remove with
-    // the old auth paths.
-    const connecting = connect(info.port, this.deps.token, info.auth !== 'challenge', info.pid);
+    const connecting = connect(info.port, this.deps.token);
     try {
       client = await withTimeout(connecting, left());
     } catch (e) {
@@ -763,59 +754,14 @@ export class Peers {
   }
 }
 
-// A draining runner's own server: by the challenge, bound to its kind of
-// server so nothing on the main port can pass a challenge on to it; or,
-// for one from before the challenge, with the bearer header, but only over
-// a socket whose other end is that runner's (socketOwnedBy). Its port can
-// be taken by someone else while its pid lives on: shutdown closes the
-// server before the drain file goes.
-export async function connectDrain(port: number, token: string, legacyHeader: boolean, pid: number, owned: Parameters<typeof socketOwnedBy>[2] = {}): Promise<RunnerClient> {
-  const url = `ws://127.0.0.1:${port}/rpc`;
-  if (!legacyHeader) return RunnerClient.connect(url, token, { server: 'drain' });
-  return RunnerClient.connect(url, token, { legacyHeader: true, socket: await socketOwnedBy(port, pid, owned) });
+// Authenticate as a drain peer, with proof bound to the server kind and port.
+export function connectDrain(port: number, token: string): Promise<RunnerClient> {
+  return RunnerClient.connect(`ws://127.0.0.1:${port}/rpc`, token, { server: 'drain' });
 }
 
-const execFileP = promisify(execFile);
-
-// Where lsof is: /usr/sbin on a Mac, /usr/bin on Linux. A fixed path, not a search
-// of PATH, as what it says decides who gets the bearer token. With /usr/sbin alone
-// every check failed on Linux, and with it the tests a release has to pass, which
-// held the cloud runner on an old release for hours (5 Nov).
+// Use the system lsof for local RPC peer attribution.
 export function lsofPath(exists: (file: string) => boolean = fs.existsSync): string {
   return ['/usr/sbin/lsof', '/usr/bin/lsof'].find(exists) ?? '/usr/sbin/lsof';
-}
-
-// A connected socket to 127.0.0.1:<port> whose other end is an open file of
-// `pid`, a process of this user, as lsof sees it; otherwise it throws and
-// nothing has been sent. The check is on this very connection (its own
-// local port), so whoever has the port can't change between the check and
-// what goes over it. Tests pass lsof and ps stand-ins.
-export async function socketOwnedBy(
-  port: number,
-  pid: number,
-  opts: { attempts?: number; lsof?: (args: string[]) => Promise<string>; uidOf?: (pid: number) => Promise<number | undefined> } = {},
-): Promise<net.Socket> {
-  const lsof = opts.lsof ?? (async (args) => (await execFileP(lsofPath(), args, { encoding: 'utf8' })).stdout);
-  const uidOf = opts.uidOf ?? (async (p) => {
-    const out = (await execFileP('/bin/ps', ['-o', 'uid=', '-p', String(p)], { encoding: 'utf8' }).catch(() => ({ stdout: '' }))).stdout.trim();
-    return /^\d+$/.test(out) ? Number(out) : undefined;
-  });
-  if ((await uidOf(pid)) !== process.getuid?.()) throw new Error(`process ${pid} isn't this user's`);
-  const socket = net.connect({ host: '127.0.0.1', port });
-  await new Promise<void>((resolve, reject) => {
-    socket.once('connect', () => resolve());
-    socket.once('error', reject);
-  });
-  const want = `n127.0.0.1:${port}->127.0.0.1:${socket.localPort}`;
-  // The runner may not have accepted the connection yet; it does within
-  // a moment.
-  for (let i = 0; i < (opts.attempts ?? 10); i++) {
-    const out = await lsof(['-nP', '-a', '-p', String(pid), `-iTCP@127.0.0.1:${port}`, '-F', 'n']).catch(() => '');
-    if (out.split('\n').includes(want)) return socket;
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  socket.destroy();
-  throw new Error(`the listener on port ${port} isn't process ${pid}`);
 }
 
 // ------------------------------------------------------------ PrimaryLink

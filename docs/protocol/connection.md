@@ -57,16 +57,9 @@ send the token itself, which is what the challenge is for; accepting them
 leaks nothing by itself. They can go once nothing older than 5 Nov 2026
 connects: Mike's Mac app restarted onto a build with the challenge, and
 every release a runner might still hand over from (bruce's and the cloud
-runner's included) newer than that. One exception in this release relies on
-them: a new runner taking over from a draining runner whose `drain-<pid>.json`
-has no `"auth": "challenge"` (one that predates it) connects to it with the
-header, because that runner can't answer a challenge and the file, in the
-runner's own data dir, says so; no server can talk a client into it. Even
-then the header only goes over a connection whose other end, as `lsof`
-sees it, is an open file of that pid, a process of the same user: the
-draining runner closes its server before its drain file goes, so its port
-can be someone else's while its pid lives on. Anything else counts as the
-draining runner gone.
+runner's included) newer than that. Every connection to a draining runner
+requires the mutual challenge, regardless of which fields its drain file
+contains. Releases from before the challenge cannot serve as handover peers.
 
 **A thread's own key.** A thread's CLI gets `THREADBEAR_THREAD_KEY` in its
 environment, never the runner's token: HMAC-SHA256, keyed with the token's
