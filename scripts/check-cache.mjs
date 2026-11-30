@@ -323,8 +323,10 @@ function blankStrings(text) {
   const regexBefore = (ch, word) => !ch || afterCtrlClose || '([,{};:!&|?+-*%^~<>='.includes(ch) || /^(?:return|typeof|void|delete|in|of|case|throw|new|else|await|yield|do|export|default|instanceof)$/.test(word);
   let curWord = '';
   let lastWord = '';
+  let afterDot = false;
+  let inMemberIdent = false;
   const activeWord = () => curWord || lastWord;
-  const resetWord = () => { curWord = ''; lastWord = ''; };
+  const resetWord = () => { curWord = ''; lastWord = ''; afterDot = false; inMemberIdent = false; };
   for (let i = 0; i < n; i++) {
     const c = text[i];
     // Handle closing '}' of a template literal ${...} expression.
@@ -348,12 +350,14 @@ function blankStrings(text) {
     // Line / block comments (for inline comments not stripped by whole-line pass).
     if (c === '/' && text[i + 1] === '/') {
       if (curWord) { lastWord = curWord; curWord = ''; }
+      inMemberIdent = false;
       while (i < n && text[i] !== '\n') { out += ' '; i++; }
       if (i < n) out += '\n';
       continue;
     }
     if (c === '/' && text[i + 1] === '*') {
       if (curWord) { lastWord = curWord; curWord = ''; }
+      inMemberIdent = false;
       out += '  '; i += 2;
       while (i < n && !(text[i] === '*' && text[i + 1] === '/')) { out += text[i] === '\n' ? '\n' : ' '; i++; }
       if (i < n) { out += '  '; i++; }
@@ -370,7 +374,10 @@ function blankStrings(text) {
         j++;
       }
       if (closed) {
-        out += text.slice(i, j + 1);
+        // Keep identifiers verbatim (fail-closed if division were ever mistaken
+        // for a regex), while blanking quotes/delimiters so `/"/`, `/}{/` and
+        // `/\`...\`/` cannot confuse quote or balanced-delimiter scanning.
+        out += '/' + text.slice(i + 1, j).replace(/['"`{}()[\]]/g, ' ') + '/';
         i = j; prev = '/'; resetWord(); afterCtrlClose = false;
         continue;
       }
@@ -413,10 +420,19 @@ function blankStrings(text) {
     } else if (c === ')') {
       afterCtrlClose = parenCtrl.length ? parenCtrl.pop() : false;
       prev = c; resetWord();
+    } else if (c === '.') {
+      prev = c; resetWord(); afterDot = true; afterCtrlClose = false;
     } else if (/[A-Za-z0-9_$]/.test(c)) {
-      curWord += c; prev = c; afterCtrlClose = false;
+      if (afterDot || inMemberIdent) {
+        // Member property names (e.g. `obj.do / 2`) are never keywords.
+        afterDot = false; inMemberIdent = true;
+      } else {
+        curWord += c;
+      }
+      prev = c; afterCtrlClose = false;
     } else if (/\s/.test(c)) {
       if (curWord) { lastWord = curWord; curWord = ''; }
+      inMemberIdent = false;
     } else {
       prev = c; resetWord(); afterCtrlClose = false;
     }
@@ -446,13 +462,13 @@ function scopedGitPaths(text, blanked, matchIndex, rootVar, tree, dirs) {
   }
   if (callOpen < 0) return null;
   const call = splitBalanced(text, callOpen + 1, '(', ')');
-  if (!call || call.args.length < 2) return null;
+  if (!call || call.end < matchIndex || blanked[call.end] !== ')' || call.args.length < 2 || call.args.length > 3) return null;
   const lit = (a) => /^(['"])([^'"`$\\]*)\1$/.exec(a)?.[2];
   if (lit(call.args[0]) !== 'git') return null;
   const arrArg = call.args[1];
   if (!arrArg.startsWith('[') || !arrArg.endsWith(']')) return null;
   const parsedArr = splitBalanced(arrArg, 1, '[', ']');
-  if (!parsedArr) return null;
+  if (!parsedArr || parsedArr.end !== arrArg.length - 1) return null;
   const gitArgs = parsedArr.args;
   // Walk leading git options before the subcommand: only allow -C <rootVar>
   // and safe -c settings that cannot read external files (e.g. never
@@ -473,15 +489,19 @@ function scopedGitPaths(text, blanked, matchIndex, rootVar, tree, dirs) {
     } else break;
   }
   // Verify the options object (if any) is a plain object literal with no
-  // spreads, computed keys, or env overrides, and that `cwd` (if present)
-  // appears at most once and is literally `rootVar` alone.
+  // spreads, computed keys, regexes/comments, or env overrides, that
+  // splitBalanced consumed the entire object, that every non-cwd value is a
+  // simple literal, and that `cwd` (if present) appears at most once and is
+  // literally `rootVar` alone.
   let cwdCount = 0;
-  if (call.args.length >= 3) {
+  if (call.args.length > 3) return null;
+  if (call.args.length === 3) {
     const optsArg = call.args[2];
-    if (!optsArg.startsWith('{') || !optsArg.endsWith('}')) return null;
+    if (!optsArg.startsWith('{') || !optsArg.endsWith('}') || optsArg.includes('/')) return null;
     const parsedOpts = splitBalanced(optsArg, 1, '{', '}');
-    if (!parsedOpts) return null;
+    if (!parsedOpts || parsedOpts.end !== optsArg.length - 1) return null;
     const SAFE_OPT_KEYS = new Set(['cwd', 'encoding', 'maxBuffer', 'timeout', 'stdio', 'input', 'windowsHide', 'killSignal']);
+    const SIMPLE_VAL = /^(?:(['"])[^'"`$\\]*\1|true|false|\d[\d_]*(?:\s*\*\s*\d[\d_]*)*|\[\s*(?:(['"])[^'"`$\\]*\2(?:\s*,\s*(['"])[^'"`$\\]*\3)*)?\s*\])$/;
     for (const prop of parsedOpts.args) {
       if (prop.startsWith('...') || prop.startsWith('[')) return null;
       const colon = prop.indexOf(':');
@@ -489,9 +509,12 @@ function scopedGitPaths(text, blanked, matchIndex, rootVar, tree, dirs) {
       const rawKey = prop.slice(0, colon).trim();
       const key = lit(rawKey) ?? (/^[A-Za-z_$][\w$]*$/.test(rawKey) ? rawKey : '');
       if (!key || !SAFE_OPT_KEYS.has(key)) return null;
+      const val = prop.slice(colon + 1).trim();
       if (key === 'cwd') {
         cwdCount++;
-        if (cwdCount > 1 || prop.slice(colon + 1).trim() !== rootVar) return null;
+        if (cwdCount > 1 || val !== rootVar) return null;
+      } else if (!SIMPLE_VAL.test(val)) {
+        return null;
       }
     }
   }
@@ -737,10 +760,61 @@ export function makeReader(root, tree) {
       // check-cache.test.ts don't trip wildcard detection.
       const codeText = MODULE.test(file) ? blankStrings(text) : text;
       const roots = new Set(['REPO', 'ROOT', 'REPO_ROOT', 'repoRoot']);
-      // Only variables proven to be a single const resolving directly to the
-      // checkout root `.` (never reassigned or shadowed) qualify for git
-      // pathspec narrowing; e.g. `const REPO = path.resolve(__dirname, '../..')`
-      // points to `runner/`, not `.`, so it must stay wildcard.
+      // Only top-level const variables proven to resolve directly to checkout
+      // root `.` — with complete initializer consumption (no `&& ...`) and no
+      // reassignment, destructured binding, parameter shadowing or redeclaration
+      // anywhere in the file — qualify for git pathspec narrowing.
+      const isCleanBinding = (name, declStart, declEnd) => {
+        // Must be at brace depth 0 (top-level declaration).
+        let depth = 0;
+        for (let i = 0; i < declStart; i++) {
+          if (codeText[i] === '{') depth++;
+          else if (codeText[i] === '}') depth--;
+        }
+        if (depth !== 0) return false;
+        // Inspect every other occurrence of `name` in codeText: reject any
+        // assignment, arrow param, destructuring, param list, catch, for-in/of,
+        // class/function/import/var/let/const binding.
+        const occRe = new RegExp(`(?<![.\\w$])${name}\\b`, 'g');
+        for (const occ of codeText.matchAll(occRe)) {
+          if (occ.index >= declStart && occ.index < declEnd) continue;
+          const after = codeText.slice(occ.index + name.length);
+          if (/^\s*(?:=(?!=)|=>)/.test(after)) return false;
+          // Check statement prefix back to nearest statement separator: reject
+          // if preceded by a declaration keyword with no `=`, `in`, `of`, or
+          // closed `)` before `occ.index` (so `for (const f of xs) use(REPO)`
+          // is allowed while `let REPO;` / `const REPO = ...` is rejected).
+          const stmtStart = Math.max(codeText.lastIndexOf('\n', occ.index), codeText.lastIndexOf(';', occ.index), codeText.lastIndexOf('{', occ.index), codeText.lastIndexOf('}', occ.index)) + 1;
+          const stmtBefore = codeText.slice(stmtStart, occ.index);
+          if (/\b(?:const|let|var|function|class|import)\b/.test(stmtBefore) && !/[=)]|\b(?:in|of)\b/.test(stmtBefore)) return false;
+          // Walk enclosing delimiters around occ.index:
+          // - `{...}` or `[...]` followed by `=` or `=>` (destructuring/params)
+          // - `{...}` preceded by `import` (`import { x as REPO }`)
+          // - `(...)` followed by `{`, `=>`, or `:` (function/method/arrow/catch/for header)
+          let d = 0;
+          for (let i = occ.index - 1; i >= 0; i--) {
+            const c = codeText[i];
+            if (c === ')' || c === ']' || c === '}') d++;
+            else if (c === '(' || c === '[' || c === '{') {
+              if (d > 0) { d--; continue; }
+              const closeChar = c === '(' ? ')' : c === '[' ? ']' : '}';
+              const parsed = splitBalanced(codeText, i + 1, c, closeChar);
+              if (!parsed) return false;
+              const tail = codeText.slice(parsed.end + 1);
+              if (c === '{' || c === '[') {
+                if (/^\s*(?:=(?!=)|=>|\b(?:in|of)\b)/.test(tail)) return false;
+                const head = codeText.slice(Math.max(0, i - 20), i);
+                if (c === '{' && /\bimport\s*$/.test(head)) return false;
+              } else if (c === '(') {
+                if (/^\s*(?:\{|=>|:)/.test(tail)) return false;
+                const head = codeText.slice(Math.max(0, i - 20), i);
+                if (/\b(?:for|catch)\s*$/.test(head)) return false;
+              }
+            }
+          }
+        }
+        return true;
+      };
       const exactRoots = new Set();
       for (const m of codeText.matchAll(/\b(const|let)\s+(\w+)\s*=\s*path\.(?:resolve|join)\(([^;\n]*)\)\s*;/g)) {
         const inner = text.slice(m.index + m[0].indexOf('(') + 1, m.index + m[0].lastIndexOf(')'));
@@ -748,11 +822,8 @@ export function makeReader(root, tree) {
         const j = joins(`join(${inner})`)[0];
         if (j && HERE.test(j[0].replace(/\s+/g, '')) && path.posix.normalize(path.posix.join(here, ...j[1])) === '.') {
           roots.add(m[2]);
-          if (m[1] === 'const' && parsed && parsed.args.length === 1 + j[1].length) {
-            const assigns = [...codeText.matchAll(new RegExp(`(?<![.\\w$])${m[2]}\\s*=(?!=)`, 'g'))].length;
-            const decls = [...codeText.matchAll(new RegExp(`\\b(?:const|let|var|function)\\s+${m[2]}\\b`, 'g'))].length;
-            const shadowedParam = new RegExp(`(?:\\bfunction\\b[^(]*\\([^)]*\\b${m[2]}\\b|\\([^)]*\\b${m[2]}\\b[^)]*\\)\\s*(?::[^=]+)?=>)`).test(codeText);
-            if (assigns === 1 && decls === 1 && !shadowedParam) exactRoots.add(m[2]);
+          if (m[1] === 'const' && parsed && parsed.end === inner.length && parsed.args.length === 1 + j[1].length && isCleanBinding(m[2], m.index, m.index + m[0].length)) {
+            exactRoots.add(m[2]);
           }
         }
       }
