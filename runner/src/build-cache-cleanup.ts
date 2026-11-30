@@ -33,6 +33,7 @@ export const LOW_DISK_POLL_MS = 10 * MINUTE;
 const CACHEDIR_TAG_SIGNATURE = 'Signature: 8a477f597d28d172789f06886806bc55';
 const CLEARING_PREFIX = '.threadbear-clearing-';
 const SKIP_TOP_DIRS = new Set(['node_modules', '.git']);
+const CARGO_PROFILE_MARKERS = new Set(['.cargo-lock', 'deps', 'build', 'incremental', '.fingerprint', 'examples']);
 
 export type CleanupReason = 'hourly' | 'low disk' | 'before a build';
 export type ThreadSummaryLike = Pick<ThreadRecord, 'id' | 'status' | 'archivedAt' | 'lastActivityAt' | 'worktree'>;
@@ -288,41 +289,74 @@ export function findCargoBuildDirs(worktree: string): string[] {
   return found;
 }
 
-// Finds Cargo lock files inside a target directory: `<target>/.cargo-lock`,
-// `<target>/<profile>/.cargo-lock` (e.g. `debug/.cargo-lock`), and
-// `<target>/<triple>/<profile>/.cargo-lock`. Returns undefined if the target
-// cannot be listed so callers treat it as busy.
-export function findCargoLockFiles(dir: string): string[] | undefined {
-  const found: string[] = [];
-  const check = (parent: string) => {
-    const lock = path.join(parent, '.cargo-lock');
-    if (fs.existsSync(lock)) found.push(lock);
-  };
-  const listSubdirs = (parent: string): string[] | undefined => {
-    let entries: string[];
+function isCargoProfileDir(dir: string): boolean {
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return false;
+  }
+  return entries.some((name) => CARGO_PROFILE_MARKERS.has(name));
+}
+
+// Finds Cargo profile directories inside a target dir: `<target>/<profile>`
+// (e.g. `debug`, `release`) and `<target>/<triple>/<profile>`. Returns
+// undefined if the target cannot be listed so callers fail closed.
+export function findCargoProfileDirs(target: string): string[] | undefined {
+  let topEntries: string[];
+  try {
+    topEntries = fs.readdirSync(target);
+  } catch {
+    return undefined;
+  }
+  const profiles: string[] = [];
+  for (const name of topEntries) {
+    if (SKIP_TOP_DIRS.has(name) || name.startsWith('.')) continue;
+    const sub1 = path.join(target, name);
+    if (!isRealDir(sub1)) continue;
+    if (isCargoProfileDir(sub1)) {
+      profiles.push(sub1);
+      continue;
+    }
+    let nestedEntries: string[];
     try {
-      entries = fs.readdirSync(parent);
+      nestedEntries = fs.readdirSync(sub1);
     } catch {
       return undefined;
     }
-    const dirs: string[] = [];
-    for (const name of entries) {
-      if (SKIP_TOP_DIRS.has(name) || name.startsWith('.')) continue;
-      const full = path.join(parent, name);
-      if (isRealDir(full)) dirs.push(full);
+    for (const nested of nestedEntries) {
+      if (SKIP_TOP_DIRS.has(nested) || nested.startsWith('.')) continue;
+      const sub2 = path.join(sub1, nested);
+      if (isRealDir(sub2) && isCargoProfileDir(sub2)) profiles.push(sub2);
     }
-    return dirs;
-  };
-  check(dir);
-  const level1 = listSubdirs(dir);
-  if (!level1) return undefined;
-  for (const sub1 of level1) {
-    check(sub1);
-    const level2 = listSubdirs(sub1);
-    if (!level2) return undefined;
-    for (const sub2 of level2) check(sub2);
   }
-  return found;
+  return profiles;
+}
+
+// Most recent mtime of build artifacts inside a Cargo profile directory.
+// Skips `.cargo-lock` (and `profileDir` itself when we just created
+// `.cargo-lock` to acquire it, which bumps the directory mtime).
+function profileLatestMtime(profileDir: string, ignoreSelfMtime: boolean): number | undefined {
+  let latest = ignoreSelfMtime ? 0 : mtimeMs(profileDir);
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(profileDir);
+  } catch {
+    return undefined;
+  }
+  for (const name of entries) {
+    if (name === '.cargo-lock') continue;
+    latest = Math.max(latest, mtimeMs(path.join(profileDir, name)));
+  }
+  return latest;
+}
+
+function cleanableProfileEntries(profileDir: string): string[] | undefined {
+  try {
+    return fs.readdirSync(profileDir).filter((n) => n !== '.cargo-lock');
+  } catch {
+    return undefined;
+  }
 }
 
 function anyInside(cwds: Iterable<string>, dir: string): boolean {
@@ -333,6 +367,7 @@ function anyInside(cwds: Iterable<string>, dir: string): boolean {
 
 export class BuildCacheCleaner {
   private activeSweep: Promise<ClearedCache[]> | undefined;
+  private clearSeq = 0;
   private readonly cacheRoot: string;
   private readonly sharedBuildsRoot: string;
   private readonly deps: BuildCacheCleanerDeps;
@@ -426,40 +461,81 @@ export class BuildCacheCleaner {
     }
   }
 
-  // Acquires every existing Cargo `.cargo-lock` in `dir` at once, re-verifies
-  // that `dir` is still quiet, eligible and has no newly created lock file,
-  // renames it aside while holding all locks, then deletes it after release.
-  private async cleanCargoTarget(
-    dir: string,
-    stillSafe: () => boolean,
-    why: string,
-    cleared: ClearedCache[],
-  ): Promise<boolean> {
-    if (!isRealDir(dir) || !hasCacheDirTag(dir) || !stillSafe()) return false;
-    if (this.now() - latestMtime(dir) < QUIET_WINDOW_MS) return false;
-    const locks = findCargoLockFiles(dir);
-    if (!locks) return false;
-    const lockedSet = new Set(locks);
-    let moved: string | undefined;
+  // Moves build artifacts out of one Cargo profile directory while holding its
+  // `<profile>/.cargo-lock` (and `<target>/.cargo-lock` if present) without
+  // moving or unlinking any `.cargo-lock` file or parent target directory.
+  // Keeping `.cargo-lock` at its original path/inode preserves mutual exclusion
+  // for any waiting Cargo process, and cleaning per profile leaves other
+  // profiles (including newly started ones) completely untouched.
+  private async stageCargoProfile(
+    target: string,
+    profileDir: string,
+    stillSafe: (latest: number) => boolean,
+  ): Promise<string | undefined> {
+    if (!isRealDir(target) || !hasCacheDirTag(target) || !isRealDir(profileDir)) return undefined;
+    const initialEntries = cleanableProfileEntries(profileDir);
+    if (!initialEntries?.length) return undefined;
+    const preMtime = profileLatestMtime(profileDir, false);
+    if (preMtime === undefined || this.now() - preMtime < QUIET_WINDOW_MS || !stillSafe(preMtime)) return undefined;
+
+    const profileLock = path.join(profileDir, '.cargo-lock');
+    const lockExisted = fs.existsSync(profileLock);
+    const rootLock = path.join(target, '.cargo-lock');
+    const locks = fs.existsSync(rootLock) ? [rootLock, profileLock] : [profileLock];
+
+    let staging: string | undefined;
     const ok = await this.acquireLocks(locks, () => {
-      if (!isRealDir(dir) || !hasCacheDirTag(dir) || !stillSafe()) return false;
-      if (this.now() - latestMtime(dir) < QUIET_WINDOW_MS) return false;
-      const currentLocks = findCargoLockFiles(dir);
-      if (!currentLocks || currentLocks.some((l) => !lockedSet.has(l))) return false;
-      const parent = path.dirname(dir);
-      const aside = path.join(parent, `${CLEARING_PREFIX}${path.basename(dir)}-${this.now()}-${process.pid}`);
+      if (!isRealDir(target) || !hasCacheDirTag(target) || !isRealDir(profileDir)) return false;
+      const innerMtime = profileLatestMtime(profileDir, !lockExisted);
+      if (innerMtime === undefined || this.now() - innerMtime < QUIET_WINDOW_MS || !stillSafe(innerMtime)) return false;
+      const entries = cleanableProfileEntries(profileDir);
+      if (!entries?.length) return false;
+
+      const aside = path.join(
+        path.dirname(target),
+        `${CLEARING_PREFIX}${path.basename(target)}-${path.basename(profileDir)}-${this.now()}-${process.pid}-${++this.clearSeq}`,
+      );
       try {
-        fs.renameSync(dir, aside);
-        moved = aside;
-        return true;
+        fs.mkdirSync(aside);
       } catch {
         return false;
       }
+      let movedAny = false;
+      for (const name of entries) {
+        try {
+          fs.renameSync(path.join(profileDir, name), path.join(aside, name));
+          movedAny = true;
+        } catch {
+          // Leave any entry that could not be moved; delete what was moved.
+        }
+      }
+      if (!movedAny) {
+        fs.rmSync(aside, { recursive: true, force: true });
+        return false;
+      }
+      staging = aside;
+      return true;
     });
-    if (!ok || !moved) return false;
-    cleared.push({ path: dir, why });
-    await fs.promises.rm(moved, { recursive: true, force: true }).catch(() => undefined);
-    return true;
+    return ok ? staging : undefined;
+  }
+
+  private async cleanCargoTarget(
+    target: string,
+    stillSafe: (latest: number) => boolean,
+    why: string,
+    cleared: ClearedCache[],
+    stop: () => boolean,
+  ): Promise<void> {
+    if (!isRealDir(target) || !hasCacheDirTag(target)) return;
+    const profiles = findCargoProfileDirs(target);
+    if (!profiles) return;
+    for (const profileDir of profiles) {
+      if (stop()) return;
+      const staging = await this.stageCargoProfile(target, profileDir, stillSafe);
+      if (!staging) continue;
+      cleared.push({ path: profileDir, why });
+      await fs.promises.rm(staging, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 
   private slotEligibility(
@@ -548,7 +624,7 @@ export class BuildCacheCleaner {
           if (stop()) return;
           const dir = path.join(wt, rel);
           if (!(await git(wt, ['check-ignore', '-q', '--', rel])).ok) continue;
-          await this.cleanCargoTarget(dir, () => !stop() && match.still(admin), match.why, cleared);
+          await this.cleanCargoTarget(dir, () => !stop() && match.still(admin), match.why, cleared, stop);
         }
       }
     }
@@ -559,15 +635,16 @@ export class BuildCacheCleaner {
     if (!isRealDir(root)) return;
     await this.removeLeftovers(root);
     const stale = (dir: string) => low || this.now() - latestMtime(dir) >= SHARED_CACHE_MAX_AGE_MS;
+    const staleMtime = (mtime: number) => low || this.now() - mtime >= SHARED_CACHE_MAX_AGE_MS;
     const why = low ? 'low disk' : `unused for ${Math.round(SHARED_CACHE_MAX_AGE_MS / DAY)} days`;
 
     for (const name of which) {
       if (stop()) return;
       if (name === 'check-desktop-target') {
         const dir = path.join(root, name);
-        await this.cleanCargoTarget(dir, () => !stop() && stale(dir), why, cleared);
+        await this.cleanCargoTarget(dir, (m) => !stop() && staleMtime(m), why, cleared, stop);
       } else if (name === 'update-desktop') {
-        await this.cleanUpdateDesktop(path.join(root, name), stale, why, cleared, stop);
+        await this.cleanUpdateDesktop(path.join(root, name), staleMtime, why, cleared, stop);
       } else if (name === 'update') {
         await this.cleanSwiftUpdate(path.join(root, name), stale, why, cleared, stop);
       } else if (name === 'ios-builds') {
@@ -628,7 +705,7 @@ export class BuildCacheCleaner {
   // file) while building into update-desktop/target.
   private async cleanUpdateDesktop(
     cacheDir: string,
-    stale: (d: string) => boolean,
+    staleMtime: (m: number) => boolean,
     why: string,
     cleared: ClearedCache[],
     stop: () => boolean,
@@ -637,49 +714,41 @@ export class BuildCacheCleaner {
     await this.removeLeftovers(cacheDir);
     if (stop()) return;
     const target = path.join(cacheDir, 'target');
-    if (!isRealDir(target) || !hasCacheDirTag(target) || !stale(target)) return;
-    if (this.now() - latestMtime(target) < QUIET_WINDOW_MS) return;
+    if (!isRealDir(target) || !hasCacheDirTag(target)) return;
+    const profiles = findCargoProfileDirs(target);
+    if (!profiles?.length) return;
     const lock = path.join(cacheDir, 'lock');
-    const holder = Number(readSmallText(path.join(lock, 'pid'))?.trim());
-    if (fs.existsSync(lock)) {
-      if (Number.isInteger(holder) && holder > 0 && pidAlive(holder)) return;
-      if (!(Number.isInteger(holder) && holder > 0) && this.now() - mtimeMs(lock) < MINUTE) return;
-      fs.rmSync(lock, { recursive: true, force: true });
-    }
-    try {
-      fs.mkdirSync(lock);
-    } catch {
-      return;
-    }
-    let moved: string | undefined;
-    try {
-      fs.writeFileSync(path.join(lock, 'pid'), `${process.pid}\n`);
-      const cargoLocks = findCargoLockFiles(target);
-      if (cargoLocks) {
-        const lockedSet = new Set(cargoLocks);
-        await this.acquireLocks(cargoLocks, () => {
-          if (stop() || !isRealDir(target) || !hasCacheDirTag(target) || !stale(target)) return false;
-          if (this.now() - latestMtime(target) < QUIET_WINDOW_MS) return false;
-          const currentLocks = findCargoLockFiles(target);
-          if (!currentLocks || currentLocks.some((l) => !lockedSet.has(l))) return false;
-          const aside = path.join(cacheDir, `${CLEARING_PREFIX}target-${this.now()}-${process.pid}`);
-          try {
-            fs.renameSync(target, aside);
-            moved = aside;
-            return true;
-          } catch {
-            return false;
-          }
-        });
+    for (const profileDir of profiles) {
+      if (stop()) return;
+      const entries = cleanableProfileEntries(profileDir);
+      if (!entries?.length) continue;
+      const preMtime = profileLatestMtime(profileDir, false);
+      if (preMtime === undefined || this.now() - preMtime < QUIET_WINDOW_MS || !staleMtime(preMtime)) continue;
+
+      const holder = Number(readSmallText(path.join(lock, 'pid'))?.trim());
+      if (fs.existsSync(lock)) {
+        if (Number.isInteger(holder) && holder > 0 && pidAlive(holder)) return;
+        if (!(Number.isInteger(holder) && holder > 0) && this.now() - mtimeMs(lock) < MINUTE) return;
+        fs.rmSync(lock, { recursive: true, force: true });
       }
-    } catch {
-      moved = undefined;
-    } finally {
-      fs.rmSync(lock, { recursive: true, force: true });
+      try {
+        fs.mkdirSync(lock);
+      } catch {
+        return;
+      }
+      let staging: string | undefined;
+      try {
+        fs.writeFileSync(path.join(lock, 'pid'), `${process.pid}\n`);
+        staging = await this.stageCargoProfile(target, profileDir, (m) => !stop() && staleMtime(m));
+      } catch {
+        staging = undefined;
+      } finally {
+        fs.rmSync(lock, { recursive: true, force: true });
+      }
+      if (!staging) continue;
+      cleared.push({ path: profileDir, why });
+      await fs.promises.rm(staging, { recursive: true, force: true }).catch(() => undefined);
     }
-    if (!moved) return;
-    cleared.push({ path: target, why });
-    await fs.promises.rm(moved, { recursive: true, force: true }).catch(() => undefined);
   }
 
   // app/stage-update.sh holds update/lock (a dir, considered stale after 60m)
