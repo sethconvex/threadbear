@@ -579,7 +579,7 @@ function unsafeStatReason(st: fs.Stats, label: string): string | undefined {
     (insideDirKey(realKey, dirKey('/opt/hostedtoolcache')) ||
       insideDirKey(realKey, dirKey('/opt/pipx_bin')) ||
       insideDirKey(realKey, dirKey('/opt/pipx')) ||
-      insideDirKey(realKey, dirKey('/usr/local/.ghcup')) ||
+      insideDirKey(realKey, dirKey('/usr/local')) ||
       (process.env.RUNNER_TOOL_CACHE ? insideDirKey(realKey, dirKey(process.env.RUNNER_TOOL_CACHE)) : false));
   if ((st.mode & 0o002) !== 0 && !ciToolCache) return `contains world-writable path "${label}"`;
   const myUid = process.getuid?.();

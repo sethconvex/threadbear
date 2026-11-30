@@ -850,11 +850,12 @@ test('writeProblem: somewhere write check distinguishes reached scripts from res
   assert.ok(inRepoReached?.problem.includes('writes files where it works out as it runs'), 'reached script must trigger somewhere problem');
 });
 
-test('CI tool cache exemption: /usr/local/.ghcup is allowed under CI', { skip: IS_WINDOWS }, () => {
+test('CI tool cache exemption: /usr/local and /usr/local/bin are allowed under CI', { skip: IS_WINDOWS }, () => {
   const dir = makeRepo({ 'file.txt': 'hello\n' });
   const savedCi = process.env.CI;
   try {
     process.env.CI = 'true';
+    assert.ok(inspectPathEntry('/usr/local/bin', { home: os.homedir(), top: dir }).ok || !fs.existsSync('/usr/local/bin'));
     assert.ok(inspectPathEntry('/usr/local/.ghcup/bin', { home: os.homedir(), top: dir }).ok || !fs.existsSync('/usr/local/.ghcup/bin'));
   } finally {
     process.env.CI = savedCi;
