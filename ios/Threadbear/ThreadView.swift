@@ -220,7 +220,15 @@ struct ThreadView: View {
         // From API 2 the page from phone:messages (tool lines included);
         // until it arrives, and on an older backend, phone:thread's messages.
         let messages = history.live != nil ? history.messages : detail.messages
-        let items = Turns.fold(messages, busy: thread.isBusy)
+        let keepTurn: String? = switch thread.status {
+        case .error, .stopped, .waiting:
+            messages.last { $0.role != .note }?.turn
+        default:
+            (thread.needs == "you" || (thread.review?.findings.contains { $0.outcome == "left" } ?? false))
+                ? (thread.cardTurn ?? messages.last { $0.role != .note }?.turn)
+                : nil
+        }
+        let items = Turns.fold(messages, busy: thread.isBusy, keepTurn: keepTurn)
         let pictures = ThreadPictures(history.images)
         let pins = pictures.pinned(in: items)
         let paged = model.hasMessagePages && history.live != nil
@@ -255,7 +263,7 @@ struct ThreadView: View {
                         }
                     }
                     // Another lab's review goes over its turn's reply, as on the Mac (backend API 76).
-                    let reviewAt = thread.review == nil ? nil : LabReviewText.replySeq(in: messages, cardTurn: thread.cardTurn)
+                    let reviewAt = thread.review == nil ? nil : LabReviewText.replySeq(in: messages, cardTurn: thread.cardTurn, items: items)
                     ForEach(items) { item in
                         switch item {
                         case let .message(message) where message.plan: PlanCard(message: message)

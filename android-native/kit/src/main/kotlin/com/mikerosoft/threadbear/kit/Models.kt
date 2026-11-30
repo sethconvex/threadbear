@@ -441,6 +441,8 @@ data class PhoneMessage(
     val plan: Boolean = false,
     /** Why the runner sent its own message, in a few words (backend API 98): "Codex answered". */
     val wakeReason: String? = null,
+    /** The asks answered by this user message (backend API 89). */
+    val answers: List<AskAnswer>? = null,
 ) {
     companion object {
         fun read(o: JsonObject): PhoneMessage = PhoneMessage(
@@ -465,6 +467,7 @@ data class PhoneMessage(
             at = o.needDate("at"),
             plan = o.bool("plan") ?: false,
             wakeReason = o.str("wakeReason"),
+            answers = o.arr("answers")?.lossy { val a = it as JsonObject; AskAnswer(a.needStr("action"), a.needStr("answer")) },
         )
     }
 }

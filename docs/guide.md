@@ -2032,12 +2032,14 @@ its severity dot, clickable file and line, and claim (click a row for the
 reviewer's case and what the agent did about it, and Full reply for the
 reviewer's own words). Your thread can't finish until it has answered each one,
 and anything left for you comes as a question. Anything it fixed gets reviewed
-again, just the new change, until a round finds nothing. Once the turn finishes,
-the round checklists fold into `Worked for …` (expanding it shows each round's
-checklist with Fixed, Disputed or Left in place), leaving one quiet line over
-the reply saying who reviewed and how it came out (how many are still open);
-click it to see every finding. Either way it stays
-off the done card, as it happens in the background. The review thread is archived when it's
+again, just the new change, until a round finds nothing. Once the review rounds
+finish, any round that ended quietly (nothing asked of you and no error) folds
+into `Worked for …`, including its wait and wake lines, checklist, tool steps,
+and fix reply (expanding `Worked for …` shows each round's checklist with Fixed,
+Disputed or Left in place), leaving one quiet line over the reply saying who
+reviewed and how it came out (how many are still open); click it to see every
+finding. A round that asks you something or hits an error stays visible. Either
+way it stays off the done card, as it happens in the background. The review thread is archived when it's
 done, so it stays out of your inbox. That holds however the review ends:
 if it gives no verdict, asks you something or stops with an error, your
 thread still wakes with whatever it said, and carries on. A thread gets at most three reviews

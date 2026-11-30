@@ -724,6 +724,26 @@ impl RowContent {
             || self.is_place_note()
     }
 
+    /// The "Hibernating until \"Review: ...\"" note left while waiting on
+    /// another lab's review (hibernation.ts `waitOnReview`, lab-review.ts).
+    /// Stays visible while still hibernating, then folds into `Worked for …`
+    /// once the review wakes the thread.
+    pub fn is_review_hibernate_note(&self) -> bool {
+        matches!(self, RowContent::Note(text) if text.starts_with("Hibernating until \"Review: "))
+    }
+
+    /// The "Woke up...: <who> reviewed the change." / "the review panel
+    /// reviewed the change." note emitted when a code review comes back
+    /// (hibernation.ts `deliverReview`, `deliverPanel`). Folds into
+    /// `Worked for …` when the review round it woke folds too.
+    pub fn is_review_wake_note(&self) -> bool {
+        matches!(
+            self,
+            RowContent::Note(text)
+                if text.starts_with("Woke up") && text.ends_with(" reviewed the change.")
+        )
+    }
+
     /// What hovering a note explains, when it names something Mike may not
     /// know: the quiet inbox, which archives threads by itself. Also its
     /// lines from before 25 Nov 2026, which didn't name it ("Archived
