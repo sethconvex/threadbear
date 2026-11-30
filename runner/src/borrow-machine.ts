@@ -182,9 +182,9 @@ export function moveBorrowReclaim(state: BorrowReclaimState, event: BorrowReclai
 
 /**
  * Computes exact rollback actions from the state reached before an `abort`.
- * Always restores a deleted borrow branch (e.g. if the final `still(tip)` or
- * `worktree lock`/`remove` fails after `branch -D`), preventing a detached
- * checkout with a dangling `BORROW_FILE`.
+ * Restores `BORROW_FILE` and a deleted borrow branch whenever the checkout is
+ * still exclusively ours (unlocked, unclaimed, matching `expectedHead`), and
+ * fails closed if ownership or `HEAD` changed concurrently or `tip` is empty.
  */
 export function rollbackPlanOf(state: BorrowReclaimState, opts: { recreateBranch?: boolean } = {}): RollbackPlan {
   const restoreRecord = state.recordRemoved && state.record !== undefined;

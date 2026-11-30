@@ -74,7 +74,12 @@ export type Reclaimed = { path: string; branch?: string; to: 'spare' | 'removed'
 export type SweepResult = { reclaimed: Reclaimed[]; branches: string[]; skipped: { path: string; why: string }[] };
 
 // Tests' hooks into the moments a race would hit.
-export type SweepHooks = { afterPick?: () => void; beforeDetach?: () => void };
+export type SweepHooks = {
+  afterPick?: () => void;
+  beforeDetach?: () => void;
+  beforeFinalCheck?: () => void;
+  beforeFinalize?: () => void;
+};
 
 export async function sweepBorrows(mainCheckout: string, opts: SweepOptions, hooks: SweepHooks = {}): Promise<SweepResult> {
   const result: SweepResult = { reclaimed: [], branches: [], skipped: [] };
@@ -164,20 +169,20 @@ export async function sweepBorrows(mainCheckout: string, opts: SweepOptions, hoo
     // (not a link to somewhere else, main say), still unlocked/unclaimed,
     // still this borrow (its record unchanged: given back and borrowed again,
     // it's someone else's), and, given `head`, still on that.
-    const still = (head?: string) => {
+    const stillExclusivelyOurs = (head?: string) => {
       const here = checkoutItself(c.path, admin);
       if (!here || hasLockOrNewClaim() || readPlainFile(path.join(admin, BORROW_FILE), 8192) !== record) return undefined;
-      // Its borrower may have come back (the thread brought back) since.
-      if (who.thread && !elsewhere && who.pid === undefined && opts.thread(who.thread) === 'open') return undefined;
       if (head !== undefined && readHead(admin) !== head) return undefined;
       // A detached one claimed meanwhile (its claimer is setting it up).
       if (!c.branch && now - lastUsed(admin) < BORROW_IDLE_MS && !scratch) return undefined;
       return here;
     };
+    const threadReopened = () => Boolean(who.thread && !elsewhere && who.pid === undefined && opts.thread(who.thread) === 'open');
+    const still = (head?: string) => (threadReopened() ? undefined : stillExclusivelyOurs(head));
     const CHANGED = 'it changed while it was looked at';
     const recordFile = path.join(admin, BORROW_FILE);
     let reclaim: BorrowReclaimState = initBorrowReclaim({ why, scratch, ...(record !== undefined ? { record } : {}) });
-    const abortReclaim = async (reason: string, optsRollback?: { recreateBranch?: boolean; skipBranchRestore?: boolean }) => {
+    const abortReclaim = async (reason: string, optsRollback?: { recreateBranch?: boolean; skipBranchRestore?: boolean; allowReopenedThread?: boolean }) => {
       reclaim = moveBorrowReclaim(reclaim, { kind: 'abort', reason });
       const plan = rollbackPlanOf(reclaim, { recreateBranch: optsRollback?.recreateBranch });
       let restoredRecord = !plan.restoreRecord;
@@ -196,7 +201,9 @@ export async function sweepBorrows(mainCheckout: string, opts: SweepOptions, hoo
         }
       }
       if (plan.restoreBranch && !optsRollback?.skipBranchRestore && restoredRecord) {
-        const here = still(plan.restoreBranch.expectedHead);
+        const here = optsRollback?.allowReopenedThread
+          ? stillExclusivelyOurs(plan.restoreBranch.expectedHead)
+          : still(plan.restoreBranch.expectedHead);
         if (here) {
           const args = plan.restoreBranch.mode === 'recreate' ? ['checkout', '-q', '-B', plan.restoreBranch.branch] : ['checkout', '-q', plan.restoreBranch.branch];
           await git(here, args);
@@ -285,15 +292,23 @@ export async function sweepBorrows(mainCheckout: string, opts: SweepOptions, hoo
       await abortReclaim('it changed as it was being set aside', { recreateBranch: true });
       continue;
     }
+    hooks.beforeFinalCheck?.();
     if (!still(tip)) {
-      // Ownership or HEAD changed concurrently (e.g. locked as spare or
-      // re-borrowed): fail closed and do NOT touch the checkout.
-      await abortReclaim(CHANGED, { skipBranchRestore: true });
+      if (threadReopened() && stillExclusivelyOurs(tip)) {
+        // The checkout is still exclusively ours; only the borrowing thread
+        // reopened, so put its branch back instead of leaving it detached.
+        await abortReclaim(CHANGED, { recreateBranch: true, allowReopenedThread: true });
+      } else {
+        // Ownership or HEAD changed concurrently (e.g. locked as spare or
+        // re-borrowed): fail closed and do NOT touch the checkout.
+        await abortReclaim(CHANGED, { skipBranchRestore: true });
+      }
       continue;
     }
     // Its record goes first: once locked, the next borrower may write its own.
     fs.rmSync(recordFile, { force: true });
     reclaim = moveBorrowReclaim(reclaim, { kind: 'recordRemoved' });
+    hooks.beforeFinalize?.();
     let to: Reclaimed['to'];
     if (spares < MAX_SPARES && (await git(mainCheckout, ['worktree', 'lock', '--reason', SPARE, c.path])).ok) {
       spares++;
