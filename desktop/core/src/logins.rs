@@ -369,6 +369,25 @@ impl RunnerLogins {
         self.pools = pools_from(pools);
     }
 
+    /// `settings.get` / `settings.update` / `settings.updated`: keeps
+    /// `defaults.cwd` current when the default folder changes (including from
+    /// `tb rpc settings.update`) without restarting the app (#78). Returns true
+    /// when `defaults.cwd` changed.
+    pub fn apply_settings(&mut self, settings: &Value) -> bool {
+        let Some(cwd) = settings["defaultCwd"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        if self.defaults.cwd == cwd {
+            return false;
+        }
+        self.defaults.cwd = cwd.to_owned();
+        true
+    }
+
     pub fn account(&self, id: &str) -> Option<&Account> {
         self.accounts.iter().find(|a| a.id == id)
     }
@@ -2052,5 +2071,20 @@ mod tests {
                 .as_deref(),
             Some(STARRED_PROVIDER)
         );
+    }
+
+    #[test]
+    fn apply_settings_updates_default_cwd_and_ignores_missing_or_blank() {
+        let mut l = logins();
+        l.defaults.cwd = "/Users/alex/old".into();
+
+        assert!(!l.apply_settings(&json!({})));
+        assert!(!l.apply_settings(&json!({ "defaultCwd": "   " })));
+        assert_eq!(l.defaults.cwd, "/Users/alex/old");
+
+        assert!(l.apply_settings(&json!({ "defaultCwd": " /Users/alex/new " })));
+        assert_eq!(l.defaults.cwd, "/Users/alex/new");
+
+        assert!(!l.apply_settings(&json!({ "defaultCwd": "/Users/alex/new" })));
     }
 }

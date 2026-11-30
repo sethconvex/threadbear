@@ -49,8 +49,8 @@ type Account = {
   plan?: string         // "Max", "Team", "Pro Lite"
   note?: string         // Mike's own note for the account ("Convex work only")
   usage?: AccountUsage  // absent when nothing is known (and from older runners)
-  signedOut?: boolean   // Claude: no turn can run on it until someone signs it
-                        // in again (see "Signed out" under Pools). Pools skip it
+  signedOut?: boolean   // Claude or Codex: no turn can run on it until someone
+                        // signs it in again (see "Signed out" under Pools). Pools skip it
   loginEndsAt?: string  // Claude: when this sign-in ends and can't be renewed
                         // (28 days after signing in, from Claude Code 2.1.325).
                         // Clients warn a few days ahead

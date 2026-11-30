@@ -509,7 +509,7 @@ async function main(): Promise<void> {
       codex: codexAsker({ codexBinary: () => updates.codexBinary(), registry }),
       ...Object.fromEntries(ACP_PROVIDERS.filter((p) => PROVIDER_INFO[p].smallJobs).map((p) => [p, acpAsker({ agent: ACP_AGENTS[p], binary: acpBinary(p), registry, log, dataDir: cfg.home })])),
     },
-    poolHost: { pool: (id) => runner.smallModelPool(id), ranDry: (id, message) => runner.noteRanDry(id, message) },
+    poolHost: { pool: (id) => runner.smallModelPool(id), ranDry: (id, message) => runner.noteRanDry(id, message), signedOut: (id, message) => runner.noteSignedOut(id, message) },
   });
   const projects = new Projects({ home: cfg.home, clock: realClock, log });
   // Presence as the Convex mirror last checked it, for the line a phone

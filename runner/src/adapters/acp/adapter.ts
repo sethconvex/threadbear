@@ -28,7 +28,7 @@ import { acpCoordinatorTool, archiveReadTool, HELPER_REPORT, isHelperQuestionToo
 import type { AdapterOutput, AgentAdapter, AgentSession, BackgroundTask, QuestionAnswer, SessionSink, StartSessionOptions, SubagentUpdate, ToolApprovalAnswer, TurnResult, UserInput } from '../types.ts';
 import { SessionNotFoundError, SessionUsageLimitError } from '../types.ts';
 import { antigravityMcpSchemaDir, type AcpAgent } from './agents.ts';
-import { AcpExitedError, AcpProcess, AcpRpcError, AUTH_REQUIRED, DEFAULT_ACP_TIMINGS, failureNote, genericRpcMessage, isFatalExecutionError, laterFailure, outOfUsage, textFromUpdate, type AcpTimings, type InitializeResult, type RequestId } from './connection.ts';
+import { AcpExitedError, AcpProcess, AcpRpcError, AUTH_REQUIRED, DEFAULT_ACP_TIMINGS, failureNote, genericRpcMessage, isFatalExecutionError, laterFailure, outOfUsage, textFromUpdate, USAGE_LIMIT_REPLY_MAX, usageLimitReply, type AcpTimings, type InitializeResult, type RequestId } from './connection.ts';
 import { AcpMcpServer } from './mcp-http.ts';
 import { AcpNormalizer, absolutePath, childSessionOf, diffsAgreeWithInput, hasEditContent, hasOddPatchHeader, isPlainEdit, isPlainObject, requestPaths, writesFiles, type AcpBackgroundShell, type AcpOutput, type AcpSubagent, type AcpToolCall, type OpencodeChildSession } from './normalize.ts';
 import { defaultOpencodeDb, isOpencodeSubagentIdle, probeOpencodeSubagents, subagentStatusFromOutcome, type IdleGate, type OpencodeSubagentProbe } from './opencode-subagents.ts';
@@ -565,6 +565,11 @@ type Turn = {
   endTurnAccepted?: boolean;
   sawText?: boolean;
   lastActivity?: 'text' | 'other';
+  // Per-turn tracking to detect zero-tool harness usage-limit refusals sent as
+  // plain assistant.text with stopReason 'end_turn' (e.g. Antigravity).
+  hadToolActivity?: boolean;
+  assistantText?: string;
+  assistantTextOverflow?: boolean;
 };
 // How long a newly spawned OpenCode sub-agent may be absent from `session_v2`
 // before we assume it never started or was removed (WAL visibility grace).
@@ -986,6 +991,24 @@ export class AcpSession implements AgentSession {
       this.openUnsolicitedTurn();
     }
     this.emit(outputs);
+    if (this.turn && !this.turn.unsolicited && this.turn.dispatched) {
+      if (updateKind === 'tool_call' || updateKind === 'tool_call_update' || updateKind === 'plan') {
+        this.turn.hadToolActivity = true;
+      }
+      for (const o of outputs) {
+        if (o.kind === 'event' && (o.event.type === 'tool.call' || o.event.type === 'tool.result' || o.event.type === 'edit.diff' || o.event.type === 'plan.updated')) {
+          this.turn.hadToolActivity = true;
+        } else if (o.kind === 'delta' && o.delta.type === 'assistant.text.delta' && !this.turn.assistantTextOverflow) {
+          const next = (this.turn.assistantText ?? '') + o.delta.text;
+          if (next.length > USAGE_LIMIT_REPLY_MAX) {
+            this.turn.assistantTextOverflow = true;
+            this.turn.assistantText = undefined;
+          } else {
+            this.turn.assistantText = next;
+          }
+        }
+      }
+    }
     if (this.turn?.unsolicited) {
       if (outputs.some((o) => o.kind === 'event' && o.event.type === 'tool.call' && o.event.name !== END_TURN_FULL_NAME)) {
         this.turn.endTurnAccepted = false;
@@ -1330,6 +1353,7 @@ export class AcpSession implements AgentSession {
     // to the user's pending turn.
     if (!turn.unsolicited && !turn.dispatched) return undefined;
     this.emit(this.normalizer.flush());
+    turn.hadToolActivity = true;
     const itemId = `mcp-end-turn-${crypto.randomUUID()}`;
     this.openMcpCalls.set(itemId, turn);
     if (turn.unsolicited) this.syncUnsolicitedSettle();
@@ -1377,6 +1401,7 @@ export class AcpSession implements AgentSession {
       const p = (isPlainObject(params) ? params : {}) as { toolCall?: AcpToolCall; options?: PermissionOption[]; _meta?: unknown };
       const child = this.deps.agent.provider === 'opencode' ? (this.childSession(p.toolCall) ?? this.childSession(p)) : undefined;
       if (!child && !this.turn && this.state === 'ready' && this.deps.agent.wakesAfterTasks) this.openUnsolicitedTurn();
+      if (!child && this.turn && this.turn.dispatched) this.turn.hadToolActivity = true;
       // Its own frame counts in the call's history too, as sent.
       this.noteFrame(p.toolCall);
       const call = isPlainObject(p.toolCall) ? withoutHookNote(this.mapInput(p.toolCall) as AcpToolCall, p._meta) : p.toolCall;
@@ -1395,6 +1420,7 @@ export class AcpSession implements AgentSession {
       const p = isPlainObject(params) ? params : {};
       const child = this.deps.agent.provider === 'opencode' ? this.childSession(p) : undefined;
       if (!child && !this.turn && this.state === 'ready' && this.deps.agent.wakesAfterTasks) this.openUnsolicitedTurn();
+      if (!child && this.turn && this.turn.dispatched) this.turn.hadToolActivity = true;
       if (child) this.noteChildUpdate(child, p, { active: true });
       this.form(id, p, child).catch((e: unknown) => {
         this.deps.log.error('acp form handler threw', { threadId: this.opts.threadId, error: String(e) });
@@ -2681,9 +2707,22 @@ export class AcpSession implements AgentSession {
       // Not one of ACP's, but an agent that says so means it.
       case 'error':
         return { outcome: 'failed', durationMs, ...this.failureFor(turn) };
-      default:
+      default: {
         if (turn.quota && !turn.interrupted) return { outcome: 'failed', durationMs, ...this.failureFor(turn) };
+        if (!turn.interrupted && !turn.hadToolActivity && !turn.assistantTextOverflow) {
+          const limitText = usageLimitReply(turn.assistantText);
+          if (limitText) {
+            const name = providerName(this.deps.agent.provider);
+            return {
+              outcome: 'failed',
+              durationMs,
+              error: `${this.opts.account.id} is out of ${name} usage, so ${name} stopped before doing anything (${limitText.replace(/[.\s]+$/, '')}).`,
+              errorKind: 'usageLimit',
+            };
+          }
+        }
         return { outcome: turn.interrupted ? 'interrupted' : 'completed', durationMs };
+      }
     }
   }
 

@@ -71,6 +71,8 @@ export type PoolHost = {
   pool(id: string): { pool: Pool; accounts: Account[] } | undefined;
   // A login that answered that it's out of room, as a turn would.
   ranDry(accountId: string, message?: string): void;
+  // A login that was refused as signed out / expired, as a turn would.
+  signedOut?(accountId: string, message?: string): void;
 };
 
 export type ModelsOptions = {
@@ -289,6 +291,12 @@ export class Models {
         if (!res.ok && res.limit) {
           this.opts.poolHost?.ranDry(account.id, res.message);
           if (this.lastLogin === account.id) this.lastLogin = undefined;
+          continue;
+        }
+        if (!res.ok && res.auth) {
+          this.opts.poolHost?.signedOut?.(account.id, res.message);
+          if (this.lastLogin === account.id) this.lastLogin = undefined;
+          lastError = { ok: false, reason: 'provider', message: res.message };
           continue;
         }
         if (!res.ok && res.timedOut) return { ok: false, reason: 'timeout', message: res.message };

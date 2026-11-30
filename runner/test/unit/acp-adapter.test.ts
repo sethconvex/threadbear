@@ -2408,6 +2408,39 @@ test('Antigravity: end_turn without recovery after quota exhaustion still report
   assert.equal(result?.errorKind, 'usageLimit');
 });
 
+test('Antigravity: zero-tool Usage Limit Reached assistant reply fails with usageLimit, while prose and tool turns stay completed', { timeout: 5000 }, async () => {
+  const r1 = agy({ mode: 'full' });
+  await turn(r1, r1.start(), 'usage_limit_reply');
+  const res1 = results(r1.outputs)[0];
+  assert.equal(res1?.outcome, 'failed');
+  assert.equal(res1?.errorKind, 'usageLimit');
+  assert.match(res1?.error ?? '', /is out of Gemini usage.*Usage Limit Reached.*reset in 2 days, 17 hours/i);
+
+  const r2 = agy({ mode: 'full' });
+  await turn(r2, r2.start(), 'usage_limit_prose');
+  const res2 = results(r2.outputs)[0];
+  assert.equal(res2?.outcome, 'completed');
+  assert.equal(res2?.errorKind, undefined);
+
+  const r3 = agy({ mode: 'full' });
+  await turn(r3, r3.start(), 'usage_limit_after_tool');
+  const res3 = results(r3.outputs)[0];
+  assert.equal(res3?.outcome, 'completed');
+  assert.equal(res3?.errorKind, undefined);
+
+  const r4 = agy({ mode: 'full' });
+  await turn(r4, r4.start(), 'usage_limit_trailing_prose');
+  const res4 = results(r4.outputs)[0];
+  assert.equal(res4?.outcome, 'completed');
+  assert.equal(res4?.errorKind, undefined);
+
+  const r5 = agy({ mode: 'full' });
+  await turn(r5, r5.start(), 'usage_limit_quota_heading');
+  const res5 = results(r5.outputs)[0];
+  assert.equal(res5?.outcome, 'failed');
+  assert.equal(res5?.errorKind, 'usageLimit');
+});
+
 test('Antigravity: a tool introduced by a permission request after quota can show recovery', { timeout: 5000 }, async () => {
   const r = agy({ mode: 'ask' });
   await turn(r, r.start(), 'quota_new_permission');

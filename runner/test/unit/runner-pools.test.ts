@@ -34,7 +34,7 @@ function room(pct: number, resetsIn?: number, blocked = false): Account['usage']
   };
 }
 
-function poolHarness(o: { accounts?: Account[]; pools?: Pool[]; copy?: boolean; experiments?: Record<string, boolean>; recordRefusal?: boolean } = {}) {
+function poolHarness(o: { accounts?: Account[]; pools?: Pool[]; copy?: boolean; experiments?: Record<string, boolean>; recordRefusal?: boolean; adapters?: Record<string, FakeAdapter> } = {}) {
   const fake = new FakeAccounts(o.accounts ?? withCodex());
   const records: [string, UsageReading][] = [];
   const usage: UsageSink = { record: (id, r) => void records.push([id, r]) };
@@ -56,6 +56,7 @@ function poolHarness(o: { accounts?: Account[]; pools?: Pool[]; copy?: boolean; 
     accounts: fake,
     usage,
     signIn,
+    ...(o.adapters ? { adapters: o.adapters } : {}),
     copyTranscript: (fc, tc, f, t, sid) => (copies.push([fc, tc, f, t, sid]), o.copy ?? true),
   });
   const setUsage = (id: string, usage: Account['usage']) => {
@@ -1368,22 +1369,91 @@ test('a turn refused as signed out marks the login, moves the pool thread and ca
   assert.equal(h.runner.get(pinned.id).status, 'error');
 });
 
-test('a refused Codex login leaves its pool thread where it is: only Claude refusals are remembered, so a move could bounce for ever', async () => {
+test('a refused Codex login marks signedOut, moves its pool thread to another login, and stops cleanly if every login is signed out', async () => {
   const two: Account = { id: 'codex-2', provider: 'codex', title: 'codex-two@example.com', configDir: '/tmp/codex-two' };
   const pools: Pool[] = [{ id: 'codex', title: 'Codex', accountIds: ['codex-main', 'codex-2'] }];
   const h = poolHarness({ accounts: [...withCodex(), two], pools });
   h.setUsage('codex-main', room(80, 300));
   h.setUsage('codex-2', room(60, 300));
   const { thread } = h.runner.create({ text: 'x', poolId: 'codex' });
-  const was = h.runner.get(thread.id).accountId;
-  const s = h.codex.last;
-  s.init();
-  s.result('failed', undefined, 'Not logged in', { errorKind: 'auth' });
+  const first = h.runner.get(thread.id).accountId;
+  const second = first === 'codex-main' ? 'codex-2' : 'codex-main';
+  const s1 = h.codex.last;
+  s1.init();
+  s1.result('failed', undefined, 'Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.', { errorKind: 'auth' });
   await tick();
-  assert.equal(h.codex.last, s, 'no carry-on');
-  assert.equal(h.runner.get(thread.id).accountId, was);
+  assert.deepEqual(h.signInLog, [`refused ${first}`]);
+  const s2 = h.codex.last;
+  assert.notEqual(s2, s1, 'moved to the other Codex login');
+  assert.equal(s2.opts.account.id, second);
+  assert.ok(s2.sent[0].text.endsWith(CARRY_ON_SIGNED_OUT));
+  assert.equal(h.runner.get(thread.id).accountId, second);
+  // If the second login is also signed out, it stops cleanly without bouncing back.
+  s2.init();
+  s2.result('failed', undefined, '401 Unauthorized', { errorKind: 'auth' });
+  await tick();
+  assert.deepEqual(h.signInLog, [`refused ${first}`, `refused ${second}`]);
+  assert.equal(h.codex.last, s2, 'no bounce loop when all logins are signed out');
+  assert.equal(h.runner.get(thread.id).accountId, second);
   assert.equal(h.runner.get(thread.id).status, 'error');
-  assert.deepEqual(notes(h, thread.id), []);
+
+  // Even without SignInState recording refusals, failover never bounces A -> B -> A.
+  const hNoSignIn = poolHarness({ accounts: [...withCodex(), two], pools, recordRefusal: false });
+  hNoSignIn.setUsage('codex-main', room(80, 300));
+  hNoSignIn.setUsage('codex-2', room(60, 300));
+  const { thread: t2 } = hNoSignIn.runner.create({ text: 'y', poolId: 'codex' });
+  const a1 = hNoSignIn.codex.last;
+  a1.init();
+  a1.result('failed', undefined, 'Unauthorized', { errorKind: 'auth' });
+  await tick();
+  const a2 = hNoSignIn.codex.last;
+  assert.notEqual(a2, a1);
+  a2.init();
+  a2.result('failed', undefined, 'Unauthorized', { errorKind: 'auth' });
+  await tick();
+  assert.equal(hNoSignIn.codex.last, a2, 'no bounce loop even when SignInState is not tracking refusals');
+  assert.equal(hNoSignIn.runner.get(t2.id).status, 'error');
+
+  // Local slash commands (/model) never talk to the CLI and must not clear a sign-in refusal.
+  const pinned = h.runner.create({ text: 'z', accountId: first }).thread;
+  const p = h.codex.last;
+  p.init();
+  p.result('failed', undefined, 'Unauthorized', { errorKind: 'auth' });
+  await tick();
+  const logBefore = h.signInLog.length;
+  h.runner.send(pinned.id, '/model');
+  await tick();
+  assert.deepEqual(h.signInLog.slice(logBefore), [], 'local command must not call noteWorked');
+});
+
+test('Antigravity usageLimit with relative reset time blocks for that duration and fails over in the pool', async () => {
+  const agy: Account = { id: 'antigravity-main', provider: 'antigravity', title: 'Gemini', configDir: '/tmp/agy' };
+  const claudeAdapter = new FakeAdapter('claude');
+  const codexAdapter = new FakeAdapter('codex');
+  const agyAdapter = new FakeAdapter('antigravity');
+  const pools: Pool[] = [{ id: 'main', title: 'Main', accountIds: ['antigravity-main', 'claude-main'] }];
+  const h = poolHarness({ accounts: [agy, ...withCodex()], pools, adapters: { claude: claudeAdapter, codex: codexAdapter, antigravity: agyAdapter } });
+  const { thread } = h.runner.create({ text: 'nightly retro', poolId: 'main', provider: 'antigravity' });
+  assert.equal(thread.accountId, 'antigravity-main');
+  const s1 = agyAdapter.last;
+  s1.init();
+  const limitMsg = 'antigravity-main is out of Gemini usage, so Gemini stopped before doing anything (Usage Limit Reached: You have reached your current quota for this period. Your limit will reset in 2 days, 17 hours).';
+  s1.result('failed', undefined, limitMsg, { errorKind: 'usageLimit' });
+  await tick();
+  const expectedUntil = h.clock.now() + (2 * 24 + 17) * 3600_000;
+  assert.equal(h.runner.ranDry.get('antigravity-main'), expectedUntil);
+  assert.equal(h.runner.get(thread.id).accountId, 'claude-main');
+  assert.ok(claudeAdapter.last.sent[0].text.endsWith(CARRY_ON_MOVED));
+
+  // Pinned Antigravity thread also honors the message's reset duration for waitingForRoom
+  // even with no prior ranDry or usage windows.
+  h.runner.ranDry.clear();
+  const pinned = h.runner.create({ text: 'pinned retro', accountId: 'antigravity-main' }).thread;
+  const p1 = agyAdapter.last;
+  p1.init();
+  p1.result('failed', undefined, limitMsg, { errorKind: 'usageLimit' });
+  await tick();
+  assert.equal(h.runner.get(pinned.id).waitingForRoom?.until, new Date(expectedUntil + MIN).toISOString());
 });
 
 test('a scheduled run moved off a signed-out login keeps its way back to the archive', async () => {

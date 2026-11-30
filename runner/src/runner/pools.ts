@@ -17,6 +17,7 @@ import type { ThreadRecord } from '../store.ts';
 import { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_SIGNED_OUT } from './carry-on.ts';
 import { exhaustedModelWindow, isExhaustedModelWindow, modelAccounts, modelRow, modelTitle, ModelListsPending, nativeModelProvider, pickerModelRow } from './models.ts';
 import { providerName } from '../providers.ts';
+import { refusalHoldMs } from '../sign-in-state.ts';
 
 // A Claude 5-hour rejection ("You've hit your 5-hour limit") should wait on
 // the 5-hour window's reset instead of letting blockedUntil pick a tighter
@@ -71,6 +72,14 @@ export const poolsPart = {
     if (!account) return;
     this.markRanDry(account, message);
     this.armRoomTimer();
+  },
+
+  // A small-model call found this login refused as signed out: the same as a
+  // turn that did, so pools, small jobs and auto-reviews skip it.
+  noteSignedOut(this: Runner, accountId: string, message = ''): void {
+    const account = this.safeAccounts().find((a) => a.id === accountId);
+    if (!account) return;
+    this.signIn?.noteRefused(account.id, refusalHoldMs(message));
   },
 
   // pools.save: replaces the whole list (an empty one goes back to the
@@ -378,25 +387,31 @@ export const poolsPart = {
     this.carryOn(st, CARRY_ON_MOVED);
   },
 
-  // A turn ended failed with its Claude login refused (errorKind auth). The
-  // login already counts as signed out (SignInState.noteRefused). A pool thread
-  // moves to the next login with room and carries on; with none, or pinned
-  // to that login, it stays put with the sign-in banner naming the login,
-  // as only Mike can sign it in (claude.ai's captcha). Signing back in
-  // makes it a new sign-in, which takes the refusal back.
+  // A turn ended failed with its Claude or Codex login refused (errorKind
+  // auth). The login already counts as signed out (SignInState.noteRefused).
+  // A pool thread moves to the next login with room and carries on; with none,
+  // or pinned to that login, it stays put with the sign-in banner naming the
+  // login. Signing back in (a new Claude loginExpiresAt or Codex auth.json
+  // rewrite) takes the refusal back.
   onSignedOut(this: Runner, st: ThreadState): void {
     const { rec } = st;
+    // If Mike moved the thread off it mid-turn, that old login was marked
+    // refused by completeTurn/failTurn and the thread stays where he put it.
+    const ranOn = st.rt.sessionAccountId ?? rec.accountId;
+    if (ranOn !== rec.accountId) return;
     const pool = this.poolById(rec.poolId);
     if (!pool || this.bucket(rec) !== 'inbox' || rec.queue.length) return;
     const accounts = this.usableAccounts();
     const was = accounts.find((a) => a.id === rec.accountId);
-    // Only Claude logins are tracked as signed out (sign-in-state.ts). A
-    // Codex refusal isn't remembered, so moving on it could bounce a thread
-    // between two refused logins for ever (Grok's review, 16 Nov).
-    if (was?.provider !== 'claude') return;
-    // The refusal may not have reached the list (no SignInState: tests, or
-    // a fork's): never move back onto it.
-    const signedIn = accounts.map((a) => (a.id === rec.accountId ? { ...a, signedOut: true } : a));
+    // Claude and Codex refusals are remembered by SignInState so a pool can't
+    // bounce between two refused logins.
+    if (was?.provider !== 'claude' && was?.provider !== 'codex') return;
+    // Remember every refused login on this failover chain so even a Runner
+    // without SignInState (tests, forks) can never bounce between two refused
+    // logins indefinitely.
+    const refused = (st.rt.authRefused ??= new Set());
+    refused.add(rec.accountId);
+    const signedIn = accounts.map((a) => (refused.has(a.id) ? { ...a, signedOut: true } : a));
     const eligible = this.poolTurnAccounts(rec, pool, signedIn);
     const next = nextLogin(pool, eligible, rec, this.clock.now(), (id) => this.dryUntil(id));
     if ('waitUntil' in next) {
@@ -410,12 +425,12 @@ export const poolsPart = {
   },
 
   // A login a turn or small job found at its limit counts as blocked until its
-  // window resets (30 minutes when none says), here and in the UsageStore,
-  // which tells clients. The reading may already say so.
+  // window resets (or the error's reset time, else 30 minutes), here and in
+  // the UsageStore, which tells clients. The reading may already say so.
   markRanDry(this: Runner, account: Account, message = ''): void {
     const now = this.clock.now();
     const shortLimit = claudeFiveHourLimit(account, now, message);
-    const until = shortLimit ? shortLimit.until : blockedUntil(account, now);
+    const until = shortLimit ? shortLimit.until : blockedUntil(account, now, message);
     const prev = this.ranDry.get(account.id) ?? 0;
     // Still dry from an earlier turn: its block (which this turn's reading
     // may show as the account's own) isn't a new reading of its room.
@@ -513,7 +528,7 @@ export const poolsPart = {
     const shortMsg = limitMessage || (rec.limitHitKind === 'five_hour' ? '5-hour limit' : '');
     const shortLimit = account ? claudeFiveHourLimit(account, now, shortMsg) : undefined;
     const at = account
-      ? (backAt(account, now, this.dryUntil(account.id)) ?? (shortLimit ? shortLimit.until : blockedUntil(account, now)))
+      ? (backAt(account, now, this.dryUntil(account.id)) ?? (shortLimit ? shortLimit.until : blockedUntil(account, now, limitMessage)))
       : now + UNKNOWN_WAIT_MS;
     this.startWait(st, { waitUntil: new Date(at + WAIT_SLACK_MS).toISOString(), accountId: rec.accountId }, `${account?.title ?? rec.accountId} ${why}`);
   },

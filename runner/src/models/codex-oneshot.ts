@@ -14,6 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { codexEnv, resolveCodexBinary } from '../adapters/codex/appserver.ts';
+import { isCodexAuthError } from '../adapters/codex/normalize.ts';
 import { followUpKillDue, hasExited, killGroup } from '../proc.ts';
 import { providerInfo } from '../providers.ts';
 import type { Asker, AskRequest } from './acp-oneshot.ts';
@@ -280,11 +281,14 @@ export function readCodexReply(stdout: string, stderr: string, code: number | nu
     };
   }
   if (failure) {
-    return { ok: false, timedOut: false, limit: isCodexUsageLimit(failure), message: `codex: ${failure.slice(0, 200)}` };
+    const limit = isCodexUsageLimit(failure);
+    const auth = !limit && isCodexAuthError(failure);
+    return { ok: false, timedOut: false, limit, ...(auth ? { auth: true } : {}), message: `codex: ${failure.slice(0, 200)}` };
   }
   const why = (stderr.trim() || stdout.trim()).split('\n').pop()?.slice(0, 200);
   const limit = isCodexUsageLimit(stderr) || isCodexUsageLimit(stdout);
-  return { ok: false, timedOut: false, limit, message: `codex exited ${code ?? 'on a signal'} with no answer${why ? `: ${why}` : ''}` };
+  const auth = !limit && (isCodexAuthError(stderr) || isCodexAuthError(stdout));
+  return { ok: false, timedOut: false, limit, ...(auth ? { auth: true } : {}), message: `codex exited ${code ?? 'on a signal'} with no answer${why ? `: ${why}` : ''}` };
 }
 
 type CodexJsonEvent = {

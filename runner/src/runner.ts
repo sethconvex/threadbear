@@ -78,7 +78,8 @@ import { LimitRecheck } from './limit-recheck.ts';
 import { threadEnv } from './restart.ts';
 import { worktreeInstructions } from './worktrees.ts';
 import { type AccountRegistry, type LearnedAccountInfo } from './accounts.ts';
-import { ACCESS_OFF_HOLD_MS, ACCESS_OFF_TEXT, type SignInState } from './sign-in-state.ts';
+import { refusalHoldMs, type SignInState } from './sign-in-state.ts';
+import { isCodexAuthError } from './adapters/codex/normalize.ts';
 import { decidingWindows, MIN_ROOM_PERCENT, pickAccount as pickByRoom, type UsageReading } from './usage.ts';
 import { FUNDED_DETAIL } from './adapters/acp/grok-billing.ts';
 import { outOfUsage } from './adapters/acp/connection.ts';
@@ -500,6 +501,9 @@ export type Runtime = {
   // a reading it gives is that login's, not the record's new one.
   sessionAccountId?: string;
   sessionModel?: string; // reported by this CLI, even if its account has no known default
+  // Logins refused as signed out during this thread's current failover chain,
+  // preventing bounce loops even when SignInState isn't wired up.
+  authRefused?: Set<string>;
   deleted?: boolean; // anything the old CLI still reports is dropped
   // Deleted by Mike or an agent (delete()), not let go to another runner
   // (letGo sets deleted too): only then is a worktree still being set up
@@ -2425,6 +2429,7 @@ export class Runner {
     if (opts.ceiling === undefined && !opts.origin && sentByAgent(text)) opts = { ...opts, ceiling: this.agentCeiling(st) };
     // Mike writing: anything held goes in first, so he and it see the same.
     if (fromMike(text, opts) && st.rec.heldReports?.length) this.deliverHeld(st);
+    st.rt.authRefused?.clear();
     return { turnId: this.sendTo(st, text, images, opts) };
   }
 
@@ -3898,9 +3903,15 @@ export class Runner {
     // A refused login counts as signed out, and a pool thread moves off it
     // (afterTurn); a turn that went through says it's signed in.
     const signedOut = outcome === 'failed' && r.errorKind === 'auth' ? turn.turnId : undefined;
-    // An org that turned Claude Code off holds the login out a day (sign-in-state.ts).
-    if (signedOut) this.signIn?.noteRefused(rec.accountId, ACCESS_OFF_TEXT.test(r.error ?? '') ? ACCESS_OFF_HOLD_MS : undefined);
-    else if (outcome === 'completed') this.signIn?.noteWorked(rec.accountId);
+    const ranOn = rt.sessionAccountId ?? rec.accountId;
+    // An org that turned Claude Code off, or a spent Codex refresh token, holds
+    // the login out a day (sign-in-state.ts). Local slash commands (/model, etc.)
+    // never talk to the CLI and must not clear an active sign-in refusal.
+    if (signedOut) this.signIn?.noteRefused(ranOn, refusalHoldMs(r.error));
+    else if (outcome === 'completed' && !turn.local) {
+      rt.authRefused?.clear();
+      this.signIn?.noteWorked(ranOn);
+    }
     // A turn the CLI opened by itself during a wait (a background job
     // ended) that got through ends the wait: the agent has carried on.
     if (!netLost && rec.waitingForNetwork) delete rec.waitingForNetwork;
@@ -3978,8 +3989,8 @@ export class Runner {
     }
     // A pool thread refused as signed out that endTurn moved to another
     // login (afterTurn, onSignedOut) carries on there, like a limit or a
-    // lost network. One that stayed put (pinned, a Codex login, nowhere to
-    // go) waits on Mike's sign-in, so it counts as failed.
+    // lost network. One that stayed put (pinned, nowhere to go) waits on
+    // Mike's sign-in, so it counts as failed.
     const movedOff = !!signedOut && rec.accountId !== loginBefore;
     // The done card's loose ends, unless it's going
     // away now; and the card of the thread that started this one, which
@@ -4301,7 +4312,7 @@ export class Runner {
     this.coordinators?.onHelperTurn(rec.id, p.outcome, p.text, p.turnId);
   }
 
-  failTurn(st: ThreadState, message: string, errorKind?: 'usageLimit'): void {
+  failTurn(st: ThreadState, message: string, errorKind?: 'usageLimit' | 'auth'): void {
     const { rec, rt } = st;
     const turn = rt.turn;
     if (!turn) return;
@@ -4316,13 +4327,11 @@ export class Runner {
     if (rec.wakeNews?.check && turn.inputs?.has(rec.wakeNews.check)) rec.forceUnread = true;
     this.persistInProgress(st, turn.turnId);
     this.expireApprovals(st, 'The turn ended.');
-    // A crash or a Stop ends a scheduled run for good: it stays in the
-    // inbox, and a later run can't put it back in the archive (the end of
-    // a turn, above).
-    if (rec.unarchivedBySchedule) this.park(st, { kind: 'scheduleRunEnded' });
     const interrupted = turn.interruptRequested;
-    if (!interrupted) this.emit(st, { type: 'error', message }, turn.turnId);
     const limit = !interrupted && (errorKind === 'usageLimit' || outOfUsage({ message }));
+    const auth = !interrupted && !limit && (errorKind === 'auth' || (rec.provider === 'codex' && isCodexAuthError(message)));
+    if (!interrupted) this.emit(st, { type: 'error', message }, turn.turnId);
+    if (auth) this.signIn?.noteRefused(rt.sessionAccountId ?? rec.accountId, refusalHoldMs(message));
     const body: EventBody = {
       type: 'turn.completed',
       turnId: turn.turnId,
@@ -4332,9 +4341,14 @@ export class Runner {
     if (!interrupted) {
       body.error = message;
       if (limit) body.errorKind = 'usageLimit';
+      else if (auth) body.errorKind = 'auth';
     }
     const ev = this.emit(st, body, turn.turnId);
-    this.endTurn(st, ev.seq, interrupted ? 'idle' : 'error', interrupted ? 'interrupted' : 'failed', limit ? turn.turnId : undefined, undefined, false, undefined, limit ? message : undefined);
+    this.endTurn(st, ev.seq, interrupted ? 'idle' : 'error', interrupted ? 'interrupted' : 'failed', limit ? turn.turnId : undefined, undefined, false, auth ? turn.turnId : undefined, limit ? message : undefined);
+    // A crash, Stop, or terminal limit/auth failure (no carry-on turn and no
+    // room wait) ends a scheduled run for good so a later run can't silently
+    // archive the failed thread.
+    if (rec.unarchivedBySchedule && !rt.turn && !rec.waitingForRoom) this.park(st, { kind: 'scheduleRunEnded' });
     // A coordinator's helper whose CLI died, wouldn't start or was stopped:
     // its coordinator hears, as it does when a helper's turn ends
     // (completeTurn). Before, the run stayed "running" for good: the

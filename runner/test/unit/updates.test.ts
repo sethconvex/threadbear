@@ -14,7 +14,8 @@ import { compareVersions, defaultExec, type Exec } from '../../src/updates/exec.
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { CliStatus, Provider } from '../../src/protocol.ts';
-import { testConfig, tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
+import { testConfig } from '../helpers/test-config.ts';
 
 const NATIVE = ['node_modules', '@openai', 'codex-darwin-arm64', 'vendor', 'aarch64-apple-darwin', 'bin', 'codex'];
 const REQUIRED = ['turn/start', 'turn/steer'];

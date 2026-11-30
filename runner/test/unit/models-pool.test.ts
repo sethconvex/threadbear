@@ -7,7 +7,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir, testConfig } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
+import { testConfig } from '../helpers/test-config.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { ensureHome, readRunnerJson } from '../../src/config.ts';
 import { nullLogger } from '../../src/log.ts';
@@ -48,6 +49,7 @@ function setup(o: { accounts?: Account[]; pools?: Pool[]; pool?: string | null; 
   const settings: ModelSettings = { privateFolders: [], pool: o.pool === undefined ? 'claude' : o.pool, ...(o.providers !== undefined ? { providers: o.providers } : {}) };
   const cli: CliRequest[] = [];
   const ranDry: string[] = [];
+  const signedOut: string[] = [];
   const replies = [...(o.replies ?? [])];
   const models = new Models({
     home,
@@ -65,6 +67,10 @@ function setup(o: { accounts?: Account[]; pools?: Pool[]; pool?: string | null; 
         ranDry.push(id);
         accounts = accounts.map((a) => (a.id === id ? { ...a, usage: { windows: [], readAt: '', source: 'live' as const, blocked: true } } : a));
       },
+      signedOut: (id) => {
+        signedOut.push(id);
+        accounts = accounts.map((a) => (a.id === id ? { ...a, signedOut: true } : a));
+      },
     },
     askCli: async (req) => {
       cli.push(req);
@@ -73,7 +79,7 @@ function setup(o: { accounts?: Account[]; pools?: Pool[]; pool?: string | null; 
     },
   });
   const ledger = () => (fs.existsSync(ledgerPath(home)) ? fs.readFileSync(ledgerPath(home), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
-  return { home, settings, models, cli, ranDry, ledger, setAccounts: (a: Account[]) => (accounts = a) };
+  return { home, settings, models, cli, ranDry, signedOut, ledger, setAccounts: (a: Account[]) => (accounts = a) };
 }
 
 test('pool: a call runs on the pool login with the most room, and the usage file says which, without the text', async () => {
@@ -283,6 +289,35 @@ test('pool: a non-limit error on one provider spills to the next small-job provi
   assert.equal(rDry.ok ? 'sent' : rDry.reason, 'no-room');
   assert.match(rDry.ok ? '' : rDry.message, /Every login in Main is out of room/);
   assert.deepEqual(dry.cli, []);
+});
+
+test('pool: a Codex small-model auth error marks the login signed out, fails over to the next login, and skips it on later calls', async () => {
+  const codexSeen: string[] = [];
+  const s = setup({
+    pool: 'main',
+    pools: [{ id: 'main', title: 'Main', accountIds: ['codex-main', 'codex-2'] }],
+    accounts: [acct('codex-main', { provider: 'codex', room: 90 }), acct('codex-2', { provider: 'codex', room: 50 })],
+    askers: {
+      codex: async (req) => {
+        codexSeen.push(req.account.id);
+        if (req.account.id === 'codex-main') {
+          return { ok: false, timedOut: false, limit: false, auth: true, message: 'codex: Your access token could not be refreshed because your refresh token was already used.' };
+        }
+        return { ok: true, text: 'From codex-2' };
+      },
+    },
+  });
+
+  const r1 = await s.models.generate({ feature: 'titles', prompt: 'hello' });
+  assert.ok(r1.ok);
+  assert.equal(r1.value, 'From codex-2');
+  assert.deepEqual(s.signedOut, ['codex-main']);
+  assert.deepEqual(codexSeen, ['codex-main', 'codex-2']);
+
+  // Subsequent calls skip codex-main straight away instead of hammering it.
+  const r2 = await s.models.generate({ feature: 'titles', prompt: 'world' });
+  assert.ok(r2.ok);
+  assert.deepEqual(codexSeen, ['codex-main', 'codex-2', 'codex-2']);
 });
 
 test('pool: classify and extract ask for structured output and read it', async () => {

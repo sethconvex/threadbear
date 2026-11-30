@@ -605,6 +605,35 @@ async function agyPrompt(id, p, s, word, rest) {
     send({ id, result: { stopReason: 'end_turn' } });
     return;
   }
+  else if (word === 'usage_limit_reply') {
+    update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'Usage Limit Reached\n\n' } });
+    update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'You have reached your current quota for this period. Your limit will reset in 2 days, 17 hours.' } });
+    send({ id, result: { stopReason: 'end_turn' } });
+    return;
+  }
+  else if (word === 'usage_limit_prose') {
+    update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'When Antigravity runs out of quota it says:\n\nUsage Limit Reached\n\nYou have reached your current quota for this period.' } });
+    send({ id, result: { stopReason: 'end_turn' } });
+    return;
+  }
+  else if (word === 'usage_limit_trailing_prose') {
+    update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'Usage Limit Reached\n\nYou have reached your quota for this period. This is placeholder copy for the quota dialog, not your account\'s actual status.' } });
+    send({ id, result: { stopReason: 'end_turn' } });
+    return;
+  }
+  else if (word === 'usage_limit_quota_heading') {
+    update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'Quota limit reached\nYour limit will reset in 2 days, 17 hours.' } });
+    send({ id, result: { stopReason: 'end_turn' } });
+    return;
+  }
+  else if (word === 'usage_limit_after_tool') {
+    const toolCallId = `call-${Math.random().toString(36).slice(2)}`;
+    update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId, title: 'read', kind: 'read', status: 'in_progress', rawInput: { path: 'x.txt' } });
+    update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', content: [{ type: 'text', text: 'ok' }] });
+    update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 2 days, 17 hours.' } });
+    send({ id, result: { stopReason: 'end_turn' } });
+    return;
+  }
   else if (word.startsWith('message_402') || word === 'message_bare_executor_error') {
     const banner = 'Agent execution terminated due to error.';
     const detail = ' ("agent executor error: Error 402: Billing error")';

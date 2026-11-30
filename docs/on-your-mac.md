@@ -270,8 +270,10 @@ output cannot renew image work. Rejected oversized output imports no images.
   `run/error-exits.json`, when the runner last restarted itself after an
   unexpected error (times only, so it can stop restarting after three in
   ten minutes),
-  `sign-in-refusals.json`, the Claude logins a turn was lately refused on and
-  when (ids and times), so pools still skip them after a restart,
+  `sign-in-refusals.json`, the Claude and Codex logins a turn or small job was
+  lately refused on and when (ids, times and, for Codex, `auth.json`'s
+  modification time only, never its contents), so pools still skip them after a
+  restart,
   `shared-pools.json`, the last pools your Convex backend had, which every
   runner shares, so one starts with them while the backend can't be reached,
   `profiles/`, the last ten CPU profiles of the runner, made only when
@@ -464,12 +466,16 @@ output cannot renew image work. Rejected oversized output imports no images.
   `tb runner` runs `/bin/ps` (or reads `/proc/<pid>/environ` on Linux) on
   its own parents to see whether it's in a thread's shell
   (`runner/src/tb-connect.ts`).
-- **Whether each Claude login is signed in** (`runner/src/sign-in-state.ts`):
+- **Whether each Claude or Codex login is signed in** (`runner/src/sign-in-state.ts`):
   when the runner starts, every 10 minutes, and after a turn the login
   refused, it runs `claude auth status --json` once per Claude login, in
   that login's own config folder. It reads only whether the login is signed
   in and when its sign-in ends. The CLI answers from its own files without
-  going online, and the runner never reads the Keychain or the tokens.
+  going online, and the runner never reads the Keychain or the tokens. For a
+  Codex login refused with an auth or expired refresh-token error, it records
+  the refusal and only `stat`s `auth.json`'s modification time (`mtimeMs`,
+  never opening or reading the file) so signing back in with `codex login`
+  clears the refusal automatically.
 - **Extra Claude logins share `~/.claude`** (`runner/src/claude-home-share.ts`):
   before each Claude thread starts on a login other than `~/.claude` itself
   (`claude-1`...), the runner links that login's `CLAUDE.md`, `skills` and

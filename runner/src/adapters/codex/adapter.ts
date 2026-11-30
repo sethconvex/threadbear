@@ -30,7 +30,7 @@ import { runsAsCodeByName } from '../../code-writes.ts';
 import { hookTrust, sameHome, shareCodexHome, type MainHook } from '../../codex-home-share.ts';
 import { CodexApprovals, type OpenMcpCall } from './approvals.ts';
 import { CodexTools, dynamicToolSpecs, toolGuidance, type ToolDefinition } from './tools.ts';
-import { CodexNormalizer, limitsFromAccount, limitsFromRateLimits } from './normalize.ts';
+import { CodexNormalizer, errorKind, limitsFromAccount, limitsFromRateLimits } from './normalize.ts';
 import { placePictures } from '../../pictures.ts';
 import { parseCommand, type SlashCommand } from '../../slash-commands.ts';
 import { ARCHIVE_READ_TOOL_NAMES } from '../../coordinator-policy.ts';
@@ -1298,9 +1298,15 @@ export class CodexSession implements AgentSession {
     const steerIds = turn.steerQueue.map((m) => m.id).filter((x): x is string => Boolean(x));
     this.turn = undefined;
     this.state = 'ready';
+    const error = errText(e);
+    const kind = errorKind(undefined, error);
     this.finishTurn(
       turn,
-      { outcome: turn.interruptRequested ? 'interrupted' : 'failed', durationMs: Math.max(0, this.now() - turn.startedAt), ...(turn.interruptRequested ? {} : { error: errText(e) }) },
+      {
+        outcome: turn.interruptRequested ? 'interrupted' : 'failed',
+        durationMs: Math.max(0, this.now() - turn.startedAt),
+        ...(turn.interruptRequested ? {} : { error, ...(kind ? { errorKind: kind } : {}) }),
+      },
       steerIds,
     );
     this.next();
@@ -1618,7 +1624,11 @@ function fallbackResult(turn: TurnNotification['turn'], t: ActiveTurn, now: numb
   const status = turn?.status;
   const outcome = status === 'interrupted' ? 'interrupted' : status === 'failed' ? 'failed' : 'completed';
   const r: TurnResult = { outcome, durationMs: typeof turn?.durationMs === 'number' ? turn.durationMs : Math.max(0, now - t.startedAt) };
-  if (outcome === 'failed' && turn?.error?.message) r.error = turn.error.message;
+  if (outcome === 'failed') {
+    if (turn?.error?.message) r.error = turn.error.message;
+    const kind = errorKind(turn?.error?.codexErrorInfo, r.error);
+    if (kind) r.errorKind = kind;
+  }
   return r;
 }
 

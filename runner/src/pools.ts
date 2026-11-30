@@ -263,21 +263,19 @@ export function nextLogin(
   return roomWait(pool, accounts, now, dryUntil);
 }
 
-// Where a scheduled run pinned to a signed-out or plan-ended Claude login
-// runs instead:
-// a pool holding that login with another Claude login that can run it, the
-// folder's pool first. Only Claude logins are tracked as signed out, and
-// only another Claude login keeps the schedule's model. A login alone in
-// its pool (claude-2, Convex work only) has nowhere to go, which keeps
-// work off logins Mike kept apart. The Nightly retro, pinned to claude-1,
-// failed two nights after its sign-in ended (14 Nov).
+// Where a scheduled run pinned to a signed-out or plan-ended Claude or Codex
+// login runs instead: a pool holding that login with another login of the same
+// provider that can run it, the folder's pool first. Keeping the provider keeps
+// the schedule's model. A login alone in its pool (claude-2, Convex work only)
+// has nowhere to go, which keeps work off logins Mike kept apart. The Nightly
+// retro, pinned to claude-1, failed two nights after its sign-in ended (14 Nov).
 export function standInFor(pools: Pool[], accounts: Account[], pinnedId: string, cwd: string, home?: string): { poolId: string; accountId: string } | undefined {
   const pinned = accounts.find((a) => a.id === pinnedId);
-  if (pinned?.provider !== 'claude' || !(pinned.signedOut || pinned.planEnded)) return undefined;
+  if ((pinned?.provider !== 'claude' && pinned?.provider !== 'codex') || !(pinned.signedOut || pinned.planEnded)) return undefined;
   const holding = pools.filter((p) => p.accountIds.includes(pinnedId));
   const own = poolForFolder(holding, cwd, home);
   for (const pool of own ? [own, ...holding.filter((p) => p !== own)] : holding) {
-    const accountId = pickInPool(pool, accounts, { provider: 'claude', exclude: [pinnedId] });
+    const accountId = pickInPool(pool, accounts, { provider: pinned.provider, exclude: [pinnedId] });
     if (accountId) return { poolId: pool.id, accountId };
   }
   return undefined;
@@ -334,9 +332,45 @@ export function backAt(a: Account, now: number, dryUntil?: number): number | und
   return times.length && times.length === holding.length ? Math.max(...times) : undefined;
 }
 
-// When a login that just hit its limit counts as blocked until: the window
-// at its limit (or the tightest) resetting, else UNKNOWN_WAIT_MS from now.
-export function blockedUntil(a: Account, now: number): number {
+// Bounds for a relative reset duration parsed from a provider's usage-limit
+// message ("Your limit will reset in 2 days, 17 hours.", "Resets in 1h32m53s.").
+// Capped at 7 days so malformed or runaway numbers cannot pin a login out.
+const MIN_RESET_IN_MS = 60_000;
+const MAX_RESET_IN_MS = 7 * 24 * 3600_000;
+const DURATION_PART = '(?:days?|hours?|hrs?|hr|minutes?|mins?|min|seconds?|secs?|sec|[dhms])(?![a-z])';
+const DURATION_CLAUSE = new RegExp(`^\\s*\\d+\\s*${DURATION_PART}(?:(?:\\s*,\\s*(?:and\\s+)?|\\s+and\\s+|\\s*)\\d+\\s*${DURATION_PART})*\\s*$`, 'i');
+const DURATION_TOKEN = new RegExp(`(\\d+)\\s*(${DURATION_PART})`, 'gi');
+
+export function parseResetIn(message: string): number | undefined {
+  const m = /\b(?:will\s+)?resets?\s+in\s+([^.\n;()]{1,60})/i.exec(message);
+  if (!m) return undefined;
+  const part = m[1]!;
+  if (!DURATION_CLAUSE.test(part)) return undefined;
+  let totalMs = 0;
+  for (const hit of part.matchAll(DURATION_TOKEN)) {
+    const n = Number(hit[1]);
+    if (!Number.isFinite(n) || n < 0) return undefined;
+    const unit = hit[2]!.toLowerCase();
+    const mult = unit.startsWith('d') ? 86_400_000 : unit.startsWith('h') ? 3_600_000 : unit.startsWith('m') ? 60_000 : 1_000;
+    totalMs += n * mult;
+  }
+  if (!Number.isFinite(totalMs) || totalMs <= 0) return undefined;
+  return Math.min(MAX_RESET_IN_MS, Math.max(MIN_RESET_IN_MS, totalMs));
+}
+
+// When a login that just hit its limit counts as blocked until: an exhausted
+// main window resetting, else a relative reset duration named in the error
+// message (clamped to [1m, 7d]), else the tightest window resetting, else
+// UNKNOWN_WAIT_MS from now.
+export function blockedUntil(a: Account, now: number, message = ''): number {
+  const out = mainWindows(a).filter((w) => w.remainingPercent < 1);
+  if (out.length) {
+    const w = out.sort((x, y) => Date.parse(y.resetsAt ?? '') - Date.parse(x.resetsAt ?? ''))[0];
+    const t = w?.resetsAt ? Date.parse(w.resetsAt) : NaN;
+    if (Number.isFinite(t) && t > now) return t;
+  }
+  const resetIn = message ? parseResetIn(message) : undefined;
+  if (resetIn !== undefined) return now + resetIn;
   const w = limitWindow(a);
   const t = w?.resetsAt ? Date.parse(w.resetsAt) : NaN;
   return Number.isFinite(t) && t > now ? t : now + UNKNOWN_WAIT_MS;
