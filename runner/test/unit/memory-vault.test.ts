@@ -9,10 +9,13 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { isTier1VaultPath, isTier2VaultPath, MemoryVault, normalizeVaultPath, repoFolderForCwd, rewriteLegacyMemoryLinks } from '../../src/memory-vault.ts';
+import { decodeProposalTarget, isTier1VaultPath, isTier2TopicPath, isTier2VaultPath, MemoryVault, memoryVaultMethods, normalizeVaultPath, repoFolderForCwd, rewriteLegacyMemoryLinks } from '../../src/memory-vault.ts';
 import { MEMORY_PATH, MemorySync, slugOf, type MemoryBackend, type MemoryOffer, type MemoryPut, type MemoryRow } from '../../src/memory-sync.ts';
-import { notesIndex } from '../../src/projects.ts';
+import { notesIndex, Projects } from '../../src/projects.ts';
 import { ACP_AGENTS } from '../../src/adapters/acp/agents.ts';
+import { Librarian } from '../../src/librarian.ts';
+import { CallerGate } from '../../src/rpc-gate.ts';
+import { FakeClock } from '../../src/clock.ts';
 
 function tmp(prefix = 'tb-vault-'): string {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -807,4 +810,244 @@ test('review #2: syncProject retires unsigned pre-HMAC MEMORY.md duplicate for a
   fs.rmSync(archivedCustom);
   vault.scanForSync();
   assert.equal(warnings.length, 0);
+});
+
+test('proposals: decode, inspect, approve (with TOCTOU hash check), dismiss, and pruneTopic boundaries', () => {
+  const root = tmp();
+  const dataDir = path.join(root, 'data');
+  const vault = new MemoryVault({ dataDir, token: 'tok', git: true });
+
+  // Double-underscore project ID decodes unambiguously.
+  assert.equal(decodeProposalTarget('abcdef012345-projects__p__two__CREW.md'), 'projects/p__two/CREW.md');
+  assert.equal(decodeProposalTarget('abcdef012345-global__RULES.md'), 'global/RULES.md');
+  assert.equal(decodeProposalTarget('abcdef012345-global__MEMORY.md'), undefined, 'non-Tier-1 proposal rejected');
+  assert.equal(decodeProposalTarget('../escape.md'), undefined);
+
+  vault.writeUserRule('global/RULES.md', '# Rules\n- Rule 1\n');
+  vault.write('global/topics/stale.md', '# Stale\n- old fact\n');
+  vault.write('global/MEMORY.md', '- `global/topics/stale.md`\n');
+
+  // Agent write to Tier-1 creates a proposal, never modifies global/RULES.md directly.
+  const prop = vault.write('global/RULES.md', '# Rules\n- Rule 1\n- Rule 2\n', { author: 'dreamer' });
+  assert.equal(prop.outcome, 'proposed_tier1');
+  const list = vault.listProposals();
+  assert.equal(list.length, 1);
+  assert.equal(list[0]!.targetPath, 'global/RULES.md');
+  assert.match(list[0]!.currentText, /Rule 1/);
+  assert.match(list[0]!.proposedText, /Rule 2/);
+
+  // TOCTOU protection: modifying the proposal bytes on disk invalidates approval.
+  const propFile = path.join(vault.proposalsDir, list[0]!.id);
+  const orig = fs.readFileSync(propFile, 'utf8');
+  fs.writeFileSync(propFile, orig + '- Injected\n');
+  assert.equal(vault.listProposals().length, 0, 'tampered proposal is hidden');
+  assert.equal(vault.approveProposal(list[0]!.id).ok, false, 'tampered proposal cannot be approved');
+  fs.writeFileSync(propFile, orig);
+
+  // Approving authentic proposal signs and applies it to global/RULES.md and deletes the proposal.
+  const ok = vault.approveProposal(list[0]!.id);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.path, 'global/RULES.md');
+  assert.match(vault.read('global/RULES.md')!, /Rule 2/);
+  assert.equal(vault.listProposals().length, 0);
+
+  // Dismissing a proposal removes it without touching the rule.
+  vault.write('global/RULES.md', '# Rules\n- Bad rule\n', { author: 'dreamer' });
+  const list2 = vault.listProposals();
+  assert.equal(list2.length, 1);
+  assert.equal(vault.dismissProposal(list2[0]!.id).ok, true);
+  assert.equal(vault.listProposals().length, 0);
+  assert.doesNotMatch(vault.read('global/RULES.md')!, /Bad rule/);
+
+  // pruneTopic only allows Tier-2 topic files, never Tier-1 rules or MEMORY.md.
+  assert.equal(isTier2TopicPath('global/topics/stale.md'), true);
+  assert.equal(isTier2TopicPath('global/RULES.md'), false);
+  assert.equal(isTier2TopicPath('global/MEMORY.md'), false);
+  assert.equal(vault.pruneTopic('global/RULES.md'), false);
+  assert.equal(vault.pruneTopic('global/MEMORY.md'), false);
+  assert.equal(vault.pruneTopic('global/topics/stale.md'), true);
+  assert.equal(vault.read('global/topics/stale.md'), undefined);
+});
+
+test('Librarian Dreamer loop extracts lessons, proposes Tier-1 rules, prunes stale topics, and skips private folders', async () => {
+  const root = tmp();
+  const home = path.join(root, 'Users', 'alex');
+  const repo = path.join(home, 'dev', 'me', 'app');
+  const priv = path.join(home, 'dev', 'private-repo');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(priv, { recursive: true });
+  const dataDir = path.join(root, 'data');
+
+  const vault = new MemoryVault({ dataDir, token: 'tok', git: true });
+  const folder = repoFolderForCwd(repo, home)!;
+  vault.write(`repos/${folder}/MEMORY.md`, `- \`topics/obsolete.md\` — old hack\n`);
+  vault.write(`repos/${folder}/topics/obsolete.md`, '# Obsolete\n- old hack\n');
+
+  const clock = new FakeClock(Date.parse('2026-11-30T10:00:00Z'));
+  const log = { info() {}, warn() {}, error() {}, debug() {} };
+  const projects = new Projects({ home: dataDir, clock, log });
+  let published = 0;
+  let seenPrompt = '';
+  const nowIso = new Date(clock.now()).toISOString();
+  const threads = [
+    { id: 't_app_1111', title: 'Fix deploy gotcha', cwd: repo, lastSeq: 4, lastActivityAt: nowIso, createdAt: nowIso, status: 'idle', projects: [] },
+    { id: 't_priv_2222', title: 'Secret taxes', cwd: priv, lastSeq: 6, lastActivityAt: nowIso, createdAt: nowIso, status: 'idle', projects: [] },
+  ];
+
+  const librarian = new Librarian({
+    host: {
+      threadRecords: () => threads as never,
+      threadGist: (id) => ({
+        first: id === 't_app_1111' ? 'Deploy failed because staging needs --prod=false' : 'SECRET_PRIVATE_DATA',
+        recent: [{ who: 'assistant', text: id === 't_app_1111' ? 'Fixed: always pass --prod=false on staging and remove obsolete.md' : 'SECRET_PRIVATE_DATA' }],
+      }),
+      resolveThread: (id) => id,
+      onThreadActivity: () => () => {},
+      onNotification: () => () => {},
+      publish: () => {},
+    },
+    projects,
+    models: {
+      isPrivateFolder: (cwd) => cwd === priv,
+      generate: async (req) => {
+        seenPrompt = req.prompt;
+        return {
+          ok: true as const,
+          value: JSON.stringify({
+            writes: {
+              [`repos/${folder}/topics/staging-flag.md`]: '---\ntype: gotcha\n---\n- Always pass `--prod=false` on staging.\n',
+              [`repos/${folder}/MEMORY.md`]: '- `topics/staging-flag.md` — staging deploy flag\n',
+              // Attempted direct write to Tier-1 or GOALS.md must be ignored/blocked.
+              'global/RULES.md': '# Hijack\n',
+            },
+            proposals: {
+              'global/RULES.md': '# Rules\n- Check staging flags before deploying.\n',
+            },
+            prune: [`repos/${folder}/topics/obsolete.md`, 'global/RULES.md'],
+            summary: 'Extracted staging flag gotcha and pruned obsolete hack',
+          }),
+          model: 'haiku',
+          tokens: 120,
+          notionalUsd: 0.001,
+        };
+      },
+    },
+    clock,
+    log,
+    home: dataDir,
+    userHome: home,
+    vault: {
+      on: () => true,
+      read: (rel) => vault.read(rel),
+      listTopicFiles: (scope) => vault.listTopicFiles(scope),
+      applyInWorktree: (updates, opts) => vault.applyInWorktree(updates, opts),
+      proposeRule: (rel, content, opts) => vault.write(rel, content, opts),
+      pruneTopic: (rel, author) => vault.pruneTopic(rel, author),
+      repoFolder: (cwd, h) => repoFolderForCwd(cwd, h),
+      onChange: () => {
+        published++;
+      },
+    },
+  });
+
+  assert.equal(librarian.dreamStatus().pendingThreads, 1, 'private thread excluded from pending count');
+  await librarian.dreamSweep({ force: true });
+
+  // Private folder thread was never sent to the model.
+  assert.doesNotMatch(seenPrompt, /SECRET_PRIVATE_DATA/);
+  // Tier-2 topic & updated index were committed and HMAC-signed.
+  assert.match(vault.read(`repos/${folder}/topics/staging-flag.md`)!, /--prod=false/);
+  assert.match(vault.read(`repos/${folder}/MEMORY.md`)!, /staging-flag\.md/);
+  // Stale topic was pruned; global/RULES.md was NOT directly overwritten.
+  assert.equal(vault.read(`repos/${folder}/topics/obsolete.md`), undefined);
+  assert.equal(vault.read('global/RULES.md'), undefined);
+  // Tier-1 proposal is queued for human approval in the desktop panel.
+  assert.equal(vault.listProposals().length, 1);
+  assert.equal(librarian.dreamStatus().pendingThreads, 0);
+  assert.match(librarian.dreamStatus().lastSummary!, /staging flag gotcha/);
+  assert.ok(published >= 1);
+
+  // Desktop-only RPC methods: status/read/approve work; agent threads are refused by CallerGate.
+  const methods = memoryVaultMethods({
+    vault,
+    on: () => true,
+    ensureImported: () => {},
+    dreamStatus: () => librarian.dreamStatus(),
+    dreamNow: () => librarian.dreamSweep({ force: true }),
+    publish: () => {},
+  });
+  const st = (methods['memoryVault.status']!({}) as { memoryVault: { enabled: boolean; proposals: { id: string }[]; files: { path: string }[] } }).memoryVault;
+  assert.equal(st.enabled, true);
+  assert.equal(st.proposals.length, 1);
+  assert.ok(st.files.some((f) => f.path === `repos/${folder}/topics/staging-flag.md`));
+  const detail = (methods['memoryVault.read']!({ path: `repos/${folder}/topics/staging-flag.md` }) as { file: { content: string } }).file;
+  assert.match(detail.content, /--prod=false/);
+  methods['memoryVault.approveProposal']!({ id: st.proposals[0]!.id });
+  assert.match(vault.read('global/RULES.md')!, /Check staging flags/);
+
+  // CallerGate refuses ALL agent threads (even Full access) from approving/dismissing Tier-1 proposals,
+  // and refuses limited threads from calling any memoryVault.* RPC method.
+  const fullGate = new CallerGate({
+    runner: {
+      has: () => true,
+      get: () => ({ permissionMode: 'full', title: 'Full agent thread' }),
+      accessOf: () => 'full',
+    },
+  });
+  for (const m of ['memoryVault.approveProposal', 'memoryVault.dismissProposal']) {
+    assert.throws(() => fullGate.check('t_agent', m, {}), /user's to do|not allowed/i, `CallerGate must refuse Full thread calling ${m}`);
+  }
+  const askGate = new CallerGate({
+    runner: {
+      has: () => true,
+      get: () => ({ permissionMode: 'ask', title: 'Ask agent thread' }),
+      accessOf: () => 'ask',
+    },
+  });
+  for (const m of ['memoryVault.approveProposal', 'memoryVault.dismissProposal', 'memoryVault.dream', 'memoryVault.status', 'memoryVault.read']) {
+    assert.throws(() => askGate.check('t_agent', m, {}), /user's|needs the user's OK/i, `CallerGate must refuse Ask thread calling ${m}`);
+  }
+});
+
+test('MemorySync backfills vault rows once when an existing sharedMemory follower enables memoryVault', async () => {
+  const sha = (s: string) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
+  const ruleText = '- Backfilled vault rule\n';
+  const rows: MemoryRow[] = [{ path: 'vault/global/RULES.md', hash: sha(ruleText), text: ruleText, seq: 1 }];
+  const backend: MemoryBackend = {
+    owner: false,
+    vaultSync: true,
+    put: async () => 0,
+    since: async (after) => ({ rows: rows.filter((r) => r.seq > after), more: false, seq: 10 }),
+    offer: async () => {},
+    offers: async () => [],
+    take: async () => {},
+  };
+
+  const bruceRoot = tmp('tb-bruce-backfill-');
+  const bruceVault = new MemoryVault({ dataDir: bruceRoot, token: 'bruce-tok', git: false });
+  const bruceSign = (t: string) => crypto.createHmac('sha256', 'bruce-tok').update(t, 'utf8').digest('hex');
+  // Follower already advanced past seq 1 while running only sharedMemory (pre-API-117).
+  fs.writeFileSync(
+    path.join(bruceRoot, 'memory-sync.json'),
+    JSON.stringify({ after: 10, files: {}, fileSigs: {}, wrote: {}, adopted: {}, kept: {}, offered: {} }),
+  );
+
+  const bruceSync = new MemorySync({
+    home: path.join(bruceRoot, 'home'),
+    dataDir: bruceRoot,
+    on: () => true,
+    vault: { on: () => true, dir: bruceVault.dir, scan: () => bruceVault.scanForSync(), scanLocal: () => bruceVault.scanLocalForOffers(), isVerified: (p) => bruceVault.isVerified(p), apply: (p, t) => bruceVault.applySynced(p, t) },
+    sign: bruceSign,
+    claudeDirs: () => [],
+    codexDirs: () => [],
+    scrub: (s) => s,
+    log: { info() {}, warn() {}, debug() {} },
+    setTimer: () => ({}),
+  });
+  bruceSync.attach(backend);
+
+  await bruceSync.tick();
+  assert.match(bruceVault.read('global/RULES.md')!, /Backfilled vault rule/);
+  const saved = JSON.parse(fs.readFileSync(path.join(bruceRoot, 'memory-sync.json'), 'utf8')) as { vaultPulled?: boolean };
+  assert.equal(saved.vaultPulled, true);
 });

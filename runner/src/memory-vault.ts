@@ -31,6 +31,7 @@ import path from 'node:path';
 import { atomicWriteFileSync, isDirectory } from './fsutil.ts';
 import type { Logger } from './log.ts';
 import { folderOf, homeSlug, MAX_MEMORY_FILE } from './memory-sync.ts';
+import { ErrorCode, RpcError } from './protocol.ts';
 import { untrustedGitRunSync } from './safe-git.ts';
 
 export const VAULT_EXPERIMENT = 'memoryVault';
@@ -41,11 +42,13 @@ const PROJ = '[A-Za-z0-9][A-Za-z0-9_-]{0,63}';
 const REPO = '~(?:-[A-Za-z0-9-]*)?';
 
 export const VAULT_TIER1_PATH = new RegExp(`^(?:global/RULES\\.md|projects/${PROJ}/(?:CREW|COORDINATOR)\\.md)$`);
+export const VAULT_TIER2_TOPIC_PATH = new RegExp(`^(?:global/topics/${NAME}|projects/${PROJ}/topics/${NAME}|repos/${REPO}/topics/${NAME})$`);
 export const VAULT_TIER2_PATH = new RegExp(
   `^(?:global/MEMORY\\.md|global/topics/${NAME}|projects/${PROJ}/(?:GOALS|STATE|NOTES|MEMORY)\\.md|projects/${PROJ}/topics/${NAME}|repos/${REPO}/MEMORY\\.md|repos/${REPO}/topics/${NAME})$`,
 );
 export const VAULT_PATH = new RegExp(`^(?:${VAULT_TIER1_PATH.source.slice(1, -1)}|${VAULT_TIER2_PATH.source.slice(1, -1)})$`);
 export const MAX_VAULT_PATH = 220;
+const PROPOSAL_ID_RE = /^[0-9a-f]{12}-[A-Za-z0-9._-]+\.md$/;
 
 const SIG_CONTEXT = 'threadbear-memory-vault-v1\n';
 const MAX_SIGS_BYTES = 2 * 1024 * 1024;
@@ -81,6 +84,46 @@ export type VaultBriefOpts = {
 
 export type LegacyProject = { id: string; title: string; goals: string; state: string; notes: string; archived?: boolean };
 
+export type VaultScope = 'global' | 'project' | 'repo';
+
+export type VaultFileSummary = {
+  path: string;
+  scope: VaultScope;
+  scopeId: string;
+  tier: 1 | 2;
+  bytes: number;
+  updatedAt: string;
+};
+
+export type VaultFileDetail = VaultFileSummary & {
+  content: string;
+};
+
+export type VaultProposalSummary = {
+  id: string;
+  targetPath: string;
+  bytes: number;
+  createdAt: string;
+  preview: string;
+  currentText: string;
+  proposedText: string;
+};
+
+export type VaultDreamerStatus = {
+  running: boolean;
+  lastRunAt?: string;
+  lastSummary?: string;
+  lastError?: string;
+  pendingThreads: number;
+};
+
+export type MemoryVaultStatus = {
+  enabled: boolean;
+  files: VaultFileSummary[];
+  proposals: VaultProposalSummary[];
+  dreamer?: VaultDreamerStatus;
+};
+
 export function normalizeVaultPath(raw: string): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const clean = raw.trim().replace(/^\/+/, '');
@@ -94,6 +137,34 @@ export function isTier1VaultPath(rel: string): boolean {
 
 export function isTier2VaultPath(rel: string): boolean {
   return VAULT_TIER2_PATH.test(rel);
+}
+
+export function isTier2TopicPath(rel: string): boolean {
+  return VAULT_TIER2_TOPIC_PATH.test(rel);
+}
+
+export function decodeProposalTarget(id: string): string | undefined {
+  if (!PROPOSAL_ID_RE.test(id)) return undefined;
+  const rest = id.slice(13); // strip `<12-hex>-`
+  let rel: string | undefined;
+  if (rest === 'global__RULES.md') rel = 'global/RULES.md';
+  else if (rest.startsWith('projects__') && rest.endsWith('__CREW.md')) {
+    rel = `projects/${rest.slice('projects__'.length, -'__CREW.md'.length)}/CREW.md`;
+  } else if (rest.startsWith('projects__') && rest.endsWith('__COORDINATOR.md')) {
+    rel = `projects/${rest.slice('projects__'.length, -'__COORDINATOR.md'.length)}/COORDINATOR.md`;
+  }
+  const clean = rel ? normalizeVaultPath(rel) : undefined;
+  return clean && isTier1VaultPath(clean) ? clean : undefined;
+}
+
+function scopeOf(rel: string): { scope: VaultScope; scopeId: string } {
+  if (rel.startsWith('global/')) return { scope: 'global', scopeId: 'global' };
+  if (rel.startsWith('projects/')) {
+    const id = rel.split('/')[1] ?? '';
+    return { scope: 'project', scopeId: id };
+  }
+  const folder = rel.split('/')[1] ?? '';
+  return { scope: 'repo', scopeId: folder };
 }
 
 export function repoFolderForCwd(cwd: string, home: string): string | undefined {
@@ -1103,6 +1174,195 @@ export class MemoryVault {
     }
   }
 
+  /** Removes an obsolete Tier-2 topic file (e.g. from the Librarian Dreamer), committed in git so it's reversible. */
+  pruneTopic(relPath: string, author = 'dreamer'): boolean {
+    const rel = normalizeVaultPath(relPath);
+    if (!rel || !isTier2TopicPath(rel)) return false;
+    const target = safeTarget(this.dir, rel);
+    if (!target || !fs.existsSync(target)) return false;
+    this.removeFile(rel, author);
+    return true;
+  }
+
+  /** Verified topic paths under a scope prefix (e.g. `global`, `projects/p_1`, `repos/~-dev-me-app`). */
+  listTopicFiles(scopePrefix: string): string[] {
+    const dirRel = `${scopePrefix}/topics`;
+    const safeAbs = this.ensureRealVaultDir(dirRel);
+    if (!safeAbs) return [];
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(safeAbs, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const out: string[] = [];
+    for (const e of entries) {
+      if (!e.name.endsWith('.md') || e.name.startsWith('.')) continue;
+      const rel = `${dirRel}/${e.name}`;
+      if (isTier2TopicPath(rel) && this.read(rel) !== undefined) out.push(rel);
+    }
+    return out.sort();
+  }
+
+  /** Lists all HMAC-verified files currently in the vault, sorted by scope then path. */
+  listFiles(): VaultFileSummary[] {
+    const out: VaultFileSummary[] = [];
+    if (!isDirectory(this.dir)) return out;
+    const verified = this.walkVault(true);
+    for (const [prefixed, text] of verified) {
+      const rel = prefixed.slice('vault/'.length);
+      const target = safeTarget(this.dir, rel);
+      let mtime = '';
+      if (target) {
+        try {
+          mtime = fs.lstatSync(target).mtime.toISOString();
+        } catch {
+          // Best effort.
+        }
+      }
+      const { scope, scopeId } = scopeOf(rel);
+      out.push({
+        path: rel,
+        scope,
+        scopeId,
+        tier: isTier1VaultPath(rel) ? 1 : 2,
+        bytes: Buffer.byteLength(text, 'utf8'),
+        updatedAt: mtime,
+      });
+    }
+    const order: Record<VaultScope, number> = { global: 0, project: 1, repo: 2 };
+    return out.sort((a, b) => order[a.scope] - order[b.scope] || a.path.localeCompare(b.path));
+  }
+
+  /** Reads one verified vault file with metadata for the desktop inspector. */
+  readDetail(relPath: string): VaultFileDetail | undefined {
+    const rel = normalizeVaultPath(relPath);
+    if (!rel) return undefined;
+    const text = this.read(rel);
+    if (text === undefined) return undefined;
+    const target = safeTarget(this.dir, rel);
+    let mtime = '';
+    if (target) {
+      try {
+        mtime = fs.lstatSync(target).mtime.toISOString();
+      } catch {
+        // Best effort.
+      }
+    }
+    const { scope, scopeId } = scopeOf(rel);
+    return {
+      path: rel,
+      scope,
+      scopeId,
+      tier: isTier1VaultPath(rel) ? 1 : 2,
+      bytes: Buffer.byteLength(text, 'utf8'),
+      updatedAt: mtime,
+      content: text,
+    };
+  }
+
+  /** Lists pending Tier-1 rule proposals waiting in `memory-vault-proposals/`. */
+  listProposals(): VaultProposalSummary[] {
+    let realDir: string;
+    try {
+      const st = fs.lstatSync(this.proposalsDir);
+      if (st.isSymbolicLink() || !st.isDirectory()) return [];
+      realDir = fs.realpathSync(this.proposalsDir);
+    } catch {
+      return [];
+    }
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(realDir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const out: VaultProposalSummary[] = [];
+    for (const e of entries) {
+      const targetPath = decodeProposalTarget(e.name);
+      if (!targetPath) continue;
+      const abs = path.join(realDir, e.name);
+      if (!abs.startsWith(realDir + path.sep)) continue;
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(abs);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      const proposedText = readPlainFile(abs);
+      if (proposedText === undefined) continue;
+      // Integrity check: filename prefix binds the proposal's content hash.
+      if (sha256(proposedText).slice(0, 12) !== e.name.slice(0, 12)) continue;
+      const currentText = this.read(targetPath) ?? '';
+      const firstLine = proposedText
+        .split('\n')
+        .map((l) => l.trim())
+        .find((l) => l && !l.startsWith('#')) ?? proposedText.trim().slice(0, 120);
+      out.push({
+        id: e.name,
+        targetPath,
+        bytes: Buffer.byteLength(proposedText, 'utf8'),
+        createdAt: st.mtime.toISOString(),
+        preview: firstLine.slice(0, 160),
+        currentText,
+        proposedText,
+      });
+    }
+    return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  /** Approves a pending Tier-1 rule proposal, HMAC-signing it into the vault and removing the proposal file. */
+  approveProposal(id: string): { ok: boolean; path?: string; error?: string } {
+    const targetPath = decodeProposalTarget(id);
+    if (!targetPath) return { ok: false, error: 'Invalid proposal id.' };
+    let realDir: string;
+    try {
+      const st = fs.lstatSync(this.proposalsDir);
+      if (st.isSymbolicLink() || !st.isDirectory()) return { ok: false, error: 'Proposal directory unavailable.' };
+      realDir = fs.realpathSync(this.proposalsDir);
+    } catch {
+      return { ok: false, error: 'Proposal not found.' };
+    }
+    const abs = path.join(realDir, id);
+    if (!abs.startsWith(realDir + path.sep)) return { ok: false, error: 'Invalid proposal path.' };
+    const proposedText = readPlainFile(abs);
+    if (proposedText === undefined) return { ok: false, error: 'Proposal file could not be read.' };
+    if (sha256(proposedText).slice(0, 12) !== id.slice(0, 12)) {
+      return { ok: false, error: 'Proposal content changed on disk since it was created.' };
+    }
+    const res = this.writeUserRule(targetPath, proposedText);
+    if (res.outcome !== 'written') return { ok: false, error: res.reason };
+    fs.rmSync(abs, { force: true });
+    this.log?.info('memory vault approved Tier-1 rule proposal', { id, path: targetPath });
+    return { ok: true, path: targetPath };
+  }
+
+  /** Dismisses (deletes) a pending Tier-1 rule proposal without applying it. */
+  dismissProposal(id: string): { ok: boolean; error?: string } {
+    if (!decodeProposalTarget(id)) return { ok: false, error: 'Invalid proposal id.' };
+    let realDir: string;
+    try {
+      const st = fs.lstatSync(this.proposalsDir);
+      if (st.isSymbolicLink() || !st.isDirectory()) return { ok: false, error: 'Proposal directory unavailable.' };
+      realDir = fs.realpathSync(this.proposalsDir);
+    } catch {
+      return { ok: false, error: 'Proposal not found.' };
+    }
+    const abs = path.join(realDir, id);
+    if (!abs.startsWith(realDir + path.sep)) return { ok: false, error: 'Invalid proposal path.' };
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(abs);
+    } catch {
+      return { ok: false, error: 'Proposal not found.' };
+    }
+    if (st.isSymbolicLink() || !st.isFile()) return { ok: false, error: 'Invalid proposal file.' };
+    fs.rmSync(abs, { force: true });
+    this.log?.info('memory vault dismissed Tier-1 rule proposal', { id });
+    return { ok: true };
+  }
+
   private saveSigs(): void {
     this.sigs = this.mergeLoadedSigs();
     const payload: Record<string, string> = { _mac: this.sigsFileMac(this.sigs), ...this.sigs };
@@ -1110,4 +1370,60 @@ export class MemoryVault {
     this.sigsStamp = this.sigsFileStamp();
     this.pendingSigUpdates.clear();
   }
+}
+
+/**
+ * Desktop-only RPC methods for the Memory Vault browser panel.
+ * None of these are in `GATED_READS` (rpc-gate.ts), so agent threads are
+ * refused by default and cannot approve their own Tier-1 rule proposals.
+ */
+export function memoryVaultMethods(deps: {
+  vault: MemoryVault;
+  on: () => boolean;
+  ensureImported: () => void;
+  dreamStatus?: () => VaultDreamerStatus;
+  dreamNow?: () => Promise<void>;
+  publish: () => void;
+}): Record<string, (p: Record<string, unknown>) => unknown> {
+  const status = (): MemoryVaultStatus => {
+    if (!deps.on()) return { enabled: false, files: [], proposals: [] };
+    deps.ensureImported();
+    return {
+      enabled: true,
+      files: deps.vault.listFiles(),
+      proposals: deps.vault.listProposals(),
+      ...(deps.dreamStatus ? { dreamer: deps.dreamStatus() } : {}),
+    };
+  };
+  return {
+    'memoryVault.status': () => ({ memoryVault: status() }),
+    'memoryVault.read': (p: Record<string, unknown>) => {
+      if (!deps.on()) throw new RpcError(ErrorCode.badParams, 'Memory vault experiment is not enabled.');
+      const rel = typeof p.path === 'string' ? p.path : '';
+      const file = deps.vault.readDetail(rel);
+      if (!file) throw new RpcError(ErrorCode.badParams, 'Memory vault file not found or unverified.');
+      return { file };
+    },
+    'memoryVault.approveProposal': (p: Record<string, unknown>) => {
+      if (!deps.on()) throw new RpcError(ErrorCode.badParams, 'Memory vault experiment is not enabled.');
+      const id = typeof p.id === 'string' ? p.id : '';
+      const res = deps.vault.approveProposal(id);
+      if (!res.ok) throw new RpcError(ErrorCode.badParams, res.error ?? 'Could not approve proposal.');
+      deps.publish();
+      return { approved: res.path, memoryVault: status() };
+    },
+    'memoryVault.dismissProposal': (p: Record<string, unknown>) => {
+      if (!deps.on()) throw new RpcError(ErrorCode.badParams, 'Memory vault experiment is not enabled.');
+      const id = typeof p.id === 'string' ? p.id : '';
+      const res = deps.vault.dismissProposal(id);
+      if (!res.ok) throw new RpcError(ErrorCode.badParams, res.error ?? 'Could not dismiss proposal.');
+      deps.publish();
+      return { memoryVault: status() };
+    },
+    'memoryVault.dream': async () => {
+      if (!deps.on()) throw new RpcError(ErrorCode.badParams, 'Memory vault experiment is not enabled.');
+      if (deps.dreamNow) await deps.dreamNow();
+      return { memoryVault: status() };
+    },
+  };
 }

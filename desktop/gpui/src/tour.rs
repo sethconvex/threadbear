@@ -587,7 +587,7 @@ impl Threadbear {
                     SidebarMode::Projects => due.push(Intro::Projects),
                     SidebarMode::Librarian => due.push(Intro::Librarian),
                     SidebarMode::Recipes => due.push(Intro::Recipes),
-                    SidebarMode::Inbox => {}
+                    SidebarMode::Inbox | SidebarMode::Memory => {}
                 }
             }
             for (on, w, intro) in [

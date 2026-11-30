@@ -93,6 +93,9 @@ export type MemorySyncDeps = {
 type Manifest = {
   // Receivers: the newest seq taken into memory-cache/.
   after: number;
+  // Receivers: set once a follower has pulled from seq 0 with vaultSync enabled,
+  // so upgrading an existing sharedMemory follower backfills earlier vault rows.
+  vaultPulled?: boolean;
   // Main Mac: each path's hash as last put up. Others: as the main Mac has it
   // now, which is what memory-cache/ holds.
   files: Record<string, string>;
@@ -345,6 +348,7 @@ export class MemorySync {
     const obj = <T>(x: unknown): Record<string, T> => (x && typeof x === 'object' && !Array.isArray(x) ? { ...(x as Record<string, T>) } : {});
     this.manifest = {
       after: typeof m?.after === 'number' ? m.after : 0,
+      ...(m?.vaultPulled === true ? { vaultPulled: true } : {}),
       files: obj(m?.files),
       fileSigs: obj(m?.fileSigs),
       wrote: obj(m?.wrote),
@@ -399,7 +403,15 @@ export class MemorySync {
         await this.putUp();
         await this.takeOffers();
       } else {
+        const vaultOn = Boolean(this.deps.vault?.on() && this.backend.vaultSync);
+        if (vaultOn && !this.manifest.vaultPulled) {
+          if (this.manifest.after > 0) this.manifest.after = 0;
+        }
         await this.pullDown();
+        if (vaultOn && !this.manifest.vaultPulled) {
+          this.manifest.vaultPulled = true;
+          this.save();
+        }
         if (await this.reconcile()) {
           // Cache entries were missing, corrupted or forged: cursor was reset
           // to 0, so do one immediate re-pull and reconcile to repair them.

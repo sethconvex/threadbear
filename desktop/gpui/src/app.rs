@@ -194,6 +194,8 @@ pub struct Threadbear {
     pub(crate) librarian: crate::librarian::LibrarianState,
     /// The Recipes view (recipes.rs).
     pub(crate) recipes: crate::recipes::RecipesState,
+    /// The Memory Vault browser view (memory_vault.rs, memoryVault experiment).
+    pub(crate) memory_vault: crate::memory_vault::MemoryVaultState,
     /// What the Librarian page's picture says when it's poked.
     pub(crate) librarian_pokes: crate::home_page::Pokes,
     /// The Usage panel's numbers and the honey pot (usage.rs).
@@ -639,6 +641,7 @@ impl Threadbear {
             restoring_place: false,
             librarian: crate::librarian::LibrarianState::new(),
             recipes: crate::recipes::RecipesState::new(),
+            memory_vault: crate::memory_vault::MemoryVaultState::new(),
             librarian_pokes: crate::home_page::Pokes::new(crate::home_page::Art::Librarian),
             usage,
             runner_settings_state: Default::default(),
@@ -1098,6 +1101,7 @@ impl Threadbear {
                     self.load_clis(cx);
                     self.load_connectors(cx);
                     self.load_recipes(cx);
+                    self.load_memory_vault(cx);
                     self.load_setup_devices(cx);
                     self.side.update(cx, |side, cx| side.connected(cx));
                     for pane in self.pane.iter().chain(self.thread_panels.panes()) {
@@ -1232,10 +1236,12 @@ impl Threadbear {
                     ))
                 }
                 "recipes.updated" => self.load_recipes(cx),
+                "memoryVault.updated" => self.load_memory_vault(cx),
                 "settings.updated" => {
                     self.runner_settings_state
                         .on_updated(params["settings"].clone());
                     self.load_coordinators(cx);
+                    self.load_memory_vault(cx);
                 }
                 "starredModels.updated" => {
                     self.apply_starred_snapshot(&params, cx);

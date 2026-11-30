@@ -42,7 +42,7 @@ import { KeepAwake } from './keep-awake.ts';
 import { experimentOn } from './experiments.ts';
 import { AgentArchive, ARCHIVE_EXPERIMENT, ARCHIVE_MCP_NAME, archiveMcpServer, archiveMethods } from './agent-archive.ts';
 import { MemorySync } from './memory-sync.ts';
-import { MemoryVault, VAULT_EXPERIMENT } from './memory-vault.ts';
+import { MemoryVault, memoryVaultMethods, repoFolderForCwd, VAULT_EXPERIMENT } from './memory-vault.ts';
 import { Reinstaller } from './reinstall.ts';
 import { MacScreen } from './mac-screen.ts';
 import { Projects, drainProjectMethods, projectMethods } from './projects.ts';
@@ -724,8 +724,38 @@ async function main(): Promise<void> {
   // The list as it starts, so the first change to it re-sends the threads it moves.
   runner.recheckWaitStates();
   runner.scheduleChecks = () => scheduler.localChecks();
+  const ensureVaultImported = () =>
+    memoryVault.importLegacyOnce({
+      home: os.homedir(),
+      claudeDirs: runner.safeAccounts().filter((a) => a.provider === 'claude').map((a) => a.configDir),
+      projects: projects.list({ archived: true }),
+    });
   // The librarian needs both the loaded projects and the recovered threads.
-  const librarian = new Librarian({ host: runner, projects, models, clock: realClock, log, home: cfg.home });
+  const librarian = new Librarian({
+    host: runner,
+    projects,
+    models,
+    clock: realClock,
+    log,
+    home: cfg.home,
+    vault: {
+      on: () => experimentOn(cfg.home, VAULT_EXPERIMENT),
+      read: (rel) => memoryVault.read(rel),
+      listTopicFiles: (scope) => memoryVault.listTopicFiles(scope),
+      applyInWorktree: (updates, opts) => {
+        ensureVaultImported();
+        return memoryVault.applyInWorktree(updates, opts);
+      },
+      proposeRule: (rel, content, opts) => {
+        ensureVaultImported();
+        return memoryVault.write(rel, content, opts);
+      },
+      pruneTopic: (rel, author) => memoryVault.pruneTopic(rel, author),
+      repoFolder: (cwd, home) => repoFolderForCwd(cwd, home),
+      scrub: (text) => redactSecrets(scrubber.known.mask(text)).text,
+      onChange: () => runner.publish({ method: 'memoryVault.updated', params: {} }),
+    },
+  });
   // Background jobs that look stuck get their thread a message.
   const stuckJobs = new StuckJobs({ host: runner, clock: realClock, log, home: cfg.home });
   // A CLI frozen on something only a person can answer says so in its thread.
@@ -1416,7 +1446,30 @@ async function main(): Promise<void> {
     if (n.method === 'thread.updated') updates.threadChanged(n.params.thread.id);
     else if (n.method === 'thread.deleted') updates.threadChanged(n.params.threadId);
   });
-  const methods = { ...restartMethods(restarter), ...scheduleMethods(scheduler), ...projectMethods(projects), ...coordinatorMethods(coordinators), ...drainProjectMethods(projects), ...librarianMethods(librarian), ...connectorsMethods(connectors), ...recipeMethods(recipes), ...settingsMethods(settings), ...instructionsMethods(instructions), ...modelMethods(models), ...devicesMethods(sync), ...usageStatsMethods({ tally, history: usageHistory, clock: realClock }), ...archiveMethods(agentArchive) };
+  const methods = {
+    ...restartMethods(restarter),
+    ...scheduleMethods(scheduler),
+    ...projectMethods(projects),
+    ...coordinatorMethods(coordinators),
+    ...drainProjectMethods(projects),
+    ...librarianMethods(librarian),
+    ...memoryVaultMethods({
+      vault: memoryVault,
+      on: () => experimentOn(cfg.home, VAULT_EXPERIMENT),
+      ensureImported: ensureVaultImported,
+      dreamStatus: () => librarian.dreamStatus(),
+      dreamNow: () => librarian.dreamSweep({ force: true }),
+      publish: () => runner.publish({ method: 'memoryVault.updated', params: {} }),
+    }),
+    ...connectorsMethods(connectors),
+    ...recipeMethods(recipes),
+    ...settingsMethods(settings),
+    ...instructionsMethods(instructions),
+    ...modelMethods(models),
+    ...devicesMethods(sync),
+    ...usageStatsMethods({ tally, history: usageHistory, clock: realClock }),
+    ...archiveMethods(agentArchive),
+  };
   const MAX_ARTIFACT_BYTES = 10 * 1024 * 1024;
   const readArtifactFile = (filePath: string, expectedDigest?: string): { bytes: Buffer; digest: string } => {
     const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);

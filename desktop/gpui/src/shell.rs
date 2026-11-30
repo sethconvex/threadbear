@@ -53,6 +53,8 @@ pub(crate) enum SidebarMode {
     Librarian,
     /// The Recipes view (recipes.rs).
     Recipes,
+    /// The Memory Vault browser view (memory_vault.rs, memoryVault experiment).
+    Memory,
 }
 
 impl SidebarMode {
@@ -63,6 +65,7 @@ impl SidebarMode {
             SidebarMode::Projects => "projects",
             SidebarMode::Librarian => "librarian",
             SidebarMode::Recipes => "recipes",
+            SidebarMode::Memory => "memory",
         }
     }
 }
@@ -726,6 +729,7 @@ impl Threadbear {
             SidebarMode::Projects => "Projects".into(),
             SidebarMode::Librarian => "Librarian".into(),
             SidebarMode::Recipes => "Recipes".into(),
+            SidebarMode::Memory => "Memory Vault".into(),
             SidebarMode::Scheduled => "Scheduled".into(),
             SidebarMode::Inbox => match self.open_thread() {
                 Some(t) if t.title.is_empty() => "Untitled".into(),
@@ -2413,6 +2417,7 @@ impl Threadbear {
             SidebarMode::Scheduled => self.render_scheduled_list(cx),
             SidebarMode::Librarian => self.render_librarian_list(cx),
             SidebarMode::Recipes => self.render_recipes_list(cx),
+            SidebarMode::Memory => self.render_memory_list(cx),
             SidebarMode::Projects => self.render_projects_list(cx),
         };
         // A view the activity bar's just switched to fades up into place
@@ -2474,6 +2479,7 @@ impl Threadbear {
             (_, Some(SidebarMode::Scheduled)) => self.render_scheduled_home(cx),
             (_, Some(SidebarMode::Librarian)) => self.render_librarian_home(cx),
             (_, Some(SidebarMode::Recipes)) => self.render_recipes_home(cx),
+            (_, Some(SidebarMode::Memory)) => self.render_memory_home(cx),
             (_, Some(_)) => self.render_projects_home(window, cx),
             // An archived session read-only in the thread's place (archive_search.rs).
             (None, None) if self.archive_page_showing() => self.render_archive_page(cx),

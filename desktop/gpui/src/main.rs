@@ -94,6 +94,7 @@ mod librarian;
 mod live_pages;
 mod mac_switch;
 mod media_view;
+mod memory_vault;
 mod milestones;
 mod move_sheet;
 mod native_text;

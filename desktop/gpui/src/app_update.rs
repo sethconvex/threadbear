@@ -1323,6 +1323,7 @@ impl Threadbear {
             "projects" => crate::shell::SidebarMode::Projects,
             "librarian" => crate::shell::SidebarMode::Librarian,
             "recipes" => crate::shell::SidebarMode::Recipes,
+            "memory" => crate::shell::SidebarMode::Memory,
             _ => crate::shell::SidebarMode::Inbox,
         };
         if self.mode != mode {

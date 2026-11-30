@@ -193,6 +193,7 @@ export type Notification =
   | { method: 'librarian.updated'; params: { librarian: LibrarianStatus } }
   | { method: 'connectors.updated'; params: { connectors: ConnectorsStatus } }
   | { method: 'recipes.updated'; params: Record<string, never> }
+  | { method: 'memoryVault.updated'; params: Record<string, never> }
   // Only from a draining runner, to the primary (handover.ts).
   | { method: 'drain.handedOver'; params: { threadId: string } }
   | { method: 'drain.projectWait'; params: { threadId: string; turnId: string; waiting: boolean } }

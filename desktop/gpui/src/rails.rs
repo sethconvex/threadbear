@@ -513,6 +513,7 @@ impl Threadbear {
             SidebarMode::Projects => "rail-projects",
             SidebarMode::Librarian => "rail-librarian",
             SidebarMode::Recipes => "rail-recipes",
+            SidebarMode::Memory => "rail-memory",
         }
         .into();
         let sliding = lit(Some(lit_id.clone()), cx.reduce_motion());
@@ -644,6 +645,41 @@ impl Threadbear {
                     this.unfold_threads(cx);
                     let page = this.recipes.open.clone();
                     this.show_recipes(page, cx);
+                    window.focus(&this.sidebar.focus, cx);
+                    crate::web_panels::keyboard_to_app(window);
+                },
+                cx,
+            ));
+        }
+        // Memory Vault browser (memory_vault.rs, memoryVault experiment):
+        // only shown when the runner has the memoryVault experiment enabled.
+        if self.memory_vault.enabled() {
+            let proposals = self.memory_vault.proposal_count();
+            let mut button = view_button(RailButton::new(
+                "rail-memory",
+                "bookmark",
+                "Memory",
+                mode == SidebarMode::Memory,
+            ));
+            button.tip = if proposals > 0 {
+                format!(
+                    "Memory Vault: {} waiting for your approval",
+                    if proposals == 1 {
+                        "1 rule proposal".to_owned()
+                    } else {
+                        format!("{proposals} rule proposals")
+                    }
+                )
+            } else {
+                "Memory Vault: shared verified memory and rule proposals".into()
+            };
+            button.badge = (proposals > 0).then_some(proposals);
+            button.dot = proposals > 0;
+            views.push(rail_button(
+                button,
+                |this, window, cx| {
+                    this.unfold_threads(cx);
+                    this.show_memory_vault(cx);
                     window.focus(&this.sidebar.focus, cx);
                     crate::web_panels::keyboard_to_app(window);
                 },

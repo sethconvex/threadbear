@@ -46,6 +46,7 @@ pub mod local_preview;
 pub mod login_picker;
 pub mod login_share;
 pub mod logins;
+pub mod memory_vault;
 pub mod milestones;
 pub mod navigation;
 pub mod navigation_swipe;
