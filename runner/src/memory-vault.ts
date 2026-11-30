@@ -4,13 +4,19 @@
 //
 //   global/RULES.md                     Tier 1 (user-approved rules; proposal-only for agents)
 //   global/MEMORY.md + global/topics/*  Tier 2 (global durable facts & preferences)
-//   projects/<id>/GOALS.md, STATE.md    Tier 2 (synced from projects.json)
+//   projects/<id>/GOALS.md, STATE.md,
+//   projects/<id>/NOTES.md              Tier 2 (mirrored from projects.json; cleared when empty)
 //   projects/<id>/CREW.md               Tier 1 (project worker rules for all threads & helpers)
 //   projects/<id>/COORDINATOR.md        Tier 1 (coordinator-private rules; NEVER shown to workers)
-//   projects/<id>/MEMORY.md, topics/*   Tier 2 (project decisions, gotchas, facts)
+//   projects/<id>/MEMORY.md, topics/*   Tier 2 (vault-owned learned decisions & gotchas; never clobbered by projects.json)
 //   repos/<folder>/MEMORY.md, topics/*  Tier 2 (personal per-repo memory across all providers)
 //
 // Security boundary:
+//   - Every file written by MemoryVault (Tier 1 and Tier 2) is authenticated with
+//     an HMAC-SHA256 keyed by the runner's startup RPC token in `<dataDir>/memory-vault-sigs.json`
+//     (same trust boundary as instructions.ts and recipes.ts). Direct filesystem edits
+//     by an agent fail verification and are neither injected by briefFor() nor published
+//     by scanForSync().
 //   - Tier 1 files are never overwritten directly by agents: trusted local writes
 //     go to `<dataDir>/memory-vault-proposals/` for human review, and untrusted or
 //     remote writes are quarantined to `<dataDir>/memory-offers/`.
@@ -36,10 +42,13 @@ const REPO = '~(?:-[A-Za-z0-9-]*)?';
 
 export const VAULT_TIER1_PATH = new RegExp(`^(?:global/RULES\\.md|projects/${PROJ}/(?:CREW|COORDINATOR)\\.md)$`);
 export const VAULT_TIER2_PATH = new RegExp(
-  `^(?:global/MEMORY\\.md|global/topics/${NAME}|projects/${PROJ}/(?:GOALS|STATE|MEMORY)\\.md|projects/${PROJ}/topics/${NAME}|repos/${REPO}/MEMORY\\.md|repos/${REPO}/topics/${NAME})$`,
+  `^(?:global/MEMORY\\.md|global/topics/${NAME}|projects/${PROJ}/(?:GOALS|STATE|NOTES|MEMORY)\\.md|projects/${PROJ}/topics/${NAME}|repos/${REPO}/MEMORY\\.md|repos/${REPO}/topics/${NAME})$`,
 );
 export const VAULT_PATH = new RegExp(`^(?:${VAULT_TIER1_PATH.source.slice(1, -1)}|${VAULT_TIER2_PATH.source.slice(1, -1)})$`);
 export const MAX_VAULT_PATH = 220;
+
+const SIG_CONTEXT = 'threadbear-memory-vault-v1\n';
+const MAX_SIGS_BYTES = 2 * 1024 * 1024;
 
 // Index caps per scope when injected into a session's system prompt (keeps the
 // prefix compact and 100% cache-stable across turns).
@@ -101,12 +110,30 @@ export function repoFolderForCwd(cwd: string, home: string): string | undefined 
   return folderOf(homeSlug(realCwd), realHome);
 }
 
+/**
+ * Rewrites relative links and backtick references in an imported legacy
+ * `MEMORY.md` that pointed to sibling topic files (`deploy.md`, `./deploy.md`)
+ * so they resolve to `topics/deploy.md` in the vault layout.
+ */
+export function rewriteLegacyMemoryLinks(text: string, movedTopics: ReadonlySet<string>): string {
+  if (!movedTopics.size) return text;
+  // Markdown links: [label](deploy.md) or [label](./deploy.md#sec)
+  let out = text.replace(/\]\(\s*(?:\.\/)?([A-Za-z0-9][A-Za-z0-9._-]*\.md)((?:#[^)\s]*)?)\s*\)/g, (full, file: string, anchor: string) => {
+    return movedTopics.has(file) ? `](topics/${file}${anchor})` : full;
+  });
+  // Backtick file pointers: `deploy.md` or `./deploy.md`
+  out = out.replace(/`(?:\.\/)?([A-Za-z0-9][A-Za-z0-9._-]*\.md)`/g, (full, file: string) => {
+    return movedTopics.has(file) ? `\`topics/${file}\`` : full;
+  });
+  return out;
+}
+
 function sha256(text: string): string {
   return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
 // Reads a plain regular file without following symlinks or blocking on FIFOs.
-function readPlainFile(file: string): string | undefined {
+function readPlainFile(file: string, maxBytes = MAX_MEMORY_FILE): string | undefined {
   let fd: number;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
@@ -115,7 +142,7 @@ function readPlainFile(file: string): string | undefined {
   }
   try {
     const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.size > MAX_MEMORY_FILE) return undefined;
+    if (!st.isFile() || st.size > maxBytes) return undefined;
     const buf = Buffer.alloc(st.size);
     let got = 0;
     while (got < buf.length) {
@@ -181,17 +208,24 @@ export class MemoryVault {
   readonly dir: string;
   readonly proposalsDir: string;
   readonly offersDir: string;
+  private readonly sigsFile: string;
+  private readonly token: string;
   private readonly log?: Pick<Logger, 'info' | 'warn' | 'debug'>;
   private readonly gitEnabled: boolean;
+  private sigs: Record<string, string>;
+  private warnedTamper = new Map<string, string>();
   private initialized = false;
   private bootstrapped = false;
 
-  constructor(opts: { dataDir: string; log?: Pick<Logger, 'info' | 'warn' | 'debug'>; git?: boolean }) {
+  constructor(opts: { dataDir: string; token?: string; log?: Pick<Logger, 'info' | 'warn' | 'debug'>; git?: boolean }) {
     this.dir = path.join(opts.dataDir, 'memory-vault');
     this.proposalsDir = path.join(opts.dataDir, 'memory-vault-proposals');
     this.offersDir = path.join(opts.dataDir, 'memory-offers');
+    this.sigsFile = path.join(opts.dataDir, 'memory-vault-sigs.json');
+    this.token = opts.token ?? crypto.randomBytes(32).toString('hex');
     this.log = opts.log;
     this.gitEnabled = opts.git !== false;
+    this.sigs = this.loadSigs();
   }
 
   /** Creates `<dataDir>/memory-vault/` and initializes git tracking once. */
@@ -214,20 +248,36 @@ export class MemoryVault {
     this.initialized = true;
   }
 
-  /** Reads a plain file from the vault, or undefined if missing/invalid. */
+  /**
+   * Reads a vault file only if it is a plain file whose bytes match its HMAC
+   * signature written by MemoryVault. Direct filesystem edits by agents fail
+   * verification and return undefined.
+   */
   read(relPath: string): string | undefined {
     const rel = normalizeVaultPath(relPath);
     if (!rel) return undefined;
     const target = safeTarget(this.dir, rel);
-    return target ? readPlainFile(target) : undefined;
+    if (!target) return undefined;
+    const text = readPlainFile(target);
+    if (text === undefined) return undefined;
+    if (!this.verified(rel, text)) {
+      const hash = sha256(text);
+      if (this.warnedTamper.get(rel) !== hash) {
+        this.warnedTamper.set(rel, hash);
+        this.log?.warn('memory vault ignored unsigned or externally modified file', { path: rel });
+      }
+      return undefined;
+    }
+    return text;
   }
 
   /**
    * Writes a memory file through the 2-tier trust boundary:
    * - Tier 1 (RULES.md, CREW.md, COORDINATOR.md): never overwritten by agents;
    *   trusted sessions write a proposal diff, untrusted/remote sessions quarantine to offers/.
-   * - Tier 2 (MEMORY.md, topics/*, STATE.md, GOALS.md): trusted local sessions commit
-   *   directly; untrusted external-context or remote sessions quarantine to offers/.
+   * - Tier 2 (MEMORY.md, topics/*, STATE.md, GOALS.md, NOTES.md): trusted local
+   *   sessions sign and commit directly; untrusted external-context or remote
+   *   sessions quarantine to offers/.
    */
   write(relPath: string, rawContent: string, opts: VaultWriteOpts = {}): VaultWriteResult {
     this.ensureInit();
@@ -263,7 +313,7 @@ export class MemoryVault {
       return { outcome: 'quarantined_offer', path: dest, reason: `Untrusted write from ${untrustedSource} quarantined to memory-offers/.` };
     }
 
-    return this.commitFile(this.dir, rel, clean, opts.author ?? 'agent');
+    return this.commitFile(this.dir, rel, clean, opts.author ?? 'agent', true);
   }
 
   /** Explicit user-approved write for Tier-1 files (e.g. from Settings or UI approval). */
@@ -274,7 +324,12 @@ export class MemoryVault {
     if (Buffer.byteLength(rawContent, 'utf8') > MAX_MEMORY_FILE) {
       return { outcome: 'rejected', path: rel, reason: `File exceeds the ${MAX_MEMORY_FILE}-byte limit.` };
     }
-    return this.commitFile(this.dir, rel, rawContent.replace(/\r\n/g, '\n'), 'user');
+    const clean = rawContent.replace(/\r\n/g, '\n');
+    if (!clean.trim()) {
+      this.removeFile(rel, 'user');
+      return { outcome: 'written', path: rel, reason: 'Cleared Tier-1 rule.' };
+    }
+    return this.commitFile(this.dir, rel, clean, 'user', true);
   }
 
   /**
@@ -307,6 +362,7 @@ export class MemoryVault {
 
     let committed = false;
     let ok = true;
+    const toSign: [string, string][] = [];
     try {
       for (const [rawRel, rawBody] of Object.entries(updates)) {
         const rel = normalizeVaultPath(rawRel);
@@ -326,15 +382,21 @@ export class MemoryVault {
           results.push({ outcome: 'proposed_tier1', path: dest, reason: 'Tier-1 rule requires user approval; saved as proposal.' });
           continue;
         }
-        const res = this.commitFile(wtDir, rel, text, opts.author ?? 'dreamer');
+        const res = this.commitFile(wtDir, rel, text, opts.author ?? 'dreamer', false);
         results.push(res);
-        if (res.outcome === 'written') committed = true;
+        if (res.outcome === 'written') {
+          committed = true;
+          toSign.push([rel, text]);
+        }
       }
       if (committed) {
         const merge = gitRun(this.dir, ['merge', '--ff-only', '-q', id]);
         if (!merge.ok) {
           ok = false;
           this.log?.warn('memory vault: worktree merge failed', { error: merge.stderr.trim() });
+        } else {
+          for (const [rel, text] of toSign) this.recordSig(rel, text);
+          this.saveSigs();
         }
       }
     } finally {
@@ -345,25 +407,43 @@ export class MemoryVault {
     return { ok, committed, results };
   }
 
-  /** Mirrors a Threadbear project's canonical goals/state/notes into `projects/<id>/`. */
+  /**
+   * Mirrors a Threadbear project's canonical goals/state/notes into
+   * `projects/<id>/{GOALS,STATE,NOTES}.md`. Never touches `MEMORY.md` or
+   * `topics/*.md`, so learned vault memory is never clobbered. Removes mirrored
+   * files when cleared or when the project is archived.
+   */
   syncProject(project: LegacyProject): void {
-    if (project.archived) return;
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(project.id)) return;
     this.ensureInit();
-    const writes: [string, string][] = [];
-    if (project.goals.trim()) writes.push([`projects/${project.id}/GOALS.md`, `# ${project.title} — Goals\n\n${project.goals.trim()}\n`]);
-    if (project.state.trim()) writes.push([`projects/${project.id}/STATE.md`, `# ${project.title} — State\n\n${project.state.trim()}\n`]);
-    if (project.notes.trim()) writes.push([`projects/${project.id}/MEMORY.md`, `# ${project.title} — Memory\n\n${project.notes.trim()}\n`]);
+    const fields: [string, string][] = [
+      [`projects/${project.id}/GOALS.md`, project.archived || !project.goals.trim() ? '' : `# ${project.title} — Goals\n\n${project.goals.trim()}\n`],
+      [`projects/${project.id}/STATE.md`, project.archived || !project.state.trim() ? '' : `# ${project.title} — State\n\n${project.state.trim()}\n`],
+      [`projects/${project.id}/NOTES.md`, project.archived || !project.notes.trim() ? '' : `# ${project.title} — Project Notes\n\n${project.notes.trim()}\n`],
+    ];
     let changed = false;
-    for (const [rel, body] of writes) {
-      if (this.read(rel) === body) continue;
+    let sigsChanged = false;
+    for (const [rel, body] of fields) {
       const target = safeTarget(this.dir, rel);
       if (!target) continue;
+      if (!body) {
+        if (fs.existsSync(target) || rel in this.sigs) {
+          fs.rmSync(target, { force: true });
+          delete this.sigs[rel];
+          changed = true;
+          sigsChanged = true;
+        }
+        continue;
+      }
+      if (this.read(rel) === body) continue;
       atomicWriteFileSync(target, body, 0o600);
+      this.recordSig(rel, body);
       changed = true;
+      sigsChanged = true;
     }
+    if (sigsChanged) this.saveSigs();
     if (changed && this.gitEnabled && isDirectory(path.join(this.dir, '.git'))) {
-      gitRun(this.dir, ['add', `projects/${project.id}`]);
+      gitRun(this.dir, ['add', '-A', '--', `projects/${project.id}`]);
       if (!gitRun(this.dir, ['diff', '--cached', '--quiet']).ok) {
         gitRun(this.dir, ['commit', '-q', '-m', `memory(project): sync ${project.id}`]);
       }
@@ -373,31 +453,25 @@ export class MemoryVault {
   /**
    * One-time non-destructive bootstrap from legacy ~/.claude memory files and
    * projects.json. Only fills missing vault files so later edits are never undone.
+   * Rewrites relative sibling topic links in imported MEMORY.md to `topics/<name>`.
+   * Does not copy Settings' Standing Instructions (InstructionsStore remains canonical).
    */
-  importLegacyOnce(opts: { home: string; claudeDirs: string[]; projects: LegacyProject[]; standingInstructions?: string }): number {
+  importLegacyOnce(opts: { home: string; claudeDirs: string[]; projects: LegacyProject[] }): number {
     if (this.bootstrapped) return 0;
     this.bootstrapped = true;
     this.ensureInit();
     let imported = 0;
 
-    if (opts.standingInstructions?.trim() && !this.read('global/RULES.md')) {
-      const target = safeTarget(this.dir, 'global/RULES.md');
-      if (target) {
-        atomicWriteFileSync(target, opts.standingInstructions.trim() + '\n', 0o600);
-        imported++;
-      }
-    }
-
     for (const p of opts.projects) {
-      if (p.archived) continue;
-      const before = this.read(`projects/${p.id}/MEMORY.md`);
+      const beforeNotes = this.read(`projects/${p.id}/NOTES.md`);
       this.syncProject(p);
-      if (!before && this.read(`projects/${p.id}/MEMORY.md`)) imported++;
+      if (!beforeNotes && this.read(`projects/${p.id}/NOTES.md`)) imported++;
     }
 
     // Copy Claude's per-folder MEMORY.md and topic files into repos/<folder>/
     const seen = new Set<string>();
     const dirs = [path.join(opts.home, '.claude'), ...opts.claudeDirs].filter(isDirectory);
+    let sigsChanged = false;
     for (const d of dirs) {
       const projectsDir = path.join(d, 'projects');
       let slugs: string[] = [];
@@ -425,19 +499,24 @@ export class MemoryVault {
         } catch {
           continue;
         }
-        for (const name of names) {
-          if (!name.endsWith('.md') || name.startsWith('.')) continue;
+        const mdNames = names.filter((n) => n.endsWith('.md') && !n.startsWith('.'));
+        const movedTopics = new Set(mdNames.filter((n) => n !== 'MEMORY.md'));
+        for (const name of mdNames) {
           const rel = name === 'MEMORY.md' ? `repos/${folder}/MEMORY.md` : `repos/${folder}/topics/${name}`;
           if (!normalizeVaultPath(rel) || this.read(rel) !== undefined) continue;
           const raw = readPlainFile(path.join(memDir, name));
           if (!raw) continue;
+          const content = name === 'MEMORY.md' ? rewriteLegacyMemoryLinks(raw, movedTopics) : raw;
           const target = safeTarget(this.dir, rel);
           if (!target) continue;
-          atomicWriteFileSync(target, raw, 0o600);
+          atomicWriteFileSync(target, content, 0o600);
+          this.recordSig(rel, content);
+          sigsChanged = true;
           imported++;
         }
       }
     }
+    if (sigsChanged) this.saveSigs();
 
     if (imported > 0 && this.gitEnabled && isDirectory(path.join(this.dir, '.git'))) {
       gitRun(this.dir, ['add', '.']);
@@ -481,6 +560,8 @@ export class MemoryVault {
       if (mode === 'full') {
         const mem = this.read(`projects/${id}/MEMORY.md`)?.trim();
         if (mem) blocks.push(`## Project Memory (${id})\n${clipIndex(mem, MAX_SCOPE_CHARS)}`);
+        const notes = this.read(`projects/${id}/NOTES.md`)?.trim();
+        if (notes) blocks.push(`## Project Notes (${id})\n${clipIndex(notes, MAX_SCOPE_CHARS)}`);
       }
       if (role === 'coordinator') {
         const coord = this.read(`projects/${id}/COORDINATOR.md`)?.trim();
@@ -508,8 +589,48 @@ export class MemoryVault {
     return `${lead}\n\n${blocks.join('\n\n')}`;
   }
 
-  /** Lists all valid Markdown files in the vault as `vault/<rel>` -> text, for cross-runner sync. */
+  /**
+   * Lists HMAC-verified Markdown files in the vault as `vault/<rel>` -> text,
+   * for the main Mac's cross-runner upload. Tampered or unsigned files on disk
+   * are never published.
+   */
   scanForSync(): Map<string, string> {
+    return this.walkVault(true);
+  }
+
+  /**
+   * Lists all plain valid Markdown files on disk in the vault as `vault/<rel>` -> text,
+   * including unsigned local edits on follower runners so MemorySync can offer
+   * them back to the main Mac's `memory-offers/` quarantine.
+   */
+  scanLocalForOffers(): Map<string, string> {
+    return this.walkVault(false);
+  }
+
+  /** Applies a synced vault file from the main Mac on a follower runner and signs it locally. */
+  applySynced(vaultPrefixedPath: string, text: string | undefined): boolean {
+    if (!vaultPrefixedPath.startsWith('vault/')) return false;
+    const rel = normalizeVaultPath(vaultPrefixedPath.slice('vault/'.length));
+    if (!rel) return false;
+    this.ensureInit();
+    const target = safeTarget(this.dir, rel);
+    if (!target) return false;
+    if (text === undefined) {
+      fs.rmSync(target, { force: true });
+      if (rel in this.sigs) {
+        delete this.sigs[rel];
+        this.saveSigs();
+      }
+      return true;
+    }
+    if (this.read(rel) === text) return false;
+    atomicWriteFileSync(target, text, 0o600);
+    this.recordSig(rel, text);
+    this.saveSigs();
+    return true;
+  }
+
+  private walkVault(verifiedOnly: boolean): Map<string, string> {
     const out = new Map<string, string>();
     if (!isDirectory(this.dir)) return out;
     const walk = (abs: string, relPrefix: string) => {
@@ -525,7 +646,7 @@ export class MemoryVault {
         const nextRel = relPrefix ? `${relPrefix}/${e.name}` : e.name;
         if (e.isDirectory()) walk(nextAbs, nextRel);
         else if (e.isFile() && normalizeVaultPath(nextRel)) {
-          const text = readPlainFile(nextAbs);
+          const text = verifiedOnly ? this.read(nextRel) : readPlainFile(nextAbs);
           if (text !== undefined) out.set(`vault/${nextRel}`, text);
         }
       }
@@ -534,28 +655,34 @@ export class MemoryVault {
     return out;
   }
 
-  /** Applies a synced vault file from the main Mac on a follower runner. */
-  applySynced(vaultPrefixedPath: string, text: string | undefined): boolean {
-    if (!vaultPrefixedPath.startsWith('vault/')) return false;
-    const rel = normalizeVaultPath(vaultPrefixedPath.slice('vault/'.length));
-    if (!rel) return false;
-    this.ensureInit();
+  private removeFile(rel: string, author: string): void {
     const target = safeTarget(this.dir, rel);
-    if (!target) return false;
-    if (text === undefined) {
-      fs.rmSync(target, { force: true });
-      return true;
+    if (!target) return;
+    const existed = fs.existsSync(target);
+    fs.rmSync(target, { force: true });
+    if (rel in this.sigs) {
+      delete this.sigs[rel];
+      this.saveSigs();
     }
-    if (readPlainFile(target) === text) return false;
-    atomicWriteFileSync(target, text, 0o600);
-    return true;
+    if (existed && this.gitEnabled && fs.existsSync(path.join(this.dir, '.git'))) {
+      gitRun(this.dir, ['add', '-A', '--', rel]);
+      if (!gitRun(this.dir, ['diff', '--cached', '--quiet']).ok) {
+        gitRun(this.dir, ['commit', '-q', '-m', `memory(${author}): remove ${rel}`]);
+      }
+    }
   }
 
-  private commitFile(root: string, rel: string, text: string, author: string): VaultWriteResult {
+  private commitFile(root: string, rel: string, text: string, author: string, signNow: boolean): VaultWriteResult {
     const target = safeTarget(root, rel);
     if (!target) return { outcome: 'rejected', path: rel, reason: 'Target path is a symlink or invalid file.' };
-    if (readPlainFile(target) === text) return { outcome: 'written', path: rel, reason: 'Already up to date.' };
+    if (readPlainFile(target) === text && (!signNow || this.verified(rel, text))) {
+      return { outcome: 'written', path: rel, reason: 'Already up to date.' };
+    }
     atomicWriteFileSync(target, text, 0o600);
+    if (signNow) {
+      this.recordSig(rel, text);
+      this.saveSigs();
+    }
     if (this.gitEnabled && fs.existsSync(path.join(root, '.git'))) {
       gitRun(root, ['add', rel]);
       if (!gitRun(root, ['diff', '--cached', '--quiet']).ok) {
@@ -563,5 +690,43 @@ export class MemoryVault {
       }
     }
     return { outcome: 'written', path: rel, reason: 'Saved to memory vault.' };
+  }
+
+  private mac(rel: string, text: string): string {
+    const tier = isTier1VaultPath(rel) ? 'tier1' : 'tier2';
+    return crypto.createHmac('sha256', this.token).update(SIG_CONTEXT).update(`${tier}\n${rel}\n`).update(text, 'utf8').digest('hex');
+  }
+
+  private verified(rel: string, text: string): boolean {
+    const got = this.sigs[rel];
+    if (typeof got !== 'string' || !got) return false;
+    const want = Buffer.from(this.mac(rel, text), 'utf8');
+    const actual = Buffer.from(got, 'utf8');
+    return actual.length === want.length && crypto.timingSafeEqual(actual, want);
+  }
+
+  private recordSig(rel: string, text: string): void {
+    this.sigs[rel] = this.mac(rel, text);
+    this.warnedTamper.delete(rel);
+  }
+
+  private loadSigs(): Record<string, string> {
+    const raw = readPlainFile(this.sigsFile, MAX_SIGS_BYTES);
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (normalizeVaultPath(k) && typeof v === 'string' && /^[0-9a-f]{64}$/.test(v)) out[k] = v;
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  private saveSigs(): void {
+    atomicWriteFileSync(this.sigsFile, JSON.stringify(this.sigs, null, 2) + '\n', 0o600);
   }
 }

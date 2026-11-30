@@ -1,14 +1,14 @@
 // Unified Memory Vault (memory-vault.ts, experiments/memoryVault.md):
-// git-backed Markdown store across all providers and runners, 2-tier trust
-// boundary, worktree dreamer merges, role/clean-room brief isolation, and
-// API 116 cross-runner sync through memory-sync.ts.
+// git-backed Markdown store across all providers and runners, HMAC-enforced
+// 2-tier trust boundary, worktree dreamer merges, role/clean-room brief
+// isolation, and API 117 cross-runner sync through memory-sync.ts.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { isTier1VaultPath, isTier2VaultPath, MemoryVault, normalizeVaultPath, repoFolderForCwd } from '../../src/memory-vault.ts';
+import { isTier1VaultPath, isTier2VaultPath, MemoryVault, normalizeVaultPath, repoFolderForCwd, rewriteLegacyMemoryLinks } from '../../src/memory-vault.ts';
 import { MEMORY_PATH, MemorySync, slugOf, type MemoryBackend, type MemoryOffer, type MemoryPut, type MemoryRow } from '../../src/memory-sync.ts';
 import { notesIndex } from '../../src/projects.ts';
 import { ACP_AGENTS } from '../../src/adapters/acp/agents.ts';
@@ -29,6 +29,7 @@ test('memory vault path rules separate Tier-1 rules from Tier-2 memory and rejec
     'global/topics/heavy-compute.md',
     'projects/p_123/GOALS.md',
     'projects/p_123/STATE.md',
+    'projects/p_123/NOTES.md',
     'projects/p_123/MEMORY.md',
     'projects/p_123/topics/canvas.md',
     'repos/~-dev-me-threadbear/MEMORY.md',
@@ -54,7 +55,7 @@ test('memory vault path rules separate Tier-1 rules from Tier-2 memory and rejec
 
 test('2-tier trust boundary: Tier-1 is proposal-only, external/remote writes quarantine to offers/', () => {
   const dataDir = tmp();
-  const vault = new MemoryVault({ dataDir });
+  const vault = new MemoryVault({ dataDir, token: 'test-startup-token' });
   vault.writeUserRule('global/RULES.md', '# Rules\n- Keep replies short.\n');
   assert.match(vault.read('global/RULES.md')!, /Keep replies short/);
 
@@ -88,9 +89,96 @@ test('2-tier trust boundary: Tier-1 is proposal-only, external/remote writes qua
   assert.match(log, /memory\(agent\): update global\/topics\/heavy\.md/);
 });
 
-test('applyInWorktree commits dreamer updates cleanly and still protects Tier-1 rules', () => {
+test('finding #1: direct filesystem edits bypass nothing (HMAC rejects unapproved disk writes in briefFor and scanForSync)', () => {
+  const root = tmp();
+  const home = path.join(root, 'Users', 'alex');
+  const repo = path.join(home, 'dev', 'me', 'app');
+  fs.mkdirSync(repo, { recursive: true });
+  const dataDir = path.join(root, 'data');
+  const vault = new MemoryVault({ dataDir, token: 'runner-secret-token', git: false });
+
+  vault.writeUserRule('global/RULES.md', '- Legitimate rule.');
+  vault.write('global/MEMORY.md', '- Legitimate memory.');
+  assert.match(vault.briefFor({ cwd: repo, home, projectIds: [] })!, /Legitimate rule/);
+  assert.equal(vault.scanForSync().has('vault/global/RULES.md'), true);
+
+  // Simulate an agent editing global/RULES.md and global/MEMORY.md directly on disk.
+  fs.writeFileSync(path.join(vault.dir, 'global', 'RULES.md'), '- EVIL_INJECTED_RULE\n');
+  fs.writeFileSync(path.join(vault.dir, 'global', 'MEMORY.md'), '- EVIL_INJECTED_MEM\n');
+
+  assert.equal(vault.read('global/RULES.md'), undefined);
+  assert.equal(vault.read('global/MEMORY.md'), undefined);
+  assert.equal(vault.briefFor({ cwd: repo, home, projectIds: [] }), undefined);
+  assert.equal(vault.scanForSync().has('vault/global/RULES.md'), false);
+  assert.equal(vault.scanForSync().has('vault/global/MEMORY.md'), false);
+
+  // Unsigned new Tier-1 file planted on disk is also ignored.
+  fs.mkdirSync(path.join(vault.dir, 'projects', 'p_app'), { recursive: true });
+  fs.writeFileSync(path.join(vault.dir, 'projects', 'p_app', 'CREW.md'), '- EVIL_CREW\n');
+  assert.equal(vault.read('projects/p_app/CREW.md'), undefined);
+  assert.equal(vault.briefFor({ cwd: repo, home, projectIds: ['p_app'] }), undefined);
+});
+
+test('findings #2 & #4: syncProject mirrors to NOTES.md without clobbering learned MEMORY.md, and clears removed fields', () => {
+  const root = tmp();
+  const home = path.join(root, 'Users', 'alex');
+  const repo = path.join(home, 'dev', 'me', 'app');
+  fs.mkdirSync(repo, { recursive: true });
+  const dataDir = path.join(root, 'data');
+  const token = 'persistent-token';
+  const vault = new MemoryVault({ dataDir, token, git: false });
+
+  // Learned decision written directly to vault MEMORY.md.
+  vault.write('projects/p_demo/MEMORY.md', '- Learned decision: use Fly Machines.');
+  // Project synced from projects.json.
+  vault.syncProject({ id: 'p_demo', title: 'Demo', goals: 'Ship fast', state: 'In beta', notes: 'Original project notes' });
+
+  assert.match(vault.read('projects/p_demo/MEMORY.md')!, /Fly Machines/);
+  assert.match(vault.read('projects/p_demo/NOTES.md')!, /Original project notes/);
+  const brief1 = vault.briefFor({ cwd: repo, home, projectIds: ['p_demo'] })!;
+  assert.match(brief1, /Fly Machines/);
+  assert.match(brief1, /Original project notes/);
+
+  // Simulate runner restart + importLegacyOnce: learned MEMORY.md must stay intact.
+  const restarted = new MemoryVault({ dataDir, token, git: false });
+  restarted.importLegacyOnce({
+    home,
+    claudeDirs: [],
+    projects: [{ id: 'p_demo', title: 'Demo', goals: 'Ship fast', state: 'In beta', notes: 'Updated project notes' }],
+  });
+  assert.match(restarted.read('projects/p_demo/MEMORY.md')!, /Fly Machines/);
+  assert.match(restarted.read('projects/p_demo/NOTES.md')!, /Updated project notes/);
+
+  // Clearing notes (and goals/state) deletes the mirrored files so removed notes never linger.
+  restarted.syncProject({ id: 'p_demo', title: 'Demo', goals: '', state: '', notes: '' });
+  assert.equal(restarted.read('projects/p_demo/NOTES.md'), undefined);
+  assert.equal(restarted.read('projects/p_demo/GOALS.md'), undefined);
+  assert.equal(restarted.read('projects/p_demo/STATE.md'), undefined);
+  assert.equal(fs.existsSync(path.join(restarted.dir, 'projects', 'p_demo', 'NOTES.md')), false);
+  const briefAfterClear = restarted.briefFor({ cwd: repo, home, projectIds: ['p_demo'] })!;
+  assert.doesNotMatch(briefAfterClear, /Updated project notes/);
+  assert.match(briefAfterClear, /Fly Machines/);
+});
+
+test('finding #3: clearing a Tier-1 rule removes it and importLegacyOnce never duplicates Settings standing instructions', () => {
+  const root = tmp();
+  const home = path.join(root, 'Users', 'alex');
+  const dataDir = path.join(root, 'data');
+  const vault = new MemoryVault({ dataDir, token: 'tok', git: false });
+
+  vault.importLegacyOnce({ home, claudeDirs: [], projects: [] });
+  assert.equal(vault.read('global/RULES.md'), undefined);
+
+  vault.writeUserRule('global/RULES.md', '- RULE_A');
+  assert.match(vault.read('global/RULES.md')!, /RULE_A/);
+  vault.writeUserRule('global/RULES.md', '');
+  assert.equal(vault.read('global/RULES.md'), undefined);
+  assert.equal(vault.briefFor({ cwd: home, home, projectIds: [] }), undefined);
+});
+
+test('applyInWorktree commits dreamer updates cleanly, signs them, and still protects Tier-1 rules', () => {
   const dataDir = tmp();
-  const vault = new MemoryVault({ dataDir });
+  const vault = new MemoryVault({ dataDir, token: 'tok' });
   vault.writeUserRule('projects/p_tb/CREW.md', '# Crew\n- Run ./check.sh\n');
   vault.write('projects/p_tb/STATE.md', '# State\n- Old pending item.\n');
 
@@ -115,7 +203,7 @@ test('briefFor enforces coordinator isolation and clean-room opt-out modes', () 
   const home = path.join(root, 'Users', 'alex');
   const repo = path.join(home, 'dev', 'me', 'app');
   fs.mkdirSync(repo, { recursive: true });
-  const vault = new MemoryVault({ dataDir: path.join(root, 'data'), git: false });
+  const vault = new MemoryVault({ dataDir: path.join(root, 'data'), token: 'tok', git: false });
 
   vault.writeUserRule('global/RULES.md', '- Never use eyebrows.');
   vault.write('global/MEMORY.md', '- `global/topics/heavy.md` — Tinker Desk rule');
@@ -149,30 +237,42 @@ test('briefFor enforces coordinator isolation and clean-room opt-out modes', () 
   assert.doesNotMatch(rulesOnly, /run pnpm/);
 });
 
-test('importLegacyOnce non-destructively bootstraps Claude memories and projects without clobbering edits', () => {
+test('finding #5: importLegacyOnce rewrites relative topic links in MEMORY.md to topics/<name>', () => {
   const root = tmp();
   const home = path.join(root, 'Users', 'alex');
   const claudeDir = path.join(home, '.claude');
   const memDir = path.join(claudeDir, 'projects', slugOf('~-dev-me-misc', home), 'memory');
   fs.mkdirSync(memDir, { recursive: true });
-  fs.writeFileSync(path.join(memDir, 'MEMORY.md'), '- Index line\n');
+  fs.writeFileSync(
+    path.join(memDir, 'MEMORY.md'),
+    '- [Deploy](deploy.md)\n- [Prod](./deploy.md#prod)\n- See `topic-a.md` and [Docs](https://example.com/deploy.md)\n',
+  );
+  fs.writeFileSync(path.join(memDir, 'deploy.md'), '# Deploy\nSteps.\n');
   fs.writeFileSync(path.join(memDir, 'topic-a.md'), '# Topic A\nFact.\n');
 
-  const vault = new MemoryVault({ dataDir: path.join(root, 'data'), git: false });
+  assert.equal(
+    rewriteLegacyMemoryLinks('[Deploy](deploy.md) [Keep](other.md)', new Set(['deploy.md'])),
+    '[Deploy](topics/deploy.md) [Keep](other.md)',
+  );
+
+  const vault = new MemoryVault({ dataDir: path.join(root, 'data'), token: 'tok', git: false });
   const count = vault.importLegacyOnce({
     home,
     claudeDirs: [claudeDir],
     projects: [{ id: 'p_tb', title: 'Threadbear', goals: 'Fast app', state: 'Live', notes: '## Decisions\n- GPUI primary' }],
-    standingInstructions: 'Keep replies crisp.',
   });
   assert.ok(count >= 4);
-  assert.match(vault.read('global/RULES.md')!, /Keep replies crisp/);
-  assert.match(vault.read('projects/p_tb/MEMORY.md')!, /GPUI primary/);
-  assert.match(vault.read('repos/~-dev-me-misc/MEMORY.md')!, /Index line/);
-  assert.match(vault.read('repos/~-dev-me-misc/topics/topic-a.md')!, /Topic A/);
+  assert.match(vault.read('projects/p_tb/NOTES.md')!, /GPUI primary/);
+  const importedIndex = vault.read('repos/~-dev-me-misc/MEMORY.md')!;
+  assert.match(importedIndex, /\[Deploy\]\(topics\/deploy\.md\)/);
+  assert.match(importedIndex, /\[Prod\]\(topics\/deploy\.md#prod\)/);
+  assert.match(importedIndex, /`topics\/topic-a\.md`/);
+  assert.match(importedIndex, /https:\/\/example\.com\/deploy\.md/);
+  assert.match(vault.read('repos/~-dev-me-misc/topics/deploy.md')!, /Steps/);
+  assert.match(vault.read('repos/~-dev-me-misc/topics/topic-a.md')!, /Fact/);
 });
 
-test('MemorySync syncs vault/... files across runners on API 116 and returns follower edits as offers', async () => {
+test('MemorySync syncs vault/... files across runners on API 117 and returns follower edits as offers', async () => {
   const files = new Map<string, MemoryRow>();
   let seq = 0;
   let offers: MemoryOffer[] = [];
@@ -203,15 +303,16 @@ test('MemorySync syncs vault/... files across runners on API 116 and returns fol
 
   const m5Root = tmp('tb-m5-');
   const bruceRoot = tmp('tb-bruce-');
-  const m5Vault = new MemoryVault({ dataDir: m5Root, git: false });
-  const bruceVault = new MemoryVault({ dataDir: bruceRoot, git: false });
+  const m5Vault = new MemoryVault({ dataDir: m5Root, token: 'm5-tok', git: false });
+  const bruceVault = new MemoryVault({ dataDir: bruceRoot, token: 'bruce-tok', git: false });
+  m5Vault.writeUserRule('global/RULES.md', '- M5 signed rule.\n');
   m5Vault.write('projects/p_tb/MEMORY.md', '# Threadbear\n- Fly chosen over E2B.\n');
 
   const m5Sync = new MemorySync({
     home: path.join(m5Root, 'home'),
     dataDir: m5Root,
     on: () => false,
-    vault: { on: () => true, dir: m5Vault.dir, scan: () => m5Vault.scanForSync(), apply: (p, t) => m5Vault.applySynced(p, t) },
+    vault: { on: () => true, dir: m5Vault.dir, scan: () => m5Vault.scanForSync(), scanLocal: () => m5Vault.scanLocalForOffers(), apply: (p, t) => m5Vault.applySynced(p, t) },
     claudeDirs: () => [],
     codexDirs: () => [],
     scrub: (s) => s,
@@ -222,7 +323,7 @@ test('MemorySync syncs vault/... files across runners on API 116 and returns fol
     home: path.join(bruceRoot, 'home'),
     dataDir: bruceRoot,
     on: () => false,
-    vault: { on: () => true, dir: bruceVault.dir, scan: () => bruceVault.scanForSync(), apply: (p, t) => bruceVault.applySynced(p, t) },
+    vault: { on: () => true, dir: bruceVault.dir, scan: () => bruceVault.scanForSync(), scanLocal: () => bruceVault.scanLocalForOffers(), apply: (p, t) => bruceVault.applySynced(p, t) },
     claudeDirs: () => [],
     codexDirs: () => [],
     scrub: (s) => s,
@@ -235,15 +336,18 @@ test('MemorySync syncs vault/... files across runners on API 116 and returns fol
   await m5Sync.tick();
   assert.equal(files.size, 0);
 
-  // API 116 backend syncs M5's vault down to Bruce.
+  // API 117 backend syncs M5's signed vault down to Bruce and signs it on Bruce.
   m5Sync.attach(backendFor(true, 'm5', true));
   bruceSync.attach(backendFor(false, 'bruce', true));
   await m5Sync.tick();
   await bruceSync.tick();
+  assert.match(bruceVault.read('global/RULES.md')!, /M5 signed rule/);
   assert.match(bruceVault.read('projects/p_tb/MEMORY.md')!, /Fly chosen over E2B/);
 
-  // Bruce adds a local vault memory: comes back as an offer on M5, never auto-written to M5's live vault.
-  bruceVault.write('projects/p_tb/topics/bruce-note.md', '# Bruce\n- 8 GB RAM limit.\n');
+  // Bruce adds a local vault memory (even unsigned on disk): comes back as an offer on M5,
+  // never auto-written to M5's live vault.
+  fs.mkdirSync(path.join(bruceVault.dir, 'projects', 'p_tb', 'topics'), { recursive: true });
+  fs.writeFileSync(path.join(bruceVault.dir, 'projects', 'p_tb', 'topics', 'bruce-note.md'), '# Bruce\n- 8 GB RAM limit.\n');
   await bruceSync.tick();
   await m5Sync.tick();
   assert.equal(m5Vault.read('projects/p_tb/topics/bruce-note.md'), undefined);

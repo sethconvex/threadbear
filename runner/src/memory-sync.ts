@@ -23,7 +23,7 @@ import type { Logger } from './log.ts';
 
 // The same rule as convex/memorySync.ts MEMORY_PATH (memory-sync.test.ts
 // holds them to each other). Releases carry runner/ alone, so it's a copy.
-export const MEMORY_PATH = /^(?:global\/CLAUDE\.md|memory\/~(?:-[A-Za-z0-9-]*)?\/[A-Za-z0-9][A-Za-z0-9._-]*\.md|vault\/(?:global\/(?:RULES|MEMORY)\.md|global\/topics\/[A-Za-z0-9][A-Za-z0-9._-]*\.md|projects\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\/(?:GOALS|STATE|CREW|COORDINATOR|MEMORY)\.md|projects\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\/topics\/[A-Za-z0-9][A-Za-z0-9._-]*\.md|repos\/~(?:-[A-Za-z0-9-]*)?\/(?:MEMORY\.md|topics\/[A-Za-z0-9][A-Za-z0-9._-]*\.md)))$/;
+export const MEMORY_PATH = /^(?:global\/CLAUDE\.md|memory\/~(?:-[A-Za-z0-9-]*)?\/[A-Za-z0-9][A-Za-z0-9._-]*\.md|vault\/(?:global\/(?:RULES|MEMORY)\.md|global\/topics\/[A-Za-z0-9][A-Za-z0-9._-]*\.md|projects\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\/(?:GOALS|STATE|NOTES|CREW|COORDINATOR|MEMORY)\.md|projects\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\/topics\/[A-Za-z0-9][A-Za-z0-9._-]*\.md|repos\/~(?:-[A-Za-z0-9-]*)?\/(?:MEMORY\.md|topics\/[A-Za-z0-9][A-Za-z0-9._-]*\.md)))$/;
 export const MAX_MEMORY_PATH = 240;
 export const MAX_MEMORY_FILE = 128 * 1024;
 // One call's files, by count and by bytes of text (the backend refuses more,
@@ -62,6 +62,7 @@ export type MemoryVaultSync = {
   on: () => boolean;
   dir: string;
   scan: () => Map<string, string>;
+  scanLocal?: () => Map<string, string>;
   apply: (vaultPrefixedPath: string, text: string | undefined) => boolean;
 };
 
@@ -518,7 +519,7 @@ export class MemorySync {
     );
     const offers: { file: string; path: string; text: string; hash: string }[] = [];
     const writes: { file: string; path: string; text: string; hash: string; expect: string | undefined }[] = [];
-    const deletes: { file: string; expect: string }[] = [];
+    const deletes: { file: string; path: string; expect: string }[] = [];
     const offer = (file: string, p: string, text: string) => {
       const scrubbed = this.deps.scrub(text);
       const hash = sha256(scrubbed);
@@ -595,7 +596,7 @@ export class MemorySync {
       }
       const seen = look(at);
       if (seen.state === 'text' && seen.hash !== mine.hash) offer(at, mine.path, seen.text);
-      if (seen.state === 'text' && seen.hash === mine.hash && !this.manifest.adopted[at]) deletes.push({ file: at, expect: seen.hash });
+      if (seen.state === 'text' && seen.hash === mine.hash && !this.manifest.adopted[at]) deletes.push({ file: at, path: mine.path, expect: seen.hash });
       else {
         delete this.manifest.wrote[at];
         delete this.manifest.adopted[at];
@@ -606,7 +607,7 @@ export class MemorySync {
     const local = this.deps.on() ? memoryFiles(home, claudeDirsOf(home, claude)) : new Map<string, string[]>();
     if (this.deps.on() && this.manifest.files[GLOBAL_PATH] === undefined) local.set(GLOBAL_PATH, targetsOf(GLOBAL_PATH, home, claude, codex));
     if (vaultSync) {
-      for (const p of vaultSync.scan().keys()) {
+      for (const p of (vaultSync.scanLocal ? vaultSync.scanLocal() : vaultSync.scan()).keys()) {
         const f = path.join(vaultSync.dir, ...p.slice('vault/'.length).split('/'));
         local.set(p, [f]);
       }
@@ -651,13 +652,17 @@ export class MemorySync {
       const now = look(w.file);
       const still = w.expect === undefined ? now.state === 'missing' : now.state === 'text' && now.hash === w.expect;
       if (!still) continue;
-      atomicWriteFileSync(w.file, w.text);
+      if (w.path.startsWith('vault/') && vaultSync) vaultSync.apply(w.path, w.text);
+      else atomicWriteFileSync(w.file, w.text);
       this.manifest.wrote[w.file] = { path: w.path, hash: w.hash };
       wrote++;
     }
     for (const d of deletes) {
       const now = look(d.file);
-      if (now.state === 'text' && now.hash === d.expect && real(d.file) === d.file && inside(d.file, roots)) fs.rmSync(d.file, { force: true });
+      if (now.state === 'text' && now.hash === d.expect && real(d.file) === d.file && inside(d.file, roots)) {
+        if (d.path.startsWith('vault/') && vaultSync) vaultSync.apply(d.path, undefined);
+        else fs.rmSync(d.file, { force: true });
+      }
       delete this.manifest.wrote[d.file];
       delete this.manifest.adopted[d.file];
     }

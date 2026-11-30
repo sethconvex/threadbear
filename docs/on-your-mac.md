@@ -1066,8 +1066,10 @@ output cannot renew image work. Rejected oversized output imports no images.
   (`runner/src/memory-sync.ts`).
 - With the Memory vault experiment on (`memoryVault`, off unless you turn it
   on): keeps one git-backed Markdown memory store in `memory-vault/` in the
-  data folder (`global/`, `projects/<id>/` and `repos/<folder>/`), seeded once
-  from existing `~/.claude/projects/*/memory/` files and `projects.json` notes,
+  data folder (`global/`, `projects/<id>/` and `repos/<folder>/`), authenticated
+  with HMAC signatures in `memory-vault-sigs.json` so direct disk edits are
+  never injected or synced, seeded once from existing `~/.claude/projects/*/memory/`
+  files and mirroring `projects.json` into `GOALS.md`, `STATE.md` and `NOTES.md`,
   and injects a cache-stable index brief into every provider's fresh sessions.
   Agent writes to Tier-1 rule files (`RULES.md`, `CREW.md`, `COORDINATOR.md`)
   save as proposals under `memory-vault-proposals/`, and untrusted or remote
