@@ -125,7 +125,7 @@ const ONLINE_MS = 3 * 60_000;
 // offered in runners.list: an old install, or a test's.
 const FORGET_MS = 30 * 86_400_000;
 
-export type ScheduleRunner = Pick<Runner, 'createAfterModelProbe' | 'send' | 'sendScheduled' | 'dropScheduled' | 'get' | 'list' | 'hello' | 'onNotification' | 'publish' | 'patchTrust'> & Partial<Pick<Runner, 'accessOf' | 'scheduleHeld'>> & { cfg?: Pick<Runner['cfg'], 'defaults'> };
+export type ScheduleRunner = Pick<Runner, 'createAfterModelProbe' | 'send' | 'sendScheduled' | 'dropScheduled' | 'dropDeferredSchedule' | 'get' | 'list' | 'hello' | 'onNotification' | 'publish' | 'patchTrust'> & Partial<Pick<Runner, 'accessOf' | 'scheduleHeld'>> & { cfg?: Pick<Runner['cfg'], 'defaults'> };
 
 export type CreateScheduleParams = {
   // A card's approval of `check` (patch-trust.ts, approveCheck). Not from a client.
@@ -1144,7 +1144,10 @@ export class Scheduler {
   // with it, rather than arriving after delete_schedule said Deleted.
   private dropQueued(rec: ScheduleRecord): void {
     const threadId = rec.threadId;
-    if (!threadId) return;
+    if (!threadId) {
+      this.runner.dropDeferredSchedule(rec.id);
+      return;
+    }
     const failed = (e: unknown) => this.log.warn("could not drop a deleted schedule's queued messages", { scheduleId: rec.id, threadId, error: String(e) });
     if (this.elsewhere(threadId)) {
       void this.dropElsewhere?.(threadId, rec.id).catch(failed);

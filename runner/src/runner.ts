@@ -488,6 +488,7 @@ export type Runtime = {
   // move) sets the record's at once while this CLI finishes its turn, so
   // a reading it gives is that login's, not the record's new one.
   sessionAccountId?: string;
+  sessionModel?: string; // reported by this CLI, even if its account has no known default
   deleted?: boolean; // anything the old CLI still reports is dropped
   // Deleted by Mike or an agent (delete()), not let go to another runner
   // (letGo sets deleted too): only then is a worktree still being set up
@@ -1112,7 +1113,7 @@ export class Runner {
     for (const st of this.threads.values()) {
       try {
         // Coordinators start their queues when the runner is listening.
-        if (!this.coordinators?.forThread(st.rec.id) && st.rec.queue.some(q => q.reviewId) && this.bucket(st.rec) === 'inbox') this.kickQueue(st);
+        if (!this.coordinators?.forThread(st.rec.id) && st.rec.queue.some(q => q.reviewId || q.waitForRoom) && this.bucket(st.rec) === 'inbox') this.kickQueue(st);
       } catch (e) {
         this.recoveryFailed(st, e);
       }
@@ -1204,6 +1205,9 @@ export class Runner {
       if (!(e instanceof ModelListsPending)) throw e;
       const pending = new Set(e.accountIds);
       await this.probeModels((a) => pending.has(a.id) && a.models === undefined);
+      if (params.origin === 'schedule' && params.scheduleId && this.wasScheduleDeleted(params.scheduleId)) {
+        throw new RpcError(ErrorCode.other, 'The schedule was deleted before its thread could start.');
+      }
       return this.create(params);
     }
   }
@@ -1591,10 +1595,11 @@ export class Runner {
     }
     const coordinator = this.coordinators?.forThread(rec.id);
     const coordinatorInput = (q: QueuedSend) => Boolean(coordinator && (q.origin === 'runner' || fromMike(q.text, q)));
-    const keptQueue = rec.queue.filter(q => q.reviewId || (coordinatorInput(q) && !this.scheduledDelivery(st, q.turnId, 0, q.origin ?? null)?.started));
+    const keptQueue = rec.queue.filter(q => q.reviewId || ((q.waitForRoom || coordinatorInput(q)) && !this.scheduledDelivery(st, q.turnId, 0, q.origin ?? null)?.started));
+    if (rec.waitingForRoom && rec.queue.some(q => q.waitForRoom) && !keptQueue.some(q => q.waitForRoom)) delete rec.waitingForRoom;
     // A stale thread.json may still hold an input whose receipt is already
     // in the log. It was delivered; neither replay it nor call it unsent.
-    rec.queue = rec.queue.filter(q => !q.reviewId && !coordinatorInput(q));
+    rec.queue = rec.queue.filter(q => !q.reviewId && !q.waitForRoom && !coordinatorInput(q));
     if (rec.queue.length) {
       const texts = rec.queue.map((q) => q.text).filter(Boolean);
       this.emit(st, {
@@ -2537,6 +2542,7 @@ export class Runner {
       // One of Mike's held back only by a cold compaction goes into the turn
       // once it has compacted (runner/cold-compact.ts).
       if (rt.turn?.precompact && !opts.queue) this.noteQueuedMeanwhile(st, msg);
+      if (rec.queue[0]?.waitForRoom === 'message' && fromMike(text, opts)) rec.queue[0].waitForRoom = 'reset';
       rec.queue.push(msg);
       this.markDirty(st);
       if (!this.kickQueue(st) && this.queueHeld(st)) this.scheduleIdle(st);
@@ -2749,6 +2755,16 @@ export class Runner {
   // `live`: kickQueue's look at the folder for a turn on the live CLI.
   startTurn(st: ThreadState, msg: QueuedSend, live?: LiveLook): void {
     const { rec, rt } = st;
+    const scheduledStart = rec.modelFallback && rec.carryOnAtReset !== false && msg.waitForRoom !== 'message'
+      && (msg.waitForRoom === 'reset' || (!rec.sessionUsed && msg.origin === 'schedule'));
+    if (scheduledStart) {
+      const wait = this.beforeTurn(st);
+      if (wait) {
+        rec.queue.unshift({ ...msg, waitForRoom: 'reset', scheduledSince: msg.scheduledSince ?? 0 });
+        this.startWait(st, wait, 'The schedule is waiting for a login with room.');
+        return;
+      }
+    }
     // Only the thread's own pictures go to the agent: everything queued was
     // copied into its media folder when it was sent (sendTo, a review's
     // answer), so anything else came from a record another runner wrote (a
@@ -2800,7 +2816,7 @@ export class Runner {
     // that isn't the runner's carry-on ends that outage's count.
     delete rec.waitingForNetwork;
     if (rec.netCarryOn && rec.netCarryOn.turnId !== msg.turnId) delete rec.netCarryOn;
-    this.beforeTurn(st);
+    if (!scheduledStart) this.beforeTurn(st);
     // A subagent's card can still be open (docs/protocol/needs-you.md, "A subagent's card").
     rec.status = runningSession(rt) ? (rt.approvals.size ? 'waiting' : 'running') : 'starting';
     this.markDirty(st);
@@ -3168,6 +3184,7 @@ export class Runner {
     rt.cliVersion = undefined;
     rt.sessionProvider = rec.provider;
     rt.sessionAccountId = account.id;
+    rt.sessionModel = undefined;
     rt.startVersion = this.cliList()?.find((c) => c.provider === rec.provider)?.installedVersion;
     const { opts, claude, claudeSkipped, heldGrants } = this.sessionOptions(st, account, looks, resume);
     rt.claudeSkipped = claudeSkipped;
@@ -3331,6 +3348,7 @@ export class Runner {
         this.cli(st, { kind: 'init', gen });
         if (rec.status === 'starting') rec.status = rt.approvals.size ? 'waiting' : 'running';
         if (o.model) {
+          rt.sessionModel = o.model;
           rec.modelInUse = o.model;
           // A thread with no model of its own shows what the account's
           // default really is, which the settings alone can only guess.
@@ -4322,7 +4340,7 @@ export class Runner {
   // under the minimum room) or isn't in its pool any more, it moves first
   // (docs/protocol/settings.md, "Pools"). With nowhere better, the turn starts
   // where it is. A pinned thread (no poolId) never moves.
-  beforeTurn(st: ThreadState): void {
+  beforeTurn(st: ThreadState): { waitUntil: string; accountId?: string } | undefined {
     const { rec } = st;
     const pool = this.poolById(rec.poolId);
     if (!pool) return;
@@ -4331,16 +4349,22 @@ export class Runner {
     const current = accounts.find((a) => a.id === rec.accountId);
     const inPool = pool.accountIds.includes(rec.accountId);
     if (current && eligible.includes(current) && inPool && loginOk(current)) {
-      if (this.needsScheduledFallback(rec, current)) this.moveLogin(st, current, `${rec.model} is unavailable on ${current.title}`);
+      if (this.needsScheduledFallback(rec, current)) this.moveLogin(st, current, `${rec.model ?? current.defaultModel ?? 'The default model'} is unavailable on ${current.title}`);
       return;
     }
     const now = this.clock.now();
     const next = nextLogin(pool, eligible, rec, now);
-    if ('waitUntil' in next) return;
+    if ('waitUntil' in next) {
+      if (rec.modelFallback && accounts.some((a) => pool.accountIds.includes(a.id) && !a.signedOut && !a.planEnded)) {
+        return this.poolRoomWait(rec, pool, accounts, now);
+      }
+      return;
+    }
     const why = !current ? `${rec.accountId} isn't on this Mac` : !inPool ? `${current.title} isn't in ${pool.title}`
       : !eligible.includes(current) ? `${current.title} no longer lists the selected model`
         : current.planEnded ? `${current.title}'s plan has ended` : current.signedOut ? `${current.title} is signed out` : `${current.title} ${limitWhy(current, now)}`;
     this.moveLogin(st, accounts.find((a) => a.id === next.accountId)!, why);
+    return undefined;
   }
 
   // ------------------------------------------------- the network dropping
@@ -4660,6 +4684,7 @@ export class Runner {
     // Pinned (an account named, or poolId null), or into a pool.
     if (params.accountId !== undefined || params.poolId === null) {
       delete rec.poolId;
+      delete rec.modelFallback;
       delete rec.waitingForRoom;
     } else if (pool) rec.poolId = pool.id;
     const cwdChanged = newCwd !== undefined && newCwd !== rec.cwd;
@@ -4904,6 +4929,13 @@ export class Runner {
       // as if the new model were already doing the work.
       this.emit(st, { type: 'system.note', text: `${this.modelLabel(rec)} takes over from your next message, which stops this turn.` }, rt.turn.turnId);
     }
+    const deferredSchedule = rec.queue[0]?.waitForRoom ? rec.queue[0] : undefined;
+    if (deferredSchedule && (params.accountId !== undefined || params.poolId !== undefined || params.model !== undefined)) {
+      const leavingPoolOnSameLogin = params.poolId === null || (params.accountId !== undefined && !accountChanged);
+      if (params.byAgent || leavingPoolOnSameLogin) deferredSchedule.waitForRoom = 'message';
+      delete rec.waitingForRoom;
+      this.armRoomTimer();
+    }
     if (!stop && this.bucket(rec) === 'inbox') this.kickQueue(st);
     if (stop) {
       // Snoozing or archiving stops the CLI: end any turn, then release.
@@ -4932,7 +4964,7 @@ export class Runner {
     // A wait for room was for the old login: moved anywhere else without
     // carrying on now, it ends, so its timer can't carry on later what an
     // agent's move (or "Carry on by itself: No") said waits for Mike.
-    if (accountChanged && !carriesOn && rec.waitingForRoom) {
+    if (accountChanged && !carriesOn && !deferredSchedule && rec.waitingForRoom) {
       delete rec.waitingForRoom;
       this.armRoomTimer();
     }
@@ -5292,7 +5324,11 @@ export class Runner {
     const st = this.threads.get(threadId);
     const i = st?.rec.queue.findIndex((q) => q.turnId === turnId) ?? -1;
     if (!st || i < 0) return false;
-    st.rec.queue.splice(i, 1);
+    const [removed] = st.rec.queue.splice(i, 1);
+    if (removed.waitForRoom && st.rec.waitingForRoom) {
+      delete st.rec.waitingForRoom;
+      this.armRoomTimer();
+    }
     this.markDirty(st);
     return true;
   }
@@ -5325,10 +5361,26 @@ export class Runner {
     } finally {
       if (receipted.size) {
         st.rec.queue = st.rec.queue.filter((q) => !receipted.has(q));
+        if ([...receipted].some(q => q.waitForRoom) && st.rec.waitingForRoom) {
+          delete st.rec.waitingForRoom;
+          this.armRoomTimer();
+        }
         this.markDirty(st);
       }
     }
     return receipted.size;
+  }
+
+  dropDeferredSchedule(scheduleId: string): void {
+    this.droppedSchedules.add(scheduleId);
+    for (const { rec } of this.threads.values()) {
+      if (!rec.queue.some(q => q.waitForRoom && q.scheduleId === scheduleId)) continue;
+      try {
+        this.dropScheduled(rec.id, scheduleId);
+      } catch (e) {
+        this.log.warn("could not drop a deleted schedule's queued messages", { scheduleId, threadId: rec.id, error: String(e) });
+      }
+    }
   }
 
   // A saved user message must be answered before automatic redelivery.
@@ -5367,6 +5419,8 @@ export class Runner {
       this.settleHelperPending(st);
       return false;
     }
+    const deferred = st.rec.queue[0].waitForRoom;
+    if (deferred === 'message' || (deferred && st.rec.waitingForRoom)) return false;
     // A draining runner hands a thread over with its queue rather than
     // start another turn on the old release; the primary starts it. Not if
     // background work is holding the thread here: that can be half an hour
@@ -5472,12 +5526,18 @@ export class Runner {
         this.emit(st, { type: 'system.note', text: DELETED_REMINDER, supersededReminder: q.turnId }, st.rt.turn?.turnId);
       }
     }
+    const scheduled = queue.filter(q => isAutomaticInput(q) && !superseded.has(q) && !receipted.has(q) && !deleted.has(q));
     const ordered = [
+      ...scheduled.filter(q => q.waitForRoom),
       ...queue.filter(q => !isAutomaticInput(q)),
-      ...queue.filter(q => isAutomaticInput(q) && !superseded.has(q) && !receipted.has(q) && !deleted.has(q)),
+      ...scheduled.filter(q => !q.waitForRoom),
     ];
     if (ordered.length === queue.length && ordered.every((q, i) => q === queue[i])) return;
     st.rec.queue = ordered;
+    if (st.rec.waitingForRoom && queue.some(q => q.waitForRoom) && !ordered.some(q => q.waitForRoom)) {
+      delete st.rec.waitingForRoom;
+      this.armRoomTimer();
+    }
     this.markDirty(st);
   }
 

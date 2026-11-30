@@ -236,28 +236,33 @@ export const poolsPart = {
   },
 
   // Undefined leaves the model to the CLI. Null means its known models
-  // and default have no room, so use another login if possible.
+  // and default have no room.
   scheduleFallbackModel(this: Runner, account: Account, now: number): string | undefined | null {
     const configured = this.defaultModelFor(account.provider);
-    const configuredFits = configured && this.modelFits(account, configured);
-    const cliDefault = configuredFits ? configured : account.defaultModel;
-    if (cliDefault && !exhaustedModelWindow(account, cliDefault, now)) return configuredFits ? configured : undefined;
-    const hasModelLimits = account.usage?.windows.some((w) => isExhaustedModelWindow(w, now));
-    if (account.provider !== 'claude' || (!cliDefault && !hasModelLimits)) return configuredFits ? configured : undefined;
     const canRun = (model: string) => !exhaustedModelWindow(account, model, now);
+    if (configured && this.modelFits(account, configured) && canRun(configured)) return configured;
+    if (account.defaultModel && canRun(account.defaultModel)) return undefined;
+    const hasModelLimits = account.usage?.windows.some((w) => isExhaustedModelWindow(w, now));
+    if (account.provider !== 'claude' || !hasModelLimits) return undefined;
     if (this.modelFits(account, 'opus') && canRun('opus')) return 'opus';
     return account.models?.find((m) => canRun(m.id))?.id ?? null;
   },
 
   needsScheduledFallback(this: Runner, rec: ThreadRecord, account: Account): boolean {
-    return !!(rec.modelFallback && rec.model && (!this.modelFits(account, rec.model) || exhaustedModelWindow(account, rec.model, this.clock.now())));
+    if (!rec.modelFallback) return false;
+    const model = rec.model ?? account.defaultModel;
+    const now = this.clock.now();
+    if (!model) return typeof this.scheduleFallbackModel(account, now) === 'string';
+    return Boolean((rec.model && !this.modelFits(account, model)) || exhaustedModelWindow(account, model, now));
   },
 
-  // The same list drives retries, waits and moves. The current login can
+  // This list drives retries and moves. The current login can
   // resume while its list loads again after a runner restart.
   poolTurnAccounts(this: Runner, rec: ThreadRecord, pool: Pool, accounts: Account[] = this.usableAccounts()): Account[] {
     const { model, explicitModel } = rec;
-    if (!model || !explicitModel) return accounts;
+    const now = this.clock.now();
+    const fallback = () => accounts.filter((a) => this.scheduleFallbackModel(a, now) !== null);
+    if (!model || !explicitModel) return rec.modelFallback ? fallback() : accounts;
     const peers = poolAccounts(pool, accounts).filter((a) => a.provider === rec.provider);
     const current = peers.find((a) => a.id === rec.accountId && a.models === undefined);
     const matches = explicitModel === 'unresolved'
@@ -265,11 +270,39 @@ export const poolsPart = {
       : peers.filter((a) => explicitModel === 'pickerId' ? pickerModelRow(a, model) !== undefined : modelRow(a, model)?.model === model);
     if (current) matches.push(current);
     if (rec.modelFallback) {
-      const now = this.clock.now();
       const preferred = matches.filter((a) => !exhaustedModelWindow(a, model, now));
-      return preferred.some(loginOk) ? preferred : accounts.filter((a) => this.scheduleFallbackModel(a, now) !== null);
+      return preferred.some(loginOk) ? preferred : fallback();
     }
     return matches;
+  },
+
+  // A scheduled run can wait for a model reset even when the login still
+  // has general room. Both quotas have to be ready on the same login.
+  poolRoomWait(this: Runner, rec: ThreadRecord, pool: Pool, accounts: Account[] = this.usableAccounts(), now: number = this.clock.now()): ReturnType<typeof roomWait> {
+    if (!rec.modelFallback) return roomWait(pool, this.poolTurnAccounts(rec, pool, accounts), now);
+    let first = Infinity;
+    let accountId: string | undefined;
+    for (const account of poolAccounts(pool, accounts)) {
+      if (account.signedOut || account.planEnded) continue;
+      const generalReset = loginOk(account) ? now : backAt(account, now);
+      if (generalReset === undefined) continue;
+      let reset = generalReset;
+      if (this.scheduleFallbackModel(account, reset) === null) {
+        const resets = (account.usage?.windows ?? [])
+          .filter((w) => isExhaustedModelWindow(w, reset))
+          .map((w) => Date.parse(w.resetsAt ?? ''))
+          .filter(Number.isFinite)
+          .sort((a, b) => a - b);
+        reset = resets.find((at) => this.scheduleFallbackModel(account, at) !== null) ?? Infinity;
+      }
+      if (reset > now && reset < first) {
+        first = reset;
+        accountId = account.id;
+      }
+    }
+    return accountId
+      ? { waitUntil: new Date(first + WAIT_SLACK_MS).toISOString(), accountId }
+      : { waitUntil: new Date(now + UNKNOWN_WAIT_MS).toISOString() };
   },
 
   // A turn ended failed with errorKind usageLimit. A pool thread marks the
@@ -299,7 +332,8 @@ export const poolsPart = {
     }
     const now = this.clock.now();
     const was = this.usableAccounts().find((a) => a.id === rec.accountId);
-    const modelLimit = rec.modelFallback && rec.model && was && loginOk(was) ? exhaustedModelWindow(was, rec.model, now) : undefined;
+    const model = rec.model ?? st.rt.sessionModel ?? was?.defaultModel;
+    const modelLimit = rec.modelFallback && model && was && loginOk(was) ? exhaustedModelWindow(was, model, now) : undefined;
     if (was && !modelLimit) this.markRanDry(was);
     if (this.bucket(rec) !== 'inbox') return;
     // A message sent meanwhile goes next; the before-a-turn check moves it.
@@ -316,7 +350,7 @@ export const poolsPart = {
         const lead = rec.explicitModel && rec.model && !rec.modelFallback
           ? `No login in ${pool.title} has room for ${was ? modelTitle(was, rec.model) : rec.model}.`
           : `Every login in ${pool.title} is out of room.`;
-        this.startWait(st, next, lead);
+        this.startWait(st, rec.modelFallback ? this.poolRoomWait(rec, pool) : next, lead);
       }
       return;
     }
@@ -342,11 +376,12 @@ export const poolsPart = {
     if (was?.provider !== 'claude') return;
     // The refusal may not have reached the list (no SignInState: tests, or
     // a fork's): never move back onto it.
-    const eligible = this.poolTurnAccounts(rec, pool, accounts.map((a) => (a.id === rec.accountId ? { ...a, signedOut: true } : a)));
+    const signedIn = accounts.map((a) => (a.id === rec.accountId ? { ...a, signedOut: true } : a));
+    const eligible = this.poolTurnAccounts(rec, pool, signedIn);
     const next = nextLogin(pool, eligible, rec, this.clock.now());
     if ('waitUntil' in next) {
-      if (rec.modelFallback && rec.carryOnAtReset !== false && poolAccounts(pool, eligible).some((a) => !a.signedOut && !a.planEnded)) {
-        this.startWait(st, next, `${was.title} is signed out and the pool's other available logins are out of room.`);
+      if (rec.modelFallback && rec.carryOnAtReset !== false && poolAccounts(pool, signedIn).some((a) => !a.signedOut && !a.planEnded)) {
+        this.startWait(st, this.poolRoomWait(rec, pool, signedIn), `${was.title} is signed out and the pool's other available logins are out of room.`);
       }
       return;
     }
@@ -406,10 +441,7 @@ export const poolsPart = {
     }
     if (providerChanged || this.needsScheduledFallback(rec, to)) {
       const model = rec.modelFallback ? this.scheduleFallbackModel(to, this.clock.now()) ?? undefined : this.defaultModelFor(to.provider);
-      if (rec.modelFallback) {
-        delete rec.explicitModel;
-        delete rec.modelFallback;
-      }
+      if (rec.modelFallback) delete rec.explicitModel;
       const checked = this.checkSettings(to, model, this.defaultEffortFor(to.provider));
       if (checked.model) rec.model = checked.model;
       else delete rec.model;
@@ -454,6 +486,7 @@ export const poolsPart = {
     if (!on) {
       if (rec.carryOnAtReset === false) return;
       rec.carryOnAtReset = false;
+      if (rec.queue[0]?.waitForRoom === 'reset') rec.queue[0].waitForRoom = 'message';
       if (rec.waitingForRoom) {
         delete rec.waitingForRoom;
         // Stays on show in the app by its first words, under the wait
@@ -466,11 +499,12 @@ export const poolsPart = {
     }
     if (rec.carryOnAtReset !== false) return;
     delete rec.carryOnAtReset;
+    if (rec.queue[0]?.waitForRoom === 'message') rec.queue[0].waitForRoom = 'reset';
     this.markDirty(st);
     const stuck = rec.status === 'error' && rec.limitHitTurn !== undefined;
     if (!stuck || rec.waitingForRoom || rt.turn || rec.queue.length || this.bucket(rec) !== 'inbox') return;
     const pool = this.poolById(rec.poolId);
-    if (pool) this.startWait(st, roomWait(pool, this.poolTurnAccounts(rec, pool), this.clock.now()), 'Carrying on by itself once there is room.');
+    if (pool) this.startWait(st, this.poolRoomWait(rec, pool), 'Carrying on by itself once there is room.');
     else this.waitForOwnLogin(st, 'is at its limit.');
   },
 
@@ -496,9 +530,10 @@ export const poolsPart = {
   // ran dry on, whose reading may say it has room when it hasn't.
   endWait(this: Runner, st: ThreadState, early?: string): void {
     const { rec, rt } = st;
+    const deferredSchedule = rec.queue[0]?.waitForRoom;
     delete rec.waitingForRoom;
     this.markDirty(st);
-    if (rt.deleted || rt.turn || rec.queue.length || this.bucket(rec) !== 'inbox' || rec.carryOnAtReset === false) return;
+    if (rt.deleted || rt.turn || (rec.queue.length && !deferredSchedule) || this.bucket(rec) !== 'inbox' || rec.carryOnAtReset === false) return;
     const pool = this.poolById(rec.poolId);
     const now = this.clock.now();
     const accounts = this.usableAccounts();
@@ -509,7 +544,8 @@ export const poolsPart = {
         this.waitForOwnLogin(st, 'is still at its limit.');
         return;
       }
-      this.carryOn(st, CARRY_ON_BACK);
+      if (deferredSchedule) this.kickQueue(st);
+      else this.carryOn(st, CARRY_ON_BACK);
       return;
     }
     let moved = false;
@@ -521,14 +557,15 @@ export const poolsPart = {
     } else if (!current || !eligible.includes(current) || !pool.accountIds.includes(current.id) || !loginOk(current)) {
       const next = nextLogin(pool, eligible, rec, now);
       if ('waitUntil' in next) {
-        this.startWait(st, next, `Still no room in ${pool.title}.`);
+        this.startWait(st, rec.modelFallback ? this.poolRoomWait(rec, pool, accounts, now) : next, `Still no room in ${pool.title}.`);
         return;
       }
       const why = current ? `${current.title} ${pool.accountIds.includes(current.id) ? limitWhy(current, now) : `isn't in ${pool.title}`}` : `${rec.accountId} isn't on this Mac`;
       this.moveLogin(st, accounts.find((a) => a.id === next.accountId)!, why);
       moved = true;
     }
-    this.carryOn(st, moved ? CARRY_ON_MOVED : CARRY_ON_BACK);
+    if (deferredSchedule) this.kickQueue(st);
+    else this.carryOn(st, moved ? CARRY_ON_MOVED : CARRY_ON_BACK);
   },
 
   // The runner's own message after a move or a wait. While
@@ -562,7 +599,7 @@ export const poolsPart = {
     const w = rec.waitingForRoom;
     // A snoozed or busy thread keeps its wait for the timer, which a wake
     // doesn't otherwise bring back.
-    if (!w || rt.deleted || rt.turn || rec.queue.length || this.bucket(rec) !== 'inbox' || rec.carryOnAtReset === false) return undefined;
+    if (!w || rt.deleted || rt.turn || (rec.queue.length && !rec.queue[0]?.waitForRoom) || this.bucket(rec) !== 'inbox' || rec.carryOnAtReset === false) return undefined;
     const pool = this.poolById(rec.poolId);
     if (!pool) return undefined;
     const now = this.clock.now();
@@ -584,7 +621,7 @@ export const poolsPart = {
   ownLoginBack(this: Runner, st: ThreadState): boolean {
     const { rec, rt } = st;
     const w = rec.waitingForRoom;
-    if (!w || rt.deleted || rt.turn || rec.queue.length || this.bucket(rec) !== 'inbox' || rec.carryOnAtReset === false) return false;
+    if (!w || rt.deleted || rt.turn || (rec.queue.length && !rec.queue[0]?.waitForRoom) || this.bucket(rec) !== 'inbox' || rec.carryOnAtReset === false) return false;
     const pool = this.poolById(rec.poolId);
     if (!pool?.accountIds.includes(rec.accountId) || !this.readBack.has(rec.accountId)) return false;
     const current = this.poolTurnAccounts(rec, pool).find((a) => a.id === rec.accountId);

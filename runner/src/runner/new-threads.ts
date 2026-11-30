@@ -295,7 +295,8 @@ export const newThreadsPart = {
     accountId ??= this.defaultAccountId();
     const account = this.accounts.get(accountId);
     if (!account) throw new RpcError(ErrorCode.accountNotFound, `No account called ${accountId}`);
-    if (usesFallback) model = this.scheduleFallbackModel(account, this.clock.now()) ?? undefined;
+    const fallbackModel = usesFallback ? this.scheduleFallbackModel(account, this.clock.now()) : undefined;
+    if (usesFallback) model = fallbackModel ?? undefined;
     this.checkProvider(account);
     if (model && account.models === undefined && account.provider !== 'claude' && account.provider !== 'codex') throw new ModelListsPending([account]);
     if (!isDirectory(cwd)) throw new RpcError(ErrorCode.badParams, `Folder not found: ${cwd}`);
@@ -311,6 +312,7 @@ export const newThreadsPart = {
       cwd,
       accountId,
       ...(poolId ? { poolId } : {}),
+      ...(poolId && modelFallback ? { modelFallback: true as const } : {}),
       provider: account.provider,
       // None named: runner.json's default (a new install's is auto), else full.
       permissionMode: params.permissionMode ?? this.cfg.defaults.permissionMode ?? 'full',
@@ -330,7 +332,7 @@ export const newThreadsPart = {
     };
     const selectedModel = usesFallback ? model : model || this.defaultModelFor(account.provider);
     const checked = this.checkSettings(account, selectedModel, params.effort ?? this.defaultEffortFor(account.provider));
-    if (usesFallback) {
+    if (usesFallback && fallbackModel !== null) {
       const uses = checked.model ?? account.defaultModel;
       checked.notes.unshift(`${params.model} is unavailable in the schedule's pool, so this run uses ${uses ? modelTitle(account, uses) : "the account's default model"}.`);
     }
@@ -338,7 +340,6 @@ export const newThreadsPart = {
       rec.model = checked.model;
       if (!usesFallback && model === checked.model) {
         rec.explicitModel = explicitModelKind(account, checked.model);
-        if (modelFallback) rec.modelFallback = true;
       }
     }
     if (checked.effort) rec.effort = checked.effort;
