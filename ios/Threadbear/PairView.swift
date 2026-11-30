@@ -141,7 +141,6 @@ struct SettingsView: View {
                 }
             }
             DictationSettingsSection()
-            QuickAskSettingsSection()
             if model.isFake {
                 Section {
                     Button("Leave the demo") { model.leaveDemo() }

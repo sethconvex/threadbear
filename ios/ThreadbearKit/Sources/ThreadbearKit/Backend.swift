@@ -143,10 +143,6 @@ public protocol Backend: Sendable {
     func create(text: String, runnerId: String?, cwd: String?, images: [String], videos: [PhoneVideoUpload], settings: NewThreadSettings) async throws -> String
     /// Every runner's logins with the models they offer (backend API 20), for the new thread pickers.
     func accounts() -> AsyncThrowingStream<[PhoneAccount], Error>
-    /// A quick ask that's been answered (backend API 10): the runner makes it a thread with the
-    /// question and its answer in, without running a turn, so a follow-up is an ordinary reply.
-    /// The command's threadId is that thread.
-    func quickAsk(_ ask: QuickAskRecord) async throws -> String
     /// The newest `limit` messages of a thread, tool lines included, live
     /// (backend API 2). Reads Convex alone, so it works while the Mac sleeps;
     /// more history is a bigger limit. `notes` asks for the login notes
@@ -162,9 +158,6 @@ public protocol Backend: Sendable {
     /// For a backend before API 2: asks the runner for up to 50 text messages older than `beforeSeq`;
     /// they turn up in `thread(_:)` once it has written them.
     func loadEarlier(threadId: String, beforeSeq: Int) async throws -> String
-    /// The Pocket's cards (backend API 19), live.
-    func pocket() -> AsyncThrowingStream<[PocketCard], Error>
-    func removePocketCard(id: String) async throws
     /// pushKey (backend API 4): base64 of this phone's relay key (PushKeyStore).
     func registerDevice(apnsToken: String, environment: String, pushKey: String?) async throws
     /// Backend API 3: when this phone (by its APNs token) is notified.
@@ -434,14 +427,6 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
         return try Self.decode([PhoneThread].self, try await transport.query("phone:search", args(fields)))
     }
 
-    public func pocket() -> AsyncThrowingStream<[PocketCard], Error> {
-        live("phone:pocket", [:], as: [PocketCard].self)
-    }
-
-    public func removePocketCard(id: String) async throws {
-        _ = try await transport.mutation("phone:removePocketCard", args(["id": .string(id)]))
-    }
-
     public func schedules() -> AsyncThrowingStream<[PhoneSchedule], Error> {
         live("phone:schedules", [:], as: [PhoneSchedule].self)
     }
@@ -615,17 +600,6 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
         return try await command("phone:create", extra)
     }
 
-    public func quickAsk(_ ask: QuickAskRecord) async throws -> String {
-        var extra: [String: JSONValue] = [
-            "question": .string(ask.question), "answer": .string(ask.answer),
-            "askedAt": .number(ask.askedAt.timeIntervalSince1970 * 1000),
-        ]
-        if !ask.sources.isEmpty {
-            extra["sources"] = .array(ask.sources.map { .object(["title": .string($0.title), "url": .string($0.url)]) })
-        }
-        return try await command("phone:quickAsk", extra)
-    }
-
     public func loadEarlier(threadId: String, beforeSeq: Int) async throws -> String {
         try await command("phone:loadEarlier", ["threadId": .string(threadId), "beforeSeq": .number(Double(beforeSeq))])
     }
@@ -673,31 +647,6 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
         let data = try await transport.mutation("phone:setUserPrefs", args(extra))
         return try Self.decode(UserPrefsSnapshot.self, data)
     }
-}
-
-/// A spoken question and the answer the archive server gave, for `Backend.quickAsk`. Clipped to
-/// what phone:quickAsk takes.
-public struct QuickAskRecord: Sendable, Equatable {
-    public struct Source: Sendable, Equatable {
-        public var title: String
-        public var url: String
-        public init(title: String, url: String) { self.title = title; self.url = url }
-    }
-
-    public var question: String
-    public var answer: String
-    public var sources: [Source]
-    public var askedAt: Date
-
-    public init(question: String, answer: String, sources: [Source], askedAt: Date) {
-        self.question = String(question.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000))
-        self.answer = String(answer.trimmingCharacters(in: .whitespacesAndNewlines).prefix(20000))
-        self.sources = Array(sources.filter { !$0.url.isEmpty }.prefix(10))
-        self.askedAt = askedAt
-    }
-
-    /// Worth keeping: there's a question and some answer.
-    public var isWorthKeeping: Bool { !question.isEmpty && !answer.isEmpty }
 }
 
 /// The answers map for a question card, as the Mac app builds it

@@ -633,7 +633,7 @@ describe('load-end-turn', () => {
   test('the server the runner builds lists end_turn with it, for Claude Code to read', () => {
     const h = makeHarness();
     const { thread } = h.runner.create({ text: 'hi', accountId: 'claude-3' });
-    const server = threadbearMcpServer(h.runner, thread.id, undefined, undefined, undefined, () => true, undefined, () => true);
+    const server = threadbearMcpServer(h.runner, thread.id, undefined, undefined, undefined, () => true, () => true);
     const registered = (server.instance as unknown as { _registeredTools: Record<string, { _meta?: Record<string, unknown> }> })._registeredTools.end_turn?._meta?.['anthropic/alwaysLoad'];
     assert.equal(registered, true);
   });

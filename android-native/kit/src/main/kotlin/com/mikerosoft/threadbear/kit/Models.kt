@@ -582,8 +582,6 @@ object BackendApi {
     const val NOTIFICATION_SETTING = 3
     /** From 16 phone:search looks through archived threads past the newest 100. */
     const val SEARCH = 16
-    /** From 19 agents file cards in the Pocket (phone:pocket). */
-    const val POCKET = 19
     /** From 56 runners have an order (phone:setRunnerOrder). */
     const val RUNNER_ORDER = 56
     /** A message or new thread can carry photos (phone:imageUploadUrl). */

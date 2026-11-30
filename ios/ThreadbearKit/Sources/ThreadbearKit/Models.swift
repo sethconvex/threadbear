@@ -1054,8 +1054,6 @@ public enum BackendCompatibility {
     /// From 5 phone:projects rows carry each project's icon (a symbol, and
     /// a picture as a URL). Older backends answer the same query without it.
     public static let projectIconsAPIVersion = 5
-    /// From 10 phone:quickAsk records a quick ask as a thread.
-    public static let quickAskAPIVersion = 10
     /// From 14 thread rows carry the open card of asks and the done card's
     /// next steps, and phone:send takes answers. Older backends leave them
     /// out, and the phone shows neither card.
@@ -1081,9 +1079,6 @@ public enum BackendCompatibility {
     /// From 114 a message can carry compressed or chunked videos (`videos` on
     /// phone:send and phone:create). Older backends refuse the field.
     public static let videosAPIVersion = 114
-    /// From 19 the Pocket (phone:pocket). Cards already saved on the phone
-    /// still show on anything older, or with no signal.
-    public static let pocketAPIVersion = 19
     /// From 20 accounts carry their models and phone:create takes an effort,
     /// for the new thread pickers. Older backends get neither picker.
     public static let modelsAPIVersion = 20

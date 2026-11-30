@@ -12,7 +12,6 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     private var messagesById: [String: [PhoneMessage]]
     private var runnerList: [PhoneRunner]
     private var scheduleList: [PhoneSchedule]
-    private var pocketCards = FakeBackend.samplePocket
     private var starredModelsSnapshot: StarredModelsSnapshot? = StarredModelsSnapshot(models: [], rev: 1)
     private var userPrefsSnapshot: UserPrefsSnapshot? = UserPrefsSnapshot(revs: [:])
     private var commands: [String: CommandStatus] = [:]
@@ -550,10 +549,6 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         lock.withLock { runnerList }
     }
 
-    public func pocket() -> AsyncThrowingStream<[PocketCard], Error> {
-        watch { [unowned self] in lock.withLock { pocketCards } }
-    }
-
     public func starredModels() -> AsyncThrowingStream<StarredModelsSnapshot?, Error> {
         watch { [unowned self] in lock.withLock { starredModelsSnapshot } }
     }
@@ -620,10 +615,6 @@ public final class FakeBackend: Backend, @unchecked Sendable {
             result = cur
         }
         return result
-    }
-
-    public func removePocketCard(id: String) async throws {
-        mutate { s in s.pocketCards.removeAll { $0.id == id } }
     }
 
     public func projects() -> AsyncThrowingStream<[PhoneProject], Error> {
@@ -1237,17 +1228,6 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         return String(commandId)
     }
 
-    public func quickAsk(_ ask: QuickAskRecord) async throws -> String {
-        let id = UUID().uuidString.lowercased()
-        mutate { s in
-            s.threadsById[id] = PhoneThread(threadId: id, title: String(ask.question.prefix(48)), cwd: "~/code/misc", status: .idle,
-                                            lastActivityAt: .now)
-            s.append(id, role: .user, text: ask.question, origin: "phone")
-            s.append(id, role: .assistant, text: ask.answer)
-        }
-        return newCommand(threadId: id)
-    }
-
     public func setNotifications(apnsToken: String, notify: NotifyMode) async throws {}
     public func setViewing(apnsToken: String, threadId: String, open: Bool) async throws {}
 
@@ -1287,12 +1267,6 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     /// FakeBackendTests checks for the names that used to be here.
     /// The projects the sample threads are in, with symbols for icons (a
     /// picture would need a URL to fetch; the demo has no backend).
-    public static let samplePocket = [
-        PocketCard(id: "seeds to pick up", title: "Seeds to pick up", text: "Sweet peas\nRunner beans\nThe small terracotta pots", place: "garden centre", icon: "shopping", source: "Garden planner", updatedAt: "2026-10-20T09:00:00Z"),
-        PocketCard(id: "train home", title: "Train home", text: "Booking ABC123\nCoach C, seat 42", icon: "ticket", source: "Trip", updatedAt: "2026-10-21T09:00:00Z"),
-        PocketCard(id: "post the parcel", title: "Post the parcel", text: "Sam Taylor\n12 Harbour Street\nBristol BS1 4QA\nUK", icon: "parcel", threadId: "demo_upload", source: "Website", updatedAt: "2026-10-22T09:00:00Z"),
-    ]
-
     public static let sampleProjects = [
         PhoneProject(id: "p_garden", title: "Garden planner", icon: PhoneProjectIcon(symbol: "leaf", by: "librarian")),
         PhoneProject(id: "p_site", title: "Website", icon: PhoneProjectIcon(symbol: "globe", by: "librarian")),

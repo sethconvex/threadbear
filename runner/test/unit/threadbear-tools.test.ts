@@ -1916,7 +1916,7 @@ test("A Codex thread's end_turn is answered in the form the thread was given, wh
 // one (1 Nov 2026, thread 1b770c6a: refused with a bare zod error). These go
 // through the real MCP server, as its own validation is what refused it.
 function mcpClient(h: ReturnType<typeof makeHarness>, selfId: string, oneReply: boolean) {
-  const server = threadbearMcpServer(h.runner, selfId, undefined, undefined, undefined, () => true, undefined, () => oneReply);
+  const server = threadbearMcpServer(h.runner, selfId, undefined, undefined, undefined, () => true, () => oneReply);
   const waiting = new Map<number, (r: { result?: { tools?: { name: string; inputSchema: { properties: Record<string, unknown>; required?: string[] }; description: string }[]; content?: { text: string }[]; isError?: boolean } }) => void>();
   const transport = {
     onmessage: undefined as undefined | ((m: unknown) => void),
@@ -2095,25 +2095,6 @@ test('both instruction texts say when to use show_options and pin', async () => 
     assert.match(text, /show_options/, who);
     assert.match(text, /\bpin\b/, who);
   }
-});
-
-// The Pocket lives in the Convex backend, so with phone sync off the tool
-// isn't offered. Its instruction line was there anyway, telling agents in
-// every such copy (a fork with no Convex yet, say) to use a tool they didn't
-// have (4 Nov 2026).
-test('only a thread that has the pocket tool is told to use it, Claude or Codex', async () => {
-  const { threadbearMcpServer } = await import('../../src/threadbear-mcp.ts');
-  const { toolGuidance } = await import('../../src/adapters/codex/tools.ts');
-  const instructionsOf = (pocket?: () => never) => {
-    const server = threadbearMcpServer({} as never, 'self', undefined, undefined, undefined, () => true, pocket);
-    return (server.instance as unknown as { server: { _instructions?: string } }).server._instructions ?? '';
-  };
-  assert.doesNotMatch(instructionsOf(), /\bpocket\b/);
-  assert.doesNotMatch(instructionsOf(() => undefined as never), /\bpocket\b/);
-  assert.match(instructionsOf(() => ({}) as never), /file it on their phone with pocket/);
-  const def = (name: string) => ({ name, description: '', inputSchema: {} }) as unknown as ToolDefinition;
-  assert.doesNotMatch(toolGuidance([def('pin')]), /\bpocket\b/);
-  assert.match(toolGuidance([def('pin'), def('pocket')]), /file it on their phone with pocket/);
 });
 
 // A new user's first thread asked how the app works, and with nothing to

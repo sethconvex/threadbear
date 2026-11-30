@@ -414,11 +414,10 @@ export const moveChunks = query({
 });
 
 /**
- * The switch: from here the thread is T's. Its row, its Pocket cards and
- * its share link go to T, S's sidebar row for it goes, and its mirrored
- * rows follow in runs of their own (rehomeRows), so its history stays on
- * the phone. Commands for it go to T from now on, and S's writes under
- * the id are refused.
+ * The switch: from here the thread is T's. Its row and its share link go to T,
+ * S's sidebar row for it goes, and its mirrored rows follow in runs of their
+ * own (rehomeRows), so its history stays on the phone. Commands for it go to T
+ * from now on, and S's writes under the id are refused.
  */
 export const moveClaim = mutation({
   args: { key: v.string(), moveId: v.string() },
@@ -434,9 +433,9 @@ export const moveClaim = mutation({
   },
 });
 
-// The switch itself, in the claim's mutation: the thread, its Pocket cards
-// and its share link to T, S's sidebar row for it gone, and its mirrored
-// rows to follow in runs of their own (rehomeRows).
+// The switch itself, in the claim's mutation: the thread and its share link to
+// T, S's sidebar row for it gone, and its mirrored rows to follow in runs of
+// their own (rehomeRows).
 async function switchThread(ctx: MutationCtx, m: Move): Promise<void> {
   const t = (await ctx.db
     .query('threads')
@@ -453,9 +452,6 @@ async function switchThread(ctx: MutationCtx, m: Move): Promise<void> {
   await moveView(ctx, m.from, t.view, undefined);
   await moveView(ctx, m.to, undefined, t.view);
   await buryIndexRows(ctx, m.threadId, m.to);
-  for (const c of await ctx.db.query('pocketCards').withIndex('by_runnerId', (q) => q.eq('runnerId', m.from)).collect()) {
-    if (c.threadId === m.threadId) await ctx.db.patch(c._id, { runnerId: m.to, updatedAt: new Date(now).toISOString() });
-  }
   await ctx.scheduler.runAfter(0, internal.moves.rehomeRows, { moveId: m.moveId, threadId: m.threadId, from: m.from, to: m.to, table: 0, cursor: null });
 }
 

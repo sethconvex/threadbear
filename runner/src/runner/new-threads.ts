@@ -1,4 +1,4 @@
-// Making threads: create, Quick Ask's threads, the tour's sample threads, and checking the settings a new thread asks for.
+// Making threads: create, the tour's sample threads, and checking the settings a new thread asks for.
 // Part of the Runner (runner.ts), split out on 4 Nov 2026 as a plain move so a
 // fork's change to one area doesn't clash with another's. Each method's `this`
 // is the Runner; runner.ts puts them on its prototype.
@@ -12,7 +12,6 @@ import { expandHome, peekRunnerJson } from '../config.ts';
 import { isDirectory } from '../fsutil.ts';
 import { ceilingMode } from '../access.ts';
 import { standInFor } from '../pools.ts';
-import { ASK_CODEX_MODEL, HAIKU } from '../models/index.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -89,56 +88,8 @@ export const newThreadsPart = {
     return { thread: this.summary(st), turnId };
   },
 
-  // A quick ask the phone already answered out loud (docs/protocol/moves.md, Sync,
-  // "quickAsk"), kept as a thread so Mike can carry on in it. It's made as a
-  // create with no folder would be, but no turn runs: the exchange is
-  // written as a finished turn, seen, and the first message sent to it
-  // starts a fresh session with a handoff note saying how it began.
-  quickAsk(this: Runner, params: { question: string; answer: string; sources?: { title: string; url: string }[]; askedAt?: number }): { thread: ThreadSummary } {
-    const question = params.question.trim();
-    const answer = params.answer.trim();
-    if (!question || !answer) throw new RpcError(ErrorCode.badParams, 'question and answer required');
-    // A follow-up is usually spoken and waited on, so it starts on a small
-    // quick model. Mike picked Haiku 5.5 over GPT-6-Luna on 31 Oct as the
-    // smarter of the two, though Luna is quicker on long replies (about 10 s
-    // for 300 words against 21 to 31). Luna is for a runner with no Claude
-    // login. With neither it's the account's default, as naming a model the
-    // login can't run would write a note into the thread.
-    const usable = this.usableAccounts();
-    const speed = usable.some((a) => a.provider === 'claude')
-      ? { model: HAIKU, onlyProvider: 'claude' as const }
-      : usable.some((a) => a.provider === 'codex')
-        ? { model: ASK_CODEX_MODEL, onlyProvider: 'codex' as const, effort: 'low' as const }
-        : {};
-    const { st, notes } = this.makeThread({ text: question, origin: 'phone', worktree: false, ...speed });
-    const { rec } = st;
-    delete rec.explicitModel;
-    const turnId = crypto.randomUUID();
-    const sources = (params.sources ?? []).filter((x) => x?.url).slice(0, 10);
-    const links = sources.map((x) => `- [${(x.title || x.url).replace(/[[\]]/g, '')}](${x.url})`).join('\n');
-    const text = links ? `${answer}\n\n${links}` : answer;
-    // In the order startTurn writes them: a user.message after turn.started
-    // would read as one sent while the turn ran.
-    this.emit(st, userMessage({ turnId, text: question, images: [], origin: 'phone' }), turnId);
-    this.emit(st, { type: 'turn.started', turnId }, turnId);
-    this.emit(st, { type: 'assistant.text', itemId: crypto.randomUUID(), text }, turnId);
-    this.emit(st, { type: 'system.note', text: 'Answered by Ask from Agent Archive' }, turnId);
-    for (const note of notes) this.emit(st, { type: 'system.note', text: note }, turnId);
-    const askedAt = params.askedAt !== undefined && Number.isFinite(params.askedAt) ? params.askedAt : this.clock.now();
-    const done = this.emit(st, { type: 'turn.completed', turnId, outcome: 'completed', durationMs: Math.max(0, this.clock.now() - askedAt), needs: 'nothing' }, turnId);
-    rec.needs = { seq: done.seq, needs: 'nothing' };
-    rec.preview = oneLine(answer, LIMITS.previewChars);
-    rec.lastTurnCompletedSeq = done.seq;
-    rec.lastSeenSeq = done.seq;
-    // The answer came from a fast model, not a session of this thread's.
-    rec.handoff = { fromCwd: rec.cwd, fromAccountId: rec.accountId, quickAsk: true };
-    this.markDirty(st);
-    void this.titleFromModel(st, question, answer);
-    return { thread: this.summary(st) };
-  },
-
   // The tour's sample threads (docs/protocol.md, threads.samples; samples.ts):
-  // made up exchanges written as finished turns, like a quick ask, in the
+  // made up exchanges written as finished turns, in the
   // folder the app gives (~/ThreadbearThreads/Welcome, where its example patch
   // is), so someone new has threads to hibernate, archive and look round.
   // Asking again makes them afresh; remove deletes them all, archived and

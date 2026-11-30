@@ -554,4 +554,7 @@
 //    phone:userPrefs, phone:setUserPrefs, sync:userPrefs, sync:setUserPrefs)
 //    carrying `recentSlash`, `lastPicker`, `accent` and `dictationWords` with
 //    per-field monotonic `revs` and per-field `onlyIfUnset` seeding.
+// Note: Pocket and Quick Ask were removed without bumping API_VERSION;
+// `phone:pocket`, `phone:removePocketCard`, and `phone:quickAsk` remain as
+// legacy stubs for older mobile clients.
 export const API_VERSION = 118;

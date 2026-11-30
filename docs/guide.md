@@ -551,8 +551,8 @@ shown on the composer (the box you type in) and changed by clicking it.
   Deny. Always allow only lasts for that thread. A Codex thread in this mode
   can read files but not change them unless you agree. It also asks before
   it does anything to Threadbear itself: messaging or starting another
-  thread, changing this one, schedules, projects, pins, panels and the
-  Pocket. Reading threads, asking you for a secret and ending its turn
+  thread, changing this one, schedules, projects, pins and panels.
+  Reading threads, asking you for a secret and ending its turn
   never ask. When a Claude agent sends several things that ask at once
   (say four edits), they come on one card, each with a tick and a cross:
   Allow lets through the ticked ones and refuses the rest, and Deny all
@@ -1372,9 +1372,8 @@ The librarian reads your threads as they go and keeps your projects tidy.
 It files each thread in a project, making one when none fits, keeps each
 project's state up to date, adds a repo to a project's folders once its
 threads work there, and renames threads that have wandered off from their
-title (never one you named). It also looks after the Pocket cards threads
-filed. Its picture, and the one on the Scheduled page, say something if you
-poke them.
+title (never one you named). Its picture, and the one on the Scheduled page,
+say something if you poke them.
 
 It looks after a thread's first message and when a turn ends, then catches
 up at most every 20 minutes while the thread keeps going. A catch-up after
@@ -1519,7 +1518,7 @@ fingerprint) and `ssh-copy-id` it if it wants a password. If ssh fails,
 an older setup or an earlier `npx convex login` left a deploy key or Convex
 login behind. Revoke and remove them, then rotate the main key unless that
 Mac has only just joined, never had the main key and has run no threads yet.
-That key only reaches its own Mac's threads, schedules and Pocket cards: it
+That key only reaches its own Mac's threads and schedules: it
 can't pair a phone or put a schedule on another Mac, and that Mac's app
 doesn't list the other Macs' threads. Only the first Mac's key can. A new
 thread from your phone goes to your first Mac, and waits for it while it's
@@ -1529,7 +1528,7 @@ key, `tb runner rotate-owner` on your first Mac changes the main key (it
 won't while another runner it has seen lately is still on the main key:
 it names each one with the `tb runner add` that gives it its own, or
 `--lock-out` cuts it off on purpose), and
-`tb runner audit` lists the phone tokens, schedules, cards and messages the
+`tb runner audit` lists the phone tokens, schedules and messages the
 old one could have made, to take out any you don't recognise.
 An agent on one of those other Macs can still ask for a thread on this
 one (to try something only your Mac can, say): a card in its thread shows
@@ -2328,7 +2327,7 @@ swipe. The search at the top of the inbox finds any thread, hibernating
 and archived ones too, by its title, last reply, project, the librarian's
 search words for it, or a word said anywhere in it. What a thread needs from you shows under its reply with the
 likely answers as buttons (type in the box to say something else; the one you tap spins until the runner has it, and the card comes back if it's refused). To add details to an answer, write them in the card's Add details box under the answers before you tap one: they go after your pick in the same message, as words typed in the Mac's message box do. On the website, pick on the card and write in the message box, and Send takes both.
-A thread that's done offers its suggested next steps and Archive, which takes you back to the inbox as its row slides away. Hibernate from a thread's ... menu does the same, with its row sinking towards the Hibernating heading. Clear the last thread from the inbox and the bear waves at you, the once. Pull the inbox down and let go to reconnect to your Mac's mirror, if the list ever looks stuck. A new thread from the phone or the website starts in your default folder; pick its model and effort under the message, or leave them on Default. With more than one runner it starts on the first one that's online in your order, so a sleeping Mac doesn't hold it up; pick another under Runner, or change the order in Settings > Runners > Change the order. The sheet closes as soon as you tap Start, and a row at the top of the inbox says Starting until that Mac has made the thread, which then opens. If it couldn't start, the row says why; tap it to open it again as you left it, photos and choices too. While a thread is working and nothing's typed, Send turns into Stop, as on the Mac, here and on the website; it spins until the turn has stopped. Anything typed while it works goes into that turn instead. Paste a photo straight into any message box, or add a photo or video with the `+` button: it goes in where the cursor is as a chip, "Picture 1" or "Video 1", as on the Mac, and pictures and videos in your messages show as chips too. Videos are compressed on the phone to MP4 with location metadata stripped; clips up to 10 MB upload in one go, and longer clips up to 108 MB split into 9 MB chunks that your Mac stitches back into the thread's `media/` folder. The photos (and videos up to 10 MB) you sent show over your message, where the Mac uploaded them for your website (on unless `"sync": { "pastedPictures": false }`); one that stayed on the Mac leaves a "[1 picture]" line or video file chip instead. Pictures an agent puts in its reply or pins show in the thread, and animated GIFs play (one of hundreds of frames, or too big or fast to keep decoding, shows its first frame still, and Android plays four at once at most); tap one to see it full screen and pinch to zoom. An MP4 or MOV video an agent pins shows its first frame with a play button, and plays when you tap it. Anything over 10 MB, or from a thread that's been quiet for over two weeks, says it's on your Mac. Rename a thread from its ... menu or the menu when you press and hold its row: the new title shows straight away, and goes back with the error if your Mac can't take it. To point one thread at another, use Copy Thread ID in the same menus, and paste it into a message, here or on the Mac: it goes in as a link to that thread, with its title. When the Mac a thread runs on is asleep or offline, its message box says so, and what you send waits for it: each message shows faded with a Cancel under it until that Mac takes it, and Cancel puts its words back in the box. It can send notifications too,
+A thread that's done offers its suggested next steps and Archive, which takes you back to the inbox as its row slides away. Hibernate from a thread's ... menu does the same, with its row sinking towards the Hibernating heading. Archiving or hibernating a thread pops a short toast at the bottom with Undo (for six seconds, or swipe it away). Clear the last thread from the inbox and the bear waves at you, the once. Pull the inbox down and let go to reconnect to your Mac's mirror, if the list ever looks stuck. A new thread from the phone or the website starts in your default folder; pick its model and effort under the message, or leave them on Default. With more than one runner it starts on the first one that's online in your order, so a sleeping Mac doesn't hold it up; pick another under Runner, or change the order in Settings > Runners > Change the order. The sheet closes as soon as you tap Start, and a row at the top of the inbox says Starting until that Mac has made the thread, which then opens. If it couldn't start, the row says why; tap it to open it again as you left it, photos and choices too. While a thread is working and nothing's typed, Send turns into Stop, as on the Mac, here and on the website; it spins until the turn has stopped. Anything typed while it works goes into that turn instead. Paste a photo straight into any message box, or add a photo or video with the `+` button: it goes in where the cursor is as a chip, "Picture 1" or "Video 1", as on the Mac, and pictures and videos in your messages show as chips too. Videos are compressed on the phone to MP4 with location metadata stripped; clips up to 10 MB upload in one go, and longer clips up to 108 MB split into 9 MB chunks that your Mac stitches back into the thread's `media/` folder. The photos (and videos up to 10 MB) you sent show over your message, where the Mac uploaded them for your website (on unless `"sync": { "pastedPictures": false }`); one that stayed on the Mac leaves a "[1 picture]" line or video file chip instead. Pictures an agent puts in its reply or pins show in the thread, and animated GIFs play (one of hundreds of frames, or too big or fast to keep decoding, shows its first frame still, and Android plays four at once at most); tap one to see it full screen and pinch to zoom. An MP4 or MOV video an agent pins shows its first frame with a play button, and plays when you tap it. Anything over 10 MB, or from a thread that's been quiet for over two weeks, says it's on your Mac. Rename a thread from its ... menu or the menu when you press and hold its row: the new title shows straight away, and goes back with the error if your Mac can't take it. To point one thread at another, use Copy Thread ID in the same menus, and paste it into a message, here or on the Mac: it goes in as a link to that thread, with its title. When the Mac a thread runs on is asleep or offline, its message box says so, and what you send waits for it: each message shows faded with a Cancel under it until that Mac takes it, and Cancel puts its words back in the box. It can send notifications too,
 though you don't need them for any of that. It pairs with your Mac by scanning a
 QR code: on the Mac, Settings (⌘,) > Phone & browser > Show the code, then
 scan it with Scan the code in the iPhone or Android app (not the Camera app:
@@ -2354,46 +2353,6 @@ you open it on the phone, deal with it on the Mac, or archive or hibernate
 it. A thread you've archived or hibernated sends none, even one held back
 while you were at the Mac; a hibernated one that still needs you when it
 wakes sends one then.
-
-Ask on the iPhone: press the Action button, say a question, and hear the
-answer from an archive server of your own, one that knows your past
-threads. Mike's is Agent Archive, which isn't public yet: he'll be talking
-about it soon and releasing it then. Until then, any server that speaks
-[Ask's small protocol](https://github.com/mikecann/threadbear/blob/main/docs/ask-server.md)
-works. Set it up in the iPhone's Settings > Ask: Scan the code reads a
-setup code your server shows (Agent Archive's
-`npm run phone-token -- issue --bruce --qr`), or type in the server's
-address and a token from it. The phone has to be able to reach the server,
-over Tailscale for one on your own Mac. Then set the Action button to
-Threadbear's Ask shortcut. The waveform button in the inbox does the same.
-Each answer is kept as a thread in your default folder, with the question,
-the answer and a note that Ask answered it. It shows as done and already
-read. Once it's kept, the phone opens that thread with a big mic at the
-bottom: tap it and say a follow-up, which goes to the agent as an ordinary
-reply on a small fast model (Haiku, or GPT-6-Luna with no Claude login; change
-it in the thread if it needs more), and its answer is read out when it's done. The keyboard button
-beside the mic brings back the text box. The agent is told the thread
-started with Ask and picks up from there.
-
-The Pocket is for what you'll want while you're out. Tell a thread you're
-heading to the post office and its agent can file a card with the address and
-what to take; the wallet button at the top of the inbox opens the deck, and
-its badge says how many cards there are, in colour when one's been filed or
-changed since you last opened it. The
-cards are saved on the phone, so they open straight away with no signal. Tap
-a card to bring it forward, then tap it again to fill the screen, black on
-white, for reading out or holding up at a counter. Swipe a card left to remove
-it, with a few seconds to Undo, or press and hold to copy it, open its thread
-or remove it. Each card has its own icon and colour, chosen by whoever filed it. A card can name a place: while the app's
-open the phone checks where you are, marks that card "here" and brings it to
-the front (it asks first, and only the phone and Apple's map search see your
-location). Agents replace or remove cards too, and the pencil
-starts a thread to add one. The librarian looks after them as well: it updates
-a thread's card when the facts change, takes it out once the thread says it's
-done, and files one when you say you're going somewhere and the agent didn't.
-It only touches cards from the thread it's looking at, adds at most one per
-thread, and won't put an address or code on a card unless the thread said it.
-The Librarian view lists what it did.
 
 Your threads also have a website, on your own Convex deployment. To sign a
 browser in, Settings > Phone & browser > Open signed in opens it in your

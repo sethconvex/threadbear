@@ -18,17 +18,6 @@ final class AppModel {
     private(set) var projects: [String: PhoneProject] = [:]
     /// The logins and their models (backend API 20), for the new thread pickers.
     private(set) var accounts: [PhoneAccount] = []
-    /// The Pocket's cards, from the file until the backend answers, so they
-    /// show with no signal.
-    private(set) var pocket: [PocketCard] = []
-    var showsPocket: Bool { isFake || !pocket.isEmpty || (apiVersion ?? 0) >= BackendCompatibility.pocketAPIVersion }
-    /// The newest card's time when the Pocket was last open, for the badge
-    /// on its button. Kept on this phone only: it's about what this phone has shown.
-    private var pocketSeenUpTo = UserDefaults.standard.string(forKey: "pocketSeenUpTo")
-    var pocketHasNew: Bool { PocketDeck.hasNew(pocket, seenUpTo: pocketSeenUpTo) }
-    /// `-ThreadbearPocket`: start with the Pocket open, for screenshots and
-    /// for checking it on the phone, where nothing can tap the button.
-    var opensPocketAtLaunch = false
     var opensSettingsAtLaunch = false
     /// `-ThreadbearOpenModelPicker`: open the model picker sheet on launch, for screenshots.
     var opensModelPickerAtLaunch = false
@@ -61,6 +50,13 @@ final class AppModel {
     /// count until Convex catches up. The command itself is in `commands`;
     /// this is the heading's count, which the lists catch up with separately.
     private(set) var tucks = Tucks()
+    /// Recent archive/hibernate toast and optimistically restored inbox rows.
+    private(set) var undoShelf = UndoShelf()
+    var undoNotice: UndoNotice? { undoShelf.notice }
+    @ObservationIgnored private var undoDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingArchiveTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var pendingHibernateTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var threadUpdateTail: [String: (id: UUID, task: Task<Void, Never>)] = [:]
     /// He's just taken the last row away, for the empty view to wave.
     private var inboxCleared = InboxCleared()
     var inboxJustCleared: Bool { inboxCleared.isPending(now: .now) }
@@ -1159,7 +1155,6 @@ final class AppModel {
 
     init() {
         let args = ProcessInfo.processInfo.arguments
-        opensPocketAtLaunch = args.contains("-ThreadbearPocket")
         // `-ThreadbearSettings`: start on Settings, for screenshots.
         opensSettingsAtLaunch = args.contains("-ThreadbearSettings")
         opensModelPickerAtLaunch = args.contains("-ThreadbearOpenModelPicker")
@@ -1237,6 +1232,8 @@ final class AppModel {
                 switch (words.first, words.count) {
                 case ("star", 2): change(words[1], .star(true))
                 case ("stop", 2): stop(threadId: words[1])
+                case ("archive", 2): archive(words[1])
+                case ("hibernate", 2): hibernate(words[1], .snooze(until: Date.now.addingTimeInterval(3600)), detail: "1 hour")
                 case ("press", 3):
                     commands.start(.press(threadId: words[1], buttonId: words[2]), settle: nil,
                                    send: { try await $0.press(threadId: words[1], buttonId: words[2]) })
@@ -1270,7 +1267,15 @@ final class AppModel {
     var sections: InboxSections { sections(of: inbox) }
 
     private func sections(of list: [PhoneThread]) -> InboxSections {
-        InboxSections.build(list.filter { !commands[.archive($0.threadId)].holdsChange && !tucks.hidden.contains($0.threadId) }.map(shown), now: now, wakes: wakes)
+        let liveIds = Set(list.map(\.threadId))
+        let restored = undoShelf.restoredInbox.values.filter { thread in
+            !liveIds.contains(thread.threadId)
+                && (commands[.unarchive(thread.threadId)].holdsChange || commands[.wake(thread.threadId)].holdsChange)
+        }
+        let visible = (list + restored)
+            .filter { !commands[.archive($0.threadId)].holdsChange && !tucks.hidden.contains($0.threadId) }
+            .map(shown)
+        return InboxSections.build(visible, now: now, wakes: wakes)
     }
 
     /// A thread as this phone shows it: with the changes tapped here that
@@ -1331,10 +1336,29 @@ final class AppModel {
         case let .settings(settings): return updateSettings(threadId: threadId, change: settings)
         }
         // Brought back: an archive of it from here that's done but not yet let go mustn't hide it.
-        if case .unarchive = change { commands.forget(.archive(threadId)) }
+        if case .unarchive = change {
+            dismissUndoNotice(for: threadId)
+            commands.forget(.archive(threadId))
+        }
+        if case .wake = change {
+            dismissUndoNotice(for: threadId)
+            commands.forget(.hibernate(threadId))
+            tucks.undo(threadId)
+        }
         // Starring again while one's on its way: the newest tap wins.
         if case .star = change, commands[key].holdsChange { commands.forget(key) }
-        let started = commands.start(key, value: value, send: { try await $0.update(threadId: threadId, change: change) }) { [weak self] state in
+        let serialized: Bool
+        switch change {
+        case .unarchive, .wake: serialized = true
+        default: serialized = false
+        }
+        let started = commands.start(key, value: value, send: { [weak self] backend in
+            if serialized {
+                guard let self else { throw CancellationError() }
+                return try await self.serializedUpdate(threadId: threadId, backend: backend, change: change)
+            }
+            return try await backend.update(threadId: threadId, change: change)
+        }) { [weak self] state in
             self?.said(state, failing: "The runner couldn't \(verb) that thread.")
         }
         if started { UISelectionFeedbackGenerator().selectionChanged() }
@@ -1370,7 +1394,7 @@ final class AppModel {
 
     /// A thread this phone has a row for (inbox, hibernating, archived).
     func knownThread(_ id: String) -> PhoneThread? {
-        inbox.first { $0.threadId == id } ?? hibernating.first { $0.threadId == id } ?? den.first { $0.threadId == id }
+        inbox.first { $0.threadId == id } ?? undoShelf.restoredInbox[id] ?? hibernating.first { $0.threadId == id } ?? den.first { $0.threadId == id }
     }
 
     /// A pasted thread id as the `[title](thread:<id>)` link it goes in as,
@@ -1383,38 +1407,203 @@ final class AppModel {
         return CardMentions.threadReference(id: id, title: title(id) ?? "")
     }
 
+    /// Runs `backend.update` for `threadId` after any earlier archive/hibernate/undo
+    /// mutation for the same thread has finished reaching Convex, so a quick Undo
+    /// can never arrive before the action it undoes.
+    private func serializedUpdate(threadId: String, backend: any Backend, change: ThreadChange) async throws -> String {
+        let previous = threadUpdateTail[threadId]?.task
+        let send = Task<String, Error> {
+            await previous?.value
+            return try await backend.update(threadId: threadId, change: change)
+        }
+        let token = UUID()
+        let waiter = Task { _ = try? await send.value }
+        threadUpdateTail[threadId] = (token, waiter)
+        defer {
+            if threadUpdateTail[threadId]?.id == token {
+                threadUpdateTail.removeValue(forKey: threadId)
+            }
+        }
+        return try await send.value
+    }
+
+    private func showUndoNotice(threadId: String, title: String, kind: UndoNotice.Kind, inboxSnapshot: PhoneThread?) -> UInt64 {
+        let notice = withAnimation(Juice.reduceMotion ? .easeOut(duration: 0.15) : .snappy(duration: 0.28)) {
+            undoShelf.show(threadId: threadId, title: title, kind: kind, inboxSnapshot: inboxSnapshot)
+        }
+        scheduleUndoDismiss(for: notice.id, after: UndoShelf.duration)
+        return notice.id
+    }
+
+    private func scheduleUndoDismiss(for noticeId: UInt64, after delay: Duration) {
+        undoDismissTask?.cancel()
+        undoDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            withAnimation(Juice.reduceMotion ? .easeOut(duration: 0.15) : .snappy(duration: 0.25)) {
+                self.undoShelf.dismiss(id: noticeId)
+            }
+        }
+    }
+
+    func dismissUndoNotice() {
+        undoDismissTask?.cancel()
+        undoDismissTask = nil
+        withAnimation(Juice.reduceMotion ? .easeOut(duration: 0.15) : .snappy(duration: 0.25)) {
+            undoShelf.dismiss()
+        }
+    }
+
+    func pauseUndoDismiss(_ paused: Bool) {
+        if paused {
+            undoDismissTask?.cancel()
+            undoDismissTask = nil
+        } else if let id = undoShelf.notice?.id {
+            scheduleUndoDismiss(for: id, after: .seconds(4))
+        }
+    }
+
+    private func dismissUndoNotice(for threadId: String) {
+        guard undoShelf.notice?.threadId == threadId else { return }
+        dismissUndoNotice()
+    }
+
+    /// Takes back the most recent archive or hibernate shown in the bottom toast.
+    /// If the pre-send animation was still running, cancels it before it ever
+    /// hits Convex; otherwise restores the row optimistically and sends
+    /// `.unarchive` / `.wake` serialized behind the original mutation.
+    func undoLastAction() {
+        let pending = withAnimation(Juice.reduceMotion ? .easeOut(duration: 0.15) : .snappy(duration: 0.25)) {
+            undoShelf.takeForUndo()
+        }
+        guard let pending else { return }
+        undoDismissTask?.cancel()
+        undoDismissTask = nil
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        let threadId = pending.notice.threadId
+        switch pending.notice.kind {
+        case .archived:
+            pendingArchiveTasks.removeValue(forKey: threadId)?.cancel()
+            withAnimation(.snappy(duration: 0.25)) { _ = slidingOff.remove(threadId) }
+            guard pending.commandSent else { return }
+            withAnimation(.snappy(duration: 0.25)) { commands.forget(.archive(threadId)) }
+            let started = commands.start(.unarchive(threadId), settle: .seconds(30), send: { [weak self] backend in
+                guard let self else { throw CancellationError() }
+                return try await self.serializedUpdate(threadId: threadId, backend: backend, change: .unarchive)
+            }) { [weak self] state in
+                guard let self else { return }
+                if !state.holdsChange {
+                    withAnimation(.snappy(duration: 0.25)) { self.undoShelf.finishRestore(threadId: threadId) }
+                }
+                self.said(state, failing: "The runner couldn't bring back that thread.")
+                if case .done = state, self.inbox.contains(where: { $0.threadId == threadId && $0.archivedAt == nil }) {
+                    self.undoShelf.finishRestore(threadId: threadId)
+                    self.commands.forget(.unarchive(threadId))
+                }
+            }
+            if !started {
+                withAnimation(.snappy(duration: 0.25)) { undoShelf.finishRestore(threadId: threadId) }
+            }
+        case .hibernated:
+            pendingHibernateTasks.removeValue(forKey: threadId)?.cancel()
+            startingHibernate.remove(threadId)
+            withAnimation(.snappy(duration: 0.25)) {
+                _ = sinking.remove(threadId)
+                tucks.undo(threadId)
+            }
+            guard pending.commandSent else { return }
+            withAnimation(.snappy(duration: 0.25)) { commands.forget(.hibernate(threadId)) }
+            let started = commands.start(.wake(threadId), settle: .seconds(30), send: { [weak self] backend in
+                guard let self else { throw CancellationError() }
+                return try await self.serializedUpdate(threadId: threadId, backend: backend, change: .wake)
+            }) { [weak self] state in
+                guard let self else { return }
+                if !state.holdsChange {
+                    withAnimation(.snappy(duration: 0.25)) { self.undoShelf.finishRestore(threadId: threadId) }
+                }
+                self.said(state, failing: "The runner couldn't wake that thread.")
+                if case .done = state, self.inbox.contains(where: { $0.threadId == threadId && !InboxSections.isSnoozed($0, now: .now) }) {
+                    self.undoShelf.finishRestore(threadId: threadId)
+                    self.commands.forget(.wake(threadId))
+                }
+            }
+            if !started {
+                withAnimation(.snappy(duration: 0.25)) { undoShelf.finishRestore(threadId: threadId) }
+            }
+        }
+    }
+
+    private func resetUndoState() {
+        undoDismissTask?.cancel()
+        undoDismissTask = nil
+        pendingArchiveTasks.values.forEach { $0.cancel() }
+        pendingArchiveTasks = [:]
+        pendingHibernateTasks.values.forEach { $0.cancel() }
+        pendingHibernateTasks = [:]
+        startingHibernate = []
+        threadUpdateTail = [:]
+        undoShelf.clear()
+    }
+
     /// Archives a thread, gone from the inbox at once. `leavingThread` is for
     /// its own page, which is popping back to the inbox: the row waits for
     /// the page to clear, then slides off where he can see it go (Mike, 31
     /// Oct). The command is only sent once the row has gone, as the runner
     /// can answer within the animation and a list update would snap it away.
     func archive(_ threadId: String, _ change: ThreadChange = .archive, leavingThread: Bool = false) {
-        guard backend != nil, !commands[.archive(threadId)].locked, !slidingOff.contains(threadId) else { return }
+        guard backend != nil, !commands[.archive(threadId)].locked, !slidingOff.contains(threadId),
+              pendingArchiveTasks[threadId] == nil else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         // Hibernating threads can be archived from their page but have no inbox row to animate.
-        let hasRow = inbox.contains { $0.threadId == threadId }
+        let inboxRow = inbox.first { $0.threadId == threadId } ?? undoShelf.restoredInbox[threadId]
+        let hasRow = inboxRow != nil
+        let threadTitle = (inboxRow ?? knownThread(threadId)).map { title(of: $0) } ?? ""
+        commands.forget(.unarchive(threadId))
+        commands.forget(.wake(threadId))
+        let noticeId = showUndoNotice(threadId: threadId, title: threadTitle, kind: .archived, inboxSnapshot: inboxRow)
         // Kept hidden after it's done until the inbox list drops it (or half a minute).
         let start = { [weak self] in
-            _ = self?.commands.start(.archive(threadId), settle: .seconds(30), send: { try await $0.update(threadId: threadId, change: change) }) { state in
-                self?.said(state, failing: "The runner couldn't archive that thread.")
+            guard let self else { return }
+            let started = self.commands.start(.archive(threadId), settle: .seconds(30), send: { [weak self] backend in
+                guard let self else { throw CancellationError() }
+                return try await self.serializedUpdate(threadId: threadId, backend: backend, change: change)
+            }) { [weak self] state in
+                guard let self else { return }
+                if case .failed = state { self.dismissUndoNotice(for: threadId) }
+                self.said(state, failing: "The runner couldn't archive that thread.")
                 // Done with the inbox already without it: nothing left to hide.
-                if case .done = state, let self, !self.inbox.contains(where: { $0.threadId == threadId }) { self.commands.forget(.archive(threadId)) }
+                if case .done = state, !self.inbox.contains(where: { $0.threadId == threadId }) { self.commands.forget(.archive(threadId)) }
             }
+            if started { self.undoShelf.markCommandSent(noticeId: noticeId) }
         }
-        Task {
-            if hasRow, leavingThread {
-                try? await Task.sleep(for: .milliseconds(420))
-                withAnimation(.easeIn(duration: 0.24)) { _ = slidingOff.insert(threadId) }
-                try? await Task.sleep(for: .milliseconds(240))
-            }
-            // The Mac may have archived it during the wait; an id that's not
-            // in the list would never get cleared by the next list update.
-            if inbox.contains(where: { $0.threadId == threadId }) {
+        guard hasRow, leavingThread else {
+            if hasRow {
                 takeOffInbox { start() }
             } else {
                 start()
             }
-            slidingOff.remove(threadId)
+            return
+        }
+        let pairing = connectionEpoch
+        pendingArchiveTasks[threadId] = Task { [weak self] in
+            guard let self else { return }
+            defer { self.pendingArchiveTasks.removeValue(forKey: threadId) }
+            try? await Task.sleep(for: .milliseconds(420))
+            guard !Task.isCancelled, self.connectionEpoch == pairing else { return }
+            withAnimation(.easeIn(duration: 0.24)) { _ = self.slidingOff.insert(threadId) }
+            try? await Task.sleep(for: .milliseconds(240))
+            guard !Task.isCancelled, self.connectionEpoch == pairing else {
+                self.slidingOff.remove(threadId)
+                return
+            }
+            // The Mac may have archived it during the wait; an id that's not
+            // in the list would never get cleared by the next list update.
+            if self.inbox.contains(where: { $0.threadId == threadId }) {
+                self.takeOffInbox { start() }
+            } else {
+                start()
+            }
+            self.slidingOff.remove(threadId)
         }
     }
 
@@ -1453,50 +1642,81 @@ final class AppModel {
     /// whose count rolls on and whose moon bounces as the row leaves. A starred
     /// thread stays under Starred with a moon, and one only waiting on a schedule
     /// is under Hibernating already, so neither has anywhere to sink to.
-    func hibernate(_ threadId: String, _ change: ThreadChange, leavingThread: Bool = false) {
+    func hibernate(_ threadId: String, _ change: ThreadChange, detail: String? = nil, leavingThread: Bool = false) {
         guard backend != nil, !commands[.archive(threadId)].holdsChange, !slidingOff.contains(threadId),
               !sinking.contains(threadId), !tucks.hidden.contains(threadId), !commands[.hibernate(threadId)].locked,
-              !startingHibernate.contains(threadId) else { return }
+              !startingHibernate.contains(threadId), pendingHibernateTasks[threadId] == nil else { return }
         // Taken at once: a second tap in the moment before the row starts to
         // sink would tuck it twice, and the heading's count would stay one up.
         startingHibernate.insert(threadId)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         func hasRow() -> Bool { (sections.inbox + sections.running).contains { $0.threadId == threadId } }
         let sinks = hasRow()
+        let inboxRow = sinks ? (inbox.first { $0.threadId == threadId } ?? undoShelf.restoredInbox[threadId]) : nil
+        let threadTitle = (inboxRow ?? knownThread(threadId)).map { title(of: $0) } ?? ""
+        commands.forget(.wake(threadId))
+        let noticeId = showUndoNotice(
+            threadId: threadId,
+            title: threadTitle,
+            kind: .hibernated(detail: UndoNotice.hibernateDetail(for: change, explicit: detail)),
+            inboxSnapshot: inboxRow
+        )
+        let sendHibernate = { [weak self] in
+            guard let self else { return }
+            let started = self.commands.start(.hibernate(threadId), send: { [weak self] backend in
+                guard let self else { throw CancellationError() }
+                return try await self.serializedUpdate(threadId: threadId, backend: backend, change: change)
+            }) { [weak self] state in
+                guard let self else { return }
+                if !state.holdsChange { withAnimation(.snappy(duration: 0.25)) { self.tucks.undo(threadId) } }
+                if case .failed = state { self.dismissUndoNotice(for: threadId) }
+                self.said(state, failing: "The runner couldn't hibernate that thread.")
+            }
+            if started { self.undoShelf.markCommandSent(noticeId: noticeId) }
+        }
+        guard sinks else {
+            startingHibernate.remove(threadId)
+            sendHibernate()
+            return
+        }
         let pairing = connectionEpoch
-        Task {
-            defer { startingHibernate.remove(threadId) }
-            if sinks {
-                try? await Task.sleep(for: .milliseconds(280))
-                if leavingThread {
-                    // SwiftUI holds the page's dismiss until the dialog has
-                    // gone, which can be half a second, so the wait for the
-                    // page to clear starts when it really starts to leave.
-                    let giveUp = Date.now.addingTimeInterval(1.5)
-                    while threadOpen, Date.now < giveUp { try? await Task.sleep(for: .milliseconds(30)) }
-                    try? await Task.sleep(for: .milliseconds(420))
-                }
-                // Unpaired or left the demo meanwhile: nothing of it stays.
-                guard connectionEpoch == pairing else { return }
-                withAnimation(.easeIn(duration: 0.24)) { _ = sinking.insert(threadId) }
-                try? await Task.sleep(for: .milliseconds(240))
-                guard connectionEpoch == pairing else { sinking.remove(threadId); return }
-                // The Mac may have moved it during the wait; `tucks` only
-                // lets go of an id when a list update says so.
-                if hasRow() {
-                    takeOffInbox { tucks.tuck(threadId) }
-                }
-                // Not until it's collapsed: back at full opacity, the row
-                // going away would show again on its way out.
-                Task {
-                    try? await Task.sleep(for: .milliseconds(300))
-                    sinking.remove(threadId)
-                }
+        pendingHibernateTasks[threadId] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.startingHibernate.remove(threadId)
+                self.pendingHibernateTasks.removeValue(forKey: threadId)
             }
-            commands.start(.hibernate(threadId), send: { try await $0.update(threadId: threadId, change: change) }) { [weak self] state in
-                if !state.holdsChange { withAnimation(.snappy(duration: 0.25)) { self?.tucks.undo(threadId) } }
-                self?.said(state, failing: "The runner couldn't hibernate that thread.")
+            try? await Task.sleep(for: .milliseconds(280))
+            guard !Task.isCancelled, self.connectionEpoch == pairing else { return }
+            if leavingThread {
+                // SwiftUI holds the page's dismiss until the dialog has
+                // gone, which can be half a second, so the wait for the
+                // page to clear starts when it really starts to leave.
+                let giveUp = Date.now.addingTimeInterval(1.5)
+                while self.threadOpen, Date.now < giveUp, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(30)) }
+                try? await Task.sleep(for: .milliseconds(420))
             }
+            // Unpaired, left the demo, or undone meanwhile: nothing of it stays.
+            guard !Task.isCancelled, self.connectionEpoch == pairing else { return }
+            withAnimation(.easeIn(duration: 0.24)) { _ = self.sinking.insert(threadId) }
+            try? await Task.sleep(for: .milliseconds(240))
+            guard !Task.isCancelled, self.connectionEpoch == pairing else {
+                self.sinking.remove(threadId)
+                return
+            }
+            // The Mac may have moved it during the wait; `tucks` only
+            // lets go of an id when a list update says so.
+            if (self.sections.inbox + self.sections.running).contains(where: { $0.threadId == threadId }) {
+                self.takeOffInbox { self.tucks.tuck(threadId) }
+            }
+            // Not until it's collapsed: back at full opacity, the row
+            // going away would show again on its way out.
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(300))
+                guard let self, !self.startingHibernate.contains(threadId) else { return }
+                self.sinking.remove(threadId)
+            }
+            sendHibernate()
         }
     }
 
@@ -1641,8 +1861,27 @@ final class AppModel {
                         model.inbox = list
                         // Gone from the list once done: let go, so a later unarchive shows.
                         let ids = Set(list.map(\.threadId))
+                        let awakeIds = Set(list.filter { $0.archivedAt == nil && !InboxSections.isSnoozed($0, now: .now) }.map(\.threadId))
+                        model.undoShelf.inboxArrived(
+                            list,
+                            now: .now,
+                            stillHolding: { id in model.commands[.unarchive(id)].holdsChange || model.commands[.wake(id)].holdsChange },
+                            isDone: { id in
+                                if case .done = model.commands[.unarchive(id)] { return true }
+                                if case .done = model.commands[.wake(id)] { return true }
+                                return false
+                            }
+                        )
                         model.commands.forget { key in
-                            if case let .archive(id) = key, !ids.contains(id), case .done = model.commands[key] { return true }
+                            switch key {
+                            case let .archive(id):
+                                if !ids.contains(id), case .done = model.commands[key] { return true }
+                            case let .unarchive(id):
+                                if awakeIds.contains(id), case .done = model.commands[key] { return true }
+                            case let .wake(id):
+                                if awakeIds.contains(id), case .done = model.commands[key] { return true }
+                            default: break
+                            }
                             return false
                         }
                         model.tucks.inboxArrived(list, now: .now)
@@ -1785,8 +2024,6 @@ final class AppModel {
     func leaveDemo() {
         stop()
         watchdog.reset()
-        pocket = []
-        pocketSeenUpTo = UserDefaults.standard.string(forKey: "pocketSeenUpTo")
         resetStarredSync()
         starredModels = UserDefaults.standard.stringArray(forKey: "starredModels") ?? []
         resetUserPrefsSync()
@@ -1797,6 +2034,7 @@ final class AppModel {
         commands.use(nil)
         connectionEpoch += 1
         notifyConnectionWaiters()
+        resetUndoState()
         slidingOff = []
         sinking = []
         starting = []
@@ -1813,32 +2051,7 @@ final class AppModel {
         loaded = []
     }
 
-    func markPocketSeen() {
-        let seen = PocketDeck.seenUpTo(pocket, after: pocketSeenUpTo)
-        guard seen != pocketSeenUpTo else { return }
-        pocketSeenUpTo = seen
-        // The demo's cards aren't yours, so looking at them mustn't count.
-        if !isFake { UserDefaults.standard.set(seen, forKey: "pocketSeenUpTo") }
-    }
-
-    func removePocketCard(_ card: PocketCard) {
-        guard let backend else { return }
-        // Gone at once, and back if the backend wouldn't have it.
-        let before = pocket
-        pocket.removeAll { $0.id == card.id }
-        Task {
-            do { try await backend.removePocketCard(id: card.id) } catch {
-                pocket = before
-                lastError = error.localizedDescription
-            }
-        }
-    }
-
     func unpair() {
-        PocketStore.standard.clear()
-        pocket = []
-        UserDefaults.standard.removeObject(forKey: "pocketSeenUpTo")
-        pocketSeenUpTo = nil
         resetStarredSync()
         resetUserPrefsSync()
         clearLocalSyncedPrefs()
@@ -1853,6 +2066,7 @@ final class AppModel {
         commands.use(nil)
         connectionEpoch += 1
         notifyConnectionWaiters()
+        resetUndoState()
         slidingOff = []
         sinking = []
         starting = []
@@ -2087,7 +2301,6 @@ final class AppModel {
                 UserDefaults.standard.set(nextURL, forKey: "syncedPrefsDeploymentURL")
             }
             watchdog.connectionStarted(at: .now, automatic: automatic)
-            pocket = PocketStore.standard.load()
         } else {
             watchdog.reset()
             starredModels = []
@@ -2135,12 +2348,6 @@ final class AppModel {
                 self.tasks.append(self.follow(backend.counts()) { model, counts in
                     model.tucks.countsArrived(old: model.counts?.hibernating, new: counts.hibernating)
                     model.counts = counts
-                })
-            }
-            if (identity.apiVersion ?? 0) >= BackendCompatibility.pocketAPIVersion, !Task.isCancelled, let self {
-                self.tasks.append(self.follow(backend.pocket()) { model, cards in
-                    model.pocket = cards
-                    if !model.isFake { PocketStore.standard.save(cards) }
                 })
             }
             if (identity.apiVersion ?? 0) >= BackendCompatibility.starredModelsAPIVersion, !Task.isCancelled, let self {
@@ -2234,33 +2441,6 @@ final class AppModel {
         }
     }
 
-    /// A finished quick ask, kept as a thread by the runner (backend API 10). The thread's id once
-    /// it's made; nil if the runner hasn't taken it within a while (the Mac's asleep), in which
-    /// case it's made when the runner's back.
-    func keepQuickAsk(_ record: QuickAskRecord) async throws -> String? {
-        guard let backend else { throw TransportError.server("Pair with your Mac to keep answers as threads.") }
-        if let apiVersion, apiVersion < BackendCompatibility.quickAskAPIVersion {
-            throw TransportError.server("Update Threadbear on your Mac to keep answers as threads.")
-        }
-        let commandId = try await backend.quickAsk(record)
-        return try await withThrowingTaskGroup(of: String?.self) { group in
-            group.addTask {
-                for try await status in backend.command(commandId) {
-                    if let threadId = status?.threadId { return threadId }
-                    if status?.state == .failed { throw TransportError.server(status?.note ?? "The runner couldn't keep it.") }
-                }
-                return nil
-            }
-            group.addTask {
-                try await Task.sleep(for: .seconds(30))
-                return nil
-            }
-            let first = try await group.next() ?? nil
-            group.cancelAll()
-            return first
-        }
-    }
-
     /// A reply button with this phone's press on top (`commands`), kept once
     /// done: a row outside the live tail may never catch up.
     func pressLook(_ button: MessageButton, in threadId: String) -> ReplyButtons.Look {
@@ -2336,9 +2516,7 @@ final class AppModel {
 }
 
 /// The pairing, in the Keychain (the token) and UserDefaults (the URL).
-/// Quick Ask's lesson: a setup flow for another source overwrote its
-/// Keychain token, so the token here is keyed by deployment and nothing
-/// else ever writes it.
+/// Keyed by deployment so another setup flow can't overwrite it.
 enum PairingStore {
     private static let urlKey = "pairing.deploymentURL"
     private static let service = "com.mikecann.threadbear.token"

@@ -882,6 +882,7 @@ export const appSchema = defineSchema({
     threadId: v.optional(v.string()),
     // interrupt and call (API 44) come only from the main Mac's runner (relay.ts queueCommand).
     // save only from the backend, for a thread's box before it sleeps (boxService.ts askToSave).
+    // quickAsk is legacy (retained so existing rows still validate on deploy).
     kind: v.union(v.literal('send'), v.literal('respond'), v.literal('update'), v.literal('create'), v.literal('page'), v.literal('share'), v.literal('quickAsk'), v.literal('interrupt'), v.literal('call'), v.literal('schedule'), v.literal('picture'), v.literal('press'), v.literal('slashCommands'), v.literal('designReviews'), v.literal('respondReview'), v.literal('save')),
     args: v.any(),
     state: v.union(v.literal('pending'), v.literal('taken'), v.literal('done'), v.literal('failed')),
@@ -1204,26 +1205,19 @@ export const appSchema = defineSchema({
   // hears of it. One away for longer loads the whole list when it's back anyway.
   threadGone: defineTable({ threadId: v.string(), at: v.number() }).index('by_at', ['at']),
 
-  // The phone's Pocket: short cards agents file for when Mike's out
-  // (API 19, the `pocket` tool). They live here rather than on a runner, so
-  // both runners share one deck and the phone can remove one while the Mac
-  // sleeps. `key` is the title in lower case: filing the same title again
-  // replaces the card, whichever thread does it.
+  // legacy: retained so existing rows don't block schema push (Pocket was removed).
   pocketCards: defineTable({
     key: v.string(),
     title: v.string(),
     text: v.string(),
-    place: v.optional(v.string()), // what to search the map for, to mark the card "here"
-    icon: v.optional(v.string()), // since API 21: its picture and colour on the phone (runner/src/pocket-icons.ts)
+    place: v.optional(v.string()),
+    icon: v.optional(v.string()),
     threadId: v.optional(v.string()),
-    source: v.optional(v.string()), // the project or thread it came from, as it was then
+    source: v.optional(v.string()),
     updatedAt: v.string(),
-    // The runner whose runner key filed it: such a key sees and changes only
-    // its own cards. Absent: filed with the owner key (or before keys).
     runnerId: v.optional(v.string()),
   })
     .index('by_key', ['key'])
-    // How many a runner key has filed (its cap), and a takeover's cleanup.
     .index('by_runnerId', ['runnerId']),
 
   // A project's picture, in file storage, as the phone shows it: PNG at

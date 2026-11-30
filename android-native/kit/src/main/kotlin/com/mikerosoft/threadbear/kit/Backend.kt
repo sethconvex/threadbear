@@ -352,14 +352,6 @@ class PhoneBackend(
     suspend fun search(text: String): List<PhoneThread> =
         parseJson(transport.query("phone:search", args("text" to JsonPrimitive(text)))).lossyList(PhoneThread::read)
 
-    /** The Pocket's cards (backend API 19), live. */
-    fun pocket(): Flow<List<PocketCard>> = live("phone:pocket", args()) { it.lossyList(PocketCard::read) }
-
-    /** Straight to the table, not a command: the Mac may well be asleep. */
-    suspend fun removePocketCard(id: String) {
-        transport.mutation("phone:removePocketCard", args("id" to JsonPrimitive(id)))
-    }
-
     /** When this phone is notified (backend API 3), by its push token. */
     suspend fun setNotifications(pushToken: String, notify: NotifyMode) {
         transport.mutation("phone:setNotifications", args("apnsToken" to JsonPrimitive(pushToken), "notify" to JsonPrimitive(notify.wire)))

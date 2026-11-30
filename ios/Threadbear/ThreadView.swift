@@ -3,11 +3,8 @@ import ThreadbearKit
 
 struct ThreadView: View {
     @Environment(AppModel.self) private var model
-    @Environment(QuickAskModel.self) private var quick
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    /// In a quick ask's thread, the keyboard's been asked for in place of the big mic.
-    @State private var typing = false
     let threadId: String
     @State private var detail: ThreadDetail?
     @State private var loaded = false
@@ -393,31 +390,21 @@ struct ThreadView: View {
             // The first page takes over from phone:thread's newest text
             // messages, usually at a different height. Stay on the newest.
             .onChange(of: history.live != nil) { proxy.scrollTo("bottom", anchor: .bottom) }
-            // A voice follow-up's reply is read out once the turn's over, so it's the answer and
-            // not a line the agent wrote on the way.
-            .onChange(of: "\(messages.last?.seq ?? 0):\(thread.isBusy)", initial: true) {
-                guard !thread.isBusy, let reply = messages.last(where: { $0.role == .assistant }) else { return }
-                quick.replyArrived(in: threadId, seq: reply.seq, text: reply.text)
-            }
             .safeAreaInset(edge: .bottom) {
-                if quick.voiceThreadId == threadId, !typing {
-                    VoiceBar(threadId: threadId, afterSeq: messages.last?.seq ?? 0, working: thread.isBusy) { typing = true }
-                } else {
-                    let shownThread = model.shown(thread)
-                    Composer(text: $draft, placeholder: composerPlaceholder(thread), links: thread.links ?? [],
-                             modelContext: model.modelPickerContext(for: shownThread),
-                             modelPending: model.isChangingSettings(thread.threadId),
-                             canChangeModel: model.canChangeThreadSettings,
-                             onTapModel: { modelPickerShown = true },
-                             threadId: thread.id, provider: shownThread.provider,
-                             running: thread.isBusy, stopping: model.isStopping(thread.threadId),
-                             onStop: model.canStop ? { model.stop(threadId: thread.threadId) } : nil) { text, photos in
-                        await send(text, photos: photos, to: thread)
-                    }
-                    // The turn is over (stopped, or finished first): Stop's spinner goes.
-                    .onChange(of: thread.isBusy) { _, busy in
-                        if !busy { model.stopped(thread.threadId) }
-                    }
+                let shownThread = model.shown(thread)
+                Composer(text: $draft, placeholder: composerPlaceholder(thread), links: thread.links ?? [],
+                         modelContext: model.modelPickerContext(for: shownThread),
+                         modelPending: model.isChangingSettings(thread.threadId),
+                         canChangeModel: model.canChangeThreadSettings,
+                         onTapModel: { modelPickerShown = true },
+                         threadId: thread.id, provider: shownThread.provider,
+                         running: thread.isBusy, stopping: model.isStopping(thread.threadId),
+                         onStop: model.canStop ? { model.stop(threadId: thread.threadId) } : nil) { text, photos in
+                    await send(text, photos: photos, to: thread)
+                }
+                // The turn is over (stopped, or finished first): Stop's spinner goes.
+                .onChange(of: thread.isBusy) { _, busy in
+                    if !busy { model.stopped(thread.threadId) }
                 }
             }
         }
@@ -859,86 +846,6 @@ struct ThreadView: View {
     /// Shown at once (AppModel.shown), back with why if it's refused.
     private func change(_ change: ThreadChange) {
         model.change(threadId, change)
-    }
-}
-
-/// The bottom of a quick ask's thread: a big mic for a follow-up out loud, in place of the text
-/// box (which the keyboard button brings back). What you say goes to the agent when you stop, and
-/// its answer is read out when its turn ends. Tap while it's talking to stop it.
-private struct VoiceBar: View {
-    @Environment(QuickAskModel.self) private var quick
-    let threadId: String
-    let afterSeq: Int
-    let working: Bool
-    var showKeyboard: () -> Void
-
-    private var listening: Bool { quick.phase == .listening && quick.listeningFor == threadId }
-
-    var body: some View {
-        VStack(spacing: 10) {
-            if listening {
-                Text(quick.transcript.isEmpty ? "Listening" : quick.transcript)
-                    .font(.title3.weight(.medium))
-                    .foregroundStyle(quick.transcript.isEmpty ? .tertiary : .primary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 24)
-                    .animation(.easeOut(duration: 0.12), value: quick.transcript)
-            } else if let note = note {
-                Text(note).font(.footnote).foregroundStyle(.secondary)
-            }
-            HStack {
-                Button(action: showKeyboard) {
-                    Image(systemName: "keyboard")
-                        .font(.system(size: 17))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 44, height: 44)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Type instead")
-                Spacer()
-                Button(action: tap) {
-                    ZStack {
-                        if listening {
-                            Circle().fill(Color.accentColor.opacity(0.14)).frame(width: 66, height: 66)
-                                .scaleEffect(1.15 + quick.level * 0.6)
-                        }
-                        Circle().fill(Color.accentColor).frame(width: 66, height: 66)
-                        Image(systemName: listening ? "waveform" : quick.isSpeaking ? "stop.fill" : "mic.fill")
-                            .font(.system(size: 26, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-                    .frame(width: 110, height: 90)
-                    .animation(.easeOut(duration: 0.12), value: quick.level)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(listening ? "Send" : quick.isSpeaking ? "Stop talking" : "Ask a follow-up")
-                Spacer()
-                // Balances the keyboard button, so the mic sits in the middle.
-                Color.clear.frame(width: 44, height: 44)
-            }
-            .padding(.horizontal)
-        }
-        .padding(.top, 8)
-        .background(.bar)
-    }
-
-    /// Plain words for what's going on, when it isn't obvious from the thread.
-    private var note: String? {
-        if let problem = quick.followUpProblem { return "Didn't go through: \(problem)" }
-        if case .idle(let notice?) = quick.phase { return notice }
-        if quick.followUpSending { return "Sending…" }
-        if quick.awaitingReply?.threadId == threadId, !working { return "Sent. The answer will be read out." }
-        return nil
-    }
-
-    private func tap() {
-        if listening {
-            quick.micButton()
-        } else if quick.isSpeaking {
-            quick.stopSpeakingReply()
-        } else {
-            quick.listenForFollowUp(in: threadId, afterSeq: afterSeq)
-        }
     }
 }
 

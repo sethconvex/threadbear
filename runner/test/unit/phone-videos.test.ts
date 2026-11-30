@@ -240,9 +240,6 @@ test('ConvexSync stitches multi-chunk phone videos into inbox, passes them to se
         return { thread: { id: 'new-1' } as never };
       },
       share() {},
-      quickAsk() {
-        return { thread: { id: 'qa-1' } as never };
-      },
     };
     const finished: { commandId: string; ok: boolean; note?: string }[] = [];
     const clock = new FakeClock(10_000);

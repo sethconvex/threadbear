@@ -5,7 +5,7 @@
 // than on the website. A link comes from outside the app, so all it can ever
 // do is name a thread to show, fill in the new-thread box, or open one of
 // Settings' fixed sections: anything else under the scheme (the phone's
-// `threadbear://pair`, `quickask`) opens nothing here.
+// `threadbear://pair`) opens nothing here.
 
 pub const SCHEME: &str = "threadbear";
 
@@ -269,7 +269,7 @@ mod tests {
     fn other_links_name_no_thread() {
         for link in [
             "threadbear://pair?url=https%3A%2F%2Fx.convex.cloud&token=tb_1",
-            "threadbear://quickask?url=x",
+            "threadbear://other?url=x",
             "threadbear://thread",
             "threadbear://thread/",
             "threadbear:thread/abc",

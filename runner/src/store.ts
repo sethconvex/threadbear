@@ -377,9 +377,7 @@ export type ThreadRecord = {
   // rebuilt; the next turn starts a new native session with a note.
   // lost: the session to resume couldn't be found (never saved; only set
   // while the fresh session's first message is put together).
-  // quickAsk: the thread began as a quick ask from the phone (Runner.quickAsk),
-  // answered by a fast model rather than a session of its own.
-  handoff?: { fromCwd: string; fromAccountId: string; rebuilt?: boolean; lost?: boolean; quickAsk?: boolean };
+  handoff?: { fromCwd: string; fromAccountId: string; rebuilt?: boolean; lost?: boolean };
   copied?: true; // a copy of a real thread on a dev runner's --clone-real data: never runs (real-copy.ts)
   sample?: true; // one of the tour's sample threads (Runner.samples): made up, never sent to
   allowRules?: string[]; // "Always allow" rules, in the CLI's syntax

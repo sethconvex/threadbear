@@ -104,7 +104,7 @@ end says what moved and why.
    key** is scoped in `convex/runnerAccess.ts` to one `runnerId` *and*
    one `threadId`, with caps sized for one thread, outside that limit:
    no new threads (`create_thread` from a box asks Mike with a card, as
-   from any runner key), no schedules, no Pocket, no login sharing, no
+   from any runner key), no schedules, no login sharing, no
    moves except its own thread's. The service sets the box's logins
    itself.
 5. **Secrets come in by exchange, not in the environment.** The provider
@@ -341,7 +341,7 @@ API, never the real one), `box-fly.test.ts` (the adapter) and
   which the runner's `thread-index.ts` counts as online, so `mustBeOnline`
   lets a message through. The phone's online checks pick a runner for a
   *new* thread, which a box never is: `mainRunner` and `mainOwnerRunner`
-  skip boxes, and `phone:create`, `quickAsk` and `queueCommand`'s
+  skip boxes, and `phone:create` and `queueCommand`'s
   `create` refuse a box's runner. A move to or from a sleeping box wakes it.
 - **The crons**: every 2 minutes, an awake box idle `idleSleepMinutes`
   (no command waiting, its thread not starting, running or waiting on an

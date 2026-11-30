@@ -17,11 +17,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -66,7 +64,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.font.FontWeight
@@ -74,11 +71,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mikerosoft.threadbear.android.LocalModel
 import com.mikerosoft.threadbear.android.LocalSnackbar
-import com.mikerosoft.threadbear.kit.BackendApi
 import com.mikerosoft.threadbear.kit.InboxSections
 import com.mikerosoft.threadbear.kit.PhoneProject
 import com.mikerosoft.threadbear.kit.PhoneSection
@@ -124,7 +119,6 @@ fun InboxScreen(
     open: (String) -> Unit,
     newThread: () -> Unit = {},
     settings: () -> Unit = {},
-    pocket: () -> Unit = {},
 ) {
     val model = LocalModel.current
     val shell = model.shell
@@ -135,8 +129,6 @@ fun InboxScreen(
     val connected by model.connected.collectAsStateWithLifecycle()
     val projects by model.projects.collectAsStateWithLifecycle()
     val runners by model.runners.collectAsStateWithLifecycle()
-    // Read so the Pocket button and the star follow the backend's version.
-    val identity by model.identity.collectAsStateWithLifecycle()
     val snoozed by model.putAway(PhoneSection.HIBERNATING).collectAsStateWithLifecycle()
     val den by model.putAway(PhoneSection.ARCHIVED).collectAsStateWithLifecycle()
     // Every command on its way from here (archives, stars, wakes...): rows
@@ -145,8 +137,6 @@ fun InboxScreen(
     val tucks by shell.tucks.collectAsStateWithLifecycle()
     val back = remember(pending) { model.bringingBack(pending) }
     val starting by shell.starting.collectAsStateWithLifecycle()
-    val cards by shell.pocket.collectAsStateWithLifecycle()
-    val seen by shell.pocketSeenUpTo.collectAsStateWithLifecycle()
     val now = rememberNow()
     val scroll = TopAppBarDefaults.pinnedScrollBehavior()
     var menu by remember { mutableStateOf(false) }
@@ -171,8 +161,6 @@ fun InboxScreen(
     val projectsByRunner = remember(projects) { ProjectsByRunner(projects) }
     val rows = RowContext(now, projectsByRunner, wakeMap, open, { hibernating = it }, glide)
     val searching = query.isNotBlank()
-    // The button shows once the backend has a Pocket, or there are cards from before.
-    val showsPocket = cards.isNotEmpty() || (identity?.apiVersion ?: 0) >= BackendApi.POCKET
 
     Scaffold(
         modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
@@ -217,7 +205,6 @@ fun InboxScreen(
                                 Icon(Line.CloudOff, "Not connected", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
-                        if (showsPocket) PocketButton(cards.size, shell.pocketHasNew(cards, seen), pocket)
                         IconButton(onClick = newThread) { Icon(Line.SquarePen, "New thread", Modifier.size(21.dp)) }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(
@@ -436,35 +423,6 @@ private fun SearchField(query: String, change: (String) -> Unit) {
         }
         if (query.isNotEmpty()) {
             Icon(Line.Close, "Clear", Modifier.size(18.dp).clip(CircleShape).clickable { change("") }, tint = signals.faint)
-        }
-    }
-}
-
-/**
- * The Pocket's button, with how many cards are in it: grey once they've all
- * been seen, the accent when one's been filed or changed since.
- */
-@Composable
-private fun PocketButton(count: Int, hasNew: Boolean, open: () -> Unit) {
-    val description = when {
-        count == 0 -> "Pocket, empty"
-        else -> "Pocket, $count ${if (count == 1) "card" else "cards"}${if (hasNew) ", new since you last looked" else ""}"
-    }
-    IconButton(onClick = open) {
-        Box {
-            Icon(Line.Wallet, description, Modifier.size(21.dp))
-            if (count > 0) {
-                Box(
-                    Modifier.align(Alignment.TopEnd).offset(x = 8.dp, y = (-6).dp)
-                        .defaultMinSize(minWidth = 15.dp, minHeight = 15.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(if (hasNew) LocalSignals.current.accent else Color(0xFF8E8E93))
-                        .padding(horizontal = 4.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("$count", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, lineHeight = 15.sp)
-                }
-            }
         }
     }
 }

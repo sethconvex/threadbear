@@ -14,7 +14,7 @@ import { checkPhoneToken, hasLiveKey, pageLimit, readRunnerOrder, readStarredMod
 import { API_VERSION } from './version';
 import { pushOff } from './pushHealth';
 import { imagesFrom, phoneImage, replyImagesFrom, siteUrl } from './share';
-import { commandStorageIds, deleteIfUnused, endCommandFiles, eventBodyAnswer, finishedArgs, MAX_FILES_PER_COMMAND, readEventBody, runnerName } from './sync';
+import { commandStorageIds, deleteIfUnused, endCommandFiles, eventBodyAnswer, finishedArgs, MAX_FILES_PER_COMMAND, readEventBody } from './sync';
 import { webLinksOnly, docBytes, holdReviewNumbers, holdThreadTimes, isReadableTime } from './runnerAccess';
 import { HEADS_MARK } from './projectHeads';
 import { notesOf } from './projectNotes';
@@ -734,33 +734,23 @@ export const projectThreads = query({
   },
 });
 
-// The Pocket (API 19; schema.ts, pocketCards). A card's id is its key.
+// Legacy Pocket stubs: Pocket was removed, but App Store iPhone 1.0.5/1.0.6
+// and older Android clients still subscribe to phone:pocket and call
+// phone:removePocketCard. Returning [] clears cached cards cleanly.
 export const pocket = query({
   args: { token: v.string() },
   returns: v.array(v.object({ id: v.string(), title: v.string(), text: v.string(), place: v.optional(v.string()), icon: v.optional(v.string()), threadId: v.optional(v.string()), source: v.optional(v.string()), updatedAt: v.string() })),
   handler: async (ctx, { token }) => {
     await checkPhoneToken(ctx, token);
-    const rows = await ctx.db.query('pocketCards').collect();
-    // A card a runner key filed says which Mac it's from, ahead of its
-    // source, so a card from Bruce can't pass for one from the main Mac.
-    const out = [];
-    for (const { _id, _creationTime, key, runnerId, ...card } of rows) {
-      const from = runnerId ? `From ${await runnerName(ctx, runnerId)}` : undefined;
-      out.push({ id: key, ...card, ...(from ? { source: card.source ? `${from} · ${card.source}` : from } : {}) });
-    }
-    return out;
+    return [];
   },
 });
 
-// Straight to the table, not a command for a runner: the card's on the phone
-// because Mike's out, and his Mac may well be asleep.
 export const removePocketCard = mutation({
   args: { token: v.string(), id: v.string() },
   returns: v.null(),
-  handler: async (ctx, { token, id }) => {
+  handler: async (ctx, { token }) => {
     await checkPhoneToken(ctx, token);
-    const had = await ctx.db.query('pocketCards').withIndex('by_key', (q) => q.eq('key', id)).first();
-    if (had) await ctx.db.delete(had._id);
     return null;
   },
 });
@@ -1304,10 +1294,8 @@ export const discardImage = mutation({
   },
 });
 
-// A quick ask the phone has already answered out loud (API 10), kept as a
-// thread so Mike can carry on in it. The runner writes the exchange with
-// no turn run (docs/protocol/moves.md, Sync, "quickAsk"); phone:command gives the
-// new thread's id once it's done. Targets a runner as create does.
+// Legacy Quick Ask stub: Quick Ask was removed, but older phone clients keep
+// the args validator so they receive a clean error rather than an arg crash.
 export const quickAsk = mutation({
   args: {
     token: v.string(),
@@ -1318,16 +1306,9 @@ export const quickAsk = mutation({
     runnerId: v.optional(v.string()),
   },
   returns: v.id('commands'),
-  handler: async (ctx, { token, question, answer, sources, askedAt, runnerId }) => {
+  handler: async (ctx, { token }) => {
     await checkPhoneToken(ctx, token);
-    const q = question.trim();
-    const a = answer.trim();
-    if (!q || q.length > 2000) throw new ConvexError({ kind: 'invalid', message: 'question must be 1 to 2000 characters' });
-    if (!a || a.length > 20000) throw new ConvexError({ kind: 'invalid', message: 'answer must be 1 to 20000 characters' });
-    if ((sources?.length ?? 0) > 10) throw new ConvexError({ kind: 'invalid', message: 'at most 10 sources' });
-    if (!Number.isFinite(askedAt)) throw new ConvexError({ kind: 'invalid', message: 'askedAt must be a time' });
-    const target = runnerId ? await knownRunner(ctx, runnerId) : await mainRunner(ctx);
-    return queue(ctx, target, 'quickAsk', undefined, { question: q, answer: a, sources: sources ?? [], askedAt });
+    throw new ConvexError({ kind: 'invalid', message: 'Quick Ask has been removed.' });
   },
 });
 
@@ -1599,7 +1580,7 @@ async function knownRunner(ctx: QueryCtx, runnerId: string): Promise<string> {
 // what the runner's own pendingCommands reads. One that waits too long goes
 // (sync:pruneFiles, COMMAND_KEEP_MS). Its photos are recorded in commandFiles
 // so a delete elsewhere sees they're still on their way (sync.ts storageInUse).
-async function queue(ctx: MutationCtx, runnerId: string, kind: 'send' | 'respond' | 'update' | 'create' | 'page' | 'share' | 'quickAsk' | 'schedule' | 'picture' | 'press' | 'slashCommands' | 'interrupt' | 'designReviews' | 'respondReview', threadId: string | undefined, args: Record<string, unknown>) {
+async function queue(ctx: MutationCtx, runnerId: string, kind: 'send' | 'respond' | 'update' | 'create' | 'page' | 'share' | 'schedule' | 'picture' | 'press' | 'slashCommands' | 'interrupt' | 'designReviews' | 'respondReview', threadId: string | undefined, args: Record<string, unknown>) {
   let n = 0;
   let bytes = docBytes(args);
   for await (const c of ctx.db.query('commands').withIndex('by_runner_state', (q) => q.eq('runnerId', runnerId).eq('state', 'pending'))) {

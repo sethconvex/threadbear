@@ -27,19 +27,9 @@ import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import { findUp, isInside } from './patches.ts';
 import { SYMBOLS, fileHash, findIcons, storeIcon, storedIconOk } from './project-icons.ts';
 import { userLine } from './user-name.ts';
-import type { PocketCardInput, PocketCardSummary } from './sync.ts';
-import { POCKET_ICONS, type PocketIconName } from './pocket-icons.ts';
 import { trimEndOf, trimStartOf } from './linear-text.ts';
 
-// The phone's Pocket, in the Convex backend (sync.ts). Asked for each look,
-// as sync can be off.
 export type ThreadGist = { first?: string; firstImages?: number; recent: { who: 'user' | 'assistant'; text: string; images?: number }[] };
-
-export type LibrarianPocket = {
-  pocketCards(): Promise<PocketCardSummary[]>;
-  savePocketCard(card: PocketCardInput): Promise<'added' | 'replaced'>;
-  removePocketCard(title: string): Promise<boolean>;
-};
 
 // What the librarian needs from the runner.
 export type LibrarianHost = {
@@ -114,15 +104,6 @@ const NOTES_KEPT = 5;
 export const KEYWORD_SWEEP_MS = 2 * 60_000;
 export const KEYWORD_BATCH = 15;
 
-// New Pocket cards: at most this many a day, so a look that gets it wrong
-// can't fill the deck. A thread only ever gets one from the librarian, so
-// one Mike took out doesn't come back on the next look.
-export const POCKET_ADDS_PER_DAY = 5;
-const POCKET_ADDS_KEPT_MS = 30 * 24 * 60 * 60_000;
-// A short message saying they're going out would otherwise be a quiet
-// catch-up, with no look to file a card from.
-const HEADING_OUT = /\b(heading|going|off|popping|driving|walking) (to|out|over|down|into)\b|\bon my way\b|\bI'?m at\b|\bout and about\b/i;
-
 // Which reason wins when a thread is queued twice.
 const RANK: Record<LibrarianReason, number> = { asked: 0, 'waited-on': 1, moved: 1, 'new-folder': 2, 'first-turn': 3, 'first-message': 4, 'catch-up': 5, notes: 6 };
 
@@ -132,11 +113,7 @@ const RANK: Record<LibrarianReason, number> = { asked: 0, 'waited-on': 1, moved:
 // (confirmPick), so later looks don't ask again or get to re-roll the answer.
 type Look = { at: string; seq: number; early?: boolean; refused?: string[] };
 
-// A Pocket card the librarian added.
-type PocketAdded = { at: string; threadId: string };
-
 type Saved = {
-  pocketAdded?: PocketAdded[];
   paused?: boolean;
   queue?: LibrarianJob[];
   recent?: LibrarianEntry[];
@@ -168,7 +145,6 @@ type Answer = {
   retitle?: unknown;
   wake?: unknown;
   met?: unknown;
-  pocket?: unknown;
   why?: unknown;
   // From the second opinion on a pick (CHECK_SYSTEM).
   belongs?: unknown;
@@ -196,8 +172,6 @@ export class Librarian {
   private queue = new Map<string, LibrarianJob>();
   private recent: LibrarianEntry[] = [];
   private looks: Record<string, Look> = {};
-  private pocket?: () => LibrarianPocket | undefined;
-  private pocketAdded: PocketAdded[] = [];
   private day: Day = { date: '', looks: 0 };
   // Folders each thread has edited in since its last look, by repo.
   private edited = new Map<string, Set<string>>();
@@ -230,9 +204,8 @@ export class Librarian {
   private keywordTimer?: TimerHandle;
   private keywordRun?: Promise<void>;
 
-  constructor(deps: { host: LibrarianHost; projects: Projects; models?: Pick<Models, 'generate'> & { unavailable?(opts?: { poolOnly?: boolean }): string | undefined; isPrivateFolder?(cwd: string): boolean }; clock: Clock; log: Logger; home: string; userHome?: string; pocket?: () => LibrarianPocket | undefined }) {
+  constructor(deps: { host: LibrarianHost; projects: Projects; models?: Pick<Models, 'generate'> & { unavailable?(opts?: { poolOnly?: boolean }): string | undefined; isPrivateFolder?(cwd: string): boolean }; clock: Clock; log: Logger; home: string; userHome?: string }) {
     this.host = deps.host;
-    this.pocket = deps.pocket;
     this.projects = deps.projects;
     this.models = deps.models;
     this.clock = deps.clock;
@@ -248,7 +221,6 @@ export class Librarian {
     for (const j of saved?.queue ?? []) if (j && typeof j.threadId === 'string') this.queue.set(j.threadId, j);
     this.recent = (saved?.recent ?? []).slice(0, RECENT_KEPT);
     this.looks = saved?.looks ?? {};
-    this.pocketAdded = saved?.pocketAdded ?? [];
     if (saved?.day) this.day = saved.day;
     if (!this.models) this.off = 'Model calls are off in this runner.';
     this.unsubs.push(this.host.onThreadActivity((a) => this.onActivity(a)));
@@ -506,10 +478,7 @@ export class Librarian {
       this.off = 'Model calls are off in this runner.';
       return;
     }
-    // Not from the first message alone: its agent hasn't had the chance to
-    // file a card yet.
-    const cards = job.reason === 'first-message' ? undefined : await this.pocketCards();
-    if (this.quiet(rec, job, cards)) {
+    if (this.quiet(rec, job)) {
       // Its seq stays, so what these turns said counts towards the next.
       this.looks[rec.id] = { ...this.looks[rec.id], at: new Date(this.clock.now()).toISOString() };
       this.rollDay();
@@ -517,7 +486,7 @@ export class Librarian {
       this.log.info('librarian skipped a quiet catch-up', { threadId: rec.id });
       return;
     }
-    const prompt = this.prompt(rec, job, cards);
+    const prompt = this.prompt(rec, job);
     // rec is the live record: the title as the model saw it, so a rename
     // during the call isn't undone.
     const title = rec.title;
@@ -562,7 +531,6 @@ export class Librarian {
       return;
     }
     this.apply(job, rec, checked.answer, prompt, title);
-    if (cards) await this.applyPocket(job, rec, answer, cards, prompt);
     this.markLooked(rec, job, checked.refused);
   }
 
@@ -647,57 +615,16 @@ export class Librarian {
 
   // A catch-up whose turns edited nothing, gave no link and said little
   // since the last look: not worth a model call (CATCH_UP_MIN_CHARS).
-  private quiet(rec: ThreadRecord, job: LibrarianJob, cards?: PocketCardSummary[]): boolean {
+  private quiet(rec: ThreadRecord, job: LibrarianJob): boolean {
     const look = this.looks[rec.id];
     if (job.reason !== 'catch-up' || !look || look.early || !this.host.threadSince) return false;
-    // "Posted it" is short, and it's just what takes a card out.
-    if (cards?.some((c) => c.threadId === rec.id)) return false;
-    if (cards && this.host.threadGist(rec.id).recent.some((m) => m.who === 'user' && HEADING_OUT.test(m.text))) return false;
     if (this.edited.get(rec.id)?.size) return false;
     if (this.newWorkedIn(rec).length) return false;
     const since = this.host.threadSince(rec.id, look.seq);
     return !since.links && since.chars < CATCH_UP_MIN_CHARS;
   }
 
-  // The deck, or nothing when it can't be read (no backend, or none yet):
-  // the look then goes ahead and leaves the Pocket alone.
-  private async pocketCards(): Promise<PocketCardSummary[] | undefined> {
-    try {
-      return await this.pocket?.()?.pocketCards();
-    } catch (e) {
-      this.log.info('librarian could not read the pocket', { error: String(e) });
-      return undefined;
-    }
-  }
-
-  private async applyPocket(job: LibrarianJob, rec: ThreadRecord, a: Answer, cards: PocketCardSummary[], seen: string): Promise<void> {
-    const pocket = this.pocket?.();
-    if (!pocket || this.stopped) return;
-    const now = this.clock.now();
-    this.pocketAdded = this.pocketAdded.filter((x) => now - Date.parse(x.at) < POCKET_ADDS_KEPT_MS);
-    const { save, remove } = pocketChanges(a.pocket, {
-      threadId: rec.id,
-      cards,
-      seen,
-      addsToday: this.pocketAdded.filter((x) => now - Date.parse(x.at) < 24 * 60 * 60_000).length,
-      addedBefore: this.pocketAdded.some((x) => x.threadId === rec.id),
-    });
-    const source = (rec.projects ?? []).map((m) => this.projects.list().find((p) => p.id === m.id)?.title).find(Boolean) ?? path.basename(rec.cwd);
-    const said: string[] = [];
-    try {
-      for (const title of remove) if (await pocket.removePocketCard(title)) said.push(`Took "${title}" out of the Pocket`);
-      for (const c of save) {
-        const how = await pocket.savePocketCard({ ...c, threadId: rec.id, source });
-        if (how === 'added') this.pocketAdded.push({ at: new Date(now).toISOString(), threadId: rec.id });
-        said.push(`${how === 'added' ? 'Filed' : 'Updated'} "${c.title}" in the Pocket`);
-      }
-    } catch (e) {
-      this.log.warn('librarian could not change the pocket', { error: String(e) });
-    }
-    if (said.length) this.note(job, 'updated', said.join('. '));
-  }
-
-  private prompt(rec: ThreadRecord, job: LibrarianJob, cards?: PocketCardSummary[]): string {
+  private prompt(rec: ThreadRecord, job: LibrarianJob): string {
     const list = this.projects.list();
     const lines: string[] = [];
     lines.push('Projects:');
@@ -740,11 +667,6 @@ export class Librarian {
     if (waiters.length) {
       lines.push('', 'Hibernating threads waiting until this thread has done something:');
       for (const w of waiters) lines.push(`- ${w.threadId.slice(0, 8)} "${w.title}": until ${w.until}`);
-    }
-    if (cards) {
-      lines.push('', ...pocketPromptLines(rec.id, cards));
-    } else {
-      lines.push('', 'The Pocket is not available for this look: pocket null.');
     }
     const gist = this.host.threadGist(rec.id);
     if (job.reason === 'first-message') lines.push("It has only just started: file it from what it's about, and don't change any project's state yet.");
@@ -1306,7 +1228,7 @@ export class Librarian {
       }
       atomicWriteFileSync(
         this.file,
-        JSON.stringify({ paused: this.paused, queue, recent: this.recent, looks: this.looks, day: this.day, pocketAdded: this.pocketAdded } satisfies Saved),
+        JSON.stringify({ paused: this.paused, queue, recent: this.recent, looks: this.looks, day: this.day } satisfies Saved),
       );
     } catch (e) {
       this.log.warn('could not save librarian.json', { error: String(e) });
@@ -1506,81 +1428,6 @@ function offReason(reason: ModelFailure, message: string): string {
   return message;
 }
 
-// What of a look's answer can touch the Pocket. A look can only change this
-// thread's own cards, which is why they're matched by thread, not by what the
-// model says. A card can't be guessed into being either: anything on it with a
-// digit or a run of capitals (an address, a booking code) must be in what the
-// look was shown, as a small model will happily make those up.
-type PocketSave = { title: string; text: string; place?: string; icon?: PocketIconName };
-
-// A card is this thread's only if this Mac's own key filed it for this
-// thread. One another Mac filed (filedBy, through its runner key) can name
-// any thread id, and its text is that Mac's: it's listed by title only,
-// marked, and never acted on (docs/protocol/keys.md, "Runner keys").
-function isOwnCard(c: PocketCardSummary, threadId: string): boolean {
-  return c.threadId === threadId && !c.filedBy;
-}
-
-const OTHER_TITLE_CHARS = 60;
-
-/** The look's lines about the Pocket. */
-export function pocketPromptLines(threadId: string, cards: PocketCardSummary[]): string[] {
-  const lines = ['Pocket cards from this thread:'];
-  const own = cards.filter((c) => isOwnCard(c, threadId));
-  if (!own.length) lines.push('(none)');
-  for (const c of own) lines.push(`- "${c.title}"${c.place ? ` (place: ${c.place})` : ''}: ${c.text.replace(/\n/g, ' / ')}`);
-  // Others' titles only, one line and short each: a title is whatever its
-  // filer wrote, another Mac's included.
-  const short = (t: string) => {
-    const one = t.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim();
-    return one.length > OTHER_TITLE_CHARS ? one.slice(0, OTHER_TITLE_CHARS - 1) + '…' : one;
-  };
-  const others = cards.filter((c) => !isOwnCard(c, threadId)).map((c) => `"${short(c.title)}"${c.filedBy ? ` (filed from ${c.filedBy}: not to act on)` : ''}`);
-  if (others.length) lines.push(`Other Pocket cards, not yours to touch: ${others.join(', ')}`);
-  return lines;
-}
-
-export function pocketChanges(
-  raw: unknown,
-  ctx: { threadId: string; cards: PocketCardSummary[]; seen: string; addsToday: number; addedBefore: boolean },
-): { save: PocketSave[]; remove: string[] } {
-  const out = { save: [] as PocketSave[], remove: [] as string[] };
-  if (!raw || typeof raw !== 'object') return out;
-  const key = (t: string) => t.trim().toLowerCase();
-  const own = new Map(ctx.cards.filter((c) => isOwnCard(c, ctx.threadId)).map((c) => [key(c.title), c]));
-  const taken = new Set(ctx.cards.map((c) => key(c.title)));
-  const seen = ctx.seen.toLowerCase();
-  const grounded = (text: string) =>
-    text
-      .split(/\s+/)
-      .map((w) => w.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ''))
-      .filter((w) => /\d|\p{Lu}{4}/u.test(w))
-      .every((w) => seen.includes(w.toLowerCase()));
-  const { save, remove } = raw as { save?: unknown; remove?: unknown };
-  let added = false;
-  for (const c of Array.isArray(save) ? save : []) {
-    const title = typeof c?.title === 'string' ? c.title.trim() : '';
-    const text = typeof c?.text === 'string' ? c.text.trim() : '';
-    const place = typeof c?.place === 'string' && c.place.trim() ? c.place.trim().slice(0, 100) : undefined;
-    // One it made up is left off: the card still gets the plain look.
-    const icon = POCKET_ICONS.find((n) => n === c?.icon);
-    if (!title || title.length > 60 || !text || text.length > 2000 || !grounded(text)) continue;
-    const mine = own.get(key(title));
-    if (mine) {
-      if (mine.text !== text || (place ?? mine.place) !== mine.place || (icon && icon !== mine.icon)) out.save.push({ title, text, ...((place ?? mine.place) ? { place: place ?? mine.place } : {}), ...(icon ? { icon } : {}) });
-    } else if (!taken.has(key(title)) && !own.size && !ctx.addedBefore && !added && ctx.addsToday < POCKET_ADDS_PER_DAY) {
-      added = true;
-      out.save.push({ title, text, ...(place ? { place } : {}), ...(icon ? { icon } : {}) });
-    }
-  }
-  const saving = new Set(out.save.map((c) => key(c.title)));
-  for (const t of Array.isArray(remove) ? remove : []) {
-    const mine = typeof t === 'string' ? own.get(key(t)) : undefined;
-    if (mine && !saving.has(key(mine.title))) out.remove.push(mine.title);
-  }
-  return out;
-}
-
 // What a thread's search words are, for a look (SYSTEM) and the keyword sweep.
 const KEYWORDS_ASK = '8 to 15 lowercase words, space-separated, the user might type to find this thread later that its title does not have: what kind of thing it is, everyday words for it, places, people, products and tools (a wisdom tooth appointment: dentist dental oral surgeon appointment clinic)';
 
@@ -1609,7 +1456,6 @@ Reply with JSON only, no prose and no code fence:
  "retitle": {"<project id>": "the project's new name"} for a project it's in whose name has gone out of date (see below), else {},
  "wake": ["<ids of hibernating threads the user is talking about here, or whose thing has happened here>"], or [] (see below),
  "met": {"<id of each thread waiting until this one has done something>": {"met": true or false, "why": "what shows it, in a few words"}}, or {} when none are listed (see below),
- "pocket": null, or {"save": [{"title": "short name", "text": "the card", "place": "optional", "icon": "optional"}], "remove": ["title"]} (see below),
  "why": "one short line"}
 
 A reason is under 12 words, about this thread, in the user's plain words: "Edits the podcast app's repo", "Shortlists photos for the calendar entry", "Asks how the librarian picks projects". Leaving a project out of projects doesn't take the thread out of it; only leave does. Use leave when the thread clearly isn't about that project: the earlier guess was wrong, or the work has gone elsewhere for good. A thread that has only paused that work stays.
@@ -1625,8 +1471,6 @@ Keep projects' names too, unless one the thread is in has gone out of date: the 
 Some hibernating threads are waiting for the user to talk about something again ("woodworking"). Put one in wake when the user's own messages in this thread are about that: they're working on it, planning it or asking about it. A passing mention, or only the agent bringing it up, isn't enough. Others are waiting until something has happened ("the GPUI app has replaced the Swift app"): put one of those in wake only when this thread's messages, the agent's or the user's, show it has: done, shipped or decided, not only planned, under way or talked about. Most looks wake none.
 
 Some hibernating threads are waiting until this thread has done something ("until it reports the I/O saving"). Give each of them a verdict in met: true only when this thread's messages, the agent's or the user's, show it has: done, measured, reported or decided; false when it's only planned, started or still going. Most looks meet none, so most verdicts are false.
-
-The Pocket is a deck of short cards on the user's phone, to read at a counter when they're out. Keep this thread's cards true: save one with the same title when a fact on it has changed, and remove one when the messages say it's done with (the parcel's posted, the trip's over). Add a card only when the user, in their own messages here, says they're going somewhere or will need something while out, the messages hold the facts they'd want there, and this thread has no card. A plan for someday isn't enough. If the messages say a card was filed and it isn't listed, the user took it out: leave it. Copy addresses, codes and numbers exactly from the messages and never guess one. The text is only the facts, a line each, with no explanation. The place is what you'd search a map for ("post office"), only if the card is for somewhere. The icon is the closest of ${POCKET_ICONS.join(', ')}, left out if none fits. Most looks change nothing: pocket null.
 
 The thread bullets are for the user glancing at the thread later: concrete, in their plain words, each under ten words, no full stops. The last one says who's waiting on whom ("Waiting on you to pick a design", "Fixing the last failing test").`;
 

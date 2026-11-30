@@ -1,61 +1,8 @@
 import SwiftUI
 import ThreadbearKit
 
-/// How many cards are in the Pocket: grey once they've all been seen, the
-/// accent colour when one's been filed or changed since.
-private struct PocketBadge: View {
-    var count: Int
-    var hasNew: Bool
-
-    var body: some View {
-        if count > 0 {
-            Text(count, format: .number)
-                .font(.system(size: 10, weight: .bold))
-                .monospacedDigit()
-                .foregroundStyle(.white)
-                .padding(.horizontal, 4)
-                .frame(minWidth: 15, minHeight: 15)
-                .background(hasNew ? Color.accentColor : Color.gray, in: .capsule)
-                .allowsHitTesting(false)
-        }
-    }
-}
-
-/// The Pocket toolbar button's icon and count badge.
-/// A frame with room for the badge: the toolbar clips a button's label to its
-/// bounds, so an offset badge lost its top. Flattened with drawingGroup() so
-/// iOS 26+'s glass toolbar doesn't composite the symbol over or through the
-/// badge, with a small cutout so the badge sits cleanly above the icon.
-private struct PocketToolbarIcon: View {
-    var count: Int
-    var hasNew: Bool
-
-    var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Image(systemName: "wallet.pass")
-                .frame(width: 44, height: 36)
-                .overlay(alignment: .topTrailing) {
-                    if count > 0 {
-                        PocketBadge(count: count, hasNew: hasNew)
-                            .hidden()
-                            .background {
-                                Capsule()
-                                    .inset(by: -1.5)
-                                    .fill(.black)
-                            }
-                            .blendMode(.destinationOut)
-                    }
-                }
-                .compositingGroup()
-            PocketBadge(count: count, hasNew: hasNew)
-        }
-        .drawingGroup()
-    }
-}
-
 struct InboxView: View {
     @Environment(AppModel.self) private var model
-    @Environment(QuickAskModel.self) private var quick
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var path: [String] = []
     /// What Back has popped, for a swipe left on a thread (PageSwipe.swift).
@@ -66,10 +13,8 @@ struct InboxView: View {
     @State private var renameTarget: PhoneThread?
     @State private var query = ""
     @State private var olderArchived: [PhoneThread] = []
-    @State private var pocketOpen = false
     /// Settings pushed at launch (`-ThreadbearSettings`, for screenshots).
     @State private var settingsOpen = false
-    @State private var afterPocket: PocketView.Next?
     /// A thread started from the sheet that's ready before the sheet's gone,
     /// to open once it has.
     @State private var afterCompose: String?
@@ -81,12 +26,6 @@ struct InboxView: View {
     /// How far the list's pulled down, for the bear peeking over it. Only the
     /// bear reads it, so a pull redraws the bear and not the whole list.
     @State private var pull = PullState()
-
-    private var pocketValue: String {
-        let count = model.pocket.count
-        guard count > 0 else { return "Empty" }
-        return "\(count) \(count == 1 ? "card" : "cards")\(model.pocketHasNew ? ", new since you last looked" : "")"
-    }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -167,43 +106,12 @@ struct InboxView: View {
                             Image(systemName: "line.3.horizontal")
                         }
                     }
-                    if model.showsPocket {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button { pocketOpen = true } label: {
-                                PocketToolbarIcon(count: model.pocket.count, hasNew: model.pocketHasNew)
-                            }
-                            .accessibilityLabel("Pocket")
-                            .accessibilityValue(pocketValue)
-                        }
-                    }
-                    if quick.settings.isReady {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button { quick.open() } label: { Image(systemName: "waveform") }
-                                .accessibilityLabel("Ask")
-                        }
-                    }
                     ToolbarItem(placement: .topBarTrailing) {
                         Button { composing = true } label: { Image(systemName: "square.and.pencil") }
                             .accessibilityLabel("New thread")
                     }
                 }
-                .fullScreenCover(isPresented: $pocketOpen, onDismiss: {
-                    // Only once the cover has gone: nothing else can present
-                    // or push while it's still up.
-                    switch afterPocket {
-                    case let .thread(id): path.append(id)
-                    case .add: model.composeText = "Add to my pocket: "
-                    case nil: break
-                    }
-                    afterPocket = nil
-                }) {
-                    PocketView { afterPocket = $0 }
-                }
                 .onAppear {
-                    if model.opensPocketAtLaunch {
-                        model.opensPocketAtLaunch = false
-                        pocketOpen = true
-                    }
                     if model.opensSettingsAtLaunch || model.opensRunnerOrderAtLaunch {
                         model.opensSettingsAtLaunch = false
                         settingsOpen = true
@@ -211,8 +119,8 @@ struct InboxView: View {
                 }
                 .sheet(isPresented: $composing, onDismiss: {
                     composeText = ""
-                    // Only once the sheet has gone, as with the Pocket's cover. Pushed while
-                    // it was still sliding away with the keyboard, the thread could open
+                    // Only once the sheet has gone: pushed while it was still
+                    // sliding away with the keyboard, the thread could open
                     // blank on the phone until you went back and in again.
                     composeDraft = nil
                     closingFor = nil
@@ -268,7 +176,6 @@ struct InboxView: View {
                 .overlay(alignment: .top) {
                     if query.trimmingCharacters(in: .whitespaces).isEmpty { PullPeekBear(pull: pull) }
                 }
-                .overlay(alignment: .bottom) { ConnectionToast() }
                 .onChange(of: query, initial: true) { _, text in
                     model.setSearching(!text.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
@@ -306,6 +213,7 @@ struct InboxView: View {
                 }
             }
         }
+        .overlay(alignment: .bottom) { BottomToasts() }
         .environment(\.pushThread) { path.append($0) }
         .environment(\.pageForward, forward.next.map { id in PageForward(threadId: id) { path.append(id) } })
     }
@@ -897,7 +805,6 @@ struct ConnectionToast: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
             .background(.regularMaterial, in: Capsule())
-            .padding(.bottom, 12)
             .padding(.horizontal)
             .transition(.move(edge: .bottom).combined(with: .opacity))
     }
@@ -921,14 +828,14 @@ private struct HibernateDialog: ViewModifier {
         content.confirmationDialog("Hibernate until", isPresented: Binding(get: { target != nil }, set: { if !$0 { target = nil } }),
                                    titleVisibility: .visible, presenting: target) { thread in
             ForEach(Hibernate.presets(now: .now)) { preset in
-                Button(preset.title) { change(thread, .snooze(until: preset.date)) }
+                Button(preset.title) { change(thread, .snooze(until: preset.date), detail: preset.title) }
             }
-            Button("Until the runner restarts") { change(thread, .snoozeUntilRestart) }
+            Button("Until the runner restarts") { change(thread, .snoozeUntilRestart, detail: "Until restart") }
         }
     }
 
-    private func change(_ thread: PhoneThread, _ change: ThreadChange) {
-        model.hibernate(thread.threadId, change, leavingThread: leaving != nil)
+    private func change(_ thread: PhoneThread, _ change: ThreadChange, detail: String?) {
+        model.hibernate(thread.threadId, change, detail: detail, leavingThread: leaving != nil)
         leaving?()
     }
 }

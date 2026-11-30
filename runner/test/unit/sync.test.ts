@@ -888,10 +888,6 @@ function setupFull(opts: { elsewhereThread?: (threadId: string) => ThreadSummary
         applied.push(`share ${id} ${p.access}${p.newLink ? ' new' : ''}`);
         return h.runner.share(id, p);
       },
-      quickAsk: (p) => {
-        applied.push(`quickAsk ${p.question} ${p.sources?.length ?? 0}`);
-        return h.runner.quickAsk(p);
-      },
     },
     version: '0.1.0+test',
     startedAt: '2026-10-27T00:00:00.000Z',
@@ -1899,31 +1895,6 @@ test('commands: the website pauses, resumes and runs a schedule, and nonsense fa
   assert.match(String(finished[3]!.note), /no schedule/);
 });
 
-test('commands: a quickAsk is kept as a thread and finished with its id', async () => {
-  const { h, sync, calls, push, applied } = setupFull();
-  sync.start();
-  await sync.flushNow();
-  push([
-    {
-      commandId: 'q1',
-      kind: 'quickAsk',
-      args: { question: 'Which drive?', answer: 'MediaDrive.', sources: [{ title: 'Notes', url: 'https://x.example/1' }, { nope: 1 }], askedAt: 5 },
-      createdAt: 1,
-    },
-    { commandId: 'q2', kind: 'quickAsk', args: { question: 'no answer' }, createdAt: 2 },
-  ]);
-  await tick(10);
-  assert.deepEqual(applied, ['quickAsk Which drive? 1']);
-  const finished = calls.filter((c) => c.fn === 'sync:finishCommand').map((c) => c.args);
-  assert.equal(finished.length, 2);
-  assert.equal(finished[0]!.ok, true);
-  const id = finished[0]!.resultThreadId as string;
-  assert.equal(h.runner.get(id).title, 'Which drive?');
-  assert.equal(h.adapter.sessions.length, 0, 'no turn ran');
-  assert.equal(finished[1]!.ok, false);
-  assert.equal(finished[1]!.note, 'no answer');
-});
-
 test('commands: one that fails is finished with a note; one another runner took is left alone', async () => {
   const taken = new Set(['c9']);
   const { h, sync, calls, push, applied } = setupFull({ taken, failApply: true });
@@ -2385,8 +2356,13 @@ test('a woken thread\'s row carries woke, once the backend takes it', async () =
 test('a row carries needs for the phone\'s sections, once the backend takes it', async () => {
   let backend = SECTIONS_API_VERSION - 1;
   const { h, sync, docs } = setup({ answer: (fn) => (fn === 'sync:heartbeat' ? { apiVersion: backend } : null) });
-  // A quick ask's thread ends with needs "nothing", as end_turn would say.
-  const { thread: a } = h.runner.quickAsk({ question: 'q', answer: 'a', sources: [], askedAt: h.clock.now() });
+  const { thread: a } = h.runner.create({ text: 'q', accountId: 'claude-3' });
+  const s = session(h, a.id);
+  s.init();
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: 'mcp__threadbear__end_turn', kind: 'other', input: { needs: 'nothing', summary: ['Done'] } } as never });
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e1', text: 'Recorded.', ok: true } as never });
+  s.result('completed');
+  await tick();
   assert.equal(h.runner.get(a.id).needs, 'nothing');
   sync.start();
   await tick(20);
@@ -3458,7 +3434,6 @@ test('no text the mirror sends carries a secret, in any field', async () => {
   h.runner.publish({ method: 'schedules.updated', params: { schedules: [{ id: 's', title: `t ${FAKE_KEY}`, text: `x ${FAKE_KEY}`, whenText: 'daily', paused: false, createdAt: 'x', updatedAt: 'x', runs: 0, lastRun: { at: 'x', outcome: 'failed', note: `note ${FAKE_KEY}` } }] } } as never);
   await tick();
   await sync.flushNow();
-  await sync.savePocketCard({ title: `card ${FAKE_KEY}`, text: `text ${FAKE_KEY}`, place: `place ${FAKE_KEY}` });
   assert.ok(calls.some((c) => c.fn === 'sync:upsertThreads' && JSON.stringify(c.args).includes('[REDACTED]')), 'the row went up, scrubbed');
   assert.ok(calls.some((c) => c.fn === 'sync:appendMessages' && JSON.stringify(c.args).includes('reply with [REDACTED]')));
   for (const c of calls.filter((x) => x.kind === 'mutation')) {

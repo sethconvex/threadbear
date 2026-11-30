@@ -35,8 +35,8 @@ function norm(s: string): string {
 }
 const bytes = (s: string) => Buffer.byteLength(norm(s), 'utf8');
 
-// Every optional tool on (schedules, projects, app restarts, the Pocket,
-// secrets): the most a thread gets. Nothing is called while building.
+// Every optional tool on (schedules, projects, app restarts, secrets): the most
+// a thread gets. Nothing is called while building.
 function stub<T extends object>(): T {
   return new Proxy({}, { get: () => () => undefined }) as T;
 }
@@ -45,7 +45,6 @@ function tools(provider: 'claude' | 'codex', oneReply: boolean): ToolDefinition[
     provider,
     oneReply: () => oneReply,
     bulletReplies: () => true,
-    pocket: () => stub(),
   }) as unknown as ToolDefinition[];
 }
 
@@ -70,7 +69,7 @@ export function measure() {
   const claudeTools = toolBytes(tools('claude', true));
   const codexDefs = tools('codex', true);
   const codexTools = toolBytes(codexDefs);
-  const claudeInstructions = bytes(serverInstructions(SELF, { one: true, bulletReplies: true, pocket: true, projects: true }));
+  const claudeInstructions = bytes(serverInstructions(SELF, { one: true, bulletReplies: true, projects: true }));
   // The namespace's own description goes with the tools (dynamicToolSpecs).
   const codexInstructions = bytes(toolGuidance(codexDefs)) + bytes(NAMESPACE_DESCRIPTION);
   const worktree = bytes(worktreeInstructions({ repo: 'repo', path: '/repo-threads/slot-1', branch: 'thread/00000000', mainCheckout: '/repo', base: '0000000' }));
@@ -106,7 +105,7 @@ test('the context budget: what agents are handed every turn matches context-budg
 // threads on a runner with it on, so it's outside the budget above; kept
 // short all the same.
 test('the live pages line goes to agents only with the experiment on', () => {
-  const o = { one: true, bulletReplies: true, pocket: true, projects: true };
+  const o = { one: true, bulletReplies: true, projects: true };
   assert.ok(!serverInstructions(SELF, o).includes(LIVE_PAGES_LINE));
   assert.ok(serverInstructions(SELF, { ...o, livePages: true }).includes(LIVE_PAGES_LINE));
   assert.ok(bytes(LIVE_PAGES_LINE) < 400);

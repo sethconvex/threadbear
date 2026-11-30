@@ -844,7 +844,6 @@ export type CommandHost = {
   // Stops the thread's turn (a command from the main Mac, API 44).
   interrupt?(threadId: string, opts?: { byMike?: boolean }): unknown;
   share(threadId: string, p: { access: 'off' | 'link'; newLink?: boolean }): unknown;
-  quickAsk(p: { question: string; answer: string; sources?: { title: string; url: string }[]; askedAt?: number }): { thread: ThreadSummary };
   // The website's Pause, Resume and Run now (API 45). Absent in small tests.
   schedule?: (p: { scheduleId: string; action: 'pause' | 'resume' | 'run' }) => unknown;
   // A reply button's press from the phone or website (API 59), buttons.press.
@@ -1849,9 +1848,6 @@ export function toAccountDoc(a: Account, apiVersion = 0) {
 
 type ListName = 'projects' | 'schedules' | 'accounts';
 
-export type PocketCardInput = { title: string; text: string; place?: string; icon?: string; threadId?: string; source?: string };
-// filedBy: another Mac filed it through its runner key (its name); its text
-// is that Mac's, to read, never to follow.
 // A request for a thread on another runner (convex/relay.ts fileRequest).
 export type RunnerRequestInput = { text: string; title?: string; cwd?: string; model?: string; effort?: string; permissionMode?: string; why?: string };
 export type RunnerRequestRow = RunnerRequestInput & {
@@ -1867,7 +1863,6 @@ export type RunnerRequestRow = RunnerRequestInput & {
   decidedAt?: number;
   claim?: string;
 };
-export type PocketCardSummary = { title: string; text: string; place?: string; icon?: string; threadId?: string; source?: string; updatedAt: string; filedBy?: string };
 
 export class ConvexSync {
   private deps: SyncDeps;
@@ -2946,24 +2941,6 @@ export class ConvexSync {
   async revokeToken(id: string): Promise<boolean> {
     this.mustBeOn();
     return (await this.backend('mutation', 'sync:revokeToken', { key: this.deps.key, id })) === true;
-  }
-
-  // The `pocket` tool (threadbear-mcp.ts). Straight to the backend: the cards
-  // live there, for the phone, and aren't kept on any runner.
-  async savePocketCard(card: PocketCardInput): Promise<'added' | 'replaced'> {
-    this.mustBeOn();
-    return (await this.backend('mutation', 'sync:savePocketCard', { key: this.deps.key, card })) === 'replaced' ? 'replaced' : 'added';
-  }
-
-  async removePocketCard(title: string): Promise<boolean> {
-    this.mustBeOn();
-    return (await this.backend('mutation', 'sync:removePocketCard', { key: this.deps.key, title })) === true;
-  }
-
-  async pocketCards(): Promise<PocketCardSummary[]> {
-    this.mustBeOn();
-    const r = await this.backend('query', 'sync:pocketCards', { key: this.deps.key });
-    return Array.isArray(r) ? (r as PocketCardSummary[]) : [];
   }
 
   // Asking another runner (docs/protocol/runners.md, "Asking another runner";
@@ -5994,7 +5971,7 @@ export class ConvexSync {
   }
 
   // Applies one command through the runner; returns the new thread's id
-  // for a create or a quickAsk. Throws with a readable message for the phone.
+  // for a create. Throws with a readable message for the phone.
   private async apply(c: Command): Promise<{ threadId?: string; result?: unknown } | undefined> {
     const host = this.deps.commands!;
     const a = c.args ?? {};
@@ -6127,23 +6104,6 @@ export class ConvexSync {
           ...(mode ? { permissionMode: mode } : {}),
           ...origin,
         }));
-        return { threadId: thread.id };
-      }
-      case 'quickAsk': {
-        // A quick ask the phone answered itself (API 9), kept as a thread.
-        if (typeof a.question !== 'string' || !a.question.trim()) throw new Error('no question');
-        if (typeof a.answer !== 'string' || !a.answer.trim()) throw new Error('no answer');
-        const sources = Array.isArray(a.sources)
-          ? (a.sources as unknown[])
-              .filter((x): x is { title?: unknown; url: string } => typeof (x as { url?: unknown })?.url === 'string')
-              .map((x) => ({ title: typeof x.title === 'string' ? x.title : x.url, url: x.url }))
-          : [];
-        const { thread } = host.quickAsk({
-          question: a.question,
-          answer: a.answer,
-          sources,
-          ...(typeof a.askedAt === 'number' ? { askedAt: a.askedAt } : {}),
-        });
         return { threadId: thread.id };
       }
       case 'interrupt': {

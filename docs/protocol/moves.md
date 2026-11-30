@@ -220,7 +220,7 @@ these strings, written from it. Its one state runners don't see is
   new folder it picks (T's plan above).
 - **The switch.** `moves:moveClaim` is the one mutation where the thread
   changes hands. It sets the thread row's `runnerId` to T (clearing any
-  card on it), hands T its Pocket cards on the thread and its share link,
+  card on it), hands T its share link,
   deletes S's sidebar row (`threadIndex`) for it, and moves its mirrored
   rows (messages, tool bodies, pictures, and the stored files they name) to
   T in runs of their own, so the thread's history stays on the phone and
@@ -548,7 +548,7 @@ the mirror back as state. The Mac app doesn't use it.
   it through the same methods the app's RPCs use (one about a thread a
   draining runner still has goes to that runner, as the app's would),
   then finishes it with
-  the outcome and, for a `create` or `quickAsk`, the new thread's id
+  the outcome and, for a `create`, the new thread's id
   (from API 85 a finish changes only a taken command, so a repeated or
   late one can't change how it ended, and a command taken 3 hours ago with
   no finish shows as `failed`, "Its runner never said how it went.", which
@@ -574,26 +574,7 @@ the mirror back as state. The Mac app doesn't use it.
   of `{ snooze: { until?, untilRestart? } }`, `{ wake }`, `{ archive, verdict? }` (`verdict` from API 42),
   `{ unarchive }`, `{ markSeen }`, `{ title }` or `{ star: boolean }` (API 27); `respond` is
   `approvals.respond`'s decision, message and answers; `page` is
-  `{ beforeSeq }` (above). `quickAsk` (backend API 10) is
-  `{ question, answer, sources: { title, url }[], askedAt }`: a quick
-  ask the phone already answered out loud (from Agent Archive's
-  `/api/quick/ask`, straight over Tailscale), kept as a thread so Mike
-  can carry on in it. The runner makes a thread as a `create` with no
-  `cwd` would (the default folder, never a worktree, the login and model
-  a new thread gets) but runs no turn: it writes the question as a
-  `user.message` with `origin: "phone"`, `turn.started`, the answer as an
-  `assistant.text` (the sources after it as markdown links), a
-  `system.note` "Answered by Ask from Agent Archive" and a
-  `turn.completed` (`completed`, `needs: "nothing"`), all under one
-  `turnId`, and marks it seen, since Mike has heard it. The title comes
-  from the question, then a model title with the answer as the reply.
-  A spoken follow-up wants a quick reply, so the thread is set to Haiku when
-  the runner has a Claude login, else GPT-6-Luna at low effort with a Codex
-  login, else the account's default.
-  The first message sent to it starts a fresh session with a handoff
-  note saying the thread began as a quick ask that a fast model answered
-  (see `threads.update` for the note). Like `create`, it finishes with
-  the new thread's id. `interrupt` (API 44)
+  `{ beforeSeq }` (above). `interrupt` (API 44)
   stops the thread's turn, and `call` (API 44) runs one allow-listed method
   and finishes with its answer as `result`; both come only from the main
   Mac's runner (Other runners' threads through the backend). A failed command

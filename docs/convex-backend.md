@@ -407,14 +407,6 @@ phone names must be one that has heartbeated (or `"any"`), else
   (`byOwner`) seen in the last 3 minutes, the one with the most threads (the
   Mac Mike works on), or `"any"`, which only the owner key takes, so it waits
   for that Mac (docs/protocol/keys.md, "Runner keys").
-- `phone:quickAsk({ token, question, answer, sources?, askedAt, runnerId? })`
-  (API 10): a quick ask the phone has already answered out loud, kept as a
-  thread. `question` is 1 to 2,000 characters once trimmed, `answer` 1 to
-  20,000, `sources` at most 10 `{ title, url }`, `askedAt` ms since 1970.
-  Targets a runner as `phone:create` does. The runner makes the thread
-  with the exchange in it and no turn (docs/protocol.md, Sync,
-  `quickAsk`), so a message sent to it later is an ordinary follow-up;
-  `phone:command` gives its `threadId` once `done`.
 - `phone:loadEarlier({ token, threadId, beforeSeq })`: the runner writes
   up to 50 text messages before `beforeSeq` as paged rows, then the
   command is `done`; `phone:thread` then returns them too. Paged rows go
@@ -504,10 +496,10 @@ until a runner takes it. A value only the sending runner knows still goes up in 
 message row once the other runner has it, as that runner can't know to take it out.
 Identity fields aren't scrubbed either. A title or preview is cut before it gets here, so the
 rules and known values also take out a key's start at the very end of a text, and
-what's left of a key cut shorter than that is a few characters. A title that holds
-two different secrets can come out the same for two Pocket cards, so the second
-replaces the first, and likewise two pictures on one event whose file names
-hold secrets. That loses a card or a picture and leaks nothing, so it stays.
+what's left of a key cut shorter than that is a few characters. Two pictures on
+one event whose file names hold different secrets can come out the same after
+scrubbing, so the second replaces the first. That loses a picture and leaks
+nothing, so it stays.
 
 The on-device check (`runner/src/secret-check.ts`, `runner/src/secret-check/`)
 is an experiment, off by default, that changes nothing. In a fake test on 5 Nov,
@@ -585,25 +577,6 @@ For anything new that reads or writes Convex, from the I/O thread's report
 A machine's own threads stay on loopback, so most of Mike's reading costs
 nothing.
 
-## The Pocket (API 19)
-
-The phone's deck of cards for when Mike's out (`pocketCards`, the `pocket`
-tool in `runner/src/threadbear-mcp.ts`, `ios/Threadbear/PocketView.swift`).
-Unlike the other lists, this table is the only copy: the tool writes to it
-directly through `sync:savePocketCard`, and the phone removes cards directly
-with `phone:removePocketCard`, not through a command. Both runners then share
-one deck, and removing a card works while the Macs sleep. With sync off the
-tool isn't offered. The phone saves what it last saw in `pocket.json`
-(`PocketStore`), which is what makes the deck work with no signal.
-
-The librarian keeps cards current too (`pocketChanges` in
-`runner/src/librarian.ts`): each look sees the thread's own cards and can
-update or remove them, or add one if the thread has none. What it can do is
-checked in code, not left to the model: only that thread's cards, one added
-card per thread and five a day, and no digits or codes that weren't in what
-the look was shown. A thread with cards, or a message saying the user's going
-out, is never skipped as a quiet catch-up, since "posted it" is short.
-
 ## Usage and the free plan (2 Nov 2026)
 
 Measured for release card 6b (thread 4b8626ed) before the repo goes public,
@@ -670,7 +643,7 @@ everything else under 31 MB each. Calls: `sync:appendMessages` 31K,
 `sync:otherRunnersThreads` 27K, `sync:upsertThreads` 22K, `sync:heartbeat`
 13K, `sync:setThreadIndex` 6.3K, `sync:setAccounts` 5.9K, `phone:threads`
 4.5K, `sync:setProjects` 1.6K, the rest under 1.5K each. Storage is 93%
-`messages` (55K rows; every message is kept). Push relay, Pocket, schedule
+`messages` (55K rows; every message is kept). Push relay, schedule
 lease polling (`sync:schedules`, `sync:claimSchedule`) and project task
 reads are all small: Notion reads never touch Convex.
 

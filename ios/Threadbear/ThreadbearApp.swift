@@ -6,22 +6,12 @@ import UserNotifications
 struct ThreadbearApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel()
-    @State private var quick = QuickAskModel()
-    /// A threadbear://quickask link opened from outside: never taken, as any app
-    /// claiming the scheme could have caught it (and its token) first.
-    @State private var refusedQuickAsk = false
     @Environment(\.scenePhase) private var scenePhase
-
-    init() {
-        // The old quick ask log kept what was said and spoken: gone on the first launch after.
-        QuickAskLogFile.removeOldLog()
-    }
 
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environment(model)
-                .environment(quick)
                 .tint(model.accentColor)
                 // Every link in the app: a web page opens, another app's
                 // link asks first (LinkGate).
@@ -32,15 +22,8 @@ struct ThreadbearApp: App {
                         model.saveDictationWords(before: before, after: after)
                     }
                     delegate.pushTaps.open = { [model] threadId in model.openThreadId = threadId }
-                    quick.keep = { [model] record in try await model.keepQuickAsk(record) }
-                    quick.sendFollowUp = { [model] threadId, text in
-                        guard let backend = model.backend else { throw TransportError.server("Not paired with a Mac.") }
-                        _ = try await backend.send(threadId: threadId, text: text)
-                    }
-                    quick.onKept = { [model] threadId in model.openThreadId = threadId }
                 }
                 .onChange(of: scenePhase, initial: true) { _, phase in
-                    quick.scenePhaseChanged(to: phase)
                     switch phase {
                     case .background:
                         model.wentToBackground()
@@ -55,9 +38,7 @@ struct ThreadbearApp: App {
                 // Ask for notifications once paired, including straight
                 // after pairing, not only on a launch that was already paired.
                 .onChange(of: model.isPaired, initial: true) { _, paired in
-                    // Not for a scripted quick ask: the prompt would keep the app from going
-                    // active, which is when the debug question is asked.
-                    if paired, !model.isFake, !ProcessInfo.processInfo.arguments.contains("-QuickAskDebugQuestion") {
+                    if paired, !model.isFake {
                         // Not for a backend that can't send any (a self-hosted one):
                         // the permission would be for nothing.
                         Task {
@@ -65,7 +46,7 @@ struct ThreadbearApp: App {
                         }
                     }
                 }
-                // threadbear://quickask and threadbear://pair links are never taken from here: any app can
+                // threadbear://pair links are never taken from here: any app can
                 // claim the scheme, so the Mac's code is read by the app's own
                 // scanner instead (Daybreak 127), and an opened one says so.
                 // threadbear://open is Voice Type's keyboard button: coming forward is all
@@ -79,15 +60,9 @@ struct ThreadbearApp: App {
                         if model.isPaired { model.composeText = text }
                         return
                     }
-                    switch QuickAskSetup.parse(url.absoluteString) {
-                    // A Quick Ask link, or a setup code somehow opened as one: both
-                    // are read by Settings › Ask's own scanner instead.
-                    case .failure(.link), .failure(.unusable), .success: refusedQuickAsk = true
-                    case .failure(.notQuickAsk):
-                        // A pairing link from outside is refused, saying to scan
-                        // the code in the app; anything else is "not a pairing code".
-                        model.askToPair(url.absoluteString, from: .opened)
-                    }
+                    // A pairing link from outside is refused, saying to scan
+                    // the code in the app; anything else is "not a pairing code".
+                    model.askToPair(url.absoluteString, from: .opened)
                 }
                 // Cancel leaves the saved pairing and the kept runner keys as they were:
                 // nothing is saved until the yes, and then only once the token works.
@@ -101,35 +76,20 @@ struct ThreadbearApp: App {
                 } message: { request in
                     Text(request.message)
                 }
-                .alert("Threadbear doesn't take Quick Ask links", isPresented: $refusedQuickAsk) {
-                    Button("OK", role: .cancel) {}
-                } message: {
-                    Text(QuickAskSetup.linkRefusal)
-                }
         }
     }
 }
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
-    @Environment(QuickAskModel.self) private var quick
 
     var body: some View {
-        @Bindable var quick = quick
         Group {
             if model.isPaired {
                 InboxView()
             } else {
                 PairView()
             }
-        }
-        // Quick ask goes over whatever's showing, from the Action button or the inbox's mic.
-        .fullScreenCover(isPresented: $quick.isPresented) {
-            QuickAskView { threadId in
-                quick.close()
-                model.openThreadId = threadId
-            }
-            .environment(quick)
         }
     }
 }

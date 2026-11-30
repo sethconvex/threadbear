@@ -594,7 +594,7 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
      */
     val commands = PendingCommands<CommandKey>(scope, rows = { id -> _backend.flatMapLatest { it?.command(id) ?: emptyFlow() } })
 
-    /** The inbox's and the shell's own state (ShellModel.kt): Pocket, Settings, row moves. */
+    /** The inbox's and the shell's own state (ShellModel.kt): Settings, row moves. */
     val shell: ShellModel by lazy { ShellModel(this, context, scope) }
 
     init {

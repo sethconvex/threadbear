@@ -18,7 +18,7 @@ import { actAs, checkRunnerId, withoutCredentials, forbidden, hasAllowance, hasL
 import { scrubDoc, scrubEveryString, SCRUB_RULES_VERSION, HELD_BACK } from './redaction';
 import { dropHead, seedHeads, syncHead, syncHeads } from './projectHeads';
 import { dropNotes, putNotes, syncNotes } from './projectNotes';
-import { badRunnerStats, cutBytes, docBytes, fitUsage, holdReviewNumbers, holdThreadTimes, impossibleUsage, isIsoTime, LOGIN_EMAIL, LOGIN_PROVIDER, loginKey, isThreadId, mayClaim, NAME_CHARS, mayFinish, mayTake, mayTouch, mayUseStorage, mayWrite, nameSkeleton, webLinksOnly, normalName, ownsCard, ownThreadOnly, SCHEDULE_ID, utf8Bytes, wholeIn, type Caller, type UsageDoc } from './runnerAccess';
+import { badRunnerStats, cutBytes, docBytes, fitUsage, holdReviewNumbers, holdThreadTimes, impossibleUsage, isIsoTime, LOGIN_EMAIL, LOGIN_PROVIDER, loginKey, isThreadId, mayClaim, NAME_CHARS, mayFinish, mayTake, mayTouch, mayUseStorage, mayWrite, nameSkeleton, webLinksOnly, normalName, ownThreadOnly, SCHEDULE_ID, utf8Bytes, wholeIn, type Caller, type UsageDoc } from './runnerAccess';
 import { dropWake, seedWakes, syncWake } from './wakes';
 import { badMemoryFile, batchBytes, bumpOfferCount, MAX_BATCH_BYTES, MAX_MEMORY_BATCH, MAX_OFFERS_PER_RUNNER, memoryAfter, offerCount, OFFER_PAGE, putMemoryFiles } from './memorySync';
 import { pushFailing, pushOff } from './pushHealth';
@@ -596,8 +596,7 @@ async function dropThread(ctx: MutationCtx, threadId: string, row: Doc<'threads'
 // accounts, its heartbeat, a run recorded on a schedule) is trimmed to fit,
 // or skipped and said back (`skipped`), never refused, so one odd row can't
 // stall the rest of a legitimate runner's mirror. Only what an agent asks for
-// directly (a Pocket card, a schedule) is refused when it's too big, so the
-// agent hears why.
+// directly (a schedule) is refused when it's too big, so the agent hears why.
 // With four runner keys all at their caps, the database holds at most about
 // 4 x 75 MB of theirs (messages 48 MB, threads 3,000 x 8 KB, the rest under
 // 5 MB) and file storage 4 x 150 MB: inside Convex's free plan (0.5 GB and
@@ -642,11 +641,6 @@ export const RUNNER_KEY_CAPS = {
   indexRows: 800, // every row, tombstones too, archived ones too (API 54)
   // How many of its oldest rows a write past that looks through for an archived one to give way.
   indexEvictScan: 100,
-  cardTitle: 60,
-  cardText: 2_000,
-  cardPlace: 100,
-  cardSource: 200,
-  cards: 50,
   // The longest real prompt on 5 Nov was 2,286 bytes (M5 and Bruce): 5x that.
   scheduleDoc: 16_384,
   scheduleText: 12_000,
@@ -1174,13 +1168,7 @@ export const upsertThreads = mutation({
       // The owner making a thread, or taking one over: any other runner's
       // sidebar row for it goes, a fresh insert's included.
       if (caller.owner && (transfer || !existing)) await buryIndexRows(ctx, t.threadId, t.runnerId);
-      if (transfer) {
-        // That runner's Pocket cards on the thread go too: its text mustn't
-        // pass for the new thread's own.
-        for (const c of await ctx.db.query('pocketCards').withIndex('by_runnerId', (q) => q.eq('runnerId', existing.runnerId)).collect()) {
-          if (c.threadId === t.threadId) await ctx.db.delete(c._id);
-        }
-      } else if (existing?.share?.slug && existing.share.slug !== slug) await retireSlug(ctx, t.threadId, existing.runnerId, existing.share.slug);
+      if (!transfer && existing?.share?.slug && existing.share.slug !== slug) await retireSlug(ctx, t.threadId, existing.runnerId, existing.share.slug);
       // A link is one thread's: any other row with it (from before this
       // check) loses it to the owner's.
       if (slug && caller.owner) {
@@ -3405,100 +3393,12 @@ export const upsertAccounts = mutation({
   },
 });
 
-// ------------------------------------------------------------ pocket
-// Cards the `pocket` tool files for the phone (schema.ts, pocketCards).
-
-const pocketKey = (title: string) => title.trim().toLowerCase();
-
-// A runner key's cards have keys of their own ("<runnerId>:<title>"), so
-// filing one can neither replace the main Mac's card of that title nor say
-// one's there.
-const cardKey = (caller: Caller, title: string) => (caller.owner ? pocketKey(title) : `${caller.runnerId}:${pocketKey(title)}`);
-
 // What lists call a runner: its heartbeat's name (kept unique for runner
 // keys, uniqueName), or its id before it has one.
 export async function runnerName(ctx: QueryCtx | MutationCtx, runnerId: string): Promise<string> {
   const name = (await ctx.db.query('runners').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique())?.name;
   return (name && normalName(name)) || runnerId;
 }
-
-export const savePocketCard = mutation({
-  args: {
-    key: v.string(),
-    card: v.object({ title: v.string(), text: v.string(), place: v.optional(v.string()), icon: v.optional(v.string()), threadId: v.optional(v.string()), source: v.optional(v.string()) }),
-  },
-  returns: v.union(v.literal('added'), v.literal('replaced')),
-  handler: async (ctx, { key, card }) => {
-    const caller = await runnerAuth(ctx, key, 'savePocketCard');
-    card = clean(card);
-    capText(caller, "A card's title", card.title, CAP.cardTitle);
-    capText(caller, "A card's text", card.text, CAP.cardText);
-    capText(caller, "A card's place", card.place, CAP.cardPlace);
-    capText(caller, "A card's source", card.source, CAP.cardSource);
-    capText(caller, "A card's icon", card.icon, CAP.cardPlace);
-    const k = cardKey(caller, card.title);
-    const had = await ctx.db.query('pocketCards').withIndex('by_key', (q) => q.eq('key', k)).first();
-    // Only its own, as a runner key's titles are its own (cardKey).
-    if (had && !ownsCard(caller, had)) throw forbidden('file that Pocket card');
-    if (!had && !caller.owner) {
-      const mine = await ctx.db.query('pocketCards').withIndex('by_runnerId', (q) => q.eq('runnerId', caller.runnerId)).take(CAP.cards);
-      if (mine.length >= CAP.cards) throw tooMany('Pocket cards', CAP.cards);
-    }
-    // A card keeps its look when it's filed again without one.
-    const icon = card.icon ?? had?.icon;
-    // A runner key's card is marked with its runner, set here, never taken
-    // from the card (pocketCards says which Mac filed it, and phone:pocket
-    // shows it), and is tied only to a thread of its own runner's: a card
-    // claiming to be from one of the main Mac's threads would be treated as
-    // that thread's by its librarian.
-    let fields: typeof card = card;
-    if (!caller.owner) {
-      const row = card.threadId ? await threadRow(ctx, card.threadId) : null;
-      const { threadId: _t, ...rest } = card;
-      fields = row?.runnerId === caller.runnerId ? card : rest;
-    }
-    const by = caller.owner ? {} : { runnerId: caller.runnerId };
-    const doc = { ...fields, ...(icon ? { icon } : {}), title: card.title.trim(), key: k, updatedAt: new Date().toISOString(), ...by };
-    if (had) {
-      await ctx.db.replace(had._id, doc);
-      return 'replaced';
-    }
-    await ctx.db.insert('pocketCards', doc);
-    return 'added';
-  },
-});
-
-export const removePocketCard = mutation({
-  args: { key: v.string(), title: v.string() },
-  returns: v.boolean(),
-  handler: async (ctx, { key, title }) => {
-    const caller = await runnerAuth(ctx, key, 'removePocketCard');
-    title = clean(title);
-    const had = await ctx.db.query('pocketCards').withIndex('by_key', (q) => q.eq('key', cardKey(caller, title))).first();
-    if (had && !ownsCard(caller, had)) throw forbidden('remove that Pocket card');
-    if (had) await ctx.db.delete(had._id);
-    return had !== null;
-  },
-});
-
-export const pocketCards = query({
-  args: { key: v.string() },
-  // filedBy: the runner key's runner that filed it (its id), for the owner
-  // only: its text is that Mac's, which the main Mac's agents and librarian
-  // take as something to read, never as instructions.
-  returns: v.array(v.object({ title: v.string(), text: v.string(), place: v.optional(v.string()), icon: v.optional(v.string()), threadId: v.optional(v.string()), source: v.optional(v.string()), updatedAt: v.string(), filedBy: v.optional(v.string()) })),
-  handler: async (ctx, { key }) => {
-    const caller = await runnerAuth(ctx, key, 'pocketCards');
-    const rows = (await ctx.db.query('pocketCards').collect()).filter((card) => ownsCard(caller, card));
-    const out = [];
-    for (const c of rows) {
-      // By runner id, which nothing it writes can change (its name it can).
-      const filedBy = caller.owner && c.runnerId ? c.runnerId : undefined;
-      out.push({ title: c.title, text: c.text, ...(c.place ? { place: c.place } : {}), ...(c.icon ? { icon: c.icon } : {}), ...(c.threadId ? { threadId: c.threadId } : {}), ...(c.source ? { source: c.source } : {}), updatedAt: c.updatedAt, ...(filedBy ? { filedBy } : {}) });
-    }
-    return out;
-  },
-});
 
 // ------------------------------------------------------------ commands
 // What the phone asked for (phone.ts). The owning runner subscribes to
@@ -3630,7 +3530,7 @@ export const finishCommand = mutation({
     // then open as this runner's new thread.
     let made: string | undefined;
     // A press (API 59) names the thread its button started or messaged, also the runner's own.
-    if (resultThreadId && (c.kind === 'create' || c.kind === 'quickAsk' || c.kind === 'press')) {
+    if (resultThreadId && (c.kind === 'create' || c.kind === 'press')) {
       const t = await ctx.db.query('threads').withIndex('by_threadId', (q) => q.eq('threadId', resultThreadId)).unique();
       // An "any" one the owner key made names a thread of a runner on the main key, never one with its own (lib.ts ownerFenced).
       if (t && ownThreadOnly(caller, t.threadId) && (c.runnerId === 'any' ? (caller.owner && !(await ownerFenced(ctx, caller, t.runnerId))) || t.runnerId === (caller as { runnerId?: string }).runnerId : t.runnerId === c.runnerId)) made = resultThreadId;
@@ -4713,10 +4613,10 @@ export const runnerLogins = query({
 // ------------------------------------------------------------ audit (tb runner audit)
 // What a Mac that held the shared key before runner keys could have left
 // behind, which rotating the key doesn't undo: phone tokens, runner keys,
-// schedules (any runner, any text, folder and permissions), Pocket cards
-// filed with the main key, and messages past a thread's own last seq (the
-// runner gives those: `heads`, from its own threads). Owner only. Listed
-// for Mike to judge; auditRemove takes out what he picks.
+// schedules (any runner, any text, folder and permissions), and messages past
+// a thread's own last seq (the runner gives those: `heads`, from its own
+// threads). Owner only. Listed for Mike to judge; auditRemove takes out what
+// he picks.
 
 const AUDIT_TEXT = 160;
 // A page of one section at a time, so a flood of rows, or rows made huge
@@ -4724,21 +4624,19 @@ const AUDIT_TEXT = 160;
 // the audit itself fail: credentials are read live ones only, straight from
 // an index, and planted messages a few at a time.
 // Pages are sized by how big a row can be: tokens and keys are small; a
-// schedule, card or picture row the old shared key wrote could be huge
+// schedule or picture row the old shared key wrote could be huge
 // (the main key's writes aren't capped), and a whole row is read either way.
 const AUDIT_PAGE = 100;
 const AUDIT_SCHEDULES = 10;
-const AUDIT_CARDS = 5;
 const AUDIT_MESSAGES = 5;
 const AUDIT_PICTURES = 5;
-const sections = ['tokens', 'runnerKeys', 'schedules', 'runnerSchedules', 'cards', 'messages', 'replyImages', 'shareImages'] as const;
+const sections = ['tokens', 'runnerKeys', 'schedules', 'runnerSchedules', 'messages', 'replyImages', 'shareImages'] as const;
 
 // What a row was when the audit showed it: auditRemove touches it only if it still is.
 function versionOf(kind: string, row: Record<string, any>): string {
   if (kind === 'token') return `${row.expiresAt}:${row.revokedAt ?? ''}`;
   if (kind === 'key') return `${row.createdAt}:${row.revokedAt ?? ''}`;
   if (kind === 'schedule') return String(row.updatedAt);
-  if (kind === 'card') return String(row.updatedAt);
   return String(row._creationTime);
 }
 
@@ -4786,10 +4684,6 @@ export const audit = query({
       }
       return done(rows, page[page.length - 1]?._creationTime, page.length === AUDIT_SCHEDULES);
     }
-    if (section === 'cards') {
-      const page = await ctx.db.query('pocketCards').withIndex('by_runnerId', (q) => q.eq('runnerId', undefined).gt('_creationTime', after)).take(AUDIT_CARDS);
-      return done(page.map((c) => ({ kind: 'card', id: c._id, version: versionOf('card', c), title: t(c.title, 60), ...(c.threadId ? { threadId: t(c.threadId, 64) } : {}), updatedAt: t(c.updatedAt, 40) })), page[page.length - 1]?._creationTime, page.length === AUDIT_CARDS);
-    }
     // Per thread, past its own last seq. The cursor is "<thread index>:<seq>".
     const list = heads ?? [];
     let [i, seq] = cursor && /^\d+:-?\d+$/.test(cursor) ? cursor.split(':').map(Number) as [number, number] : [0, -Infinity];
@@ -4815,7 +4709,7 @@ export const auditRemove = mutation({
   handler: async (ctx, { key, rows }) => {
     await runnerAuth(ctx, key, 'auditRemove');
     let n = 0;
-    const tableOf: Record<string, string[]> = { token: ['tokens'], key: ['runnerKeys'], schedule: ['schedules'], card: ['pocketCards'], message: ['messages'], picture: ['replyImages', 'shareImages'] };
+    const tableOf: Record<string, string[]> = { token: ['tokens'], key: ['runnerKeys'], schedule: ['schedules'], message: ['messages'], picture: ['replyImages', 'shareImages'] };
     for (const r of rows) {
       for (const table of tableOf[r.kind] ?? []) {
         const id = ctx.db.normalizeId(table as 'tokens', r.id);
@@ -4844,7 +4738,7 @@ export const auditRemove = mutation({
 
 // `tb runner revoke <runnerId> --purge`: everything a runner wrote, once its
 // key is revoked (a live one would write it all again): threads with their
-// messages and pictures, sidebar rows, Pocket cards, schedules, projects
+// messages and pictures, sidebar rows, schedules, projects
 // with their pictures, accounts, its runner row. A batch a call, so a big
 // runner takes a few; `done` says when there's nothing left.
 const PURGE_BATCH = 50;
@@ -4908,7 +4802,7 @@ export async function purgeRunnerRows(ctx: MutationCtx, runnerId: string): Promi
     if (rows === 0) await dropThread(ctx, t.threadId, t);
     return false;
   }
-  for (const table of ['threadIndex', 'pocketCards', 'runnerRequests', 'schedules', 'projects', 'projectHeads', 'projectNotes', 'accounts', 'runnerLogins'] as const) {
+  for (const table of ['threadIndex', 'runnerRequests', 'schedules', 'projects', 'projectHeads', 'projectNotes', 'accounts', 'runnerLogins'] as const) {
     if (spent()) return false;
     for await (const r of ctx.db.query(table).withIndex('by_runnerId', (q: any) => q.eq('runnerId', runnerId)) as AsyncIterable<Doc<typeof table>>) {
       read(r);
@@ -4944,7 +4838,7 @@ export async function purgeRunnerRows(ctx: MutationCtx, runnerId: string): Promi
 // by hand, dry run unless told otherwise. It says which rows and how many,
 // never what was in them. Nothing changes for a runner: what it remembers
 // sending is unaffected, so it re-sends nothing. The owner key's only.
-const SCRUB_TABLES = ['messages', 'threads', 'threadIndex', 'projects', 'schedules', 'pocketCards', 'accounts', 'commands', 'replyImages', 'shareImages', 'pools', 'runners', 'tokens', 'runnerKeys', 'runnerStats', 'projectIcons', 'projectHeads', 'projectNotes', 'eventBodies'] as const;
+const SCRUB_TABLES = ['messages', 'threads', 'threadIndex', 'projects', 'schedules', 'accounts', 'commands', 'replyImages', 'shareImages', 'pools', 'runners', 'tokens', 'runnerKeys', 'runnerStats', 'projectIcons', 'projectHeads', 'projectNotes', 'eventBodies'] as const;
 
 function sameOr<T extends Record<string, any>>(doc: T, next: T): T {
   return Object.keys({ ...doc, ...next }).every((k) => doc[k] === next[k]) ? doc : next;
@@ -4985,8 +4879,6 @@ export const scrubStoredBatch = mutation({
       changed.push(String(_id));
       if (!apply) continue;
       const next = { ...scrubbed };
-      // A card's lookup key follows its title, for its runner if it has one.
-      if (table === 'pocketCards') next.key = cardKey(row.runnerId ? ({ owner: false, runnerId: row.runnerId } as Caller) : ({ owner: true } as Caller), next.title);
       // So a Mac watching only what changed (threadIndexSince) hears of it.
       if (table === 'threadIndex' || table === 'schedules') next.updatedMs = Date.now();
       await ctx.db.replace(_id as any, next as any);

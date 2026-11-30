@@ -1167,7 +1167,6 @@ export function phoneCommands(runner: Runner, remote?: Pick<Peers, 'owns' | 'cal
     create: (p) => runner.createAfterModelProbe(p),
     share: (id, p) => at(id, 'threads.share', { ...p }, () => runner.share(id, p)),
     interrupt: (id, opts) => at(id, 'threads.interrupt', opts?.byMike === false ? { byAgent: true } : {}, () => runner.interrupt(id, { byMike: opts?.byMike !== false })),
-    quickAsk: (p) => runner.quickAsk(p),
     pressButton: (id, buttonId) => at(id, 'buttons.press', { buttonId }, () => runner.pressButton(id, buttonId)),
     listReviews: (id) => at(id, 'reviews.list', {}, () => runner.listReviews(id)),
     getReview: (id, reviewId) => at(id, 'reviews.get', { reviewId }, () => runner.getReview(id, reviewId)),

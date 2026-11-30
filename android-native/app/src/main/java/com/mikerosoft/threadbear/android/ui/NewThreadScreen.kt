@@ -91,7 +91,6 @@ fun NewThreadScreen(close: () -> Unit) {
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     val retry = remember { model.shell.retryDraft.value.also { model.shell.retryDraft.value = null } }
-    val startText = remember { model.shell.composeText.value.also { model.shell.composeText.value = null } }
     val box = rememberPhotoBox()
     val dictation = rememberDictation()
     val scope = rememberCoroutineScope()
@@ -133,8 +132,6 @@ fun NewThreadScreen(close: () -> Unit) {
         if (retry != null) {
             box.restore(retry.text, retry.photos)
             retry.photos.forEach(model::retryUpload)
-        } else if (startText != null && box.text.text.isEmpty()) {
-            box.restore(startText, emptyList())
         }
         withFrameNanos { }
         runCatching { focus.requestFocus() }
