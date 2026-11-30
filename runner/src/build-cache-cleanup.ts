@@ -121,8 +121,8 @@ export function lockHeldByOther(file: string): Promise<boolean | undefined> {
 // Renames `from` to `to` while holding the flock on `lock` without waiting.
 export function renameUnderLock(lock: string, from: string, to: string): Promise<boolean> {
   const cmd: [string, string[]] | undefined =
-    process.platform === 'darwin' ? ['/usr/bin/lockf', ['-k', '-s', '-t', '0', lock, 'mv', from, to]]
-    : process.platform === 'linux' ? ['flock', ['-n', lock, 'mv', from, to]]
+    process.platform === 'darwin' ? ['/usr/bin/lockf', ['-k', '-s', '-t', '0', lock, 'mv', '--', from, to]]
+    : process.platform === 'linux' ? ['flock', ['-n', lock, 'mv', '--', from, to]]
     : undefined;
   if (!cmd) return Promise.resolve(false);
   return new Promise((resolve) => {
@@ -193,6 +193,43 @@ export function findCargoBuildDirs(worktree: string): string[] {
   return found;
 }
 
+// Finds Cargo lock files inside a target directory: `<target>/.cargo-lock`,
+// `<target>/<profile>/.cargo-lock` (e.g. `debug/.cargo-lock`), and
+// `<target>/<triple>/<profile>/.cargo-lock`. Returns undefined if the target
+// cannot be listed so callers treat it as busy.
+export function findCargoLockFiles(dir: string): string[] | undefined {
+  const found: string[] = [];
+  const check = (parent: string) => {
+    const lock = path.join(parent, '.cargo-lock');
+    if (fs.existsSync(lock)) found.push(lock);
+  };
+  const listSubdirs = (parent: string): string[] | undefined => {
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(parent);
+    } catch {
+      return undefined;
+    }
+    const dirs: string[] = [];
+    for (const name of entries) {
+      if (SKIP_TOP_DIRS.has(name) || name.startsWith('.')) continue;
+      const full = path.join(parent, name);
+      if (isRealDir(full)) dirs.push(full);
+    }
+    return dirs;
+  };
+  check(dir);
+  const level1 = listSubdirs(dir);
+  if (!level1) return undefined;
+  for (const sub1 of level1) {
+    check(sub1);
+    const level2 = listSubdirs(sub1);
+    if (!level2) return undefined;
+    for (const sub2 of level2) check(sub2);
+  }
+  return found;
+}
+
 function anyInside(cwds: Iterable<string>, dir: string): boolean {
   const prefix = dir + path.sep;
   for (const c of cwds) if (c === dir || c.startsWith(prefix)) return true;
@@ -250,11 +287,11 @@ export class BuildCacheCleaner {
 
     // Order: cheapest to lose first.
     const steps: (() => Promise<void>)[] = [
-      () => this.cleanWorktrees(low, cleared, 'idle'),
-      () => this.cleanSharedCaches(low, cleared, ['ios-builds', 'update-desktop', 'update']),
-      () => this.cleanWorktrees(low, cleared, 'open'),
-      () => this.cleanSharedCaches(low, cleared, ['check-desktop-target']),
-      () => this.cleanLocalSharedBuilds(low, cleared),
+      () => this.cleanWorktrees(low, cleared, 'idle', enoughFreed),
+      () => this.cleanSharedCaches(low, cleared, ['ios-builds', 'update-desktop', 'update'], enoughFreed),
+      () => this.cleanWorktrees(low, cleared, 'open', enoughFreed),
+      () => this.cleanSharedCaches(low, cleared, ['check-desktop-target'], enoughFreed),
+      () => this.cleanLocalSharedBuilds(low, cleared, enoughFreed),
     ];
 
     for (const step of steps) {
@@ -292,7 +329,12 @@ export class BuildCacheCleaner {
 
   private async cargoTargetBusy(dir: string): Promise<boolean> {
     if (this.now() - latestMtime(dir) < QUIET_WINDOW_MS) return true;
-    return (await this.isLockHeld(path.join(dir, '.cargo-lock'))) !== false;
+    const locks = findCargoLockFiles(dir);
+    if (!locks) return true;
+    for (const lock of locks) {
+      if ((await this.isLockHeld(lock)) !== false) return true;
+    }
+    return false;
   }
 
   private async renameAndRemove(dir: string, stillSafe: () => boolean, why: string, cleared: ClearedCache[]): Promise<boolean> {
@@ -350,7 +392,7 @@ export class BuildCacheCleaner {
     return undefined;
   }
 
-  private async cleanWorktrees(low: boolean, cleared: ClearedCache[], pass: 'idle' | 'open'): Promise<void> {
+  private async cleanWorktrees(low: boolean, cleared: ClearedCache[], pass: 'idle' | 'open', stop: () => boolean): Promise<void> {
     const records = this.deps.records();
     const byId = new Map(records.map((r) => [r.id, r]));
     const mains = new Set<string>();
@@ -367,9 +409,11 @@ export class BuildCacheCleaner {
     let cwds: string[] | undefined;
 
     for (const main of mains) {
+      if (stop()) return;
       const slots = await readSlots(main, claims).catch(() => undefined);
       if (!slots) continue;
       for (const slot of slots) {
+        if (stop()) return;
         const match = this.slotEligibility(slot, pass, low, byId);
         if (!match || !slot.admin) continue;
         const wt = realpath(slot.checkout.path);
@@ -389,6 +433,7 @@ export class BuildCacheCleaner {
 
         const admin = slot.admin;
         for (const rel of dirs) {
+          if (stop()) return;
           const dir = path.join(wt, rel);
           if (!(await git(wt, ['check-ignore', '-q', '--', rel])).ok) continue;
           if (await this.cargoTargetBusy(dir)) continue;
@@ -398,7 +443,7 @@ export class BuildCacheCleaner {
     }
   }
 
-  private async cleanSharedCaches(low: boolean, cleared: ClearedCache[], which: string[]): Promise<void> {
+  private async cleanSharedCaches(low: boolean, cleared: ClearedCache[], which: string[], stop: () => boolean): Promise<void> {
     const root = this.cacheRoot;
     if (!isRealDir(root)) return;
     await this.removeLeftovers(root);
@@ -406,6 +451,7 @@ export class BuildCacheCleaner {
     const why = low ? 'low disk' : `unused for ${Math.round(SHARED_CACHE_MAX_AGE_MS / DAY)} days`;
 
     for (const name of which) {
+      if (stop()) return;
       if (name === 'check-desktop-target') {
         const dir = path.join(root, name);
         if (isRealDir(dir) && hasCacheDirTag(dir) && stale(dir) && !(await this.cargoTargetBusy(dir))) {
@@ -416,14 +462,22 @@ export class BuildCacheCleaner {
       } else if (name === 'update') {
         await this.cleanSwiftUpdate(path.join(root, name), stale, why, cleared);
       } else if (name === 'ios-builds') {
-        await this.cleanIosBuilds(root, path.join(root, name), stale, why, cleared);
+        await this.cleanIosBuilds(root, path.join(root, name), stale, why, cleared, stop);
       }
     }
   }
 
-  private async cleanIosBuilds(cacheRoot: string, dir: string, stale: (d: string) => boolean, why: string, cleared: ClearedCache[]): Promise<void> {
+  private async cleanIosBuilds(
+    cacheRoot: string,
+    dir: string,
+    stale: (d: string) => boolean,
+    why: string,
+    cleared: ClearedCache[],
+    stop: () => boolean,
+  ): Promise<void> {
     if (!isRealDir(dir)) return;
-    if ((await this.isLockHeld(path.join(cacheRoot, 'build.lock'))) !== false) return;
+    const lockFile = path.join(cacheRoot, 'build.lock');
+    if ((await this.isLockHeld(lockFile)) !== false) return;
     await this.removeLeftovers(dir);
     let names: string[];
     try {
@@ -432,10 +486,17 @@ export class BuildCacheCleaner {
       return;
     }
     for (const n of names) {
+      if (stop()) return;
       const sub = path.join(dir, n);
       if (!isRealDir(sub) || !stale(sub)) continue;
       if (this.now() - latestMtime(sub) < QUIET_WINDOW_MS) continue;
-      await this.renameAndRemove(sub, () => true, why, cleared);
+      const aside = path.join(dir, `${CLEARING_PREFIX}${n}-${this.now()}-${process.pid}`);
+      if (!(await (this.deps.moveUnderLock ?? renameUnderLock)(lockFile, sub, aside))) {
+        if ((await this.isLockHeld(lockFile)) !== false) return;
+        continue;
+      }
+      cleared.push({ path: sub, why });
+      await fs.promises.rm(aside, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 
@@ -510,7 +571,7 @@ export class BuildCacheCleaner {
   // check.sh's shared-<n> folders in ~/.cache/threadbear-check/local-builds.
   // Renamed aside while holding shared-<n>.lock so no build takes the slot
   // between checking the lock and moving the directory.
-  private async cleanLocalSharedBuilds(low: boolean, cleared: ClearedCache[]): Promise<void> {
+  private async cleanLocalSharedBuilds(low: boolean, cleared: ClearedCache[], stop: () => boolean): Promise<void> {
     const root = this.sharedBuildsRoot;
     if (!isRealDir(root)) return;
     await this.removeLeftovers(root);
@@ -522,6 +583,7 @@ export class BuildCacheCleaner {
       return;
     }
     for (const name of names) {
+      if (stop()) return;
       const dir = path.join(root, name);
       if (!isRealDir(dir)) continue;
       const age = this.now() - latestMtime(dir);
