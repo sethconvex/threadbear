@@ -6,8 +6,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeHarness, tmpDir } from '../helpers/fakes.ts';
-import { ConvexSync, BACKEND_API_VERSION, MOBILE_PICKER_API_VERSION, REMOVE_OWN_ROWS_API_VERSION, HEARTBEAT_MS, MISSING_GRACE_MS, PREVIEW_HOLD_MS, SETTLE_MS, USAGE_COPY_MS, PROJECT_ACTIVITY_MS, forBackend, rowDigest, toThreadDoc, type ThreadDoc } from '../../src/sync.ts';
-import { digest, loadSyncCache, saveSyncCache, SYNC_CACHE_MAX_AGE_MS } from '../../src/sync-cache.ts';
+import { ConvexSync, BACKEND_API_VERSION, MOBILE_PICKER_API_VERSION, REMOVE_OWN_ROWS_API_VERSION, HEARTBEAT_MS, MISSING_GRACE_MS, PREVIEW_HOLD_MS, SETTLE_MS, USAGE_COPY_MS, PROJECT_ACTIVITY_MS, THREAD_DOC_SHAPE, forBackend, rowDigest, toThreadDoc, type ThreadDoc } from '../../src/sync.ts';
+import { digest, loadSyncCache, projectByShape, saveSyncCache, SYNC_CACHE_MAX_AGE_MS } from '../../src/sync-cache.ts';
 import { nullLogger } from '../../src/log.ts';
 
 type Call = { kind: string; fn: string; args: Record<string, unknown> };
@@ -1241,4 +1241,100 @@ test('unchanged archived rows skip event log reads on restart and omit patch lin
   assert.deepEqual(s.docs(), []);
   assert.equal(archivedEventReads, 0, 'cached archived row did not open events log');
   await again.stop();
+});
+
+test('a failed full flush does not force folder patch loads on untouched archived threads', async () => {
+  const s = setup();
+  const archived = s.h.runner.create({ text: 'in den', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  s.h.adapter.last.init();
+  s.h.adapter.last.result();
+  s.h.runner.update({ threadId: archived.id, archived: true });
+  s.h.runner.flush();
+  // Simulate a fresh restart where archived's rt.patches is unset.
+  s.h.runner.threads.get(archived.id)!.rt.patches = undefined;
+  s.failing.value = 'sync:prune';
+
+  const sync = s.make();
+  sync.start();
+  await settle();
+  await sync.flushNow();
+  assert.equal(s.h.runner.threads.get(archived.id)?.rt.patches, undefined, 'failed flush catch path did not warm archived patches');
+  s.failing.value = undefined;
+  await sync.stop();
+});
+
+test('THREAD_DOC_SHAPE preserves every populated top-level and nested field, and active rows hash the whole row', () => {
+  const base: ThreadDoc = {
+    threadId: 't1',
+    runnerId: 'r1',
+    title: 'Title',
+    cwd: '/w',
+    accountId: 'claude-3',
+    poolId: 'personal',
+    provider: 'claude',
+    model: 'opus',
+    modelInUse: 'claude-opus-4-6',
+    effort: 'high',
+    effortInUse: 'high',
+    status: 'idle',
+    needsYou: false,
+    unread: false,
+    preview: 'hi',
+    createdAt: '2026-11-30T00:00:00.000Z',
+    lastActivityAt: '2026-11-30T00:00:00.000Z',
+    lastActivityMs: 1,
+    snoozedUntil: '2026-12-01T00:00:00.000Z',
+    snoozedUntilRestart: true,
+    wakeNote: 'until ready',
+    woke: { at: '2026-11-30T00:00:00.000Z', since: '2026-11-29T00:00:00.000Z' },
+    startedBy: { kind: 'thread', label: 'Agent', icon: 'bolt', why: 'follow-up' },
+    asked: 'ship it',
+    keywords: 'sync convex',
+    archivedAt: '2026-11-30T01:00:00.000Z',
+    starredAt: '2026-11-30T00:30:00.000Z',
+    coordinatorProjectId: 'p1',
+    costUsd: 1.25,
+    projects: [{ id: 'p1', title: 'Threadbear' }],
+    working: 'Testing',
+    earliestSeq: 1,
+    share: { access: 'link', slug: 'abc' },
+    asks: [{ action: 'Pick one', why: 'Why', reply: 'ok', options: ['A', 'B'], optionNotes: ['n1', 'n2'], suggested: 0, links: [{ title: 'PR', url: 'https://example.com' }], ticked: true }],
+    asksSeq: 5,
+    next: ['A', 'B'],
+    nextPick: 'one',
+    nextSuggested: 1,
+    looseEnds: [{ kind: 'thread', text: 'check', threadId: 't2', at: '2026-11-30T00:00:00.000Z' }],
+    review: {
+      reviewer: 'Codex',
+      independent: true,
+      rounds: 2,
+      threadId: 'r-thread',
+      panel: [{ reviewer: 'Codex', threadId: 'r-thread', independent: true }],
+      passed: true,
+      unstructured: true,
+      unchecked: true,
+      findings: [{ id: 1, round: 1, severity: 'medium', claim: 'c', where: 'a.ts:1', case: 'case', outcome: 'fixed', note: 'n', by: 'Codex' }],
+    },
+    cardTurn: 'turn1',
+    needs: 'nothing',
+    pendingReviews: 1,
+    waitingForRoom: { until: '2026-11-30T02:00:00.000Z', accountId: 'claude-3' },
+    waitingForNetwork: { since: '2026-11-30T00:00:00.000Z' },
+    waitState: 'done',
+    links: [{ title: 'Docs', url: 'https://example.com', icon: 'book' }],
+    view: 'den',
+  };
+  const approvals: NonNullable<ThreadDoc['pendingApproval']>[] = [
+    { approvalId: 'a1', kind: 'approval', seq: 2, name: 'Bash', title: 'Run', options: ['allow', 'deny'], inputSummary: 'ls', planSeq: 1, reason: 'shell' },
+    { approvalId: 'a2', kind: 'question', seq: 3, questions: [{ question: 'Pick?', header: 'H', multiSelect: false, options: [{ label: 'Yes', description: 'do it' }] }] },
+    { approvalId: 'a3', kind: 'secret', seq: 4, label: 'API key', reason: 'needed', placeholder: 'sk-...', key: 'pub' },
+  ];
+  for (const pendingApproval of approvals) {
+    const full: ThreadDoc = { ...base, pendingApproval };
+    assert.deepEqual(projectByShape(full, THREAD_DOC_SHAPE), full);
+  }
+  // Active rows hash the whole row directly so even an undeclared nested field triggers a write.
+  const active: ThreadDoc = { ...base, archivedAt: undefined, view: 'inbox' };
+  const withExtraNested = { ...active, review: { ...active.review!, futureField: 'v2' } } as ThreadDoc;
+  assert.notEqual(rowDigest(active).entry, rowDigest(withExtraNested).entry);
 });

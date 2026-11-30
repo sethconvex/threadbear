@@ -119,7 +119,7 @@ test("a code setup-token doesn't take fails rather than waiting out the session"
   }
 });
 
-test('cancel stops it, and nothing but a Claude login with a folder is taken', async () => {
+test('cancel stops it, and nothing but a Claude login with a folder is taken', { skip: NO_PTY }, async () => {
   const s = setUp();
   try {
     const start = await until(() => s.maker.step(s.account, {}), (a) => a.state === 'waiting');
@@ -132,6 +132,18 @@ test('cancel stops it, and nothing but a Claude login with a folder is taken', a
   } finally {
     s.done();
   }
+});
+
+test('a Windows runner says so rather than starting a pty', async () => {
+  const maker = new YearTokenMaker({
+    claudePath: 'claude',
+    platform: 'win32',
+    env: () => ({}),
+  });
+  const account = { id: 'claude-1', provider: 'claude', title: 'one', configDir: '/dir' } as Account;
+  const ans = await maker.step(account, {});
+  assert.equal(ans.state, 'failed');
+  assert.match(ans.message ?? '', /needs a Mac or Linux runner/);
 });
 
 test("a pasted code's state is the page's own", () => {

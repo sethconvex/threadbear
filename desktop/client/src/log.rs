@@ -55,7 +55,7 @@ pub fn path() -> Option<PathBuf> {
 /// `restart`, `send`, `automation`) and what happened.
 pub fn write(category: &str, message: &str) {
     let line = format!("{} {category} {message}\n", clock());
-    eprintln!("threadbear: {category} {message}");
+    let _ = writeln!(std::io::stderr(), "threadbear: {category} {message}");
     let Ok(mut guard) = FILE.lock() else { return };
     let Some(log) = guard.as_mut() else { return };
     if log.bytes + line.len() as u64 > MAX_BYTES {
@@ -127,5 +127,11 @@ mod tests {
         assert!(dir.join("desktop.log.1").exists());
         *FILE.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_without_file_does_not_panic() {
+        *FILE.lock().unwrap() = None;
+        write("test", "message without log file");
     }
 }

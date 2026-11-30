@@ -405,9 +405,9 @@ fn open_log() -> Option<std::fs::File> {
 /// A line in the update log, with the time, as well as on stderr: the
 /// installed app's stderr goes nowhere, and Show the Log is where Mike looks.
 fn note(line: &str) {
-    eprintln!("threadbear: {line}");
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "threadbear: {line}");
     if let Some(mut log) = open_log() {
-        use std::io::Write as _;
         let at = threadbear_core::inbox::iso_time(crate::now_ms());
         let _ = writeln!(log, "[{at}] app: {line}");
     }

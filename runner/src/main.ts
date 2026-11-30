@@ -951,6 +951,7 @@ async function main(): Promise<void> {
       ids: () => runner.listedIds().filter((id) => !movesRef?.gone(id)),
       listShared: () => runner.sharedSummaries().filter((t) => !movesRef?.gone(t.id)),
       get: (id) => runner.get(id),
+      peek: (id) => runner.peek(id),
       events: (id, o) => runner.events(id, o),
       cuts: (id) => runner.cuts(id),
       ...(box

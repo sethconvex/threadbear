@@ -1,9 +1,11 @@
-// `threadbear://thread/<id>`: a link that brings a thread up in the app, a port
-// of ThreadbearCore's ThreadLink.swift. BrowserBear's Open thread pill on an
-// agent's Chrome tab opens one (`open threadbear://thread/<id>`), so the thread
-// shows in the app rather than on the website. It comes from outside the app,
-// so all it can ever do is name a thread to show: anything else under the
-// scheme (the phone's `threadbear://pair`, `quickask`) is no thread link here.
+// `threadbear://thread/<id>`, `threadbear://new?…` and `threadbear://settings[/<section>]`:
+// links that act inside the app, a port of ThreadbearCore's ThreadLink.swift.
+// BrowserBear's Open thread pill on an agent's Chrome tab opens one
+// (`open threadbear://thread/<id>`), so the thread shows in the app rather
+// than on the website. A link comes from outside the app, so all it can ever
+// do is name a thread to show, fill in the new-thread box, or open one of
+// Settings' fixed sections: anything else under the scheme (the phone's
+// `threadbear://pair`, `quickask`) opens nothing here.
 
 pub const SCHEME: &str = "threadbear";
 
@@ -96,6 +98,49 @@ pub fn new_thread(url: &str) -> Option<NewThreadLink> {
     Some(link)
 }
 
+/// A `threadbear://settings[/<section>]` link: Settings opened on one of its
+/// fixed sections. The section is only named here; the app matches it against
+/// its fixed tabs so an unknown name opens nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsLink {
+    /// The section's name (lowercased), or None for General.
+    pub tab: Option<String>,
+}
+
+/// The Settings section a link asks for, or None for any other link. The
+/// scheme and host are matched case-insensitively; the optional section is the
+/// single path segment, percent-decoded and lowercased.
+pub fn settings(url: &str) -> Option<SettingsLink> {
+    let (scheme, rest) = url.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case(SCHEME) {
+        return None;
+    }
+    let rest = rest.strip_prefix("//")?;
+    // Cut query and fragment off first, as a URL parser does.
+    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    if !host.eq_ignore_ascii_case("settings") {
+        return None;
+    }
+    let mut parts = path
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|p| !p.is_empty());
+    let Some(first) = parts.next() else {
+        return Some(SettingsLink { tab: None });
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    let tab = crate::open_policy::percent_decode(first).to_ascii_lowercase();
+    if tab.contains('/') {
+        return None;
+    }
+    Some(SettingsLink { tab: Some(tab) })
+}
+
 /// The last thread among links the system handed over at once, as the Swift
 /// app's `application(_:open:)` takes the last of them.
 pub fn last_thread<'a>(urls: impl IntoIterator<Item = &'a str>) -> Option<String> {
@@ -140,6 +185,51 @@ mod tests {
             "a".repeat(NEW_THREAD_TEXT_MAX + 5)
         );
         assert_eq!(new_thread(&long).unwrap().text.len(), NEW_THREAD_TEXT_MAX);
+    }
+
+    #[test]
+    fn a_settings_link_names_its_section() {
+        assert_eq!(settings("threadbear://settings").unwrap().tab, None);
+        assert_eq!(settings("threadbear://settings/").unwrap().tab, None);
+        assert_eq!(
+            settings("threadbear://settings/general")
+                .unwrap()
+                .tab
+                .as_deref(),
+            Some("general")
+        );
+        assert_eq!(
+            settings("THREADBEAR://Settings/Keyboard?from=link#top")
+                .unwrap()
+                .tab
+                .as_deref(),
+            Some("keyboard"),
+            "scheme and host in any case; section lowercased"
+        );
+        assert_eq!(
+            settings("threadbear://settings/models/")
+                .unwrap()
+                .tab
+                .as_deref(),
+            Some("models")
+        );
+    }
+
+    #[test]
+    fn other_links_name_no_settings() {
+        for link in [
+            "threadbear://thread/abc",
+            "threadbear://new?text=hi",
+            "threadbear://pair?url=x",
+            "threadbear://settings/models/extra",
+            "threadbear://settings/models%2Fextra",
+            "threadbear:settings/general",
+            "https://settings/general",
+            "settings/general",
+            "",
+        ] {
+            assert_eq!(settings(link), None, "{link}");
+        }
     }
 
     #[test]

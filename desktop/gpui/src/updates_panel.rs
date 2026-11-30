@@ -1099,7 +1099,11 @@ impl Threadbear {
                 let picture = match got {
                     Ok(image) => Picture::Ready(Arc::new(image)),
                     Err(e) => {
-                        eprintln!("threadbear: couldn't load a changelog picture {url}: {e}");
+                        use std::io::Write as _;
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "threadbear: couldn't load a changelog picture {url}: {e}"
+                        );
                         Picture::Failed
                     }
                 };

@@ -3,7 +3,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeHarness, tick } from '../helpers/fakes.ts';
-import { ThreadIndex, toIndexRow, type IndexRow, type RemoteThreads } from '../../src/thread-index.ts';
+import { INDEX_ROW_SHAPE, ThreadIndex, toIndexRow, writeKey, type IndexRow, type RemoteThreads } from '../../src/thread-index.ts';
+import { projectByShape } from '../../src/sync-cache.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { Notification } from '../../src/runner.ts';
 
@@ -654,4 +655,36 @@ test('a sidebar field upgrade updates active rows without rewriting archived row
   await new Promise((r) => setImmediate(r));
   assert.equal(writes.flatMap((w) => w.rows).at(-1)?.poolId, 'work');
   index.stop();
+});
+
+test('INDEX_ROW_SHAPE preserves every populated sidebar field, and active rows hash the whole row', () => {
+  const full: IndexRow = {
+    threadId: 't1',
+    title: 'Title',
+    cwd: '/w',
+    accountId: 'claude-3',
+    poolId: 'personal',
+    provider: 'claude',
+    model: 'opus',
+    status: 'idle',
+    needsYou: false,
+    unread: false,
+    preview: 'ignored',
+    createdAt: '2026-11-30T00:00:00.000Z',
+    lastActivityAt: '2026-11-30T00:00:00.000Z',
+    snoozedUntil: '2026-12-01T00:00:00.000Z',
+    archivedAt: '2026-11-30T01:00:00.000Z',
+    starredAt: '2026-11-30T00:30:00.000Z',
+    coordinatorProjectId: 'p1',
+    startedBy: { kind: 'thread', label: 'Agent', icon: 'bolt', threadTitle: 'Parent', why: 'follow-up' },
+    asked: 'ship it',
+    keywords: 'sync',
+    permissionMode: 'ask',
+    waitState: 'done',
+  };
+  const { preview: _p, lastActivityAt: _l, ...rest } = full;
+  assert.deepEqual(projectByShape(rest, INDEX_ROW_SHAPE), rest);
+  const active: IndexRow = { ...full, archivedAt: undefined };
+  const withExtraNested = { ...active, startedBy: { ...active.startedBy!, futureField: 'v2' } } as IndexRow;
+  assert.notEqual(writeKey(active).entry, writeKey(withExtraNested).entry);
 });

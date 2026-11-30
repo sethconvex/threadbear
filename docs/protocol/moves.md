@@ -370,9 +370,9 @@ the mirror back as state. The Mac app doesn't use it.
   `working?` (the first unfinished background task's description),
   `pendingApproval?` (below), `earliestSeq?` (Messages, below), `share?` (see Sharing; API 8),
   `asks?` and `asksSeq?` (the open card, below; API 14), `next?` (below; API 14),
-  `links?: { title, url, icon? }[]` (API 28: the thread's url actions,
+  `links?: { title, url, icon? }[]` (API 28: active threads' url actions,
   past their `when`, with only an SF Symbol `icon`, so the phone shows
-  them and opens them itself) and `view` (`inbox`, `hibernating` or `den`,
+  them and opens them itself; omitted on archived threads) and `view` (`inbox`, `hibernating` or `den`,
   worked out the way the app's lists are). Nothing else from
   `ThreadSummary`: no `lastSeq`, context, panels, other actions, hooks or
   sub-agents, and never a tool result, diff or image (full sync, below, keeps those

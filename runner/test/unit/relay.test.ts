@@ -776,6 +776,184 @@ test("the sidebar's list keeps an archive made here until the backend's row show
   assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, undefined);
 });
 
+test('in-flight archive stays overlaid during the remote command, publishes thread.updated, and clears on failure', async () => {
+  const h = harness();
+  (h.remote.threads[0] as { waitState?: string }).waitState = 'done';
+  const updates = () =>
+    (h.published as { method: string; params: { thread?: Record<string, unknown> } }[])
+      .filter((n) => n.method === 'thread.updated')
+      .map((n) => n.params.thread!);
+
+  // Archive starts; BEFORE the remote runner finishes the command, a stale
+  // sidebar snapshot arrives (e.g. another remote thread changed).
+  const archive = h.relay.call(T, 'threads.update', { threadId: T, archived: true });
+  await new Promise((r) => setImmediate(r));
+  const mid = h.relay.overlay(h.remote).threads[0] as { archivedAt?: string; waitState?: string };
+  assert.equal(typeof mid.archivedAt, 'string', 'in-flight archive is overlaid before finishCommand');
+  assert.equal(mid.waitState, undefined, 'stale waitState is dropped while archive is in flight');
+
+  // Command succeeds -> transitions to settling and publishes thread.updated.
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done' });
+  const { thread } = (await archive) as { thread: { archivedAt?: string } };
+  assert.equal(typeof thread.archivedAt, 'string');
+  assert.equal(typeof updates().at(-1)?.archivedAt, 'string');
+
+  // Unarchive fails -> pending overlay is cleared and authoritative archived row is published.
+  h.remote.threads[0]!.archivedAt = at(10);
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, at(10));
+  const unarchive = h.relay.call(T, 'threads.update', { threadId: T, archived: false });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, undefined, 'in-flight unarchive overlaid');
+  h.subs.get('relay:commandState')![1]!.onUpdate({ state: 'failed', note: 'runner busy' });
+  await assert.rejects(unarchive, /runner busy/);
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, at(10), 'failed unarchive cleared');
+  assert.equal(updates().at(-1)?.archivedAt, at(10), 'failure publishes authoritative row');
+});
+
+test('rapid archive then undo: late archive completion and delayed archive row never flicker back to archived', async () => {
+  const h = harness();
+  const archive = h.relay.call(T, 'threads.update', { threadId: T, archived: true });
+  await new Promise((r) => setImmediate(r));
+  const undo = h.relay.call(T, 'threads.update', { threadId: T, archived: false });
+  await new Promise((r) => setImmediate(r));
+
+  // Archive finishes first while Undo is still in flight: Undo stays in control.
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done' });
+  await archive;
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, undefined);
+
+  // Undo finishes while Convex still shows the pre-Archive unarchived row.
+  h.subs.get('relay:commandState')![1]!.onUpdate({ state: 'done' });
+  await undo;
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, undefined);
+
+  // Delayed ThreadIndex flush from Archive arrives: Undo settling hides it!
+  h.remote.threads[0]!.archivedAt = at(20);
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, undefined, 'delayed archive flush does not flicker');
+
+  // Final ThreadIndex flush from Undo arrives: settles to idle, so a later phone archive wins.
+  delete h.remote.threads[0]!.archivedAt;
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, undefined);
+  h.remote.threads[0]!.archivedAt = at(30);
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, at(30), 'subsequent phone archive wins once settled');
+});
+
+test('in-flight hibernateWhen stays overlaid until the remote runner answers or fails', async () => {
+  const h = harness();
+  const p = h.relay.call(T, 'threads.hibernateWhen', { threadId: T, said: 'tomorrow morning' });
+  await new Promise((r) => setImmediate(r));
+  assert.ok(h.relay.overlay(h.remote).threads[0]!.snoozedUntil, 'hibernated in overlay while model runs');
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'failed', note: 'No time in that' });
+  await assert.rejects(p, /No time in that/);
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.snoozedUntil, undefined, 'cleared on failure');
+});
+
+test('hibernateWhen keeps PUT_AWAY if a prior snooze expires before the new wake time flushes', async () => {
+  const h = harness();
+  h.remote.threads[0]!.snoozedUntil = at(60);
+  const p = h.relay.call(T, 'threads.hibernateWhen', { threadId: T, said: 'next week' });
+  await new Promise((r) => setImmediate(r));
+  // Prior snooze expires while the remote LLM is running.
+  delete h.remote.threads[0]!.snoozedUntil;
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done' });
+  for (let i = 0; i < 6; i++) {
+    await new Promise((r) => setImmediate(r));
+    h.clock.advance(500);
+  }
+  const { thread } = (await p) as { thread: { snoozedUntil?: string; snoozedUntilRestart?: boolean } };
+  assert.equal(thread.snoozedUntilRestart, true, 'must stay put away instead of waking');
+  assert.ok(h.relay.overlay(h.remote).threads[0]!.snoozedUntil, 'overlay stays hibernated');
+});
+
+test('multi-field threads.update shields all requested fields upfront and cancels remaining on partial failure', async () => {
+  const h = harness();
+  const p = h.relay.call(T, 'threads.update', { threadId: T, title: 'Renamed', archived: true });
+  await new Promise((r) => setImmediate(r));
+  // While the first command (title) is still in flight, archivedAt is already shielded too.
+  const mid = h.relay.overlay(h.remote).threads[0]!;
+  assert.equal(mid.title, 'Renamed');
+  assert.equal(typeof mid.archivedAt, 'string');
+  // First command fails -> BOTH title and archivedAt are cancelled cleanly.
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'failed', note: 'boom' });
+  await assert.rejects(p, /boom/);
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.title, 'A thread');
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, undefined);
+});
+
+test('same-login model pick on an older remote runner omitting result.model keeps the picked model', async () => {
+  const h = harness({ apiVersion: 77 });
+  const p = h.relay.call(T, 'threads.update', { threadId: T, model: 'opus' });
+  await new Promise((r) => setImmediate(r));
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done' });
+  const { thread } = (await p) as { thread: { model?: string } };
+  assert.equal(thread.model, 'opus');
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.model, 'opus');
+});
+
+test('hibernateWhen waits past an intermediate UNTIL_RESTART flush for the real LLM wake time', async () => {
+  const h = harness();
+  const p = h.relay.call(T, 'threads.hibernateWhen', { threadId: T, said: 'tomorrow morning' });
+  await new Promise((r) => setImmediate(r));
+  // Remote runner writes intermediate UNTIL_RESTART while LLM thinks.
+  h.remote.threads[0]!.snoozedUntil = '9999-12-31T00:00:00.000Z';
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done' });
+  await new Promise((r) => setImmediate(r));
+  // One tick later, real LLM wake timestamp flushes to Convex.
+  h.remote.threads[0]!.snoozedUntil = at(7200);
+  h.clock.advance(250);
+  const { thread } = (await p) as { thread: { snoozedUntil?: string; snoozedUntilRestart?: boolean } };
+  assert.equal(thread.snoozedUntil, at(7200), 'waited past intermediate UNTIL_RESTART for real wake time');
+  assert.equal(thread.snoozedUntilRestart, undefined);
+});
+
+test('rapid Archive -> Undo where Undo fails after Archive succeeded keeps Archive shielded on Relay', async () => {
+  const h = harness();
+  const archive = h.relay.call(T, 'threads.update', { threadId: T, archived: true });
+  await new Promise((r) => setImmediate(r));
+  const undo = h.relay.call(T, 'threads.update', { threadId: T, archived: false });
+  await new Promise((r) => setImmediate(r));
+
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done' });
+  await archive;
+  h.subs.get('relay:commandState')![1]!.onUpdate({ state: 'failed', note: 'runner offline' });
+  await assert.rejects(undo, /runner offline/);
+  assert.equal(typeof h.relay.overlay(h.remote).threads[0]!.archivedAt, 'string', 'Archive settling shield restored');
+});
+
+test('rapid login switch followed by model pick does not let late login reply clobber settled model', async () => {
+  const h = harness({ apiVersion: 112 });
+  const login = h.relay.call(T, 'threads.update', { threadId: T, accountId: 'claude-2' });
+  await new Promise((r) => setImmediate(r));
+  // accountId is armed while in flight.
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.accountId, 'claude-2');
+
+  const pick = h.relay.call(T, 'threads.update', { threadId: T, model: 'opus' });
+  await new Promise((r) => setImmediate(r));
+  // Newer model pick confirms first.
+  h.subs.get('relay:commandState')![1]!.onUpdate({ state: 'done', result: { accountId: 'claude-2', model: 'opus' } });
+  await pick;
+  // Older login switch finishes late returning default sonnet: must NOT overwrite opus!
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done', result: { accountId: 'claude-2', model: 'sonnet' } });
+  await login;
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.model, 'opus');
+});
+
+test('hibernateWhen on a remote thread already at UNTIL_RESTART does not pin PUT_AWAY and block wakes', async () => {
+  const h = harness();
+  h.remote.threads[0]!.snoozedUntil = '9999-12-31T00:00:00.000Z';
+  const p = h.relay.call(T, 'threads.hibernateWhen', { threadId: T, said: 'when deploy finishes' });
+  await new Promise((r) => setImmediate(r));
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done' });
+  for (let i = 0; i < 6; i++) {
+    await new Promise((r) => setImmediate(r));
+    h.clock.advance(500);
+  }
+  await p;
+  // Thread wakes 5s later -> wake takes effect immediately (not swallowed by a 60s PUT_AWAY).
+  delete h.remote.threads[0]!.snoozedUntil;
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.snoozedUntil, undefined);
+});
+
 test("a change made here drops the row's wait state until the row shows the change", async () => {
   // Hibernated here while that runner's row still said done: the state
   // would have put it back in the inbox (Codex's review, 23 Nov).

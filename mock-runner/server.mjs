@@ -2677,13 +2677,14 @@ async function dispatch(client, method, p) {
       return { pools };
     }
     case 'mock.accounts': {
-      // Replaces the account list ({accounts}), or plays a runner from
+      // Replaces the account list ({accounts}), optional pools ({pools}), or plays a runner from
       // before step 4 ({old: true}: no usage, no clis.*) until {old: false}.
       if (Array.isArray(p.accounts)) accounts = p.accounts;
+      if (Array.isArray(p.pools)) pools = p.pools;
       if (typeof p.old === 'boolean') oldRunner = p.old;
       broadcast('accounts.updated', { accounts: publicAccounts() });
       if (!oldRunner) broadcast('pools.updated', { pools });
-      return { accounts: publicAccounts(), old: oldRunner };
+      return { accounts: publicAccounts(), pools, old: oldRunner };
     }
     case 'mock.summaryList':
       summaryListOverride = p.value;

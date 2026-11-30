@@ -158,6 +158,17 @@ Feature: The chips under the message box
     And the "model" menu has a row "[x] alex+3"
     And the "model" menu has a row "# Pinned to alex+3"
 
+  @composer.modelpicker @swift-pending
+  Scenario: A pool with 10 logins collapses inline pills to one row and expands with +N
+    Given the Claude pool has 10 logins
+    When I open the model picker
+    And I click "Show 7 more logins" in the model picker
+    And I click "Login: client-b" in the model picker
+    Then the model chip says "client-b · Fable 5.1"
+    When I open the model picker
+    And I click "Login: Auto" in the model picker
+    Then the model chip says "Claude · Fable 5.1"
+
   # A login, pool or folder change can't be guessed, so the chip that shows it
   # spins and takes no clicks until the runner has made it (the every-click
   # rule). The Swift app spins them too (ComposerChip.busy), but its dump,

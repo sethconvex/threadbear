@@ -42,7 +42,8 @@ pub fn dropped<T>(kind: &str) {
     if let Some(log) = LOGGER.get() {
         log(&message);
     } else {
-        eprintln!("threadbear: decode {message}");
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "threadbear: decode {message}");
     }
 }
 
@@ -205,4 +206,14 @@ pub fn optional_uint<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::
         dropped::<Option<u64>>("integer field");
     }
     Ok(number)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropped_without_logger_does_not_panic() {
+        dropped::<u32>("test_field");
+    }
 }

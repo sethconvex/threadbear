@@ -413,6 +413,11 @@ impl Threadbear {
         self.run_command(command, window, cx);
     }
 
+    /// Opens the Usage panel where it sits, or under the threads if closed.
+    pub(crate) fn show_usage_panel(&mut self, cx: &mut Context<Self>) {
+        self.show_activity_panel(shell::USAGE, cx);
+    }
+
     /// One of the activity bar's panels, brought forward where it is, else
     /// under the threads as its button opens it (never closed, as a second
     /// click on the button would).

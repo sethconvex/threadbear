@@ -158,7 +158,11 @@ fn write_drafts(cx: &mut App) {
         )
     };
     if let Err(e) = result {
-        eprintln!("threadbear: couldn't save the review drafts: {e}");
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "threadbear: couldn't save the review drafts: {e}"
+        );
     }
 }
 

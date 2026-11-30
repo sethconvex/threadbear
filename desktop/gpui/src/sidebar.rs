@@ -536,12 +536,24 @@ impl SidebarState {
                                 .flatten()
                                 .any(|s| s.get("status").and_then(Value::as_str) == Some("running"))
                     });
+                    let mut expired_restored = false;
+                    if t.pending_updates.has_settling() {
+                        let restored = t.pending_updates.expire(crate::now_ms());
+                        for (id, values) in restored {
+                            if let Some(row) = t.threads.get_mut(&id).map(std::sync::Arc::make_mut)
+                            {
+                                threadbear_core::pending_updates::apply_fields(row, &values);
+                                expired_restored = true;
+                            }
+                            t.notify_panes_summary(&id, cx);
+                        }
+                    }
                     let twentieth = n.is_multiple_of(20);
-                    if twentieth || ticking {
+                    if twentieth || ticking || expired_restored {
                         cx.notify();
                     }
                     // A hibernating thread waking changes the badge's count.
-                    if twentieth {
+                    if twentieth || expired_restored {
                         t.refresh_dock_badge();
                     }
                 });
@@ -763,6 +775,74 @@ impl Threadbear {
         self.update_thread_with(id, change, params, busy, cx);
     }
 
+    fn finish_pending_update(
+        &mut self,
+        id: &str,
+        token: Option<u64>,
+        res: Result<Value, threadbear_client::runner::RpcError>,
+        cx: &mut Context<Self>,
+    ) {
+        match res {
+            Ok(value) => {
+                let reply = value
+                    .get("thread")
+                    .and_then(|v| serde_json::from_value::<ThreadSummary>(v.clone()).ok());
+                match token {
+                    Some(tok) => {
+                        let current = self.threads.get(id).cloned();
+                        let outcome = self.pending_updates.confirm(
+                            id,
+                            tok,
+                            current.as_deref(),
+                            reply.as_ref(),
+                            crate::now_ms(),
+                        );
+                        if outcome.was_current && !outcome.applied.is_empty() {
+                            if let Some(t) = self.threads.get_mut(id).map(std::sync::Arc::make_mut)
+                            {
+                                threadbear_core::pending_updates::apply_fields(t, &outcome.applied);
+                            }
+                            self.notify_panes_summary(id, cx);
+                        }
+                    }
+                    None => {
+                        if let Some(reply) = reply {
+                            if let Some(current) = self.threads.get(id).cloned() {
+                                let applied = self.pending_updates.confirm_untracked_settings(
+                                    &current,
+                                    &reply,
+                                    crate::now_ms(),
+                                );
+                                if !applied.is_empty() {
+                                    if let Some(t) =
+                                        self.threads.get_mut(id).map(std::sync::Arc::make_mut)
+                                    {
+                                        threadbear_core::pending_updates::apply_fields(t, &applied);
+                                    }
+                                    self.notify_panes_summary(id, cx);
+                                }
+                            }
+                        }
+                    }
+                }
+                self.refresh_dock_badge();
+            }
+            Err(e) => {
+                self.show_error(e.message, cx);
+                if let Some(tok) = token {
+                    let rollback = self.pending_updates.fail(id, tok, crate::now_ms());
+                    if !rollback.is_empty() {
+                        if let Some(t) = self.threads.get_mut(id).map(std::sync::Arc::make_mut) {
+                            threadbear_core::pending_updates::apply_fields(t, &rollback);
+                        }
+                        self.notify_panes_summary(id, cx);
+                        self.refresh_dock_badge();
+                    }
+                }
+            }
+        }
+    }
+
     fn update_thread_with(
         &mut self,
         id: &str,
@@ -774,16 +854,28 @@ impl Threadbear {
         let before = self.threads.get(id).cloned();
         if let Some(t) = self.threads.get_mut(id).map(std::sync::Arc::make_mut) {
             change(t);
-            // The runner's state is from before the change: the app's own
-            // rule draws the guess until the runner's next summary.
-            t.wait_state = None;
         }
-        let guess = self.threads.get(id).cloned();
+        let token = match (&before, self.threads.get(id)) {
+            (Some(b), Some(a)) => self.pending_updates.begin(b, a, false),
+            _ => None,
+        };
+        if self.pending_updates.clears_wait_state(id) {
+            if let Some(t) = self.threads.get_mut(id).map(std::sync::Arc::make_mut) {
+                // The runner's state is from before the change: the app's own
+                // rule draws the guess until the runner's next summary.
+                t.wait_state = None;
+            }
+            self.refresh_dock_badge();
+        }
+        if token.is_some() {
+            self.notify_panes_summary(id, cx);
+        }
         if let Some(key) = &busy {
             self.chip_busy.insert(key.clone());
         }
         let mut params = params;
         params["threadId"] = json!(id);
+        let id = id.to_owned();
         let client = self.client.clone();
         let remote = before.as_ref().is_some_and(|t| t.runner_id.is_some());
         let going = crate::call_for_thread(client, remote, "threads.update", params);
@@ -793,10 +885,7 @@ impl Threadbear {
                 if let Some(key) = &busy {
                     this.chip_busy.remove(key);
                 }
-                if let Err(e) = res {
-                    this.show_error(e.message, cx);
-                    threadbear_core::inbox::roll_back(&mut *this.threads, before, guess.as_deref());
-                }
+                this.finish_pending_update(&id, token, res, cx);
                 cx.notify();
             })
             .ok();
@@ -1141,7 +1230,7 @@ impl Threadbear {
         self.launch_flight(&id, crate::archive_flight::Destination::Hibernate, cx);
         let before = self.threads.get(&id).cloned();
         if let Some(t) = self.threads.get_mut(&id).map(std::sync::Arc::make_mut) {
-            t.snoozed_until = Some("9999-12-31T00:00:00.000Z".into());
+            t.snoozed_until = Some(threadbear_core::pending_updates::UNTIL_RESTART.into());
             t.snoozed_until_restart = None;
             t.wake_when = Some(json!({ "said": said, "pending": true }));
             t.waiting_on = None;
@@ -1150,17 +1239,21 @@ impl Threadbear {
             // As `update_thread`: the app's own rule draws the guess.
             t.wait_state = None;
         }
-        let guess = self.threads.get(&id).cloned();
+        let token = match (&before, self.threads.get(&id)) {
+            (Some(b), Some(a)) => self.pending_updates.begin(b, a, true),
+            _ => None,
+        };
+        if token.is_some() {
+            self.notify_panes_summary(&id, cx);
+            self.refresh_dock_badge();
+        }
         self.leave_selection(&id, next, window, cx);
         let params = json!({ "threadId": id, "said": said });
         let going = crate::call_action(self.client.clone(), "threads.hibernateWhen", params);
         cx.spawn(async move |this, cx| {
             let res = going.await;
             this.update(cx, |this, cx| {
-                if let Err(e) = res {
-                    this.show_error(e.message, cx);
-                    threadbear_core::inbox::roll_back(&mut *this.threads, before, guess.as_deref());
-                }
+                this.finish_pending_update(&id, token, res, cx);
                 cx.notify();
             })
             .ok();

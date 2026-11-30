@@ -56,6 +56,7 @@ pub mod open_anything;
 pub mod open_policy;
 pub mod outbox;
 pub mod panel_requests;
+pub mod pending_updates;
 pub mod pinned_panels;
 pub mod pools;
 pub mod private_file;

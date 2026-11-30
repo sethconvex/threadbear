@@ -167,6 +167,11 @@ pub struct Threadbear {
     /// "Moving to …" is put back on every summary that comes in meanwhile
     /// (threadbear_core::starting_moves).
     pub(crate) starting_moves: threadbear_core::starting_moves::StartingMoves,
+    /// Optimistic thread updates (`threads.update`, `threads.hibernateWhen`)
+    /// tracked as an explicit per-field state machine so stale snapshots
+    /// cannot flicker an archived/snoozed/starred thread back into the inbox
+    /// (threadbear_core::pending_updates).
+    pub(crate) pending_updates: threadbear_core::pending_updates::PendingUpdates,
     /// Threads whose Continue with Codex Sol is on its way: each its own,
     /// as a box in a panel of its own shows the offer too.
     pub(crate) continuing_refusal: HashSet<String>,
@@ -618,6 +623,7 @@ impl Threadbear {
             share_busy: false,
             chip_busy: Default::default(),
             starting_moves: Default::default(),
+            pending_updates: Default::default(),
             continuing_refusal: HashSet::new(),
             website_url: None,
             schedules_supported: false,
@@ -1110,9 +1116,12 @@ impl Threadbear {
                             self.load_list(cx);
                         }
                         // The other runners' list keeps the runner's own
-                        // word; everything shown gets a move just picked.
+                        // word; everything shown gets a move just picked and
+                        // any in-flight/settling optimistic updates.
                         let from_runner = t.clone();
-                        self.starting_moves.dress(&mut t, crate::now_ms());
+                        let now = crate::now_ms();
+                        self.starting_moves.dress(&mut t, now);
+                        self.pending_updates.dress(&mut t, now);
                         if let Some(b) = self.remote.box_of(t.runner_id.as_deref()) {
                             threadbear_core::sidebar::dress_box(&mut t, b);
                         }
@@ -1166,9 +1175,10 @@ impl Threadbear {
                         self.threads.remove(id);
                         self.failed_on_account.remove(id);
                         self.remote.recent.forget(id);
+                        self.pending_updates.forget(id);
                         self.refresh_dock_badge();
                     } else {
-                        self.apply_remote_index(cx);
+                        self.apply_remote_index(false, cx);
                     }
                 }
                 "runner.notice" => {
@@ -1415,11 +1425,24 @@ impl Threadbear {
                         }
                         let before = (*this.threads).clone();
                         let cleanup = list.apply(&mut *this.threads);
-                        // A move just picked stays shown over the new list.
+                        // A move just picked and any optimistic updates stay shown over the new list.
                         let now = crate::now_ms();
                         for id in this.starting_moves.threads() {
                             if let Some(t) = this.threads.get_mut(&id).map(Arc::make_mut) {
                                 this.starting_moves.dress(t, now);
+                            }
+                        }
+                        // Only dress rows that actually came from this local
+                        // list (`confirmed`): when `list.complete` is false,
+                        // remote/unlisted rows stay in `this.threads` with
+                        // Desktop's own optimistic state, and dressing them
+                        // here would feed our own guess back into `Observe`.
+                        for id in this.pending_updates.threads() {
+                            if !confirmed.contains(&id) {
+                                continue;
+                            }
+                            if let Some(t) = this.threads.get_mut(&id).map(Arc::make_mut) {
+                                this.pending_updates.dress(t, now);
                             }
                         }
                         let reload: std::collections::HashSet<_> = confirmed
@@ -1464,7 +1487,7 @@ impl Threadbear {
                         }
                         // Other runners' rows stay listed beside these (and
                         // kept threads no longer listed go, remote.rs).
-                        this.apply_remote_index(cx);
+                        this.apply_remote_index(false, cx);
                         this.list_error = None;
                         this.sidebar.loaded = true;
                         this.consider_milestone(cx);
@@ -1886,7 +1909,37 @@ impl Threadbear {
     pub(crate) fn store_reply_summary(&mut self, mut t: ThreadSummary) {
         let old = self.threads.get(&t.id).cloned();
         threadbear_core::inbox::keep_local_marks(&mut t, old.as_deref());
+        let now = crate::now_ms();
+        self.starting_moves.dress(&mut t, now);
+        self.pending_updates.dress(&mut t, now);
+        if let Some(b) = self.remote.box_of(t.runner_id.as_deref()) {
+            threadbear_core::sidebar::dress_box(&mut t, b);
+        }
         self.threads.insert(t.id.clone(), Arc::new(t));
+    }
+
+    /// Pushes the current `self.threads[id]` summary to every open or kept pane
+    /// showing `id`.
+    pub(crate) fn notify_panes_summary(&self, id: &str, cx: &mut Context<Self>) {
+        let Some(t) = self.threads.get(id).cloned() else {
+            return;
+        };
+        if let Some(pane) = &self.pane {
+            if pane.read(cx).summary.id == id {
+                pane.update(cx, |p, cx| p.summary_changed(&t, cx));
+            }
+        }
+        if let Some(pane) = &self.subagent_pane {
+            if pane.read(cx).summary.id == id {
+                pane.update(cx, |p, cx| p.summary_changed(&t, cx));
+            }
+        }
+        if let Some(pane) = self.thread_panel_pane(id) {
+            pane.update(cx, |p, cx| p.summary_changed(&t, cx));
+        }
+        if let Some(pane) = self.kept.get(id, cx) {
+            pane.update(cx, |p, cx| p.summary_changed(&t, cx));
+        }
     }
 
     /// A thread's message box, kept while others are open so what's typed

@@ -283,6 +283,244 @@ function opusLimit() {
   return { ...general, windows: [...general.windows, { kind: 'weekly_model' as const, title: 'Weekly Opus', remainingPercent: 0, resetsAt: new Date(START + 5 * MIN).toISOString() }] };
 }
 
+test('a deferred schedule prompt stays within its original permission ceiling', async (t) => {
+  const accounts = [{ ...listedLogin('first', 'claude', [modelChoice('fable')]), usage: fableRoom(0) }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  const scheduler = new Scheduler({ runner: h.runner, home: h.home, clock: h.clock, log: nullLogger });
+  scheduler.start();
+  t.after(() => scheduler.stop());
+  const schedule = await scheduler.create({
+    text: 'Weekly review', at: new Date(START + MIN).toISOString(), poolId: 'main',
+    model: 'fable', modelFallback: true, permissionMode: 'ask',
+  });
+  h.clock.advance(MIN);
+  await tick();
+  const threadId = scheduler.find(schedule.id).lastRun?.threadId;
+  assert.ok(threadId);
+  assert.ok(h.runner.get(threadId).waitingForRoom);
+  assert.equal(h.store.load(threadId)?.queue[0]?.ceiling, 'ask');
+  h.runner.update({ threadId, permissionMode: 'full' });
+  h.clock.advance(60 * MIN);
+  await tick();
+  assert.equal(h.adapter.sessions.length, 0);
+  assert.equal(h.runner.get(threadId).needsYou, true);
+});
+
+for (const legacy of [false, true]) test(`a Full scheduled prompt ${legacy ? 'without its original ceiling is held' : 'keeps its ceiling'} across restart`, async () => {
+  const accounts = [{ ...listedLogin('first', 'claude', [modelChoice('fable')]), usage: fableRoom(0) }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true, permissionMode: 'full' });
+  if (legacy) {
+    const record = h.store.load(thread.id)!;
+    delete record.scheduleStartCeiling;
+    h.store.save(record);
+  }
+  const restarted = h.restart();
+  restarted.clock.advance(61 * MIN);
+  await tick();
+  assert.equal(restarted.adapter.sessions.length, legacy ? 0 : 1);
+  if (legacy) assert.equal(restarted.runner.get(thread.id).needsYou, true);
+});
+
+for (const model of ['claude-fable-5-2', 'fable']) test(`a schedule waits for general room on ${model} while the catalog is unavailable`, async () => {
+  const accounts = [{ ...listedLogin('first', 'claude', [modelChoice('fable', 'claude-fable-5-2')]), defaultModel: 'opus' }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model, modelFallback: true });
+  h.adapter.last.init(undefined, 'claude-fable-5-2');
+  h.fake.base = accounts.map(a => ({ ...a, models: undefined }));
+  const opus = { ...opusLimit().windows[1], resetsAt: new Date(START + 7 * 24 * 60 * MIN).toISOString() };
+  h.setUsage('first', { ...room(0, 10)!, windows: [...room(0, 10)!.windows, opus] });
+  limit(h.adapter.last);
+  await tick();
+  assert.equal(h.runner.get(thread.id).waitingForRoom?.until, new Date(START + 11 * MIN).toISOString());
+  h.setUsage('first', { ...room(90)!, windows: [...room(90)!.windows, opus] });
+  h.clock.advance(11 * MIN);
+  await tick();
+  assert.equal(h.runner.get(thread.id).waitingForRoom, undefined);
+  assert.equal(h.runner.get(thread.id).model, model);
+  assert.equal(h.adapter.last.sent.at(-1)?.text, CARRY_ON_BACK);
+});
+
+test('an opted-in schedule honors a timed five-hour block ahead of a later weekly reset', async () => {
+  const usage = { ...room(90)!, windows: [
+    { kind: 'weekly' as const, title: 'Weekly', remainingPercent: 90, resetsAt: new Date(START + 7 * 24 * 60 * MIN).toISOString() },
+    fableRoom(90).windows[1],
+  ] };
+  const accounts = [{ ...listedLogin('first', 'claude', [modelChoice('fable')]), usage }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  h.adapter.last.init();
+  h.adapter.last.result('failed', undefined, "You've hit your 5-hour limit", { errorKind: 'usageLimit' });
+  await tick();
+  assert.equal(h.runner.get(thread.id).waitingForRoom?.until, new Date(START + 31 * MIN).toISOString());
+  h.clock.advance(31 * MIN);
+  await tick();
+  assert.equal(h.runner.get(thread.id).waitingForRoom, undefined);
+  assert.equal(h.adapter.last.sent.at(-1)?.text, CARRY_ON_BACK);
+});
+
+test('a repeating schedule skips every tick while its previous prompt waits for quota', async (t) => {
+  const exhausted = fableRoom(0);
+  exhausted.windows[1].resetsAt = new Date(START + 210 * MIN).toISOString();
+  const accounts = [{ ...listedLogin('first', 'claude', [modelChoice('fable')]), usage: exhausted }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  const scheduler = new Scheduler({ runner: h.runner, home: h.home, clock: h.clock, log: nullLogger });
+  scheduler.start();
+  t.after(() => scheduler.stop());
+  const schedule = await scheduler.create({ text: 'Hourly review', cron: '0 * * * *', timezone: 'UTC', poolId: 'main', model: 'fable', modelFallback: true });
+  for (let i = 0; i < 3; i++) {
+    h.clock.advance(60 * MIN);
+    await tick();
+    assert.equal(h.runner.list().length, 1);
+  }
+  assert.equal(scheduler.find(schedule.id).lastRun?.outcome, 'skipped');
+  h.clock.advance(31 * MIN);
+  await tick();
+  assert.equal(h.adapter.sessions.length, 1);
+  h.clock.advance(29 * MIN);
+  await tick();
+  assert.equal(h.runner.list().length, 1, 'the resumed run is still going');
+});
+
+test('a quiet scheduled check does not lose track of a resumed run', async (t) => {
+  const exhausted = fableRoom(0);
+  exhausted.windows[1].resetsAt = new Date(START + 150 * MIN).toISOString();
+  const accounts = [{ ...listedLogin('first', 'claude', [modelChoice('fable')]), usage: exhausted }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  let checks = 0;
+  const scheduler = new Scheduler({
+    runner: h.runner, home: h.home, clock: h.clock, log: nullLogger,
+    runCheck: async () => ({ ok: true, output: ++checks === 2 ? '' : `News ${checks}` }),
+  });
+  scheduler.start();
+  t.after(() => scheduler.stop());
+  const schedule = await scheduler.create({
+    text: 'Hourly review', check: 'look', cron: '0 * * * *', timezone: 'UTC',
+    poolId: 'main', model: 'fable', modelFallback: true,
+  });
+  h.clock.advance(60 * MIN);
+  await tick();
+  assert.equal(h.runner.list().length, 1);
+  h.clock.advance(60 * MIN);
+  await tick();
+  const quiet = scheduler.find(schedule.id).lastRun;
+  assert.equal(quiet?.outcome, 'skipped');
+  assert.equal(quiet?.threadId, undefined);
+  h.clock.advance(31 * MIN);
+  await tick();
+  assert.equal(h.adapter.sessions.length, 1);
+  h.clock.advance(29 * MIN);
+  await tick();
+  assert.equal(h.runner.list().length, 1);
+  assert.equal(h.adapter.sessions.length, 1);
+});
+
+test('archiving the latest scheduled run does not make an older turn the latest run', async (t) => {
+  const accounts = [listedLogin('first', 'claude', [modelChoice('fable')])];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  const scheduler = new Scheduler({ runner: h.runner, home: h.home, clock: h.clock, log: nullLogger });
+  scheduler.start();
+  t.after(() => scheduler.stop());
+  const schedule = await scheduler.create({
+    text: 'Hourly review', cron: '0 * * * *', timezone: 'UTC', poolId: 'main', model: 'fable', modelFallback: true,
+  });
+  h.clock.advance(60 * MIN);
+  await tick();
+  h.adapter.last.init();
+  h.clock.advance(MIN);
+  const { threadId } = await scheduler.runNow(schedule.id);
+  assert.ok(threadId);
+  h.adapter.last.init();
+  h.adapter.last.result();
+  await tick();
+  h.runner.update({ threadId, archived: true });
+  h.clock.advance(59 * MIN);
+  await tick();
+  assert.equal(scheduler.find(schedule.id).lastRun?.outcome, 'sent');
+  assert.equal(h.adapter.sessions.length, 3);
+});
+
+for (const change of ['model', 'cross-provider pool'] as const) test(`a deferred prompt rechecks quota after a ${change} change`, async () => {
+  const usage = opusLimit();
+  usage.windows.push(fableRoom(0).windows[1]);
+  const accounts = [
+    { ...listedLogin('first', 'claude', [modelChoice('fable'), modelChoice('opus')]), usage },
+    { ...listedLogin('codex', 'codex', [modelChoice('gpt-6-luna')]), usage: room(0, 10) },
+  ];
+  const h = poolHarness({ accounts, pools: [
+    { id: 'main', title: 'Main', accountIds: ['first'] },
+    { id: 'codex', title: 'Codex', accountIds: ['codex'] },
+  ] });
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  h.runner.update({ threadId: thread.id, ...(change === 'model' ? { model: 'opus' } : { poolId: 'codex' }) });
+  assert.equal(h.adapter.sessions.length + h.codex.sessions.length, 0);
+  const minutes = change === 'model' ? 6 : 11;
+  assert.equal(h.runner.get(thread.id).waitingForRoom?.until, new Date(START + minutes * MIN).toISOString());
+  if (change === 'cross-provider pool') h.setUsage('codex', room(90));
+  h.clock.advance(minutes * MIN);
+  await tick();
+  const adapter = change === 'model' ? h.adapter : h.codex;
+  assert.equal(adapter.sessions.length, 1);
+  if (change === 'model') assert.equal(adapter.last.opts.model, 'opus');
+});
+
+test('an explicitly selected picker model remains subject to its own quota without the catalog', async () => {
+  const usage = opusLimit();
+  usage.windows.push(fableRoom(0).windows[1]);
+  const accounts = [{ ...listedLogin('first', 'claude', [modelChoice('fable'), modelChoice('opus')]), defaultModel: 'opus', usage }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  h.runner.update({ threadId: thread.id, model: 'fable' });
+  assert.equal(h.runner.get(thread.id).waitingForRoom?.until, new Date(START + 61 * MIN).toISOString());
+  h.fake.base = accounts.map(a => ({ ...a, models: undefined }));
+  const updated = fableRoom(0);
+  updated.windows[1].resetsAt = new Date(START + 120 * MIN).toISOString();
+  h.setUsage('first', updated);
+  h.clock.advance(61 * MIN);
+  await tick();
+  assert.equal(h.adapter.sessions.length, 0);
+  assert.equal(h.runner.get(thread.id).waitingForRoom?.until, new Date(START + 121 * MIN).toISOString());
+  h.clock.advance(60 * MIN);
+  await tick();
+  assert.equal(h.adapter.last.opts.model, 'fable');
+});
+
+for (const removal of ['unqueue', 'delete'] as const) test(`removing a deferred prompt by ${removal} releases the next message`, async (t) => {
+  const accounts = [{ ...listedLogin('first', 'claude', [modelChoice('fable')]), usage: fableRoom(0) }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  const scheduler = new Scheduler({ runner: h.runner, home: h.home, clock: h.clock, log: nullLogger });
+  scheduler.start();
+  t.after(() => scheduler.stop());
+  const schedule = await scheduler.create({ text: 'Weekly review', cron: '@weekly', poolId: 'main', model: 'fable', modelFallback: true });
+  const { threadId, turnId } = await scheduler.runNow(schedule.id);
+  assert.ok(threadId && turnId);
+  h.runner.send(threadId, 'Actually check Y');
+  h.setUsage('first', fableRoom(90));
+  if (removal === 'unqueue') assert.equal(h.runner.unqueue(threadId, turnId), true);
+  else await scheduler.delete(schedule.id);
+  await tick();
+  assert.equal(h.runner.get(threadId).waitingForRoom, undefined);
+  assert.deepEqual(userMessages(h, threadId).map(e => e.text), ['Actually check Y']);
+});
+
+for (const mode of ['pool', 'new pinned login', 'confirm agent pin'] as const) test(`a user move to a ${mode} releases an earlier agent hold`, async () => {
+  const accounts = [
+    { ...listedLogin('first', 'claude', [modelChoice('fable')]), usage: fableRoom(0) },
+    listedLogin('second', 'claude', [modelChoice('fable')]),
+    listedLogin('third', 'claude', [modelChoice('fable')]),
+  ];
+  const h = poolHarness({ accounts, pools: accounts.map(a => ({ id: a.id, title: a.title, accountIds: [a.id] })) });
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'first', model: 'fable', modelFallback: true });
+  h.runner.update({ threadId: thread.id, ...(mode === 'confirm agent pin' ? { accountId: 'third' } : { poolId: 'second' }), byAgent: true });
+  assert.equal(h.adapter.sessions.length, 0);
+  const destination = mode === 'pool' ? { poolId: 'third' } : mode === 'new pinned login'
+    ? { poolId: null, accountId: 'third' } : { accountId: 'third' };
+  h.runner.update({ threadId: thread.id, ...destination });
+  await tick();
+  assert.equal(h.adapter.last.opts.account.id, 'third');
+  assert.deepEqual(userMessages(h, thread.id).map(e => e.text), ['Weekly review']);
+});
+
 test('a scheduled run can wait out a peer quota after auth fails on its fallback model', async () => {
   const accounts = [
     { ...listedLogin('first', 'claude', [modelChoice('fable'), modelChoice('opus')]), usage: fableRoom(80) },

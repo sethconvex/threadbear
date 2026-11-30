@@ -46,6 +46,7 @@ import type { RemoteThread, RemoteThreads } from './thread-index.ts';
 import type { Download, Post, Subscribe, Upload } from './sync.ts';
 import { picturesSaid, withoutCountLine } from './pictures.ts';
 import { EFFORT_LEVELS, ErrorCode, RpcError, isEffortLevel, remoteCreateMode, type Account, type AskAnswer, type LabReviewLedger } from './protocol.ts';
+import { PUT_AWAY, RelayOverrides, UNTIL_RESTART, type OverrideKey, type OverridePatch } from './relay-overrides.ts';
 import { seal } from './secrets.ts';
 
 export const SCALE = 8;
@@ -71,19 +72,10 @@ function wellFormed(p: Page): Page {
 // once it has said so for this long.
 const SETTLE_MS = 4000;
 const TAIL = 15;
-// How long a change made from here outranks the other runner's row in
-// replies (Relay.changed): the row catches up within seconds.
-const CHANGED_MS = 60_000;
 // Reading a shared thread's link from its row: an older runner writes the
 // row with its next batch rather than at once.
 const SHARE_READS = 5;
 const SHARE_READ_MS = 1000;
-// Hibernating until that runner restarts (runner.ts's UNTIL_RESTART, not
-// imported so this module doesn't load the whole runner).
-const UNTIL_RESTART = '9999-12-31T00:00:00.000Z';
-// Hibernated in words on that runner, its time not yet on the row (threads.hibernateWhen):
-// shown put away, and satisfied by any snoozed row.
-const PUT_AWAY = 'put-away';
 const PAGE = 50;
 // The most rows held for one thread. Past it the oldest go, and scrolling
 // back reads them again. Another runner writes its thread's rows, and can
@@ -660,9 +652,6 @@ export function wasNotSent(e: unknown): boolean {
   return Boolean(e && typeof e === 'object' && (e as { notSent?: boolean }).notSent);
 }
 
-type RememberedKey = keyof RemoteThread | 'effort';
-type RememberedPatch = Partial<RemoteThread> & { effort?: string };
-type RememberedEntry = { value: unknown; at: number; hadRow?: boolean; was?: unknown };
 type RowSettings = { modelInUse?: string; effort?: string; effortInUse?: string };
 
 export class Relay {
@@ -670,13 +659,12 @@ export class Relay {
   private watches = new Map<string, Watch>();
   // Threads made from here that the sidebar's list doesn't have yet.
   private made = new Map<string, RemoteThread>();
-  // Changes the other runner has made for us that its backend row may not
-  // show yet, kept a while so each reply carries them all: otherwise a
-  // markSeen answered after an archive, from the row that isn't archived
-  // yet, put the thread back in the app's inbox. Each field goes once the
-  // row shows it (so a later change from the phone isn't hidden) or after
-  // CHANGED_MS, whichever is first.
-  private changed = new Map<string, Map<RememberedKey, RememberedEntry>>();
+  // Explicit state machine for relayed field overrides (idle -> pending ->
+  // settling -> idle, relay-overrides.ts): armed BEFORE the remote command
+  // starts so stale sidebar snapshots during the Convex round-trip cannot
+  // flicker an archived/snoozed/starred thread back into the inbox, and kept
+  // until the backend row catches up or the grace window expires.
+  private overrides = new RelayOverrides();
   private sweepTimer?: TimerHandle;
   private reads = 0;
   // What those reads brought back, as JSON bytes (about what Convex bills
@@ -830,32 +818,17 @@ export class Relay {
     this.deps.publish({ method: 'thread.updated', params: { thread: { ...thread, ...(share ? { share } : {}) } } } as unknown as Notification);
   }
 
-  /** The row with the changes made from here that it doesn't show yet (`changed`). */
+  /** The row with active pending/settling overrides from here (`overrides`). */
   private withChanges<T extends Partial<RemoteThread>>(threadId: string, row: T | undefined): T & RowSettings {
     const w = this.watches.get(threadId);
     const rs = this.rowSettingsOf(w);
     const base: Record<string, unknown> = { ...row, ...rs };
-    const kept = this.changed.get(threadId);
-    if (!kept) return base as T & RowSettings;
-    const now = this.deps.clock.now();
-    const t: Record<string, unknown> = { ...base };
-    for (const [k, c] of kept) {
-      // effort lives on the watched threads row, never on the sidebar's
-      // threadIndex row: only treat it as caught up once w.row is loaded and
-      // either matches our change or moved off the pre-command value (e.g. a
-      // newer change from the phone whose row skipped ours).
-      const caughtUp = k === 'effort'
-        ? Boolean(w?.row && (shows(k, rs.effort, c.value) || (c.hadRow && rs.effort !== c.was)))
-        : Boolean(row && shows(k, row[k], c.value));
-      if (now - c.at >= CHANGED_MS || caughtUp) kept.delete(k);
-      else if (c.value === undefined) delete t[k];
-      else t[k] = c.value === PUT_AWAY ? UNTIL_RESTART : c.value;
-    }
-    if (!kept.size) this.changed.delete(threadId);
+    if (!this.overrides.has(threadId)) return base as T & RowSettings;
+    const { out, activeNonEffort } = this.overrides.apply(threadId, base, Boolean(row), Boolean(w?.row), this.deps.clock.now());
     // The row's state is from before the change: without it the app's own
     // rule draws the change (Codex's review, 23 Nov). Effort never moves waitState.
-    else if ([...kept.keys()].some((k) => k !== 'effort')) delete t.waitState;
-    return t as T & RowSettings;
+    if (activeNonEffort) delete out.waitState;
+    return out as T & RowSettings;
   }
 
   /**
@@ -876,11 +849,11 @@ export class Relay {
       const rs = this.rowSettingsOf(w);
       if (rs.modelInUse || rs.effort || rs.effortInUse) watchedSettings.add(w.threadId);
     }
-    if (!this.changed.size && !ends.size && !watchedSettings.size) return remote;
+    if (!this.overrides.size && !ends.size && !watchedSettings.size) return remote;
     return {
       ...remote,
       threads: remote.threads.map((t) => {
-        const row = this.changed.has(t.threadId) || watchedSettings.has(t.threadId) ? this.withChanges(t.threadId, t) : t;
+        const row = this.overrides.has(t.threadId) || watchedSettings.has(t.threadId) ? this.withChanges(t.threadId, t) : t;
         return ends.has(t.threadId) ? ({ ...row, looseEnds: ends.get(t.threadId) } as RemoteThread) : (row as RemoteThread);
       }),
     };
@@ -932,15 +905,83 @@ export class Relay {
       : `${name} has stopped sharing it, but Convex doesn't show that yet. Open Share again in a moment.`);
   }
 
-  /** A change the other runner has done, for replies until its row shows it (`changed`). */
-  private remember(threadId: string, patch: RememberedPatch, before?: { hadRow: boolean; effort?: string }): void {
-    const at = this.deps.clock.now();
-    const kept = this.changed.get(threadId) ?? new Map<RememberedKey, RememberedEntry>();
+  /** Arms pending overrides for `patch` BEFORE awaiting the remote command. */
+  private beginOverrides(
+    threadId: string,
+    patch: OverridePatch,
+    meta?: { hadRow?: boolean; effort?: string; snoozedWas?: string },
+  ): { opToken: number; tokens: Map<OverrideKey, number> } {
+    const now = this.deps.clock.now();
+    const opToken = this.overrides.allocToken();
+    const tokens = new Map<OverrideKey, number>();
     for (const [k, value] of Object.entries(patch)) {
-      const entry: RememberedEntry = k === 'effort' && before?.hadRow ? { value, at, hadRow: true, was: before.effort } : { value, at };
-      kept.set(k as RememberedKey, entry);
+      const key = k as OverrideKey;
+      const beginMeta = key === 'effort' && meta?.hadRow
+        ? { hadRow: true, was: meta.effort }
+        : key === 'snoozedUntil' && value === PUT_AWAY && meta?.snoozedWas !== undefined
+          ? { was: meta.snoozedWas }
+          : undefined;
+      tokens.set(key, this.overrides.begin(threadId, key, value, now, beginMeta, opToken));
     }
-    this.changed.set(threadId, kept);
+    return { opToken, tokens };
+  }
+
+  /** Transitions pending overrides for `handle` to settling (or idle if caught up). */
+  private confirmOverrides(
+    threadId: string,
+    handle: { opToken: number; tokens: Map<OverrideKey, number> },
+    patch: OverridePatch,
+    meta?: { hadRow?: boolean; effort?: string; snoozedWas?: string },
+  ): void {
+    const now = this.deps.clock.now();
+    const row = this.find(threadId);
+    const w = this.watches.get(threadId);
+    const rs = this.rowSettingsOf(w);
+    const handled = new Set<OverrideKey>();
+    for (const [k, value] of Object.entries(patch)) {
+      const key = k as OverrideKey;
+      handled.add(key);
+      const token = handle.tokens.get(key);
+      const hasRow = key === 'effort' ? Boolean(w?.row) : Boolean(row);
+      const rowValue = key === 'effort' ? rs.effort : row?.[key];
+      const confirmMeta = {
+        hasRow,
+        rowValue,
+        ...(key === 'effort' && meta?.hadRow ? { hadRow: true, was: meta.effort } : {}),
+        ...(key === 'snoozedUntil' && value === PUT_AWAY && meta?.snoozedWas !== undefined ? { was: meta.snoozedWas } : {}),
+      };
+      if (token !== undefined) {
+        this.overrides.confirm(threadId, key, token, value, now, confirmMeta);
+      } else {
+        this.overrides.rememberConfirmed(threadId, key, value, now, confirmMeta, handle.opToken);
+      }
+    }
+    // Any pending key not present in the server-applied patch is cleared.
+    for (const [key, token] of handle.tokens) {
+      if (!handled.has(key)) this.overrides.cancel(threadId, key, token, now, false);
+    }
+    if (this.overrides.size) this.sweepSoon();
+  }
+
+  /** Cancels still-current pending overrides when the command fails (restoring any earlier confirmed fallback) or when the row already caught up. */
+  private cancelOverrides(threadId: string, handle: { opToken: number; tokens: Map<OverrideKey, number> }, restoreFallback = true): boolean {
+    const now = this.deps.clock.now();
+    let changed = false;
+    for (const [key, token] of handle.tokens) {
+      if (this.overrides.cancel(threadId, key, token, now, restoreFallback)) changed = true;
+    }
+    if (this.overrides.size) this.sweepSoon();
+    return changed;
+  }
+
+  /** Publishes `thread.updated` with the current overlaid summary (plus watched share if any). */
+  private publishSummary(threadId: string): Record<string, unknown> {
+    const w = this.watches.get(threadId);
+    const thread = this.summary(threadId);
+    if (w?.row) w.settingsSaid = JSON.stringify(this.settingsOf(thread));
+    const share = w?.row ? toShare(w.row.share) : undefined;
+    this.deps.publish({ method: 'thread.updated', params: { thread: { ...thread, ...(share ? { share } : {}) } } } as unknown as Notification);
+    return thread;
   }
 
   private runner(runnerId: string) {
@@ -1274,19 +1315,10 @@ export class Relay {
 
   private sweep(): void {
     const now = this.deps.clock.now();
-    for (const [id, kept] of this.changed) {
-      let effortExpired = false;
-      for (const [k, c] of kept) {
-        if (now - c.at >= CHANGED_MS) {
-          kept.delete(k);
-          if (k === 'effort') effortExpired = true;
-        }
-      }
-      if (!kept.size) this.changed.delete(id);
-      if (effortExpired) {
-        const w = this.watches.get(id);
-        if (w?.row) this.noteSettings(w);
-      }
+    const { expiredEffortThreads } = this.overrides.sweep(now);
+    for (const id of expiredEffortThreads) {
+      const w = this.watches.get(id);
+      if (w?.row) this.noteSettings(w);
     }
     for (const [id, w] of this.watches) {
       if (this.deps.subscribed(id)) {
@@ -1302,7 +1334,7 @@ export class Relay {
       }
       if (!w.unsub.length && now - w.usedAt >= FORGET_MS) this.watches.delete(id);
     }
-    if (this.watches.size) this.sweepSoon();
+    if (this.watches.size || this.overrides.size) this.sweepSoon();
   }
 
   // ---------------------------------------------------------------- pictures
@@ -1787,9 +1819,10 @@ export class Relay {
       case 'threads.markSeen': {
         // A write on the other runner and the backend: only when there's something unread.
         if (this.find(threadId)?.unread) {
+          const tokens = this.beginOverrides(threadId, { unread: false });
           await this.command(w.runnerId, threadId, 'update', { markSeen: true }).then(
-            () => this.remember(threadId, { unread: false }),
-            () => undefined,
+            () => this.confirmOverrides(threadId, tokens, { unread: false }),
+            () => { this.cancelOverrides(threadId, tokens); },
           );
         }
         return { thread: this.summary(threadId) };
@@ -1836,40 +1869,70 @@ export class Relay {
           if (p.byAgent === true || p.unconfine === false) change.by = 'agent';
           const hadRow = Boolean(w.row);
           const beforeEffort = hadRow ? this.rowSettingsOf(w).effort : undefined;
-          const done = await this.command(w.runnerId, threadId, 'update', change, { done: true });
+          const pendingPatch: OverridePatch = {};
+          if (typeof change.accountId === 'string') {
+            pendingPatch.accountId = change.accountId;
+            pendingPatch.poolId = undefined;
+          }
+          if (typeof change.model === 'string') pendingPatch.model = change.model;
+          else if (change.model === null) pendingPatch.model = undefined;
+          if (typeof change.effort === 'string') pendingPatch.effort = change.effort;
+          else if (change.effort === null) pendingPatch.effort = undefined;
+          const tokens = this.beginOverrides(threadId, pendingPatch, { hadRow, effort: beforeEffort });
+          let done: { result?: unknown };
+          try {
+            done = await this.command(w.runnerId, threadId, 'update', change, { done: true });
+          } catch (e) {
+            if (this.cancelOverrides(threadId, tokens)) this.publishSummary(threadId);
+            throw e;
+          }
           // What that runner applied (sync.ts apply), not what was asked:
           // it may put its login's default in place of a model that login
           // can't run, or drop an effort the model doesn't support, and a
           // remembered request would hide that for a minute. Without its
           // answer, the login alone, which it can't change.
           const applied = (done.result && typeof done.result === 'object' ? done.result : {}) as { accountId?: unknown; model?: unknown; effort?: unknown };
-          const patch: RememberedPatch = {};
+          const patch: OverridePatch = {};
           if (typeof applied.accountId === 'string') patch.accountId = applied.accountId;
           else if (typeof change.accountId === 'string') patch.accountId = change.accountId;
           if (change.accountId !== undefined) patch.poolId = undefined;
           if ('model' in applied) patch.model = typeof applied.model === 'string' ? applied.model : undefined;
+          // An older remote runner omits `result.model`; on a same-login model
+          // pick, keep what was asked so the reply doesn't revert the chip.
+          else if (change.model !== undefined && change.accountId === undefined) patch.model = typeof change.model === 'string' ? change.model : undefined;
           if ('effort' in applied) patch.effort = isEffortLevel(applied.effort) ? applied.effort : undefined;
           // sync.ts omits `effort` from `result` when undefined while always
           // sending `model`: treat absence alongside `model` as cleared.
           else if ('model' in applied) patch.effort = undefined;
           else if (change.effort !== undefined) patch.effort = typeof change.effort === 'string' ? change.effort : undefined;
-          this.remember(threadId, patch, { hadRow, effort: beforeEffort });
-          const thread = this.summary(threadId);
-          if (w.row) w.settingsSaid = JSON.stringify(this.settingsOf(thread));
-          const share = w.row ? toShare(w.row.share) : undefined;
-          this.deps.publish({ method: 'thread.updated', params: { thread: { ...thread, ...(share ? { share } : {}) } } } as unknown as Notification);
+          this.confirmOverrides(threadId, tokens, patch, { hadRow, effort: beforeEffort });
+          const thread = this.publishSummary(threadId);
           return { thread };
         }
-        // Kept as each is done, so one failing after another went through
-        // doesn't lose the one that did.
-        for (const [change, patch] of changes) {
-          await this.command(w.runnerId, threadId, 'update', { ...change, ...(p.byAgent === true ? { by: 'agent' } : {}) }, { done: true });
-          this.remember(threadId, patch);
+        // Arm all requested fields BEFORE awaiting the first command so later
+        // fields stay shielded while earlier commands are in flight. Confirm
+        // each as it lands, and on failure cancel the failed + remaining fields.
+        const planned = changes.map(([change, patch]) => ({ change, patch, tokens: this.beginOverrides(threadId, patch) }));
+        let anyConfirmed = false;
+        for (let i = 0; i < planned.length; i++) {
+          const step = planned[i]!;
+          try {
+            await this.command(w.runnerId, threadId, 'update', { ...step.change, ...(p.byAgent === true ? { by: 'agent' } : {}) }, { done: true });
+            this.confirmOverrides(threadId, step.tokens, step.patch);
+            anyConfirmed = true;
+          } catch (e) {
+            let cancelled = false;
+            for (let j = i; j < planned.length; j++) {
+              if (this.cancelOverrides(threadId, planned[j]!.tokens)) cancelled = true;
+            }
+            if (cancelled || anyConfirmed) this.publishSummary(threadId);
+            throw e;
+          }
         }
         // The app takes `{ thread }` back, as from any runner, and decodes
         // nothing else: `{}` failed every archive of another runner's thread
         // with a "Key 'thread' not found" banner after it had gone through.
-        return { thread: this.summary(threadId) };
+        return { thread: anyConfirmed ? this.publishSummary(threadId) : this.summary(threadId) };
       }
       case 'threads.hibernateWhen': {
         // An `update` with the words: that runner's hibernateWhen puts the
@@ -1883,18 +1946,40 @@ export class Relay {
         if (!said) throw new RpcError(ErrorCode.badParams, 'Say when it should wake.');
         if (said.length > 300) throw new RpcError(ErrorCode.badParams, 'Say it in 300 characters or fewer.');
         const before = this.find(threadId)?.snoozedUntil;
-        await this.command(w.runnerId, threadId, 'update', { snooze: { said, untilRestart: true } }, { done: true, ms: HIBERNATE_MS });
-        // Done can come before the row with its wake time: wait a little
-        // for it, and failing that answer it as put away, so the app
-        // doesn't put an awake row over its own guess. The row's real time
-        // replaces it when it comes.
-        for (let i = 0; i < SHARE_READS && this.find(threadId)?.snoozedUntil === before; i++) {
+        const hasRealWakeTime = () => {
+          const cur = this.find(threadId)?.snoozedUntil;
+          return typeof cur === 'string' && cur !== before && cur !== UNTIL_RESTART;
+        };
+        // Already hibernating on Convex: either a new snooze string arrived,
+        // or the thread was already at UNTIL_RESTART and stayed at UNTIL_RESTART
+        // (e.g. re-hibernating a topic-only / until-restart thread with a new
+        // topic-only phrase), so we shouldn't pin PUT_AWAY for 60s and block wakes.
+        const isAlreadyHibernating = () => {
+          const cur = this.find(threadId)?.snoozedUntil;
+          return typeof cur === 'string' && (cur !== before || cur === UNTIL_RESTART);
+        };
+        const tokens = this.beginOverrides(threadId, { snoozedUntil: PUT_AWAY }, { snoozedWas: before });
+        try {
+          await this.command(w.runnerId, threadId, 'update', { snooze: { said, untilRestart: true } }, { done: true, ms: HIBERNATE_MS });
+        } catch (e) {
+          if (this.cancelOverrides(threadId, tokens)) this.publishSummary(threadId);
+          throw e;
+        }
+        // Done can come before the row with its wake time (and while the LLM
+        // ran, the remote runner may have flushed an intermediate UNTIL_RESTART):
+        // wait briefly for a real non-UNTIL_RESTART wake time.
+        for (let i = 0; i < SHARE_READS && !hasRealWakeTime(); i++) {
           await new Promise<void>((r) => this.deps.clock.setTimeout(() => r(), SHARE_READ_MS / 4));
         }
-        // Kept for the sidebar's list too, until any snoozed row comes (or
-        // CHANGED_MS), so an update of the awake row can't bring it back.
-        if (this.find(threadId)?.snoozedUntil === before) this.remember(threadId, { snoozedUntil: PUT_AWAY });
-        return { thread: this.summary(threadId) };
+        // If Convex already shows it hibernating, drop PUT_AWAY so later wakes
+        // or real wake times come straight through; otherwise shield PUT_AWAY
+        // in settling until a new snoozed row arrives.
+        if (!isAlreadyHibernating()) {
+          this.confirmOverrides(threadId, tokens, { snoozedUntil: PUT_AWAY }, { snoozedWas: before });
+        } else {
+          this.cancelOverrides(threadId, tokens, false);
+        }
+        return { thread: this.publishSummary(threadId) };
       }
       case 'threads.share': {
         const access = p.access;
@@ -2085,15 +2170,6 @@ function fileOf(path: string, bytes: Uint8Array, mediaType: string, modifiedAt: 
 function toShare(s: RelayThreadRow['share']): Share | undefined {
   if (!s || typeof s.slug !== 'string') return undefined;
   return { access: s.access === 'link' ? 'link' : 'off', slug: s.slug };
-}
-
-// Whether the other runner's row already shows a change made from here:
-// its own times for archiving and starring, so only whether it's set.
-function shows(k: RememberedKey, row: unknown, kept: unknown): boolean {
-  if (kept === PUT_AWAY) return typeof row === 'string';
-  if (k === 'archivedAt' || k === 'starredAt') return (row !== undefined) === (kept !== undefined);
-  if (k === 'snoozedUntil' && typeof row === 'string' && typeof kept === 'string') return Date.parse(row) === Date.parse(kept);
-  return row === kept;
 }
 
 // The row has the input as one line; the card draws it under the key a

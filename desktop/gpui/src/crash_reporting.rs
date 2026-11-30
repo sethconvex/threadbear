@@ -90,7 +90,12 @@ pub(crate) fn start() {
     if let Some(r) = REPORTING.get() {
         *r.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
         if r.send {
-            eprintln!("threadbear: crash reporting on ({})", r.release);
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "threadbear: crash reporting on ({})",
+                r.release
+            );
         }
     }
     let _ = std::thread::Builder::new()
@@ -335,8 +340,9 @@ fn base(r: &Reporting, at: &str) -> serde_json::Map<String, Value> {
 
 /// Sends one event, or for an app that doesn't send, says what it would have.
 fn send(r: &Reporting, event: &Value, what: &str) {
+    use std::io::Write as _;
     if !r.send {
-        eprintln!("threadbear: would report {what}");
+        let _ = writeln!(std::io::stderr(), "threadbear: would report {what}");
         return;
     }
     let dsn_text = dsn();
@@ -353,8 +359,12 @@ fn send(r: &Reporting, event: &Value, what: &str) {
         dsn.auth_header("threadbear-desktop/1"),
         body,
     ) {
-        Ok(()) => eprintln!("threadbear: reported {what}"),
-        Err(e) => eprintln!("threadbear: couldn't report {what}: {e}"),
+        Ok(()) => {
+            let _ = writeln!(std::io::stderr(), "threadbear: reported {what}");
+        }
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "threadbear: couldn't report {what}: {e}");
+        }
     }
 }
 
@@ -461,5 +471,18 @@ mod tests {
             "{request}"
         );
         assert!(request.ends_with("hello"));
+    }
+
+    #[test]
+    fn send_when_disabled_does_not_panic() {
+        let r = super::Reporting {
+            folder: std::path::PathBuf::from("/nonexistent"),
+            send: false,
+            release: "0.1.0".into(),
+            build: None,
+            os: None,
+            wake: std::sync::Mutex::new(None),
+        };
+        super::send(&r, &serde_json::json!({}), "test event");
     }
 }

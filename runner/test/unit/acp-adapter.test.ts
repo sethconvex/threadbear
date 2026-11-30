@@ -3151,3 +3151,113 @@ test("Auto mode: explicit outside read/search is refused if its target is swappe
   await until(() => rep3.length === 1);
   assert.deepEqual(rep3[0], { outcome: { outcome: 'selected', optionId: 'reject' } });
 });
+
+test('native read/search waiting for approval skips runsAsCode and does not falsely reject if runsAsCode changes', async () => {
+  let release!: () => void;
+  let calls = 0;
+  let verdict: false | 'unsure' | true = 'unsure';
+  const r = rig({
+    mode: 'auto',
+    opts: {
+      runsAsCode: () => {
+        calls++;
+        return verdict;
+      },
+    },
+    answer: () => new Promise((res) => (release = () => res({ decision: 'allow' }))),
+  });
+  const s = r.start();
+  await ready(r, s);
+  const outside = path.join(fs.realpathSync(r.root), 'sibling');
+  fs.mkdirSync(outside);
+  const rep = fakeRequest(r, s, { toolCallId: 'rd1', kind: 'read', locations: [{ path: outside }], rawInput: { path: outside } });
+  await until(() => r.cards.length === 1);
+  assert.equal(calls, 0, 'native read must not invoke writeRunsAsCode');
+  verdict = false;
+  release();
+  await until(() => rep.length === 1);
+  assert.equal(calls, 0, 're-check after allow must not invoke writeRunsAsCode for native read');
+  assert.deepEqual(rep[0], { outcome: { outcome: 'selected', optionId: 'once' } });
+  assert.equal(events(r.outputs, 'system.note').filter((e) => /changed while it waited/.test((e as { text: string }).text)).length, 0);
+});
+
+test('edit waiting for approval allows runsAsCode risk decrease (unsure/true -> false) but refuses risk increase (false -> unsure/true, unsure -> true)', async () => {
+  const cases: { name: string; before: false | 'unsure' | true; after: false | 'unsure' | true; allowed: boolean }[] = [
+    { name: 'unsure -> false', before: 'unsure', after: false, allowed: true },
+    { name: 'true -> false', before: true, after: false, allowed: true },
+    { name: 'true -> unsure', before: true, after: 'unsure', allowed: true },
+    { name: 'false -> unsure', before: false, after: 'unsure', allowed: false },
+    { name: 'false -> true', before: false, after: true, allowed: false },
+    { name: 'unsure -> true', before: 'unsure', after: true, allowed: false },
+  ];
+  for (const c of cases) {
+    let release!: () => void;
+    let verdict: false | 'unsure' | true = c.before;
+    const r = rig({
+      mode: 'auto',
+      opts: { runsAsCode: () => verdict },
+      answer: () => new Promise((res) => (release = () => res({ decision: 'allow' }))),
+    });
+    const s = r.start();
+    await ready(r, s);
+    const file = path.join(fs.realpathSync(r.cwd), 'notes.txt');
+    fs.writeFileSync(file, 'hello\n');
+    const rep = fakeRequest(r, s, { toolCallId: `c-${c.name}`, kind: 'edit', locations: [{ path: file }], rawInput: { path: file, content: 'world\n' } });
+    await until(() => r.cards.length === 1);
+    verdict = c.after;
+    release();
+    await until(() => rep.length === 1);
+    if (c.allowed) {
+      assert.deepEqual(rep[0], { outcome: { outcome: 'selected', optionId: 'once' } }, `${c.name} should allow`);
+      assert.equal(events(r.outputs, 'system.note').filter((e) => /changed while it waited/.test((e as { text: string }).text)).length, 0, `${c.name} should not emit changed note`);
+    } else {
+      assert.deepEqual(rep[0], { outcome: { outcome: 'selected', optionId: 'reject' } }, `${c.name} should reject`);
+      assert.ok(events(r.outputs, 'system.note').some((e) => /changed while it waited/.test((e as { text: string }).text)), `${c.name} should emit changed note`);
+    }
+  }
+});
+
+test('switching to Full access while an approval waits allows a plain allow even if its target changed, without bypassing allowAlways or coordinator frame checks', async () => {
+  // 1. Plain allow after switching to Full access: allowed even when the file inode changed.
+  {
+    let release!: () => void;
+    const r = rig({ mode: 'auto', answer: () => new Promise((res) => (release = () => res({ decision: 'allow' }))) });
+    const s = r.start();
+    await ready(r, s);
+    const file = path.join(fs.realpathSync(r.cwd), 'notes.txt');
+    fs.writeFileSync(file, 'v1');
+    const rep = fakeRequest(r, s, { toolCallId: 'f1', kind: 'edit', locations: [{ path: file }], rawInput: { path: file, content: 'v2' } });
+    await until(() => r.cards.length === 1);
+    // Replace file with a new inode while waiting, then switch to Full access.
+    fs.rmSync(file);
+    fs.writeFileSync(file, 'v1b');
+    await s.setPermissionMode('full');
+    release();
+    await until(() => rep.length === 1);
+    assert.deepEqual(rep[0], { outcome: { outcome: 'selected', optionId: 'once' } });
+    assert.equal(events(r.outputs, 'system.note').filter((e) => /changed while it waited/.test((e as { text: string }).text)).length, 0);
+  }
+  // 2. allowAlways must never save a persistent rule when the folder changed, even if mode switched to Full.
+  {
+    let release!: () => void;
+    const r = rig({ mode: 'ask', answer: () => new Promise((res) => (release = () => res({ decision: 'allowAlways' }))) });
+    const s = r.start();
+    await s.setPermissionMode('ask');
+    await ready(r, s);
+    const home = fs.realpathSync(r.cwd);
+    fs.mkdirSync(path.join(home, 'safe'));
+    fs.mkdirSync(path.join(home, 'other'));
+    const link = path.join(home, 'link');
+    fs.symlinkSync(path.join(home, 'safe'), link);
+    const rep = fakeRequest(r, s, { toolCallId: 'f2', kind: 'execute', rawInput: { command: 'rm -rf dist', workdir: link } });
+    await until(() => r.cards.length === 1);
+    fs.unlinkSync(link);
+    fs.symlinkSync(path.join(home, 'other'), link);
+    await s.setPermissionMode('full');
+    release();
+    await until(() => rep.length === 1);
+    assert.deepEqual(rep[0], { outcome: { outcome: 'selected', optionId: 'reject' } });
+    assert.equal((s as unknown as { rules: Set<string> }).rules.size, 0, 'no rule saved for changed folder');
+  }
+});
+

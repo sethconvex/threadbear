@@ -238,7 +238,7 @@ pub fn retry() -> bool {
 /// copies wanted the same profile).
 fn log_line(log_file: &std::path::Path, line: &str) {
     use std::io::Write as _;
-    eprintln!("threadbear-web: {line}");
+    let _ = writeln!(std::io::stderr(), "threadbear-web: {line}");
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -396,7 +396,11 @@ pub fn start(launch: Launch) -> Result<(), String> {
             }
             run_message_loop();
             // Nothing quits this loop while the app runs.
-            eprintln!("threadbear-web: Chromium's message loop returned");
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "threadbear-web: Chromium's message loop returned"
+            );
         }))
     });
     // SAFETY: the shim takes no arguments and only schedules a main run-loop

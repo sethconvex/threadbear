@@ -1763,8 +1763,8 @@ your favourites under the ★ tab at the top of the provider rail, across all
 providers in the active pool; each provider's default model is marked Default.
 When any login isn't in a pool, a **No pool**
 tab appears after a divider so you can still pick its models and pin the thread
-directly to it (or choose a specific unpooled login from the Login line at the
-foot). OpenCode's
+directly to it (or choose a specific login from the inline pills at the foot,
+which stay on one row with `+N` to expand when a pool has many logins). OpenCode's
 free models work with no login; Cursor needs `agent login` first, and Grok
 `grok login`.
 Gemini on a Google AI plan (Pro or Ultra) runs through Google's own
@@ -2102,7 +2102,8 @@ too. The Mac app hasn't got it.
 
 Hold ⌘ to see the keys beside the buttons that have them. Settings (⌘,) >
 Keyboard lists every command in the menus that can have a key, and you can
-change any of them there. Click a command's key and press the new one. Esc
+change any of them there. On Windows and Linux there's no menu bar, so **About
+Threadbear** sits at the bottom of Settings' list of sections. Click a command's key and press the new one. Esc
 cancels, and Delete removes the key. A command with no key has an Add button,
 and one you've changed has Reset beside it.
 
@@ -2372,7 +2373,11 @@ app can start a thread for you with `threadbear://new?text=<words>`, plus
 box opens with the words in it, in that project and folder if this Mac has
 them, and nothing is sent until you press Send. The iPhone app takes the same
 link and opens its New thread sheet with the words (Earshot's Ask Claude
-button uses it to start a thread that works out who a voice was). With
+button uses it to start a thread that works out who a voice was). The desktop
+app also takes `threadbear://settings`, which opens Settings on General, and
+`threadbear://settings/<section>`, which opens the section it names (`general`,
+`models`, `pools`, `runners`, `devices` or `keyboard`), both from outside the
+app and from links inside a thread. With
 the new desktop app installed beside the Mac app, those links open the new
 one; `desktop/scripts/thread-links.sh swift` sends them back to the Mac app.
 

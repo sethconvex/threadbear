@@ -44,7 +44,7 @@ import { followSchedules } from './schedule-follow.ts';
 import { ThreadIndex, type RemoteThreads } from './thread-index.ts';
 import { forbiddenText } from './backend-errors.ts';
 export { forbiddenText };
-import { digest, dropSyncCache, formatDigest, keepUsedSchemas, loadSyncCache, parseDigest, projectByShape, saveSyncCache, schemaId, stableStringify, SYNC_CACHE_MAX_AGE_MS, type FieldShape } from './sync-cache.ts';
+import { digest, dropSyncCache, formatDigest, keepUsedSchemas, loadSyncCache, parseDigest, projectByShape, saveSyncCache, schemaId, stableStringify, SYNC_CACHE_MAX_AGE_MS, type DeepShape, type FieldShape } from './sync-cache.ts';
 import { paths, readRunnerJson, writeRunnerJson } from './config.ts';
 import { unplacedPictures } from './pictures.ts';
 import { listFolderFor } from './files.ts';
@@ -688,6 +688,7 @@ type Host = {
   // Optional fast paths avoiding full summaries of thousands of archived threads.
   ids?: () => string[];
   listShared?: () => ThreadSummary[];
+  peek?: (threadId: string) => ThreadSummary;
   get(threadId: string): ThreadSummary;
   events(threadId: string, opts: { afterSeq?: number; beforeSeq?: number; limit?: number }): { events: PersistedEvent[] };
   // The seq ranges edits cut out of a thread (docs/protocol/threads.md, "Editing a
@@ -1220,9 +1221,9 @@ export function toThreadDoc(t: ThreadSummary, runnerId: string, now: number, pen
   return doc;
 }
 
-// Every field of ThreadDoc, enforced by TypeScript so adding a field to
-// ThreadDoc requires declaring its shape here too.
-const THREAD_DOC_SHAPE = {
+// Every top-level and nested field of ThreadDoc, enforced by TypeScript so
+// adding a field anywhere in ThreadDoc requires declaring its shape here too.
+export const THREAD_DOC_SHAPE = {
   threadId: 1,
   runnerId: 1,
   title: 1,
@@ -1264,7 +1265,7 @@ const THREAD_DOC_SHAPE = {
     inputSummary: 1,
     planSeq: 1,
     reason: 1,
-    questions: 1,
+    questions: [{ question: 1, header: 1, multiSelect: 1, options: [{ label: 1, description: 1 }] }],
     label: 1,
     placeholder: 1,
     key: 1,
@@ -1282,10 +1283,11 @@ const THREAD_DOC_SHAPE = {
     independent: 1,
     rounds: 1,
     threadId: 1,
+    panel: [{ reviewer: 1, threadId: 1, independent: 1 }],
     passed: 1,
     unstructured: 1,
     unchecked: 1,
-    findings: [{ id: 1, round: 1, severity: 1, claim: 1, where: 1, case: 1, outcome: 1, note: 1 }],
+    findings: [{ id: 1, round: 1, severity: 1, claim: 1, where: 1, case: 1, outcome: 1, note: 1, by: 1 }],
   },
   cardTurn: 1,
   needs: 1,
@@ -1295,7 +1297,7 @@ const THREAD_DOC_SHAPE = {
   waitState: 1,
   links: [{ title: 1, url: 1, icon: 1 }],
   view: 1,
-} as const satisfies Record<keyof ThreadDoc, FieldShape>;
+} as const satisfies DeepShape<ThreadDoc>;
 
 const threadSchemaMemo = new Map<string, { sid: string; shape: FieldShape }>();
 
@@ -1362,16 +1364,16 @@ export function threadSchemaFor(v: number, archived: boolean): { sid: string; sh
   return entry;
 }
 
-// Schema-keyed digest for a thread row. Active rows ("s:<sid>:<hash>") update
-// when a release adds a field so open threads carry it on the phone and web.
-// Archived rows ("a:<sid>:<hash>") compare by projecting the current row onto
-// the schema stored when it was last sent, so adding any new field (top-level
-// or nested) never rewrites unchanged archived rows while real edits to any
-// field already on the row still write immediately.
+// Schema-keyed digest for a thread row. Active rows ("s:<sid>:<hash>") hash
+// the full row directly so any new or nested field always reaches open threads
+// on the phone and web. Archived rows ("a:<sid>:<hash>") project onto the
+// schema stored when last sent, so adding any new field (top-level or nested)
+// never rewrites unchanged archived rows while real edits to any field already
+// on the row still write immediately.
 export function rowDigest(row: ThreadDoc, v = BACKEND_API_VERSION): { entry: string; sid: string; shape: FieldShape } {
   const archived = Boolean(row.archivedAt);
   const { sid, shape } = threadSchemaFor(v, archived);
-  const hash = digest(stableStringify(projectByShape(row, shape)));
+  const hash = digest(stableStringify(archived ? projectByShape(row, shape) : row));
   return { entry: formatDigest(archived, sid, hash), sid, shape };
 }
 
@@ -2734,7 +2736,7 @@ export class ConvexSync {
       this.bodyCollector.resume(id, head);
       let lastSeq: number;
       try {
-        lastSeq = this.deps.runner.get(id).lastSeq;
+        lastSeq = this.getThread(id).lastSeq;
       } catch {
         continue;
       }
@@ -2894,7 +2896,7 @@ export class ConvexSync {
       if (!this.running) return;
       for (const id of this.closedRows) {
         try {
-          this.mark(this.deps.runner.get(id), true);
+          this.mark(this.getThread(id), true);
         } catch {
           // Deleted meanwhile: nothing to write, and its removal is on its way.
         }
@@ -2903,7 +2905,7 @@ export class ConvexSync {
       // Only a thread that's still here: writing one that's gone would bring its tool output back.
       const here = (b: RawBody) => {
         try {
-          return Boolean(this.deps.runner.get(b.threadId));
+          return Boolean(this.getThread(b.threadId));
         } catch {
           return false;
         }
@@ -3106,7 +3108,7 @@ export class ConvexSync {
     }
     if (!this.noteCard(threadId, e)) return;
     try {
-      this.mark(this.deps.runner.get(threadId));
+      this.mark(this.getThread(threadId));
       this.scheduleFlush();
     } catch {
       // Still on the release that handed over: its thread.updated comes
@@ -3295,7 +3297,7 @@ export class ConvexSync {
   // Or, during a handover, the draining runner's.
   private threadCwd(threadId: string): string | undefined {
     try {
-      return this.deps.runner.get(threadId).cwd;
+      return this.getThread(threadId).cwd;
     } catch {
       return this.deps.elsewhereThread?.(threadId)?.cwd;
     }
@@ -3465,7 +3467,7 @@ export class ConvexSync {
       if (typeof id !== 'string' || this.deps.elsewhere?.(id)) continue;
       let t: ThreadSummary | undefined;
       try {
-        t = this.deps.runner.get(id);
+        t = this.getThread(id);
       } catch {
         t = undefined;
       }
@@ -3505,7 +3507,7 @@ export class ConvexSync {
     if (was === undefined) return false;
     let t: ThreadSummary;
     try {
-      t = this.deps.runner.get(threadId);
+      t = this.getThread(threadId);
     } catch {
       return true;
     }
@@ -3556,6 +3558,13 @@ export class ConvexSync {
 
   private allIds(): string[] {
     return this.deps.runner.ids ? this.deps.runner.ids() : this.deps.runner.list(ALL).map((t) => t.id);
+  }
+
+  // Reads a thread summary without forcing folder patch reads on untouched
+  // archived threads (so flush error recovery and share checks never warm
+  // patches across thousands of archived threads).
+  private getThread(id: string): ThreadSummary {
+    return this.deps.runner.peek ? this.deps.runner.peek(id) : this.deps.runner.get(id);
   }
 
   private seedFromCache(): void {
@@ -3673,7 +3682,7 @@ export class ConvexSync {
     let row: ThreadDoc | undefined;
     const done = await this.rowTurn();
     try {
-      this.mark(this.deps.runner.get(threadId), true);
+      this.mark(this.getThread(threadId), true);
       const doc = this.dirty.get(threadId);
       if (!doc) return;
       const v = this.backendApiVersion ?? 0;
@@ -3717,7 +3726,7 @@ export class ConvexSync {
     // while a progress update came in left the link up).
     if (failed) {
       try {
-        this.mark(this.deps.runner.get(threadId), true);
+        this.mark(this.getThread(threadId), true);
       } catch {
         // Gone meanwhile: its removal is queued.
       }
@@ -4151,7 +4160,7 @@ export class ConvexSync {
       }
       for (const d of docs) {
         try {
-          this.mark(this.deps.runner.get(d.threadId), true);
+          this.mark(this.getThread(d.threadId), true);
         } catch {
           // Not one this flush took off the backend, or the retry would put it back.
           if (!removedNow.has(d.threadId) && !this.dirty.has(d.threadId)) {
@@ -4242,7 +4251,7 @@ export class ConvexSync {
     for (const threadId of [...this.imagesDue]) {
       let t: ThreadSummary;
       try {
-        t = this.deps.runner.get(threadId);
+        t = this.getThread(threadId);
       } catch {
         // Not here (yet): during a handover the draining runner's updates
         // come through for threads it still has. Forget it was seen, so
@@ -4322,7 +4331,7 @@ export class ConvexSync {
     for (const threadId of [...this.replyDue].slice(0, REPLY_IMAGES_SCANS_PER_FLUSH)) {
       let found: ReplyImage[] = [];
       try {
-        found = this.replyImagesOf(this.deps.runner.get(threadId));
+        found = this.replyImagesOf(this.getThread(threadId));
       } catch {
         this.replyScanned.delete(threadId); // not here yet: a later heartbeat tries again
       }
@@ -4588,7 +4597,7 @@ export class ConvexSync {
       if (this.deps.elsewhere?.(id)) continue;
       let t: ThreadSummary;
       try {
-        t = this.deps.runner.get(id);
+        t = this.getThread(id);
       } catch {
         this.arrivedFrom.delete(id);
         continue;
@@ -4726,7 +4735,7 @@ export class ConvexSync {
       for (const id of this.heldForRow) {
         let t: ThreadSummary;
         try {
-          t = this.deps.runner.get(id);
+          t = this.getThread(id);
         } catch {
           continue; // its removal is queued
         }

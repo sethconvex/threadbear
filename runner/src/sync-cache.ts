@@ -26,6 +26,21 @@ export const SYNC_CACHE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 //   [Shape]           array: project each element by Shape[0]
 export type FieldShape = 1 | readonly [FieldShape] | { readonly [key: string]: FieldShape };
 
+// Compile-time recursive check that a FieldShape declares every top-level and
+// nested key of T (including keys across union object members like PendingApproval).
+type UnionKeys<U> = U extends unknown ? keyof U : never;
+type ValueOf<U, K extends PropertyKey> = U extends unknown ? (K extends keyof U ? U[K] : never) : never;
+type MergeUnion<U> = { [K in UnionKeys<U>]-?: ValueOf<U, K> };
+export type DeepShape<T> = [NonNullable<T>] extends [never]
+  ? 1
+  : [NonNullable<T>] extends [readonly (infer U)[]]
+    ? NonNullable<U> extends Record<string, unknown>
+      ? readonly [DeepShape<U>]
+      : 1
+    : [NonNullable<T>] extends [Record<string, unknown>]
+      ? { readonly [K in keyof MergeUnion<NonNullable<T>>]-?: DeepShape<MergeUnion<NonNullable<T>>[K]> }
+      : 1;
+
 export type SyncCacheFile = {
   v: 1;
   url: string;

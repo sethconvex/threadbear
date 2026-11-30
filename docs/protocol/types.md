@@ -343,7 +343,10 @@ type Action = {
   url?: string          // kind "url": an http or https page (normalised). The
                         // client opens it itself, on the device it was pressed
                         // on: no RPC, nothing in the transcript. The phone
-                        // gets these through Sync (`links`) An older
+                        // gets these through Sync (`links`) for active
+                        // (unarchived) threads; archived threads omit them so
+                        // listing the den never kicks off folder patch reads.
+                        // An older
                         // client reads the unknown kind as a command and
                         // calls `actions.run`, which opens it on the runner's
                         // Mac and answers `{ ok: true, durationMs }`

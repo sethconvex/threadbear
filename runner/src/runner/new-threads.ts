@@ -10,6 +10,7 @@ import { ErrorCode, LIMITS, RpcError } from '../protocol.ts';
 import type { ThreadRecord } from '../store.ts';
 import { expandHome, peekRunnerJson } from '../config.ts';
 import { isDirectory } from '../fsutil.ts';
+import { ceilingMode } from '../access.ts';
 import { standInFor } from '../pools.ts';
 import { ASK_CODEX_MODEL, HAIKU } from '../models/index.ts';
 import fs from 'node:fs';
@@ -75,7 +76,11 @@ export const newThreadsPart = {
     if (params.starred) st.rec.starredAt = this.isoNow();
     if (spare) this.cli(st, { kind: 'claim', spare });
     if (projectIds.length) this.projects!.changeMembership(st.rec.id, { add: projectIds, by: 'mike' });
-    const turnId = this.sendTo(st, params.text ?? '', params.images ?? [], { origin: params.origin, wakeReason: params.wakeReason, scheduleId: params.scheduleId, ...(params.videos?.length ? { videos: params.videos } : {}) });
+    const turnId = this.sendTo(st, params.text ?? '', params.images ?? [], {
+      origin: params.origin, wakeReason: params.wakeReason, scheduleId: params.scheduleId,
+      ceiling: st.rec.scheduleStartCeiling,
+      ...(params.videos?.length ? { videos: params.videos } : {}),
+    });
     // Under the first turn, so they read as part of starting it.
     for (const text of notes) this.emit(st, { type: 'system.note', text }, st.rt.turn?.turnId ?? turnId);
     // Kept on show by its shape, as moveLogin's is (is_login_note).
@@ -305,6 +310,7 @@ export const newThreadsPart = {
     if (retired) throw new RpcError(ErrorCode.badParams, retired);
     const now = this.isoNow();
     const id = params.id ?? ids?.id ?? crypto.randomUUID();
+    const permissionMode = params.permissionMode ?? this.cfg.defaults.permissionMode ?? 'full';
     const rec: ThreadRecord = {
       id,
       title: params.title?.trim() ? cutSafely(params.title.trim(), 200) : titleFrom(params.text, !params.images?.length && params.videos?.length ? 'Video' : 'Image'),
@@ -313,9 +319,10 @@ export const newThreadsPart = {
       accountId,
       ...(poolId ? { poolId } : {}),
       ...(poolId && modelFallback ? { modelFallback: true as const } : {}),
+      ...(poolId && modelFallback ? { scheduleStartCeiling: ceilingMode(permissionMode) } : {}),
       provider: account.provider,
       // None named: runner.json's default (a new install's is auto), else full.
-      permissionMode: params.permissionMode ?? this.cfg.defaults.permissionMode ?? 'full',
+      permissionMode,
       status: 'idle',
       createdAt: now,
       updatedAt: now,

@@ -1585,11 +1585,19 @@ export class AcpSession implements AgentSession {
     // with more than one hard link (which may alias a file outside the folder).
     const reachesOut = paths.some((f) => !this.inFolder(f) || hasExtraLinks(fileId(f)));
 
+    const readsOnly =
+      !external &&
+      !edits &&
+      (kind === 'read' || kind === 'search' || kind === 'fetch' || kind === 'think') &&
+      (!frames || [...frames.kinds].every((k) => k === 'read' || k === 'search' || k === 'fetch' || k === 'think'));
+    const codePaths = edits ? paths : readsOnly ? [] : checkPaths;
     let code: CodeWrite = false;
+    let codeBefore: CodeWrite = false;
     let outside = false;
     if (edits) {
       // An edit with no named files can't be checked: it asks every time.
-      code = paths.length ? this.runsAsCode(paths) : 'unsure';
+      codeBefore = paths.length ? this.runsAsCode(paths) : false;
+      code = paths.length ? codeBefore : 'unsure';
       if (!code && (!isPlainEdit(input) || !(frames?.inputs ?? []).every(isPlainEdit) || !consistent || relative)) code = 'unsure';
       // The edit rule is for the thread's own files: one outside its folder or
       // hard-linked (which may alias an outside file) always asks (Antigravity
@@ -1599,7 +1607,10 @@ export class AcpSession implements AgentSession {
       if (!code && !outside && diffsHavePaths && otherContent.length === 0 && this.rules.has(EDIT_RULE)) return this.answer(id, options, true, seen.id);
     } else if (checkPaths.length && kind !== 'read' && kind !== 'search' && kind !== 'fetch' && kind !== 'think') {
       // A kind that doesn't say what it does, naming a file that runs.
-      code = this.runsAsCode(checkPaths);
+      codeBefore = this.runsAsCode(checkPaths);
+      code = codeBefore;
+    } else if (codePaths.length) {
+      codeBefore = this.runsAsCode(codePaths);
     }
     // A saved rule doesn't stand in for a file that runs as code.
     if (!code && rule && this.rules.has(rule)) return this.answer(id, options, true, seen.id);
@@ -1751,7 +1762,7 @@ export class AcpSession implements AgentSession {
     // Which file each is too (device, inode, links), so one swapped for a
     // hard link to a file elsewhere reads as changed (Codex's re-check).
     const placePaths = readSearchAbs.length ? [...new Set([...paths, ...readSearchAbs])] : paths;
-    const placesNow = () => JSON.stringify([placePaths.map((f) => [this.diskPlace(f) ?? null, fileId(f)]), this.runsAsCode(checkPaths), paths.every((f) => this.inFolder(f))]);
+    const placesNow = () => JSON.stringify([placePaths.map((f) => [this.diskPlace(f) ?? null, fileId(f)]), paths.every((f) => this.inFolder(f))]);
     const placed = placePaths.length ? placesNow() : '';
     const pending: Pending = { abort: new AbortController(), options };
     this.pending.set(id, pending);
@@ -1784,13 +1795,20 @@ export class AcpSession implements AgentSession {
     this.syncUnsolicitedSettle();
     if (a.decision === 'expired') return void this.proc.respond(id, { outcome: { outcome: 'cancelled' } });
     const allow = a.decision === 'allow' || a.decision === 'allowAlways';
-    if (allow && ((frames && frameState(frames) !== asked) || (placePaths.length && placesNow() !== placed))) {
+    // Full access already allows every non-coordinator tool call without
+    // asking (above), so a plain allow after switching to Full access does
+    // not fail on TOCTOU. allowAlways still checks so no persistent rule is
+    // saved for a changed path or folder, and coordinator calls still check
+    // for mutated frames.
+    const fullAllow = this.effectiveMode() === 'full' && !coord && a.decision === 'allow';
+    const codeRaised = () => codePaths.length > 0 && codeRank(this.runsAsCode(codePaths)) > codeRank(codeBefore);
+    if (allow && !fullAllow && ((frames && frameState(frames) !== asked) || (placePaths.length && placesNow() !== placed) || codeRaised())) {
       this.sink.output({ kind: 'event', event: { type: 'system.note', text: `"${firstLineSafely(title, 80, '…')}" changed while it waited for an answer (what it says, or where its files are), so it wasn't run. The agent can ask again.` } });
       return this.answer(id, options, false, seen.id);
     }
     // A link pointed somewhere else while the card waited: what was allowed
     // isn't where it would run now (Codex's second look, 10 Nov).
-    if (allow && !external && kind === 'execute' && (named.length ? JSON.stringify(resolve()) !== JSON.stringify(places) : realFolder(this.opts.cwd) !== baseReal)) {
+    if (allow && !fullAllow && !external && kind === 'execute' && (named.length ? JSON.stringify(resolve()) !== JSON.stringify(places) : realFolder(this.opts.cwd) !== baseReal)) {
       this.sink.output({ kind: 'event', event: { type: 'system.note', text: `The folder for "${firstLineSafely(command, 80, '…')}" changed while it waited for an answer, so it wasn't run. The agent can ask again.` } });
       return this.answer(id, options, false, seen.id);
     }
@@ -2340,6 +2358,13 @@ function fileId(f: string): FileId | undefined {
 function hasExtraLinks(id: FileId | undefined): boolean {
   if (!id) return false;
   return (id.kind !== 'dir' && id.nlink > 1) || Boolean(id.target && id.target.kind !== 'dir' && id.target.nlink > 1);
+}
+
+// Severity rank for CodeWrite verdicts so post-approval re-checks reject
+// risk increases (false -> unsure/true, unsure -> true) without falsely
+// rejecting risk decreases while a card waited.
+function codeRank(c: CodeWrite): number {
+  return c === true ? 2 : c === 'unsure' ? 1 : 0;
 }
 
 // What a call's frames have said, to tell whether it changed while its card

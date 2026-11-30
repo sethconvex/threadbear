@@ -13,7 +13,7 @@ import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import type { ThreadSummary } from './protocol.ts';
 import type { Notification } from './runner.ts';
-import { digest, formatDigest, keepUsedSchemas, parseDigest, projectByShape, schemaId, stableStringify, type FieldShape } from './sync-cache.ts';
+import { digest, formatDigest, keepUsedSchemas, parseDigest, projectByShape, schemaId, stableStringify, type DeepShape, type FieldShape } from './sync-cache.ts';
 import { forbiddenText } from './backend-errors.ts';
 import type { Post, Subscribe } from './sync.ts';
 import { isThreadIdShape } from './thread-id.ts';
@@ -146,9 +146,10 @@ export function toIndexRow(t: ThreadSummary, withStartedBy = true, withStars = t
   return row;
 }
 
-// Every sidebar field hashed by writeKey (excluding preview and lastActivityAt),
-// enforced by TypeScript so adding a field to IndexRow requires declaring it here.
-const INDEX_ROW_SHAPE = {
+// Every top-level and nested sidebar field hashed by writeKey (excluding
+// preview and lastActivityAt), enforced by TypeScript so adding a field
+// anywhere in IndexRow requires declaring it here.
+export const INDEX_ROW_SHAPE = {
   threadId: 1,
   title: 1,
   cwd: 1,
@@ -169,7 +170,7 @@ const INDEX_ROW_SHAPE = {
   keywords: 1,
   permissionMode: 1,
   waitState: 1,
-} as const satisfies Record<Exclude<keyof IndexRow, 'preview' | 'lastActivityAt'>, FieldShape>;
+} as const satisfies DeepShape<Omit<IndexRow, 'preview' | 'lastActivityAt'>>;
 
 type IndexTakes = {
   startedBy: boolean;
@@ -211,7 +212,7 @@ export function writeKey(r: IndexRow, takes: IndexTakes = { startedBy: true, sta
   const { preview: _p, lastActivityAt: _l, ...rest } = r;
   const archived = Boolean(r.archivedAt);
   const { sid, shape } = indexSchemaFor(takes);
-  const hash = digest(stableStringify(projectByShape(rest, shape)));
+  const hash = digest(stableStringify(archived ? projectByShape(rest, shape) : rest));
   return { entry: formatDigest(archived, sid, hash), sid, shape };
 }
 

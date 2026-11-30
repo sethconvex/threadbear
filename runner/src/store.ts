@@ -212,6 +212,8 @@ export type ThreadRecord = {
   explicitModel?: 'pickerId' | 'modelId' | 'unresolved';
   // The schedule accepts other models in its pool, including after a switch.
   modelFallback?: true;
+  // Authority the new-thread schedule had when it queued its first prompt.
+  scheduleStartCeiling?: PermissionMode;
   effort?: EffortLevel;
   modelInUse?: string; // full id the CLI ran the last turn on
   effortInUse?: EffortLevel; // the level the CLI reported for the last turn
