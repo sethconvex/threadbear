@@ -1943,10 +1943,20 @@ windows for the Gemini models, which Threadbear reads from Gemini's own
 the plan's Claude and GPT models' week as a meter of its own that never makes
 the login look full.
 
+A Cursor login shows how much of its plan's included usage is used this
+period (weekly or monthly, as Cursor says), read from Cursor every 10 minutes
+and after each Cursor turn, with its account's email as its name. It needs a Cursor API key, as Cursor's CLI
+doesn't say: make a User API key at cursor.com/dashboard/integrations, and
+save it in a file named `cursor-api-key` in the `secrets` folder of
+Threadbear's data folder (`~/Library/Application Support/Threadbear/secrets/`
+on a Mac), readable only by you. Threadbear only uses it to read your usage.
+Without one, the Cursor row says "Needs a Cursor API key".
+
 A login with no number yet says why on its row, with a dashed ring: a
 Claude or Codex login that hasn't run a turn here yet; a Grok login
 Threadbear hasn't read yet (it reads one a minute after it starts); Gemini,
-before its first reading; or OpenCode, before any spend is recorded. Once
+before its first reading; Cursor, with no API key; or OpenCode, before any
+spend is recorded. Once
 OpenCode has run turns, its row replaces the dashed ring with today's
 rounded dollar badge, shows today's and this week's estimated API spend
 inline, and opens to a 7-day daily dollar bar chart with a breakdown by

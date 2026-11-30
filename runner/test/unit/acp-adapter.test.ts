@@ -2127,6 +2127,13 @@ test('agents without a usage command have no readLimits, so nothing polls them',
   assert.equal(r.adapter.limitsPollMs, undefined);
 });
 
+test("Cursor's plan is polled from Cursor's dashboard, and with no API key it's no reading and nothing starts", async () => {
+  const r = rig({ agent: ACP_AGENTS.cursor });
+  assert.equal(r.adapter.limitsPollMs, LIMITS_POLL_MS);
+  assert.equal(await r.adapter.readLimits!(r.account), null);
+  assert.deepEqual(r.log(), [], 'no agent process for it');
+});
+
 // Agent Archive on Gemini (26 Nov 2026): Antigravity takes it as a stdio
 // server; its read tools go ahead, a coordinator's included, only when every
 // frame of the call agrees it's that tool.

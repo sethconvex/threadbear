@@ -301,8 +301,11 @@ export class AcpAdapter implements AgentAdapter {
     }
     const limits = deps.agent.limits;
     if (limits && 'method' in limits) this.readLimits = (account) => this.limitsNow(account, limits);
-    else if (limits) {
+    else if (limits && 'command' in limits) {
       this.readLimits = (account) => this.usageNow(account, limits);
+      this.limitsPollMs = LIMITS_POLL_MS;
+    } else if (limits) {
+      this.readLimits = () => this.serviceNow(limits);
       this.limitsPollMs = LIMITS_POLL_MS;
     }
   }
@@ -413,6 +416,18 @@ export class AcpAdapter implements AgentAdapter {
       },
       { deadlineMs: LIMITS_DEADLINE_MS },
     );
+  }
+
+  // A login's limits from the provider's own service (Cursor's dashboard,
+  // cursor-usage.ts), with a key the user gave Threadbear. No key is no
+  // reading and nothing logged; a failed read is logged and no reading.
+  private async serviceNow(limits: Extract<NonNullable<AcpAgent['limits']>, { fetch: unknown }>): Promise<Limits | null> {
+    try {
+      return (await limits.fetch({ ...(this.deps.dataDir ? { dataDir: this.deps.dataDir } : {}), env: this.deps.env ?? process.env })) ?? null;
+    } catch (e) {
+      this.deps.log.info("the provider's usage couldn't be read", { provider: this.provider, error: e instanceof Error ? e.message : String(e) });
+      return null;
+    }
   }
 
   // A process of its own for a small job, in an empty temp folder: closed,

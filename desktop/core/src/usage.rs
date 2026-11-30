@@ -2422,7 +2422,9 @@ pub struct Unknown {
 /// since 24 Nov 2026), and a Gemini login's from its own `/usage` every 10
 /// minutes and after each of its turns (since 23 Nov 2026), so one with none
 /// hasn't been read yet (or its answer didn't read); OpenCode's own models
-/// bill a balance.
+/// bill a balance. A Cursor login is read from Cursor's dashboard every 10
+/// minutes only with a Cursor API key in the runner's secrets folder (since
+/// 29 Nov 2026), so one with none has no key there (or it was refused).
 pub fn unknown_reason(provider: &str, provider_name: &str) -> Unknown {
     let (text, tip) = match provider {
         "claude" | "codex" | "" => ("No turn has run on it yet".to_owned(), "Its limit shows after its first turn here".to_owned()),
@@ -2433,6 +2435,10 @@ pub fn unknown_reason(provider: &str, provider_name: &str) -> Unknown {
         "grok" => (
             "Not read yet".to_owned(),
             "Threadbear asks Grok how much of its plan is left a minute after the runner starts, and after Grok turns".to_owned(),
+        ),
+        "cursor" => (
+            "Needs a Cursor API key".to_owned(),
+            "Threadbear reads your Cursor plan every 10 minutes with a Cursor user API key saved as cursor-api-key in its secrets folder. The guide's Usage section says how".to_owned(),
         ),
         "opencode" => ("Pay as you go, no weekly limit".to_owned(), "OpenCode's own models spend a balance rather than a weekly limit, and its turns don't report either".to_owned()),
         _ => (format!("{provider_name} doesn't report its limit"), "Threadbear reads each login's limit from what its turns report".to_owned()),
@@ -4353,6 +4359,12 @@ mod tests {
         assert_eq!(
             row_for(bare("oc", "opencode"), now).unknown.map(|u| u.text),
             Some("Pay as you go, no weekly limit".into())
+        );
+        assert_eq!(
+            row_for(bare("cursor-main", "cursor"), now)
+                .unknown
+                .map(|u| u.text),
+            Some("Needs a Cursor API key".into())
         );
         assert_eq!(
             row_for(bare("c9", "claude"), now).unknown.map(|u| u.text),

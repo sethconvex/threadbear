@@ -124,6 +124,12 @@ where it installs (Antigravity: an `agy_acp_server.par` on the PATH).
   `_meta.antigravity.tier.name` ("Google AI Ultra"), sent only with a reading. An answer that doesn't
   read, or no Gemini group (or two), is no reading: nothing is recorded and
   nothing is shown as an error. The login's token is never read.
+- **Cursor's plan usage** (since 29 Nov 2026). With a Cursor user API key in
+  `<data dir>/secrets/cursor-api-key` (or `CURSOR_API_KEY`), the runner trades
+  it for a token at api2.cursor.sh and asks the dashboard's usage, plan and
+  account RPCs on Gemini's timetable, with no process. Without one, there's no
+  reading and the card says "Needs a Cursor API key"; the rest is in
+  `runner/src/adapters/acp/cursor-usage.ts`.
 - **Cards for ACP tools.** Every frame of a tool call (its updates and its
   permission requests) is kept by id for the session, and a call is judged
   on all of them: what it said earlier can't be washed out by a later

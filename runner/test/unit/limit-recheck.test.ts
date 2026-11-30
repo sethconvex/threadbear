@@ -233,6 +233,21 @@ test('Gemini is read a minute after start, then every poll, with its plan', asyn
   r.stop();
 });
 
+test("a polled reading's email is recorded, so a Cursor login is named by its account like Claude's and Codex's", async () => {
+  const clock = new FakeClock(T0);
+  const recorded: { id: string; reading: UsageReading }[] = [];
+  const cursor: Account = { id: 'cursor-main', provider: 'cursor', title: 'Cursor', configDir: '/x' };
+  const answer = { kind: 'limits', windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 97 }], plan: 'Super', email: 'someone@example.com' };
+  const adapter = { provider: 'cursor', limitsPollMs: POLL, readLimits: async () => answer } as unknown as AgentAdapter;
+  const r = new LimitRecheck({ clock, log: nullLogger, accounts: () => [cursor], adapters: { cursor: adapter }, record: (id, reading) => recorded.push({ id, reading }) });
+  r.start();
+  clock.advance(FIRST_RECHECK_MS);
+  await settle();
+  assert.equal(recorded[0]?.reading.email, 'someone@example.com');
+  assert.equal(recorded[0]?.reading.plan, 'Super');
+  r.stop();
+});
+
 test('a Gemini turn ending brings a read a few seconds later, but not more than once every two minutes', async () => {
   const accounts = [gemini({ week: 80 })];
   const { clock, reads, r } = geminiSetup(accounts);
