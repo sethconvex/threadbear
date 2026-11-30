@@ -2738,18 +2738,39 @@ test('quiet archived threads defer opening event logs until opened while threadI
   assert.equal(h2.store.hasLog(active.id), true, 'active thread opens its log on start');
   assert.equal(h2.store.hasLog(archived.id), false, 'quiet archived thread skips opening its log on start');
 
-  // listedIds() and sharedSummaries() do not trigger patch loads on unshared archived threads.
+  // listedIds(), sharedSummaries() and list(['archived']) do not trigger patch loads on archived threads.
   assert.ok(h2.runner.listedIds().includes(archived.id));
   assert.deepEqual(h2.runner.sharedSummaries(), []);
-  assert.equal(h2.runner.threads.get(archived.id)?.rt.patches, undefined, 'listedIds/sharedSummaries do not load patches');
+  assert.ok(h2.runner.list(['archived']).some((t) => t.id === archived.id));
+  assert.equal(h2.runner.threads.get(archived.id)?.rt.patches, undefined, 'listedIds/sharedSummaries/list do not load patches on archived threads');
 
-  // Opening the archived thread opens its log and loads patches/panels normally.
+  // Opening the archived thread via warmPatches (as threads.subscribe does)
+  // loads panels and patches on demand and notifies clients.
+  const updates: string[] = [];
+  const off = h2.runner.onNotification((n) => {
+    if (n.method === 'thread.updated' && n.params.thread.id === archived.id && n.params.thread.panels?.some((p) => p.id === 'convex.dashboard')) {
+      updates.push(n.params.thread.id);
+    }
+  });
+  h2.runner.warmPatches(h2.runner.threads.get(archived.id)!);
+  h2.runner.flush();
+  await h2.runner.patchesIdle();
+  off();
+  assert.ok(updates.includes(archived.id), 'warmPatches pushes panels for an archived thread opened via subscribe');
+  assert.ok(h2.runner.threads.get(archived.id)?.rt.patches?.loaded, 'warmPatches loads folder patches for archived threads');
+
+  // Once opened, invalidating patches (e.g. project or folder change) refreshes them.
+  const openedState = h2.runner.threads.get(archived.id)!;
+  openedState.rt.patches!.at = -Infinity;
+  h2.runner.summary(openedState);
+  await h2.runner.patchesIdle();
+  assert.ok(openedState.rt.patches!.at > 0, 'invalidated patches on an opened archived thread refresh on summary');
+
+  // Opening its event log and calling get() also work normally.
   const ev = h2.runner.events(archived.id);
   assert.equal(h2.store.hasLog(archived.id), true);
   assert.equal(ev.lastSeq, h2.runner.threads.get(archived.id)?.rec.lastSeq);
   const opened = h2.runner.get(archived.id);
   assert.ok(opened.panels?.some((p) => p.id === 'convex.dashboard'), 'get() loads panels for archived threads');
-  await h2.runner.patchesIdle();
-  assert.ok(h2.runner.threads.get(archived.id)?.rt.patches?.loaded, 'get() loads patches for archived threads');
 });
 

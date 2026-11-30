@@ -114,6 +114,15 @@ export const patchesPart = {
     return rt.patches.set;
   },
 
+  // Loads patches on demand when a client opens a thread whose patches were
+  // deferred (archived threads skipped by list()). Pushes a fresh summary right
+  // away if synchronous built-in panels appear before refreshPatches finishes.
+  warmPatches(this: Runner, st: ThreadState): void {
+    const had = Boolean(st.rt.patches);
+    const set = this.patchSet(st);
+    if (!had && (set.panels.length || set.actions.length || set.patches.length)) this.markDirty(st);
+  },
+
   // Reads the folder's patches again; a change sends a new summary, and a
   // patch file that has appeared or broken since the last read is said in
   // the transcript (not on the first read, which would say it at startup).

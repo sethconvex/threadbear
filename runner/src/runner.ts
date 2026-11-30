@@ -104,6 +104,7 @@ import type { TrustOffThread } from './trust-off-thread.ts';
 import { PatchTrust, type ClaudeLook, type ClaudeVerdict, type PatchTrustStore } from './patch-trust.ts';
 import { claudeOptions, claudeSettingsWithoutCommands, type ClaudeOptions } from './claude-trust.ts';
 import {
+  EMPTY_PATCH_SET,
   runCommand,
   simctlScreenshot,
   type CommandOutcome,
@@ -2165,7 +2166,7 @@ export class Runner {
   }
 
   get(threadId: string): ThreadSummary {
-    return this.summary(this.mustGet(threadId));
+    return this.summary(this.mustGet(threadId), { loadPatches: true });
   }
 
   private subagentReads = new SubagentTranscripts();
@@ -5728,7 +5729,7 @@ export class Runner {
     if (failed && !this.stopping) this.saveRetryTimer = this.clock.setTimeout(() => this.flush(), SAVE_RETRY_MS);
   }
 
-  summary(st: ThreadState): ThreadSummary {
+  summary(st: ThreadState, opts?: { loadPatches?: boolean }): ThreadSummary {
     const { rec, rt } = st;
     const running = rec.status === 'running' || rec.status === 'starting';
     const background = this.background(st);
@@ -5819,7 +5820,10 @@ export class Runner {
     if (rec.sample) s.sample = true;
     if (rec.contextWindow !== undefined) s.contextWindow = rec.contextWindow;
     if (rec.costUsd !== undefined) s.costUsd = rec.costUsd;
-    const set = this.patchSet(st);
+    // Untouched archived threads don't kick off folder patch reads when listed
+    // (there can be thousands in the den): opening one (get / threads.subscribe)
+    // loads rt.patches, and once loaded patchSet() handles refreshes as usual.
+    const set = (opts?.loadPatches ?? (!rec.archivedAt || Boolean(rt.patches))) ? this.patchSet(st) : EMPTY_PATCH_SET;
     const actions = this.actionsOf(st, set);
     const patches = this.worktreeAction(rec) ? [...set.patches, { id: 'worktree', source: 'builtin' as const }] : set.patches;
     if (set.panels.length) s.panels = withThreadId(set.panels, rec.id);

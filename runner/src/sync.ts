@@ -44,7 +44,7 @@ import { followSchedules } from './schedule-follow.ts';
 import { ThreadIndex, type RemoteThreads } from './thread-index.ts';
 import { forbiddenText } from './backend-errors.ts';
 export { forbiddenText };
-import { digest, dropSyncCache, loadSyncCache, saveSyncCache, SYNC_CACHE_MAX_AGE_MS } from './sync-cache.ts';
+import { digest, dropSyncCache, formatDigest, keepUsedSchemas, loadSyncCache, parseDigest, projectByShape, saveSyncCache, schemaId, stableStringify, SYNC_CACHE_MAX_AGE_MS, type FieldShape } from './sync-cache.ts';
 import { paths, readRunnerJson, writeRunnerJson } from './config.ts';
 import { unplacedPictures } from './pictures.ts';
 import { listFolderFor } from './files.ts';
@@ -1213,9 +1213,166 @@ export function toThreadDoc(t: ThreadSummary, runnerId: string, now: number, pen
   // The patches' link buttons (url actions, already past their `when`), so
   // the phone can open them itself. Command and prompt chips stay on the Mac.
   // Only the SF Symbol goes: a picture icon is a file on the Mac.
-  const links = (t.actions ?? []).filter((a) => a.kind === 'url' && a.url && /^https?:\/\//i.test(a.url));
+  // Not for an archived one: archived threads don't load patches until opened,
+  // and skipping them stops startup from stripping and re-adding links.
+  const links = t.archivedAt ? [] : (t.actions ?? []).filter((a) => a.kind === 'url' && a.url && /^https?:\/\//i.test(a.url));
   if (links.length) doc.links = links.map((a) => ({ title: a.title, url: a.url!, ...(a.icon ? { icon: a.icon } : {}) }));
   return doc;
+}
+
+// Every field of ThreadDoc, enforced by TypeScript so adding a field to
+// ThreadDoc requires declaring its shape here too.
+const THREAD_DOC_SHAPE = {
+  threadId: 1,
+  runnerId: 1,
+  title: 1,
+  cwd: 1,
+  accountId: 1,
+  poolId: 1,
+  provider: 1,
+  model: 1,
+  modelInUse: 1,
+  effort: 1,
+  effortInUse: 1,
+  status: 1,
+  needsYou: 1,
+  unread: 1,
+  preview: 1,
+  createdAt: 1,
+  lastActivityAt: 1,
+  lastActivityMs: 1,
+  snoozedUntil: 1,
+  snoozedUntilRestart: 1,
+  wakeNote: 1,
+  woke: { at: 1, since: 1 },
+  startedBy: { kind: 1, label: 1, icon: 1, why: 1 },
+  asked: 1,
+  keywords: 1,
+  archivedAt: 1,
+  starredAt: 1,
+  coordinatorProjectId: 1,
+  costUsd: 1,
+  projects: [{ id: 1, title: 1 }],
+  working: 1,
+  pendingApproval: {
+    approvalId: 1,
+    kind: 1,
+    seq: 1,
+    name: 1,
+    title: 1,
+    options: 1,
+    inputSummary: 1,
+    planSeq: 1,
+    reason: 1,
+    questions: 1,
+    label: 1,
+    placeholder: 1,
+    key: 1,
+  },
+  earliestSeq: 1,
+  share: { access: 1, slug: 1 },
+  asks: [{ action: 1, why: 1, reply: 1, options: 1, optionNotes: 1, suggested: 1, links: [{ title: 1, url: 1 }], ticked: 1 }],
+  asksSeq: 1,
+  next: 1,
+  nextPick: 1,
+  nextSuggested: 1,
+  looseEnds: [{ kind: 1, text: 1, threadId: 1, at: 1 }],
+  review: {
+    reviewer: 1,
+    independent: 1,
+    rounds: 1,
+    threadId: 1,
+    passed: 1,
+    unstructured: 1,
+    unchecked: 1,
+    findings: [{ id: 1, round: 1, severity: 1, claim: 1, where: 1, case: 1, outcome: 1, note: 1 }],
+  },
+  cardTurn: 1,
+  needs: 1,
+  pendingReviews: 1,
+  waitingForRoom: { until: 1, accountId: 1 },
+  waitingForNetwork: { since: 1 },
+  waitState: 1,
+  links: [{ title: 1, url: 1, icon: 1 }],
+  view: 1,
+} as const satisfies Record<keyof ThreadDoc, FieldShape>;
+
+const threadSchemaMemo = new Map<string, { sid: string; shape: FieldShape }>();
+
+// The field shape forBackend emits at API version v. Archived rows omit
+// earliestSeq (immutable once set, avoiding opening thousands of archived event
+// logs on startup) and links (already omitted by toThreadDoc).
+export function threadSchemaFor(v: number, archived: boolean): { sid: string; shape: FieldShape } {
+  const key = `${v}:${archived ? 1 : 0}`;
+  const cached = threadSchemaMemo.get(key);
+  if (cached) return cached;
+  const out: Record<string, FieldShape> = { ...THREAD_DOC_SHAPE };
+  if (archived) {
+    delete out.earliestSeq;
+    delete out.links;
+  }
+  if (v < MOBILE_PICKER_API_VERSION) {
+    delete out.poolId;
+    delete out.modelInUse;
+    delete out.effort;
+    delete out.effortInUse;
+  }
+  if (v < SECTIONS_API_VERSION) {
+    delete out.needs;
+    delete out.pendingReviews;
+    delete out.waitingForRoom;
+  }
+  if (v < SHARE_API_VERSION) delete out.share;
+  if (v < NETWORK_WAIT_API_VERSION) delete out.waitingForNetwork;
+  if (v < WOKE_API_VERSION) delete out.woke;
+  if (v < STARTED_BY_API_VERSION) delete out.startedBy;
+  if (v < LINKS_API_VERSION) delete out.links;
+  if (v < ASKED_API_VERSION) delete out.asked;
+  if (v < KEYWORDS_API_VERSION) delete out.keywords;
+  if (v < WAKE_NOTE_API_VERSION) delete out.wakeNote;
+  if (v < WAIT_STATE_API_VERSION) delete out.waitState;
+  if (v < COORDINATORS_API_VERSION) delete out.coordinatorProjectId;
+  if (v < NEXT_PICK_API_VERSION) {
+    delete out.nextPick;
+    delete out.nextSuggested;
+  }
+  if (v < STARS_API_VERSION) delete out.starredAt;
+  if (v < LOOSE_ENDS_API_VERSION) delete out.looseEnds;
+  if (v < RELAY_CARDS_API_VERSION) {
+    delete out.review;
+    delete out.cardTurn;
+  }
+  if (v < ASKS_API_VERSION) {
+    delete out.asks;
+    delete out.asksSeq;
+    delete out.next;
+    delete out.nextPick;
+    delete out.nextSuggested;
+  } else if (v < OPTION_NOTES_API_VERSION) {
+    const { optionNotes: _notes, ...ask } = THREAD_DOC_SHAPE.asks[0];
+    out.asks = [ask];
+  }
+  const pa: Record<string, FieldShape> = { ...THREAD_DOC_SHAPE.pendingApproval };
+  if (v < RELAY_API_VERSION) delete pa.seq;
+  if (v < PLAN_API_VERSION) delete pa.planSeq;
+  if (v < APPROVAL_REASON_API_VERSION) delete pa.reason;
+  out.pendingApproval = pa;
+  const entry = { sid: schemaId(out), shape: out as FieldShape };
+  threadSchemaMemo.set(key, entry);
+  return entry;
+}
+
+// Schema-keyed digest for a thread row. Active rows ("s:<sid>:<hash>") update
+// when a release adds a field so open threads carry it on the phone and web.
+// Archived rows ("a:<sid>:<hash>") compare by projecting the current row onto
+// the schema stored when it was last sent, so adding any new field (top-level
+// or nested) never rewrites unchanged archived rows while real edits to any
+// field already on the row still write immediately.
+export function rowDigest(row: ThreadDoc, v = BACKEND_API_VERSION): { entry: string; sid: string; shape: FieldShape } {
+  const archived = Boolean(row.archivedAt);
+  const { sid, shape } = threadSchemaFor(v, archived);
+  const hash = digest(stableStringify(projectByShape(row, shape)));
+  return { entry: formatDigest(archived, sid, hash), sid, shape };
 }
 
 // A row's digest without what's held back (PREVIEW_HOLD_MS).
@@ -1619,6 +1776,7 @@ export class ConvexSync {
   private dirty = new Map<string, ThreadDoc>();
   private removed = new Set<string>();
   private sent = new Map<string, string>(); // threadId -> digest of the doc last written
+  private threadSchemas = new Map<string, FieldShape>(); // schemaId -> shape for cached digests
   // Rows whose only change is the preview or unread, until PREVIEW_HOLD_MS after the
   // row's last write; lastWrite says when that was and what the rest was.
   private held = new Map<string, { doc: ThreadDoc; due: number }>();
@@ -1972,6 +2130,8 @@ export class ConvexSync {
       }
       this.settling = true;
       this.settleTimer = this.deps.clock.setTimeout(() => this.settled(), SETTLE_MS);
+      // Warm active threads' patches now so their links are ready before SETTLE_MS.
+      this.deps.runner.list(['inbox', 'snoozed']);
       for (const t of shared) this.mark(t, true);
     } else {
       const all = this.deps.runner.list(ALL);
@@ -2068,7 +2228,7 @@ export class ConvexSync {
       const card = (t: ThreadSummary) => Boolean(t.asks?.length) || (t.needs === 'nothing' && t.status === 'idle' && !t.archivedAt);
       // Likewise needs, reviews and waiting for room, for the phone's sections.
       const sections = (t: ThreadSummary) => Boolean(t.needs || t.pendingReviews || t.waitingForRoom);
-      for (const t of this.deps.runner.list(ALL)) if ((t.coordinatorProjectId && v >= COORDINATORS_API_VERSION) || t.share || (t.woke && v >= WOKE_API_VERSION) || (t.startedBy && v >= STARTED_BY_API_VERSION) || (t.starredAt && v >= STARS_API_VERSION) || (v >= LINKS_API_VERSION && t.actions?.some((a) => a.kind === 'url')) || (v >= ASKS_API_VERSION && card(t)) || (v >= SECTIONS_API_VERSION && sections(t)) || (v >= ASKED_API_VERSION && t.asked && !t.archivedAt) || (v >= KEYWORDS_API_VERSION && t.keywords) || (v >= NETWORK_WAIT_API_VERSION && t.waitingForNetwork) || (v >= WAKE_NOTE_API_VERSION && wakeNote(t)) || (v >= WAIT_STATE_API_VERSION && t.waitState && !t.archivedAt)) this.mark(t);
+      for (const t of this.deps.runner.list(ALL)) if ((t.coordinatorProjectId && v >= COORDINATORS_API_VERSION) || t.share || (t.woke && v >= WOKE_API_VERSION) || (t.startedBy && v >= STARTED_BY_API_VERSION) || (t.starredAt && v >= STARS_API_VERSION) || (v >= LINKS_API_VERSION && !t.archivedAt && t.actions?.some((a) => a.kind === 'url')) || (v >= ASKS_API_VERSION && card(t)) || (v >= SECTIONS_API_VERSION && sections(t)) || (v >= ASKED_API_VERSION && t.asked && !t.archivedAt) || (v >= KEYWORDS_API_VERSION && t.keywords) || (v >= NETWORK_WAIT_API_VERSION && t.waitingForNetwork) || (v >= WAKE_NOTE_API_VERSION && wakeNote(t)) || (v >= WAIT_STATE_API_VERSION && t.waitState && !t.archivedAt) || (v >= MOBILE_PICKER_API_VERSION && !t.archivedAt && (t.poolId || t.modelInUse || t.effort || t.effortInUse))) this.mark(t);
       this.scheduleFlush();
     }
     // The pictures wait for the first heartbeat to say the backend takes them.
@@ -3161,28 +3321,62 @@ export class ConvexSync {
     if (t.status === 'idle' || t.status === 'error' || t.status === 'stopped') this.forgetCards(t.id);
     this.noteShared(t);
     const end = this.lastEnd(t);
-    const doc = toThreadDoc(
-      t,
-      this.runnerId,
-      this.deps.clock.now(),
-      this.pending.get(t.id),
-      this.earliestSeq(t),
-      t.needs === 'nothing' ? end?.next : undefined,
-      this.scrubber.safeText,
-      end?.review,
-      end?.turn,
-      t.needs === 'nothing' ? end?.nextPick : undefined,
-      t.needs === 'nothing' ? end?.nextSuggested : undefined,
-    );
     const now = this.deps.clock.now();
+    const v = this.backendApiVersion ?? 0;
+    const have = this.writing.get(t.id)?.digest ?? this.sent.get(t.id);
+    const parsed = parseDigest(have);
+    // An already-synced archived thread's schema omits earliestSeq, so skip
+    // opening its event log unless the projected row actually changed.
+    const archivedCached = Boolean(t.archivedAt && parsed?.kind === 'archived' && this.threadSchemas.has(parsed.sid));
+    const build = (earliestSeq: number | undefined) =>
+      toThreadDoc(
+        t,
+        this.runnerId,
+        now,
+        this.pending.get(t.id),
+        earliestSeq,
+        t.needs === 'nothing' ? end?.next : undefined,
+        this.scrubber.safeText,
+        end?.review,
+        end?.turn,
+        t.needs === 'nothing' ? end?.nextPick : undefined,
+        t.needs === 'nothing' ? end?.nextSuggested : undefined,
+      );
+    let doc = build(archivedCached ? undefined : this.earliestSeq(t));
     // Against the row as this backend took it: `sent` holds that, without
     // the fields an older one doesn't know, which would otherwise make every
     // summary of a thread with one look new.
-    const row = forBackend(doc, this.backendApiVersion ?? 0, now);
-    if ((this.writing.get(t.id)?.digest ?? this.sent.get(t.id)) === digest(JSON.stringify(row))) {
+    let row = forBackend(doc, v, now);
+    const curr = rowDigest(row, v);
+    if (have === curr.entry) {
       this.dirty.delete(t.id);
       this.held.delete(t.id);
       return;
+    }
+    // Archived row cached under an older release's schema: project the current
+    // row onto that schema so a release adding fields doesn't rewrite the den,
+    // while real edits to any field the cached schema held still write.
+    if (row.archivedAt && parsed?.kind === 'archived') {
+      const oldShape = this.threadSchemas.get(parsed.sid);
+      if (oldShape && digest(stableStringify(projectByShape(row, oldShape))) === parsed.hash) {
+        this.dirty.delete(t.id);
+        this.held.delete(t.id);
+        return;
+      }
+    }
+    // Upgrade a legacy (unprefixed) digest of an unchanged row in place rather
+    // than rewriting every row once when schema-keyed digests land.
+    if (!this.writing.has(t.id) && parsed?.kind === 'legacy' && parsed.hash === digest(JSON.stringify(row))) {
+      this.threadSchemas.set(curr.sid, curr.shape);
+      this.sent.set(t.id, curr.entry);
+      this.noteSent();
+      this.dirty.delete(t.id);
+      this.held.delete(t.id);
+      return;
+    }
+    if (archivedCached) {
+      doc = build(this.earliestSeq(t));
+      row = forBackend(doc, v, now);
     }
     // An archived thread isn't saying anything new, but a row about to go up
     // for the first time can still quote what its folder holds.
@@ -3322,7 +3516,7 @@ export class ConvexSync {
     return this.sharesDue && !this.settling && (this.backendApiVersion ?? 0) >= SHARED_THREADS_API_VERSION;
   }
 
-  private recordSent(row: ThreadDoc): void {
+  private recordSent(row: ThreadDoc, v = this.backendApiVersion ?? 0): void {
     // Written, so the mirror's row has this link (or none): replace() takes
     // out a share the row leaves out.
     if (row.share?.access === 'link') this.linkSent.set(row.threadId, row.share.slug);
@@ -3331,7 +3525,9 @@ export class ConvexSync {
       this.heldForRow.delete(row.threadId);
       this.historiesDue = true;
     }
-    this.sent.set(row.threadId, digest(JSON.stringify(row)));
+    const curr = rowDigest(row, v);
+    this.threadSchemas.set(curr.sid, curr.shape);
+    this.sent.set(row.threadId, curr.entry);
     this.lastWrite.set(row.threadId, { at: this.deps.clock.now(), steady: steadyDigest(row) });
     this.noteSent();
   }
@@ -3370,6 +3566,7 @@ export class ConvexSync {
     const c = loadSyncCache(file, { url, runnerId: this.runnerId, now: this.deps.clock.now() });
     if (!c) return;
     this.sent = new Map(Object.entries(c.threads));
+    this.threadSchemas = new Map(Object.entries(c.threadSchemas ?? {}));
     this.heads = new Map(Object.entries(c.heads));
     // One that's here after all (handed back) isn't gone.
     const here = new Set(this.allIds());
@@ -3409,6 +3606,7 @@ export class ConvexSync {
     }
     this.cacheChanged = false;
     this.sent.clear();
+    this.threadSchemas.clear();
     this.heads.clear();
     this.arrivedFrom.clear();
     this.lastWrite.clear();
@@ -3441,6 +3639,7 @@ export class ConvexSync {
     this.cacheChanged = false;
     try {
       const index = this.index?.snapshot();
+      const threadSchemas = keepUsedSchemas(this.sent.values(), this.threadSchemas);
       saveSyncCache(file, {
         v: 1,
         url,
@@ -3448,6 +3647,7 @@ export class ConvexSync {
         ...(this.backendApiVersion !== undefined ? { apiVersion: this.backendApiVersion } : {}),
         at: this.fullAt,
         threads: Object.fromEntries(this.sent),
+        ...(threadSchemas ? { threadSchemas } : {}),
         // A thread still to come across keeps the head from before the
         // handover's gap, or a restart before it came would lose the gap
         // (Codex's review): its live messages since go again with it.
@@ -3476,11 +3676,12 @@ export class ConvexSync {
       this.mark(this.deps.runner.get(threadId), true);
       const doc = this.dirty.get(threadId);
       if (!doc) return;
-      row = forBackend(doc, this.backendApiVersion ?? 0, this.deps.clock.now());
+      const v = this.backendApiVersion ?? 0;
+      row = forBackend(doc, v, this.deps.clock.now());
       // As a flush's batch is: a change while it's on its way is weighed
       // against this row, not the one before, or one back to that (a share
       // stopped again at once) was dropped as nothing new.
-      this.writing.set(threadId, { digest: digest(JSON.stringify(row)), by: me });
+      this.writing.set(threadId, { digest: rowDigest(row, v).entry, by: me });
       this.linkOnItsWay(row);
       const left = this.noteSkipped('sync:upsertThreads', await this.post('mutation', 'sync:upsertThreads', { key: this.deps.key, threads: [row] }));
       // Left out (over what a runner key may write, its id's rows still
@@ -3493,7 +3694,7 @@ export class ConvexSync {
         this.noteSent();
         return;
       }
-      this.recordSent(row);
+      this.recordSent(row, v);
       if (this.dirty.get(threadId) === doc) this.dirty.delete(threadId);
       this.written++;
       if (this.historiesDue) this.scheduleFlush();
@@ -3812,7 +4013,7 @@ export class ConvexSync {
         const batch = docs.slice(i, i + SYNC_BATCH).filter((d) => !this.deps.movedAway?.(d.threadId)).map((d) => forBackend(d, v, this.deps.clock.now()));
         if (!batch.length) continue;
         for (const d of batch) {
-          this.writing.set(d.threadId, { digest: digest(JSON.stringify(d)), by: me });
+          this.writing.set(d.threadId, { digest: rowDigest(d, v).entry, by: me });
           this.linkOnItsWay(d);
         }
         unsure = batch.map((d) => d.threadId);
@@ -3822,7 +4023,7 @@ export class ConvexSync {
         // across starts), so its next change, or the next start, tries it again.
         for (const d of batch) {
           this.doneWriting(d.threadId, me);
-          if (!left.has(d.threadId)) this.recordSent(d);
+          if (!left.has(d.threadId)) this.recordSent(d, v);
           else {
             this.sent.delete(d.threadId);
             this.lastWrite.delete(d.threadId);
@@ -3953,7 +4154,11 @@ export class ConvexSync {
           this.mark(this.deps.runner.get(d.threadId), true);
         } catch {
           // Not one this flush took off the backend, or the retry would put it back.
-          if (!removedNow.has(d.threadId) && !this.dirty.has(d.threadId) && this.sent.get(d.threadId) !== digest(JSON.stringify(forBackend(d, this.backendApiVersion ?? 0, this.deps.clock.now())))) this.dirty.set(d.threadId, d);
+          if (!removedNow.has(d.threadId) && !this.dirty.has(d.threadId)) {
+            const vNow = this.backendApiVersion ?? 0;
+            const r = forBackend(d, vNow, this.deps.clock.now());
+            if (this.sent.get(d.threadId) !== rowDigest(r, vNow).entry) this.dirty.set(d.threadId, d);
+          }
         }
       }
       for (const id of this.removing) this.removed.add(id);

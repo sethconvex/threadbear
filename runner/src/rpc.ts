@@ -1018,8 +1018,11 @@ export class RpcServer {
         const backlog = r.backlog(threadId, optInt(p, 'afterSeq') ?? 0);
         conn.subs.add(threadId);
         // Opened: the done card's loose ends may have moved since (a land
-        // from a terminal, another thread's turn).
-        r.recheckLooseEnds(r.threads.get(threadId), true);
+        // from a terminal, another thread's turn), and an archived thread
+        // whose patches were deferred on list() loads them now.
+        const st = r.threads.get(threadId);
+        r.recheckLooseEnds(st, true);
+        if (st) r.warmPatches(st);
         return backlog;
       }
       case 'threads.unsubscribe':

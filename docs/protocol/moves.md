@@ -384,8 +384,10 @@ the mirror back as state. The Mac app doesn't use it.
   that changes first. A `thread.deleted` removes the row and its messages.
   What's been written is remembered between starts as hashes
   (`sync-sent.json` in the data folder), so a start writes only what changed
-  (comparing 20 seconds in, once patch links have loaded);
-  every 3 days, with no such file, or when `sync:heartbeat` answers
+  (comparing 20 seconds in, once active threads' patch links have loaded;
+  archived threads store their field shape with the hash and project onto it
+  on upgrade so releases adding a thread field never rewrite the den);
+  every 14 days, with no such file, or when `sync:heartbeat` answers
   `firstSeen`, it writes everything and prunes (keeping the threads still
   finishing on the release that handed over). A start from the file
   removes, once it has settled, the rows the file has for threads that

@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeHarness, tick } from '../helpers/fakes.ts';
-import { ThreadIndex, toIndexRow, type RemoteThreads } from '../../src/thread-index.ts';
+import { ThreadIndex, toIndexRow, type IndexRow, type RemoteThreads } from '../../src/thread-index.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { Notification } from '../../src/runner.ts';
 
@@ -593,4 +593,65 @@ test('the sidebar keeps pool identity and omits it for older backends', () => {
   assert.equal(toIndexRow(pooled).poolId, 'personal');
   assert.equal(toIndexRow(pooled, true, true, true, true, true, true, false).poolId, undefined);
   assert.equal(toIndexRow({ ...pooled, poolId: undefined }).poolId, undefined);
+});
+
+test('a sidebar field upgrade updates active rows without rewriting archived rows', async () => {
+  const h = makeHarness();
+  const active = h.runner.create({ text: 'open', accountId: 'claude-3' }).thread;
+  const archived = h.runner.create({ text: 'done', accountId: 'claude-3' }).thread;
+  for (const id of [active.id, archived.id]) h.runner.threads.get(id)!.rec.poolId = 'personal';
+  h.runner.update({ threadId: archived.id, archived: true });
+  let takesPool = false;
+  const writes: { rows: IndexRow[] }[] = [];
+  const index = new ThreadIndex({
+    post: async (_kind, fn, args) => {
+      if (fn === 'sync:setThreadIndex') writes.push({ rows: args.rows as IndexRow[] });
+      return null;
+    },
+    runnerId: 'r1',
+    home: h.home,
+    host: h.runner,
+    clock: h.clock,
+    log: nullLogger,
+    takesPool: () => takesPool,
+  });
+  index.start();
+  h.clock.advance(2000);
+  await new Promise((r) => setImmediate(r));
+  const snap = index.snapshot()!;
+  assert.ok(snap.rows[archived.id]?.startsWith('a:'));
+
+  // Backend upgrades to accept poolId: only the active row rewrites.
+  writes.length = 0;
+  takesPool = true;
+  index.refresh();
+  h.clock.advance(2000);
+  await new Promise((r) => setImmediate(r));
+  const updatedIds = writes.flatMap((w) => w.rows.map((r) => r.threadId));
+  assert.deepEqual(updatedIds, [active.id]);
+
+  // Renaming or changing permissionMode / poolId on the archived row still writes it.
+  writes.length = 0;
+  h.runner.update({ threadId: archived.id, title: 'Renamed' });
+  h.clock.advance(2000);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(writes.flatMap((w) => w.rows.map((r) => r.threadId)), [archived.id]);
+
+  // Now archived is cached with takesPool=true and takesMode=true; changing
+  // permissionMode or poolId alone must still write.
+  writes.length = 0;
+  h.runner.update({ threadId: archived.id, permissionMode: 'ask' });
+  h.clock.advance(2000);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(writes.flatMap((w) => w.rows).at(-1)?.permissionMode, 'ask');
+
+  writes.length = 0;
+  const st = h.runner.threads.get(archived.id)!;
+  st.rec.poolId = 'work';
+  h.runner.markDirty(st);
+  h.runner.flush();
+  h.clock.advance(2000);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(writes.flatMap((w) => w.rows).at(-1)?.poolId, 'work');
+  index.stop();
 });

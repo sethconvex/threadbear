@@ -789,7 +789,8 @@ start rewrote all 710 thread rows and sidebar rows, read them all again to
 prune, and read a row and a message per thread for message heads: about 9 MB a
 start, over half of the total. What's sent is now remembered as hashes between
 starts (`runner/src/sync-cache.ts`, `sync-sent.json`), with a full write every
-3 days.
+14 days (3 days initially), and archived rows record their field shape with the
+hash so releases adding a thread field don't rewrite the den.
 
 Also since then: a row whose only change is its preview or unread waits 20
 seconds (73% of row changes on the M5, each re-running a 30 to 40 KB
