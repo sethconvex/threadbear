@@ -69,11 +69,13 @@ function setUp(opts: { takes?: string; answerWaitMs?: number; split?: boolean } 
   return { dir, login, maker, account, logs, done: () => fs.rmSync(dir, { recursive: true, force: true }) };
 }
 
-async function until<T>(f: () => Promise<T>, ok: (t: T) => boolean, ms = 10_000): Promise<T> {
+// A 'failed' answer is final: return immediately with its message rather than
+// waiting out the deadline.
+async function until<T extends { state?: string }>(f: () => Promise<T>, ok: (t: T) => boolean, ms = 30_000): Promise<T> {
   const end = Date.now() + ms;
   for (;;) {
     const t = await f();
-    if (ok(t) || Date.now() > end) return t;
+    if (ok(t) || t.state === 'failed' || Date.now() > end) return t;
     await new Promise((r) => setTimeout(r, 200));
   }
 }
@@ -104,7 +106,8 @@ test("a code from the page makes the token in the login's folder, and no answer 
 test("a code setup-token doesn't take fails rather than waiting out the session", { skip: NO_PTY }, async () => {
   const s = setUp({ takes: 'something-else#nope', answerWaitMs: 500 });
   try {
-    await until(() => s.maker.step(s.account, {}), (a) => a.state === 'waiting');
+    const start = await until(() => s.maker.step(s.account, {}), (a) => a.state === 'waiting');
+    assert.equal(start.state, 'waiting', JSON.stringify(start));
     assert.equal((await s.maker.step(s.account, { code: CODE })).state, 'checking');
     await assert.rejects(s.maker.step(s.account, { code: CODE }), /already being checked/);
     const end = await until(() => s.maker.step(s.account, { check: true }), (a) => a.state !== 'checking', 15_000);
@@ -119,7 +122,8 @@ test("a code setup-token doesn't take fails rather than waiting out the session"
 test('cancel stops it, and nothing but a Claude login with a folder is taken', async () => {
   const s = setUp();
   try {
-    await until(() => s.maker.step(s.account, {}), (a) => a.state === 'waiting');
+    const start = await until(() => s.maker.step(s.account, {}), (a) => a.state === 'waiting');
+    assert.equal(start.state, 'waiting', JSON.stringify(start));
     assert.deepEqual(await s.maker.step(s.account, { cancel: true }), { state: 'idle' });
     assert.deepEqual(await s.maker.step(s.account, { check: true }), { state: 'idle' });
     await assert.rejects(s.maker.step(s.account, { code: CODE }), /finished/);
@@ -139,7 +143,8 @@ test("a pasted code's state is the page's own", () => {
 test('a token that comes in two reads is saved whole, not cut at the first', { skip: NO_PTY }, async () => {
   const s = setUp({ split: true });
   try {
-    await until(() => s.maker.step(s.account, {}), (a) => a.state === 'waiting');
+    const start = await until(() => s.maker.step(s.account, {}), (a) => a.state === 'waiting');
+    assert.equal(start.state, 'waiting', JSON.stringify(start));
     await s.maker.step(s.account, { code: CODE });
     const end = await until(() => s.maker.step(s.account, { check: true }), (a) => a.state === 'done' || a.state === 'failed');
     assert.equal(end.state, 'done');

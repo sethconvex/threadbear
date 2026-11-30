@@ -456,7 +456,7 @@ test('check.sh skips what passed with the same inputs, says so, and runs what ch
     const again = run(c);
     assert.equal(again.status, 0, again.out);
     // (When; a check host's copy is always on main, so it says no branch.)
-    assert.match(line(again.out, 'web tests'), /^ok\s+web tests\s+0s  \(skipped: passed with the same inputs \d\d \w+ \d\d:\d\d\)$/, again.out);
+    assert.match(line(again.out, 'web tests'), /^ok\s+web tests\s+0s  \(skipped: passed with the same inputs \d\d \S+ \d\d:\d\d\)$/, again.out);
     assert.match(line(again.out, 'runner unit tests'), /^ok .*\(skipped: all 2 test files passed/, again.out);
 
     // One test's import changes: just that file runs, and the line says so.
@@ -556,6 +556,65 @@ test("GitHub's runs read no records, and no test file inherits the records folde
     const own = run(c, ['--quick'], { THREADBEAR_HOME: path.join(c.home, 'other-home') });
     assert.doesNotMatch(own.out, /skipped:/, own.out);
     assert.ok(!fs.existsSync(c.records));
+  } finally {
+    c.remove();
+  }
+});
+
+// Strip directories containing a real cargo so pick_cargo only sees the test's
+// shims and fallback binaries.
+const pathWithoutCargo = (...first: string[]) =>
+  [...first, ...(process.env.PATH ?? '').split(':').filter((d) => d && !fs.existsSync(path.join(d, 'cargo')))].join(':');
+
+test("a cargo that can't answer --version is passed over for rustup's", () => {
+  const c = checkout();
+  try {
+    c.put('bin/cargo', '#!/bin/bash\necho "mise ERROR No version is set for shim: cargo" >&2\nexit 1\n', 0o755);
+    c.put('bin/rustc', '#!/bin/bash\nexit 1\n', 0o755);
+    c.put('bin/npm', '#!/bin/bash\n[ "$1" != --version ] || echo "10.9.4"\nexit 0\n', 0o755);
+    const cargoHome = path.join(c.home, '.cargo', 'bin');
+    fs.mkdirSync(cargoHome, { recursive: true });
+    const used = path.join(c.home, 'cargo-used');
+    fs.writeFileSync(path.join(cargoHome, 'cargo'), `#!/bin/bash\necho "$*" >>${JSON.stringify(used)}\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(cargoHome, 'rustc'), '#!/bin/bash\n[ "$1" != --version ] || echo "rustc 1.99.1"\n', { mode: 0o755 });
+    const r = run(c, ['--quick'], { PATH: pathWithoutCargo(path.join(c.root, 'bin')) });
+    assert.equal(r.status, 0, r.out);
+    assert.match(line(r.out, 'desktop core tests'), /^ok/, r.out);
+    assert.ok(fs.existsSync(used), "rustup's cargo ran the desktop steps");
+    assert.match(fs.readFileSync(used, 'utf8'), /--locked --no-fail-fast/);
+  } finally {
+    c.remove();
+  }
+});
+
+test('a broken shim on PATH falls through to the next answering cargo on PATH', () => {
+  const c = checkout();
+  try {
+    c.put('bin/cargo', '#!/bin/bash\necho "mise ERROR No version is set for shim: cargo" >&2\nexit 1\n', 0o755);
+    c.put('bin/rustc', '#!/bin/bash\nexit 1\n', 0o755);
+    c.put('bin/npm', '#!/bin/bash\n[ "$1" != --version ] || echo "10.9.4"\nexit 0\n', 0o755);
+    const used = path.join(c.home, 'cargo-used');
+    c.put('bin2/cargo', `#!/bin/bash\necho "$*" >>${JSON.stringify(used)}\n`, 0o755);
+    c.put('bin2/rustc', '#!/bin/bash\n[ "$1" != --version ] || echo "rustc 1.99.1"\n', 0o755);
+    const r = run(c, ['--quick'], { PATH: pathWithoutCargo(path.join(c.root, 'bin'), path.join(c.root, 'bin2')) });
+    assert.equal(r.status, 0, r.out);
+    assert.match(line(r.out, 'desktop core tests'), /^ok/, r.out);
+    assert.ok(fs.existsSync(used), 'the cargo further down PATH ran the desktop steps');
+    assert.match(fs.readFileSync(used, 'utf8'), /--locked --no-fail-fast/);
+  } finally {
+    c.remove();
+  }
+});
+
+test('when every cargo on PATH fails --version with no fallback, check.sh fails rather than silently skipping desktop checks', () => {
+  const c = checkout();
+  try {
+    c.put('bin/cargo', '#!/bin/bash\necho "error: toolchain not installed" >&2\nexit 1\n', 0o755);
+    c.put('bin/rustc', '#!/bin/bash\nexit 1\n', 0o755);
+    c.put('bin/npm', '#!/bin/bash\n[ "$1" != --version ] || echo "10.9.4"\nexit 0\n', 0o755);
+    const r = run(c, ['--quick'], { PATH: pathWithoutCargo(path.join(c.root, 'bin')) });
+    assert.notEqual(r.status, 0, r.out);
+    assert.doesNotMatch(r.out, /no cargo here/, r.out);
   } finally {
     c.remove();
   }

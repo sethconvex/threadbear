@@ -72,7 +72,7 @@ export type PoolHost = {
   // runner knows it; undefined when there's no pool by that id.
   pool(id: string): { pool: Pool; accounts: Account[] } | undefined;
   // A login that answered that it's out of room, as a turn would.
-  ranDry(accountId: string): void;
+  ranDry(accountId: string, message?: string): void;
 };
 
 export type ModelsOptions = {
@@ -289,7 +289,7 @@ export class Models {
           return { ok: true, value, model: `${usedModel} on ${account.id}`, ...tokensOf(res), ...(res.notionalUsd !== undefined ? { notionalUsd: res.notionalUsd } : {}) };
         }
         if (!res.ok && res.limit) {
-          this.opts.poolHost?.ranDry(account.id);
+          this.opts.poolHost?.ranDry(account.id, res.message);
           if (this.lastLogin === account.id) this.lastLogin = undefined;
           continue;
         }

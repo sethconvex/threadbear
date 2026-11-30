@@ -320,6 +320,14 @@ test('settings tools write go through; ones that could run a program or redirect
   }
 });
 
+test("GitButler's own settings go through, unless one names a program", () => {
+  const local = (key: string, value = 'x') => ({ scope: 'local', key, value });
+  for (const key of ['gitbutler.project.targetref', 'gitbutler.project.targetcommitid', 'gitbutler.project.portedmeta']) {
+    assert.doesNotThrow(() => repoProofConfig([local(key)]), key);
+  }
+  assert.throws(() => repoProofConfig([local('gitbutler.project.command')]), /must move/);
+});
+
 // Git for Windows starts helpers by name (ssh, git merge-file), and a script
 // run outside the runner (setup, deploy, merge-prepared) doesn't have the
 // runner's NoDefaultCurrentDirectoryInExePath (Gemini's second break-it

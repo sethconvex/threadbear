@@ -342,11 +342,13 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   message while you were writing this call"), so the call after it covers
   the message too: a done card once sat under a reply asking "say go". The
   refused call's card is dropped, a sub-agent's call (never in the thread's
-  events) isn't checked, and a message is refused for twice at most. The
-  runner knows from Claude's CLI, which holds such a message until the
-  response being written has run its tools and says `started` for it in a
-  `command_lifecycle` frame when it hands it over; Codex doesn't say, so
-  its calls aren't checked. A repeat with
+  events) isn't checked, and a message is refused for twice at most, so a
+  handover that never comes can't hold the turn open. Claude's CLI says
+  `started` for one in a `command_lifecycle` frame when it hands it over;
+  Codex tracks one still in flight or held. ACP cannot add a message to a
+  prompt already running, so it becomes the next prompt: its refusal tells the
+  agent to finish this response without `end_turn`, and the runner keeps the
+  logical turn open until that message has run. A repeat with
   no new message that adds `archive: true`, where neither call has `needs:
   "you"`, is taken too, and adds only that; the first card stands. A
   background task finishing does the same as a message (a `system.note`

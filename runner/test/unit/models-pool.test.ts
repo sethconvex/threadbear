@@ -451,6 +451,8 @@ test('cli: readReply reads answers, structured output, limits and errors', () =>
   assert.equal(structured.ok && structured.text, '{"label":"bug"}');
   const limit = readReply('{"subtype":"success","is_error":true,"result":"You\'ve hit your limit · resets 5am"}', '', 1);
   assert.equal(!limit.ok && limit.limit, true);
+  const shortLimit = readReply('{"subtype":"success","is_error":true,"result":"You\'ve hit your 5-hour limit"}', '', 1);
+  assert.equal(!shortLimit.ok && shortLimit.limit, true);
   const status = readReply('{"subtype":"success","is_error":true,"result":"Rate limited","api_error_status":429}', '', 1);
   assert.equal(!status.ok && status.limit, true);
   const bad = readReply('[claude-code:unrecognized_model] {"model":"x"}\n{"subtype":"success","is_error":true,"result":"There\'s an issue with the selected model","api_error_status":404}', '', 0);

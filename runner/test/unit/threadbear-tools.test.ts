@@ -24,10 +24,11 @@ function start(h: ReturnType<typeof makeHarness>, text = 'Fix the tests', extra:
   return { thread, s };
 }
 
-function tools(h: ReturnType<typeof makeHarness>, selfId: string, bulletReplies?: () => boolean, oneReply?: () => boolean) {
+function tools(h: ReturnType<typeof makeHarness>, selfId: string, bulletReplies?: () => boolean, oneReply?: () => boolean, extra: Partial<Parameters<typeof buildThreadbearTools>[6]> = {}) {
   // end_turn's wait for its own call to land is counted, not slept.
   const slept: number[] = [];
   const list = buildThreadbearTools(h.runner, selfId, () => Date.parse('2026-10-26T12:00:00Z'), undefined, undefined, undefined, { plainCardNote: false,
+    ...extra,
     bulletReplies,
     oneReply,
     sleep: async (ms) => {
@@ -620,6 +621,24 @@ test('end_turn written before the agent could read a new message is refused, and
     await tick();
     assert.equal(h.runner.get(thread.id).needs, 'you', `${oneReply}: the card is the second call's`);
   }
+});
+
+test('an ACP end_turn refusal tells the agent to finish without it', async () => {
+  const h = makeHarness();
+  const { thread, s } = start(h, 'Not yet');
+  const { call } = tools(h, thread.id, undefined, () => true, { provider: 'codex', unreadRefusal: 'nextPrompt' });
+  s.text('m1', 'Noted, not releasing yet.');
+  h.runner.send(thread.id, 'Should we get it into production?');
+  s.unreadMessage = () => true;
+  const input = { headline: 'Not released yet', needs: 'nothing' };
+  toolCall(s, 'e1', END_TURN, input);
+  const r = await call('end_turn', input);
+  assert.equal(r.error, true);
+  assert.match(r.text, /^Not ended: the user sent a message while you were writing this call/);
+  assert.doesNotMatch(r.text, /It comes with this result/);
+  assert.match(r.text, /does not come with this result/);
+  assert.match(r.text, /without end_turn/);
+  assert.match(r.text, /next input/);
 });
 
 // From Codex's review of that fix. A sub-agent shares the handler, and its

@@ -294,6 +294,15 @@ test('stepRetryingNetwork: three drops in a row fail, naming the last log', () =
   assert.equal(calls.length, 3);
 });
 
+test('stepRetryingNetwork: website upload retries when static-hosting cannot reach its component', () => {
+  const { io, calls } = fakeIo([
+    { status: 1, output: 'Could not reach component "staticHosting" or "selfHosting". Deploy the Convex backend first.\n' },
+    { status: 0 },
+  ]);
+  steps.stepRetryingNetwork('Uploading the website', '/opt/node/bin/npx', ['static-hosting', 'upload'], {}, { ...io, sleep: () => {} });
+  assert.equal(calls.length, 2);
+});
+
 test('stepRetryingNetwork: any other failure fails at once, with no wait', () => {
   const { io, calls } = fakeIo([{ status: 1, output: 'convex/threads.ts:12: Type error: x is not assignable\n' }]);
   assert.throws(() => steps.stepRetryingNetwork('Deploying the Convex functions', '/opt/node/bin/npx', [], {}, { ...io, sleep: () => assert.fail('no wait') }), /failed/);

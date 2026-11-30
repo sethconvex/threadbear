@@ -414,6 +414,21 @@ test('the reply, its usage and cost come through; messages sent during a turn ru
   assert.ok(r.outputs.some((o) => o.kind === 'cliVersion' && o.version === '9.9.9'));
 });
 
+test('unreadMessage caps a held message at two refusals and clears when it starts', async () => {
+  const r = rig({ mode: 'full' });
+  const s = r.start();
+  const done = r.nextResult();
+  s.send({ id: 'a', text: 'start', images: [] });
+  s.send({ id: 'b', text: 'late', images: [] });
+  assert.equal(s.unreadMessage(), true, 'held for a later prompt (1/2)');
+  assert.equal(s.unreadMessage(), true, 'held for a later prompt (2/2)');
+  assert.equal(s.unreadMessage(), false, 'capped so a repeated end_turn cannot loop forever');
+  await done;
+  await until(() => r.log().filter((l) => l.prompt).length === 2);
+  assert.equal(s.unreadMessage(), false, 'cleared once the held message starts');
+  await until(() => results(r.outputs).length === 2);
+});
+
 test('Plan first: the last reply is proposed as the plan', async () => {
   const r = rig({ mode: 'plan' });
   const s = r.start();

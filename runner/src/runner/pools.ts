@@ -50,10 +50,42 @@ export const poolsPart = {
   },
 
   // A small-model call found this login out of room: the same as a turn
-  // that did.
-  noteRanDry(this: Runner, accountId: string): void {
+  // that did. When Claude explicitly names its 5-hour limit, block until that
+  // window's reset instead of letting blockedUntil pick a tighter weekly
+  // window (which would block the login for days).
+  noteRanDry(this: Runner, accountId: string, message = ''): void {
     const account = this.safeAccounts().find((a) => a.id === accountId);
-    if (account) this.markRanDry(account);
+    if (!account) return;
+    if (account.provider === 'claude' && /\b5[- ]hour limit\b/i.test(message)) {
+      const now = this.clock.now();
+      const fiveHour = account.usage?.windows.find((w) => w.kind === 'five_hour');
+      const end = Date.parse(fiveHour?.resetsAt ?? '');
+      const hasReset = Number.isFinite(end) && end > now;
+      const until = hasReset ? end : now + UNKNOWN_WAIT_MS;
+      const prev = this.ranDry.get(accountId) ?? 0;
+      const stillDry = prev > now && this.dryRoom.has(accountId);
+      this.ranDry.set(accountId, Math.max(prev, until));
+      this.readBack.delete(accountId);
+      if (!stillDry) this.dryRoom.set(accountId, account.usage?.blocked ? 0 : (accountRoom(account) ?? Infinity));
+      if (!account.usage?.blocked) {
+        try {
+          // Only write a 0% five-hour window when we have its real future
+          // reset time; a synthetic 0% window without resetsAt never expires
+          // in UsageStore and would pin accountRoom() to 0 indefinitely.
+          this.usage?.record(
+            accountId,
+            hasReset
+              ? { blocked: true, windows: [{ kind: 'five_hour', title: '5-hour', remainingPercent: 0, resetsAt: fiveHour!.resetsAt }] }
+              : { blocked: true, windows: [], blockedUntil: until },
+          );
+        } catch (e) {
+          this.log.warn('could not record a usage limit', { accountId, error: String(e) });
+        }
+      }
+      this.armRoomTimer();
+      return;
+    }
+    this.markRanDry(account);
   },
 
   // pools.save: replaces the whole list (an empty one goes back to the

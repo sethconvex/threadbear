@@ -1558,9 +1558,15 @@ export class WakeRead {
 // A sub-agent's end_turn mustn't use the refusal up, so only a call that
 // has reached the thread's events is checked (threadbear-mcp.ts).
 export const UNREAD_MESSAGE = 'Not ended: the user sent a message while you were writing this call, and you have not read it yet.';
-export function unreadMessageRefusal(): string {
+export type UnreadRefusal = 'withResult' | 'nextPrompt';
+export function unreadMessageRefusal(kind: UnreadRefusal = 'withResult'): string {
   // Not "answer it": with one reply the answer comes after end_turn, and
   // one written before it is hidden with the work (from Codex's review).
+  // ACP sessions cannot attach a queued message to a prompt already running,
+  // so telling them it comes with this result would loop on end_turn.
+  if (kind === 'nextPrompt') {
+    return `${UNREAD_MESSAGE} This CLI cannot add it to the prompt already running, and it does not come with this result. Do not call end_turn again in this response. Finish this response without end_turn; the message will be your next input. Read it and do any work it asks for, then call end_turn as you normally would, for the turn as a whole.`;
+  }
   return `${UNREAD_MESSAGE} It comes with this result. Read it and do any work it asks for, then call end_turn again as you normally would, for the turn as a whole.`;
 }
 
