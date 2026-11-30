@@ -48,8 +48,10 @@ With the optional `weaveMerge` experiment on (`runner/src/weave-merge.ts`),
 or in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` or `/usr/local/bin`
 (never in a repository folder) and passes it to git's rebase, merge and
 `merge-tree` calls with `WEAVE_STATS=0` (so it does not write `~/.weave/stats.json`).
-Threadbear does not download or install `weave-driver`, and never reads a merge
-driver from repository git config.
+Each line-level conflict handed to `weave-driver` during a real landing appends
+one owner-private JSON line (`ts`, `outcome`, `file`, `repo`, no file contents)
+to `<data dir>/weave-merges.jsonl`. Threadbear does not download or install
+`weave-driver`, and never reads a merge driver from repository git config.
 
 ## What setup and install add
 

@@ -862,6 +862,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       kind: p.kind ?? 'search',
       status: p.status ?? 'in_progress',
       rawInput: p.rawInput ?? { pattern: 'foo' },
+      ...(p.content !== undefined ? { content: p.content } : {}),
+      ...(p.rawOutput !== undefined ? { rawOutput: p.rawOutput } : {}),
       ...(p.omitMeta ? {} : { _meta: childMeta }),
     });
     return;

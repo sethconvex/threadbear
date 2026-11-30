@@ -65,6 +65,11 @@ large_enum_variant = "allow" # Boxing to even out variants costs an allocation f
 # went on to a dock panel's menu, which opened with the input's own and took
 # its focus, so nothing picked from the Mac's menu reached the box (Wayne,
 # 25 Nov; mikecann/threadbear#94).
+# And TextViewStyle's `reading_width` / `table_column_min_width` plus
+# `MarkdownNode::wide` (30 Nov): wide tables and wide Mermaid diagrams break
+# out symmetrically past the 780 pt reading column on wide windows while prose
+# and short tables stay centred in it, falling back to horizontal scrolling
+# with a horizontal scrollbar when the pane is narrower.
 [patch.crates-io]
 gpui-component = { path = "vendor/gpui-component" }
 gpui-base = { path = "vendor/gpui-base" }

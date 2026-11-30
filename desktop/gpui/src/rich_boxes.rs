@@ -98,6 +98,7 @@ impl MarkdownPlugin for RichBoxes {
             MarkdownNode::new(NODE, RichRef(block.clone()))
                 .text(fenced)
                 .markdown(source)
+                .wide(true)
                 .accessibility_label(format!("{} block", block.label())),
         )
     }
@@ -848,9 +849,18 @@ fn rich_box(block: &RichBlock, window: &mut Window, cx: &mut App) -> AnyElement 
         }
         _ => source_body(block, &state, cx),
     };
-    v_flex()
+    let target_width = match (block.kind, &state, shows_source) {
+        (RichKind::Mermaid, Some(Drawing::Drawn { width, height, .. }), false) => {
+            let ratio = if *height > 0. { *width / *height } else { 1. };
+            let widest = width.min((MAX_BODY - PAD * 2.) * ratio);
+            (widest + PAD * 2.).clamp(style::MAX_CONTENT_WIDTH, style::MAX_WIDE_WIDTH)
+        }
+        _ => style::MAX_CONTENT_WIDTH,
+    };
+    let card = v_flex()
         .id(SharedString::from(format!("rich-box-{id}")))
         .w_full()
+        .max_w(px(target_width))
         .my(px(4.))
         .rounded(px(RADIUS))
         .bg(fill)
@@ -861,7 +871,11 @@ fn rich_box(block: &RichBlock, window: &mut Window, cx: &mut App) -> AnyElement 
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(header)
         .child(div().h(gpui_kit::px(0.5)).w_full().bg(hairline))
-        .child(body)
+        .child(body);
+    h_flex()
+        .w_full()
+        .justify_center()
+        .child(card)
         .into_any_element()
 }
 

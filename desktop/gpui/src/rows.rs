@@ -17,7 +17,7 @@ mod phone;
 mod work;
 
 use self::metrics::*;
-use crate::style::{self, size, MAX_CONTENT_WIDTH, SIDE_INSET};
+use crate::style::{self, size, MAX_CONTENT_WIDTH, MAX_WIDE_WIDTH, SIDE_INSET};
 use crate::thread::ThreadPane;
 use crate::tips::Tip as _;
 use gpui_kit::base::{SelectableText, TextView};
@@ -848,6 +848,11 @@ impl ThreadPane {
         let source = self.with_link_marks(source, cx);
         let doc = self.markdown_state(&item.item_id, &source, cx);
         let text_style = self.reading_style(cx);
+        let text_style = if row.in_group {
+            text_style
+        } else {
+            text_style.with_reading_width(px(MAX_CONTENT_WIDTH))
+        };
         let text = self
             .linked_text(&doc, &row.id, cx)
             .selectable(true)
@@ -865,16 +870,19 @@ impl ThreadPane {
         };
         // Its links' own menus and cards (reply_links.rs).
         let text = crate::reply_links::link_aware(text, ix, row, &self.summary.id, cx);
-        row_wrap(
-            row,
-            div()
-                .pt(px(top))
-                .pb(px(10.))
-                .text_size(px(size::BODY))
-                .line_height(px(size::BODY_LINE))
-                .text_color(style::label_text(cx))
-                .child(text),
-        )
+        let body = div()
+            .w_full()
+            .pt(px(top))
+            .pb(px(10.))
+            .text_size(px(size::BODY))
+            .line_height(px(size::BODY_LINE))
+            .text_color(style::label_text(cx))
+            .child(text);
+        if row.in_group {
+            row_wrap(row, body)
+        } else {
+            wide_row_wrap(body)
+        }
     }
 
     /// The plan an agent is working through (`planText`): a title and its
@@ -1243,6 +1251,24 @@ pub(crate) fn row_wrap(row: &Row, inner: impl IntoElement) -> AnyElement {
                 .min_w_0()
                 .max_w(px(MAX_CONTENT_WIDTH))
                 .when(row.in_group, |d| d.pl(px(GROUP_INDENT)))
+                .child(inner),
+        )
+        .into_any_element()
+}
+
+/// Wider container for top-level replies so wide tables and wide Mermaid
+/// diagrams can break out symmetrically past `MAX_CONTENT_WIDTH`, while prose
+/// stays centred inside `reading_width`.
+fn wide_row_wrap(inner: impl IntoElement) -> AnyElement {
+    h_flex()
+        .w_full()
+        .px(px(SIDE_INSET))
+        .justify_center()
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .max_w(px(MAX_WIDE_WIDTH))
                 .child(inner),
         )
         .into_any_element()

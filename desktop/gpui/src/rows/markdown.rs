@@ -53,8 +53,10 @@ pub(crate) fn reading_style(cx: &App) -> TextViewStyle {
         .font_family(mono)
         .text_color(label);
     // A rule under the header and hairlines between rows, none around them
-    // (renderTable). No cell backgrounds.
-    let table = StyleRefinement::default().border_0().rounded(px(0.));
+    // (renderTable). No cell backgrounds. Wide tables scroll sideways rather
+    // than snapping words mid-word on narrow panes.
+    let mut table = StyleRefinement::default().border_0().rounded(px(0.));
+    table.overflow.x = Some(Overflow::Scroll);
     let table_head = StyleRefinement::default()
         .text_size(px(size::LABEL))
         .font_weight(FontWeight::SEMIBOLD)
@@ -80,6 +82,7 @@ pub(crate) fn reading_style(cx: &App) -> TextViewStyle {
         .with_paragraph_gap(rems(PARAGRAPH_GAP / rem))
         .with_list_item_gap(rems(style::zoomed(6.) / rem))
         .with_table_natural_width(true)
+        .with_table_column_min_width(px(120.))
         .with_heading(move |level| {
             // Sizes and the 6 above / 6 below from MarkdownRenderer (the
             // paragraph before leaves 10 of the 16 above a heading).

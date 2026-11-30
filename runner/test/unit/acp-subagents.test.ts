@@ -921,3 +921,169 @@ test('idle interrupt cancels pending child approval card and DB-unavailable fall
   }
 });
 
+test('nested background sub-agent spawned by child A is tracked immediately and keeps Running after A finishes', async () => {
+  const state = new Map<string, OpencodeSubagentSnapshot>([
+    ['ses_A', { id: 'ses_A', agentType: 'general', timeBusy: 1000, toolUses: 1 }],
+    ['ses_B', { id: 'ses_B', parentId: 'ses_A', agentType: 'explore', timeBusy: 1100, toolUses: 0 }],
+  ]);
+  const rig = makeRig({
+    pollMs: 20,
+    settleMs: { endTurn: 40, text: 60, idle: 100 },
+    probeSubagents: (ids) => ({ available: true, sessions: new Map(ids.flatMap((id) => (state.has(id) ? [[id, state.get(id)!]] : []))) }),
+  });
+  try {
+    const { thread } = rig.h.runner.create({
+      text: `bg_subagent ${JSON.stringify({ sessionID: 'ses_A', agent: 'general', description: 'Child A' })}`,
+      accountId: rig.accountId,
+      permissionMode: 'full',
+    });
+    await until(() => rig.h.runner.get(thread.id).status === 'idle');
+
+    // Child A spawns nested sub-agent B via a completed subagent tool_call_update tagged as child A.
+    notifyAgent(rig.session(), '_test/childUpdate', {
+      childId: 'ses_A',
+      childTitle: 'Child A',
+      callId: 'sub_b',
+      sessionUpdate: 'tool_call',
+      name: 'subagent',
+      kind: 'think',
+      title: 'Child A: subagent',
+      status: 'in_progress',
+      rawInput: { agent: 'explore', description: 'Nested child B', prompt: 'Inspect nested files' },
+    });
+    notifyAgent(rig.session(), '_test/childUpdate', {
+      childId: 'ses_A',
+      childTitle: 'Child A',
+      callId: 'sub_b',
+      sessionUpdate: 'tool_call_update',
+      name: 'subagent',
+      kind: 'think',
+      title: 'Child A: subagent',
+      status: 'completed',
+      rawInput: { agent: 'explore', description: 'Nested child B', prompt: 'Inspect nested files' },
+      rawOutput: { metadata: { sessionID: 'ses_B', status: 'running', truncated: false } },
+    });
+
+    await until(() => rig.h.runner.get(thread.id).subagents?.some((s) => s.id === 'ses_B') === true);
+    const nested = rig.h.runner.get(thread.id).subagents?.find((s) => s.id === 'ses_B');
+    assert.equal(nested?.status, 'running');
+    assert.equal(nested?.parentId, 'ses_A');
+    assert.equal(nested?.description, 'Nested child B');
+
+    // Child A finishes BEFORE nested child B emits any frames of its own.
+    state.set('ses_A', { ...state.get('ses_A')!, timeIdle: 1500, idleOutcome: 'succeeded' });
+    await until(() => rig.h.runner.get(thread.id).subagents?.find((s) => s.id === 'ses_A')?.status === 'completed');
+
+    // Thread MUST stay Running with B still tracked in background tasks.
+    const mid = rig.h.runner.get(thread.id);
+    assert.equal(mid.waitState, 'job');
+    assert.equal(mid.subagents?.find((s) => s.id === 'ses_B')?.status, 'running');
+    assert.ok(mid.background?.some((b) => b.kind === 'agent' && b.description === 'Nested child B'));
+
+    // Once B finishes too, both sub-agents are completed.
+    state.set('ses_B', { ...state.get('ses_B')!, timeIdle: 2000, idleOutcome: 'succeeded' });
+    await until(() => rig.h.runner.get(thread.id).subagents?.find((s) => s.id === 'ses_B')?.status === 'completed');
+  } finally {
+    await rig.close();
+  }
+});
+
+test('DB-unavailable fallback skips a child awaiting approval and still runs if DB becomes unavailable after a prior probe', async () => {
+  // 1) Start A then B with DB unavailable; leave A awaiting approval and let B finish first.
+  const rigNoDb = makeRig({
+    pollMs: 20,
+    settleMs: { endTurn: 40, text: 60, idle: 100 },
+    probeSubagents: () => ({ available: false, sessions: new Map() }),
+  });
+  try {
+    const { thread } = rigNoDb.h.runner.create({
+      text: `bg_subagent ${JSON.stringify({ sessionID: 'ses_wait_A', agent: 'general', description: 'Child A', askPermission: true })}`,
+      accountId: rigNoDb.accountId,
+      permissionMode: 'ask',
+    });
+    await until(() => rigNoDb.h.runner.get(thread.id).status === 'waiting');
+    const cardA = rigNoDb.h.events(thread.id).find((e): e is ApprovalRequestedEvent => e.type === 'approval.requested')!;
+    rigNoDb.h.runner.respondApproval({ threadId: thread.id, approvalId: cardA.approvalId, decision: 'allow' });
+    await until(() => rigNoDb.h.runner.get(thread.id).status === 'idle');
+
+    rigNoDb.h.runner.send(thread.id, `bg_subagent ${JSON.stringify({ sessionID: 'ses_fin_B', agent: 'explore', description: 'Child B', askPermission: true })}`);
+    await until(() => rigNoDb.h.runner.get(thread.id).status === 'waiting');
+    const cardB = rigNoDb.h.events(thread.id).filter((e): e is ApprovalRequestedEvent => e.type === 'approval.requested').at(-1)!;
+    rigNoDb.h.runner.respondApproval({ threadId: thread.id, approvalId: cardB.approvalId, decision: 'allow' });
+    await until(() => rigNoDb.h.runner.get(thread.id).subagents?.length === 2 && rigNoDb.h.runner.get(thread.id).status === 'idle');
+
+    // Leave A parked on a pending approval card while B finishes and wakes the parent.
+    notifyAgent(rigNoDb.session(), '_test/childPermission', {
+      childId: 'ses_wait_A',
+      childTitle: 'Child A',
+      callId: 'wait1',
+      name: 'shell',
+      command: 'echo wait-a',
+    });
+    await until(() => rigNoDb.h.runner.get(thread.id).status === 'waiting');
+    const pendingA = rigNoDb.h.events(thread.id).filter((e): e is ApprovalRequestedEvent => e.type === 'approval.requested').at(-1)!;
+
+    notifyAgent(rigNoDb.session(), '_test/wake', { text: 'Child B finished.' });
+    await until(() => rigNoDb.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 3);
+
+    // B must be completed, while A remains running and its pending approval card stays open.
+    const afterB = rigNoDb.h.runner.get(thread.id);
+    assert.equal(afterB.subagents?.find((s) => s.id === 'ses_fin_B')?.status, 'completed');
+    assert.equal(afterB.subagents?.find((s) => s.id === 'ses_wait_A')?.status, 'running');
+    assert.equal(
+      rigNoDb.h.events(thread.id).some((e) => e.type === 'approval.resolved' && e.approvalId === pendingA.approvalId),
+      false,
+      'fallback must not cancel A pending approval card when B wakes parent',
+    );
+
+    // Answer A's card, then let A finish and wake the parent.
+    rigNoDb.h.runner.respondApproval({ threadId: thread.id, approvalId: pendingA.approvalId, decision: 'allow' });
+    await until(() => rigNoDb.readLog().some((m) => m.callId === 'ses_wait_A:wait1'));
+    notifyAgent(rigNoDb.session(), '_test/wake', { text: 'Child A finished.' });
+    await until(() => rigNoDb.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 4);
+    assert.equal(rigNoDb.h.runner.get(thread.id).subagents?.find((s) => s.id === 'ses_wait_A')?.status, 'completed');
+    assert.equal(rigNoDb.h.runner.get(thread.id).background, undefined);
+  } finally {
+    await rigNoDb.close();
+  }
+
+  // 2) DB initially succeeds for C, then becomes unavailable (transient lock ignored, non-transient fallback clears C on wake).
+  let dbMode: 'ok' | 'transient' | 'gone' = 'ok';
+  const rigLostDb = makeRig({
+    pollMs: 20,
+    settleMs: { endTurn: 40, text: 60, idle: 100 },
+    probeSubagents: (ids) => {
+      if (dbMode === 'transient') return { available: false, transient: true, sessions: new Map() };
+      if (dbMode === 'gone') return { available: false, sessions: new Map() };
+      return {
+        available: true,
+        sessions: new Map(ids.map((id) => [id, { id, agentType: 'explore', timeBusy: 1000, toolUses: 1 }])),
+      };
+    },
+  });
+  try {
+    const { thread } = rigLostDb.h.runner.create({
+      text: `bg_subagent ${JSON.stringify({ sessionID: 'ses_C', agent: 'explore', description: 'Child C' })}`,
+      accountId: rigLostDb.accountId,
+      permissionMode: 'full',
+    });
+    await until(() => rigLostDb.h.runner.get(thread.id).status === 'idle');
+    assert.equal(rigLostDb.h.runner.get(thread.id).subagents?.[0].status, 'running');
+
+    // Transient SQLite lock during a wake does NOT prematurely clear C.
+    dbMode = 'transient';
+    notifyAgent(rigLostDb.session(), '_test/wake', { text: 'Interim wake during transient lock.' });
+    await until(() => rigLostDb.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2);
+    assert.equal(rigLostDb.h.runner.get(thread.id).subagents?.[0].status, 'running');
+
+    // Non-transient DB loss after a prior successful probe still allows wake fallback to clear C.
+    dbMode = 'gone';
+    notifyAgent(rigLostDb.session(), '_test/wake', { text: 'Child C finished after DB became unavailable.' });
+    await until(() => rigLostDb.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 3);
+    assert.equal(rigLostDb.h.runner.get(thread.id).subagents?.[0].status, 'completed');
+    assert.equal(rigLostDb.h.runner.get(thread.id).background, undefined);
+  } finally {
+    await rigLostDb.close();
+  }
+});
+

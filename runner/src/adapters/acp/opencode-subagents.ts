@@ -116,6 +116,8 @@ function optStr(v: unknown): string | undefined {
 }
 
 function isBusySqliteError(err: unknown): boolean {
+  const code = typeof err === 'object' && err !== null && 'errcode' in err ? (err as { errcode?: unknown }).errcode : undefined;
+  if (code === 5 || code === 6) return true;
   const msg = String(err);
   return /SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(msg);
 }

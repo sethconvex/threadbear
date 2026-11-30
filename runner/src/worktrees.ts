@@ -17,7 +17,7 @@ import type { WorktreePatch } from './patches.ts';
 import { inBackground } from './background.ts';
 import { mainCheckoutOf as linkedMainCheckout } from './patch-trust.ts';
 import { untrustedGit } from './safe-git.ts';
-import { weaveMergeArgs } from './weave-merge.ts';
+import { type MergeDriverOption, weaveMergeArgs } from './weave-merge.ts';
 import { carryAcross, formatChanges, crossings, mergeAcross, remakeOwn, touchesFormatted, TreeFormatter, type FormatCommit } from './format-replay.ts';
 import { LAND_TIMES_FILE, isCarried, joinQueue, leaveQueue, queueDir, readEntry, readRunning, ridesFree, setRunning, typicalCheckSeconds, waiting, waitingLine, writeEntry, type QueueEntry } from './land-queue.ts';
 
@@ -83,7 +83,7 @@ export function git(cwd: string, args: string[], extraEnv: NodeJS.ProcessEnv = {
   return untrustedGit(cwd, args, { env, network, timeoutMs: gitLimits.timeoutMs });
 }
 
-function mergeGit(cwd: string, args: string[], mergeDriver?: string, extraEnv: NodeJS.ProcessEnv = {}): Promise<GitResult> {
+function mergeGit(cwd: string, args: string[], mergeDriver?: MergeDriverOption, extraEnv: NodeJS.ProcessEnv = {}): Promise<GitResult> {
   if (!mergeDriver) return git(cwd, args, extraEnv);
   const w = weaveMergeArgs(mergeDriver);
   return git(cwd, [...w.args, ...args], { ...w.env, ...extraEnv });
@@ -431,7 +431,7 @@ export type LandOptions = {
   onLocked?: () => boolean;
   // Absolute path to weave-driver (experiment: weaveMerge): passed via
   // `-c merge.default=weave` on land's rebase, merge and merge-tree calls.
-  mergeDriver?: string;
+  mergeDriver?: MergeDriverOption;
 };
 
 // The hosts a landing asked for, as check.sh would take them (an ssh host
@@ -1196,7 +1196,7 @@ async function prepare(
   err: (line: string) => void,
   hold?: LandOptions['hold'],
   allowFormat?: string,
-  mergeDriver?: string,
+  mergeDriver?: MergeDriverOption,
 ): Promise<number | { hasMerge: boolean; base: string; commit: string; commits: string }> {
   const fail = (...lines: string[]): number => {
     err(lines.join('\n'));
@@ -1360,7 +1360,7 @@ async function prepare(
 // the branch is moved there, the lines to fail with on a real conflict in
 // its other commits, or undefined when it has no such commit (or it
 // couldn't be remade, which leaves the rebase's conflict to say).
-async function remadeOwn(t: LandTarget, main: string, out: (line: string) => void, toolsOnly = false, mergeDriver?: string): Promise<'done' | string[] | undefined> {
+async function remadeOwn(t: LandTarget, main: string, out: (line: string) => void, toolsOnly = false, mergeDriver?: MergeDriverOption): Promise<'done' | string[] | undefined> {
   const before = await gitOut(t.path, ['rev-parse', t.branch]);
   if (!before) return undefined;
   try {
@@ -1403,7 +1403,7 @@ async function remadeOwn(t: LandTarget, main: string, out: (line: string) => voi
 // can't trip on them. Undefined when that's done (or not needed, or the
 // formatter can't run here, which a plain rebase then tries), or the lines
 // to fail with on a real conflict. Nothing moves unless it all went on.
-async function carryFormatted(t: LandTarget, main: string, cross: FormatCommit[], out: (line: string) => void, mergeDriver?: string): Promise<string[] | undefined> {
+async function carryFormatted(t: LandTarget, main: string, cross: FormatCommit[], out: (line: string) => void, mergeDriver?: MergeDriverOption): Promise<string[] | undefined> {
   const from = await gitOut(t.path, ['merge-base', main, t.branch]);
   const tip = await gitOut(t.path, ['rev-parse', t.branch]);
   if (!from || !tip) return undefined;
@@ -1475,7 +1475,7 @@ async function groupHeld(
 // each one's change (git merge-tree), then a commit with its author and
 // message. A change that's already there is dropped, as rebase drops it.
 // Undefined on a conflict or if git can't say.
-async function replay(cwd: string, from: string, to: string, onto: string, mergeDriver?: string): Promise<string | undefined> {
+async function replay(cwd: string, from: string, to: string, onto: string, mergeDriver?: MergeDriverOption): Promise<string | undefined> {
   // As rebase picks them: `from` is on `onto`, so `onto...to`'s right side
   // is from..to, less any whose change is already on `onto` (a cherry-pick
   // of it, say), as rebase leaves those out.
@@ -1498,7 +1498,7 @@ async function replay(cwd: string, from: string, to: string, onto: string, merge
 // land would.
 // `trusted` is main: `onto` may have waiting branches stacked on it that
 // haven't landed, whose lists are theirs.
-async function replayFormatted(cwd: string, from: string, to: string, onto: string, trusted: string, mergeDriver?: string): Promise<string | undefined> {
+async function replayFormatted(cwd: string, from: string, to: string, onto: string, trusted: string, mergeDriver?: MergeDriverOption): Promise<string | undefined> {
   try {
     const cross = await crossings(cwd, to, onto, trusted);
     if (cross.length && (await touchesFormatted(cwd, `${from}..${to}`, cross))) {
@@ -1514,7 +1514,7 @@ async function replayFormatted(cwd: string, from: string, to: string, onto: stri
 
 // Commits `list`, oldest first, made again on `onto` without touching any
 // worktree, as rebase would; undefined if one doesn't go on cleanly.
-async function pick(cwd: string, list: string[], onto: string, mergeDriver?: string): Promise<string | undefined> {
+async function pick(cwd: string, list: string[], onto: string, mergeDriver?: MergeDriverOption): Promise<string | undefined> {
   let tip = onto;
   for (const c of list) {
     const merged = await mergeGit(cwd, ['merge-tree', '--write-tree', `--merge-base=${c}^`, tip, c], mergeDriver);
@@ -1554,7 +1554,7 @@ async function stackWaiting(
   // After a failed group's landings were each run alone (findBroken): only
   // the ones that passed go into this landing's next check. Fixes still do.
   allowed?: Set<string>,
-  mergeDriver?: string,
+  mergeDriver?: MergeDriverOption,
 ): Promise<{ tip: string; group: { entry: QueueEntry; tip: string; commits: string }[] }> {
   let tip = main;
   let cap = limit;
@@ -1713,7 +1713,7 @@ async function findBroken(a: {
   env: NodeJS.ProcessEnv;
   shell?: string[];
   timesFile: string;
-  mergeDriver?: string;
+  mergeDriver?: MergeDriverOption;
 }): Promise<{ own: Alone; ownText: string; failed: Map<string, string>; passed: Set<string>; left: number; only: string; mainFailed: string[]; brokeOnMain: boolean } | 'main fails it' | undefined> {
   const dir = await aloneCheckout(a.common);
   if (!dir) return undefined;
@@ -2428,7 +2428,7 @@ async function pushMain(a: {
   shell?: string[];
   timesFile: string;
   out: (line: string) => void;
-  mergeDriver?: string;
+  mergeDriver?: MergeDriverOption;
 }): Promise<void> {
   const { mainCheckout: mc, out } = a;
   // Nobody's there to answer a password or host key prompt.

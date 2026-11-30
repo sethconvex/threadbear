@@ -29,6 +29,7 @@ export type AcpBackgroundShell = {
 export type AcpSubagent = {
   id: string;
   itemId: string;
+  parentId?: string;
   status: 'running' | 'completed' | 'failed' | 'stopped';
   description?: string;
   agentType?: string;
@@ -585,8 +586,20 @@ export class AcpNormalizer {
   // Merges a child-session tool frame (OpenCode sub-agent `tool_call`,
   // `tool_call_update`, or `session/request_permission`) into `childTools`
   // without registering a parent transcript row. Returns the full merged view
-  // across all frames seen for this child tool call.
-  noteChildCall(call: AcpToolCall): { id: string; row: string; paths: string[]; kind?: string; input: Record<string, unknown>; title?: string; name?: string; hasPreview: boolean } {
+  // across all frames seen for this child tool call, plus any nested background
+  // shell or sub-agent announced when the child tool call finishes.
+  noteChildCall(call: AcpToolCall): {
+    id: string;
+    row: string;
+    paths: string[];
+    kind?: string;
+    input: Record<string, unknown>;
+    title?: string;
+    name?: string;
+    hasPreview: boolean;
+    backgroundShell?: AcpBackgroundShell;
+    subagent?: AcpSubagent;
+  } {
     const id = typeof call.toolCallId === 'string' && call.toolCallId ? call.toolCallId : crypto.randomUUID();
     let t = this.childTools.get(id);
     if (!t) {
@@ -598,7 +611,59 @@ export class AcpNormalizer {
     const diffs = (Array.isArray(call.content) ? call.content : []).filter((c) => c?.type === 'diff');
     if (diffs.length) t.askedDiffs = [...(t.askedDiffs ?? []), ...diffs];
     const hasPreview = [...t.output, ...(t.askedDiffs ?? [])].some((c) => c?.type === 'diff' && typeof c.path === 'string' && typeof c.newText === 'string');
-    return { id, row: t.row, paths: [...t.paths], kind: t.acpKind, input: t.input, title: t.title, name: t.name, hasPreview };
+    let backgroundShell: AcpBackgroundShell | undefined;
+    let subagent: AcpSubagent | undefined;
+    if ((call.status === 'completed' || call.status === 'failed') && !t.done) {
+      t.done = true;
+      const ok = call.status === 'completed';
+      const joined = this.toolOutputText(t);
+      backgroundShell = backgroundShellOf(t, ok, joined);
+      subagent = backgroundShell ? undefined : subagentOf(t, ok);
+    }
+    return {
+      id,
+      row: t.row,
+      paths: [...t.paths],
+      kind: t.acpKind,
+      input: t.input,
+      title: t.title,
+      name: t.name,
+      hasPreview,
+      ...(backgroundShell ? { backgroundShell } : {}),
+      ...(subagent ? { subagent } : {}),
+    };
+  }
+
+  private toolOutputText(t: Tool): string {
+    const texts: string[] = [];
+    const pushText = (block: unknown): void => {
+      if (isPlainObject(block) && block.type === 'text' && typeof block.text === 'string') texts.push(block.text);
+    };
+    for (const c of t.output) {
+      if (!c) continue;
+      if (c.type === 'content' && c.content) pushText(c.content);
+      else pushText(c);
+    }
+    if (!texts.length && t.rawOutput !== undefined && t.rawOutput !== null) {
+      if (typeof t.rawOutput === 'string') {
+        if (t.rawOutput) texts.push(t.rawOutput);
+      } else if (Array.isArray(t.rawOutput)) {
+        for (const item of t.rawOutput) {
+          if (typeof item === 'string' && item) texts.push(item);
+          else pushText(item);
+        }
+      } else if (isPlainObject(t.rawOutput)) {
+        const said = t.rawOutput.output ?? t.rawOutput.error ?? t.rawOutput.message ?? t.rawOutput.text;
+        if (typeof said === 'string' && said) texts.push(said);
+        else if (isPlainObject(said)) {
+          for (const v of Object.values(said)) if (typeof v === 'string' && v) texts.push(v);
+        }
+        if (!texts.length && Array.isArray(t.rawOutput.content)) {
+          for (const item of t.rawOutput.content) pushText(item);
+        }
+      }
+    }
+    return texts.join('\n');
   }
 
   // How a request was answered: only one let go ahead can be the call an

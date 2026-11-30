@@ -14,6 +14,8 @@ import path from 'node:path';
 
 export const WEAVE_MERGE = 'weaveMerge';
 
+export type MergeDriverOption = string | { driver: string; logPath?: string; repo?: string };
+
 // Inline CommonJS merge-driver shim passed to `node --input-type=commonjs -e`
 // so `tb land` has zero dependency on files inside its own release folder
 // (which `deploy.mjs` may prune during a long queued land) and never resolves
@@ -34,6 +36,20 @@ export const WEAVE_SHIM_SOURCE = [
   '  const mfBin = path.join(dir, win ? "git-merge-file.exe" : "git-merge-file");',
   '  try { if (fs.statSync(mfBin).isFile()) return { cmd: mfBin, prefix: [] }; } catch {}',
   '}',
+  'function logOutcome(outcome, file) {',
+  '  const lp = process.env.THREADBEAR_WEAVE_LOG;',
+  '  if (!lp || !path.isAbsolute(lp)) return;',
+  '  try {',
+  '    fs.mkdirSync(path.dirname(lp), { recursive: true, mode: 0o700 });',
+  '    const flags = fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0);',
+  '    const repo = process.env.THREADBEAR_WEAVE_REPO;',
+  '    const rec = { ts: new Date().toISOString(), outcome, file: String(file).slice(0, 512) };',
+  '    if (repo) rec.repo = repo.slice(0, 128);',
+  '    const buf = Buffer.from(JSON.stringify(rec) + "\\n");',
+  '    const lfd = fs.openSync(lp, flags, 0o600);',
+  '    try { let off = 0; while (off < buf.length) off += fs.writeSync(lfd, buf, off, buf.length - off); } finally { fs.closeSync(lfd); }',
+  '  } catch {}',
+  '}',
   'function main() {',
   '  const [driver, base, ours, theirs, marker, file] = process.argv.slice(1);',
   '  if (!driver || !base || !ours || !theirs || !marker || file === undefined) { process.stderr.write("weave-shim: missing merge driver arguments\\n"); return 129; }',
@@ -52,8 +68,12 @@ export const WEAVE_SHIM_SOURCE = [
   '    if ((gs === 255 || gs === -1 || gs === 0xffffffff) && err.includes("Cannot merge binary files")) return 1;',
   '    if (gs === null || gs < 0 || gs > 127) { if (err) process.stderr.write(err); return gs !== null && gs > 127 ? gs : 129; }',
   '    const w = spawnSync(driver, [base, ours, theirs, marker, "./" + file], { stdio: "inherit" });',
-  '    if (!w.error && (w.status === 0 || w.status === 1)) return w.status;',
+  '    if (!w.error && (w.status === 0 || w.status === 1)) {',
+  '      logOutcome(w.status === 0 ? "resolved" : "conflict", file);',
+  '      return w.status;',
+  '    }',
   '    fs.copyFileSync(tmpOut, ours);',
+  '    logOutcome("fallback", file);',
   '    return 1;',
   '  } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }',
   '}',
@@ -207,9 +227,12 @@ function quoteShellArg(file: string, platform: NodeJS.Platform): string {
  *   preflights and tests never race on or pollute `~/.weave/stats.json`.
  */
 export function weaveMergeArgs(
-  driverPath: string,
-  opts: { stats?: boolean; platform?: NodeJS.Platform; nodePath?: string } = {},
+  driverOrOption: MergeDriverOption,
+  opts: { stats?: boolean; platform?: NodeJS.Platform; nodePath?: string; logPath?: string; repo?: string } = {},
 ): MergeDriverSpec {
+  const driverPath = typeof driverOrOption === 'string' ? driverOrOption : driverOrOption.driver;
+  const logPath = opts.logPath ?? (typeof driverOrOption === 'string' ? undefined : driverOrOption.logPath);
+  const repo = opts.repo ?? (typeof driverOrOption === 'string' ? undefined : driverOrOption.repo);
   const platform = opts.platform ?? process.platform;
   const nodePath = opts.nodePath ?? process.execPath;
   if (!safeDriverPath(driverPath, platform)) {
@@ -217,6 +240,12 @@ export function weaveMergeArgs(
   }
   if (!safeDriverPath(nodePath, opts.nodePath ? platform : process.platform)) {
     throw new Error(`Invalid node path: ${JSON.stringify(nodePath)}`);
+  }
+  if (logPath !== undefined) {
+    const isAbs = platform === 'win32' ? path.win32.isAbsolute(logPath) : path.posix.isAbsolute(logPath);
+    if (!isAbs || /[\r\n\0]/.test(logPath)) {
+      throw new Error(`Invalid weave log path: ${JSON.stringify(logPath)}`);
+    }
   }
   const shimQuoted = `'${WEAVE_SHIM_SOURCE.replace(/'/g, `'\\''`)}'`;
   const cmd = `exec ${quoteShellArg(nodePath, platform)} --input-type=commonjs -e ${shimQuoted} -- ${quoteShellArg(driverPath, platform)} %O %A %B %L %P`;
@@ -226,6 +255,10 @@ export function weaveMergeArgs(
       '-c', 'merge.weave.name=Weave',
       '-c', `merge.weave.driver=${cmd}`,
     ],
-    env: { WEAVE_STATS: opts.stats === true ? '1' : '0' },
+    env: {
+      WEAVE_STATS: opts.stats === true ? '1' : '0',
+      THREADBEAR_WEAVE_LOG: logPath ?? '',
+      THREADBEAR_WEAVE_REPO: repo ?? '',
+    },
   };
 }

@@ -432,8 +432,15 @@ async function landCommand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, 
   }
   // Optional semantic merge driver during `tb land` (experiment: weaveMerge).
   const wantWeave = experimentOn(cfg.home, 'weaveMerge');
-  const mergeDriver = wantWeave ? findWeaveDriver({ excludeRoots: [target.path, target.mainCheckout] }) : undefined;
-  if (wantWeave && !mergeDriver) {
+  const weaveBin = wantWeave ? findWeaveDriver({ excludeRoots: [target.path, target.mainCheckout] }) : undefined;
+  const mergeDriver = weaveBin
+    ? {
+        driver: weaveBin,
+        ...(dryRun ? {} : { logPath: path.join(cfg.home, 'weave-merges.jsonl') }),
+        repo: path.basename(target.mainCheckout),
+      }
+    : undefined;
+  if (wantWeave && !weaveBin) {
     console.log('weaveMerge is on, but weave-driver was not found; using git merge.');
   }
   // Each red workflow is said once, though the landing asks twice.

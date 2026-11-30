@@ -145,10 +145,20 @@ test('weaveMergeArgs quotes special characters, uses inline shim with no release
     w.args[5],
     `merge.weave.driver=exec '/opt/node/bin/node' --input-type=commonjs -e '${WEAVE_SHIM_SOURCE}' -- '/Users/o'\\''neil/my tools/weave-driver' %O %A %B %L %P`,
   );
-  assert.deepEqual(w.env, { WEAVE_STATS: '0' });
+  assert.deepEqual(w.env, { WEAVE_STATS: '0', THREADBEAR_WEAVE_LOG: '', THREADBEAR_WEAVE_REPO: '' });
 
   const withStats = weaveMergeArgs('/usr/local/bin/weave-driver', { platform: 'darwin', stats: true });
-  assert.deepEqual(withStats.env, { WEAVE_STATS: '1' });
+  assert.deepEqual(withStats.env, { WEAVE_STATS: '1', THREADBEAR_WEAVE_LOG: '', THREADBEAR_WEAVE_REPO: '' });
+
+  const withLog = weaveMergeArgs(
+    { driver: '/usr/local/bin/weave-driver', logPath: '/tmp/weave-merges.jsonl', repo: 'threadbear' },
+    { platform: 'darwin' },
+  );
+  assert.deepEqual(withLog.env, {
+    WEAVE_STATS: '0',
+    THREADBEAR_WEAVE_LOG: '/tmp/weave-merges.jsonl',
+    THREADBEAR_WEAVE_REPO: 'threadbear',
+  });
 
   // POSIX paths preserve literal backslashes; Windows paths convert separators for Git Bash without altering inline JS escapes.
   const posixBs = weaveMergeArgs('/opt/weave\\tools/weave-driver', { platform: 'darwin' });
@@ -161,6 +171,7 @@ test('weaveMergeArgs quotes special characters, uses inline shim with no release
   assert.throws(() => weaveMergeArgs('/usr/local/bin/weave-driver\n-c', { platform: 'darwin' }));
   assert.throws(() => weaveMergeArgs('/opt/%P/weave-driver', { platform: 'darwin' }));
   assert.throws(() => weaveMergeArgs('/usr/local/bin/weave-driver', { platform: 'darwin', nodePath: 'node' }));
+  assert.throws(() => weaveMergeArgs('/usr/local/bin/weave-driver', { platform: 'darwin', logPath: 'relative.jsonl' }));
 });
 
 test('tb land with mergeDriver resolves non-overlapping additions while repo-configured drivers stay blocked', { skip: IS_WINDOWS }, async () => {
@@ -457,6 +468,89 @@ process.exit(1);
   assert.equal(fs.readFileSync(oursFile, 'utf8'), 'top-ours\nmid1\nmid2\nmid3\nmid4\nbot-theirs\n');
 
   assert.equal(fs.existsSync(pwned), false, 'no planted PATH helper may run during merge');
+});
+
+test('mergeDriver logs resolved, conflict, and fallback outcomes atomically without breaking merges on bad/symlink log paths', { skip: IS_WINDOWS }, async () => {
+  const { root, main, wt } = repoWithTwoFunctions();
+  const logPath = path.join(root, 'logs', 'weave-merges.jsonl');
+
+  const driver = path.join(root, 'fake-weave');
+  fs.writeFileSync(driver, `#!${process.execPath}
+const fs = require('node:fs');
+const [base, ours, theirs, , filePath] = process.argv.slice(2);
+if (filePath.endsWith('fallback.dat')) process.exit(2);
+if (filePath.endsWith('hard.txt')) process.exit(1);
+const b = fs.readFileSync(base, 'utf8');
+const o = fs.readFileSync(ours, 'utf8');
+const t = fs.readFileSync(theirs, 'utf8');
+if (o.startsWith(b) && t.startsWith(b)) {
+  fs.writeFileSync(ours, b + o.slice(b.length) + t.slice(b.length));
+  process.exit(0);
+}
+process.exit(1);
+`, { mode: 0o755 });
+
+  // 1. Real land() resolution appends a "resolved" entry with repo and file.
+  const out: string[] = [];
+  const err: string[] = [];
+  const code = await land(
+    { path: wt, branch: 'thread/one', mainCheckout: main },
+    { out: (l) => out.push(l), err: (l) => err.push(l), mergeDriver: { driver, logPath, repo: 'demo-repo' } },
+  );
+  assert.equal(code, 0, err.join('\n'));
+
+  // 2. Clean git merge-file merge, hard conflict (1), and fallback (2) via merge-tree.
+  fs.writeFileSync(path.join(main, 'clean.txt'), 'a\n1\n2\n3\n4\nb\n');
+  fs.writeFileSync(path.join(main, 'hard.txt'), 'base\n');
+  fs.writeFileSync(path.join(main, 'fallback.dat'), 'base\n');
+  git(main, 'add', 'clean.txt', 'hard.txt', 'fallback.dat');
+  git(main, 'commit', '-qm', 'add cases');
+  const baseSha = git(main, 'rev-parse', 'HEAD');
+
+  git(main, 'checkout', '-qb', 'topic/cases', baseSha);
+  fs.writeFileSync(path.join(main, 'clean.txt'), 'a-topic\n1\n2\n3\n4\nb\n');
+  fs.writeFileSync(path.join(main, 'hard.txt'), 'topic\n');
+  fs.writeFileSync(path.join(main, 'fallback.dat'), 'topic\n');
+  git(main, 'commit', '-qam', 'topic cases');
+
+  git(main, 'checkout', '-q', 'main');
+  fs.writeFileSync(path.join(main, 'clean.txt'), 'a\n1\n2\n3\n4\nb-main\n');
+  fs.writeFileSync(path.join(main, 'hard.txt'), 'main\n');
+  fs.writeFileSync(path.join(main, 'fallback.dat'), 'main\n');
+  git(main, 'commit', '-qam', 'main cases');
+
+  const w = weaveMergeArgs({ driver, logPath, repo: 'demo-repo' });
+  const res = await worktreeGit(main, [...w.args, 'merge-tree', '--write-tree', `--merge-base=${baseSha}`, 'main', 'topic/cases'], w.env);
+  assert.equal(res.code, 1);
+
+  const lines = fs.readFileSync(logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { ts: string; outcome: string; file: string; repo?: string });
+  assert.ok(lines.some((r) => r.outcome === 'resolved' && r.file === 'app.ts' && r.repo === 'demo-repo'), JSON.stringify(lines));
+  assert.ok(lines.some((r) => r.outcome === 'conflict' && r.file === 'hard.txt' && r.repo === 'demo-repo'), JSON.stringify(lines));
+  assert.ok(lines.some((r) => r.outcome === 'fallback' && r.file === 'fallback.dat' && r.repo === 'demo-repo'), JSON.stringify(lines));
+  assert.equal(lines.some((r) => r.file === 'clean.txt'), false, 'clean git merge-file merges must not be logged');
+
+  // 3. Symlink at logPath is refused via O_NOFOLLOW without breaking the merge.
+  const targetFile = path.join(root, 'symlink-target.txt');
+  fs.writeFileSync(targetFile, 'untouched');
+  const linkLog = path.join(root, 'symlink-log.jsonl');
+  fs.symlinkSync(targetFile, linkLog);
+  const wSym = weaveMergeArgs({ driver, logPath: linkLog, repo: 'demo-repo' });
+  const symRes = await worktreeGit(main, [...wSym.args, 'merge-tree', '--write-tree', `--merge-base=${baseSha}`, 'main', 'topic/cases'], wSym.env);
+  assert.equal(symRes.code, 1);
+  assert.equal(fs.readFileSync(targetFile, 'utf8'), 'untouched', 'O_NOFOLLOW must prevent writing through a logPath symlink');
+
+  // 4. Omitting logPath clears any inherited THREADBEAR_WEAVE_LOG so dry runs / tests never write to it.
+  const inheritedLog = path.join(root, 'inherited.jsonl');
+  const prevLogEnv = process.env.THREADBEAR_WEAVE_LOG;
+  process.env.THREADBEAR_WEAVE_LOG = inheritedLog;
+  try {
+    const wNoLog = weaveMergeArgs(driver);
+    await worktreeGit(main, [...wNoLog.args, 'merge-tree', '--write-tree', `--merge-base=${baseSha}`, 'main', 'topic/cases'], wNoLog.env);
+    assert.equal(fs.existsSync(inheritedLog), false, 'omitting logPath must clear inherited THREADBEAR_WEAVE_LOG');
+  } finally {
+    if (prevLogEnv === undefined) delete process.env.THREADBEAR_WEAVE_LOG;
+    else process.env.THREADBEAR_WEAVE_LOG = prevLogEnv;
+  }
 });
 
 test('real weave-driver (when installed) merges TS functions, preserves conflict-marker docs & non-UTF-8 merges, handles --help, and leaves HOME stats untouched', { skip: IS_WINDOWS || !findWeaveDriver() }, async () => {

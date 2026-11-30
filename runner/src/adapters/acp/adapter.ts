@@ -671,7 +671,6 @@ export class AcpSession implements AgentSession {
   private knownSubagents = new Set<string>();
   private lastIdleBySubagent = new Map<string, number>();
   private announcedDeadTasks = new Set<string>();
-  private subagentDbVerified = false;
   private shellPollTimer?: NodeJS.Timeout;
   private isShellPidAlive: (pid: number) => boolean;
   private probeSubagentsFn: (ids: string[]) => OpencodeSubagentProbe;
@@ -957,10 +956,18 @@ export class AcpSession implements AgentSession {
     const update = this.mapInput(params.update);
     const child = this.deps.agent.provider === 'opencode' ? this.childSession(params.update) : undefined;
     if (child) {
+      let nestedShell: AcpBackgroundShell | undefined;
+      let nestedSubagent: AcpSubagent | undefined;
       if (isPlainObject(update) && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')) {
-        this.normalizer.noteChildCall(update as AcpToolCall);
+        const seen = this.normalizer.noteChildCall(update as AcpToolCall);
+        nestedShell = seen.backgroundShell;
+        nestedSubagent = seen.subagent;
       }
       this.noteChildUpdate(child, update);
+      if (nestedShell) this.noteBackgroundShell(nestedShell);
+      if (nestedSubagent && nestedSubagent.id !== this.sessionId) {
+        this.noteSubagent({ ...nestedSubagent, ...(child.id !== this.sessionId && child.id !== nestedSubagent.id ? { parentId: child.id } : {}) });
+      }
       return;
     }
     if (isPlainObject(update)) {
@@ -1920,6 +1927,11 @@ export class AcpSession implements AgentSession {
     return false;
   }
 
+  private hasChildPending(childId: string): boolean {
+    for (const p of this.pending.values()) if (p.childId === childId) return true;
+    return false;
+  }
+
   // Every open request answered as cancelled, which ACP requires of a
   // client cancelling a turn. Cards close with it. With mainOnly, a
   // background sub-agent's pending approval card stays open when the parent
@@ -2096,7 +2108,6 @@ export class AcpSession implements AgentSession {
     if (!ids.length) return;
     const probe = this.probeSubagentsFn(ids);
     if (!probe.available) return;
-    this.subagentDbVerified = true;
     for (const id of ids) {
       const snap = probe.sessions.get(id);
       if (snap && isOpencodeSubagentIdle(snap) && snap.timeIdle !== undefined) {
@@ -2150,7 +2161,6 @@ export class AcpSession implements AgentSession {
       if (wasKnown && prevIdle !== undefined) {
         const probe = this.probeSubagentsFn([child.id]);
         if (probe.available) {
-          this.subagentDbVerified = true;
           const snap = probe.sessions.get(child.id);
           if (snap && snap.timeIdle === prevIdle && (snap.timeBusy === undefined || snap.timeBusy <= prevIdle)) return;
         }
@@ -2251,13 +2261,14 @@ export class AcpSession implements AgentSession {
     const description = sub.description || prev?.description || 'sub-agent';
     const agentType = sub.agentType ?? prev?.agentType;
     const model = sub.model ?? prev?.model;
+    const parentId = sub.parentId && sub.parentId !== this.sessionId && sub.parentId !== sub.id ? sub.parentId : prev?.parentId;
+    const itemId = parentId ? prev?.itemId : sub.itemId;
 
     if (sub.status !== 'running') {
       const removed = this.backgroundSubagents.delete(sub.id);
       this.cancelChildPending(sub.id, true);
       const probe = this.probeSubagentsFn([sub.id]);
       if (probe.available) {
-        this.subagentDbVerified = true;
         const snap = probe.sessions.get(sub.id);
         if (snap?.timeIdle !== undefined) this.lastIdleBySubagent.set(sub.id, snap.timeIdle);
       }
@@ -2266,7 +2277,8 @@ export class AcpSession implements AgentSession {
         update: {
           id: sub.id,
           ...(!wasKnown ? { started: true } : {}),
-          itemId: sub.itemId,
+          ...(itemId ? { itemId } : {}),
+          ...(parentId ? { parentId } : {}),
           description,
           ...(agentType ? { agentType } : {}),
           ...(model ? { model } : {}),
@@ -2295,7 +2307,6 @@ export class AcpSession implements AgentSession {
         ? (prevIdle !== undefined ? { afterIdle: prevIdle } : sub.startedAt !== undefined ? { atOrAfterIdle: sub.startedAt } : undefined)
         : undefined;
     const probe = this.probeSubagentsFn([sub.id]);
-    if (probe.available) this.subagentDbVerified = true;
     const snap = probe.available ? probe.sessions.get(sub.id) : undefined;
     const snapModel = snap?.model ?? model;
     const snapAgentType = snap?.agentType ?? agentType;
@@ -2313,7 +2324,8 @@ export class AcpSession implements AgentSession {
           kind: 'subagent',
           update: {
             id: sub.id,
-            itemId: sub.itemId,
+            ...(itemId ? { itemId } : {}),
+            ...(parentId ? { parentId } : {}),
             description,
             ...(snapAgentType ? { agentType: snapAgentType } : {}),
             ...(snapModel ? { model: snapModel } : {}),
@@ -2328,7 +2340,8 @@ export class AcpSession implements AgentSession {
         update: {
           id: sub.id,
           ...(!wasKnown ? { started: true } : {}),
-          itemId: sub.itemId,
+          ...(itemId ? { itemId } : {}),
+          ...(parentId ? { parentId } : {}),
           description,
           ...(snapAgentType ? { agentType: snapAgentType } : {}),
           ...(snapModel ? { model: snapModel } : {}),
@@ -2354,7 +2367,7 @@ export class AcpSession implements AgentSession {
       // OpenCode still wakes with <background-result>, so report the finished
       // task transition once so the runner arms wake grace and wokeBy.
       const deadKey = `subagent:${sub.id}:${snap.timeIdle ?? 0}`;
-      if (!this.announcedDeadTasks.has(deadKey)) {
+      if (!parentId && !this.announcedDeadTasks.has(deadKey)) {
         this.announcedDeadTasks.add(deadKey);
         const task: BackgroundTask = { id: sub.id, type: 'opencode_subagent', kind: 'agent', description };
         this.sink.output({ kind: 'tasks', tasks: [...this.currentBackgroundTasks(), task] });
@@ -2365,8 +2378,8 @@ export class AcpSession implements AgentSession {
 
     const entry: TrackedSubagent = {
       id: sub.id,
-      itemId: sub.itemId,
-      ...(prev?.parentId ? { parentId: prev.parentId } : {}),
+      ...(itemId ? { itemId } : {}),
+      ...(parentId ? { parentId } : {}),
       description,
       ...(snapAgentType ? { agentType: snapAgentType } : {}),
       ...(snapModel ? { model: snapModel } : {}),
@@ -2382,7 +2395,7 @@ export class AcpSession implements AgentSession {
       update: {
         id: entry.id,
         ...(!wasKnown ? { started: true } : {}),
-        itemId: entry.itemId,
+        ...(entry.itemId ? { itemId: entry.itemId } : {}),
         ...(entry.parentId ? { parentId: entry.parentId } : {}),
         description: entry.description,
         ...(entry.agentType ? { agentType: entry.agentType } : {}),
@@ -2429,7 +2442,6 @@ export class AcpSession implements AgentSession {
       const ids = [...this.backgroundSubagents.keys()];
       const probe = this.probeSubagentsFn(ids);
       if (probe.available) {
-        this.subagentDbVerified = true;
         const now = this.now();
         for (const id of ids) {
           const entry = this.backgroundSubagents.get(id);
@@ -2487,15 +2499,17 @@ export class AcpSession implements AgentSession {
           }
           if (changed) this.sink.output({ kind: 'subagent', update: patch });
         }
-      } else if (opts.waking && !probe.transient && !this.subagentDbVerified && !shellsEnded && !this.backgroundShells.size) {
-        // Fallback when opencode.db isn't available: complete the oldest
-        // unverified sub-agent on this wake (not all concurrent siblings) so
-        // the thread never sticks in Running without wiping out other running ones.
-        const oldest = ids[0];
-        if (oldest) {
-          this.backgroundSubagents.delete(oldest);
-          this.cancelChildPending(oldest, true);
-          this.sink.output({ kind: 'subagent', update: { id: oldest, status: 'completed' } });
+      } else if (opts.waking && !probe.transient && !shellsEnded && !this.backgroundShells.size) {
+        // Fallback when opencode.db is non-transiently unavailable (either from
+        // the start or after an earlier successful probe): complete the oldest
+        // sub-agent that is NOT parked on a pending approval/question card, and
+        // never cancel open child cards (Codex Findings #2 & #3).
+        const candidate =
+          ids.find((id) => !this.hasChildPending(id) && !this.backgroundSubagents.get(id)?.parentId) ??
+          ids.find((id) => !this.hasChildPending(id));
+        if (candidate) {
+          this.backgroundSubagents.delete(candidate);
+          this.sink.output({ kind: 'subagent', update: { id: candidate, status: 'completed' } });
           tasksChanged = true;
         }
       }
@@ -2749,7 +2763,6 @@ export class AcpSession implements AgentSession {
     this.knownSubagents.clear();
     this.lastIdleBySubagent.clear();
     this.announcedDeadTasks.clear();
-    this.subagentDbVerified = false;
     this.held = [];
     this.unreadRefusals.clear();
     this.cancelPending(false);
