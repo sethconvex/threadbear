@@ -401,11 +401,14 @@ test('a quiet scheduled check does not lose track of a resumed run', async (t) =
   h.clock.advance(60 * MIN);
   await tick();
   assert.equal(h.runner.list().length, 1);
+  const firstId = h.runner.list()[0].id;
+  // While the deferred run waits for room, the next tick skips without running the check.
   h.clock.advance(60 * MIN);
   await tick();
-  const quiet = scheduler.find(schedule.id).lastRun;
-  assert.equal(quiet?.outcome, 'skipped');
-  assert.equal(quiet?.threadId, undefined);
+  const deferredSkip = scheduler.find(schedule.id).lastRun;
+  assert.equal(deferredSkip?.outcome, 'skipped');
+  assert.equal(deferredSkip?.threadId, firstId);
+  assert.equal(checks, 1);
   h.clock.advance(31 * MIN);
   await tick();
   assert.equal(h.adapter.sessions.length, 1);
@@ -413,6 +416,24 @@ test('a quiet scheduled check does not lose track of a resumed run', async (t) =
   await tick();
   assert.equal(h.runner.list().length, 1);
   assert.equal(h.adapter.sessions.length, 1);
+  // Finish the thread, then run a genuinely quiet check (clearing lastRun.threadId).
+  h.adapter.last.init();
+  h.adapter.last.result();
+  await tick();
+  h.clock.advance(60 * MIN);
+  await tick();
+  const quiet = scheduler.find(schedule.id).lastRun;
+  assert.equal(quiet?.outcome, 'skipped');
+  assert.equal(quiet?.threadId, undefined);
+  assert.equal(checks, 2);
+  // Resuming the thread after a quiet check is still tracked as active.
+  h.runner.send(firstId, 'Follow-up');
+  await tick();
+  h.clock.advance(60 * MIN);
+  await tick();
+  assert.equal(h.runner.list().length, 1);
+  assert.equal(checks, 2);
+  assert.equal(scheduler.find(schedule.id).lastRun?.threadId, firstId);
 });
 
 test('archiving the latest scheduled run does not make an older turn the latest run', async (t) => {

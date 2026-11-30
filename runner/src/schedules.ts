@@ -1585,7 +1585,7 @@ export class Scheduler {
         if (sending.check !== checkedAs.command || (sending.check && this.checkFolder(sending) !== checkedAs.folder)) {
           // What it printed was for that command in that folder: the next
           // try checks afresh rather than carry it.
-          if (sending.check === checkedAs.command) this.dropKept(rec.id);
+          if (!(checked && 'preSkipped' in checked) && sending.check === checkedAs.command) this.dropKept(rec.id);
           await this.release(backend, rec.id);
           continue;
         }
@@ -1709,9 +1709,13 @@ export class Scheduler {
   // Its check, when it has one and checks are on (schedule-check.ts):
   // undefined to run as usual.
   // 'later': not now, leave it due (its check is running in another runner
-  // process, or the check was changed while it ran).
-  private async checked(rec: ScheduleRecord): Promise<{ skip: string } | Carried | 'later' | undefined> {
+  // process, the check was changed while it ran, or send() would retry).
+  // { preSkipped: true }: send() is already guaranteed to skip this due run,
+  // so don't run the check or stash stale output into keptCheckFile.
+  private async checked(rec: ScheduleRecord): Promise<{ skip: string } | Carried | { preSkipped: true } | 'later' | undefined> {
     if (!rec.check) return undefined;
+    const pre = this.skipReason(rec, false);
+    if (pre) return pre.outcome === 'retry' ? 'later' : { preSkipped: true };
     const cwd = this.checkFolder(rec);
     // A handover can briefly have neither a local thread nor its peer's
     // summary. Wait for its real folder rather than run or approve in home.
@@ -1866,8 +1870,51 @@ export class Scheduler {
     }
   }
 
+  // Whether a run is already known not to send (retry or skip), checked
+  // before running a schedule's check (so a skipped run never runs the check
+  // or stashes stale output in keptCheckFile) and again in send() (for
+  // schedules without a check, manual runs' ceilings, and anything that
+  // changed while a check ran or a backend claim was confirmed).
+  private skipReason(
+    rec: ScheduleRecord,
+    manual: boolean,
+    ceiling?: PermissionMode,
+  ):
+    | { outcome: 'retry'; manualError?: string }
+    | { outcome: 'skipped'; threadId: string; note: string; ceiling?: boolean }
+    | undefined {
+    if (rec.threadId) {
+      const cap = ceiling ?? this.ceilingOf(rec);
+      // On a draining runner that doesn't say what it has (busy there, or
+      // not listed yet): tried again, as that runner would refuse a busy
+      // thread anyway, rather than held on a guess.
+      if (cap !== 'full' && this.elsewhere(rec.threadId) && this.accessElsewhere?.(rec.threadId) === undefined) {
+        return { outcome: 'retry', manualError: 'That thread is busy on the old runner; try again in a moment.' };
+      }
+      if (raises(this.accessNow(rec.threadId), cap)) {
+        return {
+          outcome: 'skipped',
+          threadId: rec.threadId,
+          note: `Paused, not sent: its thread has more access now than the thread that set this up had. Read it, and resume it (or run it now) if it's still wanted.`,
+          ceiling: true,
+        };
+      }
+      if (!manual && (this.sending.has(rec.id) || (this.elsewhere(rec.threadId) && !this.sendElsewhere))) {
+        return { outcome: 'retry' };
+      }
+      return undefined;
+    }
+    if (manual) return undefined;
+    // Don't pile up new threads behind one that's still going.
+    const busyThread = rec.cron ? this.runner.activeScheduledThread(rec.id) : undefined;
+    if (busyThread) return { outcome: 'skipped', threadId: busyThread, note: 'The thread from the last run was still going.' };
+    const out = this.signedOutAgain(rec);
+    if (out) return { outcome: 'skipped', threadId: out.threadId, note: out.note };
+    return undefined;
+  }
+
   // `by`: Run now's presser (runNow).
-  private async send(rec: ScheduleRecord, manual: boolean, checked?: { skip: string } | Carried, requestedRun?: string, by?: PermissionMode): Promise<{ outcome: 'sent' | 'skipped' | 'failed' | 'retry'; threadId?: string; turnId?: string; note?: string }> {
+  private async send(rec: ScheduleRecord, manual: boolean, checked?: { skip: string } | Carried | { preSkipped: true }, requestedRun?: string, by?: PermissionMode): Promise<{ outcome: 'sent' | 'skipped' | 'failed' | 'retry'; threadId?: string; turnId?: string; note?: string }> {
     // Run now consumes an unfinished one-off's due slot too. A cron's
     // explicit runs have their own identity and leave the next slot alone.
     const run = rec.at && !rec.finishedAt ? `due:${rec.at}#${rec.runs}` : requestedRun ?? (manual ? `manual:${crypto.randomUUID()}` : `due:${rec.nextRunAt}`);
@@ -1903,19 +1950,20 @@ export class Scheduler {
     // Its thread raised above what set it up ("Ceilings"): not sent, and a
     // repeating one paused until Mike resumes it.
     const ceiling = rec.threadId ? (by && raises(by, this.ceilingOf(rec)) ? by : this.ceilingOf(rec)) : undefined;
-    // On a draining runner that doesn't say what it has (busy there, or
-    // not listed yet): tried again, as that runner would refuse a busy
-    // thread anyway, rather than held on a guess.
-    if (rec.threadId && ceiling && ceiling !== 'full' && this.elsewhere(rec.threadId) && this.accessElsewhere?.(rec.threadId) === undefined) {
-      if (manual) throw new RpcError(ErrorCode.busy, 'That thread is busy on the old runner; try again in a moment.');
-      return { outcome: 'retry' };
+    const skip = this.skipReason(rec, manual, ceiling);
+    if (skip) {
+      if (skip.outcome === 'retry') {
+        if (manual) throw new RpcError(ErrorCode.busy, skip.manualError ?? 'This scheduled message is being sent.');
+        return { outcome: 'retry' };
+      }
+      record('skipped', skip.threadId, skip.note);
+      if (skip.ceiling) this.heldForCeiling(rec, skip.note);
+      return { outcome: 'skipped', note: skip.note };
     }
-    if (rec.threadId && ceiling && raises(this.accessNow(rec.threadId), ceiling)) {
-      const note = `Paused, not sent: its thread has more access now than the thread that set this up had. Read it, and resume it (or run it now) if it's still wanted.`;
-      record('skipped', rec.threadId, note);
-      this.heldForCeiling(rec, note);
-      return { outcome: 'skipped', note };
-    }
+    // The check was skipped because a pre-check skip held, but that cleared
+    // before send() (e.g. while confirming a backend claim): retry so the
+    // next tick runs the check afresh rather than sending without it.
+    if (checked && 'preSkipped' in checked) return { outcome: 'retry' };
     try {
       if (rec.threadId) {
         if (this.sending.has(rec.id)) throw new RpcError(ErrorCode.busy, 'This scheduled message is being sent.');
@@ -1935,18 +1983,6 @@ export class Scheduler {
         }
         record('sent', rec.threadId);
         return { outcome: 'sent', threadId: rec.threadId, turnId };
-      }
-      // Don't pile up new threads behind one that's still going.
-      const busyThread = !manual && rec.cron ? this.runner.activeScheduledThread(rec.id) : undefined;
-      if (busyThread) {
-        const note = 'The thread from the last run was still going.';
-        record('skipped', busyThread, note);
-        return { outcome: 'skipped', note };
-      }
-      const out = manual ? undefined : this.signedOutAgain(rec);
-      if (out) {
-        record('skipped', out.threadId, out.note);
-        return { outcome: 'skipped', note: out.note };
       }
       const r = await this.runner.createAfterModelProbe({
         text,

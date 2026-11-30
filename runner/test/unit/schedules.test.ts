@@ -1648,6 +1648,82 @@ test('a backend run uses the schedule as it is once its claim comes back, not as
   s.stop();
 });
 
+test('a backend cron with a check skips running the check while its previous thread is still going, and retries if that thread finishes during claim confirmation', async () => {
+  const h = makeHarness();
+  const b = fakeBackend(h.clock, [LAPTOP]);
+  const seen: string[] = [];
+  let output = 'broken slack error';
+  const s = new Scheduler({
+    runner: h.runner, home: h.home, clock: h.clock, log: nullLogger, zone: () => 'UTC', self: LAPTOP, syncOn: true,
+    runCheck: async (p) => {
+      seen.push(p.command);
+      return { ok: true, output };
+    },
+  });
+  s.start();
+  const real = b.for('laptop', LAPTOP.id);
+  let holdConfirm: (() => void) | undefined;
+  let targetSlot: string | undefined;
+  let slotClaims = 0;
+  const wrapped: ScheduleBackend = {
+    ...real,
+    claim: (id, kind, expect) => {
+      if (targetSlot && expect === targetSlot) {
+        slotClaims++;
+        // 1st claim takes the slot; 2nd is confirmed() after checked().
+        if (slotClaims === 2) {
+          targetSlot = undefined;
+          return new Promise((r) => (holdConfirm = () => void real.claim(id, kind, expect).then(r)));
+        }
+      }
+      return real.claim(id, kind, expect);
+    },
+  };
+  await s.attach(wrapped);
+  const sc = await s.create({ text: 'Check Slack', title: 'Slack watch', cron: '*/5 * * * *', check: 'slack-check' });
+  await tick();
+
+  // First due run starts a thread and stays running.
+  h.clock.advance(5 * MIN);
+  for (let i = 0; i < 8; i++) await tick();
+  assert.equal(seen.length, 1);
+  const threads = () => h.runner.list(['inbox', 'snoozed', 'archived']).filter((x) => x.title === 'Slack watch');
+  assert.equal(threads().length, 1);
+  const first = threads()[0];
+
+  // Second due run while previous thread is still going: skips without running check or writing keptCheckFile.
+  h.clock.advance(5 * MIN);
+  for (let i = 0; i < 8; i++) await tick();
+  assert.equal(seen.length, 1, 'check not run while previous thread busy');
+  assert.ok(!fs.existsSync(keptCheckFile(h.home, sc.id, 'slack-check')));
+  assert.equal(b.rows.get(sc.id)?.lastRun?.outcome, 'skipped');
+  assert.equal(b.rows.get(sc.id)?.lastRun?.threadId, first.id);
+
+  // Third due run: previous thread is busy when checked() runs, then finishes while confirmed() is in flight.
+  // Must NOT send without running the check: it retries and runs the check fresh instead.
+  output = '';
+  targetSlot = b.rows.get(sc.id)!.nextRunAt;
+  slotClaims = 0;
+  h.clock.advance(5 * MIN);
+  for (let i = 0; i < 8; i++) await tick();
+  assert.ok(holdConfirm, 'paused at claim confirmation');
+  assert.equal(seen.length, 1, 'still did not run check while busy');
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  await tick(4);
+  holdConfirm!();
+  for (let i = 0; i < 8; i++) await tick();
+  // Retried (released claim, left slot due), did not send without check.
+  assert.equal(threads().length, 1, 'did not send without running the check');
+  // Next tick runs the check fresh on the still-due slot.
+  h.clock.advance(MIN);
+  for (let i = 0; i < 8; i++) await tick();
+  assert.equal(seen.length, 2, 'check ran fresh after retry');
+  assert.equal(threads().length, 1, 'nothing new so no thread started');
+  assert.match(b.rows.get(sc.id)?.lastRun?.note ?? '', /nothing new/);
+  s.stop();
+});
+
 test('runners.list gives each runner\'s version, start and whether it\'s updating, for the Runners panel', async () => {
   const h = makeHarness();
   const mini = { ...MINI, version: '0.4.0', release: 'r-abc', startedAt: '2026-11-05T01:00:00.000Z', draining: true };
