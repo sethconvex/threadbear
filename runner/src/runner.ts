@@ -960,6 +960,10 @@ export class Runner {
   readBack = new Set<string>();
   // The room each of those logins read as when it ran dry (markRanDry).
   dryRoom = new Map<string, number>();
+  // The email signed into each login when it ran dry (markRanDry), so
+  // switching emails in that folder clears the old email's block even if
+  // limits.json already reflects the new email.
+  dryEmail = new Map<string, string>();
   // Threads waiting for the API to be reachable again (waitingForNetwork):
   // one timer probes for all of them, backing off from NET_PROBE_FIRST_MS.
   netTimer?: TimerHandle;
@@ -1300,6 +1304,14 @@ export class Runner {
   // room than it read as when it ran dry: a login refused while its own
   // reading said it had room isn't back because it says so again.
   recordReading(usage: UsageSink, accountId: string, reading: UsageReading): void {
+    // Another email signed into the same login folder doesn't inherit the
+    // previous email's ran-dry block or room threshold.
+    const prevEmail = this.dryEmail?.get(accountId) ?? this.safeAccounts().find((a) => a.id === accountId)?.email;
+    if (reading.email && prevEmail && reading.email.toLowerCase() !== prevEmail.toLowerCase()) {
+      this.ranDry.delete(accountId);
+      this.dryRoom.delete(accountId);
+      this.dryEmail?.delete(accountId);
+    }
     // Only windows that can decide: Gemini's Claude and GPT group out says
     // nothing about the Gemini models its threads run on.
     const deciding = decidingWindows(reading);
@@ -1312,6 +1324,7 @@ export class Runner {
     if (reading.blocked === false && least !== undefined && least >= MIN_ROOM_PERCENT && (was === undefined || least > was || funded)) {
       this.ranDry.delete(accountId);
       this.dryRoom.delete(accountId);
+      this.dryEmail?.delete(accountId);
       this.readBack.add(accountId);
     } else if (dryUntil !== undefined && dryUntil > this.clock.now()) {
       // Not enough to count as back. What it read is the room to beat from
@@ -3394,6 +3407,14 @@ export class Runner {
         // The account's usage lives in D's UsageStore, which tells clients
         // through accounts.updated when it matters.
         const id = rt.sessionAccountId ?? rec.accountId;
+        // Another email signed into the same login folder doesn't inherit the
+        // previous email's ran-dry block.
+        const prevEmail = this.dryEmail?.get(id) ?? this.safeAccounts().find((a) => a.id === id)?.email;
+        if (o.email && prevEmail && o.email.toLowerCase() !== prevEmail.toLowerCase()) {
+          this.ranDry.delete(id);
+          this.dryRoom.delete(id);
+          this.dryEmail?.delete(id);
+        }
         // A login that just ran dry: the reading its CLI took after the turn
         // is what it ran dry at, if less than the reading before it.
         const was = this.dryRoom.get(id);

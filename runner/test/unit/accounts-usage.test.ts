@@ -465,6 +465,65 @@ test('usage.json keeps live readings across a restart', () => {
   assert.equal(pct(s.make().usageFor(s.accounts.main), 'five_hour'), 86);
 });
 
+test('switching email in a login folder drops the old account windows, block and resets', () => {
+  const s = setup();
+  const store = s.make();
+  const codex = s.acct('codex-main', '/nowhere/codex', 'codex');
+  store.record('codex-main', {
+    email: 'work@example.com',
+    plan: 'Team',
+    blocked: true,
+    windows: [
+      { kind: 'five_hour', title: '5-hour', remainingPercent: 0, resetsAt: '2026-10-27T10:00:00.000Z' },
+      { kind: 'weekly', title: 'Weekly', remainingPercent: 69, resetsAt: '2026-11-02T00:00:00.000Z' },
+    ],
+    resets: { available: 1, nextExpiresAt: '2026-11-20T00:00:00.000Z' },
+  });
+  assert.equal(store.identityFor(codex).email, 'work@example.com');
+  assert.equal(store.usageFor(codex)!.blocked, true);
+
+  // Signing personal@example.com into the same ~/.codex folder: no 5-hour window,
+  // different weekly room and resets. None of work@example.com's state sticks around.
+  s.clock.advance(60_000);
+  store.record('codex-main', {
+    email: 'personal@example.com',
+    plan: 'Pro',
+    blocked: false,
+    windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 14, resetsAt: '2026-10-30T00:00:00.000Z' }],
+    resets: { available: 2, nextExpiresAt: '2026-11-10T00:00:00.000Z' },
+  });
+  assert.deepEqual(store.identityFor(codex), { email: 'personal@example.com', plan: 'Pro' });
+  const u = store.usageFor(codex)!;
+  assert.equal(u.blocked, undefined);
+  assert.deepEqual(u.windows.map((w) => [w.kind, w.remainingPercent]), [['weekly', 14]]);
+  assert.equal(u.resets?.available, 2);
+
+  // A newer live email on a folder also supersedes a stale limits.json baseline for the old email,
+  // including when an earlier live poll had persisted windows without an email (upgrade path).
+  store.usageFor(s.accounts.one);
+  store.record('claude-1', {
+    blocked: true,
+    windows: [{ kind: 'five_hour', title: '5-hour', remainingPercent: 0, resetsAt: '2026-10-27T10:00:00.000Z' }],
+  });
+  store.record('claude-1', {
+    email: 'other@example.com',
+    plan: 'Pro',
+    blocked: false,
+    windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 55 }],
+  });
+  assert.deepEqual(store.identityFor(s.accounts.one), { email: 'other@example.com', plan: 'Pro' });
+  assert.equal(store.usageFor(s.accounts.one)!.blocked, undefined);
+  assert.deepEqual(store.usageFor(s.accounts.one)!.windows.map((w) => [w.kind, w.remainingPercent]), [['weekly', 55]]);
+
+  // An email-only reading on an already-known account still notifies listeners.
+  const notified: string[][] = [];
+  store.onChange((ids) => notified.push(ids));
+  store.record('codex-main', { email: 'third@example.com', windows: [] });
+  assert.deepEqual(notified, [['codex-main']]);
+  assert.equal(store.identityFor(codex).email, 'third@example.com');
+  assert.equal(store.usageFor(codex), undefined);
+});
+
 test('a new limits.json is picked up by the 60-second check', () => {
   const s = setup();
   const store = s.make();

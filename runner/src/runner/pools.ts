@@ -430,7 +430,11 @@ export const poolsPart = {
     // With no reading yet, the one its CLI takes after the turn sets it
     // (Runner.onOutput, limits); none at all, and only the block's own end
     // lets it back.
-    if (!stillDry) this.dryRoom.set(account.id, account.usage?.blocked ? 0 : (accountRoom(account) ?? Infinity));
+    if (!stillDry) {
+      this.dryRoom.set(account.id, account.usage?.blocked ? 0 : (accountRoom(account) ?? Infinity));
+      if (account.email) this.dryEmail?.set(account.id, account.email.toLowerCase());
+      else this.dryEmail?.delete(account.id);
+    }
     if (account.usage?.blocked) return;
     try {
       // Only write a 0% five-hour window when we have its real future reset

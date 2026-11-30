@@ -307,8 +307,11 @@ export class CodexAdapter implements AgentAdapter {
         const r = await p.request<ConsumeAccountRateLimitResetCreditResponse>('account/rateLimitResetCredit/consume', { idempotencyKey: crypto.randomUUID() });
         const outcome = r?.outcome;
         if (outcome !== 'reset' && outcome !== 'nothingToReset' && outcome !== 'noCredit' && outcome !== 'alreadyRedeemed') throw new Error(`Codex answered the reset with ${JSON.stringify(outcome)}`);
-        const read = await p.request<GetAccountRateLimitsResponse>('account/rateLimits/read', null).catch(() => null);
-        const limits = limitsFromRateLimits(read as never);
+        const [read, acct] = await Promise.all([
+          p.request<GetAccountRateLimitsResponse>('account/rateLimits/read', null).catch(() => null),
+          p.request<GetAccountResponse>('account/read', {}).catch(() => null),
+        ]);
+        const limits = mergeCodexIdentity(limitsFromRateLimits(read as never), limitsFromAccount(acct as never));
         return limits ? { outcome, limits } : { outcome };
       },
       (p, live) => this.track(p, live),
@@ -317,6 +320,8 @@ export class CodexAdapter implements AgentAdapter {
 
   // Reads the login's limits in a short-lived app-server, without a turn
   // (limit-recheck.ts): free, and how a reset done in Codex itself is seen.
+  // Also asks `account/read` so signing another email into the same Codex home
+  // (`codex login`) updates the login's email and clears the old one's windows.
   async readLimits(account: Account): Promise<Extract<AdapterOutput, { kind: 'limits' }> | null> {
     await this.readyHome(account);
     return withShortLivedProcess(
@@ -329,7 +334,14 @@ export class CodexAdapter implements AgentAdapter {
           timer = setTimeout(() => reject(new Error('account/rateLimits/read took too long')), READ_LIMITS_TIMEOUT_MS);
         });
         try {
-          return limitsFromRateLimits((await Promise.race([p.request<GetAccountRateLimitsResponse>('account/rateLimits/read', null), deadline])) as never);
+          const [rateLimits, acct] = await Promise.race([
+            Promise.all([
+              p.request<GetAccountRateLimitsResponse>('account/rateLimits/read', null),
+              p.request<GetAccountResponse>('account/read', {}).catch(() => null),
+            ]),
+            deadline,
+          ]);
+          return mergeCodexIdentity(limitsFromRateLimits(rateLimits as never), limitsFromAccount(acct as never));
         } finally {
           clearTimeout(timer);
         }
@@ -382,6 +394,20 @@ export class CodexAdapter implements AgentAdapter {
       (p, live) => this.track(p, live),
     );
   }
+}
+
+// Merges `account/read`'s email and plan onto a rate-limits snapshot.
+export function mergeCodexIdentity(
+  limits: Extract<AdapterOutput, { kind: 'limits' }> | null,
+  id: Extract<AdapterOutput, { kind: 'limits' }> | null,
+): Extract<AdapterOutput, { kind: 'limits' }> | null {
+  if (!limits) return id;
+  if (!id) return limits;
+  return {
+    ...limits,
+    ...(id.email ? { email: id.email } : {}),
+    ...(id.plan ? { plan: id.plan } : {}),
+  };
 }
 
 // The Codex turn a runner message started, newest first, and whether it's
@@ -846,23 +872,31 @@ export class CodexSession implements AgentSession {
     }
   }
 
-  // The account's login and limits, read once per process. The limits go
-  // through the normaliser as a merged account/rateLimits/updated, so later
-  // partial updates land on top of them.
+  // The account's login and limits, read once per process. Both requests go
+  // out in parallel, and identity is emitted strictly before rate limits so a
+  // switched email clears the old account's windows before the new ones land.
   private readAccount(): void {
-    this.proc
-      .request<GetAccountResponse>('account/read', {})
-      .then((r) => {
-        const l = limitsFromAccount(r as never);
-        if (l) this.enqueue(() => this.sink.output(l));
-      })
-      .catch((e: unknown) => this.deps.log.debug('account/read failed', { threadId: this.opts.threadId, error: errText(e) }));
     // Updates that arrive before the reply are newer than the reading.
     const since = this.rateLimits.mark();
-    this.proc
+    const accountReq = this.proc
+      .request<GetAccountResponse>('account/read', {})
+      .then((r) => limitsFromAccount(r as never))
+      .catch((e: unknown) => {
+        this.deps.log.debug('account/read failed', { threadId: this.opts.threadId, error: errText(e) });
+        return null;
+      });
+    const limitsReq = this.proc
       .request<GetAccountRateLimitsResponse>('account/rateLimits/read', null)
-      .then((r) => this.enqueue(() => this.toNormalizer('account/rateLimits/updated', this.rateLimits.read(r, since))))
-      .catch((e: unknown) => this.deps.log.debug('account/rateLimits/read failed', { threadId: this.opts.threadId, error: errText(e) }));
+      .catch((e: unknown) => {
+        this.deps.log.debug('account/rateLimits/read failed', { threadId: this.opts.threadId, error: errText(e) });
+        return null;
+      });
+    void Promise.all([accountReq, limitsReq]).then(([id, rl]) =>
+      this.enqueue(() => {
+        if (id) this.sink.output(id);
+        if (rl) this.toNormalizer('account/rateLimits/updated', this.rateLimits.read(rl, since));
+      }),
+    );
   }
 
   // ---- The inbox. Notifications and requests are handled in arrival
