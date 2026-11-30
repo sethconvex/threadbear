@@ -187,8 +187,13 @@ block shows as the diagram (drawn with [Pele](https://pele.run/), in
 Threadbear's colours, light or dark), and an ```` ```html ```` block as the
 page, each in a box with the language on the left. Its Diagram / Source
 switch (Preview / Source for a page) flips it to the code, the copy button
-copies the code, and the arrows open it full size in a window of its own. A
-diagram that can't be drawn says why above its code. A page is only shown,
+copies the code, the horizontal arrows widen the box past the reading column
+(or fit it back), and the diagonal arrows open it full size in a window of its
+own. Inside the box, drag to pan, pinch or ⌘-scroll (or use the floating zoom
+pill) to zoom, click to scroll a tall page with the trackpad, and drag the
+bottom handle to resize its height (dragging taller also widens it past the
+reading column; double-click the handle to reset). A diagram that can't be
+drawn says why above its code. A page is only shown,
 never run: its scripts are off, it can't reach the internet or your files,
 and it can't open anything, so only its own styles, SVG and `data:`
 pictures appear. Your phone draws them the same way, with the arrows
@@ -376,10 +381,10 @@ the keyboard outside the reply box puts the words in it and moves the
 cursor there, so you can dictate just after ticking an option.
 
 Short tables in replies stay aligned with the prose and as wide as their words
-need. Wide tables and wide Mermaid diagrams grow symmetrically past the reading
-column when the window has room, and scroll sideways inside the reply on
-narrower panes so words don't snap mid-word. List items have space between their
-lines.
+need. Wide tables, wide Mermaid diagrams, and wide or expanded HTML pages grow
+symmetrically past the reading column when the window has room, and wide tables
+scroll sideways inside the reply on narrower panes so words don't snap
+mid-word. List items have space between their lines.
 
 Inside a thread, rest the pointer on a link for a moment, in a reply or on a
 Needs you card's buttons, to see where it goes: a picture of the file, or

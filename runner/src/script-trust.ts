@@ -577,6 +577,8 @@ function unsafeStatReason(st: fs.Stats, label: string): string | undefined {
   const ciToolCache =
     Boolean(process.env.CI) &&
     (insideDirKey(realKey, dirKey('/opt/hostedtoolcache')) ||
+      insideDirKey(realKey, dirKey('/opt/pipx_bin')) ||
+      insideDirKey(realKey, dirKey('/opt/pipx')) ||
       (process.env.RUNNER_TOOL_CACHE ? insideDirKey(realKey, dirKey(process.env.RUNNER_TOOL_CACHE)) : false));
   if ((st.mode & 0o002) !== 0 && !ciToolCache) return `contains world-writable path "${label}"`;
   const myUid = process.getuid?.();
@@ -685,6 +687,7 @@ export function isSystemOwnedExecutable(file: string, realFile: string): boolean
       if (isUnder(systemRoot) || isUnder(progFiles) || isUnder(progFilesX86) || isUnder(progData)) return true;
       if (toolCache && isUnder(toolCache)) return true;
       if (p.includes('\\hostedtoolcache\\') || p.includes('/hostedtoolcache/')) return true;
+      if (p.includes('\\mingw64\\') || p.includes('/mingw64/') || p.includes('\\mingw32\\') || p.includes('/mingw32/')) return true;
       return false;
     };
 
