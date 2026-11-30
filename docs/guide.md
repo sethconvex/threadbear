@@ -358,7 +358,8 @@ you want the pictures clean.
 
 Next and Back take a tour through every picture, then show everything.
 The mouse wheel or a pinch zooms at the pointer; drag the background to
-move around. A clip or sound plays where it sits: press Play or double-click
+move around. Over a live HTML option the mouse wheel scrolls that page
+instead; hold ⌘ or Ctrl, or pinch, to zoom there. A clip or sound plays where it sits: press Play or double-click
 it. Sounds show a waveform with a play bar.
 
 HTML options start as static snapshots. Double-click to look closer with

@@ -1,6 +1,8 @@
 // The review as a board (review-canvas.feature):
 // what the open review window's `canvas` says (review_window/canvas.rs,
 // `canvas_state`), and a mark drawn as the mouse would draw it.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -291,4 +293,56 @@ Then('a live HTML input cannot edit or submit the focused reply draft', async fu
     }
     if (!submitted) throw new Error('Cmd-Return stopped working in the genuine reply');
   } finally { await this.app.do({cmd: 'clipboard', set: clipboard}); }
+});
+
+// Real mouse-wheel notches over the middle of the review window (real-screen
+// runs only: they move the real pointer). After a fly to one shot, that's its card.
+const wheelFrom = new WeakMap<ThreadbearWorld, number[]>();
+async function stillCamera(world: ThreadbearWorld): Promise<number[]> {
+  let last = '';
+  let camera: number[] = [];
+  await untilBoard(world, 'the board still', (s) => {
+    camera = s.canvas?.camera ?? [];
+    const now = JSON.stringify(camera);
+    const still = now === last && camera.length === 3;
+    last = now;
+    return still;
+  });
+  return camera;
+}
+async function wheelOverBoard(world: ThreadbearWorld, withCommand: boolean): Promise<void> {
+  assert.equal(process.platform, 'darwin');
+  assert.equal(process.env.TB_REAL_SCREEN, '1', 'Real wheel events run only on a check host desktop');
+  const { guardInput, screenWindows, swiftTool } = await import('../tools/real-screen.ts');
+  await world.app.do({ cmd: 'front', review: reviewId(world) });
+  await sleep(400);
+  wheelFrom.set(world, await stillCamera(world));
+  const pid = (world.app as unknown as { pid?: number }).pid;
+  assert.ok(pid, 'the app is running');
+  // Front to back, so the first big one of the app's is the review it just brought forward.
+  const win = screenWindows().find((w) => w.pid === pid && w.layer === 0 && w.alpha > 0 && w.frame[2]! >= 600 && w.frame[3]! >= 400);
+  assert.ok(win, 'the review window is on screen');
+  const [x, y, w, h] = win.frame as [number, number, number, number];
+  const at: [number, number] = [Math.round(x + w / 2), Math.round(y + h * 0.45)];
+  guardInput(pid, [at]);
+  execFileSync(swiftTool('post-wheel'), [String(at[0]), String(at[1]), '3', ...(withCommand ? ['cmd'] : [])]);
+  await sleep(500);
+}
+When('I turn the mouse wheel over the middle of the board', async function (this: ThreadbearWorld) {
+  await wheelOverBoard(this, false);
+});
+When('I turn the mouse wheel with Command over the middle of the board', async function (this: ThreadbearWorld) {
+  await wheelOverBoard(this, true);
+});
+Then('the board kept its zoom', async function (this: ThreadbearWorld) {
+  const before = wheelFrom.get(this);
+  assert.ok(before, 'no wheel was turned');
+  const after = await stillCamera(this);
+  assert.equal(after[0], before[0], `The board zoomed under a plain wheel over live HTML (${JSON.stringify(before)} -> ${JSON.stringify(after)})`);
+});
+Then('the board zoomed', async function (this: ThreadbearWorld) {
+  const before = wheelFrom.get(this);
+  assert.ok(before, 'no wheel was turned');
+  const after = await stillCamera(this);
+  assert.notEqual(after[0], before[0], `The wheel never zoomed the board (${JSON.stringify(after)})`);
 });

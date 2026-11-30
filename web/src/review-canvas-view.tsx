@@ -150,6 +150,8 @@ export type ReviewCanvasViewProps = {
   onAddMark: (mark: Omit<UserMark, 'n'>) => void;
   onMarkLimitHit?: () => void;
   onSnapshot?: (snapshot: CanvasSnapshot) => void;
+  /** Where live HTML cards take the mouse wheel themselves, in viewport px [x, y, w, h]. */
+  onScrollZones?: (zones: [number, number, number, number][]) => void;
   onRequestMoveTool?: () => void;
 };
 
@@ -197,6 +199,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
     onAddMark,
     onMarkLimitHit,
     onSnapshot,
+    onScrollZones,
     onRequestMoveTool,
   },
   ref,
@@ -749,6 +752,31 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
   useEffect(() => {
     onSnapshot?.(buildSnapshot());
   }, [stop, stops.length, roaming, playback.key, playback.kind, playback.playing, liveCardsList, camera.s, camera.tx, camera.ty, onSnapshot, buildSnapshot]);
+
+  // Tell the host where a wheel should scroll the live page under it rather than zoom the
+  // board: the macOS host takes the mouse wheel for zoom before WebKit sees it, so it needs
+  // to know which spots to leave alone. Only while the page itself takes the pointer.
+  useEffect(() => {
+    if (!onScrollZones) return;
+    const el = canvasRef.current;
+    const zones: [number, number, number, number][] = [];
+    if (el && board && tool === 'move' && !spaceDown && !draggingBoard) {
+      const box = el.getBoundingClientRect();
+      for (const lo of board.options) {
+        for (const sl of lo.shots) {
+          if (!liveFrameKeys.has(shotKey(lo.index, sl.shot))) continue;
+          const r = screenRect(camera, sl.picture);
+          const x0 = Math.max(0, r.x);
+          const y0 = Math.max(0, r.y);
+          const x1 = Math.min(box.width, r.x + r.w);
+          const y1 = Math.min(box.height, r.y + r.h);
+          if (x1 <= x0 || y1 <= y0) continue;
+          zones.push([box.left + x0, box.top + y0, x1 - x0, y1 - y0].map((n) => Math.round(n)) as [number, number, number, number]);
+        }
+      }
+    }
+    onScrollZones(zones);
+  }, [onScrollZones, board, tool, spaceDown, draggingBoard, liveFrameKeys, camera, view.w, view.h]);
 
   useImperativeHandle(
     ref,

@@ -198,6 +198,9 @@ static void tb_place_in_parent(NSView *view, NSRect slot) {
 // native context menus (blocks Copy Link, Share, Download, and Services).
 @interface TBCanvasWebView : WKWebView
 @property(nonatomic, assign) uint64_t instanceId;
+// Where a live HTML card takes the wheel itself (top-left origin, in points), sent by
+// the board as `scrollZones` whenever its cards move.
+@property(nonatomic, copy) NSArray<NSValue *> *scrollZones;
 @end
 
 @implementation TBCanvasWebView
@@ -218,11 +221,28 @@ static void tb_place_in_parent(NSView *view, NSRect slot) {
 // Intercept mouse-wheel scroll (including pixel-reporting wheels like Mike's
 // Razer: phase == None && momentumPhase == None, matching gpui-pre-macos) and
 // Cmd/Ctrl+trackpad scroll BEFORE WebKit dispatches to any child iframe, so
-// zooming round the cursor works everywhere including right over live HTML.
+// zooming round the cursor works anywhere on the board. A plain wheel over a
+// live HTML card is the exception: it goes to WebKit and scrolls that page.
+- (BOOL)overScrollZone:(NSEvent *)event {
+  NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+  NSPoint top = NSMakePoint(pt.x, self.isFlipped ? pt.y : (NSHeight(self.bounds) - pt.y));
+  for (NSValue *zone in self.scrollZones) {
+    if (NSPointInRect(top, zone.rectValue)) {
+      return YES;
+    }
+  }
+  return NO;
+}
+
 - (void)scrollWheel:(NSEvent *)event {
   BOOL isWheel = (event.phase == NSEventPhaseNone && event.momentumPhase == NSEventPhaseNone);
   NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
   BOOL zoomMod = (flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0;
+  // A plain wheel over a live HTML card scrolls that page, not the board.
+  if (isWheel && !zoomMod && [self overScrollZone:event]) {
+    [super scrollWheel:event];
+    return;
+  }
   if (isWheel || zoomMod) {
     double dy = event.scrollingDeltaY;
     if (isfinite(dy) && dy != 0.0) {
@@ -458,9 +478,46 @@ static void tb_place_in_parent(NSView *view, NSRect slot) {
     return;
   }
   NSString *json = (NSString *)body;
+  if ([json hasPrefix:@"{\"type\":\"scrollZones\""]) {
+    [self takeScrollZones:json];
+    return;
+  }
   if (json.length > 0 && json.length <= 2 * 1024 * 1024) {
     tb_canvas_on_message(self.instanceId, json.UTF8String);
   }
+}
+
+// The board's live HTML card rects, kept on the view for scrollWheel: (main thread).
+- (void)takeScrollZones:(NSString *)json {
+  if (json.length > 64 * 1024) {
+    return;
+  }
+  NSData *data = [json dataUsingEncoding:NSUTF8StringEncoding];
+  id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+  id zones = [parsed isKindOfClass:[NSDictionary class]] ? parsed[@"zones"] : nil;
+  if (![zones isKindOfClass:[NSArray class]]) {
+    return;
+  }
+  NSMutableArray<NSValue *> *rects = [NSMutableArray array];
+  for (id zone in (NSArray *)zones) {
+    if (![zone isKindOfClass:[NSArray class]] || [zone count] != 4 || rects.count >= 64) {
+      continue;
+    }
+    double v[4];
+    BOOL ok = YES;
+    for (NSUInteger i = 0; i < 4; i++) {
+      id n = zone[i];
+      if (![n isKindOfClass:[NSNumber class]] || !isfinite([n doubleValue])) {
+        ok = NO;
+        break;
+      }
+      v[i] = [n doubleValue];
+    }
+    if (ok && v[2] > 0 && v[3] > 0) {
+      [rects addObject:[NSValue valueWithRect:NSMakeRect(v[0], v[1], v[2], v[3])]];
+    }
+  }
+  self.webView.scrollZones = rects;
 }
 
 #pragma mark - WKURLSchemeHandler

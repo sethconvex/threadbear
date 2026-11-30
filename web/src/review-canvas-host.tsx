@@ -240,6 +240,14 @@ function EmbeddedCanvasApp() {
     postToHost({ type: 'snapshot', snapshot });
   }, []);
 
+  const lastZonesJson = useRef('');
+  const handleScrollZones = useCallback((zones: [number, number, number, number][]) => {
+    const encoded = JSON.stringify(zones);
+    if (encoded === lastZonesJson.current) return;
+    lastZonesJson.current = encoded;
+    postToHost({ type: 'scrollZones', zones });
+  }, []);
+
   const handleRequestMoveTool = useCallback(() => {
     postToHost({ type: 'setTool', tool: 'move' });
   }, []);
@@ -273,6 +281,7 @@ function EmbeddedCanvasApp() {
         onTogglePick={handleTogglePick}
         onAddMark={handleAddMark}
         onSnapshot={handleSnapshot}
+        onScrollZones={handleScrollZones}
         onRequestMoveTool={handleRequestMoveTool}
       />
     </div>

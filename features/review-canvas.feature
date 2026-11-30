@@ -108,6 +108,23 @@ Feature: The review as a canvas
     When I press "Circle a part (O)" on the board
     Then the board tool is "circle"
 
+  # Mike, 30 Nov 2026: a mouse wheel over a live HTML option should scroll
+  # that page, not zoom the board. Command-wheel still zooms there, and so
+  # does the plain wheel once a marking tool hands the pointer to the board.
+  @review.canvas @review.media @swift-pending @windows-pending @linux-pending @real-screen
+  Scenario: A mouse wheel over live HTML scrolls the page, not the board
+    Given the agent shows options with several shots each
+    When I open that review
+    And the board flies to option "B", shot 2
+    Then HTML option "B", shot 2 is live on the board
+    When I turn the mouse wheel over the middle of the board
+    Then the board kept its zoom
+    When I turn the mouse wheel with Command over the middle of the board
+    Then the board zoomed
+    When I press "Circle a part (O)" on the board
+    And I turn the mouse wheel over the middle of the board
+    Then the board zoomed
+
   @review.canvas @review.media @swift-pending
   Scenario: Double-clicking HTML only looks closer and keeps its marks
     Given the agent shows options with several shots each

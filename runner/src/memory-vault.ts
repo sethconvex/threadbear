@@ -231,7 +231,8 @@ export class MemoryVault {
     this.token = opts.token ?? crypto.randomBytes(32).toString('hex');
     this.log = opts.log;
     this.gitEnabled = opts.git !== false;
-    this.sigs = this.loadSigs();
+    const loaded = this.loadSigsFromDisk();
+    this.sigs = loaded.ok ? loaded.sigs : {};
     this.sigsStamp = this.sigsFileStamp();
   }
 
@@ -452,8 +453,9 @@ export class MemoryVault {
     if (sigsChanged) this.saveSigs();
     // Retire any unsigned legacy pre-HMAC `projects/<id>/MEMORY.md` left behind
     // by the initial build (before project notes moved to `NOTES.md`), ONLY when
-    // 100% of its body is already preserved verbatim in the signed `NOTES.md`.
-    const notesTrimmed = project.archived ? '' : project.notes.trim();
+    // 100% of its body is already preserved verbatim in `project.notes` (works
+    // for archived projects too so stale duplicates don't trigger THREADBEAR-3A).
+    const notesTrimmed = project.notes.trim();
     if (notesTrimmed) {
       const parentAbs = this.ensureRealVaultDir(`projects/${project.id}`);
       if (parentAbs) {
@@ -998,6 +1000,12 @@ export class MemoryVault {
     return crypto.createHmac('sha256', this.token).update(SIG_CONTEXT).update(`${tier}\n${rel}\n`).update(text, 'utf8').digest('hex');
   }
 
+  private sigsFileMac(sigs: Record<string, string>): string {
+    const h = crypto.createHmac('sha256', this.token).update('threadbear-memory-vault-sigs-v1\n');
+    for (const k of Object.keys(sigs).sort()) h.update(`${k}\n${sigs[k]}\n`, 'utf8');
+    return h.digest('hex');
+  }
+
   private sigsFileStamp(): string {
     try {
       const st = fs.lstatSync(this.sigsFile);
@@ -1008,14 +1016,40 @@ export class MemoryVault {
     }
   }
 
+  private mergeLoadedSigs(): Record<string, string> {
+    const loaded = this.loadSigsFromDisk();
+    let base: Record<string, string>;
+    if (!loaded.ok) {
+      // Missing, corrupt, oversized, or forged _mac: preserve known-valid in-memory sigs.
+      base = { ...this.sigs };
+    } else if (loaded.authentic) {
+      // Authentic _mac-verified sigs file from another runner (e.g. primary during handover).
+      base = { ...loaded.sigs };
+    } else {
+      // Legacy unsigned flat sigs file (e.g. rolling upgrade from an older runner, or
+      // shell tampering like `echo {} >` / bogus hex). Never drop existing valid sigs,
+      // and only adopt an unsigned entry if its HMAC actually matches the file on disk.
+      base = { ...this.sigs };
+      for (const [k, v] of Object.entries(loaded.sigs)) {
+        const target = safeTarget(this.dir, k);
+        if (!target) continue;
+        const diskText = readPlainFile(target);
+        if (diskText === undefined) continue;
+        const want = Buffer.from(this.mac(k, diskText), 'utf8');
+        const actual = Buffer.from(v, 'utf8');
+        if (actual.length === want.length && crypto.timingSafeEqual(actual, want)) base[k] = v;
+      }
+    }
+    for (const [k, v] of this.pendingSigUpdates) {
+      if (v === null) delete base[k];
+      else base[k] = v;
+    }
+    return base;
+  }
+
   private reloadSigsFromDisk(): void {
     const stamp = this.sigsFileStamp();
-    const merged = this.loadSigs();
-    for (const [k, v] of this.pendingSigUpdates) {
-      if (v === null) delete merged[k];
-      else merged[k] = v;
-    }
-    this.sigs = merged;
+    this.sigs = this.mergeLoadedSigs();
     this.sigsStamp = stamp;
   }
 
@@ -1044,30 +1078,34 @@ export class MemoryVault {
     this.pendingSigUpdates.set(rel, null);
   }
 
-  private loadSigs(): Record<string, string> {
+  private loadSigsFromDisk(): { ok: true; authentic: boolean; sigs: Record<string, string> } | { ok: false } {
     const raw = readPlainFile(this.sigsFile, MAX_SIGS_BYTES);
-    if (!raw) return {};
+    if (!raw) return { ok: false };
     try {
       const parsed = JSON.parse(raw) as unknown;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-      const out: Record<string, string> = {};
-      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-        if (normalizeVaultPath(k) && typeof v === 'string' && /^[0-9a-f]{64}$/.test(v)) out[k] = v;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { ok: false };
+      const obj = parsed as Record<string, unknown>;
+      const sigs: Record<string, string> = {};
+      for (const [k, v] of Object.entries(obj)) {
+        if (normalizeVaultPath(k) && typeof v === 'string' && /^[0-9a-f]{64}$/.test(v)) sigs[k] = v;
       }
-      return out;
+      if ('_mac' in obj) {
+        if (typeof obj._mac !== 'string' || !/^[0-9a-f]{64}$/.test(obj._mac)) return { ok: false };
+        const want = Buffer.from(this.sigsFileMac(sigs), 'utf8');
+        const actual = Buffer.from(obj._mac, 'utf8');
+        if (actual.length !== want.length || !crypto.timingSafeEqual(actual, want)) return { ok: false };
+        return { ok: true, authentic: true, sigs };
+      }
+      return { ok: true, authentic: false, sigs };
     } catch {
-      return {};
+      return { ok: false };
     }
   }
 
   private saveSigs(): void {
-    const merged = this.loadSigs();
-    for (const [k, v] of this.pendingSigUpdates) {
-      if (v === null) delete merged[k];
-      else merged[k] = v;
-    }
-    this.sigs = merged;
-    atomicWriteFileSync(this.sigsFile, JSON.stringify(this.sigs, null, 2) + '\n', 0o600);
+    this.sigs = this.mergeLoadedSigs();
+    const payload: Record<string, string> = { _mac: this.sigsFileMac(this.sigs), ...this.sigs };
+    atomicWriteFileSync(this.sigsFile, JSON.stringify(payload, null, 2) + '\n', 0o600);
     this.sigsStamp = this.sigsFileStamp();
     this.pendingSigUpdates.clear();
   }

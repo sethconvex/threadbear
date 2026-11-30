@@ -737,3 +737,73 @@ test('THREADBEAR-3B migration: syncProject retires unsigned pre-HMAC MEMORY.md d
   const qDir = path.join(dataDir, 'memory-offers', 'tampered', 'vault', 'projects', 'p_custom', 'MEMORY.md');
   assert.equal(fs.readdirSync(qDir).length, 1);
 });
+
+test('review #1: deleted, emptied, corrupted or forged memory-vault-sigs.json never wipes in-memory sigs and self-heals on save', () => {
+  const root = tmp();
+  const home = path.join(root, 'Users', 'alex');
+  const repo = path.join(home, 'dev', 'me', 'app');
+  fs.mkdirSync(repo, { recursive: true });
+  const dataDir = path.join(root, 'data');
+  const sigsPath = path.join(dataDir, 'memory-vault-sigs.json');
+
+  const warnings: string[] = [];
+  const log = { info() {}, debug() {}, warn(msg: string) { warnings.push(msg); } };
+  const vault = new MemoryVault({ dataDir, token: 'shared-tok', log, git: false });
+  vault.write('global/MEMORY.md', '- Global fact\n');
+  vault.write('projects/p_a/MEMORY.md', '- Project A memory\n');
+
+  // Case A: attacker deletes memory-vault-sigs.json, then another project syncs.
+  fs.rmSync(sigsPath, { force: true });
+  vault.syncProject({ id: 'p_b', title: 'B', goals: 'G', state: 'S', notes: 'N' });
+  const briefAfterRm = vault.briefFor({ cwd: repo, home, projectIds: ['p_a'] })!;
+  assert.match(briefAfterRm, /Global fact/);
+  assert.match(briefAfterRm, /Project A memory/);
+  assert.equal(warnings.length, 0);
+  // Sigs file was repaired on disk (a restarted runner verifies both!).
+  const reloaded = new MemoryVault({ dataDir, token: 'shared-tok', log, git: false });
+  assert.match(reloaded.read('global/MEMORY.md')!, /Global fact/);
+  assert.match(reloaded.read('projects/p_a/MEMORY.md')!, /Project A memory/);
+
+  // Case B: attacker overwrites memory-vault-sigs.json with `{}` or bogus hex or forged `_mac`.
+  for (const payload of ['{}\n', JSON.stringify({ 'global/MEMORY.md': '0'.repeat(64) }), JSON.stringify({ _mac: 'f'.repeat(64) }), '{corrupt']) {
+    fs.writeFileSync(sigsPath, payload);
+    assert.match(vault.read('global/MEMORY.md')!, /Global fact/);
+    assert.match(vault.read('projects/p_a/MEMORY.md')!, /Project A memory/);
+    assert.equal(warnings.length, 0);
+  }
+  // Next save rewrites the full authentic _mac-signed map.
+  vault.syncProject({ id: 'p_b', title: 'B', goals: 'G', state: 'S2', notes: 'N' });
+  const reloaded2 = new MemoryVault({ dataDir, token: 'shared-tok', log, git: false });
+  assert.match(reloaded2.read('global/MEMORY.md')!, /Global fact/);
+  assert.match(reloaded2.read('projects/p_a/MEMORY.md')!, /Project A memory/);
+  assert.equal(fs.existsSync(path.join(dataDir, 'memory-offers', 'tampered')), false);
+});
+
+test('review #2: syncProject retires unsigned pre-HMAC MEMORY.md duplicate for archived projects too', () => {
+  const root = tmp();
+  const dataDir = path.join(root, 'data');
+  const warnings: string[] = [];
+  const log = { info() {}, debug() {}, warn(msg: string) { warnings.push(msg); } };
+  const vault = new MemoryVault({ dataDir, token: 'tok', log, git: false });
+  vault.ensureInit();
+
+  const archivedLegacy = path.join(vault.dir, 'projects', 'p_arch', 'MEMORY.md');
+  fs.mkdirSync(path.dirname(archivedLegacy), { recursive: true });
+  fs.writeFileSync(archivedLegacy, '# Archived — Memory\n\nOld project notes\n');
+
+  const archivedCustom = path.join(vault.dir, 'projects', 'p_arch_custom', 'MEMORY.md');
+  fs.mkdirSync(path.dirname(archivedCustom), { recursive: true });
+  fs.writeFileSync(archivedCustom, '# Archived Custom — Memory\n\nUnmirrored custom text\n');
+
+  vault.syncProject({ id: 'p_arch', title: 'Archived', goals: 'G', state: 'S', notes: 'Old project notes', archived: true });
+  vault.syncProject({ id: 'p_arch_custom', title: 'Archived Custom', goals: 'G', state: 'S', notes: 'Different notes', archived: true });
+
+  // Duplicate retired cleanly, so scanForSync emits zero THREADBEAR-3A warnings for it.
+  assert.equal(fs.existsSync(archivedLegacy), false);
+  // Unmatched unsigned file is still preserved for fail-closed handling.
+  assert.equal(fs.existsSync(archivedCustom), true);
+  // Removing custom before scanning confirms zero warnings on the retired archived project.
+  fs.rmSync(archivedCustom);
+  vault.scanForSync();
+  assert.equal(warnings.length, 0);
+});
