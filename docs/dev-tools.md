@@ -315,27 +315,6 @@ rest, and `tb <command> --help` explains one.
   The shared fake-runner helpers also load this setup for single-file
   `node --test` runs. Discovery fixtures supply their own `userHome` and
   `pathEnv`, so installed CLIs on the check host cannot add accounts.
-
-### Writing runner unit tests
-
-Keep the unit suite fast and cache-friendly (`scripts/check-cache.mjs`):
-- **Write unit tests where they pay off:** pure logic, protocol/security boundaries,
-  git/worktree/deploy invariants, and non-trivial state transitions. Don't add a new
-  `makeHarness` unit test for copy tweaks or UI wiring already covered by `features/`
-  or `runner/test/unit/scenarios.test.ts`.
-- **Add to an existing area file rather than spawning a 1-test `makeHarness` file:**
-  every standalone `makeHarness` file pays ~4–7 s of Node + TypeScript startup on
-  every runner commit. Put small runner tests in their area suite (or
-  `runner-misc.test.ts` / `runner-sync-misc.test.ts`). Conversely, if a single
-  shell/git test file grows past ~90 s on cloud, split it so parallel workers don't
-  sit behind one file.
-- **Keep helper imports narrow:** import `tmpDir`/`isMadeTmp` from
-  `runner/test/helpers/tmp.ts` (not `fakes.ts`) and pure-git helpers from
-  `runner/test/helpers/worktrees-git.ts` (not `worktrees-harness.ts`) whenever a test
-  doesn't need `Runner`, so unrelated `runner.ts` edits keep hitting the pass cache.
-- **Keep `git` reads scoped when checking specific paths:** pass explicit literal
-  pathspecs after `--` (and `-e <pattern>` for dynamic `git grep` patterns) so
-  `check-cache.mjs` hashes only those paths instead of the entire checkout.
 - What `./check.sh` runs: `--quick` is the runner's typecheck and unit tests
   (about a minute), the Mac app's release build when `app/` or `dock/`
   changed, and the GPUI port's core and client tests and a `cargo check` of
@@ -403,6 +382,27 @@ Keep the unit suite fast and cache-friendly (`scripts/check-cache.mjs`):
   sim-shots.sh, install-phone.sh) take it themselves, and his hook puts a
   bare `swift build`/`swift test`/`xcodebuild` through it; a build that says
   it's waiting for another is that, so give it a longer timeout.
+
+#### Writing runner unit tests
+
+Keep the unit suite fast and cache-friendly (`scripts/check-cache.mjs`):
+- **Write unit tests where they pay off:** pure logic, protocol/security boundaries,
+  git/worktree/deploy invariants, and non-trivial state transitions. Don't add a new
+  `makeHarness` unit test for copy tweaks or UI wiring already covered by `features/`
+  or `runner/test/unit/scenarios.test.ts`.
+- **Add to an existing area file rather than spawning a 1-test `makeHarness` file:**
+  every standalone `makeHarness` file pays ~4–7 s of Node + TypeScript startup on
+  every runner commit. Put small runner tests in their area suite (or
+  `runner-misc.test.ts` / `runner-sync-misc.test.ts`). Conversely, if a single
+  shell/git test file grows past ~90 s on cloud, split it so parallel workers don't
+  sit behind one file.
+- **Keep helper imports narrow:** import `tmpDir`/`isMadeTmp` from
+  `runner/test/helpers/tmp.ts` (not `fakes.ts`) and pure-git helpers from
+  `runner/test/helpers/worktrees-git.ts` (not `worktrees-harness.ts`) whenever a test
+  doesn't need `Runner`, so unrelated `runner.ts` edits keep hitting the pass cache.
+- **Keep `git` reads scoped when checking specific paths:** pass explicit literal
+  pathspecs after `--` (and `-e <pattern>` for dynamic `git grep` patterns) so
+  `check-cache.mjs` hashes only those paths instead of the entire checkout.
 
 ### 5. Docs
 
