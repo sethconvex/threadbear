@@ -11,8 +11,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const WEAVE_MERGE = 'weaveMerge';
+const SHIM_PATH = fileURLToPath(new URL('./weave-driver-shim.ts', import.meta.url));
 
 export type MergeDriverSpec = {
   args: string[];
@@ -135,13 +137,22 @@ export function findWeaveDriver(p: Probe = {}): string | undefined {
   return undefined;
 }
 
+function quoteShellArg(file: string, platform: NodeJS.Platform): string {
+  const shellPath = platform === 'win32' ? file.replace(/\\/g, '/') : file;
+  return `'${shellPath.replace(/'/g, `'\\''`)}'`;
+}
+
 /**
  * Git `-c` flags and environment for running a merge/rebase/merge-tree through
- * a runner-vetted `weave-driver` binary:
- * - runs `git merge-file -p` first so clean line-level merges (including files
- *   quoting literal conflict markers or non-UTF-8 text) land cleanly without
- *   invoking weave-driver, and binary files (exit 255 "Cannot merge binary
- *   files") leave `%A` untouched and exit 1 like Git's built-in binary merge;
+ * a runner-vetted `weave-driver` binary via `weave-driver-shim.ts`:
+ * - invokes `exec <node> <shim> <driver> %O %A %B %L %P` directly by absolute
+ *   path so no shell helper (`mktemp`, `cat`, `rm`, `git`) is ever resolved
+ *   from an inherited `PATH`;
+ * - the shim runs `git merge-file -p` (from `GIT_EXEC_PATH`) first so clean
+ *   line-level merges (including files quoting literal conflict markers or
+ *   non-UTF-8 text) land cleanly without invoking weave-driver, and binary
+ *   files (exit 255 "Cannot merge binary files") leave `%A` untouched and exit
+ *   1 like Git's built-in binary merge;
  * - on line-level text conflicts (exit 1..127), invokes `weave-driver` with
  *   `%P` prefixed by `./` so root filenames like `--help` or `--version`
  *   cannot trigger weave-driver's CLI flag parser and exit 0 silently;
@@ -152,29 +163,21 @@ export function findWeaveDriver(p: Probe = {}): string | undefined {
  */
 export function weaveMergeArgs(
   driverPath: string,
-  opts: { stats?: boolean; platform?: NodeJS.Platform } = {},
+  opts: { stats?: boolean; platform?: NodeJS.Platform; nodePath?: string; shimPath?: string } = {},
 ): MergeDriverSpec {
   const platform = opts.platform ?? process.platform;
+  const nodePath = opts.nodePath ?? process.execPath;
+  const shimPath = opts.shimPath ?? SHIM_PATH;
   if (!safeDriverPath(driverPath, platform)) {
     throw new Error(`Invalid weave-driver path: ${JSON.stringify(driverPath)}`);
   }
-  const shellPath = platform === 'win32' ? driverPath.replace(/\\/g, '/') : driverPath;
-  const quoted = `'${shellPath.replace(/'/g, `'\\''`)}'`;
-  const cmd =
-    `set -- %O %A %B %L %P; ` +
-    `tdir=\${TMPDIR:-/tmp}; ` +
-    `tmp=$(mktemp "\${tdir%/}/tb-weave.XXXXXX" 2>/dev/null || mktemp /tmp/tb-weave.XXXXXX) || exit 129; ` +
-    `trap 'rm -f -- "$tmp"' EXIT; ` +
-    `err=$(LC_ALL=C git merge-file -p --marker-size="$4" -- "$2" "$1" "$3" 2>&1 > "$tmp"); ` +
-    `gs=$?; ` +
-    `if [ "$gs" -eq 0 ]; then cat "$tmp" > "$2" && exit 0; exit 129; fi; ` +
-    `if [ "$gs" -eq 255 ]; then case "$err" in *"Cannot merge binary files"*) exit 1;; esac; fi; ` +
-    `if [ "$gs" -gt 127 ]; then [ -n "$err" ] && printf '%s\\n' "$err" >&2; exit "$gs"; fi; ` +
-    `${quoted} "$1" "$2" "$3" "$4" "./$5"; ` +
-    `ws=$?; ` +
-    `if [ "$ws" -eq 0 ] || [ "$ws" -eq 1 ]; then exit "$ws"; fi; ` +
-    `cat "$tmp" > "$2" && exit 1; ` +
-    `exit 129`;
+  if (!safeDriverPath(nodePath, opts.nodePath ? platform : process.platform)) {
+    throw new Error(`Invalid node path: ${JSON.stringify(nodePath)}`);
+  }
+  if (!safeDriverPath(shimPath, opts.shimPath ? platform : process.platform)) {
+    throw new Error(`Invalid weave shim path: ${JSON.stringify(shimPath)}`);
+  }
+  const cmd = `exec ${quoteShellArg(nodePath, platform)} ${quoteShellArg(shimPath, platform)} ${quoteShellArg(driverPath, platform)} %O %A %B %L %P`;
   return {
     args: [
       '-c', 'merge.default=weave',

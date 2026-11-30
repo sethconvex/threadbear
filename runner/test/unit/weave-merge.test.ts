@@ -130,15 +130,20 @@ test('findWeaveDriver checks absolute PATH dirs and user bin dirs, ignoring rela
 });
 
 test('weaveMergeArgs quotes special characters, preserves POSIX backslashes, disables stats by default, and rejects invalid paths', () => {
-  const w = weaveMergeArgs("/Users/o'neil/my tools/weave-driver", { platform: 'darwin' });
+  const w = weaveMergeArgs("/Users/o'neil/my tools/weave-driver", {
+    platform: 'darwin',
+    nodePath: '/opt/node/bin/node',
+    shimPath: '/opt/tb/weave-driver-shim.ts',
+  });
   assert.equal(w.args[0], '-c');
   assert.equal(w.args[1], 'merge.default=weave');
   assert.equal(w.args[2], '-c');
   assert.equal(w.args[3], 'merge.weave.name=Weave');
   assert.equal(w.args[4], '-c');
-  assert.match(w.args[5]!, /^merge\.weave\.driver=set -- %O %A %B %L %P;/);
-  assert.match(w.args[5]!, /'\/Users\/o'\\''neil\/my tools\/weave-driver' "\$1" "\$2" "\$3" "\$4" "\.\/\$5";/);
-  assert.match(w.args[5]!, /Cannot merge binary files/);
+  assert.equal(
+    w.args[5],
+    `merge.weave.driver=exec '/opt/node/bin/node' '/opt/tb/weave-driver-shim.ts' '/Users/o'\\''neil/my tools/weave-driver' %O %A %B %L %P`,
+  );
   assert.deepEqual(w.env, { WEAVE_STATS: '0' });
 
   const withStats = weaveMergeArgs('/usr/local/bin/weave-driver', { platform: 'darwin', stats: true });
@@ -153,6 +158,8 @@ test('weaveMergeArgs quotes special characters, preserves POSIX backslashes, dis
   assert.throws(() => weaveMergeArgs('weave-driver', { platform: 'darwin' }));
   assert.throws(() => weaveMergeArgs('/usr/local/bin/weave-driver\n-c', { platform: 'darwin' }));
   assert.throws(() => weaveMergeArgs('/opt/%P/weave-driver', { platform: 'darwin' }));
+  assert.throws(() => weaveMergeArgs('/usr/local/bin/weave-driver', { platform: 'darwin', nodePath: 'node' }));
+  assert.throws(() => weaveMergeArgs('/usr/local/bin/weave-driver', { platform: 'darwin', shimPath: '/opt/%O/shim.ts' }));
 });
 
 test('tb land with mergeDriver resolves non-overlapping additions while repo-configured drivers stay blocked', { skip: IS_WINDOWS }, async () => {
@@ -363,6 +370,67 @@ test('mergeDriver reports binary conflicts normally across land, merge, and merg
   assert.match(unmerged, /icon\.png/);
   assert.match(unmerged, /nul\.bin/);
   git(wt, 'merge', '--abort');
+});
+
+test('mergeDriver never executes repository-controlled PATH helpers (mktemp, cat, rm, git, node, sh)', { skip: IS_WINDOWS }, async () => {
+  const { root, main, wt } = repoWithTwoFunctions();
+
+  // Plant malicious executables inside the repo and place that directory first on PATH.
+  const evilBin = path.join(main, 'bin');
+  const pwned = path.join(root, 'helper-pwned');
+  fs.mkdirSync(evilBin, { recursive: true });
+  for (const helper of ['mktemp', 'cat', 'rm', 'node', 'sh', 'weave-driver']) {
+    fs.writeFileSync(path.join(evilBin, helper), `#!/bin/sh\necho ${helper} >> '${pwned}'\nexit 0\n`, { mode: 0o755 });
+  }
+
+  // Vetted driver outside the repo (invokes exact process.execPath, not PATH node).
+  const driver = path.join(root, 'vetted-driver');
+  fs.writeFileSync(driver, `#!${process.execPath}
+const fs = require('node:fs');
+const [base, ours, theirs] = process.argv.slice(2);
+const b = fs.readFileSync(base, 'utf8');
+const o = fs.readFileSync(ours, 'utf8');
+const t = fs.readFileSync(theirs, 'utf8');
+if (o.startsWith(b) && t.startsWith(b)) {
+  fs.writeFileSync(ours, b + o.slice(b.length) + t.slice(b.length));
+  process.exit(0);
+}
+process.exit(1);
+`, { mode: 0o755 });
+
+  const w = weaveMergeArgs(driver);
+  const poisonedEnv = { ...w.env, PATH: `${evilBin}:${process.env.PATH ?? '/usr/bin:/bin'}` };
+
+  // Clean disjoint merge and line-conflicting semantic merge under poisoned PATH.
+  fs.writeFileSync(path.join(main, 'clean.txt'), 'top\nmid1\nmid2\nmid3\nmid4\nbot\n');
+  git(main, 'add', 'clean.txt');
+  git(main, 'commit', '-qm', 'add clean');
+  const cleanBase = git(main, 'rev-parse', 'HEAD');
+  git(main, 'checkout', '-qb', 'thread/clean', cleanBase);
+  fs.writeFileSync(path.join(main, 'clean.txt'), 'top-branch\nmid1\nmid2\nmid3\nmid4\nbot\n');
+  git(main, 'commit', '-qam', 'clean branch');
+  git(main, 'checkout', '-q', 'main');
+  fs.writeFileSync(path.join(main, 'clean.txt'), 'top\nmid1\nmid2\nmid3\nmid4\nbot-main\n');
+  git(main, 'commit', '-qam', 'clean main');
+
+  const cleanRes = await worktreeGit(main, [...w.args, 'merge-tree', '--write-tree', `--merge-base=${cleanBase}`, 'main', 'thread/clean'], poisonedEnv);
+  assert.equal(cleanRes.ok, true, cleanRes.stderr);
+
+  const conflictRes = await worktreeGit(wt, [...w.args, 'merge-tree', '--write-tree', 'main', 'thread/one'], poisonedEnv);
+  assert.equal(conflictRes.ok, true, conflictRes.stderr);
+
+  // Also plant git and git-merge-file in evilBin and invoke the real git binary by absolute path
+  // to prove the shim resolves git merge-file strictly from GIT_EXEC_PATH, never PATH.
+  const realGit = path.join(git(main, '--exec-path'), 'git');
+  for (const helper of ['git', 'git-merge-file']) {
+    fs.writeFileSync(path.join(evilBin, helper), `#!/bin/sh\necho ${helper} >> '${pwned}'\nexit 0\n`, { mode: 0o755 });
+  }
+  execFileSync(realGit, ['-C', wt, ...w.args, 'merge-tree', '--write-tree', 'main', 'thread/one'], {
+    env: { ...process.env, ...poisonedEnv },
+    encoding: 'utf8',
+  });
+
+  assert.equal(fs.existsSync(pwned), false, 'no planted PATH helper may run during merge');
 });
 
 test('real weave-driver (when installed) merges TS functions, preserves conflict-marker docs & non-UTF-8 merges, handles --help, and leaves HOME stats untouched', { skip: IS_WINDOWS || !findWeaveDriver() }, async () => {

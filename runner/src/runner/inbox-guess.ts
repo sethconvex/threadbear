@@ -24,6 +24,7 @@ import { OPUS } from '../models/index.ts';
 import { quietArchivedNote } from '../place-notes.ts';
 import { quietInboxOn } from '../settings.ts';
 import { markdownImageSources } from '../share-images.ts';
+import { isCodeModeVisualCall } from '../visual-tool.ts';
 
 // Model usage feature tag (kept as 'inboxGuess' for continuity in usage logs).
 export const INBOX_GUESS = 'inboxGuess';
@@ -156,24 +157,25 @@ function stripInlineCodeInParagraph(text: string): string {
 
 // Consumes `need` leading columns (spaces = 1, tabs advance to next 4-col stop)
 // or returns undefined if the line has less indentation than `need`.
-function consumeIndent(line: string, need: number): string | undefined {
-  let col = 0;
+function consumeIndent(line: string, need: number, startCol = 0): string | undefined {
+  let col = startCol;
+  const target = startCol + need;
   let i = 0;
-  while (i < line.length && col < need) {
+  while (i < line.length && col < target) {
     const ch = line[i];
     if (ch === ' ') {
       col += 1;
       i += 1;
     } else if (ch === '\t') {
       const next = col + (4 - (col % 4));
-      if (next > need) return ' '.repeat(next - need) + line.slice(i + 1);
+      if (next > target) return ' '.repeat(next - target) + line.slice(i + 1);
       col = next;
       i += 1;
     } else {
       return undefined;
     }
   }
-  return col >= need ? line.slice(i) : undefined;
+  return col >= target ? line.slice(i) : undefined;
 }
 
 function leadingCols(line: string, startCol = 0): number {
@@ -184,6 +186,22 @@ function leadingCols(line: string, startCol = 0): number {
     else break;
   }
   return col - startCol;
+}
+
+// CommonMark blockquote marker: 0-3 spaces, '>', then an optional single space
+// or 1 column consumed from a following tab (aligned to 4-col tab stops).
+function stripBlockquote(line: string, startCol: number): { rest: string; col: number } | undefined {
+  let i = 0;
+  while (i < 3 && i < line.length && line[i] === ' ') i++;
+  if (line[i] !== '>') return undefined;
+  const colAfter = startCol + i + 1;
+  const next = line[i + 1];
+  if (next === ' ') return { rest: line.slice(i + 2), col: colAfter + 1 };
+  if (next === '\t') {
+    const tabWidth = 4 - (colAfter % 4);
+    return { rest: ' '.repeat(tabWidth - 1) + line.slice(i + 2), col: colAfter + 1 };
+  }
+  return { rest: line.slice(i + 1), col: colAfter };
 }
 
 type Container = { kind: 'bq' } | { kind: 'list'; indent: number };
@@ -200,6 +218,7 @@ export function replyHasVisuals(reply: string): boolean {
 
   for (const rawLine of reply.split(/\r?\n/)) {
     let rest = rawLine;
+    let col = 0;
     // 1. Match active outer containers; if any closes, pop it and close any
     // fence nested inside it. A blank line keeps a list open, whereas a
     // blockquote always needs `>`.
@@ -207,14 +226,16 @@ export function replyHasVisuals(reply: string): boolean {
     for (; matched < containers.length; matched++) {
       const c = containers[matched];
       if (c.kind === 'bq') {
-        const bq = /^ {0,3}> ?(.*)$/.exec(rest);
+        const bq = stripBlockquote(rest, col);
         if (!bq) break;
-        rest = bq[1];
+        rest = bq.rest;
+        col = bq.col;
       } else {
         if (rest.trim() === '') continue;
-        const stripped = consumeIndent(rest, c.indent);
+        const stripped = consumeIndent(rest, c.indent, col);
         if (stripped === undefined) break;
         rest = stripped;
+        col += c.indent;
       }
     }
     if (matched < containers.length) {
@@ -224,6 +245,7 @@ export function replyHasVisuals(reply: string): boolean {
         fence = null;
       }
       inParagraph = false;
+      prose.push('');
     }
 
     const blank = rest.trim() === '';
@@ -243,23 +265,27 @@ export function replyHasVisuals(reply: string): boolean {
     // 3. Open any new containers (blockquotes / list items) on this line.
     if (!blank) {
       for (;;) {
-        const bq = /^ {0,3}> ?(.*)$/.exec(rest);
+        const bq = stripBlockquote(rest, col);
         if (bq) {
           containers.push({ kind: 'bq' });
-          rest = bq[1];
+          rest = bq.rest;
+          col = bq.col;
           inParagraph = false;
+          prose.push('');
           continue;
         }
         const list = /^( {0,3}(?:[-+*]|\d{1,9}[.)]))([ \t]+|$)(.*)$/.exec(rest);
         if (list) {
-          const markerCols = leadingCols(list[1]) + list[1].trimStart().length;
-          const afterCols = list[2] ? leadingCols(list[2], markerCols) : 0;
+          const markerCols = leadingCols(list[1], col) + list[1].trimStart().length;
+          const afterCols = list[2] ? leadingCols(list[2], col + markerCols) : 0;
           // CommonMark: 5+ spaces after a marker is an indented code block,
           // so the list item's content column is markerWidth + 1.
           const indent = !list[3] || afterCols >= 5 ? markerCols + 1 : markerCols + afterCols;
           containers.push({ kind: 'list', indent });
           rest = afterCols >= 5 ? ' '.repeat(afterCols - 1) + list[3] : list[3];
+          col += indent;
           inParagraph = false;
+          prose.push('');
           continue;
         }
         break;
@@ -273,7 +299,7 @@ export function replyHasVisuals(reply: string): boolean {
     }
 
     // Top-level (or container-level) 4-space indented code block.
-    if (!inParagraph && leadingCols(rest) >= 4) continue;
+    if (!inParagraph && leadingCols(rest, col) >= 4) continue;
 
     // 4. Check for an opening fenced code block.
     const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rest);
@@ -290,28 +316,36 @@ export function replyHasVisuals(reply: string): boolean {
       }
     }
 
+    // 5. Standalone block boundaries (ATX headings, thematic breaks, Setext
+    // underlines) keep inline code spans from crossing into adjacent blocks.
+    if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(rest)) {
+      inParagraph = false;
+      prose.push('', rest, '');
+      continue;
+    }
+    if (/^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(rest) || (inParagraph && /^ {0,3}(?:=+|-+)[ \t]*$/.test(rest))) {
+      inParagraph = false;
+      prose.push('');
+      continue;
+    }
+
     inParagraph = true;
     prose.push(rest);
   }
 
   if (fence?.rich && fence.hasContent) return true;
 
-  // Check inline images per paragraph so an unmatched backtick never spans a
-  // paragraph break (CommonMark rule).
+  // Check inline images per paragraph/block so an unmatched backtick never
+  // crosses a block boundary (CommonMark rule).
   for (const para of prose.join('\n').split(/\n[ \t]*\n/)) {
     if (markdownImageSources(stripInlineCodeInParagraph(para)).length > 0) return true;
   }
   return false;
 }
 
-const CODE_MODE_VISUAL_RE = /\btools(?:\.(?:generate_image|generate_video)\b|\[\s*['"](?:generate_image|generate_video)['"]\s*\])/;
-
 function isVisualTool(e: Extract<PersistedEvent, { type: 'tool.call' }>): boolean {
   if (e.kind === 'image' || /(?:^|[._-])(?:generate_image|generate_video|image_generation)$/i.test(e.name)) return true;
-  // OpenCode 2 Code Mode invokes generate_image / generate_video inside `execute`
-  // without emitting a separate ACP tool_call for them.
-  if (/(?:^|[._-])execute$/i.test(e.name) && typeof e.input?.code === 'string' && CODE_MODE_VISUAL_RE.test(e.input.code)) return true;
-  return false;
+  return isCodeModeVisualCall(e.name, e.input);
 }
 
 // Pins, pending panel requests, generated images/videos or rendered visuals in

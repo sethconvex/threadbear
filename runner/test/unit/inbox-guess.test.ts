@@ -14,6 +14,9 @@ import { nullLogger } from '../../src/log.ts';
 import { PATIENCE_MS } from '../helpers/patience.ts';
 import type { GenerateParams, ModelResult } from '../../src/models/index.ts';
 import { GUESS_CATCH_UP_MS, INBOX_GUESS_FILE, readGuess, replyHasVisuals } from '../../src/runner/inbox-guess.ts';
+import { codeModeGeneratesVisual } from '../../src/visual-tool.ts';
+import { AcpNormalizer } from '../../src/adapters/acp/normalize.ts';
+import type { NormalizerContext } from '../../src/adapters/context.ts';
 import { AGENT_MESSAGE_PREFIX } from '../../src/protocol.ts';
 
 const END_TURN = 'mcp__threadbear__end_turn';
@@ -514,6 +517,9 @@ test('replyHasVisuals detects rendered diagrams, html blocks and inline images w
   assert.equal(replyHasVisuals('Flow:\n```mermaid\ngraph TD\n  A --> B\n```'), true);
   assert.equal(replyHasVisuals('Mockup:\n```html\n<div>Preview</div>\n```'), true);
   assert.equal(replyHasVisuals('> ```mermaid\n> graph LR\n> A --> B\n> ```'), true);
+  assert.equal(replyHasVisuals('>\t```html\n>\t<div>Preview</div>\n>\t```'), true);
+  assert.equal(replyHasVisuals('   >\t```html\n   >\t<div>Preview</div>\n   >\t```'), true);
+  assert.equal(replyHasVisuals('>\t\t```html\n>\t\t<div>Indented code</div>\n>\t\t```'), false);
   assert.equal(replyHasVisuals('1. Diagram:\n\n    ```mermaid\n    graph LR\n      A --> B\n    ```'), true);
   assert.equal(replyHasVisuals('- Note:\n  > ```html\n  > <div>hi</div>\n  > ```'), true);
   assert.equal(replyHasVisuals('```mermaid{init}\ngraph TD\n  A --> B\n```'), true);
@@ -528,7 +534,24 @@ test('replyHasVisuals detects rendered diagrams, html blocks and inline images w
   assert.equal(replyHasVisuals('Fixed \\` and ![preview](/tmp/preview.png) and `config.ts`.'), true);
   assert.equal(replyHasVisuals('Code `foo\\` then ![preview](/tmp/preview.png).'), true);
   assert.equal(replyHasVisuals('Escaped backslash before code \\\\`![alt](/tmp/a.png)`'), false);
+  assert.equal(replyHasVisuals('- `first\n- ![preview](/tmp/preview.png)\n- last`'), true);
+  assert.equal(replyHasVisuals('- Fixed the stray ` in the header\n- ![preview](/tmp/preview.png)\n- Updated `config.ts`'), true);
+  assert.equal(replyHasVisuals('Fixed the stray ` in the header:\n> ![preview](/tmp/preview.png)\n> Updated `config.ts`'), true);
+  assert.equal(replyHasVisuals('## Stray ` in title\n![preview](/tmp/preview.png)\nUpdated `config.ts`'), true);
   assert.equal(replyHasVisuals('Landed on main, tests pass.'), false);
+});
+
+test('codeModeGeneratesVisual detects direct, aliased and destructured calls without matching strings or comments', () => {
+  assert.equal(codeModeGeneratesVisual('await tools.generate_image({ prompt: "hero" });'), true);
+  assert.equal(codeModeGeneratesVisual('await tools["generate_video"]({ prompt: "clip" });'), true);
+  assert.equal(codeModeGeneratesVisual('const { generate_image } = tools; await generate_image({ prompt: "hero" });'), true);
+  assert.equal(codeModeGeneratesVisual('const { generate_video: gv } = tools; await gv({ prompt: "clip" });'), true);
+  assert.equal(codeModeGeneratesVisual('const t = tools; await t.generate_image({ prompt: "hero" });'), true);
+  assert.equal(codeModeGeneratesVisual('const fn = tools.generate_image; await fn.call(null, { prompt: "hero" });'), true);
+  assert.equal(codeModeGeneratesVisual('const k = "generate_image"; await tools[k]({ prompt: "hero" });'), true);
+  assert.equal(codeModeGeneratesVisual('return search({ query: "tools.generate_image" });'), false);
+  assert.equal(codeModeGeneratesVisual('// await tools.generate_image({ prompt: "hero" });\nreturn 1;'), false);
+  assert.equal(codeModeGeneratesVisual('const s = `tools.generate_image()`; return s;'), false);
 });
 
 test('pinning a preview during a turn keeps it in the inbox by rule, while a later plain turn is judged normally', async () => {
@@ -618,18 +641,81 @@ test('visuals in an earlier assistant.text of the same turn or OpenCode Code Mod
   const codeModeSearch = mine(h, 'Check available tools');
   const sSearch = h.adapter.sessions.filter((x) => x.opts.threadId === codeModeSearch).at(-1)!;
   sSearch.init();
-  sSearch.out({ kind: 'event', event: { type: 'tool.call', itemId: 'ex2', name: 'execute', kind: 'mcp', title: 'execute', input: { code: 'return search({ query: "generate_image" });' } } });
+  sSearch.out({ kind: 'event', event: { type: 'tool.call', itemId: 'ex2', name: 'execute', kind: 'mcp', title: 'execute', input: { code: 'return search({ query: "tools.generate_image" });' } } });
   sSearch.out({ kind: 'event', event: { type: 'tool.result', itemId: 'ex2', ok: true, text: '[]', truncated: false, images: [] } });
   sSearch.out({ kind: 'event', event: { type: 'tool.call', itemId: 'es', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
   sSearch.text('ms', 'Checked.');
   sSearch.result('completed');
 
-  await until(() => h.lines().filter((l) => l.kind === 'guess').length === 3, 'all three guesses written');
-  await until(() => Boolean(h.runner.get(codeModeSearch).quietlyArchived), 'plain search execute archived');
+  const codeModeDestructured = mine(h, 'Make a destructured hero');
+  const sDestruct = h.adapter.sessions.filter((x) => x.opts.threadId === codeModeDestructured).at(-1)!;
+  sDestruct.init();
+  sDestruct.out({ kind: 'event', event: { type: 'tool.call', itemId: 'ex3', name: 'execute', kind: 'mcp', title: 'execute', input: { code: 'const { generate_image } = tools; await generate_image({ prompt: "hero" });' } } });
+  sDestruct.out({ kind: 'event', event: { type: 'tool.result', itemId: 'ex3', ok: true, text: '/tmp/hero.png', truncated: false, images: [] } });
+  sDestruct.out({ kind: 'event', event: { type: 'tool.call', itemId: 'ed', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  sDestruct.text('md', 'Saved to /tmp/hero.png.');
+  sDestruct.result('completed');
+
+  await until(() => h.lines().filter((l) => l.kind === 'guess').length === 4, 'all four guesses written');
+  await until(() => Boolean(h.runner.get(codeModeSearch).quietlyArchived), 'quoted search execute archived');
   await settle();
   assert.equal(h.asked.length, 1);
   assert.equal(h.runner.get(multiText).archivedAt, undefined);
   assert.equal(h.runner.get(codeModeImg).archivedAt, undefined);
+  assert.equal(h.runner.get(codeModeDestructured).archivedAt, undefined);
+});
+
+test('a >16 KB Code Mode execute calling tools.generate_image is tagged image before truncation and stays in the inbox', async () => {
+  const nCtx: NormalizerContext = {
+    cwd: '/w',
+    readFile: () => null,
+    saveImage: (_d, mediaType) => ({ path: '/m/x.png', mediaType }),
+    saveBlob: () => '/b',
+    copyBlob: () => null,
+  };
+  const norm = new AcpNormalizer(nCtx);
+  const longCode = `const prompt = "${'a'.repeat(16_400)}";\nawait tools.generate_image({ prompt });`;
+  const normalized = [
+    ...norm.handle({ sessionUpdate: 'tool_call', toolCallId: 'long-1', name: 'execute', kind: 'other', status: 'in_progress', rawInput: { code: longCode } }),
+    ...norm.handle({ sessionUpdate: 'tool_call_update', toolCallId: 'long-1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: '/tmp/hero.png' } }] }),
+  ];
+  const call = normalized.find((o) => o.kind === 'event' && o.event.type === 'tool.call');
+  assert.ok(call && call.kind === 'event' && call.event.type === 'tool.call');
+  assert.equal(call.event.kind, 'image');
+
+  const h = setup({ quiet: false });
+  const parent = mine(h, 'Parent');
+  const helper = h.runner.create({ text: 'Generate hero', accountId: 'claude-main', startedBy: { kind: 'thread', label: 'Agent', threadId: parent } }).thread.id;
+  const s = h.adapter.sessions.filter((x) => x.opts.threadId === helper).at(-1)!;
+  s.init();
+  for (const o of normalized) if (o.kind === 'event') s.out(o);
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  s.text('m1', 'Saved to /tmp/hero.png.');
+  s.result('completed');
+  await settle();
+  assert.equal(h.runner.get(helper).archivedAt, undefined, 'helper with >16 KB generate_image call stays in inbox');
+});
+
+test('a multi-turn scheduled wake that pins a preview in turn 1 is not re-archived when turn 2 ends plain', async () => {
+  const h = setup({ quiet: false });
+  const watched = mine(h, 'Nightly check');
+  finish(h, watched);
+  h.runner.update({ threadId: watched, archived: true });
+  h.runner.send(watched, 'Run scheduled check', [], { origin: 'schedule' });
+  const s1 = h.adapter.sessions.filter((x) => x.opts.threadId === watched).at(-1)!;
+  s1.init();
+  // Queue a second message so turn 1 does not end the schedule run on its own.
+  h.runner.send(watched, 'Follow-up check', [], { origin: 'schedule' });
+  await h.runner.pin(watched, { url: 'https://example.com/report', title: 'Report' }, 0);
+  s1.out({ kind: 'event', event: { type: 'tool.call', itemId: 'es1', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  s1.text('ms1', 'Pinned report.');
+  s1.result('completed');
+  // Turn 2 runs for the queued message on the live session and finishes with plain text.
+  await until(() => Boolean(h.runner.threads.get(watched)?.rt.turn), 'turn 2 started');
+  finish(h, watched, { needs: 'nothing' }, 'All checks passed.');
+  await settle();
+  assert.equal(h.runner.get(watched).archivedAt, undefined, 'turn 1 pin kept the thread out of the archive across turn 2');
+  assert.equal(h.runner.threads.get(watched)!.rec.unarchivedBySchedule, undefined);
 });
 
 test('a helper thread or scheduled wake that pins a preview stays in the inbox instead of auto-archiving', async () => {

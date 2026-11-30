@@ -7,6 +7,7 @@ import type { ImageRef, PlanEntry, ToolKind } from '../../protocol.ts';
 import { diffLines } from '../../diff.ts';
 import { displayPath, truncateInput } from '../../tools.ts';
 import { firstLineSafely } from '../../safe-cut.ts';
+import { isCodeModeVisualCall } from '../../visual-tool.ts';
 import { truncateResultText, type NormalizerContext } from '../context.ts';
 import type { AdapterOutput } from '../types.ts';
 
@@ -639,7 +640,7 @@ export class AcpNormalizer {
     if (t.emitted) return;
     t.emitted = true;
     const name = canonicalToolName(t.name || t.title || t.acpKind || 'tool');
-    const kind = name.startsWith('mcp__') ? 'mcp' : toolKind(t.acpKind);
+    const kind = isCodeModeVisualCall(name, t.input) ? 'image' : name.startsWith('mcp__') ? 'mcp' : toolKind(t.acpKind);
     out.push({ kind: 'event', event: { type: 'tool.call', itemId: t.row, name, kind, title: this.title(t), input: truncateInput(t.input) } });
   }
 
