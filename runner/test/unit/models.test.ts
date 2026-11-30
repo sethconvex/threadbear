@@ -18,7 +18,7 @@ import type { CliRequest, CliResponse } from '../../src/models/claude-pool.ts';
 import { ledgerPath } from '../../src/models/ledger.ts';
 import { SettingsService, modelMethods, settingsMethods } from '../../src/settings.ts';
 import { EXPERIMENTS } from '../../src/experiments.ts';
-import { cleanTitle } from '../../src/runner.ts';
+import { askedLine, cleanTitle, titleFrom } from '../../src/runner.ts';
 import type { Notification } from '../../src/runner.ts';
 import { RpcServer } from '../../src/rpc.ts';
 import { ErrorCode, RpcError } from '../../src/protocol.ts';
@@ -407,6 +407,76 @@ test('titles: cleanTitle tidies what a model says', () => {
   // Rambling or cut off by the token limit: no title, so the first line stays.
   assert.equal(cleanTitle('x'.repeat(80)), '');
   assert.equal(cleanTitle('Adding Cmd plus and Cmd minus zoom shortcuts to the whole Threadbear window'), '');
+});
+
+test('titles: titleFrom and askedLine strip leading media markers and unwrap thread/Notion mentions', () => {
+  assert.equal(titleFrom('[Picture 1] hey, why is this thread title like this?'), 'hey, why is this thread title like this?');
+  assert.equal(titleFrom('[Picture 1]\n[Picture 2]\nhey, why is this thread title like this?'), 'hey, why is this thread title like this?');
+  assert.equal(
+    titleFrom("[Picture 1] [\\[Picture 1\\] Why is this thread in my inbox if it's waiting o](thread:ceb26534-4a3e-451f-9e99-df55a96a37d0) In this thread, all this stuff"),
+    "Why is this thread in my inbox if it's waiting o In this thr",
+  );
+  assert.equal(titleFrom('[Picture 1] [Fix \\[the\\] button](https://www.notion.so/abc123) looks off'), 'Fix [the] button looks off');
+  assert.equal(titleFrom('[Morning brief](thread:abc-1) can we change the layout?'), 'Morning brief can we change the layout?');
+  assert.equal(titleFrom(`${'[Picture 1] '.repeat(30)}[Morning brief](thread:abc-1) please`), 'Morning brief please');
+  assert.equal(titleFrom('Compare [Picture 1] and [Picture 2] please'), 'Compare Picture 1 and Picture 2 please');
+  assert.equal(titleFrom('[Picture 1]'), 'Image');
+  assert.equal(titleFrom('[Picture 1] [Picture 2]'), 'Image');
+  assert.equal(titleFrom('[Video 1]'), 'Video');
+  assert.equal(titleFrom('[Video 1] check out this scroll bug'), 'check out this scroll bug');
+  // Non-markers and non-Threadbear links stay verbatim.
+  assert.equal(titleFrom('[Picture 0] [picture 1] [Picture 1000]'), '[Picture 0] [picture 1] [Picture 1000]');
+  assert.equal(titleFrom('![a picture](https://www.notion.so/t3) ![b](thread:abc)'), '![a picture](https://www.notion.so/t3) ![b](thread:abc)');
+  assert.equal(titleFrom('[a](https://notion.so.evil.com/t3) [b](threads:abc)'), '[a](https://notion.so.evil.com/t3) [b](threads:abc)');
+
+  assert.equal(askedLine({ text: '[Picture 1] hey, why is this thread title like this?' }), 'hey, why is this thread title like this?');
+  assert.equal(
+    askedLine({ text: '[Picture 1] [\\[Picture 1\\] Why is this thread](thread:ceb26534) In this thread' }),
+    'Why is this thread In this thread',
+  );
+  assert.equal(askedLine({ text: '[Picture 1] [Picture 2]' }), undefined);
+});
+
+test('titles: retitle still catches threads whose fallback title stripped inline chips', async () => {
+  let keyed = false;
+  const models = {
+    generate: async (p: { prompt: string }) => {
+      if (!keyed) return { ok: false as const, reason: 'no-pool' as const, message: 'No pool' };
+      const msg = p.prompt.replace(/^Message:\n/, '');
+      if (msg.includes('upload failures')) return { ok: true as const, value: 'Fix upload failures', model: HAIKU };
+      if (msg === '[Picture 1]') return { ok: true as const, value: 'Screenshot question', model: HAIKU };
+      if (msg === '[Video 1]') return { ok: true as const, value: 'Screen recording clip', model: HAIKU };
+      return { ok: true as const, value: msg.includes('inbox') ? 'Fold review rounds' : 'Fix thread titles', model: HAIKU };
+    },
+  };
+  const h = makeHarness(undefined, {}, { models });
+  const pic = h.runner.create({ text: '[Picture 1] hey, why is this thread title like this?', accountId: 'claude-3' }).thread.id;
+  const ref = h.runner.create({
+    text: "[Picture 1] [\\[Picture 1\\] Why is this thread in my inbox if it's waiting o](thread:ceb26534) In this thread",
+    accountId: 'claude-3',
+  }).thread.id;
+  const imgOnly = h.runner.create({ text: '[Picture 1]', accountId: 'claude-3' }).thread.id;
+  const vidOnly = h.runner.create({ text: '[Video 1]', accountId: 'claude-3' }).thread.id;
+  const prefixTitle = h.runner.create({ text: '[Picture 1] Fix upload failures on CI', accountId: 'claude-3' }).thread.id;
+  await tick();
+  assert.equal(h.runner.get(pic).title, 'hey, why is this thread title like this?');
+  assert.equal(h.runner.get(ref).title, "Why is this thread in my inbox if it's waiting o In this thr");
+  assert.equal(h.runner.get(imgOnly).title, 'Image');
+  assert.equal(h.runner.get(vidOnly).title, 'Video');
+  assert.equal(h.runner.get(prefixTitle).title, 'Fix upload failures on CI');
+
+  keyed = true;
+  const res = await h.runner.retitle({});
+  assert.deepEqual(res.threads.map((t) => t.threadId).sort(), [pic, ref, imgOnly, vidOnly, prefixTitle].sort());
+  assert.equal(h.runner.get(pic).title, 'Fix thread titles');
+  assert.equal(h.runner.get(ref).title, 'Fold review rounds');
+  assert.equal(h.runner.get(imgOnly).title, 'Screenshot question');
+  assert.equal(h.runner.get(vidOnly).title, 'Screen recording clip');
+  assert.equal(h.runner.get(prefixTitle).title, 'Fix upload failures');
+  // Once retitled by the model (including a shorter prefix of the cleaned line),
+  // a second sweep leaves all of them alone.
+  const again = await h.runner.retitle({});
+  assert.deepEqual(again.threads, []);
 });
 
 // ------------------------------------------------------------------ tb
