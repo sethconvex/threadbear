@@ -90,6 +90,7 @@ pub(super) struct HtmlCanvasSnapshot {
     pub(super) camera: [f32; 3],
     pub(super) active_card: Option<(usize, usize)>,
     pub(super) playing: Option<String>,
+    pub(super) live_cards: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -566,6 +567,21 @@ fn parse_event(value: &Value) -> Option<CanvasEvent> {
                 .and_then(Value::as_array)
                 .and_then(|a| Some((a.first()?.as_u64()? as usize, a.get(1)?.as_u64()? as usize)));
             let playing = s.get("playing").and_then(Value::as_str).map(str::to_owned);
+            let live_cards = s
+                .get("liveCards")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let pair = item.as_array()?;
+                            Some((
+                                pair.first()?.as_u64()? as usize,
+                                pair.get(1)?.as_u64()? as usize,
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             Some(CanvasEvent::Snapshot(HtmlCanvasSnapshot {
                 stop,
                 stops,
@@ -574,6 +590,7 @@ fn parse_event(value: &Value) -> Option<CanvasEvent> {
                 camera,
                 active_card,
                 playing,
+                live_cards,
             }))
         }
         _ => None,

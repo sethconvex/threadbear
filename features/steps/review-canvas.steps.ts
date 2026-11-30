@@ -10,7 +10,7 @@ import { okValue, sleep } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 import { reviewId } from './review.steps.ts';
 
-type CanvasState = { camera?: number[]; pageBounds?: number[]; on: boolean; stop: number; stops: number; lit: string; notesOn: boolean; agentMarks: number; tool: string; marks: string[]; mediaNotice?: string | null; playing?: string | null };
+type CanvasState = { camera?: number[]; pageBounds?: number[]; on: boolean; stop: number; stops: number; lit: string; notesOn: boolean; agentMarks: number; tool: string; marks: string[]; mediaNotice?: string | null; playing?: string | null; liveCards?: [number, number][] };
 type WithCanvas = { status?: string; reply: string; error?: string; replyKeys?: boolean; pageKeys?: boolean; nativeKeyboard?: string; canvas?: CanvasState | null };
 
 async function board(world: ThreadbearWorld, cmd: Record<string, unknown> = {}): Promise<WithCanvas> {
@@ -107,6 +107,18 @@ When('I interact with HTML option {string}, shot {int} on the board', async func
   await board(this, { canvasActivate: [id.charCodeAt(0) - 65, shot - 1] });
 });
 
+Then('HTML option {string}, shot {int} is live on the board', async function (this: ThreadbearWorld, id: string, shot: number) {
+  const opt = id.charCodeAt(0) - 65;
+  const s = shot - 1;
+  await untilBoard(this, `HTML ${id} shot ${shot} live on the board`, (st) =>
+    st.canvas?.liveCards?.some(([o, sh]) => o === opt && sh === s) ?? false,
+  );
+});
+
+Then('the board tool is {string}', async function (this: ThreadbearWorld, tool: string) {
+  await untilBoard(this, `board tool ${tool}`, (s) => s.canvas?.tool === tool);
+});
+
 Then('the board activates HTML in place', async function (this: ThreadbearWorld) {
   await untilBoard(this, 'HTML active in place', (s) => s.canvas?.playing === 'page');
 });
@@ -197,11 +209,11 @@ Then('changing the HTML leaves a persistent dismissible media notice', async fun
     await this.app.do({cmd: 'mock', method: 'review', params: {threadId, review: fixture}});
     await untilBoard(this, 'the replaced page stopped', (s) => !s.canvas?.playing);
     await board(this, {canvasGo: 'B', canvasShot: 1});
-    await sleep(750);
-    await board(this, {canvasActivate: [1, 1]});
-    await untilBoard(this, 'the temporary HTML running', (s) => s.canvas?.playing === 'page');
+    await untilBoard(this, 'the temporary HTML live', (s) => s.canvas?.liveCards?.some(([o, sh]) => o === 1 && sh === 1) ?? false);
     fs.appendFileSync(page.path, '\n<!-- changed after activation -->');
-    await untilBoard(this, 'the changed page stopped with a media notice', (s) => !s.canvas?.playing && !!s.canvas?.mediaNotice?.includes('page changed'));
+    await untilBoard(this, 'the changed page revoked with a media notice', (s) =>
+      !(s.canvas?.liveCards?.some(([o, sh]) => o === 1 && sh === 1) ?? false) && !!s.canvas?.mediaNotice?.includes('page changed'),
+    );
     // A real refresh poll must keep the notice, and must not turn it into a
     // failed draft save with a retry button.
     await sleep(5500);

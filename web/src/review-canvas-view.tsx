@@ -86,6 +86,7 @@ export type CanvasSnapshot = {
   peek: number | null;
   activeCard: [number, number] | null;
   playing: PlaybackKind | null;
+  liveCards: [number, number][];
 };
 
 export type ReviewCanvasHandle = {
@@ -97,6 +98,7 @@ export type ReviewCanvasHandle = {
   showMark: (n: number) => void;
   lookCloser: (option: number, shot: number) => void;
   zoomBy: (factor: number) => void;
+  zoomAtPoint: (x: number, y: number, factor: number) => void;
   panBy: (dx: number, dy: number) => void;
   stopActive: () => void;
   activateCard: (option: number, shot: number) => void;
@@ -204,16 +206,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
   const [drawingNow, setDrawing] = useState<{ tool: Exclude<Tool, 'move'>; points: Point[] } | null>(null);
   const drawing = busy ? null : drawingNow;
   const [spaceDown, setSpaceDown] = useState(false);
-
-  // Active live HTML card (receiving clicks/scroll/keys inside its iframe).
-  const [activeHtmlRaw, setActiveHtml] = useState<[number, number] | null>(null);
-  const activeHtml = useMemo<[number, number] | null>(() => {
-    if (!activeHtmlRaw || tool !== 'move' || !liveHtml) return null;
-    const shot = review.options[activeHtmlRaw[0]]?.shots[activeHtmlRaw[1]];
-    const pic = shot ? pictures.get(shot.src) : undefined;
-    return shot && pic?.cardUrl ? activeHtmlRaw : null;
-  }, [activeHtmlRaw, tool, liveHtml, review, pictures]);
-  const activeHtmlKey = activeHtml ? shotKey(activeHtml[0], activeHtml[1]) : undefined;
+  const [draggingBoard, setDraggingBoard] = useState(false);
 
   // Track which live HTML iframes have finished initial load so the still underneath fades out cleanly.
   const [loadedFrames, setLoadedFrames] = useState<Set<string>>(() => new Set());
@@ -250,13 +243,20 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
   const [natural, setNatural] = useState<Map<string, number>>(() => new Map());
   const aspect = useCallback(
     (shot: ReviewShot) => {
+      if (shot.kind === 'page' && liveHtml) {
+        const p = pictures.get(shot.src);
+        // Quick Look often generates an 800x800 square placeholder for JS HTML pages;
+        // render live desktop HTML mockups at a natural 16:10 viewport instead.
+        if (p?.width && p.height && Math.abs(p.width - p.height) > 2) return p.width / p.height;
+        return 16 / 10;
+      }
       const p = pictures.get(shot.src);
       if (p?.width && p.height) return p.width / p.height;
       const seen = natural.get(shot.src);
       if (seen) return seen;
       return shot.kind === 'page' ? 16 / 10 : 4 / 3;
     },
-    [pictures, natural],
+    [pictures, natural, liveHtml],
   );
 
   const board = useMemo<BoardLayout | undefined>(() => {
@@ -421,7 +421,6 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
   useEffect(() => () => audioEl.current?.pause(), []);
 
   const stopActive = useCallback(() => {
-    setActiveHtml(null);
     stopMedia();
   }, [stopMedia]);
 
@@ -462,7 +461,6 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
       const url = shot.media ? pictures.get(shot.media)?.url : undefined;
       if (!url) return;
       const k = shotKey(o, s);
-      setActiveHtml(null);
       if (playback.key === k) {
         const el = shot.kind === 'audio' ? audioEl.current : videoEl.current;
         if (!el) return;
@@ -526,7 +524,6 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
       const list = stopsRef.current;
       const s = list[i];
       if (!s) return;
-      setActiveHtml(null);
       setStop(i);
       setRoaming(false);
       fly(cameraFor(s));
@@ -631,7 +628,6 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
       if (!pic?.cardUrl) return;
       stopMedia();
       if (tool !== 'move') onRequestMoveTool?.();
-      setActiveHtml([o, s]);
       const rect = boardRef.current?.options[o]?.shots[s]?.picture;
       if (rect) {
         const sr = screenRect(cameraRef.current, rect);
@@ -651,7 +647,6 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
       if (!b || !m) return;
       const where = markPlace(b, review, m);
       if (!where) return;
-      setActiveHtml(null);
       setRoaming(true);
       const around: Rect = { x: where.part.x - 160, y: where.part.y - 120, w: where.part.w + 320, h: where.part.h + 240 };
       fly(fit(around, areaRef.current, 16, M.stopZoom));
@@ -668,6 +663,15 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
     [land, setCamera],
   );
 
+  const zoomAtPoint = useCallback(
+    (x: number, y: number, factor: number) => {
+      land();
+      setRoaming(true);
+      setCamera(zoomAt(cameraRef.current, { x, y }, factor));
+    },
+    [land, setCamera],
+  );
+
   const panBy = useCallback(
     (dx: number, dy: number) => {
       land();
@@ -678,14 +682,47 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
     [land, setCamera],
   );
 
+  // Decide which HTML cards should mount live iframes (near viewport, capped at MAX_LIVE_IFRAMES).
+  const liveFrameKeys = useMemo(() => {
+    const set = new Set<ShotKey>();
+    if (!liveHtml || !board || view.w <= 0 || view.h <= 0) return set;
+    const candidates: { k: ShotKey; dist: number }[] = [];
+    const padX = view.w * 1.25;
+    const padY = view.h * 1.25;
+    const cx = view.w / 2;
+    const cy = view.h / 2;
+    for (const lo of board.options) {
+      const opt = review.options[lo.index]!;
+      for (const s of lo.shots) {
+        const shot = opt.shots[s.shot]!;
+        if (shot.kind !== 'page') continue;
+        if (!pictures.get(shot.src)?.cardUrl) continue;
+        const k = shotKey(lo.index, s.shot);
+        const sr = screenRect(camera, s.picture);
+        if (sr.x + sr.w < -padX || sr.x > view.w + padX || sr.y + sr.h < -padY || sr.y > view.h + padY) continue;
+        const dist = Math.hypot(sr.x + sr.w / 2 - cx, sr.y + sr.h / 2 - cy);
+        candidates.push({ k, dist });
+      }
+    }
+    candidates.sort((a, b) => a.dist - b.dist);
+    for (const c of candidates) {
+      if (set.size >= MAX_LIVE_IFRAMES) break;
+      set.add(c.k);
+    }
+    return set;
+  }, [liveHtml, board, review, pictures, camera, view.w, view.h]);
+
+  const liveCardsList = useMemo<[number, number][]>(
+    () => [...liveFrameKeys].map((k) => k.split(':').map(Number) as [number, number]),
+    [liveFrameKeys],
+  );
+
   const buildSnapshot = useCallback((): CanvasSnapshot => {
     const s = stopsRef.current[stopRef.current];
-    const activeCard: [number, number] | null = activeHtml
-      ? activeHtml
-      : playback.key
-        ? (playback.key.split(':').map(Number) as [number, number])
-        : null;
-    const playingKind: PlaybackKind | null = activeHtml ? 'page' : playback.key && playback.kind ? playback.kind : null;
+    const activeCard: [number, number] | null = playback.key
+      ? (playback.key.split(':').map(Number) as [number, number])
+      : null;
+    const playingKind: PlaybackKind | null = playback.key && playback.kind ? playback.kind : null;
     return {
       stop: stopRef.current + 1,
       stops: stopsRef.current.length,
@@ -696,13 +733,14 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
       peek: null,
       activeCard,
       playing: playingKind,
+      liveCards: liveCardsList,
     };
-  }, [activeHtml, playback.key, playback.kind]);
+  }, [playback.key, playback.kind, liveCardsList]);
 
   // Notify host when discrete board state changes (and throttled during camera moves).
   useEffect(() => {
     onSnapshot?.(buildSnapshot());
-  }, [stop, stops.length, roaming, activeHtmlKey, playback.key, playback.kind, playback.playing, camera.s, camera.tx, camera.ty, onSnapshot, buildSnapshot]);
+  }, [stop, stops.length, roaming, playback.key, playback.kind, playback.playing, liveCardsList, camera.s, camera.tx, camera.ty, onSnapshot, buildSnapshot]);
 
   useImperativeHandle(
     ref,
@@ -715,13 +753,14 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
       showMark,
       lookCloser,
       zoomBy,
+      zoomAtPoint,
       panBy,
       stopActive,
       activateCard,
       playMedia: startMedia,
       getSnapshot: buildSnapshot,
     }),
-    [go, step, jump, goOption, seeAll, showMark, lookCloser, zoomBy, panBy, stopActive, activateCard, startMedia, buildSnapshot],
+    [go, step, jump, goOption, seeAll, showMark, lookCloser, zoomBy, zoomAtPoint, panBy, stopActive, activateCard, startMedia, buildSnapshot],
   );
 
   // ---- pointer gestures: pan, pinch, draw, tap/double-tap
@@ -747,9 +786,8 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
   };
 
   const onPointerDown = (e: ReactPointerEvent) => {
-    if (e.button !== 0 && e.pointerType === 'mouse') return;
-    // Clicking anywhere on the canvas outside an active HTML card deactivates it.
-    if (activeHtml) setActiveHtml(null);
+    const isMiddle = e.button === 1;
+    if (e.button !== 0 && !isMiddle && e.pointerType === 'mouse') return;
     const p = local(e);
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     pointers.current.set(e.pointerId, p);
@@ -760,15 +798,16 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
       startPinch();
       return;
     }
-    if (drawingOn && !spaceDown && nextN !== undefined) {
+    if (drawingOn && !spaceDown && !isMiddle && nextN !== undefined) {
       const t = tool as Exclude<Tool, 'move'>;
       const w = toWorld(cameraRef.current, p);
       gesture.current = { kind: 'draw', tool: t, points: [w] };
       setDrawing({ tool: t, points: [w] });
       return;
     }
-    if (drawingOn && !spaceDown && nextN === undefined) onMarkLimitHit?.();
-    gesture.current = { kind: 'pan', last: p, moved: 0, down: p, tap: true };
+    if (drawingOn && !spaceDown && !isMiddle && nextN === undefined) onMarkLimitHit?.();
+    gesture.current = { kind: 'pan', last: p, moved: 0, down: p, tap: !isMiddle };
+    setDraggingBoard(true);
   };
 
   const onPointerMove = (e: ReactPointerEvent) => {
@@ -805,6 +844,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
 
   const onPointerUp = (e: ReactPointerEvent) => {
     if (!pointers.current.delete(e.pointerId)) return;
+    if (pointers.current.size === 0) setDraggingBoard(false);
     const g = gesture.current;
     if (g.kind === 'pinch') {
       const rest = [...pointers.current.values()][0];
@@ -828,15 +868,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
         lastTap.current !== null && now - lastTap.current.at < 350 && Math.hypot(p.x - lastTap.current.p.x, p.y - lastTap.current.p.y) < 30;
       lastTap.current = { at: now, p };
       if (hit) {
-        const shot = review.options[hit.option]?.shots[hit.shot];
-        if (double) {
-          setActiveHtml(null);
-          lookCloser(hit.option, hit.shot);
-        } else if (shot?.kind === 'page' && liveHtml && pictures.get(shot.src)?.cardUrl) {
-          activateCard(hit.option, hit.shot);
-        } else {
-          lookCloser(hit.option, hit.shot);
-        }
+        lookCloser(hit.option, hit.shot);
       } else if (double) {
         seeAll();
       }
@@ -884,40 +916,6 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
       el.removeEventListener('gesturechange', gChange);
     };
   }, [land, setCamera]);
-
-  // Decide which HTML cards should mount live iframes (near viewport, capped at MAX_LIVE_IFRAMES).
-  const liveFrameKeys = useMemo(() => {
-    const set = new Set<ShotKey>();
-    if (!liveHtml || !board || view.w <= 0 || view.h <= 0) return set;
-    const candidates: { k: ShotKey; dist: number }[] = [];
-    const padX = view.w * 1.25;
-    const padY = view.h * 1.25;
-    const cx = view.w / 2;
-    const cy = view.h / 2;
-    for (const lo of board.options) {
-      const opt = review.options[lo.index]!;
-      for (const s of lo.shots) {
-        const shot = opt.shots[s.shot]!;
-        if (shot.kind !== 'page') continue;
-        if (!pictures.get(shot.src)?.cardUrl) continue;
-        const k = shotKey(lo.index, s.shot);
-        if (k === activeHtmlKey) {
-          set.add(k);
-          continue;
-        }
-        const sr = screenRect(camera, s.picture);
-        if (sr.x + sr.w < -padX || sr.x > view.w + padX || sr.y + sr.h < -padY || sr.y > view.h + padY) continue;
-        const dist = Math.hypot(sr.x + sr.w / 2 - cx, sr.y + sr.h / 2 - cy);
-        candidates.push({ k, dist });
-      }
-    }
-    candidates.sort((a, b) => a.dist - b.dist);
-    for (const c of candidates) {
-      if (set.size >= MAX_LIVE_IFRAMES) break;
-      set.add(c.k);
-    }
-    return set;
-  }, [liveHtml, board, review, pictures, camera, view.w, view.h, activeHtmlKey]);
 
   const lit: Lit | undefined = !roaming && stops[stop] && litDims(stops[stop]!.lit) ? stops[stop]!.lit : undefined;
   const litKind = lit?.kind;
@@ -1000,7 +998,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
                 const isAudio = shot.kind === 'audio';
                 const isPage = shot.kind === 'page';
                 const isPlaying = playback.key === k;
-                const isInteracting = activeHtmlKey === k && tool === 'move' && !spaceDown;
+                const pageInteractive = tool === 'move' && !spaceDown && !draggingBoard;
                 const mountIframe = isPage && liveFrameKeys.has(k) && !!pic?.cardUrl;
                 const logicalH = Math.max(320, Math.round((HTML_LOGICAL_WIDTH * sl.picture.h) / sl.picture.w));
                 const frameScale = sl.picture.w / HTML_LOGICAL_WIDTH;
@@ -1015,7 +1013,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
                       />
                     ) : null}
                     <div
-                      className={`rb-shot${isInteracting ? ' interacting' : ''}`}
+                      className="rb-shot"
                       style={{ ...place(sl.picture), opacity: dim(on) }}
                       aria-label={pictureLabel(option.id, option.title, shot)}
                       role="img"
@@ -1039,7 +1037,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
                             width: HTML_LOGICAL_WIDTH,
                             height: logicalH,
                             transform: `scale(${frameScale})`,
-                            pointerEvents: isInteracting ? 'auto' : 'none',
+                            pointerEvents: pageInteractive ? 'auto' : 'none',
                           }}
                           onLoad={() =>
                             setLoadedFrames((prev) => (prev.has(pic.cardUrl!) ? prev : new Set(prev).add(pic.cardUrl!)))
@@ -1240,11 +1238,11 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
     pending,
     playback,
     stops,
-    activeHtmlKey,
     liveFrameKeys,
     loadedFrames,
     tool,
     spaceDown,
+    draggingBoard,
     s,
     renderNote,
     onTogglePick,
@@ -1298,14 +1296,6 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
               );
             })
           : null}
-        {activeHtml && tool === 'move' ? (
-          <div className="rb-interact-toast" onPointerDown={(e) => e.stopPropagation()}>
-            <span>Interacting · Esc or click outside to pan</span>
-            <button type="button" onClick={() => setActiveHtml(null)}>
-              Done
-            </button>
-          </div>
-        ) : null}
         {!board ? (
           <div className="rb-wait center">
             <span className="spinner" />

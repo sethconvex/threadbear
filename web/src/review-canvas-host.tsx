@@ -41,6 +41,7 @@ type HostCommand =
   | { kind: 'showMark'; n: number }
   | { kind: 'lookCloser'; option: number; shot: number }
   | { kind: 'zoomBy'; factor: number }
+  | { kind: 'zoomAt'; x: number; y: number; factor: number }
   | { kind: 'panBy'; dx: number; dy: number }
   | { kind: 'stopActive' }
   | { kind: 'activateCard'; option: number; shot: number }
@@ -131,6 +132,9 @@ function EmbeddedCanvasApp() {
         break;
       case 'zoomBy':
         h.zoomBy(cmd.factor);
+        break;
+      case 'zoomAt':
+        h.zoomAtPoint(cmd.x, cmd.y, cmd.factor);
         break;
       case 'panBy':
         h.panBy(cmd.dx, cmd.dy);

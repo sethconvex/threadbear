@@ -30,6 +30,7 @@
 #import <WebKit/WebKit.h>
 #import <objc/message.h>
 #import <os/lock.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -212,6 +213,58 @@ static void tb_place_in_parent(NSView *view, NSRect slot) {
 - (void)mouseDown:(NSEvent *)event {
   tb_canvas_on_focus(self.instanceId, true);
   [super mouseDown:event];
+}
+
+// Intercept mouse-wheel scroll (including pixel-reporting wheels like Mike's
+// Razer: phase == None && momentumPhase == None, matching gpui-pre-macos) and
+// Cmd/Ctrl+trackpad scroll BEFORE WebKit dispatches to any child iframe, so
+// zooming round the cursor works everywhere including right over live HTML.
+- (void)scrollWheel:(NSEvent *)event {
+  BOOL isWheel = (event.phase == NSEventPhaseNone && event.momentumPhase == NSEventPhaseNone);
+  NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+  BOOL zoomMod = (flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0;
+  if (isWheel || zoomMod) {
+    double dy = event.scrollingDeltaY;
+    if (isfinite(dy) && dy != 0.0) {
+      double factor = 1.0;
+      if (isWheel && !event.hasPreciseScrollingDeltas) {
+        double mag = fmin(3.0, fmax(1.0, fabs(dy)));
+        factor = exp(copysign(mag, dy) * 0.18);
+      } else if (isWheel) {
+        double clamped = fmax(-80.0, fmin(80.0, dy));
+        factor = exp(clamped * 0.18 / 80.0);
+      } else {
+        double clamped = fmax(-50.0, fmin(50.0, dy));
+        factor = exp(clamped * 0.01);
+      }
+      if (isfinite(factor) && factor > 0.0 && factor != 1.0) {
+        NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+        double x = pt.x;
+        double y = self.isFlipped ? pt.y : (NSHeight(self.bounds) - pt.y);
+        NSString *js = [NSString stringWithFormat:
+            @"window.__tbCanvas?.command({kind:'zoomAt',x:%.2f,y:%.2f,factor:%.6f});",
+            x, y, factor];
+        [self evaluateJavaScript:js completionHandler:nil];
+      }
+    }
+    return;
+  }
+  [super scrollWheel:event];
+}
+
+// Trackpad pinch-zoom works everywhere on the board, including over live HTML cards.
+- (void)magnifyWithEvent:(NSEvent *)event {
+  double mag = event.magnification;
+  if (isfinite(mag) && mag != 0.0) {
+    double factor = fmax(0.5, fmin(2.0, 1.0 + mag));
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    double x = pt.x;
+    double y = self.isFlipped ? pt.y : (NSHeight(self.bounds) - pt.y);
+    NSString *js = [NSString stringWithFormat:
+        @"window.__tbCanvas?.command({kind:'zoomAt',x:%.2f,y:%.2f,factor:%.6f});",
+        x, y, factor];
+    [self evaluateJavaScript:js completionHandler:nil];
+  }
 }
 
 - (void)willOpenMenu:(NSMenu *)menu withEvent:(NSEvent *)event {

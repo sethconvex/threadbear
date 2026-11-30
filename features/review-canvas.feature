@@ -100,15 +100,13 @@ Feature: The review as a canvas
     Then the review is a board on stop 11 of 11
 
   @review.canvas @review.media @swift-pending @windows-pending @linux-pending
-  Scenario: Live HTML activates on click without top pills and marking exits interaction
+  Scenario: Live HTML renders immediately without top pills and marking switches tools cleanly
     Given the agent shows options with several shots each
     When I open that review
     And the board flies to option "B", shot 2
-    Then nothing plays on the board
-    When I interact with HTML option "B", shot 2 on the board
-    Then the board activates HTML in place
+    Then HTML option "B", shot 2 is live on the board
     When I press "Circle a part (O)" on the board
-    Then nothing plays on the board
+    Then the board tool is "circle"
 
   @review.canvas @review.media @swift-pending
   Scenario: Double-clicking HTML only looks closer and keeps its marks
@@ -118,34 +116,9 @@ Feature: The review as a canvas
     Then nothing plays on the board
 
   @review.canvas @review.media @swift-pending @windows-pending @linux-pending
-  Scenario: HTML interaction exits on Escape, tour steps, option jumps and See everything
-    Given the agent shows options with several shots each
-    When I open that review
-    And the board flies to option "B", shot 2
-    And I interact with HTML option "B", shot 2 on the board
-    Then the board activates HTML in place
-    When I press the "escape" key in the review
-    Then nothing plays on the board
-    When I interact with HTML option "B", shot 2 on the board
-    Then the board activates HTML in place
-    When I press "Next (→)" in the review
-    Then nothing plays on the board
-    When the board flies to option "B", shot 2
-    And I interact with HTML option "B", shot 2 on the board
-    Then the board activates HTML in place
-    When the board flies to option "A"
-    Then nothing plays on the board
-    When the board flies to option "B", shot 2
-    And I interact with HTML option "B", shot 2 on the board
-    Then the board activates HTML in place
-    When I press "See everything (0)" in the review
-    Then nothing plays on the board
-
-  @review.canvas @review.media @swift-pending @windows-pending @linux-pending
   Scenario: A changed HTML file revokes live serving with a persistent dismissible media notice
     Given the agent shows options with several shots each
     When I open that review
     And the board flies to option "B", shot 2
-    And I interact with HTML option "B", shot 2 on the board
-    Then the board activates HTML in place
+    Then HTML option "B", shot 2 is live on the board
     And changing the HTML leaves a persistent dismissible media notice

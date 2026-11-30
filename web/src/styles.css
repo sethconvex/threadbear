@@ -668,8 +668,7 @@ a.lab-review-head:hover { color: var(--muted); }
 .rb-tag { font-size: 17px; color: var(--rb-muted); }
 .rb-star { color: #dbb354; }
 .rb-ring { box-sizing: border-box; border-radius: 14px; border: calc(2.5px / var(--s)) solid var(--picked); pointer-events: none; }
-.rb-shot { position: relative; border-radius: 8px; overflow: hidden; background: var(--rb-shot); box-shadow: 0 0 0 calc(1px / var(--s)) var(--rb-edge); display: grid; place-items: center; }
-.rb-shot.interacting { box-shadow: 0 0 0 calc(2.5px / var(--s)) var(--mine), 0 12px 32px rgba(0, 0, 0, 0.35); }
+.rb-shot { border-radius: 8px; overflow: hidden; background: var(--rb-shot); box-shadow: 0 0 0 calc(1px / var(--s)) var(--rb-edge); display: grid; place-items: center; }
 .rb-shot img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; pointer-events: none; }
 .rb-shot video, .rb-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
 .rb-page-frame { position: absolute; left: 0; top: 0; border: 0; transform-origin: 0 0; background: #fff; }
@@ -683,9 +682,6 @@ a.lab-review-head:hover { color: var(--muted); }
 .rb-audio-track { flex: 1; height: 8px; border-radius: 4px; background: rgba(255, 255, 255, 0.22); overflow: hidden; cursor: pointer; }
 .rb-audio-fill { height: 100%; background: var(--mine); border-radius: 4px; }
 .rb-audio-time { font-size: 14px; font-variant-numeric: tabular-nums; color: rgba(255, 255, 255, 0.85); white-space: nowrap; }
-.rb-interact-toast { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 6; display: inline-flex; align-items: center; gap: 10px; padding: 6px 10px 6px 14px; border-radius: 999px; background: rgba(20, 22, 28, 0.88); color: #fff; font-size: 12px; font-weight: 500; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(108, 184, 255, 0.45); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
-.rb-interact-toast button { border: none; border-radius: 999px; padding: 3px 10px; background: rgba(255, 255, 255, 0.16); color: #fff; font-size: 12px; font-weight: 600; cursor: pointer; }
-.rb-interact-toast button:hover { background: rgba(255, 255, 255, 0.28); }
 .rb-canvas.panning { cursor: grab; }
 .rb-still-note { color: var(--rb-faint); font-size: 24px; padding: 24px; text-align: center; }
 .rb-still-spin { width: 48px; height: 48px; }

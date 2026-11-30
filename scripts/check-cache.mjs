@@ -320,7 +320,7 @@ function blankStrings(text) {
   let prev = '';
   let afterCtrlClose = false;
   const CTRL = /^(?:if|while|for|with)$/;
-  const regexBefore = (ch, word) => !ch || afterCtrlClose || '([,{};:!&|?+-*%^~<>='.includes(ch) || /^(?:return|typeof|void|delete|in|of|case|throw|new|else|await|yield)$/.test(word);
+  const regexBefore = (ch, word) => !ch || afterCtrlClose || '([,{};:!&|?+-*%^~<>='.includes(ch) || /^(?:return|typeof|void|delete|in|of|case|throw|new|else|await|yield|do|export|default|instanceof)$/.test(word);
   let curWord = '';
   let lastWord = '';
   const activeWord = () => curWord || lastWord;
@@ -455,7 +455,9 @@ function scopedGitPaths(text, blanked, matchIndex, rootVar, tree, dirs) {
   if (!parsedArr) return null;
   const gitArgs = parsedArr.args;
   // Walk leading git options before the subcommand: only allow -C <rootVar>
-  // and -c <literal>.
+  // and safe -c settings that cannot read external files (e.g. never
+  // core.attributesFile, core.excludesFile or include.path).
+  const SAFE_GIT_C = new Set(['core.fsmonitor=false']);
   let idx = 0;
   let usedDashC = false;
   while (idx < gitArgs.length) {
@@ -465,19 +467,35 @@ function scopedGitPaths(text, blanked, matchIndex, rootVar, tree, dirs) {
       usedDashC = true;
       idx += 2;
     } else if (a === '-c') {
-      if (lit(gitArgs[idx + 1]) === undefined) return null;
+      const cfg = lit(gitArgs[idx + 1]);
+      if (!cfg || !SAFE_GIT_C.has(cfg)) return null;
       idx += 2;
     } else break;
   }
-  // Verify the options object's cwd (if any) is literally `rootVar` alone
-  // (never `REPO + '/runner'` or a separate cwd alongside `-C`).
-  const optsArg = call.args[2] ?? '';
-  const cwdMatch = /\bcwd\s*:\s*([^,}]+)/.exec(optsArg);
-  if (cwdMatch) {
-    if (cwdMatch[1].trim() !== rootVar) return null;
-  } else if (!usedDashC) {
-    return null;
+  // Verify the options object (if any) is a plain object literal with no
+  // spreads, computed keys, or env overrides, and that `cwd` (if present)
+  // appears at most once and is literally `rootVar` alone.
+  let cwdCount = 0;
+  if (call.args.length >= 3) {
+    const optsArg = call.args[2];
+    if (!optsArg.startsWith('{') || !optsArg.endsWith('}')) return null;
+    const parsedOpts = splitBalanced(optsArg, 1, '{', '}');
+    if (!parsedOpts) return null;
+    const SAFE_OPT_KEYS = new Set(['cwd', 'encoding', 'maxBuffer', 'timeout', 'stdio', 'input', 'windowsHide', 'killSignal']);
+    for (const prop of parsedOpts.args) {
+      if (prop.startsWith('...') || prop.startsWith('[')) return null;
+      const colon = prop.indexOf(':');
+      if (colon < 0) return null; // shorthand (e.g. `{ cwd }` or `{ env }`)
+      const rawKey = prop.slice(0, colon).trim();
+      const key = lit(rawKey) ?? (/^[A-Za-z_$][\w$]*$/.test(rawKey) ? rawKey : '');
+      if (!key || !SAFE_OPT_KEYS.has(key)) return null;
+      if (key === 'cwd') {
+        cwdCount++;
+        if (cwdCount > 1 || prop.slice(colon + 1).trim() !== rootVar) return null;
+      }
+    }
   }
+  if (cwdCount === 0 && !usedDashC) return null;
   const sub = lit(gitArgs[idx]);
   if (!sub || !['ls-files', 'ls-tree', 'grep'].includes(sub)) return null;
   const dashDash = gitArgs.findIndex((a, k) => k > idx && lit(a) === '--');
@@ -719,9 +737,24 @@ export function makeReader(root, tree) {
       // check-cache.test.ts don't trip wildcard detection.
       const codeText = MODULE.test(file) ? blankStrings(text) : text;
       const roots = new Set(['REPO', 'ROOT', 'REPO_ROOT', 'repoRoot']);
-      for (const m of codeText.matchAll(/(?:const|let)\s+(\w+)\s*=\s*path\.(?:resolve|join)\(([^;\n]*)\)\s*;/g)) {
-        const j = joins(`join(${text.slice(m.index + m[0].indexOf('(') + 1, m.index + m[0].lastIndexOf(')'))})`)[0];
-        if (j && HERE.test(j[0].replace(/\s+/g, '')) && path.posix.normalize(path.posix.join(here, ...j[1])) === '.') roots.add(m[1]);
+      // Only variables proven to be a single const resolving directly to the
+      // checkout root `.` (never reassigned or shadowed) qualify for git
+      // pathspec narrowing; e.g. `const REPO = path.resolve(__dirname, '../..')`
+      // points to `runner/`, not `.`, so it must stay wildcard.
+      const exactRoots = new Set();
+      for (const m of codeText.matchAll(/\b(const|let)\s+(\w+)\s*=\s*path\.(?:resolve|join)\(([^;\n]*)\)\s*;/g)) {
+        const inner = text.slice(m.index + m[0].indexOf('(') + 1, m.index + m[0].lastIndexOf(')'));
+        const parsed = splitBalanced(inner + ')', 0, '(', ')');
+        const j = joins(`join(${inner})`)[0];
+        if (j && HERE.test(j[0].replace(/\s+/g, '')) && path.posix.normalize(path.posix.join(here, ...j[1])) === '.') {
+          roots.add(m[2]);
+          if (m[1] === 'const' && parsed && parsed.args.length === 1 + j[1].length) {
+            const assigns = [...codeText.matchAll(new RegExp(`(?<![.\\w$])${m[2]}\\s*=(?!=)`, 'g'))].length;
+            const decls = [...codeText.matchAll(new RegExp(`\\b(?:const|let|var|function)\\s+${m[2]}\\b`, 'g'))].length;
+            const shadowedParam = new RegExp(`(?:\\bfunction\\b[^(]*\\([^)]*\\b${m[2]}\\b|\\([^)]*\\b${m[2]}\\b[^)]*\\)\\s*(?::[^=]+)?=>)`).test(codeText);
+            if (assigns === 1 && decls === 1 && !shadowedParam) exactRoots.add(m[2]);
+          }
+        }
       }
       // Or hands the checkout to code that goes through it (protocol
       // citations' check(ROOT), a git history read, a workflow scan).
@@ -729,7 +762,7 @@ export function makeReader(root, tree) {
       let wild = false;
       for (const r of roots) {
         for (const m of codeText.matchAll(new RegExp(`(?:\\bcwd:\\s*${r}\\b|['"]-C['"],\\s*${r}\\b)`, 'g'))) {
-          const scoped = MODULE.test(file) ? scopedGitPaths(text, codeText, m.index, r, tree, dirs) : null;
+          const scoped = MODULE.test(file) && exactRoots.has(r) ? scopedGitPaths(text, codeText, m.index, r, tree, dirs) : null;
           if (scoped) {
             // Explicit git pathspecs include all descendants even when the
             // directory is an ancestor of this test file (e.g. `-- runner`).

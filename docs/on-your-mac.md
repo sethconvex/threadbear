@@ -1128,14 +1128,14 @@ sealed `WKWebView` (`desktop/gpui/native/canvas_webkit.m`,
 network loads. The trusted board loads from `tb-canvas:` (serving only the
 embedded board bundle, bundled font, and allowlisted review stills/media with
 HTTP Range support) and accepts bridge messages only from the main frame. Each
-HTML option card renders live inside an opaque `<iframe sandbox="allow-scripts">`
-served from its own `tb-card://<token>` origin backed by `LocalPreviewSite`
-(single-file digest-checked, zero network, clipboard/drag/print/file-picker
-blocked). Clicking an HTML card activates interaction; Esc, clicking outside,
-holding Space, switching to a mark tool, or stepping the tour returns to board
-panning without reloading the card, and if an HTML file changes on disk it
-reverts to its snapshot with a dismissible media notice. Videos and sounds play
-inline with native controls. On older macOS, Windows, and Linux, the GPUI
+HTML option card renders live and directly interactive inside an opaque
+`<iframe sandbox="allow-scripts">` served from its own `tb-card://<token>`
+origin backed by `LocalPreviewSite` (single-file digest-checked, zero network,
+clipboard/drag/print/file-picker blocked). Mouse-wheel and trackpad-pinch zoom
+work over the entire board (including over live HTML cards), while holding
+Space, middle-dragging, or switching to a mark tool routes pointer input back
+to the board; if an HTML file changes on disk it reverts to its snapshot with a
+dismissible media notice. Videos and sounds play inline with native controls. On older macOS, Windows, and Linux, the GPUI
 canvas fallback keeps HTML as a snapshot until Interact.
 
 An HTML file opened in the side pane (a mockup or report an agent made,

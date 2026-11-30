@@ -1493,6 +1493,7 @@ impl ReviewWindow {
                 "agentMarks": notes,
                 "tool": c.tool.name(),
                 "activeCard": snap.active_card,
+                "liveCards": snap.live_cards,
                 "pageBounds": serde_json::Value::Null,
                 "mediaNotice": self.stage.notice,
                 "playing": snap.playing,

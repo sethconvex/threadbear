@@ -705,6 +705,10 @@ test('runtime stat/release joins, deploy-git, and scoped git reads stay narrow w
     put('runner/test/unit/regex-block.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nif (true) {} /\"/.test('x'); spawnSync('git', ['grep', 'ios'], { cwd: REPO }); const s = \"\";\n");
     put('runner/test/unit/regex-elseif.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nif (false) {} else if (true) /\"/.test('x'); spawnSync('git', ['grep', 'needle'], { cwd: REPO }); const s = \"\";\n");
     put('runner/test/unit/regex-comment.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nif (false) {} else/**/if (true) /\"/.test('x'); spawnSync('git', ['grep', 'needle'], { cwd: REPO }); const s = \"\";\n");
+    put('runner/test/unit/regex-do.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\ndo /\"/.test('x'); while (false); spawnSync('git', ['grep', 'needle'], { cwd: REPO }); const s = \"\";\n");
+    put('runner/test/unit/subdir-root.test.ts', "const REPO = path.resolve(import.meta.dirname, '../..');\nspawnSync('git', ['grep', '-e', 'needle', '--', 'scripts'], { cwd: REPO });\n");
+    put('runner/test/unit/opts-spread.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nconst opts = { cwd: path.resolve(REPO, 'runner') };\nspawnSync('git', ['grep', '-e', 'needle', '--', 'scripts'], { cwd: REPO, ...opts });\n");
+    put('runner/test/unit/git-cfg.test.ts', "const REPO = path.resolve(import.meta.dirname, '../../..');\nspawnSync('git', ['-c', 'core.attributesFile=rules', 'grep', '-I', '-e', 'needle', '--', 'ios'], { cwd: REPO });\n");
     // runner/scripts/deploy-git.mjs (code side) naming ['launch.mjs'] does not
     // pull launch.mjs -> main.ts; `$base/src` in a top-level script doesn't pull runner/src/.
     put('runner/launch.mjs', "spawn(process.execPath, [path.join(root, 'src', 'main.ts')]);\n");
@@ -719,13 +723,15 @@ test('runtime stat/release joins, deploy-git, and scoped git reads stay narrow w
       'test/unit/scoped-runner.test.ts', 'test/unit/dot.test.ts', 'test/unit/excl.test.ts', 'test/unit/spread.test.ts',
       'test/unit/grep-nopat.test.ts', 'test/unit/grep-ctx.test.ts', 'test/unit/grep-spread.test.ts', 'test/unit/grep-dynpat.test.ts',
       'test/unit/lstree-sub.test.ts', 'test/unit/lsfiles-excl.test.ts', 'test/unit/cwd-expr.test.ts', 'test/unit/regex-ctrl.test.ts',
-      'test/unit/regex-block.test.ts', 'test/unit/regex-elseif.test.ts', 'test/unit/regex-comment.test.ts', 'test/unit/helper-user.test.ts',
+      'test/unit/regex-block.test.ts', 'test/unit/regex-elseif.test.ts', 'test/unit/regex-comment.test.ts', 'test/unit/regex-do.test.ts',
+      'test/unit/subdir-root.test.ts', 'test/unit/opts-spread.test.ts', 'test/unit/git-cfg.test.ts', 'test/unit/helper-user.test.ts',
     ];
     const wild = [
       'test/unit/dot.test.ts', 'test/unit/excl.test.ts', 'test/unit/spread.test.ts', 'test/unit/grep-nopat.test.ts',
       'test/unit/grep-ctx.test.ts', 'test/unit/grep-spread.test.ts', 'test/unit/grep-dynpat.test.ts', 'test/unit/lstree-sub.test.ts',
       'test/unit/lsfiles-excl.test.ts', 'test/unit/cwd-expr.test.ts', 'test/unit/regex-ctrl.test.ts', 'test/unit/regex-block.test.ts',
-      'test/unit/regex-elseif.test.ts', 'test/unit/regex-comment.test.ts',
+      'test/unit/regex-elseif.test.ts', 'test/unit/regex-comment.test.ts', 'test/unit/regex-do.test.ts',
+      'test/unit/subdir-root.test.ts', 'test/unit/opts-spread.test.ts', 'test/unit/git-cfg.test.ts',
     ];
     const keys = () => testKeys(root, treeOf(root), files) as Map<string, string>;
     const before = keys();
