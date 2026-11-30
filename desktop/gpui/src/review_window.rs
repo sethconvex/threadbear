@@ -947,10 +947,13 @@ impl ReviewWindow {
             PromptButton::cancel("Keep it"),
             PromptButton::new("Cancel review"),
         ];
+        let (_, plural) = rules::options_noun(self.session.review());
         let answer = window.prompt(
             PromptLevel::Warning,
             "Cancel this review?",
-            Some("The agent won\u{2019}t get a reply. You can still look at the images."),
+            Some(&format!(
+                "The agent won\u{2019}t get a reply. You can still look at the {plural}."
+            )),
             &answers,
             cx,
         );
@@ -1523,7 +1526,7 @@ impl ReviewWindow {
                 div()
                     .text_size(px(17.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("No images to compare"),
+                    .child("No options to compare"),
             )
             .into_any_element()
     }
@@ -1774,7 +1777,7 @@ impl Threadbear {
                 .gap(px(6.))
                 .items_center()
                 .cursor_pointer(),
-            "Compare the images the agent made side by side, and reply",
+            "Compare the options the agent made side by side, and reply",
         )
         .on_click(
             cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_pending_reviews(&id, cx)),
@@ -1898,7 +1901,7 @@ impl Threadbear {
                     div()
                         .flex_none()
                         .text_color(secondary)
-                        .child(format!("{} images", review.options.len())),
+                        .child(rules::options_count(review)),
                 ),
             );
         }

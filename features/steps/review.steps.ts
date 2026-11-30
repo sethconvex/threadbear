@@ -113,7 +113,7 @@ Then('the bar over the thread says {string}', async function (this: ThreadbearWo
 
 When('I press the bar\'s {string}', async function (this: ThreadbearWorld, words: string) {
   await this.until(`the bar saying "${words}"`, (d) => (d.header as { pendingReviews?: string | null } | undefined)?.pendingReviews === words);
-  await this.app.do({ cmd: 'click', tip: 'Compare the images the agent made side by side, and reply' });
+  await this.app.do({ cmd: 'click', tip: 'Compare the options the agent made side by side, and reply' });
 });
 
 When('I press the review {string} in the bar\'s list', async function (this: ThreadbearWorld, _title: string) {

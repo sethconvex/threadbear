@@ -1743,16 +1743,18 @@ impl ThreadPane {
         } else {
             "Review closed".to_owned()
         };
-        let detail = format!("{} images · {state}", review.options.len());
+        let count = threadbear_core::review::options_count(review);
+        let (_, plural) = threadbear_core::review::options_noun(review);
+        let detail = format!("{count} · {state}");
         let open_title = if review.is_pending() {
-            format!("Compare {} images", review.options.len())
+            format!("Compare {count}")
         } else {
             "Open review".to_owned()
         };
         let open_tip = if review.is_pending() {
-            "Open the images side by side to pick and reply"
+            format!("Open the {plural} side by side to pick and reply")
         } else {
-            "Open the review to look at the images and what was sent"
+            format!("Open the review to look at the {plural} and what was sent")
         };
         let opened = review.clone();
         let head = v_flex().child(
