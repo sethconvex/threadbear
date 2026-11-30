@@ -13,7 +13,7 @@ import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
 import { PATIENCE_MS } from '../helpers/patience.ts';
 import type { GenerateParams, ModelResult } from '../../src/models/index.ts';
-import { GUESS_CATCH_UP_MS, INBOX_GUESS_FILE, readGuess } from '../../src/runner/inbox-guess.ts';
+import { GUESS_CATCH_UP_MS, INBOX_GUESS_FILE, readGuess, replyHasVisuals } from '../../src/runner/inbox-guess.ts';
 import { AGENT_MESSAGE_PREFIX } from '../../src/protocol.ts';
 
 const END_TURN = 'mcp__threadbear__end_turn';
@@ -506,4 +506,79 @@ test('Mike writing to a quietly archived thread writes a revive line, and an age
   assert.equal(second.from, 'hibernated');
   assert.equal(second.putAwayBy, 'user');
   assert.match(String(second.putAwayWhy), /^Hibernated by you on .*, until the runner next starts\.$/);
+});
+
+test('replyHasVisuals detects rendered diagrams, html blocks and inline images while ignoring code examples', () => {
+  assert.equal(replyHasVisuals('Here is the chart:\n![chart](/tmp/chart.png)'), true);
+  assert.equal(replyHasVisuals('Interactive version:\n![demo](/tmp/demo.html)'), true);
+  assert.equal(replyHasVisuals('Flow:\n```mermaid\ngraph TD\n  A --> B\n```'), true);
+  assert.equal(replyHasVisuals('Mockup:\n```html\n<div>Preview</div>\n```'), true);
+  assert.equal(replyHasVisuals('Fixed parsing of `![alt](/tmp/a.png)` in share-images.ts.'), false);
+  assert.equal(replyHasVisuals('Example:\n```markdown\n![alt](/tmp/a.png)\n```'), false);
+  assert.equal(replyHasVisuals('Example:\n```ts\nconst s = "![alt](/tmp/a.png)";\n```'), false);
+  assert.equal(replyHasVisuals('Landed on main, tests pass.'), false);
+});
+
+test('pinning a preview during a turn keeps it in the inbox by rule, while a later plain turn is judged normally', async () => {
+  const h = setup({ strong: '{"guess":"skip","why":"A receipt."}' });
+  const id = mine(h, 'Build a quick preview page');
+  const s = h.adapter.sessions.filter((x) => x.opts.threadId === id).at(-1)!;
+  s.init();
+  await h.runner.pin(id, { url: 'https://example.com/preview', title: 'Preview' }, 0);
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  s.text('m1', 'Done, pinned it.');
+  s.result('completed');
+  await until(() => h.lines().length === 1, 'the rule guess written down');
+  await settle();
+  assert.equal(h.asked.length, 0);
+  assert.equal(h.runner.get(id).archivedAt, undefined);
+  assert.deepEqual(h.lines()[0].guesses, [{ by: 'rule', skip: false, why: 'It pinned a preview or link for you.' }]);
+  // A later plain turn without a new pin is judged by the model as usual.
+  h.runner.send(id, 'Looks good, land it');
+  finish(h, id, { needs: 'nothing' }, 'Landed on main.');
+  await until(() => Boolean(h.runner.get(id).quietlyArchived), 'the second turn quietly archived');
+  assert.equal(h.asked.length, 1);
+});
+
+test('a pending panel request, reply visuals, or generated image keeps the thread in the inbox by rule', async () => {
+  const h = setup({ strong: '{"guess":"skip","why":"A receipt."}' });
+
+  const withPanel = mine(h, 'Open the highlights panel');
+  const sPanel = h.adapter.sessions.filter((x) => x.opts.threadId === withPanel).at(-1)!;
+  sPanel.init();
+  const panelWait = h.runner.showPanel(withPanel, { panel: 'highlights' }, 0);
+  h.clock.advance(1);
+  await panelWait;
+  sPanel.out({ kind: 'event', event: { type: 'tool.call', itemId: 'ep', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  sPanel.text('mp', 'Opened it for you.');
+  sPanel.result('completed');
+
+  const withDiagram = mine(h, 'Draw how the queue works');
+  finish(h, withDiagram, { needs: 'nothing' }, 'Here it is:\n```mermaid\ngraph LR\n  A --> B\n```');
+
+  const withImage = mine(h, 'Generate a hero image');
+  const sImg = h.adapter.sessions.filter((x) => x.opts.threadId === withImage).at(-1)!;
+  sImg.init();
+  sImg.out({ kind: 'event', event: { type: 'tool.call', itemId: 'img1', name: 'image_generation', kind: 'image', title: 'Generate image', input: {} } });
+  sImg.out({ kind: 'event', event: { type: 'tool.result', itemId: 'img1', ok: true, text: '', truncated: false, images: [] } });
+  sImg.out({ kind: 'event', event: { type: 'tool.call', itemId: 'ei', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  sImg.text('mi', 'Done.');
+  sImg.result('completed');
+
+  const failedImage = mine(h, 'Try generating an icon, fall back to text');
+  const sFail = h.adapter.sessions.filter((x) => x.opts.threadId === failedImage).at(-1)!;
+  sFail.init();
+  sFail.out({ kind: 'event', event: { type: 'tool.call', itemId: 'img2', name: 'generate_image', kind: 'image', title: 'Generate image', input: {} } });
+  sFail.out({ kind: 'event', event: { type: 'tool.result', itemId: 'img2', ok: false, text: 'quota exceeded', truncated: false, images: [] } });
+  sFail.out({ kind: 'event', event: { type: 'tool.call', itemId: 'ef', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  sFail.text('mf', 'Skipped the icon and updated the label.');
+  sFail.result('completed');
+
+  await until(() => h.lines().filter((l) => l.kind === 'guess').length === 4, 'all four guesses written');
+  await until(() => Boolean(h.runner.get(failedImage).quietlyArchived), 'failed image tool fell through to the model');
+  await settle();
+  assert.equal(h.asked.length, 1, 'only the failed-image turn asked the model');
+  assert.equal(h.runner.get(withPanel).archivedAt, undefined);
+  assert.equal(h.runner.get(withDiagram).archivedAt, undefined);
+  assert.equal(h.runner.get(withImage).archivedAt, undefined);
 });

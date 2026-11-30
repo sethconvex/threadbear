@@ -23,6 +23,7 @@ import { latestMessages } from './card-review.ts';
 import { OPUS } from '../models/index.ts';
 import { quietArchivedNote } from '../place-notes.ts';
 import { quietInboxOn } from '../settings.ts';
+import { markdownImageSources } from '../share-images.ts';
 
 // Model usage feature tag (kept as 'inboxGuess' for continuity in usage logs).
 export const INBOX_GUESS = 'inboxGuess';
@@ -105,6 +106,122 @@ export function readGuess(text: string): { skip: boolean; why: string } | undefi
 const REMINDER_TOOLS = new Set(['X bookmarks']);
 const isReminder = (rec: { startedBy?: { kind: string; label: string } }): boolean => rec.startedBy?.kind === 'tool' && REMINDER_TOOLS.has(rec.startedBy.label);
 
+// Strips inline code spans (`...`) in linear time so an example like
+// `![alt](path)` inside backticks isn't mistaken for an embedded visual.
+function stripInlineCode(text: string): string {
+  const runs: Array<{ pos: number; len: number }> = [];
+  const byLen = new Map<number, number[]>();
+  const n = text.length;
+  for (let i = 0; i < n; ) {
+    const pos = text.indexOf('`', i);
+    if (pos < 0) break;
+    let len = 1;
+    while (pos + len < n && text[pos + len] === '`') len++;
+    const idx = runs.length;
+    runs.push({ pos, len });
+    const list = byLen.get(len);
+    if (list) list.push(idx);
+    else byLen.set(len, [idx]);
+    i = pos + len;
+  }
+  if (!runs.length) return text;
+  const cursor = new Map<number, number>();
+  let out = '';
+  let from = 0;
+  for (let r = 0; r < runs.length; ) {
+    const { pos, len } = runs[r];
+    const list = byLen.get(len)!;
+    let ptr = cursor.get(len) ?? 0;
+    while (ptr < list.length && list[ptr] <= r) ptr++;
+    cursor.set(len, ptr);
+    if (ptr < list.length) {
+      const close = list[ptr];
+      out += text.slice(from, pos);
+      from = runs[close].pos + len;
+      cursor.set(len, ptr + 1);
+      r = close + 1;
+    } else {
+      r++;
+    }
+  }
+  return out + text.slice(from);
+}
+
+// Whether a reply renders visuals for the user: a ```mermaid diagram, an
+// ```html preview block, or an inline image/video/live-page (`![...](...)`)
+// outside fenced and inline code.
+export function replyHasVisuals(reply: string): boolean {
+  if (!reply) return false;
+  let fence: { char: '`' | '~'; len: number } | null = null;
+  const prose: string[] = [];
+  for (const line of reply.split(/\r?\n/)) {
+    const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!fence) {
+      if (m) {
+        const char = m[1][0] as '`' | '~';
+        const info = m[2];
+        // CommonMark: backtick fence info strings cannot contain backticks.
+        if (char === '`' && info.includes('`')) {
+          prose.push(line);
+          continue;
+        }
+        const lang = info.trim().split(/\s+/)[0]?.toLowerCase();
+        if (lang === 'mermaid' || lang === 'html') return true;
+        fence = { char, len: m[1].length };
+        continue;
+      }
+      prose.push(line);
+    } else if (m && m[1][0] === fence.char && m[1].length >= fence.len && m[2].trim() === '') {
+      fence = null;
+    }
+  }
+  return markdownImageSources(stripInlineCode(prose.join('\n'))).length > 0;
+}
+
+const isVisualTool = (e: Extract<PersistedEvent, { type: 'tool.call' }>): boolean =>
+  e.kind === 'image' || /(?:^|[._-])(?:generate_image|generate_video|image_generation)$/i.test(e.name);
+
+// Pins, pending panel requests, generated images/videos or rendered visuals in
+// this turn stay in the inbox by rule: Quiet inbox only sees plain text, so a
+// terse "Done, pinned it" reply shouldn't hide something made for Mike to look at.
+function turnVisualOrPinWhy(runner: Runner, st: ThreadState, seq: number, reply: string): string | undefined {
+  const { rec } = st;
+  if (rec.panelRequest) return 'It asked to open a panel or preview for you.';
+  if (replyHasVisuals(reply)) return 'It showed visuals in its reply.';
+  const log = runner.store.log(rec.id);
+  const done = log.read(seq, seq)[0];
+  if (done?.type !== 'turn.completed') return undefined;
+  let turnStartSeq = 1;
+  const failedTools = new Set<string>();
+  let generatedMedia = false;
+  for (let to = seq - 1; to >= 1; to -= 200) {
+    const page = log.read(Math.max(1, to - 199), to);
+    let stop = false;
+    for (let i = page.length - 1; i >= 0; i--) {
+      const e = page[i];
+      if (e.type === 'turn.completed') {
+        turnStartSeq = e.seq + 1;
+        stop = true;
+        break;
+      }
+      if (e.turnId !== done.turnId) continue;
+      if (e.type === 'tool.result' && !e.ok) failedTools.add(e.itemId);
+      else if (e.type === 'tool.call' && !failedTools.has(e.itemId) && isVisualTool(e)) generatedMedia = true;
+      else if (e.type === 'turn.started') {
+        turnStartSeq = e.seq;
+        stop = true;
+        break;
+      }
+    }
+    if (stop) break;
+  }
+  if (rec.highlights?.items.some((h) => h.how === 'pinned' && h.seq >= turnStartSeq && h.seq <= seq)) {
+    return 'It pinned a preview or link for you.';
+  }
+  if (generatedMedia) return 'It generated visuals for you.';
+  return undefined;
+}
+
 const clip = (text: string, most: number): string => (text.length <= most ? text : `${text.slice(0, Math.floor(most * 0.6))}\n[... ${text.length - most} characters left out ...]\n${text.slice(-Math.floor(most * 0.4))}`);
 
 // What a model is shown: who started the thread, what was last said to
@@ -181,11 +298,14 @@ export const inboxGuessPart = {
       // there's no done card to guess about, so no model is asked.
       if (rt.deleted || this.stopping || this.looseEndsCard(st) !== seq) return;
       let guesses: Guess[];
-      // Anything still open or booked always stays in the inbox by rule.
+      // Anything still open or booked, or a turn that pinned a preview or
+      // showed/generated visuals for Mike, always stays in the inbox by rule.
       // Suggested follow-ups are passed to the model instead (30 Nov 2026:
       // 10 of 10 rule-forced follow-up shows were skips).
+      const visualWhy = turnVisualOrPinWhy(this, st, seq, reply);
       if (ends.length) guesses = [{ by: 'rule', skip: false, why: 'Something is still open or booked.' }];
       else if (helper && !next.length) return;
+      else if (visualWhy) guesses = [{ by: 'rule', skip: false, why: visualWhy }];
       else guesses = await this.askInboxGuess(st, reply, next);
       // A new turn, or him putting it away, while the model thought: skip it.
       if (!guesses.length || rt.deleted || this.looseEndsCard(st) !== seq) return;
@@ -276,8 +396,8 @@ export const inboxGuessPart = {
     const strong = guesses.find((g) => g.strong && decides(g.by));
     if (!strong?.skip || guesses.some((g) => g.by === 'rule')) return;
     if (rec.detached || rec.starredAt || rec.keptOut || rec.reviewOf || rec.coordinatorHelperFor || rec.lastSeenSeq >= seq || isReminder(rec) || this.coordinators?.forThread(rec.id)) return;
-    // A design review waiting on his answer is his to see (Codex's review).
-    if (rec.reviews?.some((r) => r.status === 'pending')) return;
+    // A design review or panel request waiting on his answer is his to see.
+    if (rec.reviews?.some((r) => r.status === 'pending') || rec.panelRequest) return;
     // The models took a moment: anything since decides instead, as in
     // settleQuietly. An edit under way has dropped `finished` and is
     // rewinding to before this card.

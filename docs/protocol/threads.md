@@ -756,7 +756,10 @@ ones (Acting on it, below).
 runner makes a guess for its done card (`seq`, the turn's `needs` event,
 as loose ends use): `skip` (it could have gone straight to Archived) or
 not. A turn with any loose end (uncommitted code, unmerged PRs, a booked
-check-in) is never a skip, by rule, and no model is asked. A helper nobody's
+check-in), or one that pinned a preview, has a pending panel request, generated
+an image/video or showed visuals in its reply (inline images/pages or
+`mermaid`/`html` blocks outside code), is never a skip, by rule, and no model
+is asked. A helper nobody's
 touched that has no follow-ups archives itself (`settleQuietly`) and is not
 guessed, and nor is another lab's review. Otherwise `models.generate` is asked
 (`strong`) Opus (or Codex when the pool's Claude logins are out of room) with

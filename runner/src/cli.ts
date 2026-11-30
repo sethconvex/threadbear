@@ -19,6 +19,8 @@ import { findWorktreePatch, isInside } from './patches.ts';
 import { patchCheckCommand } from './patch-check.ts';
 import { TRUST_ALL } from './patch-trust.ts';
 import { checkoutTop, land, landTargetFromGit, realpath, type LandTarget } from './worktrees.ts';
+import { experimentOn } from './experiments.ts';
+import { findWeaveDriver } from './weave-merge.ts';
 import { landRefusal, pushAfterLanding } from './follow-origin.ts';
 import { gateCacheDir, gh } from './land-gate.ts';
 import { sayRedOnLanding, sendParams, watchRed, type FixThreads } from './red-watch.ts';
@@ -428,6 +430,12 @@ async function landCommand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, 
     console.error(refused);
     return 1;
   }
+  // Optional semantic merge driver during `tb land` (experiment: weaveMerge).
+  const wantWeave = experimentOn(cfg.home, 'weaveMerge');
+  const mergeDriver = wantWeave ? findWeaveDriver({ excludeRoots: [target.path, target.mainCheckout] }) : undefined;
+  if (wantWeave && !mergeDriver) {
+    console.log('weaveMerge is on, but weave-driver was not found; using git merge.');
+  }
   // Each red workflow is said once, though the landing asks twice.
   const saidRed = new Set<string>();
   return land(target, {
@@ -451,6 +459,7 @@ async function landCommand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, 
     // Stopped while it waits, it says it's out of the line, then exits.
     sayWhenStopped: true,
     ...(onLocked ? { onLocked } : {}),
+    ...(mergeDriver ? { mergeDriver } : {}),
   });
 }
 
