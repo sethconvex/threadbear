@@ -240,6 +240,8 @@ export type ThreadActivity =
 // to record().
 export type UsageSink = {
   record(accountId: string, reading: UsageReading): void;
+  // When a live timed block expires, if still active (UsageStore.blockedUntil).
+  blockedUntil?(accountId: string): number | undefined;
   // Fired when what it knows changes enough to tell clients (UsageStore's
   // onChange). The runner then sends accounts.updated through its throttle.
   onChange?(fn: (accountIds: string[]) => void): () => void;
@@ -2811,6 +2813,7 @@ export class Runner {
       this.armRoomTimer();
     }
     delete rec.limitHitTurn;
+    delete rec.limitHitKind;
     // Likewise a wait for the network: a message from Mike goes now, and
     // if the line's still down it fails and the wait starts over. A turn
     // that isn't the runner's carry-on ends that outage's count.
@@ -3695,6 +3698,7 @@ export class Runner {
     // Nor stopped at a limit any more: a move later, or the wait's timer,
     // mustn't carry on a turn this one has moved past (startTurn's same).
     delete rec.limitHitTurn;
+    delete rec.limitHitKind;
     if (rec.waitingForRoom) {
       delete rec.waitingForRoom;
       this.armRoomTimer();
@@ -4355,7 +4359,7 @@ export class Runner {
       return;
     }
     const now = this.clock.now();
-    const next = nextLogin(pool, eligible, rec, now);
+    const next = nextLogin(pool, eligible, rec, now, (id) => this.dryUntil(id));
     if ('waitUntil' in next) {
       if (rec.modelFallback && accounts.some((a) => pool.accountIds.includes(a.id) && !a.signedOut && !a.planEnded)) {
         return this.poolRoomWait(rec, pool, accounts, now);
@@ -4664,7 +4668,7 @@ export class Runner {
       const candidates = modelMembers.length ? modelMembers : accounts;
       let id = pickInPool(activePool, candidates, { provider });
       if (!id && !otherProvider && !modelMembers.length) {
-        const next = nextLogin(activePool, accounts, rec, this.clock.now());
+        const next = nextLogin(activePool, accounts, rec, this.clock.now(), (accId) => this.dryUntil(accId));
         if (!('waitUntil' in next)) id = next.accountId;
       }
       const members = poolAccounts(activePool, candidates);
@@ -4966,6 +4970,7 @@ export class Runner {
     // A wait for room was for the old login: moved anywhere else without
     // carrying on now, it ends, so its timer can't carry on later what an
     // agent's move (or "Carry on by itself: No") said waits for Mike.
+    if (accountChanged && !carriesOn) delete rec.limitHitKind;
     if (accountChanged && !carriesOn && !deferredSchedule && rec.waitingForRoom) {
       delete rec.waitingForRoom;
       this.armRoomTimer();

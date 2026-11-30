@@ -312,6 +312,14 @@ export class UsageStore {
     return this.clock.now();
   }
 
+  // When a live timed block (e.g. a 30-minute fallback when a 5-hour limit
+  // hit without a cached reset) expires, if still active.
+  blockedUntil(accountId: string): number | undefined {
+    const live = this.live.get(accountId);
+    if (!live?.blocked || live.blockedUntil === undefined) return undefined;
+    return live.blockedUntil > this.clock.now() ? live.blockedUntil : undefined;
+  }
+
   usageFor(account: KnownAccount): AccountUsage | undefined {
     this.known.set(account.id, { id: account.id, provider: account.provider, configDir: account.configDir, ...(account.email ? { email: account.email } : {}) });
     const usage = this.compute(account);

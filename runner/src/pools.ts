@@ -243,7 +243,13 @@ export function isBackup(pool: Pool, account: Account): boolean {
   return typeof override === 'boolean' ? override : backupByDefault(account.provider);
 }
 
-export function nextLogin(pool: Pool, accounts: Account[], thread: { accountId: string; provider: Provider }, now: number): NextLogin {
+export function nextLogin(
+  pool: Pool,
+  accounts: Account[],
+  thread: { accountId: string; provider: Provider },
+  now: number,
+  dryUntil?: (id: string) => number | undefined,
+): NextLogin {
   const members = poolAccounts(pool, accounts);
   const same = pickInPool(pool, accounts, { provider: thread.provider, exclude: [thread.accountId], now });
   if (same) return { accountId: same, provider: thread.provider };
@@ -254,7 +260,7 @@ export function nextLogin(pool: Pool, accounts: Account[], thread: { accountId: 
       if (id) return { accountId: id, provider };
     }
   }
-  return roomWait(pool, accounts, now);
+  return roomWait(pool, accounts, now, dryUntil);
 }
 
 // Where a scheduled run pinned to a signed-out or plan-ended Claude login
@@ -280,11 +286,16 @@ export function standInFor(pools: Pool[], accounts: Account[], pinnedId: string,
 // When to look again with nothing in the pool to run on: the earliest time
 // one of its logins that isn't OK is back, plus a minute; 30 minutes from
 // now when none says.
-export function roomWait(pool: Pool, accounts: Account[], now: number): { waitUntil: string; accountId?: string } {
+export function roomWait(
+  pool: Pool,
+  accounts: Account[],
+  now: number,
+  dryUntil?: (id: string) => number | undefined,
+): { waitUntil: string; accountId?: string } {
   let first: { at: number; id: string } | undefined;
   for (const a of poolAccounts(pool, accounts)) {
     if (loginOk(a)) continue;
-    const at = backAt(a, now);
+    const at = backAt(a, now, dryUntil?.(a.id));
     if (at !== undefined && (!first || at < first.at)) first = { at, id: a.id };
   }
   if (!first) return { waitUntil: new Date(now + UNKNOWN_WAIT_MS).toISOString() };
@@ -304,15 +315,21 @@ function limitWindow(a: Account): UsageWindow | undefined {
 }
 
 // When a login that isn't OK has room again: when the windows holding it
-// back have all reset. Blocked with no window at its limit: the tightest
-// window's reset. undefined when no reset time is known.
-export function backAt(a: Account, now: number): number | undefined {
+// back have all reset. Blocked with no window at its limit: the block's own
+// timed expiry (`dryUntil`) when known, else the tightest window's reset.
+// undefined when no reset time is known.
+export function backAt(a: Account, now: number, dryUntil?: number): number | undefined {
   // Only signing in again (or paying again) brings it back, and nothing
   // says when.
   if (a.signedOut || a.planEnded) return undefined;
   const main = mainWindows(a);
-  let holding = main.filter((w) => w.remainingPercent < MIN_ROOM_PERCENT);
-  if (!holding.length && a.usage?.blocked) holding = [limitWindow(a)].filter((w): w is UsageWindow => !!w);
+  const holding = main.filter((w) => w.remainingPercent < MIN_ROOM_PERCENT);
+  if (!holding.length && a.usage?.blocked) {
+    if (dryUntil !== undefined && dryUntil > now) return dryUntil;
+    const w = limitWindow(a);
+    const t = w ? Date.parse(w.resetsAt ?? '') : NaN;
+    return Number.isFinite(t) && t > now ? t : undefined;
+  }
   const times = holding.map((w) => Date.parse(w.resetsAt ?? '')).filter((t) => Number.isFinite(t) && t > now);
   return times.length && times.length === holding.length ? Math.max(...times) : undefined;
 }

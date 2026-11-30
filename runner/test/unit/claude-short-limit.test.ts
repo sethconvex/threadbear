@@ -195,6 +195,66 @@ test('a pinned Claude thread hitting the 5-hour limit waits for the 5-hour reset
 
     assert.equal(h.runner.ranDry.get('claude-main'), undefined, 'pinned thread does not mark ranDry');
     assert.equal(h.runner.get(thread.id).waitingForRoom?.until, new Date(Date.parse(shortReset) + WAIT_SLACK_MS).toISOString());
+
+    // Toggling carryOnAtReset off and back on must preserve the 5-hour wait
+    // instead of reverting to the tighter weekly reset.
+    h.runner.update({ threadId: thread.id, carryOnAtReset: false });
+    assert.equal(h.runner.get(thread.id).waitingForRoom, undefined);
+    h.runner.update({ threadId: thread.id, carryOnAtReset: true });
+    assert.equal(h.runner.get(thread.id).waitingForRoom?.until, new Date(Date.parse(shortReset) + WAIT_SLACK_MS).toISOString());
+  } finally {
+    await h.runner.shutdown();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a pooled Claude turn hitting the 5-hour limit without a cached 5-hour reset waits for the 30-minute fallback and carries on when it expires', async () => {
+  const home = tmpDir();
+  const now = Date.parse('2026-11-30T02:00:00.000Z');
+  const weeklyReset = '2026-12-04T03:00:00.000Z';
+  const clock = new FakeClock(now);
+  const store = new UsageStore({ limitsFile: path.join(home, 'limits.json'), dataDir: home, clock, log: nullLogger });
+  const base: Account = { id: 'claude-main', provider: 'claude', title: 'main@example.com', configDir: path.join(home, 'claude-main') };
+  store.record('claude-main', {
+    windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 57, resetsAt: weeklyReset }],
+    blocked: false,
+  });
+  const fake = new FakeAccounts([base]);
+  const liveAccounts = {
+    list: () => fake.list().map((a) => ({ ...a, usage: store.usageFor(a) })),
+    get: (id: string) => {
+      const a = fake.get(id);
+      return a ? { ...a, usage: store.usageFor(a) } : undefined;
+    },
+    learn: () => false,
+    onChange: () => () => {},
+  };
+  const pool: Pool = { id: 'claude', title: 'Main', accountIds: ['claude-main'] };
+  const h = makeHarness(home, { pools: [pool] }, { accounts: liveAccounts, usage: store, clock });
+  try {
+    const { thread } = h.runner.create({ text: 'Check this', poolId: 'claude' });
+    const s = h.adapter.last;
+    s.init();
+    s.result('failed', undefined, "You've hit your 5-hour limit", { errorKind: 'usageLimit' });
+    await tick();
+
+    const expectedUntil = new Date(now + UNKNOWN_WAIT_MS + WAIT_SLACK_MS).toISOString();
+    assert.equal(h.runner.ranDry.get('claude-main'), now + UNKNOWN_WAIT_MS);
+    assert.equal(h.runner.get(thread.id).waitingForRoom?.until, expectedUntil);
+
+    // Rebuilding the pool wait (even after clearing in-memory ranDry to mimic
+    // a restart) still uses UsageStore's persisted 30-minute blockedUntil.
+    h.runner.ranDry.clear();
+    h.runner.update({ threadId: thread.id, carryOnAtReset: false });
+    h.runner.update({ threadId: thread.id, carryOnAtReset: true });
+    assert.equal(h.runner.get(thread.id).waitingForRoom?.until, expectedUntil);
+
+    // Once the fallback block + slack elapse, the wait clears and carries on.
+    clock.advance(UNKNOWN_WAIT_MS + WAIT_SLACK_MS + 1_000);
+    await tick();
+    assert.equal(h.runner.get(thread.id).waitingForRoom, undefined);
+    const sent = h.adapter.sessions.flatMap((sess) => sess.sent);
+    assert.equal(sent.length, 2, 'the thread carried on after the fallback expired');
   } finally {
     await h.runner.shutdown();
     fs.rmSync(home, { recursive: true, force: true });

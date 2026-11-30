@@ -175,6 +175,10 @@ export type ThreadRecord = {
   // The turn that stopped at its login's limit, until the next turn
   // starts, so turning carryOnAtReset back on knows it's still stuck there.
   limitHitTurn?: string;
+  // When that limit explicitly named Claude's 5-hour window, kept alongside
+  // limitHitTurn so rebuilding a pinned thread's wait (setCarryOnAtReset,
+  // endWait) still waits on the 5-hour reset rather than a tighter weekly one.
+  limitHitKind?: 'five_hour';
   // A turn failed because the API couldn't be reached (errorKind network):
   // the thread carries on by itself once a probe reaches it again
   // (Runner.onNetworkLost). `since` is when the line first went, `tries`
