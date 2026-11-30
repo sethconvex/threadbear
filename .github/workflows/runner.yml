@@ -141,12 +141,15 @@ jobs:
       - name: Website tests
         run: npm run web:test
 
-      - name: Secure local PATH directories (Linux)
+      - name: Secure local PATH tools (Linux)
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
-        # The hosted image puts writable directories on PATH. Fix their
-        # permissions here so trust tests can use the normal safety checks.
+        # The hosted image makes both /usr/local/bin and the global npm tree
+        # world-writable. Tools such as Yarn link from the former into the latter.
         run: |
           sudo chmod go-w /usr/local/bin
+          if [ -d /usr/local/lib/node_modules ]; then
+            sudo chmod -R go-w /usr/local/lib/node_modules
+          fi
           if [ -d /usr/local/.ghcup/bin ]; then
             sudo chmod go-w /usr/local/.ghcup/bin
           fi

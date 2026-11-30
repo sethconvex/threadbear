@@ -6,6 +6,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonPrimitive
 
 class SettingsTest {
     private fun runner(id: String, secondsAgo: Long = 10, placed: Boolean? = null) =
@@ -141,7 +142,15 @@ class SettingsTest {
         val saved = b.setUserPrefs(UserPrefsPatch(accent = "honey"), onlyIfUnset = true)
         assertEquals("honey", saved.accent)
         assertEquals(2, saved.rev("accent"))
-        assertEquals("phone:setUserPrefs", t.calls.last().first)
-        assertEquals("true", t.calls.last().second["onlyIfUnset"].toString())
+        assertEquals(listOf("phone:userPrefs", "phone:setUserPrefs"), t.calls.map { it.first })
+        assertEquals(mapOf("token" to JsonPrimitive("x")), t.calls[0].second)
+        assertEquals(
+            mapOf(
+                "token" to JsonPrimitive("x"),
+                "patch" to parseJson("""{"accent":"honey"}"""),
+                "onlyIfUnset" to JsonPrimitive(true),
+            ),
+            t.calls[1].second,
+        )
     }
 }

@@ -325,8 +325,7 @@ test("F17: what an .npmrc or .yarnrc sets is still found a line at a time: npm's
   for (const yarnrc of ['yarnPath: .yarn/releases/y.cjs\n', 'yarnPath: ".yarn/releases/y.cjs"\n', 'yarnPath:\n  .yarn/releases/y.cjs\n']) {
     const folder = realTmp();
     write(folder, { 'package.json': '{}', '.yarnrc.yml': yarnrc, '.yarn/releases/y.cjs': 'module.exports = 1;\n', 'run.sh': 'yarn install\n' });
-    // Exercise the Yarn config parser independently of the host's Yarn installation.
-    const reach = reachOf(path.join(folder, 'run.sh'), { ...follow(folder), searchPath: '' });
+    const reach = reachOf(path.join(folder, 'run.sh'), follow(folder));
     assert.ok(reach.files.some((f) => f.endsWith('y.cjs')), JSON.stringify(yarnrc));
   }
   // A workspace listed in pnpm-workspace.yaml is followed (a comment after it too).
