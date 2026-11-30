@@ -167,6 +167,15 @@ data class InboxSections(
             t.waitState?.let { it == WaitState.CARD } ?: (t.pendingApproval != null || t.status == ThreadStatus.WAITING)
 
         /**
+         * Whether opening or viewing this thread has unread or attention state
+         * that `markSeen` can clear. Approvals (`needsAnswer`) wait on an answer,
+         * and already-read design reviews (`reviewWaiting`) keep `needsYou` true
+         * until answered so they must not trigger `markSeen` again once read.
+         */
+        fun shouldMarkSeen(t: PhoneThread): Boolean =
+            !needsAnswer(t) && (t.unread || (t.needsYou && !t.reviewWaiting))
+
+        /**
          * Under Starred with a moon: put away by a snooze. With a wait state,
          * only when it's hibernating, not one waiting on its own work.
          */
@@ -187,6 +196,45 @@ data class InboxSections(
 
         val NEWEST_FIRST: Comparator<PhoneThread> =
             compareByDescending<PhoneThread> { it.lastActivityAt }.thenBy { it.threadId }
+    }
+}
+
+/**
+ * Decides whether the next live thread snapshot should send `markSeen`: once
+ * per unread/attention episode, never looping when `needsYou` stays true after
+ * `markSeen` (for example a pending design review or a coordinator's prior
+ * review), while still marking new unread replies on sticky-`needsYou` threads.
+ */
+class MarkSeenGate {
+    private var sentUnread = false
+    private var sentNeedsYou = false
+
+    fun shouldSend(t: PhoneThread?): Boolean {
+        if (t == null || InboxSections.needsAnswer(t)) {
+            sentUnread = false
+            sentNeedsYou = false
+            return false
+        }
+        val wantsUnread = t.unread
+        val wantsNeedsYou = t.needsYou && !t.reviewWaiting
+        var send = false
+        if (wantsUnread) {
+            if (!sentUnread) {
+                send = true
+                sentUnread = true
+            }
+        } else {
+            sentUnread = false
+        }
+        if (wantsNeedsYou) {
+            if (!sentNeedsYou) {
+                send = true
+                sentNeedsYou = true
+            }
+        } else {
+            sentNeedsYou = false
+        }
+        return send
     }
 }
 

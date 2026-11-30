@@ -120,6 +120,8 @@ export function finishedArgs(args: Record<string, unknown> | undefined): Record<
   const out: Record<string, unknown> = {};
   if (Array.isArray(args?.images)) out.images = args.images;
   if (Array.isArray(args?.videos)) out.videos = args.videos;
+  // Kept so phone:update can recognize a markSeen that already finished for an unchanged row.
+  if (args?.markSeen === true) out.markSeen = true;
   return out;
 }
 

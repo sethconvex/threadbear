@@ -29,7 +29,7 @@ struct ThreadView: View {
     @State private var shareShown = false
     /// The model picker sheet (pool, provider, model, effort, login) is open.
     @State private var modelPickerShown = false
-    @State private var markedSeen = false
+    @State private var markSeenGate = MarkSeenGate()
     /// The oldest seq when "Load earlier" was tapped, until older messages
     /// arrive (the oldest seq changes) or the runner says it couldn't.
     /// (A backend before API 2.)
@@ -606,13 +606,10 @@ struct ThreadView: View {
                     if value == nil, detail == nil, waited < 15 { continue }
                     detail = value
                     loaded = true
-                    if let thread = value?.thread, thread.unread || thread.needsYou, !InboxSections.needsAnswer(thread), !markedSeen {
+                    if markSeenGate.shouldSend(for: value?.thread) {
                         // Opening it reads it, as on the Mac. Once per visit, so a
                         // reply arriving while it's open is read too but not spammed.
-                        markedSeen = true
                         _ = try? await backend.update(threadId: threadId, change: .markSeen)
-                    } else if value?.thread.unread == false {
-                        markedSeen = false
                     }
                 }
                 guard !loaded else { return }

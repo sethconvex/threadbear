@@ -15,7 +15,7 @@ import com.mikerosoft.threadbear.kit.SecretAnswer
 import com.mikerosoft.threadbear.kit.SecretSeal
 import com.mikerosoft.threadbear.kit.CommandKey
 import com.mikerosoft.threadbear.kit.CommandState
-import com.mikerosoft.threadbear.kit.InboxSections
+import com.mikerosoft.threadbear.kit.MarkSeenGate
 import com.mikerosoft.threadbear.kit.MessageHistory
 import com.mikerosoft.threadbear.kit.MessageImage
 import com.mikerosoft.threadbear.kit.MessagePage
@@ -60,7 +60,7 @@ data class LocalSend(val key: Long, val text: String, val commandId: String? = n
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ThreadViewModel(private val model: AppModel, val threadId: String) : ViewModel() {
-    private var markedSeen = false
+    private val markSeenGate = MarkSeenGate()
 
     val loaded: StateFlow<Loaded> = model.backend.flatMapLatest { b ->
         if (b == null) flowOf(Loaded.Gone) else flow {
@@ -204,13 +204,9 @@ class ThreadViewModel(private val model: AppModel, val threadId: String) : ViewM
     private var nextKey = 0L
 
     private fun markSeen(d: ThreadDetail) {
-        val t = d.thread
-        if ((t.unread || t.needsYou) && !InboxSections.needsAnswer(t) && !markedSeen) {
+        if (markSeenGate.shouldSend(d.thread)) {
             // Opening it reads it, as on the Mac. Once per visit.
-            markedSeen = true
             viewModelScope.launch { runCatching { model.backend.value?.update(threadId, ThreadChange.MarkSeen) } }
-        } else if (!t.unread) {
-            markedSeen = false
         }
     }
 

@@ -1073,9 +1073,43 @@ export const update = mutation({
       throw new ConvexError({ kind: 'badArgs', message: 'nothing to change' });
     }
     const t = await findThread(ctx, threadId);
+    if ('markSeen' in change) {
+      const existing = await existingMarkSeen(ctx, t);
+      if (existing) return existing;
+    }
     return queue(ctx, t.runnerId, 'update', threadId, change);
   },
 });
+
+// A pending, in-flight or already-done markSeen that still covers this thread:
+// stops a phone re-sending markSeen (for example an older client on a thread
+// whose needsYou stays true for a pending review) from flooding the runner's
+// per-thread command queue and stalling later commands behind it.
+async function existingMarkSeen(ctx: QueryCtx, t: Doc<'threads'>) {
+  const isMarkSeen = (c: Doc<'commands'>) =>
+    c.runnerId === t.runnerId && c.kind === 'update' && (c.args as { markSeen?: unknown } | undefined)?.markSeen === true;
+  for await (const c of ctx.db.query('commands').withIndex('by_thread_state', (q) => q.eq('threadId', t.threadId).eq('state', 'pending'))) {
+    if (isMarkSeen(c)) return c._id;
+  }
+  const updatedMs = t.updatedMs;
+  if (typeof updatedMs !== 'number') return undefined;
+  for await (const c of ctx.db.query('commands').withIndex('by_thread_state', (q) => q.eq('threadId', t.threadId).eq('state', 'taken'))) {
+    if (isMarkSeen(c) && (c.takenAt ?? c.createdAt) >= updatedMs) return c._id;
+  }
+  if (!t.unread && !t.woke) {
+    const recent = await ctx.db
+      .query('commands')
+      .withIndex('by_thread_state', (q) => q.eq('threadId', t.threadId).eq('state', 'done'))
+      .order('desc')
+      .take(10);
+    for (const c of recent) {
+      // Compare takenAt (recorded before the runner ran markSeen), never doneAt:
+      // a late finish after forceUnread bumped updatedMs must not hide the new unread state.
+      if (isMarkSeen(c) && (c.takenAt ?? c.createdAt) >= updatedMs) return c._id;
+    }
+  }
+  return undefined;
+}
 
 // Shares the thread by link, stops sharing it, or gives it a new link
 // (API 8; docs/website.md, "Sharing"), from the website. The runner

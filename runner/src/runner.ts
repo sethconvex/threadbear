@@ -5122,11 +5122,13 @@ export class Runner {
     const st = this.mustGet(threadId);
     const { rec } = st;
     const last = Math.max(rec.lastSeq, this.store.log(threadId).lastSeq);
-    rec.lastSeenSeq = Math.max(rec.lastSeenSeq, Math.min(Math.floor(seq), last));
+    const nextSeen = Math.max(rec.lastSeenSeq, Math.min(Math.floor(seq), last));
+    const changed = nextSeen !== rec.lastSeenSeq || Boolean(rec.forceUnread) || Boolean(rec.quietWake) || Boolean(rec.woke);
+    rec.lastSeenSeq = nextSeen;
     rec.forceUnread = false;
     delete rec.quietWake;
     this.park(st, { kind: 'seen' });
-    this.markDirty(st);
+    if (changed) this.markDirty(st);
     return { thread: this.summary(st) };
   }
 

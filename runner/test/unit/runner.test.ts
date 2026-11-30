@@ -2774,3 +2774,22 @@ test('quiet archived threads defer opening event logs until opened while threadI
   assert.ok(opened.panels?.some((p) => p.id === 'convex.dashboard'), 'get() loads panels for archived threads');
 });
 
+test('markSeen on an already-seen thread is a no-op and does not emit thread.updated', () => {
+  const h = makeHarness();
+  const { thread } = create(h);
+  h.adapter.last.init();
+  h.adapter.last.result();
+  h.runner.markSeen(thread.id, h.runner.get(thread.id).lastSeq);
+  h.runner.flush();
+
+  const updates: string[] = [];
+  const off = h.runner.onNotification((n) => {
+    if (n.method === 'thread.updated' && n.params.thread.id === thread.id) updates.push(thread.id);
+  });
+  h.runner.markSeen(thread.id, h.runner.get(thread.id).lastSeq);
+  h.runner.flush();
+  off();
+  assert.deepEqual(updates, []);
+});
+
+

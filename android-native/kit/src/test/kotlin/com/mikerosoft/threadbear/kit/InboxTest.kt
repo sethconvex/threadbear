@@ -259,4 +259,36 @@ class InboxTest {
         assertEquals(listOf("hour", "evening", "tomorrow", "monday"), p.map { it.id })
         assertEquals(java.time.Instant.parse("2026-11-09T09:00:00Z"), p.last().date)
     }
+
+    @Test fun markSeenGateDoesNotLoopOnPendingReviewsOrStickyNeedsYou() {
+        val gate = MarkSeenGate()
+        // Already-read thread with a pending design review: needsYou stays true until answered.
+        val readReview = thread("r", 1, needsYou = true).copy(unread = false, pendingReviews = 1.0, waitState = WaitState.REVIEW)
+        assertFalse(InboxSections.shouldMarkSeen(readReview))
+        assertFalse(gate.shouldSend(readReview))
+        assertFalse(gate.shouldSend(readReview))
+
+        // Unread thread with a pending review sends markSeen once, then stops once unread clears.
+        val unreadReview = readReview.copy(unread = true)
+        assertTrue(InboxSections.shouldMarkSeen(unreadReview))
+        assertTrue(gate.shouldSend(unreadReview))
+        assertFalse(gate.shouldSend(unreadReview))
+        assertFalse(gate.shouldSend(readReview))
+
+        // Even if needsYou stays true on an already-read thread without reviewWaiting, the gate fires once and never flip-flops.
+        val sticky = thread("s", 1, needsYou = true).copy(unread = false)
+        assertTrue(gate.shouldSend(sticky))
+        assertFalse(gate.shouldSend(sticky))
+        assertFalse(gate.shouldSend(sticky))
+
+        // A new unread reply arriving while needsYou stayed true still sends markSeen once, then stops when unread clears.
+        val stickyReply = sticky.copy(unread = true)
+        assertTrue(gate.shouldSend(stickyReply))
+        assertFalse(gate.shouldSend(stickyReply))
+        assertFalse(gate.shouldSend(sticky))
+
+        // Once cleared, a new unread reply triggers markSeen again.
+        assertFalse(gate.shouldSend(sticky.copy(needsYou = false)))
+        assertTrue(gate.shouldSend(sticky.copy(unread = true)))
+    }
 }
