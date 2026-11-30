@@ -74,27 +74,82 @@ test('findWeaveDriver checks absolute PATH dirs and user bin dirs, ignoring rela
   });
   assert.equal(repoSymlinkOut, '/opt/good/weave-driver');
 
+  // Directories inside an excluded root whose names start with `..` (e.g. `..tools`)
+  // must NOT bypass excludeRoots, while sibling dirs (e.g. `/work/repo2`) remain allowed.
+  const dotdotRepo = findWeaveDriver({
+    platform: 'darwin',
+    home: '/Users/none',
+    env: { PATH: '/work/repo/..tools:/work/repo2/bin' },
+    excludeRoots: ['/work/repo'],
+    executable: (f) => f === '/work/repo/..tools/weave-driver' || f === '/work/repo2/bin/weave-driver',
+  });
+  assert.equal(dotdotRepo, '/work/repo2/bin/weave-driver');
+
+  // Case-insensitive repo root matching on macOS (APFS) rejects capitalized PATH spelling.
+  const macCase = findWeaveDriver({
+    platform: 'darwin',
+    home: '/Users/none',
+    env: { PATH: '/Users/test/REPO/bin:/opt/good' },
+    excludeRoots: ['/Users/test/repo'],
+    executable: (f) => f === '/Users/test/REPO/bin/weave-driver' || f === '/opt/good/weave-driver',
+  });
+  assert.equal(macCase, '/opt/good/weave-driver');
+
+  // Real filesystem check on macOS: capitalized repo spelling on PATH resolves to the same repo and is rejected.
+  if (process.platform === 'darwin') {
+    const caseRoot = tmpDir();
+    const repoDir = path.join(caseRoot, 'myrepo');
+    const repoBin = path.join(repoDir, 'bin');
+    const goodBin = path.join(caseRoot, 'goodbin');
+    fs.mkdirSync(repoBin, { recursive: true });
+    fs.mkdirSync(goodBin, { recursive: true });
+    fs.writeFileSync(path.join(repoBin, 'weave-driver'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(goodBin, 'weave-driver'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const upperRepoBin = path.join(caseRoot, 'MYREPO', 'bin');
+    const foundMacFs = findWeaveDriver({
+      home: path.join(caseRoot, 'nohome'),
+      env: { PATH: `${upperRepoBin}:${goodBin}` },
+      excludeRoots: [repoDir],
+    });
+    assert.equal(foundMacFs, fs.realpathSync.native(path.join(goodBin, 'weave-driver')));
+  }
+
   const onWin = findWeaveDriver({
     platform: 'win32',
     home: 'C:\\Users\\test',
-    env: { PATH: '.;C:\\repo\\node_modules\\.bin;C:\\tools' },
-    executable: (f) => f === 'C:\\repo\\node_modules\\.bin\\weave-driver.exe' || f === 'C:\\tools\\weave-driver.exe',
+    env: { PATH: '.;C:\\repo\\node_modules\\.bin;C:\\repo\\..tools;C:\\tools' },
+    excludeRoots: ['C:\\repo'],
+    executable: (f) =>
+      f === 'C:\\repo\\node_modules\\.bin\\weave-driver.exe' ||
+      f === 'C:\\repo\\..tools\\weave-driver.exe' ||
+      f === 'C:\\tools\\weave-driver.exe',
   });
   assert.equal(onWin, 'C:\\tools\\weave-driver.exe');
 
   assert.equal(findWeaveDriver({ platform: 'linux', home: '/home/test', env: { PATH: '' }, executable: () => false }), undefined);
 });
 
-test('weaveMergeArgs quotes special characters, prefixes %P with ./, falls back to git merge-file, and rejects invalid paths', () => {
+test('weaveMergeArgs quotes special characters, preserves POSIX backslashes, disables stats by default, and rejects invalid paths', () => {
   const w = weaveMergeArgs("/Users/o'neil/my tools/weave-driver", { platform: 'darwin' });
   assert.equal(w.args[0], '-c');
   assert.equal(w.args[1], 'merge.default=weave');
   assert.equal(w.args[2], '-c');
   assert.equal(w.args[3], 'merge.weave.name=Weave');
   assert.equal(w.args[4], '-c');
-  assert.match(w.args[5]!, /^merge\.weave\.driver=set -- %O %A %B %L %P; '\/Users\/o'\\''neil\/my tools\/weave-driver' "\$1" "\$2" "\$3" "\$4" "\.\/\$5";/);
-  assert.match(w.args[5]!, /exec git merge-file --marker-size="\$4" -- "\$2" "\$1" "\$3"$/);
-  assert.deepEqual(w.env, { WEAVE_STATS: '1' });
+  assert.match(w.args[5]!, /^merge\.weave\.driver=set -- %O %A %B %L %P;/);
+  assert.match(w.args[5]!, /'\/Users\/o'\\''neil\/my tools\/weave-driver' "\$1" "\$2" "\$3" "\$4" "\.\/\$5";/);
+  assert.match(w.args[5]!, /Cannot merge binary files/);
+  assert.deepEqual(w.env, { WEAVE_STATS: '0' });
+
+  const withStats = weaveMergeArgs('/usr/local/bin/weave-driver', { platform: 'darwin', stats: true });
+  assert.deepEqual(withStats.env, { WEAVE_STATS: '1' });
+
+  // POSIX paths preserve literal backslashes; Windows paths convert separators for Git Bash.
+  const posixBs = weaveMergeArgs('/opt/weave\\tools/weave-driver', { platform: 'darwin' });
+  assert.ok(posixBs.args[5]!.includes("'/opt/weave\\tools/weave-driver'"), posixBs.args[5]);
+  const winBs = weaveMergeArgs('C:\\tools\\weave-driver.exe', { platform: 'win32' });
+  assert.ok(winBs.args[5]!.includes("'C:/tools/weave-driver.exe'"), winBs.args[5]);
+
   assert.throws(() => weaveMergeArgs('weave-driver', { platform: 'darwin' }));
   assert.throws(() => weaveMergeArgs('/usr/local/bin/weave-driver\n-c', { platform: 'darwin' }));
   assert.throws(() => weaveMergeArgs('/opt/%P/weave-driver', { platform: 'darwin' }));
@@ -208,7 +263,7 @@ process.exit(1);
   assert.equal(fs.existsSync(evilMarker), false, 'repo merge.evil.driver must stay neutralized');
   assert.equal(fs.existsSync(path.join(repo, pwnName)), false, 'shell metacharacters in %P must not execute');
 
-  // Now merge only latin.dat (no note.txt conflict): driver exits 2 -> git merge-file resolves disjoint Latin-1 edits cleanly.
+  // Now merge only latin.dat (no note.txt conflict): disjoint Latin-1 edits resolve cleanly.
   git(repo, 'checkout', '-q', 'topic');
   git(repo, 'checkout', 'main', '--', 'note.txt');
   git(repo, 'commit', '--amend', '--no-edit', '-q');
@@ -217,55 +272,169 @@ process.exit(1);
   const tree = clean.stdout.split('\n')[0]!.trim();
   const latinMerged = execFileSync('git', ['-C', repo, 'cat-file', 'blob', `${tree}:latin.dat`]);
   assert.equal(latinMerged.toString('latin1'), 'line1 caf\xe9 topic\nline2\nline3 main\n');
+
+  // Conflicting Latin-1 edits where driver exits 2 fall back to standard git conflict (exit 1, not crash).
+  fs.writeFileSync(path.join(repo, 'latin.dat'), Buffer.from('line1 caf\xe9\nline2\nline3 topic-conflict\n', 'latin1'));
+  git(repo, 'add', 'latin.dat');
+  git(repo, 'commit', '--amend', '--no-edit', '-q');
+  const latinConflict = await worktreeGit(repo, [...w.args, 'merge-tree', '--write-tree', '--merge-base=main~1', 'main', 'topic'], w.env);
+  assert.equal(latinConflict.code, 1, latinConflict.stderr);
+  assert.match(latinConflict.stdout, /latin\.dat/);
+
+  // Driver path with a literal backslash on POSIX executes properly (does not turn \ into /).
+  const bsDir = path.join(root, 'weave\\tools');
+  fs.mkdirSync(bsDir);
+  const bsMarker = path.join(root, 'bs-driver-ran');
+  const bsDriver = path.join(bsDir, 'fake-weave');
+  fs.writeFileSync(bsDriver, `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(bsMarker)}, 'ok');
+const [base, ours, theirs] = process.argv.slice(2);
+const b = fs.readFileSync(base, 'utf8');
+const o = fs.readFileSync(ours, 'utf8');
+const t = fs.readFileSync(theirs, 'utf8');
+if (o.startsWith(b) && t.startsWith(b)) {
+  fs.writeFileSync(ours, b + o.slice(b.length) + t.slice(b.length));
+  process.exit(0);
+}
+process.exit(1);
+`, { mode: 0o755 });
+  const wBs = weaveMergeArgs(bsDriver);
+  git(repo, 'checkout', '-q', 'topic');
+  git(repo, 'checkout', 'main', '--', 'latin.dat');
+  git(repo, 'commit', '--amend', '--no-edit', '-q');
+  const bsMerged = await worktreeGit(repo, [...wBs.args, 'merge-tree', '--write-tree', '--merge-base=main~1', 'main', 'topic'], wBs.env);
+  assert.equal(bsMerged.ok, true, bsMerged.stderr);
+  assert.equal(fs.existsSync(bsMarker), true, 'backslash driver path on POSIX must actually run');
 });
 
-test('real weave-driver (when installed) merges TS functions, preserves non-UTF-8 disjoint merges, and never drops --help conflicts', { skip: IS_WINDOWS || !findWeaveDriver() }, async () => {
-  const driver = findWeaveDriver()!;
-  const { main, wt } = repoWithTwoFunctions();
+test('mergeDriver reports binary conflicts normally across land, merge, and merge-tree (never fatal exit 128/255)', { skip: IS_WINDOWS }, async () => {
+  const root = tmpDir();
+  const main = path.join(root, 'repo');
+  const wt = path.join(root, 'wt');
+  fs.mkdirSync(main);
+  git(main, 'init', '-q', '-b', 'main');
+  git(main, 'config', 'user.name', 'Test');
+  git(main, 'config', 'user.email', 'test@example.invalid');
 
-  // Also add disjoint Latin-1 edits on both branches.
-  fs.writeFileSync(path.join(main, 'latin.txt'), Buffer.from('a caf\xe9\nb\nc\n', 'latin1'));
-  git(main, 'add', 'latin.txt');
-  git(main, 'commit', '-qm', 'add latin');
-  const baseWithLatin = git(main, 'rev-parse', 'HEAD');
-  git(main, 'checkout', '-qb', 'thread/latin', baseWithLatin);
-  fs.writeFileSync(path.join(main, 'latin.txt'), Buffer.from('a caf\xe9 one\nb\nc\n', 'latin1'));
-  git(main, 'commit', '-qam', 'latin one');
-  git(main, 'checkout', '-q', 'main');
-  fs.writeFileSync(path.join(main, 'latin.txt'), Buffer.from('a caf\xe9\nb\nc two\n', 'latin1'));
-  git(main, 'commit', '-qam', 'latin two');
+  // PNG bytes (non-UTF-8 + NUL) and valid UTF-8 with NUL bytes, with NO .gitattributes binary rule.
+  const pngBase = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x01]);
+  const pngMain = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x02]);
+  const pngBranch = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x03]);
+  fs.writeFileSync(path.join(main, 'icon.png'), pngBase);
+  fs.writeFileSync(path.join(main, 'nul.bin'), Buffer.from('hello\0base\n'));
+  git(main, 'add', '.');
+  git(main, 'commit', '-qm', 'base');
 
-  // 1. Disjoint Latin-1 edits merge cleanly through fallback.
-  const w = weaveMergeArgs(driver, { stats: false });
-  const latinRes = await worktreeGit(main, [...w.args, 'merge-tree', '--write-tree', `--merge-base=${baseWithLatin}`, 'main', 'thread/latin'], w.env);
-  assert.equal(latinRes.ok, true, latinRes.stderr);
-  const latinTree = latinRes.stdout.split('\n')[0]!.trim();
-  assert.equal(execFileSync('git', ['-C', main, 'cat-file', 'blob', `${latinTree}:latin.txt`]).toString('latin1'), 'a caf\xe9 one\nb\nc two\n');
+  git(main, 'worktree', 'add', '-q', '-b', 'thread/bin', wt, 'main');
+  fs.writeFileSync(path.join(wt, 'icon.png'), pngBranch);
+  fs.writeFileSync(path.join(wt, 'nul.bin'), Buffer.from('hello\0branch\n'));
+  git(wt, 'commit', '-qam', 'branch bin');
 
-  // 2. Root-level file named `--help` edited incompatibly on both branches must conflict, never silently exit 0.
-  fs.writeFileSync(path.join(main, '--help'), 'base\n');
-  git(main, 'add', '--', '--help');
-  git(main, 'commit', '-qm', 'add --help');
-  const baseHelp = git(main, 'rev-parse', 'HEAD');
-  git(main, 'checkout', '-qb', 'thread/help', baseHelp);
-  fs.writeFileSync(path.join(main, '--help'), 'branch\n');
-  git(main, 'commit', '-qam', 'help branch');
-  git(main, 'checkout', '-q', 'main');
-  fs.writeFileSync(path.join(main, '--help'), 'main\n');
-  git(main, 'commit', '-qam', 'help main');
-  const helpRes = await worktreeGit(main, [...w.args, 'merge-tree', '--write-tree', `--merge-base=${baseHelp}`, 'main', 'thread/help'], w.env);
-  assert.equal(helpRes.ok, false, '--help conflict must not silently pass via weave-driver --help flag');
+  fs.writeFileSync(path.join(main, 'icon.png'), pngMain);
+  fs.writeFileSync(path.join(main, 'nul.bin'), Buffer.from('hello\0main\n'));
+  git(main, 'commit', '-qam', 'main bin');
 
-  // 3. Real TypeScript function additions land cleanly via tb land.
-  const out: string[] = [];
-  const err: string[] = [];
+  const driver = path.join(root, 'fake-weave');
+  fs.writeFileSync(driver, '#!/bin/sh\nexit 2\n', { mode: 0o755 });
+  const w = weaveMergeArgs(driver);
+
+  // 1. git merge-tree --write-tree must exit 1 (normal conflict), NOT 128 (fatal driver crash).
+  const mt = await worktreeGit(main, [...w.args, 'merge-tree', '--write-tree', '--name-only', 'main', 'thread/bin'], w.env);
+  assert.equal(mt.code, 1, mt.stderr);
+  assert.match(mt.stdout, /icon\.png/);
+  assert.match(mt.stdout, /nul\.bin/);
+
+  // 2. land() (git rebase) must list the conflicted binary files cleanly instead of aborting with a driver error.
+  const landOut: string[] = [];
+  const landErr: string[] = [];
   const code = await land(
-    { path: wt, branch: 'thread/one', mainCheckout: main },
-    { out: (l) => out.push(l), err: (l) => err.push(l), mergeDriver: driver },
+    { path: wt, branch: 'thread/bin', mainCheckout: main },
+    { out: (l) => landOut.push(l), err: (l) => landErr.push(l), mergeDriver: driver },
   );
-  assert.equal(code, 0, err.join('\n'));
-  const merged = fs.readFileSync(path.join(main, 'app.ts'), 'utf8');
-  assert.match(merged, /function alpha/);
-  assert.match(merged, /function beta/);
-  assert.match(merged, /function gamma/);
+  assert.equal(code, 1);
+  assert.match(landErr.join('\n'), /conflicts in:[\s\S]*icon\.png/);
+  assert.match(landErr.join('\n'), /nul\.bin/);
+
+  // 3. git merge must exit 1 with MERGE_HEAD and unmerged binary entries (not exit 2 crash).
+  const mergeRes = await worktreeGit(wt, [...w.args, 'merge', '--no-edit', 'main'], w.env);
+  assert.equal(mergeRes.code, 1, mergeRes.stderr);
+  const unmerged = git(wt, 'diff', '--name-only', '--diff-filter=U');
+  assert.match(unmerged, /icon\.png/);
+  assert.match(unmerged, /nul\.bin/);
+  git(wt, 'merge', '--abort');
+});
+
+test('real weave-driver (when installed) merges TS functions, preserves conflict-marker docs & non-UTF-8 merges, handles --help, and leaves HOME stats untouched', { skip: IS_WINDOWS || !findWeaveDriver() }, async () => {
+  const driver = findWeaveDriver()!;
+  const fakeHome = tmpDir();
+  const prevHome = process.env.HOME;
+  const prevWeaveStats = process.env.WEAVE_STATS;
+  process.env.HOME = fakeHome;
+  process.env.WEAVE_STATS = '1';
+  try {
+    const { main, wt } = repoWithTwoFunctions();
+
+    // Also add disjoint Latin-1 edits and a Markdown doc quoting literal conflict markers.
+    const docBase = '# Intro\n\nSome text.\n\n```\n<<<<<<< HEAD\nfoo\n=======\nbar\n>>>>>>> other\n```\n\n## Ending\nOriginal end.\n';
+    const docOurs = '# Intro Updated\n\nSome text.\n\n```\n<<<<<<< HEAD\nfoo\n=======\nbar\n>>>>>>> other\n```\n\n## Ending\nOriginal end.\n';
+    const docTheirs = '# Intro\n\nSome text.\n\n```\n<<<<<<< HEAD\nfoo\n=======\nbar\n>>>>>>> other\n```\n\n## Ending\nUpdated end.\n';
+    fs.writeFileSync(path.join(main, 'latin.txt'), Buffer.from('a caf\xe9\nb\nc\n', 'latin1'));
+    fs.writeFileSync(path.join(main, 'guide.md'), docBase);
+    git(main, 'add', 'latin.txt', 'guide.md');
+    git(main, 'commit', '-qm', 'add latin and guide');
+    const baseWithExtras = git(main, 'rev-parse', 'HEAD');
+    git(main, 'checkout', '-qb', 'thread/extras', baseWithExtras);
+    fs.writeFileSync(path.join(main, 'latin.txt'), Buffer.from('a caf\xe9 one\nb\nc\n', 'latin1'));
+    fs.writeFileSync(path.join(main, 'guide.md'), docTheirs);
+    git(main, 'commit', '-qam', 'extras branch');
+    git(main, 'checkout', '-q', 'main');
+    fs.writeFileSync(path.join(main, 'latin.txt'), Buffer.from('a caf\xe9\nb\nc two\n', 'latin1'));
+    fs.writeFileSync(path.join(main, 'guide.md'), docOurs);
+    git(main, 'commit', '-qam', 'extras main');
+
+    // 1. Disjoint Latin-1 edits and Markdown quoting literal conflict markers merge cleanly.
+    const w = weaveMergeArgs(driver);
+    const extrasRes = await worktreeGit(main, [...w.args, 'merge-tree', '--write-tree', `--merge-base=${baseWithExtras}`, 'main', 'thread/extras'], w.env);
+    assert.equal(extrasRes.ok, true, extrasRes.stderr);
+    const extrasTree = extrasRes.stdout.split('\n')[0]!.trim();
+    assert.equal(execFileSync('git', ['-C', main, 'cat-file', 'blob', `${extrasTree}:latin.txt`]).toString('latin1'), 'a caf\xe9 one\nb\nc two\n');
+    const mergedGuide = execFileSync('git', ['-C', main, 'cat-file', 'blob', `${extrasTree}:guide.md`]).toString('utf8');
+    assert.match(mergedGuide, /# Intro Updated/);
+    assert.match(mergedGuide, /Updated end\./);
+    assert.match(mergedGuide, />>>>>>> other\n```/);
+
+    // 2. Root-level file named `--help` edited incompatibly on both branches must conflict, never silently exit 0.
+    fs.writeFileSync(path.join(main, '--help'), 'base\n');
+    git(main, 'add', '--', '--help');
+    git(main, 'commit', '-qm', 'add --help');
+    const baseHelp = git(main, 'rev-parse', 'HEAD');
+    git(main, 'checkout', '-qb', 'thread/help', baseHelp);
+    fs.writeFileSync(path.join(main, '--help'), 'branch\n');
+    git(main, 'commit', '-qam', 'help branch');
+    git(main, 'checkout', '-q', 'main');
+    fs.writeFileSync(path.join(main, '--help'), 'main\n');
+    git(main, 'commit', '-qam', 'help main');
+    const helpRes = await worktreeGit(main, [...w.args, 'merge-tree', '--write-tree', `--merge-base=${baseHelp}`, 'main', 'thread/help'], w.env);
+    assert.equal(helpRes.ok, false, '--help conflict must not silently pass via weave-driver --help flag');
+
+    // 3. Real TypeScript function additions land cleanly via tb land without writing ~/.weave/stats.json.
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await land(
+      { path: wt, branch: 'thread/one', mainCheckout: main },
+      { out: (l) => out.push(l), err: (l) => err.push(l), mergeDriver: driver },
+    );
+    assert.equal(code, 0, err.join('\n'));
+    const merged = fs.readFileSync(path.join(main, 'app.ts'), 'utf8');
+    assert.match(merged, /function alpha/);
+    assert.match(merged, /function beta/);
+    assert.match(merged, /function gamma/);
+    assert.equal(fs.existsSync(path.join(fakeHome, '.weave', 'stats.json')), false, 'tb land must not write ~/.weave/stats.json');
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevWeaveStats === undefined) delete process.env.WEAVE_STATS;
+    else process.env.WEAVE_STATS = prevWeaveStats;
+  }
 });

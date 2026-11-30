@@ -156,7 +156,7 @@ import { warmStartPart, type WarmStartPart, type Spare } from './runner/warm-sta
 import { LAB_REVIEW_ROUNDS, applyAnswers, fixedSinceLastRound, labReviewPart, ledgerCard, openFindings, parseVerdict, type LabReviewPart } from './runner/lab-review.ts';
 import { looseEndsPart, WAITING_TO_LAND_RECHECK_MS, type LooseEndsPart } from './runner/loose-ends.ts';
 import { quietInboxPart, type QuietInboxPart } from './runner/quiet-inbox.ts';
-import { GUESS_CATCH_UP_MS, inboxGuessPart, type InboxGuessPart } from './runner/inbox-guess.ts';
+import { GUESS_CATCH_UP_MS, inboxGuessPart, turnVisualOrPinWhy, type InboxGuessPart } from './runner/inbox-guess.ts';
 import { nestedPart, type NestedPart } from './runner/nested.ts';
 import { ceilingPart, type CeilingPart } from './runner/ceiling.ts';
 import { mailPart, type MailPart } from './runner/mail.ts';
@@ -3990,8 +3990,10 @@ export class Runner {
       if (!goingOn || rec.archivedAt || activeCoordinator) this.park(st, { kind: 'scheduleRunEnded' });
       else if (!rec.queue.length && !rt.turn && finished && !review && !rec.labReviewOwed && !this.stopping) {
         this.park(st, { kind: 'scheduleRunEnded' });
-        this.emit(st, { type: 'system.note', text: 'Back in the archive: the scheduled run ended with nothing for you.' });
-        this.update({ threadId: rec.id, archived: true, archivedBy: by ?? 'threadbear', noted: true });
+        if (!turnVisualOrPinWhy(this, st, ev.seq, turn.lastText ?? '')) {
+          this.emit(st, { type: 'system.note', text: 'Back in the archive: the scheduled run ended with nothing for you.' });
+          this.update({ threadId: rec.id, archived: true, archivedBy: by ?? 'threadbear', noted: true });
+        }
       }
       this.markDirty(st);
     }
@@ -4126,7 +4128,7 @@ export class Runner {
     if (rec.unarchivedBySchedule) {
       const by = rec.unarchivedBySchedule.by;
       this.park(st, { kind: 'scheduleRunEnded' });
-      if (!this.activeCoordinator(rec.id)) {
+      if (!this.activeCoordinator(rec.id) && !turnVisualOrPinWhy(this, st, p.seq, p.lastText ?? '')) {
         this.emit(st, { type: 'system.note', text: 'Back in the archive: the scheduled run ended with nothing for you.' });
         this.update({ threadId: rec.id, archived: true, archivedBy: by ?? 'threadbear', noted: true });
       }

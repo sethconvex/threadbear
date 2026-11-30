@@ -723,7 +723,9 @@ starter's brief whatever it looks like, as `tb new` from an agent's shell
 has no "Sent by the agent" line.
 
 Anything else stays in the inbox: a turn that asks, fails or is stopped,
-one with follow-ups, uncommitted or unlanded work, an open PR. A message, an archive or a hibernate that arrives while git
+one with follow-ups, uncommitted or unlanded work, an open PR, or a turn that
+pinned a preview, left a pending panel request, generated an image/video or
+rendered visuals in its reply. A message, an archive or a hibernate that arrives while git
 runs wins, and a check that fails leaves the thread where it is. Threads a
 tool, a schedule, the librarian or the runner started are left alone: they
 are often what Mike wants to read, and no thread holds their result. A

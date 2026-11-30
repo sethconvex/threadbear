@@ -513,9 +513,21 @@ test('replyHasVisuals detects rendered diagrams, html blocks and inline images w
   assert.equal(replyHasVisuals('Interactive version:\n![demo](/tmp/demo.html)'), true);
   assert.equal(replyHasVisuals('Flow:\n```mermaid\ngraph TD\n  A --> B\n```'), true);
   assert.equal(replyHasVisuals('Mockup:\n```html\n<div>Preview</div>\n```'), true);
+  assert.equal(replyHasVisuals('> ```mermaid\n> graph LR\n> A --> B\n> ```'), true);
+  assert.equal(replyHasVisuals('1. Diagram:\n\n    ```mermaid\n    graph LR\n      A --> B\n    ```'), true);
+  assert.equal(replyHasVisuals('- Note:\n  > ```html\n  > <div>hi</div>\n  > ```'), true);
+  assert.equal(replyHasVisuals('```mermaid{init}\ngraph TD\n  A --> B\n```'), true);
+  assert.equal(replyHasVisuals('```mermaid\n\n```'), false);
+  assert.equal(replyHasVisuals('    ```mermaid\n    graph LR\n    ```'), false);
+  assert.equal(replyHasVisuals('````markdown\n```mermaid\ngraph LR\n```\n````'), false);
   assert.equal(replyHasVisuals('Fixed parsing of `![alt](/tmp/a.png)` in share-images.ts.'), false);
   assert.equal(replyHasVisuals('Example:\n```markdown\n![alt](/tmp/a.png)\n```'), false);
   assert.equal(replyHasVisuals('Example:\n```ts\nconst s = "![alt](/tmp/a.png)";\n```'), false);
+  assert.equal(replyHasVisuals('Fixed the stray \\` in the header.\n\n![preview](/tmp/preview.png)\n\nAlso updated `config.ts`.'), true);
+  assert.equal(replyHasVisuals('Unmatched ` in para 1.\n\n![preview](/tmp/preview.png)\n\nAlso `config.ts`.'), true);
+  assert.equal(replyHasVisuals('Fixed \\` and ![preview](/tmp/preview.png) and `config.ts`.'), true);
+  assert.equal(replyHasVisuals('Code `foo\\` then ![preview](/tmp/preview.png).'), true);
+  assert.equal(replyHasVisuals('Escaped backslash before code \\\\`![alt](/tmp/a.png)`'), false);
   assert.equal(replyHasVisuals('Landed on main, tests pass.'), false);
 });
 
@@ -581,4 +593,75 @@ test('a pending panel request, reply visuals, or generated image keeps the threa
   assert.equal(h.runner.get(withPanel).archivedAt, undefined);
   assert.equal(h.runner.get(withDiagram).archivedAt, undefined);
   assert.equal(h.runner.get(withImage).archivedAt, undefined);
+});
+
+test('visuals in an earlier assistant.text of the same turn or OpenCode Code Mode execute stay in the inbox', async () => {
+  const h = setup({ strong: '{"guess":"skip","why":"A receipt."}' });
+
+  const multiText = mine(h, 'Sketch the architecture');
+  const sMulti = h.adapter.sessions.filter((x) => x.opts.threadId === multiText).at(-1)!;
+  sMulti.init();
+  sMulti.text('mt1', 'Here is the flow:\n```mermaid\ngraph TD\n  A --> B\n```');
+  sMulti.out({ kind: 'event', event: { type: 'tool.call', itemId: 'emt', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  sMulti.text('mt2', 'Done.');
+  sMulti.result('completed');
+
+  const codeModeImg = mine(h, 'Make a hero banner');
+  const sCode = h.adapter.sessions.filter((x) => x.opts.threadId === codeModeImg).at(-1)!;
+  sCode.init();
+  sCode.out({ kind: 'event', event: { type: 'tool.call', itemId: 'ex1', name: 'execute', kind: 'mcp', title: 'execute', input: { code: 'await tools.generate_image({ prompt: "hero" });' } } });
+  sCode.out({ kind: 'event', event: { type: 'tool.result', itemId: 'ex1', ok: true, text: '/tmp/hero.png', truncated: false, images: [] } });
+  sCode.out({ kind: 'event', event: { type: 'tool.call', itemId: 'eex', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  sCode.text('mex', 'Saved to /tmp/hero.png.');
+  sCode.result('completed');
+
+  const codeModeSearch = mine(h, 'Check available tools');
+  const sSearch = h.adapter.sessions.filter((x) => x.opts.threadId === codeModeSearch).at(-1)!;
+  sSearch.init();
+  sSearch.out({ kind: 'event', event: { type: 'tool.call', itemId: 'ex2', name: 'execute', kind: 'mcp', title: 'execute', input: { code: 'return search({ query: "generate_image" });' } } });
+  sSearch.out({ kind: 'event', event: { type: 'tool.result', itemId: 'ex2', ok: true, text: '[]', truncated: false, images: [] } });
+  sSearch.out({ kind: 'event', event: { type: 'tool.call', itemId: 'es', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  sSearch.text('ms', 'Checked.');
+  sSearch.result('completed');
+
+  await until(() => h.lines().filter((l) => l.kind === 'guess').length === 3, 'all three guesses written');
+  await until(() => Boolean(h.runner.get(codeModeSearch).quietlyArchived), 'plain search execute archived');
+  await settle();
+  assert.equal(h.asked.length, 1);
+  assert.equal(h.runner.get(multiText).archivedAt, undefined);
+  assert.equal(h.runner.get(codeModeImg).archivedAt, undefined);
+});
+
+test('a helper thread or scheduled wake that pins a preview stays in the inbox instead of auto-archiving', async () => {
+  const h = setup({ quiet: false });
+  const parent = mine(h, 'Parent work');
+  const helper = h.runner.create({ text: 'Build preview', accountId: 'claude-main', startedBy: { kind: 'thread', label: 'Agent', threadId: parent } }).thread.id;
+  const sHelper = h.adapter.sessions.filter((x) => x.opts.threadId === helper).at(-1)!;
+  sHelper.init();
+  await h.runner.pin(helper, { url: 'https://example.com/helper-preview', title: 'Helper preview' }, 0);
+  sHelper.out({ kind: 'event', event: { type: 'tool.call', itemId: 'eh', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  sHelper.text('mh', 'Pinned the preview.');
+  sHelper.result('completed');
+
+  const watched = mine(h, 'Nightly check');
+  finish(h, watched);
+  h.runner.update({ threadId: watched, archived: true });
+  // Scheduled run that pins a preview stays out of the archive.
+  h.runner.send(watched, 'Run scheduled check', [], { origin: 'schedule' });
+  const sSchedPin = h.adapter.sessions.filter((x) => x.opts.threadId === watched).at(-1)!;
+  sSchedPin.init();
+  await h.runner.pin(watched, { url: 'https://example.com/report', title: 'Report' }, 0);
+  sSchedPin.out({ kind: 'event', event: { type: 'tool.call', itemId: 'es1', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  sSchedPin.text('ms1', 'Report pinned.');
+  sSchedPin.result('completed');
+
+  await settle();
+  assert.equal(h.runner.get(helper).archivedAt, undefined, 'helper with pin stays in inbox');
+  assert.equal(h.runner.get(watched).archivedAt, undefined, 'scheduled run with pin stays in inbox');
+
+  // Once archived again, a plain scheduled run with no pins/visuals goes back to the archive.
+  h.runner.update({ threadId: watched, archived: true });
+  h.runner.send(watched, 'Run scheduled check again', [], { origin: 'schedule' });
+  finish(h, watched, { needs: 'nothing' }, 'All quiet.');
+  await until(() => Boolean(h.runner.get(watched).archivedAt), 'plain scheduled run re-archived');
 });

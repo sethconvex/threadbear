@@ -106,19 +106,22 @@ export function readGuess(text: string): { skip: boolean; why: string } | undefi
 const REMINDER_TOOLS = new Set(['X bookmarks']);
 const isReminder = (rec: { startedBy?: { kind: string; label: string } }): boolean => rec.startedBy?.kind === 'tool' && REMINDER_TOOLS.has(rec.startedBy.label);
 
-// Strips inline code spans (`...`) in linear time so an example like
-// `![alt](path)` inside backticks isn't mistaken for an embedded visual.
-function stripInlineCode(text: string): string {
-  const runs: Array<{ pos: number; len: number }> = [];
+// Strips CommonMark inline code spans (`...`) within one paragraph in linear
+// time, ignoring backslash-escaped opening backticks (\`) while still letting
+// a backtick after `\` close an already-open code span (e.g. `foo\`).
+function stripInlineCodeInParagraph(text: string): string {
+  const runs: Array<{ pos: number; len: number; escaped: boolean }> = [];
   const byLen = new Map<number, number[]>();
   const n = text.length;
   for (let i = 0; i < n; ) {
     const pos = text.indexOf('`', i);
     if (pos < 0) break;
+    let bs = 0;
+    while (pos - 1 - bs >= 0 && text[pos - 1 - bs] === '\\') bs++;
     let len = 1;
     while (pos + len < n && text[pos + len] === '`') len++;
     const idx = runs.length;
-    runs.push({ pos, len });
+    runs.push({ pos, len, escaped: bs % 2 === 1 });
     const list = byLen.get(len);
     if (list) list.push(idx);
     else byLen.set(len, [idx]);
@@ -129,7 +132,11 @@ function stripInlineCode(text: string): string {
   let out = '';
   let from = 0;
   for (let r = 0; r < runs.length; ) {
-    const { pos, len } = runs[r];
+    const { pos, len, escaped } = runs[r];
+    if (escaped) {
+      r++;
+      continue;
+    }
     const list = byLen.get(len)!;
     let ptr = cursor.get(len) ?? 0;
     while (ptr < list.length && list[ptr] <= r) ptr++;
@@ -147,44 +154,170 @@ function stripInlineCode(text: string): string {
   return out + text.slice(from);
 }
 
-// Whether a reply renders visuals for the user: a ```mermaid diagram, an
-// ```html preview block, or an inline image/video/live-page (`![...](...)`)
-// outside fenced and inline code.
-export function replyHasVisuals(reply: string): boolean {
-  if (!reply) return false;
-  let fence: { char: '`' | '~'; len: number } | null = null;
-  const prose: string[] = [];
-  for (const line of reply.split(/\r?\n/)) {
-    const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (!fence) {
-      if (m) {
-        const char = m[1][0] as '`' | '~';
-        const info = m[2];
-        // CommonMark: backtick fence info strings cannot contain backticks.
-        if (char === '`' && info.includes('`')) {
-          prose.push(line);
-          continue;
-        }
-        const lang = info.trim().split(/\s+/)[0]?.toLowerCase();
-        if (lang === 'mermaid' || lang === 'html') return true;
-        fence = { char, len: m[1].length };
-        continue;
-      }
-      prose.push(line);
-    } else if (m && m[1][0] === fence.char && m[1].length >= fence.len && m[2].trim() === '') {
-      fence = null;
+// Consumes `need` leading columns (spaces = 1, tabs advance to next 4-col stop)
+// or returns undefined if the line has less indentation than `need`.
+function consumeIndent(line: string, need: number): string | undefined {
+  let col = 0;
+  let i = 0;
+  while (i < line.length && col < need) {
+    const ch = line[i];
+    if (ch === ' ') {
+      col += 1;
+      i += 1;
+    } else if (ch === '\t') {
+      const next = col + (4 - (col % 4));
+      if (next > need) return ' '.repeat(next - need) + line.slice(i + 1);
+      col = next;
+      i += 1;
+    } else {
+      return undefined;
     }
   }
-  return markdownImageSources(stripInlineCode(prose.join('\n'))).length > 0;
+  return col >= need ? line.slice(i) : undefined;
 }
 
-const isVisualTool = (e: Extract<PersistedEvent, { type: 'tool.call' }>): boolean =>
-  e.kind === 'image' || /(?:^|[._-])(?:generate_image|generate_video|image_generation)$/i.test(e.name);
+function leadingCols(line: string, startCol = 0): number {
+  let col = startCol;
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === ' ') col += 1;
+    else if (line[i] === '\t') col += 4 - (col % 4);
+    else break;
+  }
+  return col - startCol;
+}
+
+type Container = { kind: 'bq' } | { kind: 'list'; indent: number };
+
+// Whether a reply renders visuals for the user: a non-empty ```mermaid diagram,
+// an ```html preview block (including inside blockquotes or lists), or an
+// inline image/video/live-page (`![...](...)`) outside code blocks and spans.
+export function replyHasVisuals(reply: string): boolean {
+  if (!reply) return false;
+  const containers: Container[] = [];
+  let fence: { char: '`' | '~'; len: number; rich: boolean; hasContent: boolean; depth: number } | null = null;
+  let inParagraph = false;
+  const prose: string[] = [];
+
+  for (const rawLine of reply.split(/\r?\n/)) {
+    let rest = rawLine;
+    // 1. Match active outer containers; if any closes, pop it and close any
+    // fence nested inside it. A blank line keeps a list open, whereas a
+    // blockquote always needs `>`.
+    let matched = 0;
+    for (; matched < containers.length; matched++) {
+      const c = containers[matched];
+      if (c.kind === 'bq') {
+        const bq = /^ {0,3}> ?(.*)$/.exec(rest);
+        if (!bq) break;
+        rest = bq[1];
+      } else {
+        if (rest.trim() === '') continue;
+        const stripped = consumeIndent(rest, c.indent);
+        if (stripped === undefined) break;
+        rest = stripped;
+      }
+    }
+    if (matched < containers.length) {
+      containers.length = matched;
+      if (fence && fence.depth > containers.length) {
+        if (fence.rich && fence.hasContent) return true;
+        fence = null;
+      }
+      inParagraph = false;
+    }
+
+    const blank = rest.trim() === '';
+    // 2. If inside a fence, check for a closing fence or content.
+    if (fence) {
+      if (blank) continue;
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(rest);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.len) {
+        if (fence.rich && fence.hasContent) return true;
+        fence = null;
+      } else {
+        fence.hasContent = true;
+      }
+      continue;
+    }
+
+    // 3. Open any new containers (blockquotes / list items) on this line.
+    if (!blank) {
+      for (;;) {
+        const bq = /^ {0,3}> ?(.*)$/.exec(rest);
+        if (bq) {
+          containers.push({ kind: 'bq' });
+          rest = bq[1];
+          inParagraph = false;
+          continue;
+        }
+        const list = /^( {0,3}(?:[-+*]|\d{1,9}[.)]))([ \t]+|$)(.*)$/.exec(rest);
+        if (list) {
+          const markerCols = leadingCols(list[1]) + list[1].trimStart().length;
+          const afterCols = list[2] ? leadingCols(list[2], markerCols) : 0;
+          // CommonMark: 5+ spaces after a marker is an indented code block,
+          // so the list item's content column is markerWidth + 1.
+          const indent = !list[3] || afterCols >= 5 ? markerCols + 1 : markerCols + afterCols;
+          containers.push({ kind: 'list', indent });
+          rest = afterCols >= 5 ? ' '.repeat(afterCols - 1) + list[3] : list[3];
+          inParagraph = false;
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (rest.trim() === '') {
+      inParagraph = false;
+      prose.push('');
+      continue;
+    }
+
+    // Top-level (or container-level) 4-space indented code block.
+    if (!inParagraph && leadingCols(rest) >= 4) continue;
+
+    // 4. Check for an opening fenced code block.
+    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rest);
+    if (open) {
+      const char = open[1][0] as '`' | '~';
+      const info = open[2];
+      // CommonMark: backtick fence info strings cannot contain backticks.
+      if (!(char === '`' && info.includes('`'))) {
+        const lang = info.trim().split(/[ \t{]/)[0]?.toLowerCase();
+        fence = { char, len: open[1].length, rich: lang === 'mermaid' || lang === 'html', hasContent: false, depth: containers.length };
+        inParagraph = false;
+        prose.push('');
+        continue;
+      }
+    }
+
+    inParagraph = true;
+    prose.push(rest);
+  }
+
+  if (fence?.rich && fence.hasContent) return true;
+
+  // Check inline images per paragraph so an unmatched backtick never spans a
+  // paragraph break (CommonMark rule).
+  for (const para of prose.join('\n').split(/\n[ \t]*\n/)) {
+    if (markdownImageSources(stripInlineCodeInParagraph(para)).length > 0) return true;
+  }
+  return false;
+}
+
+const CODE_MODE_VISUAL_RE = /\btools(?:\.(?:generate_image|generate_video)\b|\[\s*['"](?:generate_image|generate_video)['"]\s*\])/;
+
+function isVisualTool(e: Extract<PersistedEvent, { type: 'tool.call' }>): boolean {
+  if (e.kind === 'image' || /(?:^|[._-])(?:generate_image|generate_video|image_generation)$/i.test(e.name)) return true;
+  // OpenCode 2 Code Mode invokes generate_image / generate_video inside `execute`
+  // without emitting a separate ACP tool_call for them.
+  if (/(?:^|[._-])execute$/i.test(e.name) && typeof e.input?.code === 'string' && CODE_MODE_VISUAL_RE.test(e.input.code)) return true;
+  return false;
+}
 
 // Pins, pending panel requests, generated images/videos or rendered visuals in
 // this turn stay in the inbox by rule: Quiet inbox only sees plain text, so a
 // terse "Done, pinned it" reply shouldn't hide something made for Mike to look at.
-function turnVisualOrPinWhy(runner: Runner, st: ThreadState, seq: number, reply: string): string | undefined {
+export function turnVisualOrPinWhy(runner: Runner, st: ThreadState, seq: number, reply: string): string | undefined {
   const { rec } = st;
   if (rec.panelRequest) return 'It asked to open a panel or preview for you.';
   if (replyHasVisuals(reply)) return 'It showed visuals in its reply.';
@@ -194,6 +327,7 @@ function turnVisualOrPinWhy(runner: Runner, st: ThreadState, seq: number, reply:
   let turnStartSeq = 1;
   const failedTools = new Set<string>();
   let generatedMedia = false;
+  let textHasVisuals = false;
   for (let to = seq - 1; to >= 1; to -= 200) {
     const page = log.read(Math.max(1, to - 199), to);
     let stop = false;
@@ -207,6 +341,7 @@ function turnVisualOrPinWhy(runner: Runner, st: ThreadState, seq: number, reply:
       if (e.turnId !== done.turnId) continue;
       if (e.type === 'tool.result' && !e.ok) failedTools.add(e.itemId);
       else if (e.type === 'tool.call' && !failedTools.has(e.itemId) && isVisualTool(e)) generatedMedia = true;
+      else if (e.type === 'assistant.text' && !textHasVisuals && replyHasVisuals(e.text)) textHasVisuals = true;
       else if (e.type === 'turn.started') {
         turnStartSeq = e.seq;
         stop = true;
@@ -218,6 +353,7 @@ function turnVisualOrPinWhy(runner: Runner, st: ThreadState, seq: number, reply:
   if (rec.highlights?.items.some((h) => h.how === 'pinned' && h.seq >= turnStartSeq && h.seq <= seq)) {
     return 'It pinned a preview or link for you.';
   }
+  if (textHasVisuals) return 'It showed visuals in its reply.';
   if (generatedMedia) return 'It generated visuals for you.';
   return undefined;
 }
@@ -304,8 +440,8 @@ export const inboxGuessPart = {
       // 10 of 10 rule-forced follow-up shows were skips).
       const visualWhy = turnVisualOrPinWhy(this, st, seq, reply);
       if (ends.length) guesses = [{ by: 'rule', skip: false, why: 'Something is still open or booked.' }];
-      else if (helper && !next.length) return;
       else if (visualWhy) guesses = [{ by: 'rule', skip: false, why: visualWhy }];
+      else if (helper && !next.length) return;
       else guesses = await this.askInboxGuess(st, reply, next);
       // A new turn, or him putting it away, while the model thought: skip it.
       if (!guesses.length || rt.deleted || this.looseEndsCard(st) !== seq) return;

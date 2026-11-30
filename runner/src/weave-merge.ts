@@ -54,11 +54,23 @@ function realOrNull(file: string, rp: (f: string) => string): string | undefined
 
 function insideAny(file: string, roots: readonly string[], platform: NodeJS.Platform): boolean {
   const api = platform === 'win32' ? path.win32 : path.posix;
-  const norm = (p: string) => (platform === 'win32' ? p.toLowerCase() : p);
+  const norm = (p: string) => {
+    if (platform === 'win32') return p.toLowerCase();
+    if (platform === 'darwin') return p.normalize('NFC').toLowerCase();
+    return p;
+  };
   const f = norm(file);
   for (const r of roots) {
     const rel = api.relative(norm(r), f);
-    if (rel === '' || (!rel.startsWith('..') && !api.isAbsolute(rel))) return true;
+    if (
+      rel === '' ||
+      (rel !== '..' &&
+        !rel.startsWith('../') &&
+        !(platform === 'win32' && rel.startsWith('..\\')) &&
+        !api.isAbsolute(rel))
+    ) {
+      return true;
+    }
   }
   return false;
 }
@@ -74,7 +86,7 @@ export function findWeaveDriver(p: Probe = {}): string | undefined {
   const env = p.env ?? process.env;
   const home = p.home ?? env.HOME ?? env.USERPROFILE ?? os.homedir();
   const executable = p.executable ?? isExecutable;
-  const rp = p.realpath ?? (p.executable ? (f: string) => f : (f: string) => fs.realpathSync(f));
+  const rp = p.realpath ?? (p.executable ? (f: string) => f : (f: string) => fs.realpathSync.native(f));
   const join = platform === 'win32' ? path.win32.join : path.posix.join;
   const isAbs = platform === 'win32' ? path.win32.isAbsolute : path.posix.isAbsolute;
   const sep = platform === 'win32' ? ';' : ':';
@@ -126,11 +138,17 @@ export function findWeaveDriver(p: Probe = {}): string | undefined {
 /**
  * Git `-c` flags and environment for running a merge/rebase/merge-tree through
  * a runner-vetted `weave-driver` binary:
- * - prefixes `%P` with `./` so root filenames like `--help` or `--version`
+ * - runs `git merge-file -p` first so clean line-level merges (including files
+ *   quoting literal conflict markers or non-UTF-8 text) land cleanly without
+ *   invoking weave-driver, and binary files (exit 255 "Cannot merge binary
+ *   files") leave `%A` untouched and exit 1 like Git's built-in binary merge;
+ * - on line-level text conflicts (exit 1..127), invokes `weave-driver` with
+ *   `%P` prefixed by `./` so root filenames like `--help` or `--version`
  *   cannot trigger weave-driver's CLI flag parser and exit 0 silently;
- * - falls back to `git merge-file` on exit codes other than 0 (clean) and 1
- *   (conflict), preserving clean merges for non-UTF-8 text files (where
- *   weave-driver exits 2).
+ * - if `weave-driver` exits outside 0/1 (e.g. exit 2 on conflicting non-UTF-8
+ *   text), writes `git merge-file`'s conflict markers to `%A` and exits 1;
+ * - disables `WEAVE_STATS` by default (`WEAVE_STATS=0`) so parallel `tb land`
+ *   preflights and tests never race on or pollute `~/.weave/stats.json`.
  */
 export function weaveMergeArgs(
   driverPath: string,
@@ -140,14 +158,29 @@ export function weaveMergeArgs(
   if (!safeDriverPath(driverPath, platform)) {
     throw new Error(`Invalid weave-driver path: ${JSON.stringify(driverPath)}`);
   }
-  const quoted = `'${driverPath.replace(/\\/g, '/').replace(/'/g, `'\\''`)}'`;
-  const cmd = `set -- %O %A %B %L %P; ${quoted} "$1" "$2" "$3" "$4" "./$5"; s=$?; if [ "$s" -eq 0 ] || [ "$s" -eq 1 ]; then exit "$s"; fi; exec git merge-file --marker-size="$4" -- "$2" "$1" "$3"`;
+  const shellPath = platform === 'win32' ? driverPath.replace(/\\/g, '/') : driverPath;
+  const quoted = `'${shellPath.replace(/'/g, `'\\''`)}'`;
+  const cmd =
+    `set -- %O %A %B %L %P; ` +
+    `tdir=\${TMPDIR:-/tmp}; ` +
+    `tmp=$(mktemp "\${tdir%/}/tb-weave.XXXXXX" 2>/dev/null || mktemp /tmp/tb-weave.XXXXXX) || exit 129; ` +
+    `trap 'rm -f -- "$tmp"' EXIT; ` +
+    `err=$(LC_ALL=C git merge-file -p --marker-size="$4" -- "$2" "$1" "$3" 2>&1 > "$tmp"); ` +
+    `gs=$?; ` +
+    `if [ "$gs" -eq 0 ]; then cat "$tmp" > "$2" && exit 0; exit 129; fi; ` +
+    `if [ "$gs" -eq 255 ]; then case "$err" in *"Cannot merge binary files"*) exit 1;; esac; fi; ` +
+    `if [ "$gs" -gt 127 ]; then [ -n "$err" ] && printf '%s\\n' "$err" >&2; exit "$gs"; fi; ` +
+    `${quoted} "$1" "$2" "$3" "$4" "./$5"; ` +
+    `ws=$?; ` +
+    `if [ "$ws" -eq 0 ] || [ "$ws" -eq 1 ]; then exit "$ws"; fi; ` +
+    `cat "$tmp" > "$2" && exit 1; ` +
+    `exit 129`;
   return {
     args: [
       '-c', 'merge.default=weave',
       '-c', 'merge.weave.name=Weave',
       '-c', `merge.weave.driver=${cmd}`,
     ],
-    env: opts.stats === false ? {} : { WEAVE_STATS: '1' },
+    env: { WEAVE_STATS: opts.stats === true ? '1' : '0' },
   };
 }
