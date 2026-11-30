@@ -177,7 +177,7 @@ these strings, written from it. Its one state runners don't see is
   `schedules.list`); and `git.bundle` with `git.json`. Sealed to `key` as
   secrets are (X25519, HKDF-SHA256 with info `threadbear move v1
   <moveId>`, AES-256-GCM), then cut into 9 MB chunks, uploaded as any
-  runner file. Over 100 MB sealed, S fails the move saying what's big. The destination also counts actual downloaded bytes, independently of source metadata. It receives and authenticates one move at a time through private disk staging, then streams gzip with limits of 128 MB expanded, 64 MB per file, 4,096 files and 8,192 folders. Disk space and file slots are checked before writing; staging is removed on failure.
+  runner file. Over 100 MB sealed, S fails the move saying what's big. The destination also counts actual downloaded bytes, independently of source metadata. It receives and authenticates one move at a time through private disk staging, then streams gzip with limits of 128 MB expanded, 64 MB per file, 4,096 files and 8,192 folders. Git limits charge incoming changes against the destination’s independently read current commit, so existing large repositories still move. Full traversal remains bounded, including empty directories. Disk space and file slots are checked before writing; staging is removed on failure.
   A runner key's chunk (`moveChunkUrl`, then `/runner/upload`) is stored
   only while the move is `packing` and the key is S's, is charged to S's
   stored bytes like a picture (with 120 MB of room on top of its 150 MB,

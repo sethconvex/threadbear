@@ -10,6 +10,7 @@ import { absolute } from './highlights.ts';
 import { sniffAudio, sniffImage, sniffVideo, type ImageInfo } from './media.ts';
 import { IS_WINDOWS, isLocalPath, realPath } from './platform.ts';
 import { isSpace, seeker } from './linear-text.ts';
+import { imageBudget } from './image-budget.ts';
 
 // A picture bigger than this stays on the Mac.
 export const SHARE_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -302,6 +303,7 @@ function readShareFile(file: string, mediaDir: string | undefined, sniff: (buf: 
     // Pictures only for a shared page: it draws them with <img>.
     const info = sniff(bytes.subarray(0, got));
     if (!info) return { skip: notIt };
+    if (info.mediaType.startsWith('image/') && !imageBudget(bytes.subarray(0, got))) return { skip: 'the picture exceeds the decode budget or has invalid image metadata' };
     return { bytes: new Uint8Array(bytes.subarray(0, got)), mediaType: info.mediaType, ...(info.width ? { width: info.width } : {}), ...(info.height ? { height: info.height } : {}) };
   } catch {
     return { skip: "it can't be read" };
@@ -393,5 +395,6 @@ export function readReplyImage(file: string): { bytes: Uint8Array; mediaType: st
   }
   const info = sniffImage(buf) ?? sniffVideo(buf);
   if (!info) return { skip: "it isn't a picture" };
+  if (info.mediaType.startsWith('image/') && !imageBudget(buf)) return { skip: 'the picture exceeds the decode budget or has invalid image metadata' };
   return { bytes: read.bytes, mediaType: info.mediaType, ...(info.width ? { width: info.width } : {}), ...(info.height ? { height: info.height } : {}) };
 }

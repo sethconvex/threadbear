@@ -1,4 +1,5 @@
 import { keepBackupChoices } from './poolBackups';
+import { boundedReviewResult } from './reviewResult';
 // What the runner writes (runner/src/sync.ts). Every mutation carries the
 // runner key (lib.ts). Rows are current state, so writing the same thing
 // twice is harmless, and a runner that was offline writes each changed
@@ -1316,6 +1317,15 @@ export const sendStaleHeldPushes = internalMutation({
   },
 });
 
+export const THREAD_REMOVALS_PER_CALL = 100;
+export const INDEX_ROWS_PER_CALL = 100;
+export const INDEX_KEEP_PER_CALL = 20_000;
+
+function threadIdsForCall(ids: string[], max: number): string[] {
+  if (ids.length > max || !ids.every(isThreadId)) throw new ConvexError({ kind: 'badArgs', message: `Send at most ${max} valid thread ids at a time` });
+  return [...new Set(ids)];
+}
+
 export const removeThreads = mutation({
   // `runnerId` (API 92): the runner whose threads went. A row that's
   // another runner's is left alone, whatever the key: the main Mac's owner
@@ -1324,6 +1334,7 @@ export const removeThreads = mutation({
   args: { key: v.string(), threadIds: v.array(v.string()), runnerId: v.optional(v.string()) },
   returns: v.null(),
   handler: async (ctx, { key, threadIds, runnerId }) => {
+    threadIds = threadIdsForCall(threadIds, THREAD_REMOVALS_PER_CALL);
     const caller = await runnerAuth(ctx, key, 'removeThreads');
     if (runnerId !== undefined) await actAs(ctx, caller, runnerId);
     for (const threadId of threadIds) {
@@ -3520,6 +3531,10 @@ export const finishCommand = mutation({
     // what that runner applied, which may not be what was asked for.
     const settings = c.kind === 'update' && (c.args?.accountId !== undefined || c.args?.model !== undefined || c.args?.effort !== undefined);
     let kept = ok && (c.kind === 'call' || c.kind === 'slashCommands' || c.kind === 'designReviews' || settings) && result !== undefined && utf8Bytes(result) <= RESULT_MAX_BYTES ? cleanResult(result) : undefined;
+    if (kept !== undefined && c.kind === 'designReviews') {
+      try { if (!boundedReviewResult(JSON.parse(kept))) kept = undefined; }
+      catch { kept = undefined; }
+    }
     // A thread's description for the Move sheet carries its repo's address:
     // stored without whatever an older runner's scrubber left in its
     // userinfo (an ssh user that's a token), as moves:moveInfo stores it
@@ -4216,6 +4231,9 @@ export const setThreadIndex = mutation({
   args: { key: v.string(), runnerId: v.string(), rows: v.array(indexDoc), removed: v.array(v.string()), keep: v.optional(v.array(v.string())) },
   returns: v.null(),
   handler: async (ctx, { key, runnerId, rows, removed, keep }) => {
+    if (rows.length > INDEX_ROWS_PER_CALL || !rows.every((r) => isThreadId(r.threadId)) || new Set(rows.map((r) => r.threadId)).size !== rows.length) throw new ConvexError({ kind: 'badArgs', message: `Send at most ${INDEX_ROWS_PER_CALL} distinct index rows at a time` });
+    removed = threadIdsForCall(removed, THREAD_REMOVALS_PER_CALL);
+    if (keep) keep = threadIdsForCall(keep, INDEX_KEEP_PER_CALL);
     const caller = await runnerAuth(ctx, key, 'setThreadIndex');
     rows = clean(rows);
     await actAs(ctx, caller, runnerId);

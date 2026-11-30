@@ -86,11 +86,11 @@ storage (`_storage`). Opening a local HTML preview in the desktop app uploads
 it automatically as **Private** (viewable only when signed in to Threadbear in
 that browser via a one-use HttpOnly ticket cookie) and shows **Open on web**,
 a visibility menu (**Private** / **Anyone with link**), and **Copy link**.
-Inline styles, embedded media and inline scripts run inside an opaque sandbox
-(`sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads`,
-`default-src 'none'`, `connect-src 'none'`, `form-action 'none'`, no
-`allow-same-origin`), isolating Threadbear's origin/sign-in and blocking
-background requests, subresources and forms. The public
+Inline styles, embedded media and inline scripts run in an opaque iframe inside a
+trusted viewer. The parent's `frame-src 'none'` also blocks the child's
+self-navigation; networking, forms, popups and top-level navigation are blocked.
+An external link appears in the viewer for a separate **Open link** click, so an
+app interaction cannot send the browser elsewhere by itself. The public
 route is `GET /a/<slug>`; it returns 404 for an unknown or removed link, a
 sign-in gate for private links, and its responses are never cached. Only the
 owner runner and deployment admins can upload, change visibility or remove
@@ -283,3 +283,5 @@ Commas and semicolons are refused so an address cannot change the image policy.
   still `npm run web:sign-in -- --qr`.
 - Sharing from an agent's tools (the iPhone and Android apps have it,
   from a thread's menu).
+
+Stored pictures are checked before browser decoding, including files uploaded by older runners. Compressed files stay below 10 MiB; canvases stay below 16 megapixels and 8,192 pixels per side. Animations allow at most 120 frames, 64 megapixels across composed frames and 64 megapixels per second. Four picture downloads run at once, with an aggregate 64 megapixel budget for decoded media near the viewport; offscreen pictures release their object URLs. Pictures outside these limits remain links to open deliberately. Remote comparison-board results are validated before storage and layout: 100 review summaries, 12 options, 48 shots and 96 agent marks total, bounded strings and finite coordinates.

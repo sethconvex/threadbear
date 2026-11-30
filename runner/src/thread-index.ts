@@ -706,14 +706,15 @@ export class ThreadIndex {
     try {
       const keep = full ? this.deps.host.list(['inbox', 'snoozed', 'archived']).map((t) => t.id) : undefined;
       const takes = this.takes();
-      for (let i = 0; i < Math.max(rows.length, 1); i += BATCH) {
+      const total = Math.max(rows.length, this.removing.length, 1);
+      for (let i = 0; i < total; i += BATCH) {
         const batch = rows.slice(i, i + BATCH);
-        const last = i + BATCH >= rows.length;
+        const last = i + BATCH >= total;
         await this.deps.post('mutation', 'sync:setThreadIndex', {
           key: this.deps.key,
           runnerId: this.deps.runnerId,
           rows: batch,
-          removed: last ? this.removing : [],
+          removed: this.removing.slice(i, i + BATCH),
           ...(last && keep ? { keep } : {}),
         });
         for (const r of batch) {

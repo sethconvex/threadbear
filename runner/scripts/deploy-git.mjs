@@ -49,7 +49,17 @@ function entries(root) {
 
 export function snapshotDigest(dest, releasePaths) {
   const { result, walk } = entries(dest);
-  for (const p of releasePaths) { try { fs.lstatSync(path.join(dest, p)); } catch (e) { if (e.code === 'ENOENT') continue; throw e; } walk(p); }
+  for (const p of releasePaths) {
+    try {
+      let parent = dest;
+      for (const part of p.split('/').slice(0, -1)) {
+        parent = path.join(parent, part);
+        if (!fs.lstatSync(parent).isDirectory()) throw new Error(`A snapshot parent is not a real directory: ${p}`);
+      }
+      fs.lstatSync(path.join(dest, p));
+    } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
+    walk(p);
+  }
   return digest(result);
 }
 
@@ -89,8 +99,9 @@ function sourceEntries(root, prefix, commit, releasePaths) {
       if (!name || name === '.' || name === '..' || /[\/\\]/.test(name)) throw new Error('Unsafe release path.');
       const child = raw.subarray(nul + 1, end).toString('hex'); pos = end;
       const full = at + name;
-      if (!wanted.some((w) => full === w || full.startsWith(w + '/') || w.startsWith(full + '/'))) continue;
-      if (mode === '40000' || mode === '040000') walk(child, full + '/');
+      const directory = mode === '40000' || mode === '040000';
+      if (!wanted.some((w) => full === w || full.startsWith(w + '/') || (directory && w.startsWith(full + '/')))) continue;
+      if (directory) walk(child, full + '/');
       else {
         if (!['100644', '100755', '120000'].includes(mode)) throw new Error(`Unsupported release entry: ${full}`);
         const rel = full.slice(prefix.length);

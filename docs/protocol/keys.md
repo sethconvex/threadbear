@@ -732,3 +732,5 @@ has to be on for it.
 - **Its first command.** The `create` that `startThread` queues names its
   thread, which has no row until the box's runner writes it: the box's
   key, and only for its own thread's `create`, takes it all the same.
+
+Runner removal calls accept at most 100 valid, distinct thread IDs after deduplication. Index writes accept 100 rows, 100 removals and 20,000 keep IDs per call. Invalid or oversized input fails before database lookups; runners split large writes into batches.

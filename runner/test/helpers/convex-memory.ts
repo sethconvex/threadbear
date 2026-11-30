@@ -17,6 +17,7 @@ import path from 'node:path';
 import { createRequire, stripTypeScriptTypes } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { v } from 'convex/values';
+import * as imageBudget from '../../src/image-budget.ts';
 import { objectProblem, problem } from './convex-validate.ts';
 
 const CONVEX = path.join(import.meta.dirname, '../../../convex');
@@ -77,6 +78,9 @@ function fitProblem(fields: unknown, doc: Record<string, unknown>): string | nul
 }
 
 const fakes: Record<string, Record<string, unknown>> = {
+  // Stepping-stone fixtures copy convex/ alone; shared pure modules keep
+  // using their real implementation outside that temporary folder.
+  '../runner/src/image-budget.ts': imageBudget,
   'convex/values': { v, ConvexError },
   // An http.ts's router keeps its routes, so a test can call one's handler
   // (relay-clear.test.ts plays the relay's /clear).

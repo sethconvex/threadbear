@@ -5,10 +5,12 @@
 // report. A box's lifecycle is its state machine (boxMachine.ts); the
 // service's actions that call the provider are in boxService.ts.
 //
-// Randomness and sealing happen in actions only: Convex seeds Math.random
-// and crypto.getRandomValues inside queries and mutations so they replay
-// the same, which is wrong for keys, tokens and IVs. Mutations only store
-// hashes and sealed values, and change state atomically.
+// Sealing stays in actions, where the Web Crypto operations it needs are
+// available. Convex's mutation getRandomValues is replayable, but not
+// predictable: the backend seeds ChaCha12 from fresh cryptographic entropy
+// per execution (convex-backend crates/function_runner/src/server.rs and
+// crates/isolate/src/environment/udf/phase.rs). Determinism alone is not a
+// reason to move atomic capability issuance out of mutations.
 //
 // Not built yet (docs/virtual-runners.md, "What's built"): starting or
 // waking one from the phone.

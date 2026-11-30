@@ -18,6 +18,7 @@ import {
   type ReactNode,
 } from 'react';
 import * as Icon from './icons';
+import { BudgetedPicture } from './budgeted-picture';
 import {
   clampZoom,
   ease,
@@ -1371,10 +1372,14 @@ function Still({ url, preview, isPage, onSize }: { url?: string; preview: boolea
     return isPage ? <span className="spinner rb-still-spin" /> : <div className="rb-still-note">The preview is on its way from the Mac.</div>;
   }
   if (failed) return <div className="rb-still-note">Couldn’t load this picture.</div>;
+  // Native stills are captured and bounded by the native host before its
+  // private scheme serves them. Web storage, including legacy files, is checked here.
+  const Picture = url.startsWith('tb-canvas:') ? 'img' : BudgetedPicture;
   return (
     <>
       {!loaded ? <span className="spinner rb-still-spin" /> : null}
-      <img
+      <Picture
+        data-picture-source={url}
         src={url}
         alt=""
         draggable={false}
@@ -1384,6 +1389,7 @@ function Still({ url, preview, isPage, onSize }: { url?: string; preview: boolea
           if (img.naturalWidth && img.naturalHeight) onSize(img.naturalWidth, img.naturalHeight);
         }}
         onError={() => setFailed(true)}
+        {...(Picture === BudgetedPicture ? { onRefused: () => setFailed(true) } : {})}
       />
     </>
   );

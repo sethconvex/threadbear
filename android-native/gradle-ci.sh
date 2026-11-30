@@ -37,7 +37,7 @@ for wait in 15 45; do
   fi
   echo "Plugin resolution failed with its cause hidden. Waiting ${wait}s, then trying again."
   sleep "$wait"
-  run_gradle --refresh-dependencies --stacktrace "$@"
+  run_gradle --refresh-dependencies --info --stacktrace "$@"
   if [ "$code" = 0 ]; then
     exit 0
   fi

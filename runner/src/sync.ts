@@ -4485,7 +4485,7 @@ export class ConvexSync {
       if (this.removing.size) {
         const removed = [...this.removing];
         const ownRows = (this.backendApiVersion ?? 0) >= REMOVE_OWN_ROWS_API_VERSION;
-        await this.post('mutation', 'sync:removeThreads', { key, threadIds: removed, ...(ownRows ? { runnerId: this.runnerId } : {}) });
+        for (let i = 0; i < removed.length; i += 100) await this.post('mutation', 'sync:removeThreads', { key, threadIds: removed.slice(i, i + 100), ...(ownRows ? { runnerId: this.runnerId } : {}) });
         for (const id of removed) {
           removedNow.add(id);
           this.removing.delete(id);

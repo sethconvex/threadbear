@@ -84,7 +84,7 @@ http.route({
     const body = artifact.storageId
       ? await ctx.storage.get(artifact.storageId)
       : artifact.html ?? null;
-    return artifactPage(body, clearHeader);
+    return artifactPage(body, clearHeader, artifact.title);
   }),
 });
 
@@ -161,6 +161,7 @@ http.route({
         'Content-Security-Policy': "default-src 'none'; sandbox",
         // The page and link previews load it from other origins.
         'Cross-Origin-Resource-Policy': 'cross-origin',
+        'Access-Control-Allow-Origin': '*',
       },
     });
   }),

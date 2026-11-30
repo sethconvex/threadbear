@@ -242,11 +242,10 @@ async function cutOut(review: DesignReview, mark: UserMark, pictures: Map<string
   const still = shot ? pictures.get(shot.src) : undefined;
   if (!still) return undefined;
   try {
-    const img = new Image();
-    // The storage answers with CORS, so the canvas stays readable.
-    img.crossOrigin = 'anonymous';
-    img.src = still.url;
-    await img.decode();
+    // Reuse the visible, already budgeted still. Fetching the raw storage
+    // URL here would bypass validation and the shared decoder reservation.
+    const img = [...document.querySelectorAll<HTMLImageElement>('img[data-picture-source]')].find((i) => i.dataset.pictureSource === still.url && i.complete && i.naturalWidth > 0);
+    if (!img) return undefined;
     const r = cutOutRect(mark.box, img.naturalWidth, img.naturalHeight);
     if (!r) return undefined;
     const canvas = document.createElement('canvas');

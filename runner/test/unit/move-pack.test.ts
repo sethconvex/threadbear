@@ -156,3 +156,54 @@ test('Git directory budgets include empty trees and uninitialized submodules', a
   assert.deepEqual(checkMoveGitTree(`160000 commit ${sha} -\tmodule\0`), { bytes: 0, files: 0, directories: 1 });
   assert.throws(() => checkMoveGitTree(Array.from({ length: 8193 }, (_, i) => `040000 tree ${sha} -\td${i}\0`).join('')), /too many folders/);
 });
+
+test('Git budgets charge incoming changes while preserving independently trusted large repositories', async () => {
+  const { checkMoveGitTree } = await import('../../src/move-git-budget.ts');
+  const old = 'a'.repeat(40); const next = 'b'.repeat(40);
+  const large = `100644 blob ${old} 200000000\texisting.bin\0`;
+  const many = Array.from({ length: 5000 }, (_, i) => `100644 blob ${old} 100\tf${i}\0`).join('');
+  const baseline = large + many;
+  assert.deepEqual(checkMoveGitTree(baseline, baseline), { bytes: 0, files: 0, directories: 0 });
+  assert.deepEqual(checkMoveGitTree(baseline + `100644 blob ${next} 12\tnew\0`, baseline), { bytes: 12, files: 1, directories: 0 });
+  assert.throws(() => checkMoveGitTree(`100644 blob ${old} 200000000\trenamed.bin\0`, baseline), /bad path or file size/);
+  assert.throws(() => checkMoveGitTree(`100644 blob ${next} 200000000\texisting.bin\0`, baseline), /bad path or file size/);
+});
+
+
+test('raw Git names cannot collapse into another path and borrow its baseline exemption', async () => {
+  const { checkMoveGitTree } = await import('../../src/move-git-budget.ts');
+  const metadata = `100644 blob ${'a'.repeat(40)} 1048576\t`;
+  const baseline = Buffer.from(`${metadata}\uFFFD\uFFFD\uFFFD.bin\0`);
+  const incoming = Buffer.concat([Buffer.from(metadata), Buffer.from([0x80, 0x81, 0x82]), Buffer.from('.bin\0')]);
+  assert.throws(() => checkMoveGitTree(incoming, baseline), /encoded data|encoding|UTF-8/i);
+  assert.throws(() => checkMoveGitTree(baseline, incoming), /encoded data|encoding|UTF-8/i);
+  assert.deepEqual(checkMoveGitTree(baseline, baseline), { bytes: 0, files: 0, directories: 0 });
+});
+
+
+test('replacing known files with directories pays the incoming directory budget', async () => {
+  const { checkMoveGitTree } = await import('../../src/move-git-budget.ts');
+  const oid = 'a'.repeat(40);
+  const baseline = Array.from({ length: 8193 }, (_, i) => `100644 blob ${oid} 0\td${i}\0`).join('');
+  const incoming = Array.from({ length: 8193 }, (_, i) => `040000 tree ${oid} -\td${i}\0`).join('');
+  assert.throws(() => checkMoveGitTree(incoming, baseline), /too many folders/);
+  assert.deepEqual(checkMoveGitTree(`040000 tree ${oid} -\td0\0`, baseline), { bytes: 0, files: 0, directories: 1 });
+});
+
+
+test('Git bundle capabilities bind the preflight parser to the destination hash format', async () => {
+  const { checkMoveGitBundle } = await import('../../src/move-git-budget.ts');
+  const dir = tmp();
+  try {
+    const file = path.join(dir, 'format.bundle');
+    const pack = Buffer.alloc(12); pack.write('PACK'); pack.writeUInt32BE(2, 4);
+    const write = (header: string, width: number) => fs.writeFileSync(file, Buffer.concat([Buffer.from(header + '\n\n'), pack, Buffer.alloc(width)]));
+    write('# v2 git bundle', 20); await checkMoveGitBundle(file, 20);
+    await assert.rejects(checkMoveGitBundle(file, 32), /destination object format/);
+    write('# v3 git bundle\n@object-format=sha256', 32); await checkMoveGitBundle(file, 32);
+    await assert.rejects(checkMoveGitBundle(file, 20), /destination object format/);
+    for (const header of ['# v9 git bundle', '# v2 git bundle\n@object-format=sha1', '# v3 git bundle\n@object-format=sha1\n@object-format=sha256', '# v3 git bundle\n@filter=blob:none']) {
+      write(header, 20); await assert.rejects(checkMoveGitBundle(file, 20), /unsupported header/);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

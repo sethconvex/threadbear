@@ -104,3 +104,41 @@ test('installers copy the launch module from verified commit blobs rather than d
   const to = path.join(root, 'installed.mjs'); api.copyVerifiedLauncher(path.join(repo, 'runner'), to);
   assert.equal(fs.readFileSync(to, 'utf8'), 'export const original = true;\n');
 });
+
+test('backend snapshots include the shared image validator used by uploads and the website', async () => {
+  const backend = await import(pathToFileURL(path.resolve(import.meta.dirname, '../../scripts/backend-snapshot.mjs')).href);
+  const repo = path.resolve(import.meta.dirname, '../../..');
+  const commit = api.git(repo, ['rev-parse', 'HEAD']);
+  const dest = tmpDir();
+  const digest = api.snapshotCommit(repo, '', commit, dest, backend.EXPORT_PATHS);
+  const helper = 'runner/src/image-budget.ts';
+  const validator = await import(pathToFileURL(path.join(dest, helper)).href);
+  assert.equal(validator.imageBudget(Buffer.from('not an image')), null);
+  assert.match(fs.readFileSync(path.join(dest, 'convex/uploads.ts'), 'utf8'), /from '\.\.\/runner\/src\/image-budget\.ts'/);
+  assert.match(fs.readFileSync(path.join(dest, 'web/src/budgeted-picture.tsx'), 'utf8'), /from '\.\.\/\.\.\/runner\/src\/image-budget'/);
+  assert.ok(backend.FUNCTION_PATHS.includes(helper), 'a validator change redeploys uploads');
+  assert.ok(backend.SITE_PATHS.includes(helper), 'a validator change rebuilds the website');
+  fs.appendFileSync(path.join(dest, helper), '\n// changed shared policy\n');
+  assert.notEqual(api.snapshotDigest(dest, backend.EXPORT_PATHS), digest);
+});
+
+for (const kind of ['file', 'symlink'] as const) {
+  test(`an optional nested snapshot path does not install its ${kind} ancestor`, { skip: kind === 'symlink' && IS_WINDOWS }, () => {
+    const { root, repo, g } = fixture();
+    g('rm', '-r', 'runner');
+    if (kind === 'symlink') fs.symlinkSync(root, path.join(repo, 'runner'));
+    else fs.writeFileSync(path.join(repo, 'runner'), 'not a directory');
+    g('add', 'runner'); g('commit', '-qm', 'ancestor');
+    const dest = path.join(root, 'snapshot'); fs.mkdirSync(dest);
+    api.snapshotCommit(repo, '', g('rev-parse', 'HEAD'), dest, ['runner/src/main.ts']);
+    assert.deepEqual(fs.readdirSync(dest), []);
+  });
+}
+
+test('a nested snapshot digest refuses a symlink ancestor even when its target has identical bytes', { skip: IS_WINDOWS }, () => {
+  const root = tmpDir(); const dest = path.join(root, 'snapshot'); const outside = path.join(root, 'outside');
+  fs.mkdirSync(path.join(dest, 'runner'), { recursive: true });
+  fs.mkdirSync(outside); fs.writeFileSync(path.join(outside, 'policy.ts'), 'verified bytes');
+  fs.symlinkSync(outside, path.join(dest, 'runner/src'));
+  assert.throws(() => api.snapshotDigest(dest, ['runner/src/policy.ts']), /snapshot parent is not a real directory/);
+});

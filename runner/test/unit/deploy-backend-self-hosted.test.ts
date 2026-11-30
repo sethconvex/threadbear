@@ -82,10 +82,10 @@ function joinHashes(out: string): string {
   return out.split('\n').filter(Boolean).map((l) => l.split(/\s+/)[2]).join('+');
 }
 function functionsTree(): string {
-  return joinHashes(spawnSync('git', ['-C', repo, 'ls-tree', 'HEAD', '--', 'convex', 'convex.json', 'package.json', 'package-lock.json', 'vendor'], { encoding: 'utf8' }).stdout);
+  return joinHashes(spawnSync('git', ['-C', repo, 'ls-tree', 'HEAD', '--', 'convex', 'convex.json', 'package.json', 'package-lock.json', 'vendor', 'runner/src/image-budget.ts', 'runner/src/schedule-authority.ts'], { encoding: 'utf8' }).stdout);
 }
 function siteTree(): string {
-  return joinHashes(spawnSync('git', ['-C', repo, 'ls-tree', 'HEAD', '--', 'web', 'package.json', 'package-lock.json', 'vendor'], { encoding: 'utf8' }).stdout);
+  return joinHashes(spawnSync('git', ['-C', repo, 'ls-tree', 'HEAD', '--', 'web', 'package.json', 'package-lock.json', 'vendor', 'runner/src/image-budget.ts'], { encoding: 'utf8' }).stdout);
 }
 
 test('the website is built again when the backend address changes, even with the same code', () => {

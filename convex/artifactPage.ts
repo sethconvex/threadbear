@@ -41,12 +41,9 @@ export function clearArtifactTicketCookie(slug: string, secure: boolean): string
   return `${ARTIFACT_TICKET_COOKIE}=; Path=${ARTIFACT_PATH}${slug}; HttpOnly; SameSite=Lax; Max-Age=0${secure ? '; Secure' : ''}`;
 }
 
-// Each published HTML page runs as a top-level document in an opaque sandbox
-// origin (no allow-same-origin) with background requests, subresources and
-// forms blocked. Authored inline scripts, styles, data/blob media, canvases
-// and downloads work, while Threadbear's localStorage/cookies stay unreachable.
-// Note: as a top-level document with scripts enabled, authored script can still
-// navigate the tab itself to an external URL.
+// The trusted viewer owns the top-level document. Authored HTML runs only in
+// an opaque srcdoc child; the inherited parent frame-src policy also blocks
+// that child's later self-navigation (a child sandbox alone does not).
 export const ARTIFACT_CSP = [
   'sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads',
   "default-src 'none'",
@@ -56,7 +53,10 @@ export const ARTIFACT_CSP = [
   'font-src data: blob:',
   'media-src data: blob:',
   'worker-src blob:',
+  "webrtc 'block'",
   "connect-src 'none'",
+  "frame-src 'none'",
+  "base-uri 'none'",
   "form-action 'none'",
   "frame-ancestors 'none'",
 ].join('; ');
@@ -79,23 +79,64 @@ const missingHeaders = {
 export function artifactPage(
   body: Blob | string | { title?: string; html: string } | null,
   extraHeaders?: Record<string, string>,
+  title = 'Threadbear page',
 ): Response {
   const content = body && typeof body === 'object' && !(body instanceof Blob) ? body.html : body;
   if (content === null) {
-    return new Response('This artifact is unavailable.', {
-      status: 404,
-      headers: { ...missingHeaders, ...extraHeaders },
-    });
+    return new Response('This artifact is unavailable.', { status: 404, headers: { ...missingHeaders, ...extraHeaders } });
   }
-  return new Response(content, {
-    status: 200,
-    headers: {
-      ...baseHeaders,
-      'Content-Security-Policy': ARTIFACT_CSP,
-      'Content-Type': 'text/html; charset=utf-8',
-      ...extraHeaders,
+  const blob = content instanceof Blob ? content : new Blob([content]);
+  if (blob.size > MAX_ARTIFACT_BYTES) return new Response('This artifact is too large.', { status: 413, headers: { ...missingHeaders, ...extraHeaders } });
+  const safeTitle = escapeHtml(body && typeof body === 'object' && !(body instanceof Blob) ? body.title ?? title : title);
+  const head = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${safeTitle}</title><style>
+  :root {color-scheme:light dark;font:14px system-ui} body{margin:0;display:flex;flex-direction:column;height:100dvh} header{padding:8px 12px;border-bottom:1px solid #8885;display:flex;gap:12px;align-items:center} #link[hidden]{display:none} #destination{overflow-wrap:anywhere} iframe{border:0;flex:1;width:100%;min-height:0} button,a{font:inherit} #link{padding:10px;background:Canvas;border-bottom:1px solid #8885}
+  </style></head><body><header>${safeTitle}</header><div id="link" hidden><span id="destination"></span> <a id="open" target="_blank" rel="noopener noreferrer">Open link</a> <button id="dismiss">Dismiss</button></div><iframe title="Page content" sandbox="allow-scripts allow-downloads"></iframe><script>const parts=[];</script>`;
+  const finish = `<script>(()=>{
+    const frame=document.querySelector('iframe');
+    const box=document.getElementById('link');
+    const link=document.getElementById('open');
+    document.getElementById('dismiss').onclick=()=>{box.hidden=true;link.removeAttribute('href')};
+    addEventListener('message',e=>{
+      if(e.source!==frame.contentWindow||!box.hidden||e.data?.type!=='threadbear.artifact.open'||typeof e.data.url!=='string'||e.data.url.length>4096)return;
+      let url;try{url=new URL(e.data.url)}catch{return}
+      if(!['https:','http:'].includes(url.protocol)||url.username||url.password)return;
+      document.getElementById('destination').textContent=url.href;
+      link.href=url.href;box.hidden=false;
+    });
+    const decoder=new TextDecoder();let html='';
+    for(const part of parts)html+=decoder.decode(Uint8Array.from(atob(part),c=>c.charCodeAt(0)),{stream:true});
+    html+=decoder.decode();parts.length=0;
+    const bridge=${JSON.stringify("<script>addEventListener('click',e=>{const a=e.target.closest?.('a[href]');if(!a)return;let u;try{u=new URL(a.href)}catch{return}if(!['http:','https:'].includes(u.protocol))return;e.preventDefault();parent.postMessage({type:'threadbear.artifact.open',url:u.href},'*')},true);</script>").replace(/</g, '\\u003c')};
+    frame.srcdoc=html+bridge;
+  })();</script></body></html>`;
+  const encoder = new TextEncoder();
+  const reader = blob.stream().getReader();
+  let cancelled = false;
+  let released = false;
+  const release = () => { if (!released) { reader.releaseLock(); released = true; } };
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(encoder.encode(head)); },
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (cancelled) return;
+        if (done) {
+          release();
+          controller.enqueue(encoder.encode(finish));controller.close();
+          return;
+        }
+        for (let at = 0; at < value.length; at += 16_384) {
+          const encoded = btoa(String.fromCharCode(...value.subarray(at, at + 16_384)));
+          controller.enqueue(encoder.encode(`<script>parts.push("${encoded}")</script>`));
+        }
+      } catch (error) { if (!cancelled) { release(); controller.error(error); } }
+    },
+    async cancel(reason) {
+      cancelled = true;
+      if (!released) { try { await reader.cancel(reason); } finally { release(); } }
     },
   });
+  return new Response(stream, { status: 200, headers: { ...baseHeaders, 'Content-Security-Policy': ARTIFACT_CSP, 'Content-Type': 'text/html; charset=utf-8', ...extraHeaders } });
 }
 
 // Shown on GET /a/<slug> when an artifact is private and the request didn't

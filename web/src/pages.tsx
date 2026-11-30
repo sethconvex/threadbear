@@ -4,6 +4,7 @@
 // most of it is for reading: a schedule can be paused or run from here, and any
 // other change to one, or to a project, happens on the Mac or through an agent.
 import { useEffect, useState, type ReactNode } from 'react';
+import { BudgetedPicture } from './budgeted-picture';
 import { useMutation } from 'convex/react';
 import { api } from '../../convex/_generated/api';
 import { useLiveQuery, usePageAway } from './live';
@@ -381,7 +382,7 @@ export function ProjectsList({ token, selected }: { token: string; selected?: { 
                 title={p.title}
                 sub={`${p.threadCount} ${p.threadCount === 1 ? 'thread' : 'threads'}`}
                 right={p.lastActivityAt ? ago(Date.parse(p.lastActivityAt)) : undefined}
-                icon={iconOf(p) ? <img className="row-icon" src={iconOf(p)} alt="" /> : undefined}
+                icon={iconOf(p) ? <BudgetedPicture className="row-icon" src={iconOf(p)} alt="" width={24} height={24} /> : undefined}
               />
             ))}
           </ul>

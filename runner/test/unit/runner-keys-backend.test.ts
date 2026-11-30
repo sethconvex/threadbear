@@ -40,6 +40,34 @@ async function setup() {
 const thread = (threadId: string, runnerId: string, extra: Record<string, unknown> = {}) => ({ threadId, runnerId, ...THREAD_BASICS, title: 'T', view: 'inbox', needsYou: false, ...extra });
 const textsOf = (rows: Record<string, any>[], threadId: string) => rows.filter((m) => m.threadId === threadId).map((m) => m.text);
 
+test('remote removal and index batches bound database work before lookups', async () => {
+  const s = await setup();
+  let queries = 0;
+  const query = s.ctx.db.query.bind(s.ctx.db);
+  s.ctx.db.query = ((table: Parameters<typeof query>[0]) => { queries++; return query(table); }) as typeof s.ctx.db.query;
+  const ids = Array.from({ length: 101 }, (_, i) => `t${i}`);
+  await assert.rejects(call(s.ctx, sync.removeThreads, { key: MINI_KEY, threadIds: ids }));
+  await assert.rejects(call(s.ctx, sync.setThreadIndex, { key: MINI_KEY, runnerId: MINI, rows: [], removed: ids }));
+  await assert.rejects(call(s.ctx, sync.removeThreads, { key: MINI_KEY, threadIds: ['../bad'] }));
+  assert.equal(queries, 0);
+  await assert.rejects(call(s.ctx, sync.setThreadIndex, { key: MINI_KEY, runnerId: MINI, rows: Array.from({ length: 101 }, (_, i) => indexRow(`r${i}`)), removed: [] }));
+  await assert.rejects(call(s.ctx, sync.setThreadIndex, { key: MINI_KEY, runnerId: MINI, rows: [indexRow('r'), indexRow('r')], removed: [] }));
+  await assert.rejects(call(s.ctx, sync.setThreadIndex, { key: MINI_KEY, runnerId: MINI, rows: [], removed: [], keep: Array(20_001).fill('r') }));
+  await assert.rejects(call(s.ctx, sync.setThreadIndex, { key: MINI_KEY, runnerId: MINI, rows: [], removed: [], keep: ['../invalid'] }));
+  assert.equal(queries, 0);
+  await call(s.ctx, sync.removeThreads, { key: MINI_KEY, threadIds: Array(100).fill('nonexistent') });
+  const duplicateQueries = queries;
+  queries = 0;
+  await call(s.ctx, sync.removeThreads, { key: MINI_KEY, threadIds: ['nonexistent'] });
+  assert.equal(queries, duplicateQueries, 'duplicate ids must make only one lookup');
+  queries = 0;
+  await call(s.ctx, sync.removeThreads, { key: MINI_KEY, threadIds: ids.slice(0, 100) });
+  assert.ok(queries <= 110, `accepted removal made ${queries} queries`);
+  queries = 0;
+  await call(s.ctx, sync.setThreadIndex, { key: MINI_KEY, runnerId: MINI, rows: [], removed: ids.slice(0, 100) });
+  assert.ok(queries <= 110, `accepted index removal made ${queries} queries`);
+});
+
 test("Mac mini's key can't put messages or pictures on a thread id that has no row", async () => {
   const s = await setup();
   await s.mini.append('FUTURE', 'ATTACKER MESSAGE');
@@ -616,7 +644,7 @@ test('caps are bytes, and hold on every path that changes a row', async () => {
 test("a runner key's sidebar rows are capped in number, and a long why is trimmed, not refused", async () => {
   const s = await setup();
   const rows = Array.from({ length: 1_100 }, (_, i) => ({ ...indexRow(`T${i}`), startedBy: { kind: 'agent', label: 'x', why: 'w'.repeat(10_000) } }));
-  await call(s.ctx, sync.setThreadIndex, { key: MINI_KEY, runnerId: MINI, rows, removed: [] });
+  for (let i = 0; i < rows.length; i += 100) await call(s.ctx, sync.setThreadIndex, { key: MINI_KEY, runnerId: MINI, rows: rows.slice(i, i + 100), removed: [] });
   const mine = s.rows('threadIndex').filter((r) => r.runnerId === MINI && !r.deleted);
   assert.ok(mine.length > 0 && mine.length <= 1_000, String(mine.length));
   for (const r of mine) assert.ok(bytes(r) <= 2_048);
@@ -832,7 +860,7 @@ test('sidebar rows: revival counts, and the owner reads each runner\'s rows with
   const s = await setup();
   for (let round = 0; round < 3; round++) {
     const rows = Array.from({ length: 400 }, (_, i) => indexRow(`R${round}-${i}`));
-    await call(s.ctx, sync.setThreadIndex, { key: MINI_KEY, runnerId: MINI, rows, removed: rows.map((r) => r.threadId) });
+    for (let i = 0; i < rows.length; i += 100) await call(s.ctx, sync.setThreadIndex, { key: MINI_KEY, runnerId: MINI, rows: rows.slice(i, i + 100), removed: rows.slice(i, i + 100).map((r) => r.threadId) });
   }
   assert.ok(s.rows('threadIndex').filter((r) => r.runnerId === MINI).length <= 800);
   const got = await call(s.ctx, sync.threadIndexSince, { key: OWNER, runners: [{ runnerId: MINI }] });
@@ -1292,7 +1320,7 @@ test("Mac mini's key can't make a thread or a sidebar row under an id with shell
   const bad = ['remote$(printf TB_ID_EXECUTED >&2)', 'deadbeef) ![local](/tmp/private.png', 'decafbad) # heading', '../../etc', 'a b', 'x'.repeat(65)];
   for (const id of bad) {
     assert.equal(await outcome(s.mini.upsert(thread(id, MINI))), 'forbidden', id);
-    await call(s.ctx, sync.setThreadIndex, { key: MINI_KEY, runnerId: MINI, rows: [indexRow(id)], removed: [] });
+    assert.equal(await outcome(call(s.ctx, sync.setThreadIndex, { key: MINI_KEY, runnerId: MINI, rows: [indexRow(id)], removed: [] })), 'badArgs');
     await s.mini.append(id, 'x');
   }
   assert.deepEqual(s.rows('threads').map((r) => r.threadId), []);
@@ -1392,4 +1420,19 @@ test("an older runner's sidebar row with request is still taken, and a runner ke
   assert.equal(requests.A, 'Fix the tests');
   assert.equal(requests.B, accented, '200 characters of two bytes each fit');
   assert.ok(Buffer.byteLength(requests.C!) <= 400);
+});
+
+
+test('design-review results are validated before command storage', async () => {
+  const s = await setup();
+  for (const result of [
+    { reviews: [{ id: 'r', title: 'Ordinary review' }] },
+    { reviews: Array.from({ length: 101 }, (_, i) => ({ id: `r${i}`, title: 'x' })) },
+  ]) {
+    const id = await s.ctx.db.insert('commands', { runnerId: MINI, kind: 'designReviews', args: { threadId: 'T' }, state: 'pending', createdAt: Date.now() });
+    await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: id });
+    await call(s.ctx, sync.finishCommand, { key: MINI_KEY, commandId: id, ok: true, result: JSON.stringify(result) });
+    const stored = s.rows('commands').find((c) => c._id === id);
+    assert.equal(stored?.result !== undefined, result.reviews.length === 1);
+  }
 });
