@@ -73,11 +73,14 @@ class SettingsTest {
 
     @Test fun starredModelsQueryAndMutationCarryWireArgs() = runTest {
         val t = FakeTransport()
-        t.subs["phone:starredModels"] = listOf(
-            "null",
-            """{"models":["opencode:google/gemini-4-neon","codex:gpt-6.2-sol"],"rev":1}""",
-            """{"models":[],"rev":2}""",
-        )
+        t.subscriptions = { name, _ ->
+            if (name != "phone:starredModels") emptyList()
+            else listOf(
+                "null",
+                """{"models":["opencode:google/gemini-4-neon","codex:gpt-6.2-sol"],"rev":1}""",
+                """{"models":[],"rev":2}""",
+            )
+        }
         t.mutations = { _, _ -> """{"models":["opencode:google/gemini-4-neon"],"rev":1}""" }
         val b = PhoneBackend(t, "x")
         val seen = mutableListOf<StarredModelsSnapshot?>()

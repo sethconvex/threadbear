@@ -623,7 +623,7 @@ data class StarredModelsSnapshot(val models: List<String>, val rev: Int) {
             val models = o.arr("models")
                 ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
                 ?: throw BadRow("Missing models")
-            val rev = o.int("rev") ?: 1
+            val rev = o.num("rev")?.wholeCount() ?: 1
             return StarredModelsSnapshot(models, rev)
         }
     }
