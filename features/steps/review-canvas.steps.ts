@@ -310,7 +310,8 @@ async function stillCamera(world: ThreadbearWorld): Promise<number[]> {
   });
   return camera;
 }
-async function wheelOverBoard(world: ThreadbearWorld, withCommand: boolean): Promise<void> {
+type WheelAt = 'middle' | 'beside';
+async function wheelOverBoard(world: ThreadbearWorld, withCommand: boolean, start: WheelAt = 'middle', carryOnBeside = false): Promise<void> {
   assert.equal(process.platform, 'darwin');
   assert.equal(process.env.TB_REAL_SCREEN, '1', 'Real wheel events run only on a check host desktop');
   const { guardInput, screenWindows, swiftTool } = await import('../tools/real-screen.ts');
@@ -323,9 +324,16 @@ async function wheelOverBoard(world: ThreadbearWorld, withCommand: boolean): Pro
   const win = screenWindows().find((w) => w.pid === pid && w.layer === 0 && w.alpha > 0 && w.frame[2]! >= 600 && w.frame[3]! >= 400);
   assert.ok(win, 'the review window is on screen');
   const [x, y, w, h] = win.frame as [number, number, number, number];
-  const at: [number, number] = [Math.round(x + w / 2), Math.round(y + h * 0.45)];
-  guardInput(pid, [at]);
-  execFileSync(swiftTool('post-wheel'), [String(at[0]), String(at[1]), '3', ...(withCommand ? ['cmd'] : [])]);
+  // The middle is the card a fly to one shot leaves there; beside it, near the
+  // window's left edge, is the board around it (a fresh wheel there zooms, which
+  // the scenario checks, so a card there fails rather than passes).
+  const point = (where: WheelAt): [number, number] => [Math.round(where === 'middle' ? x + w / 2 : x + 60), Math.round(y + h * 0.45)];
+  const at = point(start);
+  const then = point('beside');
+  guardInput(pid, carryOnBeside ? [at, then] : [at]);
+  const args = [String(at[0]), String(at[1]), '3', ...(withCommand ? ['cmd'] : [])];
+  if (carryOnBeside) args.push('then', String(then[0]), String(then[1]), '4');
+  execFileSync(swiftTool('post-wheel'), args);
   await sleep(500);
 }
 When('I turn the mouse wheel over the middle of the board', async function (this: ThreadbearWorld) {
@@ -333,6 +341,12 @@ When('I turn the mouse wheel over the middle of the board', async function (this
 });
 When('I turn the mouse wheel with Command over the middle of the board', async function (this: ThreadbearWorld) {
   await wheelOverBoard(this, true);
+});
+When('I spin the mouse wheel over the middle of the board and carry on beside it', async function (this: ThreadbearWorld) {
+  await wheelOverBoard(this, false, 'middle', true);
+});
+When('I turn the mouse wheel beside the middle of the board', async function (this: ThreadbearWorld) {
+  await wheelOverBoard(this, false, 'beside');
 });
 Then('the board kept its zoom', async function (this: ThreadbearWorld) {
   const before = wheelFrom.get(this);

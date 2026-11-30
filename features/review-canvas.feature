@@ -125,6 +125,20 @@ Feature: The review as a canvas
     And I turn the mouse wheel over the middle of the board
     Then the board zoomed
 
+  # Mike, 30 Nov 2026: scrolling a page and moving out quickly zoomed the
+  # board with the scroll's last notches. A spin stays where it started, and
+  # only a new one (after a pause) beside the page zooms.
+  @review.canvas @review.media @swift-pending @windows-pending @linux-pending @real-screen
+  Scenario: A wheel spin that starts over live HTML keeps scrolling it after the pointer leaves
+    Given the agent shows options with several shots each
+    When I open that review
+    And the board flies to option "B", shot 2
+    Then HTML option "B", shot 2 is live on the board
+    When I spin the mouse wheel over the middle of the board and carry on beside it
+    Then the board kept its zoom
+    When I turn the mouse wheel beside the middle of the board
+    Then the board zoomed
+
   @review.canvas @review.media @swift-pending
   Scenario: Double-clicking HTML only looks closer and keeps its marks
     Given the agent shows options with several shots each

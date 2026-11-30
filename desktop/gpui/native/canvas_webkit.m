@@ -203,7 +203,11 @@ static void tb_place_in_parent(NSView *view, NSRect slot) {
 @property(nonatomic, copy) NSArray<NSValue *> *scrollZones;
 @end
 
-@implementation TBCanvasWebView
+@implementation TBCanvasWebView {
+  // The last mouse-wheel notch's time, and whether its spin goes to the page under it.
+  NSTimeInterval _wheelAt;
+  BOOL _wheelToPage;
+}
 
 - (BOOL)becomeFirstResponder {
   BOOL ok = [super becomeFirstResponder];
@@ -223,6 +227,15 @@ static void tb_place_in_parent(NSView *view, NSRect slot) {
 // Cmd/Ctrl+trackpad scroll BEFORE WebKit dispatches to any child iframe, so
 // zooming round the cursor works anywhere on the board. A plain wheel over a
 // live HTML card is the exception: it goes to WebKit and scrolls that page.
+//
+// A wheel's notches stay with wherever they started, as browsers latch them:
+// a spin (and the notches a free-spinning or smoothed wheel keeps sending after
+// the finger stops) that began over a page keeps scrolling it when the pointer
+// leaves, and one that began zooming keeps zooming as cards slide under the
+// pointer. Mike, 30 Nov: scrolling a page and moving out quickly zoomed the
+// board with the scroll's leftover notches. A pause of TBWheelLatchGap ends it.
+static const NSTimeInterval TBWheelLatchGap = 0.4;
+
 - (BOOL)overScrollZone:(NSEvent *)event {
   NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
   NSPoint top = NSMakePoint(pt.x, self.isFlipped ? pt.y : (NSHeight(self.bounds) - pt.y));
@@ -238,10 +251,21 @@ static void tb_place_in_parent(NSView *view, NSRect slot) {
   BOOL isWheel = (event.phase == NSEventPhaseNone && event.momentumPhase == NSEventPhaseNone);
   NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
   BOOL zoomMod = (flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0;
-  // A plain wheel over a live HTML card scrolls that page, not the board.
-  if (isWheel && !zoomMod && [self overScrollZone:event]) {
-    [super scrollWheel:event];
-    return;
+  // A plain wheel over a live HTML card scrolls that page, not the board,
+  // and the rest of that spin follows it (TBWheelLatchGap).
+  if (isWheel && !zoomMod) {
+    BOOL latched = _wheelAt > 0 && event.timestamp - _wheelAt < TBWheelLatchGap;
+    BOOL toPage = latched ? _wheelToPage : [self overScrollZone:event];
+    _wheelAt = event.timestamp;
+    _wheelToPage = toPage;
+    if (toPage) {
+      [super scrollWheel:event];
+      return;
+    }
+  } else if (isWheel) {
+    // Command or Control asks for a zoom wherever it is; the spin stays a zoom.
+    _wheelAt = event.timestamp;
+    _wheelToPage = NO;
   }
   if (isWheel || zoomMod) {
     double dy = event.scrollingDeltaY;

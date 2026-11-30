@@ -1154,7 +1154,7 @@ origin backed by `LocalPreviewSite` (single-file digest-checked, zero network,
 clipboard/drag/print/file-picker blocked). Mouse-wheel and trackpad-pinch zoom
 work over the entire board, except that a plain mouse wheel over a live HTML
 card scrolls that page (the board sends the cards' on-screen rects to the
-native view as `scrollZones`; ⌘/Ctrl+wheel and pinch still zoom there), while holding
+native view as `scrollZones`; ⌘/Ctrl+wheel and pinch still zoom there; a spin stays with where it started until a 0.4 s pause), while holding
 Space, middle-dragging, or switching to a mark tool routes pointer input back
 to the board; if an HTML file changes on disk it reverts to its snapshot with a
 dismissible media notice. Videos and sounds play inline with native controls. On older macOS, Windows, and Linux, the GPUI
