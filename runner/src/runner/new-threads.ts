@@ -270,12 +270,13 @@ export const newThreadsPart = {
     let poolId: string | undefined;
     let accountId = params.accountId;
     let model = params.model;
+    let usesFallback = false;
     const modelFallback = Boolean(params.origin === 'schedule' && params.poolId && params.model && params.modelFallback && !accountId);
     if (accountId === undefined && (params.poolId !== undefined || !peekRunnerJson(this.cfg.home).defaults?.keepAccount)) {
       const picked = this.pickForNew({ poolId: params.poolId, cwd, model, modelFallback, provider: params.provider, onlyProvider: params.onlyProvider });
       if (picked) {
         ({ poolId, accountId } = picked);
-        if (picked.useDefaultModel) model = undefined;
+        usesFallback = picked.useDefaultModel === true;
       }
     }
     // A schedule pinned to a signed-out login runs this time on a pool
@@ -294,6 +295,7 @@ export const newThreadsPart = {
     accountId ??= this.defaultAccountId();
     const account = this.accounts.get(accountId);
     if (!account) throw new RpcError(ErrorCode.accountNotFound, `No account called ${accountId}`);
+    if (usesFallback) model = this.scheduleFallbackModel(account, this.clock.now()) ?? undefined;
     this.checkProvider(account);
     if (model && account.models === undefined && account.provider !== 'claude' && account.provider !== 'codex') throw new ModelListsPending([account]);
     if (!isDirectory(cwd)) throw new RpcError(ErrorCode.badParams, `Folder not found: ${cwd}`);
@@ -326,14 +328,15 @@ export const newThreadsPart = {
       pendingApprovals: [],
       ...(params.coordinatorHelperFor ? { coordinatorHelperFor: params.coordinatorHelperFor } : {}),
     };
-    const checked = this.checkSettings(account, model || this.defaultModelFor(account.provider), params.effort ?? this.defaultEffortFor(account.provider));
-    if (modelFallback && !model) {
+    const selectedModel = usesFallback ? model : model || this.defaultModelFor(account.provider);
+    const checked = this.checkSettings(account, selectedModel, params.effort ?? this.defaultEffortFor(account.provider));
+    if (usesFallback) {
       const uses = checked.model ?? account.defaultModel;
       checked.notes.unshift(`${params.model} is unavailable in the schedule's pool, so this run uses ${uses ? modelTitle(account, uses) : "the account's default model"}.`);
     }
     if (checked.model) {
       rec.model = checked.model;
-      if (model === checked.model) {
+      if (!usesFallback && model === checked.model) {
         rec.explicitModel = explicitModelKind(account, checked.model);
         if (modelFallback) rec.modelFallback = true;
       }

@@ -14,7 +14,7 @@ import { historyItems, selectHistory } from '../handoff-history.ts';
 import type { ThreadState } from '../runner.ts';
 import type { ThreadRecord } from '../store.ts';
 import { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_SIGNED_OUT } from './carry-on.ts';
-import { modelAccounts, modelRow, modelTitle, ModelListsPending, nativeModelProvider, pickerModelRow } from './models.ts';
+import { exhaustedModelWindow, isExhaustedModelWindow, modelAccounts, modelRow, modelTitle, ModelListsPending, nativeModelProvider, pickerModelRow } from './models.ts';
 import { providerName } from '../providers.ts';
 
 export const poolsPart = {
@@ -150,8 +150,8 @@ export const poolsPart = {
       }
       const pooled = matches.filter((a) => pooledIds.has(a.id));
       const known = pooled.length ? pooled : matches;
-      if (p.modelFallback && pool) preferredWithoutRoom = poolAccounts(pool, known)[0]?.id;
-      const candidates = p.modelFallback ? known.filter(loginOk) : known;
+      if (p.modelFallback && pool) preferredWithoutRoom = poolAccounts(pool, known).find((a) => !a.signedOut && !a.planEnded)?.id;
+      const candidates = p.modelFallback ? known.filter((a) => loginOk(a) && !exhaustedModelWindow(a, model, now)) : known;
       // Both remote pickers show duplicate ids once, with Claude and
       // Codex first. A Mac picker can name its provider.
       const first = candidates.find((a) => a.provider === 'claude') ?? candidates.find((a) => a.provider === 'codex') ?? candidates[0];
@@ -171,7 +171,8 @@ export const poolsPart = {
       // Prefixes are a cold native fallback only once ACP lists are known.
       const native = nativeModelProvider(model);
       if (native) {
-        const unprobed = members.filter((a) => a.provider === native && a.models === undefined && this.modelFits(a, model));
+        const unprobed = members.filter((a) => a.provider === native && a.models === undefined && this.modelFits(a, model)
+          && (!p.modelFallback || !exhaustedModelWindow(a, model, now)));
         for (const candidate of search) {
           const accountId = pickInPool(candidate, unprobed, { provider: native, prefer, now });
           if (accountId) return { poolId: candidate.id, accountId };
@@ -185,16 +186,39 @@ export const poolsPart = {
     const providers = poolProviders(pool, accounts);
     const mainProviders = poolProviders(pool, accounts.filter((a) => !isBackup(pool, a)));
     const provider = !p.modelFallback && hint && providers.includes(hint) ? hint : mainProviders[0] ?? providers[0];
-    let accountId = pickInPool(pool, accounts, { provider, prefer, now });
+    const fallback = p.modelFallback ? accounts.filter((a) => this.scheduleFallbackModel(a, now) !== null) : accounts;
+    let accountId = pickInPool(pool, fallback, { provider, prefer, now });
     if (!accountId && (p.modelFallback || !(p.model && hint === provider))) {
-      const next = nextLogin(pool, accounts, { accountId: '', provider }, now);
+      const next = nextLogin(pool, fallback, { accountId: '', provider }, now);
       if (!('waitUntil' in next)) accountId = next.accountId;
     }
     // If there is nothing to fall back to yet, keep the preferred model
     // on the waiting thread. The next login with room can still take it.
     if (!accountId && preferredWithoutRoom) return { poolId: pool.id, accountId: preferredWithoutRoom };
+    if (!accountId && p.modelFallback) {
+      const canSignIn = (a: Account) => !a.signedOut && !a.planEnded;
+      accountId = poolAccounts(pool, fallback).find(canSignIn)?.id ?? poolAccounts(pool, accounts).find(canSignIn)?.id;
+    }
     accountId ??= poolAccounts(pool, accounts).find((a) => a.provider === provider)?.id ?? poolAccounts(pool, accounts)[0].id;
     return { poolId: pool.id, accountId, ...(p.modelFallback ? { useDefaultModel: true } : {}) };
+  },
+
+  // Undefined leaves the model to the CLI. Null means its known models
+  // and default have no room, so use another login if possible.
+  scheduleFallbackModel(this: Runner, account: Account, now: number): string | undefined | null {
+    const configured = this.defaultModelFor(account.provider);
+    const configuredFits = configured && this.modelFits(account, configured);
+    const cliDefault = configuredFits ? configured : account.defaultModel;
+    if (cliDefault && !exhaustedModelWindow(account, cliDefault, now)) return configuredFits ? configured : undefined;
+    const hasModelLimits = account.usage?.windows.some((w) => isExhaustedModelWindow(w, now));
+    if (account.provider !== 'claude' || (!cliDefault && !hasModelLimits)) return configuredFits ? configured : undefined;
+    const canRun = (model: string) => !exhaustedModelWindow(account, model, now);
+    if (this.modelFits(account, 'opus') && canRun('opus')) return 'opus';
+    return account.models?.find((m) => canRun(m.id))?.id ?? null;
+  },
+
+  needsScheduledFallback(this: Runner, rec: ThreadRecord, account: Account): boolean {
+    return !!(rec.modelFallback && rec.model && (!this.modelFits(account, rec.model) || exhaustedModelWindow(account, rec.model, this.clock.now())));
   },
 
   // The same list drives retries, waits and moves. The current login can
@@ -208,7 +232,11 @@ export const poolsPart = {
       ? modelAccounts(peers, model)
       : peers.filter((a) => explicitModel === 'pickerId' ? pickerModelRow(a, model) !== undefined : modelRow(a, model)?.model === model);
     if (current) matches.push(current);
-    if (rec.modelFallback && !matches.some(loginOk)) return accounts;
+    if (rec.modelFallback) {
+      const now = this.clock.now();
+      const preferred = matches.filter((a) => !exhaustedModelWindow(a, model, now));
+      return preferred.some(loginOk) ? preferred : accounts.filter((a) => this.scheduleFallbackModel(a, now) !== null);
+    }
     return matches;
   },
 
@@ -239,7 +267,8 @@ export const poolsPart = {
     }
     const now = this.clock.now();
     const was = this.usableAccounts().find((a) => a.id === rec.accountId);
-    if (was) this.markRanDry(was);
+    const modelLimit = rec.modelFallback && rec.model && was && loginOk(was) ? exhaustedModelWindow(was, rec.model, now) : undefined;
+    if (was && !modelLimit) this.markRanDry(was);
     if (this.bucket(rec) !== 'inbox') return;
     // A message sent meanwhile goes next; the before-a-turn check moves it.
     if (rec.queue.length) return;
@@ -249,7 +278,7 @@ export const poolsPart = {
     // A carry-on that runs dry too moves on again while another login has
     // room (Mike, 12 Nov: it should just carry on). It can't loop: each
     // login that runs dry is marked blocked until its window resets.
-    const next = nextLogin(pool, accounts, rec, now);
+    const next = nextLogin(pool, accounts, modelLimit ? { ...rec, accountId: '' } : rec, now);
     if ('waitUntil' in next) {
       if (waits) {
         const lead = rec.explicitModel && rec.model && !rec.modelFallback
@@ -259,7 +288,7 @@ export const poolsPart = {
       }
       return;
     }
-    this.moveLogin(st, accounts.find((a) => a.id === next.accountId)!, `${title} ${was ? limitWhy(was, now, true) : 'hit its usage limit'}`);
+    this.moveLogin(st, accounts.find((a) => a.id === next.accountId)!, `${title} ${modelLimit ? `hit its ${modelLimit.title} limit` : was ? limitWhy(was, now, true) : 'hit its usage limit'}`);
     this.carryOn(st, CARRY_ON_MOVED);
   },
 
@@ -283,7 +312,12 @@ export const poolsPart = {
     // a fork's): never move back onto it.
     const eligible = this.poolTurnAccounts(rec, pool, accounts.map((a) => (a.id === rec.accountId ? { ...a, signedOut: true } : a)));
     const next = nextLogin(pool, eligible, rec, this.clock.now());
-    if ('waitUntil' in next) return;
+    if ('waitUntil' in next) {
+      if (rec.modelFallback && rec.carryOnAtReset !== false && poolAccounts(pool, eligible).some((a) => !a.signedOut && !a.planEnded)) {
+        this.startWait(st, next, `${was.title} is signed out and the pool's other available logins are out of room.`);
+      }
+      return;
+    }
     this.moveLogin(st, accounts.find((a) => a.id === next.accountId)!, `${was?.title ?? rec.accountId} is signed out`);
     this.carryOn(st, CARRY_ON_SIGNED_OUT);
   },
@@ -322,33 +356,37 @@ export const poolsPart = {
   // is a note in the transcript.
   moveLogin(this: Runner, st: ThreadState, to: Account, why: string): void {
     const { rec, rt } = st;
-    if (rec.sessionUsed || rt.session) rec.handoff ??= { fromCwd: rec.moved?.fromCwd ?? rec.cwd, fromAccountId: rec.accountId };
-    delete rec.moved;
+    const accountChanged = rec.accountId !== to.id;
+    if (accountChanged) {
+      if (rec.sessionUsed || rt.session) rec.handoff ??= { fromCwd: rec.moved?.fromCwd ?? rec.cwd, fromAccountId: rec.accountId };
+      delete rec.moved;
+    }
     rec.accountId = to.id;
     // The app keeps this note on show by its shape, "Moved to <login>:
     // <why>" (is_login_note in desktop/core/src/reducer/row.rs), so Mike
     // sees a thread change login by itself. Reword it there too.
-    let note = `Moved to ${to.title}: ${why}.`;
+    let note = accountChanged ? `Moved to ${to.title}: ${why}.` : `${why}.`;
     const providerChanged = to.provider !== rec.provider;
     if (providerChanged) {
       rec.provider = to.provider;
       delete rec.allowRules;
       delete rec.cliVersion;
     }
-    if (providerChanged || (rec.modelFallback && rec.model && !this.modelFits(to, rec.model))) {
+    if (providerChanged || this.needsScheduledFallback(rec, to)) {
+      const model = rec.modelFallback ? this.scheduleFallbackModel(to, this.clock.now()) ?? undefined : this.defaultModelFor(to.provider);
       if (rec.modelFallback) {
         delete rec.explicitModel;
         delete rec.modelFallback;
       }
-      const checked = this.checkSettings(to, this.defaultModelFor(to.provider), this.defaultEffortFor(to.provider));
+      const checked = this.checkSettings(to, model, this.defaultEffortFor(to.provider));
       if (checked.model) rec.model = checked.model;
       else delete rec.model;
       if (checked.effort) rec.effort = checked.effort;
       else delete rec.effort;
-      const model = rec.model ? modelTitle(to, rec.model) : to.defaultModel ? modelTitle(to, to.defaultModel) : "the account's default model";
+      const used = rec.model ? modelTitle(to, rec.model) : to.defaultModel ? modelTitle(to, to.defaultModel) : "the account's default model";
       note += providerChanged
-        ? ` It's on ${providerName(to.provider)} now, with ${model}${rec.sessionUsed ? ' and a summary of the thread so far' : ''}.`
-        : ` It now uses ${model}.`;
+        ? ` It's on ${providerName(to.provider)} now, with ${used}${rec.sessionUsed ? ' and a summary of the thread so far' : ''}.`
+        : ` It now uses ${used}.`;
     }
     if (rt.session) {
       this.cli(st, { kind: 'leave' });

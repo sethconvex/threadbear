@@ -4330,7 +4330,10 @@ export class Runner {
     const eligible = this.poolTurnAccounts(rec, pool, accounts);
     const current = accounts.find((a) => a.id === rec.accountId);
     const inPool = pool.accountIds.includes(rec.accountId);
-    if (current && eligible.includes(current) && inPool && loginOk(current)) return;
+    if (current && eligible.includes(current) && inPool && loginOk(current)) {
+      if (this.needsScheduledFallback(rec, current)) this.moveLogin(st, current, `${rec.model} is unavailable on ${current.title}`);
+      return;
+    }
     const now = this.clock.now();
     const next = nextLogin(pool, eligible, rec, now);
     if ('waitUntil' in next) return;

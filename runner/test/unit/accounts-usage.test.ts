@@ -392,6 +392,35 @@ test('a rejected rate limit blocks the account, fails the turn as usageLimit, an
   }
 });
 
+test("a rejected Fable window fails the turn without blocking the login's other models", () => {
+  const n = normalizer();
+  const reset = Math.floor(GENERATED / 1000) + 600;
+  const [limits] = n.handle({
+    ...RATE_LIMIT_EVENT,
+    rate_limit_info: {
+      status: 'rejected', rateLimitType: 'seven_day_overage_included', resetsAt: reset,
+      unifiedWindows: { seven_day: { utilization: 0.1, resetsAt: reset + 86_400 } },
+    },
+  });
+  assert.ok(limits?.kind === 'limits');
+  assert.equal(limits.blocked, undefined);
+  assert.deepEqual(limits.windows.map((w) => [w.title, w.remainingPercent]), [['Weekly', 90], ['Weekly Fable', 0]]);
+  const [res] = n.handle({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'Could not run the model', duration_ms: 5 });
+  assert.ok(res?.kind === 'result');
+  assert.equal(res.result.errorKind, 'usageLimit');
+  const s = setup({ now: GENERATED + 1000 });
+  const store = s.make();
+  store.start();
+  try {
+    store.record('claude-3', limits);
+    const account = { ...s.accounts.three, usage: store.usageFor(s.accounts.three) };
+    assert.equal(account.usage?.blocked, undefined);
+    assert.equal(accountRoom(account), 90);
+  } finally {
+    store.stop();
+  }
+});
+
 // What section B makes of Codex's account/rateLimits/read (the real 0.164.0
 // shape, Pro Lite: primary weekly, secondary null) plus a second, non-codex
 // bucket: the codex weekly window, and the other bucket as an extra window
