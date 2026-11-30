@@ -74,7 +74,7 @@ export type Pending = { where: string; direct: boolean; names: string[]; tpl: Tp
 // `programDirs`: for a check followed all the way (FollowOptions.strict),
 // the folders it may run programs from (trustedProgramDirs), none of which
 // it may write in.
-export type Writes = { written: [string, string][]; somewhere?: string; reached: string[]; pending?: Pending[]; deps?: [string, Deps][]; assignsAny?: boolean; exported?: string[]; cleared?: string[]; programDirs?: string[]; resolvedBins?: string[] };
+export type Writes = { written: [string, string][]; somewhere?: string; reached: string[]; pending?: Pending[]; deps?: [string, Deps][]; assignsAny?: boolean; exported?: string[]; cleared?: string[]; programDirs?: string[] };
 
 // The most of one file patch trust reads (a patch, a helper, a script, a
 // config file); it reads one bigger than this not at all, and fails closed.
@@ -575,11 +575,11 @@ function unsafeStatReason(st: fs.Stats, label: string): string | undefined {
   if (IS_WINDOWS) return undefined;
   const realKey = dirKey(realOrNearest(label));
   const ciToolCache =
-    Boolean(process.env.CI) &&
+    process.env.GITHUB_ACTIONS === 'true' &&
+    process.env.RUNNER_ENVIRONMENT === 'github-hosted' &&
     (insideDirKey(realKey, dirKey('/opt/hostedtoolcache')) ||
       insideDirKey(realKey, dirKey('/opt/pipx_bin')) ||
       insideDirKey(realKey, dirKey('/opt/pipx')) ||
-      insideDirKey(realKey, dirKey('/usr/local')) ||
       (process.env.RUNNER_TOOL_CACHE ? insideDirKey(realKey, dirKey(process.env.RUNNER_TOOL_CACHE)) : false));
   if ((st.mode & 0o002) !== 0 && !ciToolCache) return `contains world-writable path "${label}"`;
   const myUid = process.getuid?.();
@@ -3329,7 +3329,6 @@ class Reach {
       cleared: [...this.cleared],
       ...(this.assignsAny ? { assignsAny: true } : {}),
       ...(this.o.strict ? { programDirs: programHomes(this.home, this.o.top) } : {}),
-      ...(this.resolvedBins.size ? { resolvedBins: [...this.resolvedBins] } : {}),
     };
   }
 
@@ -4720,14 +4719,7 @@ export function writeProblem(w: Writes, top: string): { problem: string; definit
   if (!w.reached.length) return undefined;
   const definite = definiteWrite(written, w.reached, top);
   if (definite) return { problem: definite, definite: true };
-  if (somewhere) {
-    const fold = process.platform === 'darwin' || IS_WINDOWS;
-    const keys = (p: string) => [...new Set([path.resolve(p), realOrNearest(path.resolve(p))])].map((k) => (fold ? k.toLowerCase() : k));
-    const bins = new Set((w.resolvedBins ?? []).flatMap(keys));
-    if (w.reached.some((r) => !keys(r).every((k) => bins.has(k)))) {
-      return { problem: `${somewhere} writes files where it works out as it runs (or where its data says), which could be ones it runs, so patch trust can't follow what runs after it.`, definite: false };
-    }
-  }
+  if (somewhere) return { problem: `${somewhere} writes files where it works out as it runs (or where its data says), which could be ones it runs, so patch trust can't follow what runs after it.`, definite: false };
   return undefined;
 }
 

@@ -1181,7 +1181,6 @@ function followOutside(command: string, label: string, start: FollowOptions, rea
       writes.exported!.push(...(reach.writes.exported ?? []));
       writes.cleared!.push(...(reach.writes.cleared ?? []));
       if (reach.writes.programDirs) writes.programDirs = [...new Set([...(writes.programDirs ?? []), ...reach.writes.programDirs])];
-      if (reach.writes.resolvedBins) writes.resolvedBins = [...new Set([...(writes.resolvedBins ?? []), ...reach.writes.resolvedBins])];
     }
     for (const f of reach.files) files.add(f);
     for (const f of reach.missing) missing.add(f);
@@ -1209,7 +1208,6 @@ function followOutside(command: string, label: string, start: FollowOptions, rea
     const sp = searchPath ?? start.searchPath;
     take(reachOf(script, { ...followOptions(path.dirname(script), reads), folder: dir, outside: true, launches: start.launches, ...(sp !== undefined ? { searchPath: sp } : {}), ...(start.strict ? { strict: true } : {}) }), sp);
   }
-  if (resolvedBins.size) writes.resolvedBins = [...new Set([...(writes.resolvedBins ?? []), ...resolvedBins])];
   const cross = writeProblem(writes, start.top);
   if (cross?.definite) wrote ??= cross.problem;
   else if (cross) problem ??= cross.problem;

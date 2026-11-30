@@ -142,6 +142,16 @@ jobs:
       - name: Website tests
         run: npm run web:test
 
+      - name: Secure local PATH directories (Linux)
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        # The hosted image puts writable directories on PATH. Fix their
+        # permissions here so trust tests can use the normal safety checks.
+        run: |
+          sudo chmod go-w /usr/local/bin
+          if [ -d /usr/local/.ghcup/bin ]; then
+            sudo chmod go-w /usr/local/.ghcup/bin
+          fi
+
       - name: Runner typecheck and unit tests
         # Through check.sh, as `tb land` and the runner's self-update run
         # them: its environment for tests (no Convex, no CLI updates, no

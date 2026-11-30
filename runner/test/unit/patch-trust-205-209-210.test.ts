@@ -15,7 +15,7 @@ import { commandSha256 } from '../../src/patch-action-binding.ts';
 import { checkCardProblem, checkDigest, checkReach, liveCommandProblem, patchHash, PatchTrust } from '../../src/patch-trust.ts';
 import { actionRunProblem, applyLive, loadPatchSet, readPatchModule, runCommand, verifiedActionCommand, type LiveContext } from '../../src/patches.ts';
 import { prepareCheckSpawn, runCheck } from '../../src/schedule-check.ts';
-import { inspectPathEntry, isCompiledExecutable, isStandardRuntimeBinary, sanitizeExecutionPath, writeProblem } from '../../src/script-trust.ts';
+import { inspectPathEntry, isCompiledExecutable, isStandardRuntimeBinary, sanitizeExecutionPath } from '../../src/script-trust.ts';
 import { verifiedUrl } from '../../src/verified-imports.ts';
 
 const git = (cwd: string, ...args: string[]) =>
@@ -820,44 +820,39 @@ test('R3 regressions: Object.prototype.command accessor TOCTOU, indirect Functio
   assert.ok(claudeCommands(fmSeqRepo, os.homedir(), { grants: true })?.incomplete, 'sequence-head `- env:` with relative PATH must fail closed');
 });
 
-test('writeProblem: somewhere write check distinguishes reached scripts from resolved PATH binaries', () => {
-  const top = fs.realpathSync(tmpDir('tb-write-top-'));
-  const outsideBin = path.join(os.homedir(), '.local', 'bin', 'git');
-  const repoScript = path.join(top, 'run.sh');
+test('209: only GitHub-hosted CI gets the tool cache permission exception', { skip: IS_WINDOWS }, (t) => {
+  const top = tmpDir();
+  const stat = fs.statSync(top);
+  stat.mode |= 0o002;
+  const localDirs = ['/usr/local/bin', '/usr/local/.ghcup/bin'];
+  const toolCache = '/opt/pipx_bin';
+  const writableDirs = new Set<fs.PathLike>([...localDirs, toolCache]);
+  const statSync = fs.statSync;
+  t.mock.method(fs, 'statSync', (name: fs.PathLike) => writableDirs.has(name) ? stat : statSync(name));
+  const env = { CI: 'true', GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'self-hosted' };
+  const saved = Object.keys(env).map((key) => [key, process.env[key]] as const);
+  t.after(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  Object.assign(process.env, env);
+  assert.ok(!inspectPathEntry(toolCache, { top }).ok, 'self-hosted tools must meet normal permissions');
 
-  // Command that writes somewhere (e.g. git pull -q), but only reached outside resolved PATH binary
-  const outsideOnly = writeProblem(
-    {
-      written: [],
-      somewhere: 'the check line 1 (git)',
-      reached: [outsideBin],
-      resolvedBins: [outsideBin],
-    },
-    top,
-  );
-  assert.equal(outsideOnly, undefined, 'outside resolved PATH binary must not trigger somewhere check');
-
-  // Command that writes somewhere and reached a script (e.g. git pull -q && ./run.sh)
-  const inRepoReached = writeProblem(
-    {
-      written: [],
-      somewhere: 'the check line 1 (git)',
-      reached: [outsideBin, repoScript],
-      resolvedBins: [outsideBin],
-    },
-    top,
-  );
-  assert.ok(inRepoReached?.problem.includes('writes files where it works out as it runs'), 'reached script must trigger somewhere problem');
+  process.env.RUNNER_ENVIRONMENT = 'github-hosted';
+  assert.ok(inspectPathEntry(toolCache, { top }).ok, 'the hosted tool cache retains its exception');
+  for (const dir of localDirs) {
+    const result = inspectPathEntry(dir, { top });
+    assert.ok(!result.ok, dir);
+    assert.match(result.reason, /world-writable path/);
+  }
 });
 
-test('CI tool cache exemption: /usr/local and /usr/local/bin are allowed under CI', { skip: IS_WINDOWS }, () => {
-  const dir = makeRepo({ 'file.txt': 'hello\n' });
-  const savedCi = process.env.CI;
-  try {
-    process.env.CI = 'true';
-    assert.ok(inspectPathEntry('/usr/local/bin', { home: os.homedir(), top: dir }).ok || !fs.existsSync('/usr/local/bin'));
-    assert.ok(inspectPathEntry('/usr/local/.ghcup/bin', { home: os.homedir(), top: dir }).ok || !fs.existsSync('/usr/local/.ghcup/bin'));
-  } finally {
-    process.env.CI = savedCi;
-  }
+test('209: an unknown write stays unverified when the check runs a user script', { skip: IS_WINDOWS }, () => {
+  const checkDir = makeRepo({});
+  const scriptDir = makeRepo({ 'tool.sh': '#!/bin/sh\necho ready\n' });
+  const script = path.join(scriptDir, 'tool.sh');
+  const digest = checkDigest(`PATH=/usr/bin:/bin git pull -q; "${script}"`, checkDir);
+  assert.match(digest.problem ?? '', /writes files where it works out as it runs/);
 });
