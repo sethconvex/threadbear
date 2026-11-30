@@ -216,6 +216,8 @@ export class MemoryVault {
   private readonly log?: Pick<Logger, 'info' | 'warn' | 'debug'>;
   private readonly gitEnabled: boolean;
   private sigs: Record<string, string>;
+  private sigsStamp = '';
+  private pendingSigUpdates = new Map<string, string | null>();
   private warnedTamper = new Map<string, string>();
   private initialized = false;
   private bootstrapped = false;
@@ -230,6 +232,7 @@ export class MemoryVault {
     this.log = opts.log;
     this.gitEnabled = opts.git !== false;
     this.sigs = this.loadSigs();
+    this.sigsStamp = this.sigsFileStamp();
   }
 
   /** Creates `<dataDir>/memory-vault/` and initializes git tracking once. */
@@ -425,6 +428,7 @@ export class MemoryVault {
       [`projects/${project.id}/STATE.md`, project.archived || !project.state.trim() ? '' : `# ${project.title} — State\n\n${project.state.trim()}\n`],
       [`projects/${project.id}/NOTES.md`, project.archived || !project.notes.trim() ? '' : `# ${project.title} — Project Notes\n\n${project.notes.trim()}\n`],
     ];
+    this.refreshSigsIfChanged();
     let changed = false;
     let sigsChanged = false;
     for (const [rel, body] of fields) {
@@ -433,7 +437,7 @@ export class MemoryVault {
       if (!body) {
         if (fs.existsSync(target) || rel in this.sigs) {
           fs.rmSync(target, { force: true });
-          delete this.sigs[rel];
+          this.forgetSig(rel);
           changed = true;
           sigsChanged = true;
         }
@@ -446,6 +450,35 @@ export class MemoryVault {
       sigsChanged = true;
     }
     if (sigsChanged) this.saveSigs();
+    // Retire any unsigned legacy pre-HMAC `projects/<id>/MEMORY.md` left behind
+    // by the initial build (before project notes moved to `NOTES.md`), ONLY when
+    // 100% of its body is already preserved verbatim in the signed `NOTES.md`.
+    const notesTrimmed = project.archived ? '' : project.notes.trim();
+    if (notesTrimmed) {
+      const parentAbs = this.ensureRealVaultDir(`projects/${project.id}`);
+      if (parentAbs) {
+        const memRel = `projects/${project.id}/MEMORY.md`;
+        const memAbs = path.join(parentAbs, 'MEMORY.md');
+        let st: fs.Stats | undefined;
+        try {
+          st = fs.lstatSync(memAbs);
+        } catch {
+          // Not present.
+        }
+        if (st && !st.isSymbolicLink() && st.isFile()) {
+          const memText = readPlainFile(memAbs);
+          if (memText !== undefined && !this.verified(memRel, memText)) {
+            const match = /^# [^\n]+ — Memory\n\n([\s\S]+)$/.exec(memText);
+            const legacyBody = match?.[1]?.trim() ?? '';
+            if (legacyBody && (notesTrimmed === legacyBody || notesTrimmed.startsWith(`${legacyBody}\n`))) {
+              fs.rmSync(memAbs, { force: true });
+              changed = true;
+              this.log?.info('memory vault retired pre-signing project MEMORY.md duplicate superseded by signed NOTES.md', { path: memRel });
+            }
+          }
+        }
+      }
+    }
     if (changed && this.gitEnabled && isDirectory(path.join(this.dir, '.git'))) {
       gitRun(this.dir, ['add', '-A', '--', `projects/${project.id}`]);
       if (!gitRun(this.dir, ['diff', '--cached', '--quiet']).ok) {
@@ -633,8 +666,9 @@ export class MemoryVault {
     if (!target) return false;
     if (text === undefined) {
       fs.rmSync(target, { force: true });
+      this.refreshSigsIfChanged();
       if (rel in this.sigs) {
-        delete this.sigs[rel];
+        this.forgetSig(rel);
         this.saveSigs();
       }
       return true;
@@ -819,6 +853,11 @@ export class MemoryVault {
     if (!st.isFile()) return undefined;
     const text = readPlainFile(abs);
     if (text !== undefined && this.verified(rel, text)) return text;
+    // Re-read both sigs and file once in case a concurrent runner (e.g. primary
+    // during handover) was mid-update between writing the file and saving sigs.
+    this.reloadSigsFromDisk();
+    const recheck = readPlainFile(abs);
+    if (recheck !== undefined && this.verified(rel, recheck)) return recheck;
     // Quarantine unverified or oversized bytes so no user data is silently lost.
     const backedUp = this.backupUnverifiedFile(abs, 'tampered', rel);
     if (!backedUp) {
@@ -921,8 +960,9 @@ export class MemoryVault {
     if (!target) return;
     const existed = fs.existsSync(target);
     fs.rmSync(target, { force: true });
+    this.refreshSigsIfChanged();
     if (rel in this.sigs) {
-      delete this.sigs[rel];
+      this.forgetSig(rel);
       this.saveSigs();
     }
     if (existed && this.gitEnabled && fs.existsSync(path.join(this.dir, '.git'))) {
@@ -958,7 +998,33 @@ export class MemoryVault {
     return crypto.createHmac('sha256', this.token).update(SIG_CONTEXT).update(`${tier}\n${rel}\n`).update(text, 'utf8').digest('hex');
   }
 
+  private sigsFileStamp(): string {
+    try {
+      const st = fs.lstatSync(this.sigsFile);
+      if (!st.isFile()) return '';
+      return `${st.ino}:${st.size}:${st.mtimeMs}`;
+    } catch {
+      return '';
+    }
+  }
+
+  private reloadSigsFromDisk(): void {
+    const stamp = this.sigsFileStamp();
+    const merged = this.loadSigs();
+    for (const [k, v] of this.pendingSigUpdates) {
+      if (v === null) delete merged[k];
+      else merged[k] = v;
+    }
+    this.sigs = merged;
+    this.sigsStamp = stamp;
+  }
+
+  private refreshSigsIfChanged(): void {
+    if (this.sigsFileStamp() !== this.sigsStamp) this.reloadSigsFromDisk();
+  }
+
   private verified(rel: string, text: string): boolean {
+    this.refreshSigsIfChanged();
     const got = this.sigs[rel];
     if (typeof got !== 'string' || !got) return false;
     const want = Buffer.from(this.mac(rel, text), 'utf8');
@@ -967,8 +1033,15 @@ export class MemoryVault {
   }
 
   private recordSig(rel: string, text: string): void {
-    this.sigs[rel] = this.mac(rel, text);
+    const sig = this.mac(rel, text);
+    this.sigs[rel] = sig;
+    this.pendingSigUpdates.set(rel, sig);
     this.warnedTamper.delete(rel);
+  }
+
+  private forgetSig(rel: string): void {
+    delete this.sigs[rel];
+    this.pendingSigUpdates.set(rel, null);
   }
 
   private loadSigs(): Record<string, string> {
@@ -988,6 +1061,14 @@ export class MemoryVault {
   }
 
   private saveSigs(): void {
+    const merged = this.loadSigs();
+    for (const [k, v] of this.pendingSigUpdates) {
+      if (v === null) delete merged[k];
+      else merged[k] = v;
+    }
+    this.sigs = merged;
     atomicWriteFileSync(this.sigsFile, JSON.stringify(this.sigs, null, 2) + '\n', 0o600);
+    this.sigsStamp = this.sigsFileStamp();
+    this.pendingSigUpdates.clear();
   }
 }

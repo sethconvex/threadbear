@@ -668,3 +668,72 @@ test('round 2 upgrade safety: importLegacyOnce preserves pre-existing unsigned d
   assert.equal(fs.readdirSync(backupDir).length, 1);
   assert.match(fs.readFileSync(path.join(backupDir, fs.readdirSync(backupDir)[0]!), 'utf8'), /Pre-upgrade custom memory/);
 });
+
+test('handover: draining runner reloads updated sigs from primary without false rejections or lost sigs', () => {
+  const root = tmp();
+  const home = path.join(root, 'Users', 'alex');
+  const repo = path.join(home, 'dev', 'me', 'app');
+  fs.mkdirSync(repo, { recursive: true });
+  const dataDir = path.join(root, 'data');
+
+  const warnings: string[] = [];
+  const log = { info() {}, debug() {}, warn(msg: string) { warnings.push(msg); } };
+
+  const draining = new MemoryVault({ dataDir, token: 'shared-tok', log, git: false });
+  draining.syncProject({ id: 'p_tb', title: 'Threadbear', goals: 'Ship', state: 'v1', notes: 'initial notes' });
+
+  // New primary runner starts with the same token and updates STATE.md + NOTES.md.
+  const primary = new MemoryVault({ dataDir, token: 'shared-tok', log, git: false });
+  primary.syncProject({ id: 'p_tb', title: 'Threadbear', goals: 'Ship', state: 'v2 live on M5', notes: 'initial notes\nupdated by primary' });
+
+  // Draining runner still has old in-memory sigs, yet must reload on demand and accept v2 cleanly!
+  assert.match(draining.read('projects/p_tb/STATE.md')!, /v2 live on M5/);
+  assert.equal(draining.isVerified('vault/projects/p_tb/NOTES.md'), true);
+  const brief = draining.briefFor({ cwd: repo, home, projectIds: ['p_tb'] })!;
+  assert.match(brief, /updated by primary/);
+  assert.equal(warnings.length, 0, `expected zero tamper warnings during handover, got: ${warnings.join('; ')}`);
+  assert.equal(fs.existsSync(path.join(dataDir, 'memory-offers', 'tampered')), false);
+
+  // When draining writes a different project, it merges sigs without wiping primary's p_tb signatures.
+  draining.syncProject({ id: 'p_other', title: 'Other', goals: 'G', state: 'S', notes: 'N' });
+  assert.match(primary.read('projects/p_tb/STATE.md')!, /v2 live on M5/);
+  assert.match(primary.read('projects/p_other/STATE.md')!, /S/);
+});
+
+test('THREADBEAR-3B migration: syncProject retires unsigned pre-HMAC MEMORY.md duplicate only when preserved in signed NOTES.md', () => {
+  const root = tmp();
+  const home = path.join(root, 'Users', 'alex');
+  const repo = path.join(home, 'dev', 'me', 'app');
+  fs.mkdirSync(repo, { recursive: true });
+  const dataDir = path.join(root, 'data');
+
+  const warnings: string[] = [];
+  const log = { info() {}, debug() {}, warn(msg: string) { warnings.push(msg); } };
+  const vault = new MemoryVault({ dataDir, token: 'tok', log, git: false });
+  vault.ensureInit();
+
+  // 1) Pre-HMAC legacy duplicate (body is a strict prefix of current project notes).
+  const legacyMem = path.join(vault.dir, 'projects', 'p_legacy', 'MEMORY.md');
+  fs.mkdirSync(path.dirname(legacyMem), { recursive: true });
+  fs.writeFileSync(legacyMem, '# Legacy — Memory\n\nLine 1\nLine 2\n');
+
+  // 2) Unrelated/tampered unsigned MEMORY.md whose content is NOT in project notes.
+  const customMem = path.join(vault.dir, 'projects', 'p_custom', 'MEMORY.md');
+  fs.mkdirSync(path.dirname(customMem), { recursive: true });
+  fs.writeFileSync(customMem, '# Custom — Memory\n\nUnique unmirrored text\n');
+
+  vault.syncProject({ id: 'p_legacy', title: 'Legacy', goals: 'G', state: 'S', notes: 'Line 1\nLine 2\nLine 3 newer' });
+  vault.syncProject({ id: 'p_custom', title: 'Custom', goals: 'G', state: 'S', notes: 'Different notes' });
+
+  // Exact/prefix legacy duplicate was retired cleanly without warning or quarantine.
+  assert.equal(fs.existsSync(legacyMem), false);
+  assert.match(vault.read('projects/p_legacy/NOTES.md')!, /Line 3 newer/);
+  assert.equal(warnings.length, 0);
+
+  // Unmatched unsigned MEMORY.md was NOT silently dropped by syncProject; briefFor quarantines it fail-closed.
+  assert.equal(fs.existsSync(customMem), true);
+  vault.briefFor({ cwd: repo, home, projectIds: ['p_custom'] });
+  assert.equal(fs.existsSync(customMem), false);
+  const qDir = path.join(dataDir, 'memory-offers', 'tampered', 'vault', 'projects', 'p_custom', 'MEMORY.md');
+  assert.equal(fs.readdirSync(qDir).length, 1);
+});
