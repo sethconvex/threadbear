@@ -96,6 +96,7 @@ mod elsewhere {
         pub helper: PathBuf,
         pub profile: PathBuf,
         pub log_file: PathBuf,
+        pub sandboxed: bool,
     }
 
     pub fn status() -> Status {

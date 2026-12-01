@@ -671,7 +671,7 @@ fn build_serve_data(
                 media.insert((oi, si), PathBuf::from(path));
             }
             if let Some(page_path) = shot.page() {
-                if let Ok((real, digest)) = crate::live_pages::prepare(page_path) {
+                if let Ok((real, digest)) = crate::live_pages::check(page_path) {
                     let real_path = PathBuf::from(&real);
                     let within_cap = std::fs::metadata(&real_path)
                         .map(|m| m.is_file() && m.len() <= MAX_CARD_HTML_BYTES)

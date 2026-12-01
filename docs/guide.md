@@ -511,7 +511,10 @@ it: Run them turns them on for that page, still kept off the internet,
 until the file changes, when it asks again. Open the file in your
 browser to see it with everything. The GPUI app shows these pages with its
 web runtime: until that's installed, the pane asks for it where the page
-would be.
+would be. A page's scripts, there, on a live page's card or in a design
+review, run only once the runtime is inside the app itself, where macOS
+seals Chromium off from your files too: the app puts it there at its next
+update after you install it, and until then the bar says "Can't run yet".
 
 With the **Publish HTML previews** experiment on, opening a local HTML preview
 uploads it automatically to your Threadbear deployment's file storage (UTF-8, up

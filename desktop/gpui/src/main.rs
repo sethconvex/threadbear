@@ -368,6 +368,9 @@ fn initial_bounds(settings: &Settings, cx: &App) -> Bounds<Pixels> {
 static ALLOCATOR: svg_worker::Capped = svg_worker::Capped;
 
 fn main() {
+    // make-bundle.sh asking for the web runtime in a bundle: does that and
+    // exits (web_runtime.rs).
+    web_runtime::put_in_bundle_if_asked();
     // Started again to draw one picture's SVG: does that and exits, before
     // anything else (svg_worker.rs).
     svg_worker::serve_if_asked();

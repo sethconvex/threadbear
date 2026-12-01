@@ -164,10 +164,17 @@ output cannot renew image work. Rejected oversized output imports no images.
   `download/` and is deleted once it's unpacked. Chromium runs inside the
   GPUI app's own process, started the first time something needs it, and
   its helpers as child processes of the app (its renderers, GPU and network
-  processes), all stopping when the app quits. Its own process sandbox is
-  off for now, as it only covers a runtime inside the app's bundle
-  (`desktop/web/src/mac/host.rs`). Removing the `web-runtime` folder
-  uninstalls it. The pictures it draws of ```` ```mermaid ```` and
+  processes), all stopping when the app quits. Each time the app is built
+  into its bundle (installed or updated) with the runtime installed,
+  `desktop/scripts/make-bundle.sh` puts a copy of the framework and the
+  helpers in the bundle's `Contents/Frameworks` too (APFS clones, so no
+  extra disk on a Mac's own drive) and signs them with it: Chromium's own
+  process sandbox reaches only a runtime inside the app's bundle, so the
+  app runs that copy with the sandbox on, and the data folder's copy, with
+  it off, only until then. An agent's live page runs only with it on
+  (`desktop/web/src/mac/host.rs`, `desktop/core/src/web_runtime.rs`
+  `InApp`). Removing the `web-runtime` folder uninstalls it; the bundle's
+  copy goes at the next update. The pictures it draws of ```` ```mermaid ```` and
   ```` ```html ```` blocks go in `~/Library/Caches/Threadbear/rich`, the
   same files, under the same names, as the Mac app's (below), so a block
   either app has drawn shows straight away in the other. Diagrams use the

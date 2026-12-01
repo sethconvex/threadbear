@@ -26,6 +26,11 @@ pub struct BuildInfo {
     /// Where its binaries were built: an ssh host, or "" for this Mac. None
     /// from a make-bundle.sh before 12 Nov 2026, or one not told.
     pub built_on: Option<String>,
+    /// The web runtime build the bundle has inside it (make-bundle.sh puts
+    /// it there after build.json is written, with its own marker), read
+    /// from that marker rather than build.json.
+    #[serde(skip)]
+    pub web_runtime: Option<String>,
 }
 
 impl BuildInfo {
@@ -35,7 +40,30 @@ impl BuildInfo {
 
     pub fn read(bundle: &Path) -> Option<BuildInfo> {
         let data = std::fs::read(Self::path_in(bundle)).ok()?;
-        serde_json::from_slice(&data).ok()
+        let mut info: BuildInfo = serde_json::from_slice(&data).ok()?;
+        info.web_runtime = crate::web_runtime::bundled_runtime(bundle);
+        Some(info)
+    }
+
+    /// Whether this staged bundle should go in over `running`: another tree,
+    /// or the same tree made again with a web runtime inside that the
+    /// running one hasn't (wants_runtime_in_bundle in
+    /// desktop/gpui/src/app_update.rs). Never the same tree with the runtime
+    /// gone: that would turn Chromium's sandbox off for nothing new
+    /// (Codex's and Gemini's third reviews).
+    pub fn replaces(&self, running: &BuildInfo) -> bool {
+        self.app_tree != running.app_tree
+            || (self.web_runtime.is_some() && self.web_runtime != running.web_runtime)
+    }
+
+    /// What the swap note names a bundle by: desktop/'s tree, and the web
+    /// runtime inside, so a crash in the middle of swapping two bundles of
+    /// one tree still tells which is which.
+    pub fn identity(&self) -> String {
+        match &self.web_runtime {
+            Some(runtime) => format!("{}+web-runtime:{runtime}", self.app_tree),
+            None => self.app_tree.clone(),
+        }
     }
 
     /// github.com/mikecann/threadbear, however the URL was written.
@@ -404,7 +432,7 @@ pub fn apply_staged(
     // move that fails, stops here, so a later launch still knows (Codex, 12 Nov).
     match std::fs::read_to_string(swapping) {
         Ok(incoming) => {
-            let at_next = BuildInfo::read(next).map(|b| b.app_tree);
+            let at_next = BuildInfo::read(next).map(|b| b.identity());
             if next.exists() && at_next.as_deref() != Some(incoming.trim()) {
                 std::fs::rename(next, old).map_err(|e| {
                     format!(
@@ -421,13 +449,12 @@ pub fn apply_staged(
     if !next.exists() {
         return Ok(None);
     }
-    let Some(staged) =
-        BuildInfo::read(next).filter(|s| running.is_none_or(|r| r.app_tree != s.app_tree))
+    let Some(staged) = BuildInfo::read(next).filter(|s| running.is_none_or(|r| s.replaces(r)))
     else {
         let _ = std::fs::remove_dir_all(next);
         return Ok(None);
     };
-    swap(install, next, old, swapping, &staged.app_tree)
+    swap(install, next, old, swapping, &staged.identity())
         .map_err(|e| format!("couldn't put {} in place: {e}", next.display()))?;
     Ok(Some(staged))
 }
@@ -1083,6 +1110,90 @@ mod tests {
         // exchange is one step, done or not.
         assert!(swap(&install, &dir.join("gone.app"), &old, &swapping, "t9").is_err());
         assert_eq!(marker(&install).as_deref(), Some("bbb"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The web runtime put in a bundle whole, as make-bundle.sh does.
+    fn put_runtime_in(bundle: &Path) {
+        let frameworks = bundle.join("Contents/Frameworks");
+        let framework = frameworks.join(crate::web_runtime::FRAMEWORK);
+        std::fs::create_dir_all(framework.join("Libraries")).unwrap();
+        std::fs::write(framework.join("Chromium Embedded Framework"), b"cef").unwrap();
+        std::fs::write(framework.join("Libraries/libcef_sandbox.dylib"), b"sb").unwrap();
+        for (suffix, _) in crate::web_runtime::HELPER_KINDS {
+            let name = format!("{}{suffix}", crate::web_runtime::HELPER_NAME);
+            let macos = frameworks.join(format!("{name}.app/Contents/MacOS"));
+            std::fs::create_dir_all(&macos).unwrap();
+            std::fs::write(macos.join(name), b"helper").unwrap();
+        }
+        std::fs::write(
+            bundle
+                .join("Contents/Resources")
+                .join(crate::web_runtime::IN_APP_MARKER),
+            crate::web_runtime::CEF_VERSION,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_bundle_made_again_to_take_in_the_web_runtime_is_swapped_in() {
+        let dir = temp("apply-runtime");
+        let install = bundle(&dir, "Threadbear GPUI.app", &build("aaa", "t1"));
+        let old = dir.join(".Threadbear GPUI.app.old");
+        let swapping = dir.join(".Threadbear GPUI.app.swapping");
+        let running = BuildInfo::read(&install).unwrap();
+        assert_eq!(running.web_runtime, None);
+        // A marker with parts missing counts as no runtime, as the app takes
+        // it (InApp).
+        let next = bundle(&dir, ".Threadbear GPUI.app.next", &build("aab", "t1"));
+        std::fs::write(
+            next.join("Contents/Resources")
+                .join(crate::web_runtime::IN_APP_MARKER),
+            crate::web_runtime::CEF_VERSION,
+        )
+        .unwrap();
+        assert_eq!(BuildInfo::read(&next).unwrap().web_runtime, None);
+        // The same tree, made again with the runtime whole inside it: it goes
+        // in, rather than being dropped as the build that's running.
+        put_runtime_in(&next);
+        let staged = BuildInfo::read(&next).unwrap();
+        assert_eq!(
+            staged.web_runtime.as_deref(),
+            Some(crate::web_runtime::CEF_VERSION)
+        );
+        assert_ne!(staged.identity(), running.identity());
+        assert_eq!(
+            apply_staged(&install, &next, &old, &swapping, Some(&running))
+                .unwrap()
+                .map(|b| b.short),
+            Some("aab".to_owned())
+        );
+        assert_eq!(marker(&install).as_deref(), Some("aab"));
+        // Made again with the same runtime as what's running now: dropped.
+        let running = BuildInfo::read(&install).unwrap();
+        let next = bundle(&dir, ".Threadbear GPUI.app.next", &build("aac", "t1"));
+        put_runtime_in(&next);
+        assert_eq!(
+            apply_staged(&install, &next, &old, &swapping, Some(&running)),
+            Ok(None)
+        );
+        assert!(!next.exists());
+        // The same tree without the runtime (it was deleted, then main was
+        // staged by hand): dropped, so Chromium's sandbox stays on.
+        let next = bundle(&dir, ".Threadbear GPUI.app.next", &build("aad", "t1"));
+        assert_eq!(
+            apply_staged(&install, &next, &old, &swapping, Some(&running)),
+            Ok(None)
+        );
+        assert_eq!(marker(&install).as_deref(), Some("aab"));
+        // Another tree without it (a CEF bump before its download): goes in.
+        let next = bundle(&dir, ".Threadbear GPUI.app.next", &build("bbb", "t2"));
+        assert_eq!(
+            apply_staged(&install, &next, &old, &swapping, Some(&running))
+                .unwrap()
+                .map(|b| b.short),
+            Some("bbb".to_owned())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

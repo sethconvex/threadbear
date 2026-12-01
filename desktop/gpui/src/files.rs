@@ -318,10 +318,14 @@ enum PublishAction {
 }
 
 impl LocalPage {
-    /// The digest its scripts run for, while they're allowed.
+    /// The digest its scripts run for, while they're allowed, and only with
+    /// Chromium sandboxed: they're whoever wrote the page's
+    /// (web_runtime::pages_may_run).
     pub(crate) fn scripts_for(&self) -> Option<&str> {
         match &self.scan {
-            Some((true, digest)) if self.allowed => Some(digest),
+            Some((true, digest)) if self.allowed && crate::web_runtime::pages_may_run() => {
+                Some(digest)
+            }
             _ => None,
         }
     }
@@ -1337,14 +1341,27 @@ impl SidePane {
                         gpui_kit::Role::Image,
                     ))
                     .child(div().flex_1())
-                    .child(
+                    .child(if crate::web_runtime::pages_may_run() {
                         crate::push_button::PushButton::new(
                             "hl-page-run",
                             words::RUN_THEM,
                             words::RUN_THEM_TIP,
                         )
-                        .render(cx, run),
-                    ),
+                        .render(cx, run)
+                    } else {
+                        // Chromium isn't sandboxed in this copy: say when
+                        // they can run instead of offering to.
+                        crate::highlights::tipped_as(
+                            div()
+                                .id("hl-page-scripts-later")
+                                .text_size(px(style::size::SMALL))
+                                .text_color(p.faint)
+                                .child("Can't run yet"),
+                            crate::web_runtime::not_sealed_words(),
+                            gpui_kit::Role::Image,
+                        )
+                        .into_any_element()
+                    }),
             )
             .child(div().h(px(1.)).w_full().bg(p.hairline))
             .into_any_element()

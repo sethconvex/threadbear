@@ -708,9 +708,19 @@ impl Threadbear {
     /// Reads main's desktop/ tree, including during a build, and waits for
     /// nearby landings to settle before requesting another.
     pub(crate) fn check_for_update(&mut self, cx: &mut Context<Self>) {
-        let Some(running) = self.updater.running.clone() else {
+        let Some(mut running) = self.updater.running.clone() else {
             return;
         };
+        // The web runtime is installed but isn't in this bundle (installed
+        // after it was made, or a CEF bump came first): main is built again
+        // so the new bundle takes it in (make-bundle.sh), and Chromium runs
+        // sandboxed, with live pages, from the next launch. Taken as running
+        // something other than main's tree, so the usual rules apply: one
+        // build at a time, a staged one first, and not again for a tree that
+        // failed.
+        if crate::web_runtime::wants_runtime_in_bundle() {
+            running.app_tree.push_str("+web-runtime");
+        }
         if self.updater.preview || self.updater.restarting {
             return;
         }

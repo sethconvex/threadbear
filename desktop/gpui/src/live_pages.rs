@@ -182,8 +182,22 @@ impl MarkdownPlugin for Cards {
 
 // ---------------------------------------------------------------- running
 
-/// What Run found: the page to run, or why it can't.
+/// What Run found: the page to run in Chromium, or why it can't. Every
+/// place an agent's page runs there with its scripts on comes through here
+/// (the card, Full size, the review window's pages), so this is where it's
+/// refused while Chromium runs without its own sandbox
+/// (web_runtime::pages_may_run). WebKit's views (the comparison board) are
+/// sandboxed by macOS, and use `check` alone.
 pub(crate) fn prepare(path: &str) -> Result<(String, String), String> {
+    if !crate::web_runtime::pages_may_run() {
+        return Err(crate::web_runtime::not_sealed_words().into());
+    }
+    check(path)
+}
+
+/// The page `path` names, if the open gate lets it run and it's at most 10
+/// MB, with its digest; nothing about where it runs.
+pub(crate) fn check(path: &str) -> Result<(String, String), String> {
     let real = threadbear_core::local_preview::decide_page(
         path,
         threadbear_core::open_policy::Origin::ThisMac,
