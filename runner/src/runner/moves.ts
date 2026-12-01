@@ -22,7 +22,7 @@ import { paths } from '../config.ts';
 import { atomicWriteFileSync, isDirectory } from '../fsutil.ts';
 import { parseMoveJSON, readTree, writeTreeAsync, type PackEntry } from '../move-pack.ts';
 import { changedFiles, cloneRepo, cloneableUrl, originUrl, packGit, repoKey, repoTop, unpackGit, withoutCredentials, type GitMeta } from '../move-git.ts';
-import { moveInfoFrom, movedSchedules, type MoveInfo, type MovePlan, type MovePreview, type MoveRow, type MovedSchedule, type ThreadMoving } from '../moves.ts';
+import { moveInfoFrom, movedSchedules, movingFreezes, type MoveInfo, type MovePlan, type MovePreview, type MoveRow, type MovedSchedule, type ThreadMoving } from '../moves.ts';
 import { projectDirName, sessionTranscriptPath } from '../transcripts.ts';
 import { findWorktreePatch } from '../patches.ts';
 import { isPatchFile, mainCheckoutOf as mainCheckoutFromGit, patchHash } from '../patch-trust.ts';
@@ -784,14 +784,15 @@ export const movesPart = {
   },
 
   // ThreadSummary.moving, and while it's set no turn starts: messages wait
-  // in the queue, which moves with the thread. Cleared, the queue goes on.
+  // in the queue, which moves with the thread. Cleared, or failed or
+  // cancelled (its note still showing), the queue goes on.
   setMoving(this: Runner, threadId: string, moving: ThreadMoving | undefined): void {
     const st = this.threads.get(threadId);
     if (!st) return;
     const was = st.rt.moving;
     st.rt.moving = moving;
     if (JSON.stringify(was) !== JSON.stringify(moving)) this.markDirty(st);
-    if (!moving && was) this.kickQueue(st);
+    if (movingFreezes(was) && !movingFreezes(moving)) this.kickQueue(st);
   },
 
   // Nothing would be cut short by packing it now. Background shells are

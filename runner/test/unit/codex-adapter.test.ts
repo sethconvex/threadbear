@@ -709,6 +709,33 @@ test('a message behind an interrupted turn that hasn\'t finished waits, re-inter
   await h.session.end();
 });
 
+test('a turn/start that fails after Stop leaves no wait timers for the next turn to trip over', async () => {
+  const h = await open();
+  await started(h);
+  h.session.send({ id: 'm1', text: 'hi', images: [] });
+  const first = await h.conn.request('turn/start');
+  // Stop before Codex answers, and a message held behind it (its timers start).
+  await h.session.interrupt();
+  h.session.send({ id: 'm2', text: 'next', images: [] });
+  h.conn.fail(first.id, -32600, 'overloaded');
+  await waitFor(() => h.rec.results().length === 1);
+  assert.equal(h.rec.results()[0].outcome, 'interrupted');
+  // m2 goes as its own turn; Stop that too, and hold m3 behind it.
+  const second = await h.conn.request('turn/start');
+  assert.equal(second.params.clientUserMessageId, 'm2');
+  h.conn.respond(second.id, { turn: { id: 'u2', status: 'inProgress' } });
+  await waitFor(() => h.rec.kinds().length > 0);
+  const stopping = h.session.interrupt();
+  h.conn.respond((await h.conn.request('turn/interrupt')).id, {});
+  await stopping;
+  h.session.send({ id: 'm3', text: 'and another', images: [] });
+  // Its own wait asks Codex to stop u2 again, as any held message's does.
+  const again = await h.conn.request('turn/interrupt', 1000);
+  assert.deepEqual(again.params, { threadId: 'th-1', turnId: 'u2' });
+  h.conn.respond(again.id, {});
+  await h.session.end();
+});
+
 test('a message behind an interrupted turn fails after the wait', async () => {
   const h = await open();
   await started(h);

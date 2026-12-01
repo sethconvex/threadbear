@@ -34,6 +34,7 @@ import type { CommandHost } from './sync.ts';
 import type { DrainProjectOp, MembershipChange, Projects } from './projects.ts';
 import { processInfo, type Entry } from './proc.ts';
 import { IS_WINDOWS } from './platform.ts';
+import { movingFreezes } from './moves.ts';
 
 // `auth: 'challenge'`: this runner answers the RPC's auth challenge
 // Older primary runners read this marker to choose the challenge.
@@ -164,7 +165,7 @@ export function scheduledSendMethods(runner: Pick<Runner, 'sendScheduled' | 'fin
     const { rt, rec } = runner.mustGet(p.threadId);
     // A queued message on an old runner is discarded on crash recovery.
     // Leave it due on the primary until this runner can start it now.
-    if (rt.turn || rt.editing || rt.moving || rt.cleaning || rt.preparing || rt.closing || rt.approvals.size || rec.queue.length || rec.wakeWhen?.pending || !rt.tasks.length) throw new RpcError(ErrorCode.busy, 'That thread cannot start its scheduled turn yet; try again in a moment.');
+    if (rt.turn || rt.editing || movingFreezes(rt.moving) || rt.cleaning || rt.preparing || rt.closing || rt.approvals.size || rec.queue.length || rec.wakeWhen?.pending || !rt.tasks.length) throw new RpcError(ErrorCode.busy, 'That thread cannot start its scheduled turn yet; try again in a moment.');
     // Recurring check-ins must eventually leave a quiet spell for the
     // old runner to hand over, even if its background shell never ends.
     if (runner.draining && runner.clock.now() - runner.draining.since >= DRAIN_MAX_OLD_MS) throw new RpcError(ErrorCode.busy, 'That old runner is waiting to hand this thread over; try again in a moment.');

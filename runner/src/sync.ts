@@ -3453,6 +3453,9 @@ export class ConvexSync {
     if (!this.running) throw new Error("The sync isn't running, so the thread's changes can't go up before its save.");
     const end = Date.now() + timeoutMs;
     for (;;) {
+      // Stopped meanwhile (its key refused, a handover): flush() then
+      // returns at once without a run, and waiting for one spun for good.
+      if (!this.running) throw new Error("The sync stopped, so the thread's changes didn't all go up before its save.");
       while (this.flushing) {
         if (Date.now() > end) throw new Error("The sync was still busy, so the thread's changes didn't all go up before its save.");
         await new Promise((r) => setTimeout(r, 20));

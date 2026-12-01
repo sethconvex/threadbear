@@ -66,6 +66,8 @@ export const editingPart = {
         const ended = new Promise<void>((r) => (rt.turnEndWaiters ??= []).push(r));
         this.interrupt(rec.id);
         await ended;
+        // Deleted meanwhile (delete() lets the waiters go): said below.
+        if (rt.deleted) break;
       }
       if (rt.session) this.releaseSession(st);
       while (rt.closing) await rt.closing;

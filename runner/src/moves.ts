@@ -335,6 +335,9 @@ export type MovePreview = {
 
 // What ThreadSummary.moving says on S while it goes.
 export type ThreadMoving = { moveId: string; to: string; toName: string; state: MoveState; note?: string };
+// A move that failed or was cancelled shows its note a while (FAILED_SHOWN_MS)
+// but no longer holds the thread: S unfreezes it at once (docs/protocol/moves.md).
+export const movingFreezes = (m: ThreadMoving | undefined): boolean => Boolean(m && m.state !== 'failed' && m.state !== 'cancelled');
 
 export type MovesBackend = {
   // Every update of the moves this runner is in (moves:moves).

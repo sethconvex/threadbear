@@ -2489,6 +2489,10 @@ export class Coordinators {
   }
 
   private spawnedTurnFinished(thread: ThreadSummary, turnId: string, outcome: 'completed' | 'failed', needs?: 'you' | 'nothing'): void {
+    // A report its turn kept for the wake grace can run after a handover:
+    // the registry is the next runner's by then, and nothing here would
+    // deliver it (deliverReports), as reportPeerTurn and observe know.
+    if (this.stopped) return;
     const { id: threadId } = thread;
     // Skip while the thread parked itself waiting on its own work (another
     // thread, CI runs, an automatic review, background jobs, or an app restart).

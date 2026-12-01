@@ -453,14 +453,28 @@ export const worktreesPart = {
       return times.length ? Math.max(...times) : undefined;
     };
     let went: string;
+    // A borrow detached from its branch (a rebase stopped on a conflict, or
+    // its own tb land's group check) reads as loose, but its record says
+    // whose it is still: giving it back removes the record. Taken for a
+    // spare, the thread was moved out of its own slot mid-rebase.
+    const borrower = is.kind === 'loose' ? found.snapshot.borrower : is.kind === 'borrowed' ? is.borrower : undefined;
     switch (is.kind) {
-      case 'spare':
       case 'loose':
+        // One whose record says who (an empty or half-written one is judged
+        // as before, a spare).
+        if (borrower?.thread) {
+          if (borrower.thread === rec.id || !since(borrower.at)) return undefined;
+          went = 'was lent to another borrower';
+          break;
+        }
+        went = 'went back to the spares other threads take';
+        break;
+      case 'spare':
         went = 'went back to the spares other threads take';
         break;
       case 'borrowed':
         // Borrows from before 17 Nov say nobody: left as they were.
-        if (!is.borrower || is.borrower.thread === rec.id || !since(is.borrower.at)) return undefined;
+        if (!borrower || borrower.thread === rec.id || !since(borrower.at)) return undefined;
         went = 'was lent to another borrower';
         break;
       case 'held':

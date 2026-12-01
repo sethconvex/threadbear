@@ -1347,6 +1347,10 @@ export class CodexSession implements AgentSession {
     }
     const steerIds = keepSteers ? [] : turn.steerQueue.map((m) => m.id).filter((x): x is string => Boolean(x));
     this.turn = undefined;
+    // The waits of messages held behind it end with it, as at
+    // turn/completed: left, they'd fail a later held message early and stop
+    // the next turn's own waits starting.
+    this.clearWaitTimers();
     this.state = 'ready';
     const error = errText(e);
     const kind = errorKind(undefined, error);
