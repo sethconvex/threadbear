@@ -15,7 +15,7 @@ import { CallerGate } from './rpc-gate.ts';
 import { MARK_NAMES, ownThreadMarks, threadOfSocket } from './peer.ts';
 import { threadKey as makeThreadKey } from './rpc-auth.ts';
 import { makePrivate } from './win-acl.ts';
-import { loadConfig, ensureHome, readToken, paths, recordListening, defaultHome, DEFAULT_CWD, RUNNER_VERSION, RunnerJsonError, peekRunnerJson, expandHome } from './config.ts';
+import { loadConfig, ensureHome, readToken, readRegistryKey, paths, recordListening, defaultHome, DEFAULT_CWD, RUNNER_VERSION, RunnerJsonError, peekRunnerJson, expandHome } from './config.ts';
 import { startHousekeeping } from './housekeeping.ts';
 import { BuildCacheCleaner } from './build-cache-cleanup.ts';
 import { startArchivedWorktreeSweep, startBorrowSweep } from './runner/worktrees.ts';
@@ -23,7 +23,7 @@ import { win32Helper } from './win32-helper.ts';
 import { RELEASE, markConfigStop, markGoodLater, onStopRequest, onSupervisorGone, ownCheckout, readRelease, readState, requestHandover, supervised, takeRollbackNotice, tellLaunchListening } from './release.ts';
 import { PatchTrust } from './patch-trust.ts';
 import type { RunnerUpdates } from './runner.ts';
-import { dropScheduled, scheduledSendMethods, sendScheduled, Peers, PrimaryLink, ThreadRouter, drainChildrenName, drainFile, listDrainInfos, peersElsewhere, phoneCommands, primaryElsewhere, primaryRemote, projectRouter, removeDrainInfo, scheduleRouter, writeDrainInfo, type CrossRunnerHooks, type Elsewhere } from './handover.ts';
+import { dropScheduled, scheduledSendMethods, sendScheduled, Peers, PrimaryLink, ThreadRouter, drainChildrenName, drainFile, listDrainInfos, peersElsewhere, phoneCommands, processRegistryProof, primaryElsewhere, primaryRemote, projectRouter, removeDrainInfo, scheduleRouter, writeDrainInfo, type CrossRunnerHooks, type Elsewhere } from './handover.ts';
 import { RunnerUpdater, releaseTreeAt, releaseTreeAtAsync } from './update.ts';
 import { forgetProven, noteProven, readProven } from './proven-runners.ts';
 import { RELEASE_NOTES_SYSTEM, SETTLE_MS, Upstream } from './upstream.ts';
@@ -292,6 +292,7 @@ async function main(): Promise<void> {
   removeTempFiles(cfg.home, paths.run(cfg.home));
 
   const registry = new ProcessRegistry(paths.run(cfg.home), log);
+  const registryKey = readRegistryKey(cfg.home);
   // The thread keys and ids this runner was started under (a dev runner's,
   // from a thread's shell): a connection under any other thread's that isn't
   // one of this runner's own threads is turned away (Daybreak finding 177).
@@ -671,6 +672,7 @@ async function main(): Promise<void> {
   // await below yields until runner.start(), so no thread can arrive first.
   const peers = new Peers({
     home: cfg.home,
+    registryKey,
     token,
     log,
     runner: {
@@ -708,6 +710,7 @@ async function main(): Promise<void> {
       if (n) log.warn('stopped process groups a draining runner left', { pid, count: n });
     },
   });
+  registry.foreignEntries = (fresh) => peers.processEntries(fresh);
   bootStep('before peers');
   const kept = await peers.connectAll();
   bootStep('peers');
@@ -2260,7 +2263,7 @@ async function main(): Promise<void> {
     relay,
     virtualStart: (p) => virtualRunners.start(p),
     gate: new CallerGate({ runner, remote: peers, schedules: scheduler, images: runner.importQuota }),
-    callerOf: (sock) => threadOfSocket(sock, { registry, known: (id) => runner.has(id) || peers.owns(id), log, own, keyOf: (id) => makeThreadKey(token, id), includeOwnerPids: true }),
+    callerOf: (sock) => threadOfSocket(sock, { registry, known: (id) => runner.has(id) || peers.owns(id), legacyDraining: (id) => !runner.has(id) && peers.legacyThread(id), log, own, keyOf: (id) => makeThreadKey(token, id), includeOwnerPids: true }),
     isDrainingPid: (pid) => peers.status().some((p) => p.pid === pid) || listDrainInfos(cfg.home).some((p) => p.pid === pid),
     updates: () => (draining ? undefined : runnerUpdates()),
     appHello: (build, app) => appRestarts.appHello(build, app),
@@ -2613,6 +2616,12 @@ async function main(): Promise<void> {
             // After this answer, so the primary has subscribed first.
             setTimeout(() => runner.recheckHandovers(), 1000);
             return { pid: process.pid, version: RUNNER_VERSION, release: RELEASE.release, threads: runner.keeping() ?? [] };
+          },
+          'drain.processes': (p) => {
+            if (typeof p.nonce !== 'string' || !/^[0-9a-f]{64}$/.test(p.nonce)) throw new RpcError(ErrorCode.badParams, 'Invalid process-registry nonce');
+            const entries = registry.authorizationEntries();
+            const authority = Object.fromEntries((runner.keeping() ?? []).map((id) => [id, runner.get(id).permissionMode ?? 'ask']));
+            return { entries, authority, proof: processRegistryProof(registryKey, p.nonce, entries, authority) };
           },
           'drain.confirmRequestStart': (p) => runner.confirmRequestStart(String(p.threadId ?? ''), String(p.approvalId ?? ''), String(p.claim ?? ''), p.release === true),
           'drain.openCards': async (p) => {

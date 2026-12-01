@@ -11,6 +11,7 @@
 //   a thread wherever it is.
 import type { StartRequest } from './cross-runner.ts';
 import type { SecretAnswer, SecretRequest } from './runner/approvals.ts';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { RUNNER_VERSION, paths } from './config.ts';
@@ -18,11 +19,11 @@ import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import type { Logger } from './log.ts';
 import { RunnerClient, RpcClientError } from './client.ts';
 import { openCardEvents } from './open-cards.ts';
-import { ErrorCode, RpcError } from './protocol.ts';
+import { ErrorCode, RpcError, isPermissionMode } from './protocol.ts';
 import type { PermissionMode, PersistedEvent, ThreadSummary } from './protocol.ts';
 import type { Notification, Runner } from './runner.ts';
 import { DRAIN_MAX_OLD_MS } from './runner.ts';
-import { CEILING_REFUSED, ceilingMode } from './runner/ceiling.ts';
+import { CEILING_REFUSED, ceilingMode, lowerMode } from './runner/ceiling.ts';
 import type { UsageReading } from './usage.ts';
 import type { AgentApprovalRequest, ProjectControl, RemoteControl, ScheduleControl, ThreadControl } from './threadbear-mcp.ts';
 import type { RemoteThreads } from './thread-index.ts';
@@ -31,7 +32,7 @@ import type { Scheduler } from './schedules.ts';
 import { copyVideoInto, placeVideoPaths } from './media.ts';
 import type { CommandHost } from './sync.ts';
 import type { DrainProjectOp, MembershipChange, Projects } from './projects.ts';
-import { processInfo } from './proc.ts';
+import { processInfo, type Entry } from './proc.ts';
 import { IS_WINDOWS } from './platform.ts';
 
 // `auth: 'challenge'`: this runner answers the RPC's auth challenge
@@ -42,6 +43,15 @@ export const ALL_BUCKETS: Bucket[] = ['inbox', 'snoozed', 'archived'];
 
 export function drainFile(home: string, pid: number): string {
   return path.join(paths.run(home), `drain-${pid}.json`);
+}
+
+// Separate from bearer authentication, binding process and authority snapshots.
+export function processRegistryProof(key: string, nonce: string, entries: Entry[], authority: Record<string, PermissionMode> = {}): string {
+  return crypto.createHmac('sha256', key).update('threadbear-process-registry-v1\n').update(nonce).update('\n').update(JSON.stringify(entries)).update('\n').update(JSON.stringify(authority)).digest('hex');
+}
+
+export function validProcessRegistryProof(key: string, nonce: string, entries: Entry[], proof: unknown, authority: Record<string, PermissionMode> = {}): boolean {
+  return typeof proof === 'string' && /^[0-9a-f]{64}$/.test(proof) && crypto.timingSafeEqual(Buffer.from(proof, 'hex'), Buffer.from(processRegistryProof(key, nonce, entries, authority), 'hex'));
 }
 
 // The process-group list a draining runner keeps (ProcessRegistry.moveTo).
@@ -216,7 +226,7 @@ export type PeerClient = Pick<RunnerClient, 'call' | 'onNotification' | 'waitClo
 
 type ProjectWaitReport = { thread: ThreadSummary; turnId: string; timer: ReturnType<typeof setTimeout> };
 // abandoned: a startup attempt that failed, whose word counts for nothing.
-type Peer = { info: DrainInfo; client: PeerClient; threads: Map<string, ThreadSummary>; projectWaits: Map<string, ProjectWaitReport>; gone: boolean; abandoned?: boolean };
+type Peer = { info: DrainInfo; client: PeerClient; threads: Map<string, ThreadSummary>; projectWaits: Map<string, ProjectWaitReport>; gone: boolean; abandoned?: boolean; processes?: Entry[]; authority?: Record<string, PermissionMode>; registryUnavailable?: boolean; registryRefresh?: Promise<void>; registryAt?: number; registryVerifiedAt?: number };
 
 export type PeersDeps = {
   home: string;
@@ -227,6 +237,7 @@ export type PeersDeps = {
   runner: Pick<Runner, 'adopt' | 'publish' | 'waitedOnDeleted'>;
   // Usage readings from the draining runners' turns (drain.usage).
   usage?: (accountId: string, reading: UsageReading) => void;
+  registryKey?: string;
   projectWaitReport?: (thread: ThreadSummary, turnId: string) => void;
   // Whenever what status() says changes (runner.updates, main.ts).
   onChange?: () => void;
@@ -285,6 +296,7 @@ const PROJECT_WAIT_REPORT_MS = 5_000;
 export class Peers {
   private deps: PeersDeps;
   private peers = new Map<number, Peer>();
+  private registryTimer?: NodeJS.Timeout;
   // Threads of a draining runner that went, between it going and them being
   // taken in here (lost): not on any runner for those few seconds.
   private arriving = new Set<string>();
@@ -298,6 +310,10 @@ export class Peers {
 
   constructor(deps: PeersDeps) {
     this.deps = deps;
+  }
+
+  private registryNow(): number {
+    return this.deps.now?.() ?? performance.now();
   }
 
   private alive(pid: number): boolean {
@@ -437,7 +453,14 @@ export class Peers {
       client.close();
       return { msg: 'could not take over from a draining runner', extra: { pid: info.pid, error: String(e) } };
     }
+    await this.refreshProcessEntries(peer);
     this.peers.set(info.pid, peer);
+    if (!this.registryTimer && this.deps.registryKey) {
+      this.registryTimer = setInterval(() => {
+        for (const p of this.peers.values()) if (!p.gone && !p.abandoned) void this.refreshProcessEntries(p).catch(() => undefined);
+      }, 1000);
+      this.registryTimer.unref();
+    }
     this.deps.onChange?.();
     this.deps.log.info('connected to a draining runner', { pid: info.pid, version: peer.info.version, threads: [...peer.threads.keys()] });
     void client.waitClosed().then(() => this.lost(peer));
@@ -660,6 +683,65 @@ export class Peers {
   private ownerOf(threadId: string): Peer | undefined {
     for (const p of this.peers.values()) if (p.threads.has(threadId)) return p;
     return undefined;
+  }
+
+  private async refreshProcessEntries(peer: Peer): Promise<void> {
+    if (!this.deps.registryKey || peer.registryUnavailable) return;
+    if (peer.registryRefresh) return peer.registryRefresh;
+    const refresh = async () => {
+      const nonce = crypto.randomBytes(32).toString('hex');
+      try {
+        const answer = await withTimeout(peer.client.call<{ entries: Entry[]; proof: string; authority?: Record<string, PermissionMode> }>('drain.processes', { nonce }), ATTEMPT_MS);
+        if (!Array.isArray(answer.entries) || !validProcessRegistryProof(this.deps.registryKey!, nonce, answer.entries, answer.proof, answer.authority ?? {})) throw new Error('Unproved draining process registry');
+        if (!peer.gone && !peer.abandoned) {
+          peer.processes = answer.entries.filter((e) => peer.threads.has(e.threadId ?? ''));
+          peer.authority = answer.authority ?? {};
+          peer.registryVerifiedAt = this.registryNow();
+        }
+      } catch (e) {
+        if ((e instanceof RpcClientError || e instanceof RpcError) && e.code === ErrorCode.methodNotFound) peer.registryUnavailable = true;
+        else this.deps.log.warn('could not authenticate draining process entries', { pid: peer.info.pid, error: String(e) });
+      } finally {
+        peer.registryAt = this.registryNow();
+      }
+    };
+    peer.registryRefresh = refresh().finally(() => { peer.registryRefresh = undefined; });
+    return peer.registryRefresh;
+  }
+
+  private registryLookupAt = -Infinity;
+
+  async processEntries(fresh = false): Promise<Entry[]> {
+    // An ancestry walk can miss many ordinary PIDs. At most one bounded
+    // refresh per second may wait on that path, shared by all connections.
+    if (fresh && this.registryNow() - this.registryLookupAt >= 1000) {
+      this.registryLookupAt = this.registryNow();
+      await withTimeout(Promise.all([...this.peers.values()].filter((p) => !p.gone && !p.abandoned).map((p) => this.refreshProcessEntries(p))), 300).catch(() => undefined);
+    }
+    const entries: Entry[] = [];
+    for (const peer of this.peers.values()) {
+      if (peer.gone || peer.abandoned) continue;
+      // Refresh off the caller's lookup path. Entries remain independently
+      // signed and every PID/start or kernel Job membership is checked live.
+      if (this.registryNow() - (peer.registryAt ?? 0) >= 1000) void this.refreshProcessEntries(peer).catch(() => undefined);
+      // Entries count only within the same 5 s lease as authorityMode.
+      if (peer.registryVerifiedAt !== undefined && this.registryNow() - peer.registryVerifiedAt <= 5000) entries.push(...peer.processes ?? []);
+    }
+    return entries;
+  }
+
+  legacyThread(threadId: string): boolean {
+    return this.ownerOf(threadId)?.registryUnavailable === true;
+  }
+
+  authorityMode(threadId: string): PermissionMode {
+    const peer = this.ownerOf(threadId);
+    const mode = peer?.registryVerifiedAt !== undefined && this.registryNow() - peer.registryVerifiedAt <= 5000 ? peer.authority?.[threadId] : undefined;
+    const raw = peer?.threads.get(threadId)?.permissionMode;
+    const claimed = isPermissionMode(raw) ? raw : 'ask';
+    // An old drain can display a transcript, but its bearer-only metadata
+    // cannot grant Full authority. A fresh signed snapshot restores it.
+    return mode === 'full' || mode === 'auto' || mode === 'ask' || mode === 'plan' ? lowerMode(mode, claimed) : lowerMode('ask', claimed);
   }
 
   owns(threadId: string): boolean {

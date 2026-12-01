@@ -519,7 +519,7 @@ test("a thread's CLI whose first try at a job fails gets one on the second, and 
     assert.equal(asked, 2);
     assert.ok(!calls.some((c) => c.startsWith('kill')), 'not stopped');
     // The first try may have taken the CLI before it failed: its job is still the thread's.
-    assert.equal(reg.threadOfJob(names[0]!), 'th1');
+    assert.equal(await reg.threadOfJob(names[0]!), 'th1');
   } finally {
     reg.remove(cli.pid!);
     cli.kill();

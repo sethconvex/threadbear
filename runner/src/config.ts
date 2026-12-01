@@ -725,6 +725,52 @@ export function ensureHome(home: string): void {
   fs.chmodSync(tokenPath, 0o600);
 }
 
+// Separate from the RPC bearer: possession of that token must not let a
+// caller forge another runner's in-memory process attribution.
+export function readRegistryKey(home: string): string {
+  const dir = paths.secrets(home);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, 'process-registry-key');
+  const tmpPrefix = 'process-registry-key.';
+  if (!fs.existsSync(file)) {
+    // Written whole to a temporary name, then linked into place, so a
+    // second runner starting at the same moment never reads a half-written
+    // key: the link either lands or finds the other runner's.
+    const tmp = path.join(dir, `${tmpPrefix}${process.pid}.${crypto.randomBytes(6).toString('hex')}`);
+    fs.writeFileSync(tmp, crypto.randomBytes(32).toString('base64url') + '\n', { flag: 'wx', mode: 0o600 });
+    try {
+      fs.linkSync(tmp, file);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      // A filesystem without hard links: claim the name directly instead.
+      if (code === 'EPERM' || code === 'ENOTSUP' || code === 'EOPNOTSUPP' || code === 'ENOSYS' || code === 'EINVAL') {
+        try { fs.copyFileSync(tmp, file, fs.constants.COPYFILE_EXCL); } catch (c) { if ((c as NodeJS.ErrnoException).code !== 'EEXIST') throw c; }
+      } else if (code !== 'EEXIST') throw e;
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
+  }
+  // Temporary names left by a runner that stopped mid-way (or another one
+  // starting now) still count as links to the key: drop them. Removing
+  // one another runner is about to remove itself is harmless.
+  const key = fs.lstatSync(file, { bigint: true });
+  for (const name of key.nlink > 1n && key.ino !== 0n ? fs.readdirSync(dir) : []) {
+    if (!name.startsWith(tmpPrefix)) continue;
+    try {
+      const other = fs.lstatSync(path.join(dir, name), { bigint: true });
+      if (other.ino === key.ino && other.dev === key.dev) fs.rmSync(path.join(dir, name), { force: true });
+    } catch { /* gone already */ }
+  }
+  const stat = fs.lstatSync(file);
+  // One link only: a hard link elsewhere would let whoever made it read or
+  // replace the key from outside the secrets folder.
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 128) throw new Error('Invalid process registry signing-key file');
+  fs.chmodSync(file, 0o600);
+  const value = fs.readFileSync(file, 'utf8').trim();
+  if (!/^[A-Za-z0-9_-]{43}$/.test(value)) throw new Error('Invalid process registry signing key');
+  return value;
+}
+
 export function readToken(home: string): string {
   return fs.readFileSync(paths.token(home), 'utf8').trim();
 }

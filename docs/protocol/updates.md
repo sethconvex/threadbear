@@ -910,3 +910,15 @@ dialogs, dialogsSince? }`, and `tb status` says so. What's been said is kept in
 `mac-screen.json` in the data dir, so a restart neither says it again nor starts
 the 5 minutes over. macOS has no way for a program to grant this itself, so
 it's a person's click in System Settings.
+
+Managed Codex archives are selected only from approved-main SHA-256 pins copied
+from OpenAI's GitHub release assets. A mutable npm version lookup never establishes
+trust for new bytes. Both wrapper and native archives must match before extraction;
+no lifecycle scripts run, and version/schema probes use an isolated home and minimal
+environment. A missing pin or failed digest leaves the prior version active.
+
+Existing unverified current copies are not executed or reported unchanged. They
+are reinstalled through the authenticated path before new managed sessions start.
+Each install keeps its pinned archives (`archives/<target>.tgz`). Before cached
+activation or schema probing, the archives are checked against the pins and every
+installed file against its archive's contents. There is no local signing key.

@@ -137,7 +137,14 @@ export function codexAsker(deps: CodexAskerDeps): Asker {
         }
       }
 
-      const bin = resolveCodexBinary(deps.codexBinary());
+      let bin: ReturnType<typeof resolveCodexBinary>;
+      try {
+        bin = resolveCodexBinary(deps.codexBinary());
+      } catch (e) {
+        cleanupSchema();
+        resolve({ ok: false, timedOut: false, limit: false, message: (e as Error).message });
+        return;
+      }
       const args = [...bin.args, ...codexExecArgs({ model: req.model, system: req.system, cwd: req.cwd, outputSchemaPath })];
       const env = codexEnv(req.account, undefined, bin.packageRoot, deps.env ?? process.env) as NodeJS.ProcessEnv;
 

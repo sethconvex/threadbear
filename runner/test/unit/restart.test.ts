@@ -1007,7 +1007,7 @@ test('every CLI gets THREADBEAR_THREAD_ID, THREADBEAR_HOME and THREADBEAR_RUNNER
   const saved = process.env.THREADBEAR_THREAD_ID;
   process.env.THREADBEAR_THREAD_ID = 'the-parent-thread';
   try {
-    new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(dir, nullLogger), log: nullLogger, queryFn }).start(
+    new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(dir, nullLogger), log: nullLogger, queryFn, sandboxProblem: () => undefined }).start(
       {
         threadId: 't1',
         cwd: dir,

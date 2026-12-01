@@ -32,7 +32,7 @@ test('"Always allow" keeps only allow rules, scoped to the session', () => {
 // A stand-in for the SDK's query(): records the options and the messages
 // sent, and lets the test call canUseTool.
 function fakeQuery() {
-  const state: { options?: any; sent: any[]; flags: unknown[]; models?: any[]; close?: () => void; frame?: (f: unknown) => Promise<void> } = { sent: [], flags: [] };
+  const state: { options?: any; sent: any[]; flags: unknown[]; models?: any[]; close?: () => void; frame?: (f: unknown) => Promise<void>; nativeSandbox?: Record<string, unknown>; holdSandbox?: boolean; sandboxWaiters: (() => void)[] } = { sent: [], flags: [], sandboxWaiters: [] };
   const fn = ((args: { prompt: AsyncIterable<any>; options: any }) => {
     state.options = args.options;
     let stop!: () => void;
@@ -66,7 +66,10 @@ function fakeQuery() {
       setPermissionMode: async () => undefined,
       applyFlagSettings: async (s: unknown) => {
         state.flags.push(s);
+        const sandbox = (s as { sandbox?: Record<string, unknown> }).sandbox;
+        if (sandbox) { state.nativeSandbox = sandbox; if (state.holdSandbox) await new Promise<void>((r) => state.sandboxWaiters.push(r)); }
       },
+      getSettings: async () => ({ effective: { sandbox: state.nativeSandbox ?? state.options.sandbox } }),
       initializationResult: async () => ({ models: state.models ?? [] }),
       close: () => stop(),
     };
@@ -87,7 +90,7 @@ function start(allowRules: string[] = [], extra: Record<string, unknown> = {}, d
     requestQuestion: async () => ({ answers: null }),
     exited: () => {},
   };
-  const adapter = new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(tmpDir(), nullLogger), log: nullLogger, queryFn: fn, ...deps });
+  const adapter = new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(tmpDir(), nullLogger), log: nullLogger, queryFn: fn, sandboxProblem: () => undefined, ...deps });
   const dir = tmpDir();
   const session = adapter.start(
     {
@@ -1062,4 +1065,116 @@ test('a background wait loop is refused before it runs, in every mode, and a sho
     assert.notEqual(plain?.hookSpecificOutput?.permissionDecision, 'deny', mode);
     state.close!();
   }
+});
+
+
+test('Ask shells use a mandatory secrets sandbox and refuse escape flags', async () => {
+  const home = tmpDir();
+  const { session, state } = start([], { env: { THREADBEAR_HOME: home } });
+  const sandbox = state.options.sandbox;
+  assert.equal(sandbox.enabled, true);
+  assert.equal(sandbox.failIfUnavailable, true);
+  assert.equal(sandbox.allowUnsandboxedCommands, false);
+  assert.equal(sandbox.autoAllowBashIfSandboxed, false);
+  assert.deepEqual(sandbox.excludedCommands, []);
+  assert.equal(sandbox.allowNestedUserNamespaces, false);
+  assert.ok(sandbox.filesystem.denyWrite.includes(path.join(home, 'tools')));
+  assert.ok(sandbox.filesystem.denyRead.includes(path.join(home, 'secrets')));
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  const escaped = await hook({ tool_name: 'Bash', tool_input: { command: 'echo ok', dangerouslyDisableSandbox: true } });
+  assert.equal(escaped.hookSpecificOutput.permissionDecision, 'deny');
+  state.close!();
+  await session.end();
+});
+
+test('on Windows, Ask shells keep the text secrets guard without a native sandbox (Mike, 1 Dec)', async () => {
+  const home = tmpDir();
+  const { session, state } = start([], { env: { THREADBEAR_HOME: home } }, { platform: 'win32' });
+  assert.equal(state.options.sandbox, undefined, 'no sandbox setting, so the CLI starts');
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  const plain = await hook({ tool_name: 'PowerShell', tool_input: { command: 'Get-ChildItem' } });
+  assert.notEqual(plain?.hookSpecificOutput?.permissionDecision, 'deny', 'ordinary shell commands still run');
+  const secret = await hook({ tool_name: 'PowerShell', tool_input: { command: `Get-Content ${path.join(home, 'secrets', 'runner-token')}` } });
+  assert.equal(secret.hookSpecificOutput.permissionDecision, 'deny', 'the text guard still refuses a literal secrets path');
+  await session.setPermissionMode('auto');
+  assert.equal(state.flags.length, 0, 'no sandbox flag settings are sent on Windows');
+  const after = await hook({ tool_name: 'PowerShell', tool_input: { command: 'Get-ChildItem' } });
+  assert.notEqual(after?.hookSpecificOutput?.permissionDecision, 'deny');
+  state.close!();
+  await session.end();
+});
+
+test('where the native sandbox cannot run, Ask sessions start but refuse shells with why; Full keeps them', async () => {
+  const home = tmpDir();
+  const { session, state } = start([], { env: { THREADBEAR_HOME: home } }, { platform: 'linux', sandboxProblem: () => 'socat is not installed' });
+  assert.equal(state.options.sandbox, undefined, 'failIfUnavailable would stop the CLI starting at all');
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  const shell = await hook({ tool_name: 'Bash', tool_input: { command: 'ls' } });
+  assert.equal(shell.hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(shell.hookSpecificOutput.permissionDecisionReason, /socat is not installed/);
+  const read = await hook({ tool_name: 'Read', tool_input: { file_path: path.join(home, 'notes.txt') } });
+  assert.notEqual(read?.hookSpecificOutput?.permissionDecision, 'deny', 'file tools still work');
+  await session.setPermissionMode('full');
+  assert.equal(state.flags.length, 0);
+  const full = await hook({ tool_name: 'Bash', tool_input: { command: 'ls' } });
+  assert.notEqual(full?.hookSpecificOutput?.permissionDecision, 'deny');
+  state.close!();
+  await session.end();
+});
+
+test('PowerShell calls reach the secrets and sandbox hook wherever Claude offers the tool', async () => {
+  const { session, state } = start([], { env: { THREADBEAR_HOME: tmpDir() } }, { platform: 'linux', sandboxProblem: () => 'socat is not installed' });
+  assert.match('PowerShell', new RegExp(`^(${state.options.hooks.PreToolUse[0].matcher})$`));
+  assert.match('Monitor', new RegExp(`^(${state.options.hooks.PreToolUse[0].matcher})$`));
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  const monitor = await hook({ tool_name: 'Monitor', tool_input: { command: 'cat x', description: 'watch' } });
+  assert.equal(monitor.hookSpecificOutput.permissionDecision, 'deny', 'Monitor runs a shell command, so it is refused like Bash');
+  state.close!();
+  await session.end();
+});
+
+test('permission changes apply the native sandbox before restricted shells resume', async () => {
+  const { session, state } = start([], { permissionMode: 'full', env: { THREADBEAR_HOME: tmpDir() } });
+  assert.equal(state.options.sandbox, undefined);
+  await session.setPermissionMode('ask');
+  const refused = await state.options.hooks.PreToolUse[0].hooks[0]({ tool_name: 'Bash', tool_input: { command: 'echo ok' } });
+  assert.deepEqual(refused, {});
+  assert.equal((state.flags.at(-1) as { sandbox: { enabled: boolean } }).sandbox.enabled, true);
+  await session.setPermissionMode('full');
+  assert.equal((state.flags.at(-1) as { sandbox: { enabled: boolean } }).sandbox.enabled, false);
+  state.close!();
+  await session.end();
+});
+
+
+test('inherited sandbox exclusions refuse restricted shells while preserving Full access', async () => {
+  const { session, state } = start();
+  state.nativeSandbox = { ...state.options.sandbox, excludedCommands: ['python3 *'] };
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  const refused = await hook({ tool_name: 'Bash', tool_input: { command: 'python3 example.py' } });
+  assert.equal(refused.hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(refused.hookSpecificOutput.permissionDecisionReason, /exclude commands/);
+  await session.setPermissionMode('full');
+  assert.deepEqual(await hook({ tool_name: 'Bash', tool_input: { command: 'python3 example.py' } }), {});
+  state.close!();
+  await session.end();
+});
+
+
+test('superseded mode acknowledgements never reopen a restricted shell', async () => {
+  const { session, state } = start([], { permissionMode: 'full' });
+  state.holdSandbox = true;
+  const first = session.setPermissionMode('ask');
+  const obsoleteFull = session.setPermissionMode('full');
+  const last = session.setPermissionMode('ask');
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  await new Promise((r) => setImmediate(r));
+  const refused = await hook({ tool_name: 'Bash', tool_input: { command: 'echo hello' } });
+  assert.equal(refused.hookSpecificOutput.permissionDecision, 'deny');
+  assert.equal(state.sandboxWaiters.length, 1, 'only the newest native transition was sent');
+  state.sandboxWaiters.shift()!();
+  await Promise.all([first, obsoleteFull, last]);
+  assert.deepEqual(await hook({ tool_name: 'Bash', tool_input: { command: 'echo hello' } }), {});
+  state.close!();
+  await session.end();
 });

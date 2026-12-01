@@ -72,7 +72,7 @@ export type CallerGateDeps = {
     coordinators?: { rpcRefusal(threadId: string, method: string, p: Params): string | undefined; projectForThread?(threadId: string): string | undefined };
   };
   // Threads a draining runner still has (rpc.ts's RemoteThreads).
-  remote?: { owns(threadId: string): boolean; summaries(include: ('inbox' | 'snoozed' | 'archived')[]): (ThreadLike & { id: string })[] };
+  remote?: { owns(threadId: string): boolean; authorityMode?(threadId: string): PermissionMode; summaries(include: ('inbox' | 'snoozed' | 'archived')[]): (ThreadLike & { id: string })[] };
   // The pictures a thread below Full may send: only ones it imported, each
   // once (media-quota.ts take), sent as the copies take makes. Without it,
   // such a thread sends none.
@@ -108,7 +108,7 @@ export class CallerGate {
     const { runner, remote } = this.deps;
     if (runner.has(threadId)) return { mode: runner.get(threadId).permissionMode ?? 'ask' };
     const t = remote?.owns(threadId) ? remote.summaries([...ALL]).find((x) => x.id === threadId) : undefined;
-    return t ? { mode: t.permissionMode ?? 'ask' } : undefined;
+    return t ? { mode: remote?.authorityMode?.(threadId) ?? 'ask' } : undefined;
   }
 
   // What another thread's agent has, for anything that reaches it. One this

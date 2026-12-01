@@ -60,6 +60,12 @@ every release a runner might still hand over from (bruce's and the cloud
 runner's included) newer than that. Every connection to a draining runner
 requires the mutual challenge, regardless of which fields its drain file
 contains. Releases from before the challenge cannot serve as handover peers.
+Foreign children files are cleanup records, never caller authorization. Live drain
+process entries come from `drain.processes` with a fresh nonce and an HMAC over
+its exact entries and thread authority. Its separate random `secrets/process-registry-key` is never
+derived from the RPC bearer, so a stolen bearer cannot forge process attribution.
+Entries require an exact process-start identity and the socket holder's environment
+is checked before attribution. Signed snapshots refresh off the RPC lookup path.
 
 **A thread's own key.** A thread's CLI gets `THREADBEAR_THREAD_KEY` in its
 environment, never the runner's token: HMAC-SHA256, keyed with the token's
@@ -529,3 +535,24 @@ still `-32602`.)
 | `instructions.updated` | `{ instructions: StandingInstructions }` sent to every connected client when they're saved, or found changed outside Settings |
 | `runner.notice` | `{ level: "info" \| "warning" \| "error", message }`. Also sent straight after the `hello` result for things the client missed (startup problems, a missing `claude` binary) |
 | `runner.updates` | `{ updates: RunnerUpdates }` sent to every connected client when the runner's own update state changes (below). Replaces the one from `hello` |
+
+
+Claude Ask/Auto sessions on macOS and Linux require the CLI's OS sandbox for shell
+commands: `failIfUnavailable`, no unsandboxed escape, and a read/write denial for the
+runner's secrets directory. Where it can't run (`sandbox-ready.ts`: Linux without
+working bubblewrap and socat), no sandbox setting is sent, so the session starts,
+and restricted shell calls are refused with the reason. On Windows no sandbox
+setting is sent and shells keep only the command-text guard until Claude's Windows
+sandbox works (Mike, 1 Dec 2026). Command-text checks remain defense in depth. Mode switches serialize the SDK's live sandbox settings and permission mode acknowledgements; shell hooks fail closed until the sandbox change lands.
+
+An unsigned old draining peer keeps transcript and read access, but its caller
+authority is capped at Ask until a signed new generation owns the thread. A signed
+mode snapshot can only be lowered by ordinary thread notifications, never raised.
+Restricted Claude shells also cannot write the runner data directory directly.
+The shell hook checks the CLI's effective merged sandbox settings on every call;
+inherited exclusions or read exceptions that defeat isolation require Full access
+or removal of the exception. Native settings and instruction sources still load.
+
+Signed draining authority is a short lease: refreshed each second and capped at
+Ask after five seconds without a valid response, using a monotonic local clock.
+Cached process identities still require a live kernel start/Job match.

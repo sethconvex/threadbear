@@ -1344,3 +1344,26 @@ and `~/.config/opencode/skills` folders (never overwriting user-owned skills)
 and pass trusted `mcp.json` servers into new threads. Turning the experiment
 off removes every Threadbear-managed skill symlink and stops injecting plugin
 MCP servers.
+
+Managed Codex downloads use approved SHA-256 pins in the runner release for the
+OpenAI GitHub npm archives. They are hashed before extraction, without npm lifecycle
+scripts. A version absent from those pins does not install or become the update
+target. Probes run with an isolated home and minimal environment. Ask/Auto Claude
+shells on macOS and Linux require an OS sandbox that cannot read or write the runner
+secrets directory. If it can't run (a Linux machine without working bubblewrap and
+socat), sessions still start but restricted shell calls are refused with the reason;
+Full access remains available. On Windows, Claude's sandbox isn't available yet, so
+Ask/Auto shells there keep only the command-text secrets guard (Mike's choice,
+1 Dec 2026) until it is.
+
+`secrets/process-registry-key` is a random key generated locally, separate from the
+runner bearer. It signs fresh-nonce process-registry replies during local handovers.
+Ask/Auto shells also cannot write the managed CLI cache under `tools/`.
+
+Cached Codex installs keep the pinned archives they were extracted from, in
+`tools/codex/<version>/archives/`. Reuse checks each archive against the pin in the
+runner release and every file under `node_modules` against that archive's contents,
+rehashing files whose kernel identity changed. No local key vouches for the cache,
+so nothing a same-user process can read lets it approve altered bytes. Verified
+archive bytes go to tar through stdin from runner-owned memory,
+so a pathname replacement cannot swap an archive after verification.

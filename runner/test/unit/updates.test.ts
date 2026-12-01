@@ -101,7 +101,7 @@ const checkSurface = (dir: string) => {
 
 type Hooks = CliUpdatesHooks & { released: [Provider, string][]; pending: boolean; binaries: string[] };
 
-function setup(o: { latest?: Partial<Record<Provider, string>>; env?: NodeJS.ProcessEnv; exec?: Exec; cfg?: Partial<ReturnType<typeof testConfig>> } = {}) {
+function setup(o: { productionPins?: boolean; latest?: Partial<Record<Provider, string>>; env?: NodeJS.ProcessEnv; exec?: Exec; cfg?: Partial<ReturnType<typeof testConfig>> } = {}) {
   const root = tmpDir('tb-updates-');
   const home = path.join(root, 'home');
   fs.mkdirSync(path.join(home, 'run'), { recursive: true });
@@ -133,7 +133,10 @@ function setup(o: { latest?: Partial<Record<Provider, string>>; env?: NodeJS.Pro
   // cleanupCodex's 10 s limit, which skips the cleanup a test then checks (2 Nov).
   const exec: Exec = o.exec ?? ((cmd, args, opts) => (cmd === '/bin/ps' ? Promise.resolve({ code: 0, stdout: '', stderr: '' }) : defaultExec(cmd, args, opts)));
   const make = (extra: Partial<typeof cfg> = {}) =>
-    new CliUpdates({ cfg: { ...cfg, ...extra }, log: nullLogger, clock, hooks, env, execPath: npm.execPath, fetchText, exec, random: () => 0, notice: (_l, m) => void notices.push(m), codex: { resolve, checkSurface, testedVersion: '0.164.0' } });
+    new CliUpdates({ cfg: { ...cfg, ...extra }, log: nullLogger, clock, hooks, env, execPath: npm.execPath, fetchText, exec, random: () => 0, notice: (_l, m) => void notices.push(m), codex: { resolve, checkSurface, testedVersion: '0.164.0', installArtifacts: o.productionPins ? undefined : async (folder, version) => {
+      const result = await exec(path.join(root, 'node', 'bin', 'npm'), ['install', '--prefix', folder, '--ignore-scripts', '--registry', 'https://registry.npmjs.org/', `@openai/codex@${version}`], { cwd: root, env: { PATH: '/usr/bin:/bin' } });
+      if (result.code !== 0) throw new Error(`npm install failed: ${result.stdout}${result.stderr}`);
+    } } });
   const u = make();
   const changes: CliStatus[][] = [];
   u.onChange((c) => changes.push(c));
@@ -213,7 +216,9 @@ test('nothing installs while a runner restart is pending; it runs once the resta
 
 test('codex: the first start installs the latest into its own copy and activates it', async () => {
   const t = setup();
-  assert.equal(t.u.codexBinary(), path.join(path.dirname(t.npm.execPath), 'codex'), 'the fallback until a copy exists');
+  // No unverified npm codex beside the runner's Node meanwhile (finding 196):
+  // a placeholder that resolveCodexBinary refuses to start.
+  assert.equal(t.u.codexBinary(), path.join(t.tools, '.awaiting-authenticated-install'), 'nothing runs until a verified copy exists');
   t.u.start();
   t.clock.advance(60_000);
   await t.u.settled();
@@ -231,16 +236,17 @@ test('codex: the first start installs the latest into its own copy and activates
   assert.equal(resolve(t.u.codexBinary()).native, true);
 });
 
-test('codex: npm installs from public npm whatever ~/.npmrc says (a stale company token gave E401)', async () => {
-  const npmArgs: string[][] = [];
-  const t = setup({ exec: (cmd, args, opts) => { if (cmd.endsWith('/npm')) npmArgs.push(args); return cmd === '/bin/ps' ? Promise.resolve({ code: 0, stdout: '', stderr: '' }) : defaultExec(cmd, args, opts); } });
-  t.u.start();
-  t.clock.advance(60_000);
+test('codex: managed checks select an approved pin and reject an explicit unpinned update', async () => {
+  const t = setup({ productionPins: true, latest: { codex: '9.9.9' }, cfg: { cliUpdates: { claude: 'notify', codex: 'notify', checkMinutes: 60, keepCodexVersions: 2 } } });
+  t.u.check('codex');
   await t.u.settled();
-  t.u.stop();
-  assert.equal(npmArgs.length, 1);
-  const i = npmArgs[0].indexOf('--registry');
-  assert.ok(i >= 0 && npmArgs[0][i + 1] === 'https://registry.npmjs.org/', npmArgs[0].join(' '));
+  assert.equal(of(t.u.list(), 'codex').latestVersion, '0.172.0');
+  assert.deepEqual(t.npm.installs(), []);
+  t.u.update('codex', { version: '9.9.9' });
+  await t.u.settled();
+  assert.equal(of(t.u.list(), 'codex').update?.state, 'failed');
+  assert.match(of(t.u.list(), 'codex').update?.message ?? '', /not pinned/);
+  assert.deepEqual(t.npm.installs(), []);
 });
 
 test('codex: a version whose schema lacks a method we use is held; the first start falls back to the tested one; force installs it anyway', async () => {
@@ -492,7 +498,7 @@ test('codex: a failed install leaves no .partial folder and changes nothing', as
   assert.equal(c.installedVersion, '0.164.0');
   assert.deepEqual(fs.readdirSync(t.tools).filter((n) => !n.startsWith('.')).sort(), ['0.164.0', 'current', 'state.json']);
   const failed = new UpdateHistory(t.home).entries().find((e) => e.action === 'install' && !e.ok);
-  assert.match(String(failed?.output), /404 Not Found/);
+  assert.match(String(failed?.message ?? failed?.output), /404 Not Found/);
   // One left by a runner that died mid-install goes at the next start.
   fs.mkdirSync(path.join(t.tools, '0.170.0.partial', 'node_modules'), { recursive: true });
   t.u.start();
