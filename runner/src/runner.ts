@@ -4212,7 +4212,9 @@ export class Runner {
     // (wait_for_app_restart): it hibernates until that message wakes it,
     // a day at most as the request lapses then, rather than sitting in
     // Mike's inbox as done when it isn't (18 Nov 2026, 41324bd6).
-    const forApp = away && !archive && !snooze && !waitFor && !forRuns && !!this.awaitingAppRestart?.(rec.id);
+    // Not while work of its own still runs: hibernating would stop it, and
+    // the turn that work wakes ends here again (threadbear-mcp.ts, checkAway).
+    const forApp = away && !archive && !snooze && !waitFor && !forRuns && !!this.awaitingAppRestart?.(rec.id) && !this.ownWorkRunning(rec.id);
     // Done, with nothing left running: any thread waiting on this one hears.
     // Not if it put itself away to wait too, as it hasn't finished. An auto
     // turn counts (the one after a sub-agent or background job ends is

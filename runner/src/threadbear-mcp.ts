@@ -27,7 +27,7 @@ import { applyNoteEdits, type Projects } from './projects.ts';
 import type { Coordinators } from './coordinators.ts';
 import { dueInputSchema, type TaskDueInput } from './coordinator-desk.ts';
 import { workTaskEditShape } from './coordinator-task-edits.ts';
-import { COORDINATOR_THREADBEAR_TOOLS, COORDINATOR_WORKER_PROMPT, HELPER_THREADBEAR_TOOLS } from './coordinator-policy.ts';
+import { COORDINATOR_THREADBEAR_TOOLS, COORDINATOR_WORKER, COORDINATOR_WORKER_PROMPT, HELPER_THREADBEAR_TOOLS } from './coordinator-policy.ts';
 import { parseWhen, relativeFuture, relativeTime } from './when.ts';
 import { SAID_MAX } from './wake-when.ts';
 import { MAX_NAMED_RUNS, namedRun } from './ci-runs.ts';
@@ -35,7 +35,7 @@ import { MEMORY_TYPES, threadTaint, type MemoryThread, type MemoryToolControl } 
 
 export { parseWhen, relativeFuture, relativeTime };
 import { RUNNER_VERSION, expandHome } from './config.ts';
-import { askWhenFromTool, jobsNudge, jobsNudged, heldNudge, heldNudged, droppedOpenLines, OPEN_GONE, ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, endTurnTaken, strayAskFields, strayAskProblem, openCardsNote, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, handsOverAStep, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, projectStepNudge, projectStepNudged, reviewNudge, unansweredItems, deadEndNudge, deadEndNudged, hasDeadEnd, plainCardNudge, plainCardNudged, wantsPlainCard, turnReply, unreadMessageRefusal, type TurnReply, type UnreadRefusal } from './needs.ts';
+import { archiveFromTool, askWhenFromTool, awayNudge, awayNudged, jobsNudge, jobsNudged, runsFromTool, waitForFromTool, heldNudge, heldNudged, droppedOpenLines, OPEN_GONE, ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, endTurnTaken, strayAskFields, strayAskProblem, openCardsNote, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, handsOverAStep, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, projectStepNudge, projectStepNudged, reviewNudge, unansweredItems, deadEndNudge, deadEndNudged, hasDeadEnd, plainCardNudge, plainCardNudged, wantsPlainCard, turnReply, unreadMessageRefusal, type TurnReply, type UnreadRefusal } from './needs.ts';
 
 // end_turn's needs, both forms: "done" meant this turn's step until 11 Nov
 // 2026, when thread 0222c475 said nothing with three draft PRs unmerged in
@@ -436,6 +436,44 @@ export function buildThreadbearTools(
     if (alreadyNoted('jobs', events, jobsNudged(events))) return;
     markNoted('jobs', events);
     throw new Error(jobsNudge(jobs));
+  };
+  // A call that would put the thread away while background work of its
+  // own runs: its CLI goes as the turn ends, and the work with it
+  // (needs.ts, AWAY_NUDGE). Once a turn, so one that means it goes through.
+  // Read as the runner will: after an end_turn already taken, only the
+  // archive or snooze a repeat adds (repeatEndTurn, reply-phase.ts), and
+  // nothing once that one waits on the user. Waiting for the app restart
+  // never hibernates it while its work runs (runner.ts, forApp), so it isn't
+  // asked about here. Coordinators too: their own
+  // sub-agents and shells die the same way, but the helpers they dispatch
+  // run in threads of their own, so those don't count. Codex's work never
+  // does (Runner.ownWorkRunning).
+  const checkAway = async (input: Record<string, unknown>, events: PersistedEvent[]): Promise<void> => {
+    const taken = control.cardReopened?.(selfId) ? undefined : takenEndTurn(events, SERVER_NAME);
+    const how: string[] = [];
+    if (taken) {
+      if (input.needs === 'you' || needsFromTool(taken)?.needs === 'you') return;
+      if (input.archive === true) how.push('archive');
+      else if (snoozeFromTool({ ...input, needs: 'nothing' })) how.push('snooze');
+    } else {
+      if (archiveFromTool(input)) how.push('archive');
+      if (snoozeFromTool(input)) how.push('snooze');
+      if (waitForFromTool(input)?.length) how.push('waitFor');
+      if (runsFromTool(input)) how.push('waitForRuns');
+    }
+    if (!how.length || !control.ownWorkRunning?.(selfId)) return;
+    // As checkJobs: a call not in the thread's events is a sub-agent's.
+    if (!codex && !(await replied()).landed) return;
+    if (alreadyNoted('away', events, awayNudged(events))) return;
+    const me = await inTime((async () => control.get(selfId))(), ID_LIST_TIMEOUT_MS, "couldn't read the thread").catch(() => undefined);
+    const work = new Set([
+      ...(me?.background ?? []).filter((t) => !t.finished).map((t) => t.description || t.kind),
+      ...(me?.subagents ?? []).filter((a) => a.status === 'running' && a.agentType !== COORDINATOR_WORKER).map((a) => a.description || 'a sub-agent'),
+    ]);
+    // Only a coordinator's helpers, which go on without this CLI.
+    if (me && !work.size) return;
+    markNoted('away', events);
+    throw new Error(awayNudge(how, [...work]));
   };
   const projectStepNote = async (input: { archive?: unknown; snooze?: unknown; waitFor?: unknown; waitForRuns?: unknown }, needs: string, next: string[] | undefined, events: PersistedEvent[]): Promise<string | undefined> => {
     if (opts.coordinators?.()?.forThread(selfId)) return undefined;
@@ -1935,6 +1973,7 @@ export function buildThreadbearTools(
         // Before anything that could take the call: a refusal of any kind
         // hands the message over, so only an accepted one needs this.
         await refuseUnread();
+        await checkAway(input, events);
         const repeat = repeatEndTurn(events, input);
         if (repeat) return repeat;
         checkFindings(input, needs, events);
@@ -2063,6 +2102,9 @@ export function buildThreadbearTools(
         const parsed = needsFromTool(args);
         const needs = parsed?.needs ?? 'nothing';
         const asks = parsed?.asks;
+        // Before NO_REPLY: a first call refused for that stands as the card,
+        // put-away and all, if the agent writes its reply and stops.
+        await checkAway({ ...args, needs }, await turnEvents());
         // A summary is the reply (the runner writes it into the thread).
         // No reply yet: refused, so the agent writes one. An error result
         // also keeps the CLI from taking this call as the turn's end.

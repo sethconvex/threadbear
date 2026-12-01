@@ -1481,6 +1481,193 @@ test('end_turn asks once whether asks wait for a shell job still running, and th
   assert.equal(sum.waitState, 'needsYou');
 });
 
+test('end_turn that would put the thread away refuses once while its own sub-agents run, then takes the repeat', async () => {
+  // 1 Dec 2026: three background sub-agents, then snooze "6h": the CLI went
+  // as the turn ended and took all three with it.
+  const h = makeHarness();
+  const { thread, s } = start(h);
+  s.text('m1', 'Three fixes are underway.');
+  s.out({ kind: 'tasks', tasks: [{ id: 'a1', type: 'local_agent', kind: 'agent', description: 'Fix the picker' }, { id: 'a2', type: 'local_agent', kind: 'agent', description: 'Fix the dock' }] });
+  const { call } = tools(h, thread.id, undefined, () => true);
+  const away = { needs: 'nothing', snooze: '6h' };
+  toolCall(s, 'e1', END_TURN, away);
+  const refused = await call('end_turn', away);
+  assert.equal(refused.error, true);
+  assert.match(refused.text, /^Not ended: putting this thread away would stop your background work still running \("Fix the picker", "Fix the dock"\): with snooze /);
+  assert.match(refused.text, /schedule_message/);
+  assert.match(refused.text, /call end_turn again the same way/);
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e1', ok: false, text: refused.text, truncated: false, images: [] } });
+  // Meant: the same call again is taken, and the thread goes away.
+  toolCall(s, 'e2', END_TURN, away);
+  const taken = await call('end_turn', away);
+  assert.equal(taken.error, false, taken.text);
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e2', ok: true, text: taken.text, truncated: false, images: [] } });
+  s.result('completed');
+  await tick();
+  assert.ok(h.runner.get(thread.id).snoozedUntil);
+});
+
+test('end_turn archiving with a shell job running names it, with no work it puts the thread away at once, and a card for the user is never held up', async () => {
+  const h = makeHarness();
+  const { thread, s } = start(h);
+  s.text('m1', 'Landing now.');
+  s.out({ kind: 'tasks', tasks: [{ id: 'b1', type: 'local_bash', kind: 'shell', description: 'Land the picker fix' }] });
+  const { call } = tools(h, thread.id, undefined, () => true);
+  const archive = { needs: 'nothing', archive: true };
+  toolCall(s, 'e1', END_TURN, archive);
+  const refused = await call('end_turn', archive);
+  assert.equal(refused.error, true);
+  assert.match(refused.text, /^Not ended: putting this thread away would stop your background work still running \("Land the picker fix"\): with archive /);
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e1', ok: false, text: refused.text, truncated: false, images: [] } });
+  s.out({ kind: 'tasks', tasks: [] });
+  s.result('completed');
+  await tick();
+  // No work running: snooze is taken at once.
+  h.runner.send(thread.id, 'next');
+  await tick();
+  const s2 = h.adapter.last;
+  s2.text('m2', 'Done.');
+  const snooze = { needs: 'nothing', snooze: '6h' };
+  toolCall(s2, 'e2', END_TURN, snooze);
+  const taken = await call('end_turn', snooze);
+  assert.equal(taken.error, false, taken.text);
+  s2.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e2', ok: true, text: taken.text, truncated: false, images: [] } });
+  s2.result('completed');
+  await tick();
+  // needs "you" with a sub-agent running: snooze means nothing there.
+  h.runner.send(thread.id, 'and now?');
+  await tick();
+  const s3 = h.adapter.last;
+  s3.text('m3', 'Over to you.');
+  s3.out({ kind: 'tasks', tasks: [{ id: 'a1', type: 'local_agent', kind: 'agent', description: 'Fix the picker' }] });
+  const ask = { needs: 'you', snooze: '6h', asks: [{ question: 'Ship the picker fix?', options: [{ label: 'Ship it' }, { label: 'Hold' }] }] };
+  toolCall(s3, 'e3', END_TURN, ask);
+  const r = await call('end_turn', ask);
+  assert.equal(r.error, false, r.text);
+});
+
+test('end_turn adding snooze after one was taken is caught as well, and not once the taken one waits on the user', async () => {
+  const h = makeHarness();
+  const { thread, s } = start(h);
+  s.text('m1', 'Fixes are underway.');
+  s.out({ kind: 'tasks', tasks: [{ id: 'a1', type: 'local_agent', kind: 'agent', description: 'Fix the picker' }] });
+  const { call } = tools(h, thread.id, undefined, () => true);
+  toolCall(s, 'e1', END_TURN, { needs: 'nothing' });
+  const first = await call('end_turn', { needs: 'nothing' });
+  assert.equal(first.error, false, first.text);
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e1', ok: true, text: first.text, truncated: false, images: [] } });
+  // needs left out with asks would read as "you", but a repeat only adds the snooze.
+  const add = { snooze: '6h', asks: [{ question: 'Ship it?' }] };
+  toolCall(s, 'e2', END_TURN, add);
+  const refused = await call('end_turn', add);
+  assert.equal(refused.error, true);
+  assert.match(refused.text, /^Not ended: putting this thread away would stop your background work still running \("Fix the picker"\): with snooze /);
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e2', ok: false, text: refused.text, truncated: false, images: [] } });
+  s.result('completed');
+  await tick();
+  // A turn that ended on the user: a later snooze is just a repeat.
+  h.runner.send(thread.id, 'next');
+  await tick();
+  const s2 = h.adapter.last;
+  s2.text('m2', 'Over to you.');
+  s2.out({ kind: 'tasks', tasks: [{ id: 'a2', type: 'local_agent', kind: 'agent', description: 'Fix the dock' }] });
+  const ask = { needs: 'you', asks: [{ question: 'Ship the dock fix?', options: [{ label: 'Ship it' }, { label: 'Hold' }] }] };
+  toolCall(s2, 'e3', END_TURN, ask);
+  const asked = await call('end_turn', ask);
+  assert.equal(asked.error, false, asked.text);
+  s2.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e3', ok: true, text: asked.text, truncated: false, images: [] } });
+  toolCall(s2, 'e4', END_TURN, { needs: 'nothing', snooze: '6h' });
+  const repeat = await call('end_turn', { needs: 'nothing', snooze: '6h' });
+  assert.doesNotMatch(repeat.text, /putting this thread away/);
+});
+
+test("end_turn snoozing: a sub-agent the thread's record has running is named, and a coordinator's helper in its own thread holds nothing up", async () => {
+  const h = makeHarness();
+  const { thread, s } = start(h);
+  s.text('m1', 'Waiting on the helper.');
+  const st = h.runner.threads.get(thread.id)!;
+  h.runner.updateSubagent(st, { id: 'h1', agentType: 'coordinator-worker', description: 'Helper task', status: 'running', background: true });
+  const { call } = tools(h, thread.id, undefined, () => true);
+  const away = { needs: 'nothing', snooze: '1h' };
+  toolCall(s, 'e1', END_TURN, away);
+  const taken = await call('end_turn', away);
+  assert.equal(taken.error, false, taken.text);
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e1', ok: true, text: taken.text, truncated: false, images: [] } });
+  s.result('completed');
+  await tick();
+  h.runner.send(thread.id, 'next');
+  await tick();
+  const s2 = h.adapter.last;
+  s2.text('m2', 'One more.');
+  h.runner.updateSubagent(h.runner.threads.get(thread.id)!, { id: 'x1', description: 'Audit the dock', status: 'running', background: true });
+  toolCall(s2, 'e2', END_TURN, away);
+  const refused = await call('end_turn', away);
+  assert.equal(refused.error, true);
+  assert.match(refused.text, /\("Audit the dock"\)/);
+  assert.doesNotMatch(refused.text, /Helper task/);
+});
+
+test('an agent that stops after the refusal leaves the thread out, with its work still going', async () => {
+  // The Stop hook doesn't send a turn back while background work runs, so
+  // the refused call is the turn's card: without the snooze (Gemini's review).
+  const h = makeHarness();
+  const { thread, s } = start(h);
+  s.text('m1', 'Fixes are underway.');
+  s.out({ kind: 'tasks', tasks: [{ id: 'a1', type: 'local_agent', kind: 'agent', description: 'Fix the picker' }] });
+  const { call } = tools(h, thread.id, undefined, () => true);
+  const away = { needs: 'nothing', snooze: '6h' };
+  toolCall(s, 'e1', END_TURN, away);
+  const refused = await call('end_turn', away);
+  assert.equal(refused.error, true);
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e1', ok: false, text: refused.text, truncated: false, images: [] } });
+  s.text('m2', "I'll let them finish.");
+  s.result('completed');
+  await tick();
+  const sum = h.runner.get(thread.id);
+  assert.equal(sum.snoozedUntil, undefined);
+  assert.equal(sum.archivedAt, undefined);
+  assert.equal(s.killed, false, 'the CLI and its sub-agent are still there');
+});
+
+test('a refusal after an accepted snooze takes that snooze back too', async () => {
+  // Codex and Gemini's third review: the refused repeat restored the call
+  // before it, snooze and all, and stopping there killed the new work.
+  const h = makeHarness();
+  const { thread, s } = start(h);
+  s.text('m1', 'Done for now.');
+  const { call } = tools(h, thread.id, undefined, () => true);
+  const away = { needs: 'nothing', snooze: '6h' };
+  toolCall(s, 'e1', END_TURN, away);
+  const taken = await call('end_turn', away);
+  assert.equal(taken.error, false, taken.text);
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e1', ok: true, text: taken.text, truncated: false, images: [] } });
+  s.out({ kind: 'tasks', tasks: [{ id: 'a1', type: 'local_agent', kind: 'agent', description: 'Fix the picker' }] });
+  toolCall(s, 'e2', END_TURN, away);
+  const refused = await call('end_turn', away);
+  assert.equal(refused.error, true);
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e2', ok: false, text: refused.text, truncated: false, images: [] } });
+  s.result('completed');
+  await tick();
+  assert.equal(h.runner.get(thread.id).snoozedUntil, undefined);
+  assert.equal(s.killed, false);
+});
+
+test('the older end_turn form refuses once to snooze with its own work running', async () => {
+  const h = makeHarness();
+  const { thread, s } = start(h);
+  s.text('m1', 'Fixes are underway.');
+  s.out({ kind: 'tasks', tasks: [{ id: 'a1', type: 'local_agent', kind: 'agent', description: 'Fix the picker' }] });
+  const { call } = tools(h, thread.id);
+  const away = { needs: 'nothing', snooze: '6h', summary: ['Started the fixes.'] };
+  toolCall(s, 'e1', END_TURN, away);
+  const refused = await call('end_turn', away);
+  assert.equal(refused.error, true, refused.text);
+  assert.match(refused.text, /^Not ended: putting this thread away would stop your background work still running \("Fix the picker"\)/);
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e1', ok: false, text: refused.text, truncated: false, images: [] } });
+  toolCall(s, 'e2', END_TURN, away);
+  assert.doesNotMatch((await call('end_turn', away)).text, /putting this thread away/);
+});
+
 test('held asks: the next turn is asked once before ending with nothing, and a job started later holds nothing', async () => {
   // Codex and Gemini's review, 24 Nov: the turn the landing's end opens
   // said "Landed", needs nothing, and the held card was gone unseen.

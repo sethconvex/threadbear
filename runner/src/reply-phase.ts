@@ -72,7 +72,7 @@
 import type { Turn } from './runner.ts';
 import {
   endTurnAccepted, endTurnAddedArchive, endTurnAddedSnooze, endTurnAsksForMessage, endTurnIsOneReply, endTurnMessageStands, endTurnOwesReply,
-  endTurnRefusedRepeat, endTurnRefusedUnread, endTurnRefusedUnreadNextPrompt, endTurnTaken, endTurnWantsReply, needsFromText, needsFromTool, replyWithoutRepeat, splitReplySection,
+  endTurnRefusedAway, endTurnRefusedRepeat, endTurnRefusedUnread, endTurnRefusedUnreadNextPrompt, withoutAway, endTurnTaken, endTurnWantsReply, needsFromText, needsFromTool, replyWithoutRepeat, splitReplySection,
   summaryFromTool, summaryMarkdown, type Needs,
   askWhenFromTool,
 } from './needs.ts';
@@ -330,6 +330,10 @@ function result(s: Exclude<ReplyState, { kind: 'odd' }>, e: Extract<ReplyEvent, 
   // it was written without: its arguments are about the turn before that
   // message. A first call refused for anything else stands as the card of a
   // turn that ends with no other.
+  // One refused for putting the thread away while its own work runs stands
+  // without that, and so does the one before it, which the agent was just
+  // told to leave it out of (needs.ts, endTurnRefusedAway).
+  if (endTurnRefusedAway(r)) return ok({ ...s, call: { ...s.call, input: withoutAway(took ? s.call.before : s.call.input) } });
   if (endTurnRefusedRepeat(r) || endTurnRefusedUnread(r) || (!e.ok && took)) return ok({ ...s, call: { ...s.call, input: s.call.before } });
   // A repeat that only adds archive adds only that. Unless a message came
   // between the call and its result, which turned the archive off.
