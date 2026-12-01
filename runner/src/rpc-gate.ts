@@ -12,6 +12,7 @@ import type { PermissionMode } from './protocol.ts';
 import { AGENT_MESSAGE_PREFIX, ErrorCode, RpcError, sentByAgent } from './protocol.ts';
 import { above, MODE_NAMES, raises, scheduleModes, type Authority } from './threadbear-mcp.ts';
 import { ceilingMode } from './runner/ceiling.ts';
+import { scheduleAuthority } from './schedule-authority.ts';
 
 type Params = Record<string, unknown>;
 
@@ -403,6 +404,7 @@ export class CallerGate {
     // in its own thread's schedules too: they only ever lower one.
     delete out.keepCeiling;
     out.ceiling = ceilingMode(caller.mode);
+    out.expectedAuthority = scheduleAuthority(sc, sc.threadId ? was.mode : undefined);
     return out;
   }
 
@@ -410,7 +412,7 @@ export class CallerGate {
     const sc = this.findSchedule(p, needs);
     const will: Authority = sc.threadId ? this.targetAccess(sc.threadId) : { mode: scheduleModes(sc).ceiling };
     if (above(will, caller) || sc.check) throw needs(`running the schedule "${sc.title}" now`, 'update_schedule');
-    return { ...p, by: ceilingMode(caller.mode) };
+    return { ...p, by: ceilingMode(caller.mode), expectedAuthority: scheduleAuthority(sc, sc.threadId ? will.mode : undefined) };
   }
 
   // Deleting takes away what Mike set up and, with a check, the approval he
@@ -422,7 +424,7 @@ export class CallerGate {
     const was: Authority = sc.threadId ? this.targetAccess(sc.threadId) : { mode: scheduleModes(sc).ceiling };
     if (above(was, caller) || sc.check) throw needs(`deleting the schedule "${sc.title}"`, 'delete_schedule');
     // The one compared, not a prefix that could be read again differently.
-    return { ...p, scheduleId: sc.id };
+    return { ...p, scheduleId: sc.id, expectedAuthority: scheduleAuthority(sc, sc.threadId ? was.mode : undefined) };
   }
 
   private findSchedule(p: Params, needs: (what: string, tool?: string) => RpcError, tool = 'update_schedule') {

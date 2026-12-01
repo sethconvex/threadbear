@@ -157,3 +157,13 @@ General > Experiments) to show Settings > Plugins.
   All mutating `plugins.*` methods are refused to thread callers (even on Full
   access) so only the user in Settings > Plugins can add, trust or toggle
   plugins. Read-only project coordinators never receive plugin MCP servers.
+
+Restricted schedule updates include an expected authority snapshot (revision,
+thread, runner, folder, effective mode and check). Scheduler compares it inside its
+serialized mutation slot and rejects a concurrent change without applying any part
+of the requested update.
+
+The same serialization protects restricted delete/run requests and binds the target
+thread's current authority. A draining runner advertises `scheduleMutationGuard: 1`
+in its owner hello before forwarding schedule mutations; older drains wait until
+their current turn finishes instead of forwarding an unbound permission decision.

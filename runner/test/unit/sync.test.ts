@@ -4888,3 +4888,26 @@ test('backup pool fields and shared member writes are gated on backend API 111',
     await sync.stop();
   }
 });
+
+for (const apiVersion of [undefined, 119, 120]) test(`schedule authority binding is negotiated before mutations (backend ${apiVersion ?? 'unknown'})`, async () => {
+  const { sync, calls } = setup({ answer: (fn) => fn === 'sync:heartbeat' ? { apiVersion } : true });
+  if (apiVersion !== undefined) { sync.start(); await tick(); }
+  const backend = sync.scheduleBackend();
+  const sc = { id: 's-bound', runnerId: 'r1', title: 'Safe', text: 'Safe', whenText: 'Daily', paused: false, createdAt: 'c', updatedAt: 'u', runs: 0 };
+  const requests = [() => backend.save(sc, 'bound'), () => backend.remove(sc.id, 'bound'), () => backend.requestRun(sc.id, 'now', 'bound', 'ask')];
+  for (const request of requests) {
+    if (apiVersion === 120) await request();
+    else await assert.rejects(request(), /backend needs an update/i);
+  }
+  const mutations = calls.filter((c) => ['sync:saveSchedule', 'sync:deleteSchedule', 'sync:requestScheduleRun'].includes(c.fn));
+  assert.equal(mutations.length, apiVersion === 120 ? 3 : 0);
+  if (apiVersion === 120) {
+    assert.equal(mutations[0]!.args.expectedAuthority, 'bound');
+    assert.equal(mutations[1]!.args.expectedAuthority, 'bound');
+    assert.equal(mutations[2]!.args.authority, 'bound');
+    assert.equal(mutations[2]!.args.by, 'ask');
+    await backend.claim(sc.id, 'request', 'now');
+    assert.equal(calls.find((c) => c.fn === 'sync:claimSchedule')!.args.authorityGuard, 1);
+  }
+  await sync.stop();
+});

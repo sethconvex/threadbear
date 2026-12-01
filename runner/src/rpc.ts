@@ -31,6 +31,7 @@ type Conn = {
   clientPid?: number;
   drainLink?: boolean;
   drainMutationGuard?: boolean;
+  drainScheduleGuard?: boolean;
   since: number;
   browserPanel?: boolean;
   authTimer?: AwakeTimer;
@@ -725,6 +726,10 @@ export class RpcServer {
           if (drain) conn.drainLink = true;
           if (drain && !conn.drainMutationGuard) throw new RpcError(ErrorCode.notAllowed, 'This older runner cannot change or stop other threads safely. Wait for its turn to finish and move to the new runner.');
         }
+        if (['schedules.update', 'schedules.delete', 'schedules.run'].includes(method)) {
+          const drain = conn.drainLink || conn.ownerPids?.some((pid) => this.opts.isDrainingPid?.(pid));
+          if (drain && !conn.drainScheduleGuard) throw new RpcError(ErrorCode.notAllowed, 'This older runner cannot change or run schedules safely. Wait for its turn to finish and move to the new runner.');
+        }
         return p;
       }
       // Not a thread and not known to be the owner: the lookup never said
@@ -814,6 +819,7 @@ export class RpcServer {
           conn.drainHelloSeen = true;
           conn.drainLink = conn.owner === true && (conn.client === 'threadbear-drain' || Boolean(conn.ownerPids?.some((pid) => this.opts.isDrainingPid?.(pid))));
           conn.drainMutationGuard = conn.owner === true && conn.client === 'threadbear-drain' && p.threadMutationGuard === 1;
+          conn.drainScheduleGuard = conn.owner === true && conn.client === 'threadbear-drain' && p.scheduleMutationGuard === 1;
         }
         conn.browserPanel = conn.caller === undefined && p.browserPanel === true;
         // Only the Mac apps' own builds, the Swift app's and the GPUI app's,

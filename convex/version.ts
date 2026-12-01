@@ -558,7 +558,9 @@
 //    thread, its save, any kept box, its rows and its runner immediately
 //    rather than waiting out deleteAfterDays twice over. A runner calls it
 //    only on a backend of 119 or later.
+// 120: schedule execution inputs are compared transactionally; remote run
+//    requests carry their caller ceiling and require an authority-aware claim.
 // Note: Pocket and Quick Ask were removed without bumping API_VERSION;
 // `phone:pocket`, `phone:removePocketCard`, and `phone:quickAsk` remain as
 // legacy stubs for older mobile clients.
-export const API_VERSION = 119;
+export const API_VERSION = 120;

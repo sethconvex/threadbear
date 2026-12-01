@@ -1126,6 +1126,8 @@ export type Schedule = {
   runnerName?: string;
   runnerIcon?: string; // its SF Symbol (RunnerInfo.icon)
   runRequestedAt?: string;
+  runRequestedAuthority?: string;
+  runRequestedBy?: PermissionMode;
 };
 
 // Who sent a message when it wasn't a person or a client: the runner by

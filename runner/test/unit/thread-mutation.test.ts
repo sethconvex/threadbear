@@ -369,3 +369,23 @@ describe('thread-mutation-remote', () => {
     assert.equal(s.calls.length, 1);
   });
 });
+
+test('older draining handlers cannot forward unbound schedule mutations', async () => {
+  const h = makeHarness();
+  const token = 'test-token';
+  let calls = 0;
+  const methods = Object.fromEntries(['schedules.update', 'schedules.delete', 'schedules.run'].map((method) => [method, () => { calls++; return {}; }]));
+  const server = new RpcServer({ host: '127.0.0.1', port: 0, token, runner: h.runner, log: nullLogger, methods, callerOf: async () => ({ kind: 'owner', pids: [4242] }), isDrainingPid: (pid) => pid === 4242 });
+  const { port } = await server.listen();
+  const old = await RunnerClient.connect(`ws://127.0.0.1:${port}/rpc`, token);
+  const patched = await RunnerClient.connect(`ws://127.0.0.1:${port}/rpc`, token);
+  try {
+    for (const method of Object.keys(methods)) await assert.rejects(old.call(method, { scheduleId: 's', scheduleMutationGuard: 1 }), /older runner/);
+    await old.call('hello', { client: 'threadbear-drain', threadMutationGuard: 1 });
+    for (const method of Object.keys(methods)) await assert.rejects(old.call(method, { scheduleId: 's' }), /older runner/);
+    assert.equal(calls, 0);
+    await patched.call('hello', { client: 'threadbear-drain', threadMutationGuard: 1, scheduleMutationGuard: 1 });
+    for (const method of Object.keys(methods)) await patched.call(method, { scheduleId: 's' });
+    assert.equal(calls, 3);
+  } finally { old.close(); patched.close(); await server.close(); }
+});

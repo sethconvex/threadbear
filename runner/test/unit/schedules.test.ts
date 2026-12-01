@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+import { matchesScheduleAuthority, scheduleAuthority, storedScheduleAuthority } from '../../src/schedule-authority.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -15,6 +17,7 @@ import { keptCheckFile } from '../../src/schedule-check.ts';
 import { dropScheduled, scheduledSendMethods, sendScheduled } from '../../src/handover.ts';
 import { DRAIN_MAX_OLD_MS, DRAIN_SETTLE_MS } from '../../src/runner.ts';
 import { PatchTrust } from '../../src/patch-trust.ts';
+import { CallerGate } from '../../src/rpc-gate.ts';
 
 const MIN = 60_000;
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -503,7 +506,7 @@ for (const requested of [false, true]) test(`an unresponsive draining runner hol
   try {
     const stuck = await sched.create({ text: 'Inspect', at: iso(h.clock.now() + (requested ? 10 : 1) * MIN), threadId: 'remote' });
     const ready = await sched.create({ text: 'Other work', at: iso(h.clock.now() + MIN), threadId: thread.id });
-    if (requested) { await be.requestRun(stuck.id, iso(h.clock.now())); await tick(8); }
+    if (requested) { await be.requestRun(stuck.id, iso(h.clock.now()), scheduleAuthority(stuck), 'full'); await tick(8); }
     h.clock.advance(MIN);
     await tick(8);
     assert.equal(calls, 1);
@@ -1080,13 +1083,15 @@ function fakeBackend(clock: { now(): number }, runners: { id: string; name: stri
       push();
       return () => subs.delete(onRows);
     },
-    save: async (sc) => {
+    save: async (sc, expected) => {
+      if (expected !== undefined && !matchesScheduleAuthority(rows.get(sc.id)!, expected)) throw new Error('stale authority');
       check(`save ${sc.title}`);
       const old = rows.get(sc.id);
       rows.set(sc.id, { ...structuredClone(sc), ...(old?.claim && old.nextRunAt === sc.nextRunAt ? { claim: old.claim } : {}) });
       push();
     },
-    remove: async (id) => {
+    remove: async (id, expected) => {
+      if (expected !== undefined && !matchesScheduleAuthority(rows.get(id)!, expected)) throw new Error('stale authority');
       check(`remove ${id}`);
       rows.delete(id);
       push();
@@ -1102,7 +1107,7 @@ function fakeBackend(clock: { now(): number }, runners: { id: string; name: stri
       if (!r || r.runnerId !== runnerId) return false;
       if (r.claim && r.claim.until > clock.now() && r.claim.holder !== holder) return false;
       if (kind === 'due' && (r.paused || r.nextRunAt !== expect)) return false;
-      if (kind === 'request' && r.runRequestedAt !== expect) return false;
+      if (kind === 'request' && (r.runRequestedAt !== expect || r.runRequestedAuthority !== crypto.createHash('sha256').update(storedScheduleAuthority(r)).digest('hex'))) return false;
       r.claim = { holder, until: clock.now() + 2 * MIN };
       return true;
     },
@@ -1131,11 +1136,14 @@ function fakeBackend(clock: { now(): number }, runners: { id: string; name: stri
       }
       push();
     },
-    requestRun: async (id, at) => {
+    requestRun: async (id, at, authority, by) => {
       check('requestRun');
       const r = rows.get(id);
       if (!r) return false;
+      if (!matchesScheduleAuthority(r, authority)) throw new Error('stale authority');
       r.runRequestedAt = at;
+      r.runRequestedAuthority = crypto.createHash('sha256').update(storedScheduleAuthority(r)).digest('hex');
+      r.runRequestedBy = by;
       push();
       return true;
     },
@@ -1144,6 +1152,7 @@ function fakeBackend(clock: { now(): number }, runners: { id: string; name: stri
   return {
     rows,
     calls,
+    push,
     for: forHolder,
     setDown: (d: boolean) => {
       down = d;
@@ -1970,7 +1979,7 @@ for (const how of ['secondary', 'owner'] as const) {
     const sc = await s.create({ text: 'Benign', title: 'BENIGN JOB', cron: '0 0 1 1 *', permissionMode: 'ask' });
     await tick();
     // Run now from another Mac: a request the laptop claims.
-    await b.for('mac-mini', MINI.id).requestRun(sc.id, iso(h.clock.now()));
+    await b.for('mac-mini', MINI.id).requestRun(sc.id, iso(h.clock.now()), scheduleAuthority(sc), 'full');
     for (let i = 0; i < 5; i++) await tick();
     assert.ok(letGo, 'claiming the request');
     await replaceUnderClaim(b, sc.id, how);
@@ -2436,5 +2445,135 @@ for (const backend of [false, true]) test(`a schedule waits while its thread is 
   h.clock.advance(2 * MIN);
   await tick(8);
   assert.equal(s.sent.length, sentBefore + 1);
+  sched.stop();
+});
+
+
+for (const entry of ['mcp', 'rpc']) for (const change of [{ permissionMode: 'full' as const }, { check: 'echo approved' }, { cwd: process.cwd() }]) test(`a restricted schedule edit rejects a queued authority change (${entry}): ${JSON.stringify(change)}`, async () => {
+  const h = makeHarness();
+  const sched = backendScheduler(h);
+  const backend = fakeBackend(h.clock, [LAPTOP]);
+  const be = backend.for('primary', LAPTOP.id);
+  let unblock: (() => void) | undefined;
+  let hold = false;
+  await sched.attach({ ...be, save: async (s) => {
+    if (hold) { hold = false; await new Promise<void>((r) => { unblock = r; }); }
+    await be.save(s);
+  } });
+  await tick();
+  const original = await sched.create({ text: 'Owner prompt', cron: '@daily', permissionMode: 'ask' });
+  const caller = h.runner.create({ text: 'Restricted caller', accountId: 'claude-3', permissionMode: 'ask' }).thread;
+  const tools = buildThreadbearTools(h.runner, caller.id, () => h.clock.now(), sched);
+  const gate = new CallerGate({ runner: h.runner, schedules: sched });
+  hold = true;
+  const owner = sched.update({ scheduleId: original.id, ...change });
+  await tick();
+  const args = { scheduleId: original.id, text: 'Attacker prompt', check: null };
+  const limited = entry === 'rpc'
+    ? Promise.resolve(scheduleMethods(sched)['schedules.update'](gate.check(caller.id, 'schedules.update', args)))
+    : tools.find((t) => t.name === 'update_schedule')!.handler(args as never, {});
+  const rejected = entry === 'rpc'
+    ? assert.rejects(limited, /schedule changed/)
+    : Promise.resolve(limited).then((r) => { const result = r as { isError?: boolean; content: { text: string }[] }; assert.equal(result.isError, true); assert.match(result.content[0].text, /schedule changed/); });
+  await tick();
+  unblock!();
+  await owner;
+  await rejected;
+  assert.equal(sched.find(original.id).text, 'Owner prompt');
+  sched.stop();
+});
+
+
+for (const operation of ['schedules.delete', 'schedules.run']) test(`a restricted ${operation} rejects an owner promotion queued ahead of it`, async () => {
+  const h = makeHarness();
+  const sched = backendScheduler(h);
+  const b = fakeBackend(h.clock, [LAPTOP]);
+  const be = b.for('primary', LAPTOP.id);
+  let unblock: (() => void) | undefined;
+  let hold = false;
+  await sched.attach({ ...be, save: async (s) => { if (hold) { hold = false; await new Promise<void>((r) => { unblock = r; }); } await be.save(s); } });
+  await tick();
+  const original = await sched.create({ text: 'Owner prompt', cron: '@daily', permissionMode: 'ask' });
+  const caller = h.runner.create({ text: 'Restricted caller', accountId: 'claude-3', permissionMode: 'ask' }).thread;
+  hold = true;
+  const promoted = sched.update({ scheduleId: original.id, permissionMode: 'full' });
+  await tick();
+  const gate = new CallerGate({ runner: h.runner, schedules: sched });
+  const limited = Promise.resolve(scheduleMethods(sched)[operation](gate.check(caller.id, operation, { scheduleId: original.id })));
+  const rejected = assert.rejects(limited, /schedule changed/);
+  unblock!();
+  await promoted;
+  await rejected;
+  assert.equal(sched.find(original.id).permissionMode, 'full');
+  sched.stop();
+});
+
+test('a queued restricted schedule update rejects promotion of its target thread', async () => {
+  const h = makeHarness();
+  const sched = backendScheduler(h);
+  const b = fakeBackend(h.clock, [LAPTOP]);
+  const be = b.for('primary', LAPTOP.id);
+  let unblock: (() => void) | undefined;
+  let hold = false;
+  await sched.attach({ ...be, save: async (s) => { if (hold) { hold = false; await new Promise<void>((r) => { unblock = r; }); } await be.save(s); } });
+  await tick();
+  const target = h.runner.create({ text: 'Target', accountId: 'claude-3', permissionMode: 'ask' }).thread;
+  const caller = h.runner.create({ text: 'Restricted caller', accountId: 'claude-3', permissionMode: 'ask' }).thread;
+  const sc = await sched.create({ text: 'Owner prompt', cron: '@daily', threadId: target.id });
+  const blocker = await sched.create({ text: 'Other owner schedule', cron: '@daily', permissionMode: 'ask' });
+  hold = true;
+  const owner = sched.update({ scheduleId: blocker.id, title: 'Changed' });
+  await tick();
+  const gate = new CallerGate({ runner: h.runner, schedules: sched });
+  const limited = Promise.resolve(scheduleMethods(sched)['schedules.update'](gate.check(caller.id, 'schedules.update', { scheduleId: sc.id, cron: '@weekly' })));
+  const rejected = assert.rejects(limited, /schedule changed/);
+  h.runner.update({ threadId: target.id, permissionMode: 'full' });
+  await tick();
+  unblock!();
+  await owner;
+  await rejected;
+  assert.equal(sched.find(sc.id).cron, '@daily');
+  sched.stop();
+});
+
+for (const promotion of ['schedule', 'target', 'default', 'missing-binding']) test(`a remote restricted request is checked again at delivery: ${promotion}`, async () => {
+  const h = makeHarness();
+  const b = fakeBackend(h.clock, [LAPTOP]);
+  const be = b.for('owner', LAPTOP.id);
+  const sched = backendScheduler(h);
+  await sched.attach(be);
+  await tick();
+  const target = h.runner.create({ text: 'Target', accountId: 'claude-3', permissionMode: 'ask' }).thread;
+  const sc = await sched.create({ text: 'Remote prompt', cron: '@daily', ...(promotion === 'target' ? { threadId: target.id } : { permissionMode: 'ask' as const }) });
+  await tick();
+  const before = h.events(target.id).filter((e) => e.type === 'user.message').length;
+  const row = b.rows.get(sc.id)!;
+  const binding = crypto.createHash('sha256').update(storedScheduleAuthority(row)).digest('hex');
+  if (promotion === 'schedule') row.permissionMode = 'full';
+  if (promotion === 'target') h.runner.update({ threadId: target.id, permissionMode: 'full' });
+  if (promotion === 'default') delete row.permissionMode;
+  row.runRequestedAt = iso(h.clock.now());
+  row.runRequestedBy = 'ask';
+  if (promotion !== 'missing-binding') row.runRequestedAuthority = binding;
+  b.push();
+  for (let i = 0; i < 8; i++) await tick();
+  assert.equal(b.rows.get(sc.id)?.lastRun?.outcome, promotion === 'target' ? 'skipped' : undefined);
+  assert.equal(h.events(target.id).filter((e) => e.type === 'user.message').length, before);
+  sched.stop();
+});
+
+test('a manual restricted run carries its caller ceiling even for an owner schedule', async () => {
+  const h = makeHarness();
+  const { thread } = idleThread(h);
+  h.runner.update({ threadId: thread.id, permissionMode: 'ask' });
+  const sched = backendScheduler(h);
+  await sched.attach(fakeBackend(h.clock, [LAPTOP]).for('owner', LAPTOP.id));
+  await tick();
+  const sc = await sched.create({ text: 'Owner reminder', cron: '@daily', threadId: thread.id });
+  const send = h.runner.sendScheduled.bind(h.runner);
+  let ceiling: unknown;
+  h.runner.sendScheduled = (...args) => { ceiling = args[6]; return send(...args); };
+  await sched.runNow(sc.id, 'ask');
+  assert.equal(ceiling, 'ask', 'a later promotion must hold the queued manual message');
   sched.stop();
 });

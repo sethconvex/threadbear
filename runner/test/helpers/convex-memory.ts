@@ -1,3 +1,4 @@
+import { matchesScheduleAuthority, storedScheduleAuthority } from '../../src/schedule-authority.ts';
 // The backend's functions (convex/*.ts) run against an in-memory database,
 // so a test can call a mutation's handler the way a runner or phone would
 // and look at what it left. Each module is loaded from its source with the
@@ -81,6 +82,7 @@ const fakes: Record<string, Record<string, unknown>> = {
   // Stepping-stone fixtures copy convex/ alone; shared pure modules keep
   // using their real implementation outside that temporary folder.
   '../runner/src/image-budget.ts': imageBudget,
+  '../runner/src/schedule-authority': { matchesScheduleAuthority, storedScheduleAuthority },
   'convex/values': { v, ConvexError },
   // An http.ts's router keeps its routes, so a test can call one's handler
   // (relay-clear.test.ts plays the relay's /clear).

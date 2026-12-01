@@ -29,6 +29,7 @@ import { CronError, checkZone, describeAt, describeCron, localZone, nextRun, nex
 import { cutSafely, firstLineSafely } from './safe-cut.ts';
 import { CEILING_REFUSED, ceilingMode, lowerMode } from './runner/ceiling.ts';
 import { raises } from './threadbear-mcp.ts';
+import { scheduleAuthority, storedScheduleAuthority } from './schedule-authority.ts';
 
 // What a check printed, carried by a run: kept (when it was kept) and the
 // command, so a sent run drops that command's kept file.
@@ -76,8 +77,8 @@ class HeldLocal extends Error {
 export type ScheduleBackend = {
   // The whole table now and whenever it changes. Returns the unsubscribe.
   subscribe(onRows: (rows: StoredSchedule[]) => void, onError: (e: Error) => void): () => void;
-  save(s: StoredSchedule): Promise<void>;
-  remove(scheduleId: string): Promise<void>;
+  save(s: StoredSchedule, expectedAuthority?: string): Promise<void>;
+  remove(scheduleId: string, expectedAuthority?: string): Promise<void>;
   // This runner's schedules.json, moved up once. `held`: ones a runner key
   // couldn't bring up (convex/sync.ts adoptSchedules), when nothing moved.
   adopt(rows: StoredSchedule[]): Promise<void | { held?: { id: string; why: string }[] }>;
@@ -94,7 +95,7 @@ export type ScheduleBackend = {
     finishedAt?: string;
     request?: string;
   }): Promise<void>;
-  requestRun(scheduleId: string, at: string): Promise<boolean>;
+  requestRun(scheduleId: string, at: string, authority: string, by: PermissionMode): Promise<boolean>;
   runners(): Promise<BackendRunner[]>;
 };
 
@@ -169,6 +170,7 @@ export type UpdateScheduleParams = {
   // carrying a check to a new folder, whose card showed this one). Not
   // from a client.
   ifCheck?: string;
+  expectedAuthority?: string;
   title?: string;
   text?: string;
   at?: string;
@@ -807,11 +809,11 @@ export class Scheduler {
 
   // Writes a made or changed schedule: to the backend, which answers once
   // it has it, or straight into the file.
-  private async put(rec: ScheduleRecord): Promise<void> {
+  private async put(rec: ScheduleRecord, expectedAuthority?: string): Promise<void> {
     if (this.mode === 'backend') {
       const b = this.mustHaveBackend();
       try {
-        await b.save(this.stored({ ...rec, runnerId: rec.runnerId ?? this.self.id }));
+        await b.save(this.stored({ ...rec, runnerId: rec.runnerId ?? this.self.id }), expectedAuthority);
       } catch (e) {
         throw new RpcError(ErrorCode.other, `Couldn't save the schedule to the backend: ${(e as Error).message ?? e}`);
       }
@@ -1006,14 +1008,23 @@ export class Scheduler {
 
   update(p: UpdateScheduleParams): Promise<Schedule> {
     if (this.refuse) return Promise.reject(new RpcError(ErrorCode.badParams, this.refuse));
-    const run = this.updating.then(() => this.updateNow(p));
+    return this.serialize(() => this.updateNow(p));
+  }
+
+  private serialize<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.updating.then(operation);
     this.updating = run.catch(() => undefined);
     return run;
+  }
+
+  private checkAuthority(rec: ScheduleRecord, expected?: string): void {
+    if (expected !== undefined && scheduleAuthority(this.view(rec), rec.threadId ? this.accessNow(rec.threadId) : undefined) !== expected) throw bad("The schedule changed while this request waited, so nothing changed. Read it again and retry.");
   }
 
   private async updateNow(p: UpdateScheduleParams): Promise<Schedule> {
     // A copy, so a write the backend turns down changes nothing here.
     const rec: ScheduleRecord = structuredClone(this.mustGet(p.scheduleId));
+    this.checkAuthority(rec, p.expectedAuthority);
     // The bundle has it as it was: a change now wouldn't go with it.
     if (rec.threadId && this.mine(rec)) this.refusePacked(rec.threadId);
     if (p.ifCheck !== undefined && rec.check !== p.ifCheck) throw bad("The schedule's check changed while the approval card was up, so nothing changed. Look at it again and ask again.");
@@ -1115,23 +1126,26 @@ export class Scheduler {
     // A lowered one before the save, a lifted one after it: a run in
     // between goes by the lower.
     if (ceiling !== undefined && raises(this.ceilingOf(rec), ceiling)) this.setCeiling(rec, ceiling);
-    await this.put(rec);
+    await this.put(rec, p.expectedAuthority);
     if (ceiling !== undefined && ceiling !== this.ceilingOf(rec)) this.setCeiling(rec, ceiling);
     this.tick();
     return this.view(rec);
   }
 
-  async delete(scheduleId: string): Promise<Record<string, never>> {
-    this.refused();
-    const rec = this.mustGet(scheduleId);
-    if (rec.threadId && this.mine(rec)) this.refusePacked(rec.threadId);
-    return this.deleteRecord(rec);
+  delete(scheduleId: string, expectedAuthority?: string): Promise<Record<string, never>> {
+    return this.serialize(async () => {
+      this.refused();
+      const rec = this.mustGet(scheduleId);
+      this.checkAuthority(rec, expectedAuthority);
+      if (rec.threadId && this.mine(rec)) this.refusePacked(rec.threadId);
+      return this.deleteRecord(rec, expectedAuthority);
+    });
   }
 
-  private async deleteRecord(rec: ScheduleRecord): Promise<Record<string, never>> {
+  private async deleteRecord(rec: ScheduleRecord, expectedAuthority?: string): Promise<Record<string, never>> {
     if (this.mode === 'backend') {
       try {
-        await this.mustHaveBackend().remove(rec.id);
+        await this.mustHaveBackend().remove(rec.id, expectedAuthority);
       } catch (e) {
         if (e instanceof RpcError) throw e;
         throw new RpcError(ErrorCode.other, `Couldn't delete the schedule from the backend: ${(e as Error).message ?? e}`);
@@ -1176,24 +1190,28 @@ export class Scheduler {
   // the words as theirs, so this run goes by the higher of that and the
   // schedule's own. Left out, Mike (full), as from the app or tb; the RPC
   // gate says a thread's own.
-  async runNow(scheduleId: string, by: PermissionMode = 'full'): Promise<{ schedule: Schedule; threadId?: string; turnId?: string; queued?: boolean }> {
+  async runNow(scheduleId: string, by: PermissionMode = 'full', expectedAuthority?: string): Promise<{ schedule: Schedule; threadId?: string; turnId?: string; queued?: boolean }> {
     this.refused();
     if (this.runningNow.has(scheduleId)) throw new RpcError(ErrorCode.busy, 'This schedule is already being run; try again in a moment.');
     this.runningNow.add(scheduleId);
     try {
-      return await this.runNowOnce(scheduleId, by);
+      const started = await this.serialize(async () => {
+        this.checkAuthority(this.mustGet(scheduleId), expectedAuthority);
+        return { run: this.runNowOnce(scheduleId, by, expectedAuthority) };
+      });
+      return await started.run;
     } finally {
       this.runningNow.delete(scheduleId);
     }
   }
 
-  private async runNowOnce(scheduleId: string, by: PermissionMode): Promise<{ schedule: Schedule; threadId?: string; turnId?: string; queued?: boolean }> {
+  private async runNowOnce(scheduleId: string, by: PermissionMode, expectedAuthority?: string): Promise<{ schedule: Schedule; threadId?: string; turnId?: string; queued?: boolean }> {
     const rec = this.mustGet(scheduleId);
     if (this.mine(rec) && this.frozenForMove(rec.threadId)) throw new RpcError(ErrorCode.busy, 'That thread is moving to another runner; this runs once the move is done.');
     if (!this.mine(rec)) {
       const at = this.iso();
       const ok = await this.mustHaveBackend()
-        .requestRun(rec.id, at)
+        .requestRun(rec.id, at, expectedAuthority ?? scheduleAuthority(this.view(rec)), by)
         .catch((e) => {
           throw new RpcError(ErrorCode.other, `Couldn't ask its runner to run it: ${(e as Error).message ?? e}`);
         });
@@ -1302,7 +1320,7 @@ export class Scheduler {
         rec.lastRun = { ...run.lastRun };
         if (run.sent) rec.runs += 1;
       }
-      if (run.request !== undefined && rec.runRequestedAt === run.request) delete rec.runRequestedAt;
+      if (run.request !== undefined && rec.runRequestedAt === run.request) { delete rec.runRequestedAt; delete rec.runRequestedAuthority; delete rec.runRequestedBy; }
       // As scheduleRan does: a change since worked out its own next time.
       if (rec.updatedAt === run.expectUpdatedAt) {
         if (run.nextRunAt) rec.nextRunAt = run.nextRunAt;
@@ -1637,6 +1655,8 @@ export class Scheduler {
   // A schedules.run another runner asked for: sent as if run here.
   private async runRequested(backend: ScheduleBackend, row: ScheduleRecord): Promise<void> {
     const request = row.runRequestedAt!;
+    // An old backend cannot bind this request: leave it for an explicit rerun.
+    if (!row.runRequestedAuthority || !row.runRequestedBy) return;
     if (this.ranElsewhere(row.id, (r) => r.request === request)) return;
     const claimed = await backend.claim(row.id, 'request', request).catch(() => false);
     if (!claimed || this.stopped) return;
@@ -1656,7 +1676,18 @@ export class Scheduler {
     let res: Awaited<ReturnType<Scheduler['send']>>;
     try {
       this.notMidCheck(rec);
-      res = await this.send(rec, true, this.keptFor(rec), `request:${request}`);
+      const binding = rec.runRequestedAuthority;
+      const by = rec.runRequestedBy;
+      const will = rec.threadId ? this.accessNow(rec.threadId) : rec.permissionMode ?? this.runner.cfg?.defaults?.permissionMode ?? 'full';
+      if (!binding || !by || crypto.createHash('sha256').update(storedScheduleAuthority(rec)).digest('hex') !== binding || (by !== 'full' && (Boolean(rec.check) || raises(will ?? 'full', by)))) {
+        rec.lastRun = { at: this.iso(), outcome: 'skipped', note: 'The schedule or its execution authority changed before this request arrived. Read it and run it again.' };
+        delete rec.runRequestedAt;
+        delete rec.runRequestedAuthority;
+        delete rec.runRequestedBy;
+        await this.recordRun(rec, false, request);
+        return;
+      }
+      res = await this.send(rec, true, this.keptFor(rec), `request:${request}`, by);
     } catch (e) {
       // Busy (a restart, or its thread finishing on the old runner): leave
       // the request for the next look.
@@ -1669,6 +1700,8 @@ export class Scheduler {
     const slot = res.outcome === 'sent' && rec.at ? rec.nextRunAt : undefined;
     if (res.outcome === 'sent' && rec.at) this.finish(rec);
     delete rec.runRequestedAt;
+    delete rec.runRequestedAuthority;
+    delete rec.runRequestedBy;
     await this.recordRun(rec, res.outcome === 'sent', request, slot);
   }
 
@@ -1949,7 +1982,7 @@ export class Scheduler {
     }
     // Its thread raised above what set it up ("Ceilings"): not sent, and a
     // repeating one paused until Mike resumes it.
-    const ceiling = rec.threadId ? (by && raises(by, this.ceilingOf(rec)) ? by : this.ceilingOf(rec)) : undefined;
+    const ceiling = rec.threadId ? by ?? this.ceilingOf(rec) : undefined;
     const skip = this.skipReason(rec, manual, ceiling);
     if (skip) {
       if (skip.outcome === 'retry') {
@@ -1995,7 +2028,7 @@ export class Scheduler {
         model: rec.model,
         modelFallback: rec.modelFallback,
         effort: rec.effort,
-        permissionMode: rec.permissionMode,
+        permissionMode: by && by !== 'full' ? lowerMode(rec.permissionMode ?? this.runner.cfg?.defaults?.permissionMode ?? 'full', by) : rec.permissionMode,
         ...(rec.starThreads ? { starred: true } : {}),
         origin: 'schedule',
         scheduleId: rec.id,
@@ -2287,6 +2320,7 @@ export function scheduleMethods(s: Scheduler): Record<string, (p: Record<string,
       Object.assign(upd, checkCardOf(p));
       // Like the card, it can only refuse.
       if (p.ifCheck !== undefined) upd.ifCheck = reqStr(p, 'ifCheck');
+      if (p.expectedAuthority !== undefined) upd.expectedAuthority = reqStr(p, 'expectedAuthority');
       if (p.checkTimeoutSecs !== undefined) upd.checkTimeoutSecs = p.checkTimeoutSecs === null ? null : num(p, 'checkTimeoutSecs');
       // Left out, the app's or tb's: Mike's (the RPC gate sets a thread's,
       // or keepCeiling for the thread it sends to).
@@ -2294,8 +2328,8 @@ export function scheduleMethods(s: Scheduler): Record<string, (p: Record<string,
       else upd.ceiling = ceilingParam(p.ceiling) ?? 'full';
       return { schedule: await s.update(upd) };
     },
-    'schedules.delete': (p) => s.delete(reqStr(p, 'scheduleId')),
-    'schedules.run': (p) => s.runNow(reqStr(p, 'scheduleId'), ceilingParam(p.by) ?? 'full'),
+    'schedules.delete': (p) => s.delete(reqStr(p, 'scheduleId'), str(p, 'expectedAuthority')),
+    'schedules.run': (p) => s.runNow(reqStr(p, 'scheduleId'), ceilingParam(p.by) ?? 'full', str(p, 'expectedAuthority')),
     'schedules.preview': (p) => {
       const count = p.count;
       if (count !== undefined && (typeof count !== 'number' || !Number.isInteger(count))) throw bad('count must be a whole number');

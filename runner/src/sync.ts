@@ -176,7 +176,10 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-export const BACKEND_API_VERSION = 119;
+export const BACKEND_API_VERSION = 120;
+// Schedule saves, deletes, run requests and claims compare execution
+// authority in the backend transaction.
+export const SCHEDULE_AUTHORITY_API_VERSION = 120;
 export const PHONE_VIDEOS_API_VERSION = 114;
 // From this one an approval card on the thread's row carries `reason`, what
 // made it ask (Auto's safety check, a rule, a hook), so the phones and the
@@ -1823,6 +1826,10 @@ export function toOwnedScheduleDoc(s: StoredSchedule, apiVersion = BACKEND_API_V
   };
   for (const k of ['at', 'cron', 'timezone', 'threadId', 'cwd', 'accountId', 'model', 'effort', 'permissionMode', 'createdBy', 'nextRunAt', 'finishedAt', 'runRequestedAt'] as const) {
     if (s[k] !== undefined) out[k] = s[k];
+  }
+  if (apiVersion >= SCHEDULE_AUTHORITY_API_VERSION) {
+    if (s.runRequestedAuthority !== undefined) out.runRequestedAuthority = s.runRequestedAuthority;
+    if (s.runRequestedBy !== undefined) out.runRequestedBy = s.runRequestedBy;
   }
   // An older backend's validator would turn the whole schedule down.
   if (s.poolId !== undefined && apiVersion >= SCHEDULE_POOLS_API_VERSION) out.poolId = s.poolId;
@@ -5583,14 +5590,16 @@ export class ConvexSync {
         }
         return subscriber.subscribe('sync:schedules', { key }, (v) => onRows(Array.isArray(v) ? (v as StoredSchedule[]) : []), onError);
       },
-      save: async (sc) => {
+      save: async (sc, expectedAuthority) => {
+        if (expectedAuthority !== undefined && (this.backendApiVersion ?? 0) < SCHEDULE_AUTHORITY_API_VERSION) throw new Error('The backend needs an update before restricted schedule edits are safe.');
         if (sc.modelFallback && (this.backendApiVersion ?? 0) < SCHEDULE_MODEL_FALLBACK_API_VERSION) {
           throw new Error('The backend needs an update before this schedule can fall back to another model.');
         }
-        await call('mutation', 'sync:saveSchedule', { schedule: toOwnedScheduleDoc(sc, this.backendApiVersion ?? 0) });
+        await call('mutation', 'sync:saveSchedule', { schedule: toOwnedScheduleDoc(sc, this.backendApiVersion ?? 0), ...(expectedAuthority !== undefined ? { expectedAuthority } : {}) });
       },
-      remove: async (scheduleId) => {
-        await call('mutation', 'sync:deleteSchedule', { scheduleId });
+      remove: async (scheduleId, expectedAuthority) => {
+        if (expectedAuthority !== undefined && (this.backendApiVersion ?? 0) < SCHEDULE_AUTHORITY_API_VERSION) throw new Error('The backend needs an update before restricted schedule deletes are safe.');
+        await call('mutation', 'sync:deleteSchedule', { scheduleId, ...(expectedAuthority !== undefined ? { expectedAuthority } : {}) });
       },
       adopt: async (rows) => {
         if ((this.backendApiVersion ?? 0) < SCHEDULE_MODEL_FALLBACK_API_VERSION) {
@@ -5602,14 +5611,17 @@ export class ConvexSync {
         }
         return (await call('mutation', 'sync:adoptSchedules', { runnerId, schedules: rows.map((r) => toOwnedScheduleDoc(r, this.backendApiVersion ?? 0)) })) as { held?: { id: string; why: string }[] } | null ?? undefined;
       },
-      claim: async (scheduleId, kind, expect) => (await call('mutation', 'sync:claimSchedule', { runnerId, scheduleId, holder, kind, expect })) === true,
+      claim: async (scheduleId, kind, expect) => (await call('mutation', 'sync:claimSchedule', { runnerId, scheduleId, holder, kind, expect, ...((this.backendApiVersion ?? 0) >= SCHEDULE_AUTHORITY_API_VERSION ? { authorityGuard: 1 } : {}) })) === true,
       release: async (scheduleId) => {
         await call('mutation', 'sync:releaseSchedule', { scheduleId, holder });
       },
       ran: async (p) => {
         await call('mutation', 'sync:scheduleRan', { holder, ...p });
       },
-      requestRun: async (scheduleId, at) => (await call('mutation', 'sync:requestScheduleRun', { scheduleId, at })) === true,
+      requestRun: async (scheduleId, at, authority, by) => {
+        if ((this.backendApiVersion ?? 0) < SCHEDULE_AUTHORITY_API_VERSION) throw new Error('The backend needs an update before remote schedule runs are safe.');
+        return (await call('mutation', 'sync:requestScheduleRun', { scheduleId, at, authority, by })) === true;
+      },
       runners: async () => {
         // Only the main key may list runners (docs/protocol/keys.md, "Runner keys"), so
         // a runner key's asking only ever failed, 11 times in 25 minutes of prod

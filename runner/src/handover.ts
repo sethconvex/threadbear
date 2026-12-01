@@ -852,7 +852,7 @@ export class PrimaryLink {
       // big first call can't be cut off. Refuse the link if hello fails:
       // its mutation capability must be acknowledged before forwarding.
       const c = RunnerClient.connect(this.url, this.token).then(async (cl) => {
-        try { await cl.call('hello', { client: 'threadbear-drain', version: RUNNER_VERSION, pid: process.pid, threadMutationGuard: 1 }); }
+        try { await cl.call('hello', { client: 'threadbear-drain', version: RUNNER_VERSION, pid: process.pid, threadMutationGuard: 1, scheduleMutationGuard: 1 }); }
         catch (e) { cl.close(); throw e; }
         return cl;
       });
@@ -1210,9 +1210,9 @@ export function scheduleRouter(local: Scheduler, link: () => PrimaryLink | undef
       const l = link();
       return l ? (await l.call('schedules.update', { ...p })).schedule : local.update(p);
     },
-    delete: async (scheduleId) => {
+    delete: async (scheduleId, expectedAuthority) => {
       const l = link();
-      return l ? l.call('schedules.delete', { scheduleId }) : local.delete(scheduleId);
+      return l ? l.call('schedules.delete', { scheduleId, expectedAuthority }) : local.delete(scheduleId, expectedAuthority);
     },
   };
 }

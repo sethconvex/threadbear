@@ -20,6 +20,7 @@ import { signInWords } from './sign-in-state.ts';
 import { findPool, poolLine } from './pools.ts';
 import { AGENT_MESSAGE_PREFIX, EFFORT_LEVELS, ErrorCode, MOVE_MESSAGE_PREFIX, RpcError, sentByAgent } from './protocol.ts';
 import type { Scheduler } from './schedules.ts';
+import { scheduleAuthority } from './schedule-authority.ts';
 import { MAX_CHECK_TIMEOUT_SECS } from './schedule-check.ts';
 import { checkCardProblem, checkDigest, type CheckCard } from './patch-trust.ts';
 import { applyNoteEdits, type Projects } from './projects.ts';
@@ -1170,11 +1171,13 @@ export function buildThreadbearTools(
         // nothing for a folder alone).
         const carried = check === undefined && newFolder !== undefined && current.check && !current.threadId ? current.check : undefined;
         let card: { checkCard?: CheckCard } = {};
+        let targetMode: PermissionMode | undefined;
         if (caller) {
           // What its runs reach: the thread it sends to, or new threads the
           // runner starts.
           const modes = scheduleModes(current);
           const was: Authority = current.threadId ? await accessOf(current.threadId) : { mode: modes.ceiling };
+          if (current.threadId) targetMode = was.mode;
           const raised = !current.threadId && permissionMode !== undefined && raises(permissionMode, modes.floor);
           const will: Authority = raised ? { mode: permissionMode! } : was;
           // What it sends (its title goes into the message too), where, when,
@@ -1224,6 +1227,7 @@ export function buildThreadbearTools(
         }
         const sc = await s.update({
           scheduleId: current.id,
+          ...(caller ? { expectedAuthority: scheduleAuthority(current, targetMode) } : {}),
           text,
           title,
           at: when === undefined ? undefined : parseWhen(when, now()),
@@ -1264,15 +1268,17 @@ export function buildThreadbearTools(
         // access than this thread, or that runs a shell command Mike
         // approved, asks first (Daybreak finding 138; rpc-gate.ts asks the same).
         const caller = await restricted();
+        let targetMode: PermissionMode | undefined;
         if (caller) {
           const was: Authority = sc.threadId ? await accessOf(sc.threadId) : { mode: scheduleModes(sc).ceiling };
+          if (sc.threadId) targetMode = was.mode;
           const reasons = [
             ...(above(was, caller) ? [`Delete the schedule "${sc.title}", whose runs have ${accessName(was)}`] : []),
             ...(sc.check ? [`Delete the schedule "${sc.title}", which runs a shell command as you first`] : []),
           ];
           await confirm('delete_schedule', reasons, { scheduleId: sc.id, title: sc.title }, extra?.signal);
         }
-        await s.delete(sc.id);
+        await s.delete(sc.id, caller ? scheduleAuthority(sc, targetMode) : undefined);
         return `Deleted the schedule "${sc.title}" (${sc.id.slice(0, 8)}).`;
       }),
     ),

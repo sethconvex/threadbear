@@ -266,6 +266,13 @@ are open. With no gateway, `error` says so.
 
 ## Schedules
 
+Restricted updates, deletes and manual runs bind the execution inputs the
+caller saw. API 120 compares those inputs in the backend transaction too.
+A remote manual run carries its caller's access ceiling and is checked
+again against its receiving thread or new-thread mode before delivery.
+Older runners cannot claim bound requests; an older backend refuses these
+restricted mutations until updated.
+
 A schedule sends a message at a set time, once (`at`) or over and over
 (`cron`), like Convex's scheduled functions and crons. It either sends to
 a thread that already exists or starts a new thread each time. They're

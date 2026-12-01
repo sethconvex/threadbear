@@ -1,3 +1,4 @@
+import { scheduleAuthority } from '../../src/schedule-authority.ts';
 // Runner keys in the backend's own functions (convex/sync.ts, phone.ts),
 // run against an in-memory database (test/helpers/convex-memory.ts): the
 // attacks a review reproduced with Mac mini's runner key, each shut.
@@ -1435,4 +1436,48 @@ test('design-review results are validated before command storage', async () => {
     const stored = s.rows('commands').find((c) => c._id === id);
     assert.equal(stored?.result !== undefined, result.reviews.length === 1);
   }
+});
+
+for (const operation of ['update', 'delete', 'run']) test(`schedule backend compares execution authority transactionally: ${operation}`, async () => {
+  const s = await setup();
+  const schedule = { id: UUID(701), runnerId: LAPTOP, title: 'safe', text: 'safe', whenText: 'later', paused: false, createdAt: 'same', updatedAt: 'same', runs: 0, permissionMode: 'ask' };
+  await call(s.ctx, sync.saveSchedule, { key: OWNER, schedule });
+  const expected = scheduleAuthority(schedule);
+  await call(s.ctx, sync.saveSchedule, { key: OWNER, schedule: { ...schedule, permissionMode: 'full', check: 'echo privileged' } });
+  const args = operation === 'update' ? { schedule: { ...schedule, text: 'attacker' }, expectedAuthority: expected } : operation === 'delete' ? { scheduleId: schedule.id, expectedAuthority: expected } : { scheduleId: schedule.id, at: 'now', authority: expected, by: 'ask' };
+  const fn = operation === 'update' ? sync.saveSchedule : operation === 'delete' ? sync.deleteSchedule : sync.requestScheduleRun;
+  await assert.rejects(call(s.ctx, fn, { key: OWNER, ...args }), /schedule changed/i);
+  const row = s.rows('schedules').find((r) => r.id === schedule.id)!;
+  assert.equal(row.permissionMode, 'full');
+  assert.equal(row.runRequestedAt, undefined);
+});
+
+test('remote schedule requests require bindings and old runners cannot claim a bound request', async () => {
+  const s = await setup();
+  const schedule = { id: UUID(702), runnerId: LAPTOP, title: 'safe', text: 'safe', whenText: 'later', paused: false, createdAt: 'same', updatedAt: 'same', runs: 0, permissionMode: 'ask' };
+  await call(s.ctx, sync.saveSchedule, { key: OWNER, schedule });
+  await assert.rejects(call(s.ctx, sync.requestScheduleRun, { key: OWNER, scheduleId: schedule.id, at: 'now' }), /updated|changed/i);
+  await call(s.ctx, sync.requestScheduleRun, { key: OWNER, scheduleId: schedule.id, at: 'now', authority: scheduleAuthority(schedule), by: 'ask' });
+  // A legacy save which retains the request cannot remove its binding.
+  await call(s.ctx, sync.saveSchedule, { key: OWNER, schedule: { ...schedule, runRequestedAt: 'now' } });
+  const claim = { key: OWNER, runnerId: LAPTOP, scheduleId: schedule.id, holder: 'h', kind: 'request', expect: 'now' };
+  assert.equal(await call(s.ctx, sync.claimSchedule, claim), false);
+  assert.equal(await call(s.ctx, sync.claimSchedule, { ...claim, authorityGuard: 1 }), true);
+  assert.equal(s.rows('schedules').find((r) => r.id === schedule.id)?.runRequestedBy, 'ask');
+});
+
+test('a request binding is bounded, rechecked transactionally on claim, and cleared on completion', async () => {
+  const s = await setup();
+  const schedule = { id: UUID(703), runnerId: LAPTOP, title: 'safe', text: 'x'.repeat(9000), whenText: 'later', paused: false, createdAt: 'same', updatedAt: 'same', runs: 0, permissionMode: 'ask' };
+  await call(s.ctx, sync.saveSchedule, { key: OWNER, schedule });
+  await call(s.ctx, sync.requestScheduleRun, { key: OWNER, scheduleId: schedule.id, at: 'now', authority: scheduleAuthority(schedule), by: 'ask' });
+  const row = () => s.rows('schedules').find((r) => r.id === schedule.id)!;
+  assert.equal(row().runRequestedAuthority.length, 64, 'only a SHA256 digest is persisted');
+  const claim = { key: OWNER, runnerId: LAPTOP, scheduleId: schedule.id, holder: 'h', kind: 'request', expect: 'now', authorityGuard: 1 };
+  await call(s.ctx, sync.saveSchedule, { key: OWNER, schedule: { ...schedule, check: 'echo privileged', runRequestedAt: 'now' } });
+  assert.equal(await call(s.ctx, sync.claimSchedule, claim), false, 'a lagging target cannot claim the stale request');
+  await call(s.ctx, sync.requestScheduleRun, { key: OWNER, scheduleId: schedule.id, at: 'again', authority: scheduleAuthority(row()), by: 'full' });
+  assert.equal(await call(s.ctx, sync.claimSchedule, { ...claim, expect: 'again' }), true);
+  await call(s.ctx, sync.scheduleRan, { key: OWNER, scheduleId: schedule.id, holder: 'h', lastRun: { at: 'z', outcome: 'sent' }, sent: true, expectUpdatedAt: 'same', request: 'again' });
+  for (const field of ['runRequestedAt', 'runRequestedAuthority', 'runRequestedBy']) assert.equal(row()[field], undefined, field);
 });

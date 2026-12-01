@@ -1,3 +1,4 @@
+import { matchesScheduleAuthority, storedScheduleAuthority } from '../runner/src/schedule-authority';
 import { keepBackupChoices } from './poolBackups';
 import { boundedReviewResult } from './reviewResult';
 // What the runner writes (runner/src/sync.ts). Every mutation carries the
@@ -2772,6 +2773,8 @@ const ownedScheduleDoc = v.object({
   permissionMode: v.optional(v.string()),
   createdBy: v.optional(v.string()),
   runRequestedAt: v.optional(v.string()),
+  runRequestedAuthority: v.optional(v.string()),
+  runRequestedBy: v.optional(v.union(v.literal('full'), v.literal('ask'), v.literal('auto'))),
   poolId: v.optional(v.string()),
   check: v.optional(v.string()),
   checkTimeoutSecs: v.optional(v.number()),
@@ -2917,12 +2920,16 @@ export const schedulesSince = query({
 // schedules.update has it. A change to when it runs drops a claim on the
 // old time.
 export const saveSchedule = mutation({
-  args: { key: v.string(), schedule: ownedScheduleDoc },
+  args: { key: v.string(), schedule: ownedScheduleDoc, expectedAuthority: v.optional(v.string()) },
   returns: v.null(),
-  handler: async (ctx, { key, schedule }) => {
+  handler: async (ctx, { key, schedule, expectedAuthority }) => {
     const caller = await runnerAuth(ctx, key, 'saveSchedule');
     schedule = clean(schedule);
+    delete schedule.runRequestedAt;
+    delete schedule.runRequestedAuthority;
+    delete schedule.runRequestedBy;
     const row = await scheduleRow(ctx, schedule.id);
+    if (expectedAuthority !== undefined && (!row || !matchesScheduleAuthority(row, expectedAuthority))) throw new ConvexError({ kind: 'staleAuthority', message: 'The schedule changed. Read it again and retry.' });
     // A schedule is its runner sending that text with those permissions,
     // so a runner key puts one only on its own runner (schedules.create
     // with another runnerId needs the main Mac's key).
@@ -2938,6 +2945,16 @@ export const saveSchedule = mutation({
       await ctx.db.insert('schedules', { ...schedule, owned: true, updatedMs: Date.now() });
       return null;
     }
+    // A legacy save cannot strip a pending request's authority while retaining it.
+    if (row.runRequestedAt && row.runRequestedAuthority === await sha256(storedScheduleAuthority(schedule))) {
+      schedule.runRequestedAt = row.runRequestedAt;
+      schedule.runRequestedAuthority = row.runRequestedAuthority;
+      schedule.runRequestedBy = row.runRequestedBy;
+    } else {
+      schedule.runRequestedAt = undefined;
+      schedule.runRequestedAuthority = undefined;
+      schedule.runRequestedBy = undefined;
+    }
     const claim = row.claim && row.nextRunAt === schedule.nextRunAt ? { claim: row.claim } : {};
     // Moved to another runner: the one it was on follows only its own rows.
     if (row.runnerId !== schedule.runnerId) await ctx.db.insert('scheduleGone', { id: row.id, runnerId: row.runnerId, at: Date.now() });
@@ -2947,14 +2964,15 @@ export const saveSchedule = mutation({
 });
 
 export const deleteSchedule = mutation({
-  args: { key: v.string(), scheduleId: v.string() },
+  args: { key: v.string(), scheduleId: v.string(), expectedAuthority: v.optional(v.string()) },
   returns: v.boolean(),
-  handler: async (ctx, { key, scheduleId }) => {
+  handler: async (ctx, { key, scheduleId, expectedAuthority }) => {
     const caller = await runnerAuth(ctx, key, 'deleteSchedule');
     // Another runner's schedule is as good as missing to a runner key: no
     // refusal to say it's there or whose it is.
     const row = visibleTo(caller, await scheduleRow(ctx, scheduleId));
     if (!row) return false;
+    if (expectedAuthority !== undefined && !matchesScheduleAuthority(row, expectedAuthority)) throw new ConvexError({ kind: 'staleAuthority', message: 'The schedule changed. Read it again and retry.' });
     await ctx.db.delete(row._id);
     await dropWake(ctx, scheduleId);
     await ctx.db.insert('scheduleGone', { id: row.id, runnerId: row.runnerId, at: Date.now() });
@@ -2975,6 +2993,7 @@ export const adoptSchedules = mutation({
   handler: async (ctx, { key, runnerId, schedules }) => {
     const caller = await runnerAuth(ctx, key, 'adoptSchedules');
     schedules = clean(schedules);
+    for (const schedule of schedules) { delete schedule.runRequestedAt; delete schedule.runRequestedAuthority; delete schedule.runRequestedBy; }
     await actAs(ctx, caller, runnerId);
     const fresh: typeof schedules = [];
     const held: { id: string; why: string }[] = [];
@@ -3019,9 +3038,10 @@ export const claimSchedule = mutation({
     holder: v.string(),
     kind: v.union(v.literal('due'), v.literal('request')),
     expect: v.string(),
+    authorityGuard: v.optional(v.literal(1)),
   },
   returns: v.boolean(),
-  handler: async (ctx, { key, runnerId, scheduleId, holder, kind, expect }) => {
+  handler: async (ctx, { key, runnerId, scheduleId, holder, kind, expect, authorityGuard }) => {
     const caller = await runnerAuth(ctx, key, 'claimSchedule');
     await actAs(ctx, caller, runnerId);
     const row = await scheduleRow(ctx, scheduleId);
@@ -3029,7 +3049,7 @@ export const claimSchedule = mutation({
     const now = Date.now();
     if (row.claim && row.claim.until > now && row.claim.holder !== holder) return false;
     if (kind === 'due' && (row.paused || row.nextRunAt !== expect)) return false;
-    if (kind === 'request' && row.runRequestedAt !== expect) return false;
+    if (kind === 'request' && (row.runRequestedAt !== expect || authorityGuard !== 1 || !row.runRequestedAuthority || row.runRequestedAuthority !== await sha256(storedScheduleAuthority(row)))) return false;
     // A holder is "<runnerId>:<pid>:<startedAt>"; a runner key's is cut (CAP).
     await ctx.db.patch(row._id, { claim: { holder: caller.owner ? holder : cutBytes(holder, 200), until: now + CLAIM_MS } });
     return true;
@@ -3087,7 +3107,11 @@ export const scheduleRan = mutation({
     // read whole with every other schedule (CAP).
     const run = caller.owner ? lastRun : { ...lastRun, at: cutBytes(lastRun.at, 64), outcome: cutBytes(lastRun.outcome, 64), ...(lastRun.threadId !== undefined ? { threadId: cutBytes(lastRun.threadId, 100) } : {}), ...(lastRun.note !== undefined ? { note: cutBytes(lastRun.note, CAP.note) } : {}) };
     const patch: Record<string, unknown> = seen ? { updatedMs: Date.now() } : { lastRun: run, runs: row.runs + (sent ? 1 : 0), updatedMs: Date.now() };
-    if (request !== undefined && row.runRequestedAt === request) patch.runRequestedAt = undefined;
+    if (request !== undefined && row.runRequestedAt === request) {
+      patch.runRequestedAt = undefined;
+      patch.runRequestedAuthority = undefined;
+      patch.runRequestedBy = undefined;
+    }
     const timing = row.updatedAt === expectUpdatedAt && !older;
     // The holder's claim goes once the run is done with: its request taken
     // off, or its next time put in. A row edited meanwhile keeps the old
@@ -3115,15 +3139,16 @@ export const scheduleRan = mutation({
 // schedules.run on a runner that isn't the schedule's: its own runner sees
 // runRequestedAt and runs it.
 export const requestScheduleRun = mutation({
-  args: { key: v.string(), scheduleId: v.string(), at: v.string() },
+  args: { key: v.string(), scheduleId: v.string(), at: v.string(), authority: v.optional(v.string()), by: v.optional(v.union(v.literal('full'), v.literal('ask'), v.literal('auto'))) },
   returns: v.boolean(),
-  handler: async (ctx, { key, scheduleId, at }) => {
+  handler: async (ctx, { key, scheduleId, at, authority, by }) => {
     const caller = await runnerAuth(ctx, key, 'requestScheduleRun');
     // Another runner's schedule is as good as missing to a runner key: no
     // refusal to say it's there or whose it is.
     const row = visibleTo(caller, await scheduleRow(ctx, scheduleId));
     if (!row) return false;
-    await ctx.db.patch(row._id, { runRequestedAt: caller.owner ? at : cutBytes(at, 64), updatedMs: Date.now() });
+    if (!authority || !by || !matchesScheduleAuthority(row, authority)) throw new ConvexError({ kind: 'staleAuthority', message: 'This runner must be updated, or the schedule changed. Read it again and retry.' });
+    await ctx.db.patch(row._id, { runRequestedAt: caller.owner ? at : cutBytes(at, 64), runRequestedAuthority: await sha256(storedScheduleAuthority(row)), runRequestedBy: by, updatedMs: Date.now() });
     return true;
   },
 });
