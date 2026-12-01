@@ -176,10 +176,44 @@ enum NewThreadLink {
 
     static func text(from url: URL) -> String? {
         guard url.scheme?.lowercased() == "threadbear", url.host()?.lowercased() == "new",
-              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
-        let text = items.first { $0.name == "text" }?.value ?? ""
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedQueryItems else { return nil }
+        // Read as the Mac's `thread_link::new_thread` does, so a link puts the
+        // same words in the box on both: of a `text` given twice the last
+        // counts, a form's `+` is a space, and a byte that isn't UTF-8 shows
+        // as � rather than emptying the box.
+        let text = decoded(items.last { $0.name == "text" }?.value ?? "")
         // Counted in scalars, as the Mac does: a character can stack any number.
         return String(String.UnicodeScalarView(plain(text).unicodeScalars.prefix(maxText)))
+    }
+
+    /// A query value percent-decoded as the Mac's `open_policy::percent_decode`
+    /// does after turning `+` into a space: a `%` not followed by two hex
+    /// digits stays as it is.
+    static func decoded(_ value: String) -> String {
+        let hex = { (b: UInt8) -> UInt8? in
+            switch b {
+            case 0x30...0x39: b - 0x30
+            case 0x41...0x46: b - 0x37
+            case 0x61...0x66: b - 0x57
+            default: nil
+            }
+        }
+        let raw = Array(value.utf8)
+        var bytes: [UInt8] = []
+        var i = 0
+        while i < raw.count {
+            if raw[i] == UInt8(ascii: "+") {
+                bytes.append(UInt8(ascii: " "))
+            } else if raw[i] == UInt8(ascii: "%"), i + 2 < raw.count, let h = hex(raw[i + 1]), let l = hex(raw[i + 2]) {
+                bytes.append(h << 4 | l)
+                i += 3
+                continue
+            } else {
+                bytes.append(raw[i])
+            }
+            i += 1
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     /// Unicode's Default_Ignorable_Code_Point: what draws as nothing.

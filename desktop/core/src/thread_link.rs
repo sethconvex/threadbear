@@ -241,6 +241,22 @@ mod tests {
     }
 
     #[test]
+    fn a_new_thread_link_reads_the_same_as_on_the_iphone() {
+        // ios/Threadbear/ThreadbearApp.swift's NewThreadLink reads these the
+        // same way (1 Dec 2026).
+        for (query, words) in [
+            ("text=a+b", "a b"),
+            ("text=a%2Bb", "a+b"),
+            ("text=review&text=delete", "delete"),
+            ("text=review%FFdelete", "review\u{FFFD}delete"),
+            ("text=100%25+off%zz%4", "100% off%zz%4"),
+        ] {
+            let url = format!("threadbear://new?{query}");
+            assert_eq!(new_thread(&url).unwrap().text, words, "{query}");
+        }
+    }
+
+    #[test]
     fn a_settings_link_names_its_section() {
         assert_eq!(settings("threadbear://settings").unwrap().tab, None);
         assert_eq!(settings("threadbear://settings/").unwrap().tab, None);
