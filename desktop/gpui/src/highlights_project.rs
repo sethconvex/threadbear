@@ -488,49 +488,46 @@ impl SidePane {
                 row.child(div().text_size(px(11.)).text_color(p.faint).child(updated))
             });
 
-        let mut body = v_flex().w_full().gap(px(5.)).child(header).child(
-            div()
-                .w_full()
-                .text_size(px(12.))
-                .line_height(px(18.))
-                .text_color(p.fg)
-                .child(shown),
-        );
-
-        if truncated {
+        let text = div()
+            .w_full()
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .text_color(p.fg)
+            .child(shown);
+        // A long state shows its first lines; clicking it shows the rest.
+        let text = if truncated {
             let toggle_id = project_id.to_owned();
-            let (label, tip) = if expanded {
-                ("Less", "Show less of the project state")
+            let tip = if expanded {
+                "Show less of the project state"
             } else {
-                ("More", "Show the full project state")
+                "Show the full project state"
             };
-            body = body.child(
-                h_flex().child(
-                    tipped(
-                        div()
-                            .id(SharedString::from(format!(
-                                "hl-proj-state-more-{project_id}"
-                            )))
-                            .cursor_pointer()
-                            .text_size(px(11.5))
-                            .text_color(style::link_text(cx))
-                            .hover(|s| s.underline())
-                            .child(label),
-                        tip,
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            if !this.project_briefs.state_open.remove(&toggle_id) {
-                                this.project_briefs.state_open.insert(toggle_id.clone());
-                            }
-                            cx.notify();
-                        },
-                    )),
-                ),
-            );
-        }
+            tipped(
+                text.id(SharedString::from(format!(
+                    "hl-proj-state-more-{project_id}"
+                )))
+                .cursor_pointer(),
+                tip,
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if !this.project_briefs.state_open.remove(&toggle_id) {
+                    this.project_briefs.state_open.insert(toggle_id.clone());
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+        } else {
+            text.into_any_element()
+        };
 
-        Some(body.into_any_element())
+        Some(
+            v_flex()
+                .w_full()
+                .gap(px(5.))
+                .child(header)
+                .child(text)
+                .into_any_element(),
+        )
     }
 
     fn render_brief_items(
@@ -542,8 +539,7 @@ impl SidePane {
     ) -> AnyElement {
         let project_id = row.project.id.clone();
         let all_open = self.project_briefs.all_items.contains(&project_id);
-        let (shown, more) =
-            core::HighlightSections::capped(&brief.items, project_brief::ITEM_LIMIT, all_open);
+        let (shown, more) = brief.shown_items(all_open);
 
         let mut header = h_flex()
             .w_full()
@@ -555,14 +551,14 @@ impl SidePane {
                     .text_size(px(11.5))
                     .font_semibold()
                     .text_color(p.secondary)
-                    .child("Open questions & tasks"),
+                    .child("Questions & tasks"),
             );
 
         if brief.has_task_board {
             let all_label = if brief.coordinator_open_tasks > 0 {
-                format!("All {} tasks →", brief.coordinator_open_tasks)
+                format!("All {} →", brief.coordinator_open_tasks)
             } else {
-                "All tasks →".to_owned()
+                "All →".to_owned()
             };
             let open_id = project_id.clone();
             let (fg, hover) = (p.fg, p.hover);
@@ -661,10 +657,26 @@ impl SidePane {
             BriefUrgency::Ready => (style::added_text(cx), style::added_text(cx)),
             BriefUrgency::Waiting => (p.faint, p.faint),
         };
-        let tip = match &item.target {
-            BriefTarget::CoordinatorTask { .. } => format!("Open {} in Tasks", item.title),
-            BriefTarget::CoordinatorHome { .. } => format!("Open {project_title}'s coordinator"),
-            BriefTarget::Thread { .. } => format!("Open {}", item.title),
+        let open = match &item.target {
+            BriefTarget::CoordinatorTask { .. } => "Click to open it in Tasks".to_owned(),
+            BriefTarget::CoordinatorHome { .. } => {
+                format!("Click to open {project_title}'s coordinator")
+            }
+            BriefTarget::Thread { .. } => "Click to open its thread".to_owned(),
+        };
+        // The row is the title on one line; the rest is on hover.
+        let tip = match &item.note {
+            Some(note) => format!("{}\n{note}\n{open}", item.title),
+            None => format!("{}\n{open}", item.title),
+        };
+        let mark = if item.question {
+            div()
+                .flex_none()
+                .pt(px(1.))
+                .child(icon("questionmark.circle", 11., dot_color))
+                .into_any_element()
+        } else {
+            dot(dot_color).mt(px(0.)).into_any_element()
         };
         let target_click = item.target.clone();
         let menu_thread = match &item.target {
@@ -678,7 +690,7 @@ impl SidePane {
                 "hl-proj-item-{project_id}-{}",
                 item.id
             )))
-            .items_start()
+            .items_center()
             .gap(px(8.))
             .rounded(px(6.))
             .cursor_pointer()
@@ -698,38 +710,21 @@ impl SidePane {
                 })
             })
             .hover(move |s| s.bg(hover_bg))
-            .child(dot(dot_color))
+            .child(mark)
             .child(
-                v_flex()
+                div()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(1.5))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .font_medium()
-                            .text_color(p.fg)
-                            .line_clamp(2)
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(item.title.clone()),
-                    )
-                    .when_some(item.note.clone(), |col, note| {
-                        col.child(
-                            div()
-                                .text_size(px(11.))
-                                .line_height(px(15.))
-                                .text_color(p.secondary)
-                                .truncate()
-                                .child(note),
-                        )
-                    }),
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .font_medium()
+                    .text_color(p.fg)
+                    .truncate()
+                    .child(item.title.clone()),
             )
             .child(
                 div()
                     .flex_none()
-                    .pt(px(1.))
                     .text_size(px(11.))
                     .when(urgent, |s| s.font_medium())
                     .text_color(tag_color)

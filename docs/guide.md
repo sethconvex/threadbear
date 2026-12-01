@@ -1234,9 +1234,12 @@ From the top, and only when there's something to show:
   brief: the project's live state, its open questions and tasks (coordinator
   tasks and decisions together with open Needs you asks from other open
   threads in the project), other open threads in the project, and its links
-  in a compact row (see [Projects](#projects)). Click any open question, task or thread to jump
-  straight to it; for a coordinated project, **Coordinator →** opens its
-  project home and **All tasks →** opens its Tasks view. When a thread is in
+  in a compact row (see [Projects](#projects)). The state shows its first two
+  lines; click it for the rest. Each question and task is one line, open
+  questions first with a question mark and never hidden behind Show all;
+  hover one for what's happening with it. Click any open question, task or
+  thread to jump straight to it; for a coordinated project, **Coordinator →**
+  opens its project home and **All →** opens its Tasks view. When a thread is in
   more than one project, secondary projects start folded to a one-line
   summary until clicked. The ⓘ beside a project's name says who put the
   thread there and why ("Shortlists photos for the calendar entry"). If the
@@ -1246,15 +1249,15 @@ From the top, and only when there's something to show:
   say), but never one you named or renamed yourself.
 - **Scheduled**: messages booked to come to this thread. Click one to
   change it.
-- **Sub-agents**: helpers the agent started, with how each is getting on.
-  Click one to read what it did.
+- **Sub-agents**: helpers the agent started, one line each. Hover one for
+  what it's doing or found; click it to read what it did.
 - **Threads it started**: other threads its agent started, and any it's
   waiting on, each with where it's up to: the ones that need you first,
   then failed, working, hibernating, done and archived. Click one to open
   it. Their questions still come to your inbox like any thread's.
 - **Pinned**: what the agent pinned for you (below).
 - **Files**: documents, pages, pictures and videos the thread wrote, opened
-  or mentioned, each with a small preview: the picture itself, a frame of
+  or mentioned, one line each (hover for its folder), with a small preview: the picture itself, a frame of
   a video or a PDF's first page, or a document's first lines. Dotfiles,
   hidden folders in your home folder (`~/.convex`, `~/.ssh`) and files
   named like they hold a key show their icon instead, as the previews are
@@ -1351,7 +1354,8 @@ made for you to check, a preview address, a pull request. It can also
 open the pin in the panel beside the thread: straight away if you're
 looking at that thread, or else when you next open it. Files it
 writes and links it mentions show up by themselves, so pins are for the
-few things that matter most. To have something pinned, ask the thread
+few things that matter most. Each pin is one line; hover it for the note
+and where it is. To have something pinned, ask the thread
 ("pin the mockup for me"). Pinned shows the five newest pins; the
 others wait behind Show all, as in Links and Changes, and Show fewer
 folds them away again. Pinning the same file or link again moves it to

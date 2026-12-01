@@ -14,9 +14,9 @@ use std::collections::HashSet;
 pub const ITEM_LIMIT: usize = 5;
 pub const THREAD_LIMIT: usize = 4;
 /// Characters shown in the State preview before a "More" toggle appears.
-pub const STATE_PREVIEW_CHARS: usize = 210;
+pub const STATE_PREVIEW_CHARS: usize = 140;
 /// Lines shown in the State preview before a "More" toggle appears.
-pub const STATE_PREVIEW_LINES: usize = 3;
+pub const STATE_PREVIEW_LINES: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BriefUrgency {
@@ -37,7 +37,11 @@ pub enum BriefTarget {
 pub struct BriefItem {
     pub id: String,
     pub title: String,
+    /// What the row's tooltip adds under its title (the row itself is one line).
     pub note: Option<String>,
+    /// An open question for Mike (a decision, or another thread's ask) rather
+    /// than a task: listed first and never cut off by `ITEM_LIMIT`.
+    pub question: bool,
     pub urgency: BriefUrgency,
     pub tag: String,
     pub target: BriefTarget,
@@ -163,6 +167,7 @@ impl ProjectBrief {
                     id: format!("thread-ask:{}", thread.id),
                     title,
                     note,
+                    question: true,
                     urgency: BriefUrgency::NeedsYou,
                     tag: "You →".to_owned(),
                     target: BriefTarget::Thread {
@@ -205,6 +210,8 @@ impl ProjectBrief {
         merged.extend(thread_needs);
         rest.sort_by_key(|item| item.urgency);
         merged.extend(rest);
+        // Open questions first, each group keeping its order.
+        merged.sort_by_key(|item| !item.question);
 
         running_threads.extend(idle_threads);
 
@@ -217,6 +224,18 @@ impl ProjectBrief {
             items: merged,
             open_threads: running_threads,
         }
+    }
+
+    /// The rows the brief lists: every open question, then tasks up to
+    /// `ITEM_LIMIT` rows in all, or everything once `show_all`. The count is
+    /// how many it leaves out.
+    pub fn shown_items(&self, show_all: bool) -> (&[BriefItem], usize) {
+        let questions = self.items.iter().filter(|i| i.question).count();
+        crate::highlights::HighlightSections::capped(
+            &self.items,
+            ITEM_LIMIT.max(questions),
+            show_all,
+        )
     }
 
     pub fn waiting_count(&self) -> usize {
@@ -334,6 +353,7 @@ fn collect_coordinator_items(
                 id: format!("task:{}", task.id),
                 title: task.title.clone(),
                 note,
+                question: task.kind == TaskKind::Decision,
                 urgency,
                 tag,
                 target: BriefTarget::CoordinatorTask {
@@ -363,6 +383,7 @@ fn collect_coordinator_items(
                 id: format!("coord-ask:{idx}"),
                 title: action,
                 note: Some("Coordinator · Needs your answer".to_owned()),
+                question: true,
                 urgency: BriefUrgency::NeedsYou,
                 tag: "You →".to_owned(),
                 target: BriefTarget::CoordinatorHome {
@@ -385,6 +406,7 @@ fn collect_coordinator_items(
             id: format!("loop:{}", item.id),
             title: item.title.clone(),
             note: item.summary.as_deref().map(|s| truncate_chars(s, 96)),
+            question: false,
             urgency,
             tag,
             target: BriefTarget::CoordinatorHome {
@@ -413,6 +435,7 @@ fn collect_coordinator_items(
             id: format!("ctask:{}", task.id),
             title: task.title.clone(),
             note,
+            question: false,
             urgency,
             tag,
             target: BriefTarget::CoordinatorHome {
@@ -645,6 +668,8 @@ mod tests {
             .unwrap_or("")
             .contains("1 ask"));
         assert_eq!(brief.items[2].urgency, BriefUrgency::Working);
+        let questions: Vec<bool> = brief.items.iter().map(|i| i.question).collect();
+        assert_eq!(questions, vec![true, true, false, false]);
         assert_eq!(brief.items[3].urgency, BriefUrgency::Ready);
 
         // Open threads: running first, then newest idle first; excludes current,
@@ -690,6 +715,29 @@ mod tests {
             brief.collapsed_summary(1).as_deref(),
             Some("1 waiting · 1 open")
         );
+    }
+
+    #[test]
+    fn open_questions_come_first_and_are_never_cut_off() {
+        let now = now();
+        let proj = project("p_q", "Questions", "", None);
+        let mut threads = Vec::new();
+        for i in 0..ITEM_LIMIT + 2 {
+            let mut t = thread(
+                &format!("t_ask{i}"),
+                &format!("Ask {i}"),
+                "p_q",
+                "2026-11-27T11:00:00Z",
+            );
+            t.needs = Some("you".into());
+            t.needs_you = true;
+            threads.push(t);
+        }
+        let brief = ProjectBrief::build(Some(&proj), None, "t_cur", threads.iter(), &now);
+        assert!(brief.items.iter().all(|i| i.question));
+        let (shown, more) = brief.shown_items(false);
+        assert_eq!(shown.len(), ITEM_LIMIT + 2);
+        assert_eq!(more, 0);
     }
 
     #[test]
