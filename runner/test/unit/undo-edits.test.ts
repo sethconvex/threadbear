@@ -179,7 +179,8 @@ test("undo inside a folder reached through a link works; a hard link doesn't; mo
   const events = edit(a, '#!/bin/sh\necho two\n');
   assert.deepEqual(undoChanges(appliedChanges(events), linked), { undone: [a], failed: [] });
   assert.equal(fs.readFileSync(a, 'utf8'), '#!/bin/sh\necho one\n');
-  assert.equal(fs.statSync(a).mode & 0o777, 0o755);
+  // Windows has no execute bits: chmod there only sets read-only.
+  if (process.platform !== 'win32') assert.equal(fs.statSync(a).mode & 0o777, 0o755);
   const outside = path.join(tmpDir(), 'target.txt');
   const b = path.join(real, 'b.txt');
   fs.writeFileSync(b, 'one\npayload\n');
