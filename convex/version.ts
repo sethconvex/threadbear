@@ -566,7 +566,9 @@
 // 122: project tasks and open questions (`projectTasks` table, sync:projectTasks,
 //    sync:putProjectTasks; docs/protocol/projects.md, "Tasks"). A runner keeps
 //    them in its own tasks.json before 122.
+// 123: a hosted page's rows read in pages (`cursor`), and its owner's table
+//    list carries each table's row count, for the app's Data view.
 // Note: Pocket and Quick Ask were removed without bumping API_VERSION;
 // `phone:pocket`, `phone:removePocketCard`, and `phone:quickAsk` remain as
 // legacy stubs for older mobile clients.
-export const API_VERSION = 122;
+export const API_VERSION = 123;

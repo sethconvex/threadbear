@@ -144,7 +144,9 @@ export function parseArtifactDataRequest(body: Record<string, unknown>) {
       const order = body.order;
       if (limit !== undefined && (typeof limit !== 'number' || !Number.isInteger(limit))) return null;
       if (order !== undefined && order !== 'asc' && order !== 'desc') return null;
-      return { op: 'list' as const, table, ...(limit !== undefined ? { limit } : {}), ...(order !== undefined ? { order: order as 'asc' | 'desc' } : {}) };
+      const cursor = body.cursor;
+      if (cursor !== undefined && cursor !== null && (typeof cursor !== 'string' || cursor.length === 0 || cursor.length > 4096)) return null;
+      return { op: 'list' as const, table, ...(limit !== undefined ? { limit } : {}), ...(order !== undefined ? { order: order as 'asc' | 'desc' } : {}), ...(typeof cursor === 'string' ? { cursor } : {}) };
     }
     case 'add': {
       if (!table || !rowDataOk(body.data)) return null;
@@ -160,7 +162,10 @@ export function parseArtifactDataRequest(body: Record<string, unknown>) {
     case 'remove': {
       const id = str(body.id);
       if (!table || !id) return null;
-      return { op: 'remove' as const, table, id };
+      const tableId = body.tableId === undefined ? undefined : str(body.tableId);
+      if (tableId === null) return null;
+      const createdAt = typeof body.createdAt === 'number' && Number.isFinite(body.createdAt) ? body.createdAt : undefined;
+      return { op: 'remove' as const, table, id, ...(tableId !== undefined ? { tableId } : {}), ...(createdAt !== undefined ? { createdAt } : {}) };
     }
     default:
       return null;

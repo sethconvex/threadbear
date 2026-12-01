@@ -126,21 +126,40 @@ export const listRows = query({
     table: v.string(),
     limit: v.optional(v.number()),
     order: v.optional(v.union(v.literal('asc'), v.literal('desc'))),
+    // Where the last page ended (API 123): an export reads every row.
+    cursor: v.optional(v.union(v.string(), v.null())),
   },
   returns: v.union(
-    v.object({ ok: v.literal(true), rows: v.array(rowResultValidator) }),
-    v.object({ ok: v.literal(false), code: v.literal('missing'), error: v.string() }),
+    v.object({ ok: v.literal(true), rows: v.array(rowResultValidator), cursor: v.optional(v.string()) }),
+    v.object({ ok: v.literal(false), code: v.union(v.literal('missing'), v.literal('invalid')), error: v.string() }),
   ),
-  handler: async (ctx, { slug, table, limit, order }) => {
+  handler: async (ctx, { slug, table, limit, order, cursor }) => {
     const spec = await tableByName(ctx, slug, table);
     if (!spec) return { ok: false as const, code: 'missing' as const, error: `Table "${table}" does not exist.` };
     const take = Math.max(1, Math.min(MAX_LIST_LIMIT, Number.isInteger(limit) ? limit! : DEFAULT_LIST_LIMIT));
-    const rows = await ctx.db
-      .query('rows')
-      .withIndex('by_table', (q) => q.eq('tableId', spec._id))
-      .order(order === 'asc' ? 'asc' : 'desc')
-      .take(take);
-    return { ok: true as const, rows: rows.map(rowResult) };
+    let page;
+    try {
+      page = await ctx.db
+        .query('rows')
+        .withIndex('by_table', (q) => q.eq('tableId', spec._id))
+        .order(order === 'asc' ? 'asc' : 'desc')
+        .paginate({ numItems: take, cursor: cursor ?? null });
+    } catch {
+      // A cursor from another list, a different order, or made up.
+      return { ok: false as const, code: 'invalid' as const, error: 'That page of rows is no longer valid. Load the list again.' };
+    }
+    return { ok: true as const, rows: page.page.map(rowResult), ...(page.isDone ? {} : { cursor: page.continueCursor }) };
+  },
+});
+
+// How many rows each of a page's tables holds, for its owner.
+export const tableCounts = query({
+  args: { slug: v.string() },
+  // `id` tells this table from one taken out and put back under its name.
+  returns: v.array(v.object({ name: v.string(), rows: v.number(), id: v.string() })),
+  handler: async (ctx, { slug }) => {
+    const tables = await ctx.db.query('tables').withIndex('by_slug_name', (q) => q.eq('slug', slug)).take(TABLE_SCAN_LIMIT);
+    return tables.map((t) => ({ name: t.name, rows: t.rowCount, id: t._id }));
   },
 });
 
@@ -226,19 +245,26 @@ export const removeRow = mutation({
     slug: v.string(),
     table: v.string(),
     id: v.string(),
+    // The table the caller saw (tableCounts' id): a different one under the
+    // same name is missing to it.
+    tableId: v.optional(v.string()),
+    // When the caller saw the row: another under the same id since isn't it.
+    createdAt: v.optional(v.number()),
   },
   returns: v.union(
     v.object({ ok: v.literal(true), removed: v.boolean() }),
     v.object({ ok: v.literal(false), code: v.union(v.literal('missing'), v.literal('invalid')), error: v.string() }),
   ),
-  handler: async (ctx, { slug, table, id }) => {
+  handler: async (ctx, { slug, table, id, tableId, createdAt }) => {
     const spec = await tableByName(ctx, slug, table);
-    if (!spec) return { ok: false as const, code: 'missing' as const, error: `Table "${table}" does not exist.` };
+    if (!spec || (tableId !== undefined && spec._id !== tableId)) {
+      return { ok: false as const, code: 'missing' as const, error: `Table "${table}" has changed. Refresh to see it.` };
+    }
     if (!ROW_ID_RE.test(id)) {
       return { ok: false as const, code: 'invalid' as const, error: 'Row id must be 1-64 letters, digits, _ or -.' };
     }
     const existing = await rowById(ctx, spec._id, id);
-    if (!existing) return { ok: true as const, removed: false };
+    if (!existing || (createdAt !== undefined && existing.createdAt !== createdAt)) return { ok: true as const, removed: false };
     await ctx.db.delete('rows', existing._id);
     await ctx.db.patch('tables', spec._id, { rowCount: Math.max(0, spec.rowCount - 1) });
     return { ok: true as const, removed: true };

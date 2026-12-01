@@ -44,6 +44,7 @@ export const artifactDataRequest = v.union(
     table: v.string(),
     limit: v.optional(v.number()),
     order: v.optional(v.union(v.literal('asc'), v.literal('desc'))),
+    cursor: v.optional(v.union(v.string(), v.null())),
   }),
   v.object({
     op: v.literal('add'),
@@ -61,6 +62,8 @@ export const artifactDataRequest = v.union(
     op: v.literal('remove'),
     table: v.string(),
     id: v.string(),
+    tableId: v.optional(v.string()),
+    createdAt: v.optional(v.number()),
   }),
 );
 
@@ -568,7 +571,10 @@ export async function readArtifactData(ctx: QueryCtx, opts: { slug: string; isOw
   const allowed = await authorize(ctx, slug, isOwner, req);
   if (!allowed.ok) return allowed.res;
   if (req.op === 'tables') {
-    return { ok: true, status: 200, result: { mode: isOwner ? 'owner' : 'public', tables: isOwner ? allowed.tables : allowed.tables.filter((t) => t.access !== 'owner') } };
+    if (!isOwner) return { ok: true, status: 200, result: { mode: 'public', tables: allowed.tables.filter((t) => t.access !== 'owner') } };
+    const counts = await ctx.runQuery(components.artifactData.lib.tableCounts, { slug });
+    const byName = new Map(counts.map((c) => [c.name, c]));
+    return { ok: true, status: 200, result: { mode: 'owner', tables: allowed.tables.map((t) => ({ ...t, rows: byName.get(t.name)?.rows ?? 0, id: byName.get(t.name)?.id })) } };
   }
   if (req.op !== 'list') return { ok: false, status: 400, error: 'Use a mutation for writes.' };
   const res = await ctx.runQuery(components.artifactData.lib.listRows, {
@@ -576,9 +582,10 @@ export async function readArtifactData(ctx: QueryCtx, opts: { slug: string; isOw
     table: req.table,
     ...(req.limit !== undefined ? { limit: req.limit } : {}),
     ...(req.order !== undefined ? { order: req.order } : {}),
+    ...(req.cursor !== undefined ? { cursor: req.cursor } : {}),
   });
-  if (!res.ok) return { ok: false, status: 404, error: res.error };
-  return { ok: true, status: 200, result: { rows: res.rows } };
+  if (!res.ok) return { ok: false, status: res.code === 'invalid' ? 400 : 404, error: res.error };
+  return { ok: true, status: 200, result: { rows: res.rows, ...(res.cursor ? { cursor: res.cursor } : {}) } };
 }
 
 export async function runArtifactData(ctx: MutationCtx, opts: { slug: string; isOwner: boolean; req: DataRequest }): Promise<DataResult> {
@@ -609,7 +616,7 @@ export async function runArtifactData(ctx: MutationCtx, opts: { slug: string; is
     return { ok: true, status: 200, result: { row: res.row } };
   }
   if (req.op !== 'remove') return { ok: false, status: 400, error: 'Unknown operation.' };
-  const res = await ctx.runMutation(components.artifactData.lib.removeRow, { slug, table: req.table, id: req.id });
+  const res = await ctx.runMutation(components.artifactData.lib.removeRow, { slug, table: req.table, id: req.id, ...(req.tableId !== undefined ? { tableId: req.tableId } : {}), ...(req.createdAt !== undefined ? { createdAt: req.createdAt } : {}) });
   if (!res.ok) return { ok: false, status: res.code === 'missing' ? 404 : 400, error: res.error };
   return { ok: true, status: 200, result: { removed: res.removed } };
 }

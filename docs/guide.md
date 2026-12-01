@@ -572,6 +572,8 @@ each, and `fields`, when given, fixes each row's fields and their types
 (`string`, `number`, `boolean` or `any`). Taking a table out of the
 declaration deletes its rows, but only when the page names `threadbear-tables` in just that one declaration (or nowhere): anything less clear keeps the stored tables and says why. **Remove web copy** deletes them all.
 
+In the Mac app, a page with tables gets a **Data** button beside **Copy link**, with how many rows it holds. It swaps the page for its saved rows: a tab per table, newest first, **Export CSV** (every row, to Downloads), **Refresh**, and the bin on a row to delete it (a second click confirms).
+
 To share a file somewhere else, drag it out of the app: a file link in a
 reply, a picture in the transcript, a file in Highlights, a row in a folder
 in the side pane, or the picture or video showing there. It drops as the file itself, so you can

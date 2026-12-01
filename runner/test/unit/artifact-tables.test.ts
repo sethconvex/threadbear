@@ -282,6 +282,37 @@ test('an upload the runner found ambiguous is checked against the tables stored 
   assert.deepEqual(b.componentRows('tables').map((t) => t.name), ['other']);
 });
 
+test('the owner sees row counts and can read every row a page at a time (API 123)', async () => {
+  const b = await setup();
+  const { slug } = await publish(b, decl({ votes: { access: 'public-read-write' }, empty: {} }), 'public');
+  for (let i = 0; i < 5; i++) await call(b.ctx, sync.artifactData, { key: OWNER, slug, req: { op: 'add', table: 'votes', data: { i } } });
+  const tables = (await call(b.ctx, sync.artifactData, { key: OWNER, slug, req: { op: 'tables' } })).result.tables;
+  assert.deepEqual(tables.map((t: { name: string; rows: number }) => [t.name, t.rows]), [['empty', 0], ['votes', 5]]);
+  // A visitor's list of tables has no counts.
+  assert.equal((await visitor(b, slug, { op: 'tables' })).result.tables[0].rows, undefined);
+  const seen: number[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = (await call(b.ctx, sync.artifactData, { key: OWNER, slug, req: { op: 'list', table: 'votes', order: 'asc', limit: 2, ...(cursor ? { cursor } : {}) } })).result;
+    seen.push(...page.rows.map((r: { data: { i: number } }) => r.data.i));
+    cursor = page.cursor;
+  } while (cursor);
+  assert.deepEqual(seen, [0, 1, 2, 3, 4]);
+  // A delete names the row as seen: one put back under its id since stays.
+  await call(b.ctx, sync.artifactData, { key: OWNER, slug, req: { op: 'add', table: 'votes', data: { v: 'old' }, id: 'same' } });
+  const seenAt = (await call(b.ctx, sync.artifactData, { key: OWNER, slug, req: { op: 'list', table: 'votes', limit: 1 } })).result.rows[0].createdAt;
+  await call(b.ctx, sync.artifactData, { key: OWNER, slug, req: { op: 'remove', table: 'votes', id: 'same' } });
+  await call(b.ctx, sync.artifactData, { key: OWNER, slug, req: { op: 'add', table: 'votes', data: { v: 'new' }, id: 'same' } });
+  // As seen before the new one went in (an earlier time than it has).
+  assert.equal((await call(b.ctx, sync.artifactData, { key: OWNER, slug, req: { op: 'remove', table: 'votes', id: 'same', createdAt: seenAt - 1 } })).result.removed, false);
+  const tableId = (await call(b.ctx, sync.artifactData, { key: OWNER, slug, req: { op: 'tables' } })).result.tables.find((t: { name: string }) => t.name === 'votes').id;
+  assert.equal((await call(b.ctx, sync.artifactData, { key: OWNER, slug, req: { op: 'remove', table: 'votes', id: 'same', tableId: 'tables:other' } })).status, 404);
+  assert.equal((await call(b.ctx, sync.artifactData, { key: OWNER, slug, req: { op: 'remove', table: 'votes', id: 'same', tableId } })).result.removed, true);
+  // A made-up cursor is the caller's mistake, not the server's.
+  assert.equal((await visitor(b, slug, { op: 'list', table: 'votes', cursor: 'bogus' })).status, 400);
+  assert.equal(parseArtifactDataRequest({ op: 'list', table: 'votes', cursor: '' }), null);
+});
+
 test('rows keep to keys Convex stores, and updates can clear a field or outlive a dropped one', () => {
   for (const bad of [{ $a: 1 }, { 'café': 1 }, { '': 1 }, Object.fromEntries(Array.from({ length: 300 }, (_, i) => [`k${i}`, 0])), { a: { $b: 1 } }]) {
     assert.equal(validateRowData(bad).ok, false, JSON.stringify(bad).slice(0, 40));

@@ -1714,6 +1714,31 @@ async function main(): Promise<void> {
       fs.closeSync(fd);
     }
   };
+  // The Data view of a page with tables (API 123): its tables with their row
+  // counts, a page of one table's rows, or removing one row. The app only;
+  // agents are refused in rpc-gate.ts, as for artifacts.manage.
+  methods['artifacts.data'] = (p) => {
+    if (typeof p.path !== 'string' || !path.isAbsolute(p.path) || !/\.html?$/i.test(p.path) || p.path.length > 4096) {
+      throw new RpcError(ErrorCode.badParams, 'Choose a local HTML file.');
+    }
+    const r = p.req as Record<string, unknown> | undefined;
+    const table = typeof r?.table === 'string' && r.table.length <= 128 ? r.table : undefined;
+    let req: Record<string, unknown>;
+    if (r?.op === 'tables') req = { op: 'tables' };
+    else if (r?.op === 'list' && table) {
+      const cursor = typeof r.cursor === 'string' && r.cursor.length <= 4096 ? r.cursor : undefined;
+      const limit = Number.isInteger(r.limit) ? r.limit : undefined;
+      req = { op: 'list', table, order: r.order === 'asc' ? 'asc' : 'desc', ...(limit !== undefined ? { limit } : {}), ...(cursor ? { cursor } : {}) };
+    } else if (r?.op === 'remove' && table && typeof r.id === 'string' && r.id.length <= 64) {
+      const tableId = typeof r.tableId === 'string' && r.tableId.length <= 64 ? r.tableId : undefined;
+      const createdAt = typeof r.createdAt === 'number' && Number.isFinite(r.createdAt) ? r.createdAt : undefined;
+      req = { op: 'remove', table, id: r.id, ...(tableId ? { tableId } : {}), ...(createdAt !== undefined ? { createdAt } : {}) };
+    }
+    else throw new RpcError(ErrorCode.badParams, 'Ask for tables, list or remove.');
+    const source = crypto.createHash('sha256').update(p.path).digest('hex');
+    const expected = typeof p.expected === 'string' && p.expected.length <= 4096 ? p.expected : undefined;
+    return sync.artifactData(source, req, expected);
+  };
   methods['artifacts.manage'] = (p) => {
     if (typeof p.path !== 'string' || !path.isAbsolute(p.path) || !/\.html?$/i.test(p.path) || p.path.length > 4096) {
       throw new RpcError(ErrorCode.badParams, 'Choose a local HTML file.');

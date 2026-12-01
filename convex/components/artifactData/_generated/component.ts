@@ -50,8 +50,15 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       listRows: FunctionReference<
         "query",
         "internal",
-        { limit?: number; order?: "asc" | "desc"; slug: string; table: string },
+        {
+          cursor?: string | null;
+          limit?: number;
+          order?: "asc" | "desc";
+          slug: string;
+          table: string;
+        },
         | {
+            cursor?: string;
             ok: true;
             rows: Array<{
               createdAt: number;
@@ -60,7 +67,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               updatedAt: number;
             }>;
           }
-        | { code: "missing"; error: string; ok: false },
+        | { code: "missing" | "invalid"; error: string; ok: false },
         Name
       >;
       listTables: FunctionReference<
@@ -90,7 +97,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       removeRow: FunctionReference<
         "mutation",
         "internal",
-        { id: string; slug: string; table: string },
+        {
+          createdAt?: number;
+          id: string;
+          slug: string;
+          table: string;
+          tableId?: string;
+        },
         | { ok: true; removed: boolean }
         | { code: "missing" | "invalid"; error: string; ok: false },
         Name
@@ -113,6 +126,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           }>;
         },
         { count: number; ok: true } | { error: string; ok: false },
+        Name
+      >;
+      tableCounts: FunctionReference<
+        "query",
+        "internal",
+        { slug: string },
+        Array<{ id: string; name: string; rows: number }>,
         Name
       >;
       updateRow: FunctionReference<

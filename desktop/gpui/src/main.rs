@@ -103,6 +103,7 @@ mod notify;
 mod open_anything;
 mod open_gate;
 mod open_motion;
+mod page_data;
 mod pane_cache;
 mod pane_store;
 mod patch_icons;

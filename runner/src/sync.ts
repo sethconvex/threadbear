@@ -177,7 +177,7 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-export const BACKEND_API_VERSION = 122;
+export const BACKEND_API_VERSION = 123;
 // From this one project tasks live in Convex (project-tasks-store.ts).
 export const PROJECT_TASKS_API_VERSION = 122;
 // Schedule saves, deletes, run requests and claims compare execution
@@ -190,6 +190,8 @@ export const PHONE_VIDEOS_API_VERSION = 114;
 // backend's validator would turn the row down, so it goes without.
 export const APPROVAL_REASON_API_VERSION = 113;
 const ARTIFACTS_API_VERSION = 109;
+// A page's rows for its owner, in pages, with table row counts.
+const ARTIFACT_DATA_API_VERSION = 123;
 export const INDEX_POOL_API_VERSION = 101;
 export const COORDINATORS_API_VERSION = 102;
 export const NEXT_PICK_API_VERSION = 103;
@@ -2500,6 +2502,28 @@ export class ConvexSync {
     };
   }
 
+  // A hosted page's own tables, for its owner's Data view in the app
+  // (API 123): the page is found by its file, as manageArtifact finds it.
+  async artifactData(source: string, req: Record<string, unknown>, expected?: string): Promise<unknown> {
+    const key = this.deps.key;
+    if (this.off || !key || !this.ownerKey()) throw new Error('Connect Threadbear to its backend to see a page\'s data.');
+    if (this.backendHeard && (this.backendApiVersion ?? 0) < ARTIFACT_DATA_API_VERSION) {
+      throw new Error('Update the Threadbear backend to see a page\'s data.');
+    }
+    const status = (await this.backend('mutation', 'sync:manageArtifact', { key, source, change: { action: 'status' } })) as { url: string | null; hasTables?: boolean };
+    const slug = status.url ? /\/a\/([a-f0-9]{32})$/.exec(new URL(status.url).pathname)?.[1] : undefined;
+    if (!slug || !status.hasTables) throw new Error('This page has no saved data.');
+    // The app names the web copy its rows came from: one put up in its place
+    // since (removed and published again) is another page's data.
+    const expectedSlug = expected ? /\/a\/([a-f0-9]{32})$/.exec(new URL(expected).pathname)?.[1] : undefined;
+    // Listing the tables is how the app learns the current copy, so it
+    // answers for whatever copy is there now, and says which.
+    if (req.op !== 'tables' && expected !== undefined && expectedSlug !== slug) throw new Error('The web copy changed. Refresh to see its data.');
+    const res = (await this.backend('mutation', 'sync:artifactData', { key, slug, req })) as { ok: boolean; result?: Record<string, unknown>; error?: string };
+    if (!res.ok) throw new Error(res.error ?? 'Could not read this page\'s data.');
+    return req.op === 'tables' ? { ...res.result, url: this.rewriteArtifactUrl(status.url) } : res.result;
+  }
+
   async syncArtifact(
     source: string,
     opts: { title: string; bytes: Buffer; digest: string; visibility?: 'private' | 'public'; expected?: string | null },
@@ -2576,6 +2600,7 @@ export class ConvexSync {
         url: this.rewriteArtifactUrl(current.url),
         visibility: current.visibility ?? null,
         digest: current.digest ?? null,
+        hasTables: Boolean(current.hasTables),
         changed: false,
       };
     }
@@ -2595,6 +2620,7 @@ export class ConvexSync {
           url: this.rewriteArtifactUrl(updated.url),
           visibility: updated.visibility ?? null,
           digest: updated.digest ?? opts.digest,
+          hasTables: Boolean(current.hasTables),
           changed: updated.changed,
         };
       }
@@ -2603,6 +2629,7 @@ export class ConvexSync {
         url: this.rewriteArtifactUrl(current.url),
         visibility: current.visibility ?? 'public',
         digest: current.digest ?? opts.digest,
+        hasTables: Boolean(current.hasTables),
         changed: false,
       };
     }
@@ -2624,9 +2651,10 @@ export class ConvexSync {
         // sync may have added tables since the status above.
         ...(tablesAmbiguous ? { tablesAmbiguous } : {}),
       },
-    })) as { url: string | null; visibility?: 'private' | 'public' | null; digest?: string | null; changed: boolean; error?: string };
+    })) as { url: string | null; visibility?: 'private' | 'public' | null; digest?: string | null; hasTables?: boolean; changed: boolean; error?: string };
     if (result.error) throw new Error(result.error);
     return {
+      hasTables: Boolean(result.hasTables),
       available: true,
       url: this.rewriteArtifactUrl(result.url),
       visibility: result.visibility ?? (result.url ? 'private' : null),
