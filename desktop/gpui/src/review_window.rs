@@ -133,6 +133,28 @@ fn reviews(cx: &mut App) -> &mut Reviews {
     cx.global_mut::<Reviews>()
 }
 
+/// From `reviews.respond`'s answer, its `queued`: an answer the runner
+/// holds behind the running turn, with the id of the turn it goes as. None
+/// from an older runner, or one that started it at once.
+fn queued_answer(v: &Value) -> Option<crate::thread::QueuedAnswer> {
+    let queued = &v["queued"];
+    let images = queued
+        .get("images")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(threadbear_core::reducer::ImageRef::decode)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(crate::thread::QueuedAnswer {
+        turn_id: v.get("turnId")?.as_str()?.to_owned(),
+        text: queued.get("text")?.as_str()?.to_owned(),
+        images,
+        after_seq: queued.get("afterSeq")?.as_i64()?,
+    })
+}
+
 fn window_key(thread_id: &str, review_id: &str) -> String {
     format!("{thread_id}/{review_id}")
 }
@@ -869,6 +891,11 @@ impl ReviewWindow {
             match riding_out(client.clone(), "reviews.respond", params, cx).await {
                 Ok(v) => {
                     let answered = DesignReview::decode(&v["review"]);
+                    // Behind the running turn: shown in the thread now, even
+                    // with this window closed meanwhile.
+                    if let Some(queued) = answered.as_ref().and_then(|_| queued_answer(&v)) {
+                        cx.update(|cx| crate::thread::review_answer_queued(&thread_id, queued, cx));
+                    }
                     this.update(cx, |this, cx| {
                         match answered {
                             Some(answered) => this.session.submit_done(answered),
@@ -969,7 +996,9 @@ impl ReviewWindow {
     // ------------------------------------------------------------ closing
 
     /// The window's going (its red button): its last edit is saved, and the
-    /// window stays alive until that's done, as the save needs it.
+    /// window stays alive until that's done, as the save needs it, and until
+    /// an answer on its way has its reply, whose task (`call_task`) shows a
+    /// queued answer in the thread (`review_answer_queued`).
     fn closing(&mut self, cx: &mut Context<Self>) {
         if self.closed {
             return;
@@ -986,7 +1015,9 @@ impl ReviewWindow {
         write_drafts(cx);
         let keep = cx.entity();
         cx.spawn(async move |_, cx| {
-            while keep.read_with(cx, |this, _| this.session.saving()) {
+            while keep.read_with(cx, |this, _| {
+                this.session.saving() || this.session.submitting()
+            }) {
                 cx.background_executor()
                     .timer(Duration::from_millis(50))
                     .await;
