@@ -619,10 +619,15 @@ export class PatchTrust implements PatchTrustStore {
   // a row the backend (or another runner) wrote finds nothing here.
   checkApproved(command: string, cwd: string): { approved: boolean; hash: string; why?: string } {
     this.load();
-    const { hash, writes } = this.digestOf(command, cwd);
+    const { hash, legacyProblemHash, writes } = this.digestOf(command, cwd);
     if (this.checksHeld(cwd)) return { approved: false, hash, why: WINDOWS_CHECK };
     if (writes) return { approved: false, hash, why: writes };
-    return { approved: (this.folders.get(folderKeyOfDir(cwd)) ?? []).includes(CHECK_PREFIX + hash), hash };
+    const known = this.folders.get(folderKeyOfDir(cwd)) ?? [];
+    // A check previously approved with `problem: true` only because it read
+    // `$THREADBEAR_CHECK_STATE` keeps its approval once followable, provided
+    // the exact command, file set, file bytes and resolved bins are unchanged.
+    const approved = known.includes(CHECK_PREFIX + hash) || Boolean(legacyProblemHash && known.includes(CHECK_PREFIX + legacyProblemHash));
+    return { approved, hash };
   }
 
   // Windows, for now (platform.ts, clicksOnly): a check runs by itself, so
@@ -1196,19 +1201,25 @@ export function actionCommandProblem(command: string, folder: string, files: str
 // repo too, each followed from its own folder and repo (checkDigest, and the
 // commands of a patch that loads without a hash). `missing`: files it names
 // that aren't there yet.
-function followOutside(command: string, label: string, start: FollowOptions, reads: Reads): { files: Set<string>; missing: Set<string>; resolvedBins: Set<string>; problem?: string; writeProblem?: string } {
+function followOutside(command: string, label: string, start: FollowOptions, reads: Reads): { files: Set<string>; missing: Set<string>; resolvedBins: Set<string>; problem?: string; writeProblem?: string; usedCheckState?: boolean } {
   const files = new Set<string>();
   const missing = new Set<string>();
   const resolvedBins = new Set<string>();
   const seen = new Set<string>();
   const queue: { file: string; dir: string; searchPath?: string }[] = [];
   let problem: string | undefined;
+  let anyCheckStateTainted = false;
+  let anyShellArith = false;
+  let checkStateReadProblem: string | undefined;
   // Each reach's writes, held against all of their runs at the end: a
   // script outside the repo that writes one the check runs (Daybreak 153).
   const writes: Writes = { written: [], reached: [], pending: [], deps: [], exported: [], cleared: [] };
   let wrote: string | undefined;
   const take = (reach: ScriptReach, currentPath?: string) => {
     wrote ??= reach.writeProblem;
+    if (reach.checkStateTainted) anyCheckStateTainted = true;
+    if (reach.hasShellArith) anyShellArith = true;
+    if (reach.checkStateReadProblem) checkStateReadProblem ??= reach.checkStateReadProblem;
     if (reach.writes) {
       writes.written.push(...reach.writes.written);
       writes.reached.push(...reach.writes.reached);
@@ -1245,13 +1256,15 @@ function followOutside(command: string, label: string, start: FollowOptions, rea
     // folder it runs in: its `./x` is there, not beside it. Preserve any
     // caller-assigned PATH across the queue boundary (Codex R2 #5).
     const sp = searchPath ?? start.searchPath;
-    take(reachOf(script, { ...followOptions(path.dirname(script), reads), folder: dir, outside: true, launches: start.launches, ...(sp !== undefined ? { searchPath: sp } : {}), ...(start.strict ? { strict: true } : {}) }), sp);
+    take(reachOf(script, { ...followOptions(path.dirname(script), reads), folder: dir, outside: true, launches: start.launches, ...(start.checkState && !anyCheckStateTainted ? { checkState: true } : {}), ...(sp !== undefined ? { searchPath: sp } : {}), ...(start.strict ? { strict: true } : {}) }), sp);
   }
+  if ((anyCheckStateTainted || anyShellArith) && checkStateReadProblem) problem ??= checkStateReadProblem;
+  if (start.checkState && !anyCheckStateTainted) writes.checkState = true;
   const cross = writeProblem(writes, start.top);
   if (cross?.definite) wrote ??= cross.problem;
   else if (cross) problem ??= cross.problem;
   if (wrote) problem = wrote;
-  return { files, missing, resolvedBins, ...(problem ? { problem } : {}), ...(wrote ? { writeProblem: wrote } : {}) };
+  return { files, missing, resolvedBins, ...(problem ? { problem } : {}), ...(wrote ? { writeProblem: wrote } : {}), ...(checkStateReadProblem && !anyCheckStateTainted && !anyShellArith ? { usedCheckState: true } : {}) };
 }
 
 // What a schedule's check runs, for binding its approval to (a card, or an
@@ -1268,7 +1281,7 @@ function followOutside(command: string, label: string, start: FollowOptions, rea
 // A check no one can approve, said to whoever made it, owner included.
 export class CheckRefused extends Error {}
 
-export type CheckDigest = { hash: string; files: string[]; bins?: string[]; problem?: string; writes?: string };
+export type CheckDigest = { hash: string; legacyProblemHash?: string; files: string[]; bins?: string[]; problem?: string; writes?: string };
 // What a card was put up for (threadbear-mcp.ts, checkGuard): the digest and
 // folder as it went up, neither when they couldn't be read here.
 export type CheckCard = { hash?: string; folder?: string };
@@ -1277,7 +1290,7 @@ const CHECK_TAG = 'threadbear-check-1';
 export function checkDigest(command: string, cwd: string, commandOnly = false): CheckDigest {
   if (commandOnly) return { hash: sha256(Buffer.from(JSON.stringify([CHECK_TAG, command, []]))), files: [] };
   const reads = new Reads();
-  const start = followOptions(cwd, reads);
+  const start = { ...followOptions(cwd, reads), checkState: true };
   const followed = followOutside(command, 'the check', start, reads);
   const files = followed.files;
   let problem = followed.problem;
@@ -1309,8 +1322,13 @@ export function checkDigest(command: string, cwd: string, commandOnly = false): 
   // Whether it stopped, not its wording: the bytes say what changed, and a
   // reworded message shouldn't hold every such check.
   const payload = binPairs.length ? [CHECK_TAG, command, pairs, Boolean(problem), binPairs] : [CHECK_TAG, command, pairs, Boolean(problem)];
+  const legacyProblemHash =
+    !problem && followed.usedCheckState
+      ? sha256(Buffer.from(JSON.stringify(binPairs.length ? [CHECK_TAG, command, pairs, true, binPairs] : [CHECK_TAG, command, pairs, true])))
+      : undefined;
   return {
     hash: sha256(Buffer.from(JSON.stringify(payload))),
+    ...(legacyProblemHash ? { legacyProblemHash } : {}),
     files: pairs.map(([f]) => f),
     ...(binPairs.length ? { bins: binPairs.map(([f]) => f) } : {}),
     ...(problem ? { problem } : {}),
@@ -1329,7 +1347,7 @@ export function checkDigest(command: string, cwd: string, commandOnly = false): 
 export function checkCardProblem(command: string, cwd: string): string | undefined {
   const reads = new Reads();
   const start = followOptions(cwd, reads);
-  return followOutside(command, 'the check', { ...start, strict: true }, reads).problem ?? checkDigest(command, cwd).problem;
+  return followOutside(command, 'the check', { ...start, strict: true, checkState: true }, reads).problem ?? checkDigest(command, cwd).problem;
 }
 
 // Every file a schedule's check reaches from `cwd`, as checkDigest follows
@@ -1343,7 +1361,7 @@ export function checkCardProblem(command: string, cwd: string): string | undefin
 // after it are in `files` all the same. `top`: the repo it runs in.
 export function checkReach(command: string, cwd: string): { files: string[]; problem?: string; top: string } {
   const reads = new Reads();
-  const start = followOptions(cwd, reads);
+  const start = { ...followOptions(cwd, reads), checkState: true };
   const followed = followOutside(command, 'the check', start, reads);
   const files = new Set([...followed.files, ...followed.missing, ...followed.resolvedBins]);
   if (followed.problem) {
