@@ -180,7 +180,59 @@ export function repoFolderForCwd(cwd: string, home: string): string | undefined 
   } catch {
     // Use resolved home.
   }
-  return folderOf(homeSlug(realCwd), realHome);
+  return folderOf(homeSlug(mainCheckoutPath(realCwd)), realHome);
+}
+
+function realOr(p: string): string {
+  try {
+    // .native: the canonical case of each name on case-insensitive disks
+    // (macOS, Windows), so git's paths and the session's compare (Neon, 1 Dec).
+    return fs.realpathSync.native(p);
+  } catch {
+    return p;
+  }
+}
+
+function samePath(a: string, b: string): boolean {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/**
+ * The same place in the repo's main checkout when `dir` is inside a linked git
+ * worktree, else `dir`. Threads mostly work in worktrees (Threadbear's own
+ * `threadbear-threads/slot-N`), and without this each slot looked up a repo
+ * folder of its own that never holds the repo's memory (1 Dec 2026). Only a
+ * worktree git itself made counts: its `.git` file must point at
+ * `<main>/.git/worktrees/<name>`, and that folder's `gitdir` must point back.
+ * Both are read bounded and non-blocking: a folder anyone can write to could
+ * hold a FIFO or a huge file there, and this runs at every session start
+ * (Codex and Neon, 1 Dec). Submodules inside a worktree and worktrees of a
+ * bare `app.git` keep their own folder's key, as before.
+ */
+export function mainCheckoutPath(dir: string): string {
+  for (let cur = dir; ; ) {
+    const dotGit = path.join(cur, '.git');
+    let st: fs.Stats | undefined;
+    try {
+      st = fs.lstatSync(dotGit);
+    } catch {
+      st = undefined;
+    }
+    if (st) {
+      if (!st.isFile()) return dir;
+      const m = /^gitdir:[ \t]*(.+?)[ \t\r]*$/m.exec(readPlainFile(dotGit, 4096) ?? '');
+      if (!m) return dir;
+      const gitdir = path.resolve(cur, m[1]);
+      const commonGit = path.dirname(path.dirname(gitdir));
+      if (path.basename(path.dirname(gitdir)) !== 'worktrees' || path.basename(commonGit) !== '.git') return dir;
+      const back = readPlainFile(path.join(gitdir, 'gitdir'), 4096)?.trim();
+      if (!back || !samePath(realOr(path.resolve(gitdir, back)), realOr(dotGit))) return dir;
+      return path.join(realOr(path.dirname(commonGit)), path.relative(cur, dir));
+    }
+    const up = path.dirname(cur);
+    if (up === cur) return dir;
+    cur = up;
+  }
 }
 
 /**

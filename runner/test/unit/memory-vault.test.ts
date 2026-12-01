@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { decodeProposalTarget, isTier1VaultPath, isTier2TopicPath, isTier2VaultPath, MemoryVault, memoryVaultMethods, normalizeVaultPath, repoFolderForCwd, rewriteLegacyMemoryLinks } from '../../src/memory-vault.ts';
+import { decodeProposalTarget, isTier1VaultPath, isTier2TopicPath, isTier2VaultPath, mainCheckoutPath, MemoryVault, memoryVaultMethods, normalizeVaultPath, repoFolderForCwd, rewriteLegacyMemoryLinks } from '../../src/memory-vault.ts';
 import { MEMORY_PATH, MemorySync, slugOf, type MemoryBackend, type MemoryOffer, type MemoryPut, type MemoryRow } from '../../src/memory-sync.ts';
 import { notesIndex, Projects } from '../../src/projects.ts';
 import { ACP_AGENTS } from '../../src/adapters/acp/agents.ts';
@@ -1050,4 +1050,53 @@ test('MemorySync backfills vault rows once when an existing sharedMemory followe
   assert.match(bruceVault.read('global/RULES.md')!, /Backfilled vault rule/);
   const saved = JSON.parse(fs.readFileSync(path.join(bruceRoot, 'memory-sync.json'), 'utf8')) as { vaultPulled?: boolean };
   assert.equal(saved.vaultPulled, true);
+});
+
+test('a linked worktree reads its main checkout\'s repo memory; a forged .git file does not', () => {
+  const home = tmp('tb-vault-wt-home-');
+  const main = path.join(home, 'dev', 'app');
+  fs.mkdirSync(path.join(main, 'src'), { recursive: true });
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, stdio: 'ignore' });
+  git(main, 'init', '-q');
+  fs.writeFileSync(path.join(main, 'src', 'a.txt'), 'a');
+  git(main, 'add', '.');
+  git(main, 'commit', '-qm', 'init');
+  const slot = path.join(home, 'dev', 'app-threads', 'slot-3');
+  fs.mkdirSync(path.dirname(slot), { recursive: true });
+  git(main, 'worktree', 'add', '-q', '--detach', slot);
+
+  assert.equal(repoFolderForCwd(slot, home), '~-dev-app');
+  assert.equal(repoFolderForCwd(path.join(slot, 'src'), home), '~-dev-app-src');
+  assert.equal(mainCheckoutPath(path.join(slot, 'src')), path.join(main, 'src'));
+  // The main checkout and folders outside any repo keep their own key.
+  assert.equal(repoFolderForCwd(main, home), '~-dev-app');
+  assert.equal(repoFolderForCwd(path.join(home, 'dev'), home), '~-dev');
+
+  // A .git file naming another repo's worktree folder without git's back-link
+  // (anyone can write a .git file) keeps the folder's own key.
+  const forged = path.join(home, 'dev', 'forged');
+  fs.mkdirSync(forged, { recursive: true });
+  fs.writeFileSync(path.join(forged, '.git'), `gitdir: ${path.join(main, '.git', 'worktrees', 'slot-3')}\n`);
+  assert.equal(repoFolderForCwd(forged, home), '~-dev-forged');
+
+  // A back-link that's a FIFO nobody writes to must not hang the runner, and
+  // CRLF endings in a .git file still parse.
+  if (process.platform !== 'win32') {
+    const evil = path.join(home, 'dev', 'evil');
+    const fakeWt = path.join(home, 'dev', 'fake', '.git', 'worktrees', 'x');
+    fs.mkdirSync(evil, { recursive: true });
+    fs.mkdirSync(fakeWt, { recursive: true });
+    execFileSync('mkfifo', [path.join(fakeWt, 'gitdir')]);
+    fs.writeFileSync(path.join(evil, '.git'), `gitdir: ${fakeWt}\n`);
+    assert.equal(repoFolderForCwd(evil, home), '~-dev-evil');
+  }
+  const slotGit = path.join(slot, '.git');
+  fs.writeFileSync(slotGit, fs.readFileSync(slotGit, 'utf8').replace(/\n/g, '\r\n'));
+  assert.equal(repoFolderForCwd(slot, home), '~-dev-app');
+
+  const dataDir = tmp('tb-vault-wt-data-');
+  const vault = new MemoryVault({ dataDir, token: 'tok', git: true });
+  vault.write('repos/~-dev-app/MEMORY.md', '- Worktree threads see this repo gotcha.');
+  assert.match(vault.briefFor({ cwd: slot, home, projectIds: [] }) ?? '', /Worktree threads see this repo gotcha/);
+  assert.equal(vault.briefFor({ cwd: forged, home, projectIds: [] }), undefined);
 });
