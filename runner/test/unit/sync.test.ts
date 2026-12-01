@@ -3543,9 +3543,9 @@ test("an archived thread's folder is looked at for its history", async () => {
 test('every mutation is counted for the estimate of Convex use, and the warning can be hidden', async () => {
   const { h } = setup();
   const home = tmpDir();
-  const make = (usageWarning?: boolean) =>
+  const make = (extra: { usageWarning?: boolean; full?: boolean } = {}) =>
     new ConvexSync({
-      config: { enabled: true, url: 'https://x.convex.cloud', name: 'TestMac', runnerId: 'r1', ...(usageWarning === false ? { usageWarning } : {}) },
+      config: { enabled: true, url: 'https://x.convex.cloud', name: 'TestMac', runnerId: 'r1', ...extra },
       key: 'k',
       runner: h.runner,
       version: '0.1.0+test',
@@ -3565,6 +3565,10 @@ test('every mutation is counted for the estimate of Convex use, and the warning 
   assert.ok(sync.status().use!.sent > before + 400_000_000);
   assert.match(sync.status().use!.warning ?? '', /Free plan/);
   await sync.stop();
+  // It says to turn full sync off only where it's on.
+  assert.doesNotMatch(make().status().use!.warning ?? '', /"full": false/);
+  assert.match(make().status().use!.warning ?? '', /already off/);
+  assert.match(make({ full: true }).status().use!.warning ?? '', /"full": false/);
   // A failed try isn't counted: only what the backend took.
   let failing = true;
   const flaky = new ConvexSync({
@@ -3593,7 +3597,7 @@ test('every mutation is counted for the estimate of Convex use, and the warning 
   assert.equal(isConvexCloud('https://x.convex.cloud'), true);
   assert.equal(isConvexCloud('http://127.0.0.1:3210'), false, "a self-hosted backend has no Free plan to warn about");
   assert.equal(isConvexCloud('https://convex.cloud.example.com'), false);
-  const quiet = make(false);
+  const quiet = make({ usageWarning: false });
   assert.equal(quiet.status().use!.warning, undefined);
   assert.ok(quiet.status().use!.sent > 400_000_000, 'the count is kept on disk');
 });

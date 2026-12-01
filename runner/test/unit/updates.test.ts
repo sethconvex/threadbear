@@ -132,8 +132,8 @@ function setup(o: { latest?: Partial<Record<Provider, string>>; env?: NodeJS.Pro
   // to do with these temp folders, and at background priority ps can outlast
   // cleanupCodex's 10 s limit, which skips the cleanup a test then checks (2 Nov).
   const exec: Exec = o.exec ?? ((cmd, args, opts) => (cmd === '/bin/ps' ? Promise.resolve({ code: 0, stdout: '', stderr: '' }) : defaultExec(cmd, args, opts)));
-  const make = () =>
-    new CliUpdates({ cfg, log: nullLogger, clock, hooks, env, execPath: npm.execPath, fetchText, exec, random: () => 0, notice: (_l, m) => void notices.push(m), codex: { resolve, checkSurface, testedVersion: '0.164.0' } });
+  const make = (extra: Partial<typeof cfg> = {}) =>
+    new CliUpdates({ cfg: { ...cfg, ...extra }, log: nullLogger, clock, hooks, env, execPath: npm.execPath, fetchText, exec, random: () => 0, notice: (_l, m) => void notices.push(m), codex: { resolve, checkSurface, testedVersion: '0.164.0' } });
   const u = make();
   const changes: CliStatus[][] = [];
   u.onChange((c) => changes.push(c));
@@ -625,6 +625,55 @@ test('two failed starts on a version send one warning', () => {
   t.u.sessionStarted('antigravity', '1.4.5', false);
   t.u.sessionStarted('antigravity', '1.4.5', false);
   assert.equal(t.notices[1], 'Antigravity 1.4.5 failed to start twice.');
+});
+
+// Antigravity's --version prints only its build date, so it never had one,
+// and its failed starts never warned.
+test('a CLI whose version is unknown still warns, by name, after two failed starts', () => {
+  const t = setup();
+  t.u.sessionStarted('antigravity', undefined, false);
+  // One that got going and said its version there resets the count.
+  t.u.sessionStarted('antigravity', '1.4.5', true);
+  t.u.sessionStarted('antigravity', undefined, false);
+  assert.deepEqual(t.notices, []);
+  t.u.sessionStarted('antigravity', undefined, false);
+  t.u.sessionStarted('antigravity', undefined, false);
+  assert.deepEqual(t.notices, ['Antigravity failed to start twice.']);
+});
+
+test('the Claude hint never names the broken version to go back to', async () => {
+  const t = setup();
+  t.u.setPolicy('claude', 'notify');
+  t.u.check('claude');
+  await t.u.settled();
+  // 2.1.310 was there when the runner started: nothing known to go back to.
+  t.u.sessionStarted('claude', '2.1.310', false);
+  t.u.sessionStarted('claude', '2.1.310', false);
+  assert.equal(t.notices.length, 1);
+  assert.doesNotMatch(t.notices[0], /claude install 2\.1\.310/);
+  // Updated from 2.1.310, it's 2.1.310 to go back to.
+  t.u.update('claude');
+  await t.u.settled();
+  t.u.sessionStarted('claude', '2.1.311', false);
+  t.u.sessionStarted('claude', '2.1.311', false);
+  assert.equal(t.notices[1], 'Claude Code 2.1.311 failed to start twice. To go back: claude install 2.1.310');
+});
+
+test("the Codex hint offers going back only when Threadbear's own copy is the one running", async () => {
+  const t = setup();
+  t.u.update('codex', { version: '0.164.0' });
+  await t.u.settled();
+  t.u.update('codex', { version: '0.165.0' });
+  await t.u.settled();
+  const external = path.join(t.root, 'external-codex');
+  script(path.join(external, 'bin', 'codex'), 'exit 1');
+  fs.writeFileSync(path.join(external, 'package.json'), '{"name":"@openai/codex","version":"0.165.0"}');
+  const own = t.make({ codexPath: path.join(external, 'bin', 'codex') });
+  own.sessionStarted('codex', '0.165.0', false);
+  own.sessionStarted('codex', '0.165.0', false);
+  t.u.sessionStarted('codex', '0.165.0', false);
+  t.u.sessionStarted('codex', '0.165.0', false);
+  assert.deepEqual(t.notices, ['Codex 0.165.0 failed to start twice.', 'Codex 0.165.0 failed to start twice. Go back to 0.164.0 in Usage.']);
 });
 
 test('updates.ndjson keeps the last 500 lines and 10 KB of output each', () => {

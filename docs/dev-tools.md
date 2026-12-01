@@ -364,7 +364,10 @@ rest, and `tb <command> --help` explains one.
   anyway), so build into those only through `desktop/scripts/remote.sh`.
   A host that stops answering partway is dropped for the
   next one; if none can be reached it runs here at low priority. `--e2e`
-  always runs here, as it needs the claude login.
+  always runs here, as it needs the claude login. A tool the checks need
+  that a host's system lacks (ImageMagick on a Linux box, installed without
+  sudo) goes in `~/.cache/threadbear-check/bin` there: a run's PATH has it
+  after the system's own folders.
 - Tinker Desk's GPUI build folder (`~/.cache/threadbear-check/gpui`) is a
   volume on its external SSD mounted there, not a link (remote.sh refuses
   links on that path). A `--desk` run that sits with no output may be waiting

@@ -122,7 +122,8 @@ export class CliUpdates {
   private listeners = new Set<(clis: CliStatus[]) => void>();
   private retryOptions: Partial<Record<Provider, UpdateOptions>> = {};
   private stopped = false;
-  // The Claude version before the newest update, for the "go back" hint.
+  // The Claude version before the one installed now, for the "go back" hint:
+  // from Threadbear's update, or seen changing under it.
   private lastClaude?: string;
   // Held Codex versions already put through the gate again since this
   // runner started (recheckHold).
@@ -257,27 +258,33 @@ export class CliUpdates {
 
   // The runner tells this whether a session on `version` got as far as the
   // CLI's init (Claude) or initialize (Codex). Two failures in a row on a
-  // version it just moved to send a warning, once.
+  // version it just moved to send a warning, once. The version can be
+  // unknown (Antigravity's --version gives only its build date): that warns
+  // too, by name.
   sessionStarted(p: Provider, version: string | undefined, ok: boolean): void {
-    if (!version) return;
     const s = this.ps(p);
     if (ok) {
-      if (s.startFailures?.version === version) {
+      // One that got going can say a version the failures couldn't know.
+      if (s.startFailures && (s.startFailures.version === undefined || s.startFailures.version === version)) {
         delete s.startFailures;
         this.save();
       }
       return;
     }
-    const f = s.startFailures?.version === version ? s.startFailures : { version, count: 0 };
+    const f = s.startFailures && s.startFailures.version === version ? s.startFailures : { version, count: 0 };
     f.count++;
     s.startFailures = f;
     if (f.count >= 2 && !f.warned) {
       f.warned = true;
-      const prev = p === 'codex' ? this.copies.state().previous : undefined;
+      // Going back only to a version other than the broken one, and for
+      // Codex only when Threadbear's own copy is what runs.
+      const prev = p === 'codex' && this.codexBinary() === this.copies.currentLink ? this.copies.state().previous : undefined;
+      const back = this.lastClaude && this.lastClaude !== version ? this.lastClaude : '<version>';
+      const name = version ? `${cliName(p)} ${version}` : cliName(p);
       const message =
         p === 'claude'
-          ? `Claude Code ${version} failed to start twice. To go back: claude install ${this.lastClaude ?? '<version>'}`
-          : `${cliName(p)} ${version} failed to start twice.${prev ? ` Go back to ${prev} in Usage.` : ''}`;
+          ? `${name} failed to start twice. To go back: claude install ${back}`
+          : `${name} failed to start twice.${prev && prev !== version && this.copies.has(prev) ? ` Go back to ${prev} in Usage.` : ''}`;
       this.d.notice?.('warning', message);
       this.history.append({ at: this.iso(), provider: p, action: 'notice', ok: false, version, message });
     }
@@ -426,8 +433,8 @@ export class CliUpdates {
     const bin = this.codexBinary();
     const codex = bin === this.copies.currentLink ? this.copies.currentVersion() : codexPackageVersion(bin);
     const changed = claude !== this.installed.claude || codex !== this.installed.codex;
+    if (claude && this.installed.claude && claude !== this.installed.claude) this.lastClaude = this.installed.claude;
     this.installed = { ...this.installed, claude, codex };
-    if (claude) this.lastClaude ??= claude;
     if (changed) this.changed();
   }
 

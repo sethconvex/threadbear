@@ -441,10 +441,14 @@ pub(crate) fn windows_now(main: AnyWindowHandle, cx: &mut App) -> WindowsNow {
                 .context_stack()
                 .iter()
                 .any(|c| c.contains("PopupMenu"));
-            let held = menu
-                || window.has_active_dialog(cx)
-                || window.has_active_sheet(cx)
-                || window.has_active_prompt();
+            let held = menu || window.has_active_prompt();
+            // The About window and the dock's drag outline aren't built on the
+            // kit's root, so they have no dialogs, sheets or inputs, and
+            // asking about them aborts the app.
+            if !matches!(window.root::<gpui_kit::base::Root>(), Some(Some(_))) {
+                return (held, false);
+            }
+            let held = held || window.has_active_dialog(cx) || window.has_active_sheet(cx);
             (
                 held,
                 window.is_window_active() && window.has_focused_input(cx),

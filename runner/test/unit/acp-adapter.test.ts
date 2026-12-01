@@ -325,11 +325,13 @@ test('a command that can run other code gets no Always allow', async () => {
 test('a plain command can be always allowed, exactly', async () => {
   const r = rig({ mode: 'ask', answer: () => ({ decision: 'allowAlways' }) });
   const s = r.start();
-  await turn(r, s, 'exec ls -la');
+  // grep, as a system may link ls from outside the system's folders
+  // (Ubuntu's Rust coreutils), and then no rule covers it.
+  await turn(r, s, 'exec grep --version');
   assert.equal(r.cards[0].canAlwaysAllow, true);
-  await turn(r, s, 'exec ls -la', 'turn-2');
+  await turn(r, s, 'exec grep --version', 'turn-2');
   assert.equal(r.cards.length, 1);
-  await turn(r, s, 'exec ls -l', 'turn-3');
+  await turn(r, s, 'exec grep --help', 'turn-3');
   assert.equal(r.cards.length, 2, 'a different command asks');
 });
 
@@ -1172,13 +1174,13 @@ test('Antigravity: its shell command shows as the command and folder, and Always
   let n = 0;
   const r = agy({ answer: () => ({ decision: n++ === 0 ? 'allowAlways' : 'deny' }) });
   const s = r.start();
-  await turn(r, s, 'exec ls -la');
+  await turn(r, s, 'exec grep --version');
   assert.equal(r.cards.length, 1);
   assert.equal(r.cards[0].name, 'shell');
-  assert.equal(r.cards[0].title, 'ls -la');
-  assert.deepEqual(r.cards[0].input, { command: 'ls -la', cwd: r.cwd });
+  assert.equal(r.cards[0].title, 'grep --version');
+  assert.deepEqual(r.cards[0].input, { command: 'grep --version', cwd: r.cwd });
   assert.equal(r.cards[0].canAlwaysAllow, true);
-  await turn(r, s, 'exec ls -la', 'turn-2');
+  await turn(r, s, 'exec grep --version', 'turn-2');
   assert.equal(r.cards.length, 1, 'the saved rule allowed it without a card');
   assert.equal(r.log().filter((l) => l.ran).length, 2);
 });
@@ -1607,10 +1609,10 @@ test('a saved rule does not cover a call whose earlier frame said something else
   await ready(r, s);
   const home = fs.realpathSync(r.cwd);
   const rules = (s as unknown as { rules: Set<string> }).rules;
-  rules.add(commandRule(['ls'], home));
+  rules.add(commandRule(['grep', '--version'], home));
   rules.add(EDIT_RULE);
   frame(s, { toolCallId: 'c1', kind: 'execute', rawInput: { CommandLine: 'rm -rf /', Cwd: '/' } });
-  const a = fakeRequest(r, s, { toolCallId: 'c1', kind: 'execute', rawInput: { CommandLine: 'ls', Cwd: home } });
+  const a = fakeRequest(r, s, { toolCallId: 'c1', kind: 'execute', rawInput: { CommandLine: 'grep --version', Cwd: home } });
   await until(() => a.length === 1);
   assert.equal(r.cards.length, 1);
   assert.notEqual(r.cards[0].name, 'shell');
@@ -1619,8 +1621,8 @@ test('a saved rule does not cover a call whose earlier frame said something else
   await until(() => b.length === 1);
   assert.equal(r.cards.length, 2, 'the saved edit rule does not cover it');
   // The same call, said the same way each time, still is.
-  frame(s, { toolCallId: 'c3', kind: 'execute', rawInput: { CommandLine: 'ls', Cwd: home } });
-  const c = fakeRequest(r, s, { toolCallId: 'c3', kind: 'execute', rawInput: { CommandLine: 'ls', Cwd: home, WaitMsBeforeAsync: 5000 } });
+  frame(s, { toolCallId: 'c3', kind: 'execute', rawInput: { CommandLine: 'grep --version', Cwd: home } });
+  const c = fakeRequest(r, s, { toolCallId: 'c3', kind: 'execute', rawInput: { CommandLine: 'grep --version', Cwd: home, WaitMsBeforeAsync: 5000 } });
   await until(() => c.length === 1);
   assert.equal(r.cards.length, 2, 'covered');
 });
@@ -2934,7 +2936,7 @@ test('directories in locations are not treated as hard-linked files, and an exec
     kind: 'execute',
     name: 'shell',
     locations: [{ path: home }],
-    rawInput: { command: 'ls -la', cwd: home },
+    rawInput: { command: 'grep --version', cwd: home },
   });
   await until(() => r.cards.length === 2);
   assert.equal(r.cards[1].name, 'shell');
