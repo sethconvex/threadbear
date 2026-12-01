@@ -2407,12 +2407,6 @@ impl Threadbear {
         Ok(())
     }
 
-    pub(crate) fn stop_open(&mut self, cx: &mut Context<Self>) {
-        if let Some(pane) = &self.pane {
-            pane.update(cx, |p, cx| p.stop(cx));
-        }
-    }
-
     /// A script's command's box: with `thread` (its id, or its start), that
     /// thread's own (in a panel of its own, say); otherwise the main panel's.
     #[cfg(feature = "automation")]

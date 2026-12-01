@@ -1153,10 +1153,17 @@ impl Threadbear {
                     self.open_wake_when(id, window, cx);
                 }
             }
-            Command::Stop => match self.focused_panel_pane(window, cx) {
-                Some(pane) => pane.update(cx, |p, cx| p.stop(cx)),
-                None => self.stop_open(cx),
-            },
+            // Through the box's own Stop, so the key shows "Stopping…" as a
+            // click does (it showed nothing until the turn ended).
+            Command::Stop => {
+                let pane = self.focused_panel_pane(window, cx).or(self.pane.clone());
+                if let Some(composer) = pane
+                    .filter(|p| p.read(cx).summary.busy())
+                    .map(|p| p.read(cx).composer.clone())
+                {
+                    composer.update(cx, |c, cx| c.stop(cx));
+                }
+            }
             Command::CopyTranscript => {
                 if let Some(pane) = self.focused_panel_pane(window, cx).or(self.pane.clone()) {
                     pane.update(cx, |p, cx| p.copy_transcript(cx));
@@ -1210,9 +1217,15 @@ impl Threadbear {
             Command::ResetPanelLayout => self.reset_panel_layout(cx),
             Command::CollapseThreads => self.toggle_threads_collapsed(cx),
             Command::ToggleSidebarPanels => self.toggle_sidebar_panels(cx),
-            // The open thread's box, or the new-thread page's, as "+" does.
+            // The box of the thread panel being typed in, as the other thread
+            // commands go (it went to the main panel's), else the open
+            // thread's or the new-thread page's, as "+" does.
             Command::AttachFiles => {
-                if let Some(composer) = self.composer(cx) {
+                let composer = self
+                    .focused_panel_pane(window, cx)
+                    .map(|pane| pane.read(cx).composer.clone())
+                    .or_else(|| self.composer(cx));
+                if let Some(composer) = composer {
                     composer.update(cx, |c, cx| c.attach_images(window, cx));
                 }
             }
