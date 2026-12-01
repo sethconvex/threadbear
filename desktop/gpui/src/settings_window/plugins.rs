@@ -531,7 +531,7 @@ impl SettingsWindow {
         sections.push(section(
             "settings-plugins",
             "Agent plugins",
-            "Experimental support for portable agent-plugins.org v1.0.0 folders. Enabled plugins link their skills into your Claude Code, Codex and OpenCode skills folders and pass trusted MCP servers into new threads. Editing mcp.json or a bundled script requires trusting the plugin again.",
+            "Load portable agent-plugins.org v1.0.0 folders across Claude Code, Codex and OpenCode. Skills link into each harness; MCP servers stay off until you trust them.",
             "explain how Agent Plugins work or help debug a plugin manifest.",
             rows,
             cx,

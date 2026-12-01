@@ -304,13 +304,39 @@ fn thread_button(id: &str, title: &str, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// A section's ⓘ: what it is, then a button to start a thread about it.
+/// Docs page slug (`docs/guide.md`, checked against `site/app-doc-slugs.json`)
+/// for Settings sections that have a dedicated guide page.
+fn section_doc_slug(id: &str) -> Option<&'static str> {
+    match id {
+        "settings-plugins" => Some("agent-plugins"),
+        "settings-instructions-section" => Some("instructions"),
+        "settings-experiments" => Some("experiments"),
+        "settings-panels" => Some("panels"),
+        "settings-usage" | "settings-pools" | "settings-pool-logins" | "settings-pool-folders" => {
+            Some("accounts")
+        }
+        "settings-devices-add" | "settings-devices-paired" => Some("phone-and-browser"),
+        "settings-keys-threads"
+        | "settings-keys-edit"
+        | "settings-keys-go"
+        | "settings-keys-view" => Some("keyboard"),
+        "settings-updates" => Some("changing-threadbear"),
+        "settings-full-sync" => Some("self-hosting"),
+        _ => None,
+    }
+}
+
+/// A section's ⓘ: what it is, an optional link to its docs page, and a button
+/// to start a thread about it.
 fn section_info(id: &str, title: &str, about: &str, cx: &App) -> AnyElement {
     use gpui_kit::component::popover::Popover;
     let secondary = style::secondary_text(cx);
     let (about, title) = (SharedString::from(about.to_owned()), title.to_owned());
     let trigger_tip = about.clone();
     let button_id = SharedString::from(format!("{id}-info-thread"));
+    let doc_url =
+        section_doc_slug(id).map(|slug| format!("{}/{slug}", threadbear_core::tour::DOCS_SITE));
+    let docs_button_id = SharedString::from(format!("{id}-info-docs"));
     Popover::new(ElementId::Name(SharedString::from(format!("{id}-info"))))
         .anchor(gpui_kit::Anchor::BottomLeft)
         .trigger(crate::home_page::InfoTrigger::new(
@@ -320,23 +346,42 @@ fn section_info(id: &str, title: &str, about: &str, cx: &App) -> AnyElement {
         ))
         .content(move |_, _, _| {
             let title = title.clone();
+            let has_docs = doc_url.is_some();
+            let mut actions = h_flex().gap(px(8.)).items_center();
+            if let Some(url) = doc_url.clone() {
+                let tip = format!("Open {url} in your browser");
+                actions = actions.child(
+                    Button::new(docs_button_id.clone())
+                        .label("Read docs")
+                        .icon(icons::symbol("arrow.up.right"))
+                        .small()
+                        .secondary()
+                        .tooltip(tip)
+                        .on_click(move |_, _, cx| {
+                            crate::open_gate::open_web(&url, cx);
+                        }),
+                );
+            }
+            actions = actions.child(
+                Button::new(button_id.clone())
+                    .label(if has_docs {
+                        "Start a thread"
+                    } else {
+                        "Start a thread about this"
+                    })
+                    .icon(icons::symbol("bear.plus"))
+                    .small()
+                    .secondary()
+                    .tooltip("Opens a new thread to ask your agent about these settings")
+                    .on_click(move |_, _, cx| start_thread_about(&title, cx)),
+            );
             v_flex()
-                .w(px(280.))
+                .w(px(if has_docs { 300. } else { 280. }))
                 .p(px(12.))
                 .gap(px(10.))
                 .text_size(px(12.))
                 .child(about.clone())
-                .child(
-                    h_flex().child(
-                        Button::new(button_id.clone())
-                            .label("Start a thread about this")
-                            .icon(icons::symbol("bear.plus"))
-                            .small()
-                            .secondary()
-                            .tooltip("Opens a new thread to ask your agent about these settings")
-                            .on_click(move |_, _, cx| start_thread_about(&title, cx)),
-                    ),
-                )
+                .child(actions)
         })
         .into_any_element()
 }

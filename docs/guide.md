@@ -2363,6 +2363,43 @@ so: those are anyone's words, so a "sign in again" in them asks nothing. claude.
 connectors are signed in on claude.ai (Settings > Connectors), on the login
 the thread runs on.
 
+## Agent plugins
+<!-- slug: agent-plugins -->
+
+Agent plugins let you load portable [agent-plugins.org](https://agent-plugins.org/) v1.0.0 folders into Threadbear once and use their skills and MCP servers across Claude Code, Codex and OpenCode threads.
+
+This feature is currently an experiment, so it starts off. Turn on **Agent plugins** in **Settings > General > Experiments** to add **Settings > Plugins** (⌘,).
+
+### What a plugin folder looks like
+
+An Agent Plugins v1.0.0 package is a local folder with a root `plugin.json` manifest, plus optional skills and MCP servers in fixed locations:
+
+```text
+my-plugin/
+├── plugin.json
+├── skills/
+│   └── billing/
+│       └── SKILL.md
+└── mcp.json
+```
+
+- `plugin.json` declares the v1.0.0 `$schema` (`https://agent-plugins.org/schemas/1.0.0/plugin.schema.json`), `name`, optional metadata (`version`, `description`, `author`), and any client-specific `extensions` namespaces (which Threadbear ignores safely).
+- `skills/` holds immediate child folders with a `SKILL.md` file whose frontmatter `name` matches its folder name.
+- `mcp.json` declares `stdio`, `streamable-http` or `sse` MCP servers using the v1.0.0 MCP schema (`https://agent-plugins.org/schemas/1.0.0/mcp.schema.json`). Threadbear expands `${PLUGIN_ROOT}` and `${PLUGIN_DATA}` and keeps every path contained inside the plugin root.
+
+### Adding and trusting a plugin
+
+1. Open **Settings > Plugins** (⌘,) and click **Add folder…** to pick a local plugin directory.
+2. Expand the plugin's row to inspect its skills, MCP servers, ignored client extensions and any validation warnings.
+3. Skills-only plugins turn on straight away. A plugin that declares MCP servers starts off until you click **Trust & turn on**, which shows the exact commands or URLs you are approving.
+4. Click **Reload** after editing `plugin.json`, `mcp.json` or a skill on disk. If `mcp.json` or a bundled local script changes after you trusted it, Threadbear stops injecting its MCP servers until you review and click **Trust changes**.
+
+### How plugins bridge across harnesses
+
+- **Skills** from enabled plugins are symlinked into your Claude Code (`~/.claude/skills`), Codex (`~/.codex/skills`) and OpenCode (`~/.config/opencode/skills`) skills folders. Threadbear records the exact links it created in `agent-plugins-links.json` inside its data folder, never overwrites a skill you already have, and removes its own links when you turn a plugin or the experiment off.
+- **MCP servers** from enabled, trusted plugins are passed into new sessions on Claude Code, Codex and OpenCode, with each plugin given its own writable `PLUGIN_DATA` folder.
+- **Safety boundaries:** Read-only project coordinators never receive plugin MCP servers, and agent threads cannot add, trust, enable, reload or remove plugins over RPC. Only you can manage plugins in **Settings > Plugins**.
+
 ## The prompts macOS shows you
 <!-- slug: macos-prompts -->
 

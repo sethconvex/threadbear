@@ -12,6 +12,7 @@
   "keyboard": "keyboard",
   "experiments": "flask",
   "connectors": "plugs-connected",
+  "agent-plugins": "plugs-connected",
   "macos-prompts": "warning-circle",
   "phone-and-browser": "device-mobile",
   "self-hosting": "hard-drives",
