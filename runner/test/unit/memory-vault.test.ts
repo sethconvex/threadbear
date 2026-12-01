@@ -1091,7 +1091,11 @@ test('a linked worktree reads its main checkout\'s repo memory; a forged .git fi
     assert.equal(repoFolderForCwd(evil, home), '~-dev-evil');
   }
   const slotGit = path.join(slot, '.git');
-  fs.writeFileSync(slotGit, fs.readFileSync(slotGit, 'utf8').replace(/\n/g, '\r\n'));
+  // Git for Windows marks a worktree's .git file hidden, and opening a hidden
+  // file to overwrite it fails with EPERM, so replace it instead.
+  const crlf = fs.readFileSync(slotGit, 'utf8').replace(/\n/g, '\r\n');
+  fs.rmSync(slotGit);
+  fs.writeFileSync(slotGit, crlf);
   assert.equal(repoFolderForCwd(slot, home), '~-dev-app');
 
   const dataDir = tmp('tb-vault-wt-data-');
