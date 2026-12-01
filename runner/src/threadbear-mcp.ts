@@ -475,6 +475,18 @@ export function buildThreadbearTools(
     markNoted('away', events);
     throw new Error(awayNudge(how, [...work]));
   };
+  const checkPlainCard = (needs: string, asks: Ask[], next: string[] | undefined, events: PersistedEvent[]): void => {
+    if (opts.plainCardNote === false || alreadyNoted('plainCard', events, plainCardNudged(events))) return;
+    if (needs === 'you') {
+      if (!wantsPlainCard(asks) || opts.coordinators?.()?.carriedAsks(selfId, asks)) return;
+      markNoted('plainCard', events);
+      throw new Error(plainCardNudge('asks'));
+    }
+    if (wantsPlainCard([], next)) {
+      markNoted('plainCard', events);
+      throw new Error(plainCardNudge('next'));
+    }
+  };
   const projectStepNote = async (input: { archive?: unknown; snooze?: unknown; waitFor?: unknown; waitForRuns?: unknown }, needs: string, next: string[] | undefined, events: PersistedEvent[]): Promise<string | undefined> => {
     if (opts.coordinators?.()?.forThread(selfId)) return undefined;
     if (opts.projectStepNote === false || needs !== 'nothing' || !projects) return undefined;
@@ -1993,13 +2005,10 @@ export function buildThreadbearTools(
           markNoted('deadEnd', events);
           throw new Error(deadEndNudge(asks));
         }
-        if (opts.plainCardNote !== false && needs === 'you' && wantsPlainCard(asks) && !opts.coordinators?.()?.carriedAsks(selfId, asks) && !alreadyNoted('plainCard', events, plainCardNudged(events))) {
-          markNoted('plainCard', events);
-          throw new Error(plainCardNudge());
-        }
         await checkJobs(input, needs, events);
         const projectNote = (await coordinatorNote(needs, asks, parsed?.afterJobs)) ?? (await projectStepNote(input, needs, parsed?.next, events));
         if (projectNote) throw new Error(projectNote);
+        checkPlainCard(needs, asks, parsed?.next, events);
         let restart = '';
         if (needs === 'you' && appRestarts && asksForAppRestart(asks)) {
           if (!appRestarts.isWatching(selfId)) appRestarts.watch(selfId);
@@ -2146,13 +2155,10 @@ export function buildThreadbearTools(
           markNoted('deadEnd', events);
           throw new Error(deadEndNudge(asks ?? []));
         }
-        if (opts.plainCardNote !== false && needs === 'you' && wantsPlainCard(asks ?? []) && !opts.coordinators?.()?.carriedAsks(selfId, asks ?? []) && !alreadyNoted('plainCard', events, plainCardNudged(events))) {
-          markNoted('plainCard', events);
-          throw new Error(plainCardNudge());
-        }
         await checkJobs(args, needs, events);
         const projectNote = (await coordinatorNote(needs, asks ?? [], parsed?.afterJobs)) ?? (await projectStepNote(args, needs, parsed?.next, events));
         if (projectNote) throw new Error(projectNote);
+        checkPlainCard(needs, asks ?? [], parsed?.next, events);
         // Asking Mike to Restart to Update means wanting to know when he
         // has, to check the change in the running app: the same as
         // wait_for_app_restart, unless that was already asked for.
