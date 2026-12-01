@@ -2214,6 +2214,13 @@ async function dispatch(client, method, p) {
     case 'librarian.update':
       if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
       return projectRequest(method, p);
+    // Project tasks (docs/protocol/projects.md, "Tasks"): a canned list on the
+    // Threadbear demo project, kept in memory.
+    case 'tasks.list':
+    case 'tasks.create':
+    case 'tasks.update':
+      if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
+      return taskRequest(method, p);
     // The Connectors gateway (docs/protocol/panels.md, "Connectors"): a made-up
     // one, with a service signed out so the panel and its dot show.
     // mock.connectors changes it.
@@ -4102,6 +4109,51 @@ function addDemoSchedules() {
     t.summary.lastSeq = seq;
     t.summary.lastSeenSeq = seq;
   }
+}
+
+// ---------------------------------------------------------------- project tasks
+
+let projectTasks;
+function demoTasks() {
+  const t = (n, title, state, extra = {}) => ({
+    id: `t_demo${String(n).padStart(4, '0')}`, number: n, projectId: 'p_3b1d9e20', type: 'task', title, state,
+    threadIds: [], order: n, by: 'agent', rev: 1, createdAt: iso(), updatedAt: iso(), ...extra,
+  });
+  return [
+    t(1, 'Pick a sidebar layout for tasks', 'todo', { type: 'question', by: 'librarian', options: [{ label: 'A' }, { label: 'B' }] }),
+    t(2, 'Make uploads resume after a crash', 'doing', { threadIds: ['demo_upload_resume'] }),
+    t(3, 'Resume from the last good chunk', 'done', { parentId: 't_demo0002', closedAt: iso() }),
+    t(4, 'Retry with backoff', 'todo', { parentId: 't_demo0002' }),
+    t(5, 'Relay keys', 'waiting', { owner: { kind: 'person', name: 'Wayne' } }),
+    t(6, 'Compare SQLite and plain files', 'todo', { threadIds: ['demo_sqlite_vs_files'] }),
+    t(7, 'Ship the release notes', 'done', { closedAt: iso() }),
+  ];
+}
+function tasksOf(projectId) {
+  projectTasks ??= demoTasks();
+  return projectTasks.filter((x) => !projectId || x.projectId === projectId);
+}
+function taskRequest(method, p) {
+  projectTasks ??= demoTasks();
+  if (method === 'tasks.list') return { on: true, tasks: tasksOf(p.projectId) };
+  let task;
+  if (method === 'tasks.create') {
+    needProject(p.projectId);
+    const n = Math.max(0, ...tasksOf(p.projectId).map((x) => x.number)) + 1;
+    task = { id: 't_' + crypto.randomBytes(5).toString('hex'), number: n, projectId: p.projectId, type: p.type ?? 'task', title: String(p.title ?? '').trim(), state: p.state ?? 'todo', threadIds: [], order: n, by: 'you', rev: 1, createdAt: iso(), updatedAt: iso() };
+    if (!task.title) throw rpcError(-32602, 'A task needs a title.');
+    projectTasks.push(task);
+  } else {
+    task = projectTasks.find((x) => x.id === p.taskId);
+    if (!task) throw rpcError(-32602, `No task ${p.taskId}.`);
+    if (p.rev !== undefined && p.rev !== task.rev) throw rpcError(-32000, `Task #${task.number} changed meanwhile. Load it again.`);
+    for (const key of ['title', 'type', 'state', 'details', 'answer']) if (p[key] !== undefined) task[key] = p[key];
+    if (p.state) task.closedAt = p.state === 'done' || p.state === 'dropped' ? iso() : undefined;
+    task.rev += 1;
+    task.updatedAt = iso();
+  }
+  broadcast('tasks.updated', { projectId: task.projectId, tasks: tasksOf(task.projectId) });
+  return { task };
 }
 
 // ---------------------------------------------------------------- projects
