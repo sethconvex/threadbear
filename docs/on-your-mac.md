@@ -296,7 +296,9 @@ output cannot renew image work. Rejected oversized output imports no images.
   `profiles/`, the last ten CPU profiles of the runner, made only when
   you run `tb profile` (code names and timings, no thread text),
   and `shortcuts.json`, the keyboard shortcuts you've changed in Settings >
-  Keyboard, which the app reads and writes and never sends anywhere,
+  Keyboard, which the app reads and writes and never sends anywhere
+  (watching its folder for changes, with a poll every 0.6 seconds only
+  where the folder can't be watched),
   `inbox-guess.jsonl`, only with Settings > General > Quiet inbox
   (`"quietInbox": true`, off by default) on: a line for each guess at whether
   you needed to see a finished thread, for each thread Quiet inbox archived for
@@ -1288,7 +1290,8 @@ The Browser panel also uses that private socket to list the pages agents
 associate with threads, ask for a small still of each and bring a page's real
 window to the front (`app/Sources/Threadbear/Views/AgentBrowserPanel.swift`,
 `desktop/gpui/src/agent_browser.rs`), looking at `agent/tabs.json` and the
-socket every 0.75 seconds while the app runs, and asking for a still every 3
+socket every 0.75 seconds while BrowserBear is running (every 5 seconds
+while it isn't, to notice it start), and asking for a still every 3
 seconds only while the panel is on show. A debug build run by a script never
 reaches it unless `BROWSERBEAR_HOME` points somewhere (the specs use a
 stand-in).

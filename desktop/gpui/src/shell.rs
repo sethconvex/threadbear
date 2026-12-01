@@ -1780,6 +1780,7 @@ impl Threadbear {
     /// keymap and the menus' keys follow it. One that won't parse leaves the
     /// keys in use alone: an agent may be halfway through editing it (`load`).
     fn reload_shortcuts(&mut self, text: Option<String>, cx: &mut Context<Self>) {
+        self.shortcuts_text = text.clone();
         match text {
             None => self.shortcuts = ShortcutBindings::default(),
             Some(text) => {
@@ -1795,8 +1796,10 @@ impl Threadbear {
     }
 
     /// Watches shortcuts.json: a change to the file shows straight away, as
-    /// the Swift app's DispatchSource watch does. A poll rather than a file
-    /// watcher crate: the file is tiny and this needs no dependency.
+    /// the Swift app's DispatchSource watch does. Heard through its folder
+    /// (file_watch.rs), which also hears a new file renamed over it; a poll
+    /// only where the folder can't be watched, as a 600 ms poll woke an idle
+    /// app for nothing.
     pub(crate) fn watch_shortcuts(&mut self, cx: &mut Context<Self>) {
         let path = self
             .settings
@@ -1806,22 +1809,44 @@ impl Threadbear {
             .unwrap_or_else(|| "shortcuts.json".into());
         self.reload_shortcuts(std::fs::read_to_string(&path).ok(), cx);
         self.shortcuts_path = Some(path.clone());
-        self.shortcuts_watch = Some(cx.spawn(async move |this, cx| {
-            let mut last = std::fs::read_to_string(&path).ok();
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(600))
-                    .await;
-                let now = std::fs::read_to_string(&path).ok();
-                if now != last {
-                    last = now.clone();
-                    if this
-                        .update(cx, |this, cx| this.reload_shortcuts(now, cx))
-                        .is_err()
-                    {
-                        break;
-                    }
+        let name = path.file_name().map(std::ffi::OsStr::to_os_string);
+        let mut watch =
+            crate::file_watch::FolderWatch::new(cx, move |this: &mut Threadbear, _, paths, cx| {
+                if !paths.iter().any(|p| p.file_name() == name.as_deref()) {
+                    return;
                 }
+                let Some(path) = this.shortcuts_path.clone() else {
+                    return;
+                };
+                let now = std::fs::read_to_string(&path).ok();
+                if now != this.shortcuts_text {
+                    this.reload_shortcuts(now, cx);
+                }
+            });
+        if let (Some(w), Some(folder)) = (watch.as_mut(), path.parent()) {
+            w.set(&std::iter::once(folder.to_string_lossy().into_owned()).collect());
+        }
+        // A link (to a dotfiles folder, say) is changed where it points, which
+        // its folder here never hears: that one is still polled.
+        let linked = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+        if !linked && watch.as_ref().is_some_and(|w| !w.watching().is_empty()) {
+            self.shortcuts_files = watch;
+            return;
+        }
+        self.shortcuts_watch = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(600))
+                .await;
+            let now = std::fs::read_to_string(&path).ok();
+            let Ok(changed) = this.update(cx, |this, _| now != this.shortcuts_text) else {
+                break;
+            };
+            if changed
+                && this
+                    .update(cx, |this, cx| this.reload_shortcuts(now, cx))
+                    .is_err()
+            {
+                break;
             }
         }));
     }

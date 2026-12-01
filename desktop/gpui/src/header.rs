@@ -1020,6 +1020,8 @@ impl Threadbear {
                     }
                     Err(e) => this.show_error(e.message, cx),
                 }
+                // A confirmed share settles on the sidebar's tick.
+                this.sidebar.wake_tick();
                 cx.notify();
             })
             .ok();

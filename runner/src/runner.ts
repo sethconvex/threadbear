@@ -636,6 +636,8 @@ export type Runtime = {
   inProgress: Map<string, InProgressItem>;
   pendingDeltas: Map<string, { type: DeltaType; text: string }>;
   deltaTimer?: TimerHandle;
+  // When deltas last went out (flushDeltas), for addDelta's leading edge.
+  deltaSentAt?: number;
   // What the folder's patches give the thread (patches.ts). Read again in
   // the background when the folder changes or PATCHES_TTL_MS has passed,
   // and a new summary goes out if anything differs, so a `convex dev` that
@@ -844,7 +846,10 @@ const ARCHIVE_NOTES: Record<ArchiveVerdict, string> = {
   notSure: 'Archived by you: not sure you needed to see this.',
 };
 
-const DELTA_INTERVAL_MS = 33; // at most ~30 delta flushes a second per thread
+// At most ~30 delta flushes a second per thread. Leading and trailing: a
+// delta after a quiet interval goes out at once (a reply's first word isn't
+// held back 33 ms), and the ones after it inside the interval wait for its end.
+const DELTA_INTERVAL_MS = 33;
 // An interrupted turn that the CLI hasn't ended by then is ended anyway, so
 // a CLI that never answers can't leave a thread stuck as running.
 const INTERRUPT_GRACE_MS = 10_000;
@@ -6135,10 +6140,13 @@ export class Runner {
     const pending = rt.pendingDeltas.get(d.itemId);
     if (pending) pending.text += d.text;
     else rt.pendingDeltas.set(d.itemId, { type: d.type, text: d.text });
-    rt.deltaTimer ??= this.clock.setTimeout(() => {
+    if (rt.deltaTimer) return;
+    const since = rt.deltaSentAt === undefined ? Infinity : this.clock.now() - rt.deltaSentAt;
+    if (since >= DELTA_INTERVAL_MS || since < 0) return this.flushDeltas(st);
+    rt.deltaTimer = this.clock.setTimeout(() => {
       rt.deltaTimer = undefined;
       this.flushDeltas(st);
-    }, DELTA_INTERVAL_MS);
+    }, DELTA_INTERVAL_MS - since);
   }
 
   // Sends coalesced deltas. Transient events carry the seq of the last
@@ -6150,11 +6158,15 @@ export class Runner {
     if (rt.pendingDeltas.size === 0) return;
     const seq = this.store.log(rec.id).lastSeq;
     const ts = this.isoNow();
-    for (const [itemId, d] of rt.pendingDeltas) {
+    // Taken before they go: a listener that came back in here (addDelta
+    // sends at once now) would send them again.
+    const pending = [...rt.pendingDeltas];
+    rt.pendingDeltas.clear();
+    rt.deltaSentAt = this.clock.now();
+    for (const [itemId, d] of pending) {
       const event = { seq, ts, threadId: rec.id, ...(rt.turn ? { turnId: rt.turn.turnId } : {}), type: d.type, itemId, text: d.text } as AnyEvent;
       if (!rec.coordinatorHelperFor) this.notify({ method: 'thread.event', params: { threadId: rec.id, event } });
     }
-    rt.pendingDeltas.clear();
   }
 
   // --------------------------------------------------------------- helpers
