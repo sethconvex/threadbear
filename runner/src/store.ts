@@ -7,6 +7,7 @@ import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import { paths } from './config.ts';
 import type { WorktreeRecord } from './worktrees.ts';
 import type { LateChecks, WakeWhen } from './wake-when.ts';
+import type { RuleAsk } from './rule-cards.ts';
 
 // Review by another lab's ledger as the runner keeps it: what goes on the
 // card (LabReviewLedger), plus where it is. delivered: the latest round's
@@ -61,9 +62,9 @@ export function cleanPresses(raw: unknown): PressNote[] | undefined {
 // then `queue: {}`, stopped the runner at every start (security review and
 // Muse's review of the fix, 11 Nov 2026, finding 96). True if it changed.
 const OBJECT_LISTS = ['heldReports', 'heldMail', 'waitingOn', 'reviews', 'buttons', 'subagents', 'projects', 'rewinds', 'queue', 'messageRecoveries'];
-const STRING_LISTS = ['reviewDeliveries', 'allowRules', 'pendingApprovals', 'projectsLeft', 'projectsTold', 'vaultTold', 'vaultViews'];
+const STRING_LISTS = ['reviewDeliveries', 'allowRules', 'pendingApprovals', 'projectsLeft', 'projectsTold', 'vaultTold', 'vaultViews', 'ruleNews'];
 const NUMBER_LISTS = ['interruptedMessages', 'withheldSeqs'];
-const OBJECTS = ['wakeCeiling', 'needs', 'looseEnds', 'stoppedWork', 'stoppedMidTurn', 'highlights', 'worktree', 'handoff', 'moved', 'startedBy', 'labReview', 'labReviewOwed', 'reviewVerdict', 'finished', 'lateChecks', 'wakeNews'];
+const OBJECTS = ['wakeCeiling', 'needs', 'looseEnds', 'stoppedWork', 'stoppedMidTurn', 'highlights', 'worktree', 'handoff', 'moved', 'startedBy', 'labReview', 'labReviewOwed', 'reviewVerdict', 'finished', 'lateChecks', 'wakeNews', 'ruleAsks'];
 const NESTED: [string, string, 'object' | 'string' | 'number'][] = [
   ['needs', 'asks', 'object'],
   ['needs', 'ticked', 'number'],
@@ -78,6 +79,7 @@ const NESTED: [string, string, 'object' | 'string' | 'number'][] = [
   ['labReview', 'findings', 'object'],
   ['labReview', 'panel', 'object'],
   ['reviewVerdict', 'findings', 'object'],
+  ['ruleAsks', 'items', 'object'],
 ];
 // The longest a wake's line for the agent is (wake-when.ts, lateNews: the
 // agent's words, 300 at most, a topic of 80 and a few sentences).
@@ -124,6 +126,13 @@ export function normaliseRecord(rec: Record<string, unknown>, trackChanged = tru
   // looseEnds is drawn from its ends; one without them is no check. The
   // Highlights need both their lists, so without either they start again.
   if (isObject(rec.looseEnds) && !Array.isArray(rec.looseEnds.ends)) delete rec.looseEnds;
+  // Rule asks are read by their card's seq, each by its index, proposal and words.
+  if (isObject(rec.ruleAsks)) {
+    // Each is signed and checked against the signed proposal before Add does anything (rule-cards.ts).
+    const items = Array.isArray(rec.ruleAsks.items) ? rec.ruleAsks.items.filter((h: Record<string, unknown>) => Number.isInteger(h.index) && typeof h.id === 'string' && typeof h.question === 'string' && typeof h.rel === 'string' && typeof h.where === 'string' && Array.isArray(h.lines) && h.lines.every((l) => typeof l === 'string') && (h.more === undefined || Number.isInteger(h.more)) && (h.project === undefined || (isObject(h.project) && typeof h.project.id === 'string' && typeof h.project.title === 'string' && (h.project.folder === undefined || typeof h.project.folder === 'string'))) && (h.sig === undefined || typeof h.sig === 'string')) : [];
+    if (typeof rec.ruleAsks.seq !== 'number' || !items.length) delete rec.ruleAsks;
+    else rec.ruleAsks.items = items;
+  }
   // A lab review's ledger is read as its rounds and findings.
   if (isObject(rec.labReview) && !(typeof rec.labReview.rounds === 'number' && Array.isArray(rec.labReview.findings))) delete rec.labReview;
   if (isObject(rec.highlights) && !(Array.isArray(rec.highlights.items) && Array.isArray(rec.highlights.edited))) delete rec.highlights;
@@ -414,6 +423,11 @@ export type ThreadRecord = {
   // That message's turn hasn't settled: one that doesn't complete (a crash
   // included) sends the whole brief again (Runner.settlePresses).
   vaultInFlight?: true;
+  // The "Add this rule" asks on the card of `seq` (rule-cards.ts): which
+  // ask stands for which rule proposal, for Mike's Add or Skip.
+  ruleAsks?: { seq: number; items: RuleAsk[] };
+  // What came of them, for its agent with the next message.
+  ruleNews?: string[];
   // The hash of Mike's standing instructions the native session was last
   // told, so it hears each change once; 'cleared' or 'rewound' (instructions.ts).
   // Absent while it has never held any.

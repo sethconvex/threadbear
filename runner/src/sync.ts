@@ -37,6 +37,7 @@ import { makeFunctionReference } from 'convex/server';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import { agentsStillWorking, ARCHIVE_VERDICTS, ErrorCode, isEffortLevel, isProvider, remoteCreateModeOf } from './protocol.ts';
+import type { AskViews } from './rule-cards.ts';
 import type { Account, ArchiveVerdict, ApprovalDecision, ApprovalOption, AskAnswer, DesignReview, EffortLevel, ReviewDraft, ImageRef, LabReviewLedger, OpenAsk, PermissionMode, PersistedEvent, Pool, Project, Provider, Question, ReplyButton, Schedule, ThreadSummary } from './protocol.ts';
 import { REMOTE_ALLOW_REFUSED, remoteAllowRefused, remoteCardShowsAll, summaryField } from './tools.ts';
 import type { Notification } from './runner.ts';
@@ -819,7 +820,7 @@ type Host = {
 // phoneCommands), so they can answer later; apply() waits for each.
 export type CommandHost = {
   // origin: absent for a message Mike sent from the main Mac (a command `from: "mac"`).
-  send(threadId: string, text: string, images: ImageRef[], opts: { origin?: 'phone'; answers?: AskAnswer[]; videos?: PhoneVideoInput[] }): unknown;
+  send(threadId: string, text: string, images: ImageRef[], opts: { origin?: 'phone'; answers?: AskAnswer[]; askViews?: AskViews; videos?: PhoneVideoInput[] }): unknown;
   confirmRequestStart?(threadId: string, approvalId: string, claim: string, release: boolean): unknown;
   respondApproval(p: { threadId: string; approvalId: string; decision: ApprovalDecision; message?: string; answers?: Record<string, string>; remote?: boolean }): unknown;
   answerSecret(p: { threadId: string; approvalId: string; secret?: string; decline?: boolean }): unknown;
@@ -6046,6 +6047,39 @@ export class ConvexSync {
     return out;
   }
 
+  // The phone, the website and another Mac saw the open card's asks as they
+  // went up, scrubbed (toThreadDoc through scrubber.doc), so an answer may
+  // name its ask in scrubbed words. Each goes back to the ask's real words,
+  // which the runner matches answers by: a rule card's Add did nothing when
+  // they differed (Neon's review, 1 Dec 2026). How they were seen goes too
+  // (rule-cards.ts AskViews): an ask the scrubbing changed wasn't shown
+  // whole there, so its rule can't be added from there, and an answer that
+  // could mean several asks that read the same there settles none (Codex's
+  // second review).
+  private realAskAnswers(threadId: string, answers: AskAnswer[]): { answers: AskAnswer[]; views: AskViews } {
+    const views: AskViews = {};
+    let asks: { action: string }[] | undefined;
+    try {
+      asks = this.deps.runner.get(threadId).asks;
+    } catch {
+      return { answers, views };
+    }
+    if (!asks?.length) return { answers, views };
+    const out = answers.map((a) => {
+      const direct = asks.find((k) => k.action === a.action);
+      const seen = direct ? [direct] : asks.filter((k) => this.scrubber.safeText(k.action) === a.action);
+      if (seen.length > 1) {
+        (views.unclear ??= []).push(...seen.map((k) => k.action));
+        return a;
+      }
+      const ask = seen[0];
+      if (!ask) return a;
+      if (this.scrubber.safeText(ask.action) !== ask.action) (views.partial ??= []).push(ask.action);
+      return { ...a, action: ask.action };
+    });
+    return { answers: out, views };
+  }
+
   // Applies one command through the runner; returns the new thread's id
   // for a create. Throws with a readable message for the phone.
   private async apply(c: Command): Promise<{ threadId?: string; result?: unknown } | undefined> {
@@ -6062,10 +6096,12 @@ export class ConvexSync {
     switch (c.kind) {
       case 'send': {
         const text = commandText(a);
+        const answers = phoneAnswers(a.answers);
+        const real = answers ? this.realAskAnswers(needThread(), answers) : undefined;
         await this.withPhoneMedia(a.images, a.videos, (images, videos) =>
           host.send(needThread(), text, images, {
             ...origin,
-            ...(phoneAnswers(a.answers) ? { answers: phoneAnswers(a.answers) } : {}),
+            ...(real ? { answers: real.answers, ...(real.views.partial?.length || real.views.unclear?.length ? { askViews: real.views } : {}) } : {}),
             ...(videos.length ? { videos } : {}),
           }),
         );

@@ -9,6 +9,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import type { Runner, Notification, CliControl } from './runner.ts';
 import type { Logger } from './log.ts';
 import { ARCHIVE_VERDICTS, UNARCHIVE_VERDICTS, CLI_POLICIES, EFFORT_LEVELS, ErrorCode, PROVIDERS, RpcError, isEffortLevel, isPermissionMode, isProvider } from './protocol.ts';
+import type { AskViews } from './rule-cards.ts';
 import type { Account, ArchiveVerdict, UnarchiveVerdict, ApprovalDecision, AskAnswer, CliPolicy, EffortLevel, ImageRef, PermissionMode, Provider, ShareAccess, ThreadStartedBy, ThreadSummary } from './protocol.ts';
 import { MAX_BYLINE } from './needs.ts';
 import { isMoved, mergeSummaries, type Bucket } from './handover.ts';
@@ -938,7 +939,7 @@ export class RpcServer {
         return r.pressButton(reqString(p, 'threadId'), reqString(p, 'buttonId'));
       case 'threads.send':
         // `ceiling`: set by the RPC gate for a thread's own key (runner/ceiling.ts).
-        return r.send(reqString(p, 'threadId'), optString(p, 'text') ?? '', optImages(p) ?? [], { ...optAnswers(p), ...optSendOrigin(p), ...(isPermissionMode(p.ceiling) ? { ceiling: p.ceiling } : {}) });
+        return r.send(reqString(p, 'threadId'), optString(p, 'text') ?? '', optImages(p) ?? [], { ...optAnswers(p), ...optAskViews(p), ...optSendOrigin(p), ...(isPermissionMode(p.ceiling) ? { ceiling: p.ceiling } : {}) });
       case 'threads.edit':
         return r.editMessage(reqString(p, 'threadId'), reqNumber(p, 'seq'), optString(p, 'text') ?? '', optImages(p) ?? [], { stopBackground: p.stopBackground === true });
       case 'threads.interrupt':
@@ -1425,6 +1426,17 @@ function optAnswers(p: Record<string, unknown>): { answers?: AskAnswer[] } {
     return { action: r.action.slice(0, 500), answer: r.answer.slice(0, 4000) };
   });
   return answers.length ? { answers } : {};
+}
+
+// How a phone command's answers named their asks (rule-cards.ts AskViews),
+// passed on to a draining runner (handover.ts): only ever more cautious.
+function optAskViews(p: Record<string, unknown>): { askViews?: AskViews } {
+  const v = p.askViews;
+  if (!v || typeof v !== 'object') return {};
+  const list = (x: unknown) => (Array.isArray(x) ? x.filter((s): s is string => typeof s === 'string').slice(0, 20).map((s) => s.slice(0, 500)) : undefined);
+  const { partial, unclear } = v as Record<string, unknown>;
+  const views: AskViews = { ...(list(partial)?.length ? { partial: list(partial) } : {}), ...(list(unclear)?.length ? { unclear: list(unclear) } : {}) };
+  return views.partial || views.unclear ? { askViews: views } : {};
 }
 
 function optImages(p: Record<string, unknown>): ImageRef[] | undefined {

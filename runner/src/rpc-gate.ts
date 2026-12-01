@@ -215,8 +215,10 @@ export class CallerGate {
     }
     // Words a thread sends are never the runner's note or the phone's, at
     // any access (Codex's review, 25 Nov): only the owner's tools say so.
+    // Nor Mike's answers to a card, which only his apps send: one answering
+    // an "Add this rule" ask approves a rule (rule-cards.ts).
     if (method === 'threads.send') {
-      const { origin: _o, wakeReason: _w, ...rest } = p;
+      const { origin: _o, wakeReason: _w, answers: _a, askViews: _v, ...rest } = p;
       p = rest;
     }
     const coordinatorInput = (input: Params): Params => {

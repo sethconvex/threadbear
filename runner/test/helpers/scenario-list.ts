@@ -135,6 +135,15 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    name: 'a rule the agent proposed, as an Add or Skip ask the runner wrote after its own',
+    shows: ['I proposed it as a rule.', 'Land it now?', 'Add this rule to your global rules: "- Always run the linter before landing."', 'Skip'],
+    play: (p) => {
+      p.proposeRule('- Always run the linter before landing.');
+      p.say('I proposed it as a rule.');
+      p.endTurn({ needs: 'you', asks: [{ question: 'Land it now?', options: [{ label: 'Land' }, { label: 'Wait' }] }] });
+    },
+  },
+  {
     name: 'two asks, one with a link to look at',
     shows: ['Deploy the fix?', 'See the diff', 'Plug in the phone and say when.'],
     play: (p) => {

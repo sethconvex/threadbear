@@ -2218,7 +2218,7 @@ export class Coordinators {
     const card = thread?.rec.needs;
     if (!thread || card?.seq !== thread.rec.lastTurnCompletedSeq || !card.asks?.length) return;
     const active = new Set(this.activeAsks(row.threadId, card.asks, card.seq));
-    this.deps.host.resolveCoordinatorAsks(thread, card.asks.flatMap((ask, index) => active.has(ask) ? [] : [index]));
+    this.deps.host.resolveAsks(thread, card.asks.flatMap((ask, index) => active.has(ask) ? [] : [index]));
   }
 
   checkCardAnswers(thread: ThreadRecord, answers: AskAnswer[]): void {

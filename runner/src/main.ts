@@ -46,6 +46,7 @@ import { AGENT_PLUGINS_EXPERIMENT, AgentPluginsStore, agentPluginMethods, wrapSt
 import { MemorySync } from './memory-sync.ts';
 import { MemoryVault, memoryToolControl, memoryVaultMethods, runnerVaultHooks, VAULT_EXPERIMENT } from './memory-vault.ts';
 import { RULES_PATH, rulesForThread, VaultRules, writesGlobalRules } from './vault-rules.ts';
+import { ruleProposalHost } from './rule-cards.ts';
 import { Reinstaller } from './reinstall.ts';
 import { MacScreen } from './mac-screen.ts';
 import { Projects, drainProjectMethods, projectMethods } from './projects.ts';
@@ -585,6 +586,8 @@ async function main(): Promise<void> {
     },
     scrub: (text) => redactSecrets(scrubber.known.mask(text)).text,
     onChange: () => runner.publish({ method: 'memoryVault.updated', params: {} }),
+    // Its "Add this rule" card, on the turn's own card (rule-cards.ts).
+    proposed: (threadId, note) => runner.noteRuleProposal(threadId, note),
   });
   // remember and propose_rule, for sessions that start while the experiment is on.
   const vaultTools = () => (experimentOn(cfg.home, VAULT_EXPERIMENT) ? memoryTools : undefined);
@@ -603,6 +606,9 @@ async function main(): Promise<void> {
         }
       : {}),
     threadKey: (id) => makeThreadKey(token, id),
+    // The "Add this rule" card's Add and Skip: Librarian's own approve and
+    // dismiss (memoryVaultMethods, made below), so it's the same path.
+    ruleProposals: ruleProposalHost({ on: () => experimentOn(cfg.home, VAULT_EXPERIMENT), vault: memoryVault, methods: () => methods }),
     // His own, then the habits of the recipes that are on (recipes.ts): both
     // are for every thread, and a change to either is news the same way.
     standingInstructions: () => [instructions.given().trim(), recipesHabits?.() ?? ''].filter(Boolean).join('\n\n'),
@@ -1634,6 +1640,8 @@ async function main(): Promise<void> {
         runner.publish({ method: 'memoryVault.updated', params: {} });
         // An approved RULES.md goes to CLAUDE.md now, not at the next minute.
         vaultRules?.syncSafely();
+        // A card standing for a proposal settled here is done with.
+        runner.syncRuleAsks();
       },
     }),
     ...connectorsMethods(connectors),

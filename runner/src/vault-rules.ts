@@ -75,13 +75,25 @@ function isTopic(rel: string): boolean {
   return rel.startsWith(`${RULE_TOPICS}/`);
 }
 
+// It tells agents how to add a rule, as they read it first. Still starting
+// "Written by Threadbear", so GENERATED reads a file with any earlier line as
+// written, and it's written again with this one rather than proposed.
 export function generatedLine(rel: string): string {
+  return `<!-- Written by Threadbear from its memory vault's ${rel}. To add a rule, use the propose_rule tool. An edit here becomes a proposal to approve in Threadbear, and this file goes back to the approved rules. -->`;
+}
+// The line before 1 Dec 2026: a file it wrote with it is still its own.
+function earlierLine(rel: string): string {
   return `<!-- Written by Threadbear from its memory vault's ${rel}. An edit here becomes a proposal to approve in Threadbear, and this file goes back to the approved rules. -->`;
 }
 
-export function renderRules(rel: string, body: string): string {
+export function renderRules(rel: string, body: string, line = generatedLine(rel)): string {
   const fm = isTopic(rel) ? (FRONTMATTER.exec(body)?.[0] ?? '') : '';
-  return `${fm}${generatedLine(rel)}\n\n${body.slice(fm.length)}`;
+  return `${fm}${line}\n\n${body.slice(fm.length)}`;
+}
+
+// Whether `text` is `body` as this wrote it, with today's first line or an earlier one.
+function renderedFrom(rel: string, body: string, text: string): boolean {
+  return text === renderRules(rel, body) || text === renderRules(rel, body, earlierLine(rel));
 }
 
 export function stripGenerated(rel: string, text: string): string {
@@ -847,7 +859,7 @@ export class VaultRules {
         const now = approved.get(e.name);
         const was = [now, this.state.written[rel]?.body].filter((b): b is string => b !== undefined);
         // Any text this wrote there, the current or an earlier one (a topic updated before its move, Neon, 1 Dec).
-        const ours = seen.state === 'text' && !seen.link && (was.some((b) => seen.text === renderRules(rel, b)) || (this.state.history[rel] ?? []).includes(seen.hash));
+        const ours = seen.state === 'text' && !seen.link && (was.some((b) => renderedFrom(rel, b, seen.text)) || (this.state.history[rel] ?? []).includes(seen.hash));
         if (ours) {
           // Still approved: not until its new file is written and recorded.
           const moved = now === undefined || path.dirname(this.state.written[rel]?.real ?? '') === realOr(topicsDir);

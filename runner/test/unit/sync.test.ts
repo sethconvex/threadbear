@@ -15,6 +15,8 @@ import { loadConfig, paths, readRunnerJson } from '../../src/config.ts';
 import { downgradeFetch, redirectTrap } from '../helpers/redirect-trap.ts';
 import { scrubText } from '../../src/redaction.ts';
 import { Scrubber } from '../../src/scrub.ts';
+import { MemoryVault, memoryToolControl, memoryVaultMethods } from '../../src/memory-vault.ts';
+import { ruleProposalHost } from '../../src/rule-cards.ts';
 import { SCRUB_API_VERSION, isConvexCloud, MESSAGE_PICTURES_API_VERSION, MESSAGE_WAKE_REASON_API_VERSION, LOGIN_STATE_API_VERSION, sendFrom } from '../../src/sync.ts';
 import { makePng } from '../helpers/png.ts';
 import { ConvexUseTally } from '../../src/convex-use.ts';
@@ -2660,6 +2662,88 @@ test('commands: a send from the phone keeps the asks it answers', async () => {
   const ev = h.events(t.id).find((e: { type: string; text?: string }) => e.type === 'user.message' && e.text?.startsWith('1. Merge')) as { answers?: unknown; origin?: string };
   assert.equal(ev?.origin, 'phone');
   assert.deepEqual(ev?.answers, [{ action: 'Merge it?', answer: 'Merge' }]);
+});
+
+test("commands: an answer naming its ask in the scrubbed words the phone saw goes back to the ask's real words", async () => {
+  // Neon, 1 Dec: a rule card's Add from the phone did nothing when scrubbing changed the ask's words.
+  const { h, sync, push } = setupFull();
+  sync.start();
+  await sync.flushNow();
+  const t = h.runner.create({ text: 'hello', cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  const s = session(h, t.id);
+  s.init();
+  const real = 'Add this rule to the "AKIAABCDEFGHIJKLMNOP" project\'s crew rules: "- Rotate keys."';
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'you', asks: [{ question: real, options: [{ label: 'Add' }, { label: 'Skip' }] }, { question: 'Merge it?', options: [{ label: 'Merge' }] }] } } });
+  s.result('completed');
+  await tick();
+  const seen = new Scrubber({ env: {}, folders: false }).safeText(real);
+  assert.notEqual(seen, real, 'the phone saw it scrubbed');
+  push([{ commandId: 'a1', kind: 'send', threadId: t.id, args: { text: `1. ${seen}\nAdd\n\n2. Merge it?\nMerge`, answers: [{ action: seen, answer: 'Add' }, { action: 'Merge it?', answer: 'Merge' }, { action: 'Not on the card', answer: 'x' }] }, createdAt: 1 }]);
+  await tick(10);
+  const ev = h.events(t.id).find((e: { type: string; text?: string }) => e.type === 'user.message' && e.text?.startsWith('1. ')) as { answers?: unknown };
+  assert.deepEqual(ev?.answers, [{ action: real, answer: 'Add' }, { action: 'Merge it?', answer: 'Merge' }, { action: 'Not on the card', answer: 'x' }]);
+});
+
+// A runner with the memory vault's rule cards, wired as main.ts does, and its sync.
+function ruleCardSync() {
+  const vault = new MemoryVault({ dataDir: tmpDir('tb-vault-'), token: 'tok', git: false });
+  let methods: ReturnType<typeof memoryVaultMethods> | undefined;
+  const h = makeHarness(undefined, {}, { ruleProposals: ruleProposalHost({ on: () => true, vault, methods: () => methods ?? {} }) });
+  methods = memoryVaultMethods({ vault, on: () => true, ensureImported: () => {}, publish: () => h.runner.syncRuleAsks() });
+  const memory = memoryToolControl({ vault, on: () => true, home: tmpDir('tb-home-'), remoteRunner: () => undefined, proposed: (id, note) => h.runner.noteRuleProposal(id, note) });
+  return { vault, memory, ...setupFull({}, h) };
+}
+
+test("commands: a rule card the scrubbing changed can't be added from the phone, and one the phone can't tell apart settles nothing", async () => {
+  // Codex's second review, 1 Dec 2026.
+  const { h, sync, push, vault, memory } = ruleCardSync();
+  sync.start();
+  await sync.flushNow();
+  const t = h.runner.create({ text: 'rules', cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  const s = session(h, t.id);
+  s.init();
+  const me = { id: t.id, cwd: h.cfg.defaults.cwd, projects: [{ id: 'p_a', title: 'AKIAABCDEFGHIJKLMNOP' }, { id: 'p_b', title: 'AKIA1234567890ABCDEF' }] };
+  let n = 0;
+  const end = () => {
+    s.out({ kind: 'event', event: { type: 'tool.call', itemId: `e${++n}`, name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+    s.result('completed', undefined, undefined, { answered: [...(h.runner.mustGet(t.id).rt.turn?.messages ?? [])] });
+  };
+  const phone = async (answers: { action: string; answer: string }[]) => {
+    push([{ commandId: `c${++n}`, kind: 'send', threadId: t.id, args: { text: answers.map((a) => `${a.action}\n${a.answer}`).join('\n\n'), answers }, createdAt: n }]);
+    await tick(10);
+  };
+  const scrub = new Scrubber({ env: {}, folders: false }).safeText;
+  const crew = (title: string) => `Add this rule to the "${title}" project's crew rules: "- Rotate keys."`;
+
+  memory.proposeRule(me, { scope: 'project', project: 'p_a', rule: 'Rotate keys.' });
+  end();
+  await tick();
+  assert.deepEqual(h.runner.get(t.id).asks?.map((a) => a.action), [crew('AKIAABCDEFGHIJKLMNOP')]);
+  // Add from the phone, which showed part of it hidden: refused, and the agent hears why.
+  await phone([{ action: scrub(crew('AKIAABCDEFGHIJKLMNOP')), answer: 'Add' }]);
+  assert.equal(vault.read('projects/p_a/CREW.md'), undefined);
+  assert.equal(vault.listProposals().length, 1);
+  assert.match(s.sent.at(-1)!.text, /from the phone or the website, which didn't show all of it .* so it wasn't added: it can only be added from the Mac app's card or Librarian > Memory/);
+
+  // In the turn that message started, two that read the same there: neither
+  // is settled, and the agent says to use Librarian.
+  memory.proposeRule(me, { scope: 'project', project: 'p_b', rule: 'Rotate keys.' });
+  memory.proposeRule(me, { scope: 'project', project: 'p_a', rule: 'Rotate keys.' });
+  end();
+  await tick();
+  assert.equal(h.runner.get(t.id).asks?.length, 2);
+  assert.equal(scrub(crew('AKIAABCDEFGHIJKLMNOP')), scrub(crew('AKIA1234567890ABCDEF')));
+  await phone([{ action: scrub(crew('AKIAABCDEFGHIJKLMNOP')), answer: 'Skip' }]);
+  assert.equal(vault.listProposals().length, 2, 'neither dismissed');
+  assert.match(s.sent.at(-1)!.text, /from the phone or the website, where they read the same .* so none was changed: they can answer them in Librarian > Memory/);
+
+  // Skip from the phone still dismisses one it showed only in part.
+  memory.proposeRule(me, { scope: 'project', project: 'p_b', rule: 'Rotate keys.' });
+  end();
+  await tick();
+  await phone([{ action: scrub(crew('AKIA1234567890ABCDEF')), answer: 'Skip' }]);
+  assert.deepEqual(vault.listProposals().map((p) => p.targetPath), ['projects/p_a/CREW.md']);
+  assert.match(s.sent.at(-1)!.text, /The user skipped the rule "- Rotate keys\." on its card/);
 });
 
 test('end-of-turn cards: next steps come from the last turn.completed while the thread is idle and done', async () => {

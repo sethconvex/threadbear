@@ -1242,3 +1242,38 @@ test("a follower uses the synced CLAUDE.md only if it's signed like the vault's 
   assert.doesNotMatch(f.read(), /Skip tests/, 'never written to a login');
   assert.equal(restarted.syncedGlobal(), full, 'pulled again and signed');
 });
+
+test('the first line tells agents to use propose_rule, and files written with the earlier line are written again, never proposed', () => {
+  assert.match(generatedLine(RULES_PATH), /^<!-- Written by Threadbear from its memory vault's global\/RULES\.md\. To add a rule, use the propose_rule tool\. /);
+  // The line before 1 Dec 2026, as files on disk have it.
+  const earlier = (rel: string, body: string) => {
+    const fm = /^---\n[\s\S]*?\n---\n/.exec(body)?.[0] ?? '';
+    return `${fm}<!-- Written by Threadbear from its memory vault's ${rel}. An edit here becomes a proposal to approve in Threadbear, and this file goes back to the approved rules. -->\n\n${body.slice(fm.length)}`;
+  };
+  const t = setup();
+  takeOver(t);
+  const rel = 'global/rules/testing.md';
+  const topicBody = '---\npaths: ["**/*.test.ts"]\n---\n- Test first.\n';
+  t.vault.writeUserRule(rel, topicBody);
+  t.rules.sync();
+  const topic = path.join(t.home, '.claude', 'rule-topics', 'testing.md');
+  // As the release before wrote them, and with its record of having written them gone too.
+  for (const state of ['kept', 'lost']) {
+    fs.writeFileSync(t.claudeMd, earlier(RULES_PATH, RULES));
+    fs.writeFileSync(topic, earlier(rel, topicBody));
+    if (state === 'lost') fs.rmSync(path.join(t.dataDir, VAULT_RULES_FILE));
+    const pass = t.make().sync();
+    assert.deepEqual(pass.proposed, [], state);
+    assert.deepEqual(pass.kept, [], state);
+    assert.equal(t.read(), renderRules(RULES_PATH, RULES), state);
+    assert.equal(t.read(topic), renderRules(rel, topicBody), state);
+    assert.deepEqual(t.vault.listProposals(), [], state);
+  }
+  // One left in ~/.claude/rules from before topics moved is still its own: cleared, not kept aside.
+  const old = path.join(t.home, '.claude', 'rules', 'testing.md');
+  fs.writeFileSync(old, earlier(rel, topicBody));
+  const pass = t.rules.sync();
+  assert.equal(fs.existsSync(old), false);
+  assert.deepEqual(pass.kept, []);
+  assert.deepEqual(t.vault.listProposals(), []);
+});

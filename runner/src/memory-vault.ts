@@ -62,6 +62,31 @@ export function isGlobalRulesPath(rel: string): boolean {
   return GLOBAL_RULES_PATH.test(rel);
 }
 const PROPOSAL_ID_RE = /^[0-9a-f]{12}-[A-Za-z0-9._-]+\.md$/;
+// An append proposal's id (propose_rule's): a whole-file one's, then this.
+const APPEND_SUFFIX = '.append';
+const APPEND_CONTEXT = 'threadbear-memory-vault-append-v1\n';
+
+/**
+ * A rule proposal that only ever adds lines (propose_rule's): its file and
+ * the exact lines, signed with the runner's token (MemoryVault.proposeLines).
+ * Approving it puts those lines on the end of the file as it is then,
+ * leaving out any already in it, and can never take anything out. `waiting`
+ * is the lines not in the file now: none, and approving it changes nothing.
+ */
+export type AppendProposal = { id: string; targetPath: string; lines: string[]; waiting: string[] };
+
+/** `current` with `lines` on its end, leaving out any line it has already. */
+export function appendLines(current: string, lines: string[]): string {
+  const have = new Set(current.split('\n').map((l) => l.trim()));
+  const add: string[] = [];
+  for (const l of lines) {
+    if (have.has(l.trim())) continue;
+    have.add(l.trim());
+    add.push(l);
+  }
+  if (!add.length) return current;
+  return current.trim() ? `${current.trimEnd()}\n${add.join('\n')}\n` : `${add.join('\n')}\n`;
+}
 
 const SIG_CONTEXT = 'threadbear-memory-vault-v1\n';
 const MAX_SIGS_BYTES = 2 * 1024 * 1024;
@@ -208,7 +233,12 @@ export function isTier2TopicPath(rel: string): boolean {
   return VAULT_TIER2_TOPIC_PATH.test(rel);
 }
 
+function isAppendId(id: string): boolean {
+  return id.endsWith(APPEND_SUFFIX) && PROPOSAL_ID_RE.test(id.slice(0, -APPEND_SUFFIX.length));
+}
+
 export function decodeProposalTarget(id: string): string | undefined {
+  if (isAppendId(id)) id = id.slice(0, -APPEND_SUFFIX.length);
   if (!PROPOSAL_ID_RE.test(id)) return undefined;
   const rest = id.slice(13); // strip `<12-hex>-`
   let rel: string | undefined;
@@ -758,7 +788,6 @@ export class MemoryVault {
       return { outcome: 'rejected', path: rel, reason: `File exceeds the ${isGlobalRulesPath(rel) ? MAX_RULES_BODY : MAX_MEMORY_FILE}-byte limit.` };
     }
     const clean = text.replace(/\r\n/g, '\n');
-    const hash = sha256(clean).slice(0, 12);
     // A remote runner id that isn't a plain id still quarantines, under a
     // fixed name, never falls through to a trusted write.
     const screened = opts.screen ? newInstructionLike(this.read(rel) ?? '', clean) : undefined;
@@ -776,8 +805,7 @@ export class MemoryVault {
         const dest = this.offer(untrustedSource, rel, clean);
         return { outcome: 'quarantined_offer', path: dest, reason: why ?? `Blocked Tier-1 write from ${untrustedSource}; saved as untrusted offer.` };
       }
-      const dest = path.join(this.proposalsDir, `${hash}-${rel.replace(/\//g, '__')}`);
-      atomicWriteFileSync(dest, clean, 0o600);
+      const dest = this.saveProposal(rel, clean);
       return { outcome: 'proposed_tier1', path: dest, reason: 'Tier-1 rule requires user approval; saved in memory-vault-proposals/.' };
     }
 
@@ -787,6 +815,91 @@ export class MemoryVault {
     }
 
     return this.commitFile(this.dir, rel, clean, opts.author ?? 'agent', true);
+  }
+
+  // A whole-file Tier-1 proposal, named by its text's hash.
+  private saveProposal(rel: string, text: string): string {
+    const dest = path.join(this.proposalsDir, `${sha256(text).slice(0, 12)}-${rel.replace(/\//g, '__')}`);
+    atomicWriteFileSync(dest, text, 0o600);
+    return dest;
+  }
+
+  /** An HMAC with the runner's token for an "Add this rule" card's binding (rule-cards.ts ruleBinding). */
+  signRuleCard(text: string): string {
+    return crypto.createHmac('sha256', this.token).update('threadbear-rule-card-v1\n').update(text, 'utf8').digest('hex');
+  }
+
+  private appendMac(rel: string, lines: string[]): string {
+    return crypto.createHmac('sha256', this.token).update(APPEND_CONTEXT).update(`${rel}\n${lines.join('\n')}`, 'utf8').digest('hex');
+  }
+
+  /**
+   * A rule proposal that only adds `lines` to a Tier-1 file (propose_rule's),
+   * signed with the runner's token and named by what it adds, so nothing on
+   * disk can change what approving it does (AppendProposal). Each line is one
+   * line; from an untrusted session it's an offer, as write's are.
+   */
+  proposeLines(relPath: string, rawLines: string[], opts: VaultWriteOpts = {}): VaultWriteResult {
+    this.ensureInit();
+    const rel = normalizeVaultPath(relPath);
+    if (!rel || !isTier1VaultPath(rel)) return { outcome: 'rejected', path: relPath, reason: 'Not a Tier-1 rule path.' };
+    const lines = rawLines.map((l) => (opts.scrub ? opts.scrub(l) : l).trim());
+    if (!lines.length || lines.some((l) => !l || /[\u0000-\u001f\u007f\u2028\u2029]/.test(l))) return { outcome: 'rejected', path: rel, reason: 'Each rule is one line of text.' };
+    const after = appendLines(this.read(rel) ?? '', lines);
+    const limit = isGlobalRulesPath(rel) ? MAX_RULES_BODY : MAX_MEMORY_FILE;
+    if (Buffer.byteLength(after, 'utf8') > limit) return { outcome: 'rejected', path: rel, reason: `File exceeds the ${limit}-byte limit.` };
+    const source = opts.remoteRunner ? (/^[A-Za-z0-9_-]{1,64}$/.test(opts.remoteRunner) ? opts.remoteRunner : 'remote-runner') : opts.externalContext ? 'external-context' : undefined;
+    if (source) return { outcome: 'quarantined_offer', path: this.offer(source, rel, after), reason: `Blocked Tier-1 write from ${source}; saved as untrusted offer.` };
+    const mac = this.appendMac(rel, lines);
+    const dest = path.join(this.proposalsDir, `${mac.slice(0, 12)}-${rel.replace(/\//g, '__')}${APPEND_SUFFIX}`);
+    atomicWriteFileSync(dest, `${JSON.stringify({ target: rel, lines, mac })}\n`, 0o600);
+    return { outcome: 'proposed_tier1', path: dest, reason: 'Tier-1 rule requires user approval; saved in memory-vault-proposals/.' };
+  }
+
+  // An append proposal read and checked: its signature over its file and
+  // lines, and its id naming both. Anything else is no proposal.
+  private readAppend(id: string): { targetPath: string; lines: string[] } | undefined {
+    const targetPath = isAppendId(id) ? decodeProposalTarget(id) : undefined;
+    if (!targetPath) return undefined;
+    let dir: string;
+    try {
+      const st = fs.lstatSync(this.proposalsDir);
+      if (st.isSymbolicLink() || !st.isDirectory()) return undefined;
+      dir = fs.realpathSync(this.proposalsDir);
+    } catch {
+      return undefined;
+    }
+    const raw = readPlainFile(path.join(dir, id));
+    let p: { target?: unknown; lines?: unknown; mac?: unknown };
+    try {
+      p = JSON.parse(raw ?? '') as typeof p;
+    } catch {
+      return undefined;
+    }
+    if (p.target !== targetPath || !Array.isArray(p.lines) || !p.lines.length || !p.lines.every((l) => typeof l === 'string' && l && !/[\r\n]/.test(l)) || typeof p.mac !== 'string') return undefined;
+    const lines = p.lines as string[];
+    const want = Buffer.from(this.appendMac(targetPath, lines), 'utf8');
+    const got = Buffer.from(p.mac, 'utf8');
+    if (got.length !== want.length || !crypto.timingSafeEqual(got, want) || id.slice(0, 12) !== p.mac.slice(0, 12)) return undefined;
+    return { targetPath, lines };
+  }
+
+  // A Tier-1 file's approved text, '' for one never written (or removed
+  // through the vault), undefined for one that's there but can't be read as
+  // approved: an append onto that would take its rules out.
+  private approvedText(rel: string): string | undefined {
+    const text = this.heal(rel);
+    if (text !== undefined) return text;
+    this.refreshSigsIfChanged();
+    return rel in this.sigs ? undefined : '';
+  }
+
+  /** A pending append proposal as approving it would go now (the "Add this rule" card, rule-cards.ts), or undefined: gone, a whole-file one, or one whose signature doesn't hold. */
+  appendProposal(id: string): AppendProposal | undefined {
+    const p = this.readAppend(id);
+    if (!p) return undefined;
+    const have = new Set((this.read(p.targetPath) ?? '').split('\n').map((l) => l.trim()));
+    return { id, ...p, waiting: p.lines.filter((l) => !have.has(l.trim())) };
   }
 
   /** Explicit user-approved write for Tier-1 files (e.g. from Settings or UI approval). */
@@ -860,9 +973,7 @@ export class MemoryVault {
           continue;
         }
         if (isTier1VaultPath(rel)) {
-          const hash = sha256(text).slice(0, 12);
-          const dest = path.join(this.proposalsDir, `${hash}-${rel.replace(/\//g, '__')}`);
-          atomicWriteFileSync(dest, text, 0o600);
+          const dest = this.saveProposal(rel, text);
           results.push({ outcome: 'proposed_tier1', path: dest, reason: 'Tier-1 rule requires user approval; saved as proposal.' });
           continue;
         }
@@ -2306,6 +2417,21 @@ export class MemoryVault {
     for (const e of entries) {
       const targetPath = decodeProposalTarget(e.name);
       if (!targetPath) continue;
+      if (isAppendId(e.name)) {
+        // Shown as what approving it writes now: the file with its lines on the end.
+        const p = this.readAppend(e.name);
+        let at: fs.Stats;
+        try {
+          at = fs.lstatSync(path.join(realDir, e.name));
+        } catch {
+          continue;
+        }
+        if (!p || at.isSymbolicLink() || !at.isFile()) continue;
+        const currentText = this.read(targetPath) ?? '';
+        const proposedText = appendLines(currentText, p.lines);
+        out.push({ id: e.name, targetPath, bytes: Buffer.byteLength(proposedText, 'utf8'), createdAt: at.mtime.toISOString(), preview: p.lines[0]!.slice(0, 160), currentText, proposedText });
+        continue;
+      }
       const abs = path.join(realDir, e.name);
       if (!abs.startsWith(realDir + path.sep)) continue;
       let st: fs.Stats;
@@ -2351,6 +2477,22 @@ export class MemoryVault {
     }
     const abs = path.join(realDir, id);
     if (!abs.startsWith(realDir + path.sep)) return { ok: false, error: 'Invalid proposal path.' };
+    if (isAppendId(id)) {
+      // Its signed lines on the end of the file as it is now: nothing taken out.
+      if (!fs.existsSync(abs)) return { ok: false, error: 'Proposal not found.' };
+      const p = this.readAppend(id);
+      if (!p) return { ok: false, error: "Proposal's signature doesn't match: it was changed on disk." };
+      const current = this.approvedText(targetPath);
+      if (current === undefined) return { ok: false, error: "The rules it adds to can't be read as approved, so nothing was changed." };
+      const after = appendLines(current, p.lines);
+      if (after !== current) {
+        const res = this.writeUserRule(targetPath, after);
+        if (res.outcome !== 'written') return { ok: false, error: res.reason };
+      }
+      fs.rmSync(abs, { force: true });
+      this.log?.info('memory vault approved Tier-1 rule proposal', { id, path: targetPath });
+      return { ok: true, path: targetPath };
+    }
     const proposedText = readPlainFile(abs);
     if (proposedText === undefined) return { ok: false, error: 'Proposal file could not be read.' };
     if (sha256(proposedText).slice(0, 12) !== id.slice(0, 12)) {
@@ -2513,6 +2655,14 @@ export type MemoryThread = {
 export type RememberArgs = { scope: VaultScope; project?: string; topic: string; type: MemoryType; hook: string; text: string };
 export type ProposeRuleArgs = { scope: 'global' | 'project'; project?: string; topic?: string; rule: string };
 
+// A rule a thread's agent proposed with propose_rule, for the card its turn
+// ends with (rule-cards.ts): the proposal's id, and the project whose crew
+// rules it's for, by the title the thread knew it by.
+// `told`: the agent was told a card would have it (noteRuleProposal).
+// `project.folder`: set by the runner when another live project has the
+// same title, so the card's words say which (rule-cards.ts targetLabel).
+export type RuleProposalNote = { id: string; project?: { id: string; title: string; folder?: string }; told?: boolean };
+
 export type MemoryToolControl = {
   on(): boolean;
   remember(thread: MemoryThread, args: RememberArgs): string;
@@ -2626,6 +2776,9 @@ export function memoryToolControl(deps: {
   scrub?: (text: string) => string;
   onChange?: () => void;
   now?: () => number;
+  // A proposal made by a thread that may have it on its card (Runner
+  // .noteRuleProposal): true when the card will have it.
+  proposed?: (threadId: string, note: RuleProposalNote) => boolean;
 }): MemoryToolControl {
   const { vault } = deps;
   const mustBeOn = () => {
@@ -2708,8 +2861,9 @@ export function memoryToolControl(deps: {
     },
     proposeRule(t, a) {
       mustBeOn();
-      const rule = a.rule.replace(/\r\n/g, '\n').trim();
+      const rule = a.rule.trim();
       if (!rule) throw new Error('rule is empty, so nothing was proposed.');
+      if (/[\r\n\u2028\u2029]/.test(rule)) throw new Error('rule must be one line, so nothing was proposed: propose each rule on its own.');
       const project = a.scope === 'project' ? projectOf(t, a.project) : undefined;
       // A global rule topic (global/rules/<topic>.md), read when the rules point there.
       const topic = a.topic?.trim() || undefined;
@@ -2718,17 +2872,26 @@ export function memoryToolControl(deps: {
       // Topics are written out only once the vault has the global rules (vault-rules.ts).
       if (topic && vault.read('global/RULES.md') === undefined) throw new Error('No global rules (RULES.md) are approved yet, so a rule topic would reach no thread. Propose the rule without topic instead.');
       const rel = project ? `projects/${project.id}/CREW.md` : topic ? `global/rules/${topic}.md` : 'global/RULES.md';
+      const where = project ? `the "${project.title}" project's crew rules (CREW.md)` : topic ? `the global rule topic ${topic} (global/rules/${topic}.md)` : 'the global rules (RULES.md)';
       const current = vault.read(rel) ?? '';
       const line = /^[-*+]\s/.test(rule) ? rule : `- ${rule}`;
+      if (current.split('\n').some((l) => l.trim() === line.trim())) return `That rule is in ${where} already, so nothing was proposed.`;
       // Rules are instructions by nature and the user reads each before it
       // applies, so they aren't screened like memories; untrusted callers
-      // still only reach memory-offers/.
+      // still only reach memory-offers/. Only ever an append, signed: what
+      // approving it does can't change on disk (AppendProposal).
       const opts = trust(t);
-      const r = vault.write(rel, current.trim() ? `${current.trimEnd()}\n${line}\n` : `${line}\n`, opts);
+      const r = vault.proposeLines(rel, [line], opts);
       if (r.outcome === 'rejected') throw new Error(`Not proposed: ${r.reason}`);
       deps.onChange?.();
       if (r.outcome !== 'proposed_tier1') return held(r, opts);
-      return `Proposed for ${project ? `the "${project.title}" project's crew rules (CREW.md)` : topic ? `the global rule topic ${topic} (global/rules/${topic}.md)` : 'the global rules (RULES.md)'}. Nothing changes until the user approves it in the Memory panel.`;
+      // Only a thread that could have written it itself gets the card: never
+      // one started from outside or at another runner's request (taint), or
+      // on another runner (which only reaches memory-offers/ above anyway).
+      const carded = !t.taint && !deps.remoteRunner?.() && deps.proposed?.(t.id, { id: path.basename(r.path), ...(project ? { project } : {}) });
+      return carded
+        ? `Proposed for ${where}. The user gets an Add or Skip card for it under your reply, so don't ask about it in your own end_turn asks.`
+        : `Proposed for ${where}. Nothing changes until the user approves it in the Memory panel.`;
     },
   };
 }
