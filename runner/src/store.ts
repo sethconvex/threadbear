@@ -61,7 +61,7 @@ export function cleanPresses(raw: unknown): PressNote[] | undefined {
 // then `queue: {}`, stopped the runner at every start (security review and
 // Muse's review of the fix, 11 Nov 2026, finding 96). True if it changed.
 const OBJECT_LISTS = ['heldReports', 'heldMail', 'waitingOn', 'reviews', 'buttons', 'subagents', 'projects', 'rewinds', 'queue', 'messageRecoveries'];
-const STRING_LISTS = ['reviewDeliveries', 'allowRules', 'pendingApprovals', 'projectsLeft', 'projectsTold'];
+const STRING_LISTS = ['reviewDeliveries', 'allowRules', 'pendingApprovals', 'projectsLeft', 'projectsTold', 'vaultTold', 'vaultViews'];
 const NUMBER_LISTS = ['interruptedMessages', 'withheldSeqs'];
 const OBJECTS = ['wakeCeiling', 'needs', 'looseEnds', 'stoppedWork', 'stoppedMidTurn', 'highlights', 'worktree', 'handoff', 'moved', 'startedBy', 'labReview', 'labReviewOwed', 'reviewVerdict', 'finished', 'lateChecks', 'wakeNews'];
 const NESTED: [string, string, 'object' | 'string' | 'number'][] = [
@@ -399,6 +399,21 @@ export type ThreadRecord = {
   // The projects the native session has been told about (the brief, or a
   // line when it joined one), so it hears about each once.
   projectsTold?: string[];
+  // The projects whose memory vault scope (CREW.md, MEMORY.md, NOTES.md, and
+  // COORDINATOR.md for a coordinator) the native session has been given, so
+  // it gets each once (Runner.vaultNews); absent while the memoryVault
+  // experiment was off when it started.
+  vaultTold?: string[];
+  // The memory vault snapshot folders (`memory-vault-views/<id>`) the native
+  // session has been pointed at, oldest first: kept on disk while the thread
+  // is active (Runner.vaultViewsInUse).
+  vaultViews?: string[];
+  // Where the event log was up to when a message last carried vault memory
+  // (Runner.vaultNews), so a clear or a rewind past it sends it again.
+  vaultNewsAt?: number;
+  // That message's turn hasn't settled: one that doesn't complete (a crash
+  // included) sends the whole brief again (Runner.settlePresses).
+  vaultInFlight?: true;
   // The hash of Mike's standing instructions the native session was last
   // told, so it hears each change once; 'cleared' or 'rewound' (instructions.ts).
   // Absent while it has never held any.

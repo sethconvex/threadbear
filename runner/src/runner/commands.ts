@@ -117,8 +117,13 @@ export const commandsPart = {
           // Nor is it told what came before on another login: clear means clear.
           delete rec.handoff;
           rt.carried = undefined;
-          // The new session hears about the thread's projects again.
+          // The new session hears about the thread's projects again, and its
+          // vault memory comes with its own brief.
           delete rec.projectsTold;
+          delete rec.vaultTold;
+          delete rec.vaultViews;
+          delete rec.vaultNewsAt;
+          delete rec.vaultInFlight;
           say('Cleared the conversation. The agent starts fresh from your next message; the transcript above stays here for you.');
           break;
         case 'status':

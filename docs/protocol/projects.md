@@ -38,6 +38,10 @@ been told about at the start of its next message, in a line beginning
 `[Threadbear project]`; a session from before projects existed gets the
 whole brief that way. An agent that joined a project itself isn't told.
 
+With the Memory vault experiment on, sessions also carry vault memory, and a
+project joined mid-session sends its vault memory with the next message;
+`runner/src/experiments/memoryVault.md` says what goes and when.
+
 **The librarian** is the runner's own background job that keeps projects
 up to date, on the small model (`models.*`, feature `projects`, inside the
 daily budget, never for private folders). It looks at a thread when:

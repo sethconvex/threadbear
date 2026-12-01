@@ -44,7 +44,7 @@ import { experimentOn } from './experiments.ts';
 import { AgentArchive, ARCHIVE_EXPERIMENT, ARCHIVE_MCP_NAME, archiveMcpServer, archiveMethods } from './agent-archive.ts';
 import { AGENT_PLUGINS_EXPERIMENT, AgentPluginsStore, agentPluginMethods, wrapStdioWithCwd, type RunnerMcpServer } from './agent-plugins.ts';
 import { MemorySync } from './memory-sync.ts';
-import { MemoryVault, memoryVaultMethods, repoFolderForCwd, VAULT_EXPERIMENT } from './memory-vault.ts';
+import { MemoryVault, memoryVaultMethods, repoFolderForCwd, runnerVaultHooks, VAULT_EXPERIMENT } from './memory-vault.ts';
 import { Reinstaller } from './reinstall.ts';
 import { MacScreen } from './mac-screen.ts';
 import { Projects, drainProjectMethods, projectMethods } from './projects.ts';
@@ -548,7 +548,17 @@ async function main(): Promise<void> {
   const instructions = new InstructionsStore({ home: cfg.home, token, publish: (n) => runner.publish(n) });
   // Unified git-backed Markdown Memory Vault (memory-vault.ts, memoryVault experiment),
   // HMAC-keyed by the runner's startup token so direct filesystem edits cannot bypass gates.
-  const memoryVault = new MemoryVault({ dataDir: cfg.home, token, log });
+  // A snapshot view a thread here names stays. Whether one none names is
+  // unused only a runner holding every thread can say: not a draining one
+  // (its other threads went to the new one), nor one whose draining peers
+  // still have threads it hasn't loaded, or that are on their way (Handovers).
+  // Meanwhile none of those goes.
+  const memoryVault = new MemoryVault({
+    dataDir: cfg.home,
+    token,
+    log,
+    viewsInUse: () => ({ views: runner ? runner.vaultViewsInUse() : [], complete: Boolean(runner) && !draining && !peers.status().length && !peers.arrivingIds().length }),
+  });
   // Not in box mode: its spawn gate (spawn-gate.ts) holds processes on the
   // main thread only, and the look runs git.
   const trustWorker = box ? undefined : new TrustOffThread();
@@ -567,15 +577,16 @@ async function main(): Promise<void> {
     // His own, then the habits of the recipes that are on (recipes.ts): both
     // are for every thread, and a change to either is news the same way.
     standingInstructions: () => [instructions.given().trim(), recipesHabits?.() ?? ''].filter(Boolean).join('\n\n'),
-    memoryBrief: (rec, role) => {
-      if (!experimentOn(cfg.home, VAULT_EXPERIMENT)) return undefined;
-      memoryVault.importLegacyOnce({
-        home: os.homedir(),
-        claudeDirs: runner.safeAccounts().filter((a) => a.provider === 'claude').map((a) => a.configDir),
-        projects: projects.list({ archived: true }),
-      });
-      return memoryVault.briefFor({ cwd: rec.cwd, home: os.homedir(), projectIds: projects.briefIds(rec), role });
-    },
+    ...runnerVaultHooks(memoryVault, {
+      on: () => experimentOn(cfg.home, VAULT_EXPERIMENT),
+      home: os.homedir(),
+      prepare: () =>
+        memoryVault.importLegacyOnce({
+          home: os.homedir(),
+          claudeDirs: runner.safeAccounts().filter((a) => a.provider === 'claude').map((a) => a.configDir),
+          projects: projects.list({ archived: true }),
+        }),
+    }),
     projects,
     atMac: () => atMac,
     config: cfg,

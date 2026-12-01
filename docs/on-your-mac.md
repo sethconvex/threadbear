@@ -1082,9 +1082,11 @@ output cannot renew image work. Rejected oversized output imports no images.
   with HMAC signatures in `memory-vault-sigs.json` so direct disk edits are
   never injected or synced, seeded once from existing `~/.claude/projects/*/memory/`
   files and mirroring `projects.json` into `GOALS.md`, `STATE.md` and `NOTES.md`,
-  and injects a cache-stable index brief pointing to a per-session read-only
-  verified snapshot under `memory-vault-views/` into every provider's fresh
-  sessions.
+  and injects an index brief pointing to a read-only verified snapshot under
+  `memory-vault-views/` into every provider's fresh sessions. A snapshot is
+  named by a hash of its files, so sessions with the same memory share one;
+  it's removed once no thread active in the last 14 days names it and it's
+  an hour old, and never while a runner handover is under way.
   Agent writes to Tier-1 rule files (`RULES.md`, `CREW.md`, `COORDINATOR.md`)
   save as proposals under `memory-vault-proposals/`, and untrusted or remote
   writes quarantine under `memory-offers/`. On backend API 117 and newer,
