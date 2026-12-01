@@ -55,3 +55,19 @@ test('shareClaudeHome links CLAUDE.md, skills/ and matching project memory witho
   assert.ok(cleaned.changes.some((c) => c.includes('removed')));
   assert.equal(fs.existsSync(path.join(extra, 'CLAUDE.md')), false);
 });
+
+test('shareClaudeHome links rules/, where the memory vault writes rule topics, once ~/.claude has it', () => {
+  // Codex and Neon's review, 1 Dec 2026: an extra login loaded CLAUDE.md but none of its topics.
+  const root = tmp();
+  const main = path.join(root, '.claude');
+  const extra = path.join(root, 'accounts', 'claude-1');
+  fs.mkdirSync(extra, { recursive: true });
+  fs.mkdirSync(main, { recursive: true });
+  shareClaudeHome(main, extra);
+  assert.equal(fs.existsSync(path.join(extra, 'rules')), false, 'nothing to link yet');
+  fs.mkdirSync(path.join(main, 'rules'));
+  fs.writeFileSync(path.join(main, 'rules', 'typescript.md'), '- Await every promise.\n');
+  shareClaudeHome(main, extra);
+  assert.equal(fs.lstatSync(path.join(extra, 'rules')).isSymbolicLink(), true);
+  assert.match(fs.readFileSync(path.join(extra, 'rules', 'typescript.md'), 'utf8'), /Await/);
+});

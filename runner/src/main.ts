@@ -45,6 +45,7 @@ import { AgentArchive, ARCHIVE_EXPERIMENT, ARCHIVE_MCP_NAME, archiveMcpServer, a
 import { AGENT_PLUGINS_EXPERIMENT, AgentPluginsStore, agentPluginMethods, wrapStdioWithCwd, type RunnerMcpServer } from './agent-plugins.ts';
 import { MemorySync } from './memory-sync.ts';
 import { MemoryVault, memoryVaultMethods, repoFolderForCwd, runnerVaultHooks, VAULT_EXPERIMENT } from './memory-vault.ts';
+import { RULES_PATH, rulesLoadedNatively, VaultRules, writesGlobalRules } from './vault-rules.ts';
 import { Reinstaller } from './reinstall.ts';
 import { MacScreen } from './mac-screen.ts';
 import { Projects, drainProjectMethods, projectMethods } from './projects.ts';
@@ -66,7 +67,7 @@ import { heldBackBrief, heldBackTitle } from './updates/held-thread.ts';
 import { ConvexUseTally } from './convex-use.ts';
 import { CodexAdapter } from './adapters/codex/adapter.ts';
 import { AcpAdapter } from './adapters/acp/adapter.ts';
-import { ACP_AGENTS, ACP_PROVIDERS, type AcpProvider } from './adapters/acp/agents.ts';
+import { ACP_AGENTS, ACP_PROVIDERS, opencodeEnv, type AcpProvider } from './adapters/acp/agents.ts';
 import { acpAsker } from './models/acp-oneshot.ts';
 import { codexAsker } from './models/codex-oneshot.ts';
 import { PROVIDER_INFO } from './providers.ts';
@@ -545,6 +546,8 @@ async function main(): Promise<void> {
   let atMac: boolean | undefined;
   // Set once Recipes is made, further down.
   let recipesHabits: (() => string) | undefined;
+  // Set once sync is made, further down (vault-rules.ts).
+  let vaultRules: VaultRules | undefined;
   const instructions = new InstructionsStore({ home: cfg.home, token, publish: (n) => runner.publish(n) });
   // Unified git-backed Markdown Memory Vault (memory-vault.ts, memoryVault experiment),
   // HMAC-keyed by the runner's startup token so direct filesystem edits cannot bypass gates.
@@ -586,6 +589,20 @@ async function main(): Promise<void> {
           claudeDirs: runner.safeAccounts().filter((a) => a.provider === 'claude').map((a) => a.configDir),
           projects: projects.list({ archived: true }),
         }),
+      rules: (rec) => {
+        // On the main Mac an edit to ~/.claude/CLAUDE.md becomes a proposal and
+        // the file goes back first, so the CLI reads the approved rules; a CLI
+        // that reads them itself isn't handed them again. Asked of RULES.md once
+        // healed, or the last approved if the vault's can't be read.
+        vaultRules?.syncSafely();
+        const configDir = runner.safeAccounts().find((a) => a.id === rec.accountId)?.configDir;
+        const env = rec.provider === 'opencode' ? { ...process.env, ...opencodeEnv() } : process.env;
+        const rules = vaultRules?.approvedRules() ?? memoryVault.heal(RULES_PATH);
+        return {
+          rulesLoadedNatively: rulesLoadedNatively(rec.provider ?? 'claude', { home: os.homedir(), configDir, env }, rules),
+          ...(rules !== undefined ? { rulesFallback: rules } : {}),
+        };
+      },
     }),
     projects,
     atMac: () => atMac,
@@ -1031,13 +1048,20 @@ async function main(): Promise<void> {
           claudeDirs: runner.safeAccounts().filter((a) => a.provider === 'claude').map((a) => a.configDir),
           projects: projects.list({ archived: true }),
         });
-        return memoryVault.scanForSync();
+        const files = memoryVault.scanForSync();
+        // RULES.md as last approved, never left out (and so gone) for being unreadable now (vault-rules.ts).
+        const rules = vaultRules?.approvedRules();
+        if (rules !== undefined) files.set(`vault/${RULES_PATH}`, rules);
+        return files;
       },
       scanLocal: () => memoryVault.scanLocalForOffers(),
       isVerified: (p) => memoryVault.isVerified(p),
       apply: (p, text) => memoryVault.applySynced(p, text),
+      removed: (p) => memoryVault.removedThroughVault(p),
     },
     sign: (text) => crypto.createHmac('sha256', token).update(text, 'utf8').digest('hex'),
+    // While the vault writes CLAUDE.md, what it would write goes up, never the file as it is (vault-rules.ts).
+    globalText: () => vaultRules?.globalForSync(),
     claudeDirs: () => runner.safeAccounts().filter((a) => a.provider === 'claude').map((a) => a.configDir),
     codexDirs: () => runner.safeAccounts().filter((a) => a.provider === 'codex').map((a) => a.configDir),
     scrub: (text) => redactSecrets(scrubber.known.mask(text)).text,
@@ -1185,6 +1209,17 @@ async function main(): Promise<void> {
     startedAt,
     clock: realClock,
     log,
+  });
+  // The vault's RULES.md as ~/.claude/CLAUDE.md, on the main Mac's own runner
+  // only (vault-rules.ts, the memoryVault experiment).
+  vaultRules = new VaultRules({
+    vault: memoryVault,
+    dataDir: cfg.home,
+    home: os.homedir(),
+    on: () => writesGlobalRules({ vaultOn: experimentOn(cfg.home, VAULT_EXPERIMENT), dataDir: cfg.home, realDataDir: defaultHome(), box: Boolean(box), copyOfReal: Boolean(copyOfReal), secondRunner: sync.secondRunner() }),
+    sign: (text) => crypto.createHmac('sha256', token).update(`vault-rules\n${text}`, 'utf8').digest('hex'),
+    log,
+    onChange: () => runner.publish({ method: 'memoryVault.updated', params: {} }),
   });
   // A Mac waking from sleep, or a box resumed: a new websocket at once,
   // rather than a minute on a dead one (clock-jump.ts).
@@ -1566,7 +1601,11 @@ async function main(): Promise<void> {
       ensureImported: ensureVaultImported,
       dreamStatus: () => librarian.dreamStatus(),
       dreamNow: () => librarian.dreamSweep({ force: true }),
-      publish: () => runner.publish({ method: 'memoryVault.updated', params: {} }),
+      publish: () => {
+        runner.publish({ method: 'memoryVault.updated', params: {} });
+        // An approved RULES.md goes to CLAUDE.md now, not at the next minute.
+        vaultRules?.syncSafely();
+      },
     }),
     ...connectorsMethods(connectors),
     ...agentPluginMethods(agentPlugins),
@@ -2273,6 +2312,7 @@ async function main(): Promise<void> {
     if (!box && !copyOfReal) mailWatch.start();
     if (!box && !copyOfReal) agentArchive.start();
     if (!box && !copyOfReal) recipes.start();
+    vaultRules?.start();
     if (!copyOfReal) loginSharer.start();
     refreshNames();
     moves.start();
@@ -2388,6 +2428,7 @@ async function main(): Promise<void> {
     const checksDone = scheduler.settled(/^SIG|supervisor/.test(signal) || leavingAfterError ? 15_000 : undefined);
     librarian.stop();
     memorySync.stop();
+    vaultRules?.stop();
     stuckJobs.stop();
     frozenClis.stop();
     macScreen?.stop();
@@ -2503,6 +2544,7 @@ async function main(): Promise<void> {
       secretCheck.stop();
       // The new release syncs memory from here on, not both.
       memorySync.stop();
+      vaultRules?.stop();
       void sync.stop();
       // The older runners it was connected to are the new primary's now:
       // it connects to every one of them, and each thread they hand over

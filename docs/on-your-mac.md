@@ -478,8 +478,8 @@ output cannot renew image work. Rejected oversized output imports no images.
   clears the refusal automatically.
 - **Extra Claude logins share `~/.claude`** (`runner/src/claude-home-share.ts`):
   before each Claude thread starts on a login other than `~/.claude` itself
-  (`claude-1`...), the runner links that login's `CLAUDE.md`, `skills` and
-  matching `projects/<slug>/memory` folder to `~/.claude`'s, never replacing a
+  (`claude-1`...), the runner links that login's `CLAUDE.md`, `skills`,
+  `rules` and matching `projects/<slug>/memory` folder to `~/.claude`'s, never replacing a
   real file or folder the login owns itself, and leaving sign-in files and
   transcripts alone.
 - **Extra Codex logins share `~/.codex`** (`runner/src/codex-home-share.ts`):
@@ -496,6 +496,30 @@ output cannot renew image work. Rejected oversized output imports no images.
   linked if that's the Keychain), it starts `codex app-server` on `~/.codex`
   for a moment and asks (`config/read`, `hooks/list`; no thread, no model),
   again only when `~/.codex`'s `config.toml` or `hooks.json` changes.
+- **With the Memory vault experiment on, your global rules come from the
+  vault** (`runner/src/vault-rules.ts`), on your main Mac's own runner only
+  (never another runner, a box or a dev runner). Until a `global/RULES.md`
+  is approved it only reads `~/.claude/CLAUDE.md` and offers it as a
+  proposal for one (once per text). From then on `~/.claude/CLAUDE.md` is
+  written from it, with a first line saying so, atomically to the file's
+  real path so links to it stay links, and each vault
+  `global/rules/<name>.md` to `~/.claude/rules/<name>.md` (removed only when
+  a topic is emptied by an approval). `~/.claude/rules` is the vault's own:
+  any other `.md` file, folder or link there, or the folder itself being a
+  link, is moved into `vault-rules-kept/` in the data folder (a topic's text
+  saved as a proposal). A linked `~/.claude` is left alone, and every brief
+  carries the rules instead. When the
+  runner starts, before each new session, after a rule proposal is approved
+  or dismissed and once a minute, it reads those files back: an edit there
+  is saved as a proposal in `memory-vault-proposals/` (one over the size a
+  proposal holds is moved whole into `vault-rules-kept/` in the data folder)
+  and the file is written again. A file that has been made a link
+  elsewhere is replaced by the file (where it led is left alone), and one it
+  can't read is left as it is. A vault rules file deleted or changed on disk
+  is put back from the vault's git history first; if it can't be, the file
+  stays at the last rules written, and with no record of that it is left
+  alone and offered again. What it last wrote is in
+  `vault-rules.json` in the data folder, HMAC-checked with the runner's token.
 - **A Claude login's year-long token, if you make one**
   (`runner/src/year-token.ts`, `desktop/core/src/claude_token.py`): Year-long
   token… on a Claude login's row in Usage opens Terminal on `claude
@@ -1087,11 +1111,21 @@ output cannot renew image work. Rejected oversized output imports no images.
   named by a hash of its files, so sessions with the same memory share one;
   it's removed once no thread active in the last 14 days names it and it's
   an hour old, and never while a runner handover is under way.
-  Agent writes to Tier-1 rule files (`RULES.md`, `CREW.md`, `COORDINATOR.md`)
-  save as proposals under `memory-vault-proposals/`, and untrusted or remote
+  Agent writes to Tier-1 rule files (`RULES.md`, `global/rules/*.md`,
+  `CREW.md`, `COORDINATOR.md`) save as proposals under
+  `memory-vault-proposals/`, and untrusted or remote
   writes quarantine under `memory-offers/`. On backend API 117 and newer,
   `memory-sync.ts` syncs `vault/...` files across runners through Convex
-  (`runner/src/memory-vault.ts`, `runner/src/memory-sync.ts`).
+  (`runner/src/memory-vault.ts`, `runner/src/memory-sync.ts`). On the main
+  Mac it reads `~/.claude/CLAUDE.md` and the files it wrote in
+  `~/.claude/rules/` (see "With the Memory vault experiment on, your global
+  rules come from the vault" above), and before each session it reads the
+  file the thread's CLI loads rules from (the login's `CLAUDE.md`, or its
+  `AGENTS.md` unless an `AGENTS.override.md` is there; for OpenCode
+  `~/.claude/CLAUDE.md`, unless `~/.config/opencode/AGENTS.md` or one in its
+  config folder is there) to tell whether the brief needs the rules too.
+  With Shared memory on as well, the `CLAUDE.md` it puts up is the one the
+  vault writes, not the file as it is.
 - Token Stats' files, if you have that app, and any logins you've added
   under `accounts` in its data folder (`claude-1`, `codex-1`...). Also each
   folder listed in runner.json's `claudeLogins`, as for those: its `.claude.json` (for the email),

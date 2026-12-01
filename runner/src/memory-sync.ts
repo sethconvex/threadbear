@@ -65,6 +65,10 @@ export type MemoryVaultSync = {
   scanLocal?: () => Map<string, string>;
   isVerified?: (vaultPrefixedPath: string) => boolean;
   apply: (vaultPrefixedPath: string, text: string | undefined) => boolean;
+  // The main Mac: whether a file no longer scanned was removed through the
+  // vault. Only that goes to other runners as gone, never one that's just
+  // unreadable or deleted outside it for now.
+  removed?: (vaultPrefixedPath: string) => boolean;
 };
 
 export type MemorySyncDeps = {
@@ -75,6 +79,9 @@ export type MemorySyncDeps = {
   on: () => boolean;
   // Unified Memory Vault (memory-vault.ts, memoryVault experiment).
   vault?: MemoryVaultSync;
+  // The main Mac's global CLAUDE.md as it goes up while the vault writes that
+  // file (vault-rules.ts), undefined for the file as it is.
+  globalText?: () => string | undefined;
   // HMAC signer keyed by the runner's startup token: authenticates pulled
   // vault cache entries so a forged memory-sync.json + memory-cache/ on a
   // follower can never be signed into live vault rules.
@@ -435,6 +442,9 @@ export class MemorySync {
 
   private async putUp(): Promise<void> {
     const local = this.deps.on() ? scanLocal(this.deps.home, this.deps.claudeDirs()) : new Map<string, string>();
+    // Never an edit to the file not yet approved: what the vault writes there.
+    const global = this.deps.on() ? this.deps.globalText?.() : undefined;
+    if (global !== undefined) local.set(GLOBAL_PATH, global);
     const vaultActive = Boolean(this.deps.vault?.on() && this.backend?.vaultSync);
     if (vaultActive) {
       for (const [p, text] of this.deps.vault!.scan()) {
@@ -450,6 +460,7 @@ export class MemorySync {
     for (const p of Object.keys(this.manifest.files)) {
       // Only mark gone for a namespace we actually scanned this pass.
       if (p.startsWith('vault/') && !vaultActive) continue;
+      if (p.startsWith('vault/') && !local.has(p) && this.deps.vault?.removed && !this.deps.vault.removed(p)) continue;
       if (!p.startsWith('vault/') && !this.deps.on()) continue;
       if (!local.has(p)) changes.push({ path: p, hash: sha256(''), gone: true });
     }
@@ -672,6 +683,9 @@ export class MemorySync {
     if (this.deps.on() && this.manifest.files[GLOBAL_PATH] === undefined) local.set(GLOBAL_PATH, targetsOf(GLOBAL_PATH, home, claude, codex));
     if (vaultSync) {
       for (const p of (vaultSync.scanLocal ? vaultSync.scanLocal() : vaultSync.scan()).keys()) {
+        // A vault path the backend doesn't take (global/rules/ topics) would
+        // fail the whole offer batch: it stays on this runner.
+        if (!memoryPathOk(p)) continue;
         const f = path.join(vaultSync.dir, ...p.slice('vault/'.length).split('/'));
         local.set(p, [f]);
       }

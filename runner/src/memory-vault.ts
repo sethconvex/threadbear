@@ -3,6 +3,7 @@
 // the split between per-CLI auto-memory folders and runner-local project notes:
 //
 //   global/RULES.md                     Tier 1 (user-approved rules; proposal-only for agents)
+//   global/rules/*.md                   Tier 1 (rule topics; written to ~/.claude/rules/, vault-rules.ts)
 //   global/MEMORY.md + global/topics/*  Tier 2 (global durable facts & preferences)
 //   projects/<id>/GOALS.md, STATE.md,
 //   projects/<id>/NOTES.md              Tier 2 (mirrored from projects.json; cleared when empty)
@@ -41,13 +42,21 @@ const NAME = '[A-Za-z0-9][A-Za-z0-9._-]*\\.md';
 const PROJ = '[A-Za-z0-9][A-Za-z0-9_-]{0,63}';
 const REPO = '~(?:-[A-Za-z0-9-]*)?';
 
-export const VAULT_TIER1_PATH = new RegExp(`^(?:global/RULES\\.md|projects/${PROJ}/(?:CREW|COORDINATOR)\\.md)$`);
+export const VAULT_TIER1_PATH = new RegExp(`^(?:global/RULES\\.md|global/rules/${NAME}|projects/${PROJ}/(?:CREW|COORDINATOR)\\.md)$`);
 export const VAULT_TIER2_TOPIC_PATH = new RegExp(`^(?:global/topics/${NAME}|projects/${PROJ}/topics/${NAME}|repos/${REPO}/topics/${NAME})$`);
 export const VAULT_TIER2_PATH = new RegExp(
   `^(?:global/MEMORY\\.md|global/topics/${NAME}|projects/${PROJ}/(?:GOALS|STATE|NOTES|MEMORY)\\.md|projects/${PROJ}/topics/${NAME}|repos/${REPO}/MEMORY\\.md|repos/${REPO}/topics/${NAME})$`,
 );
 export const VAULT_PATH = new RegExp(`^(?:${VAULT_TIER1_PATH.source.slice(1, -1)}|${VAULT_TIER2_PATH.source.slice(1, -1)})$`);
 export const MAX_VAULT_PATH = 220;
+// The global rules (RULES.md and rule topics) are written out as files CLIs
+// load (vault-rules.ts), with a first line added: room is kept for it under
+// what readers take.
+const GLOBAL_RULES_PATH = /^global\/(?:RULES\.md|rules\/[^/]+)$/;
+export const MAX_RULES_BODY = MAX_MEMORY_FILE - 1024;
+export function isGlobalRulesPath(rel: string): boolean {
+  return GLOBAL_RULES_PATH.test(rel);
+}
 const PROPOSAL_ID_RE = /^[0-9a-f]{12}-[A-Za-z0-9._-]+\.md$/;
 
 const SIG_CONTEXT = 'threadbear-memory-vault-v1\n';
@@ -108,6 +117,12 @@ export type VaultBriefOpts = {
   // started (a project it joined since, Runner.projectNews): no global rules
   // or memory and no repo memory.
   projectsOnly?: boolean;
+  // The thread's CLI loads global/RULES.md by itself, as the CLAUDE.md or
+  // AGENTS.md written from it (vault-rules.ts), so the brief leaves it out.
+  rulesLoadedNatively?: boolean;
+  // RULES.md as last approved, for when the vault's own can't be read or
+  // healed (vault-rules.ts keeps a signed copy).
+  rulesFallback?: string;
 };
 
 // The snapshot views threads name (MemoryVault's viewsInUse). `complete`:
@@ -184,6 +199,7 @@ export function decodeProposalTarget(id: string): string | undefined {
   const rest = id.slice(13); // strip `<12-hex>-`
   let rel: string | undefined;
   if (rest === 'global__RULES.md') rel = 'global/RULES.md';
+  else if (rest.startsWith('global__rules__')) rel = `global/rules/${rest.slice('global__rules__'.length)}`;
   else if (rest.startsWith('projects__') && rest.endsWith('__CREW.md')) {
     rel = `projects/${rest.slice('projects__'.length, -'__CREW.md'.length)}/CREW.md`;
   } else if (rest.startsWith('projects__') && rest.endsWith('__COORDINATOR.md')) {
@@ -473,8 +489,8 @@ export class MemoryVault {
     if (!rel) return { outcome: 'rejected', path: relPath, reason: 'Path is outside the allowed memory vault layout.' };
     if (typeof rawContent !== 'string') return { outcome: 'rejected', path: rel, reason: 'Content must be text.' };
     const text = opts.scrub ? opts.scrub(rawContent) : rawContent;
-    if (Buffer.byteLength(text, 'utf8') > MAX_MEMORY_FILE) {
-      return { outcome: 'rejected', path: rel, reason: `File exceeds the ${MAX_MEMORY_FILE}-byte limit.` };
+    if (Buffer.byteLength(text, 'utf8') > (isGlobalRulesPath(rel) ? MAX_RULES_BODY : MAX_MEMORY_FILE)) {
+      return { outcome: 'rejected', path: rel, reason: `File exceeds the ${isGlobalRulesPath(rel) ? MAX_RULES_BODY : MAX_MEMORY_FILE}-byte limit.` };
     }
     const clean = text.replace(/\r\n/g, '\n');
     const hash = sha256(clean).slice(0, 12);
@@ -509,10 +525,14 @@ export class MemoryVault {
     this.ensureInit();
     const rel = normalizeVaultPath(relPath);
     if (!rel || !isTier1VaultPath(rel)) return { outcome: 'rejected', path: relPath, reason: 'Not a Tier-1 rule path.' };
-    if (Buffer.byteLength(rawContent, 'utf8') > MAX_MEMORY_FILE) {
-      return { outcome: 'rejected', path: rel, reason: `File exceeds the ${MAX_MEMORY_FILE}-byte limit.` };
+    const limit = isGlobalRulesPath(rel) ? MAX_RULES_BODY : MAX_MEMORY_FILE;
+    if (Buffer.byteLength(rawContent, 'utf8') > limit) {
+      return { outcome: 'rejected', path: rel, reason: `File exceeds the ${limit}-byte limit.` };
     }
     const clean = rawContent.replace(/\r\n/g, '\n');
+    // Emptied global rules stay as an empty signed file, so an approved
+    // empty one is told apart from one deleted outside the vault (vault-rules.ts).
+    if (!clean.trim() && isGlobalRulesPath(rel)) return this.commitFile(this.dir, rel, '', 'user', true);
     if (!clean.trim()) {
       this.removeFile(rel, 'user');
       return { outcome: 'written', path: rel, reason: 'Cleared Tier-1 rule.' };
@@ -559,8 +579,9 @@ export class MemoryVault {
           continue;
         }
         const text = (opts.scrub ? opts.scrub(rawBody) : rawBody).replace(/\r\n/g, '\n');
-        if (Buffer.byteLength(text, 'utf8') > MAX_MEMORY_FILE) {
-          results.push({ outcome: 'rejected', path: rel, reason: `File exceeds the ${MAX_MEMORY_FILE}-byte limit.` });
+        const limit = isGlobalRulesPath(rel) ? MAX_RULES_BODY : MAX_MEMORY_FILE;
+        if (Buffer.byteLength(text, 'utf8') > limit) {
+          results.push({ outcome: 'rejected', path: rel, reason: `File exceeds the ${limit}-byte limit.` });
           continue;
         }
         if (isTier1VaultPath(rel)) {
@@ -769,7 +790,11 @@ export class MemoryVault {
   sessionBrief(opts: VaultBriefOpts): VaultBrief | undefined {
     const mode = opts.memoryMode ?? 'full';
     if (mode === 'none') return undefined;
-    if (!isDirectory(this.dir)) return undefined;
+    if (!isDirectory(this.dir)) {
+      // The vault gone from disk: the last approved rules still go out (vault-rules.ts).
+      const rules = opts.rulesLoadedNatively || opts.projectsOnly ? undefined : opts.rulesFallback?.trim();
+      return rules ? { text: `[Threadbear Memory Vault] The vault can't be read right now; these are the last approved global rules.\n\n## Global Rules\n${rules}` } : undefined;
+    }
 
     const role = opts.role ?? 'normal';
     const projectsOnly = opts.projectsOnly === true;
@@ -783,8 +808,9 @@ export class MemoryVault {
 
     const blocks: string[] = [];
 
-    const rules = verifiedFiles.get('global/RULES.md')?.trim();
-    if (rules) blocks.push(`## Global Rules\n${clipIndex(rules, MAX_GLOBAL_CHARS)}`);
+    const rules = opts.rulesLoadedNatively || projectsOnly ? undefined : (verifiedFiles.get('global/RULES.md') ?? opts.rulesFallback)?.trim();
+    // Whole: a CLI not loading CLAUDE.md has no other copy of them.
+    if (rules) blocks.push(`## Global Rules\n${rules}`);
 
     if (mode === 'full') {
       const globalMem = verifiedFiles.get('global/MEMORY.md')?.trim();
@@ -873,6 +899,20 @@ export class MemoryVault {
    */
   scanLocalForOffers(): Map<string, string> {
     return this.walkVault(false);
+  }
+
+  /**
+   * Whether a `vault/<rel>` file is gone because the vault removed it (its
+   * signature forgotten with it), so other runners should drop it too. One
+   * deleted or spoiled outside the vault isn't, nor are the global rules,
+   * which an approval empties but never removes (vault-rules.ts).
+   */
+  removedThroughVault(vaultPrefixedPath: string): boolean {
+    const rel = vaultPrefixedPath.startsWith('vault/') ? normalizeVaultPath(vaultPrefixedPath.slice('vault/'.length)) : undefined;
+    if (!rel || isGlobalRulesPath(rel)) return false;
+    this.refreshSigsIfChanged();
+    const target = safeTarget(this.dir, rel);
+    return !(rel in this.sigs) && (!target || !fs.existsSync(target));
   }
 
   /** Returns true when a `vault/<rel>` file exists on disk and passes HMAC verification. */
@@ -1032,6 +1072,7 @@ export class MemoryVault {
         if (normalizeVaultPath(r)) rels.add(r);
       }
     };
+    if (!projectsOnly) addTopics('global/rules');
     if (mode === 'full' && !projectsOnly) {
       rels.add('global/MEMORY.md');
       addTopics('global/topics');
@@ -1057,6 +1098,29 @@ export class MemoryVault {
       if (ok !== undefined) verified.set(rel, ok);
     }
     return verified;
+  }
+
+  /**
+   * One file verified and healed as a session's brief does (healFile), and
+   * one deleted outside the vault put back from git HEAD while HEAD's copy
+   * still matches its signature: a deleted RULES.md mustn't leave whatever
+   * is in CLAUDE.md in force (vault-rules.ts). Removed through the vault,
+   * its signature is gone too, so it stays removed.
+   */
+  heal(relPath: string): string | undefined {
+    const rel = normalizeVaultPath(relPath);
+    if (!rel) return undefined;
+    const healed = this.healFile(rel);
+    if (healed !== undefined || !this.gitEnabled || !isDirectory(path.join(this.dir, '.git'))) return healed;
+    // Only one still signed: without a signature HEAD's copy can't be checked.
+    this.refreshSigsIfChanged();
+    const target = safeTarget(this.dir, rel);
+    if (!(rel in this.sigs) || !target || fs.existsSync(target)) return undefined;
+    const head = gitRun(this.dir, ['show', `HEAD:${rel}`]);
+    if (!head.ok || !this.verified(rel, head.stdout)) return undefined;
+    atomicWriteFileSync(target, head.stdout, 0o600);
+    this.log?.warn('memory vault restored a file deleted outside it from git HEAD', { path: rel });
+    return head.stdout;
   }
 
   private healFile(rel: string): string | undefined {
@@ -1655,6 +1719,9 @@ export class MemoryVault {
   }
 }
 
+// What runnerVaultHooks reads of a thread's record.
+export type VaultThread = { cwd: string; provider?: string; accountId?: string };
+
 /**
  * The Runner's vault hooks (RunnerDeps.memoryBrief and memoryViewInUse) as
  * main.ts gives them, and the tests too, so every field of a request reaches
@@ -1663,16 +1730,25 @@ export class MemoryVault {
  */
 export function runnerVaultHooks(
   vault: MemoryVault,
-  opts: { on: () => boolean; home: string; prepare?: () => void },
+  opts: {
+    on: () => boolean;
+    home: string;
+    prepare?: () => void;
+    // How this thread gets the global rules (vault-rules.ts): left out when
+    // its CLI loads them itself, the last approved when the vault's can't be
+    // read. Asked for a fresh brief and a whole one re-sent mid-session alike,
+    // so either way they come by exactly one route.
+    rules?: (rec: VaultThread) => Pick<VaultBriefOpts, 'rulesLoadedNatively' | 'rulesFallback'>;
+  },
 ): {
-  memoryBrief: (rec: { cwd: string }, req: Omit<VaultBriefOpts, 'cwd' | 'home'>) => Partial<VaultBrief> | undefined;
+  memoryBrief: (rec: VaultThread, req: Omit<VaultBriefOpts, 'cwd' | 'home'>) => Partial<VaultBrief> | undefined;
   memoryViewInUse: (view: string) => boolean;
 } {
   return {
     memoryBrief: (rec, req) => {
       if (!opts.on()) return undefined;
       opts.prepare?.();
-      return vault.sessionBrief({ ...req, cwd: rec.cwd, home: opts.home }) ?? {};
+      return vault.sessionBrief({ ...req, ...opts.rules?.(rec), cwd: rec.cwd, home: opts.home }) ?? {};
     },
     memoryViewInUse: (view) => vault.useView(view),
   };

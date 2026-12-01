@@ -15,7 +15,8 @@ import { homeSlug } from './memory-sync.ts';
 
 export type ClaudeShareReport = { changes: string[]; skipped: string[] };
 
-const TOP_LEVEL = ['CLAUDE.md', 'skills'] as const;
+// rules/: Claude Code's topic rules, which the memory vault writes (vault-rules.ts).
+const TOP_LEVEL = ['CLAUDE.md', 'skills', 'rules'] as const;
 
 function realOr(p: string): string {
   try {
@@ -69,7 +70,7 @@ function linkTo(target: string, link: string, report: ClaudeShareReport, platfor
 }
 
 /**
- * Links CLAUDE.md, skills/ and (when `cwd` has a project memory dir in
+ * Links CLAUDE.md, skills/, rules/ and (when `cwd` has a project memory dir in
  * `mainDir`) projects/<slug>/memory from `loginDir` back to `mainDir`.
  * Safe to call before every session start: once linked, it only checks.
  */

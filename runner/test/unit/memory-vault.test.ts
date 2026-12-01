@@ -168,7 +168,7 @@ test('findings #2 & #4: syncProject mirrors to NOTES.md without clobbering learn
   assert.match(briefAfterClear, /Fly Machines/);
 });
 
-test('finding #3: clearing a Tier-1 rule removes it and importLegacyOnce never duplicates Settings standing instructions', () => {
+test('finding #3: clearing a Tier-1 rule empties it and importLegacyOnce never duplicates Settings standing instructions', () => {
   const root = tmp();
   const home = path.join(root, 'Users', 'alex');
   const dataDir = path.join(root, 'data');
@@ -179,9 +179,14 @@ test('finding #3: clearing a Tier-1 rule removes it and importLegacyOnce never d
 
   vault.writeUserRule('global/RULES.md', '- RULE_A');
   assert.match(vault.read('global/RULES.md')!, /RULE_A/);
+  // RULES.md stays as an empty signed file, told apart from one deleted
+  // outside the vault (vault-rules.ts); CREW.md and the rest go.
   vault.writeUserRule('global/RULES.md', '');
-  assert.equal(vault.read('global/RULES.md'), undefined);
+  assert.equal(vault.read('global/RULES.md'), '');
   assert.equal(vault.briefFor({ cwd: home, home, projectIds: [] }), undefined);
+  vault.writeUserRule('projects/p_1/CREW.md', '- Crew');
+  vault.writeUserRule('projects/p_1/CREW.md', '');
+  assert.equal(vault.read('projects/p_1/CREW.md'), undefined);
 });
 
 test('applyInWorktree commits dreamer updates cleanly, signs them, and still protects Tier-1 rules', () => {
