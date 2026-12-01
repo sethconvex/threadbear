@@ -177,7 +177,7 @@ pull that renamed the repo's package `zod` sent `import 'zod'` to one of
 the repo's scripts (Gautam's scan, 6 Nov); a workspace package (a link
 in `node_modules` to `packages/x`, which Node follows) is a file of the
 repo's that nothing hashed in the same way, so it refuses the patch too.
-`#` imports are refused for the same reason (above).
+`#` imports are refused for the same reason (above). And [What a trusted patch shares](trust-shared.md).
 
 **Committed node_modules.** A repo can commit its own
 `node_modules/zod` (`git add -f` gets past `.gitignore`), and `import

@@ -6,11 +6,13 @@ import { parentPort } from 'node:worker_threads';
 import { claudeCommandsKinds } from './claude-trust.ts';
 import { lookAhead } from './look-ahead.ts';
 import { noFifoReads } from './no-fifo-reads.ts';
+import { adoptStartupEnv } from './startup-env.ts';
 import { codeOfUnhashedPatch } from './unhashed-scan.ts';
 import type { TrustRequest, TrustReply } from './trust-off-thread.ts';
 
 // No read in a look waits on a FIFO (no-fifo-reads.ts).
 function answer(req: TrustRequest): unknown {
+  if (req.env) adoptStartupEnv(req.env);
   return noFifoReads(() => look(req));
 }
 

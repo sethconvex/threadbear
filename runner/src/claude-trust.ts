@@ -16,8 +16,8 @@
 //
 // Trust itself is kept with the patches' (patch-trust.ts), per folder,
 // under the same folder key, so a worktree counts as its main checkout.
-import crypto from 'node:crypto';
-import fs from 'node:fs';
+import fs, { digestOf } from './trusted-fs.ts';
+import type { Dirent } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { followOptions } from './module-scan.ts';
@@ -218,7 +218,7 @@ function commandsOf(cwd: string, home: string, opts: ClaudeOptions, findMarkdown
   }
   // Nothing found, unless the look for nested skills couldn't finish:
   // then what it missed can't be vouched for either.
-  if (!files.length) return incomplete ? { files: [], named: [], hash: sha256(Buffer.from(incomplete)), read: {}, incomplete } : undefined;
+  if (!files.length) return incomplete ? { files: [], named: [], hash: sha256(incomplete), read: {}, incomplete } : undefined;
   if (grants) incomplete ??= threadbearGrant(parts);
   const follow = reachedFiles(parts, dir, files);
   incomplete ??= follow.problem;
@@ -251,7 +251,7 @@ function commandsOf(cwd: string, home: string, opts: ClaudeOptions, findMarkdown
   // joined paths that could hold newlines, and was fooled: Gautam's scan,
   // 6 Nov. Moving this to its JSON form too would ask about every
   // folder's Claude settings again for nothing.)
-  const hash = sha256(Buffer.from(['threadbear-claude-1', stableJson(parts), ...lines].join('\n')));
+  const hash = sha256(['threadbear-claude-1', stableJson(parts), ...lines].join('\n'));
   const words = grants ? grantWords(parts) : [];
   return {
     files,
@@ -381,7 +381,7 @@ function walkMarkdown(root: string): string[] {
   for (let seen = 0; queue.length; seen++) {
     if (seen >= MAX_WALK) throw new TooBig(root);
     const d = queue.shift()!;
-    let entries: fs.Dirent[];
+    let entries: Dirent[];
     try {
       entries = fs.readdirSync(d, { withFileTypes: true });
     } catch {
@@ -658,7 +658,7 @@ function onDisk(dir: string): { skills: Set<string>; links: Set<string>; why?: s
   for (let seen = 0; queue.length; seen++) {
     if (seen >= MAX_AHEAD_DIRS) return { skills, links, why: `the folder has more than ${MAX_AHEAD_DIRS} folders, more than a look taken ahead goes through` };
     const rel = queue.shift()!;
-    let entries: fs.Dirent[];
+    let entries: Dirent[];
     try {
       entries = fs.readdirSync(path.join(dir, rel), { withFileTypes: true });
     } catch {
@@ -723,7 +723,7 @@ function walkForSkills(root: string, self: boolean): { files: string[]; problem?
     const real = realpath(d);
     if (seenDirs.has(real)) continue;
     seenDirs.add(real);
-    let entries: fs.Dirent[];
+    let entries: Dirent[];
     try {
       entries = fs.readdirSync(d, { withFileTypes: true });
     } catch {
@@ -1366,10 +1366,12 @@ function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+// JSON's own, taken as the runner starts (patch-trust.ts says why).
+const stringify = JSON.stringify;
 function stableJson(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(stableJson).join(',')}]`;
-  if (isObject(v)) return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stableJson(v[k])}`).join(',')}}`;
-  return JSON.stringify(v) ?? 'null';
+  if (isObject(v)) return `{${Object.keys(v).sort().map((k) => `${stringify(k)}:${stableJson(v[k])}`).join(',')}}`;
+  return stringify(v) ?? 'null';
 }
 
 function isFile(p: string): boolean {
@@ -1406,8 +1408,7 @@ function readOr(file: string): Buffer {
   }
 }
 
-const nativeCreateHash = crypto.createHash;
-
-function sha256(data: Buffer): string {
-  return nativeCreateHash('sha256').update(data).digest('hex');
+// Through trusted-fs.ts's one-shot hash, which a patch can't reach into.
+function sha256(data: Buffer | string): string {
+  return digestOf('sha256', data);
 }

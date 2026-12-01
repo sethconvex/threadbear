@@ -31,14 +31,15 @@
 // Not followed: programs on PATH and packages, as installed. What one of
 // those loads from the repo by its own rules (a test runner's tests, a
 // build's config) is past this, as node_modules is for patch files.
-import crypto from 'node:crypto';
 import { IS_WINDOWS, realPathSync, slashes } from './platform.ts';
-import fs from 'node:fs';
+import fs, { digestOf } from './trusted-fs.ts';
+import type { Stats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isBuiltin } from 'node:module';
 import { bareImport, inNodeModules, linkedPackages, packageFiles } from './tracked-packages.ts';
+import { startupEnv } from './startup-env.ts';
 
 // `outside`: with FollowOptions.outside, the scripts it runs or loads that
 // aren't the repo's, which a schedule's check binds too (patch-trust.ts).
@@ -440,9 +441,9 @@ export const DIRECT_SHELL_BUILTINS = new Set([
 // commands so a plain shell never reads startup files that mutate PATH.
 export const SHELL_STARTUP_VARS = ['ENV', 'BASH_ENV', 'ZDOTDIR', 'CDPATH', 'FPATH', 'fpath', 'SHELLOPTS', 'BASHOPTS'] as const;
 
-// Captured at module load before any user patch runs, so mutating
-// `crypto.createHash` cannot tamper with executable digests.
-const nativeCreateHash = crypto.createHash;
+// Who the runner runs as, read before any patch could change process.getuid.
+const MY_UID = process.getuid?.();
+const MY_GID = process.getgid?.();
 
 // Fingerprint-cached SHA-256 for user-owned executables resolved via PATH:
 // avoids re-reading unchanged binaries while invalidating on any modification.
@@ -457,16 +458,9 @@ export function hashFileCached(file: string): string | undefined {
   const hit = binHashCache.get(file);
   if (hit && hit.fp === fp) return hit.sha;
   try {
-    const hash = nativeCreateHash('sha256');
-    const fd = fs.openSync(file, 'r');
-    try {
-      const buf = Buffer.alloc(65536);
-      let n: number;
-      while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) hash.update(buf.subarray(0, n));
-    } finally {
-      fs.closeSync(fd);
-    }
-    const sha = hash.digest('hex');
+    // Read whole and hashed at once (trusted-fs.ts digestOf), as no Hash
+    // object can be trusted while a patch shares its classes.
+    const sha = digestOf('sha256', fs.readFileSync(file));
     if (binHashCache.size > 500) binHashCache.clear();
     binHashCache.set(file, { fp, sha });
     return sha;
@@ -583,21 +577,24 @@ function tempDirKeys(): string[] {
 // Whether a POSIX directory or file has unsafe ownership or write permissions
 // (world-writable, owned by another non-root user, or group-writable outside
 // the owner's own private group, root/wheel, or macOS Homebrew's admin group).
-function unsafeStatReason(st: fs.Stats, label: string): string | undefined {
+// The CI settings come from the environment as it was before any patch
+// ran (startup-env.ts), so a patch can't call every folder a tool cache
+// (Gemini's review of Daybreak 221).
+export function unsafeStatReason(st: Stats, label: string, env: Record<string, string | undefined> = startupEnv()): string | undefined {
   if (IS_WINDOWS) return undefined;
   const realKey = dirKey(realOrNearest(label));
   const ciToolCache =
-    process.env.GITHUB_ACTIONS === 'true' &&
-    process.env.RUNNER_ENVIRONMENT === 'github-hosted' &&
+    env.GITHUB_ACTIONS === 'true' &&
+    env.RUNNER_ENVIRONMENT === 'github-hosted' &&
     (insideDirKey(realKey, dirKey('/opt/hostedtoolcache')) ||
       insideDirKey(realKey, dirKey('/opt/pipx_bin')) ||
       insideDirKey(realKey, dirKey('/opt/pipx')) ||
-      (process.env.RUNNER_TOOL_CACHE ? insideDirKey(realKey, dirKey(process.env.RUNNER_TOOL_CACHE)) : false));
+      (env.RUNNER_TOOL_CACHE ? insideDirKey(realKey, dirKey(env.RUNNER_TOOL_CACHE)) : false));
   if ((st.mode & 0o002) !== 0 && !ciToolCache) return `contains world-writable path "${label}"`;
-  const myUid = process.getuid?.();
+  const myUid = MY_UID;
   if (myUid !== undefined && st.uid !== 0 && st.uid !== myUid && !ciToolCache) return `contains path "${label}" owned by another user`;
   if ((st.mode & 0o020) !== 0) {
-    const myGid = process.getgid?.();
+    const myGid = MY_GID;
     const ownPrivateGroup = myUid !== undefined && st.uid === myUid && myGid !== undefined && st.gid === myGid;
     const rootGroup = st.gid === 0;
     const macAdminDir =
@@ -634,7 +631,7 @@ export function inspectPathEntry(
   const keys = [dirKey(dir), dirKey(real)];
   // Check dangling symlinks too: a symlink into the repo or temp that doesn't
   // exist yet can appear later without changing PATH.
-  let lst: fs.Stats | undefined;
+  let lst: Stats | undefined;
   try {
     lst = fs.lstatSync(dir);
   } catch {
@@ -675,6 +672,7 @@ export function inspectPathEntry(
 // user-owned and must be included in trust hashes and Ask/Auto edit coverage.
 export function isSystemOwnedExecutable(file: string, realFile: string): boolean {
   if (IS_WINDOWS) {
+    const env = startupEnv();
     const normalizeWin = (p: string) => {
       const s = windowsSpelling(p);
       const raw = 'path' in s ? s.path : p;
@@ -683,17 +681,17 @@ export function isSystemOwnedExecutable(file: string, realFile: string): boolean
     const normFile = normalizeWin(file);
     const normReal = normalizeWin(realFile);
 
-    const userProfile = (process.env.USERPROFILE || process.env.HOME || '').toLowerCase();
+    const userProfile = (env.USERPROFILE || env.HOME || '').toLowerCase();
     const isUnderUser = (p: string) =>
       Boolean(userProfile && (p === userProfile || p.startsWith(userProfile.endsWith('\\') ? userProfile : userProfile + '\\')));
 
     if (isUnderUser(normFile) || isUnderUser(normReal)) return false;
 
-    const systemRoot = (process.env.SystemRoot || process.env.windir || 'C:\\Windows').toLowerCase();
-    const progFiles = (process.env.ProgramFiles || 'C:\\Program Files').toLowerCase();
-    const progFilesX86 = (process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)').toLowerCase();
-    const progData = (process.env.ProgramData || 'C:\\ProgramData').toLowerCase();
-    const toolCache = (process.env.RUNNER_TOOL_CACHE || process.env.AGENT_TOOLSDIRECTORY || '').toLowerCase();
+    const systemRoot = (env.SystemRoot || env.windir || 'C:\\Windows').toLowerCase();
+    const progFiles = (env.ProgramFiles || 'C:\\Program Files').toLowerCase();
+    const progFilesX86 = (env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)').toLowerCase();
+    const progData = (env.ProgramData || 'C:\\ProgramData').toLowerCase();
+    const toolCache = (env.RUNNER_TOOL_CACHE || env.AGENT_TOOLSDIRECTORY || '').toLowerCase();
 
     const isSystemDir = (p: string) => {
       const isUnder = (dir: string) => Boolean(dir && (p === dir || p.startsWith(dir.endsWith('\\') ? dir : dir + '\\')));
@@ -823,21 +821,55 @@ export function sanitizeExecutionPath(
   return { path: kept.length ? kept.join(path.delimiter) : fallback, stripped };
 }
 
+// Loader settings beyond RISKY_ENV a trust-bound command never starts with:
+// each makes Node, Bun, Python, Ruby, Perl or Java load code it names.
+const LOADER_ENV = new Set([
+  'NODE_OPTIONS', 'NODE_REPL_EXTERNAL_MODULE', 'PYTHONHOME', 'PYTHONUSERBASE', 'PYTHONEXECUTABLE', 'RUBYLIB', 'PERLLIB', 'PERL5DB',
+  'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'GCONV_PATH', 'LUA_INIT',
+]);
+const RISKY_ENV_UPPER = new Set([...RISKY_ENV, ...SHELL_STARTUP_VARS].map((k) => k.toUpperCase()));
+
+// Whether an environment variable makes a shell, Node or the dynamic loader
+// run other code (Daybreak 221): RISKY_ENV, the shells' startup variables,
+// LOADER_ENV, and any LD_*, DYLD_*, BUN_CONFIG_*, LUA_INIT_* setting or
+// bash's exported functions (BASH_FUNC_*), in any case (Windows reads
+// names without it). Not git's or npm's settings (GIT_SSH_COMMAND): what
+// starts from the runner's own environment (startup-env.ts) keeps yours.
+export function isLoaderEnv(name: string): boolean {
+  const n = name.toUpperCase();
+  return RISKY_ENV_UPPER.has(n) || LOADER_ENV.has(n) || /^(LD_|DYLD_|BUN_CONFIG_|LUA_INIT_|BASH_FUNC_)/.test(n);
+}
+
 // Sanitizes a child process environment for trust-bound automatic execution
 // (schedule checks, trusted hooks, trusted live commands): strips shell
-// startup variables and filters PATH through sanitizeExecutionPath.
+// startup variables and every loader setting (isLoaderEnv, Daybreak 221) and
+// filters PATH through sanitizeExecutionPath.
 export function sanitizeExecutionEnv(
   baseEnv: NodeJS.ProcessEnv | Record<string, string | undefined>,
   opts: { home?: string; top: string },
 ): Record<string, string | undefined> {
   const out: Record<string, string | undefined> = { ...baseEnv };
-  for (const k of SHELL_STARTUP_VARS) delete out[k];
-  const rawPath = out.PATH ?? (IS_WINDOWS ? out.Path : undefined) ?? '';
+  for (const k of Object.keys(out)) if (isLoaderEnv(k)) delete out[k];
+  const rawPath = out.PATH ?? (IS_WINDOWS ? Object.entries(out).find(([k]) => k.toUpperCase() === 'PATH')?.[1] : undefined) ?? '';
   if (IS_WINDOWS) {
     for (const k of Object.keys(out)) if (k.toUpperCase() === 'PATH' && k !== 'PATH') delete out[k];
   }
   out.PATH = sanitizeExecutionPath(rawPath, opts).path;
   return out;
+}
+
+// The environment a command bound to a patch's hash starts with (hooks,
+// actions, worktree setup and teardown, live commands): the runner's own as
+// it was before any patch's code ran (startup-env.ts), with what `extra`
+// adds for the thread on top, sanitized (Daybreak 221). `extra` is handed
+// that environment's PATH (`Path` and the like on Windows).
+export function trustBoundEnv(
+  extra: (runnerPath: string) => Record<string, string | undefined>,
+  opts: { home?: string; top: string },
+): Record<string, string | undefined> {
+  const base = startupEnv();
+  const runnerPath = (IS_WINDOWS ? Object.entries(base).find(([k]) => k.toUpperCase() === 'PATH')?.[1] : base.PATH) ?? '';
+  return sanitizeExecutionEnv({ ...base, ...extra(runnerPath) }, opts);
 }
 
 export function trustedProgramDirs(home: string, top: string, runnerPath: string = process.env.PATH ?? ''): Set<string> {
@@ -856,7 +888,7 @@ export function trustedProgramDirs(home: string, top: string, runnerPath: string
 // Whether a path is a symbolic link, or a folder with one in it (a few
 // thousand entries at most; past that, as if it had).
 function holdsLink(p: string, budget = { n: 2000 }): boolean {
-  let st: fs.Stats;
+  let st: Stats;
   try {
     st = fs.lstatSync(p);
   } catch {
@@ -1687,7 +1719,7 @@ class Reach {
       return;
     }
     const real = found;
-    let st: fs.Stats;
+    let st: Stats;
     try {
       st = fs.statSync(real);
     } catch {
@@ -4789,7 +4821,7 @@ export function readsInput(p: string): boolean {
   } catch {
     // not there, or a link to nowhere
   }
-  let st: fs.Stats;
+  let st: Stats;
   try {
     st = fs.statSync(p);
   } catch {
@@ -4869,8 +4901,8 @@ function mayRun(p: string): boolean {
   return !ext || RUNNABLE_EXT.includes(ext);
 }
 
-function sha256(data: Buffer): string {
-  return crypto.createHash('sha256').update(data).digest('hex');
+function sha256(data: Buffer | string): string {
+  return digestOf('sha256', data);
 }
 
 function isDir(p: string): boolean {

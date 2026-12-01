@@ -17,7 +17,7 @@ import { worktreeOpOf, worktreeRuntime, type WorktreeOpEvent, type WorktreeOpMov
 import type { Logger } from '../log.ts';
 import { automaticTrust, findWorktreePatch, isInside, readWorktreePatch, runCommand, type PatchSet, type WorktreePatch, worktreePatchFiles } from '../patches.ts';
 import { repoTop } from '../module-scan.ts';
-import { sanitizeExecutionEnv } from '../script-trust.ts';
+import { trustBoundEnv } from '../script-trust.ts';
 import { plainShell } from '../system-tools.ts';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -187,8 +187,9 @@ export const worktreesPart = {
         return;
       }
     }
-    const rawEnv = { ...process.env, ...threadEnv(rec.id, this.cfg.home) };
-    const env = setup.run ? sanitizeExecutionEnv(rawEnv, { home: os.homedir(), top: repoTop(realpath(made.worktree.path)) }) : rawEnv;
+    const env = setup.run
+      ? trustBoundEnv((runnerPath) => threadEnv(rec.id, this.cfg.home, runnerPath), { home: os.homedir(), top: repoTop(realpath(made.worktree.path)) })
+      : { ...process.env, ...threadEnv(rec.id, this.cfg.home) };
     const outcome = await runCommand(setup.run ?? setup.command, {
       cwd: made.worktree.path,
       env,
@@ -328,8 +329,9 @@ export const worktreesPart = {
       this.log.warn("didn't run a worktree's teardown: its folder changed", { threadId: rec.id, path: w.path });
       return;
     }
-    const rawEnv = { ...process.env, ...threadEnv(rec.id, this.cfg.home) };
-    const env = found.run ? sanitizeExecutionEnv(rawEnv, { home: os.homedir(), top: repoTop(realpath(cwd)) }) : rawEnv;
+    const env = found.run
+      ? trustBoundEnv((runnerPath) => threadEnv(rec.id, this.cfg.home, runnerPath), { home: os.homedir(), top: repoTop(realpath(cwd)) })
+      : { ...process.env, ...threadEnv(rec.id, this.cfg.home) };
     const outcome = await runCommand(found.run ?? found.command, {
       cwd,
       env,

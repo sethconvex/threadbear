@@ -23,6 +23,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
+import { natives, useStandIns } from './trusted-fs.ts';
 
 // Before anything wraps them.
 const lstat = fs.lstatSync;
@@ -236,21 +237,26 @@ export function record<T>(fn: () => T): { value: T; rec: Recorder } {
   const fsx = fs as unknown as Record<string, AnyFn & { native?: AnyFn }>;
   const saved = new Map<string, AnyFn & { native?: AnyFn }>();
   for (const name of [...NOTED, ...REFUSED, 'realpathSync'] as const) saved.set(name, fsx[name]);
+  // The calls go on to trusted-fs.ts's own functions, which the trust code
+  // reads with too (through these stand-ins while this runs), not to
+  // whatever node:fs holds now.
+  const own = natives as unknown as Record<string, AnyFn & { native?: AnyFn }>;
+  const standIns: Record<string, AnyFn & { native?: AnyFn }> = {};
   for (const name of NOTED) {
-    const orig = saved.get(name)!;
-    fsx[name] = function noted(this: unknown, ...args: unknown[]) {
+    const orig = own[name]!;
+    fsx[name] = standIns[name] = function noted(this: unknown, ...args: unknown[]) {
       rec.note(args[0]);
       return (orig as (...a: unknown[]) => unknown).apply(fs, args);
     } as AnyFn;
   }
   for (const name of REFUSED) {
-    const orig = saved.get(name)!;
-    fsx[name] = function refused(this: unknown, ...args: unknown[]) {
+    const orig = own[name]!;
+    fsx[name] = standIns[name] = function refused(this: unknown, ...args: unknown[]) {
       rec.refuse(`the look used fs.${name}`);
       return (orig as (...a: unknown[]) => unknown).apply(fs, args);
     } as AnyFn;
   }
-  const origReal = saved.get('realpathSync')!;
+  const origReal = own.realpathSync!;
   // A realpath is checked by asking again, which follows the same links:
   // not by its folders' times, which change with every file made in them
   // (/tmp, home).
@@ -274,12 +280,14 @@ export function record<T>(fn: () => T): { value: T; rec: Recorder } {
     rec.refuse('the look used fs.realpathSync.native');
     return (origNative as (...a: unknown[]) => unknown).apply(fs, args);
   } as AnyFn;
-  fsx.realpathSync = real;
+  fsx.realpathSync = standIns.realpathSync = real;
   syncBuiltinESMExports();
   recording = rec;
+  const was = useStandIns(standIns);
   try {
     return { value: fn(), rec };
   } finally {
+    useStandIns(was);
     recording = undefined;
     for (const [name, f] of saved) fsx[name] = f;
     syncBuiltinESMExports();

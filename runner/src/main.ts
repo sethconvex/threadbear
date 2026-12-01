@@ -3,6 +3,9 @@
 // THREADBEAR_PORT pointing at temp places.
 // First, so every process the runner starts on Windows has no console window.
 import './win32-hide.ts';
+// Before any patch can run: patch trust reads files through its own copy of
+// node:fs, taken here (trusted-fs.ts, Daybreak 220).
+import './trusted-fs.ts';
 import { onYearToken } from './year-token.ts';
 import { YearTokenMaker } from './year-token-maker.ts';
 import { realCopy } from './real-copy.ts';

@@ -48,8 +48,8 @@
 // Saying yes to it would trust whatever that name points at later. The
 // same for a command it runs by itself (setup, hooks) that's anything but
 // one hashed script and plain words (automaticCommand).
-import crypto from 'node:crypto';
-import fs from 'node:fs';
+import fs, { digestOf } from './trusted-fs.ts';
+import type { Stats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { atomicWriteFileSync } from './fsutil.ts';
@@ -1113,7 +1113,7 @@ export function patchHash(file: string, patchOpts: { unhashed?: boolean } = {}):
   if (huge) incomplete ??= `patch trust can't read ${path.relative(path.dirname(root), huge)}: it's over ${MAX_READ_BYTES / 1024 / 1024} MB.`;
   const extra = { ...(incomplete ? { incomplete } : {}), ...(blocked ? { blocked } : {}), ...(bins.length ? { bins } : {}) };
   const payload = binPairs.length ? [HASH_TAG, own, pairs, binPairs] : [HASH_TAG, own, pairs];
-  const hash = sha256(Buffer.from(JSON.stringify(payload)));
+  const hash = sha256(stringify(payload));
   // Kept to tell whether a cached hash still holds; the bytes only for
   // the code that's imported.
   reads.bytes.clear();
@@ -1288,7 +1288,7 @@ export type CheckCard = { hash?: string; folder?: string };
 const CHECK_TAG = 'threadbear-check-1';
 
 export function checkDigest(command: string, cwd: string, commandOnly = false): CheckDigest {
-  if (commandOnly) return { hash: sha256(Buffer.from(JSON.stringify([CHECK_TAG, command, []]))), files: [] };
+  if (commandOnly) return { hash: sha256(stringify([CHECK_TAG, command, []])), files: [] };
   const reads = new Reads();
   const start = { ...followOptions(cwd, reads), checkState: true };
   const followed = followOutside(command, 'the check', start, reads);
@@ -1324,10 +1324,10 @@ export function checkDigest(command: string, cwd: string, commandOnly = false): 
   const payload = binPairs.length ? [CHECK_TAG, command, pairs, Boolean(problem), binPairs] : [CHECK_TAG, command, pairs, Boolean(problem)];
   const legacyProblemHash =
     !problem && followed.usedCheckState
-      ? sha256(Buffer.from(JSON.stringify(binPairs.length ? [CHECK_TAG, command, pairs, true, binPairs] : [CHECK_TAG, command, pairs, true])))
+      ? sha256(stringify(binPairs.length ? [CHECK_TAG, command, pairs, true, binPairs] : [CHECK_TAG, command, pairs, true]))
       : undefined;
   return {
-    hash: sha256(Buffer.from(JSON.stringify(payload))),
+    hash: sha256(stringify(payload)),
     ...(legacyProblemHash ? { legacyProblemHash } : {}),
     files: pairs.map(([f]) => f),
     ...(binPairs.length ? { bins: binPairs.map(([f]) => f) } : {}),
@@ -1433,11 +1433,15 @@ export function liveCommandProblem(command: string, folder: string, files: strin
 
 const WINDOWS_CHECK = "On Windows, for now, a schedule's check doesn't run in a repo's folder, as it would run by itself: following what it runs there still has gaps. Give the schedule a folder outside any repo, or no check.";
 
-// Captured at module load before any user patch can mutate `crypto.createHash`.
-const nativeCreateHash = crypto.createHash;
+// JSON's own, taken as the runner starts: a patch could put its own on
+// JSON and serialize a changed file's digest as the old one (the verify-fix
+// scan of Daybreak 220). A toJSON a patch adds to Object.prototype still
+// reaches it, as JavaScript's own objects are shared (docs/protocol/trust.md).
+const stringify = JSON.stringify;
 
-function sha256(data: Buffer): string {
-  return nativeCreateHash('sha256').update(data).digest('hex');
+// Through trusted-fs.ts's one-shot hash, which a patch can't reach into.
+function sha256(data: Buffer | string): string {
+  return digestOf('sha256', data);
 }
 
 // The hash of a file's bytes now, or undefined when it can't be read.
@@ -1486,7 +1490,7 @@ export function folderKeyOfDir(dir: string): string {
 // trusted checkout (Gautam's scan, 6 Nov).
 function worktreeTop(dir: string): string | undefined {
   for (let d = dir; ; d = path.dirname(d)) {
-    let st: fs.Stats | undefined;
+    let st: Stats | undefined;
     try {
       st = fs.lstatSync(path.join(d, '.git'));
     } catch {

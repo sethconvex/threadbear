@@ -21,9 +21,11 @@ import { claudeCommandsKinds, type ClaudeCommands } from './claude-trust.ts';
 import { lookAhead, type AheadReply } from './look-ahead.ts';
 import { codeOfUnhashedPatch, type UnsureWhy } from './unhashed-scan.ts';
 import { noFifoReads } from './no-fifo-reads.ts';
+import { startupEnv } from './startup-env.ts';
 import { spawnGateInstalled } from './spawn-gate.ts';
 
-export type TrustRequest = { id: number } & (
+// `env`: the runner's environment from before any patch ran (startup-env.ts).
+export type TrustRequest = { id: number; env?: Record<string, string | undefined> } & (
   // One look per kind of thread (grants or not), one after the other.
   | { kind: 'claudeCommands'; cwd: string; home: string; grants: boolean[] }
   // The same look taken ahead of a new thread's first message (look-ahead.ts).
@@ -171,7 +173,7 @@ class OneWorker {
     }, this.timeoutMs);
     timer.unref();
     this.current = { call, id, timer };
-    worker.postMessage({ ...call.ask, id } satisfies TrustRequest);
+    worker.postMessage({ ...call.ask, id, env: startupEnv() } satisfies TrustRequest);
   }
 
   private start(): Worker {
