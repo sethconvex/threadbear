@@ -32,7 +32,7 @@ test('artifacts allow up to 10 MiB and run authored scripts inside an opaque off
   assert.equal(response.status, 200);
   const page = await response.text();
   assert.ok(!page.includes(html));
-  assert.match(page, /sandbox="allow-scripts allow-downloads"/);
+  assert.match(page, /sandbox="allow-scripts allow-forms allow-downloads"/);
   const encoded = [...page.matchAll(/parts.push\("([A-Za-z0-9+/=]+)"\)/g)].map((m) => Buffer.from(m[1], 'base64'));
   assert.equal(Buffer.concat(encoded).toString('utf8'), html);
   assert.equal(response.headers.get('cache-control'), 'no-store');

@@ -66,10 +66,16 @@ function validDataEndpoint(endpoint: string): string | null {
 // The trusted viewer owns the top-level document. Authored HTML runs only in
 // an opaque srcdoc child; the inherited parent frame-src policy also blocks
 // that child's later self-navigation (a child sandbox alone does not).
+// allow-forms only lets a submit event reach the page's own script (without
+// it the browser drops the submit first); form-action 'none' still stops the
+// form going anywhere. The bridge cancels any form submit the page leaves
+// alone, so a form without a script stays put instead of erroring the frame:
+// it re-adds that listener as each submit starts, so it runs after every
+// handler the page added, window ones included.
 export function artifactCsp(dataEndpoint?: string): string {
   const checked = dataEndpoint ? validDataEndpoint(dataEndpoint) : null;
   return [
-    'sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads',
+    'sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads',
     "default-src 'none'",
     "script-src 'unsafe-inline' 'unsafe-eval' blob: data:",
     "style-src 'unsafe-inline' blob: data:",
@@ -144,7 +150,7 @@ export function injectBridge(html: string, bridge: string): string {
 }
 
 function buildIframeBridge(dataConfig?: ArtifactDataConfig): string {
-  const linkBridge = "addEventListener('click',e=>{const a=e.target.closest?.('a[href]');if(!a)return;let u;try{u=new URL(a.href)}catch{return}if(!['http:','https:'].includes(u.protocol))return;e.preventDefault();parent.postMessage({type:'threadbear.artifact.open',url:u.href},'*')},true);";
+  const linkBridge = "addEventListener('click',e=>{const a=e.target.closest?.('a[href]');if(!a)return;let u;try{u=new URL(a.href)}catch{return}if(!['http:','https:'].includes(u.protocol))return;e.preventDefault();parent.postMessage({type:'threadbear.artifact.open',url:u.href},'*')},true);{const ga=Element.prototype.getAttribute;const last=e=>{if(!(e.target instanceof HTMLFormElement))return;const m=((e.submitter?ga.call(e.submitter,'formmethod'):null)??ga.call(e.target,'method')??'').toLowerCase();if(m!=='dialog')e.preventDefault()};addEventListener('submit',()=>{removeEventListener('submit',last);addEventListener('submit',last)},true);}";
   if (!dataConfig) {
     return `<script>${linkBridge}</script>`;
   }
@@ -184,7 +190,7 @@ export function artifactPage(
 
   const head = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${safeTitle}</title><style>
   :root {color-scheme:light dark;font:14px system-ui} body{margin:0;display:flex;flex-direction:column;height:100dvh} header{padding:8px 12px;border-bottom:1px solid #8885;display:flex;gap:12px;align-items:center;justify-content:space-between} .badge{font-size:12px;opacity:.75;padding:2px 8px;border:1px solid #8885;border-radius:999px} .owner-link{font-size:12px;color:inherit;opacity:.75;text-decoration:none;padding:2px 8px;border:1px solid #8885;border-radius:999px} .owner-link:hover{opacity:1} #link[hidden]{display:none} #destination{overflow-wrap:anywhere} iframe{border:0;flex:1;width:100%;min-height:0} button,a{font:inherit} #link{padding:10px;background:Canvas;border-bottom:1px solid #8885}
-  </style></head><body><header><span>${safeTitle}</span>${headerRight}</header><div id="link" hidden><span id="destination"></span> <a id="open" target="_blank" rel="noopener noreferrer">Open link</a> <button id="dismiss">Dismiss</button></div><iframe title="Page content" sandbox="allow-scripts allow-downloads"></iframe><script>const parts=[];</script>`;
+  </style></head><body><header><span>${safeTitle}</span>${headerRight}</header><div id="link" hidden><span id="destination"></span> <a id="open" target="_blank" rel="noopener noreferrer">Open link</a> <button id="dismiss">Dismiss</button></div><iframe title="Page content" sandbox="allow-scripts allow-forms allow-downloads"></iframe><script>const parts=[];</script>`;
 
   const bridgeLit = JSON.stringify(buildIframeBridge(activeData)).replace(/</g, '\\u003c');
   const dataHandler = activeData
