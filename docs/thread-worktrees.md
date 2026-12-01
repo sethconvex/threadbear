@@ -222,9 +222,10 @@ The runner, Convex and website tests (`runner.yml`), Android (`android.yml`)
 and the Xcode 26 builds (`xcode-26.yml`) are watched too since 19 Nov:
 `runner.yml` was red on Windows from 16 to 19 Nov, and as the daily release
 waits for every workflow to pass on one commit, none went out. And the
-TypeScript lint (`lint.yml`) since 22 Nov, and the repo guards
-(`guards.yml`) since 23 Nov. A workflow opts in with a line of its own in
-its file (the words are from when it held landings):
+TypeScript lint (`lint.yml`) since 22 Nov, the repo guards (`guards.yml`)
+since 23 Nov, and the box image (`box-image.yml`) since 1 Dec. A workflow
+opts in with a line of its own in its file (the words are from when it held
+landings):
 
 ```yaml
 # tb land: hold while red
