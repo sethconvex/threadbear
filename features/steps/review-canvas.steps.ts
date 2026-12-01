@@ -95,6 +95,12 @@ When('I press {string} on the board', async function (this: ThreadbearWorld, tip
 
 When('the board flies to option {string}, shot {int}', async function (this: ThreadbearWorld, id: string, shot: number) {
   await board(this, { canvasGo: id, canvasShot: shot - 1 });
+  // On its way there, before the next step: a move queued until the board's
+  // stops exist sets off later, and a wheel step that read the camera first
+  // took the flight for a zoom (desktop.yml, 1 Dec 2026).
+  const option = id.charCodeAt(0) - 65;
+  const lit = shot === 1 ? `Opening(${option})` : `Shot(${option}, ${shot - 1})`;
+  await untilBoard(this, `the board on its way to ${id}'s shot ${shot}`, (s) => s.canvas?.lit === lit);
 });
 
 When('I play option {string}, shot {int} on the board', async function (this: ThreadbearWorld, id: string, shot: number) {
