@@ -623,7 +623,26 @@ restart wait for busy threads. It hands over instead:
   few seconds" error.
 - A `resume` for a kept thread is sent when the thread moves across,
   rather than when the new runner starts, and the 15-minute limit counts
-  from then.
+  from then. One that moves across while the primary is still starting
+  waits until it listens, and counts from when it came. The primary keeps
+  these resumes in `run/deferred-resumes.json` until their threads arrive
+  or are deleted, so another restart before then (a deploy, a crash, a
+  rollback) still sends them. If the thread comes across from disk at a
+  later start (its runner stopped), the limit counts from the later of the
+  restart and the thread's last event before that start. A resume a
+  runner has already dealt with (sent, queued, or noted as not carried on,
+  as a rollback to a release before this file does without updating it)
+  isn't sent again or noted twice, and a rollback's replay of a resume
+  still queued updates it rather than queueing a second (only on the start
+  that rolled back). Once a runner has begun restarting or handing over, it
+  leaves the file to the next one; a thread that comes across once it has
+  stopped taking turns is left to the next one too. A file it can't read
+  is read again before it's next written, and what it held kept.
+- When a restart stops a turn with messages still queued, recovery's
+  `system.note` listing them has `queuedUserInput: true` if any was
+  someone's own (not the runner's or a schedule's). That counts as a
+  message sent after the resume was asked for, so the resume isn't sent,
+  and the thread isn't carried on by itself either.
 - If a connection or setup call to a draining runner fails at startup, the
   primary retries while that process lives and its drain file is there, for
   up to 30 seconds across all draining runners (each gets 10 at least, and

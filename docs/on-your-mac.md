@@ -277,6 +277,9 @@ output cannot renew image work. Rejected oversized output imports no images.
   `run/error-exits.json`, when the runner last restarted itself after an
   unexpected error (times only, so it can stop restarting after three in
   ten minutes),
+  `run/deferred-resumes.json`, the messages a restart will send threads
+  still finishing on an older runner, kept until those threads come across
+  or are deleted,
   `sign-in-refusals.json`, the Claude and Codex logins a turn or small job was
   lately refused on and when (ids, times and, for Codex, `auth.json`'s
   modification time only, never its contents), so pools still skip them after a

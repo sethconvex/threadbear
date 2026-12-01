@@ -1679,8 +1679,13 @@ export class Runner {
     rec.queue = rec.queue.filter(q => !q.reviewId && !q.waitForRoom && !coordinatorInput(q));
     if (rec.queue.length) {
       const texts = rec.queue.map((q) => q.text).filter(Boolean);
+      // Someone's words, not only the runner's or a schedule's: a resume after
+      // the restart mustn't talk over them (restart.ts), nor a carry-on.
+      const queuedUserInput = rec.queue.some((q) => q.origin !== 'runner' && q.origin !== 'schedule');
+      if (queuedUserInput) delete rec.stoppedMidTurn;
       this.emit(st, {
         type: 'system.note',
+        queuedUserInput,
         text: `The runner restarted before ${rec.queue.length === 1 ? 'a queued message was' : `${rec.queue.length} queued messages were`} sent:\n\n${texts.join('\n\n')}`,
       });
       rec.queue = [];
@@ -2290,6 +2295,20 @@ export class Runner {
   }
 
   private subagentReads = new SubagentTranscripts();
+
+  // A thread's queue, for a resume after a restart to find its own copy
+  // there (restart.ts, resumeOne).
+  queuedMessages(threadId: string): ReadonlyArray<Readonly<QueuedSend>> {
+    return this.mustGet(threadId).rec.queue;
+  }
+
+  replaceQueuedText(threadId: string, turnId: string, text: string): void {
+    const st = this.mustGet(threadId);
+    const queued = st.rec.queue.find((q) => q.turnId === turnId);
+    if (!queued) return;
+    queued.text = text;
+    this.markDirty(st);
+  }
   private opencodeSubagentReads = new OpencodeSubagentTranscripts();
 
   // What a sub-agent has done so far, from the CLI's transcript of it or from
