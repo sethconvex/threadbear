@@ -185,9 +185,8 @@ fork's own clock (as well as at the tag's time); once kept, it stays. So a
 weekly key that leaked is good for its week at most, however the tags
 upstream are arranged. One whose week ended before the fork saw it is
 passed over from then on, so older releases stay in reach. An older
-release read for its revocations never lets a waiting key in. Mike's runner waits for
-UTC's day only on its hourly look: `tb updates publish` signs with the
-release key then.
+release read for its revocations never lets a waiting key in. Mike's runner names
+its releases by UTC's day, so a weekly key can sign at any hour.
 `release.commit` is the commit
 the verified tag names, and that is what a bring-in merges. It never
 changes main: bringing a release in is a thread (docs/bringing-in-updates.md).
@@ -263,7 +262,7 @@ than one. What it last did is in `<home>/runner/bring-in.json`.
 
 Mike's runner makes the tags when runner.json has `"releases": { "publish":
 true, "signingKey": "~/.ssh/<key>" }`: once an hour it looks, and tags
-main's tip as `release/<local date>` (SSH-signed, its message the subjects
+main's tip as `release/<UTC date>` (SSH-signed, its message the subjects
 since the last release) and pushes it to origin, when there's no tag for
 today, main has moved since the last one, main's tip is an hour old, and the
 runner it's running is main's runner/, marked good and up for an hour.
@@ -638,9 +637,17 @@ restart wait for busy threads. It hands over instead:
 - A thread handed over while startup is still reaching draining runners is
   kept from start and taken in just after it, never if startup gives up; one
   handed over to an attempt that failed is left on disk for start to load.
-- If a draining runner dies, the primary takes its threads as after a
-  crash (a turn in flight ends as `stopped`) and stops the process groups
-  it left (`run/children-<pid>.json`).
+- If a draining runner dies or closes its socket with threads left, the primary
+  waits for it to exit (`SIGTERM`, then `SIGKILL` if it still lives) before
+  removing its drain file, sweeping `run/children-<pid>.json`, and taking its
+  threads as after a crash (a turn in flight ends as `stopped`). If the process
+  still hasn't exited after the `SIGKILL` wait, the primary keeps its drain file
+  untouched and retries until it exits before adopting its threads. On its own
+  side, a draining runner stops primary-only background timers (PR watches, CI
+  timers, snooze timer, recipes, clock-jump watch), keeps live patch polling
+  updating summaries only (never `thread.json`) for threads it still owns, and
+  if its `drain-<pid>.json` disappears while draining, abandons its kept threads
+  and exits without saving `thread.json`.
 - `runner.status` on the primary lists draining runners as `draining: {
   pid, version, release?, since, threads: string[] }[]`.
 - `when: "now"` restarts the primary straight away and tells each draining

@@ -862,7 +862,7 @@ impl HtmlCanvas {
         tool: &str,
         show_notes: bool,
         initial_focus: Option<(usize, usize)>,
-    ) {
+    ) -> bool {
         let next_key = format!("{}:{}", review.id, review.revision);
         if next_key != self.review_key {
             let (serve_data, card_urls) = build_serve_data(&self.session_token, review);
@@ -874,12 +874,12 @@ impl HtmlCanvas {
             self.last_sync.clear();
         }
         if !self.ready {
-            return;
+            return false;
         }
         let payload = self.build_sync_payload(review, draft, dark, tool, show_notes, initial_focus);
         let serialized = payload.to_string();
         if serialized == self.last_sync {
-            return;
+            return true;
         }
         self.last_sync = serialized.clone();
         self.eval(&format!("window.__tbCanvas?.sync({serialized});"));
@@ -887,6 +887,7 @@ impl HtmlCanvas {
         for cmd in queued {
             self.eval(&format!("window.__tbCanvas?.command({cmd});"));
         }
+        true
     }
 
     pub(super) fn command(&mut self, cmd: Value) {

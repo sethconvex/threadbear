@@ -210,12 +210,39 @@ test('whatever is open closes when the agent goes', () => {
 
 test('the threadbear tools read as they do on the other providers', () => {
   assert.equal(canonicalToolName('threadbear_end_turn'), 'mcp__threadbear__end_turn');
+  assert.equal(canonicalToolName('threadbear: end_turn'), 'mcp__threadbear__end_turn');
   assert.equal(canonicalToolName('bash'), 'bash');
   const n = new AcpNormalizer(ctx);
   const out = n.handle({ sessionUpdate: 'tool_call', toolCallId: 'c3', title: 'threadbear_end_turn', status: 'in_progress', rawInput: { summary: 'x' } });
   const call = (out[0] as { event: { name: string; kind: string } }).event;
   assert.equal(call.name, 'mcp__threadbear__end_turn');
   assert.equal(call.kind, 'mcp');
+});
+
+test('wrapsMcpCalls unwraps Cursor MCP arguments and substitutes ownResult for threadbear tools', () => {
+  const queue = [{ ok: true, text: 'Pinned a.txt.' }];
+  const n = new AcpNormalizer(ctx, { wrapsMcpCalls: true, ownResult: (tool) => (tool === 'pin' ? queue.shift() : undefined) });
+  assert.deepEqual(n.handle({ sessionUpdate: 'tool_call', toolCallId: 'cur1', title: 'MCP: tool', kind: 'other', status: 'pending', rawInput: {} }), []);
+  const callOut = n.handle({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'cur1',
+    title: 'threadbear: pin',
+    rawInput: { providerIdentifier: 'threadbear', toolName: 'pin', args: { path: 'a.txt' } },
+  });
+  assert.deepEqual(kinds(callOut), ['tool.call']);
+  const callEv = (callOut[0] as { event: { name: string; input: unknown } }).event;
+  assert.equal(callEv.name, 'mcp__threadbear__pin');
+  assert.deepEqual(callEv.input, { path: 'a.txt' });
+  const resOut = n.handle({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'cur1',
+    status: 'completed',
+    content: [{ type: 'content', content: { type: 'text', text: '{"path":"a.txt"}' } }],
+    rawOutput: { success: true },
+  });
+  const resEv = (resOut[0] as { event: { ok: boolean; text: string } }).event;
+  assert.equal(resEv.ok, true);
+  assert.equal(resEv.text, 'Pinned a.txt.');
 });
 
 test('the plan, and what it does not know about', () => {

@@ -739,7 +739,9 @@ impl ReviewWindow {
         let laid = board::layout(self.session.review(), &measured);
         canvas.stops = board::stops(&laid);
         canvas.board = Some(laid);
-        if let Some((option, shot)) = canvas.want.take() {
+        // Keep the requested picture for the HTML board too: laying out the
+        // native fallback does not mean WebKit has received its first sync.
+        if let Some((option, shot)) = canvas.want {
             canvas.stop = stop_of(&canvas.stops, option, shot).unwrap_or(0);
         }
     }
@@ -753,6 +755,9 @@ impl ReviewWindow {
         #[cfg(target_os = "macos")]
         if let Some(el) = self.render_html_canvas(window, cx) {
             return el;
+        }
+        if let Some(canvas) = self.canvas.as_mut() {
+            canvas.want = None;
         }
         let review = self.session.review().clone();
         let draft_marks = self.session.draft().marks.clone();
@@ -2335,7 +2340,7 @@ impl ReviewWindow {
         let draft = self.session.draft().clone();
         let (html, bounds_cell, tool_name, notes_on, want) = {
             let c = self.canvas.as_mut()?;
-            let want = c.want.take();
+            let want = c.want;
             (
                 c.html.clone()?,
                 c.bounds.clone(),
@@ -2344,8 +2349,12 @@ impl ReviewWindow {
                 want,
             )
         };
-        html.borrow_mut()
-            .sync(&review, &draft, dark, tool_name, notes_on, want);
+        if html
+            .borrow_mut()
+            .sync(&review, &draft, dark, tool_name, notes_on, want)
+        {
+            self.canvas.as_mut()?.want = None;
+        }
         let hidden = self.more_open || self.viewer.is_open();
         let html_for_paint = html;
         let slot = canvas(

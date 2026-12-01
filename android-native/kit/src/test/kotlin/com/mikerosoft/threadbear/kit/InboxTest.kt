@@ -11,16 +11,18 @@ import kotlinx.serialization.json.JsonObject
 
 class InboxTest {
     @Test fun coordinatorsStayPutAndQuestionsCount() {
-        val asleep = thread("a", 0, snoozed = true).copy(coordinatorProjectId = "p_a", waitState = WaitState.HIBERNATING)
+        val asleep = thread("a", 0, snoozed = true).copy(coordinatorProjectId = "p_a", waitState = WaitState.HIBERNATING, starredAt = NOW)
         val asking = thread("b", 0, needsYou = true).copy(title = "Beta coordinator", coordinatorProjectId = "p_b", waitState = WaitState.CARD, starredAt = NOW)
         val gone = thread("c", 0).copy(coordinatorProjectId = "p_c", archivedAt = NOW)
-        val sections = InboxSections.build(listOf(asking, gone, asleep), NOW)
-        assertEquals(listOf("a", "b"), sections.coordinators.map { it.threadId })
+        val scheduled = thread("d", 0).copy(coordinatorProjectId = "p_d", waitState = WaitState.SCHEDULED)
+        val sections = InboxSections.build(listOf(asking, gone, asleep, scheduled), NOW)
+        assertEquals(listOf("b"), sections.coordinators.map { it.threadId })
+        assertEquals(listOf("d"), sections.scheduled.map { it.threadId })
         assertTrue(sections.starred.isEmpty() && sections.inbox.isEmpty() && sections.running.isEmpty())
         assertEquals(1, sections.needsYouCount)
         assertFalse(sections.isEmpty)
         assertEquals(listOf("b"), ThreadSearch.of("Beta coordinator", sections, emptyList(), emptyList()).coordinators.map { it.threadId })
-        assertTrue(InboxSections.hibernating(emptyList(), listOf(asleep), emptyMap()).isEmpty())
+        assertEquals(listOf("a", "d"), InboxSections.hibernating(sections.scheduled, listOf(asleep), emptyMap()).map { it.threadId })
         assertEquals(PhoneSection.COORDINATORS, PhoneSection.entries.first())
     }
 

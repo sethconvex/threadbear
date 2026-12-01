@@ -120,7 +120,7 @@ export const patchesPart = {
   warmPatches(this: Runner, st: ThreadState): void {
     const had = Boolean(st.rt.patches);
     const set = this.patchSet(st);
-    if (!had && (set.panels.length || set.actions.length || set.patches.length)) this.markDirty(st);
+    if (!had && (set.panels.length || set.actions.length || set.patches.length)) this.markSummaryDirty(st);
   },
 
   // Reads the folder's patches again; a change sends a new summary, and a
@@ -210,18 +210,18 @@ export const patchesPart = {
     // The projects changed meanwhile: read again.
     if (entry.key !== key) {
       entry.at = -Infinity;
-      this.markDirty(st);
+      this.markSummaryDirty(st);
       return;
     }
     // What the files give is said in the transcript; live state (a chip
-    // coming and going) only moves the summary.
+    // coming and going) only moves the summary, never thread.json.
     if (entry.loaded && JSON.stringify(entry.base) !== JSON.stringify(base)) this.notePatchChanges(st, entry.base, base);
     const changed = JSON.stringify(entry.set) !== JSON.stringify(set);
     entry.base = base;
     entry.set = set;
     entry.live = hasLive(base);
     entry.loaded = true;
-    if (changed) this.markDirty(st);
+    if (changed) this.markSummaryDirty(st);
     if (entry.live) this.armLivePoll();
   },
 
@@ -358,12 +358,15 @@ export const patchesPart = {
 
   // Reads live state again for the inbox's threads that have any, every
   // LIVE_POLL_MS while there are some. Hibernating and Den threads wait
-  // until they're back (patchSet reads again on the next summary).
+  // until they're back (patchSet reads again on the next summary). Kept
+  // threads on a draining runner keep polling their live state via
+  // markSummaryDirty (never rewriting thread.json) until handed over or
+  // the drain is lost.
   armLivePoll(this: Runner): void {
-    if (this.liveTimer || this.stopping) return;
+    if (this.liveTimer || this.stopping || this.drainLost()) return;
     this.liveTimer = this.clock.setTimeout(() => {
       this.liveTimer = undefined;
-      if (this.stopping) return;
+      if (this.stopping || this.drainLost()) return;
       let any = false;
       for (const st of this.threads.values()) {
         if (!st.rt.patches?.live || st.rt.deleted || this.bucket(st.rec) !== 'inbox') continue;

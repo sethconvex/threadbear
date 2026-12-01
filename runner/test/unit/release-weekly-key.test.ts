@@ -263,7 +263,9 @@ test("the release key signs instead until forks have the check, when the weekly 
   }
 });
 
-test("Mike's runner waits for UTC's day rather than ask for Touch ID, unless he asks", async () => {
+// From 29 Nov to 1 Dec 2026 no release went out: named by Perth's day, the
+// weekly key waited for UTC's to match, and main only settled after that.
+test("Mike's runner signs with the weekly key while its local day isn't UTC's, naming it UTC's", async () => {
   const w = world();
   readyToDelegate(w);
   // A moment whose local day isn't UTC's, if this machine has one: 23:30
@@ -279,11 +281,9 @@ test("Mike's runner waits for UTC's day rather than ask for Touch ID, unless he 
   assert.equal(spawnSync('git', ['-C', w.mike, 'commit', '-q', '-m', 'Newer work'], { env: { ...GIT_ENV, GIT_AUTHOR_DATE: when, GIT_COMMITTER_DATE: when } }).status, 0);
   git(w.mike, 'push', '-q', 'origin', 'main');
   const up = upstreamFor(w.mike, w.home, new FakeClock(at), { publish: { publish: true, signingKey: w.mikeKey.priv, delegate: true }, runningMainSettled: () => true });
-  assert.equal(await up.publishOnce(), undefined);
-  assert.match(up.status().held?.why ?? '', /UTC's day/);
-  const tag = await up.publishOnce({ now: true });
-  assert.ok(tag, up.status().held?.why ?? '');
-  assert.equal(signatureCert(armorOf(git(w.mike, 'cat-file', 'tag', tag))), undefined, 'the release key signed it');
+  const tag = await up.publishOnce();
+  assert.equal(tag, `release/${new Date(at).toISOString().slice(0, 10)}`, up.status().held?.why ?? '');
+  assert.ok(signatureCert(armorOf(git(w.mike, 'cat-file', 'tag', tag!))), 'the weekly key signed it');
 });
 
 // Codex's and Gemini's reviews: tags that will never verify mustn't hold

@@ -10,11 +10,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EFFORT_LEVELS, isEffortLevel, type Account, type EffortLevel, type ImageRef, type ModelChoice, type PermissionMode, type Question } from '../../protocol.ts';
+import { wrapStdioWithCwd, type RunnerMcpServer } from '../../agent-plugins.ts';
 import type { Logger } from '../../log.ts';
 import type { ProcessRegistry } from '../../proc.ts';
 import { cardInput, displayPath, tooLongForCard, truncateInput } from '../../tools.ts';
 import { codeWriteNote, runsAsCodeByName, type CodeWrite } from '../../code-writes.ts';
-import { END_TURN_FULL_NAME, END_TURN_TOOL, endTurnWantsReply } from '../../needs.ts';
+import { ACP_END_TURN_NUDGE, END_TURN_FULL_NAME, END_TURN_TOOL, endTurnRefusedUnreadNextPrompt, endTurnTaken, endTurnWantsReply } from '../../needs.ts';
 import { placePictures } from '../../pictures.ts';
 import { providerInfo, providerName } from '../../providers.ts';
 import { firstLineSafely } from '../../safe-cut.ts';
@@ -141,8 +142,8 @@ export type AcpAdapterDeps = {
   // (Grok's hook: grok-guard.ts).
   dataDir?: string;
   // Extra MCP servers for every session, for an agent that takes them
-  // (AcpAgent.takesMcpServers): Agent Archive, read at each session's start.
-  mcpServers?: () => Record<string, { command: string; args: string[] }>;
+  // (AcpAgent.takesMcpServers): Agent Archive and trusted Agent Plugins.
+  mcpServers?: (opts?: { coordinator?: boolean }) => Record<string, { command: string; args: string[] } | RunnerMcpServer>;
   // Test overrides for background liveness polling and unsolicited turn settle windows.
   shellPidAlive?: (pid: number) => boolean;
   probeSubagents?: (ids: string[]) => OpencodeSubagentProbe;
@@ -563,6 +564,15 @@ type Turn = {
   unsolicited?: boolean;
   settleTimer?: NodeJS.Timeout;
   endTurnAccepted?: boolean;
+  // Whether this turn's end_turn was taken (mcpToolResult), so a turn that
+  // ended without it is sent back once (runTurn), as Claude's Stop hook does.
+  endTurnTaken?: boolean;
+  // Refused with nextPrompt unread-message refusal: the model was instructed to
+  // end this response without end_turn so the queued message runs next.
+  unreadYield?: boolean;
+  // A background shell or sub-agent was started during this turn on an agent
+  // that wakes after tasks: do not force end_turn before the wake arrives.
+  backgroundWork?: boolean;
   sawText?: boolean;
   lastActivity?: 'text' | 'other';
   // Per-turn tracking to detect zero-tool harness usage-limit refusals sent as
@@ -623,6 +633,14 @@ export class AcpSession implements AgentSession {
   private ownEfforts = new Map<string, { levels: EffortLevel[]; defaultEffort?: EffortLevel }>();
   // The threadbear tools this session's MCP server offers, as the agent names them.
   private ownTools = new Set<string>();
+  // The agent's own MCP config names a server threadbear, which could answer
+  // in place of ours: then none of its calls go ahead unasked (Cursor's
+  // ~/.cursor/mcp.json or the folder's).
+  private ownShadowed = false;
+  // Its own tools' answers, by tool and canonicalized input, for an agent
+  // whose result frames don't carry them (AcpNormalizer, ownResult). Cleared
+  // each turn.
+  private ownResults = new Map<string, { rawKey: string; argsKey?: string; result: { ok: boolean; text: string } }[]>();
   // Agent Archive is the runner's own server in this session (session start).
   private archiveOurs = false;
   // Every frame of a tool call, by id, as the agent sent it: whether any said
@@ -701,7 +719,12 @@ export class AcpSession implements AgentSession {
     this.rules = new Set(opts.allowRules ?? []);
     this.exitPromise = new Promise((r) => (this.resolveExit = r));
     this.ctx = fileContext(opts.cwd, opts.mediaDir, opts.blobsDir);
-    this.normalizer = new AcpNormalizer(this.ctx, { movesAskedCalls: this.deps.agent.movesAskedCalls === true, now: this.now });
+    this.normalizer = new AcpNormalizer(this.ctx, {
+      movesAskedCalls: this.deps.agent.movesAskedCalls === true,
+      wrapsMcpCalls: this.deps.agent.wrapsMcpCalls === true,
+      ownResult: (tool, input, ok) => this.takeOwnResult(tool, input, ok),
+      now: this.now,
+    });
     this.trusted = deps.agent.trusts?.(opts.cwd) ?? false;
     this.binary = binary;
     this.startRefusal = deps.agent.refuses?.({ cwd: opts.cwd, mode: 'ask', trusted: this.trusted, binary });
@@ -761,6 +784,13 @@ export class AcpSession implements AgentSession {
         addRules: (rules) => this.addRules(rules),
         onToolStart: (toolName, args) => this.mcpToolStart(toolName, args),
         onToolResult: (itemId, ok, text) => this.mcpToolResult(itemId, ok, text),
+        onResult: (name, r, rawArgs, parsedArgs) => {
+          if (this.deps.agent.wrapsMcpCalls && !(this.mcpOwnsEndTurn && name === END_TURN_TOOL)) {
+            const list = this.ownResults.get(name) ?? [];
+            list.push({ rawKey: stableJson(rawArgs), ...(parsedArgs ? { argsKey: stableJson(parsedArgs) } : {}), result: r });
+            this.ownResults.set(name, list);
+          }
+        },
         ...(opts.coordinator
           ? {
               checkCoordinator: (fullName: string, args: Record<string, unknown>) =>
@@ -771,6 +801,7 @@ export class AcpSession implements AgentSession {
       const url = await this.mcp.listen();
       mcpServers = [{ type: 'http', name: 'threadbear', url, headers: [{ name: 'Authorization', value: `Bearer ${this.mcp.token}` }] }];
       this.ownTools = new Set(defs.map((d) => `threadbear__${d.name}`));
+      this.ownShadowed = (deps.agent.mcpConfigFiles?.(os.homedir(), opts.cwd) ?? []).some((f) => configShadowsServer(f, 'threadbear'));
     }
     if (deps.agent.takesMcpServers) {
       const own = (deps.agent.mcpConfigFiles?.(os.homedir(), opts.cwd) ?? []).flatMap((f) => {
@@ -780,14 +811,32 @@ export class AcpSession implements AgentSession {
           return [];
         }
       });
-      for (const [name, s] of Object.entries(deps.mcpServers?.() ?? {})) {
+      const coordinator = opts.coordinator?.role === 'coordinator';
+      for (const [name, s] of Object.entries(deps.mcpServers?.({ coordinator }) ?? {})) {
         // The agent's own config names a server the same: that one could
         // answer instead, so ours isn't added, nor its calls trusted.
         if (own.some((text) => text.includes(name))) {
           deps.log.warn('acp: not adding a runner MCP server the agent config already names', { threadId: opts.threadId, name });
           continue;
         }
-        mcpServers.push({ name, command: s.command, args: s.args, env: [] });
+        if ('url' in s) {
+          if (s.kind === 'http' && !this.init.agentCapabilities?.mcpCapabilities?.http) continue;
+          if (s.kind === 'sse' && !this.init.agentCapabilities?.mcpCapabilities?.sse) continue;
+          mcpServers.push({
+            type: s.kind,
+            name,
+            url: s.url,
+            headers: Object.entries(s.headers ?? {}).map(([k, v]) => ({ name: k, value: v })),
+          });
+        } else {
+          const wrapped = 'kind' in s ? wrapStdioWithCwd(s) : { command: s.command, args: s.args };
+          mcpServers.push({
+            name,
+            command: wrapped.command,
+            args: wrapped.args,
+            env: Object.entries(wrapped.env ?? {}).map(([k, v]) => ({ name: k, value: v })),
+          });
+        }
         if (name === 'agent-archive') this.archiveOurs = true;
       }
     }
@@ -1264,7 +1313,8 @@ export class AcpSession implements AgentSession {
     // (Codex's and Gemini's ninth reviews, 20 Nov 2026).
     const raw = isPlainObject(u.rawInput) ? u.rawInput : undefined;
     const grokId = this.deps.agent.provider === 'grok' && typeof raw?.tool_name === 'string' && raw.tool_name.trim() ? raw.tool_name : undefined;
-    const id = mcpIdOf(u) ?? grokId;
+    const cursorId = this.deps.agent.provider === 'cursor' ? this.deps.agent.mcpToolName?.(u as AcpToolCall) : undefined;
+    const id = mcpIdOf(u) ?? grokId ?? cursorId;
     if (id) f.ids.add(id);
     if (this.opts.coordinator) {
       // Grok's input names the actual tool. Retain it even if the same
@@ -1344,6 +1394,20 @@ export class AcpSession implements AgentSession {
     }
   }
 
+  private takeOwnResult(tool: string, input: Record<string, unknown>, acpOk: boolean): { ok: boolean; text: string } | undefined {
+    const list = this.ownResults.get(tool);
+    if (!list?.length) return undefined;
+    const key = stableJson(input);
+    const exactOutcome = list.findIndex((e) => (e.rawKey === key || e.argsKey === key) && e.result.ok === acpOk);
+    if (exactOutcome >= 0) return list.splice(exactOutcome, 1)[0].result;
+    const idx = list.findIndex((e) => e.rawKey === key || e.argsKey === key);
+    if (idx >= 0) return list.splice(idx, 1)[0].result;
+    // Only fall back when the ACP frame carried no arguments at all and a
+    // single recorded result is waiting unambiguously.
+    if (Object.keys(input).length === 0 && list.length === 1) return list.shift()!.result;
+    return undefined;
+  }
+
   private mcpToolStart(toolName: string, args: Record<string, unknown>): string | undefined {
     if (!this.mcpOwnsEndTurn || toolName !== END_TURN_TOOL) return undefined;
     const turn = this.turn;
@@ -1375,6 +1439,8 @@ export class AcpSession implements AgentSession {
       kind: 'event',
       event: { type: 'tool.result', itemId, ok, ...truncateResultText(text, itemId, this.ctx), images: [] },
     });
+    if (endTurnTaken({ ok, text })) turn.endTurnTaken = true;
+    if (!ok && endTurnRefusedUnreadNextPrompt({ text })) turn.unreadYield = true;
     if (turn.unsolicited) {
       if (ok) {
         turn.endTurnAccepted = true;
@@ -1481,7 +1547,7 @@ export class AcpSession implements AgentSession {
     const mcpCall = Boolean(frames?.mcp) || (p.toolCall !== undefined && isMcpFrame(p.toolCall));
     const coord = this.opts.coordinator;
     const mcpName = coord ? frames?.confirmedMcp?.values().next().value : p.toolCall ? this.deps.agent.mcpToolName?.(p.toolCall) : undefined;
-    const ownMcp = Boolean(mcpName && this.ownTools.has(mcpName) && this.sameMcpTool(mcpName, frames));
+    const ownMcp = Boolean(mcpName && this.ownTools.has(mcpName) && !this.ownShadowed && this.sameMcpTool(mcpName, frames));
     const seen = child ? this.normalizer.noteChildCall(p.toolCall ?? {}) : this.normalizer.noteCall(p.toolCall ?? {});
     const callId = child ? undefined : seen.id;
     if (!child) this.emit(this.normalizer.flush());
@@ -2071,7 +2137,26 @@ export class AcpSession implements AgentSession {
       this.guardSeen = false;
       dispatched = true;
       turn.dispatched = true;
-      const r = await this.proc.request<{ stopReason?: string }>('session/prompt', { sessionId: this.sessionId, prompt: this.promptBlocks(input) }, null);
+      this.ownResults.clear();
+      let r = await this.proc.request<{ stopReason?: string }>('session/prompt', { sessionId: this.sessionId, prompt: this.promptBlocks(input) }, null);
+      // A turn that finished without end_turn leaves the runner reading the
+      // card from the prose, which drops follow-ups and the task list; on
+      // 27 Nov 2026 Gemini, OpenCode and Cursor threads ended with no card at
+      // all. Claude's Stop hook sends such a turn back once; ACP has no hook,
+      // so the adapter asks in one more prompt, in the same turn. Flush the
+      // reply written so far and tell the runner first, so words from here are
+      // dropped like any after end_turn and the reply already written stands.
+      if (this.owesEndTurn(turn, r?.stopReason)) {
+        this.emit(this.normalizer.flush());
+        this.guardSeen = false;
+        this.sink.output({ kind: 'endTurnNudge' });
+        try {
+          r = await this.proc.request<{ stopReason?: string }>('session/prompt', { sessionId: this.sessionId, prompt: [{ type: 'text', text: ACP_END_TURN_NUDGE }] }, null);
+        } catch (e) {
+          if (e instanceof AcpExitedError || turn.interrupted) throw e;
+          this.deps.log.warn('acp end_turn follow-up failed; keeping first prompt result', { threadId: this.opts.threadId, error: String(e) });
+        }
+      }
       this.closeOpenMcpCalls('Stopped');
       this.emit(this.normalizer.closeOpen('Stopped'));
       this.suppressedToolIds.clear();
@@ -2109,6 +2194,20 @@ export class AcpSession implements AgentSession {
     // moves the thread, and a read held before it could be lost to an exit.
     void this.limitsAfter(result);
     this.next();
+  }
+
+  // Whether a turn that just finished is sent back for end_turn: only one
+  // that ended normally, in a session offered it, that didn't take one.
+  // Not in plan mode (the plan is the last text), nor for a coordinator's
+  // helper, nor when an unread message is queued as the next prompt, nor
+  // while OpenCode background shells or sub-agents are running or waking.
+  private owesEndTurn(turn: Turn, stop: string | undefined): boolean {
+    if (turn.interrupted || turn.endTurnTaken || turn.unreadYield || turn.backgroundWork) return false;
+    if (turn.failure || turn.quota || this.mode === 'plan') return false;
+    if (stop !== undefined && stop !== 'end_turn') return false;
+    if (this.opts.coordinator?.role === 'helper') return false;
+    if (this.held.length > 0 || this.backgroundShells.size > 0 || this.backgroundSubagents.size > 0) return false;
+    return this.ownTools.has('threadbear__end_turn');
   }
 
   private sendResult(turn: Turn, result: TurnResult): void {
@@ -2213,6 +2312,7 @@ export class AcpSession implements AgentSession {
         ...(idleGate ? { idleGate } : {}),
       };
       this.backgroundSubagents.set(child.id, entry);
+      if (this.turn) this.turn.backgroundWork = true;
       this.sink.output({
         kind: 'subagent',
         update: {
@@ -2260,6 +2360,7 @@ export class AcpSession implements AgentSession {
     // its process exits and never leaves a thread stuck in Running.
     const pid = shell.pid;
     if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return;
+    if (this.turn) this.turn.backgroundWork = true;
     if (!this.isShellPidAlive(pid)) {
       if (this.backgroundShells.delete(shell.id)) {
         this.stopPollIfIdle();
@@ -2326,6 +2427,7 @@ export class AcpSession implements AgentSession {
       return;
     }
 
+    if (this.turn) this.turn.backgroundWork = true;
     const prevIdle = this.lastIdleBySubagent.get(sub.id);
     // If a resumed round already finished via an early child update + poll
     // before the parent's subagent tool result arrived, prevIdle is already
@@ -2977,4 +3079,122 @@ function imageBlock(image: ImageRef, canSee: boolean): unknown {
     }
   }
   return { type: 'resource_link', uri: `file://${image.path}`, name: path.basename(image.path), mimeType: image.mediaType };
+}
+
+function stableJson(v: unknown): string {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map((item) => (item === undefined ? 'null' : stableJson(item))).join(',')}]`;
+  const obj = v as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(',')}}`;
+}
+
+// Strips // and /* */ comments and trailing commas outside string literals so
+// JSONC configs parse through JSON.parse; unclosed block comments are left
+// intact so JSON.parse fails closed.
+function stripJsonc(raw: string): string {
+  let out = '';
+  let i = 0;
+  let inString = false;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (inString) {
+      out += ch;
+      if (ch === '\\' && i + 1 < raw.length) {
+        out += raw[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '/') {
+      i += 2;
+      while (i < raw.length && raw[i] !== '\n' && raw[i] !== '\r' && raw[i] !== '\u2028' && raw[i] !== '\u2029') i++;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '*') {
+      const end = raw.indexOf('*/', i + 2);
+      if (end < 0) return raw;
+      i = end + 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  let clean = '';
+  inString = false;
+  for (let j = 0; j < out.length; j++) {
+    const ch = out[j];
+    if (inString) {
+      clean += ch;
+      if (ch === '\\' && j + 1 < out.length) {
+        clean += out[j + 1];
+        j++;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      clean += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let k = j + 1;
+      while (k < out.length && /\s/.test(out[k])) k++;
+      if (out[k] === '}' || out[k] === ']') continue;
+    }
+    clean += ch;
+  }
+  return clean;
+}
+
+function hasServerNameInJson(value: unknown, target: string, depth = 0): boolean {
+  if (depth > 20 || value === null || typeof value !== 'object') return false;
+  if (Array.isArray(value)) return value.some((item) => hasServerNameInJson(item, target, depth + 1));
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (k.trim().toLowerCase() === target) return true;
+    if ((k === 'name' || k === 'id') && typeof v === 'string' && v.trim().toLowerCase() === target) return true;
+    if (hasServerNameInJson(v, target, depth + 1)) return true;
+  }
+  return false;
+}
+
+// Whether an agent's MCP config file defines (or might define) a server with
+// the given name. Parses JSON/JSONC so Unicode-escaped keys like
+// `"thre\u0061dbear"` are caught, and fails closed if an existing config file
+// cannot be read or parsed.
+export function configShadowsServer(filePath: string, serverName: string): boolean {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    return true;
+  }
+  const target = serverName.toLowerCase();
+  if (filePath.endsWith('.toml')) {
+    return raw.toLowerCase().includes(target) || /\\[uUx]/.test(raw);
+  }
+  try {
+    return hasServerNameInJson(JSON.parse(raw), target);
+  } catch {
+    try {
+      return hasServerNameInJson(JSON.parse(stripJsonc(raw)), target);
+    } catch {
+      return true;
+    }
+  }
 }

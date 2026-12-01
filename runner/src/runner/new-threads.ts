@@ -24,6 +24,9 @@ import { providerInfo, providerName } from '../providers.ts';
 import { cutSafely } from '../safe-cut.ts';
 import type { Spare } from './warm-start.ts';
 
+// What a box's thread says when it was made again (boxThreadLost).
+export const BOX_THREAD_LOST_NOTE = "This thread's earlier messages are gone: its last cloud machine stopped before it saved them. It carries on here in a fresh copy of the repo.";
+
 export const newThreadsPart = {
   create(this: Runner, params: {
     text: string;
@@ -86,6 +89,37 @@ export const newThreadsPart = {
     if (loginNote) this.emit(st, { type: 'system.note', text: loginNote, login: true }, st.rt.turn?.turnId ?? turnId);
     if (!st.rec.titleSet && params.text?.trim()) void this.titleFromModel(st, params.text);
     return { thread: this.summary(st), turnId };
+  },
+
+  // Box mode: the box's thread never reached it. Its last box stopped
+  // before it saved anything, so this one started with nothing to restore,
+  // and the create was that box's. Before, it said there was nothing to
+  // save every time it was asked, so it never slept and ran until its
+  // day's hours were up. The thread is made again here as it was named,
+  // with no turn and a note saying what was lost, so it saves and sleeps,
+  // and the next message carries on from it.
+  // Fails closed to `ask` if the original permissionMode isn't known, and
+  // seeds the event log past `afterSeq` so new events never collide with
+  // seqs already mirrored on the backend.
+  boxThreadLost(this: Runner, params: { id: string; cwd: string; title?: string; model?: string; permissionMode?: PermissionMode; afterSeq?: number }): ThreadSummary {
+    const { st } = this.makeThread({
+      text: params.title?.trim() || 'Cloud thread',
+      id: params.id,
+      cwd: params.cwd,
+      accountId: 'claude-main',
+      ...(params.title?.trim() ? { title: params.title } : {}),
+      ...(params.model ? { model: params.model } : {}),
+      permissionMode: params.permissionMode ?? 'ask',
+      worktree: false,
+      keepPick: true,
+    });
+    if (params.afterSeq && params.afterSeq > 0) {
+      this.store.log(st.rec.id).seedSeq(params.afterSeq);
+      st.rec.lastSeq = params.afterSeq;
+    }
+    this.emit(st, { type: 'system.note', text: BOX_THREAD_LOST_NOTE, boxLost: true });
+    this.markDirty(st);
+    return this.summary(st);
   },
 
   // The tour's sample threads (docs/protocol.md, threads.samples; samples.ts):
@@ -155,6 +189,7 @@ export const newThreadsPart = {
     detached?: boolean;
     coordinatorHelperFor?: string;
     id?: string;
+    keepPick?: boolean;
   }, warmId?: string): { st: ThreadState; notes: string[]; loginNote?: string; spare?: Spare } {
     // A request waiting for model catalogs can try again with the warm CLI.
     const warm = warmId && this.spare?.id === warmId && !this.threads.has(warmId) ? this.spare : undefined;
@@ -178,7 +213,7 @@ export const newThreadsPart = {
     this.threads.set(rec.id, st);
     // What Mike picked last is what the next thread starts on, so a
     // schedule's own login or pool (a 9:00 standup's) doesn't move it.
-    if (params.origin === 'schedule' || params.coordinatorHelperFor) {
+    if (params.keepPick || params.origin === 'schedule' || params.coordinatorHelperFor) {
       /* keep the last pick */
     } else if (!poolId) this.rememberAccount(account.id);
     else if (params.poolId !== undefined) this.rememberPool(poolId);

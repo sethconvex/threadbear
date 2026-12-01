@@ -3638,12 +3638,12 @@ function remoteThreads(client) {
 }
 
 
-// A box as RemoteRunner.box has it: its token's word only while its login
-// has none or a refused one.
+// A box as RemoteRunner.box has it: its login always, and its token's word
+// only while its login has none or a refused one.
 function boxView(b) {
   const token = cloudTokens.get(b.login);
   const need = !token ? 'none' : token.state === 'dead' ? 'dead' : undefined;
-  return { state: b.state, service: b.service, ...(need ? { token: need, login: b.login } : {}) };
+  return { state: b.state, service: b.service, ...(b.login ? { login: b.login } : {}), ...(need ? { token: need } : {}) };
 }
 
 function broadcastRemote() {

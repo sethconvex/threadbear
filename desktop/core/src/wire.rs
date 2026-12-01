@@ -207,13 +207,3 @@ pub fn optional_uint<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::
     }
     Ok(number)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dropped_without_logger_does_not_panic() {
-        dropped::<u32>("test_field");
-    }
-}

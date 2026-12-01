@@ -79,6 +79,8 @@ type AcpToolContent = { type?: string; content?: AcpBlock; path?: string; newTex
 
 type Tool = {
   id: string;
+  // Its input came from Cursor's MCP wrapper, which later frames don't replace.
+  unwrapped?: boolean;
   // The row's item id: the call's own, or the request's it took over
   // (askedFor).
   row: string;
@@ -408,9 +410,10 @@ export function writesFiles(kind: string | undefined): boolean {
 const firstLine = (s: string): string => firstLineSafely(s, 200, '…');
 
 // The threadbear tools reach the agent as an MCP server; called
-// `threadbear_end_turn` there, and mcp__threadbear__end_turn everywhere else.
+// `threadbear_end_turn` there (Cursor's "threadbear: end_turn"), and
+// mcp__threadbear__end_turn everywhere else.
 export function canonicalToolName(name: string): string {
-  const m = /^threadbear[_:.-]+(.+)$/.exec(name);
+  const m = /^threadbear[_:.\-\s]+(.+)$/.exec(name);
   return m ? `mcp__threadbear__${m[1]}` : name;
 }
 
@@ -445,11 +448,28 @@ export class AcpNormalizer {
   costUsd?: number;
 
   private movesAskedCalls: boolean;
+  // Cursor: an MCP call's rawInput is { providerIdentifier, toolName, args },
+  // and its result only says it worked, with the arguments as its content.
+  private wrapsMcpCalls: boolean;
+  // What Threadbear's own MCP server answered a call of one of its tools
+  // (adapter.ts), matched by tool and input: for an agent whose frames don't
+  // carry it, the runner's only way to see the real tool output.
+  private ownResult?: (tool: string, input: Record<string, unknown>, ok: boolean) => { ok: boolean; text: string } | undefined;
   private now: () => number;
 
-  constructor(ctx: NormalizerContext, o: { movesAskedCalls?: boolean; now?: () => number } = {}) {
+  constructor(
+    ctx: NormalizerContext,
+    o: {
+      movesAskedCalls?: boolean;
+      wrapsMcpCalls?: boolean;
+      ownResult?: (tool: string, input: Record<string, unknown>, ok: boolean) => { ok: boolean; text: string } | undefined;
+      now?: () => number;
+    } = {},
+  ) {
     this.ctx = ctx;
     this.movesAskedCalls = o.movesAskedCalls === true;
+    this.wrapsMcpCalls = o.wrapsMcpCalls === true;
+    this.ownResult = o.ownResult;
     this.now = o.now ?? Date.now;
   }
 
@@ -540,7 +560,7 @@ export class AcpNormalizer {
 
   private merge(t: Tool, u: AcpToolCall): void {
     if (typeof u.kind === 'string') t.acpKind = u.kind;
-    if (typeof u.name === 'string' && u.name) t.name = u.name;
+    if (typeof u.name === 'string' && u.name && !t.unwrapped) t.name = u.name;
     if (typeof u.title === 'string' && u.title) t.title = u.title;
     const wrapped = useToolCall(u, t);
     if (wrapped) {
@@ -549,7 +569,21 @@ export class AcpNormalizer {
       // and the thread it reviewed slept on (16 Nov 2026, 53cd067b).
       t.name = wrapped.name;
       t.input = wrapped.input;
-    } else if (isPlainObject(u.rawInput) && Object.keys(u.rawInput).length) t.input = u.rawInput;
+    } else if (
+      this.wrapsMcpCalls &&
+      isPlainObject(u.rawInput) &&
+      typeof u.rawInput.providerIdentifier === 'string' &&
+      u.rawInput.providerIdentifier.trim() &&
+      typeof u.rawInput.toolName === 'string' &&
+      u.rawInput.toolName.trim() &&
+      isPlainObject(u.rawInput.args)
+    ) {
+      // Cursor's wrapper: the row is the tool it calls, with that tool's
+      // arguments, so MCP tool fields reach the runner (27 Nov 2026).
+      t.name = `mcp__${u.rawInput.providerIdentifier}__${u.rawInput.toolName}`;
+      t.input = u.rawInput.args;
+      t.unwrapped = true;
+    } else if (isPlainObject(u.rawInput) && Object.keys(u.rawInput).length && !t.unwrapped) t.input = u.rawInput;
     // Everything this call has ever named, however it was named.
     for (const p of requestPaths(u)) if (!t.paths.includes(p)) t.paths.push(p);
     // An absolute location can supersede earlier relative input. Patch-like
@@ -779,6 +813,16 @@ export class AcpNormalizer {
 
   private emitResult(t: Tool, ok: boolean, out: AcpOutput[]): void {
     t.done = true;
+    const name = canonicalToolName(t.name || t.title || t.acpKind || 'tool');
+    // Consume our own MCP server's recorded result on both completed and failed
+    // ACP frames so failures never leave stale entries behind for later calls.
+    const own = this.wrapsMcpCalls && !t.refusal && name.startsWith('mcp__threadbear__')
+      ? this.ownResult?.(name.slice('mcp__threadbear__'.length), t.input, ok)
+      : undefined;
+    if (own && (ok || !own.ok)) {
+      out.push({ kind: 'event', event: { type: 'tool.result', itemId: t.row, ok: ok && own.ok, ...truncateResultText(own.text, t.row, this.ctx), images: [] } });
+      return;
+    }
     const texts: string[] = [];
     const images: ImageRef[] = [];
     const pushContentBlock = (block: unknown): void => {

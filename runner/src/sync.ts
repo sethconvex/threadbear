@@ -176,7 +176,7 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-export const BACKEND_API_VERSION = 118;
+export const BACKEND_API_VERSION = 119;
 export const PHONE_VIDEOS_API_VERSION = 114;
 // From this one an approval card on the thread's row carries `reason`, what
 // made it ask (Auto's safety check, a rule, a hook), so the phones and the
@@ -1204,10 +1204,12 @@ export function defaultRunnerName(hostname = os.hostname()): string {
 
 // Which of the phone's lists a thread's in. A starred one that's hibernating
 // stays in the inbox list: the phone has Starred at the top of its inbox, and
-// doesn't load Hibernating at all while that's folded.
+// doesn't load Hibernating at all while that's folded. A paused coordinator
+// that's hibernating moves to Hibernating like any other thread.
 function threadView(t: Pick<ThreadSummary, 'archivedAt' | 'snoozedUntil' | 'starredAt' | 'coordinatorProjectId'> & { waitState?: string }, now: number): ThreadDoc['view'] {
   if (t.archivedAt) return 'den';
-  if (t.starredAt || (typeof t.coordinatorProjectId === 'string' && t.coordinatorProjectId.trim())) return 'inbox';
+  const isCoordinator = typeof t.coordinatorProjectId === 'string' && t.coordinatorProjectId.trim().length > 0;
+  if (t.starredAt && !isCoordinator) return 'inbox';
   // Waiting on its own work: drawn under Running, so it's with the inbox's rows.
   if (t.waitState === 'onThreads' || t.waitState === 'landing' || t.waitState === 'appRestart') return 'inbox';
   return t.snoozedUntil && Date.parse(t.snoozedUntil) > now ? 'hibernating' : 'inbox';
@@ -1648,9 +1650,9 @@ export function toMessageDoc(threadId: string, e: PersistedEvent, scrub: (text: 
   // The runner's own words, a line or two: a move to another provider
   // also says which model takes over.
   if (e.type === 'system.note') {
-    // A move to or from Hibernating or the archive too (place-notes.ts), so
-    // the phone says when and who, as the Mac does.
-    const text = e.login || e.savedMessage || isPlaceNote(e.text) ? scrub(e.text).trim().slice(0, NOTE_CHARS) : '';
+    // A move to or from Hibernating or the archive too (place-notes.ts), and a
+    // recreated box thread's loss warning (boxLost), so the phone and other Macs show it.
+    const text = e.login || e.savedMessage || e.boxLost || isPlaceNote(e.text) ? scrub(e.text).trim().slice(0, NOTE_CHARS) : '';
     return text ? { threadId, seq: e.seq, role: 'note', text, ...turn, at: e.ts } : undefined;
   }
   if (e.type === 'plan.proposed') {
@@ -4500,6 +4502,10 @@ export class ConvexSync {
       for (const name of lists) {
         const list = this.lists[name];
         if (!list) continue;
+        // A box sends no logins, projects or schedules: its key can't
+        // (BOX_CALLS), and a refusal here would hold back its thread's
+        // messages behind it, for ever. The service set its login.
+        if (this.deps.box) continue;
         if (name === 'schedules' && this.deps.schedules?.inBackend()) continue;
         if (name === 'projects') {
           await this.sendProjects(list as Project[], v);
@@ -5350,7 +5356,7 @@ export class ConvexSync {
   private boxSuperseded(): void {
     if (this.superseded) return;
     this.superseded = true;
-    this.deps.log.warn("convex turned down this box's key: a newer box has the thread, so this one stops", { runnerId: this.runnerId });
+    this.deps.log.warn("convex turned down this box's key (its thread was archived, or a newer box has it), so this one stops", { runnerId: this.runnerId });
     this.heartbeatTimer?.cancel();
     this.deps.box?.superseded();
   }

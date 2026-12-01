@@ -56,6 +56,7 @@ export const GATED_READS: ReadonlySet<string> = new Set([
   'upstream.status',
   'clis.list',
   'connectors.status',
+  'plugins.list',
   'usage.stats',
   'media.import',
 ]);
@@ -179,6 +180,12 @@ export class CallerGate {
     // the user's click in the Memory panel, Full access or not.
     if (method === 'memoryVault.approveProposal' || method === 'memoryVault.dismissProposal') {
       throw new RpcError(ErrorCode.notAllowed, "Approving or dismissing Memory Vault rule proposals is the user's to do from the Memory panel in the app.");
+    }
+    // Adding, trusting, enabling, reloading or removing Agent Plugins runs
+    // MCP servers and links skills across harnesses: strictly the user's click
+    // in Settings > Plugins, Full access or not.
+    if (method.startsWith('plugins.') && method !== 'plugins.list') {
+      throw new RpcError(ErrorCode.notAllowed, "Managing Agent Plugins is the user's to do from Settings > Plugins in the app.");
     }
     // A login's cloud token, and threads on a virtual runner (a box billed by
     // the hour, holding a year-long token), are the user's own, from the app.

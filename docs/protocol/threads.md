@@ -557,7 +557,10 @@ itself), the runner checks:
   config never runs; kept a minute): an open PR names itself ("PR #1092 in
   website is still a draft"), and a merged or closed one whose head is
   still the branch's tip drops the line, as a squash merge leaves the
-  commits off main (one from before newer pushes doesn't). Every git the
+  commits off main (one from before newer pushes doesn't). In a fork (an
+  `upstream` remote that's another GitHub repo) it asks there too, for a PR
+  from `origin`'s owner: an open one names itself, one merged at the
+  branch's tip drops the line, and one closed unmerged doesn't. Every git the
   check runs (the worktree's status and commits too) goes through
   `untrustedGit`, so neither a repo's config nor a submodule's can run
   anything: it runs by itself when a turn ends, in any mode. Besides

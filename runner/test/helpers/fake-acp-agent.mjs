@@ -324,6 +324,125 @@ async function prompt(id, p) {
     }
   }
   else if (word === 'exec') await runTool(p.sessionId, s.cwd, 'execute', { command: rest.join(' ') }, [], () => log({ ran: rest.join(' ') }));
+  // Calls Threadbear's own end_turn over the HTTP MCP server it was given.
+  else if (word === 'endturn') {
+    const server = (s.mcpServers ?? []).find((m) => m.type === 'http' && m.name === 'threadbear');
+    if (server) {
+      const mcpRes = await callHttpMcp(server, 'end_turn', {});
+      log({ endTurn: mcpRes.result });
+    }
+  }
+  // Cursor's call to an MCP tool, frame by frame as cursor-agent acp sends
+  // one (27 Nov 2026): named in the update's rawInput, and in the
+  // permission request only by its title. Runs only once allowed.
+  else if (word === 'cursormcp' || word === 'cursormcp_tool') {
+    const server = (s.mcpServers ?? []).find((m) => m.type === 'http' && m.name === 'threadbear');
+    if (server) {
+      const toolCallId = `0_tool_${Math.random().toString(36).slice(2)}`;
+      const serverName = rest[0] ?? 'threadbear';
+      const toolName = word === 'cursormcp_tool' ? (rest[1] ?? 'pin') : 'end_turn';
+      const toolArgs = word === 'cursormcp_tool' ? { path: 'a.txt' } : { headline: 'probe' };
+      update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId, title: 'MCP: tool', kind: 'other', status: 'pending', rawInput: {} });
+      update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, title: `${serverName}: ${toolName}`, rawInput: { providerIdentifier: serverName, toolName, args: toolArgs } });
+      const r = await ask('session/request_permission', {
+        sessionId: p.sessionId,
+        toolCall: { toolCallId, title: `${serverName}-${toolName}: ${toolName}`, kind: 'other', status: 'pending', content: [{ type: 'content', content: { type: 'text', text: JSON.stringify(toolArgs) } }] },
+        options: [
+          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+        ],
+      });
+      log({ answered: r });
+      if (r.outcome?.outcome === 'selected' && r.outcome.optionId !== 'reject-once') {
+        update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'in_progress' });
+        const mcpRes = await callHttpMcp(server, toolName, toolArgs);
+        log({ endTurn: mcpRes.result });
+        // As Cursor does: the arguments back as the content, and no answer.
+        update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', content: [{ type: 'content', content: { type: 'text', text: `\`\`\`json\n${JSON.stringify(toolArgs)}\n\`\`\`` } }], rawOutput: { success: true } });
+      }
+    }
+  }
+  // Cursor: first MCP call fails (handler throws, ACP reports status: failed),
+  // then a second call to the same tool with identical arguments succeeds.
+  else if (word === 'cursormcp_fail_then_ok') {
+    const server = (s.mcpServers ?? []).find((m) => m.type === 'http' && m.name === 'threadbear');
+    if (server) {
+      for (const [idx, status] of [
+        [1, 'failed'],
+        [2, 'completed'],
+      ]) {
+        const toolCallId = `0_tool_fto_${idx}`;
+        const toolArgs = { path: 'a.txt' };
+        update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId, title: 'MCP: tool', kind: 'other', status: 'pending', rawInput: {} });
+        update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, title: 'threadbear: pin', rawInput: { providerIdentifier: 'threadbear', toolName: 'pin', args: toolArgs } });
+        update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'in_progress' });
+        await callHttpMcp(server, 'pin', toolArgs);
+        update(p.sessionId, {
+          sessionUpdate: 'tool_call_update',
+          toolCallId,
+          status,
+          content: [{ type: 'content', content: { type: 'text', text: `\`\`\`json\n${JSON.stringify(toolArgs)}\n\`\`\`` } }],
+          rawOutput: { success: status === 'completed' },
+        });
+      }
+    }
+  }
+  // Cursor: two concurrent MCP calls to the same tool whose HTTP calls run in
+  // order A then B, while ACP completion frames arrive out of order (B then A).
+  else if (word === 'cursormcp_out_of_order') {
+    const server = (s.mcpServers ?? []).find((m) => m.type === 'http' && m.name === 'threadbear');
+    if (server) {
+      const a = { id: '0_tool_ooo_a', args: { path: 'first.txt' } };
+      const b = { id: '0_tool_ooo_b', args: { path: 'second.txt' } };
+      for (const item of [a, b]) {
+        update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId: item.id, title: 'MCP: tool', kind: 'other', status: 'pending', rawInput: {} });
+        update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: item.id, title: 'threadbear: pin', rawInput: { providerIdentifier: 'threadbear', toolName: 'pin', args: item.args } });
+        update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: item.id, status: 'in_progress' });
+      }
+      await callHttpMcp(server, 'pin', a.args);
+      await callHttpMcp(server, 'pin', b.args);
+      // Complete B first, then A.
+      for (const item of [b, a]) {
+        update(p.sessionId, {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: item.id,
+          status: 'completed',
+          content: [{ type: 'content', content: { type: 'text', text: `\`\`\`json\n${JSON.stringify(item.args)}\n\`\`\`` } }],
+          rawOutput: { success: true },
+        });
+      }
+    }
+  }
+  // Cursor: two concurrent MCP calls with identical arguments where call A
+  // fails over HTTP and call B succeeds, while ACP completes B before A.
+  else if (word === 'cursormcp_same_args_fail_ooo') {
+    const server = (s.mcpServers ?? []).find((m) => m.type === 'http' && m.name === 'threadbear');
+    if (server) {
+      const args = { path: 'a.txt' };
+      for (const id of ['0_tool_sfo_a', '0_tool_sfo_b']) {
+        update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId: id, title: 'MCP: tool', kind: 'other', status: 'pending', rawInput: {} });
+        update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: id, title: 'threadbear: pin', rawInput: { providerIdentifier: 'threadbear', toolName: 'pin', args } });
+        update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: id, status: 'in_progress' });
+      }
+      await callHttpMcp(server, 'pin', args); // A fails
+      await callHttpMcp(server, 'pin', args); // B succeeds
+      // Complete B (completed) before A (failed).
+      update(p.sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: '0_tool_sfo_b',
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: `\`\`\`json\n${JSON.stringify(args)}\n\`\`\`` } }],
+        rawOutput: { success: true },
+      });
+      update(p.sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: '0_tool_sfo_a',
+        status: 'failed',
+        content: [{ type: 'content', content: { type: 'text', text: `\`\`\`json\n${JSON.stringify(args)}\n\`\`\`` } }],
+        rawOutput: { success: false },
+      });
+    }
+  }
   else if (word === 'bg_shell') {
     const spec = JSON.parse(rest.join(' '));
     const toolCallId = `call-${Math.random().toString(36).slice(2)}`;

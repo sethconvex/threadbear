@@ -1932,14 +1932,14 @@ export function buildThreadbearTools(
           if (!appRestarts.isWatching(selfId)) appRestarts.watch(selfId);
           restart = " You'll get a message here when the app restarts onto the new build.";
         }
-        // Sent back by the Stop hook with its message written: that's the
-        // reply. So too from a session on the older form, whose description
-        // said to write it first (endTurn below). Not if it wrote nothing
-        // since its last step, or only a narration block, which is just a
-        // paraphrase of what it wrote.
+        // Sent back by the Stop hook (or ACP/Codex follow-up nudge) with its
+        // message written: that's the reply. So too from a session on the older
+        // form, whose description said to write it first (endTurn below). Not if
+        // it wrote nothing since its last step, or only a narration block, which
+        // is just a paraphrase of what it wrote.
         // Not one sent back to fix its reply's links: that reply doesn't stand.
-        if (!codex && !control.replyRewrite?.(selfId) && (control.endTurnNudged?.(selfId) || endTurnForm(input) === 'bullets')) {
-          const reply = await replied();
+        if (!control.replyRewrite?.(selfId) && (control.endTurnNudged?.(selfId) || (!codex && endTurnForm(input) === 'bullets'))) {
+          const reply = codex ? turnReply(await turnEvents(), SERVER_NAME) : await replied();
           if (reply.replied && !reply.narrationOnly) return oneReplyAlreadyWritten(needs === 'you', restart);
         }
         // Claude's words since its last step were meant as the reply, and

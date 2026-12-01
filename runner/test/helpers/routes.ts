@@ -320,7 +320,7 @@ function plansOf(events: Record<string, any>[]): string[] {
 // The notes that go up to the backend (a login's, a saved message's, and a
 // move to or from Hibernating or the archive), as their words.
 function loginNotes(events: Record<string, any>[]): string[] {
-  return events.filter((e) => e.type === 'system.note' && (e.login === true || e.savedMessage === true || isPlaceNote(String(e.text)))).map((e) => String(e.text));
+  return events.filter((e) => e.type === 'system.note' && (e.login === true || e.savedMessage === true || e.boxLost === true || isPlaceNote(String(e.text)))).map((e) => String(e.text));
 }
 
 function lastFailed(events: Record<string, any>[]): boolean {

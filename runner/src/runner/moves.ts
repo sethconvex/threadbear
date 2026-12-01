@@ -249,7 +249,8 @@ function parsedLine(raw: Buffer): LoggedEvent | null {
   }
 }
 
-async function fitMovedLog(file: string, media: MovedMedia): Promise<void> {
+async function fitMovedLog(file: string, media: MovedMedia, shouldStop?: () => boolean): Promise<void> {
+  if (shouldStop?.()) throw new Error('The runner is handing over to a new one.');
   let buf: Buffer;
   try {
     buf = fs.readFileSync(file);
@@ -269,7 +270,10 @@ async function fitMovedLog(file: string, media: MovedMedia): Promise<void> {
   let lines = 0;
   for (let start = 0; start < buf.length; ) {
     if (++lines > 100_000) throw new Error('The moved log has too many lines.');
-    if (lines % 32 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    if (lines % 32 === 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (shouldStop?.()) throw new Error('The runner is handing over to a new one.');
+    }
     let end = buf.indexOf(0x0a, start);
     if (end < 0) end = buf.length;
     if (end > start) {
@@ -291,6 +295,7 @@ async function fitMovedLog(file: string, media: MovedMedia): Promise<void> {
     start = end + 1;
   }
   if (!changed) return;
+  if (shouldStop?.()) throw new Error('The runner is handing over to a new one.');
   // Into place whole: it may be the live log (Codex's second review).
   const tmp = `${file}.fitting-${process.pid}`;
   out.push(buf.subarray(copied));
@@ -1198,6 +1203,7 @@ export const movesPart = {
   // T, after the switch: the staging folder joins the live threads. Safe to
   // call again (after a restart, say): once it's here there's nothing left.
   async adoptMoved(this: Runner, row: MoveRow): Promise<{ adopted: boolean; schedules?: MovedSchedule[] }> {
+    if (this.draining || this.stopping) throw new Error('The runner is handing over to a new one.');
     // As placeMove: a move an older runner placed (and this one resumes at
     // adopting) never had its id checked, and it names the live folder.
     if (!isThreadIdShape(row.threadId)) throw new Error("The moved thread's id isn't a thread id.");
@@ -1235,10 +1241,13 @@ export const movesPart = {
       this.patchTrust.unvouch?.(placed.worktree.path);
       if (!placed.leftBehind.includes(UNVOUCHED_NOTE)) placed.leftBehind.push(UNVOUCHED_NOTE);
     }
+    if (this.draining || this.stopping) throw new Error('The runner is handing over to a new one.');
+    const stoppingMove = () => Boolean(this.draining || this.stopping);
     if (!fs.existsSync(dest)) {
       clean(path.join(stage, 'thread', 'thread.json'));
       // Again for one a runner from before placed (placeMove does it).
-      await fitMovedLog(path.join(stage, 'thread', 'events.ndjson'), { threadId: row.threadId, now: path.join(stage, 'thread', 'media'), final: this.store.mediaDir(row.threadId) });
+      await fitMovedLog(path.join(stage, 'thread', 'events.ndjson'), { threadId: row.threadId, now: path.join(stage, 'thread', 'media'), final: this.store.mediaDir(row.threadId) }, stoppingMove);
+      if (stoppingMove()) throw new Error('The runner is handing over to a new one.');
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.renameSync(path.join(stage, 'thread'), dest);
     } else {
@@ -1246,7 +1255,8 @@ export const movesPart = {
       // A runner from before placed it and put it live, then stopped: its
       // log too, and the copy of the log this runner may have opened at
       // start is read again (Codex's and Gemini's reviews).
-      await fitMovedLog(path.join(dest, 'events.ndjson'), { threadId: row.threadId, now: this.store.mediaDir(row.threadId), final: this.store.mediaDir(row.threadId) });
+      await fitMovedLog(path.join(dest, 'events.ndjson'), { threadId: row.threadId, now: this.store.mediaDir(row.threadId), final: this.store.mediaDir(row.threadId) }, stoppingMove);
+      if (stoppingMove()) throw new Error('The runner is handing over to a new one.');
       this.store.forget(row.threadId);
     }
     this.adopt(row.threadId);
@@ -1260,17 +1270,20 @@ export const movesPart = {
     const lines = [`Moved from ${placed.fromName} to ${this.moveRunnerName(row.to)}, in ${placed.cwd}.`, ...placed.leftBehind];
     this.emit(st, { type: 'system.note', text: lines.join(' ') });
     this.markDirty(st);
+    // Through the same filter again: a placed.json from before it had one.
+    const schedules = movedSchedules(placed.schedules ?? [], row.threadId).schedules;
+    const result = { adopted: true, ...(schedules.length ? { schedules } : {}) };
     fs.rmSync(stage, { recursive: true, force: true });
     if (placed.worktree && placed.patchFile && placed.patchName) {
       const patch = await findWorktreePatch(placed.worktree.mainCheckout, this.panelsRoot, this.patchCache, undefined, this.patchTrust).catch(() => undefined);
+      if (this.draining || this.stopping || st.rt.deleted) return result;
       const changed = patch?.setup ? await setupChangedByMove(placed.worktree, placed.patchFile) : undefined;
+      if (this.draining || this.stopping || st.rt.deleted) return result;
       if (changed) this.emit(st, { type: 'system.note', text: `Didn't run the worktree's setup (${patch!.setup}): ${changed}. Look at it, then run it yourself if it's right.` });
       else if (patch) await this.setUpWorktree(st, { worktree: placed.worktree, patchFile: placed.patchFile }, patch);
     }
     this.log.info('took a moved thread in', { threadId: row.threadId, from: row.from });
-    // Through the same filter again: a placed.json from before it had one.
-    const schedules = movedSchedules(placed.schedules ?? [], row.threadId).schedules;
-    return { adopted: true, ...(schedules.length ? { schedules } : {}) };
+    return result;
   },
 
   // T: the move failed or was cancelled before the switch.

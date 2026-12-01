@@ -163,6 +163,11 @@ export class RelayOverrides {
     return this.entries.has(threadId);
   }
 
+  /** Drops all active overrides for `threadId` (e.g. once it moved onto this runner). */
+  delete(threadId: string): void {
+    this.entries.delete(threadId);
+  }
+
   stateOf(threadId: string, key: OverrideKey): OverrideState | undefined {
     return this.entries.get(threadId)?.get(key);
   }

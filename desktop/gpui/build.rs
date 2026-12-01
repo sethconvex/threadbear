@@ -4,7 +4,8 @@
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
-    reason = "a build script: a panic stops the build with its message, which is what's wanted"
+    clippy::print_stdout,
+    reason = "a build script: Cargo reads directives from stdout, and a panic stops the build with its message"
 )]
 fn main() {
     println!("cargo:rerun-if-changed=native/media_views.m");

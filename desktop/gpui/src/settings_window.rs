@@ -38,6 +38,7 @@ use threadbear_core::runner_settings::{
 
 pub(crate) mod devices;
 mod keyboard;
+mod plugins;
 mod pools;
 // Pools for the specs: the list as it's drawn, and a drag of one row onto
 // another's place (features/settings-pools.feature).
@@ -53,16 +54,18 @@ pub(crate) enum Tab {
     General,
     Models,
     Pools,
+    Plugins,
     Runners,
     Devices,
     Keyboard,
 }
 
 impl Tab {
-    pub(crate) const ALL: [Tab; 6] = [
+    pub(crate) const ALL: [Tab; 7] = [
         Tab::General,
         Tab::Models,
         Tab::Pools,
+        Tab::Plugins,
         Tab::Runners,
         Tab::Devices,
         Tab::Keyboard,
@@ -73,6 +76,7 @@ impl Tab {
             Tab::General => "General",
             Tab::Models => "Models",
             Tab::Pools => "Pools",
+            Tab::Plugins => "Plugins",
             Tab::Runners => "Runners",
             Tab::Devices => "Phone & browser",
             Tab::Keyboard => "Keyboard",
@@ -84,6 +88,7 @@ impl Tab {
             Tab::General => "gearshape",
             Tab::Models => "sparkles",
             Tab::Pools => "square.stack",
+            Tab::Plugins => "shippingbox",
             Tab::Runners => "server.rack",
             Tab::Devices => "iphone",
             Tab::Keyboard => "keyboard",
@@ -96,6 +101,7 @@ impl Tab {
             Tab::General => "general",
             Tab::Models => "models",
             Tab::Pools => "pools",
+            Tab::Plugins => "plugins",
             Tab::Runners => "runners",
             Tab::Devices => "devices",
             Tab::Keyboard => "keyboard",
@@ -226,6 +232,8 @@ pub(crate) struct SettingsWindow {
     resolve_error: Option<String>,
     /// Pools, as edited (`settings_window/pools.rs`).
     pools: pools::PoolsDraft,
+    /// Agent Plugins (experimental, `settings_window/plugins.rs`).
+    plugins: plugins::PluginsDraft,
     /// Phone & browser's list and pairing (`settings_window/devices.rs`).
     devices: devices::DevicesDraft,
     /// Keyboard's search and the key being listened for (`settings_window/keyboard.rs`).
@@ -432,6 +440,7 @@ impl SettingsWindow {
             resolving: false,
             resolve_error: None,
             pools: Default::default(),
+            plugins: Default::default(),
             devices: Default::default(),
             keyboard: Default::default(),
             volume,
@@ -446,13 +455,25 @@ impl SettingsWindow {
         this
     }
 
+    fn visible_tabs(&self, cx: &App) -> Vec<Tab> {
+        let plugins_on = self
+            .app
+            .upgrade()
+            .is_some_and(|a| a.read(cx).agent_plugins_enabled());
+        Tab::ALL
+            .into_iter()
+            .filter(|t| *t != Tab::Plugins || plugins_on)
+            .collect()
+    }
+
     pub(crate) fn show(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.commit_instructions(window, cx);
             // Leaving Keyboard stops listening (`onDisappear`), and coming
-            // back to Phone & browser asks for the list again (`onAppear`).
+            // back to Phone & browser or Plugins asks for the list again (`onAppear`).
             self.stop_listening(cx);
             self.devices_hidden();
+            self.plugins_hidden();
             self.tab = tab;
             window.set_window_title(tab.title());
             self.scroll
@@ -463,8 +484,9 @@ impl SettingsWindow {
 
     /// The section above or below the one showing, stopping at the ends.
     fn step_section(&mut self, step: i32, window: &mut Window, cx: &mut Context<Self>) {
-        let at = Tab::ALL.iter().position(|t| *t == self.tab).unwrap_or(0) as i32 + step;
-        if let Some(tab) = usize::try_from(at).ok().and_then(|i| Tab::ALL.get(i)) {
+        let tabs = self.visible_tabs(cx);
+        let at = tabs.iter().position(|t| *t == self.tab).unwrap_or(0) as i32 + step;
+        if let Some(tab) = usize::try_from(at).ok().and_then(|i| tabs.get(i)) {
             self.show(*tab, window, cx);
         }
     }
@@ -681,7 +703,7 @@ impl SettingsWindow {
             .px(px(10.))
             .py(px(8.))
             .gap(px(2.))
-            .children(Tab::ALL.into_iter().map(|tab| {
+            .children(self.visible_tabs(cx).into_iter().map(|tab| {
                 let on = tab == self.tab;
                 let hovered = self.hovered == Some(tab);
                 crate::highlights::tipped(
@@ -2303,10 +2325,21 @@ impl Render for SettingsWindow {
                 )
                 .child(crate::tips::window_presses());
         }
-        let mut sections = match self.tab {
+        let active_tab = if self.tab == Tab::Plugins
+            && !self
+                .app
+                .upgrade()
+                .is_some_and(|a| a.read(cx).agent_plugins_enabled())
+        {
+            Tab::General
+        } else {
+            self.tab
+        };
+        let mut sections = match active_tab {
             Tab::General => self.render_general(settings.as_ref(), window, cx),
             Tab::Models => self.render_models(settings.as_ref(), cx),
             Tab::Pools => self.render_pools(window, cx),
+            Tab::Plugins => self.render_plugins(window, cx),
             Tab::Runners => self.render_runners(window, cx),
             Tab::Devices => self.render_devices(cx),
             Tab::Keyboard => Vec::new(),

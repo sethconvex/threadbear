@@ -1083,6 +1083,15 @@ export const upsertThreads = mutation({
     const closed: string[] = [];
     const now = Date.now();
     const skipped: string[] = [];
+    const callerBox = caller.box ? await ctx.db.get('boxes', caller.box.id as Id<'boxes'>) : undefined;
+    const boxesByRunner = new Map<string, Doc<'boxes'> | null>();
+    const boxFor = async (runnerId: string) => {
+      if (callerBox !== undefined) return callerBox;
+      if (boxesByRunner.has(runnerId)) return boxesByRunner.get(runnerId)!;
+      const row = await ctx.db.query('boxes').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).first();
+      boxesByRunner.set(runnerId, row);
+      return row;
+    };
     for (const given of threads) {
       checkRunnerId(given.runnerId);
       // Every runner's links are held to web pages, the main Mac's too (webLinksOnly).
@@ -1097,6 +1106,13 @@ export const upsertThreads = mutation({
       // and carries its secret card's key (docs/protocol/keys.md, "Runner keys").
       // A box key only its one thread (runnerAccess.ts ownThreadOnly).
       if (!mayWrite(caller, t.runnerId, existing?.runnerId, t.threadId)) throw forbidden(`write thread ${t.threadId}`);
+      // A deleted box's thread stays archived/deleted (boxes.ts deleteThread):
+      // a final save-time sync while archiving must never resurface it.
+      const boxRow = await boxFor(t.runnerId);
+      if (boxRow?.deletedAt !== undefined && boxRow.threadId === t.threadId) {
+        skipped.push(t.threadId);
+        continue;
+      }
       // Only its own runner's projects (heldElsewhere), and only so many: each
       // is a lookup when the phones read the thread (phone.ts projectOwners).
       if (t.projects?.length && !caller.owner) {
@@ -1826,15 +1842,23 @@ export const bye = mutation({
 // For the runner's own checks and tests: what's mirrored for a runner.
 export const threadsOf = query({
   args: { key: v.string(), runnerId: v.string() },
-  returns: v.array(v.object({ ...threadFields, view: v.union(...views.map((x) => v.literal(x))) })),
+  returns: v.array(v.object({ ...threadFields, view: v.union(...views.map((x) => v.literal(x))), permissionMode: v.optional(v.string()) })),
   handler: async (ctx, { key, runnerId }) => {
     const caller = await runnerAuth(ctx, key, 'threadsOf');
     await actAs(ctx, caller, runnerId);
     const out = [];
     for await (const row of ctx.db.query('threads').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId))) {
       if (!ownThreadOnly(caller, row.threadId)) continue;
+      const index = await ctx.db
+        .query('threadIndex')
+        .withIndex('by_runner_thread', (q) => q.eq('runnerId', runnerId).eq('threadId', row.threadId))
+        .unique();
       const { _id, _creationTime, pushedAt: _p, pushHeldAt: _h, alertedAt: _a, updatedMs: _u, wantView, ...rest } = row;
-      out.push({ ...rest, view: rest.view === 'overflow' ? (wantView ?? 'inbox') : rest.view });
+      out.push({
+        ...rest,
+        view: rest.view === 'overflow' ? (wantView ?? 'inbox') : rest.view,
+        ...(index?.permissionMode ? { permissionMode: index.permissionMode } : {}),
+      });
     }
     return out;
   },
@@ -4237,6 +4261,9 @@ export const setThreadIndex = mutation({
     const caller = await runnerAuth(ctx, key, 'setThreadIndex');
     rows = clean(rows);
     await actAs(ctx, caller, runnerId);
+    const boxRow = caller.box
+      ? await ctx.db.get('boxes', caller.box.id as Id<'boxes'>)
+      : await ctx.db.query('boxes').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).first();
     // One runner's writes come one at a time, so its rows' updatedMs only
     // go up, which is what threadIndexSince relies on.
     const updatedMs = Date.now();
@@ -4253,6 +4280,13 @@ export const setThreadIndex = mutation({
         .query('threadIndex')
         .withIndex('by_runner_thread', (q) => q.eq('runnerId', runnerId).eq('threadId', row.threadId))
         .unique();
+      // A deleted box's sidebar row stays tombstoned (boxes.ts deleteThread):
+      // a late save-time sync while archiving must never undo the tombstone
+      // or insert a live row for the deleted thread.
+      if (boxRow?.deletedAt !== undefined && boxRow.threadId === row.threadId) {
+        if (existing && !existing.deleted && ownThreadOnly(caller, row.threadId)) await ctx.db.patch('threadIndex', existing._id, { deleted: true, updatedMs });
+        continue;
+      }
       // One thread id is one runner's: a runner key's row for a thread
       // another runner has (or had) is left out, and one it wrote before the
       // thread became another's goes, so the Mac's sidebar never lists it
@@ -4331,9 +4365,10 @@ async function otherRunners(ctx: QueryCtx, runnerId: string) {
 }
 
 // A box's state as the Mac's sidebar shows it. From API 94 its virtual
-// runner (`service`), and `token` with its `login` when the login has no
-// cloud token ('none') or a refused one ('dead'): the thread's token card.
-async function boxSummary(ctx: QueryCtx, r: Doc<'runners'>): Promise<{ state: string; waiting?: boolean; service?: string; token?: 'none' | 'dead'; login?: string }> {
+// runner (`service`), its Claude `login` (even when healthy, so the Mac
+// resolves its login and models), and `token` when the login has no cloud
+// token ('none') or a refused one ('dead'): the thread's token card.
+async function boxSummary(ctx: QueryCtx, r: Doc<'runners'>): Promise<{ state: string; waiting?: boolean; unreachable?: boolean; unsure?: boolean; service?: string; token?: 'none' | 'dead'; login?: string }> {
   const row = await boxOfRunner(ctx, r);
   const token = row ? await ctx.db.query('cloudTokens').withIndex('by_login', (q) => q.eq('login', row.login)).unique() : null;
   const grant = row ? await ctx.db.query('boxTokenGrants').withIndex('by_box', (q) => q.eq('boxId', row._id)).unique() : null;
@@ -4344,8 +4379,8 @@ async function boxSummary(ctx: QueryCtx, r: Doc<'runners'>): Promise<{ state: st
     ...(row?.wantsWakeAt !== undefined || row?.waitsForHours !== undefined || row?.boxState.kind === 'waitingForRoom' ? { waiting: true } : {}),
     ...(row?.unreachableSince !== undefined ? { unreachable: true } : {}),
     ...(row?.unsure?.surfaced ? { unsure: true } : {}),
-    ...(row ? { service: row.serviceId as string } : {}),
-    ...(missing ? { token: missing, login: row!.login } : {}),
+    ...(row ? { service: row.serviceId as string, login: row.login } : {}),
+    ...(missing ? { token: missing } : {}),
   };
 }
 

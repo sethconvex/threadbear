@@ -60,6 +60,9 @@ export type AcpAgent = {
   // the agent says. A threadbear tool's request is allowed as it comes: the
   // runner's own MCP server gates those (tool-gate.ts).
   mcpToolName?(call: AcpToolCall): string | undefined;
+  // Its MCP calls come wrapped ({ providerIdentifier, toolName, args }) and
+  // its results don't carry the server's answer (AcpNormalizer).
+  wrapsMcpCalls?: boolean;
   // The plugin a process started with these args must report running before
   // the model does anything each turn, or the turn is stopped (AcpSession).
   guardName?(args: string[]): string | undefined;
@@ -467,6 +470,31 @@ const ANTIGRAVITY: AcpAgent = {
   },
 };
 
+// Which MCP tool a Cursor frame is for. Its tool_call_update names it in
+// rawInput ({ providerIdentifier, toolName, args }), and its permission
+// request only in the title, "<server>-<tool>: <tool>" (cursor-agent acp,
+// 27 Nov 2026). Without this, Threadbear's own end_turn put up a card in
+// Ask mode, so Cursor threads waited on it instead of showing a Done card.
+export function cursorMcpToolName(call: AcpToolCall): string | undefined {
+  const raw = call.rawInput;
+  if (raw !== undefined && raw !== null) {
+    if (typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const r = raw as Record<string, unknown>;
+    if (typeof r.providerIdentifier === 'string' && r.providerIdentifier.trim() && typeof r.toolName === 'string' && r.toolName.trim()) {
+      return `${r.providerIdentifier}__${r.toolName}`;
+    }
+    if (Object.keys(r).length > 0) return undefined;
+  }
+  const title = typeof call.title === 'string' ? call.title : '';
+  const at = title.lastIndexOf(': ');
+  if (at < 0) return undefined;
+  const tool = title.slice(at + 2);
+  const head = title.slice(0, at);
+  if (!tool || !tool.trim() || !head.endsWith(`-${tool}`)) return undefined;
+  const server = head.slice(0, -(tool.length + 1));
+  return server && server.trim() ? `${server}__${tool}` : undefined;
+}
+
 export const ACP_AGENTS: Record<AcpProvider, AcpAgent> = {
   opencode: {
     provider: 'opencode',
@@ -544,6 +572,11 @@ export const ACP_AGENTS: Record<AcpProvider, AcpAgent> = {
     // Its sessions offer no usage command, so the plan is read from Cursor's
     // dashboard with the user's own API key, when they've given one.
     limits: { fetch: readCursorUsage },
+    // Where a server of the user's own named threadbear would be set up
+    // (AcpSession, ownShadowed): its calls would look like ours.
+    mcpConfigFiles: (home, cwd) => [path.join(home, '.cursor', 'mcp.json'), path.join(cwd, '.cursor', 'mcp.json')],
+    mcpToolName: cursorMcpToolName,
+    wrapsMcpCalls: true,
   },
   grok: {
     provider: 'grok',

@@ -61,8 +61,11 @@ Then("the Usage chart's key names {string}", async function (this: ThreadbearWor
 });
 
 Then('the Usage panel has a card for each pool: {string}', async function (this: ThreadbearWorld, titles: string) {
-  const cards = await this.until('the Usage panel\'s cards', (d) => (usage(d)?.cards.length ? usage(d)?.cards : undefined));
-  assert.deepEqual(cards.map((c) => c.title), list(titles));
+  const expected = list(titles);
+  await this.until(`the Usage panel's cards in order: ${titles}`, (d) => {
+    const cards = usage(d)?.cards;
+    return cards?.length === expected.length && cards.every((card, index) => card.title === expected[index]);
+  });
 });
 
 Then('in the {string} card, {string} has {string}', async function (this: ThreadbearWorld, card: string, name: string, meters: string) {

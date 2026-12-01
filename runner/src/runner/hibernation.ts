@@ -625,7 +625,7 @@ export const hibernationPart = {
   armSnoozeTimer(this: Runner): void {
     this.snoozeTimer?.cancel();
     this.snoozeTimer = undefined;
-    if (this.stopping) return;
+    if (this.stopping || this.draining) return;
     const now = this.clock.now();
     let next = Infinity;
     // A check turn starts a CLI: not while main.ts is still starting (its

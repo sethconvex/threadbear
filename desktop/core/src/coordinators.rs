@@ -300,7 +300,8 @@ pub fn note_sections(notes: &str) -> Vec<(Option<String>, String)> {
 }
 
 /// Coordinators sit below Starred by default. Their ordinary thread is
-/// removed from every other section exactly once, except after archiving.
+/// removed from every other section exactly once, except while hibernating
+/// or after archiving.
 pub fn sections(
     mut sections: Vec<Section<Arc<ThreadSummary>>>,
     coordinators: &[Coordinator],
@@ -308,7 +309,7 @@ pub fn sections(
     let mut rows = Vec::new();
     for coordinator in coordinators {
         for section in &mut sections {
-            if section.key == "archived" {
+            if matches!(section.key, "archived" | "hibernating") {
                 continue;
             }
             if let Some(index) = section
@@ -325,7 +326,7 @@ pub fn sections(
     // Take those rows too, in a stable order independent of their last event.
     let mut remote = Vec::new();
     for section in &mut sections {
-        if section.key == "archived" {
+        if matches!(section.key, "archived" | "hibernating") {
             continue;
         }
         let mut ordinary = Vec::new();
@@ -469,11 +470,20 @@ mod tests {
             vec![Section {
                 key: "archived",
                 title: "Archived",
+                rows: vec![thread.clone()],
+            }],
+            std::slice::from_ref(&c),
+        );
+        assert_eq!(result[0].key, "archived");
+        let result = sections(
+            vec![Section {
+                key: "hibernating",
+                title: "Hibernating",
                 rows: vec![thread],
             }],
             &[c],
         );
-        assert_eq!(result[0].key, "archived");
+        assert_eq!(result[0].key, "hibernating");
     }
 
     #[test]

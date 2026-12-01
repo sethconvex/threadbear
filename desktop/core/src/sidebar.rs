@@ -134,7 +134,7 @@ impl RowMode {
     /// hibernating says when it wakes.
     pub fn of(section: &str, t: &ThreadSummary, now_ms: i64) -> RowMode {
         match section {
-            "starred" | "hibernating" if t.snoozed(now_ms) => RowMode::Hibernating,
+            "starred" | "hibernating" | "coordinators" if t.snoozed(now_ms) => RowMode::Hibernating,
             "starred" | "hibernating" => RowMode::Inbox,
             "archived" => RowMode::Archive,
             _ => RowMode::Inbox,
@@ -170,6 +170,33 @@ impl RowAction {
     /// (runner/src/parity.ts, "Done on that Mac").
     pub fn enabled(self, t: &ThreadSummary) -> bool {
         !(self == RowAction::Delete && t.is_remote())
+    }
+
+    /// `enabled`, knowing whether the thread is on a virtual runner
+    /// (`RemoteRunner.box`): an archived one of those can be deleted from
+    /// here, as there's no Mac to delete it on. The backend deletes its
+    /// save, any kept machine and its rows (convex/boxes.ts deleteThread).
+    pub fn enabled_on(self, t: &ThreadSummary, on_box: bool) -> bool {
+        self.enabled(t) || (self == RowAction::Delete && on_box)
+    }
+
+    /// `tip`, knowing whether the thread is on a virtual runner
+    /// (`RemoteRunner.box`).
+    pub fn tip_on(self, t: &ThreadSummary, on_box: bool) -> &'static str {
+        if self == RowAction::Delete && on_box {
+            return "Delete chat…";
+        }
+        self.tip(t)
+    }
+
+    /// What the dialog says Delete does: a virtual runner's thread has no
+    /// trash to go to.
+    pub fn delete_warning(on_box: bool) -> &'static str {
+        if on_box {
+            "This removes the chat, its saved copy and its cloud machine. It can't be undone."
+        } else {
+            "This removes the chat from Threadbear and moves it to the runner's trash. It can't be undone in the app."
+        }
     }
 
     /// Its SF Symbol, which `gpui/src/icons.rs` maps to the bundled icon.
@@ -1931,6 +1958,10 @@ mod tests {
         let asleep = thread(json!({ "snoozedUntil": "2030-01-01T00:00:00Z" }));
         assert_eq!(RowMode::of("hibernating", &asleep, 0), RowMode::Hibernating);
         assert_eq!(
+            RowMode::of("coordinators", &asleep, 0),
+            RowMode::Hibernating
+        );
+        assert_eq!(
             RowMode::of("starred", &asleep, 0).actions(),
             &[RowAction::Star, RowAction::Unsnooze, RowAction::Archive]
         );
@@ -1949,6 +1980,18 @@ mod tests {
             "Delete it on the Mac it runs on"
         );
         assert_eq!(RowAction::Delete.tip(&plain), "Delete chat…");
+        // A virtual runner's thread has no Mac to delete it on: the backend
+        // deletes it, so its trash works. Nothing else changes for it.
+        assert!(RowAction::Delete.enabled_on(&elsewhere, true));
+        assert!(!RowAction::Delete.enabled_on(&elsewhere, false));
+        assert!(RowAction::Delete.enabled_on(&plain, false));
+        assert_eq!(RowAction::Delete.tip_on(&elsewhere, true), "Delete chat…");
+        assert_eq!(
+            RowAction::Delete.tip_on(&elsewhere, false),
+            "Delete it on the Mac it runs on"
+        );
+        assert!(RowAction::delete_warning(true).contains("cloud machine"));
+        assert!(RowAction::delete_warning(false).contains("trash"));
     }
 
     #[test]

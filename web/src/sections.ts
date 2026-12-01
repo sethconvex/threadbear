@@ -213,7 +213,9 @@ export function build<T extends ThreadRow>(rows: T[], now: number, wakes: Map<st
     const state = waitStateOf(r);
     if (r.archivedAt || state === 'archived') continue;
     if (isCoordinator(r)) {
-      coordinators.push(r);
+      const section = state ? (state === 'scheduled' ? 'scheduled' : state === 'hibernating' ? 'skip' : WAIT_SECTION[state]) : legacySection(r, now, wakes);
+      if (section === 'scheduled') scheduled.push(r);
+      else if (section !== 'skip') coordinators.push(r);
       continue;
     }
     if (r.starredAt) {
@@ -244,7 +246,7 @@ export function build<T extends ThreadRow>(rows: T[], now: number, wakes: Map<st
 export function hibernating<T extends ThreadRow>(scheduled: T[], snoozed: T[], wakes: Map<string, number>): T[] {
   const seen = new Set<string>();
   const wakesAt = (r: T) => (r.snoozedUntil ? Date.parse(r.snoozedUntil) : (wakes.get(r.threadId) ?? Infinity));
-  return [...scheduled, ...snoozed].filter((r) => !isCoordinator(r) && !seen.has(r.threadId) && seen.add(r.threadId)).sort((a, b) => (wakesAt(a) === wakesAt(b) ? newestFirst(a, b) : wakesAt(a) - wakesAt(b)));
+  return [...scheduled, ...snoozed].filter((r) => !seen.has(r.threadId) && seen.add(r.threadId)).sort((a, b) => (wakesAt(a) === wakesAt(b) ? newestFirst(a, b) : wakesAt(a) - wakesAt(b)));
 }
 
 // Most recently archived first, as the Mac has it. The backend sends the den

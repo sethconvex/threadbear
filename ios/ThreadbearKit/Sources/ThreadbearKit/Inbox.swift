@@ -149,12 +149,16 @@ public struct InboxSections: Sendable, Equatable {
     /// is shown once. Back on restart has no time, so it goes last.
     public static func hibernating(scheduled: [PhoneThread], snoozed: [PhoneThread], wakes: [String: PhoneSchedule]) -> [PhoneThread] {
         var seen = Set<String>()
-        let all = (scheduled + snoozed).filter { $0.coordinatorProjectId == nil && seen.insert($0.threadId).inserted }
+        let all = (scheduled + snoozed).filter { seen.insert($0.threadId).inserted }
         let wakesAt: (PhoneThread) -> Date = { $0.snoozedUntil ?? wakes[$0.threadId]?.nextRunAt ?? .distantFuture }
         return all.sorted {
             let (a, b) = (wakesAt($0), wakesAt($1))
             return a != b ? a < b : newestFirst($0, $1)
         }
+    }
+
+    private static func isCoordinator(_ thread: PhoneThread) -> Bool {
+        thread.coordinatorProjectId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
 
     /// For each thread a schedule will message by itself, the one due
@@ -177,7 +181,9 @@ public struct InboxSections: Sendable, Equatable {
     public static func section(_ thread: PhoneThread, now: Date, wakes: [String: PhoneSchedule] = [:]) -> PhoneSection {
         guard let state = thread.wait else { return legacySection(thread, now: now, wakes: wakes) }
         if state == .archived || thread.archivedAt != nil { return .archived }
-        if thread.coordinatorProjectId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false { return .coordinators }
+        if isCoordinator(thread) {
+            return state.section == .hibernating ? .hibernating : .coordinators
+        }
         if thread.starredAt != nil { return .starred }
         return state.section
     }
@@ -193,8 +199,14 @@ public struct InboxSections: Sendable, Equatable {
     /// takes a starred thread from all of these, whatever it's doing.
     public static func legacySection(_ thread: PhoneThread, now: Date, wakes: [String: PhoneSchedule] = [:]) -> PhoneSection {
         if thread.archivedAt != nil { return .archived }
-        if thread.coordinatorProjectId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false { return .coordinators }
+        if isCoordinator(thread) {
+            return legacyUnpinnedSection(thread, now: now, wakes: wakes) == .hibernating ? .hibernating : .coordinators
+        }
         if thread.starredAt != nil { return .starred }
+        return legacyUnpinnedSection(thread, now: now, wakes: wakes)
+    }
+
+    private static func legacyUnpinnedSection(_ thread: PhoneThread, now: Date, wakes: [String: PhoneSchedule]) -> PhoneSection {
         if isSnoozed(thread, now: now) { return .hibernating }
         // A question or approval goes in the inbox even while background
         // work runs: the thread is stuck until he answers. So does a

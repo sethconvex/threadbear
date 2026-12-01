@@ -907,7 +907,9 @@ if there's more to say: "Hibernated by you on Tue 24 Nov, 3:32 pm, until
 Wed 25 Nov, 9:00 am." A thread that's done with a check-in booked moves
 under Hibernating by itself, with no snooze, and its line says so and
 names the check-in; it goes back to the Inbox, saying so, if the check-in
-is deleted or paused. A thread Quiet inbox archived says so, with the
+is deleted or paused. Active project coordinators stay awake under
+Coordinators instead of hibernating; pause a coordinator first (from its
+header or right-click menu) to hibernate or archive it. A thread Quiet inbox archived says so, with the
 model's reason, and hovering the line says what Quiet inbox is; one brought
 back because Quiet inbox shouldn't have hidden it says that, and whether you
 or an agent brought it back. These lines never fold into the turn's work
@@ -1353,8 +1355,13 @@ another thread changed a field while you were editing, your draft stays open so
 you can merge it. Helpers report to the coordinator, which checks their results
 and brings you decisions it cannot settle. Ask it for a side job that isn't part of the
 project and it offers a button in its reply that starts a new thread for it,
-only when you press it, rather than filing the job under the project. Pause stops it and its helpers, and
-Resume reconciles interrupted work first. Other Macs, the phones and the
+only when you press it, rather than filing the job under the project. An
+active coordinator stays awake under Coordinators and cannot be hibernated or
+archived. Right-click its row (or press Pause in the project header) to pause
+it and its helpers. When paused, the composer shows a banner with Resume, and
+you can hibernate or archive the thread like any other (hibernating moves it
+under Hibernating). Resume reconciles interrupted work first and wakes it back
+into Coordinators. Other Macs, the phones and the
 website show the coordinator's
 conversation and questions, while setup and the living document are desktop
 controls in this version. The coordinator can follow project-thread completions,
@@ -1791,7 +1798,12 @@ first, and reads inside the thread's folder go ahead.
 Everything the agent wants to do comes through Threadbear first: on Ask and
 Plan first you get the usual cards, Auto sends cards whose full action is
 shown past the card reviewer first, and Full access goes ahead without them. A folder's own OpenCode config and plugins aren't
-read in these threads. Cursor can't be told to always ask, so its Ask, Auto
+read in these threads. These threads end with the same Done and Needs you
+cards as Claude's: a turn that finishes without calling `end_turn` is sent
+back once, in the same turn, to call it, so its follow-ups and task list
+reach the card. Codex threads get the same follow-up (not after `/compact`
+or `/review`). An agent that doesn't take MCP servers over HTTP never gets `end_turn`, so
+its card is still read from the reply. Cursor can't be told to always ask, so its Ask, Auto
 and Plan first threads run in its read-only modes and can't change
 anything; to let Cursor change files, use Full access. Grok's own settings
 (including your `~/.claude/settings.json`, which it reads) can tell it to
@@ -2084,8 +2096,8 @@ past this, as it could with anything on your Mac.
 The book icon in the left rail opens Recipes: extra routines and ways of
 working you can switch on, such as a morning brief, a nightly look back at
 what you had to correct, a weekly step back, a standup draft, the email
-watcher, or "Show a few options". What every agent should do to use
-Threadbear well is built in instead, not a recipe.
+watcher, "Show a few options", or "Split separate threads". What every agent
+should do to use Threadbear well is built in instead, not a recipe.
 
 Each recipe has a card with its picture, its switch (or **+ Add**), what it
 does and how often it has run. The sidebar groups your added recipes into

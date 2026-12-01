@@ -196,6 +196,8 @@ pub struct Threadbear {
     pub(crate) recipes: crate::recipes::RecipesState,
     /// The Memory Vault browser view (memory_vault.rs, memoryVault experiment).
     pub(crate) memory_vault: crate::memory_vault::MemoryVaultState,
+    /// Bumped on every `plugins.updated` notification so Settings › Plugins refreshes.
+    pub(crate) agent_plugins_rev: u64,
     /// What the Librarian page's picture says when it's poked.
     pub(crate) librarian_pokes: crate::home_page::Pokes,
     /// The Usage panel's numbers and the honey pot (usage.rs).
@@ -642,6 +644,7 @@ impl Threadbear {
             librarian: crate::librarian::LibrarianState::new(),
             recipes: crate::recipes::RecipesState::new(),
             memory_vault: crate::memory_vault::MemoryVaultState::new(),
+            agent_plugins_rev: 0,
             librarian_pokes: crate::home_page::Pokes::new(crate::home_page::Art::Librarian),
             usage,
             runner_settings_state: Default::default(),
@@ -1238,6 +1241,9 @@ impl Threadbear {
                 }
                 "recipes.updated" => self.load_recipes(cx),
                 "memoryVault.updated" => self.load_memory_vault(cx),
+                "plugins.updated" => {
+                    self.agent_plugins_rev = self.agent_plugins_rev.wrapping_add(1);
+                }
                 "settings.updated" => {
                     self.runner_settings_state
                         .on_updated(params["settings"].clone());
@@ -1292,7 +1298,7 @@ impl Threadbear {
                 }
                 "coordinators.updated" => {
                     if self.coordinators_on() {
-                        self.receive_coordinators(&params["coordinators"]);
+                        self.receive_coordinators(&params["coordinators"], cx);
                     }
                 }
                 "projects.updated" => {
@@ -1596,6 +1602,15 @@ impl Threadbear {
 
     pub(crate) fn settings_unsupported(&self) -> bool {
         self.runner_settings_state.unsupported()
+    }
+
+    pub(crate) fn agent_plugins_enabled(&self) -> bool {
+        self.runner_settings().is_some_and(|raw| {
+            threadbear_core::runner_settings::RunnerSettings::decode(raw)
+                .experiments
+                .iter()
+                .any(|e| e.id == "agentPlugins" && e.on)
+        })
     }
 
     /// The runner's settings (`settings.get`), for the pages that show some

@@ -554,7 +554,11 @@
 //    phone:userPrefs, phone:setUserPrefs, sync:userPrefs, sync:setUserPrefs)
 //    carrying `recentSlash`, `lastPicker`, `accent` and `dictationWords` with
 //    per-field monotonic `revs` and per-field `onlyIfUnset` seeding.
+// 119: boxes:deleteThread (owner only) deletes an archived virtual runner's
+//    thread, its save, any kept box, its rows and its runner immediately
+//    rather than waiting out deleteAfterDays twice over. A runner calls it
+//    only on a backend of 119 or later.
 // Note: Pocket and Quick Ask were removed without bumping API_VERSION;
 // `phone:pocket`, `phone:removePocketCard`, and `phone:quickAsk` remain as
 // legacy stubs for older mobile clients.
-export const API_VERSION = 118;
+export const API_VERSION = 119;

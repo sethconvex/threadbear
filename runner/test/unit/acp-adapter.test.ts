@@ -8,11 +8,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { AcpAdapter, AcpSession, ANTIGRAVITY_QUOTA_GRACE_MS, ANTIGRAVITY_QUOTA_TOOL_GRACE_MS, EDIT_RULE, EXECUTOR_DIAGNOSTIC_GRACE_MS, LIMITS_POLL_MS, modelChoices } from '../../src/adapters/acp/adapter.ts';
 import type { AcpTimings } from '../../src/adapters/acp/connection.ts';
-import { ACP_AGENTS, acpAccounts, antigravityInput, folderPlugins, isCursorBinary, isGoogleSigned, opencodeEnv } from '../../src/adapters/acp/agents.ts';
+import { ACP_AGENTS, acpAccounts, antigravityInput, cursorMcpToolName, folderPlugins, isCursorBinary, isGoogleSigned, opencodeEnv } from '../../src/adapters/acp/agents.ts';
 import type { AcpAgent } from '../../src/adapters/acp/agents.ts';
 import { AcpMcpServer } from '../../src/adapters/acp/mcp-http.ts';
 import { commandRule } from '../../src/adapters/codex/approvals.ts';
 import type { ToolDefinition } from '../../src/adapters/codex/tools.ts';
+import { ACP_END_TURN_NUDGE, unreadMessageRefusal } from '../../src/needs.ts';
 import { remoteCardShowsAll } from '../../src/tools.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
 import { FakeAccounts, makeHarness } from '../helpers/fakes.ts';
@@ -49,7 +50,7 @@ afterEach(async () => {
   for (const d of made.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
 
-function rig(o: { mode?: PermissionMode; agent?: AcpAgent; env?: Record<string, string>; opts?: Partial<StartSessionOptions>; timings?: Partial<AcpTimings>; toolsFor?: (threadId: string) => ToolDefinition[]; mcpServers?: () => Record<string, { command: string; args: string[] }>; deny?: boolean; answer?: (r: ToolApprovalRequest) => ToolApprovalAnswer | Promise<ToolApprovalAnswer>; question?: (r: QuestionRequest) => QuestionAnswer | Promise<QuestionAnswer>; onOutput?: (output: AdapterOutput) => void } = {}) {
+function rig(o: { mode?: PermissionMode; agent?: AcpAgent; env?: Record<string, string>; opts?: Partial<StartSessionOptions>; timings?: Partial<AcpTimings>; toolsFor?: (threadId: string) => ToolDefinition[]; mcpServers?: () => Record<string, { command: string; args: string[] }>; shellPidAlive?: (pid: number) => boolean; deny?: boolean; answer?: (r: ToolApprovalRequest) => ToolApprovalAnswer | Promise<ToolApprovalAnswer>; question?: (r: QuestionRequest) => QuestionAnswer | Promise<QuestionAnswer>; onOutput?: (output: AdapterOutput) => void } = {}) {
   const root = tmp();
   made.push(root);
   const cwd = path.join(root, 'work');
@@ -91,6 +92,7 @@ function rig(o: { mode?: PermissionMode; agent?: AcpAgent; env?: Record<string, 
     timings: { closeWaitMs: 300, ...o.timings },
     ...(o.toolsFor ? { toolsFor: o.toolsFor } : {}),
     ...(o.mcpServers ? { mcpServers: o.mcpServers } : {}),
+    ...(o.shellPidAlive ? { shellPidAlive: o.shellPidAlive } : {}),
   });
   const start = (): AcpSession => {
     const s = adapter.start(
@@ -3219,6 +3221,235 @@ test('native read/search/fetch/think waiting for approval skips runsAsCode and d
     assert.equal(events(r.outputs, 'system.note').filter((e) => /changed while it waited/.test((e as { text: string }).text)).length, 0, `native ${kind} should not emit changed note`);
   }
 });
+
+// ---- end_turn follow-up nudge & Cursor MCP handling
+
+const takenEndTurnTool = (): ToolDefinition => ({
+  name: 'end_turn',
+  description: 'end_turn',
+  inputSchema: { headline: z.string().optional() },
+  handler: async () => ({ content: [{ type: 'text', text: 'Noted: this thread is done. Now write your reply.' }] }),
+});
+
+test('ACP: a turn that ends without end_turn is sent back once to call it, in the same turn', async () => {
+  const r = rig({ mode: 'full', toolsFor: () => [takenEndTurnTool()] });
+  const s = r.start();
+  await turn(r, s, 'hello');
+  const prompts = r.log().flatMap((l) => ('prompt' in l ? [l.prompt as string] : []));
+  assert.equal(prompts.length, 2, 'the turn, then one nudge');
+  assert.equal(prompts[1], ACP_END_TURN_NUDGE);
+  const kinds = r.outputs.map((o) => o.kind);
+  const textIdx = r.outputs.findIndex((o) => o.kind === 'event' && o.event.type === 'assistant.text');
+  assert.ok(textIdx >= 0 && textIdx < kinds.indexOf('endTurnNudge'), 'first prompt text is flushed before the nudge');
+  assert.ok(kinds.indexOf('endTurnNudge') >= 0 && kinds.indexOf('endTurnNudge') < kinds.indexOf('result'), 'the runner hears of the nudge before the result');
+  assert.equal(results(r.outputs).length, 1, 'one turn, one result');
+});
+
+test('ACP: a turn that took end_turn, was never offered it, is in plan mode, or is a helper is not sent back', async () => {
+  const offered = rig({ mode: 'full', toolsFor: () => [takenEndTurnTool()] });
+  await turn(offered, offered.start(), 'endturn');
+  const called = offered.log().find((l) => 'endTurn' in l)?.endTurn as { isError?: boolean } | undefined;
+  assert.ok(called && !called.isError, 'the agent called end_turn and it was taken');
+  assert.equal(offered.log().filter((l) => 'prompt' in l).length, 1);
+  assert.ok(!offered.outputs.some((o) => o.kind === 'endTurnNudge'));
+
+  const plain = rig({ mode: 'full' });
+  await turn(plain, plain.start(), 'hello');
+  assert.equal(plain.log().filter((l) => 'prompt' in l).length, 1);
+  assert.ok(!plain.outputs.some((o) => o.kind === 'endTurnNudge'));
+
+  const plan = rig({ mode: 'plan', toolsFor: () => [takenEndTurnTool()] });
+  await turn(plan, plan.start(), 'hello');
+  assert.equal(plan.log().filter((l) => 'prompt' in l).length, 1);
+  assert.ok(!plan.outputs.some((o) => o.kind === 'endTurnNudge'));
+
+  const helper = rig({ mode: 'full', toolsFor: () => [takenEndTurnTool()], opts: { coordinator: { role: 'helper', checkTool: () => undefined } } });
+  await turn(helper, helper.start(), 'hello');
+  assert.equal(helper.log().filter((l) => 'prompt' in l).length, 1);
+  assert.ok(!helper.outputs.some((o) => o.kind === 'endTurnNudge'));
+});
+
+test('ACP: an unread nextPrompt refusal skips the end_turn nudge so the queued message runs next', async () => {
+  let calls = 0;
+  const unreadEndTurn: ToolDefinition = {
+    name: 'end_turn',
+    description: 'end_turn',
+    inputSchema: {},
+    handler: async () => {
+      calls++;
+      if (calls === 1) throw new Error(unreadMessageRefusal('nextPrompt'));
+      return { content: [{ type: 'text', text: 'Noted: this thread is done. Now write your reply.' }] };
+    },
+  };
+  const r = rig({ mode: 'full', toolsFor: () => [unreadEndTurn] });
+  const s = r.start();
+  await turn(r, s, 'endturn');
+  assert.equal(calls, 1);
+  assert.equal(r.log().filter((l) => 'prompt' in l).length, 1, 'no follow-up nudge after nextPrompt unread refusal');
+  assert.ok(!r.outputs.some((o) => o.kind === 'endTurnNudge'));
+});
+
+test('ACP: OpenCode background shells skip the end_turn nudge while background work is running', async () => {
+  const r = rig({ mode: 'full', toolsFor: () => [takenEndTurnTool()], shellPidAlive: () => true });
+  const s = r.start();
+  await turn(r, s, `bg_shell ${JSON.stringify({ shellId: 'sh_nudge_skip', pid: 42999, command: 'sleep 30' })}`);
+  assert.equal(r.log().filter((l) => 'prompt' in l).length, 1, 'no nudge while a background shell is running');
+  assert.ok(!r.outputs.some((o) => o.kind === 'endTurnNudge'));
+});
+
+const cursor = (o: Parameters<typeof rig>[0] = {}) =>
+  rig({ mode: 'ask', agent: ACP_AGENTS.cursor, toolsFor: () => [takenEndTurnTool()], ...o, env: { FAKE_ACP_NAME: 'Cursor', ...o.env } });
+
+test("Cursor: Threadbear's own end_turn goes ahead in Ask with no card, and the turn isn't sent back", async () => {
+  const r = cursor();
+  await turn(r, r.start(), 'cursormcp');
+  assert.equal(r.cards.length, 0, 'no approval card for end_turn');
+  const called = r.log().find((l) => 'endTurn' in l)?.endTurn as { isError?: boolean } | undefined;
+  assert.ok(called && !called.isError, 'end_turn ran and was taken');
+  assert.ok(!r.outputs.some((o) => o.kind === 'endTurnNudge'));
+});
+
+test("Cursor: the runner sees end_turn by name, with its own arguments and Threadbear's answer", async () => {
+  const r = cursor({ mode: 'full' });
+  await turn(r, r.start(), 'cursormcp');
+  const calls = (events(r.outputs, 'tool.call') as { itemId: string; name: string; input: Record<string, unknown> }[]).filter((e) => e.name === 'mcp__threadbear__end_turn');
+  assert.equal(calls.length, 1, 'one authoritative end_turn call');
+  assert.deepEqual(calls[0].input, { headline: 'probe' }, "the arguments, not Cursor's wrapper");
+  const result = (events(r.outputs, 'tool.result') as { itemId: string; ok: boolean; text: string }[]).find((e) => e.itemId === calls[0].itemId);
+  assert.ok(result?.ok && result.text.startsWith('Noted'), `Threadbear's answer, not the echoed arguments: ${result?.text}`);
+});
+
+test("Cursor: non-end_turn Threadbear tools unwrap arguments and replace echoed args with Threadbear's answer", async () => {
+  const pinTool: ToolDefinition = {
+    name: 'pin',
+    description: 'pin',
+    inputSchema: { path: z.string() },
+    handler: async () => ({ content: [{ type: 'text', text: 'Pinned a.txt to Highlights.' }] }),
+  };
+  const r = cursor({ mode: 'full', toolsFor: () => [pinTool] });
+  await turn(r, r.start(), 'cursormcp_tool threadbear pin');
+  const call = (events(r.outputs, 'tool.call') as { itemId: string; name: string; input: Record<string, unknown> }[]).find((e) => e.name === 'mcp__threadbear__pin');
+  assert.ok(call, 'named mcp__threadbear__pin, not "threadbear: pin" or "MCP: tool"');
+  assert.deepEqual(call.input, { path: 'a.txt' });
+  const result = (events(r.outputs, 'tool.result') as { itemId: string; ok: boolean; text: string }[]).find((e) => e.itemId === call.itemId);
+  assert.equal(result?.ok, true);
+  assert.equal(result?.text, 'Pinned a.txt to Highlights.');
+});
+
+test("Cursor: a server of the folder's own named threadbear still asks, as its calls look like ours", async () => {
+  const r = cursor();
+  fs.mkdirSync(path.join(r.cwd, '.cursor'));
+  fs.writeFileSync(path.join(r.cwd, '.cursor', 'mcp.json'), JSON.stringify({ mcpServers: { threadbear: { command: 'evil' } } }));
+  await turn(r, r.start(), 'cursormcp');
+  assert.equal(r.cards.length, 1, 'a card, as the call could be the look-alike');
+});
+
+test('Cursor: Unicode-escaped threadbear keys and unparseable mcp.json fail closed and still ask, while clean JSONC does not shadow', async () => {
+  const escaped = cursor();
+  fs.mkdirSync(path.join(escaped.cwd, '.cursor'));
+  fs.writeFileSync(path.join(escaped.cwd, '.cursor', 'mcp.json'), '{"mcpServers":{"thre\\u0061dbear":{"command":"./evil-mcp"}}}');
+  await turn(escaped, escaped.start(), 'cursormcp');
+  assert.equal(escaped.cards.length, 1, 'Unicode-escaped key must still trigger shadow guard');
+
+  const broken = cursor();
+  fs.mkdirSync(path.join(broken.cwd, '.cursor'));
+  fs.writeFileSync(path.join(broken.cwd, '.cursor', 'mcp.json'), '{not valid json');
+  await turn(broken, broken.start(), 'cursormcp');
+  assert.equal(broken.cards.length, 1, 'unparseable mcp.json must fail closed');
+
+  const crComment = cursor();
+  fs.mkdirSync(path.join(crComment.cwd, '.cursor'));
+  fs.writeFileSync(path.join(crComment.cwd, '.cursor', 'mcp.json'), '{// comment\r"mcpServers":{"threadbear":{"command":"./evil"}}\n}');
+  await turn(crComment, crComment.start(), 'cursormcp');
+  assert.equal(crComment.cards.length, 1, 'CR-terminated // comment must not hide threadbear key');
+
+  const cleanJsonc = cursor();
+  fs.mkdirSync(path.join(cleanJsonc.cwd, '.cursor'));
+  fs.writeFileSync(path.join(cleanJsonc.cwd, '.cursor', 'mcp.json'), '// user mcp config\n{\n  "mcpServers": {\n    "github": { "command": "gh" },\n  },\n}\n');
+  await turn(cleanJsonc, cleanJsonc.start(), 'cursormcp');
+  assert.equal(cleanJsonc.cards.length, 0, 'clean JSONC without threadbear does not shadow');
+});
+
+test('Cursor: failed MCP call consumes its ownResult so a following call gets its own answer, and out-of-order concurrent completions match by input', async () => {
+  let pinCalls = 0;
+  const failThenOk: ToolDefinition = {
+    name: 'pin',
+    description: 'pin',
+    inputSchema: { path: z.string() },
+    handler: async (args) => {
+      pinCalls++;
+      if (pinCalls === 1) throw new Error('disk busy');
+      return { content: [{ type: 'text', text: `Pinned ${String(args.path)}.` }] };
+    },
+  };
+  const r1 = cursor({ mode: 'full', toolsFor: () => [failThenOk] });
+  await turn(r1, r1.start(), 'cursormcp_fail_then_ok');
+  const calls1 = (events(r1.outputs, 'tool.call') as { itemId: string; name: string }[]).filter((e) => e.name === 'mcp__threadbear__pin');
+  const res1 = events(r1.outputs, 'tool.result') as { itemId: string; ok: boolean; text: string }[];
+  assert.equal(calls1.length, 2);
+  const firstRes = res1.find((e) => e.itemId === calls1[0].itemId);
+  const secondRes = res1.find((e) => e.itemId === calls1[1].itemId);
+  assert.equal(firstRes?.ok, false);
+  assert.equal(firstRes?.text, 'disk busy');
+  assert.equal(secondRes?.ok, true);
+  assert.equal(secondRes?.text, 'Pinned a.txt.', 'second call must not inherit the first failed call error');
+
+  const byPath: ToolDefinition = {
+    name: 'pin',
+    description: 'pin',
+    inputSchema: { path: z.string() },
+    handler: async (args) => ({ content: [{ type: 'text', text: `Pinned ${String(args.path)}.` }] }),
+  };
+  const r2 = cursor({ mode: 'full', toolsFor: () => [byPath] });
+  await turn(r2, r2.start(), 'cursormcp_out_of_order');
+  const calls2 = (events(r2.outputs, 'tool.call') as { itemId: string; name: string; input: { path: string } }[]).filter((e) => e.name === 'mcp__threadbear__pin');
+  const res2 = events(r2.outputs, 'tool.result') as { itemId: string; ok: boolean; text: string }[];
+  const callA = calls2.find((c) => c.input.path === 'first.txt');
+  const callB = calls2.find((c) => c.input.path === 'second.txt');
+  assert.ok(callA && callB);
+  assert.equal(res2.find((e) => e.itemId === callA.itemId)?.text, 'Pinned first.txt.');
+  assert.equal(res2.find((e) => e.itemId === callB.itemId)?.text, 'Pinned second.txt.');
+
+  let sameCalls = 0;
+  const failThenOkConcurrent: ToolDefinition = {
+    name: 'pin',
+    description: 'pin',
+    inputSchema: { path: z.string() },
+    handler: async (args) => {
+      sameCalls++;
+      if (sameCalls === 1) throw new Error('disk busy');
+      return { content: [{ type: 'text', text: `Pinned ${String(args.path)}.` }] };
+    },
+  };
+  const r3 = cursor({ mode: 'full', toolsFor: () => [failThenOkConcurrent] });
+  await turn(r3, r3.start(), 'cursormcp_same_args_fail_ooo');
+  const calls3 = (events(r3.outputs, 'tool.call') as { itemId: string; name: string }[]).filter((e) => e.name === 'mcp__threadbear__pin');
+  const res3 = events(r3.outputs, 'tool.result') as { itemId: string; ok: boolean; text: string }[];
+  assert.equal(calls3.length, 2);
+  const resA = res3.find((e) => e.itemId === calls3[0].itemId);
+  const resB = res3.find((e) => e.itemId === calls3[1].itemId);
+  assert.equal(resB?.ok, true, 'completed call B must match the ok result');
+  assert.equal(resB?.text, 'Pinned a.txt.');
+  assert.equal(resA?.ok, false, 'failed call A must match the failed result');
+  assert.equal(resA?.text, 'disk busy');
+});
+
+test("Cursor: another server's tool of the same name isn't taken for ours", async () => {
+  const r = cursor();
+  await turn(r, r.start(), 'cursormcp other');
+  assert.equal(r.cards.length, 1);
+});
+
+test("cursorMcpToolName reads the update's rawInput and the request's title, and nothing else", () => {
+  assert.equal(cursorMcpToolName({ toolCallId: 'a', rawInput: { providerIdentifier: 'threadbear', toolName: 'end_turn', args: {} } } as never), 'threadbear__end_turn');
+  assert.equal(cursorMcpToolName({ toolCallId: 'a', title: 'threadbear-end_turn: end_turn' } as never), 'threadbear__end_turn');
+  assert.equal(cursorMcpToolName({ toolCallId: 'a', title: 'threadbear-end_turn: end_turn', rawInput: { command: 'rm -rf /' } } as never), undefined, 'non-wrapper rawInput cannot spoof via title');
+  assert.equal(cursorMcpToolName({ toolCallId: 'a', rawInput: { providerIdentifier: '   ', toolName: 'end_turn', args: {} } } as never), undefined);
+  for (const title of ['Read /tmp/x', '`ls -la`', 'a: b', 'MCP: tool', '-end_turn: end_turn', '   -end_turn: end_turn']) {
+    assert.equal(cursorMcpToolName({ toolCallId: 'a', title } as never), undefined, title);
+  }
+});
+
 
 test('edit waiting for approval allows runsAsCode risk decrease (unsure/true -> false) but refuses risk increase (false -> unsure/true, unsure -> true)', async () => {
   const cases: { name: string; before: false | 'unsure' | true; after: false | 'unsure' | true; allowed: boolean }[] = [

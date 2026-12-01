@@ -92,8 +92,10 @@ type RemoteRunner = {
                        // leaves them out. From API 94: `service`, its
                        // virtual runner's id (`services` below), and
                        // `needsToken` and `waitingForRoom` (with `waiting`)
-                       // among the states. `token` says its
-                       // login (`login`, an email) has no cloud token
+                       // among the states. `login` (an email) names the
+                       // Claude login its cloud token is for (even when
+                       // healthy, so the Mac resolves that login's models).
+                       // `token` says that login has no cloud token
                        // ("none") or a refused one ("dead"): the thread
                        // shows the token card until one is set.
                        // A box's runner is never a machine to pick:

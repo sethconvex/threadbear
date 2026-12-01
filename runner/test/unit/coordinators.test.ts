@@ -4145,4 +4145,27 @@ test('an active coordinator cannot be hibernated or archived via end_turn or hib
   await h.runner.hibernateWhen({ threadId: coordinator.threadId, said: 'tomorrow' });
   assert.ok(h.runner.get(coordinator.threadId).snoozedUntil);
   assert.equal(h.runner.get(coordinator.threadId).waitState, 'hibernating');
+
+  // Resuming a paused, hibernated coordinator clears its snooze and wakes it.
+  await c.pause(project.id, false);
+  await tick();
+  assert.equal(h.runner.get(coordinator.threadId).snoozedUntil, undefined);
+  assert.notEqual(h.runner.get(coordinator.threadId).waitState, 'hibernating');
+
+  // Resuming a paused, archived coordinator clears archivedAt even if the
+  // resume send is deferred (Codex review finding on #133).
+  await c.pause(project.id, true);
+  h.runner.update({ threadId: coordinator.threadId, archived: true });
+  assert.ok(h.runner.get(coordinator.threadId).archivedAt);
+  const origSend = h.runner.send.bind(h.runner);
+  h.runner.send = () => {
+    throw new Error('runner temporarily refusing turns');
+  };
+  try {
+    await c.pause(project.id, false);
+  } finally {
+    h.runner.send = origSend;
+  }
+  assert.equal(h.runner.get(coordinator.threadId).archivedAt, undefined);
+  assert.notEqual(h.runner.get(coordinator.threadId).waitState, 'archived');
 });

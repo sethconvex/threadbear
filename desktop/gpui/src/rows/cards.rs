@@ -605,6 +605,9 @@ impl ThreadPane {
         } else {
             approval_payload(ix, 0, &item.request, item.root.as_deref(), cx)
         };
+        let remote_note = (!start)
+            .then(|| ApprovalText::remote_only_note(&item.request))
+            .flatten();
         let content = v_flex()
             .child(title)
             .child(
@@ -615,6 +618,16 @@ impl ThreadPane {
                     .bg(style::code_background(cx))
                     .child(payload),
             )
+            .when_some(remote_note, |d, note| {
+                d.child(
+                    div()
+                        .mt(px(8.))
+                        .text_size(px(size::DETAIL))
+                        .line_height(px(18.))
+                        .text_color(style::quiet_text(cx))
+                        .child(note),
+                )
+            })
             .child(self.approval_buttons(ix, item, busy, cx));
         card_row(
             row,

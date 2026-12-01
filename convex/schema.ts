@@ -492,6 +492,11 @@ export const appSchema = defineSchema({
     // isn't in a running state: it counts toward maxBoxes then (invariant M).
     observedAt: v.optional(v.array(v.object({ providerBoxId: v.string(), at: v.number() }))),
     seenRunningAt: v.optional(v.number()),
+    // When its archived thread was deleted from the app (boxes.ts deleteThread):
+    // blocks any stale wake, skips deleteAfterDays, and lets archive completion
+    // or timeout trigger cleanup even past deleteNow's retry window.
+    // eslint-disable-next-line machines/no-optional-on-machine-tables -- cross-state delete marker set when an archived thread is deleted in archiving/destroying/retiring/shelved/gone/expired
+    deletedAt: v.optional(v.number()),
     createdAt: v.number(),
   })
     .index('by_threadId', ['threadId'])

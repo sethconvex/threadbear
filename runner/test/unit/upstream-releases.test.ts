@@ -18,8 +18,9 @@ test('repoKey: the same repo however its URL is written', () => {
   assert.notEqual(repoKey('https://github.com/someone/threadbear.git'), k);
 });
 
-test('tagFor: release/ and the local date', () => {
-  assert.equal(tagFor(new Date(2026, 9, 5, 23, 59)), 'release/2026-10-05');
+test('tagFor: release/ and the UTC date', () => {
+  assert.equal(tagFor(new Date(Date.UTC(2026, 9, 5, 23, 59))), 'release/2026-10-05');
+  assert.equal(tagFor(new Date(Date.UTC(2026, 9, 5, 0, 1))), 'release/2026-10-05');
 });
 
 test('a fork sees a newer signed release from Mike, with what main is missing', async () => {

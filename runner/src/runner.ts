@@ -195,6 +195,7 @@ export type Notification =
   | { method: 'connectors.updated'; params: { connectors: ConnectorsStatus } }
   | { method: 'recipes.updated'; params: Record<string, never> }
   | { method: 'memoryVault.updated'; params: Record<string, never> }
+  | { method: 'plugins.updated'; params: import('./agent-plugins.ts').PluginsListResponse }
   // Only from a draining runner, to the primary (handover.ts).
   | { method: 'drain.handedOver'; params: { threadId: string } }
   | { method: 'drain.projectWait'; params: { threadId: string; turnId: string; waiting: boolean } }
@@ -665,6 +666,11 @@ export type Drain = {
   going: Set<string>; // being let go
   gone: Set<string>; // let go: the new runner's now (mustGet)
   onHandedOver: (threadId: string) => void;
+  // False once this runner's drain file has disappeared (another runner
+  // already swept it and took its threads): stop without saving thread.json.
+  stillDraining?: () => boolean;
+  onAbandoned?: () => void;
+  abandoned?: boolean;
   since: number;
   backgroundMs: number;
   agentMs: number;
@@ -915,6 +921,7 @@ export class Runner {
   boxTokenSetAt?: () => number | undefined;
   listeners = new Set<(n: Notification) => void>();
   dirty = new Set<string>();
+  summaryDirty = new Set<string>();
   flushScheduled = false;
   saveRetryTimer?: TimerHandle;
   snoozeTimer?: TimerHandle;
@@ -1659,7 +1666,9 @@ export class Runner {
 
   // Called before the CLIs are killed. Turns in flight end the way startup
   // recovery would end them, rather than as failures when their CLI dies.
-  async shutdown(): Promise<void> {
+  // `save: false` abandons kept threads without touching thread.json or
+  // events.ndjson (e.g. a draining runner whose drain file disappeared).
+  async shutdown(opts?: { save?: boolean }): Promise<void> {
     this.stopping = true;
     this.dropSpare('runner stopping');
     this.tokenMaker?.stopAll();
@@ -1670,10 +1679,47 @@ export class Runner {
     this.rescanTimer?.cancel();
     this.accountsTimer?.cancel();
     this.liveTimer?.cancel();
+    this.saveRetryTimer?.cancel();
+    this.draining?.timer?.cancel();
     this.limitRecheck?.stop();
     for (const off of this.unsubs.splice(0)) off();
-    for (const st of this.threads.values()) this.prepareThreadForShutdown(st, false);
+    if (opts?.save === false || this.drainLost()) {
+      this.abandonKeptThreads();
+      return;
+    }
+    for (const st of [...this.threads.values()]) {
+      if (st.rt.deleted || this.drainLost()) break;
+      try {
+        this.prepareThreadForShutdown(st, false);
+      } catch (e) {
+        if (this.drainLost()) break;
+        throw e;
+      }
+    }
     this.flush();
+  }
+
+  // Drops every thread in memory without writing to disk, so a draining runner
+  // whose drain file vanished can never overwrite a newer thread.json.
+  abandonKeptThreads(): void {
+    this.dirty.clear();
+    this.summaryDirty.clear();
+    this.saveRetryTimer?.cancel();
+    this.saveRetryTimer = undefined;
+    this.liveTimer?.cancel();
+    this.liveTimer = undefined;
+    for (const st of this.threads.values()) {
+      const { rt } = st;
+      rt.deleted = true;
+      rt.idleTimer?.cancel();
+      rt.deltaTimer?.cancel();
+      rt.ciTimer?.cancel();
+      rt.wakeTimer?.cancel();
+      rt.turn?.interruptTimer?.cancel();
+      this.cli(st, { kind: 'drop', forget: false });
+      this.store.forget(st.rec.id);
+    }
+    this.threads.clear();
   }
 
   private prepareThreadForShutdown(st: ThreadState, forgetCli: boolean): void {
@@ -1849,7 +1895,7 @@ export class Runner {
     for (const id of new Set([...now, ...before])) {
       if (now.has(id) === before.has(id)) continue;
       const st = this.threads.get(id);
-      if (st && !st.rt.deleted) this.markDirty(st);
+      if (st && !st.rt.deleted) this.markSummaryDirty(st);
     }
   }
 
@@ -2270,7 +2316,7 @@ export class Runner {
     let from: number;
     let to: number;
     if (opts.afterSeq !== undefined) {
-      from = opts.afterSeq + 1;
+      from = Math.max(opts.afterSeq + 1, log.firstSeq);
       to = Math.min(last, opts.beforeSeq !== undefined ? opts.beforeSeq - 1 : last, from + limit - 1);
     } else if (opts.beforeSeq !== undefined) {
       to = Math.min(last, opts.beforeSeq - 1);
@@ -2312,7 +2358,8 @@ export class Runner {
     const log = this.store.log(id);
     let text: string | undefined;
     let images = 0;
-    for (let from = 1; from <= Math.min(log.lastSeq, 500); from += 50) {
+    const start = log.firstSeq;
+    for (let from = start; from <= Math.min(log.lastSeq, start + 499); from += 50) {
       for (const e of log.read(from, from + 49)) {
         if (rec && cutOut(rec, e.seq)) continue;
         if (text === undefined && e.type === 'user.message') {
@@ -5067,6 +5114,7 @@ export class Runner {
     this.waitedOnDeleted(threadId);
     this.settleHeldSoon(rec.startedBy?.threadId);
     this.dirty.delete(threadId);
+    this.summaryDirty.delete(threadId);
     rt.idleTimer?.cancel();
     rt.deltaTimer?.cancel();
     rt.ciTimer?.cancel();
@@ -5632,7 +5680,7 @@ export class Runner {
   // ---------------------------------------------------------------- events
 
   emit(st: ThreadState, body: EventBody, turnId?: string): PersistedEvent {
-    if (st.rt.deleted) throw new Error('The thread was deleted.');
+    if (st.rt.deleted || this.drainLost()) throw new Error('The thread was deleted.');
     this.flushDeltas(st);
     const log = this.store.log(st.rec.id);
     if (body.type === 'turn.completed' && body.outcome === 'completed' && this.coordinators) {
@@ -5758,9 +5806,20 @@ export class Runner {
   }
 
   markDirty(st: ThreadState): void {
-    if (st.rt.deleted) return;
+    if (st.rt.deleted || this.draining?.abandoned === true) return;
     st.rt.saveRetry = false;
     this.dirty.add(st.rec.id);
+    if (this.flushScheduled) return;
+    this.flushScheduled = true;
+    this.defer(() => this.flush());
+  }
+
+  // Schedules a thread.updated summary without rewriting thread.json: for
+  // runtime-only state (live patch results, schedule wait state) that isn't
+  // persisted in ThreadRecord.
+  markSummaryDirty(st: ThreadState): void {
+    if (st.rt.deleted || this.draining?.abandoned === true) return;
+    this.summaryDirty.add(st.rec.id);
     if (this.flushScheduled) return;
     this.flushScheduled = true;
     this.defer(() => this.flush());
@@ -5774,26 +5833,36 @@ export class Runner {
     this.flushScheduled = false;
     this.saveRetryTimer?.cancel();
     this.saveRetryTimer = undefined;
-    const ids = [...this.dirty];
+    if (this.drainLost()) {
+      this.dirty.clear();
+      this.summaryDirty.clear();
+      return;
+    }
+    const saveIds = new Set(this.dirty);
+    const summaryIds = new Set(this.summaryDirty);
+    const ids = [...new Set([...this.dirty, ...this.summaryDirty])];
     this.dirty.clear();
+    this.summaryDirty.clear();
     let failed = false;
     for (const id of ids) {
       const st = this.threads.get(id);
-      if (!st) continue;
-      const retry = st.rt.saveRetry;
-      try {
-        this.store.save(st.rec);
-        st.rt.saveFailed = false;
-        st.rt.saveRetry = false;
-      } catch (e) {
-        this.dirty.add(id);
-        failed = true;
-        st.rt.saveRetry = true;
-        // Said once until it saves, as it reaches Sentry.
-        if (!st.rt.saveFailed) this.log.error('could not save thread', { threadId: id, error: String(e) });
-        st.rt.saveFailed = true;
-        // A retry with nothing new: the app already has this summary.
-        if (retry) continue;
+      if (!st || st.rt.deleted) continue;
+      if (saveIds.has(id)) {
+        const retry = st.rt.saveRetry;
+        try {
+          this.store.save(st.rec);
+          st.rt.saveFailed = false;
+          st.rt.saveRetry = false;
+        } catch (e) {
+          this.dirty.add(id);
+          failed = true;
+          st.rt.saveRetry = true;
+          // Said once until it saves, as it reaches Sentry.
+          if (!st.rt.saveFailed) this.log.error('could not save thread', { threadId: id, error: String(e) });
+          st.rt.saveFailed = true;
+          // A retry with nothing new: the app already has this summary.
+          if (retry && !summaryIds.has(id)) continue;
+        }
       }
       // One thread whose summary can't be made (a record another runner
       // wrote wrong) doesn't stop the others' saves and news.

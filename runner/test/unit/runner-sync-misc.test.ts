@@ -15,14 +15,22 @@ describe('coordinator-sync', () => {
   test('coordinator metadata reaches phones and remote Macs, and old backends receive normal rows', () => {
     const h = makeHarness();
     const { thread } = h.runner.create({ text: 'Coordinate the project', accountId: 'claude-3' });
-    const t = { ...thread, coordinatorProjectId: 'p_threadbear', snoozedUntil: new Date(h.clock.now() + 3600_000).toISOString() };
+    const awake = { ...thread, coordinatorProjectId: 'p_threadbear' };
+    const awakeDoc = toThreadDoc(awake, 'r1', h.clock.now());
+    assert.equal(awakeDoc.coordinatorProjectId, 'p_threadbear');
+    assert.equal(awakeDoc.view, 'inbox');
+    assert.equal(forBackend(awakeDoc, COORDINATORS_API_VERSION, h.clock.now()).coordinatorProjectId, 'p_threadbear');
+    const t = { ...awake, snoozedUntil: new Date(h.clock.now() + 3600_000).toISOString(), starredAt: thread.lastActivityAt };
     const doc = toThreadDoc(t, 'r1', h.clock.now());
     assert.equal(doc.coordinatorProjectId, 'p_threadbear');
-    assert.equal(doc.view, 'inbox');
+    assert.equal(doc.view, 'hibernating');
     assert.equal(forBackend(doc, COORDINATORS_API_VERSION, h.clock.now()).coordinatorProjectId, 'p_threadbear');
     const old = forBackend(doc, COORDINATORS_API_VERSION - 1, h.clock.now());
     assert.equal(old.coordinatorProjectId, undefined);
-    assert.equal(old.view, 'hibernating');
+    assert.equal(old.view, 'inbox');
+    const oldUnstarred = forBackend(toThreadDoc({ ...awake, snoozedUntil: t.snoozedUntil }, 'r1', h.clock.now()), COORDINATORS_API_VERSION - 1, h.clock.now());
+    assert.equal(oldUnstarred.coordinatorProjectId, undefined);
+    assert.equal(oldUnstarred.view, 'hibernating');
     assert.equal(toIndexRow(t).coordinatorProjectId, 'p_threadbear');
     assert.equal(toIndexRow(t, true, true, true, true, true, true, true, false).coordinatorProjectId, undefined);
     assert.equal(toThreadDoc({ ...t, archivedAt: t.lastActivityAt }, 'r1', h.clock.now()).view, 'den');

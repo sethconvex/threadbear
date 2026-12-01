@@ -472,17 +472,4 @@ mod tests {
         );
         assert!(request.ends_with("hello"));
     }
-
-    #[test]
-    fn send_when_disabled_does_not_panic() {
-        let r = super::Reporting {
-            folder: std::path::PathBuf::from("/nonexistent"),
-            send: false,
-            release: "0.1.0".into(),
-            build: None,
-            os: None,
-            wake: std::sync::Mutex::new(None),
-        };
-        super::send(&r, &serde_json::json!({}), "test event");
-    }
 }

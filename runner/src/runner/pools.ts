@@ -762,8 +762,9 @@ export const poolsPart = {
     const from = rec.handoff!;
     const log = this.store.log(rec.id);
     // The thread's start (for its first message) and its recent end.
-    const headEnd = Math.min(log.lastSeq, 50);
-    const head = log.read(1, headEnd);
+    const headStart = log.firstSeq;
+    const headEnd = Math.min(log.lastSeq, headStart + 49);
+    const head = log.read(headStart, headEnd);
     const tailStart = Math.max(headEnd + 1, log.lastSeq - 600);
     const tail = log.read(tailStart, log.lastSeq);
     const windowGapAfterSeq = tailStart > headEnd + 1 ? headEnd : undefined;

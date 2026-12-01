@@ -10,6 +10,8 @@ exclude = ["vendor"]
 [workspace.lints.clippy]
 # Denied outright:
 dbg_macro = "deny" # Debug printing left in; the log is the place for it.
+print_stderr = "deny" # eprintln!/eprint! panics on closed stderr (EPIPE) in GUI apps; use let _ = writeln!(std::io::stderr(), ...).
+print_stdout = "deny" # println!/print! panics on closed stdout (EPIPE) in GUI apps; tests and build scripts may.
 todo = "deny" # Unfinished code that panics when reached.
 unimplemented = "deny" # The same, under another name.
 await_holding_lock = "deny" # A std lock held across an .await can stall the runtime or deadlock.
@@ -127,6 +129,10 @@ gpui-pre = { path = "vendor/gpui-pre" }
 # report coasting momentumPhase as ScrollSource::Momentum { ended }, and mark a
 # scroll with neither phase nor momentum as ScrollSource::Wheel (events.rs):
 # Mike's Razer wheel reports pixels, so it looked like a trackpad.
+# And unknown macOS appearances (e.g. Increase Contrast high-contrast Aqua)
+# write with non-panicking writeln!(stderr) instead of println!
+# (window_appearance.rs): println! panics on a broken stdout pipe on the main
+# thread inside an AppKit callback.
 gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
 # gpui-pre-windows 0.3.11 as published (its first commit under vendor/), except
 # that the pointer leaving the window (or a file drag leaving it) sends

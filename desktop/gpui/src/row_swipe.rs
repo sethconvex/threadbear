@@ -627,6 +627,10 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if action == SwipeAction::Archive && self.guard_active_coordinator_put_away(&id, cx) {
+            self.spring_back(&id, action, at, cx);
+            return;
+        }
         let busy = action == SwipeAction::Archive
             && self
                 .threads
@@ -700,6 +704,9 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.guard_active_coordinator_put_away(&id, cx) {
+            return;
+        }
         let open = self.selected.as_deref() == Some(id.as_str());
         if open || self.sidebar.gestures.leaving.is_some() {
             self.archive_row(id, window, cx);

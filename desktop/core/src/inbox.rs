@@ -974,7 +974,17 @@ pub fn section_of(t: &ThreadSummary, now_ms: i64, wakes: &HashMap<String, Wake>)
     if t.is_archived() || t.wait_state() == Some("archived") {
         "archived"
     } else if t.is_coordinator() {
-        "coordinators"
+        // Active coordinators cannot hibernate; once paused and hibernated,
+        // they move under Hibernating like any other thread (even if starred).
+        let asleep = match t.wait_state() {
+            Some(state) => wait_section(state) == "hibernating",
+            None => section_of_legacy(t, now_ms, wakes) == "hibernating",
+        };
+        if asleep {
+            "hibernating"
+        } else {
+            "coordinators"
+        }
     } else if t.is_starred() {
         "starred"
     } else if let Some(state) = t.wait_state() {
@@ -1446,7 +1456,7 @@ mod tests {
         assert_eq!(needs_you_count([&row], now()), 1);
         let sleeping = thread(
             2,
-            json!({"coordinatorProjectId":"p_b", "waitState":"hibernating", "snoozedUntil":"9999-12-31T00:00:00Z"}),
+            json!({"coordinatorProjectId":"p_b", "waitState":"hibernating", "snoozedUntil":"9999-12-31T00:00:00Z", "starredAt":"2026-11-06T09:15:00Z"}),
         );
         let gone = thread(
             3,
@@ -1457,11 +1467,34 @@ mod tests {
         let sections = sections(rows.iter(), now());
         assert_eq!(
             sections.iter().map(|s| s.key).collect::<Vec<_>>(),
-            ["starred", "coordinators", "inbox", "archived"]
+            [
+                "starred",
+                "coordinators",
+                "inbox",
+                "hibernating",
+                "archived"
+            ]
         );
         assert_eq!(ids(&sections, "starred"), ["t4"]);
-        assert_eq!(ids(&sections, "coordinators"), ["t1", "t2"]);
+        assert_eq!(ids(&sections, "coordinators"), ["t1"]);
+        assert_eq!(ids(&sections, "hibernating"), ["t2"]);
         assert_eq!(ids(&sections, "archived"), ["t3"]);
+        let scheduled = thread(
+            5,
+            json!({"coordinatorProjectId":"p_d", "waitState":"scheduled"}),
+        );
+        assert_eq!(
+            section_of(&scheduled, now(), &HashMap::new()),
+            "hibernating"
+        );
+        let legacy_sleeping = thread(
+            6,
+            json!({"coordinatorProjectId":"p_e", "snoozedUntil":"9999-12-31T00:00:00Z", "starredAt":"2026-11-06T09:15:00Z"}),
+        );
+        assert_eq!(
+            section_of(&legacy_sleeping, now(), &HashMap::new()),
+            "hibernating"
+        );
     }
 
     fn thread(n: u32, over: Value) -> ThreadSummary {

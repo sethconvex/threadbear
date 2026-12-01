@@ -484,6 +484,7 @@ export class EventLog {
   readonly file: string;
   // Built on the first read(); appends keep it up to date once it is.
   private offsets: number[] | undefined;
+  private base = 0;
   private count = 0;
   private size = 0;
 
@@ -561,7 +562,19 @@ export class EventLog {
       fs.truncateSync(this.file, start);
     }
     this.offsets = offsets;
-    this.count = offsets.length;
+    if (offsets.length > 0) {
+      const firstEnd = offsets.length > 1 ? offsets[1]! : start;
+      let firstSeq: unknown;
+      try {
+        firstSeq = (JSON.parse(buf.subarray(0, firstEnd).toString('utf8')) as { seq?: unknown }).seq;
+      } catch {
+        firstSeq = undefined;
+      }
+      this.base = typeof firstSeq === 'number' && Number.isInteger(firstSeq) && firstSeq >= 1 ? firstSeq - 1 : 0;
+      this.count = this.base + offsets.length;
+    } else {
+      this.count = this.base;
+    }
     this.size = start;
   }
 
@@ -570,8 +583,22 @@ export class EventLog {
     return this.offsets!;
   }
 
+  get firstSeq(): number {
+    this.index();
+    return this.base + 1;
+  }
+
   get lastSeq(): number {
     return this.count;
+  }
+
+  // Starts a fresh, empty log past seqs already mirrored on the backend
+  // (a box thread recreated after its last box died before saving).
+  seedSeq(afterSeq: number): void {
+    if (this.count > 0 || this.size > 0 || !Number.isInteger(afterSeq) || afterSeq <= 0) return;
+    this.base = afterSeq;
+    this.count = afterSeq;
+    this.offsets = [];
   }
 
   append(event: PersistedEvent): void {
@@ -603,11 +630,13 @@ export class EventLog {
     // last seq isn't its line count (only a damaged one: append keeps them
     // equal, and all 1,273 of Mike's agreed on 12 Nov).
     const offsets = this.index();
-    const from = Math.max(1, fromSeq);
+    const from = Math.max(this.base + 1, fromSeq);
     const to = Math.min(this.count, toSeq);
     if (to < from) return [];
-    const startByte = offsets[from - 1];
-    const endByte = to < offsets.length ? offsets[to] : this.size;
+    const startIdx = from - this.base - 1;
+    const endIdx = to - this.base;
+    const startByte = offsets[startIdx];
+    const endByte = endIdx < offsets.length ? offsets[endIdx] : this.size;
     const buf = Buffer.alloc(endByte - startByte);
     const fd = fs.openSync(this.file, 'r');
     try {
@@ -631,6 +660,10 @@ export class EventLog {
 export class ThreadStore {
   readonly home: string;
   private logs = new Map<string, EventLog>();
+  // When set (by a draining runner), returns false once this runner has lost
+  // ownership of its threads so no direct or queued save can overwrite a newer
+  // thread.json on disk.
+  writeGuard?: () => boolean;
 
   constructor(home: string) {
     this.home = home;
@@ -721,6 +754,7 @@ export class ThreadStore {
   }
 
   save(rec: ThreadRecord): void {
+    if (this.writeGuard && !this.writeGuard()) return;
     atomicWriteFileSync(path.join(this.threadDir(rec.id), 'thread.json'), JSON.stringify(rec, null, 1) + '\n');
   }
 
@@ -729,6 +763,7 @@ export class ThreadStore {
   // and an fsync each for ~1,250 threads held the new runner back 5.5 s
   // (12 Nov). Reading the file back is a few milliseconds for all of them.
   saveIfChanged(rec: ThreadRecord): boolean {
+    if (this.writeGuard && !this.writeGuard()) return false;
     const file = path.join(this.threadDir(rec.id), 'thread.json');
     const text = JSON.stringify(rec, null, 1) + '\n';
     try {

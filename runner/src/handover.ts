@@ -247,6 +247,11 @@ export type PeersDeps = {
   identified?: (pid: number) => boolean;
   // How long one startup attempt may take (ATTEMPT_MS).
   attemptMs?: number;
+  // Tests replace process.kill and its wait bounds (takeIn).
+  kill?: (pid: number, signal: NodeJS.Signals) => void;
+  killWaitMs?: number;
+  sigkillWaitMs?: number;
+  retryWaitMs?: number;
 };
 
 // The primary's side: one connection per draining runner.
@@ -283,6 +288,7 @@ export class Peers {
   // Threads of a draining runner that went, between it going and them being
   // taken in here (lost): not on any runner for those few seconds.
   private arriving = new Set<string>();
+  private retryTimers = new Set<ReturnType<typeof setTimeout>>();
   private closing = false;
   private settlingProjectWaits = true;
   // From connectAll until startAdopting: adoptions waiting for Runner.start,
@@ -550,22 +556,79 @@ export class Peers {
     await this.takeIn(peer, left);
   }
 
+  private async waitGone(pid: number, ms: number): Promise<boolean> {
+    const until = Date.now() + ms;
+    while (this.alive(pid) && Date.now() < until) {
+      if (this.closing) return false;
+      await new Promise((r) => setTimeout(r, Math.min(200, Math.max(10, until - Date.now()))));
+    }
+    return !this.alive(pid);
+  }
+
   private async takeIn(peer: Peer, left: string[]): Promise<void> {
     // A runner that closed its socket is on its way out; give it a moment
     // to finish exiting before stopping what it left.
-    const until = Date.now() + (this.deps.goneWaitMs ?? 10_000);
-    while (this.alive(peer.info.pid) && Date.now() < until) await new Promise((r) => setTimeout(r, 200));
+    await this.waitGone(peer.info.pid, this.deps.goneWaitMs ?? 10_000);
     // This runner is handing over itself now: the next one takes the draining
     // runner on, and stopping it here would stop work that one has.
     if (this.closing) return;
+    const sendSignal = this.deps.kill ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
     if (this.alive(peer.info.pid)) {
       this.deps.log.error('a draining runner stopped answering; stopping it', { pid: peer.info.pid });
       try {
-        process.kill(peer.info.pid, 'SIGTERM');
+        sendSignal(peer.info.pid, 'SIGTERM');
       } catch {
         // gone
       }
+      await this.waitGone(peer.info.pid, this.deps.killWaitMs ?? 5_000);
+      if (this.closing) return;
     }
+    if (this.alive(peer.info.pid)) {
+      this.deps.log.error('a draining runner did not exit on SIGTERM; killing it', { pid: peer.info.pid });
+      try {
+        sendSignal(peer.info.pid, 'SIGKILL');
+      } catch {
+        // gone
+      }
+      await this.waitGone(peer.info.pid, this.deps.sigkillWaitMs ?? 10_000);
+      if (this.closing) return;
+    }
+    if (this.alive(peer.info.pid)) {
+      // Never remove its drain file or adopt its threads while the process
+      // still lives: a zombie draining runner could overwrite thread.json later.
+      // Keep retrying until it actually exits so threads aren't stranded.
+      this.deps.log.error('a draining runner could not be stopped; waiting for it to exit before taking its threads', { pid: peer.info.pid, threads: left });
+      this.scheduleTakeInRetry(peer, left);
+      return;
+    }
+    await this.finishTakeIn(peer, left);
+  }
+
+  private scheduleTakeInRetry(peer: Peer, left: string[]): void {
+    if (this.closing) return;
+    const ms = this.deps.retryWaitMs ?? 5_000;
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(timer);
+      if (this.closing) return;
+      if (!this.alive(peer.info.pid)) {
+        void this.finishTakeIn(peer, left);
+        return;
+      }
+      const sendSignal = this.deps.kill ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
+      try {
+        sendSignal(peer.info.pid, 'SIGKILL');
+      } catch {
+        // gone
+      }
+      if (!this.alive(peer.info.pid)) void this.finishTakeIn(peer, left);
+      else this.scheduleTakeInRetry(peer, left);
+    }, ms);
+    timer.unref?.();
+    this.retryTimers.add(timer);
+  }
+
+  private async finishTakeIn(peer: Peer, left: string[]): Promise<void> {
+    if (this.closing) return;
     this.deps.log.warn('a draining runner went away with threads on it; taking them as after a crash', { pid: peer.info.pid, threads: left });
     await this.cleanUp(peer.info.pid);
     // One that can't be taken in stays arriving, so its row isn't taken for stale.
@@ -747,6 +810,8 @@ export class Peers {
   close(): void {
     this.finishProjectWaits();
     this.closing = true;
+    for (const timer of this.retryTimers) clearTimeout(timer);
+    this.retryTimers.clear();
     this.deferring = undefined;
     this.cameAcross.clear();
     for (const p of this.peers.values()) p.client.close();

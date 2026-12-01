@@ -721,6 +721,18 @@ export class Coordinators {
       this.save();
       this.reconcileReports(row);
       this.deliverReports(row, true);
+      // If the resume send was deferred, make sure an active coordinator never
+      // stays hibernating or archived.
+      const rec = this.deps.host.threads.get(row.threadId)?.rec;
+      const clearSnooze = Boolean(rec?.snoozedUntil || rec?.snoozedUntilRestart);
+      const clearArchive = Boolean(rec?.archivedAt);
+      if (clearSnooze || clearArchive) {
+        this.deps.host.update({
+          threadId: row.threadId,
+          ...(clearSnooze ? { snoozedUntil: null } : {}),
+          ...(clearArchive ? { archived: false } : {}),
+        });
+      }
     }
     return this.get(projectId);
   }

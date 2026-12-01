@@ -81,7 +81,7 @@ const STAGED_MAIN = 'refs/incoming-main/main';
 export const UPSTREAM_REFS = 'refs/threadbear/upstream/';
 const REF_NS = UPSTREAM_REFS;
 const MAX_SUBJECTS = 50;
-// What a release's name is after release/: the local date it was tagged
+// What a release's name is after release/: the UTC date it was tagged
 // (tagFor). Nothing else is ever looked at.
 // A month 01-12 and a day 01-31: names like 2026-11-99 would otherwise sort
 // above every real release in their month (Gemini's review, 25 Nov 2026).
@@ -652,10 +652,13 @@ export function cleanNotes(text: string | undefined): string[] {
     .slice(0, MAX_NOTE_LINES);
 }
 
-// release/2026-10-30 for a local date.
+// release/2026-10-30 for a UTC date. UTC, not this Mac's day: forks take a
+// weekly key's tag only on the UTC day its name says, and named by Perth's
+// day the weekly key could sign only from 8 am to midnight there, while
+// Mike lands all day and main never settled; so from 29 Nov to 1 Dec 2026
+// no release went out at all.
 export function tagFor(d: Date): string {
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${TAG_PREFIX}${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  return TAG_PREFIX + d.toISOString().slice(0, 10);
 }
 
 export class Upstream {
@@ -1499,12 +1502,7 @@ export class Upstream {
     // Or the weekly key, when it has time left and the last release has
     // the check that takes it, so forks on that release already do.
     // Mike asking (tb updates publish) doesn't wait: the release key signs.
-    const maybe = await this.weeklyKey(checkout, tip, last, tag, now);
-    if (maybe === 'later' && !asked) {
-      this.hold({ commit: tip, why: "waiting for UTC's day to be today's, so the weekly key can sign it", at: new Date(now).toISOString() });
-      return undefined;
-    }
-    const weekly = maybe === 'later' ? undefined : maybe;
+    const weekly = await this.weeklyKey(checkout, tip, last, now);
     const touch = !weekly && touchKey(publish.signingKey);
     if (touch && !asked && !(await (this.deps.atMac?.() ?? Promise.resolve(false)))) {
       this.hold({ commit: tip, why: 'waiting for you at the Mac to sign it with Touch ID', at: new Date(now).toISOString() });
@@ -1614,19 +1612,16 @@ export class Upstream {
   // or undefined to sign with the release key itself.
   // Not for a release whose key files its certificate doesn't vouch for
   // (a key change since it was made): then it's renewed, with a touch.
-  // Nor while this Mac's day isn't UTC's (Perth's first eight hours): forks
-  // take a weekly key's tag only on the UTC day its name says.
-  // 'later' then, when the weekly key could otherwise sign.
-  private async weeklyKey(checkout: string, tip: string, last: string | undefined, tag: string, now: number): Promise<string | 'later' | undefined> {
+  // Its tag is named by UTC's day (tagFor), the day forks check it on.
+  private async weeklyKey(checkout: string, tip: string, last: string | undefined, now: number): Promise<string | undefined> {
     const { publish, home } = this.deps;
     if (!publish?.delegate || !publish.signingKey || !last) return undefined;
-    const utcDay = tag === `${TAG_PREFIX}${new Date(now).toISOString().slice(0, 10)}`;
     const read = (rev: string, file: string) => this.committedFile(checkout, rev, file).catch(() => undefined);
     const [signersAt, revoked, forks] = await Promise.all([read(tip, SIGNERS_FILE), read(tip, REVOKED_FILE), read(`refs/tags/${last}`, 'runner/src/release-keys.ts')]);
     if (signersAt === undefined || revoked === undefined || !forks?.includes(KEYS_EXTENSION)) return undefined;
     const cert = usableCert(home, publish.signingKey, signersAt, revoked);
     if (!cert || cert.validAfter > now || cert.validBefore - now < SIGN_MARGIN_MS) return undefined;
-    return utcDay ? delegatePaths(home).cert : 'later';
+    return delegatePaths(home).cert;
   }
 
   // Renews the weekly key when it's near its end and Mike is at the Mac

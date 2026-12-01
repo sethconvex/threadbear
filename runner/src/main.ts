@@ -23,7 +23,7 @@ import { win32Helper } from './win32-helper.ts';
 import { RELEASE, markConfigStop, markGoodLater, onStopRequest, onSupervisorGone, ownCheckout, readRelease, readState, requestHandover, supervised, takeRollbackNotice, tellLaunchListening } from './release.ts';
 import { PatchTrust } from './patch-trust.ts';
 import type { RunnerUpdates } from './runner.ts';
-import { dropScheduled, scheduledSendMethods, sendScheduled, Peers, PrimaryLink, ThreadRouter, drainChildrenName, listDrainInfos, peersElsewhere, phoneCommands, primaryElsewhere, primaryRemote, projectRouter, removeDrainInfo, scheduleRouter, writeDrainInfo, type CrossRunnerHooks, type Elsewhere } from './handover.ts';
+import { dropScheduled, scheduledSendMethods, sendScheduled, Peers, PrimaryLink, ThreadRouter, drainChildrenName, drainFile, listDrainInfos, peersElsewhere, phoneCommands, primaryElsewhere, primaryRemote, projectRouter, removeDrainInfo, scheduleRouter, writeDrainInfo, type CrossRunnerHooks, type Elsewhere } from './handover.ts';
 import { RunnerUpdater, releaseTreeAt } from './update.ts';
 import { RELEASE_NOTES_SYSTEM, SETTLE_MS, Upstream } from './upstream.ts';
 import { BringIn } from './bring-in.ts';
@@ -41,6 +41,7 @@ import { FrozenClis } from './frozen-cli.ts';
 import { KeepAwake } from './keep-awake.ts';
 import { experimentOn } from './experiments.ts';
 import { AgentArchive, ARCHIVE_EXPERIMENT, ARCHIVE_MCP_NAME, archiveMcpServer, archiveMethods } from './agent-archive.ts';
+import { AGENT_PLUGINS_EXPERIMENT, AgentPluginsStore, agentPluginMethods, wrapStdioWithCwd, type RunnerMcpServer } from './agent-plugins.ts';
 import { MemorySync } from './memory-sync.ts';
 import { MemoryVault, memoryVaultMethods, repoFolderForCwd, VAULT_EXPERIMENT } from './memory-vault.ts';
 import { Reinstaller } from './reinstall.ts';
@@ -441,19 +442,44 @@ async function main(): Promise<void> {
     const s = await connectors.refresh(true);
     return s.state === 'ok' ? s.services : undefined;
   };
-  // Agent Archive's own MCP server for every thread while its experiment's
-  // on (agent-archive.ts, archiveMcpServer), read at each session's start.
-  const archiveServers = (): Record<string, { command: string; args: string[] }> => {
-    const s = experimentOn(cfg.home, ARCHIVE_EXPERIMENT) ? archiveMcpServer() : undefined;
-    return s ? { [ARCHIVE_MCP_NAME]: s } : {};
+  // Agent Archive's own MCP server and trusted Agent Plugins (agent-plugins.ts),
+  // read at each session's start. Coordinators stay on Agent Archive only.
+  const agentPlugins = new AgentPluginsStore({
+    dataDir: cfg.home,
+    log,
+    claudeMainDir: cfg.claudeMainDir,
+    codexMainDir: cfg.codexMainDir,
+    publish: (payload) => runner.publish({ method: 'plugins.updated', params: payload }),
+  });
+  agentPlugins.syncSkills();
+  let lastPluginsOn = experimentOn(cfg.home, AGENT_PLUGINS_EXPERIMENT);
+  const sessionMcpServers = (opts?: { coordinator?: boolean }): Record<string, RunnerMcpServer> => {
+    const out: Record<string, RunnerMcpServer> = {};
+    const archive = experimentOn(cfg.home, ARCHIVE_EXPERIMENT) ? archiveMcpServer() : undefined;
+    if (archive) out[ARCHIVE_MCP_NAME] = { kind: 'stdio', ...archive };
+    if (!opts?.coordinator) {
+      for (const [name, server] of Object.entries(agentPlugins.mcpServers())) {
+        if (!(name in out)) out[name] = server;
+      }
+    }
+    return out;
   };
   const claude = new ClaudeAdapter({
     claudePath: cfg.claudePath,
     registry,
     log,
-    mcpServersFor: (threadId) => ({
+    mcpServersFor: (threadId, opts) => ({
       [SERVER_NAME]: threadbearMcpServer(router(), threadId, scheduleControl(), projectControl(), appRestarts, () => cfg.bulletReplies, () => cfg.oneReply, () => cfg.connectorsUrl, gatewayHealth, remoteControl, () => experimentOn(cfg.home, 'livePages'), () => runner.coordinators),
-      ...Object.fromEntries(Object.entries(archiveServers()).map(([name, server]) => [name, { type: 'stdio' as const, ...server }])),
+      ...Object.fromEntries(
+        Object.entries(sessionMcpServers(opts)).map(([name, server]) => [
+          name,
+          server.kind === 'stdio'
+            ? { type: 'stdio' as const, ...wrapStdioWithCwd(server) }
+            : server.kind === 'http'
+              ? { type: 'http' as const, url: server.url, ...(server.headers ? { headers: server.headers } : {}) }
+              : { type: 'sse' as const, url: server.url, ...(server.headers ? { headers: server.headers } : {}) },
+        ]),
+      ),
     }),
     oneReply: () => cfg.oneReply,
     alwaysAsk: ALWAYS_ASK_TOOLS,
@@ -473,7 +499,7 @@ async function main(): Promise<void> {
     registry,
     log,
     toolsFor: codexStyleTools,
-    mcpServers: archiveServers,
+    mcpServers: sessionMcpServers,
     // An extra Codex login gets ~/.codex's instructions, hooks, skills and
     // config.toml, linked, and the trust its hooks have there.
     codexMainDir: cfg.codexMainDir,
@@ -493,7 +519,7 @@ async function main(): Promise<void> {
         toolsFor: (threadId) => codexStyleTools(threadId, 'nextPrompt'),
         extraGuidance: () => richGuidance(),
         dataDir: cfg.home,
-        mcpServers: archiveServers,
+        mcpServers: sessionMcpServers,
       }),
     ]),
   );
@@ -600,6 +626,7 @@ async function main(): Promise<void> {
         // Only the primary takes threads in. A draining runner has closed
         // its peers, but one already on its way in mustn't land here.
         if (draining) return undefined;
+        relayRef?.forget(threadId);
         const t = runner.adopt(threadId, o);
         restarter?.resumeAdopted(threadId);
         // Cut off mid-turn if the old runner crashed with it: carried on.
@@ -838,7 +865,7 @@ async function main(): Promise<void> {
   const boxSuperseded = () => {
     if (supersededWanted) return;
     supersededWanted = true;
-    log.warn("box: the backend turned this box's key down, so a newer box has the thread; stopping");
+    log.warn("box: the backend turned this box's key down (its thread was archived, or a newer box has it); stopping");
     stopRef?.('superseded');
   };
   // The backend's `save` (box-save.ts): its own calls, on the box key. Once
@@ -894,6 +921,37 @@ async function main(): Promise<void> {
     if (!box || !boxPost || !saveHold || threadId !== box.secrets.threadId) throw new Error("That isn't this box's thread.");
     // A degraded box saves nothing: what it has may be all there is of the work.
     if (box.broken) throw new Error(`This box can't save its thread: ${box.broken}`);
+    // Its thread never reached it (its last box stopped before saving):
+    // made again from its row, so there's something to save and it sleeps.
+    // Fails closed to `ask` when permissionMode isn't readable, and seeds
+    // event seqs past any already-mirrored messages on the backend.
+    if (!runner.threads.has(threadId)) {
+      try {
+        const [rows, heads] = (await Promise.all([
+          boxPost('query', 'sync:threadsOf', { key: box.secrets.boxKey, runnerId: box.secrets.runnerId }),
+          boxPost('query', 'sync:messageHeads', { key: box.secrets.boxKey, runnerId: box.secrets.runnerId }),
+        ])) as [
+          { threadId?: string; title?: string; model?: string; permissionMode?: string; asksSeq?: number; earliestSeq?: number }[],
+          { threadId?: string; lastSeq?: number }[],
+        ];
+        const row = Array.isArray(rows) ? rows.find((r) => r.threadId === threadId) : undefined;
+        const head = Array.isArray(heads) ? heads.find((h) => h.threadId === threadId) : undefined;
+        const mode = row?.permissionMode === 'full' || row?.permissionMode === 'ask' || row?.permissionMode === 'auto' || row?.permissionMode === 'plan' ? row.permissionMode : 'ask';
+        const afterSeq = Math.max(0, head?.lastSeq ?? 0, row?.asksSeq ?? 0, row?.earliestSeq ?? 0);
+        runner.boxThreadLost({
+          id: threadId,
+          cwd: box.cwd,
+          ...(row?.title ? { title: row.title } : {}),
+          ...(row?.model ? { model: row.model } : {}),
+          permissionMode: mode,
+          ...(afterSeq > 0 ? { afterSeq } : {}),
+        });
+        log.warn("box: its thread wasn't here (its last box never saved it), so it was made again to save", { threadId, permissionMode: mode, afterSeq });
+      } catch (e) {
+        if (keyRejected(e)) boxSuperseded();
+        throw e;
+      }
+    }
     try {
       return await saveThread({ home: cfg.home, claudeDir: cfg.claudeMainDir, threadId, threadKey: box.threadKey, boxKey: box.secrets.boxKey, quiesce: (id) => runner.quiesceForSave(id, { stopOthers }), hold: saveHold, asSave, beforeSaved: () => sync.flushAll(), post: boxPost, upload: convexUploader() });
     } catch (e) {
@@ -1445,6 +1503,13 @@ async function main(): Promise<void> {
   runner.onNotification((n) => {
     if (n.method === 'thread.updated') updates.threadChanged(n.params.thread.id);
     else if (n.method === 'thread.deleted') updates.threadChanged(n.params.threadId);
+    else if (n.method === 'settings.updated') {
+      const pluginsOn = experimentOn(cfg.home, AGENT_PLUGINS_EXPERIMENT);
+      if (pluginsOn !== lastPluginsOn) {
+        lastPluginsOn = pluginsOn;
+        agentPlugins.reload();
+      }
+    }
   });
   const methods = {
     ...restartMethods(restarter),
@@ -1462,6 +1527,7 @@ async function main(): Promise<void> {
       publish: () => runner.publish({ method: 'memoryVault.updated', params: {} }),
     }),
     ...connectorsMethods(connectors),
+    ...agentPluginMethods(agentPlugins),
     ...recipeMethods(recipes),
     ...settingsMethods(settings),
     ...instructionsMethods(instructions),
@@ -1660,8 +1726,12 @@ async function main(): Promise<void> {
     movingOf: remoteMovingOf,
     // Pictures for another runner's thread: only what media.import put in the inbox.
     readPicture: (file) => readShareImage(file, paths.inbox(cfg.home)),
-    subscribed: (threadId) => rpcServer?.isSubscribed(threadId) ?? false,
+    // Local threads are served directly; never keep a relay watch alive for them.
+    subscribed: (threadId) => !runner.has(threadId) && (rpcServer?.isSubscribed(threadId) ?? false),
     publish: (n) => rpcServer?.notifyClients(n),
+    ownRunnerId: () => syncRunnerId,
+    isLocal: (threadId) => runner.has(threadId),
+    deleteBoxThread: (threadId) => sync.ownerCall('mutation', 'boxes:deleteThread', { threadId }),
     clock: realClock,
     log,
   }));
@@ -1905,6 +1975,9 @@ async function main(): Promise<void> {
       place: (row, entries) => runner.placeMove(row, entries),
       placed: (row) => runner.movePlaced(row),
       async adopt(row) {
+        // Stop any Convex relay watch before this runner adopts the thread, so
+        // its own synced updates never echo back to local apps as remote events.
+        relay.forget(row.threadId);
         const r = await runner.adoptMoved(row);
         // When and what each sends, nothing more (moves.ts movedSchedules).
         // Each held to the lower of the ceiling it had there and the
@@ -2237,10 +2310,13 @@ async function main(): Promise<void> {
   // A degraded box says why on its thread (if it has one here) and runs nothing.
   if (box?.broken) runner.holdBroken(box.secrets.threadId, box.broken);
 
+  let drainFileWritten = false;
   let stopping = false;
-  const stop = async (signal: string) => {
+  const stop = async (signal: string, opts?: { save?: boolean }) => {
     if (stopping) return;
     stopping = true;
+    const drainGone = draining && drainFileWritten && !fs.existsSync(drainFile(cfg.home, process.pid));
+    const save = opts?.save !== false && !drainGone;
     // Leaving after an uncaught error: this process may be half way through
     // something, so the stop gets a deadline (error-exits.ts).
     if (leavingAfterError) armStopDeadline();
@@ -2253,7 +2329,7 @@ async function main(): Promise<void> {
     swiftChanges.stop();
     stopHousekeeping();
     stopBorrowSweep();
-    log.info('runner stopping', { signal });
+    log.info('runner stopping', { signal, ...(save ? {} : { save: false }) });
     // Whatever stopped it, a pending restart has now happened. A draining
     // runner's restart was the handover, which the new runner has taken.
     if (!draining) restarter.stopping();
@@ -2283,6 +2359,8 @@ async function main(): Promise<void> {
     mailWatch.stop();
     agentArchive.shutdown();
     recipes.stop();
+    clearInterval(movesTimer);
+    moves.close();
     signIn.stop();
     tally.stop();
     webRuntimeUpdates.stop();
@@ -2293,14 +2371,15 @@ async function main(): Promise<void> {
     secretCheck.stop();
     // A superseded box's key is refused: there's no one to say bye to.
     await sync.stop({ bye: signal !== 'restart' && signal !== 'superseded' && !draining });
+    const stillSave = () => save && !runner.drainLost();
     try {
-      await runner.shutdown();
+      await runner.shutdown({ save: stillSave() });
       // A look still under way (a hung folder) would hold the exit for its time limit.
       trustWorker?.close();
       await server.close().catch(() => {});
       await drainServer?.close().catch(() => {});
       await registry.killAll(3000);
-      if (draining) {
+      if (draining && stillSave()) {
         // Kept when its unended jobs couldn't be handed on, so the next
         // start sweeps this runner's list as a draining runner's.
         if (registry.removeFile()) removeDrainInfo(cfg.home, process.pid);
@@ -2342,6 +2421,7 @@ async function main(): Promise<void> {
       peers.finishProjectWaits();
       await coordinators.handover({ afterError: leavingAfterError });
       cancelMarkGood();
+      clockJumps.stop();
       // The new runner sends shared logins from here on, from the same file.
       loginSharer.stop();
       runner.onAccountsChanged = undefined;
@@ -2357,6 +2437,9 @@ async function main(): Promise<void> {
       // And keeps Agent Archive's list and builds its sync (THREADBEAR-2J).
       agentArchive.stop();
       librarian.stop();
+      recipes.stop();
+      clearInterval(movesTimer);
+      moves.close();
       // And polls sign-in status (THREADBEAR-23).
       signIn.stop();
       // stuckJobs goes on: background work can hold a thread here for hours,
@@ -2387,6 +2470,8 @@ async function main(): Promise<void> {
         // Only while a new runner is connected to hear it; otherwise it
         // would load the thread as after a crash.
         ready: () => primaryHeard && (drainServer?.connectedClients() ?? 0) > 0,
+        stillDraining: () => !drainFileWritten || fs.existsSync(drainFile(cfg.home, process.pid)),
+        onAbandoned: () => void stop('drain-abandoned', { save: false }),
         onHandedOver: (threadId) => {
           // To the primary, over the drain port.
           runner.publish({ method: 'drain.handedOver', params: { threadId } });
@@ -2436,6 +2521,7 @@ async function main(): Promise<void> {
         return;
       }
       writeDrainInfo(cfg.home, { pid: process.pid, port: drainPort, version: RUNNER_VERSION, release: RELEASE.release, since: new Date().toISOString(), threads: runner.keeping() ?? [], auth: 'challenge' });
+      drainFileWritten = true;
       await server.close().catch(() => {});
       lock.release();
       // The agent tools reach the new runner over the port from here.

@@ -481,22 +481,26 @@ test('another runner’s row whose id isn’t a thread id’s shape is left out'
   index.stop();
 });
 
-test("a box's virtual runner, and its login when it has no usable cloud token, reach the app; nothing else of a bad shape does", async () => {
+test("a box's virtual runner and login reach the app even when healthy, while bad-shaped fields and loginless token warnings are dropped", async () => {
   const { index, heard, remote, h } = setup();
   index.start();
   const lastSeenAt = h.clock.now() - 60 * 60_000;
   remote({
     runners: [
+      { runnerId: 'b-healthy', name: 'Cloud (Fly)', lastSeenAt, box: { state: 'awake', service: 'runnerServices:1', login: 'other@example.com' } },
       { runnerId: 'b-wait', name: 'Cloud (Fly)', lastSeenAt: 0, box: { state: 'needsToken', service: 'runnerServices:1', token: 'none', login: 'me@example.com' } },
       { runnerId: 'b-dead', name: 'Cloud (Fly)', lastSeenAt, box: { state: 'awake', unreachable: true, service: 'runnerServices:1', token: 'dead', login: 'me@example.com' } },
-      { runnerId: 'b-odd', name: 'Cloud (Fly)', lastSeenAt, box: { state: 'asleep', service: 7, token: 'maybe', login: 'me@example.com' } },
+      { runnerId: 'b-odd', name: 'Cloud (Fly)', lastSeenAt, box: { state: 'asleep', service: 7, token: 'maybe', login: 42 } },
+      { runnerId: 'b-nologin', name: 'Cloud (Fly)', lastSeenAt, box: { state: 'needsToken', service: 'runnerServices:1', token: 'none', login: '' } },
     ],
     threads: [],
   });
   const boxes = Object.fromEntries(heard.at(-1)!.runners.map((r) => [r.id, r.box]));
+  assert.deepEqual(boxes['b-healthy'], { state: 'awake', service: 'runnerServices:1', login: 'other@example.com' });
   assert.deepEqual(boxes['b-wait'], { state: 'needsToken', service: 'runnerServices:1', token: 'none', login: 'me@example.com' });
   assert.deepEqual(boxes['b-dead'], { state: 'awake', unreachable: true, service: 'runnerServices:1', token: 'dead', login: 'me@example.com' });
   assert.deepEqual(boxes['b-odd'], { state: 'asleep' });
+  assert.deepEqual(boxes['b-nologin'], { state: 'needsToken', service: 'runnerServices:1' });
   assert.equal(heard.at(-1)!.runners.find((r) => r.id === 'b-wait')!.online, true, 'waiting for a token is reachable');
   index.stop();
 });

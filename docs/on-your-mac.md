@@ -1034,7 +1034,10 @@ output cannot renew image work. Rejected oversized output imports no images.
 - Whether `~/.opencode/bin/opencode`, an
   `opencode` or `cursor-agent` on your PATH, `~/.local/bin/cursor-agent` and
   `~/.local/bin/agent` exist and where they really lead, and whether
-  `~/.cursor/cli-config.json` exists (never opened). OpenCode itself reads
+  `~/.cursor/cli-config.json` exists (never opened). When a Cursor thread
+  starts, it also checks `~/.cursor/mcp.json` and the folder's
+  `.cursor/mcp.json` for a server named `"threadbear"` so a look-alike server
+  still asks before running. OpenCode itself reads
   `~/.config/opencode` and, as it does anywhere, your `~/.claude/skills`; a
   folder's own OpenCode config and plugins are turned off. To show OpenCode's
   tokens and estimated API spend in Usage, `runner/src/token-tally.ts` also
@@ -1265,3 +1268,14 @@ sequence number of what it flagged, in `<data>/secret-check.json`. Never the tex
 The publishing runner also keeps `<home>/release-builds-requested.json`, the last 32
 release tags and whether their Mac builds are pending or requested on GitHub's `main`. A failed dispatch
 retries at the next hourly release check. This file contains tag names only.
+
+**Agent plugins** (`agentPlugins` experiment, off by default; `runner/src/agent-plugins.ts`).
+When switched on, Threadbear stores your added local plugin folders and trust
+digests in `<home>/agent-plugins.json`, keeps per-plugin writable `PLUGIN_DATA`
+folders under `<home>/agent-plugins-data/<id>/`, and records the exact skill
+symlinks it creates in `<home>/agent-plugins-links.json`. Enabled plugins link
+their `skills/<name>` folders into existing `~/.claude/skills`, `~/.codex/skills`
+and `~/.config/opencode/skills` folders (never overwriting user-owned skills)
+and pass trusted `mcp.json` servers into new threads. Turning the experiment
+off removes every Threadbear-managed skill symlink and stops injecting plugin
+MCP servers.

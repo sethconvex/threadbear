@@ -101,7 +101,7 @@ data class InboxSections(
         /** The Hibernating heading: scheduled and snoozed together, soonest to wake first. */
         fun hibernating(scheduled: List<PhoneThread>, snoozed: List<PhoneThread>, wakes: Map<String, ScheduleWake>): List<PhoneThread> {
             val seen = HashSet<String>()
-            val all = (scheduled + snoozed).filter { it.coordinatorProjectId.isNullOrBlank() && seen.add(it.threadId) }
+            val all = (scheduled + snoozed).filter { seen.add(it.threadId) }
             val wakesAt = { t: PhoneThread -> t.snoozedUntil ?: wakes[t.threadId]?.nextRunAt ?: Instant.MAX }
             return all.sortedWith(compareBy(wakesAt).then(NEWEST_FIRST))
         }
@@ -129,7 +129,21 @@ data class InboxSections(
          */
         fun placement(t: PhoneThread, now: Instant, wakes: Map<String, ScheduleWake>): PhoneSection? {
             if (t.archivedAt != null || t.waitState == WaitState.ARCHIVED) return null
-            if (!t.coordinatorProjectId.isNullOrBlank()) return PhoneSection.COORDINATORS
+            if (!t.coordinatorProjectId.isNullOrBlank()) {
+                val state = t.waitState
+                if (state != null) {
+                    return when (state) {
+                        WaitState.HIBERNATING -> null
+                        WaitState.SCHEDULED -> PhoneSection.HIBERNATING
+                        else -> PhoneSection.COORDINATORS
+                    }
+                }
+                return when (legacyUnpinnedPlacement(t, now, wakes)) {
+                    null -> null
+                    PhoneSection.HIBERNATING -> PhoneSection.HIBERNATING
+                    else -> PhoneSection.COORDINATORS
+                }
+            }
             val state = t.waitState ?: return legacyPlacement(t, now, wakes)
             return when (val section = state.section(t.starredAt != null)) {
                 PhoneSection.ARCHIVED -> null
@@ -146,6 +160,10 @@ data class InboxSections(
         private fun legacyPlacement(t: PhoneThread, now: Instant, wakes: Map<String, ScheduleWake>): PhoneSection? = when {
             t.archivedAt != null -> null
             t.starredAt != null -> PhoneSection.STARRED
+            else -> legacyUnpinnedPlacement(t, now, wakes)
+        }
+
+        private fun legacyUnpinnedPlacement(t: PhoneThread, now: Instant, wakes: Map<String, ScheduleWake>): PhoneSection? = when {
             isSnoozed(t, now) -> null
             t.reviewWaiting || needsAnswer(t) || t.waitingOnMike || (t.needsYou && t.working == null) -> PhoneSection.INBOX
             t.isBusy || t.working != null -> PhoneSection.RUNNING

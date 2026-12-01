@@ -3,18 +3,20 @@ import Testing
 @testable import ThreadbearKit
 
 @Suite struct CoordinatorInboxTests {
-    @Test func coordinatorsStayPutAndTheirQuestionsCount() {
+    @Test func coordinatorsStayPutWhenAwakeAndMoveToHibernatingWhenAsleep() {
         let now = Date.now
-        let asleep = PhoneThread(threadId: "a", title: "A", lastActivityAt: now, snoozedUntil: now.addingTimeInterval(3600), waitState: "hibernating", coordinatorProjectId: "p_a")
+        let asleep = PhoneThread(threadId: "a", title: "A", lastActivityAt: now, snoozedUntil: now.addingTimeInterval(3600), starredAt: now, waitState: "hibernating", coordinatorProjectId: "p_a")
         let asking = PhoneThread(threadId: "b", title: "Beta coordinator", needsYou: true, lastActivityAt: now, starredAt: now, waitState: "card", coordinatorProjectId: "p_b")
         let archived = PhoneThread(threadId: "c", title: "C", lastActivityAt: now, archivedAt: now, coordinatorProjectId: "p_c")
-        let sections = InboxSections.build([asking, archived, asleep], now: now)
-        #expect(sections.coordinators.map(\.threadId) == ["a", "b"])
+        let scheduled = PhoneThread(threadId: "d", title: "D", lastActivityAt: now, waitState: "scheduled", coordinatorProjectId: "p_d")
+        let sections = InboxSections.build([asking, archived, asleep, scheduled], now: now)
+        #expect(sections.coordinators.map(\.threadId) == ["b"])
+        #expect(sections.scheduled.map(\.threadId) == ["d"])
         #expect(sections.starred.isEmpty && sections.inbox.isEmpty && sections.running.isEmpty)
         #expect(sections.needsYouCount == 1)
         #expect(!sections.isEmpty && !sections.isInboxZero)
         #expect(ThreadSearch("Beta coordinator", sections: sections, hibernating: [], archived: []).coordinators.map(\.threadId) == ["b"])
-        #expect(InboxSections.hibernating(scheduled: [], snoozed: [asleep], wakes: [:]).isEmpty)
+        #expect(InboxSections.hibernating(scheduled: sections.scheduled, snoozed: [asleep], wakes: [:]).map(\.threadId) == ["a", "d"])
         #expect(PhoneSection.allCases.first == .coordinators)
     }
 

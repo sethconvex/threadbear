@@ -715,6 +715,13 @@ impl RowContent {
         matches!(self, RowContent::Note(text) if STARTS.iter().any(|s| text.starts_with(s)))
     }
 
+    /// The note a replacement cloud box leaves when its last machine stopped
+    /// before saving (`boxLost`, runner/src/runner/new-threads.ts): never folds
+    /// into a turn's work, so the warning stays visible in the transcript.
+    pub fn is_box_lost_note(&self) -> bool {
+        matches!(self, RowContent::Note(text) if text.starts_with("This thread's earlier messages are gone"))
+    }
+
     /// A note that never folds into a turn's work: Mike came to the thread
     /// to read it.
     pub fn is_standalone_note(&self) -> bool {
@@ -722,6 +729,7 @@ impl RowContent {
             || self.is_login_note()
             || self.is_saved_message_note()
             || self.is_place_note()
+            || self.is_box_lost_note()
     }
 
     /// The "Hibernating until \"Review: ...\"" note left while waiting on
