@@ -169,6 +169,17 @@ Feature: The review as a canvas
     When I turn the mouse wheel beside the middle of the board
     Then the board zoomed
 
+  # Mike, 1 Dec 2026: he scrolled a page, kept the wheel turning as he moved
+  # off it, and the board never zoomed until he stopped and clicked.
+  @review.canvas @review.media @swift-pending @windows-pending @linux-pending @real-screen
+  Scenario: A wheel kept turning after leaving scrollable live HTML soon zooms the board
+    Given the agent shows a scrollable HTML option
+    When I open that review
+    And the board flies to option "B", shot 2
+    Then HTML option "B", shot 2 is live on the board
+    When I spin the mouse wheel over the middle of the board and keep turning it beside it
+    Then the board zoomed
+
   # Mike, 1 Dec 2026: a mouse wheel over a non-scrollable HTML option must zoom
   # the board rather than chaining into a vertical board pan.
   @review.canvas @review.media @swift-pending @windows-pending @linux-pending @real-screen

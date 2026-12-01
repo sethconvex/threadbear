@@ -303,6 +303,9 @@ static void tb_place_in_parent(NSView *view, NSRect slot) {
   NSString *_wheelToken;
   // Which way that spin went (1 up and down, 2 sideways): a turn the other way is a new spin.
   NSInteger _wheelWays;
+  // When that card last got a notch: leftovers after leaving it are dropped
+  // only this long after, however long the wheel keeps turning.
+  NSTimeInterval _wheelCardAt;
   // Latched destination for the current trackpad gesture + its momentum phase.
   BOOL _trackpadLatched;
   NSString *_trackpadToken;
@@ -332,6 +335,10 @@ static void tb_place_in_parent(NSView *view, NSRect slot) {
 // momentum phase) latch to the originating card token (or board), dropping
 // leftover notches once the pointer leaves that specific card.
 static const NSTimeInterval TBWheelLatchGap = 0.4;
+// How long after the card's last notch a spin carried off it is still dropped.
+// Dropped notches don't stretch it: Mike, 1 Dec 2026, kept the wheel turning
+// past a card and the board never zoomed until he stopped.
+static const NSTimeInterval TBWheelLeftCardGap = 0.35;
 
 // The scrollable card under the event that scrolls the way it asks (1 up and
 // down, 2 sideways, 3 either).
@@ -358,12 +365,17 @@ static const NSTimeInterval TBWheelLatchGap = 0.4;
     NSInteger ways = fabs(event.scrollingDeltaX) > fabs(event.scrollingDeltaY) ? 2 : 1;
     NSString *overToken = [self scrollZoneTokenAtEvent:event ways:ways];
     BOOL latched = _wheelAt > 0 && event.timestamp - _wheelAt < TBWheelLatchGap && ways == _wheelWays;
+    if (latched && _wheelToken != nil && ![_wheelToken isEqualToString:overToken ?: @""] &&
+        event.timestamp - _wheelCardAt >= TBWheelLeftCardGap) {
+      latched = NO;
+    }
     NSString *targetToken = latched ? _wheelToken : overToken;
     _wheelAt = event.timestamp;
     _wheelToken = targetToken;
     _wheelWays = ways;
     if (targetToken != nil) {
       if (overToken != nil && [overToken isEqualToString:targetToken]) {
+        _wheelCardAt = event.timestamp;
         [super scrollWheel:event];
       }
       return;

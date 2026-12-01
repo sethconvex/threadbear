@@ -254,9 +254,12 @@ test("the helper is told the latest start the CLI can have, and an answer after 
   };
   const cli = sleeper();
   try {
+    // Read either side of add: its PowerShell probe can take seconds on a busy CI box.
+    const filetime = (ms: number) => (BigInt(ms) + 11_644_473_600_000n) * 10_000n;
+    const before = filetime(Date.now());
     reg.add(cli.pid!, 'claude', 'th1');
-    const now = (BigInt(Date.now()) + 11_644_473_600_000n) * 10_000n;
-    assert.ok(/^\d+$/.test(seen[0]!) && BigInt(seen[0]!) >= now - 10_000_000n && BigInt(seen[0]!) <= now + 10_000_000n, 'about now, as a FILETIME');
+    const after = filetime(Date.now());
+    assert.ok(/^\d+$/.test(seen[0]!) && BigInt(seen[0]!) >= before && BigInt(seen[0]!) <= after + 10_000_000n, 'about now, as a FILETIME');
     await until(() => calls.length > 0);
     assert.match(calls[0] ?? '', /^forget /);
     reg.remove(cli.pid!);

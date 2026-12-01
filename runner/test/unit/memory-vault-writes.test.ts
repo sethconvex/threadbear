@@ -1325,13 +1325,15 @@ test("rule cards: a crew rule's card names its project's folder when another liv
   r.h.runner.send(t.id, 'Again, now there are two.');
   await t.propose({ scope: 'project', rule: 'Write the changelog.' });
   await t.end();
-  const mine = 'Add this rule to the "App" project\'s crew rules \\(\\~/dev/app-a\\): "- Write the changelog."';
+  // The folder shows with the platform's separators (~\\dev\\app-a on Windows).
+  const shown = (f: string) => literal(`(${path.join('~', 'dev', f)})`);
+  const mine = `Add this rule to the "App" project's crew rules ${shown('app-a')}: "- Write the changelog."`;
   assert.deepEqual(t.card().asks?.map((x) => x.action), [mine]);
   // The other's card for the same rule reads differently, so a reply to one never matches the other.
   const other = cardThread(r, { projects: [{ id: b.id, title: 'app' }] });
   await other.propose({ scope: 'project', rule: 'Write the changelog.' });
   await other.end();
-  assert.deepEqual(other.card().asks?.map((x) => x.action), ['Add this rule to the "app" project\'s crew rules \\(\\~/dev/app-b\\): "- Write the changelog."']);
+  assert.deepEqual(other.card().asks?.map((x) => x.action), [`Add this rule to the "app" project's crew rules ${shown('app-b')}: "- Write the changelog."`]);
   t.answer(mine, 'Add');
   assert.equal(r.vault.read(`projects/${a.id}/CREW.md`), '- Write the changelog.\n');
   assert.equal(r.vault.read(`projects/${b.id}/CREW.md`), undefined);
