@@ -17,6 +17,8 @@ import { until } from '../helpers/worktrees-git.ts';
 // so a look there can't get stuck on one: Git Bash's mkfifo makes an
 // ordinary file that only MSYS treats as a pipe.
 const unixOnly = { skip: process.platform === 'win32' && 'no FIFOs in folders on Windows' };
+// look-record.ts takes no looks ahead on Windows (no ctime it can trust).
+const aheadOnly = { skip: process.platform === 'win32' && "looks aren't taken ahead on Windows" };
 
 function hooked(folder: string): string {
   fs.mkdirSync(path.join(folder, '.claude', 'hooks'), { recursive: true });
@@ -663,7 +665,7 @@ function aheadHarness(t: { after: (fn: () => void) => void }, root: string) {
   return { h, kept, looks, trust };
 }
 
-test("a new thread's first message uses the look taken when its page opened, and takes the CLI started then", async (t) => {
+test("a new thread's first message uses the look taken when its page opened, and takes the CLI started then", aheadOnly, async (t) => {
   const { root, project } = freshRepo();
   const { h, kept, looks, trust } = aheadHarness(t, root);
   const { warmId } = h.runner.warm({ cwd: project, accountId: 'claude-3', permissionMode: 'full' }, 1);
@@ -679,7 +681,7 @@ test("a new thread's first message uses the look taken when its page opened, and
   assert.equal(trust.takeAhead(project, [false, true]), undefined);
 });
 
-test('settings that arrive between the page opening and the message are looked at afresh, and the CLI starts without them', async (t) => {
+test('settings that arrive between the page opening and the message are looked at afresh, and the CLI starts without them', aheadOnly, async (t) => {
   const { root, project } = freshRepo();
   const { h, kept, looks } = aheadHarness(t, root);
   const { warmId } = h.runner.warm({ cwd: project, accountId: 'claude-3', permissionMode: 'full' }, 1);
