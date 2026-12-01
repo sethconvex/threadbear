@@ -122,19 +122,13 @@ static NSString *const TBSubframeClientGuard =
      "    s.textContent = 'html,body{overscroll-behavior:contain!important;}';"
      "    host.appendChild(s);"
      // WebKit's own scrollers draw a track but no thumb inside the board's scaled
-     // iframes (Mike, 1 Dec 2026), so draw one in the page. Only where
-     // scrollbars take room already (a mouse plugged in): overlay ones take
-     // none, and a gutter there could push a page into scrolling sideways. Put
-     // first, so a card's own scrollbar styles still win.
-     "    const probe = document.createElement('div');"
-     "    probe.style.cssText = 'all:initial;display:block;position:absolute;top:-9999px;width:100px;height:100px;border:0;padding:0;overflow:scroll';"
-     "    document.documentElement.appendChild(probe);"
-     "    const gutter = probe.offsetWidth - probe.clientWidth;"
-     "    probe.remove();"
-     "    if (gutter <= 0) return;"
+     // iframes (Mike, 1 Dec 2026), so draw one in the page. Always: overlay
+     // scrollers (Mike's Mac) come out just as broken, a white track with no
+     // handle, so leaving them be wasn't the fix (1 Dec). Put first, so a card's
+     // own scrollbar styles still win.
      "    const bar = document.createElement('style');"
-     "    bar.textContent = '::-webkit-scrollbar{width:12px;height:12px;background:transparent}'"
-     "      + '::-webkit-scrollbar-thumb{background:rgba(140,140,150,.6);border-radius:6px;border:3px solid transparent;background-clip:content-box}'"
+     "    bar.textContent = '::-webkit-scrollbar{width:10px;height:10px;background:transparent}'"
+     "      + '::-webkit-scrollbar-thumb{background:rgba(140,140,150,.6);border-radius:5px;border:2px solid transparent;background-clip:content-box}'"
      "      + '::-webkit-scrollbar-thumb:hover{background-color:rgba(170,170,180,.85)}'"
      "      + '::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}';"
      "    host.insertBefore(bar, host.firstChild);"
