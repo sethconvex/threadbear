@@ -124,7 +124,7 @@ export type Config = {
   // Usage row (and its sign-in warning dot) sit there for good.
   hiddenLogins?: string[];
   // Claude config folders runner.json lists as logins of their own
-  // (claudeLogins experiment, claude-logins.ts), each dir as written.
+  // (claude-logins.ts), each dir as written.
   claudeLogins?: ClaudeLogin[];
   poolFolders?: Record<string, string[]>;
   // The folders runner.json's `sandbox` named, from the sandboxed-threads
@@ -537,12 +537,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: { readOnl
     ...((h) => (h.length ? { hiddenLogins: h } : {}))(
       Array.isArray(json.hiddenLogins) ? json.hiddenLogins.filter((x): x is string => typeof x === 'string' && x !== '') : [],
     ),
-    // Read only with the claudeLogins experiment on (it starts off), so with
-    // it off the key does nothing at all; discovery checks it again each scan.
     ...((c) => {
       if (!opts.readOnly) for (const e of c.errors) console.warn('runner.json claudeLogins: ' + e);
       return c.logins.length ? { claudeLogins: c.logins } : {};
-    })(json.experiments?.claudeLogins === true ? parseClaudeLogins(json.claudeLogins, userHome) : { logins: [], errors: [] }),
+    })(parseClaudeLogins(json.claudeLogins, userHome)),
     poolFolders: folderMap(json.poolFolders) ?? { ...DEFAULT_POOL_FOLDERS },
     ...((f) => (f.length ? { retiredSandboxFolders: f } : {}))(retiredSandboxFolders(json.sandbox, expand)),
     ...(Array.isArray(json.pools) && json.pools.length ? { pools: json.pools } : {}),

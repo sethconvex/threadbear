@@ -1087,9 +1087,8 @@ output cannot renew image work. Rejected oversized output imports no images.
   `memory-sync.ts` syncs `vault/...` files across runners through Convex
   (`runner/src/memory-vault.ts`, `runner/src/memory-sync.ts`).
 - Token Stats' files, if you have that app, and any logins you've added
-  under `accounts` in its data folder (`claude-1`, `codex-1`...). With the
-  claudeLogins experiment on, also each folder listed in runner.json's
-  `claudeLogins`, as for those: its `.claude.json` (for the email),
+  under `accounts` in its data folder (`claude-1`, `codex-1`...). Also each
+  folder listed in runner.json's `claudeLogins`, as for those: its `.claude.json` (for the email),
   `settings.json` (the model) and `threadbear-token.json` if there is one,
   and Claude runs with `CLAUDE_CONFIG_DIR` set to it
   (`runner/src/claude-logins.ts`, `runner/src/accounts.ts`).
