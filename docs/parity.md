@@ -69,6 +69,7 @@ pasted (`Desktop only for now.` for all three) is left out of this table.
 | The agent's question card | `row.question` | Yes | Yes | Yes |
 | Design review card | `row.review` | Yes | Yes | Yes |
 | System note | `row.note` | Yes | Yes | Yes |
+| A failed turn's error | `row.error` | Yes | Yes | Yes |
 | Secret request card | `row.secret` | Yes | Yes | Yes |
 | Card of asks under a finished turn | `row.asks` | Yes | Yes | Yes |
 | A turn's work folded into one line | `row.group` | Yes | Yes | Yes |
@@ -76,7 +77,6 @@ pasted (`Desktop only for now.` for all three) is left out of this table.
 | "6 min later" divider before a woken turn | `row.gap` | Yes | Yes | Yes |
 | Plan first card, waiting for approval | `row.planCard` | Yes | Yes | Yes |
 | Another lab's review of the turn | `row.labReview` | Yes | Yes | Yes |
-| A failed turn's error | `row.error` | Yes | No: Not drawn yet. | Yes |
 | Background jobs still going | `row.background` | Yes | Yes | No: Not drawn yet. |
 | Thinking | `row.reasoning` | No: Not drawn yet. | No: Not drawn yet. | Yes |
 | An edit's diff | `row.diff` | No: Not drawn yet. | No: Not drawn yet. | Yes |
@@ -89,8 +89,8 @@ pasted (`Desktop only for now.` for all three) is left out of this table.
 | What | Kind | iPhone | Android | Website |
 |---|---|---|---|---|
 | The runner's own message, as a quiet line | `origin.runner` | Yes | Yes | Yes |
-| A scheduled message, drawn as a schedule | `origin.schedule` | Yes | Yes | Yes |
 | Mark on a message sent from the phone | `origin.phone` | Yes | Yes | No: The website sends as the phone, so the mark would be on the user's own messages. |
+| A scheduled message, drawn as a schedule | `origin.schedule` | Yes | No: Android draws it as the user's own message, its schedule line and all, marked Scheduled. | Yes |
 
 ## A message's fields (TextFields, reducer/event.rs)
 
@@ -129,6 +129,7 @@ pasted (`Desktop only for now.` for all three) is left out of this table.
 | What | Kind | iPhone | Android | Website |
 |---|---|---|---|---|
 | How long it worked | `turn.durationMs` | Yes | Yes | Yes |
+| What it cost | `turn.costUsd` | Yes | Yes | Yes |
 | Needs you or done | `turn.needs` | Yes | Yes | Yes |
 | Needs-you card | `turn.asks` | Yes | Yes | Yes |
 | Done card's follow-ups | `turn.next` | Yes | Yes | Yes |
@@ -136,7 +137,6 @@ pasted (`Desktop only for now.` for all three) is left out of this table.
 | Done card's recommended follow-up | `turn.nextSuggested` | Yes | Yes | Yes |
 | Another lab's review ledger | `turn.review` | Yes | Yes | Yes |
 | Done card's loose ends | `turn.looseEnds` | Yes | Yes | Yes |
-| What it cost | `turn.costUsd` | Yes | No: Not drawn yet. | Yes |
 | Completed, stopped or failed | `turn.outcome` | No: Not drawn yet. | Yes | No: Not drawn yet. |
 | Fix for a known failure (usage limit, context, sign-in, network) | `turn.errorKind` | No: Not drawn yet. | Yes | No: Not drawn yet. |
 | A failed turn's error | `turn.error` | No: Not drawn yet. | No: Not drawn yet. | No: Not drawn yet. |

@@ -782,8 +782,9 @@ data class CommandStatus(
             },
             note = o.str("note"),
             threadId = o.str("threadId"),
+            // One per name: the palette keys its rows by name, and two the same would crash it.
             commands = o.arr("result")?.let { list ->
-                runCatching { list.map { SlashCommand.read(it as JsonObject) } }.getOrNull()
+                runCatching { list.map { SlashCommand.read(it as JsonObject) }.distinctBy { it.name } }.getOrNull()
             },
             designReviews = DesignReviewResult.fromResult(o["result"]),
         )
