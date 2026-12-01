@@ -506,9 +506,33 @@ export function isCompiledExecutable(file: string): boolean {
   }
 }
 
+// Homebrew's prefixes, whose Cellar holds each formula's real files: what
+// /opt/homebrew/bin/bun links to is /opt/homebrew/Cellar/bun/<version>/bin/bun.
+const HOMEBREW_PREFIXES = ['/opt/homebrew', '/usr/local', '/home/linuxbrew/.linuxbrew'];
+
+// Whether a folder is a Homebrew keg's own bin, <prefix>/Cellar/<formula>/<version>/bin,
+// and nothing deeper. Its prefix's bin is already a trusted program folder,
+// and links there lead here, so a runtime Homebrew installed counts as
+// standard by its real path too (three forks' check-ups, 1 Dec 2026). Only
+// when it's named by that path: a link to it from elsewhere
+// (~/.local/bin/bun) is still hashed (Gemini's review). Never on Windows,
+// where these resolve onto the current drive (C:\opt\homebrew), which any
+// user can make.
+export function isHomebrewKegBin(dir: string): boolean {
+  if (IS_WINDOWS) return false;
+  const key = dirKey(dir);
+  return HOMEBREW_PREFIXES.some((p) => {
+    const cellar = dirKey(path.join(p, 'Cellar'));
+    if (!insideDirKey(key, cellar) || key === cellar) return false;
+    const rest = path.relative(cellar, key).split(path.sep);
+    return rest.length === 3 && rest[2] === 'bin' && rest.every((s) => s !== '' && s !== '.' && s !== '..');
+  });
+}
+
 // Whether `file` is a compiled standard JS runtime binary installed in a
 // well-known runtime install folder (e.g. ~/.nvm/versions/node/*/bin,
-// ~/.bun/bin, ~/.deno/bin, ~/.volta/bin, /opt/homebrew/bin, /usr/local/bin).
+// ~/.bun/bin, ~/.deno/bin, ~/.volta/bin, /opt/homebrew/bin, /usr/local/bin,
+// or the Homebrew keg those link to).
 // Rejects shell script wrappers (even with embedded NUL bytes) and symlink
 // aliases (e.g. ~/.local/bin/node or node -> /bin/sh) (Codex #6 & R2 #8).
 export function isStandardRuntimeBinary(file: string, home: string = os.homedir()): boolean {
@@ -542,7 +566,7 @@ export function isStandardRuntimeBinary(file: string, home: string = os.homedir(
   if (isNodePkgCli) return true;
   if (!isCompiledExecutable(real)) return false;
   if (!STANDARD_RUNTIME_NAMES.test(path.basename(file)) || !STANDARD_RUNTIME_NAMES.test(path.basename(real))) return false;
-  return inAllowed(dir) || inAllowed(realDir);
+  return inAllowed(dir) || inAllowed(realDir) || (isHomebrewKegBin(dir) && isHomebrewKegBin(realDir));
 }
 
 // Rejects symlink aliases where an inert/plain name resolves to a shell,

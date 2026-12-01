@@ -15,7 +15,7 @@ import { commandSha256 } from '../../src/patch-action-binding.ts';
 import { checkCardProblem, checkDigest, checkReach, liveCommandProblem, patchHash, PatchTrust } from '../../src/patch-trust.ts';
 import { actionRunProblem, applyLive, loadPatchSet, readPatchModule, runCommand, verifiedActionCommand, type LiveContext } from '../../src/patches.ts';
 import { prepareCheckSpawn, runCheck } from '../../src/schedule-check.ts';
-import { inspectPathEntry, isCompiledExecutable, isStandardRuntimeBinary, sanitizeExecutionPath, unsafeStatReason } from '../../src/script-trust.ts';
+import { inspectPathEntry, isCompiledExecutable, isHomebrewKegBin, isStandardRuntimeBinary, sanitizeExecutionPath, unsafeStatReason } from '../../src/script-trust.ts';
 import { verifiedUrl } from '../../src/verified-imports.ts';
 
 const git = (cwd: string, ...args: string[]) =>
@@ -842,4 +842,18 @@ test('209: an unknown write stays unverified when the check runs a user script',
   const script = path.join(scriptDir, 'tool.sh');
   const digest = checkDigest(`PATH=/usr/bin:/bin git pull -q; "${script}"`, checkDir);
   assert.match(digest.problem ?? '', /writes files where it works out as it runs/);
+});
+
+test("a runtime Homebrew installed counts by its real path, in its keg's own bin and nowhere else in the Cellar", { skip: process.platform === 'win32' }, () => {
+  for (const p of ['/opt/homebrew', '/usr/local', '/home/linuxbrew/.linuxbrew']) {
+    assert.equal(isHomebrewKegBin(`${p}/Cellar/bun/1.3.2/bin`), true, p);
+    assert.equal(isHomebrewKegBin(`${p}/Cellar/node@22/22.11.0/bin`), true, p);
+    assert.equal(isHomebrewKegBin(`${p}/Cellar/bun/1.3.2/libexec/bin`), false, p);
+    assert.equal(isHomebrewKegBin(`${p}/Cellar/bun/bin`), false, p);
+    assert.equal(isHomebrewKegBin(`${p}/Cellar/bun/1.3.2/share`), false, p);
+    assert.equal(isHomebrewKegBin(`${p}/Cellar`), false, p);
+    assert.equal(isHomebrewKegBin(`${p}/bin`), false, p);
+  }
+  assert.equal(isHomebrewKegBin('/tmp/Cellar/bun/1.3.2/bin'), false);
+  assert.equal(isHomebrewKegBin('/opt/homebrew/Cellar/../../tmp/x/bin'), false);
 });

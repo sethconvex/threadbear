@@ -112,7 +112,17 @@ test('hooks with no env hash as they did before env was asked about, so trusting
   const stable = (v: unknown): string => Array.isArray(v) ? `[${v.map(stable).join(',')}]` : v && typeof v === 'object' ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stable((v as Record<string, unknown>)[k])}`).join(',')}}` : JSON.stringify(v);
   const sha = (b: string | Buffer) => crypto.createHash('sha256').update(b).digest('hex');
   const line = `.claude/hooks/session-start.mjs ${sha(fs.readFileSync(path.join(dir, '.claude', 'hooks', 'session-start.mjs')))}`;
-  assert.equal(claudeCommands(dir, home)!.hash, sha(['threadbear-claude-1', stable(parts), line].join('\n')));
+  // Only the system folders on PATH, so whatever `bun` this Mac has (a
+  // wrapper script, or one in a folder the PATH check turns down) can't
+  // join the hash (forks' check-ups, 1 Dec 2026).
+  const savedPath = process.env.PATH;
+  process.env.PATH = ['/usr/bin', '/bin'].join(path.delimiter);
+  try {
+    assert.equal(claudeCommands(dir, home)!.hash, sha(['threadbear-claude-1', stable(parts), line].join('\n')));
+  } finally {
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
+  }
 });
 
 test("what's left while untrusted: project and local settings merged, without anything that runs, sets the environment or allows tools", () => {
