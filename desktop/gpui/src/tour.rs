@@ -537,19 +537,6 @@ impl Threadbear {
         }
     }
 
-    /// Replays a page's intro on demand (e.g. clicking "How recipes work").
-    pub(crate) fn tour_replay_intro(
-        &mut self,
-        intro: Intro,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.tour.tour.introduce(intro, false, true) {
-            ON.with(|o| o.set(true));
-            self.tour_go(window, cx);
-        }
-    }
-
     /// Each frame, from the shell: the open thread for the composer's mark,
     /// the first thread's send, and the intros' triggers (the sidebar's view
     /// changing, a panel under the threads coming on show, a second login in

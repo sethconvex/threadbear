@@ -510,11 +510,6 @@
       "count": 5
     }
   },
-  "runner/test/unit/frozen-cli.test.ts": {
-    "mikecann-lint/no-sleep-in-tests": {
-      "count": 2
-    }
-  },
   "runner/test/unit/github-pr.test.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 2

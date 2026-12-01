@@ -4,6 +4,8 @@
 // open. Clicks go to the review's own window by tooltip, as a person's would.
 import { Given, Then, When } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import { okValue, sleep } from '../support/driver.ts';
 import { SHOTS_REVIEW, shotsReview } from '../support/review-demo.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
@@ -228,6 +230,21 @@ Given('the agent shows options with several shots each', async function (this: T
   assert.ok(threadId, 'no thread open');
   await this.app.do({ cmd: 'mock', method: 'review', params: { threadId, review: shotsReview() } });
   await this.until('the new review\'s card', (dump) => dump.transcript.rows.some((r) => r.kind === 'review' && r.text.includes('Picker, step by step')));
+  opened.set(this, SHOTS_REVIEW);
+});
+
+Given('the agent shows a scrollable HTML option', async function (this: ThreadbearWorld) {
+  const d = await this.app.dump();
+  const threadId = d.selection?.id;
+  assert.ok(threadId, 'no thread open');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-scrollable-card-'));
+  const file = path.join(dir, 'tall.html');
+  fs.writeFileSync(file, '<!doctype html><html><body style="margin:0;height:2400px;background:#111;color:#fff;padding:24px;">Tall scrollable mockup</body></html>');
+  const fixture = shotsReview();
+  const shot = fixture.options[1]!.shots[1]!;
+  if ('media' in shot && shot.media) shot.media.path = file;
+  await this.app.do({ cmd: 'mock', method: 'review', params: { threadId, review: fixture } });
+  await this.until('the scrollable review\'s card', (dump) => dump.transcript.rows.some((r) => r.kind === 'review' && r.text.includes('Picker, step by step')));
   opened.set(this, SHOTS_REVIEW);
 });
 

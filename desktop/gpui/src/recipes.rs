@@ -39,7 +39,7 @@ use threadbear_core::chrono::Local;
 use threadbear_core::recipes::{
     self as rules, Day, Recipe, RecipeDetail, RecipeSetupItem, RecipeState,
 };
-use threadbear_core::tour::Intro;
+use threadbear_core::tour::DOCS_SITE;
 
 /// The gallery's cards: as many columns of at least this width as fit.
 const CARD_MIN: f32 = 248.;
@@ -676,12 +676,12 @@ impl Threadbear {
                 .cursor_pointer()
                 .hover(|s| s.bg(style::hover_fill(cx))),
             "recipes-help-home",
-            "Quick intro to how recipes work",
+            "Read what recipes are and how they work, in the docs",
             gpui_kit::Role::Button
         )
-        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-            this.tour_replay_intro(Intro::Recipes, window, cx);
-        }))
+        .on_click(|_: &ClickEvent, _, cx| {
+            crate::open_gate::open_web(&format!("{DOCS_SITE}/recipes"), cx);
+        })
         .child(icon("questionmark.circle", 13., secondary))
         .child("How recipes work");
         let header = h_flex()

@@ -823,6 +823,8 @@ function addLivePageDemo(page) {
 // GitHub for the PR tab, made up: one open PR whose checks
 // have a failure, which Close turns closed a moment later, as gh would.
 const MOCK_PR_URL = 'https://github.com/acme/app/pull/72';
+// Set once a TB_MOCK_PR_DRAFT draft is marked ready, so it stays open.
+let mockPrReadied = false;
 const mockPr = {
   url: MOCK_PR_URL, owner: 'acme', repo: 'app', number: 72, title: 'Fewer approvals when a fork brings in a release', author: 'ianmacartney',
   state: 'open', head: 'approvals-fixes', base: 'main', additions: 33, deletions: 11, changedFiles: 2,
@@ -2238,6 +2240,8 @@ async function dispatch(client, method, p) {
       // TB_MOCK_PR_MS: as slow as a busy runner's read, to see the tab's
       // skeleton, or a copy kept from an earlier run before GitHub's.
       await new Promise((resolve) => setTimeout(resolve, Number(process.env.TB_MOCK_PR_MS ?? 0)));
+      // TB_MOCK_PR_DRAFT: a draft, until Ready for review opens it.
+      if (process.env.TB_MOCK_PR_DRAFT && !mockPrReadied && mockPr.state === 'open') mockPr.state = 'draft';
       return p.files === false ? { ...mockPr, files: [], filesLater: true } : mockPr;
     case 'github.prFiles':
       if (!String(p.url ?? '').startsWith(MOCK_PR_URL)) throw rpcError(-32000, 'GraphQL: Could not resolve to a PullRequest');
@@ -2251,6 +2255,10 @@ async function dispatch(client, method, p) {
       await new Promise((resolve) => setTimeout(resolve, 400));
       if (p.action === 'close') mockPr.state = 'closed';
       else if (p.action === 'reopen') mockPr.state = 'open';
+      else if (p.action === 'ready') {
+        mockPr.state = 'open';
+        mockPrReadied = true;
+      }
       else if (p.action === 'merge') mockPr.state = 'merged';
       else if (p.action === 'comment') mockPr.activity = [...mockPr.activity, { kind: 'comment', author: 'mikecann', body: String(p.body ?? ''), at: iso() }];
       return {};

@@ -178,6 +178,32 @@ enum NewThreadLink {
         guard url.scheme?.lowercased() == "threadbear", url.host()?.lowercased() == "new",
               let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
         let text = items.first { $0.name == "text" }?.value ?? ""
-        return String(text.prefix(maxText))
+        // Counted in scalars, as the Mac does: a character can stack any number.
+        return String(String.UnicodeScalarView(plain(text).unicodeScalars.prefix(maxText)))
+    }
+
+    /// Unicode's Default_Ignorable_Code_Point: what draws as nothing.
+    private static let drawsAsNothing: [ClosedRange<UInt32>] = [
+        0x00AD...0x00AD, 0x034F...0x034F, 0x061C...0x061C, 0x115F...0x1160, 0x17B4...0x17B5, 0x180B...0x180F,
+        0x200B...0x200F, 0x202A...0x202E, 0x2060...0x206F, 0x3164...0x3164, 0xFE00...0xFE0F,
+        0xFEFF...0xFEFF, 0xFFA0...0xFFA0, 0xFFF0...0xFFF8, 0x1BCA0...0x1BCA3, 0x1D173...0x1D17A,
+        0xE0000...0xE0FFF,
+    ]
+
+    /// The words as plain lines, as the Mac's `thread_link::plain_words`:
+    /// control characters and anything that draws as nothing out, so a link
+    /// from any page can't hide or reorder what's read before Send.
+    static func plain(_ text: String) -> String {
+        var kept = String.UnicodeScalarView()
+        var lastCR = false
+        for s in text.unicodeScalars {
+            defer { lastCR = s == "\r" }
+            if s == "\n" && lastCR { continue }
+            if s == "\r" || s.value == 0x2028 || s.value == 0x2029 { kept.append("\n"); continue }
+            if s == "\n" || s == "\t" { kept.append(s); continue }
+            if s.properties.generalCategory == .control || drawsAsNothing.contains(where: { $0.contains(s.value) }) { continue }
+            kept.append(s)
+        }
+        return String(kept)
     }
 }

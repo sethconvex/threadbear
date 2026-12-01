@@ -81,7 +81,9 @@ static NSString *const TBMainFrameBridgeRelay =
      "})();";
 
 // Subframe-only guard in .defaultClientWorld (untrusted page scripts cannot reach it):
-// stops link navigation out of tb-card:, drag-out, copy/cut/paste, context menus, and file inputs.
+// stops link navigation out of tb-card:, drag-out, copy/cut/paste, context menus, and file inputs,
+// prevents overscroll chaining out of the card, and reports whether this card actually has
+// scrollable content so non-scrollable cards let mouse-wheel zoom the board instead of panning.
 static NSString *const TBSubframeClientGuard =
     @"(() => {"
      "  if (window.top === window) return;"
@@ -109,6 +111,66 @@ static NSString *const TBSubframeClientGuard =
      "  for (const type of ['dragstart', 'copy', 'cut', 'paste', 'contextmenu']) {"
      "    addEventListener(type, (e) => { e.preventDefault(); e.stopImmediatePropagation(); }, true);"
      "  }"
+     "  const isDirectCard = (window.parent === window.top);"
+     "  let lastScrollable = null, timer = 0, styled = false;"
+     "  const ensureOverscroll = () => {"
+     "    if (styled) return;"
+     "    const host = document.head || document.documentElement;"
+     "    if (!host) return;"
+     "    styled = true;"
+     "    const s = document.createElement('style');"
+     "    s.textContent = 'html,body{overscroll-behavior:contain!important;}';"
+     "    host.appendChild(s);"
+     "  };"
+     "  const isScrollStyle = (v) => v === 'auto' || v === 'scroll' || v === 'overlay';"
+     "  const canScroll = () => {"
+     "    const root = document.scrollingElement || document.documentElement;"
+     "    const body = document.body;"
+     "    if (root) {"
+     "      const rs = getComputedStyle(root);"
+     "      const bs = body ? getComputedStyle(body) : null;"
+     "      const oy = bs && bs.overflowY !== 'visible' ? bs.overflowY : rs.overflowY;"
+     "      const ox = bs && bs.overflowX !== 'visible' ? bs.overflowX : rs.overflowX;"
+     "      if (oy !== 'hidden' && oy !== 'clip' && root.scrollHeight > root.clientHeight + 2) return true;"
+     "      if (ox !== 'hidden' && ox !== 'clip' && root.scrollWidth > root.clientWidth + 2) return true;"
+     "    }"
+     "    if (body) {"
+     "      const bs = getComputedStyle(body);"
+     "      if (isScrollStyle(bs.overflowY) && body.scrollHeight > body.clientHeight + 2) return true;"
+     "      if (isScrollStyle(bs.overflowX) && body.scrollWidth > body.clientWidth + 2) return true;"
+     "    }"
+     "    const all = body ? body.getElementsByTagName('*') : [];"
+     "    const cap = Math.min(all.length, 2000);"
+     "    for (let i = 0; i < cap; i++) {"
+     "      const el = all[i];"
+     "      if (el.scrollHeight <= el.clientHeight + 2 && el.scrollWidth <= el.clientWidth + 2) continue;"
+     "      const cs = getComputedStyle(el);"
+     "      if (isScrollStyle(cs.overflowY) && el.scrollHeight > el.clientHeight + 2) return true;"
+     "      if (isScrollStyle(cs.overflowX) && el.scrollWidth > el.clientWidth + 2) return true;"
+     "    }"
+     "    return false;"
+     "  };"
+     "  const report = () => {"
+     "    timer = 0;"
+     "    ensureOverscroll();"
+     "    if (!isDirectCard) return;"
+     "    const now = canScroll();"
+     "    if (now === lastScrollable) return;"
+     "    lastScrollable = now;"
+     "    try { window.webkit.messageHandlers.tbCardScroll.postMessage(now); } catch (_) {}"
+     "  };"
+     "  const schedule = () => { if (!timer) timer = setTimeout(report, 120); };"
+     "  addEventListener('DOMContentLoaded', () => {"
+     "    report();"
+     "    if (!isDirectCard) return;"
+     "    if (typeof ResizeObserver === 'function' && document.documentElement) {"
+     "      new ResizeObserver(schedule).observe(document.documentElement);"
+     "    }"
+     "    if (typeof MutationObserver === 'function' && document.body) {"
+     "      new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['style', 'class'] });"
+     "    }"
+     "  }, { once: true });"
+     "  addEventListener('load', report, { once: true });"
      "})();";
 
 // Subframe-only guard in .pageWorld (runs before the card's own scripts):
@@ -194,19 +256,32 @@ static void tb_place_in_parent(NSView *view, NSRect slot) {
 
 @class TBCanvasHost;
 
+@interface TBScrollZone : NSObject
+@property(nonatomic, assign) NSRect rect;
+@property(nonatomic, copy) NSString *token;
+@end
+
+@implementation TBScrollZone
+@end
+
 // Custom WKWebView subclass that notifies Rust when focus enters and strips
 // native context menus (blocks Copy Link, Share, Download, and Services).
 @interface TBCanvasWebView : WKWebView
 @property(nonatomic, assign) uint64_t instanceId;
-// Where a live HTML card takes the wheel itself (top-left origin, in points), sent by
-// the board as `scrollZones` whenever its cards move.
-@property(nonatomic, copy) NSArray<NSValue *> *scrollZones;
+// Where a live HTML card sits (top-left origin, in points) + its card token,
+// sent by the board as `scrollZones` whenever its cards move.
+@property(nonatomic, copy) NSArray<TBScrollZone *> *scrollZones;
+// Card tokens that reported genuinely scrollable content (from defaultClientWorld).
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *scrollableCards;
 @end
 
 @implementation TBCanvasWebView {
-  // The last mouse-wheel notch's time, and whether its spin goes to the page under it.
+  // The last mouse-wheel notch's time, and the originating scrollable card token (nil = board).
   NSTimeInterval _wheelAt;
-  BOOL _wheelToPage;
+  NSString *_wheelToken;
+  // Latched destination for the current trackpad gesture + its momentum phase.
+  BOOL _trackpadLatched;
+  NSString *_trackpadToken;
 }
 
 - (BOOL)becomeFirstResponder {
@@ -223,49 +298,51 @@ static void tb_place_in_parent(NSView *view, NSRect slot) {
 }
 
 // Intercept mouse-wheel scroll (including pixel-reporting wheels like Mike's
-// Razer: phase == None && momentumPhase == None, matching gpui-pre-macos) and
-// Cmd/Ctrl+trackpad scroll BEFORE WebKit dispatches to any child iframe, so
-// zooming round the cursor works anywhere on the board. A plain wheel over a
-// live HTML card is the exception: it goes to WebKit and scrolls that page.
+// Razer: phase == None && momentumPhase == None, matching gpui-pre-macos),
+// trackpad pan, and Cmd/Ctrl+trackpad scroll BEFORE WebKit dispatches to any
+// child iframe. Only a live HTML card that actually has scrollable content
+// takes plain wheel/trackpad scroll; non-scrollable cards let the wheel zoom
+// the board cleanly instead of chaining into a vertical board pan.
 //
-// A wheel's notches stay with wherever they started, as browsers latch them:
-// a spin (and the notches a free-spinning or smoothed wheel keeps sending after
-// the finger stops) that began over a page keeps scrolling it when the pointer
-// leaves, and one that began zooming keeps zooming as cards slide under the
-// pointer. Mike, 30 Nov: scrolling a page and moving out quickly zoomed the
-// board with the scroll's leftover notches. A pause of TBWheelLatchGap ends it.
+// Both mouse-wheel spins (within TBWheelLatchGap) and trackpad gestures (+ their
+// momentum phase) latch to the originating card token (or board), dropping
+// leftover notches once the pointer leaves that specific card.
 static const NSTimeInterval TBWheelLatchGap = 0.4;
 
-- (BOOL)overScrollZone:(NSEvent *)event {
+- (NSString * _Nullable)scrollZoneTokenAtEvent:(NSEvent *)event {
   NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
   NSPoint top = NSMakePoint(pt.x, self.isFlipped ? pt.y : (NSHeight(self.bounds) - pt.y));
-  for (NSValue *zone in self.scrollZones) {
-    if (NSPointInRect(top, zone.rectValue)) {
-      return YES;
+  for (TBScrollZone *zone in self.scrollZones) {
+    if (NSPointInRect(top, zone.rect) && [self.scrollableCards[zone.token] boolValue]) {
+      return zone.token;
     }
   }
-  return NO;
+  return nil;
 }
 
 - (void)scrollWheel:(NSEvent *)event {
   BOOL isWheel = (event.phase == NSEventPhaseNone && event.momentumPhase == NSEventPhaseNone);
   NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
   BOOL zoomMod = (flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0;
-  // A plain wheel over a live HTML card scrolls that page, not the board,
-  // and the rest of that spin follows it (TBWheelLatchGap).
+  // A plain wheel over a scrollable live HTML card scrolls that page, not the board,
+  // and the rest of that spin follows that card's token (TBWheelLatchGap). Leftover
+  // notches after leaving that card are dropped rather than panning or zooming.
   if (isWheel && !zoomMod) {
+    NSString *overToken = [self scrollZoneTokenAtEvent:event];
     BOOL latched = _wheelAt > 0 && event.timestamp - _wheelAt < TBWheelLatchGap;
-    BOOL toPage = latched ? _wheelToPage : [self overScrollZone:event];
+    NSString *targetToken = latched ? _wheelToken : overToken;
     _wheelAt = event.timestamp;
-    _wheelToPage = toPage;
-    if (toPage) {
-      [super scrollWheel:event];
+    _wheelToken = targetToken;
+    if (targetToken != nil) {
+      if (overToken != nil && [overToken isEqualToString:targetToken]) {
+        [super scrollWheel:event];
+      }
       return;
     }
   } else if (isWheel) {
     // Command or Control asks for a zoom wherever it is; the spin stays a zoom.
     _wheelAt = event.timestamp;
-    _wheelToPage = NO;
+    _wheelToken = nil;
   }
   if (isWheel || zoomMod) {
     double dy = event.scrollingDeltaY;
@@ -293,7 +370,34 @@ static const NSTimeInterval TBWheelLatchGap = 0.4;
     }
     return;
   }
-  [super scrollWheel:event];
+  // Plain two-finger trackpad scroll: latch destination at gesture start and keep
+  // it across changed + momentum phases so leaving a card doesn't pan the board
+  // and panning the board doesn't get hijacked by a card sliding under the cursor.
+  NSString *overToken = [self scrollZoneTokenAtEvent:event];
+  if (event.phase == NSEventPhaseMayBegin || event.phase == NSEventPhaseBegan || !_trackpadLatched) {
+    _trackpadToken = overToken;
+    _trackpadLatched = YES;
+  }
+  NSString *latchedToken = _trackpadToken;
+  if (event.momentumPhase == NSEventPhaseEnded || event.momentumPhase == NSEventPhaseCancelled ||
+      event.phase == NSEventPhaseCancelled) {
+    _trackpadLatched = NO;
+    _trackpadToken = nil;
+  }
+  if (latchedToken != nil) {
+    if (overToken != nil && [overToken isEqualToString:latchedToken]) {
+      [super scrollWheel:event];
+    }
+    return;
+  }
+  double dx = event.scrollingDeltaX;
+  double dy = event.scrollingDeltaY;
+  if (isfinite(dx) && isfinite(dy) && (dx != 0.0 || dy != 0.0)) {
+    NSString *js = [NSString stringWithFormat:
+        @"window.__tbCanvas?.command({kind:'panBy',dx:%.2f,dy:%.2f});",
+        dx, dy];
+    [self evaluateJavaScript:js completionHandler:nil];
+  }
 }
 
 // Trackpad pinch-zoom works everywhere on the board, including over live HTML cards.
@@ -435,9 +539,10 @@ static const NSTimeInterval TBWheelLatchGap = 0.4;
     WKUserContentController *ucc = config.userContentController;
     TBCanvasMessageProxy *proxy = [[TBCanvasMessageProxy alloc] init];
     proxy.host = self;
-    // Register native handler ONLY in defaultClientWorld so untrusted pageWorld
+    // Register native handlers ONLY in defaultClientWorld so untrusted pageWorld
     // in card iframes never sees window.webkit.messageHandlers.
     [ucc addScriptMessageHandler:proxy contentWorld:WKContentWorld.defaultClientWorld name:@"threadbear"];
+    [ucc addScriptMessageHandler:proxy contentWorld:WKContentWorld.defaultClientWorld name:@"tbCardScroll"];
     [ucc addUserScript:[[WKUserScript alloc] initWithSource:TBMainFrameBridgeRelay
                                               injectionTime:WKUserScriptInjectionTimeAtDocumentStart
                                            forMainFrameOnly:YES
@@ -456,6 +561,7 @@ static const NSTimeInterval TBWheelLatchGap = 0.4;
 
     TBCanvasWebView *wv = [[TBCanvasWebView alloc] initWithFrame:NSZeroRect configuration:config];
     wv.instanceId = instanceId;
+    wv.scrollableCards = [NSMutableDictionary dictionary];
     wv.navigationDelegate = self;
     wv.UIDelegate = self;
     wv.allowsLinkPreview = NO;
@@ -488,12 +594,47 @@ static const NSTimeInterval TBWheelLatchGap = 0.4;
   if (atomic_load(&_closedFlag)) {
     return;
   }
-  // Defense in depth: strictly allow messages ONLY from our trusted main canvas frame.
   WKFrameInfo *frame = message.frameInfo;
-  if (!frame || !frame.isMainFrame) {
+  if (!frame) {
     return;
   }
   NSURL *url = frame.request.URL;
+  // Scrollability boolean reported by TBSubframeClientGuard (defaultClientWorld only).
+  if ([message.name isEqualToString:@"tbCardScroll"]) {
+    if (frame.isMainFrame || ![url.scheme isEqualToString:@"tb-card"]) {
+      return;
+    }
+    NSString *token = url.host;
+    if (token.length == 0 || token.length > 64 || ![message.body isKindOfClass:[NSNumber class]]) {
+      return;
+    }
+    BOOL scrollable = [(NSNumber *)message.body boolValue];
+    if (!scrollable) {
+      [self.webView.scrollableCards removeObjectForKey:token];
+      return;
+    }
+    if (self.webView.scrollableCards.count >= 64 && !self.webView.scrollableCards[token]) {
+      // Evict any stale token not in current scrollZones before capping.
+      NSMutableSet<NSString *> *live = [NSMutableSet set];
+      for (TBScrollZone *z in self.webView.scrollZones) {
+        if (z.token) [live addObject:z.token];
+      }
+      for (NSString *k in [self.webView.scrollableCards.allKeys copy]) {
+        if (![live containsObject:k]) {
+          [self.webView.scrollableCards removeObjectForKey:k];
+        }
+      }
+      if (self.webView.scrollableCards.count >= 64) {
+        return;
+      }
+    }
+    self.webView.scrollableCards[token] = @YES;
+    return;
+  }
+  // Defense in depth: strictly allow bridge messages ONLY from our trusted main canvas frame.
+  if (!frame.isMainFrame) {
+    return;
+  }
   if (![url.scheme isEqualToString:@"tb-canvas"] || ![url.host isEqualToString:self.sessionToken]) {
     return;
   }
@@ -511,7 +652,7 @@ static const NSTimeInterval TBWheelLatchGap = 0.4;
   }
 }
 
-// The board's live HTML card rects, kept on the view for scrollWheel: (main thread).
+// The board's live HTML card rects + card tokens, kept on the view for scrollWheel: (main thread).
 - (void)takeScrollZones:(NSString *)json {
   if (json.length > 64 * 1024) {
     return;
@@ -522,9 +663,9 @@ static const NSTimeInterval TBWheelLatchGap = 0.4;
   if (![zones isKindOfClass:[NSArray class]]) {
     return;
   }
-  NSMutableArray<NSValue *> *rects = [NSMutableArray array];
+  NSMutableArray<TBScrollZone *> *rects = [NSMutableArray array];
   for (id zone in (NSArray *)zones) {
-    if (![zone isKindOfClass:[NSArray class]] || [zone count] != 4 || rects.count >= 64) {
+    if (![zone isKindOfClass:[NSArray class]] || [zone count] != 5 || rects.count >= 64) {
       continue;
     }
     double v[4];
@@ -537,8 +678,12 @@ static const NSTimeInterval TBWheelLatchGap = 0.4;
       }
       v[i] = [n doubleValue];
     }
-    if (ok && v[2] > 0 && v[3] > 0) {
-      [rects addObject:[NSValue valueWithRect:NSMakeRect(v[0], v[1], v[2], v[3])]];
+    id tok = zone[4];
+    if (ok && v[2] > 0 && v[3] > 0 && [tok isKindOfClass:[NSString class]] && ((NSString *)tok).length > 0 && ((NSString *)tok).length <= 64) {
+      TBScrollZone *z = [[TBScrollZone alloc] init];
+      z.rect = NSMakeRect(v[0], v[1], v[2], v[3]);
+      z.token = (NSString *)tok;
+      [rects addObject:z];
     }
   }
   self.webView.scrollZones = rects;
@@ -779,6 +924,9 @@ static const NSTimeInterval TBWheelLatchGap = 0.4;
   [self.webView stopLoading];
   [self.webView.configuration.userContentController
       removeScriptMessageHandlerForName:@"threadbear"
+                           contentWorld:WKContentWorld.defaultClientWorld];
+  [self.webView.configuration.userContentController
+      removeScriptMessageHandlerForName:@"tbCardScroll"
                            contentWorld:WKContentWorld.defaultClientWorld];
   self.webView.navigationDelegate = nil;
   self.webView.UIDelegate = nil;

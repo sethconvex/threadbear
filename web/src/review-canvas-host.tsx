@@ -241,7 +241,7 @@ function EmbeddedCanvasApp() {
   }, []);
 
   const lastZonesJson = useRef('');
-  const handleScrollZones = useCallback((zones: [number, number, number, number][]) => {
+  const handleScrollZones = useCallback((zones: [number, number, number, number, string][]) => {
     const encoded = JSON.stringify(zones);
     if (encoded === lastZonesJson.current) return;
     lastZonesJson.current = encoded;
@@ -282,6 +282,7 @@ function EmbeddedCanvasApp() {
         onAddMark={handleAddMark}
         onSnapshot={handleSnapshot}
         onScrollZones={handleScrollZones}
+        nativeWheel
         onRequestMoveTool={handleRequestMoveTool}
       />
     </div>

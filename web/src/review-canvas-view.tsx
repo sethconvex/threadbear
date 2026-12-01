@@ -151,8 +151,10 @@ export type ReviewCanvasViewProps = {
   onAddMark: (mark: Omit<UserMark, 'n'>) => void;
   onMarkLimitHit?: () => void;
   onSnapshot?: (snapshot: CanvasSnapshot) => void;
-  /** Where live HTML cards take the mouse wheel themselves, in viewport px [x, y, w, h]. */
-  onScrollZones?: (zones: [number, number, number, number][]) => void;
+  /** Where live HTML cards sit + their card token, in viewport px [x, y, w, h, token]. */
+  onScrollZones?: (zones: [number, number, number, number, string][]) => void;
+  /** True when the native WebView owns mouse-wheel zoom and trackpad pan directly. */
+  nativeWheel?: boolean;
   onRequestMoveTool?: () => void;
 };
 
@@ -201,6 +203,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
     onMarkLimitHit,
     onSnapshot,
     onScrollZones,
+    nativeWheel = false,
     onRequestMoveTool,
   },
   ref,
@@ -754,30 +757,35 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
     onSnapshot?.(buildSnapshot());
   }, [stop, stops.length, roaming, playback.key, playback.kind, playback.playing, liveCardsList, camera.s, camera.tx, camera.ty, onSnapshot, buildSnapshot]);
 
-  // Tell the host where a wheel should scroll the live page under it rather than zoom the
-  // board: the macOS host takes the mouse wheel for zoom before WebKit sees it, so it needs
-  // to know which spots to leave alone. Only while the page itself takes the pointer.
+  // Tell the host where live HTML cards sit (plus each card's tb-card:// token) so the
+  // macOS host can pass mouse-wheel scroll to genuinely scrollable cards while zooming over
+  // non-scrollable cards and the board. Cleared while a marking tool, Space or drag is active.
   useEffect(() => {
     if (!onScrollZones) return;
     const el = canvasRef.current;
-    const zones: [number, number, number, number][] = [];
+    const zones: [number, number, number, number, string][] = [];
     if (el && board && tool === 'move' && !spaceDown && !draggingBoard) {
       const box = el.getBoundingClientRect();
       for (const lo of board.options) {
+        const opt = review.options[lo.index];
         for (const sl of lo.shots) {
           if (!liveFrameKeys.has(shotKey(lo.index, sl.shot))) continue;
+          const shot = opt?.shots[sl.shot];
+          const cardUrl = shot ? pictures.get(shot.src)?.cardUrl : undefined;
+          const token = cardUrl?.match(/^tb-card:\/\/([^/]+)\//)?.[1];
+          if (!token) continue;
           const r = screenRect(camera, sl.picture);
           const x0 = Math.max(0, r.x);
           const y0 = Math.max(0, r.y);
           const x1 = Math.min(box.width, r.x + r.w);
           const y1 = Math.min(box.height, r.y + r.h);
           if (x1 <= x0 || y1 <= y0) continue;
-          zones.push([box.left + x0, box.top + y0, x1 - x0, y1 - y0].map((n) => Math.round(n)) as [number, number, number, number]);
+          zones.push([Math.round(box.left + x0), Math.round(box.top + y0), Math.round(x1 - x0), Math.round(y1 - y0), token]);
         }
       }
     }
     onScrollZones(zones);
-  }, [onScrollZones, board, tool, spaceDown, draggingBoard, liveFrameKeys, camera, view.w, view.h]);
+  }, [onScrollZones, board, review, pictures, tool, spaceDown, draggingBoard, liveFrameKeys, camera, view.w, view.h]);
 
   useImperativeHandle(
     ref,
@@ -918,6 +926,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
     if (!el) return;
     const wheel = (e: WheelEvent) => {
       e.preventDefault();
+      if (nativeWheel) return;
       land();
       const a = wheelAction({
         deltaX: e.deltaX,
@@ -952,7 +961,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
       el.removeEventListener('gesturestart', gStart);
       el.removeEventListener('gesturechange', gChange);
     };
-  }, [land, setCamera]);
+  }, [land, setCamera, nativeWheel]);
 
   const lit: Lit | undefined = !roaming && stops[stop] && litDims(stops[stop]!.lit) ? stops[stop]!.lit : undefined;
   const litKind = lit?.kind;

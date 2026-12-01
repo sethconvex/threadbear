@@ -108,12 +108,12 @@ Feature: The review as a canvas
     When I press "Circle a part (O)" on the board
     Then the board tool is "circle"
 
-  # Mike, 30 Nov 2026: a mouse wheel over a live HTML option should scroll
-  # that page, not zoom the board. Command-wheel still zooms there, and so
-  # does the plain wheel once a marking tool hands the pointer to the board.
+  # Mike, 30 Nov 2026: a mouse wheel over a scrollable live HTML option should
+  # scroll that page, not zoom or pan the board. Command-wheel still zooms there,
+  # and so does the plain wheel once a marking tool hands the pointer to the board.
   @review.canvas @review.media @swift-pending @windows-pending @linux-pending @real-screen
-  Scenario: A mouse wheel over live HTML scrolls the page, not the board
-    Given the agent shows options with several shots each
+  Scenario: A mouse wheel over scrollable live HTML scrolls the page, not the board
+    Given the agent shows a scrollable HTML option
     When I open that review
     And the board flies to option "B", shot 2
     Then HTML option "B", shot 2 is live on the board
@@ -129,14 +129,25 @@ Feature: The review as a canvas
   # board with the scroll's last notches. A spin stays where it started, and
   # only a new one (after a pause) beside the page zooms.
   @review.canvas @review.media @swift-pending @windows-pending @linux-pending @real-screen
-  Scenario: A wheel spin that starts over live HTML keeps scrolling it after the pointer leaves
-    Given the agent shows options with several shots each
+  Scenario: A wheel spin that starts over scrollable live HTML keeps scrolling it after the pointer leaves
+    Given the agent shows a scrollable HTML option
     When I open that review
     And the board flies to option "B", shot 2
     Then HTML option "B", shot 2 is live on the board
     When I spin the mouse wheel over the middle of the board and carry on beside it
     Then the board kept its zoom
     When I turn the mouse wheel beside the middle of the board
+    Then the board zoomed
+
+  # Mike, 1 Dec 2026: a mouse wheel over a non-scrollable HTML option must zoom
+  # the board rather than chaining into a vertical board pan.
+  @review.canvas @review.media @swift-pending @windows-pending @linux-pending @real-screen
+  Scenario: A mouse wheel over non-scrollable live HTML zooms the board
+    Given the agent shows options with several shots each
+    When I open that review
+    And the board flies to option "B", shot 2
+    Then HTML option "B", shot 2 is live on the board
+    When I turn the mouse wheel over the middle of the board
     Then the board zoomed
 
   @review.canvas @review.media @swift-pending

@@ -352,7 +352,9 @@ Then('the board kept its zoom', async function (this: ThreadbearWorld) {
   const before = wheelFrom.get(this);
   assert.ok(before, 'no wheel was turned');
   const after = await stillCamera(this);
-  assert.equal(after[0], before[0], `The board zoomed under a plain wheel over live HTML (${JSON.stringify(before)} -> ${JSON.stringify(after)})`);
+  assert.equal(after[0], before[0], `The board zoomed under a plain wheel over scrollable HTML (${JSON.stringify(before)} -> ${JSON.stringify(after)})`);
+  assert.equal(after[1], before[1], `The board panned horizontally under a wheel over scrollable HTML (${JSON.stringify(before)} -> ${JSON.stringify(after)})`);
+  assert.equal(after[2], before[2], `The board panned vertically under a wheel over scrollable HTML (${JSON.stringify(before)} -> ${JSON.stringify(after)})`);
 });
 Then('the board zoomed', async function (this: ThreadbearWorld) {
   const before = wheelFrom.get(this);
