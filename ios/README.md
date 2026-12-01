@@ -33,7 +33,9 @@ directly, so it works with the Mac asleep: whatever you send waits in
   it all out on stop; Apple's fills in until the download's done. Whisper gets a
   word list as its prompt, as Voice Type does ("Convex, Claude."):
   `DictationWords` has defaults, Settings › Dictation › Words edits them,
-  and `-ThreadbearAddWords "A, B"` at launch adds some. Debug builds take `-WhisperTestWAV
+  and `-ThreadbearAddWords "A, B"` at launch adds some. What Whisper makes
+  up over a pause before the mic's tapped off ("Thank you.", "Okay.") is
+  dropped, as Voice Type does (`ThreadbearKit/.../MadeUpWords.swift`). Debug builds take `-WhisperTestWAV
   <path>` to transcribe a file at launch and print it (the simulator runs
   it on the CPU, as its Metal can't map the model: about 50 s a clip).
 - `Threadbear/`: the SwiftUI app. iOS 18, so the XS Max runs it too.
