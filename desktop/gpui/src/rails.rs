@@ -257,6 +257,30 @@ fn turned_up(key: String, shown: bool) -> Option<Instant> {
     })
 }
 
+/// What a rail button shows in its corner.
+#[derive(Debug, PartialEq, Eq)]
+enum Corner {
+    Nothing,
+    Count(usize),
+    Dot,
+}
+
+/// Something that needs Mike (`dot`, the accent) shows its dot even over a
+/// count: a count only says what's there, the blue dot that he's needed. The
+/// Librarian's queue count hid its "rule change waiting" dot, and Mike asked
+/// for the blue dot whenever something needs him (1 Dec 2026). A grey quiet
+/// dot still gives way to a count.
+fn corner(badge: Option<usize>, dot: bool, quiet_dot: bool) -> Corner {
+    if dot {
+        return Corner::Dot;
+    }
+    match badge {
+        Some(n) if n > 0 => Corner::Count(n),
+        _ if quiet_dot => Corner::Dot,
+        _ => Corner::Nothing,
+    }
+}
+
 /// `ActivityButton`: an icon, the hover square, a lit square for the view on
 /// show, and a count or a dot in the corner.
 fn rail_button(
@@ -332,13 +356,11 @@ fn rail_button(
     } else {
         juice::POP
     };
-    let badge_shown = button.badge.is_some_and(|b| b > 0);
+    let shows = corner(button.badge, button.dot, button.quiet_dot);
+    let badge_shown = matches!(shows, Corner::Count(_));
     let badge_pop = turned_up(format!("badge-{badge_key}"), badge_shown);
-    let dot_pop = turned_up(
-        format!("dot-{badge_key}"),
-        !badge_shown && (button.dot || button.quiet_dot),
-    );
-    if let Some(badge) = button.badge.filter(|b| *b > 0) {
+    let dot_pop = turned_up(format!("dot-{badge_key}"), shows == Corner::Dot);
+    if let Corner::Count(badge) = shows {
         // Grey, not accent: a count of what's there, not an alarm. It rolls
         // to a new number (row_motion.rs), as the Swift badge does.
         let text = crate::row_motion::rolling(
@@ -394,7 +416,7 @@ fn rail_button(
             )),
             None => el.child(pill),
         };
-    } else if button.dot || button.quiet_dot {
+    } else if shows == Corner::Dot {
         let dot = div()
             .absolute()
             .top(px(1.))
@@ -602,8 +624,8 @@ impl Threadbear {
                 self.shortcut_tip("Librarian", ShortcutCommand::ShowLibrarian)
             };
             button.hint = self.shortcut_display(ShortcutCommand::ShowLibrarian);
-            // The look under way and the ones waiting (`pendingCount`), plus a
-            // dot when a Memory Vault standing-rule proposal needs your OK.
+            // The look under way and the ones waiting (`pendingCount`); the
+            // blue dot instead while a Memory Vault rule change needs your OK.
             button.badge = self.librarian.status.as_ref().map(|s| s.pending_count());
             button.dot = proposals > 0;
             views.push(rail_button(
@@ -1021,5 +1043,24 @@ impl Threadbear {
             }
         }
         json!({ "activity": activity, "right": right })
+    }
+}
+
+#[cfg(test)]
+mod corner_tests {
+    use super::{corner, Corner};
+
+    #[test]
+    fn something_that_needs_mike_shows_the_blue_dot_over_a_count() {
+        assert_eq!(corner(Some(22), true, false), Corner::Dot);
+        assert_eq!(corner(None, true, false), Corner::Dot);
+    }
+
+    #[test]
+    fn a_count_beats_a_quiet_dot_and_nothing_shows_nothing() {
+        assert_eq!(corner(Some(3), false, true), Corner::Count(3));
+        assert_eq!(corner(Some(0), false, true), Corner::Dot);
+        assert_eq!(corner(Some(0), false, false), Corner::Nothing);
+        assert_eq!(corner(None, false, false), Corner::Nothing);
     }
 }
