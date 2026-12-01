@@ -76,7 +76,9 @@ output cannot renew image work. Rejected oversized output imports no images.
 
 - **Git remotes** (`scripts/setup.mjs`, "Your copy"): Mike's repo becomes
   `upstream`. If `gh` is logged in and you cloned rather than forked, setup
-  forks the repo to your GitHub account (`gh repo fork --remote`).
+  forks the repo to your GitHub account (`gh repo fork --remote=false
+  --clone=false`, run outside your clone), then renames `origin` to
+  `upstream` and adds your fork as `origin`.
 - **Packages:** `npm ci` in the repo, in `runner/`, and in each runner
   release. esbuild and fsevents have install scripts.
 - **Convex, in your own account:** a login (`~/.convex/config.json`), a
@@ -243,7 +245,7 @@ output cannot renew image work. Rejected oversized output imports no images.
   but stopped until the next one replaces it. On Linux it's a transient
   `systemd-run --user` unit instead (`runner/src/reinstall.ts`).
 - **Commands:** `~/.local/bin/threadbear`, a link into your clone (only where the old Swift app was installed with `app/install.sh`), and
-  `~/.local/bin/tb`, a three-line script that runs the `tb` of the runner
+  `~/.local/bin/tb`, a short script that runs the `tb` of the runner
   release this Mac runs (`runner/scripts/link-tb.sh`; it leaves a `tb` that
   isn't its own alone, and `install-runner.sh --uninstall` removes it).
 - **Shells, when you open the Terminal (⌘J):** the app starts your login
@@ -382,16 +384,14 @@ output cannot renew image work. Rejected oversized output imports no images.
   crashed thread's function names, and nothing else of them
   (`desktop/gpui/src/crash_reporting.rs`); and `~/ThreadbearThreads`, the default
   folder for new threads. A folder you open from a link in the side pane
-  is listed, and watched for changes only while it's showing. On Windows,
-  a picture that fails to load is retried after a second while it is visible,
-  backing off to once a minute if it keeps failing,
+  is listed, and watched for changes only while it's showing. A picture
+  that can't be read is tried again after 2 seconds, then twice as long each
+  time up to about a minute, at most six times,
   using the same local-file guard as its first attempt. macOS may
-  ask for permission the first time that's somewhere like Documents. The runner also runs `vm_stat` and `sw_vers` on a Mac, or reads `/proc/meminfo` and `/etc/os-release` on Linux, for the memory and system figures in the website's Runners view and the Mac app's runner details (`runner/src/runner-stats.ts`), every 5 minutes and while either is open. It also runs `ps`, and `sample` (in a
+  ask for permission the first time that's somewhere like Documents. The runner also runs `vm_stat` and `sw_vers` on a Mac, or reads `/proc/meminfo` and `/etc/os-release` on Linux, for the memory and system figures in the website's Runners view and the Mac app's runner details (`runner/src/runner-stats.ts`), every 5 minutes, and every 10 seconds while either is open. It also runs `ps`, and `sample` (in a
   sandbox, through `sandbox-exec`) on a thread's own CLI, when a turn has been quiet for a minute,
   to tell a CLI frozen on a macOS prompt from a long job. The sample is a
-  temp file, deleted straight after. Taking over from a draining runner
-  older than 5 Nov 2026, it runs `lsof` on that runner's pid once, to check
-  the connection it's about to send the token over is really that runner's.
+  temp file, deleted straight after. 
   `mac-screen.json` in the data folder
   remembers what it's said about dialogs on the screen (below), and
   `app-seen.json` when a Threadbear app last connected to this runner, so
@@ -407,14 +407,15 @@ output cannot renew image work. Rejected oversized output imports no images.
   Beside it, `threadbear-land-times.log` records how long each landing's
   check took (branch, commit, step times, no output), cut back at 1 MiB.
   In a repo with a GitHub workflow marked `# tb land: hold while red`
-  (this one's `desktop.yml`), it runs your `gh` to ask GitHub how that
+  (in this one, every workflow but `mac-release.yml`), it runs your `gh` to ask GitHub how that
   workflow's last runs on main went, when the landing changes files it
   checks, to say in a line if it's red (`runner/src/land-gate.ts`), and
   for a cancelled run, its jobs and their annotations, to tell a timeout
   from a newer push. Nothing of the branch is sent. `tb red-watch` (run
   only by a schedule you set up) asks the same about every marked
   workflow and starts or messages a thread in that repo when one is red;
-  what it knows is in `threadbear-land-gate/red-watch/` there.
+  what it knows is in `threadbear-land-gate/red-watch/` there, and the
+  rest of `threadbear-land-gate/` keeps what GitHub last said.
   A landing waiting for the lock leaves a small JSON file in
   `threadbear-land-queue/` there (branch, worktree, commits, process id),
   removed when it's done, and the lock's holder keeps
@@ -423,6 +424,12 @@ output cannot renew image work. Rejected oversized output imports no images.
   status checks whether that process is still alive.
   `threadbear-land-done/` there keeps, for a week, what
   landed for a landing whose `tb` was stopped before it heard.
+  `threadbear-land-alone/` there is a light clone (`git clone --shared`)
+  kept between landings, to check queued branches one at a time, and
+  `threadbear-land-push.json` notes a GitHub main it couldn't merge, so
+  it isn't tried again for 6 hours. Each worktree's own git folder gets
+  `threadbear-land-worktree.lock` (one `tb land` at a time there) and,
+  while a group check runs, `threadbear-land-checking.json`.
   `tb land` runs the landing in a process of its own, so a time limit
   stopping the `tb` can't stop a check partway: it writes its output to a
   `tb-land-*` folder under `$TMPDIR`, deleted once the `tb` you ran has
@@ -676,9 +683,11 @@ output cannot renew image work. Rejected oversized output imports no images.
   watches the next build and archives itself once it goes through, so you
   only hear about it when it needs you (including a step its mode asks
   you about). A later failure goes to the same thread. On a machine that
-  follows GitHub's main (below), it starts none: its heartbeat says which
+  follows GitHub's main (below), it starts none at first: its heartbeat says which
   commit failed and the error's last lines, and your main Mac starts that
   thread itself, in its own checkout, once it finds the commit on its main.
+  If your main Mac hasn't fixed it in 12 hours, or your backend can't carry
+  the report, that machine starts the thread itself.
   `followMain: false` turns this off with the rest.
   The GPUI app, once installed with `desktop/scripts/install-app.sh`,
   follows the `main` of the checkout it was installed from in the same way
@@ -784,7 +793,8 @@ output cannot renew image work. Rejected oversized output imports no images.
   no probe listed because the probe kept failing. The ps and lsof it starts don't
   inherit the locks. With `remote.sh --perf`, the shared warm
   target is `~/.cache/threadbear-check/gpui/perf-target`, kept out of ordinary
-  cache eviction; other builds keep their own target. Source/target `.in-use`
+  cache eviction; other builds take turns in the shared warm targets, and a
+  checkout's own target holds only the programs its builds hand back. Source/target `.in-use`
   markers are renewed while a remote run waits and works. With update build hosts set but none
   answering it waits and tries again later, with only check hosts set it
   builds nothing and says so, and with neither it builds in that cache
@@ -839,8 +849,8 @@ output cannot renew image work. Rejected oversized output imports no images.
   opens a new connection to the deployment and heartbeats straight away,
   at most once in 30 seconds.
 - **Schedule checks** (`runner/src/schedule-check.ts`): a schedule's
-  check command, if it has one, runs in
-  `/bin/sh` before each run, as you, for at most a minute (or up to five,
+  check command, if it has one, runs before each run (a single plain
+  program directly, anything else in `/bin/sh`), as you, for at most a minute (or up to five,
   if the schedule says). Each keeps a
   state file (and a note that a held check was told about, `<id>.held`) in `schedule-checks/` in Threadbear's data folder, and
   beside it what the check last printed (`<id>.<hash>.kept.json`, readable
@@ -865,7 +875,8 @@ output cannot renew image work. Rejected oversized output imports no images.
   copies the newest that passes into your checkout, as
   `refs/threadbear/upstream/`. A release's `scripts/release-signers` and
   `scripts/release-keys-revoked` can change the pinned keys
-  (`<home>/upstream-signers`, `<home>/upstream-revoked`, and what's waiting
+  (`<home>/upstream-signers`, `<home>/upstream-revoked`,
+  `<home>/upstream-revoked-weekly`, and what's waiting
   in `<home>/upstream-keys.json`, changed by one runner at a time under
   `<home>/upstream-keys.lock`): a new key after a week, a revoked one at
   once (`runner/src/release-keys.ts`). It never changes your code by
@@ -983,8 +994,12 @@ output cannot renew image work. Rejected oversized output imports no images.
   ran in `extra-updates.json` in the data folder.
   `THREADBEAR_CLI_UPDATES=off` stops all of this.
 - **Small model calls** (`runner/src/models/`): thread titles, filing
-  threads into projects (the librarian, every 5 minutes) and similar jobs
+  threads into projects (the librarian, a few seconds after a turn ends,
+  with a look every 5 minutes for turns it missed) and similar jobs
   send short excerpts of your threads to `claude -p` on your own logins.
+  With no Claude login with room in the pool, they go to Codex, then Grok
+  or OpenCode, on your logins in that pool (`models.providers` in
+  `runner.json` sets the order).
   It also asks for a few search words for each thread, and threads from
   before that get them in batches of 15 (title, first message and last
   reply), every 2 minutes until each has some, once.
@@ -1058,7 +1073,8 @@ output cannot renew image work. Rejected oversized output imports no images.
   file and the repo's HEAD, so a patch asked about again can say what
   changed: for that it runs `git rev-list`, `git cat-file` and
   `git rev-parse` in the folder (`runner/src/patch-changes.ts`).
-- **Menus on macOS 27.2** (`app/Sources/Threadbear/DragSpace.swift`): every
+- **Menus on macOS 27.2** (`app/Sources/Threadbear/DragSpace.swift`, the
+  old Swift app only): every
   5 seconds, and before a button opens a menu, the app asks the window
   server which Spaces its own windows are on, and takes them off the drag
   Space a window drag can leave them on, which hides their menus. A window
@@ -1069,8 +1085,9 @@ output cannot renew image work. Rejected oversized output imports no images.
 ## What it reads
 
 - When you click a picture panel to open Simulator, the GPUI app looks up
-  Apple's Simulator and runs `/usr/bin/codesign --verify --strict` with its
-  Apple signature and bundle-id requirement before opening it. This runs
+  Apple's Simulator and runs `/usr/bin/codesign --verify` with its
+  Apple signature and bundle-id requirement before opening it, and only
+  opens one installed in a system app folder. This runs
   off the main thread and does not launch an app with a copied bundle id.
 - From your Claude and Codex logins: which account each is (the email in
   `~/.claude.json`, and whether the plan the CLI last saw there has
@@ -1092,11 +1109,15 @@ output cannot renew image work. Rejected oversized output imports no images.
   and no tokens are spent (`runner/src/adapters/acp/grok-billing.ts`).
 - Whether `~/.opencode/bin/opencode`, an
   `opencode` or `cursor-agent` on your PATH, `~/.local/bin/cursor-agent` and
-  `~/.local/bin/agent` exist and where they really lead, and whether
-  `~/.cursor/cli-config.json` exists (never opened). When a Cursor thread
-  starts, it also checks `~/.cursor/mcp.json` and the folder's
-  `.cursor/mcp.json` for a server named `"threadbear"` so a look-alike server
-  still asks before running. OpenCode itself reads
+  `~/.local/bin/agent` or an `agent` on your PATH exist and where they really
+  lead, and whether `~/.cursor/cli-config.json` exists (never opened). When
+  a Cursor, OpenCode, Grok or Gemini thread starts, it also reads that
+  tool's MCP settings, in your home folder and in the thread's folder, for a
+  server with the same name as one of Threadbear's, so a look-alike server
+  still asks before running: `~/.cursor/mcp.json`,
+  `~/.config/opencode/opencode.json` (or `.jsonc`), `~/.grok/config.toml`,
+  and `$GEMINI_HOME`'s `settings.json`, `antigravity/mcp_config.json` and
+  `antigravity-acp/settings.json`, plus each one's copy in the folder. OpenCode itself reads
   `~/.config/opencode` and, as it does anywhere, your `~/.claude/skills`; a
   folder's own OpenCode config and plugins are turned off. To show OpenCode's
   tokens and estimated API spend in Usage, `runner/src/token-tally.ts` also
@@ -1190,8 +1211,9 @@ output cannot renew image work. Rejected oversized output imports no images.
 - Whether it has Full Disk Access, by opening macOS's permissions database
   (`~/Library/Application Support/com.apple.TCC/TCC.db`) and closing it
   again. It never reads it. Without the access macOS refuses, with no prompt.
-- Whether `Threadbear.app` is in `/Applications` or `~/Applications`, as a Mac
-  without it is probably one nobody sits at.
+- Whether `Threadbear GPUI.app` or the old `Threadbear.app` is in
+  `/Applications` or `~/Applications`, as a Mac with neither is probably one
+  nobody sits at.
 - The GPUI app, the first time it opens on the data folder: the Mac app's
   own settings (`defaults export com.mikerosoft.threadbear`) and its unsent
   drafts (`app-drafts.json`), to fill in its own files where they have
@@ -1216,17 +1238,17 @@ output cannot renew image work. Rejected oversized output imports no images.
 | Your other Macs, over ssh | yours | Only when you run `tb runner add <name> --ssh <host>` or `tb runner check --ssh <host>` on your first Mac: it reads that Mac's Threadbear `runner.json`, writes its id and the deployment's address there if it hasn't them, writes its new key into that Mac's `secrets/convex-key`, and looks whether that Mac has a deploy key, Convex panel keys or a Convex login (names only, never a key), through your own ssh setup with agent and port forwarding off (`runner/src/runner-keys.ts`). `tb runner audit` asks this Mac's runner for its threads' last seqs and your deployment for what the main key made. `tb runner rotate-owner` sets env vars on your deployment with your deploy key, and, if you give it a Convex team access token for that run (`CONVEX_TEAM_TOKEN`, never kept), asks api.convex.dev for the deployment's deploy keys (their names and dates) before it rotates. |
 | Your update build hosts, over ssh | yours | Only from the installed GPUI app, when `runner.json` has `updateBuildHosts` and main's `desktop/` has changed: a copy of your main's files to build it from, rsynced to `~/.cache/threadbear-check/gpui` on the first one that's a Mac and answers, and the two built binaries copied back (`desktop/scripts/stage-update.sh`) |
 | threadbear.mikecann.app | Mike (the What's new page) | Only in a fork, while one of Mike's releases is waiting: at each release check (every 6 hours) the runner reads `/changelog.json` (about 20 KB, 15-second timeout, nothing sent with it), and the GPUI app then downloads the pictures of the cards its Updates panel shows (at most 4 MB each, public addresses only), once each while it runs. Nothing from it is run or merged. |
-| GitHub | Mike's repo | Release tags fetched every 6 hours (15 minutes after a failed look); the fork at setup; from `tb land`, through your `gh`, a marked workflow's recent runs on main; after a thread pushes, runs `gh workflow run` or `gh run rerun`, or passes `waitForRuns` to `end_turn`, through your `gh`, the workflow runs it set off while any are queued or running (`runner/src/ci-runs.ts`); when you open a PR link or view Highlights' Pull requests in the desktop app, through your `gh`, that PR, its diff, its checks, its repo's merge settings, and the status/state of PRs a thread links to; every minute while any PR's auto-fix wand is on (`runner/src/pr-watch.ts`, state in `pr-watch.json`, optional rules in `~/.threadbear/pr-auto-fix.md`), a GraphQL look at watched PRs; a check-up comment on Mike's check-ups Discussion, through your `gh`, only after you say Send on its card (`runner/src/checkup.ts`); and only when you press its button, a merge, close, reopen, review or the comment you typed (`runner/src/github-pr.ts`) |
+| GitHub | Mike's repo | Release tags fetched every 6 hours (15 minutes after a failed look); the fork at setup; from `tb land`, through your `gh`, a marked workflow's recent runs on main; after a thread pushes, runs `gh workflow run` or `gh run rerun`, or passes `waitForRuns` to `end_turn`, through your `gh`, the workflow runs it set off while any are queued or running (`runner/src/ci-runs.ts`); when you open a PR link or view Highlights' Pull requests in the desktop app, through your `gh`, that PR, its diff, its checks, its repo's merge settings, and the status/state of PRs a thread links to; every minute while any PR's auto-fix wand is on (`runner/src/pr-watch.ts`, state in `pr-watch.json`, optional rules in `~/.threadbear/pr-auto-fix.md`), a GraphQL look at watched PRs; a check-up comment on Mike's check-ups Discussion, through your `gh`, only after you say Send on its card (`runner/src/checkup.ts`); and only when you press its button, a merge, close, reopen, review or the comment you typed (`runner/src/github-pr.ts`). A runner that publishes releases (`releases.publish`) also pushes a settled main and each release tag to your origin, reads that commit's Actions runs from api.github.com (no token), and starts each new release's Mac build through your `gh` (`runner/src/upstream.ts`) |
 | index.crates.io | crates.io (Rust's package registry) | With the daily CEF check above, the installed Mac runner reads `/3/c/cef`, the list of published releases of cef-rs (CEF's Rust bindings), so the warning can say whether a newer CEF can be moved to yet. It sends nothing else and keeps only the newest version in `<home>/runner/web-runtime-check.json`. |
 | cef-builds.spotifycdn.com | Spotify (CEF's official builds) | The installed Mac runner, only while a web runtime is installed, reads `/index.json` once a day, a minute after starting if due, to warn when this release's CEF pin is over 14 days behind stable (or checks fail for 3 days). Dev runners/tests do not poll; `THREADBEAR_CLI_UPDATES=off` disables it too. It sends no user content and stores the check in `<home>/runner/web-runtime-check.json`. From the GPUI app, only when you press Install web runtime: one download of the pinned build (135 MB), which nothing is sent with. Threadbear will publish its own signed copy later. Chromium itself then goes online only for the pages the GPUI app's web panels show; its own background requests are off (`--disable-background-networking`), and an agent's html and diagrams reach nothing (`desktop/web/src/mac/sealed.rs`). |
-| downloads.claude.ai, registry.npmjs.org | Anthropic, npm | CLI version checks and installs; `npm ci` |
-| Anthropic, OpenAI | yours | Your threads, through the official CLIs on your own logins, and small jobs' text (titles, summaries, the librarian and fuzzy Wake when…) on whichever pool and provider order you pick in Settings > Models (Claude first, then Codex by default, using isolated `codex exec` with tools disabled). An approval card in a thread on Auto, with the thread's first and latest messages, goes to Opus through the same CLI so it can decide in your place. With Settings > General > Quiet inbox (`"quietInbox": true`, off by default) on, when one of your own threads finishes with nothing for you, your last message to it and the agent's reply go to Opus (or Codex when the pool's Claude logins are out of room) through the same CLI to guess whether you needed to see it (not for a thread in a private folder). Unless you turn off Settings > General > Code review (`"labReview": false`), a thread's code change, with your message and the agent's reply, goes to your other provider's CLI as a review thread, as if you'd started one (or a fresh session of the same provider, with no other login). After a turn fails because the API couldn't be reached, the runner itself opens (and straight away closes) a connection to api.anthropic.com or chatgpt.com on port 443, at most once a minute, until one opens and the thread carries on. Nothing is sent over it (`runner/src/net-probe.ts`). |
+| downloads.claude.ai, registry.npmjs.org, github.com/openai/codex | Anthropic, npm, OpenAI | CLI version checks and installs (Codex's archives come from its GitHub releases, checked against pins in the runner first); `npm ci` |
+| Anthropic, OpenAI | yours | Your threads, through the official CLIs on your own logins, and small jobs' text (titles, summaries, the librarian and fuzzy Wake when…) on whichever pool and provider order you pick in Settings > Models (Claude first, then Codex by default, using isolated `codex exec` with tools disabled). An approval card in a thread on Auto, with the thread's first and latest messages, goes to Opus through the same CLI so it can decide in your place. With Settings > General > Quiet inbox (`"quietInbox": true`, off by default) on, when one of your own threads finishes with nothing for you, your last message to it and the agent's reply go to Opus (or Codex when the pool's Claude logins are out of room) through the same CLI to guess whether you needed to see it (not for a thread in a private folder). Unless you turn off Settings > General > Code review (`"labReview": false`), a thread's code change, with your message and the agent's reply, goes to your other provider's CLI as a review thread, as if you'd started one (or a fresh session of the same provider, with no other login). After a turn fails because the API couldn't be reached, the runner itself opens (and straight away closes) a connection to that provider's API on port 443 (api.anthropic.com, chatgpt.com, api2.cursor.sh or opencode.ai): 5 seconds after, then twice as long each time up to once a minute, for at most six hours, until one opens and the thread carries on. Nothing is sent over it; through a proxy (`HTTPS_PROXY`), the proxy is asked to connect to that host (`runner/src/net-probe.ts`). |
 | OpenCode's Zen (opencode.ai), models.dev, and whichever providers you've logged it into | theirs | Only with a thread on OpenCode: that thread's prompts and tool output, through the official CLI, and small jobs' text when a pool with OpenCode logins is picked for them in Settings (according to your provider order, or when earlier providers in the pool are out of room) |
 | Cursor (api2.cursor.sh) | theirs | Only with a thread on Cursor: the same, on your own login. Only if you've saved a Cursor user API key as `<data dir>/secrets/cursor-api-key` (or set `CURSOR_API_KEY` for the runner), every 10 minutes and soon after each Cursor turn: the key traded for an access token (`/auth/exchange_user_api_key`), then that token asks Cursor's dashboard for the share of your plan used, your plan's name and your account's email (`GetCurrentPeriodUsage`, `GetPlanInfo`, `GetMe`). Nothing else is sent, the token isn't kept, and with no key nothing goes (`runner/src/adapters/acp/cursor-usage.ts`). |
 | xAI (cli-chat-proxy.grok.com and Grok's other services) | theirs | Only with a thread on Grok: the same, on your own login, and small jobs' text when a pool with Grok logins is picked for them in Settings (according to your provider order, or when earlier providers in the pool are out of room). After a Grok turn fails because the API couldn't be reached, the runner opens (and closes) a connection to cli-chat-proxy.grok.com as it does for the others |
 | Google (cloudcode-pa.googleapis.com and Antigravity's other services) | theirs | With a thread on Gemini: the same, on your own Google login. When Gemini is set up, also its every-10-minute `/usage` read, which asks Google for your plan's quota. After a Gemini turn fails because the API couldn't be reached, the runner opens (and closes) a connection to cloudcode-pa.googleapis.com as it does for the others |
-| Fly.io (api.machines.dev) | yours, if you set it up | Never from the Mac: only from your Convex deployment, and only once you've made a virtual runner there (`boxes:setRunnerService`, docs/virtual-runners.md) and set `FLY_API_TOKEN` and `FLY_APP` on the deployment. It makes, pauses, resumes, lists and deletes a Fly Machine for each thread on a virtual runner (`convex/boxService.ts`, `convex/boxProviders/fly.ts`), and every 10 minutes lists them to delete any nobody wants. A machine's environment holds only your deployment's address and a single-use boot token that lapses in 10 minutes, and its tags name the box's rows. |
-| Mike's push relay | Mike's | Only when a paired iPhone or Android phone gets a notification (an Android phone's goes on to Google's Firebase Cloud Messaging, from the relay). It's sent from your Convex deployment, not the Mac. The text is encrypted for the phone; the relay sees the device token and thread id (`convex/push.ts`, `docs/push-relay.md`). The first time, your deployment registers with it, giving its own address; the relay keeps that address and checks it by posting a one-time code back to your deployment's `/relay/verify` (`convex/http.ts`). |
+| Fly.io (api.machines.dev) | yours, if you set it up | Never from the Mac: only from your Convex deployment, and only once you've made a virtual runner there (`boxes:setRunnerService`, docs/virtual-runners.md) and set `FLY_API_TOKEN` and `FLY_APP` on the deployment. It makes, pauses, resumes, lists and deletes a Fly Machine for each thread on a virtual runner (`convex/boxService.ts`, `convex/boxProviders/fly.ts`), and every 5 minutes lists them to delete any nobody wants. A machine's environment holds only your deployment's address and a single-use boot token that lapses in 10 minutes, and its tags name the box's rows. |
+| Mike's push relay | Mike's | Only when a paired iPhone or Android phone gets a notification (an Android phone's goes on to Google's Firebase Cloud Messaging, from the relay). It's sent from your Convex deployment, not the Mac. The text is encrypted for the phone; the relay sees the device token and thread id (`convex/push.ts`, `docs/push-relay.md`). The first time, your deployment registers with it, giving its own address; the relay keeps that address and checks it by posting a one-time code back to your deployment's `/relay/verify` (`convex/http.ts`). A deployment with an Apple push key of its own (`APNS_*` env vars) sends iPhone notifications straight to Apple's push service instead. |
 | A UnifiedPush server (ntfy.sh or whichever distributor the phone uses) | the distributor's | Only with the Android app's F-Droid build paired: each notification is posted from your Convex deployment, not the Mac, to the https address the phone's distributor gave it, encrypted so the server sees neither the text nor the thread (`convex/push.ts` `sendWebPush`, `docs/push-relay.md`, "UnifiedPush"). Private and local addresses are refused. |
 | A Connectors gateway | whoever runs it | Only if one is set in `runner.json` or `~/.claude.json`. Its `/health` every few minutes (and once more at the end of a turn where a call to one of its services failed, to see if it needs signing in), and for a project with a Notion page, a Notion read or two every 5 minutes for its task board (`runner/src/notion-tasks.ts`), signed with the header the `headersHelper` command in that `connectors` entry prints, which it runs for each read |
 | Agent Archive's repo, its server, and the machines you list for it, over ssh | yours | Only with the archive experiment on: every ten minutes a GET of `/api/health` on the archive server the sync is set up with, with nothing sent but the request. With `archive.repo` set: `git ls-remote` and `git fetch` of that repo every ten minutes, `npm ci` from the npm registry when its main moves, and the built sync copied over ssh to each machine in `archive.pushTo`. The runner sends nothing to the archive itself: Agent Archive's own sync does, to the archive it was set up with, and the archive's own command sends your thread search's words when you search. |
@@ -1272,7 +1294,13 @@ remembered by its SHA-256 in the app's settings), has WebRTC off, and doesn't
 follow links away from it, submit
 forms, open windows or download
 (`app/Sources/Threadbear/Views/LocalPreviewSchemeHandler.swift`,
-`app/Sources/ThreadbearCore/Support/LocalPreviewSite.swift`).
+`app/Sources/ThreadbearCore/Support/LocalPreviewSite.swift`). That's the
+old Swift app. The GPUI app shows the page in its web runtime, from an
+address of its own (`https://<token>.preview.threadbear.invalid/`) that
+never resolves, serving the same files; every other request is cancelled
+before it starts, its proxy goes nowhere, and scripts stay off unless you
+choose Run them for those exact bytes (`desktop/web/src/preview_rules.rs`,
+`desktop/web/src/mac/preview.rs`).
 
 On the Mac itself, a web link you click in the app first goes to
 BrowserBear's socket (`~/Library/Application Support/BrowserBear/browserbear.sock`),

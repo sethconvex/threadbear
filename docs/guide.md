@@ -31,7 +31,8 @@ back to it days later and carry on.
 
 The threads view has four sections. Inbox holds the threads for you, with
 the ones that need you at the top. The number on the Threads icon in the
-left-hand rail is how many are in it. The arrows at the end of its heading
+left-hand rail is how many are in it (a starred one sits under Starred
+instead, so it isn't counted). The arrows at the end of its heading
 sort it newest first or oldest first instead, which is handy for working
 through a long inbox from the bottom up. Whatever the order, a thread that's
 stopped mid-turn on a card for you (a password, a question, a permission)
@@ -97,13 +98,14 @@ The x clears it.
 ### What a row tells you
 
 Each row has the thread's title, with its project under it (or its folder,
-when it's in none). Hover that line to see the last thing you said to it.
+when it's in none). Hover that line to see the last thing you said to it
+(for a thread you didn't start, who started it and why).
 The tile before the title shows the project too. Your phone's list shows the
 same line. A title in bold needs you or has a reply you haven't read.
 
 A thread you didn't start has a small mark before its project: a ladybug
 or other tool symbol for a tool such as Sentry, a clock for a schedule, a
-pawprint for another thread's agent, books for the librarian. Hover the mark
+pawprint for another thread's agent, books for the librarian. Hover the line
 to see who started it and why.
 
 Before the title, in the gap at the left:
@@ -228,8 +230,9 @@ runtime is installed. Updates and
 for three days, when an agent can update it. While it's only waiting on
 cef-rs, the Rust bindings Threadbear needs for the newer CEF, that's a quiet
 line in the Updates panel, with nothing flagged. Bringing in a Threadbear update carries a newer pin when
-one is available. Chromium's sandbox stays off so the runtime can be
-downloaded on first use; keep these updates current.
+one is available. Chromium's sandbox is on once the
+runtime is inside the app's own bundle, which the app's updates do, but its
+browser process isn't sandboxed, so keep these updates current.
 
 Text an agent writes for you to send somewhere else (a Slack message, an
 email) comes in a ```` ```slack ````, ```` ```email ```` or
@@ -285,7 +288,7 @@ under "Coming back", as the thread comes back by itself when it runs. If
 nothing is left, the card just says Done, so Archive is safe. It checks
 again when you open the thread, after an action like Land, and when a
 thread it started finishes. The phone's and the website's Done cards
-show the same list, though not for a thread on another Mac.
+show the same list, and so does this Mac for a thread on another Mac.
 
 When
 the reply does need you, a Needs you card takes its place in the message
@@ -336,7 +339,7 @@ too, up to 10 MB each. On iPhone, a delivered HTML option has **Interact**:
 it opens full screen in the sealed offline view, with **Stop** at the top.
 Android keeps HTML static. Bigger media shows its still, so open it on the Mac. You can mark a picture as you can on the Mac
 (a circle, a highlight or a pin) and put the mark in your reply. Pick any
-options, None of these, or write a reply, then Send answer. Reference
+options, None of them, or write a reply, then Send. Reference
 options are there to compare and can't be picked. The thread's Mac has to
 be on to load the review and take the answer, and it sends the stills,
 videos, sounds and single HTML files only once you open the review, so they can take a moment
@@ -376,16 +379,14 @@ move around. Over a scrollable live HTML option the mouse wheel scrolls that pag
 instead, if the page can scroll the way the wheel turns (otherwise it zooms the board); hold ⌘ or Ctrl, or pinch, to zoom there. A clip or sound plays where it sits: press Play or double-click
 it. Sounds show a waveform with a play bar.
 
-HTML options start as static snapshots. Double-click to look closer with
-marks and notes still visible. Click **Interact** in the card's header to
-try its buttons, tabs and toggles in place. One card runs at a time, offline, from a single self-contained HTML file, in the same sealed
-runtime as live pages. **Stop**, picking a marking tool, closing the review
-or moving the card outside the canvas's safe bounds restores its snapshot.
-Esc stops the live card first; tour steps and option tabs stop it before
-moving the canvas.
+HTML options run live on the board once they're near the view, offline and
+sealed off, in the same runtime as live pages. Click one with the move tool
+to try its buttons, tabs and toggles, or pick a marking tool to mark it. On
+a Mac older than macOS 14 they start as static snapshots instead: click
+**Interact** in the card's header to try one, one card at a time, and
+**Stop**, a marking tool or Esc puts its snapshot back.
 The website keeps HTML static because its browser cannot enforce the native
-runtime's WebRTC block. Comparison Interact is independent of the **Live
-pages** experiment, which still controls pages shown in transcript replies.
+runtime's WebRTC block.
 
 Your own tools circle, highlight or pin a part of any picture. Each adds
 a numbered chip to the reply, so you can say "[Mark 1] is too tight"; the
@@ -465,16 +466,10 @@ An address typed at the top opens a new page in the agents' browser.
 
 When the agent needs you to do something in a page (sign in, approve, pay),
 handoff brings that page's window to the front. For a page in the agents'
-browser it also opens this thread's Browser panel, with the page marked Your
-turn and a Done button, even if the panel was closed; your selected thread
+browser it also opens this thread's Browser panel, with the page first in the
+list, marked with an amber dot, and a Done button, even if the panel was closed; your selected thread
 stays yours. The agent waits for Done or for the page to settle after your step.
 Normal browsing by the agent doesn't open the panel.
-
-An agent can also use a separate Chrome with `--profile agent`. Its pages show in
-the same panel, with its own sign-ins. When that Chrome asks for a passkey or a
-permission, its window comes to the middle of your screen and the panel says so,
-with Show it to bring it to the front. Existing-profile pages use captured frames,
-so movement is less smooth than the separate Chrome's stream.
 
 A file or folder link clicked in a reply or Highlights opens as a normal panel
 tabbed beside Highlights (with its controls, Reveal and Open buttons in the
@@ -485,12 +480,12 @@ own keeps it open across threads.
 
 A link to a folder opens a folder panel that works like a Finder
 window. Double-click a folder to go in, or a file to open it in its own tab,
-and the back arrow takes you back to where you were. Press the space bar for Quick
-Look, or use the path along the bottom to go up. ⌘↑ goes up too, and ⌘⇧.
+and the back arrow takes you back to where you were. Press the space bar to open the
+picked file in the pane, or use the path along the bottom to go up. ⌘↑ goes up too, and ⌘⇧.
 shows hidden files. The button in the bar, or Show as in the right-click menu, swaps the list for
-icons, with thumbnails of pictures and videos, and the list sorts by whichever column
+icons, with thumbnails of pictures, and the list sorts by whichever column
 you click. It works for folders on your other Macs too, though only this
-Mac's files have thumbnails and Quick Look.
+Mac's pictures have thumbnails.
 
 On a Mac, Office and iWork documents in the pane show a read-only Quick Look
 thumbnail. Videos and sound files (WAV, MP3, M4A, AIFF, CAF, FLAC, AAC) have
@@ -576,12 +571,10 @@ In the Mac app, a page with tables gets a **Data** button beside **Copy link**, 
 
 To share a file somewhere else, drag it out of the app: a file link in a
 reply, a picture in the transcript, a file in Highlights, a row in a folder
-in the side pane, or the picture or video showing there. It drops as the file itself, so you can
-drag a clip straight into a post on X, or onto the Finder. A web link drags
-out as its address.
+in the side pane, or the picture showing there. It drops as the file itself, so you can
+drag a clip straight into a post on X, or onto the Finder.
 To paste a picture instead, right-click it in the side pane and choose
-Copy Image. The same menu has Show in Finder and Copy Path, as a file
-link's right-click menu in a reply does.
+Copy Image. Reveal in Finder is in the panel's bar.
 
 ## Full access or Ask before edits
 <!-- slug: full-access -->
@@ -612,10 +605,10 @@ shown on the composer (the box you type in) and changed by clicking it.
   why it couldn't, in the check's own words, and an action it stops
   outright leaves a note in the thread saying why. It's for work on
   text you didn't write, like an error report or a web page. It catches a lot
-  but it's no guarantee. On Codex, Gemini, Grok and OpenCode threads there is
+  but it's no guarantee. On Codex, Gemini, Grok, OpenCode and Cursor threads there is
   no built-in safety check, so tools still ask Threadbear first.
   Before a card reaches you in an Auto thread (Claude's safety check unsure,
-  a Codex command, a Gemini, Grok or OpenCode command, MCP call or edit with
+  a Codex command, a Gemini, Grok, OpenCode or Cursor command, MCP call or edit with
   its full change, an edit to a file Threadbear runs as code, a message to a
   thread with more access, a project's brief), a reviewer looks at it first on
   your small-jobs pool (Opus when Claude has room, falling back to the pool's
@@ -1059,10 +1052,10 @@ that turn. It also stops any background jobs that thread's agent left running,
 including shell jobs waiting their turn in a queue. From the row's hover buttons,
 Threadbear asks first. A scheduled message can bring the agent back later,
 but it does not keep those jobs alive. To let a job finish, leave its thread
-awake; the agent can end its reply while the job carries on. An agent that
+awake; the agent can end its reply while the job carries on. A Claude agent that
 only needs to wait for something (a merge, CI, another thread) is stopped
 from doing it with a background job, and uses a scheduled check instead,
-so its thread can still hibernate.
+so its thread can still hibernate. Codex threads aren't checked for this.
 
 You can also ask a thread to do it to itself ("hibernate this until
 Thursday", "archive this when you're done"). It finishes its reply first,
@@ -1147,7 +1140,8 @@ while it's on its own; a thin strip along its top still lets you drag it.
 
 The icons down the right edge of the window open and close the thread's
 own panels: Highlights at the top, one for each panel its patches add,
-and Patches at the foot. To open a thread in a panel of its own, beside
+the Browser while it has pages for the thread, Files, and Patches at the
+foot when the thread has any. To open a thread in a panel of its own, beside
 the one you're reading, right-click it in the list and pick Open in New
 Panel. The × at the end of its title bar closes it, and Move to Main
 Panel, on the same right-click menu, brings it back to the main panel.
@@ -1196,7 +1190,7 @@ Terminal to open it (Ctrl-click on Windows and Linux). Programs and links
 that start another app ask first, as they do elsewhere in Threadbear.
 
 A shell command an agent gives you (a ```` ```bash ````, `sh`, `zsh` or
-`shell` block) has a play icon and a copy icon at its top right. Play
+`shell` block, or a one-line block with no language) has a play icon and a copy icon at its top right. Play
 opens the Terminal with the command typed at the prompt and the keyboard
 there, and you press Return, so you see it before it runs. Pressing play
 on another block while one is still waiting copies it instead, so run or
@@ -1211,7 +1205,7 @@ hidden one in it can't run itself. Play isn't there on a thread
 on another Mac or the cloud, or an archived one, as this Mac's shell
 wouldn't be in the right place; Copy still is. Nor is it on a thread open
 in a panel of its own, as the Terminal shows the main panel's thread's
-shell: open the thread in the main panel to use it. It's on the Mac app only.
+shell: open the thread in the main panel to use it. It's in the desktop app only, not on the phone or the website.
 A block with control or invisible characters in it has no play icon.
 
 A message that starts with `!` is a command for the Terminal, not the
@@ -1322,7 +1316,7 @@ files out of Highlights into other apps.
 ### Pull requests
 
 A GitHub pull request link clicked in a reply (a project coordinator's too),
-or in Highlights' Links, opens as a panel beside Highlights instead of your
+or a row under Pull requests in Highlights, opens as a panel beside Highlights instead of your
 browser, as does Open in Panel in its right-click menu (⌘-click still goes to
 the browser). In the desktop app only, and it needs the `gh` command line
 tool installed and signed in (`gh auth login`); it acts on GitHub as
@@ -1423,7 +1417,7 @@ the same list. With it on, the Notion board below isn't shown.
 
 A project can show a task board from Notion. Give it a Notion page with a
 Tasks database on it (a board grouped by Status): Add Notion page… under
-Tasks on its page, Notion Page… when you right-click it in Projects, or ask
+Tasks on its page, Add Notion Page… when you right-click it in Projects, or ask
 an agent to. The page shows the board, read every few minutes, with a
 column per status and who and when on each card. Cards are moved in Notion,
 by you, anyone you share the page with, or the agents, who see the open
@@ -1635,8 +1629,9 @@ Mac has only just joined, never had the main key and has run no threads yet.
 That key only reaches its own Mac's threads and schedules: it
 can't pair a phone or put a schedule on another Mac, and that Mac's app
 doesn't list the other Macs' threads. Only the first Mac's key can. A new
-thread from your phone goes to your first Mac, and waits for it while it's
-asleep, unless you pick another Mac for it. Notifications from another
+thread from your phone starts on the first Mac in your order that's online.
+If none is, it goes to your first Mac and waits for it, unless you pick
+another Mac for it. Notifications from another
 Mac's threads start with that Mac's name. After moving a Mac onto its own
 key, `tb runner rotate-owner` on your first Mac changes the main key (it
 won't while another runner it has seen lately is still on the main key:
@@ -1687,7 +1682,7 @@ how long, or when it was last heard from, the commit it runs, and the
 threads running there, which open with a click. A grey dot on the icon
 means one is offline or updating. Click a runner's name to see its CPU,
 memory and disk, what machine it is and how long that machine has been
-up. A bar turns orange when memory is 90% used or disk is under 10 GB free.
+up. A bar turns orange when CPU or memory is 90% used, or disk is under 10 GB free.
 The figures come every 10 seconds while the details are open and the
 window can be seen; a runner too old to send them says so. The runners are
 in your order, the same as in Settings > Runners and on the phone: drag one
@@ -1936,8 +1931,9 @@ of balance, the thread says so in plain words ("grok-main is out of Grok
 usage...") and is treated like a Claude login at its limit: the login
 counts as out until its week resets or a recheck finds room again (every
 10 minutes, so a top-up is seen), and a pool thread moves to another login
-with room in its own pool, or waits for room. OpenCode and Cursor have no
-usage readings. None of these have a sandbox or
+with room in its own pool, or waits for room. Cursor shows its usage only once
+you give it an API key, and OpenCode shows what it has spent rather than a
+limit (see Usage below). None of these have a sandbox or
 going back to an earlier message yet, and Threadbear only updates
 their CLIs when you press Update in the Updates panel.
 
@@ -2082,7 +2078,7 @@ on a Mac), readable only by you. Threadbear only uses it to read your usage.
 Without one, the Cursor row says "Needs a Cursor API key".
 
 A login with no number yet says why on its row, with a dashed ring: a
-Claude or Codex login that hasn't run a turn here yet; a Grok login
+Claude login that hasn't run a turn here yet; a Codex or Grok login
 Threadbear hasn't read yet (it reads one a minute after it starts); Gemini,
 before its first reading; Cursor, with no API key; or OpenCode, before any
 spend is recorded. Once
@@ -2096,7 +2092,7 @@ A Claude login with a limit of its own on Fable shows that week too,
 "Weekly Fable", with its own chart beside the others, as Claude Code's
 `/usage` does. Running out of it only stops Fable: the login can still run
 other models, so it never makes a login look full. If you don't use Fable,
-turn off "Show models' own weeks" in Settings › General › Usage.
+turn off "Show Weekly Fable" in Settings › General › Usage.
 
 When a login's week will go partly unused (the green line), its open row
 has **Find work for it**. It starts a thread on that login that looks through
@@ -2141,19 +2137,19 @@ it, and the round only passes if none of them found anything. Smaller
 changes still get the one reviewer, so the panel's cost goes where it
 pays. With fewer than two of the panel able to review, the one
 reviewer does. `"labPanelLines"` in `runner.json` changes the 150. The review runs in a thread of its own in the same folder, with
-the same permissions as the thread it reviews, and is told not to edit
+the same permissions as the thread it reviews (Ask before edits for a Plan first thread), and is told not to edit
 anything. Your thread says who is reviewing and waits. The reviewer gives a
 verdict: a list of concrete findings, or nothing that holds up. Then your
 thread wakes with them as a live checklist in the thread: one row per finding with
 its severity dot, clickable file and line, and claim (click a row for the
 reviewer's case and what the agent did about it, and Full reply for the
-reviewer's own words). Your thread can't finish until it has answered each one,
+reviewer's own words). Your thread is asked to answer each one before it finishes,
 and anything left for you comes as a question. Anything it fixed gets reviewed
 again, just the new change, until a round finds nothing. Once the review rounds
 finish, any round that ended quietly (nothing asked of you and no error) folds
 into `Worked for …`, including its wait and wake lines, checklist, tool steps,
 and fix reply (expanding `Worked for …` shows each round's checklist with Fixed,
-Disputed or Left in place), leaving one quiet line over the reply saying who
+Disputed or Left for you), leaving one quiet line over the reply saying who
 reviewed and how it came out (how many are still open); click it to see every
 finding. A round that asks you something or hits an error stays visible. Either
 way it stays off the done card, as it happens in the background. The review thread is archived when it's
@@ -2161,7 +2157,7 @@ done, so it stays out of your inbox. That holds however the review ends:
 if it gives no verdict, asks you something or stops with an error, your
 thread still wakes with whatever it said, and carries on. A thread gets at most three reviews
 between your messages, and if the last one's fixes weren't looked at, the
-card says so. The iPhone, the Android app and the website show the same
+line over the reply says so. The iPhone, the Android app and the website show the same
 line, folded the same way: tap it for the findings.
 
 With no login of another provider, a fresh session of the same one
@@ -2392,7 +2388,7 @@ key:
 - Show Hibernating: `showHibernating`, no key
 - Show Archived: `showArchived`, no key
 - Settings: `settings`, ⌘,
-- Quit Threadbear: `quit`, ⌘Q
+- Quit Threadbear (the old Mac app only): `quit`, ⌘Q
 - Zoom In: `zoomIn`, ⌘=
 - Zoom Out: `zoomOut`, ⌘-
 - Actual Size: `actualSize`, ⌘0
@@ -2410,7 +2406,7 @@ to `f20`.
 
 The rest are every Mac app's own and can't be changed: the Edit menu's (⌘Z,
 ⇧⌘Z, ⌘X, ⌘C, ⌘V, ⌥⇧⌘V, ⌘A, with Start Dictation and Emoji & Symbols under them),
-⌘W to close the window in front, ⌘M to minimize it, ⌃⌘F for full screen, and
+⌘Q to quit in the new desktop app, ⌘W to close the window in front, ⌘M to minimize it, ⌃⌘F for full screen, and
 ⌘H and ⌥⌘H to hide. In Settings, the up and down arrows move through its
 sections.
 
@@ -2426,7 +2422,7 @@ Threadbear's data folder, read at every turn, so an agent can set them
 there too:
 
 ```json
-"experiments": { "keepAwake": true }
+"experiments": { "mailWatch": true }
 ```
 
 Once an experiment has proved itself it becomes a standard part of
@@ -2510,8 +2506,8 @@ my-plugin/
 
 <!-- picture: /img/bear-sit.webp alt: macOS asks once for each thing, and what each answer means -->
 
-- **Notifications.** The first time the app opens, macOS asks whether
-  Threadbear may send notifications. Either answer is fine: with them on,
+- **Notifications.** The first time the app has a notification for you, macOS asks whether
+  Threadbear may send them (the old Mac app asks when it first opens). Either answer is fine: with them on,
   the app tells you when a thread needs you and you aren't looking at it,
   which helps most when your threads run on Full access and you've
   wandered off. You can change it later in System Settings >
@@ -2521,8 +2517,8 @@ my-plugin/
   Click Allow if you want agents working there, or Don't Allow if not. You
   can change your mind later in System Settings > Privacy & Security >
   Files and Folders. iCloud Drive and removable drives ask too. The prompt
-  names Threadbear Runner when an agent asked, and Threadbear when the app
-  itself opens something there for you, such as a pinned picture on your
+  names Threadbear Runner when an agent asked, and Threadbear GPUI (Threadbear
+  for the old Mac app) when the app itself opens something there for you, such as a pinned picture on your
   Desktop. Starting threads in `~/ThreadbearThreads` keeps these prompts
   away until you choose a folder that needs them.
 - **A Mac nobody's sitting at.** The agent waits for that answer, so on a
@@ -2555,7 +2551,7 @@ Archived. A thread that finished saying it needs nothing from you is done
 there too: it doesn't rise to the top or count towards what needs you,
 though it shows as unread until you open it. To star a thread, swipe its row to the right, or use the menu when
 you press and hold it or the ... menu inside it. All but Starred and Inbox start folded, showing how many they hold; tap a
-heading to open or fold it, and the phone remembers. Each heading stays at the top while you scroll through its threads, and a thread that changes heading travels there, so one finishing rises from Running into the Inbox. A folded Archived isn't
+heading to open or fold it (the Inbox always stays open), and the phone remembers. Each heading stays at the top while you scroll through its threads, and a thread that changes heading travels there, so one finishing rises from Running into the Inbox. A folded Archived isn't
 loaded at all, nor the hibernated threads in a folded Hibernating, so the
 phone fetches less. A thread's finished turns
 fold into one Worked line above the reply, as on the Mac; tap it to see
@@ -2628,8 +2624,7 @@ the new desktop app installed beside the Mac app, those links open the new
 one; `desktop/scripts/thread-links.sh swift` sends them back to the Mac app.
 
 To let someone else read a thread, click the share button beside a
-thread's ... menu (or Share with others in that menu's Share submenu) and
-pick Anyone with the link, then Copy link. It's a
+thread's ... menu and pick Anyone with the link, then Copy link. It's a
 read-only page anybody can open, which follows the thread as it carries on.
 It reads like a short write-up: each of your messages, the work folded
 into one "Worked for" line (open it for one line per step), the answer,
@@ -2659,7 +2654,9 @@ Mac travels to a runner: waiting, taken, done or failed, and lapsed when a
 runner never says how it went; and how a thread moves to another Mac, from
 asking through packing and unpacking to done; and another Mac's request
 for a new thread, waiting for you, being started, allowed, denied or
-closed; and a deleted thread's old messages being cleared away), with how many are in each state right now,
+closed; a deleted thread's old messages being cleared away; your backend
+signing up with the push relay for phone notifications; and, with virtual
+runners, each cloud box, its cloud token and the token it's given), with how many are in each state right now,
 and any one's history. It's for looking into something that seems stuck; it
 changes nothing.
 
@@ -2775,8 +2772,8 @@ addresses your proxy answers on, and Threadbear leaves the rest to you:
 
 The backend stays on this Mac's `127.0.0.1`, and your proxy points `--url`
 at `127.0.0.1:13210` and `--site-url` at `127.0.0.1:13211` (your website
-and share links). Setup checks both work, from this Mac and from inside
-Docker, before it carries on, and says which one didn't. Then pair your
+and share links). Setup checks both work from this Mac, and `--url` from inside
+Docker too, before it carries on, and says which one didn't. Then pair your
 phone from Settings › Phone & browser as usual. That needs iPhone 1.0.5 or
 later.
 
@@ -2799,8 +2796,7 @@ message you use a lot, or open a web page in your browser (App Store
 Connect, say), without adding anything to the thread. The web page
 buttons show on the iPhone too, over the message box, and open there. A panel can show a web page, such as your app
 running on localhost, or a list. A link in a panel's page to another site
-opens where your web links' Default says (the browser, or over the panel
-with a Back), so the patch's page stays put; if the page moves on to
+opens in your browser, so the patch's page stays put; if the page moves on to
 another of its own pages, a Back shows in the panel's bar, and Reload goes
 back to where it started. Closing a panel, or picking another thread,
 pauses anything it's playing. A panel's address can carry the thread
@@ -2947,9 +2943,10 @@ for the command to finish before editing the worktree it's using.
 The same goes for settings. The Settings window (⌘,) shows what's set and has
 controls for only a few common things, and the ⓘ beside each section says
 what it is. Click it to read it, or hover for a quick look. The bear with a
-plus at the end of each section's heading (and Start a thread about this,
+plus at the end of each section's heading (and Start a thread,
 under the ⓘ's words) opens a new thread with the section named in its box,
-so you can ask an agent to change it or explain it. Most settings live in `runner.json` in Threadbear's data folder,
+so you can ask an agent to change it or explain it. Where a section has its
+own page in this guide, the ⓘ also has Read docs. Most settings live in `runner.json` in Threadbear's data folder,
 and an agent can change them or set up anything more involved, so ask one
 first. If you edit it by hand and leave it broken (a trailing comma, say),
 the runner won't start until it's fixed, and never writes over it: `tb logs`
@@ -2962,7 +2959,7 @@ or taller for more room.
 When something goes wrong, the app says so in an orange bar at the top of
 the thread, and the runner's own warnings show there too (a message it
 couldn't start, an update to `main` that failed). Investigate on that bar starts a thread in your Threadbear
-folder with the error, the thread it came up in, what you were doing and
+folder with the error, when it came up, the thread you had open and
 which versions you're on, and asks it to find the cause and fix it. The new
 thread opens and the bar goes once it's made.
 
@@ -3008,11 +3005,12 @@ runner, and its agent asks again there.
 
 The new desktop app follows `main` too, from the
 checkout you installed it from. Its build takes every core of a Mac for
-minutes. It waits for ten minutes with no changes to the desktop app before
-asking for a build, so several landings close together become one update.
-If the build Mac is busy or has tests or timings queued, it tries again
-later, trying the other Macs on your build list first. While changes keep
-landing or those Macs stay busy, the update keeps waiting. A build already
+minutes. It waits until the desktop app has had no changes for two minutes before
+asking for a build (`updateQuietMinutes` in `runner.json` sets how long), so
+several landings close together become one update. If every Mac on your
+build list is busy, it waits its turn on the first one, ahead of any tests or
+timings queued there, and builds as soon as what's running ends. While
+changes keep landing, the update keeps waiting. A build already
 running finishes before anything else uses that Mac.
 It builds on another Mac you name for it (`updateBuildHosts`
 in `runner.json`, a list of ssh hosts) and only the finished app comes
@@ -3030,14 +3028,15 @@ is thrown away. An app installed before 12 Nov 2026 built its updates on a
 check host, so it can't update itself past then: install it again once
 (`desktop/scripts/install-app.sh`, with `--build-on <host>` to build on a
 Mac you choose). The new version goes in when you quit it, when you choose Restart to
-Update in its app menu or Updates panel, or by itself once nothing's typed
+Update in its app menu or Updates panel, or by itself once nothing would be lost
 and nothing's open that a restart would close (a menu, a dialog, a drag, a
 field you're typing in another of its windows, a Terminal shell running
 something or with words at its prompt, a web panel you've used in the last
 minute): straight away while you're in another app, and with it in front
-once you haven't touched the Mac for five seconds. "Typed" is any box: a
-message, a card's own answer, a project's goals being edited, a picture
-still coming in. It opens again on the list and the thread you had, behind
+once you haven't touched the Mac for five seconds. Words in a message box
+or a card's answer don't hold it: they come back in their boxes. What does
+is the same as above, plus a schedule being edited or words in another box
+that aren't saved yet (a project's goals, say). It opens again on the list and the thread you had, behind
 the app you're in if that's where you were, with every thread you'd
 scrolled up in where you left it rather than at its end. On a Mac its
 window stays where it is: the new version opens the same thread underneath
@@ -3055,7 +3054,7 @@ is in the version that's building, in the one that's ready, or still to
 come in the next build; click one to open it.
 
 If the app's build of a new version fails, it isn't tried again by itself
-until something else lands on `main`, so the icon gets the coloured dot and
+until another change to the desktop app lands on `main`, so the icon gets the coloured dot and
 the panel says what went wrong (the line in the build's output that says
 why, like `cargo: command not found`). Try Again builds it again straight
 away, turning while it builds, and Show the Log opens the whole build log.
@@ -3292,7 +3291,7 @@ you turn it on, and it stays on your Mac.
 - Ask a thread to run `tb status`, which says what the runner is doing:
   its version, the threads that are busy, and any restart or update on the
   way.
-- `threadbear` in Terminal opens the app, and quitting it with ⌘Q is always
+- `./threadbear` in your Threadbear folder opens the app, and quitting it with ⌘Q is always
   safe, since your threads keep running without it. Closing its window
   (⌘W or the red button) quits it too, without asking. Quit asks first, with
   a Don't ask again box; Settings > General > Quitting turns asking back
@@ -3306,8 +3305,8 @@ you turn it on, and it stays on your Mac.
 <!-- picture: /docs-img/setup.webp alt: Finish setting up, bottom left: it ticks itself off as you go -->
 
 The first time the new desktop app opens, a few small cards come up before
-the app, one decision each. Return goes on, and each card has Back and
-Skip; Esc puts them all away:
+the app: a hello, then one decision each. Return goes on, and each card
+after the hello has Back and Skip; Esc puts them all away:
 
 - **Your agents** lists the Claude Code and Codex logins it found on this
   Mac. One that isn't signed in has Sign in…, which opens Terminal on its

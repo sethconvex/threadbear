@@ -102,8 +102,7 @@ navigation or printing. Buttons, tabs, toggles and local state work offline.
 Only one card runs per comparison window. Stop, a marking tool, a change of
 review, closing the window or leaving valid canvas bounds destroys its view
 and restores the original snapshot. The top tools and Stop stay outside the
-native overlay. This explicit action is available independently of the
-`livePages` experiment (which still gates pages in transcript replies).
+native overlay. Live pages are standard (since 1 Dec 2026), with no experiment to gate them.
 The stage's ordinary page preview keeps scripts off.
 The iPhone opens delivered HTML media full screen in its existing sealed
 live-pages sandbox. The website keeps snapshots: browser iframes cannot

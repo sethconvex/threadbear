@@ -936,7 +936,7 @@ export function buildThreadbearTools(
             path: z.string().min(1),
             title: z.string().max(200).optional().describe('What it shows: "Mid-drag". The same across options.'),
             marks: marks(false),
-          })).max(8).optional().describe('More images, videos or pages of this option, after path.'),
+          })).max(8).optional().describe('More images, videos or pages of this option, after path: 8 in all.'),
           marks: marks(true),
           url: z.string().max(2000).optional().describe('Where it runs live, http(s).'),
           note: z.string().max(4000).optional(),
@@ -1127,7 +1127,7 @@ export function buildThreadbearTools(
         model: z.string().optional().describe("With new_thread: model id, one of the account's (list_accounts shows them)."),
         modelFallback: z.boolean().optional().describe('With pool and model: let the pool pick another model if needed.'),
         effort: effortEnum.optional().describe('With new_thread: reasoning effort (ultra is Codex only).'),
-        permissionMode: z.enum(['full', 'ask', 'auto']).optional().describe('With new_thread: "full" (default), "ask" or "auto".'),
+        permissionMode: z.enum(['full', 'ask', 'auto']).optional().describe('With new_thread: "full", "ask" or "auto". Default: this thread\'s mode if below full, else the runner\'s.'),
         star: z.boolean().optional().describe('With new_thread: each thread starts starred, above the Inbox.'),
         runner: z
           .string()
@@ -1675,7 +1675,7 @@ export function buildThreadbearTools(
         icon: z
           .string()
           .optional()
-          .describe('A path to a picture (PNG, ICNS or .ico), an SF Symbol name such as "film", or "auto" to let the librarian find one again.'),
+          .describe('A picture\'s absolute or ~ path (PNG, ICNS or .ico), an SF Symbol name such as "film", or "auto" to let the librarian find one again.'),
         notion: z
           .string()
           .optional()
@@ -2694,7 +2694,7 @@ export function buildThreadbearTools(
         account: z.string().optional().describe('Account id or email, Claude or Codex (see list_accounts). Pins the thread to that login, which it then never leaves; leave it out to let a pool pick.'),
         model: z.string().optional().describe("Model id, one of the account's (list_accounts shows them; Codex ones look like gpt-6-luna). With no account or pool, its provider picks the pool. Default: the runner's default model for the provider if it has one (a dev runner's is the cheapest), else the account's."),
         effort: effortEnum.optional().describe("Reasoning effort (ultra is Codex only). Default: the model's own level."),
-        permissionMode: z.enum(['full', 'ask', 'auto']).optional().describe('"full" (default), "ask" before edits and commands, or "auto": a classifier approves or blocks each action and asks only when it can\'t decide, for work on untrusted text (Claude only; on Codex it acts like ask).'),
+        permissionMode: z.enum(['full', 'ask', 'auto']).optional().describe('"full", "ask" before edits and commands, or "auto": a classifier approves or blocks each action and asks only when it can\'t decide, for work on untrusted text (on Codex, a reviewer model sees most cards first). Default: this thread\'s mode if below full, else the runner\'s.'),
         why: z.string().optional().describe('A few plain words on why this thread exists, about 6 ("fixing a hook it hit"). The sidebar shows them when the user hovers the mark on its row, as they have none of your context for it.'),
         runner: z.string().optional().describe('Another of the user\'s machines to start it on: its name, or "main". folder is a path there (~ for its home). Where this machine can\'t, it asks the user first and waits.'),
         nested: z.boolean().optional().describe("false when the new thread isn't part of this thread's work (the user asked for one about something else), so it doesn't sit under this one."),
@@ -2943,7 +2943,7 @@ export function buildThreadbearTools(
     ),
     tool(
       'move_thread',
-      "Moves a thread to another working folder (and optionally another account). For this thread the move happens when the current turn ends: the next message starts the CLI in the new folder and, on the same account, resumes the whole conversation there; on a new account it starts fresh with a short summary. Pass `then` to have this thread carry on by itself straight after the move, with that text as its next message; without it, the thread waits for the user. With `runner`, the whole thread moves to another of the user's machines instead (folder and account then name ones there, and default to that machine's guess).",
+      "Moves a thread to another working folder (and optionally another account). For this thread the move happens when the current turn ends: the next message starts the CLI in the new folder and, for a Claude thread on any Claude login, or a Codex one on the same login, resumes the whole conversation there; otherwise it starts fresh with a short summary. Pass `then` to have this thread carry on by itself straight after the move, with that text as its next message; without it, the thread waits for the user. With `runner`, the whole thread moves to another of the user's machines instead (folder and account then name ones there, and default to that machine's guess).",
       {
         folder: z.string().optional().describe("The new folder. ~ works; relative paths are from this thread's current folder. Needed unless `runner` is given."),
         runner: z.string().optional().describe("Another machine's runner (name or id, as list_threads shows them): moves the thread there whole, once its turn ends."),
@@ -3105,7 +3105,7 @@ export function oversizeShotsNote(review: { options: { id: string; image: ImageR
 // AGENTS.md, which those threads read, and other people's threads don't
 // get it (30 Oct).
 export const SHOWING_THE_USER =
-  'When you have design options, mockups or wireframes for the user to choose between, put them in front of them with show_options (a review window that steps through them one at a time, then has them pick one and leave notes), not as pins or a list in your reply; their answer comes back as a message. It is for things seen or heard (images, videos, sounds, page designs): options in words (names, plans, approaches) go in your reply. ' +
+  'When you have design options, mockups or wireframes for the user to choose between, put them in front of them with show_options (a review window where they compare them, pick any or none, mark them up and reply), not as pins or a list in your reply; their answer comes back as a message. It is for things seen or heard (images, videos, sounds, page designs): options in words (names, plans, approaches) go in your reply. ' +
   "For a single file or link they should look at (a doc, a screenshot, a preview URL, a PR), use pin, with show: true to open it in Threadbear's side pane rather than running `open`. " +
   "To put one of Threadbear's own panels in front of them (this thread's Highlights, a patch panel such as the Convex dashboard, Usage), use show_panel.";
 

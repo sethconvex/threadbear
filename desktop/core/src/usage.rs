@@ -2418,9 +2418,12 @@ pub struct Unknown {
     pub tip: String,
 }
 
-/// Why there's no reading, by provider. Claude and Codex report theirs on
-/// every turn, so one with none hasn't run a turn here. The runner reads a
-/// Grok login's plan from Grok a minute after it starts (`_x.ai/billing`,
+/// Why there's no reading, by provider. Claude reports its own on every
+/// turn, so one with none hasn't run a turn here. Codex reports on every turn
+/// too, and the runner also asks a Codex login with no reading a minute after
+/// it starts (limit-recheck.ts), so one with none hasn't been read yet (or the
+/// read failed). The
+/// runner reads a Grok login's plan from Grok a minute after it starts (`_x.ai/billing`,
 /// since 24 Nov 2026), and a Gemini login's from its own `/usage` every 10
 /// minutes and after each of its turns (since 23 Nov 2026), so one with none
 /// hasn't been read yet (or its answer didn't read); OpenCode's own models
@@ -2429,7 +2432,11 @@ pub struct Unknown {
 /// 29 Nov 2026), so one with none has no key there (or it was refused).
 pub fn unknown_reason(provider: &str, provider_name: &str) -> Unknown {
     let (text, tip) = match provider {
-        "claude" | "codex" | "" => ("No turn has run on it yet".to_owned(), "Its limit shows after its first turn here".to_owned()),
+        "claude" | "" => ("No turn has run on it yet".to_owned(), "Its limit shows after its first turn here".to_owned()),
+        "codex" => (
+            "No reading from Codex yet".to_owned(),
+            "Threadbear asks Codex how much of its plan is left a minute after the runner starts, and each Codex turn reports it".to_owned(),
+        ),
         "antigravity" => (
             "No reading from Gemini yet".to_owned(),
             "Threadbear asks Gemini how much of your Google plan is left every 10 minutes and after each Gemini turn".to_owned(),
@@ -4374,7 +4381,7 @@ mod tests {
         );
         assert_eq!(
             row_for(bare("x9", "codex"), now).unknown.map(|u| u.text),
-            Some("No turn has run on it yet".into())
+            Some("No reading from Codex yet".into())
         );
         // A login that's signed out or ended says that instead.
         let mut gone = bare("c8", "claude");
