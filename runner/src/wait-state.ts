@@ -68,7 +68,7 @@ export const WAIT_MOVES: Move[] = [
   { from: ['working', 'job'], to: 'onThreads', on: 'end_turn waits for other threads' },
   { from: ['working', 'job'], to: 'landing', on: 'end_turn hibernates until something it watches for, with commits not on main' },
   { from: ['working', 'job'], to: 'appRestart', on: 'end_turn waits for the app to restart onto what it landed' },
-  { from: ['working', 'job', 'needsYou', 'done', 'review', 'limit', 'scheduled'], to: 'hibernating', on: 'the user or its agent hibernates it' },
+  { from: ['working', 'job', 'card', 'needsYou', 'done', 'review', 'limit', 'scheduled'], to: 'hibernating', on: 'the user or its agent hibernates it, or a quiet coordinator finishes with nothing for the user' },
   { from: ['working', 'job', 'done'], to: 'scheduled', on: 'a schedule is booked to message it' },
   { from: ['job'], to: 'needsYou', on: 'the job ends and its card asks the user for something' },
   { from: ['job'], to: 'done', on: 'the job ends with nothing for the user' },
@@ -135,7 +135,7 @@ export type WaitInputs = {
 // (Runner.queueStarts). The thread is starting, so it's
 // under Running, not back in the Inbox with the last turn's "needs you" while
 // a busy Mac takes its time (Mike, 1 Dec 2026). Out of usage it stays `limit`.
-export function waitStateOf(t: WaitInputs, opts: { now: number; scheduled: boolean; helpers?: number; queued?: boolean }): WaitState {
+export function waitStateOf(t: WaitInputs, opts: { now: number; scheduled: boolean; helpers?: number; queued?: boolean; coordinator?: boolean }): WaitState {
   if (t.archivedAt) return 'archived';
   const snoozed = Boolean(t.snoozedUntilRestart) || (t.snoozedUntil !== undefined && Date.parse(t.snoozedUntil) > opts.now);
   if (snoozed) {
@@ -158,6 +158,7 @@ export function waitStateOf(t: WaitInputs, opts: { now: number; scheduled: boole
   if (background || (opts.helpers ?? 0) > 0) return 'job';
   if (t.status === 'idle' && t.needs !== 'you' && !t.waitingForRoom && opts.scheduled) return 'scheduled';
   if (t.waitingForRoom) return 'limit';
+  if (t.status === 'idle' && t.needs !== 'you' && opts.coordinator) return 'hibernating';
   return 'done';
 }
 

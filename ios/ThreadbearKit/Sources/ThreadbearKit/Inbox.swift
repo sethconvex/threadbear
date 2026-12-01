@@ -5,11 +5,10 @@ import Foundation
 /// until Mike merged it into Hibernating (3 Nov): either way they're asleep
 /// until a time.
 public enum PhoneSection: String, Sendable, CaseIterable {
-    case coordinators, starred, inbox, running, hibernating, archived
+    case starred, inbox, running, hibernating, archived
 
     public var title: String {
         switch self {
-        case .coordinators: "Coordinators"
         case .starred: "Starred"
         case .inbox: "Inbox"
         case .running: "Running"
@@ -20,7 +19,6 @@ public enum PhoneSection: String, Sendable, CaseIterable {
 
     public var icon: String {
         switch self {
-        case .coordinators: "folder"
         case .starred: "star"
         case .inbox: "tray"
         case .running: "bolt"
@@ -92,15 +90,13 @@ public struct SectionFolds: Sendable, Equatable {
 public struct InboxSections: Sendable, Equatable {
     /// Oldest star first, so they stay put. Hibernating ones too: the runner
     /// keeps them in the inbox list for this (backend API 27).
-    public var coordinators: [PhoneThread] = []
     public var starred: [PhoneThread] = []
     public var inbox: [PhoneThread] = []
     public var running: [PhoneThread] = []
     /// Soonest to wake first.
     public var scheduled: [PhoneThread] = []
 
-    public init(starred: [PhoneThread] = [], inbox: [PhoneThread] = [], running: [PhoneThread] = [], scheduled: [PhoneThread] = [], coordinators: [PhoneThread] = []) {
-        self.coordinators = coordinators
+    public init(starred: [PhoneThread] = [], inbox: [PhoneThread] = [], running: [PhoneThread] = [], scheduled: [PhoneThread] = []) {
         self.starred = starred
         self.inbox = inbox
         self.running = running
@@ -115,17 +111,12 @@ public struct InboxSections: Sendable, Equatable {
         var sections = InboxSections()
         for thread in threads {
             switch section(thread, now: now, wakes: wakes) {
-            case .coordinators: sections.coordinators.append(thread)
             case .starred: sections.starred.append(thread)
             case .inbox: sections.inbox.append(thread)
             case .running: sections.running.append(thread)
-            case .hibernating: if !isSnoozed(thread, now: now) { sections.scheduled.append(thread) }
+            case .hibernating: if thread.wait == .scheduled || (thread.wait == nil && !isSnoozed(thread, now: now)) { sections.scheduled.append(thread) }
             case .archived: break
             }
-        }
-        sections.coordinators.sort {
-            let (a, b) = ($0.coordinatorProjectId ?? "", $1.coordinatorProjectId ?? "")
-            return a != b ? a < b : $0.threadId < $1.threadId
         }
         sections.starred.sort {
             let (a, b) = ($0.starredAt ?? .distantFuture, $1.starredAt ?? .distantFuture)
@@ -157,10 +148,6 @@ public struct InboxSections: Sendable, Equatable {
         }
     }
 
-    private static func isCoordinator(_ thread: PhoneThread) -> Bool {
-        thread.coordinatorProjectId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-    }
-
     /// For each thread a schedule will message by itself, the one due
     /// soonest, as the Mac's ThreadSections.wakes. Paused and finished
     /// ones don't count, nor ones that start a new thread.
@@ -181,9 +168,6 @@ public struct InboxSections: Sendable, Equatable {
     public static func section(_ thread: PhoneThread, now: Date, wakes: [String: PhoneSchedule] = [:]) -> PhoneSection {
         guard let state = thread.wait else { return legacySection(thread, now: now, wakes: wakes) }
         if state == .archived || thread.archivedAt != nil { return .archived }
-        if isCoordinator(thread) {
-            return state.section == .hibernating ? .hibernating : .coordinators
-        }
         if thread.starredAt != nil { return .starred }
         return state.section
     }
@@ -199,9 +183,6 @@ public struct InboxSections: Sendable, Equatable {
     /// takes a starred thread from all of these, whatever it's doing.
     public static func legacySection(_ thread: PhoneThread, now: Date, wakes: [String: PhoneSchedule] = [:]) -> PhoneSection {
         if thread.archivedAt != nil { return .archived }
-        if isCoordinator(thread) {
-            return legacyUnpinnedSection(thread, now: now, wakes: wakes) == .hibernating ? .hibernating : .coordinators
-        }
         if thread.starredAt != nil { return .starred }
         return legacyUnpinnedSection(thread, now: now, wakes: wakes)
     }
@@ -280,10 +261,10 @@ public struct InboxSections: Sendable, Equatable {
     /// The badge: threads waiting on an answer or wanting him (`counts`),
     /// as the Mac's Dock badge. A star doesn't take one out of it.
     public var needsYouCount: Int {
-        (coordinators + starred + inbox).filter(Self.counts).count
+        (starred + inbox).filter(Self.counts).count
     }
 
-    public var isEmpty: Bool { coordinators.isEmpty && starred.isEmpty && inbox.isEmpty && running.isEmpty && scheduled.isEmpty }
+    public var isEmpty: Bool { starred.isEmpty && inbox.isEmpty && running.isEmpty && scheduled.isEmpty }
 }
 
 /// Decides whether the next live thread snapshot should send `markSeen`: once
@@ -331,7 +312,6 @@ public struct MarkSeenGate: Sendable, Equatable {
 /// (ThreadSections.matching): every thread, the put-away ones too, each
 /// section cut down to the matches in its usual order.
 public struct ThreadSearch: Sendable, Equatable {
-    public var coordinators: [PhoneThread] = []
     public var starred: [PhoneThread] = []
     public var inbox: [PhoneThread] = []
     public var running: [PhoneThread] = []
@@ -355,7 +335,6 @@ public struct ThreadSearch: Sendable, Equatable {
         let keep: ([PhoneThread]) -> [PhoneThread] = { threads in
             threads.filter { (Self.matches($0, query) || found.contains($0.threadId)) && seen.insert($0.threadId).inserted }
         }
-        coordinators = keep(sections.coordinators)
         starred = keep(sections.starred)
         inbox = keep(sections.inbox)
         running = keep(sections.running)
@@ -372,7 +351,7 @@ public struct ThreadSearch: Sendable, Equatable {
         return [thread.title, thread.preview, thread.placeText, thread.keywords ?? ""].contains { $0.range(of: query, options: options) != nil }
     }
 
-    public var isEmpty: Bool { coordinators.isEmpty && starred.isEmpty && inbox.isEmpty && running.isEmpty && hibernating.isEmpty && archived.isEmpty }
+    public var isEmpty: Bool { starred.isEmpty && inbox.isEmpty && running.isEmpty && hibernating.isEmpty && archived.isEmpty }
 }
 
 /// What a row says at its right: the status while it means something, else

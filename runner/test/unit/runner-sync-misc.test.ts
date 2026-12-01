@@ -20,10 +20,13 @@ describe('coordinator-sync', () => {
     assert.equal(awakeDoc.coordinatorProjectId, 'p_threadbear');
     assert.equal(awakeDoc.view, 'inbox');
     assert.equal(forBackend(awakeDoc, COORDINATORS_API_VERSION, h.clock.now()).coordinatorProjectId, 'p_threadbear');
+    const idleDoc = toThreadDoc({ ...awake, waitState: 'hibernating' }, 'r1', h.clock.now());
+    assert.equal(idleDoc.coordinatorProjectId, 'p_threadbear');
+    assert.equal(idleDoc.view, 'hibernating');
     const t = { ...awake, snoozedUntil: new Date(h.clock.now() + 3600_000).toISOString(), starredAt: thread.lastActivityAt };
     const doc = toThreadDoc(t, 'r1', h.clock.now());
     assert.equal(doc.coordinatorProjectId, 'p_threadbear');
-    assert.equal(doc.view, 'hibernating');
+    assert.equal(doc.view, 'inbox');
     assert.equal(forBackend(doc, COORDINATORS_API_VERSION, h.clock.now()).coordinatorProjectId, 'p_threadbear');
     const old = forBackend(doc, COORDINATORS_API_VERSION - 1, h.clock.now());
     assert.equal(old.coordinatorProjectId, undefined);

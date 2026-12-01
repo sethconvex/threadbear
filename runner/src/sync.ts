@@ -1207,14 +1207,14 @@ export function defaultRunnerName(hostname = os.hostname()): string {
 
 // Which of the phone's lists a thread's in. A starred one that's hibernating
 // stays in the inbox list: the phone has Starred at the top of its inbox, and
-// doesn't load Hibernating at all while that's folded. A paused coordinator
-// that's hibernating moves to Hibernating like any other thread.
+// doesn't load Hibernating at all while that's folded. An idle quiet
+// coordinator (waitState "hibernating") goes to Hibernating unless starred.
 function threadView(t: Pick<ThreadSummary, 'archivedAt' | 'snoozedUntil' | 'starredAt' | 'coordinatorProjectId'> & { waitState?: string }, now: number): ThreadDoc['view'] {
   if (t.archivedAt) return 'den';
-  const isCoordinator = typeof t.coordinatorProjectId === 'string' && t.coordinatorProjectId.trim().length > 0;
-  if (t.starredAt && !isCoordinator) return 'inbox';
+  if (t.starredAt) return 'inbox';
   // Waiting on its own work: drawn under Running, so it's with the inbox's rows.
   if (t.waitState === 'onThreads' || t.waitState === 'landing' || t.waitState === 'appRestart') return 'inbox';
+  if (t.waitState === 'hibernating') return 'hibernating';
   return t.snoozedUntil && Date.parse(t.snoozedUntil) > now ? 'hibernating' : 'inbox';
 }
 

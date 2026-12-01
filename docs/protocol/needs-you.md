@@ -967,8 +967,8 @@ that isn't archived):
 | `needsYou` | Inbox | No turn or job going, and the last turn asked him for something he hasn't done, read or not, or ended without saying and he hasn't read it, or it's marked unread. A busy thread with an unread reply is `working` (Running) until its turn ends. |
 | `limit` | Inbox | Out of usage (`waitingForRoom`); carries on at the reset, but counts as wanting him. |
 | `done` | Inbox | Finished with nothing for him. |
-| `scheduled` | Hibernating | Idle, nothing for him, and a schedule will message it (never an active project coordinator, which stays awake as `done`). |
-| `hibernating` | Hibernating | Snoozed, and not waiting on its own work. |
+| `scheduled` | Hibernating | Idle, nothing for him, and a schedule will message it. |
+| `hibernating` | Hibernating | Snoozed and not waiting on its own work, or a quiet project coordinator idle with nothing for him. |
 | `archived` | Archived | Archived. |
 
 The moves between them are listed once, in `WAIT_MOVES`; a move it doesn't

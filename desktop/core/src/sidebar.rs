@@ -134,7 +134,7 @@ impl RowMode {
     /// hibernating says when it wakes.
     pub fn of(section: &str, t: &ThreadSummary, now_ms: i64) -> RowMode {
         match section {
-            "starred" | "hibernating" | "coordinators" if t.snoozed(now_ms) => RowMode::Hibernating,
+            "starred" | "hibernating" if t.snoozed(now_ms) => RowMode::Hibernating,
             "starred" | "hibernating" => RowMode::Inbox,
             "archived" => RowMode::Archive,
             _ => RowMode::Inbox,
@@ -1957,10 +1957,6 @@ mod tests {
         );
         let asleep = thread(json!({ "snoozedUntil": "2030-01-01T00:00:00Z" }));
         assert_eq!(RowMode::of("hibernating", &asleep, 0), RowMode::Hibernating);
-        assert_eq!(
-            RowMode::of("coordinators", &asleep, 0),
-            RowMode::Hibernating
-        );
         assert_eq!(
             RowMode::of("starred", &asleep, 0).actions(),
             &[RowAction::Star, RowAction::Unsnooze, RowAction::Archive]

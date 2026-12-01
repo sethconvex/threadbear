@@ -605,7 +605,7 @@ export type Runtime = {
   // that result. Mid-turn the CLI usually folds the result into the turn
   // it's in and opens none, so once the wake grace passes with no turn
   // (or the CLI exits) it finishes after all (settlePendingFinish).
-  finishPending?: { seq: number; turnId: string; lastText?: string; next: string[]; owed?: { turnId: string; seq?: number; reply?: string } };
+  finishPending?: { seq: number; turnId: string; lastText?: string; next: string[]; owed?: { turnId: string; seq?: number; reply?: string }; report?: () => void };
   // The helper's last result, held while a queued update, background job
   // or network retry could start another turn (settleHelperPending). Keep
   // its CLI for the same interval rather than evicting it for room.
@@ -1964,10 +1964,9 @@ export class Runner {
     return Boolean(this.coordinators?.isActive(threadId));
   }
 
-  // Whether a booked schedule moves this thread under Hibernating: active
-  // project coordinators always stay awake (Mike, 26 Nov 2026).
+  // Whether a booked schedule moves this thread under Hibernating.
   hibernatesForSchedule(threadId: string): boolean {
-    return this.scheduled(threadId) && !this.activeCoordinator(threadId);
+    return this.scheduled(threadId);
   }
 
   // The line for a move into or out of Hibernating for a schedule, once
@@ -1997,7 +1996,13 @@ export class Runner {
     // its line, for the moment before the turn began (Gemini's review, 26 Nov
     // 2026).
     const starting = st.rec.queue.length > 0 && !st.rt.turn;
-    return waitStateOf(sum, { now: this.clock.now(), scheduled: this.hibernatesForSchedule(st.rec.id) && !starting, helpers: this.coordinators?.helpersWorking(st.rec.id) ?? 0, queued: this.queueStarts(st) });
+    return waitStateOf(sum, {
+      now: this.clock.now(),
+      scheduled: this.hibernatesForSchedule(st.rec.id) && !starting,
+      helpers: this.coordinators?.helpersWorking(st.rec.id) ?? 0,
+      queued: this.queueStarts(st),
+      coordinator: Boolean(this.coordinators?.forThread(st.rec.id)),
+    });
   }
 
   // A message from Mike (or another thread) waits in the queue and will
@@ -4002,7 +4007,7 @@ export class Runner {
         this.markDirty(st);
       }
     }
-    if (said?.needs === 'nothing' && (turn.endTurn?.waitFor !== undefined || turn.endTurn?.waitForRuns !== undefined)) {
+    if ((said?.needs === 'nothing' && (turn.endTurn?.waitFor !== undefined || turn.endTurn?.waitForRuns !== undefined)) || this.coordinators?.observesThread(rec.id, rec.startedBy?.threadId)) {
       turn.projectReport = this.draining?.keep.has(rec.id) ? { toPrimary: true } : {};
     }
     const ev = this.emit(st, body, turn.turnId);
@@ -4066,22 +4071,22 @@ export class Runner {
     // for later: a job ending opens a turn that never shows it, so it could
     // put the thread away past "keep this open" (Codex review).
     const away = outcome === 'completed' && said?.needs === 'nothing' && rec.queue.every(q => isAutomaticInput(q) && q.beforeMessage) && !rt.approvals.size && !rec.interruptedMessages?.length;
-    // Active project coordinators stay awake (end_turn refuses archive, snooze
-    // and waitFor too, but a refused first call can still sit on turn.endTurn).
+    // Active project coordinators can hibernate/snooze and wait on work, but
+    // refuse archive until paused.
     const activeCoordinator = this.activeCoordinator(rec.id);
     const archive = !activeCoordinator && away && archiveFromTool(turn.endTurn);
     // Hibernating likewise (end_turn's snooze). Archive wins if it asked for both.
-    const snooze = !activeCoordinator && away && !archive ? snoozeFromTool(turn.endTurn) : undefined;
+    const snooze = away && !archive ? snoozeFromTool(turn.endTurn) : undefined;
     // Waiting on other threads (end_turn's waitFor), with snooze as the
     // latest it wakes.
-    const waitFor = !activeCoordinator && away && !archive ? waitForFromTool(turn.endTurn) : undefined;
+    const waitFor = away && !archive ? waitForFromTool(turn.endTurn) : undefined;
     // Waiting on GitHub workflow runs (end_turn's waitForRuns), likewise.
-    const forRuns = !activeCoordinator && away && !archive && !waitFor ? runsFromTool(turn.endTurn) : undefined;
+    const forRuns = away && !archive && !waitFor ? runsFromTool(turn.endTurn) : undefined;
     // Done for now but waiting to hear the app restarted onto its change
     // (wait_for_app_restart): it hibernates until that message wakes it,
     // a day at most as the request lapses then, rather than sitting in
     // Mike's inbox as done when it isn't (18 Nov 2026, 41324bd6).
-    const forApp = !activeCoordinator && away && !archive && !snooze && !waitFor && !forRuns && !!this.awaitingAppRestart?.(rec.id);
+    const forApp = away && !archive && !snooze && !waitFor && !forRuns && !!this.awaitingAppRestart?.(rec.id);
     // Done, with nothing left running: any thread waiting on this one hears.
     // Not if it put itself away to wait too, as it hasn't finished. An auto
     // turn counts (the one after a sub-agent or background job ends is
@@ -4099,7 +4104,7 @@ export class Runner {
     const reviewEnded = !turn.local && outcome === 'completed' && this.awaitedReview(rec) &&
       !waitForFromTool(turn.endTurn) && !snoozeFromTool(turn.endTurn) && !runsFromTool(turn.endTurn);
     const done = (reviewEnded || (outcome === 'completed' && said?.needs === 'nothing' && !archive && !forApp &&
-      (activeCoordinator || (!snoozeFromTool(turn.endTurn) && !waitForFromTool(turn.endTurn) && !runsFromTool(turn.endTurn))))) && !rec.queue.length &&
+      !snoozeFromTool(turn.endTurn) && !waitForFromTool(turn.endTurn) && !runsFromTool(turn.endTurn))) && !rec.queue.length &&
       !rec.subagents?.some((a) => a.status === 'running') && !rt.tasks.length && !rt.approvals.size;
     // A job that ended mid-turn or just before: the CLI may open a turn to
     // read its result, so the finish waits for the wake grace to pass with
@@ -4214,14 +4219,20 @@ export class Runner {
     // Other threads or workflow runs still going keep this turn out of the
     // project event batch. A refused, empty or already-settled wait leaves
     // a normal report, with the preview captured when the turn ended.
+    const stillBusy = outcome === 'completed' && (waitingOnProjectWork || Boolean(review) || Boolean(rec.labReviewOwed) || Boolean(rt.turn) || rec.queue.length > 0 || rt.tasks.length > 0 || Boolean(rec.subagents?.some((a) => a.status === 'running')));
+    const drainWaiting = outcome === 'completed' && (waitingOnProjectWork || Boolean(review) || Boolean(rec.labReviewOwed) || Boolean(rt.finishPending) || rt.tasks.length > 0 || Boolean(rec.subagents?.some((a) => a.status === 'running')));
     if (turn.projectReport?.toPrimary) {
-      this.notify({ method: 'drain.projectWait', params: { threadId: rec.id, turnId: turn.turnId, waiting: waitingOnProjectWork } });
+      this.notify({ method: 'drain.projectWait', params: { threadId: rec.id, turnId: turn.turnId, waiting: drainWaiting } });
     }
-    if (turn.projectReport?.ifNotWaiting && !waitingOnProjectWork) {
-      try {
-        turn.projectReport.ifNotWaiting();
-      } catch (e) {
-        this.log.error('could not report a completed project turn', { threadId: rec.id, error: String(e) });
+    if (turn.projectReport?.ifNotWaiting) {
+      if (outcome === 'completed' && !stillBusy && rt.finishPending) {
+        rt.finishPending.report = turn.projectReport.ifNotWaiting;
+      } else if (!stillBusy) {
+        try {
+          turn.projectReport.ifNotWaiting();
+        } catch (e) {
+          this.log.error('could not report a completed project turn', { threadId: rec.id, error: String(e) });
+        }
       }
     }
     // The check a wake gave it (runner/hibernation.ts, wakeToCheck) is over
@@ -4312,6 +4323,13 @@ export class Runner {
     if (review) this.waitOnReview(st, review);
     else if (!rec.labReviewOwed) this.markFinished(st, p.lastText);
     if (review || rec.labReviewOwed || rec.archivedAt || asleep || this.stopping || rt.holds?.has('handover')) return;
+    if (p.report) {
+      try {
+        p.report();
+      } catch (e) {
+        this.log.error('could not report a settled project turn', { threadId: rec.id, error: String(e) });
+      }
+    }
     if (rec.unarchivedBySchedule) {
       const by = rec.unarchivedBySchedule.by;
       this.park(st, { kind: 'scheduleRunEnded' });
@@ -4837,8 +4855,8 @@ export class Runner {
     this.checkControlCeiling(params.threadId, params.controlCeiling);
     const { rec, rt } = st;
     if (params.permissionMode !== undefined) this.checkHelperPermissionChange(st, params.permissionMode);
-    if (this.activeCoordinator(rec.id) && (params.archived || params.snoozedUntil)) {
-      throw new RpcError(ErrorCode.badParams, 'Pause this project’s coordinator before archiving or hibernating its conversation.');
+    if (this.activeCoordinator(rec.id) && params.archived) {
+      throw new RpcError(ErrorCode.badParams, 'Pause this project’s coordinator before archiving its conversation.');
     }
     // Checked before anything changes, so a refused rename changes nothing else either.
     if (params.title !== undefined && params.titleBy === 'agent' && rec.titleByMike && params.title.trim() !== rec.title) {

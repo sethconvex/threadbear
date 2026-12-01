@@ -653,11 +653,12 @@ public final class FakeBackend: Backend, @unchecked Sendable {
             let all = lock.withLock { Array(threadsById.values) }
             let now = Date.now
             return all.filter { t in
-                let pinnedStar = t.starredAt != nil && t.coordinatorProjectId == nil
+                let pinnedStar = t.starredAt != nil
+                let asleep = InboxSections.isSnoozed(t, now: now) || t.wait == .hibernating
                 switch view {
                 case .den: return t.archivedAt != nil
-                case .hibernating: return t.archivedAt == nil && !pinnedStar && InboxSections.isSnoozed(t, now: now)
-                case .inbox: return t.archivedAt == nil && (pinnedStar || !InboxSections.isSnoozed(t, now: now))
+                case .hibernating: return t.archivedAt == nil && !pinnedStar && asleep
+                case .inbox: return t.archivedAt == nil && (pinnedStar || !asleep)
                 }
             }.sorted { $0.lastActivityAt > $1.lastActivityAt }
         }
@@ -675,7 +676,7 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         watch { [unowned self] in
             let all = lock.withLock { Array(threadsById.values) }
             let now = Date.now
-            return PhoneCounts(hibernating: all.filter { $0.archivedAt == nil && !($0.starredAt != nil && $0.coordinatorProjectId == nil) && InboxSections.isSnoozed($0, now: now) }.count,
+            return PhoneCounts(hibernating: all.filter { $0.archivedAt == nil && $0.starredAt == nil && (InboxSections.isSnoozed($0, now: now) || $0.wait == .hibernating) }.count,
                                den: all.filter { $0.archivedAt != nil }.count)
         }
     }

@@ -1080,7 +1080,7 @@ impl Threadbear {
     }
 
     pub(crate) fn archive_row(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.guard_active_coordinator_put_away(&id, cx) {
+        if self.guard_active_coordinator_archive(&id, cx) {
             return;
         }
         let next = self.neighbour_of(&id, cx, now_ms());
@@ -1130,9 +1130,6 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.guard_active_coordinator_put_away(&id, cx) {
-            return;
-        }
         let next = self.neighbour_of(&id, cx, now_ms());
         let from_inbox = self.in_inbox(&id, cx);
         // The open thread's page sinks into the moon (archive_flight.rs).
@@ -1205,9 +1202,6 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.guard_active_coordinator_put_away(&id, cx) {
-            return;
-        }
         let next = self.neighbour_of(&id, cx, now_ms());
         self.launch_flight(&id, crate::archive_flight::Destination::Hibernate, cx);
         self.update_thread(
@@ -1236,9 +1230,6 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.guard_active_coordinator_put_away(&id, cx) {
-            return;
-        }
         let next = self.neighbour_of(&id, cx, now_ms());
         self.launch_flight(&id, crate::archive_flight::Destination::Hibernate, cx);
         let before = self.threads.get(&id).cloned();
@@ -1278,13 +1269,8 @@ impl Threadbear {
     /// A row button's tip, as drawn and as `dump` lists it. A greyed-out
     /// Delete on another runner's thread names the Mac to delete it on.
     pub(crate) fn row_action_tip(&self, action: RowAction, t: &ThreadSummary) -> String {
-        if self.is_active_coordinator_thread(&t.id) {
-            if action == RowAction::Snooze {
-                return "Pause this project's coordinator to hibernate".to_owned();
-            }
-            if action == RowAction::Archive {
-                return "Pause this project's coordinator to archive".to_owned();
-            }
+        if self.is_active_coordinator_thread(&t.id) && action == RowAction::Archive {
+            return "Pause this project's coordinator to archive".to_owned();
         }
         let on_box = self.on_box(t);
         match t.runner_id.as_deref() {
@@ -1591,17 +1577,11 @@ impl Threadbear {
                 rows.push(if pause_busy { item.disabled() } else { item });
             }
         }
-        if active_coordinator {
-            rows.push(
-                MenuRow::item("Hibernate (pause first)", "moon.zzz", MenuAction::Wake).disabled(),
-            );
-        } else {
-            rows.push(MenuRow::submenu(
-                "Hibernate",
-                "moon.zzz",
-                self.snooze_menu_rows(),
-            ));
-        }
+        rows.push(MenuRow::submenu(
+            "Hibernate",
+            "moon.zzz",
+            self.snooze_menu_rows(),
+        ));
         if t.snoozed_until.is_some() {
             rows.push(MenuRow::item("Wake", "sun.max", MenuAction::Wake));
         }
@@ -1966,9 +1946,6 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.guard_active_coordinator_put_away(&id, cx) {
-            return;
-        }
         let menu_rows = self.snooze_menu_rows();
         self.open_menu(Some(id), menu_rows, position, true, window, cx);
     }
@@ -1980,9 +1957,6 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.guard_active_coordinator_put_away(&id, cx) {
-            return;
-        }
         let entity = cx.entity().downgrade();
         let field = cx.new(|cx| InputState::new(window, cx).placeholder(rows::WAKE_PLACEHOLDER));
         let field_focus = field.clone();
@@ -2021,9 +1995,6 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.guard_active_coordinator_put_away(&id, cx) {
-            return;
-        }
         style::refresh_system_clock();
         use gpui_kit::component::calendar::{Calendar, CalendarState, Matcher};
         use gpui_kit::component::time_field::{
@@ -2321,7 +2292,7 @@ impl Threadbear {
                     });
                     body = place(t.id.clone(), far.row(&t.id, row, gap.unwrap_or(0.)), body);
                     // Its sub-agents' rows (a few, and rare) are always built.
-                    if !matches!(section.key, "hibernating" | "archived" | "coordinators") {
+                    if !matches!(section.key, "hibernating" | "archived") {
                         for (i, sub) in self
                             .render_subagents(t, section.key, now, &p, cx)
                             .into_iter()
@@ -2645,7 +2616,6 @@ impl Threadbear {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let symbol = match key {
-            "coordinators" => "sparkles",
             "starred" => "star",
             "inbox" => "tray",
             "running" => "bolt",
@@ -3531,53 +3501,36 @@ impl Threadbear {
                         .into_any_element()
                 }
                 RowAction::Snooze => {
-                    if self.is_active_coordinator_thread(&t.id) {
-                        tipped!(
-                            div()
-                                .flex_none()
-                                .size(px(22.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .opacity(0.35),
-                            key,
-                            self.row_action_tip(*action, t)
-                        )
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(icon(symbol, 13., p.secondary))
-                        .into_any_element()
-                    } else {
-                        let id = id.clone();
-                        let anchor = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
-                        let measured = anchor.clone();
-                        let listener = cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                            let at = anchor
-                                .get()
-                                .map(|b| point(b.left(), b.bottom() + px(4.)))
-                                .unwrap_or_else(|| below(ev.position()));
-                            this.open_hibernate_menu(id.clone(), at, window, cx);
-                        });
-                        div()
-                            .relative()
-                            .flex_none()
-                            .size(px(22.))
-                            .child(
-                                canvas(
-                                    move |bounds, _, _| measured.set(Some(bounds)),
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .size_full(),
+                    let id = id.clone();
+                    let anchor = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
+                    let measured = anchor.clone();
+                    let listener = cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        let at = anchor
+                            .get()
+                            .map(|b| point(b.left(), b.bottom() + px(4.)))
+                            .unwrap_or_else(|| below(ev.position()));
+                        this.open_hibernate_menu(id.clone(), at, window, cx);
+                    });
+                    div()
+                        .relative()
+                        .flex_none()
+                        .size(px(22.))
+                        .child(
+                            canvas(
+                                move |bounds, _, _| measured.set(Some(bounds)),
+                                |_, _, _, _| {},
                             )
-                            .child(icon_button(
-                                key,
-                                icon(symbol, 13., p.secondary),
-                                tip,
-                                &p,
-                                listener,
-                            ))
-                            .into_any_element()
-                    }
+                            .absolute()
+                            .size_full(),
+                        )
+                        .child(icon_button(
+                            key,
+                            icon(symbol, 13., p.secondary),
+                            tip,
+                            &p,
+                            listener,
+                        ))
+                        .into_any_element()
                 }
                 RowAction::Archive => {
                     if self.is_active_coordinator_thread(&t.id) {
@@ -3790,10 +3743,7 @@ impl Threadbear {
                 None
             };
             let finished_shown = key != "inbox" && key != "starred";
-            let subagents: Vec<Value> = if matches!(
-                key,
-                "hibernating" | "archived" | "coordinators"
-            ) {
+            let subagents: Vec<Value> = if matches!(key, "hibernating" | "archived") {
                 vec![]
             } else {
                 let is_selected = selected_thread.as_deref() == Some(t.id.as_str());
@@ -4696,7 +4646,7 @@ pub(crate) fn automation(
             // An inbox heading, as clicking it does. The Rust app's section keys
             // are the Swift enum's raw values.
             let section = cmd["section"].as_str().unwrap_or("");
-            let key: &'static str = ["coordinators", "starred", "inbox", "running", "hibernating", "archived"].into_iter().find(|k| *k == section).ok_or_else(|| format!("section must be one of coordinators, starred, inbox, running, hibernating, archived, not {section:?}"))?;
+            let key: &'static str = ["starred", "inbox", "running", "hibernating", "archived"].into_iter().find(|k| *k == section).ok_or_else(|| format!("section must be one of starred, inbox, running, hibernating, archived, not {section:?}"))?;
             app.update(cx, |t, cx| {
                 if name == "expand" {
                     t.folded.remove(key);

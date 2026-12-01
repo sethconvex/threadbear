@@ -15,9 +15,9 @@ other, and the app never connects to another Mac.
   provider, model?, status, needsYou, unread, preview, createdAt,
   lastActivityAt, snoozedUntil?, archivedAt?, startedBy?, asked?, keywords?,
   permissionMode?, coordinatorProjectId?`
-  (`coordinatorProjectId` from API 102, an optional nonempty project id for
-  the Coordinators section above Starred; ignored when malformed and archived
-  still wins. It remains on the relay summary when that thread opens.)
+  (`coordinatorProjectId` from API 102, an optional nonempty project id linking
+  the thread to its project home; ignored when malformed. It remains on the
+  relay summary when that thread opens.)
   (`startedBy` from API 23, without its `threadId`; `asked` from API 32; `keywords` from API 74;
   `permissionMode` from API 88, which the backend cuts to 16 bytes for a
   runner key). Another Mac's composer shows a thread's `permissionMode` as

@@ -182,13 +182,14 @@ all meet. So:
   `BackendCompatibility.minimumAPIVersion` (ThreadbearKit).
 
 Project coordinators (API 102) add optional `coordinatorProjectId` to the
-phone thread and sidebar index rows. A nonempty string moves the thread to
-Coordinators above Starred; archived still wins. The runner keeps sleeping
-coordinators in the inbox view so their heading remains visible. Older
-backends receive ordinary thread rows without the field; older apps ignore
-it. The phones and website can read and message a coordinator and answer its
-questions. The experiment's project home, editable project state and setup
-controls are initially in the Mac app.
+phone thread and sidebar index rows so desktop knows which project home to open.
+Quiet coordinators sort through the ordinary sections (Hibernating when idle,
+Inbox when they need you, Running while working, Starred when starred). Older
+backends receive ordinary thread rows without the field; older apps still move
+idle coordinators to Hibernating via `waitState: "hibernating"` and
+`view: "hibernating"`. The phones and website can read and message a coordinator
+and answer its questions. The experiment's project home, editable project state
+and setup controls are initially in the Mac app.
 
 ## 6. The phone's API
 

@@ -80,7 +80,7 @@ it to another login; it carries on by itself when the limit resets.
 
 To keep a thread at the very top, star it: hover its row and press the star,
 or use its right-click or ... menu. Starred threads sit in a Starred section
-at the top by default (above Coordinators and Inbox), whatever they're doing,
+at the top by default (above Inbox), whatever they're doing,
 hibernating ones too, in the order you starred them, so they don't jump around.
 Archiving one moves it to Archived; bring it back and it's starred again.
 You can drag any section heading up or down to rearrange the sidebar's
@@ -958,9 +958,9 @@ if there's more to say: "Hibernated by you on Tue 24 Nov, 3:32 pm, until
 Wed 25 Nov, 9:00 am." A thread that's done with a check-in booked moves
 under Hibernating by itself, with no snooze, and its line says so and
 names the check-in; it goes back to the Inbox, saying so, if the check-in
-is deleted or paused. Active project coordinators stay awake under
-Coordinators instead of hibernating; pause a coordinator first (from its
-header or right-click menu) to hibernate or archive it. A thread Quiet inbox archived says so, with the
+is deleted or paused. Idle project coordinators rest quietly under Hibernating
+until they need you or a check-in wakes them; pause a coordinator first (from
+its header or right-click menu) to archive it. A thread Quiet inbox archived says so, with the
 model's reason, and hovering the line says what Quiet inbox is; one brought
 back because Quiet inbox shouldn't have hidden it says that, and whether you
 or an agent brought it back. These lines never fold into the turn's work
@@ -1406,9 +1406,13 @@ With the **Project coordinators** experiment enabled, a project's page offers
 its model or provider at any time from the composer. A thread can do the same
 for you: ask it to make a project and hand it to a coordinator, and it starts one
 with a charter, starting to-dos and a note on where things stand (a thread that
-asks before edits puts up a card first). It runs on this Mac; its
-conversation stays in a Coordinators section below Starred by default, while routine helpers
-run as hidden sessions out of the inbox and appear on the Activity tab.
+asks before edits puts up a card first). It runs on this Mac as a quiet
+background sweeper: there is no pinned Coordinators section, so it rests under
+Hibernating whenever nothing needs you, pops into Inbox when it has a decision
+or check-in for you, and stays in Starred if you star it. Routine work runs in
+normal parallel threads in the project, which show in Running, auto-archive via
+Quiet inbox when they finish cleanly, and ask you directly in Inbox when they
+need your input.
 The project home has **Conversation**, **Activity**, **Tasks** and **Threads**
 tabs. On a narrow window the tabs move below the bar. **Tasks** shows a
 Linear-style list grouped by urgency (**Needs you**, **In progress**,
@@ -1429,18 +1433,17 @@ you can merge it. Helpers report to the coordinator, which checks their results
 and brings you decisions it cannot settle. Ask it for a side job that isn't part of the
 project and it offers a button in its reply that starts a new thread for it,
 only when you press it, rather than filing the job under the project. An
-active coordinator stays awake under Coordinators and cannot be hibernated or
-archived. Right-click its row (or press Pause in the project header) to pause
-it and its helpers. When paused, the composer shows a banner with Resume, and
-you can hibernate or archive the thread like any other (hibernating moves it
-under Hibernating). Resume reconciles interrupted work first and wakes it back
-into Coordinators. Other Macs, the phones and the
+active coordinator rests under Hibernating when idle and can be snoozed like
+any other thread; pause it first (from its header or right-click menu) to
+archive it. When paused, the composer shows a banner with Resume. Resume
+reconciles interrupted work first. Other Macs, the phones and the
 website show the coordinator's
 conversation and questions, while setup and the living document are desktop
-controls in this version. The coordinator can follow project-thread completions,
-literal interest keywords and times it schedules itself; automatic email, Slack
-and Sentry routing is not part of this first experiment. Account usage remains
-in Usage.
+controls in this version. The coordinator wakes on your messages, scheduled
+check-ins and deadlines, direct messages from other threads, and when threads it
+started finish cleanly or fail (rather than waking on every unrelated thread in
+the project); automatic email, Slack and Sentry routing is not part of this
+experiment. Account usage remains in Usage.
 
 ## The librarian
 <!-- slug: librarian -->

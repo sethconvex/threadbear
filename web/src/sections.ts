@@ -4,8 +4,8 @@
 // shared/cases/wait-states.json. No React here, so the tests can run it bare.
 import { folderName } from './format.ts';
 
-export type SectionKey = 'starred' | 'coordinators' | 'inbox' | 'running' | 'hibernating' | 'archived';
-export const SECTIONS: SectionKey[] = ['starred', 'coordinators', 'inbox', 'running', 'hibernating', 'archived'];
+export type SectionKey = 'starred' | 'inbox' | 'running' | 'hibernating' | 'archived';
+export const SECTIONS: SectionKey[] = ['starred', 'inbox', 'running', 'hibernating', 'archived'];
 
 export type InboxOrder = 'needsYou' | 'newest' | 'oldest';
 
@@ -204,7 +204,6 @@ export function wakesOf(schedules: ScheduleRow[]): Map<string, number> {
 // so is one put away waiting on its own work (onThreads, landing,
 // appRestart), which goes under Running though it has a snooze.
 export function build<T extends ThreadRow>(rows: T[], now: number, wakes: Map<string, number>, order: InboxOrder) {
-  const coordinators: T[] = [];
   const starred: T[] = [];
   const inbox: T[] = [];
   const running: T[] = [];
@@ -212,12 +211,6 @@ export function build<T extends ThreadRow>(rows: T[], now: number, wakes: Map<st
   for (const r of rows) {
     const state = waitStateOf(r);
     if (r.archivedAt || state === 'archived') continue;
-    if (isCoordinator(r)) {
-      const section = state ? (state === 'scheduled' ? 'scheduled' : state === 'hibernating' ? 'skip' : WAIT_SECTION[state]) : legacySection(r, now, wakes);
-      if (section === 'scheduled') scheduled.push(r);
-      else if (section !== 'skip') coordinators.push(r);
-      continue;
-    }
     if (r.starredAt) {
       starred.push(r);
       continue;
@@ -229,7 +222,6 @@ export function build<T extends ThreadRow>(rows: T[], now: number, wakes: Map<st
     else if (section === 'scheduled') scheduled.push(r);
   }
   // Oldest star first, so they stay put while Mike goes back and forth.
-  coordinators.sort((a, b) => a.coordinatorProjectId!.localeCompare(b.coordinatorProjectId!) || a.threadId.localeCompare(b.threadId));
   starred.sort((a, b) => a.starredAt!.localeCompare(b.starredAt!) || a.threadId.localeCompare(b.threadId));
   if (order === 'needsYou') inbox.sort((a, b) => urgency(a) - urgency(b) || newestFirst(a, b));
   // A card waiting on Mike (ask_secret, a question, a permission) goes first
@@ -237,7 +229,7 @@ export function build<T extends ThreadRow>(rows: T[], now: number, wakes: Map<st
   else if (order === 'newest') inbox.sort((a, b) => cardFirst(a, b) || newestFirst(a, b));
   else inbox.sort((a, b) => cardFirst(a, b) || newestFirst(b, a));
   running.sort(newestFirst);
-  return { coordinators, starred, inbox, running, scheduled };
+  return { starred, inbox, running, scheduled };
 }
 
 // The Hibernating heading's rows: soonest to wake first, each once (a thread

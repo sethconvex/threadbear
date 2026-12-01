@@ -662,10 +662,14 @@ Highlights pane pins durable Open loops above the living project brief (shared
 collapsible Agent memory drawer at the bottom so technical agent notes stay out
 of the way unless opened. These fields remain the same canonical records
 `projects.get` and `projects.update` read and write. The conversation is the
-audit trail. Routine work uses runner-managed hidden helper sessions (started
-and resumed through the `coordinator` tool, never separate inbox threads),
-shown in Activity and `threads.subagent` even when the coordinator's idle CLI
-exits. The coordinator alone brings helper questions and permission requests to the user.
+audit trail. Coordinators act as quiet background sweepers: they have no pinned
+sidebar section, rest under Hibernating when idle with nothing for the user, and
+surface in Inbox only when they need the user (or in Starred if starred). Routine
+work runs in normal, parallel visible threads in the project (started via
+`create_thread` or `startHelper`), which show in Running, auto-archive via Quiet
+inbox when they finish cleanly with nothing for the user, and ask the user
+directly in Inbox when they need input. Legacy hidden helper sessions from older
+runs remain supported on Activity and `threads.subagent` until finished.
 
 `projects.update` optionally takes `ifUnchanged: { goals?, state?, notes? }`.
 The owning runner compares every supplied baseline before writing anything. A
@@ -745,15 +749,15 @@ completion wakes the coordinator to check `doneWhen` before `completeTask`.
 Use `dropTask` with a `summary` of why a to-do is no longer needed. History records
 `droppedAt` and `reason`. Dropping is refused while a helper is working or once the
 to-do is done. Older sessions use `archiveTask` with a `summary` to drop a to-do.
-`read_thread` reaches a coordinator's own hidden helpers by short id too;
-`send_message` refuses hidden helpers. Its owning coordinator can use the
-`resumeHelper` action with the exact `taskId` or `helperId` and a new `brief`
-to pass an update to a helper already at work. The update reaches that run
-as another message. The usual runner queue applies if the message cannot go
-into the current turn. The run keeps its identity and the task stays in
-progress, and the coordinator can still start only one helper at a time.
+`read_thread` reaches a coordinator's own legacy hidden helpers by short id too;
+`send_message` refuses legacy hidden helpers (`coordinatorHelperFor`), while
+normal visible threads started by a coordinator can be messaged normally. A
+coordinator can run multiple spawned threads in parallel (no one-at-a-time cap)
+using `create_thread` (defaulting to the project's folder and pinning the new
+thread to the project) or `coordinator` action `startHelper`, and can send
+follow-ups to a task's thread via `resumeHelper` (or `send_message`).
 Model and login changes wait for a later dispatch. An update can only reach
-a helper that has no more access than the coordinator has saved. The
+a task thread or helper that has no more access than the coordinator has saved. The
 runner keeps restricted updates in its own queue so it can check that
 limit again just before sending. The helper report tells the coordinator if
 a change of permissions kept an update from reaching the helper. Wait
@@ -974,25 +978,10 @@ transcript even without a final tool result. ACP sends only the rejection.
 Antigravity coordinators delegate web search that can be reported as `other`.
 A name or query cannot verify a read-only tool. Claude has built-in Grep and Glob.
 
-Pause blocks new dispatch and all coordinator/helper tool calls, cancels pending
-wake timers and interrupts its CLI. Resume reconciles interrupted work. If a
-runner is stopping or handing over, refusals say to wait for the runner to come
-back. A disabled coordinator feature is reported separately. Pause does
-not pause independent threads that the coordinator messages. Completion/failure
-events from project threads and matching interest keywords batch for ten minutes and are deduplicated.
-Local turns parked on other threads or workflow runs and helper progress do not wake it.
-An explicit timer or helper question wakes it without batching. Sources remain quoted event data.
+Pause stops coordinator dispatch, cancels timers and interrupts its CLI (and legacy helpers), leaving visible spawned threads running. Resume reconciles interrupted work. Coordinators wake only on user messages, scheduled sweeps / `wakeAt` / due tasks, explicit `send_message` updates, or when a thread they spawned finishes cleanly or fails (never on unrelated project threads, nor while a spawned thread waits on the user in Inbox). Sources remain quoted event data.
 
-Queued coordinator updates survive runner recovery. An update already started
-has a durable receipt; a still-queued update remains queued rather than becoming
-an unsent-message note. Runner handover ends coordinator sessions and records
-unfinished work before the replacement takes over the registry. A project with
-an active coordinator cannot be deleted or merged: pause it first. An active coordinator also stays awake (never moves to `scheduled` for a booked schedule, and refuses `snooze`, `waitFor`, `archive` and `threads.hibernateWhen` until paused). Removal then
-archives its conversation and execution records before removing the identity.
+Queued updates survive recovery with durable receipts. Handover ends coordinator sessions before transferring the registry. Deleting or merging a project requires pausing its coordinator first, then archives its conversation and records. Active coordinators rest quietly in `hibernating` (or `scheduled` with a booked schedule) when idle with nothing for the user, and allow `snooze`, `waitFor` and `waitForRuns`; only `archive` requires pausing first.
 
-This version watches completed project threads and literal interest keywords.
-It does not yet classify incoming email, Slack or Sentry through the librarian.
-The project document follows the existing canonical project updates in place;
-a browsable document-version history and per-edit source links are not included.
+This version reads other project threads on demand during sweeps rather than classifying email, Slack or Sentry through the librarian. The project document updates canonical project fields in place without version history.
 
 

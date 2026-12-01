@@ -1083,11 +1083,19 @@ export function buildThreadbearTools(
         if ((when === undefined) === (cron === undefined)) throw new Error('Give exactly one of when (once) and cron (repeating).');
         if (runner && !new_thread) throw new Error("runner is for new_thread schedules; one that sends to a thread runs on that thread's runner.");
         if (!new_thread && (f || acc || pl || model || modelFallback || effort || permissionMode || star)) throw new Error('Folder, login, model and thread settings are for new_thread schedules.');
+        const ownCoord = opts.coordinators?.()?.forThread(selfId);
+        if (ownCoord) {
+          if (new_thread) throw new Error('A project coordinator can only schedule sweeps on its own thread (omit new_thread).');
+          if (check?.trim()) throw new Error('A project coordinator has no shell, so its schedules cannot run a shell check command.');
+        }
         // From a thread not in full mode, new threads get its mode unless
         // the call says otherwise, and anything above it asks (raising access).
         const caller = await restricted();
         const mode = new_thread ? (permissionMode ?? caller?.mode) : undefined;
         const toThread = !new_thread ? await resolve(threadId ?? alias) : undefined;
+        if (ownCoord && toThread !== selfId) {
+          throw new Error('A project coordinator can only schedule sweeps on its own thread. To schedule work elsewhere, ask that thread with send_message.');
+        }
         // Its ceiling (schedules.ts, "Ceilings"): as far as this thread can
         // reach, or the other thread's access as the card shows it if that's
         // more (Mike allowed it there). None from Full.
@@ -1161,6 +1169,16 @@ export function buildThreadbearTools(
         const { check, checkTimeoutSecs } = rest as { check?: string | null; checkTimeoutSecs?: number | null };
         const s = mustSchedules();
         const current = await s.find(scheduleId);
+        const ownCoord = opts.coordinators?.()?.forThread(selfId);
+        if (ownCoord) {
+          if (current.threadId !== selfId) throw new Error('A project coordinator can only edit schedules belonging to its own thread.');
+          if (typeof check === 'string' && check.trim()) throw new Error('A project coordinator has no shell, so its schedules cannot run a shell check command.');
+          const keepsCheck = Boolean(current.check) && check === undefined;
+          const mutatesBeyondPause = [text, title, when, cron, timezone, f, acc, pl, model, modelFallback, effort, permissionMode, star, checkTimeoutSecs].some((x) => x !== undefined) || paused === false;
+          if (keepsCheck && mutatesBeyondPause) {
+            throw new Error('A project coordinator cannot reschedule, resume or edit a schedule that has a shell check command; pause it or remove its check first.');
+          }
+        }
         // Raising access (above): from a thread not in full mode, raising a
         // schedule's mode, changing one whose runs have more access than
         // this thread or that has a check, or adding a check, asks.
@@ -1270,6 +1288,9 @@ export function buildThreadbearTools(
       handle(async ({ scheduleId }, extra) => {
         const s = mustSchedules();
         const sc = await s.find(scheduleId);
+        if (opts.coordinators?.()?.forThread(selfId) && sc.threadId !== selfId) {
+          throw new Error('A project coordinator can only delete schedules belonging to its own thread.');
+        }
         // From a thread not in full mode, deleting one whose runs have more
         // access than this thread, or that runs a shell command Mike
         // approved, asks first (Daybreak finding 138; rpc-gate.ts asks the same).
@@ -1743,15 +1764,12 @@ export function buildThreadbearTools(
     throw new Error(ALREADY_ENDED);
   };
 
-  // Active project coordinators stay awake: refuse archive, snooze and
-  // waitFor in end_turn so the agent sees why and ends normally instead.
+  // Active project coordinators can hibernate/snooze and wait on work, but
+  // refuse archive until paused.
   const checkCoordinatorStayAwake = (input: { archive?: unknown; snooze?: unknown; waitFor?: unknown; waitForRuns?: unknown }): void => {
     if (!opts.coordinators?.()?.isActive(selfId)) return;
-    const hasSnooze = typeof input.snooze === 'string' && input.snooze.trim().length > 0;
-    const hasWaitFor = Array.isArray(input.waitFor) && input.waitFor.length > 0;
-    const hasWaitForRuns = input.waitForRuns === true || (Array.isArray(input.waitForRuns) && input.waitForRuns.length > 0);
-    if (input.archive === true || hasSnooze || hasWaitFor || hasWaitForRuns) {
-      throw new Error('Not ended: an active project coordinator stays awake and cannot be archived or hibernated. Leave archive, snooze, waitFor and waitForRuns out of end_turn (use coordinator action update with wakeAt for a timed follow-up).');
+    if (input.archive === true) {
+      throw new Error('Not ended: an active project coordinator cannot be archived until paused. Leave archive out of end_turn (use snooze, schedule_message or coordinator action update with wakeAt for a timed follow-up).');
     }
   };
 
@@ -2238,7 +2256,7 @@ export function buildThreadbearTools(
     endTurn(),
     ...(isCoordinator ? [tool(
       'coordinator',
-      'Organize your project Tasks board. addWorkTask and addTask need title and doneWhen. Use moveWorkTask for groups and parents, and updateWorkTask for state. startHelper takes a taskId or title. Use resumeHelper for existing runs. Ask for decisions via end_turn with taskId if on the board. Use answer for helper questions only.',
+      'Organize your project Tasks board. addWorkTask and addTask need title and doneWhen. Use moveWorkTask for groups and parents, and updateWorkTask for state. Delegate concrete work via create_thread (parallel normal project threads); startHelper and resumeHelper remain only for legacy helpers. Ask for decisions via end_turn with taskId if on the board.',
       {
         action: z.enum(['get', 'addWorkItem', 'updateWorkItem', 'removeWorkItem', 'addWorkTask', 'updateWorkTask', 'moveWorkTask', 'postponeTask', 'addTask', 'selectTask', 'completeTask', 'archiveTask', 'dropTask', 'startHelper', 'resumeHelper', 'openLoop', 'updateLoop', 'closeLoop', 'update', 'answer']),
         ...workTaskEditShape,
@@ -2506,12 +2524,24 @@ export function buildThreadbearTools(
         // Where it would run, as the card says it (the real folder here; a
         // path on another machine as given).
         const head = await from();
+        const ownCoord = opts.coordinators?.()?.forThread(selfId);
+        if (ownCoord && runner?.trim()) {
+          throw new Error('A project coordinator only starts threads on its own runner. Offer work on another machine with add_button.');
+        }
+        const scopedCwd = ownCoord ? opts.coordinators!()!.resolveThreadFolder(ownCoord.projectId, f) : undefined;
         const ask = async (there: boolean): Promise<{ cwd?: string }> => {
-          const cwd = there ? f?.trim() : await folder(f ?? '.');
+          const cwd = ownCoord ? scopedCwd : (there ? f?.trim() : await folder(f ?? '.'));
           const target: Authority = { mode: permissionMode ?? 'full' };
           if (caller && above(target, caller)) {
             await confirm('create_thread', [`Start a thread with ${accessName(target)}${cwd ? ` in ${cwd}` : ''}${there ? ` on ${runner!.trim()}` : ''}`], { from: head.trim(), text, ...(title?.trim() ? { title: title.trim() } : {}), folder: cwd, permissionMode: target.mode, ...(there ? { runner } : {}) }, extra?.signal);
-            if (!there) await sameFolder(f ?? '.', cwd!);
+            if (!there) {
+              if (ownCoord) {
+                const rechecked = opts.coordinators!()!.resolveThreadFolder(ownCoord.projectId, f);
+                if (rechecked !== cwd) throw new Error('That folder changed while you were being asked. Ask again.');
+              } else {
+                await sameFolder(f ?? '.', cwd!);
+              }
+            }
           }
           return { cwd };
         };
@@ -2543,11 +2573,18 @@ export function buildThreadbearTools(
           model,
           effort,
           permissionMode,
-          startedBy: { kind: 'thread', label: 'Agent', threadId: selfId, ...(why?.trim() ? { why: cutSafely(why.replace(/\s+/g, ' ').trim(), MAX_BYLINE) } : {}) },
+          startedBy: { kind: 'thread', label: ownCoord ? 'Coordinator' : 'Agent', threadId: selfId, ...(why?.trim() ? { why: cutSafely(why.replace(/\s+/g, ' ').trim(), MAX_BYLINE) } : {}) },
           // Not part of this thread's work: it keeps a row of its own
           // (docs/protocol/threads.md, "Nested threads").
           ...(nested === false ? { detached: true as const } : {}),
         });
+        if (ownCoord && projects) {
+          try {
+            await projects.changeMembership(r.thread.id, { add: [ownCoord.projectId], by: 'agent' });
+          } catch {
+            // Project may have been archived/removed; the thread still runs cleanly.
+          }
+        }
         const where = r.thread.poolId ? ` It's in the ${r.thread.poolId} pool, so it moves to another login if this one runs dry.` : '';
         const inherited = caller && asked === undefined ? ` It's in ${MODE_NAMES[caller.mode]}, as this thread is.` : '';
         return `Started thread ${r.thread.id} "${r.thread.title}" in ${r.thread.cwd} on ${r.thread.accountId}${r.thread.model ? ` (${r.thread.model})` : ''}.${where}${inherited}`;

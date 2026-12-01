@@ -10,20 +10,22 @@ import kotlin.test.assertTrue
 import kotlinx.serialization.json.JsonObject
 
 class InboxTest {
-    @Test fun coordinatorsStayPutAndQuestionsCount() {
-        val asleep = thread("a", 0, snoozed = true).copy(coordinatorProjectId = "p_a", waitState = WaitState.HIBERNATING, starredAt = NOW)
-        val asking = thread("b", 0, needsYou = true).copy(title = "Beta coordinator", coordinatorProjectId = "p_b", waitState = WaitState.CARD, starredAt = NOW)
+    @Test fun quietCoordinatorsSortThroughNormalSections() {
+        val asleep = thread("a", 0).copy(coordinatorProjectId = "p_a", waitState = WaitState.HIBERNATING)
+        val asking = thread("b", 0, needsYou = true).copy(title = "Beta coordinator", coordinatorProjectId = "p_b", waitState = WaitState.CARD)
+        val starred = thread("s", 0).copy(title = "Starred coordinator", coordinatorProjectId = "p_s", waitState = WaitState.HIBERNATING, starredAt = NOW)
         val gone = thread("c", 0).copy(coordinatorProjectId = "p_c", archivedAt = NOW)
         val scheduled = thread("d", 0).copy(coordinatorProjectId = "p_d", waitState = WaitState.SCHEDULED)
-        val sections = InboxSections.build(listOf(asking, gone, asleep, scheduled), NOW)
-        assertEquals(listOf("b"), sections.coordinators.map { it.threadId })
+        val sections = InboxSections.build(listOf(asking, gone, asleep, starred, scheduled), NOW)
+        assertEquals(listOf("s"), sections.starred.map { it.threadId })
+        assertEquals(listOf("b"), sections.inbox.map { it.threadId })
         assertEquals(listOf("d"), sections.scheduled.map { it.threadId })
-        assertTrue(sections.starred.isEmpty() && sections.inbox.isEmpty() && sections.running.isEmpty())
+        assertTrue(sections.running.isEmpty())
         assertEquals(1, sections.needsYouCount)
         assertFalse(sections.isEmpty)
-        assertEquals(listOf("b"), ThreadSearch.of("Beta coordinator", sections, emptyList(), emptyList()).coordinators.map { it.threadId })
+        assertEquals(listOf("b"), ThreadSearch.of("Beta coordinator", sections, emptyList(), emptyList()).inbox.map { it.threadId })
         assertEquals(listOf("a", "d"), InboxSections.hibernating(sections.scheduled, listOf(asleep), emptyMap()).map { it.threadId })
-        assertEquals(PhoneSection.COORDINATORS, PhoneSection.entries.first())
+        assertEquals(PhoneSection.STARRED, PhoneSection.entries.first())
     }
 
     @Test fun ordersByUrgencyThenNewest() {

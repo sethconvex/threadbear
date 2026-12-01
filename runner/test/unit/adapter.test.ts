@@ -132,9 +132,10 @@ test('a coordinator gate runs before Full access and blocks writes and native su
       assert.deepEqual(await hook(name), {}, `${name} can pass the coordinator gate`);
     }
     assert.equal(state.options.tools.includes('Bash'), false, 'the CLI must offer native search without Bash');
-    for (const name of ['Bash', 'Write', 'Skill', 'Agent', 'Task', 'mcp__other__write', 'mcp__threadbear__create_thread']) {
+    for (const name of ['Bash', 'Write', 'Skill', 'Agent', 'Task', 'mcp__other__write', 'mcp__threadbear__delete_thread']) {
       assert.equal((await hook(name)).hookSpecificOutput.permissionDecision, 'deny', name);
     }
+    assert.deepEqual(await hook('mcp__threadbear__create_thread'), {}, 'quiet sweeper coordinators delegate via create_thread');
     assert.equal((await hook('Bash', { agent_id: 'worker-1' })).hookSpecificOutput.permissionDecision, 'deny', 'the model cannot smuggle a helper identity in tool input');
     assert.deepEqual(await hook('mcp__threadbear__read_project'), {});
     assert.deepEqual(await hook('mcp__threadbear__coordinator', { action: 'startHelper', brief: 'Do work' }), {});

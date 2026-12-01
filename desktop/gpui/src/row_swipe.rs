@@ -627,7 +627,7 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if action == SwipeAction::Archive && self.guard_active_coordinator_put_away(&id, cx) {
+        if action == SwipeAction::Archive && self.guard_active_coordinator_archive(&id, cx) {
             self.spring_back(&id, action, at, cx);
             return;
         }
@@ -704,7 +704,7 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.guard_active_coordinator_put_away(&id, cx) {
+        if self.guard_active_coordinator_archive(&id, cx) {
             return;
         }
         let open = self.selected.as_deref() == Some(id.as_str());

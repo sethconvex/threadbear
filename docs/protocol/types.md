@@ -258,8 +258,10 @@ type ThreadSummary = {
                         // need to see it. Only while archivedAt is set and
                         // archivedBy is "threadbear" (threads.md, "Inbox guess")
   coordinatorProjectId?: string // Optional project coordinator. Nonempty project id;
-                        // shown under Coordinators before Starred, even asleep.
-                        // Archived still wins. Missing or malformed: ordinary thread.
+                        // identifies the project home to open on desktop. Sorts
+                        // through the ordinary sections (Hibernating when idle,
+                        // Inbox when needing the user, Starred when starred).
+                        // Missing or malformed: ordinary thread.
                         // Mirrored in thread/index rows from backend API 102.
                         // No registry on another Mac is required to show its row.
                         // Reading leaves open questions waiting; replying uses

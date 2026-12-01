@@ -119,7 +119,7 @@ impl Threadbear {
             .is_some_and(|c| c.state == State::Active)
     }
 
-    pub(crate) fn guard_active_coordinator_put_away(
+    pub(crate) fn guard_active_coordinator_archive(
         &mut self,
         id: &str,
         cx: &mut Context<Self>,
@@ -128,8 +128,7 @@ impl Threadbear {
             return false;
         }
         self.show_error(
-            "Pause this project’s coordinator before archiving or hibernating its conversation."
-                .into(),
+            "Pause this project’s coordinator before archiving its conversation.".into(),
             cx,
         );
         true

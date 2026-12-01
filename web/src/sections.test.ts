@@ -293,20 +293,20 @@ test('a hibernating row that waits for more than a time says so first', () => {
 });
 
 
-test('coordinators stay before normal sections when awake and move to Hibernating when hibernated', () => {
-  assert.deepEqual(SECTIONS.slice(0, 3), ['starred', 'coordinators', 'inbox']);
-  const a = row({ coordinatorProjectId: 'p_a', waitState: 'hibernating', snoozedUntilRestart: true, starredAt: '2026-11-01T00:00:00Z' });
-  const b = row({ coordinatorProjectId: 'p_b', waitState: 'card', needsYou: true, starredAt: '2026-11-01T00:00:00Z' });
+test('quiet coordinators sort through normal sections (Hibernating when idle, Inbox when needing you, Starred when starred)', () => {
+  assert.deepEqual(SECTIONS.slice(0, 3), ['starred', 'inbox', 'running']);
+  const idle = row({ coordinatorProjectId: 'p_a', waitState: 'hibernating' });
+  const asking = row({ coordinatorProjectId: 'p_b', waitState: 'card', needsYou: true });
+  const starred = row({ coordinatorProjectId: 'p_s', waitState: 'hibernating', starredAt: '2026-11-01T00:00:00Z' });
   const gone = row({ coordinatorProjectId: 'p_c', archivedAt: '2026-11-01T00:00:00Z' });
   const scheduled = row({ coordinatorProjectId: 'p_d', waitState: 'scheduled' });
   const plain = row();
-  const split = build([b, gone, plain, a, scheduled], NOW, none, 'newest');
-  assert.deepEqual(ids(split.coordinators), ids([b]));
+  const split = build([asking, gone, plain, idle, starred, scheduled], NOW, none, 'newest');
+  assert.deepEqual(ids(split.starred), ids([starred]));
+  assert.deepEqual(ids(split.inbox), ids([asking, plain]));
   assert.deepEqual(ids(split.scheduled), ids([scheduled]));
-  assert.deepEqual(ids(split.inbox), ids([plain]));
-  assert.deepEqual(split.starred, []);
-  assert.equal(passes(b, { show: 'needsYou' }, NOW), true);
-  assert.deepEqual(ids(hibernating(split.scheduled, [a], none)), ids([a, scheduled]));
+  assert.equal(passes(asking, { show: 'needsYou' }, NOW), true);
+  assert.deepEqual(ids(hibernating(split.scheduled, [idle], none)), ids([idle, scheduled]));
 });
 
 test('bad coordinator metadata keeps an ordinary thread visible', () => {
@@ -314,7 +314,6 @@ test('bad coordinator metadata keeps an ordinary thread visible', () => {
     const r = row({ coordinatorProjectId: bad as string });
     const split = build([r], NOW, none, 'needsYou');
     assert.deepEqual(ids(split.inbox), [r.threadId]);
-    assert.deepEqual(split.coordinators, []);
   }
 });
 

@@ -2797,12 +2797,7 @@ impl Threadbear {
             Some(n) => inbox::sections_nested(shown, now, self.sidebar.order, &wakes, n),
             None => inbox::sections_ordered(shown, now, self.sidebar.order, &wakes),
         };
-        let coordinators = if coordinators_on {
-            self.coordinators.list.as_slice()
-        } else {
-            &[]
-        };
-        let sections = threadbear_core::coordinators::sections(sections, coordinators);
+        let _ = coordinators_on;
         let sections = Rc::new(threadbear_core::section_drag::reorder_sections(
             sections,
             &self.sidebar.section_order,
