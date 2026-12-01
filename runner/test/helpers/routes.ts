@@ -14,7 +14,7 @@
 // steady as a unit test.
 import fs from 'node:fs';
 import path from 'node:path';
-import { makeHarness } from './fakes.ts';
+import { makeHarness, tmpDir } from './fakes.ts';
 import { call, load, memoryBackend } from './convex-memory.ts';
 import { ConvexSync } from '../../src/sync.ts';
 import { Relay } from '../../src/relay.ts';
@@ -88,6 +88,8 @@ export type Play = {
   stopForHandover(): Promise<void>;
   /** The thread's login ran out and the runner moved it to another (runner/pools.ts moveLogin). */
   loginMoved(): void;
+  /** The thread's folder was deleted, so it moves to the default folder (runner.ts leaveMissingFolder). */
+  folderDeleted(): void;
   /** The quiet inbox archives the finished thread, as Opus guessed it a skip (runner/inbox-guess.ts quietArchive, Settings.quietInbox). */
   quietlyArchived(why: string): void;
   /** Alex brings it back with "Should have shown me" (threads.update's unarchive verdict). */
@@ -258,6 +260,11 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
         const st = h.runner.threads.get(thread.id)!;
         h.runner.moveLogin(st, { id: 'claude-1', title: 'alex@example.org', provider: 'claude' } as never, 'alex@example.net hit its 5-hour limit, back at 11:30 am');
       },
+      folderDeleted: () => {
+        const st = h.runner.threads.get(thread.id)!;
+        st.rec.cwd = path.join(tmpDir('tb-folder-deleted-'), 'gone');
+        h.runner.leaveMissingFolder(st);
+      },
       send: (text, images = []) => {
         h.runner.send(thread.id, text, images, {});
         h.adapter.last.init();
@@ -320,7 +327,7 @@ function plansOf(events: Record<string, any>[]): string[] {
 // The notes that go up to the backend (a login's, a saved message's, and a
 // move to or from Hibernating or the archive), as their words.
 function loginNotes(events: Record<string, any>[]): string[] {
-  return events.filter((e) => e.type === 'system.note' && (e.login === true || e.savedMessage === true || e.boxLost === true || isPlaceNote(String(e.text)))).map((e) => String(e.text));
+  return events.filter((e) => e.type === 'system.note' && (e.login === true || e.folder === true || e.savedMessage === true || e.boxLost === true || isPlaceNote(String(e.text)))).map((e) => String(e.text));
 }
 
 function lastFailed(events: Record<string, any>[]): boolean {

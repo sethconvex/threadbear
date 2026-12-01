@@ -116,6 +116,17 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    // Its folder was deleted, and it carried on in the default folder by
+    // itself: every surface says so (Yukihiro Shinoda's fork, 29 Nov 2026).
+    name: 'a thread whose folder was deleted',
+    shows: ['Ready.', 'Moved to the default folder'],
+    play: (p) => {
+      p.say('Ready.');
+      p.endTurn({ needs: 'nothing' });
+      p.folderDeleted();
+    },
+  },
+  {
     name: 'a decision card, with what each answer does and a pick',
     shows: ['Same thread or new?', 'One thread that moves', 'The old one is archived'],
     play: (p) => {

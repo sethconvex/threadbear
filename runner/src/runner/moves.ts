@@ -179,7 +179,9 @@ function samePlan(a: MovePlan, b: MovePlan): boolean {
 // there. They're asked or made again on this machine. True if it changed.
 function dropMovedPowers(rec: Record<string, any>): boolean {
   let changed = false;
-  for (const key of ['interruptedMessages', 'messageRecoveries']) {
+  // agentNotice: a move's notice still waiting for the agent names the old
+  // runner's folders, which aren't this one's (Codex's review, 1 Dec 2026).
+  for (const key of ['interruptedMessages', 'messageRecoveries', 'agentNotice']) {
     if (rec[key] !== undefined) {
       delete rec[key];
       changed = true;

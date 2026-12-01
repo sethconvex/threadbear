@@ -1975,6 +1975,13 @@ test('a message row says which turn it is from, once the backend takes it', asyn
 // note waits rather than being dropped: the rows after it go up and take the
 // thread's head past it, so nothing else would send it again (Codex's review
 // of the login notes, 13 Nov).
+test("a gone folder's move goes up as a note row, and no other folder note does", () => {
+  const at = '2026-11-29T09:00:00.000Z';
+  const text = "Moved to the default folder, /home/work: this thread's folder /gone wasn't there.";
+  assert.deepEqual(toMessageDoc('t', { type: 'system.note', seq: 4, ts: at, threadId: 't', text, folder: true } as never), { threadId: 't', seq: 4, role: 'note', text, at });
+  assert.equal(toMessageDoc('t', { type: 'system.note', seq: 5, ts: at, threadId: 't', text: 'Moved to /x. The session carries on there.' } as never), undefined);
+});
+
 test("a login's note waits for a backend that takes it, and goes up then", async () => {
   let backend = LOGIN_NOTES_API_VERSION - 1;
   const { h, sync, calls } = setup({ answer: (fn) => (fn === 'sync:heartbeat' ? { apiVersion: backend } : null) });

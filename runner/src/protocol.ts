@@ -989,11 +989,13 @@ export type EventBody =
   // turn, which opens a turn that's had its end_turn again (needs.ts,
   // takenEndTurn).
   // login: the thread's login ran out and it moved, is waiting for room,
-  // or was told not to wait (runner/pools.ts). The only notes the backend
-  // gets (sync.ts toMessageDoc), so another Mac can say a thread changed
-  // login by itself. queuedUserInput: the note recovery leaves for queued
-  // messages a restart stopped, true when any was someone's own (restart.ts).
-  | { type: 'system.note'; text: string; wake?: true; login?: true; savedMessage?: true; boxLost?: true; supersededReminder?: string; queuedUserInput?: boolean }
+  // or was told not to wait (runner/pools.ts). folder: its folder had gone,
+  // so it moved to the default one (runner.ts leaveMissingFolder). Notes the
+  // backend gets (sync.ts toMessageDoc), so another Mac, the phone and the
+  // website can say what a thread did by itself. queuedUserInput: the note
+  // recovery leaves for queued messages a restart stopped, true when any was
+  // someone's own (restart.ts).
+  | { type: 'system.note'; text: string; wake?: true; login?: true; folder?: true; savedMessage?: true; boxLost?: true; supersededReminder?: string; queuedUserInput?: boolean }
   | { type: 'error'; message: string }
   // A command action that ran (patches.ts): its output, truncated like a
   // tool result. Outside any turn.

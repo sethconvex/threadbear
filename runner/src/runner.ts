@@ -144,7 +144,7 @@ import { buttonsPart, MAX_BUTTONS, type ButtonsPart } from './runner/buttons.ts'
 import { clisPart, type ClisPart } from './runner/clis.ts';
 import { editingPart, type EditingPart } from './runner/editing.ts';
 import { patchesPart, type PatchesPart } from './runner/patches.ts';
-import { withThreadId } from './patches.ts';
+import { isInside, withThreadId } from './patches.ts';
 import { highlightsPart, type HighlightsPart } from './runner/highlights.ts';
 import { ciRunsPart, type CiRunsPart, type CiShell } from './runner/ci-runs.ts';
 import { prWatchPart, type PrWatchPart } from './runner/pr-watch.ts';
@@ -330,6 +330,12 @@ export type Turn = {
   // A compaction sent ahead of the turn's message, which waits for it
   // (runner/cold-compact.ts).
   precompact?: Precompact;
+  // The notice its message carried (noticeFor), told again to a fresh
+  // session put in for one that couldn't be found (onExited), and the id
+  // of the input that carried it, so only that input going unread brings
+  // the notice back (saveInterruptedMessages).
+  notice?: string;
+  noticeCarrier?: string;
   // Opened by the runner for work the CLI started itself (a background
   // shell or async subagent finished, or a background subagent asked for
   // approval). There's no user.message.
@@ -3023,6 +3029,81 @@ export class Runner {
     });
   }
 
+  // Where a thread whose folder has gone carries on: the runner's default
+  // folder, or undefined when it stays put and its turn fails with "Folder
+  // not found" (deliver) for Mike to pick one. Not a thread in its own
+  // worktree, whose branch may still hold its work (a removed one moves
+  // itself, leaveRemovedWorktree); not a folder on a disk that isn't
+  // plugged in, which comes back with it; and not into a default folder
+  // inside a git checkout, where the agent could take someone else's repo
+  // for its own.
+  missingFolderMove(rec: ThreadRecord): string | undefined {
+    if (isDirectory(rec.cwd)) return undefined;
+    const from = path.resolve(rec.cwd);
+    if (rec.worktreePending || (rec.worktree && isInside(from, path.resolve(rec.worktree.path)))) return undefined;
+    if (onMissingDisk(from)) return undefined;
+    const to = path.resolve(this.cfg.defaults.cwd);
+    if (to === from || !isDirectory(to) || inGitCheckout(to)) return undefined;
+    return to;
+  }
+
+  // A thread whose folder has gone carries on in the default folder rather
+  // than failing every turn (Yukihiro Shinoda's fork, 29 Nov 2026). Its
+  // transcript is in the data dir, so the conversation survives; what was in
+  // the folder doesn't. The agent is told plainly with its next message, as
+  // it would otherwise work on as if its old project were still there.
+  leaveMissingFolder(st: ThreadState): boolean {
+    const { rec } = st;
+    const to = this.missingFolderMove(rec);
+    if (!to) return false;
+    const from = rec.cwd;
+    if (rec.sessionUsed) {
+      if (this.adapters[rec.provider]?.movesFolders) rec.moved ??= { fromCwd: from };
+      else rec.handoff ??= { fromCwd: from, fromAccountId: rec.accountId };
+    }
+    rec.cwd = to;
+    rec.cwdAt = rec.updatedAt = this.isoNow();
+    this.tellActivity({ kind: 'moved', threadId: rec.id, from, to });
+    // Between turns, worded as a login's move is so the desktop keeps it on
+    // show (row.rs is_login_note): Mike didn't ask for this move.
+    this.emit(st, { type: 'system.note', text: `Moved to the default folder, ${to}: this thread's folder ${from} wasn't there.`, folder: true });
+    const notice = `[Threadbear] Your folder ${from} isn't there any more, so this thread now runs in ${to}, the default folder for new threads. It's a different folder: nothing that was in ${from} is here, and it isn't that project or checkout. Don't carry on the old work here as if it were. If you need those files, clone or recreate them first, or ask the user where the work went.`;
+    rec.agentNotice = rec.agentNotice ? `${rec.agentNotice}\n\n${notice}` : notice;
+    this.markDirty(st);
+    return true;
+  }
+
+  // The notice waiting for the agent (agentNotice: a move it didn't ask
+  // for) to go in front of a turn's first message, and what marks it told
+  // once the CLI has taken that message. Kept on the record until then: a
+  // send that throws (a picture it can't read), or a cold compaction that
+  // goes first and is stopped (keepHeldMessage), leaves it for the next
+  // message (Codex's reviews, 1 Dec 2026). With `again`, the notice the
+  // turn's message already carried, for a fresh session put in for one that
+  // couldn't be found (onExited). Never in front of a command, which it
+  // would make words (runCommandPlan).
+  noticeFor(st: ThreadState, command: boolean, again?: string): { notice?: string; told: (carrier: string) => void } {
+    const { rec, rt } = st;
+    const pending = typeof rec.agentNotice === 'string' ? rec.agentNotice : undefined;
+    const parts = command ? [] : [again, pending !== again ? pending : undefined].filter((p): p is string => p !== undefined);
+    const notice = parts.length ? parts.join('\n\n') : undefined;
+    // The folder the notice names. A send that goes later (after a cold
+    // compaction) once Mike has picked another mustn't arm it again
+    // (Codex's fourth review, 1 Dec 2026).
+    const cwd = rec.cwd;
+    const told = (carrier: string) => {
+      if (notice === undefined || rec.cwd !== cwd) return;
+      if (rt.turn) {
+        rt.turn.notice = notice;
+        rt.turn.noticeCarrier = carrier;
+      }
+      if (pending === undefined || rec.agentNotice !== pending) return;
+      delete rec.agentNotice;
+      this.markDirty(st);
+    };
+    return { notice, told };
+  }
+
   async deliver(st: ThreadState, msg: QueuedSend, live?: LiveLook): Promise<void> {
     const { rec, rt } = st;
     // Deleted (which leaves rt.turn as it was) or interrupted meanwhile.
@@ -3098,6 +3179,9 @@ export class Runner {
     }
     while (rt.preparing) await rt.preparing;
     if (gone()) return;
+    // Before the look below, which is at the folder it starts in. A command
+    // doesn't move it (runCommandPlan): the notice would make it words.
+    if (!rt.session && !command) this.leaveMissingFolder(st);
     // For a new CLI: looked at here, after the waits above, and used only
     // if nothing below waits again before startSession (the worktree steps
     // drop it), so it's as fresh as looking there.
@@ -3158,11 +3242,8 @@ export class Runner {
       const left = this.tellTornDown(st, msg.turnId);
       if (left) text = `${left}\n\n${text}`;
     }
-    if (!rt.session && typeof rec.agentNotice === 'string') {
-      text = `${rec.agentNotice}\n\n${text}`;
-      delete rec.agentNotice;
-      this.markDirty(st);
-    }
+    const { notice, told } = this.noticeFor(st, Boolean(command));
+    if (notice !== undefined) text = `${notice}\n\n${text}`;
     // Emails the email watcher kept for this thread's next turn.
     const mail = this.takeHeldMail(st);
     if (mail) text = `${mail}\n\n${text}`;
@@ -3215,8 +3296,12 @@ export class Runner {
     }
     // Kept for the next message when this one is a command, as the news is.
     if (rt.turn) rt.turn.dispatched = true;
+    const send = () => {
+      this.sendWithInstructionsNews(st, { ...input, text, images });
+      told(input.id ?? msg.turnId);
+    };
     if (command) rt.session!.send({ ...input, text, images });
-    else if (!this.compactFirst(st, msg, () => this.sendWithInstructionsNews(st, { ...input, text, images }))) this.sendWithInstructionsNews(st, { ...input, text, images });
+    else if (!this.compactFirst(st, msg, send)) send();
     if (msg.reviewId && !rec.reviewDeliveries?.includes(msg.reviewId)) {
       (rec.reviewDeliveries ??= []).push(msg.reviewId);
       // A persisted transcript row is not proof of dispatch: both initial
@@ -4704,6 +4789,11 @@ export class Runner {
             const command = this.commandPlan(st, first.text);
             let text = command ? first.text : input.text;
             let images = input.images;
+            // A move's notice the message carried, or one still waiting
+            // for it (a compaction went first): the fresh session hears it
+            // too (Codex's review, 1 Dec 2026).
+            const { notice, told } = this.noticeFor(st, Boolean(command), turn.notice);
+            if (notice !== undefined) text = `${notice}\n\n${text}`;
             // What it was told of presses went with the session that's gone:
             // a new one hears all it was told, the old one going on only this
             // turn's (Codex's second look).
@@ -4732,6 +4822,7 @@ export class Runner {
             // what the old session was told was put back just above.
             if (command) rt.session!.send({ ...input, text, images });
             else this.sendWithVaultNews(st, { ...input, text, images }, (m) => rt.session!.send(m));
+            told(input.id ?? turn.turnId);
             // Messages sent into the turn before the CLI went go again, in
             // order, matched to their ids when the counts agree.
             if (msgs.length === turn.messages.length) {
@@ -4961,7 +5052,21 @@ export class Runner {
       }
       release = true;
     }
-    if (cwdChanged) this.tellActivity({ kind: 'moved', threadId: rec.id, from: fromCwd, to: rec.cwd });
+    if (cwdChanged) {
+      this.tellActivity({ kind: 'moved', threadId: rec.id, from: fromCwd, to: rec.cwd });
+      // A notice of a move still waiting for the agent (a gone folder's, a
+      // worktree's) says where it was moved to, which is no longer where it
+      // is: Mike's pick goes as any other move does (Codex's review, 1 Dec
+      // 2026).
+      if (rec.agentNotice !== undefined) {
+        delete rec.agentNotice;
+        this.markDirty(st);
+      }
+      // And the copy a running turn keeps to tell a fresh session again
+      // (onExited), or that session would start here being told it's in
+      // the old place (Codex's third review, 1 Dec 2026).
+      if (st.rt.turn) st.rt.turn.notice = st.rt.turn.noticeCarrier = undefined;
+    }
     // The account the settings are checked against, after any change.
     const account = newAccount ?? this.accounts.get(rec.accountId);
     let model = rec.model;
@@ -5423,6 +5528,17 @@ export class Runner {
     const turn = rt.turn;
     if (!turn || (!turn.interruptRequested && !forHandover) || turn.local || rt.editing) return;
     const unreceived = new Set(result?.unreceived);
+    // The notice in front of a message the CLI never read wasn't read
+    // either (Codex takes one while it starts and drops it unread on Stop),
+    // so it waits for the next message again, whatever becomes of that
+    // message (Codex's third and fourth reviews, 1 Dec 2026).
+    const renotice = () => {
+      if (turn.notice === undefined) return;
+      if (!rec.agentNotice?.includes(turn.notice)) rec.agentNotice = rec.agentNotice ? `${turn.notice}\n\n${rec.agentNotice}` : turn.notice;
+      turn.notice = turn.noticeCarrier = undefined;
+      this.markDirty(st);
+    };
+    if (turn.noticeCarrier !== undefined && unreceived.has(turn.noticeCarrier)) renotice();
     const usage = result?.own ? undefined : result?.usage;
     const zero = usage?.inputTokens === 0 && usage.outputTokens === 0 &&
       !Object.values(usage).some(n => typeof n === 'number' && n > 0);
@@ -5435,6 +5551,7 @@ export class Runner {
       if (!unreceived.has(id) && (turn.startedMessages?.has(id) || (turn.deliveryKnown && !turn.cancelledMessages?.has(id) && (turn.modelOutput || (usage && !zero))))) continue;
       const e = this.store.log(rec.id).read(seq, seq)[0];
       if (e?.type !== 'user.message' || this.commandPlan(st, e.text) || cutOut(rec, seq)) continue;
+      if (id === turn.noticeCarrier) renotice();
       if (fromMike(e.text, e)) ids.add(seq);
       else if (id !== turn.turnId && !isAutomaticInput(e) && !turn.requeuedMessages?.has(id)) {
         // A peer's instruction is just as current as the user's. The CLI
@@ -6778,4 +6895,59 @@ function standingText(text: string): string {
 
 function instructionsHash(text: string): string {
   return crypto.createHash('sha256').update(text).digest('hex').slice(0, 16);
+}
+
+// Whether a folder that isn't there is on a disk that isn't either (an
+// external drive unplugged, a share not mounted): nothing above it is left
+// but the root or the place disks mount, so it may well come back. `under`
+// is where those places are, for tests.
+export function onMissingDisk(folder: string, under = '/'): boolean {
+  let up = folder;
+  while (!isDirectory(up)) {
+    // A link whose target has gone, as one to a disk that isn't plugged in
+    // is (Codex's review, 1 Dec 2026). One into a folder that was deleted
+    // reads the same, and keeps its error: the safe side.
+    if (isBrokenLink(up)) return true;
+    if (path.dirname(up) === up) return true;
+    up = path.dirname(up);
+  }
+  // Where it really is: a link to a disk's own folder left behind.
+  try {
+    up = fs.realpathSync(up);
+  } catch {
+    return true;
+  }
+  if (path.dirname(up) === up) return true;
+  // Or the disk's own folder there, which an unmounted disk can leave
+  // behind empty: /mnt/<disk>, /Volumes/<disk>, and in the folders Linux
+  // mounts a user's disks in, /media/<user>/<disk> and
+  // /run/media/<user>/<disk> (or the user's folder itself). A folder deleted
+  // from right inside a disk that's there reads the same, and keeps its
+  // error: the safe side.
+  const mounts = ['Volumes', 'mnt', 'media', 'run/media'].map((m) => path.join(under, m));
+  const userMounts = mounts.slice(2);
+  return mounts.includes(up) || mounts.includes(path.dirname(up)) || userMounts.includes(path.dirname(path.dirname(up)));
+}
+
+function isBrokenLink(p: string): boolean {
+  try {
+    return fs.lstatSync(p).isSymbolicLink() && !fs.existsSync(p);
+  } catch {
+    return false;
+  }
+}
+
+// Whether a folder is in a git checkout, by its files alone. Where it
+// really is: a link to a folder inside a checkout is in it (Codex's review).
+function inGitCheckout(dir: string): boolean {
+  let real: string;
+  try {
+    real = fs.realpathSync(dir);
+  } catch {
+    return true;
+  }
+  for (let d = real; ; d = path.dirname(d)) {
+    if (fs.existsSync(path.join(d, '.git'))) return true;
+    if (path.dirname(d) === d) return false;
+  }
 }
