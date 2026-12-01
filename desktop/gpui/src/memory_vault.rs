@@ -1,15 +1,11 @@
-// The Memory Vault browser panel (`memoryVault` experiment):
-// lets the user browse HMAC-verified vault files across Global, Projects and
-// Repos, trigger the Librarian's background Dreamer sweep, and inspect +
-// approve or dismiss pending Tier-1 rule proposals (with a line-level diff).
+// Memory Vault section inside the Librarian page (`memoryVault` experiment):
+// shows the verified file count, Librarian Dreamer's latest summary, an
+// "Open folder" Finder shortcut, "Update memory now", and inline diff cards
+// to approve or dismiss pending Tier-1 standing-rule proposals.
 //
-// Every action shows immediate progress: Dream now, Approve rule, and Dismiss
-// spin and disable until the runner answers.
+// Every action shows immediate progress: Update memory now, Approve rule, and
+// Dismiss spin and disable until the runner answers.
 use crate::app::Threadbear;
-use crate::home_page::mode_header;
-use crate::shell::SidebarMode;
-use crate::sidebar::{icon, palette, Palette, LEADING, OUTER_INSET, TRAILING};
-use crate::spinner::Spinner;
 use crate::style::px;
 use crate::{call, call_action, style};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -21,46 +17,19 @@ use gpui_kit::*;
 use serde_json::json;
 use std::collections::HashSet;
 use threadbear_core::chrono::Local;
-use threadbear_core::memory_vault::{
-    self as rules, DiffKind, MemoryVaultStatus, VaultFile, VaultFileDetail, VaultProposal,
-    VaultScope,
-};
+use threadbear_core::memory_vault::{self as rules, DiffKind, MemoryVaultStatus, VaultProposal};
 
-/// What is open in the Memory Vault main pane.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum MemorySelection {
-    Overview,
-    Proposal(String),
-    File(String),
-}
-
-/// The Memory Vault browser's state (`Threadbear::memory_vault`).
+/// Memory Vault state held on `Threadbear` for the Librarian view and rail dot.
 pub(crate) struct MemoryVaultState {
     pub(crate) status: Option<MemoryVaultStatus>,
-    pub(crate) selection: MemorySelection,
-    pub(crate) detail: Option<VaultFileDetail>,
-    pub(crate) loading_file: Option<String>,
     pub(crate) busy: HashSet<String>,
-    /// Collapsed scope sections in the sidebar (Repos starts collapsed so
-    /// vaults with hundreds of repo topics stay snappy and tidy).
-    pub(crate) collapsed: HashSet<VaultScope>,
-    list_scroll: ScrollHandle,
-    home_scroll: ScrollHandle,
 }
 
 impl MemoryVaultState {
     pub(crate) fn new() -> Self {
-        let mut collapsed = HashSet::new();
-        collapsed.insert(VaultScope::Repo);
         Self {
             status: None,
-            selection: MemorySelection::Overview,
-            detail: None,
-            loading_file: None,
             busy: HashSet::new(),
-            collapsed,
-            list_scroll: ScrollHandle::new(),
-            home_scroll: ScrollHandle::new(),
         }
     }
 
@@ -74,7 +43,7 @@ impl MemoryVaultState {
 }
 
 impl Threadbear {
-    /// Loads vault file index, pending Tier-1 proposals, and Dreamer status.
+    /// Loads vault status, pending Tier-1 proposals, and Dreamer summary.
     pub(crate) fn load_memory_vault(&mut self, cx: &mut Context<Self>) {
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
@@ -82,23 +51,7 @@ impl Threadbear {
                 return;
             };
             this.update(cx, |this, cx| {
-                let status = MemoryVaultStatus::decode(&v["memoryVault"]);
-                if !status.enabled && this.mode == SidebarMode::Memory {
-                    this.set_mode(SidebarMode::Inbox, cx);
-                }
-                if let MemorySelection::Proposal(ref id) = this.memory_vault.selection {
-                    if !status.proposals.iter().any(|p| &p.id == id) {
-                        this.memory_vault.selection = MemorySelection::Overview;
-                    }
-                }
-                let reload_path = match &this.memory_vault.selection {
-                    MemorySelection::File(path) => Some(path.clone()),
-                    _ => None,
-                };
-                this.memory_vault.status = Some(status);
-                if let Some(path) = reload_path {
-                    this.load_memory_file(path, cx);
-                }
+                this.memory_vault.status = Some(MemoryVaultStatus::decode(&v["memoryVault"]));
                 cx.notify();
             })
             .ok();
@@ -106,55 +59,15 @@ impl Threadbear {
         .detach();
     }
 
-    pub(crate) fn show_memory_vault(&mut self, cx: &mut Context<Self>) {
-        self.set_mode(SidebarMode::Memory, cx);
-        self.load_memory_vault(cx);
-    }
-
-    fn select_memory_overview(&mut self, cx: &mut Context<Self>) {
-        self.memory_vault.selection = MemorySelection::Overview;
-        self.memory_vault.detail = None;
-        self.memory_vault.loading_file = None;
-        cx.notify();
-    }
-
-    fn select_memory_proposal(&mut self, id: String, cx: &mut Context<Self>) {
-        self.memory_vault.selection = MemorySelection::Proposal(id);
-        self.memory_vault.detail = None;
-        self.memory_vault.loading_file = None;
-        cx.notify();
-    }
-
-    fn select_memory_file(&mut self, path: String, cx: &mut Context<Self>) {
-        self.memory_vault.selection = MemorySelection::File(path.clone());
-        self.load_memory_file(path, cx);
-        cx.notify();
-    }
-
-    fn load_memory_file(&mut self, path: String, cx: &mut Context<Self>) {
-        self.memory_vault.loading_file = Some(path.clone());
-        let client = self.client.clone();
-        cx.spawn(async move |this, cx| {
-            let res = call(client, "memoryVault.read", json!({ "path": path })).await;
-            this.update(cx, |this, cx| {
-                if this.memory_vault.loading_file.as_deref() == Some(path.as_str()) {
-                    this.memory_vault.loading_file = None;
-                }
-                match res {
-                    Ok(v) => {
-                        if let Some(detail) = VaultFileDetail::decode(&v["file"]) {
-                            if this.memory_vault.selection == MemorySelection::File(path) {
-                                this.memory_vault.detail = Some(detail);
-                            }
-                        }
-                    }
-                    Err(e) => this.show_error(e.message, cx),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+    fn open_memory_vault_folder(&mut self, cx: &mut Context<Self>) {
+        let dir = threadbear_client::config::RunnerConfig::from_env()
+            .home
+            .join("memory-vault");
+        crate::open_gate::reveal(
+            &dir.to_string_lossy(),
+            crate::open_gate::Origin::ThisMac,
+            cx,
+        );
     }
 
     fn approve_memory_proposal(&mut self, id: String, cx: &mut Context<Self>) {
@@ -174,13 +87,8 @@ impl Threadbear {
                 this.memory_vault.busy.remove(&key);
                 match res {
                     Ok(v) => {
-                        let status = MemoryVaultStatus::decode(&v["memoryVault"]);
-                        this.memory_vault.status = Some(status);
-                        if let Some(approved) = v["approved"].as_str() {
-                            this.select_memory_file(approved.to_owned(), cx);
-                        } else {
-                            this.memory_vault.selection = MemorySelection::Overview;
-                        }
+                        this.memory_vault.status =
+                            Some(MemoryVaultStatus::decode(&v["memoryVault"]));
                     }
                     Err(e) => this.show_error(e.message, cx),
                 }
@@ -208,11 +116,8 @@ impl Threadbear {
                 this.memory_vault.busy.remove(&key);
                 match res {
                     Ok(v) => {
-                        let status = MemoryVaultStatus::decode(&v["memoryVault"]);
-                        this.memory_vault.status = Some(status);
-                        if this.memory_vault.selection == MemorySelection::Proposal(id) {
-                            this.memory_vault.selection = MemorySelection::Overview;
-                        }
+                        this.memory_vault.status =
+                            Some(MemoryVaultStatus::decode(&v["memoryVault"]));
                     }
                     Err(e) => this.show_error(e.message, cx),
                 }
@@ -247,344 +152,71 @@ impl Threadbear {
         .detach();
     }
 
-    // -------------------------------------------------------------- sidebar
-
-    pub(crate) fn render_memory_list(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let p = palette(cx);
-        let side = p.side;
-        let status = self.memory_vault.status.clone();
-        let total = status.as_ref().map(|s| s.files.len());
-        let header = mode_header("Memory", total, &p);
-
-        let body: AnyElement = match status {
-            None => div()
-                .px(px(OUTER_INSET))
-                .child(
-                    div()
-                        .pl(px(LEADING))
-                        .pt(px(10.))
-                        .text_size(px(style::size::SIDEBAR_PREVIEW))
-                        .line_height(px(16.))
-                        .text_color(p.secondary)
-                        .child("Loading…"),
-                )
-                .into_any_element(),
-            Some(status) => {
-                let mut list = v_flex().px(px(OUTER_INSET)).pb(px(32.)).gap(px(2.));
-                let overview_lit = self.memory_vault.selection == MemorySelection::Overview;
-                list = list.child(self.memory_sidebar_row(
-                    "memory-overview-row",
-                    "Overview",
-                    Some("house"),
-                    overview_lit,
-                    false,
-                    &p,
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.select_memory_overview(cx)),
-                    cx,
-                ));
-
-                if !status.proposals.is_empty() {
-                    list = list.child(self.memory_scope_heading(
-                        "memory-sec-proposals",
-                        "Rule proposals",
-                        status.proposals.len(),
-                        None,
-                        &p,
-                        cx,
-                    ));
-                    for prop in &status.proposals {
-                        let id = prop.id.clone();
-                        let lit =
-                            self.memory_vault.selection == MemorySelection::Proposal(id.clone());
-                        list = list.child(self.memory_sidebar_row(
-                            SharedString::from(format!("memory-prop-{}", prop.id)),
-                            &prop.target_path,
-                            Some("sparkles"),
-                            lit,
-                            true,
-                            &p,
-                            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.select_memory_proposal(id.clone(), cx);
-                            }),
-                            cx,
-                        ));
-                    }
-                }
-
-                for scope in [VaultScope::Global, VaultScope::Project, VaultScope::Repo] {
-                    let files: Vec<&VaultFile> =
-                        status.files.iter().filter(|f| f.scope == scope).collect();
-                    if files.is_empty() {
-                        continue;
-                    }
-                    let collapsed = self.memory_vault.collapsed.contains(&scope);
-                    list = list.child(self.memory_scope_heading(
-                        SharedString::from(format!("memory-scope-{}", scope.label())),
-                        scope.label(),
-                        files.len(),
-                        Some((scope, collapsed)),
-                        &p,
-                        cx,
-                    ));
-                    if !collapsed {
-                        for file in files {
-                            let path = file.path.clone();
-                            let lit =
-                                self.memory_vault.selection == MemorySelection::File(path.clone());
-                            let sym = if file.tier == 1 {
-                                "bookmark"
-                            } else {
-                                "doc.text"
-                            };
-                            list = list.child(self.memory_sidebar_row(
-                                SharedString::from(format!("memory-file-{}", file.path)),
-                                file.short_name(),
-                                Some(sym),
-                                lit,
-                                false,
-                                &p,
-                                cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.select_memory_file(path.clone(), cx);
-                                }),
-                                cx,
-                            ));
-                        }
-                    }
-                }
-                list.into_any_element()
-            }
+    /// The `Memory` section shown inside `LibrarianHome` right above Settings
+    /// when the `memoryVault` experiment is enabled.
+    pub(crate) fn render_librarian_memory_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(status) = self.memory_vault.status.clone() else {
+            return div().into_any_element();
         };
-
-        v_flex()
-            .size_full()
-            .bg(side)
-            .child(header)
-            .child(
-                div()
-                    .id("memory-vault-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.memory_vault.list_scroll)
-                    .child(body),
-            )
-            .into_any_element()
-    }
-
-    fn memory_scope_heading(
-        &mut self,
-        id: impl Into<ElementId>,
-        title: &'static str,
-        count: usize,
-        toggle: Option<(VaultScope, bool)>,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut row = h_flex()
-            .id(id)
-            .mt(px(10.))
-            .mb(px(2.))
-            .pl(px(LEADING))
-            .pr(px(TRAILING))
-            .gap(px(5.))
-            .items_center()
-            .text_size(px(style::size::SIDEBAR_META))
-            .line_height(px(15.))
-            .font_medium()
-            .text_color(p.secondary);
-        if let Some((scope, collapsed)) = toggle {
-            let sym = if collapsed {
-                "chevron.right"
-            } else {
-                "chevron.down"
-            };
-            row = row
-                .role(Role::Button)
-                .aria_label(title)
-                .aria_expanded(!collapsed)
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if !this.memory_vault.collapsed.remove(&scope) {
-                        this.memory_vault.collapsed.insert(scope);
-                    }
-                    cx.notify();
-                }))
-                .child(icon(sym, 10., p.faint));
-        }
-        row.child(title)
-            .child(div().flex_1())
-            .child(div().text_color(p.faint).child(count.to_string()))
-            .into_any_element()
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "sidebar row builder mirrors existing sidebar helpers"
-    )]
-    fn memory_sidebar_row(
-        &self,
-        id: impl Into<ElementId>,
-        label: &str,
-        symbol: Option<&'static str>,
-        lit: bool,
-        accent_dot: bool,
-        p: &Palette,
-        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-        cx: &App,
-    ) -> AnyElement {
-        let mut row = h_flex()
-            .id(id)
-            .role(Role::ListItem)
-            .aria_label(label.to_owned())
-            .aria_selected(lit)
-            .w_full()
-            .px(px(LEADING))
-            .py(px(6.))
-            .rounded(px(6.))
-            .gap(px(7.))
-            .items_center()
-            .cursor_pointer()
-            .text_size(px(style::size::SIDEBAR_TITLE))
-            .line_height(px(17.))
-            .text_color(if lit { p.fg } else { p.secondary })
-            .when(lit, |d| d.bg(p.selected))
-            .when(!lit, |d| d.hover(|s| s.bg(p.hover)))
-            .on_click(on_click);
-        if let Some(sym) = symbol {
-            row = row.child(icon(sym, 13., if lit { p.fg } else { p.faint }));
-        }
-        row = row.child(div().flex_1().min_w_0().truncate().child(label.to_owned()));
-        if accent_dot {
-            row = row.child(
-                div()
-                    .w(px(7.))
-                    .h(px(7.))
-                    .rounded_full()
-                    .bg(cx.theme().primary),
-            );
-        }
-        row.into_any_element()
-    }
-
-    // ----------------------------------------------------------- main panel
-
-    pub(crate) fn render_memory_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let content: AnyElement = match self.memory_vault.selection.clone() {
-            MemorySelection::Overview => self.render_memory_overview(cx),
-            MemorySelection::Proposal(id) => {
-                let prop = self
-                    .memory_vault
-                    .status
-                    .as_ref()
-                    .and_then(|s| s.proposals.iter().find(|p| p.id == id).cloned());
-                match prop {
-                    Some(prop) => self.render_proposal_detail(prop, cx),
-                    None => self.render_memory_overview(cx),
-                }
-            }
-            MemorySelection::File(path) => self.render_file_detail(path, cx),
-        };
-        let inner = v_flex()
-            .w_full()
-            .max_w(px(1080.))
-            .px(px(32.))
-            .pt(px(28.))
-            .pb(px(48.))
-            .gap(px(20.))
-            .child(content);
-        div()
-            .id("memory-vault-home")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.memory_vault.home_scroll)
-            .child(h_flex().w_full().justify_center().child(inner))
-            .into_any_element()
-    }
-
-    fn render_memory_overview(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let secondary = style::secondary_text(cx);
-        let status = self.memory_vault.status.clone();
-        let dreaming = self.memory_vault.busy.contains("dream")
-            || status.as_ref().is_some_and(|s| s.dreamer.running);
+        let dreaming = self.memory_vault.busy.contains("dream") || status.dreamer.running;
 
         let header = h_flex()
             .w_full()
-            .items_start()
-            .gap(px(12.))
+            .items_center()
+            .gap(px(8.))
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(24.))
-                            .line_height(px(29.))
-                            .font_semibold()
-                            .child("Memory Vault"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(style::size::LABEL))
-                            .line_height(px(18.))
-                            .text_color(secondary)
-                            .child("Shared HMAC-verified Markdown memory across all models and runners. Standing rules require your approval before taking effect."),
-                    ),
+                div()
+                    .text_size(px(17.))
+                    .line_height(px(21.))
+                    .font_semibold()
+                    .child("Memory"),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("librarian-memory-open-folder")
+                    .small()
+                    .outline()
+                    .label("Open folder")
+                    .tooltip("Reveal memory-vault in Finder")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.open_memory_vault_folder(cx);
+                    })),
             )
             .child(
-                h_flex()
-                    .mt(px(4.))
-                    .gap(px(8.))
-                    .items_center()
-                    .child(crate::projects_page::icon_push_button(
-                        "memory-refresh-btn",
-                        "arrow.clockwise",
-                        "Refresh",
-                        "Reload vault files and proposals",
-                        false,
-                        cx,
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.load_memory_vault(cx)),
-                    ))
-                    .child(
-                        Button::new("memory-dream-btn")
-                            .primary()
-                            .small()
-                            .label(if dreaming { "Dreaming…" } else { "Dream now" })
-                            .loading(dreaming)
-                            .disabled(dreaming)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.run_memory_dreamer(cx);
-                            })),
-                    ),
+                Button::new("librarian-memory-dream-now")
+                    .small()
+                    .outline()
+                    .label(if dreaming {
+                        "Updating…"
+                    } else {
+                        "Update memory now"
+                    })
+                    .loading(dreaming)
+                    .disabled(dreaming)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.run_memory_dreamer(cx);
+                    })),
             );
 
-        let Some(status) = status else {
-            return v_flex()
-                .gap(px(18.))
-                .child(header)
-                .child(
-                    div()
-                        .text_size(px(style::size::LABEL))
-                        .text_color(secondary)
-                        .child("Loading memory vault…"),
-                )
-                .into_any_element();
+        let updated_label = if dreaming {
+            "Updating…".to_owned()
+        } else if let Some(ms) = status.dreamer.last_run_ms {
+            let rel = threadbear_core::sidebar::relative_short(ms, &Local::now());
+            format!("Updated {rel}")
+        } else {
+            "Up to date".to_owned()
         };
 
-        let dream_text = if status.dreamer.running {
-            "Running background extraction…".to_owned()
+        let summary_text = if dreaming {
+            "Distilling durable lessons from recent threads…".to_owned()
         } else if let Some(ref err) = status.dreamer.last_error {
-            format!("Last run paused: {err}")
+            format!("Last memory pass paused: {err}")
         } else if let Some(ref summary) = status.dreamer.last_summary {
-            if let Some(ms) = status.dreamer.last_run_ms {
-                let rel = threadbear_core::sidebar::relative_short(ms, &Local::now());
-                format!("{summary} · {rel}")
-            } else {
-                summary.clone()
-            }
+            summary.clone()
         } else if status.dreamer.pending_threads > 0 {
             format!(
-                "{} recent {} queued for next sweep",
+                "{} recent {} queued for the next background pass.",
                 status.dreamer.pending_threads,
                 if status.dreamer.pending_threads == 1 {
                     "thread"
@@ -593,164 +225,60 @@ impl Threadbear {
                 }
             )
         } else {
-            "Up to date".to_owned()
+            "Shared memory stays in sync across models and runners in the background.".to_owned()
         };
 
-        let stats = h_flex()
+        let files_count = status.files.len();
+        let files_meta = format!(
+            "{files_count} verified {}",
+            if files_count == 1 { "file" } else { "files" }
+        );
+
+        let summary_card = v_flex()
             .w_full()
-            .gap(px(12.))
-            .child(self.memory_stat_card("Verified files", status.files.len().to_string(), cx))
-            .child(self.memory_stat_card(
-                "Pending rule proposals",
-                status.proposals.len().to_string(),
-                cx,
-            ))
-            .child(self.memory_stat_card("Librarian Dreamer", dream_text, cx));
-
-        let mut page = v_flex().gap(px(20.)).child(header).child(stats);
-
-        if status.proposals.is_empty() {
-            page = page.child(
-                div()
-                    .p(px(16.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .text_size(px(style::size::LABEL))
-                    .line_height(px(19.))
-                    .text_color(secondary)
-                    .child("No rule proposals waiting. Pick any file on the left to inspect its verified Markdown, or click Dream now to distill lessons from recent threads."),
-            );
-        } else {
-            let mut list = v_flex().gap(px(10.)).child(
-                div()
-                    .text_size(px(15.))
-                    .line_height(px(20.))
-                    .font_semibold()
-                    .child("Rule proposals waiting for approval"),
-            );
-            for prop in status.proposals {
-                list = list.child(self.render_proposal_card(prop, cx));
-            }
-            page = page.child(list);
-        }
-
-        page.into_any_element()
-    }
-
-    fn memory_stat_card(&self, title: &str, value: String, cx: &App) -> AnyElement {
-        v_flex()
-            .flex_1()
-            .min_w_0()
             .p(px(14.))
-            .gap(px(4.))
+            .gap(px(8.))
             .rounded(px(10.))
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().secondary.opacity(0.35))
+            .bg(cx.theme().secondary.opacity(0.30))
             .child(
-                div()
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .text_color(style::secondary_text(cx))
-                    .child(title.to_owned()),
-            )
-            .child(
-                div()
-                    .text_size(px(15.))
-                    .line_height(px(20.))
-                    .font_semibold()
-                    .truncate()
-                    .child(value),
-            )
-            .into_any_element()
-    }
-
-    fn render_proposal_card(&mut self, prop: VaultProposal, cx: &mut Context<Self>) -> AnyElement {
-        let secondary = style::secondary_text(cx);
-        let approving = self
-            .memory_vault
-            .busy
-            .contains(&format!("approve:{}", prop.id));
-        let dismissing = self
-            .memory_vault
-            .busy
-            .contains(&format!("dismiss:{}", prop.id));
-        let busy = approving || dismissing;
-        let id_open = prop.id.clone();
-        let id_approve = prop.id.clone();
-        let id_dismiss = prop.id.clone();
-
-        h_flex()
-            .w_full()
-            .p(px(14.))
-            .gap(px(12.))
-            .items_center()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary.opacity(0.25))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .line_height(px(19.))
-                            .font_semibold()
-                            .child(prop.target_path),
-                    )
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.))
                     .child(
                         div()
                             .text_size(px(style::size::LABEL))
                             .line_height(px(17.))
+                            .font_medium()
+                            .child(files_meta),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
                             .text_color(secondary)
-                            .truncate()
-                            .child(prop.preview),
+                            .child(updated_label),
                     ),
             )
             .child(
-                h_flex()
-                    .flex_none()
-                    .gap(px(6.))
-                    .items_center()
-                    .child(
-                        Button::new(SharedString::from(format!("mem-inspect-{}", prop.id)))
-                            .small()
-                            .label("Inspect diff")
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.select_memory_proposal(id_open.clone(), cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("mem-dismiss-{}", prop.id)))
-                            .small()
-                            .label("Dismiss")
-                            .loading(dismissing)
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.dismiss_memory_proposal(id_dismiss.clone(), cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("mem-approve-{}", prop.id)))
-                            .primary()
-                            .small()
-                            .label("Approve rule")
-                            .loading(approving)
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.approve_memory_proposal(id_approve.clone(), cx);
-                            })),
-                    ),
-            )
-            .into_any_element()
+                div()
+                    .text_size(px(style::size::LABEL))
+                    .line_height(px(18.))
+                    .text_color(secondary)
+                    .child(summary_text),
+            );
+
+        let mut section = v_flex().pt(px(8.)).gap(px(10.)).child(header);
+        for prop in status.proposals {
+            section = section.child(self.render_librarian_proposal_card(prop, cx));
+        }
+        section.child(summary_card).into_any_element()
     }
 
-    fn render_proposal_detail(
+    fn render_librarian_proposal_card(
         &mut self,
         prop: VaultProposal,
         cx: &mut Context<Self>,
@@ -783,14 +311,14 @@ impl Threadbear {
 
         let mut diff_box = v_flex()
             .w_full()
-            .p(px(12.))
-            .rounded(px(10.))
+            .p(px(10.))
+            .rounded(px(7.))
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().secondary.opacity(0.25))
             .font_family(cx.theme().mono_font_family.clone())
-            .text_size(px(12.5))
-            .line_height(px(19.));
+            .text_size(px(12.))
+            .line_height(px(18.));
 
         for line in diff {
             let (prefix, bg) = match line.kind {
@@ -801,7 +329,7 @@ impl Threadbear {
             diff_box = diff_box.child(
                 div()
                     .w_full()
-                    .px(px(6.))
+                    .px(px(5.))
                     .rounded(px(3.))
                     .when_some(bg, |d, c| d.bg(c))
                     .child(format!("{prefix}{}", line.text)),
@@ -809,17 +337,18 @@ impl Threadbear {
         }
 
         v_flex()
-            .gap(px(16.))
+            .w_full()
+            .p(px(14.))
+            .gap(px(10.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(cx.theme().primary.opacity(0.45))
+            .bg(cx.theme().primary.opacity(0.08))
             .child(
                 h_flex()
                     .w_full()
                     .items_center()
                     .gap(px(10.))
-                    .child(Button::new("mem-prop-back").small().label("Back").on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.select_memory_overview(cx);
-                        }),
-                    ))
                     .child(
                         v_flex()
                             .flex_1()
@@ -827,8 +356,8 @@ impl Threadbear {
                             .gap(px(2.))
                             .child(
                                 div()
-                                    .text_size(px(18.))
-                                    .line_height(px(23.))
+                                    .text_size(px(13.5))
+                                    .line_height(px(18.))
                                     .font_semibold()
                                     .child(prop.target_path),
                             )
@@ -838,127 +367,51 @@ impl Threadbear {
                                     .line_height(px(16.))
                                     .text_color(secondary)
                                     .child(format!(
-                                        "Tier-1 standing rule proposal · {}",
+                                        "Proposed standing rule change · needs your OK ({})",
                                         rules::format_bytes(prop.bytes)
                                     )),
                             ),
                     )
                     .child(
-                        Button::new("mem-detail-dismiss")
-                            .small()
-                            .label("Dismiss")
-                            .loading(dismissing)
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.dismiss_memory_proposal(id_dismiss.clone(), cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("mem-detail-approve")
-                            .primary()
-                            .small()
-                            .label("Approve rule")
-                            .loading(approving)
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.approve_memory_proposal(id_approve.clone(), cx);
-                            })),
-                    ),
-            )
-            .child(diff_box)
-            .into_any_element()
-    }
-
-    fn render_file_detail(&mut self, path: String, cx: &mut Context<Self>) -> AnyElement {
-        let secondary = style::secondary_text(cx);
-        let loading = self.memory_vault.loading_file.as_deref() == Some(path.as_str());
-        let detail = self
-            .memory_vault
-            .detail
-            .as_ref()
-            .filter(|d| d.file.path == path)
-            .cloned();
-
-        let meta = match &detail {
-            Some(d) => format!(
-                "{} · HMAC verified · {}",
-                if d.file.tier == 1 {
-                    "Tier-1 rule"
-                } else {
-                    "Tier-2 memory"
-                },
-                rules::format_bytes(d.file.bytes)
-            ),
-            None => "Loading verified file…".to_owned(),
-        };
-
-        let body: AnyElement = if loading && detail.is_none() {
-            h_flex()
-                .gap(px(8.))
-                .items_center()
-                .text_size(px(style::size::LABEL))
-                .text_color(secondary)
-                .child(Spinner::new().with_size(px(14.)))
-                .child("Loading…")
-                .into_any_element()
-        } else if let Some(d) = detail {
-            v_flex()
-                .w_full()
-                .p(px(16.))
-                .rounded(px(10.))
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().secondary.opacity(0.25))
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_size(px(12.5))
-                .line_height(px(19.))
-                .child(d.content)
-                .into_any_element()
-        } else {
-            div()
-                .text_size(px(style::size::LABEL))
-                .text_color(secondary)
-                .child("Could not load this file.")
-                .into_any_element()
-        };
-
-        v_flex()
-            .gap(px(16.))
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(
-                        Button::new("mem-file-back")
-                            .small()
-                            .label("Overview")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.select_memory_overview(cx);
-                            })),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
+                        h_flex()
+                            .flex_none()
+                            .gap(px(6.))
+                            .items_center()
                             .child(
-                                div()
-                                    .text_size(px(18.))
-                                    .line_height(px(23.))
-                                    .font_semibold()
-                                    .child(path),
+                                Button::new(SharedString::from(format!(
+                                    "librarian-mem-dismiss-{}",
+                                    prop.id
+                                )))
+                                .small()
+                                .outline()
+                                .label("Dismiss")
+                                .loading(dismissing)
+                                .disabled(busy)
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        this.dismiss_memory_proposal(id_dismiss.clone(), cx);
+                                    },
+                                )),
                             )
                             .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .line_height(px(16.))
-                                    .text_color(secondary)
-                                    .child(meta),
+                                Button::new(SharedString::from(format!(
+                                    "librarian-mem-approve-{}",
+                                    prop.id
+                                )))
+                                .primary()
+                                .small()
+                                .label("Approve rule")
+                                .loading(approving)
+                                .disabled(busy)
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        this.approve_memory_proposal(id_approve.clone(), cx);
+                                    },
+                                )),
                             ),
                     ),
             )
-            .child(body)
+            .child(diff_box)
             .into_any_element()
     }
 }

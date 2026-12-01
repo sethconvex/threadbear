@@ -513,7 +513,6 @@ impl Threadbear {
             SidebarMode::Projects => "rail-projects",
             SidebarMode::Librarian => "rail-librarian",
             SidebarMode::Recipes => "rail-recipes",
-            SidebarMode::Memory => "rail-memory",
         }
         .into();
         let sliding = lit(Some(lit_id.clone()), cx.reduce_motion());
@@ -583,21 +582,36 @@ impl Threadbear {
                 },
                 cx,
             ));
+            let proposals = self.memory_vault.proposal_count();
             let mut button = view_button(RailButton::new(
                 "rail-librarian",
                 "books.vertical",
                 "Librarian",
                 mode == SidebarMode::Librarian,
             ));
-            button.tip = self.shortcut_tip("Librarian", ShortcutCommand::ShowLibrarian);
+            button.tip = if proposals > 0 {
+                format!(
+                    "Librarian · {} waiting for your approval",
+                    if proposals == 1 {
+                        "1 rule change".to_owned()
+                    } else {
+                        format!("{proposals} rule changes")
+                    }
+                )
+            } else {
+                self.shortcut_tip("Librarian", ShortcutCommand::ShowLibrarian)
+            };
             button.hint = self.shortcut_display(ShortcutCommand::ShowLibrarian);
-            // The look under way and the ones waiting (`pendingCount`).
+            // The look under way and the ones waiting (`pendingCount`), plus a
+            // dot when a Memory Vault standing-rule proposal needs your OK.
             button.badge = self.librarian.status.as_ref().map(|s| s.pending_count());
+            button.dot = proposals > 0;
             views.push(rail_button(
                 button,
                 |this, window, cx| {
                     this.unfold_threads(cx);
                     this.set_mode(SidebarMode::Librarian, cx);
+                    this.load_memory_vault(cx);
                     // Its page takes the thread's place, and the list the
                     // keyboard, so Esc there goes back to the Inbox.
                     window.focus(&this.sidebar.focus, cx);
@@ -645,41 +659,6 @@ impl Threadbear {
                     this.unfold_threads(cx);
                     let page = this.recipes.open.clone();
                     this.show_recipes(page, cx);
-                    window.focus(&this.sidebar.focus, cx);
-                    crate::web_panels::keyboard_to_app(window);
-                },
-                cx,
-            ));
-        }
-        // Memory Vault browser (memory_vault.rs, memoryVault experiment):
-        // only shown when the runner has the memoryVault experiment enabled.
-        if self.memory_vault.enabled() {
-            let proposals = self.memory_vault.proposal_count();
-            let mut button = view_button(RailButton::new(
-                "rail-memory",
-                "bookmark",
-                "Memory",
-                mode == SidebarMode::Memory,
-            ));
-            button.tip = if proposals > 0 {
-                format!(
-                    "Memory Vault: {} waiting for your approval",
-                    if proposals == 1 {
-                        "1 rule proposal".to_owned()
-                    } else {
-                        format!("{proposals} rule proposals")
-                    }
-                )
-            } else {
-                "Memory Vault: shared verified memory and rule proposals".into()
-            };
-            button.badge = (proposals > 0).then_some(proposals);
-            button.dot = proposals > 0;
-            views.push(rail_button(
-                button,
-                |this, window, cx| {
-                    this.unfold_threads(cx);
-                    this.show_memory_vault(cx);
                     window.focus(&this.sidebar.focus, cx);
                     crate::web_panels::keyboard_to_app(window);
                 },
