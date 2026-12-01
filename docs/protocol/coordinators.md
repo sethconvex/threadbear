@@ -21,8 +21,11 @@ surface in Inbox only when they need the user (or in Starred if starred). Routin
 work runs in normal, parallel visible threads in the project (started via
 `create_thread` or `startHelper`), which show in Running, auto-archive via Quiet
 inbox when they finish cleanly with nothing for the user, and ask the user
-directly in Inbox when they need input. Legacy hidden helper sessions from older
-runs remain supported on Activity and `threads.subagent` until finished.
+directly in Inbox when they need input. When the `projectTasks` experiment is
+on, coordinators also get `list_tasks` and `update_tasks` (scoped to their own
+project) to keep the shared project task list current. Legacy hidden helper
+sessions from older runs remain supported on Activity and `threads.subagent`
+until finished.
 
 `projects.update` optionally takes `ifUnchanged: { goals?, state?, notes? }`.
 The owning runner compares every supplied baseline before writing anything. A

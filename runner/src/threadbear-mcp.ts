@@ -2269,6 +2269,10 @@ export function buildThreadbearTools(
           },
           handle(async ({ project: q, add, edit }) => {
             const p = await taskProject(q);
+            const ownCoord = opts.coordinators?.()?.forThread(selfId);
+            if (ownCoord && p.id !== ownCoord.projectId) {
+              throw new Error(`Update tasks only on this coordinator's own project (project: "${ownCoord.projectId}").`);
+            }
             const made: ProjectTask[] = [];
             const ref = (r: string | null | undefined): string | null | undefined => {
               if (r === undefined || r === null) return r;

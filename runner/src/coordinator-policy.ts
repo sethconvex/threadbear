@@ -11,12 +11,12 @@ const SUBAGENT_TOOLS = new Set(['Agent', 'Task', 'TaskOutput', 'TaskStop', 'invo
 const HELPER_BLOCKED_TOOLS = new Set(['Agent', 'Task', 'TaskOutput', 'TaskStop', 'invoke_subagent', 'define_subagent', 'manage_subagents', 'run_workflow', 'send_message', 'subagent', 'task', 'AskUserQuestion', 'ask_question', 'EnterPlanMode', 'ExitPlanMode', 'request_user_input', 'request_user_input_async']);
 const ACP_READ_KINDS = new Set(['read', 'search', 'fetch', 'think']);
 
-export const PROJECT_READS = new Set(['list_projects', 'read_project', 'list_threads', 'read_thread', 'list_schedules', 'list_accounts']);
+export const PROJECT_READS = new Set(['list_projects', 'read_project', 'list_tasks', 'list_threads', 'read_thread', 'list_schedules', 'list_accounts']);
 // Quiet sweeper coordinators delegate work to normal parallel project threads
 // via create_thread (auto-archived by Quiet inbox when routine) and can manage
-// their own sweep schedules. add_button still lets them offer unrelated side
-// jobs that only the user's press starts.
-export const COORDINATOR_TOOLS = new Set(['create_thread', 'schedule_message', 'update_schedule', 'delete_schedule', 'update_project', 'send_message', 'end_turn', 'ask_secret', 'pin', 'unpin', 'show_options', 'show_panel', 'add_button', 'coordinator']);
+// their own sweep schedules and shared project tasks. add_button still lets
+// them offer unrelated side jobs that only the user's press starts.
+export const COORDINATOR_TOOLS = new Set(['create_thread', 'schedule_message', 'update_schedule', 'delete_schedule', 'update_project', 'update_tasks', 'send_message', 'end_turn', 'ask_secret', 'pin', 'unpin', 'show_options', 'show_panel', 'add_button', 'coordinator']);
 export const COORDINATOR_THREADBEAR_TOOLS = new Set([...PROJECT_READS, ...COORDINATOR_TOOLS]);
 export const HELPER_THREADBEAR_TOOLS = PROJECT_READS;
 

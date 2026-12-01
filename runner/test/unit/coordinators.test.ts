@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { coordinatorMethods, Coordinators, runMove, type CoordinatorView } from '../../src/coordinators.ts';
+import { ProjectTaskStore } from '../../src/project-tasks-store.ts';
 import { acpCoordinatorTool, coordinatorTool, HELPER_THREADBEAR_TOOLS } from '../../src/coordinator-policy.ts';
 import { Projects } from '../../src/projects.ts';
 import { FakeClock } from '../../src/clock.ts';
@@ -4382,4 +4383,50 @@ test('Codex review fixes: project folder/schedule scope, child report ceiling, o
   assert.equal(row.reports?.length ?? 0, reportsBeforeQueued + 1, 'final settled turn reports once');
   c.stop();
   assert.equal(c.observesThread(queuedId, coordinator.threadId), true, 'observesThread remains readable while draining after stop()');
+});
+
+test('quiet coordinators can read and update their own project shared tasks (projectTasks) and are refused on other projects', async (t) => {
+  const { h, c, project, projects, home } = setup();
+  t.after(() => c.stop());
+  const other = projects.create({ title: 'Other Project', goals: 'Other work', by: 'mike' });
+  const { coordinator } = c.create({ projectId: project.id, accountId: 'claude-3' });
+  await tick();
+
+  const tasks = new ProjectTaskStore({
+    home,
+    clock: h.clock,
+    log: nullLogger,
+    on: () => true,
+    publish: () => {},
+    source: () => undefined,
+    projectExists: (id) => id === project.id || id === other.id,
+  });
+
+  const boundary = c.session(coordinator.threadId)!;
+  assert.equal(boundary.checkTool({ name: 'mcp__threadbear__list_tasks', input: { project: project.id } }), undefined);
+  assert.equal(boundary.checkTool({ name: 'mcp__threadbear__update_tasks', input: {} }), undefined);
+  assert.equal(boundary.checkTool({ name: 'mcp__threadbear__update_tasks', input: { project: project.id } }), undefined);
+  assert.match(boundary.checkTool({ name: 'mcp__threadbear__update_tasks', input: { project: other.id } })!, /own project/);
+
+  const tools = buildThreadbearTools(h.runner, coordinator.threadId, () => h.clock.now(), undefined, projectControl(projects), undefined, {
+    coordinators: () => c,
+    tasks: () => tasks,
+  });
+  const names = tools.map((item) => item.name);
+  assert.ok(names.includes('list_tasks'));
+  assert.ok(names.includes('update_tasks'));
+
+  const callTool = async (name: string, input: Record<string, unknown>) => {
+    const tool = tools.find((item) => item.name === name) as unknown as { handler: (p: Record<string, unknown>, extra: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> };
+    return tool.handler(input, {});
+  };
+  const added = await callTool('update_tasks', { add: [{ title: 'Check airport terminal', state: 'todo' }] });
+  assert.notEqual(added.isError, true, added.content[0]!.text);
+  assert.match(added.content[0]!.text, /Added #1 Check airport terminal/);
+  const listed = await callTool('list_tasks', {});
+  assert.notEqual(listed.isError, true, listed.content[0]!.text);
+  assert.match(listed.content[0]!.text, /Check airport terminal/);
+  const crossProject = await callTool('update_tasks', { project: other.id, add: [{ title: 'Escape' }] });
+  assert.equal(crossProject.isError, true);
+  assert.match(crossProject.content[0]!.text, /own project/);
 });
