@@ -1068,9 +1068,13 @@ test('a background wait loop is refused before it runs, in every mode, and a sho
 });
 
 
+// The native sandbox tests run as on a Mac: Windows has none, so on a
+// Windows host the adapter rightly sends no sandbox setting at all.
+const MAC = { platform: 'darwin' };
+
 test('Ask shells use a mandatory secrets sandbox and refuse escape flags', async () => {
   const home = tmpDir();
-  const { session, state } = start([], { env: { THREADBEAR_HOME: home } });
+  const { session, state } = start([], { env: { THREADBEAR_HOME: home } }, MAC);
   const sandbox = state.options.sandbox;
   assert.equal(sandbox.enabled, true);
   assert.equal(sandbox.failIfUnavailable, true);
@@ -1134,7 +1138,7 @@ test('PowerShell calls reach the secrets and sandbox hook wherever Claude offers
 });
 
 test('permission changes apply the native sandbox before restricted shells resume', async () => {
-  const { session, state } = start([], { permissionMode: 'full', env: { THREADBEAR_HOME: tmpDir() } });
+  const { session, state } = start([], { permissionMode: 'full', env: { THREADBEAR_HOME: tmpDir() } }, MAC);
   assert.equal(state.options.sandbox, undefined);
   await session.setPermissionMode('ask');
   const refused = await state.options.hooks.PreToolUse[0].hooks[0]({ tool_name: 'Bash', tool_input: { command: 'echo ok' } });
@@ -1148,7 +1152,7 @@ test('permission changes apply the native sandbox before restricted shells resum
 
 
 test('inherited sandbox exclusions refuse restricted shells while preserving Full access', async () => {
-  const { session, state } = start();
+  const { session, state } = start([], {}, MAC);
   state.nativeSandbox = { ...state.options.sandbox, excludedCommands: ['python3 *'] };
   const hook = state.options.hooks.PreToolUse[0].hooks[0];
   const refused = await hook({ tool_name: 'Bash', tool_input: { command: 'python3 example.py' } });
@@ -1162,7 +1166,7 @@ test('inherited sandbox exclusions refuse restricted shells while preserving Ful
 
 
 test('superseded mode acknowledgements never reopen a restricted shell', async () => {
-  const { session, state } = start([], { permissionMode: 'full' });
+  const { session, state } = start([], { permissionMode: 'full' }, MAC);
   state.holdSandbox = true;
   const first = session.setPermissionMode('ask');
   const obsoleteFull = session.setPermissionMode('full');
