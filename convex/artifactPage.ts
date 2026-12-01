@@ -376,7 +376,6 @@ export function privateArtifactGate(
 <style>
   :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; }
   body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; background: #f6f5f1; color: #191d25; }
-  @media (prefers-color-scheme: dark) { body { background: #16181a; color: #eff1ee; } .card { background: #202326; border-color: #32373c; } p { color: #a7afb8; } .secondary { color: #eff1ee; border-color: #32373c; } }
   .card { max-width: 420px; width: 100%; padding: 24px; border-radius: 14px; background: #fff; border: 1px solid #d7d9dc; }
   h1 { margin: 0 0 8px; font-size: 18px; font-weight: 650; }
   p { margin: 0; font-size: 14px; line-height: 1.5; color: #545b69; }
@@ -384,6 +383,8 @@ export function privateArtifactGate(
   a { display: inline-block; padding: 8px 14px; border-radius: 8px; background: #2d6cdf; color: #fff; text-decoration: none; font-size: 14px; font-weight: 600; }
   .secondary { background: transparent; color: #191d25; border: 1px solid #d7d9dc; }
   a[hidden] { display: none; }
+  /* After the light rules, so the dark ones win in dark mode. */
+  @media (prefers-color-scheme: dark) { body { background: #16181a; color: #eff1ee; } .card { background: #202326; border-color: #32373c; } p { color: #a7afb8; } .secondary { color: #eff1ee; border-color: #32373c; } }
 </style>
 </head>
 <body data-slug="${safeSlug}">

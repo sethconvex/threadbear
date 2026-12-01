@@ -78,6 +78,8 @@ test('private artifact gate uses a fresh nonce CSP and never embeds authored HTM
   assert.ok(html.includes(`<script nonce="${nonceA}">`));
   assert.ok(html.includes("localStorage.getItem('threadbear.token')"));
   assert.ok(html.includes('"/a/auth"'));
+  // Same specificity, so the dark rules only win if they come after the light card.
+  assert.ok(html.indexOf('@media (prefers-color-scheme: dark)') > html.indexOf('.card {'));
 });
 
 test('ticket cookie helpers format, parse, skip malformed values, and clear cleanly', () => {
