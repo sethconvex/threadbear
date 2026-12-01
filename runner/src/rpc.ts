@@ -756,6 +756,8 @@ export class RpcServer {
     }
     if (!p || typeof p !== 'object' || Array.isArray(p)) throw bad('params must be an object');
     if (!this.opts.gate) throw new RpcError(ErrorCode.notAllowed, "This server doesn't take calls from threads.");
+    // Between runners only (docs/protocol/updates.md, "Handovers"), Full access or not.
+    if (method.startsWith('drain.')) throw new RpcError(ErrorCode.notAllowed, 'Only a runner handing over calls this.');
     return this.opts.gate.check(conn.caller, method, p);
   }
 

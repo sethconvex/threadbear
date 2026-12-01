@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { coordinatorMethods, Coordinators, runMove, type CoordinatorView } from '../../src/coordinators.ts';
 import { ProjectTaskStore } from '../../src/project-tasks-store.ts';
+import { taskRouter } from '../../src/handover.ts';
 import { acpCoordinatorTool, coordinatorTool, HELPER_THREADBEAR_TOOLS } from '../../src/coordinator-policy.ts';
 import { Projects } from '../../src/projects.ts';
 import { FakeClock } from '../../src/clock.ts';
@@ -4430,7 +4431,7 @@ test('quiet coordinators can read and update their own project shared tasks (pro
 
   const tools = buildThreadbearTools(h.runner, coordinator.threadId, () => h.clock.now(), undefined, projectControl(projects), undefined, {
     coordinators: () => c,
-    tasks: () => tasks,
+    tasks: () => taskRouter(tasks, () => undefined, { draining: () => false }),
   });
   const names = tools.map((item) => item.name);
   assert.ok(names.includes('list_tasks'));

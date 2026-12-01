@@ -410,6 +410,13 @@ export class ProjectTaskStore {
   private check(t: ProjectTask): void {
     const problem = badProjectTask(t);
     if (problem) throw bad(problem.charAt(0).toUpperCase() + problem.slice(1) + '.');
+    // Convex refuses anything else, and one it refuses holds up every later write.
+    oneOf(t.type ?? null, TASK_TYPES, 'type');
+    oneOf(t.state ?? null, TASK_STATES, 'state');
+    oneOf(t.by ?? null, ['you', 'agent', 'librarian'] as const, 'by');
+    if (t.owner) oneOf(t.owner.kind ?? null, ['you', 'agent', 'person'] as const, 'owner');
+    if (t.owner?.kind === 'person' && typeof t.owner.name !== 'string') throw bad('A person owner needs a name.');
+    if (t.due !== undefined && typeof t.due !== 'string') throw bad('due must be an ISO date or time.');
     if (t.due !== undefined && Number.isNaN(Date.parse(t.due))) throw bad('due must be an ISO date or time.');
     if (t.owner?.kind === 'person' && !t.owner.name.trim()) throw bad("A person owner needs a name.");
   }
@@ -499,7 +506,7 @@ function setOrClear<K extends 'owner' | 'details' | 'answer' | 'options' | 'due'
 }
 
 function applyOptional(task: ProjectTask, p: Pick<TaskEdit, 'owner' | 'details' | 'options' | 'due'>): void {
-  if (p.owner !== undefined) setOrClear(task, 'owner', p.owner === null ? undefined : p.owner.kind === 'person' ? { kind: 'person', name: p.owner.name.trim() } : { kind: p.owner.kind });
+  if (p.owner !== undefined) setOrClear(task, 'owner', p.owner === null ? undefined : p.owner.kind === 'person' ? { kind: 'person', name: typeof p.owner.name === 'string' ? p.owner.name.trim() : '' } : { kind: p.owner.kind });
   if (p.details !== undefined) setOrClear(task, 'details', p.details === null || !p.details.trim() ? undefined : clip(p.details));
   if (p.options !== undefined) {
     if ((p.options?.length ?? 0) > TASK_OPTIONS_MAX) throw bad(`At most ${TASK_OPTIONS_MAX} options.`);
@@ -582,6 +589,66 @@ export function taskMethods(store: ProjectTaskStore): Record<string, (p: Record<
       const taskId = str(p.taskId, 'taskId');
       if (!taskId) throw bad('taskId is needed.');
       return { task: store.update(taskId, taskEdit(p)) };
+    },
+  };
+}
+
+// What the task tools drive: this runner's store, or once it is handing
+// over, the new runner's (taskRouter in handover.ts), as this store stops
+// at the handover and a kept turn can last an hour.
+export type TaskControl = {
+  on(): boolean;
+  list(opts?: { projectId?: string; all?: boolean }): Promise<ProjectTask[]>;
+  find(ref: string, projectId?: string): Promise<ProjectTask | undefined>;
+  create(p: NewTask): Promise<ProjectTask>;
+  update(id: string, e: TaskEdit): Promise<ProjectTask>;
+};
+
+export const DRAIN_TASK_OPS = ['list', 'find', 'create', 'update'] as const;
+export type DrainTaskOp = (typeof DRAIN_TASK_OPS)[number];
+
+// drain.tasks (docs/protocol/updates.md, "Handovers"): a kept thread's task
+// tool call, made here as the tasks are this runner's now. The arguments
+// are the ones the tool built on the draining runner, maker included.
+export function drainTaskMethods(store: ProjectTaskStore): Record<string, (p: Record<string, unknown>) => unknown> {
+  return {
+    'drain.tasks': (p) => {
+      const op = str(p.op, 'op') ?? '';
+      if (!(DRAIN_TASK_OPS as readonly string[]).includes(op)) throw bad(`drain.tasks has no ${op}`);
+      if (!Array.isArray(p.args)) throw bad('args must be a list');
+      const arg = (i: number): Record<string, unknown> => {
+        const v = (p.args as unknown[])[i] ?? {};
+        if (typeof v !== 'object' || v === null || Array.isArray(v)) throw bad('args must be objects');
+        return v as Record<string, unknown>;
+      };
+      // Each read again as the tools would build it: only an agent's tool
+      // call comes this way, so the maker is always the agent.
+      switch (op as DrainTaskOp) {
+        case 'list': {
+          const o = arg(0);
+          if (!store.on()) return { result: [] };
+          return { result: store.list({ projectId: str(o.projectId, 'projectId'), all: o.all === true }) };
+        }
+        case 'find': {
+          const ref = str((p.args as unknown[])[0], 'ref');
+          if (!ref) throw bad('ref is needed.');
+          if (!store.on()) return { result: null };
+          return { result: store.find(ref, str((p.args as unknown[])[1], 'projectId')) ?? null };
+        }
+        case 'create': {
+          const o = arg(0);
+          const projectId = str(o.projectId, 'projectId');
+          const title = str(o.title, 'title');
+          if (!projectId || title === undefined) throw bad('projectId and title are needed.');
+          const e = taskEdit(o);
+          return { result: store.create({ projectId, title, type: e.type, state: e.state, owner: e.owner, parentId: e.parentId, details: e.details, options: e.options, due: e.due, threadId: str(o.threadId, 'threadId'), by: 'agent' }) };
+        }
+        case 'update': {
+          const id = str((p.args as unknown[])[0], 'id');
+          if (!id) throw bad('id is needed.');
+          return { result: store.update(id, taskEdit(arg(1))) };
+        }
+      }
     },
   };
 }

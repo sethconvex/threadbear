@@ -32,6 +32,7 @@ import type { Scheduler } from './schedules.ts';
 import { copyVideoInto, placeVideoPaths } from './media.ts';
 import type { CommandHost } from './sync.ts';
 import type { DrainProjectOp, MembershipChange, Projects } from './projects.ts';
+import type { DrainTaskOp, ProjectTaskStore, TaskControl } from './project-tasks-store.ts';
 import { processInfo, type Entry } from './proc.ts';
 import { IS_WINDOWS } from './platform.ts';
 import { movingFreezes } from './moves.ts';
@@ -1394,5 +1395,40 @@ export function projectRouter(
       const l = primary();
       return l ? there(l, 'chooseIcon', [projectId, choice, by]) : local.chooseIcon(projectId, choice, by);
     },
+  };
+}
+
+// What the task tools drive. Tasks belong to the primary too (it follows
+// Convex and owns tasks.json), so once this runner is draining its tools
+// read and change them there (drain.tasks), like projectRouter.
+export function taskRouter(local: ProjectTaskStore, link: () => Link | undefined, opts: { draining: () => boolean }): TaskControl {
+  const via = async <K extends DrainTaskOp>(op: K, args: Parameters<ProjectTaskStore[K]>): Promise<ReturnType<ProjectTaskStore[K]>> => {
+    const here = () => (local[op] as (...a: unknown[]) => ReturnType<ProjectTaskStore[K]>).apply(local, args);
+    const read = op === 'list' || op === 'find';
+    const l = link();
+    // Reads use this runner's last copy until the new one answers; changes
+    // wait for it.
+    if (!l) {
+      if (opts.draining() && !read) throw new Error('Threadbear is starting its new runner; try the task tool again in a few seconds.');
+      return here();
+    }
+    try {
+      return (await l.call<{ result: ReturnType<ProjectTaskStore[K]> }>('drain.tasks', { op, args })).result;
+    } catch (e) {
+      // The new runner still starting, or an older release (a rollback).
+      if (read) return here();
+      if (e instanceof RpcError && e.code === ErrorCode.methodNotFound) {
+        throw new Error("The new runner is an older release that can't change tasks for a thread finishing its turn on this one. Make the change in your next turn.");
+      }
+      throw e;
+    }
+  };
+  return {
+    on: () => local.on(),
+    list: (o) => via('list', [o ?? {}]),
+    // No such task comes back as null.
+    find: async (ref, projectId) => (await via('find', projectId === undefined ? [ref] : [ref, projectId])) ?? undefined,
+    create: (p) => via('create', [p]),
+    update: (id, e) => via('update', [id, e]),
   };
 }

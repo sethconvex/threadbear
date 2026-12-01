@@ -266,6 +266,20 @@ test("a Full access thread can't make a year-long token, here or on another runn
   }
 });
 
+test("a Full access thread can't call the methods between runners (drain.*)", async () => {
+  const { h, server, token, url } = await serve();
+  const me = thread(h, 'full');
+  try {
+    const c = await as(url, token, me.id);
+    for (const [method, params] of [['drain.tasks', { op: 'create', args: [{ projectId: 'p1', title: 'x', state: 'bad' }] }], ['drain.projects', { op: 'list', args: [{}] }], ['drain.hello', {}]] as const) {
+      await assert.rejects(c.call(method, params), /Only a runner/);
+    }
+    c.close();
+  } finally {
+    await server.close();
+  }
+});
+
 test('tb outside a thread uses the token and can do everything', async () => {
   const { h, server, url } = await serve();
   try {

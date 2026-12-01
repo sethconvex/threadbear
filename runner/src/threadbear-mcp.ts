@@ -56,7 +56,7 @@ import { SECRET_TIMEOUT_DEFAULT_MIN, SECRET_TIMEOUT_MAX_MIN } from './secrets.ts
 import { cutSafely, firstLineSafely } from './safe-cut.ts';
 import { pickRunner } from './moves.ts';
 import { above, ceilingMode, higherMode, LEAST, LOWERED_SINCE, raises, type Authority } from './access.ts';
-import { TASK_STATES, TASK_TITLE_MAX, TASK_TYPES, type ProjectTask, type ProjectTaskStore, type TaskOwner } from './project-tasks-store.ts';
+import { TASK_STATES, TASK_TITLE_MAX, TASK_TYPES, type ProjectTask, type TaskControl, type TaskOwner } from './project-tasks-store.ts';
 export { above, LEAST, raises, type Authority };
 import { FINDINGS_REFUSALS, FINDINGS_REFUSED, MAX_FINDINGS, findingsProblem, refusalsThisTurn } from './runner/lab-review.ts';
 
@@ -313,7 +313,7 @@ export function buildThreadbearTools(
     // while that experiment is on.
     memory?: () => MemoryToolControl | undefined;
     // Project tasks (project-tasks-store.ts), offered while that experiment is on.
-    tasks?: () => ProjectTaskStore | undefined;
+    tasks?: () => TaskControl | undefined;
   } = {},
 ) {
   const codex = opts.provider === 'codex';
@@ -1598,7 +1598,7 @@ export function buildThreadbearTools(
           `State: ${p.state || '(none yet)'}`,
           `Links: ${(p.links ?? []).map((l) => `${l.title} ${l.url}`).join(' · ') || 'none'}`,
           ...tasksLines(p),
-          ...(opts.tasks?.()?.on() ? ['', taskLines(opts.tasks()!.list({ projectId: p.id }), p.title)] : []),
+          ...(opts.tasks?.()?.on() ? ['', taskLines(await opts.tasks()!.list({ projectId: p.id }), p.title)] : []),
           '',
           'Notes:',
           p.notes || '(none yet)',
@@ -2350,7 +2350,7 @@ export function buildThreadbearTools(
           { project: whichProject, all: z.boolean().optional().describe('Include done and dropped ones.') },
           handle(async ({ project: q, all }) => {
             const p = await taskProject(q);
-            return taskLines(taskStore.list({ projectId: p.id, all: all === true }), p.title, all === true);
+            return taskLines(await taskStore.list({ projectId: p.id, all: all === true }), p.title, all === true);
           }),
         ),
         tool(
@@ -2372,7 +2372,7 @@ export function buildThreadbearTools(
               throw new Error(`Update tasks only on this coordinator's own project (project: "${ownCoord.projectId}").`);
             }
             const made: ProjectTask[] = [];
-            const ref = (r: string | null | undefined): string | null | undefined => {
+            const ref = async (r: string | null | undefined): Promise<string | null | undefined> => {
               if (r === undefined || r === null) return r;
               const plus = /^\+(\d+)$/.exec(r.trim());
               if (plus) {
@@ -2380,20 +2380,20 @@ export function buildThreadbearTools(
                 if (!t) throw new Error(`parent ${r}: there's no task ${plus[1]} before it in this add.`);
                 return t.id;
               }
-              const t = taskStore.find(r.trim(), p.id);
+              const t = await taskStore.find(r.trim(), p.id);
               if (!t || t.projectId !== p.id) throw new Error(`No task ${r} in ${p.title}.`);
               return t.id;
             };
             const lines: string[] = [];
             for (const a of add ?? []) {
-              const t = taskStore.create({ projectId: p.id, title: a.title, type: a.type, state: a.state, owner: ownerOf(a.owner), parentId: ref(a.parent), details: a.details, options: a.options, due: a.due, threadId: selfId, by: 'agent' });
+              const t = await taskStore.create({ projectId: p.id, title: a.title, type: a.type, state: a.state, owner: ownerOf(a.owner), parentId: await ref(a.parent), details: a.details, options: a.options, due: a.due, threadId: selfId, by: 'agent' });
               made.push(t);
               lines.push(`Added #${t.number} ${t.title}`);
             }
             for (const e of edit ?? []) {
-              const id = ref(e.task)!;
-              const t = taskStore.update(id, {
-                title: e.title, type: e.type, state: e.state, owner: ownerOf(e.owner), parentId: e.parent === undefined ? undefined : ref(e.parent),
+              const id = (await ref(e.task))!;
+              const t = await taskStore.update(id, {
+                title: e.title, type: e.type, state: e.state, owner: ownerOf(e.owner), parentId: e.parent === undefined ? undefined : await ref(e.parent),
                 details: e.details, answer: e.answer, options: e.options, due: e.due,
                 ...(e.state === 'doing' ? { addThread: selfId } : {}),
               });
@@ -3206,7 +3206,7 @@ export function serverInstructions(selfId: string, o: { one: boolean; bulletRepl
   );
 }
 
-export function threadbearMcpServer(control: ThreadControl, selfId: string, schedules?: ScheduleControl, projects?: ProjectControl, appRestarts?: AppRestartControl, bulletReplies: () => boolean = () => true, oneReply: () => boolean = () => false, gateway?: () => string | undefined, gatewayHealth?: () => Promise<ConnectorService[] | undefined>, remote?: () => RemoteControl | undefined, coordinators?: () => Coordinators | undefined, memory?: () => MemoryToolControl | undefined, tasks?: () => ProjectTaskStore | undefined): McpSdkServerConfigWithInstance {
+export function threadbearMcpServer(control: ThreadControl, selfId: string, schedules?: ScheduleControl, projects?: ProjectControl, appRestarts?: AppRestartControl, bulletReplies: () => boolean = () => true, oneReply: () => boolean = () => false, gateway?: () => string | undefined, gatewayHealth?: () => Promise<ConnectorService[] | undefined>, remote?: () => RemoteControl | undefined, coordinators?: () => Coordinators | undefined, memory?: () => MemoryToolControl | undefined, tasks?: () => TaskControl | undefined): McpSdkServerConfigWithInstance {
   const one = oneReply();
   const isHelper = Boolean(coordinators?.()?.helperOwner(selfId));
   const server = createSdkMcpServer({
