@@ -9,7 +9,7 @@ import { FakeClock } from '../../src/clock.ts';
 import { type CiRun, bareRepoArgs, ciVerdict, earlierVerdict, HISTORY_PAGE, FETCH_INTERVAL_MS, FIRST_LOOK_MS, RETRY_AFTER_FAILURE_MS, SETTLE_MS, cleanNotes, parseImportant, parseNotes, repoKey, signersPath, splitSignedTag, tagFor } from '../../src/upstream.ts';
 import { nullLogger } from '../../src/log.ts';
 import { type GitOptions, gitAsync } from '../../src/upstream.ts';
-import { LATER, asGitHub, commit, fakeGpg, git, kept, key, release, signedTag, upstreamFor, waitFor, withVictimGpg, world } from '../helpers/upstream-harness.ts';
+import { GIT_ENV, LATER, asGitHub, commit, fakeGpg, git, kept, key, release, signedTag, upstreamFor, waitFor, withVictimGpg, world } from '../helpers/upstream-harness.ts';
 
 test('repoKey: the same repo however its URL is written', () => {
   const k = 'github.com/mikecann/threadbear';
@@ -442,51 +442,80 @@ test("a busy main doesn't hold the day's release: the newest green commit whose 
   fs.mkdirSync(path.join(w.mike, '.github', 'workflows'), { recursive: true });
   const c0 = commit(w.mike, '.github/workflows/build.yml', 'Build on GitHub');
   const g1 = commit(w.mike, 'a.txt', 'Ran here an hour');
-  const g2 = commit(w.mike, 'b.txt', 'Its runner restarted within the hour');
-  const tip = commit(w.mike, 'c.txt', 'Just landed');
   git(w.mike, 'push', '-q', 'origin', 'main');
-  const committed = Number(git(w.mike, 'log', '-1', '--format=%ct')) * 1000;
-  const clock = new FakeClock(committed + 2 * SETTLE_MS);
+  const at = Number(git(w.mike, 'log', '-1', '--format=%ct')) * 1000;
+  const clock = new FakeClock(at + 2 * SETTLE_MS);
+  // Landed a minute ago, as on a busy day, and never pushed: the look
+  // pushes it so it gets checks.
+  const tip = dated(w.mike, 'c.txt', 'Just landed', clock.now() - 60_000);
   const ran = (sha: string, conclusion: string): CiRun => ({ workflow: '7', name: 'Build', status: 'completed', conclusion, attempt: 1, file: '.github/workflows/build.yml', sha });
-  const history = [ran(tip, 'success'), ran(g2, 'success'), ran(g1, 'success'), ran(c0, 'success')];
+  let history = [ran(tip, 'success'), ran(g1, 'failure'), ran(c0, 'success')];
   let proven = new Set<string>();
   const asked: string[] = [];
   let githubAsks = 0;
-  const make = (settled = false) =>
+  const make = (settled = true) =>
     upstreamFor(w.mike, w.home, clock, {
       publish: { publish: true, signingKey: w.mikeKey.priv },
-      // The runner restarted onto another landing a few minutes ago.
       runningMainSettled: () => settled,
       runnerProven: async (sha: string) => (asked.push(sha), proven.has(sha)),
       ciRuns: async (_repo: string, sha: string) => history.filter((r) => r.sha === sha),
       ciHistory: async () => (githubAsks++, history),
     });
-  // No commit's runner has run here for an hour: held, saying so, and
-  // GitHub isn't asked at all.
+  // No commit's runner has run here for an hour: held, saying so, GitHub
+  // isn't asked, and the hour's look isn't spent.
   const held = make();
   assert.equal(await held.publishOnce(), undefined);
+  assert.equal(git(w.mike, 'ls-remote', 'origin', 'refs/heads/main').split('\t')[0], tip, 'main pushed for its checks');
   assert.equal(held.status().held?.commit, tip);
-  assert.match(held.status().held!.why, /ran here for an hour/);
+  assert.match(held.status().held!.why, /^main's newest commit landed within the hour, and no commit .* ran here for an hour/);
   assert.equal(githubAsks, 0, 'no proven commit, no GitHub requests');
-  // g1's runner did, but a restart a minute later doesn't look again
-  // within the hour: GitHub's unauthenticated limit.
+  assert.ok(!asked.includes(tip), "the tip is under an hour old, so it isn't a candidate");
+  // g1's runner ran an hour: GitHub is asked, though only a minute later
+  // after a restart, and g1 is red.
   proven = new Set([g1]);
   clock.advance(60_000);
-  assert.equal(await make().publishOnce(), undefined);
-  assert.equal(githubAsks, 0, 'a restart within the hour waits for the next look');
+  assert.equal(await make(false).publishOnce(), undefined);
+  assert.equal(githubAsks, 1);
+  // A restart a minute later doesn't ask again within the hour, and says so.
+  clock.advance(60_000);
+  const throttled = make(false);
+  assert.equal(await throttled.publishOnce(), undefined);
+  assert.equal(githubAsks, 1, "GitHub's unauthenticated limit");
+  assert.match(throttled.status().held!.why, /^the runner restarted onto main within the hour, and GitHub was asked less than an hour ago/);
+  // An hour on, g1 has been re-run green and goes out, though main and
+  // the runner never sat still.
+  history = [ran(tip, 'success'), { ...ran(g1, 'success'), attempt: 2 }, ran(c0, 'success')];
   clock.advance(SETTLE_MS);
-  // g1 goes out, though main and the runner never sat still.
-  const up = make();
+  dated(w.mike, 'd.txt', 'Landed again', clock.now() - 60_000);
+  const up = make(false);
   const tag = await up.publishOnce();
   assert.equal(git(w.mike, 'rev-parse', `${tag}^{commit}`), g1);
-  assert.ok(asked.includes(tip), 'the tip counts too, once its runner has run an hour');
   assert.equal(up.status().held, undefined);
+  // A proof taken back while GitHub answered holds it (an uncaught error).
+  const w3 = world();
+  asGitHub(w3.mike, w3.root);
+  fs.mkdirSync(path.join(w3.mike, '.github', 'workflows'), { recursive: true });
+  const r0 = commit(w3.mike, '.github/workflows/build.yml', 'Build on GitHub');
+  git(w3.mike, 'push', '-q', 'origin', 'main');
+  const r0at = Number(git(w3.mike, 'log', '-1', '--format=%ct')) * 1000;
+  let still = true;
+  const dropClock = new FakeClock(r0at + 2 * SETTLE_MS);
+  const dropped = upstreamFor(w3.mike, w3.home, dropClock, {
+    publish: { publish: true, signingKey: w3.mikeKey.priv },
+    runningMainSettled: () => false,
+    runnerProven: async () => still,
+    ciRuns: async () => [],
+    ciHistory: async () => ((still = false), [ran(r0, 'success')]),
+  });
+  assert.equal(await dropped.publishOnce(), undefined);
+  assert.equal(git(w3.mike, 'ls-remote', 'origin', `refs/tags/${tagFor(new Date(dropClock.now()))}`), '', 'not tagged');
+  assert.equal(still, false, 'GitHub was asked, and the proof went meanwhile');
   // A settled runner and tip go out as before, without asking what ran.
   const w2 = world();
   const tip2 = commit(w2.mike, 'b.txt', 'Quiet main');
   git(w2.mike, 'push', '-q', 'origin', 'main');
-  const at = Number(git(w2.mike, 'log', '-1', '--format=%ct')) * 1000;
-  const quiet = upstreamFor(w2.mike, w2.home, new FakeClock(at + 2 * SETTLE_MS), {
+  const at2 = Number(git(w2.mike, 'log', '-1', '--format=%ct')) * 1000;
+  const quiet = upstreamFor(w2.mike, w2.home, new FakeClock(at2 + 2 * SETTLE_MS), {
     publish: { publish: true, signingKey: w2.mikeKey.priv },
     runningMainSettled: () => true,
     runnerProven: async () => assert.fail('not asked when the tip has settled here'),
@@ -494,6 +523,16 @@ test("a busy main doesn't hold the day's release: the newest green commit whose 
   const quietTag = await quiet.publishOnce();
   assert.equal(git(w2.mike, 'rev-parse', `${quietTag}^{commit}`), tip2);
 });
+
+// A commit made as if at `at`, for a main that's only just moved.
+function dated(repo: string, file: string, subject: string, at: number): string {
+  fs.writeFileSync(path.join(repo, file), subject);
+  git(repo, 'add', file);
+  const when = `${Math.floor(at / 1000)} +0000`;
+  const r = spawnSync('git', ['-C', repo, '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', subject], { encoding: 'utf8', env: { ...GIT_ENV, GIT_COMMITTER_DATE: when, GIT_AUTHOR_DATE: when } });
+  if (r.status !== 0) throw new Error(r.stderr);
+  return git(repo, 'rev-parse', 'HEAD');
+}
 
 test("Mike's runner pushes a settled main GitHub doesn't have, then waits for its checks", async () => {
   const w = world();
@@ -908,9 +947,12 @@ test('proven runner trees: kept once with when, newest first, unreadable files r
   try {
     assert.deepEqual(readProven(home), {});
     noteProven(home, 'tree-a', new Date('2026-12-01T00:00:00Z'));
+    noteProven(home, 'tree-a', new Date('2026-11-30T00:00:00Z'));
+    assert.deepEqual(readProven(home), { 'tree-a': '2026-12-01T00:00:00.000Z' }, 'never older');
     noteProven(home, 'tree-a', new Date('2026-12-02T00:00:00Z'));
-    assert.deepEqual(readProven(home), { 'tree-a': '2026-12-01T00:00:00.000Z' }, 'first proven time kept');
+    assert.deepEqual(readProven(home), { 'tree-a': '2026-12-02T00:00:00.000Z' }, 'a tree that ran again (a revert) is as new as then');
     for (let i = 0; i < MAX_PROVEN; i++) noteProven(home, `t${i}`, new Date(Date.UTC(2026, 11, 3, 0, i)));
+    // tree-a, from 2 Dec, was the oldest.
     const all = readProven(home);
     assert.equal(Object.keys(all).length, MAX_PROVEN);
     assert.equal(all['tree-a'], undefined, 'the oldest goes first');

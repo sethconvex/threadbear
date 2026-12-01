@@ -69,6 +69,8 @@ export const FIRST_LOOK_MS = 2 * 60_000;
 // Mike's runner tags it.
 export const SETTLE_MS = 60 * 60_000;
 export const TAG_PREFIX = 'release/';
+// pushMain's answer when it has just pushed main, so its checks have only started.
+const JUST_PUSHED = 'just pushed main to GitHub, so its checks have only started';
 // A runner from before 7 Nov fetched every tag here, unchecked; anything
 // left is deleted (checkNow). Now they're staged outside the checkout, in
 // STAGED_NS of a folder of their own (stageReleases).
@@ -1480,26 +1482,46 @@ export class Upstream {
       reissue = true;
     }
     if (!settled) {
+      const busy = runnerSettled ? "main's newest commit landed within the hour" : 'the runner restarted onto main within the hour';
+      const held = (why: string) => this.hold({ commit: tip, why: `${busy}, and ${why}`, at: new Date(now).toISOString() });
+      // Main goes up first if tb land's push didn't, as checksSay does
+      // when it has settled: else nothing here gets checks (OpenCode's review).
+      let pushed: string | undefined;
+      try {
+        pushed = await this.pushMain(checkout, tip);
+      } catch (e) {
+        return held(`main couldn't be pushed to GitHub (${String((e as Error).message ?? e).slice(0, 200)})`);
+      }
+      if (pushed && pushed !== JUST_PUSHED) return held(pushed);
       // The runner restarts many times an hour and each start looks two
       // minutes in: GitHub's 60 an hour without a token would run out
-      // (Codex's and Gemini's reviews), so at most one such look an hour,
-      // across restarts.
-      if (!this.busyLookDue(now)) return undefined;
-      let failed = '';
-      // A weekly key's lapsing release goes out again (above): its own
-      // commit, if it's still green and its runner ran here an hour.
-      const target = reissue
-        ? (await proven!(tip)) && !(await this.checksSay(checkout, tip)) ? tip : undefined
-        : await this.newestGreen(checkout, tip, last, now, SETTLE_MS, { includeTip: true, proven }).catch((e: unknown) => void (failed = String((e as Error).message ?? e).slice(0, 200)));
+      // (Codex's and Gemini's reviews), so at most one look an hour that
+      // asks GitHub, across restarts, and only once a candidate's runner
+      // has run here an hour (OpenCode's review).
+      let throttled = false;
+      const due = () => this.busyLookDue(now) || ((throttled = true), false);
+      let target: string | undefined;
+      let why = 'no commit since the last release is both green on GitHub and one whose runner ran here for an hour';
+      if (reissue) {
+        // A weekly key's lapsing release goes out again (above): its own
+        // commit, if it's still green and its runner ran here an hour.
+        if (!(await proven!(tip))) why = "the last release's runner hasn't run here for an hour, so its weekly key's release can't go out again yet";
+        else if (due()) {
+          const said = await this.checksSay(checkout, tip);
+          if (said) why = said;
+          else target = tip;
+        }
+      } else {
+        target = await this.newestGreen(checkout, tip, last, now, SETTLE_MS, { includeTip: true, proven, due }).catch((e: unknown) => {
+          why = `GitHub's checks couldn't be read (${String((e as Error).message ?? e).slice(0, 200)})`;
+          return undefined;
+        });
+      }
+      if (throttled) return held('GitHub was asked less than an hour ago, so the next look asks again');
       // Its proof read again: an uncaught error while GitHub answered
       // takes it back (Codex's review).
       if (target && !(await proven!(target))) return undefined;
-      if (!target) {
-        const busy = runnerSettled ? "main's newest commit landed within the hour" : 'the runner restarted onto main within the hour';
-        const why = failed ? `${busy}, and GitHub's checks couldn't be read (${failed})` : `${busy}, and no commit since the last release is both green on GitHub and one whose runner ran here for an hour`;
-        this.hold({ commit: tip, why, at: new Date(now).toISOString() });
-        return undefined;
-      }
+      if (!target) return held(why);
       this.deps.log.info("main hasn't settled, so the newest commit that's green and ran here an hour goes out", { tip, commit: target });
       this.hold(undefined);
       return this.tagRelease(checkout, target, last, tag, now, asked);
@@ -1810,7 +1832,7 @@ Don't run anything yet: the renewal pops up a Touch ID prompt that only works wh
     if (theirs && !(await this.isAncestor(checkout, theirs, tip))) return "main here and GitHub's main have gone different ways";
     await this.git(checkout, ['push', '-q', '--no-recurse-submodules', RECEIVE_PACK, this.origin!, `${tip}:refs/heads/main`], this.remote({ owner: true, timeoutMs: this.fetchTimeoutMs }));
     this.deps.log.info('pushed main for its checks', { commit: tip });
-    return 'just pushed main to GitHub, so its checks have only started';
+    return JUST_PUSHED;
   }
 
   // Why GitHub's checks hold this commit back, or undefined when they
@@ -1869,7 +1891,7 @@ Don't run anything yet: the renewal pops up a Touch ID prompt that only works wh
   // workflow, as the hourly look's are counted (60 an hour without a token).
   // With `proven`, only a commit whose runner build ran here for an hour
   // (runnerProven); with `includeTip`, the tip itself can be the one.
-  private async newestGreen(checkout: string, tip: string, last: string | undefined, now: number, settle = SETTLE_MS, opts: { includeTip?: boolean; proven?: (commit: string) => Promise<boolean> } = {}): Promise<string | undefined> {
+  private async newestGreen(checkout: string, tip: string, last: string | undefined, now: number, settle = SETTLE_MS, opts: { includeTip?: boolean; proven?: (commit: string) => Promise<boolean>; due?: () => boolean } = {}): Promise<string | undefined> {
     const key = repoKey(this.origin ?? '');
     if (!key.startsWith('github.com/')) return undefined;
     const repo = key.slice('github.com/'.length);
@@ -1885,6 +1907,7 @@ Don't run anything yet: the renewal pops up a Touch ID prompt that only works wh
       line.splice(0, line.length, ...kept);
     }
     if (!line.length) return undefined;
+    if (opts.due && !opts.due()) return undefined;
     const histories = new Map<string, CiRun[]>();
     const historyOf = async (file: string) => {
       let h = histories.get(file);

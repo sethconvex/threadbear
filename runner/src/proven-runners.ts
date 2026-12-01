@@ -29,8 +29,11 @@ export function readProven(home: string): Record<string, string> {
 // Notes `tree` as proven at `at`, keeping the newest MAX_PROVEN.
 export function noteProven(home: string, tree: string, at: Date): void {
   const all = readProven(home);
-  if (all[tree]) return;
-  all[tree] = at.toISOString();
+  // A tree that's back (a revert) and ran again is as new as today's, so
+  // trimming doesn't drop it first (OpenCode's review).
+  const when = at.toISOString();
+  if (all[tree] && all[tree] >= when) return;
+  all[tree] = when;
   const kept = Object.entries(all).sort((a, b) => b[1].localeCompare(a[1])).slice(0, MAX_PROVEN);
   fs.mkdirSync(path.dirname(provenPath(home)), { recursive: true });
   atomicWriteFileSync(provenPath(home), JSON.stringify(Object.fromEntries(kept), null, 1) + '\n');
