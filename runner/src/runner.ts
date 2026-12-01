@@ -4546,7 +4546,7 @@ export class Runner {
     this.forgetFolders();
     // The folder's turn.end hooks, after a turn the agent finished itself
     // (not one the runner opened for a background task's approval).
-    if (outcome === 'completed' && finished && !finished.auto && !this.stopping) void this.runHooks(st, finished);
+    if (outcome === 'completed' && finished && !finished.auto && !this.stopping) void this.runHooks(st, finished).catch((e: unknown) => this.log.warn('turn.end hooks failed', { threadId: st.rec.id, error: String(e) }));
     // The turn may have changed what live state reads (comments resolved,
     // a handback): read it now rather than at the next poll. Through
     // rereadPatches, so a poll's read already going (which looked before

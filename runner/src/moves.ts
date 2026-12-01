@@ -523,8 +523,9 @@ export class Moves {
       this.d.log.warn('a move step failed', { moveId: row.moveId, state: row.state, error: note });
       if (!ENDED.includes(row.state)) {
         this.ended.add(row.moveId);
-        await this.backend()
-          .call('moveFailed', { moveId: row.moveId, note })
+        // backend() throws once sync has stopped (a handover): caught too.
+        await Promise.resolve()
+          .then(() => this.backend().call('moveFailed', { moveId: row.moveId, note }))
           .catch((err) => this.d.log.warn("couldn't fail a move", { moveId: row.moveId, error: String(err) }));
       }
       this.done.add(key);

@@ -89,7 +89,8 @@ export const editingPart = {
       let files: RewoundFiles;
       if (cut.files) files = { ...cut.files, how: 'checkpoint' };
       else {
-        const changes = appliedChanges(this.store.log(rec.id).read(seq, toSeq).filter((e) => !cutOut(rec, e.seq)));
+        // A move's note stays, cut out or not: what came before it is the other runner's.
+        const changes = appliedChanges(this.store.log(rec.id).read(seq, toSeq).filter((e) => !cutOut(rec, e.seq) || (e.type === 'system.note' && e.text.startsWith('Moved from '))));
         files = changes.length ? { ...undoChanges(changes, rec.cwd), how: 'diffs' } : { undone: [], failed: [], how: 'none' };
       }
       if (cut.fresh) {

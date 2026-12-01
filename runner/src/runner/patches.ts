@@ -132,7 +132,9 @@ export const patchesPart = {
     // threadPatchesIdle spinning on it. readPatches marks the entry
     // refreshing before its first await.
     const started = st.rt.patches && !st.rt.patches.refreshing ? st.rt.patches : undefined;
-    const read = this.readPatches(st);
+    // Every caller leaves it to run, so a failure after its loads (an event
+    // append on a full disk) is a warning here, not an unhandled rejection.
+    const read = this.readPatches(st).catch((e: unknown) => this.log.warn('could not finish reading the patches', { threadId: st.rec.id, error: String(e) }));
     if (started?.refreshing) started.read = read;
     this.patchReads.add(read);
     void read.finally(() => this.patchReads.delete(read));

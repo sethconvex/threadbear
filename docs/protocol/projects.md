@@ -600,7 +600,7 @@ schedule keeps `poolId` (and `provider`), so the run still picks its login.
   it moves its own `schedules.json` up, under its `runnerId`, and from
   then on the file is only the copy. With sync off, or an older backend,
   schedules stay the runner's own file as before.
-  From backend API 45 a runner reads the table once with
+  From backend API 48 a runner reads the table once with
   `sync:schedulesSince` and then only the rows written since, plus the ids
   gone (`scheduleGone`, kept a day), asking again from 5 seconds before the
   newest row it heard. A claim doesn't count as a write for this. An older
@@ -758,5 +758,5 @@ given from then while it's on.
 `recipes.updated` (notification, no params) says the list has changed: a
 recipe's file, its state, its schedules or the threads they started. The
 runner looks every 30 seconds and at once after its own changes; a client
-fetches `recipes.list` again (and `recipes.get` for a recipe it shows). With
-the experiment off every method fails with `-32601`.
+fetches `recipes.list` again (and `recipes.get` for a recipe it shows). A
+runner from before recipes were standard answers `-32601`.
