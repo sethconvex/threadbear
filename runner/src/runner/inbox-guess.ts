@@ -58,7 +58,9 @@ export type InboxGuess = { seq: number; guesses: Guess[] };
 // protect scheduled briefings/scorecards and short factual question answers,
 // and let the model judge suggested follow-ups instead of auto-showing them
 // (10 of 10 rule-forced follow-up shows in the 7-day check-in were skips).
-export const GUESS_PROMPT = 4;
+// 5 (1 Dec 2026): a follow-up that finishes the job once something outside
+// happens is a show (the Walkies 1.0.2 release, below, pendingStepWhy).
+export const GUESS_PROMPT = 5;
 export const GUESS_SYSTEM = `You help the user of Threadbear, an app that runs AI coding agents in threads, keep their inbox short. A thread's agent has just finished a turn and says it needs nothing more from the user. Decide whether the user needs to read its reply, or whether the thread could have gone straight to the archive unread.
 
 The user runs many threads at once and archives most finished ones after a glance: about nine in ten, they later say they didn't need to see. Each one they open costs them a few seconds of reloading what it was about. So "skip" is the usual answer. Answer "show" only when the reply holds something they'd be sorry to have missed.
@@ -70,13 +72,14 @@ Answer "show" when:
 - A scheduled briefing, digest, review or scorecard whose whole point is showing the user numbers, metrics or an update to read (such as a weekly scorecard, daily brief or periodic summary), even when nothing is broken and no action is required.
 - Something is broken now and needs the user, or something they'll notice later went wrong (a post that failed, data lost, money spent, a release that didn't go out).
 - The reply or its suggested follow-ups ask or invite them to decide or act on something meaningful soon.
+- A suggested follow-up is the last step of the job they asked for, waiting on something outside the thread (release once Apple approves it, merge once CI is green, check back when X happens): the job isn't finished until they come back to it.
 - The user started the thread as a reminder to themselves to look into something (a bookmarked post, a saved link): the reply is what they meant to come back to.
 
 Answer "skip" for:
 - Receipts: the user told the agent to do something and the reply says it's done, landed, merged, fixed or sent.
 - Reports from a maintenance or housekeeping schedule (CI watch, sync, cleanup, parity checks, triage) or another thread's agent when the job went normally, even if it fixed things, found small issues or ran into failures it dealt with itself.
 - Small extras the agent did on its own (a memory note, a doc tweak, closing tabs, deleting a stale draft or schedule, telling another thread).
-- Optional "nice to have" follow-up checkboxes tacked onto a routine receipt when the main job is done and nothing really needs the user.
+- Optional "nice to have" follow-up checkboxes tacked onto a routine receipt when the main job is done and nothing really needs the user: new ideas, extras, related fixes.
 - Minor caveats and leftovers that need nothing from the user: a limitation for later, a check that couldn't run, a CI failure on someone else's commit, an unreviewed edge case, a known rare bug.
 - Confirmations of the user's own last message or pick.
 
@@ -106,6 +109,20 @@ export function readGuess(text: string): { skip: boolean; why: string } | undefi
 // `--from` label mikerosoft-tools/x-bookmarks gives `tb new`.
 const REMINDER_TOOLS = new Set(['X bookmarks']);
 const isReminder = (rec: { startedBy?: { kind: string; label: string } }): boolean => rec.startedBy?.kind === 'tool' && REMINDER_TOOLS.has(rec.startedBy.label);
+
+// A suggested follow-up that waits on something outside to happen, then
+// finishes the job ("Check whether Walkies 1.0.2 has been approved and
+// release it", "Load the rest once he forwards them"). On 30 Nov 2026 the
+// quiet inbox hid Walkies' App Review submission as a receipt though its
+// release was still Mike's to do. A blanket rule for follow-ups would end
+// the feature (10 of 10 rule-forced follow-up shows were optional extras,
+// prompt 4), but this wording is rare: 12 of the 313 follow-ups offered
+// by then, each a wait-then-finish step. The prompt asks the model to
+// catch other wordings ("merge it when CI is green").
+const PENDING_STEP = /(?<!\b(?:retry|try|run|at|only)\s)\bonce\s+(?!(?:more|again|in|or|a|per|and)\b)[\w']+|\b(?:has|have|is|are|gets?|got)\s+(?:been\s+)?(?:approved|merged|released|green)\b/i;
+export function pendingStepWhy(next: readonly string[]): string | undefined {
+  return next.some((n) => PENDING_STEP.test(n)) ? 'A follow-up finishes the job once something happens.' : undefined;
+}
 
 // Strips CommonMark inline code spans (`...`) within one paragraph in linear
 // time, ignoring backslash-escaped opening backticks (\`) while still letting
@@ -468,13 +485,16 @@ export const inboxGuessPart = {
       // there's no done card to guess about, so no model is asked.
       if (rt.deleted || this.stopping || this.looseEndsCard(st) !== seq) return;
       let guesses: Guess[];
-      // Anything still open or booked, or a turn that pinned a preview or
-      // showed/generated visuals for Mike, always stays in the inbox by rule.
-      // Suggested follow-ups are passed to the model instead (30 Nov 2026:
-      // 10 of 10 rule-forced follow-up shows were skips).
+      // Anything still open or booked, a turn that pinned a preview or
+      // showed/generated visuals for Mike, or a follow-up that finishes the
+      // job once something happens (pendingStepWhy) always stays in the
+      // inbox by rule. Other suggested follow-ups are passed to the model
+      // instead (30 Nov 2026: 10 of 10 rule-forced follow-up shows were skips).
       const visualWhy = turnVisualOrPinWhy(this, st, seq, reply);
+      const pendingWhy = pendingStepWhy(next);
       if (ends.length) guesses = [{ by: 'rule', skip: false, why: 'Something is still open or booked.' }];
       else if (visualWhy) guesses = [{ by: 'rule', skip: false, why: visualWhy }];
+      else if (pendingWhy) guesses = [{ by: 'rule', skip: false, why: pendingWhy }];
       else if (helper && !next.length) return;
       else guesses = await this.askInboxGuess(st, reply, next);
       // A new turn, or him putting it away, while the model thought: skip it.

@@ -13,7 +13,7 @@ import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
 import { PATIENCE_MS } from '../helpers/patience.ts';
 import type { GenerateParams, ModelResult } from '../../src/models/index.ts';
-import { GUESS_CATCH_UP_MS, INBOX_GUESS_FILE, readGuess, replyHasVisuals } from '../../src/runner/inbox-guess.ts';
+import { GUESS_CATCH_UP_MS, INBOX_GUESS_FILE, pendingStepWhy, readGuess, replyHasVisuals } from '../../src/runner/inbox-guess.ts';
 import { codeModeGeneratesVisual } from '../../src/visual-tool.ts';
 import { AcpNormalizer } from '../../src/adapters/acp/normalize.ts';
 import type { NormalizerContext } from '../../src/adapters/context.ts';
@@ -131,7 +131,27 @@ test('suggested follow-ups are shown to the model rather than auto-forced to sho
   assert.equal(h.asked.length, 1);
   assert.match(h.asked[0].prompt, /Suggested follow-ups the agent offered on the done card:/);
   assert.match(h.asked[0].prompt, /- Stop the Threadbear transcript jumping when a long reply arrives/);
-  assert.equal(h.lines()[0].prompt, 4);
+  assert.equal(h.lines()[0].prompt, 5);
+});
+
+test('a follow-up that finishes the job once something happens keeps it in the inbox by rule', async () => {
+  const h = setup({ strong: '{"guess":"skip","why":"Submitted as asked; the release can wait."}' });
+  const id = mine(h);
+  finish(h, id, { needs: 'nothing', next: ['Check whether Walkies 1.0.2 has been approved and release it to the App Store'] });
+  await until(() => h.lines().length === 1, 'the rule guess written down');
+  await settle();
+  assert.deepEqual(h.lines()[0].guesses, [{ by: 'rule', skip: false, why: 'A follow-up finishes the job once something happens.' }]);
+  assert.equal(h.asked.length, 0);
+  assert.equal(h.runner.get(id).archivedAt, undefined);
+});
+
+test('pendingStepWhy tells a wait-then-finish step from optional extras', () => {
+  for (const n of ['Check whether Walkies 1.0.2 has been approved and release it to the App Store', 'Load the rest of the photos once he forwards them', 'Switch sign-in back once Google clears the new domain', 'Reprint the sheet once more entries are approved']) {
+    assert.ok(pendingStepWhy([n]), n);
+  }
+  for (const n of ['Stop the Threadbear transcript jumping when a long reply arrives', 'Increase the Gemini startup timeout or retry once in Threadbear', 'Check whether the findings on the merged fixes are real bugs', 'Have Threadbear watch the Box image workflow so future breaks open a fix thread automatically']) {
+    assert.equal(pendingStepWhy([n]), undefined, n);
+  }
 });
 
 test('a booked check-in or other loose end still forces show by rule with no model asked', async () => {
