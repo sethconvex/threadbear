@@ -44,7 +44,7 @@ function replyMediaType(file: string): string | undefined {
   return imageType(file) ?? (/\.(mp4|m4v|mov)$/i.test(file) ? 'video/mp4' : undefined);
 }
 
-// A live page (the livePages experiment, docs/live-pages-design): one
+// A live page (docs/live-pages-design): one
 // self-contained HTML file an agent shows in its reply, which the phone runs
 // sealed. Recorded as this type, uploaded as plain bytes (sync.ts), so its
 // storage URL opened in a browser never runs it on the backend's origin.

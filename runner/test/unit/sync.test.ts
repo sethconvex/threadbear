@@ -2917,10 +2917,9 @@ test('reply pictures: from a thread that is not shared, with their size, new one
   await sync.stop();
 });
 
-test('live pages: a page in a reply goes up as plain bytes, only with the experiment on and a backend that takes it', async () => {
-  const run = async (backend: number, on: boolean) => {
+test('live pages: a page in a reply goes up as plain bytes, only to a backend that takes it', async () => {
+  const run = async (backend: number) => {
     const home = tmpDir();
-    fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ experiments: { livePages: on } }));
     const { fresh, uploads, added, thread, settle } = setupReplyImages({ backend, home });
     const page = path.join(tmpDir(), 'garden.html');
     fs.writeFileSync(page, '<!doctype html><canvas></canvas><script>spin()</script>');
@@ -2932,12 +2931,11 @@ test('live pages: a page in a reply goes up as plain bytes, only with the experi
     await sync.stop();
     return { uploads, added: added().map((a) => [a.src, a.mediaType]), page };
   };
-  const on = await run(LIVE_PAGES_API_VERSION, true);
+  const on = await run(LIVE_PAGES_API_VERSION);
   // Stored as bytes, so its URL never runs it on the backend's origin; the row says what it is.
   assert.deepEqual(on.uploads, ['application/octet-stream']);
   assert.deepEqual(on.added, [[on.page, 'text/html']]);
-  assert.deepEqual((await run(LIVE_PAGES_API_VERSION, false)).uploads, []);
-  assert.deepEqual((await run(LIVE_PAGES_API_VERSION - 1, true)).uploads, []);
+  assert.deepEqual((await run(LIVE_PAGES_API_VERSION - 1)).uploads, []);
 });
 
 test('pasted pictures: go up as they are sent, each named for its marker, never looked back for', async () => {

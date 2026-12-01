@@ -472,7 +472,7 @@ async function main(): Promise<void> {
     registry,
     log,
     mcpServersFor: (threadId, opts) => ({
-      [SERVER_NAME]: threadbearMcpServer(router(), threadId, scheduleControl(), projectControl(), appRestarts, () => cfg.bulletReplies, () => cfg.oneReply, () => cfg.connectorsUrl, gatewayHealth, remoteControl, () => experimentOn(cfg.home, 'livePages'), () => runner.coordinators, vaultTools),
+      [SERVER_NAME]: threadbearMcpServer(router(), threadId, scheduleControl(), projectControl(), appRestarts, () => cfg.bulletReplies, () => cfg.oneReply, () => cfg.connectorsUrl, gatewayHealth, remoteControl, () => runner.coordinators, vaultTools),
       ...Object.fromEntries(
         Object.entries(sessionMcpServers(opts)).map(([name, server]) => [
           name,
@@ -491,9 +491,9 @@ async function main(): Promise<void> {
     autoMemoryOff: () => experimentOn(cfg.home, VAULT_EXPERIMENT) && memoryVault.autoMemoryOff(),
   });
   // The threadbear tools for an agent that isn't given them in-process.
-  // What Codex and ACP agents get beside the tools: the rich blocks, and
-  // live pages with that experiment on.
-  const richGuidance = () => (experimentOn(cfg.home, 'livePages') ? `${RICH_BLOCKS_LINE} ${LIVE_PAGES_LINE}` : RICH_BLOCKS_LINE);
+  // What Codex and ACP agents get beside the tools: the rich blocks and
+  // live pages.
+  const richGuidance = () => `${RICH_BLOCKS_LINE} ${LIVE_PAGES_LINE}`;
   const codexStyleTools = (threadId: string, unreadRefusal?: 'nextPrompt') => buildThreadbearTools(router(), threadId, Date.now, scheduleControl(), projectControl(), appRestarts, { provider: 'codex', ...(unreadRefusal ? { unreadRefusal } : {}), bulletReplies: () => cfg.bulletReplies, oneReply: () => cfg.oneReply, gateway: () => cfg.connectorsUrl, gatewayHealth, remote: remoteControl, coordinators: () => runner.coordinators, memory: vaultTools });
   // One app-server per live Codex thread, each starting what E says is
   // current, with the same threadbear tools as dynamic tools.

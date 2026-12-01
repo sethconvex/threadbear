@@ -832,7 +832,7 @@ impl ThreadPane {
         // After `prepare`, which links paths in backticks: a dead one of those
         // goes back to plain code too.
         // A page shown in the reply as a live page's card (live_pages.rs), first.
-        let text = if local && crate::live_pages::on(cx) {
+        let text = if local {
             markdown::live_pages(&item.text)
         } else {
             std::borrow::Cow::Borrowed(item.text.as_str())

@@ -207,6 +207,21 @@ only a new run of the app can try again (Chromium starts once per run);
 the window and what you've typed stay. Its own log is `web-runtime.log` in
 the `web-runtime` folder of Threadbear's data folder.
 
+For something that moves or that you can turn around (a 3D model, an
+animation, a small simulation), an agent can show a **live page**: one
+self-contained HTML file it puts in its reply like a picture,
+`![Garden lights](/path/garden.html)`. The thread shows it as a card with
+Run, on the Mac and on the iPhone (it goes up the way pictures in replies
+do, at most 10 MB; the Android app and the website don't run them yet). Run
+starts it there in the card, for that version of the page; on the Mac it
+shows while the whole card is in view, and Full size moves it into the side
+pane, which you can widen. It stays sealed off: it can't reach the internet
+or read any file but its own, and it can't open anything. On the Mac it runs
+only once the web runtime is inside the app, where macOS seals Chromium off
+from your files too: the app puts it there at its next update after you
+install the runtime, and until then the card says so. A page an agent only
+pins stays on the Mac.
+
 The installed Mac runner checks the web runtime's CEF pin daily while a
 runtime is installed. Updates and
 `tb status` warn if it is two weeks behind stable, or the check has failed

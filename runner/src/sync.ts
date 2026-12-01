@@ -30,7 +30,6 @@ import { ConvexClient } from 'convex/browser';
 import { phonePicture } from './project-icons.ts';
 import { RunnerStats, type MachineStats } from './runner-stats.ts';
 import { draftFromPhone, mergePhoneMarks, phoneReview, reviewStills } from './phone-reviews.ts';
-import { experimentOn } from './experiments.ts';
 import { imagesInEvent, PAGE_TYPE, pastedImagesInEvent, readReplyImage, readShareImage, readShareMedia, replyImagesInEvent, type ReplyImage, type ShareImage } from './share-images.ts';
 import { extForMediaType, MAX_PHONE_VIDEO_BYTES, readVideoInfo, sniffImage, type PhoneVideoInput } from './media.ts';
 import { makeFunctionReference } from 'convex/server';
@@ -558,8 +557,8 @@ export const KEYWORDS_API_VERSION = 74;
 // every other runner's thread, 18 Nov 2026). An older backend's validator
 // would turn the row down, so it goes without.
 export const INDEX_MODE_API_VERSION = 88;
-// From this one addReplyImage takes a live page (text/html, the livePages
-// experiment) and the phone's pictures say their type. An older backend
+// From this one addReplyImage takes a live page (text/html,
+// docs/live-pages-design) and the phone's pictures say their type. An older backend
 // would turn the row down.
 export const LIVE_PAGES_API_VERSION = 95;
 // From this one addReplyImage takes a design review's sound (audio types,
@@ -4819,9 +4818,9 @@ export class ConvexSync {
     }
   }
 
-  // Live pages go up only while the experiment's on, to a backend that takes them.
+  // Live pages go up only to a backend that takes them.
   private livePages(): boolean {
-    return (this.backendApiVersion ?? 0) >= LIVE_PAGES_API_VERSION && Boolean(this.deps.home) && experimentOn(this.deps.home!, 'livePages');
+    return (this.backendApiVersion ?? 0) >= LIVE_PAGES_API_VERSION;
   }
 
   private replyImagesOf(t: ThreadSummary): ReplyImage[] {

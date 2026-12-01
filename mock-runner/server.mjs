@@ -528,13 +528,11 @@ const coordinatorRequest = process.env.TB_MOCK_COORDINATORS ? coordinatorDemo({
 }) : undefined;
 if (process.env.TB_MOCK_LIVE_PAGES) addLivePageDemo(process.env.TB_MOCK_LIVE_PAGES);
 // The experiments the mock's hello says are on: nested threads with
-// TB_MOCK_NESTED, live pages with TB_MOCK_LIVE_PAGES, etc.
+// TB_MOCK_NESTED, etc.
 function mockExperiments() {
   return [
     // TB_MOCK_NESTED_OFF keeps its demo threads with the experiment off.
     ...(process.env.TB_MOCK_NESTED && !process.env.TB_MOCK_NESTED_OFF ? ['nestedThreads'] : []),
-    // A live page's card, with TB_MOCK_LIVE_PAGES (addLivePageDemo).
-    ...(process.env.TB_MOCK_LIVE_PAGES ? ['livePages'] : []),
     ...(process.env.TB_MOCK_COORDINATORS ? ['coordinators'] : []),
     // Agent Archive in the sidebar's search, with TB_MOCK_ARCHIVE (ARCHIVE_SESSIONS).
     ...(process.env.TB_MOCK_ARCHIVE ? ['archive'] : []),
@@ -802,8 +800,8 @@ async function recipeRequest(client, method, p) {
   throw rpcError(-32601, `Unknown method ${method}`);
 }
 
-// TB_MOCK_LIVE_PAGES=<an .html file>: the livePages experiment on, and
-// demo_live_page, a thread whose reply shows that page as a live page.
+// TB_MOCK_LIVE_PAGES=<an .html file>: demo_live_page, a thread whose reply
+// shows that page as a live page.
 function addLivePageDemo(page) {
   const id = 'demo_live_page';
   const at = new Date(Date.now() - 5 * 60_000).toISOString();

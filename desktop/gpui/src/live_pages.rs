@@ -1,4 +1,4 @@
-// Live pages (the livePages experiment, docs/live-pages-design): a page an
+// Live pages (docs/live-pages-design): a page an
 // agent shows in its reply as `![title](/path/page.html)` is a card in the
 // transcript. Until Run it shows only its title and what Run does; Run puts
 // the page there in the card, with its scripts on, in the side pane's sealed
@@ -21,11 +21,9 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-pub(crate) const EXPERIMENT: &str = "livePages";
 /// The fence a live page becomes in the reply's markdown: a name with a
 /// random part made each time the app starts, so only the app's own rewrite
-/// (rows::markdown::live_pages, which checks the experiment and that the
-/// thread is this Mac's) makes a card. A fence an agent writes itself is just
+/// (rows::markdown::live_pages, for a thread that's this Mac's) makes a card. A fence an agent writes itself is just
 /// code, whatever it's called (Codex and Gemini's review, 19 Nov).
 pub(crate) fn fence() -> &'static str {
     static FENCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -62,10 +60,9 @@ const MAX_BODY: f32 = 360.;
 /// The least it shrinks to for a short transcript.
 const MIN_BODY: f32 = 140.;
 
-/// Whether the experiment's on (from the runner's hello), and which page is running.
+/// Which page is running, and where.
 #[derive(Default)]
 pub(crate) struct LivePages {
-    on: bool,
     /// Pages run only in the main window, where the pool's views live.
     main: Option<AnyWindowHandle>,
     running: Option<Running>,
@@ -96,14 +93,9 @@ const MAX_PAGE_BYTES: u64 = 10 * 1024 * 1024;
 
 impl Global for LivePages {}
 
-pub(crate) fn set_on(on: bool, main: AnyWindowHandle, cx: &mut App) {
-    let state = cx.default_global::<LivePages>();
-    state.on = on;
-    state.main = Some(main);
-}
-
-pub(crate) fn on(cx: &App) -> bool {
-    cx.try_global::<LivePages>().is_some_and(|l| l.on)
+/// The main window, where pages run (the pool's views live there).
+pub(crate) fn set_main(main: AnyWindowHandle, cx: &mut App) {
+    cx.default_global::<LivePages>().main = Some(main);
 }
 
 /// The page a card names: where it is, and what the agent called it.
@@ -212,11 +204,7 @@ pub(crate) fn check(path: &str) -> Result<(String, String), String> {
 
 fn run(page: &LivePage, window: &mut Window, cx: &mut App) {
     // The experiment's switch again, at the click.
-    let found = if on(cx) {
-        prepare(&page.path)
-    } else {
-        Err("Live pages are off (Settings > General > Experiments).".into())
-    };
+    let found = prepare(&page.path);
     let state = cx.default_global::<LivePages>();
     state.runs += 1;
     let run = state.runs;
@@ -396,7 +384,6 @@ fn running_for(page: &LivePage, cx: &App) -> Option<Running> {
 pub(crate) fn dump(cx: &App) -> serde_json::Value {
     let state = cx.try_global::<LivePages>();
     serde_json::json!({
-        "on": state.is_some_and(|s| s.on),
         "running": state.and_then(|s| s.running.as_ref()).map(|r| r.path.clone()),
         "big": state.and_then(|s| s.running.as_ref()).is_some_and(|r| r.big),
     })

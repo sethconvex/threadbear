@@ -199,8 +199,7 @@ pub(crate) fn pictures(text: &str, local: bool) -> std::borrow::Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// `![title](/path/page.html)` in this Mac's own reply, with the livePages
-/// experiment on: a fenced block the live page card draws (live_pages.rs),
+/// `![title](/path/page.html)` in this Mac's own reply: a fenced block the live page card draws (live_pages.rs),
 /// rather than a link. On its own, with a blank line each side, as a card
 /// sits between paragraphs.
 pub(crate) fn live_pages(text: &str) -> std::borrow::Cow<'_, str> {

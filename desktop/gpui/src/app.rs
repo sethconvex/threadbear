@@ -1031,14 +1031,7 @@ impl Threadbear {
                         .filter_map(|e| e.as_str().map(str::to_owned))
                         .collect();
                     self.archive_hello();
-                    crate::live_pages::set_on(
-                        self.remote
-                            .experiments
-                            .iter()
-                            .any(|e| e == crate::live_pages::EXPERIMENT),
-                        self.main_window,
-                        cx,
-                    );
+                    crate::live_pages::set_main(self.main_window, cx);
                     self.runner_version = hello["runnerVersion"].as_str().unwrap_or("").to_owned();
                     (self.upstream_on, self.upstream_checkout) =
                         threadbear_core::updates::upstream_following(&hello["updates"]);
