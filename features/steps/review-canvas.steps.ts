@@ -12,7 +12,7 @@ import { okValue, sleep } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 import { reviewId } from './review.steps.ts';
 
-type CanvasState = { camera?: number[]; pageBounds?: number[]; on: boolean; stop: number; stops: number; lit: string; notesOn: boolean; agentMarks: number; tool: string; marks: string[]; mediaNotice?: string | null; playing?: string | null; liveCards?: [number, number][]; cardScrolls?: [number, number, number][] | null };
+type CanvasState = { engine?: string; camera?: number[]; pageBounds?: number[]; on: boolean; stop: number; stops: number; lit: string; notesOn: boolean; agentMarks: number; tool: string; marks: string[]; mediaNotice?: string | null; playing?: string | null; liveCards?: [number, number][]; cardScrolls?: [number, number, number][] | null };
 type WithCanvas = { status?: string; reply: string; error?: string; replyKeys?: boolean; pageKeys?: boolean; nativeKeyboard?: string; canvas?: CanvasState | null };
 
 async function board(world: ThreadbearWorld, cmd: Record<string, unknown> = {}): Promise<WithCanvas> {
@@ -94,13 +94,34 @@ When('I press {string} on the board', async function (this: ThreadbearWorld, tip
 });
 
 When('the board flies to option {string}, shot {int}', async function (this: ThreadbearWorld, id: string, shot: number) {
-  await board(this, { canvasGo: id, canvasShot: shot - 1 });
-  // On its way there, before the next step: a move queued until the board's
-  // stops exist sets off later, and a wheel step that read the camera first
-  // took the flight for a zoom (desktop.yml, 1 Dec 2026).
+  // Landed there before the next step: a wheel step that read the camera
+  // before the flight took it for a zoom (desktop.yml, 1 Dec 2026). On a Mac
+  // the board is WebKit's, and until it's up the app answers from its own
+  // board, which says it's there at once while WebKit's move is still queued.
+  const mac = process.platform === 'darwin';
+  const ours = (s: WithCanvas) => !mac || s.canvas?.engine === 'webkit';
+  await untilBoard(this, 'the WebKit board up', ours);
   const option = id.charCodeAt(0) - 65;
   const lit = shot === 1 ? `Opening(${option})` : `Shot(${option}, ${shot - 1})`;
-  await untilBoard(this, `the board on its way to ${id}'s shot ${shot}`, (s) => s.canvas?.lit === lit);
+  const from = await board(this);
+  const already = from.canvas?.lit === lit;
+  const camera = JSON.stringify(from.canvas?.camera ?? null);
+  await board(this, { canvasGo: id, canvasShot: shot - 1 });
+  // lit turns when the flight sets off; the camera moving says it has.
+  await untilBoard(this, `the board setting off for ${id}'s shot ${shot}`, (s) =>
+    ours(s) && s.canvas?.lit === lit && (already || JSON.stringify(s.canvas?.camera ?? null) !== camera),
+  );
+  // A flight runs 650 ms by the clock (review-model.ts, flightMs), so the
+  // first frame after that lands it; then still across several reads.
+  await sleep(800);
+  let last = '';
+  let same = 0;
+  await untilBoard(this, `the board landed on ${id}'s shot ${shot}`, (s) => {
+    const now = JSON.stringify(s.canvas?.camera ?? null);
+    same = now === last ? same + 1 : 0;
+    last = now;
+    return same >= 2;
+  });
 });
 
 When('I play option {string}, shot {int} on the board', async function (this: ThreadbearWorld, id: string, shot: number) {
