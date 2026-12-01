@@ -27,7 +27,8 @@ function tmp(prefix = 'tb-vault-w-'): string {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
-// Every file under memory-offers/<bucket>/ (path relative to it -> text).
+// Every file under memory-offers/<bucket>/ (path relative to it, with / on
+// every platform -> text).
 function offers(dataDir: string, bucket: string): Map<string, string> {
   const out = new Map<string, string>();
   const root = path.join(dataDir, 'memory-offers', bucket);
@@ -35,7 +36,7 @@ function offers(dataDir: string, bucket: string): Map<string, string> {
     for (const e of fs.existsSync(dir) ? fs.readdirSync(dir, { withFileTypes: true }) : []) {
       const p = path.join(dir, e.name);
       if (e.isDirectory()) walk(p);
-      else out.set(path.relative(root, p), fs.readFileSync(p, 'utf8'));
+      else out.set(path.relative(root, p).split(path.sep).join('/'), fs.readFileSync(p, 'utf8'));
     }
   };
   walk(root);
@@ -443,7 +444,8 @@ test('reconcile with no history to tell keeps the vault and offers Claude', () =
 });
 
 test('memoryVaultAliases are read as vault folders under home', () => {
-  const home = '/Users/alex';
+  // Resolved, so it's absolute on Windows too (a drive letter in front).
+  const home = path.resolve('/Users/alex');
   assert.deepEqual([...vaultAliasFolders({ '~/dev/me/threadbare': '~/dev/me/threadbear', '/Users/alex/dev/a': '/Users/alex/dev/b', '/elsewhere/x': '~/dev/y', '~/same': '~/same' }, home)], [
     ['~-dev-me-threadbare', '~-dev-me-threadbear'],
     ['~-dev-a', '~-dev-b'],
@@ -730,7 +732,7 @@ test("aliases: the brief follows them, one added later merges without a restart,
   assert.match(vault.briefFor({ cwd: path.join(home, 'dev', 'old-app'), home, projectIds: [] })!, /Repo Memory \(~-dev-app\)[\s\S]*old memory/);
   assert.equal(vault.repoFolderFor(path.join(home, 'dev', 'old-app'), home), '~-dev-app');
 
-  const loop = vaultAliasFolders({ '~/a': '~/b', '~/b': '~/c', '~/c': '~/a', '~/d': '~/a', '~/e': '~/f' }, '/Users/alex');
+  const loop = vaultAliasFolders({ '~/a': '~/b', '~/b': '~/c', '~/c': '~/a', '~/d': '~/a', '~/e': '~/f' }, path.resolve('/Users/alex'));
   assert.deepEqual([...loop], [['~-e', '~-f']]);
 });
 
