@@ -65,7 +65,7 @@ Built 28 Oct 2026 (thread 66935d23).
 
 ## Hosted HTML artifacts
 
-The desktop app's **Publish HTML previews** experiment uploads a preview
+Opening a local HTML preview in the desktop app uploads it automatically
 through the owner runner. Publishing via the deployment's signed-in
 Convex CLI also works. Run these from the repo root with the deployment
 selected in `.env.local`:

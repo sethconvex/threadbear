@@ -531,8 +531,8 @@ review, run only once the runtime is inside the app itself, where macOS
 seals Chromium off from your files too: the app puts it there at its next
 update after you install it, and until then the bar says "Can't run yet".
 
-With the **Publish HTML previews** experiment on, opening a local HTML preview
-uploads it automatically to your Threadbear deployment's file storage (UTF-8, up
+When your Threadbear deployment is connected, opening a local HTML preview
+uploads it automatically to your deployment's file storage (UTF-8, up
 to 10 MB) as a **Private** link that only you can open when signed in to
 Threadbear in your browser. Choose **Open on web** to open it in your browser,
 **Copy link** to copy the address, or switch the visibility menu between

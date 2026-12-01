@@ -1692,7 +1692,6 @@ async function main(): Promise<void> {
     }
   };
   methods['artifacts.manage'] = (p) => {
-    if (!experimentOn(cfg.home, 'artifactPublish')) return { available: false };
     if (typeof p.path !== 'string' || !path.isAbsolute(p.path) || !/\.html?$/i.test(p.path) || p.path.length > 4096) {
       throw new RpcError(ErrorCode.badParams, 'Choose a local HTML file.');
     }

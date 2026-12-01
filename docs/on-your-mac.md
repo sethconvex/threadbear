@@ -32,8 +32,8 @@ No new external source is polled by this experiment. Coordinator identity is
 mirrored through the existing Convex sync; its private work registry stays on
 the owning runner.
 
-With **Publish HTML previews** on, opening a local HTML preview in the desktop
-app asks the local owner runner to upload that one file (UTF-8, up to 10 MB)
+When your Convex deployment is connected, opening a local HTML preview in the
+desktop app asks the local owner runner to upload that one file (UTF-8, up to 10 MB)
 to your own Convex deployment's file storage, along with its title, SHA-256
 digest, and a hash of its path (never the path itself). New uploads start as
 **Private** so only a browser signed in to Threadbear can open them (using a
