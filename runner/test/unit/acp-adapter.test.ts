@@ -3556,3 +3556,88 @@ test('switching to Full access while an approval waits allows a plain allow even
   }
 });
 
+
+// Wayne Sutton's fork (28 Nov 2026): Cursor answered a finished turn's prompt
+// with a bare -32603 "Internal error", and the turn failed with its card.
+test('Runner + ACP: a bare internal error after an accepted end_turn and its reply keeps the card; one before the reply, with a reason, or with a tool running still fails', async () => {
+  const root = tmp();
+  made.push(root);
+  let runnerRef: ReturnType<typeof makeHarness>['runner'] | undefined;
+  const registry = new ProcessRegistry(path.join(root, 'run'), nullLogger);
+  const acp = new AcpAdapter({
+    agent: ACP_AGENTS.cursor,
+    binary: () => FAKE,
+    registry,
+    log: nullLogger,
+    env: { PATH: process.env.PATH, FAKE_ACP_NAME: 'Cursor', FAKE_ACP_LOG: path.join(root, 'agent.log') },
+    timings: { closeWaitMs: 300 },
+    toolsFor: (threadId) => buildThreadbearTools(runnerRef!, threadId, Date.now, undefined, undefined, undefined, { provider: 'codex', oneReply: () => true }),
+  });
+  const startAcp = acp.start.bind(acp);
+  acp.start = (opts, sink) => {
+    const s = startAcp(opts, sink);
+    sessions.push(s);
+    return s;
+  };
+  const cursorAccount: Account = { id: 'cursor-main', provider: 'cursor', title: 'Cursor', configDir: root };
+  const h = makeHarness(path.join(root, 'home'), { oneReply: true }, { adapters: { cursor: acp }, accounts: new FakeAccounts([cursorAccount]) });
+  runnerRef = h.runner;
+  const say = (spec: unknown) => `end_turn_then_rpc_error ${JSON.stringify(spec)}`;
+  const internal = { code: -32603, message: 'Internal error' };
+  try {
+    const { thread } = h.runner.create({
+      text: say({ endTurn: { headline: 'Landed fix and ready to push', needs: 'you', asks: [{ question: 'Push main to GitHub?' }] }, reply: 'All checks passed and landed.', error: internal }),
+      accountId: 'cursor-main',
+      permissionMode: 'full',
+    });
+    await until(() => h.runner.get(thread.id).status === 'idle', 5000);
+    const evs = h.events(thread.id);
+    let completed = evs.findLast((e) => e.type === 'turn.completed');
+    assert.equal(completed?.outcome, 'completed', 'the finished turn stands');
+    assert.equal(completed?.needs, 'you');
+    assert.equal(completed?.needsFrom, 'tool');
+    assert.equal(completed?.asks?.[0]?.action, 'Push main to GitHub?');
+    assert.equal(evs.some((e) => e.type === 'error'), false);
+    assert.equal(h.runner.get(thread.id).preview, 'Landed fix and ready to push');
+
+    const next = async (spec: unknown, n: number) => {
+      await h.runner.send(thread.id, say(spec));
+      await until(() => h.events(thread.id).filter((e) => e.type === 'turn.completed').length === n, 5000);
+      return h.events(thread.id).findLast((e) => e.type === 'turn.completed');
+    };
+    // end_turn asked for the reply, which never came: the turn wasn't over.
+    completed = await next({ endTurn: { headline: 'Missing reply', needs: 'nothing' }, error: internal }, 2);
+    assert.equal(completed?.outcome, 'failed');
+    assert.equal(completed?.error, 'Internal error');
+    // The error gives its reason in data.
+    completed = await next({ endTurn: { headline: 'Specific error', needs: 'nothing' }, reply: 'Done.', error: { ...internal, data: { message: 'usage limit reached' } } }, 3);
+    assert.equal(completed?.outcome, 'failed');
+    assert.equal(completed?.errorKind, 'usageLimit');
+    // New tool work began after the reply.
+    completed = await next({ endTurn: { headline: 'Tool after reply', needs: 'nothing' }, reply: 'Done.', toolAfter: true, error: internal }, 4);
+    assert.equal(completed?.outcome, 'failed');
+    // Another code, even with generic words.
+    completed = await next({ endTurn: { headline: 'Other code', needs: 'nothing' }, reply: 'Done.', error: { code: -32602, message: 'Invalid params' } }, 5);
+    assert.equal(completed?.outcome, 'failed');
+    // A reason in data that can't be read as words is still a reason.
+    completed = await next({ endTurn: { headline: 'Nested reason', needs: 'nothing' }, reply: 'Done.', error: { ...internal, data: { error: { code: 'UNAUTHENTICATED', message: 'Session expired' } } } }, 6);
+    assert.equal(completed?.outcome, 'failed');
+    // Work after the reply that finished, and more words after it: the
+    // turn had opened again (Codex's review, 1 Dec 2026).
+    completed = await next({ endTurn: { headline: 'Work after reply', needs: 'nothing' }, reply: 'Done.', toolAfter: 'done', textAfter: 'One more thing.', error: internal }, 7);
+    assert.equal(completed?.outcome, 'failed');
+    // A tool that asked first, with no tool_call frame.
+    completed = await next({ endTurn: { headline: 'Asked after reply', needs: 'nothing' }, reply: 'Done.', askAfter: true, error: internal }, 8);
+    assert.equal(completed?.outcome, 'failed');
+    // A call announced with its input still to come: no row for it yet,
+    // but the turn had opened again (Codex's second review, 1 Dec 2026).
+    completed = await next({ endTurn: { headline: 'Pending after reply', needs: 'nothing' }, reply: 'Done.', pendingAfter: true, error: internal }, 9);
+    assert.equal(completed?.outcome, 'failed');
+    // And a later one that finished cleanly is kept again.
+    completed = await next({ endTurn: { headline: 'Clean again', needs: 'nothing' }, reply: 'Done.', error: internal }, 10);
+    assert.equal(completed?.outcome, 'completed');
+  } finally {
+    await h.runner.shutdown();
+    await registry.killAll(200);
+  }
+});

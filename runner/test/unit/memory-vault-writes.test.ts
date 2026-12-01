@@ -154,6 +154,33 @@ test('propose_rule only ever proposes: RULES.md and CREW.md wait for the user', 
   assert.equal(pending.find((p) => p.targetPath === 'projects/p_app/CREW.md')!.proposedText, '- Keep the API stable.\n');
 });
 
+test('propose_rule with a topic proposes a global rule topic, which approving writes', async () => {
+  const r = rig();
+  const tools = memoryTools({ cwd: r.repo, projects, permissionMode: 'full' }, r.memory);
+  // Neon, 1 Dec: before any RULES.md is approved a topic would reach no thread, so it's refused.
+  assert.match((await call(tools, 'propose_rule', { scope: 'global', topic: 'testing', rule: 'y' })).text, /No global rules \(RULES\.md\) are approved yet/);
+  r.vault.writeUserRule('global/RULES.md', '# Rules\n');
+  r.vault.writeUserRule('global/rules/testing.md', '# Testing\n- Test first.\n');
+  const added = await call(tools, 'propose_rule', { scope: 'global', topic: 'testing', rule: 'Run only the file you changed.' });
+  assert.equal(added.error, false, added.text);
+  assert.match(added.text, /rule topic testing \(global\/rules\/testing\.md\)/);
+  const fresh = await call(tools, 'propose_rule', { scope: 'global', topic: 'deploy-flags', rule: 'Staging needs --prod=false.' });
+  assert.equal(fresh.error, false, fresh.text);
+  const pending = r.vault.listProposals();
+  assert.deepEqual(pending.map((p) => p.targetPath).sort(), ['global/rules/deploy-flags.md', 'global/rules/testing.md']);
+  const testing = pending.find((p) => p.targetPath === 'global/rules/testing.md')!;
+  assert.equal(testing.proposedText, '# Testing\n- Test first.\n- Run only the file you changed.\n');
+  assert.equal(r.vault.read('global/rules/testing.md'), '# Testing\n- Test first.\n', 'nothing applied yet');
+  assert.equal(r.vault.approveProposal(testing.id).ok, true);
+  assert.equal(r.vault.read('global/rules/testing.md'), testing.proposedText);
+  assert.match((await call(tools, 'propose_rule', { scope: 'project', topic: 'x', rule: 'y' })).text, /topic is for scope global/);
+  // Neon, 1 Dec: only a lowercase name, never a path or a name flattened into another.
+  for (const bad of ['!!!', 'Testing', 'testing.md', '~/.claude/rule-topics/testing.md', 'global/rules/testing', 'deploy flags']) {
+    assert.match((await call(tools, 'propose_rule', { scope: 'global', topic: bad, rule: 'y' })).text, /isn't a topic name/, bad);
+  }
+  assert.equal(toolTitle('mcp__threadbear__propose_rule', { scope: 'global', topic: 'testing', rule: 'Test first.' }, r.repo), 'Propose a rule for topic testing: Test first.');
+});
+
 test("another runner's thread, or one started from outside, only reaches memory-offers/", async () => {
   // On a runner that isn't the main Mac's: remoteRunner quarantine.
   const remote = rig({ remote: 'runner-b' });

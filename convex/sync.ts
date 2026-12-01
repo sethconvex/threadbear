@@ -29,12 +29,20 @@ import { UPLOAD_CLAIM_MS, newClaim } from './uploads';
 import { issueToken as makeToken, issuePairingCode as makePairingCode, listTokens as allTokens, revokeToken as revokeOne, tokenInfo, tokenKind, MAX_DAYS } from './tokens';
 import {
   artifactChange,
+  artifactDataRequest,
+  artifactDataResponse,
   artifactManageResult,
+  artifactTableSpec,
   artifactVisibility,
   consumeViewTicket,
+  consumeViewTicketAndMintDataToken,
   issueViewTicket,
   manageArtifact as manageHostedArtifact,
+  readArtifactDataHttp,
+  readArtifactTables,
   readPublished as readPublishedArtifact,
+  runArtifactData,
+  runArtifactDataHttp,
 } from './artifacts';
 
 export const manageArtifact = mutation({
@@ -49,6 +57,15 @@ export const manageArtifact = mutation({
   },
 });
 
+export const artifactData = mutation({
+  args: { key: v.string(), slug: v.string(), req: artifactDataRequest },
+  returns: artifactDataResponse,
+  handler: async (ctx, { key, slug, req }) => {
+    await runnerAuth(ctx, key, 'artifactData');
+    return runArtifactData(ctx, { slug, isOwner: true, req });
+  },
+});
+
 export const hostedArtifact = internalQuery({
   args: { slug: v.string() },
   returns: v.union(
@@ -58,9 +75,16 @@ export const hostedArtifact = internalQuery({
       html: v.optional(v.string()),
       storageId: v.optional(v.id('_storage')),
       visibility: artifactVisibility,
+      hasTables: v.optional(v.boolean()),
     }),
   ),
   handler: (ctx, { slug }) => readPublishedArtifact(ctx, slug),
+});
+
+export const artifactTablesForViewer = internalQuery({
+  args: { slug: v.string() },
+  returns: v.array(artifactTableSpec),
+  handler: (ctx, { slug }) => readArtifactTables(ctx, slug),
 });
 
 export const issueArtifactView = internalMutation({
@@ -76,6 +100,25 @@ export const consumeArtifactView = internalMutation({
   args: { ticket: v.string(), slug: v.string() },
   returns: v.boolean(),
   handler: (ctx, { ticket, slug }) => consumeViewTicket(ctx, ticket, slug),
+});
+
+export const consumeArtifactViewWithData = internalMutation({
+  args: { ticket: v.string(), slug: v.string(), mintDataToken: v.boolean() },
+  returns: v.object({ allowed: v.boolean(), dataToken: v.optional(v.string()) }),
+  handler: (ctx, { ticket, slug, mintDataToken }) =>
+    consumeViewTicketAndMintDataToken(ctx, ticket, slug, mintDataToken),
+});
+
+export const artifactDataHttpRead = internalQuery({
+  args: { slug: v.string(), token: v.optional(v.string()), req: artifactDataRequest },
+  returns: artifactDataResponse,
+  handler: (ctx, { slug, token, req }) => readArtifactDataHttp(ctx, { slug, token, req }),
+});
+
+export const artifactDataHttp = internalMutation({
+  args: { slug: v.string(), token: v.optional(v.string()), req: artifactDataRequest },
+  returns: artifactDataResponse,
+  handler: (ctx, { slug, token, req }) => runArtifactDataHttp(ctx, { slug, token, req }),
 });
 
 // The second pass on anything a runner sends (docs/convex-backend.md, "Secret
@@ -4050,6 +4093,10 @@ export const pruneOld = machines.internalMutation({
     }
     for (const t of await ctx.db.query('artifactViews').withIndex('by_expiresAt', (q) => q.lt('expiresAt', Date.now())).take(Math.max(0, left))) {
       await ctx.db.delete(t._id);
+      left--;
+    }
+    for (const t of await ctx.db.query('artifactDataTokens').withIndex('by_expiresAt', (q) => q.lt('expiresAt', Date.now())).take(Math.max(0, left))) {
+      await ctx.db.delete('artifactDataTokens', t._id);
       left--;
     }
     // Thread index tombstones (API 29), once watchers have had a day to see them.

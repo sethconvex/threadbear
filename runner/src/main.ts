@@ -45,7 +45,7 @@ import { AgentArchive, ARCHIVE_EXPERIMENT, ARCHIVE_MCP_NAME, archiveMcpServer, a
 import { AGENT_PLUGINS_EXPERIMENT, AgentPluginsStore, agentPluginMethods, wrapStdioWithCwd, type RunnerMcpServer } from './agent-plugins.ts';
 import { MemorySync } from './memory-sync.ts';
 import { MemoryVault, memoryToolControl, memoryVaultMethods, runnerVaultHooks, VAULT_EXPERIMENT } from './memory-vault.ts';
-import { RULES_PATH, rulesLoadedNatively, VaultRules, writesGlobalRules } from './vault-rules.ts';
+import { RULES_PATH, rulesForThread, VaultRules, writesGlobalRules } from './vault-rules.ts';
 import { Reinstaller } from './reinstall.ts';
 import { MacScreen } from './mac-screen.ts';
 import { Projects, drainProjectMethods, projectMethods } from './projects.ts';
@@ -114,7 +114,7 @@ import { filesMethods } from './files.ts';
 import { devicesMethods } from './devices.ts';
 import { flushSentry, reportException, reportLoggedError, reportLoggedWarning, startSentry, useSentryMask } from './sentry.ts';
 import { ERROR_EXIT_CODE, ERROR_LEAVE_DEADLINE_MS, ERROR_STOP_DEADLINE_MS, decideErrorExit, errorMode, guardHolds, guardNotice, readErrorExits, takeErrorEnv, testThrow, writeErrorExits } from './error-exits.ts';
-import { ALWAYS_ASK_TOOLS, NEVER_ASK_TOOLS, LIVE_PAGES_LINE, RICH_BLOCKS_LINE, SERVER_NAME, buildThreadbearTools, threadbearMcpServer, type RemoteControl } from './threadbear-mcp.ts';
+import { ALWAYS_ASK_TOOLS, NEVER_ASK_TOOLS, LIVE_PAGES_LINE, RICH_BLOCKS_LINE, WEB_PAGES_LINE, SERVER_NAME, buildThreadbearTools, threadbearMcpServer, type RemoteControl } from './threadbear-mcp.ts';
 import { CrossRunner } from './cross-runner.ts';
 import { FAILED_SHOWN_MS, MovePreviews, Moves, moveInfoFrom, previewInfo, stillRunner, type ThreadMoving } from './moves.ts';
 import type { RemoteThreads } from './thread-index.ts';
@@ -493,7 +493,7 @@ async function main(): Promise<void> {
   // The threadbear tools for an agent that isn't given them in-process.
   // What Codex and ACP agents get beside the tools: the rich blocks and
   // live pages.
-  const richGuidance = () => `${RICH_BLOCKS_LINE} ${LIVE_PAGES_LINE}`;
+  const richGuidance = () => `${RICH_BLOCKS_LINE} ${LIVE_PAGES_LINE} ${WEB_PAGES_LINE}`;
   const codexStyleTools = (threadId: string, unreadRefusal?: 'nextPrompt') => buildThreadbearTools(router(), threadId, Date.now, scheduleControl(), projectControl(), appRestarts, { provider: 'codex', ...(unreadRefusal ? { unreadRefusal } : {}), bulletReplies: () => cfg.bulletReplies, oneReply: () => cfg.oneReply, gateway: () => cfg.connectorsUrl, gatewayHealth, remote: remoteControl, coordinators: () => runner.coordinators, memory: vaultTools });
   // One app-server per live Codex thread, each starting what E says is
   // current, with the same threadbear tools as dynamic tools.
@@ -550,6 +550,8 @@ async function main(): Promise<void> {
   let recipesHabits: (() => string) | undefined;
   // Set once sync is made, further down (vault-rules.ts).
   let vaultRules: VaultRules | undefined;
+  // The main Mac's full rules as synced to this runner (MemorySync.syncedGlobal), once memorySync is made.
+  let syncedGlobal: () => string | undefined = () => undefined;
   const instructions = new InstructionsStore({ home: cfg.home, token, publish: (n) => runner.publish(n) });
   // Unified git-backed Markdown Memory Vault (memory-vault.ts, memoryVault experiment),
   // HMAC-keyed by the runner's startup token so direct filesystem edits cannot bypass gates.
@@ -613,20 +615,17 @@ async function main(): Promise<void> {
           claudeDirs: runner.safeAccounts().filter((a) => a.provider === 'claude').map((a) => a.configDir),
           projects: projects.list({ archived: true }),
         }),
-      rules: (rec) => {
-        // On the main Mac an edit to ~/.claude/CLAUDE.md becomes a proposal and
-        // the file goes back first, so the CLI reads the approved rules; a CLI
-        // that reads them itself isn't handed them again. Asked of RULES.md once
-        // healed, or the last approved if the vault's can't be read.
-        vaultRules?.syncSafely();
-        const configDir = runner.safeAccounts().find((a) => a.id === rec.accountId)?.configDir;
-        const env = rec.provider === 'opencode' ? { ...process.env, ...opencodeEnv() } : process.env;
-        const rules = vaultRules?.approvedRules() ?? memoryVault.heal(RULES_PATH);
-        return {
-          rulesLoadedNatively: rulesLoadedNatively(rec.provider ?? 'claude', { home: os.homedir(), configDir, env }, rules),
-          ...(rules !== undefined ? { rulesFallback: rules } : {}),
-        };
-      },
+      // The global rules by exactly one route per provider, topics whole for Codex and the injected ones (vault-rules.ts).
+      rules: (rec) =>
+        rulesForThread({
+          vaultRules,
+          vault: memoryVault,
+          home: os.homedir(),
+          provider: rec.provider ?? 'claude',
+          configDir: runner.safeAccounts().find((a) => a.id === rec.accountId)?.configDir,
+          env: rec.provider === 'opencode' ? { ...process.env, ...opencodeEnv() } : process.env,
+          syncedFull: syncedGlobal(),
+        }),
     }),
     projects,
     atMac: () => atMac,
@@ -1094,6 +1093,7 @@ async function main(): Promise<void> {
     scrub: (text) => redactSecrets(scrubber.known.mask(text)).text,
     log,
   });
+  syncedGlobal = () => memorySync.syncedGlobal();
   // Keep each project's vault mirror in step (including clears/archives) whenever projects.json changes.
   runner.onNotification((n) => {
     if (n.method !== 'projects.updated' || !experimentOn(cfg.home, VAULT_EXPERIMENT)) return;
@@ -1247,6 +1247,7 @@ async function main(): Promise<void> {
     sign: (text) => crypto.createHmac('sha256', token).update(`vault-rules\n${text}`, 'utf8').digest('hex'),
     log,
     onChange: () => runner.publish({ method: 'memoryVault.updated', params: {} }),
+    claudeLogins: () => runner.safeAccounts().filter((a) => a.provider === 'claude').map((a) => a.configDir),
   });
   vaultFollower = () => Boolean(box) || sync.secondRunner();
   // A Mac waking from sleep, or a box resumed: a new websocket at once,

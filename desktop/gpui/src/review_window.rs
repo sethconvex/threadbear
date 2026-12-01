@@ -2197,6 +2197,16 @@ pub(crate) async fn automation(
                 if let Some(factor) = cmd["canvasZoom"].as_f64() {
                     v.script_canvas_zoom(factor as f32, cx);
                 }
+                // Wheel notches through the board window's own dispatch, the
+                // pointer left where it is: [x, y as fractions of the board, notches].
+                #[cfg(target_os = "macos")]
+                if let Some(at) = cmd["canvasWheel"].as_array() {
+                    v.script_canvas_wheel(
+                        at.first().and_then(Value::as_f64).unwrap_or(0.5),
+                        at.get(1).and_then(Value::as_f64).unwrap_or(0.5),
+                        at.get(2).and_then(Value::as_i64).unwrap_or(-3) as i32,
+                    );
+                }
                 if let Some(pan) = cmd["canvasPan"].as_array() {
                     v.script_canvas_pan(
                         pan.first().and_then(Value::as_f64).unwrap_or(0.) as f32,

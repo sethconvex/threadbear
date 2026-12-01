@@ -635,6 +635,12 @@ fn step(
                 serde_json::to_string(&menus).unwrap_or_default()
             )))
         }
+        // Each dialog up in this window, by what's in it (`dialogs_up`), for
+        // one opened from a menu rather than by a click that reports it.
+        "dialogs" => {
+            window.render_frame(cx);
+            Ok(json!(dialogs_up(window)))
+        }
         "status" => Ok(json!("ok")),
         // Finish setting up (setup_panel.rs), as the Swift command.
         "setup" => Ok(json!(app.update(cx, |t, cx| t.setup_command(cmd, cx)))),

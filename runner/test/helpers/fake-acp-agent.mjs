@@ -582,6 +582,27 @@ async function prompt(id, p) {
       }
     }
   }
+  // Cursor answering a finished turn's prompt with an error (Wayne Sutton's
+  // fork, 28 Nov 2026): end_turn taken, maybe the reply and a new tool call
+  // after it, then the prompt's error in place of its stopReason.
+  else if (word === 'end_turn_then_rpc_error') {
+    const server = (s.mcpServers ?? []).find((m) => m.name === 'threadbear' && m.type === 'http');
+    const spec = JSON.parse(rest.join(' '));
+    const toolCallId = `call-${Math.random().toString(36).slice(2)}`;
+    update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId, title: 'threadbear_end_turn', kind: 'other', status: 'in_progress', rawInput: spec.endTurn });
+    const mcpRes = await callHttpMcp(server, 'end_turn', spec.endTurn);
+    update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', kind: 'other', content: [{ type: 'content', content: { type: 'text', text: mcpRes.result?.content?.[0]?.text ?? '' } }] });
+    if (spec.reply) update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: spec.reply } });
+    const afterId = `after-${Math.random().toString(36).slice(2)}`;
+    if (spec.toolAfter) update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId: afterId, title: 'bash', kind: 'execute', status: 'in_progress', rawInput: { command: 'echo hi' } });
+    // A new call announced with nothing filled in yet (OpenCode's "write" with rawInput {}).
+    if (spec.pendingAfter) update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId: afterId, title: 'write', kind: 'edit', status: 'pending', rawInput: {} });
+    if (spec.toolAfter === 'done') update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: afterId, status: 'completed', kind: 'execute', content: [{ type: 'content', content: { type: 'text', text: 'hi' } }] });
+    // Asks first, with no tool_call frame before it.
+    if (spec.askAfter) await ask('session/request_permission', { sessionId: p.sessionId, toolCall: { toolCallId: `ask-${Math.random().toString(36).slice(2)}`, title: 'bash', kind: 'execute', rawInput: { command: 'echo hi' } }, options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'reject', kind: 'reject_once' }] });
+    if (spec.textAfter) update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm2', content: { type: 'text', text: spec.textAfter } });
+    return send({ id, error: spec.error });
+  }
   // OpenCode 2's question tool, as a form (when the client offered forms).
   else if (word === 'form') {
     if (!clientForms) log({ form: 'not offered' });

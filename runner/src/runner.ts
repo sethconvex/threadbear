@@ -478,6 +478,14 @@ export type Runtime = {
   // setup still running; 'token', its cloud token refused, until a newer
   // one comes (holdForToken). Messages wait in the queue meanwhile.
   holds?: Set<TurnHold>;
+  // kickQueue couldn't start what's at the front of the queue (a receipt or
+  // the turn's first event couldn't be written): nothing retries it by
+  // itself, so the thread isn't "starting" (queueStarts). Cleared only as
+  // the next turn opens (startTurn), so a nested kickQueue's failure, set
+  // after that, stays; and removing the failed message without a kick
+  // (unqueue, dropScheduled) leaves it set, keeping the thread in the Inbox
+  // (OpenCode's review, 1 Dec 2026).
+  queueFailed?: true;
   // A restored worktree's setup running (setUpRestored): a writer a
   // stopping save waits for.
   restoreSetup?: Promise<void>;
@@ -1989,7 +1997,28 @@ export class Runner {
     // its line, for the moment before the turn began (Gemini's review, 26 Nov
     // 2026).
     const starting = st.rec.queue.length > 0 && !st.rt.turn;
-    return waitStateOf(sum, { now: this.clock.now(), scheduled: this.hibernatesForSchedule(st.rec.id) && !starting, helpers: this.coordinators?.helpersWorking(st.rec.id) ?? 0 });
+    return waitStateOf(sum, { now: this.clock.now(), scheduled: this.hibernatesForSchedule(st.rec.id) && !starting, helpers: this.coordinators?.helpersWorking(st.rec.id) ?? 0, queued: this.queueStarts(st) });
+  }
+
+  // A message from Mike (or another thread) waits in the queue and will
+  // start a turn by itself: waitStateOf's `queued`, so the thread is under
+  // Running at once rather than in the Inbox while a busy Mac gets to it
+  // (Mike, 1 Dec 2026). Only when nothing kickQueue waits on for a person
+  // or for long is in the way: any hold, a paused coordinator, a deferred
+  // schedule at the front, a saved cancellation ahead of a reminder, or a
+  // start that failed (Codex's and Gemini's review). A schedule's or the
+  // runner's own input doesn't count.
+  private queueStarts(st: ThreadState): boolean {
+    const { rec, rt } = st;
+    if (!rec.queue.some((q) => !isAutomaticInput(q) && !q.waitForRoom)) return false;
+    if (rt.holds?.size || rt.queueFailed || this.coordinators?.dispatchRefusal(rec.id)) return false;
+    const head = rec.queue[0]!;
+    // A deferred schedule at the front starts only when the room timer or
+    // a message kicks it, whatever its flag says: turning Carry on at reset
+    // off and on again leaves it 'reset' with no wait and no kick
+    // (OpenCode's review, 1 Dec 2026).
+    if (head.waitForRoom) return false;
+    return !(isAutomaticInput(head) && rec.interruptedMessages?.length);
   }
 
   // Turn ends and folder moves, for the librarian.
@@ -2950,6 +2979,7 @@ export class Runner {
     delete rec.quietWake;
     rt.idleTimer?.cancel();
     rt.idleTimer = undefined;
+    rt.queueFailed = undefined;
     rt.turn = { turnId: msg.turnId, startedAt: this.clock.now(), interruptRequested: false, messages: [msg.turnId], edited: new Set(), access: rec.permissionMode };
     rt.turn.skipIdleCompaction = /^\/(compact|clear)(?:\s|$)/i.test(msg.text.trimStart());
     rt.turn.inputs = new Map([[msg.turnId, messageSeq]]);
@@ -5612,6 +5642,8 @@ export class Runner {
       // Keep the queue intact and let other threads' wake/idle handling
       // continue even when a receipt cannot be saved (e.g. a full disk).
       this.log.error('could not prepare queued messages', { threadId: st.rec.id, error: String(e) });
+      st.rt.queueFailed = true;
+      this.markDirty(st);
       return false;
     }
     if (st.rt.turn) return false;
@@ -5671,6 +5703,8 @@ export class Runner {
       return true;
     } catch (e) {
       st.rec.queue.unshift(next);
+      st.rt.queueFailed = true;
+      this.markDirty(st);
       this.log.error('could not start a queued message', { threadId: st.rec.id, error: String(e) });
       this.notice('error', `Couldn't start a message in "${st.rec.title}": ${(e as Error).message}`);
       return false;

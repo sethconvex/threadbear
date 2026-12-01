@@ -373,7 +373,7 @@ you want the pictures clean.
 Next and Back take a tour through every picture, then show everything.
 The mouse wheel or a pinch zooms at the pointer; drag the background to
 move around. Over a scrollable live HTML option the mouse wheel scrolls that page
-instead (over a non-scrollable card it zooms the board); hold ⌘ or Ctrl, or pinch, to zoom there. A clip or sound plays where it sits: press Play or double-click
+instead, if the page can scroll the way the wheel turns (otherwise it zooms the board); hold ⌘ or Ctrl, or pinch, to zoom there. A clip or sound plays where it sits: press Play or double-click
 it. Sounds show a waveform with a play bar.
 
 HTML options start as static snapshots. Double-click to look closer with
@@ -541,6 +541,36 @@ lets you **Update web copy** after local edits or **Remove web copy** to take
 the link down. The hosted page keeps inline styles, embedded media and inline
 scripts inside a sandbox isolated from your Threadbear sign-in, with background
 requests, subresources and forms blocked. Files beside the page stay on your Mac.
+
+#### Pages with data
+
+A hosted page can keep data of its own, such as RSVPs, votes or a running
+log, in tables stored in your deployment apart from Threadbear's own data.
+Declare them once in the page:
+
+```html
+<script id="threadbear-tables" type="application/json">
+{ "rsvps": { "access": "public-write", "maxRows": 200,
+             "fields": { "name": "string", "coming": "boolean" } } }
+</script>
+```
+
+and the page's scripts get `window.threadbear.data` on the web copy:
+`list(table, {limit, order})`, `add(table, data, {id})`, `update(table, id,
+patch)` and `remove(table, id)`, each a promise. `list` returns the newest 100 rows unless `limit` (up to 200) and `order: 'asc'` say otherwise. An `id` makes a repeated add
+a no-op, and works on tables the caller can list; `null` in a patch clears
+that field. `window.threadbear` is missing in the app's own preview, so a
+page should check for it.
+
+Each table has an `access`: `owner` (only you), `public-read` (anyone with
+the link can list), `public-write` (anyone can add, only you can list) or
+`public-read-write`. Anyone else only reaches a table while the page is
+**Anyone with link**; you always can. On a public page, **Owner sign-in** in
+its header opens it with your access, for reading the RSVPs, say. A table
+holds at most `maxRows` rows (500 unless set, 1000 at most) of up to 8 KB
+each, and `fields`, when given, fixes each row's fields and their types
+(`string`, `number`, `boolean` or `any`). Taking a table out of the
+declaration deletes its rows, but only when the page names `threadbear-tables` in just that one declaration (or nowhere): anything less clear keeps the stored tables and says why. **Remove web copy** deletes them all.
 
 To share a file somewhere else, drag it out of the app: a file link in a
 reply, a picture in the transcript, a file in Highlights, a row in a folder
@@ -724,7 +754,9 @@ it appear in `~/ThreadbearThreads`.
 
 Return sends and Shift-Return (or Option-Return) adds a new line. In a list, Shift-Return
 starts the next item ("2. " after "1. milk", "- " after "- milk"), and
-Shift-Return on an empty item ends the list. You can paste or drop images
+Shift-Return on an empty item ends the list. On a Mac, ↑ on the box's first
+line goes to the start of what you've typed and ↓ on its last line to the
+end, as in other Mac apps. You can paste or drop images
 into the composer, or add them with + (⇧⌘A in the new desktop app). Each one goes in where the cursor
 is as a small chip, "Picture 1", "Picture 2", with
 its thumbnail, which drops into a strip over your words as the box opens
@@ -819,7 +851,8 @@ them. Windows and Linux have no spell checker here.
 A message shows in the thread as soon as you send it, faded, with a
 spinner beside it until the runner has it (a busy Mac can hold the runner
 up for a few seconds). A clock instead means it's waiting for the turn
-that's running to finish, and it starts its own turn then. If it can't be
+that's running to finish, and it starts its own turn then. Either way the
+thread moves out of the Inbox to Running at once. If it can't be
 sent, it goes and its text is back in the composer. Starting a new thread
 keeps your message in the composer, greyed, with a spinner in place of
 Send, until the thread exists.
@@ -958,6 +991,11 @@ runner's trash folder, with no Undo in the app. Another Mac's thread can
 only be deleted on that Mac, so there the trash is greyed out and its tip
 names the Mac.
 
+To rename a thread, click its title in the panel's bar, or choose Rename
+from its ... menu or by right-clicking its row: that asks for the new name
+in a small box and leaves you on whatever you were reading. Return saves
+and Escape cancels; the new name shows straight away.
+
 A thread another thread's agent started archives itself when it finishes
 with nothing left for you: nothing asked, no follow-ups suggested, nothing
 uncommitted, unlanded or unmerged, no background job running and no
@@ -1016,7 +1054,9 @@ then goes, with a note in the thread saying when it'll be back. A time
 works, or words like "until the phone arrives", read the same way as Wake
 when…. When the words are something to happen ("until the GPUI app
 replaces the Swift app"), the librarian wakes it once another thread shows
-it has, not just when it's talked about, and the thread gets a turn to
+it has, not just when it's talked about (a second, stronger model checks
+that thread's messages against the wait first, so an unrelated thread
+can't wake it), and the thread gets a turn to
 check for itself: if it hasn't really happened, it goes back to sleep.
 While it checks it isn't marked unread and nothing notifies you or your
 phone, so a wrong guess passes unnoticed. It comes to your inbox, unread,
@@ -1157,6 +1197,19 @@ wouldn't be in the right place; Copy still is. Nor is it on a thread open
 in a panel of its own, as the Terminal shows the main panel's thread's
 shell: open the thread in the main panel to use it. It's on the Mac app only.
 A block with control or invisible characters in it has no play icon.
+
+A message that starts with `!` is a command for the Terminal, not the
+agent, as in Claude Code's bash mode. Type `!npm test` in the message box
+and press Return: the Terminal opens, the command runs in the thread's
+shell straight away, and the keyboard goes there. The agent never sees it,
+and a card of questions waiting for you stays as it was. Only what you type
+yourself runs like this: a command from a reply's play icon still waits for
+your Return. If the shell is busy, or another command is waiting there for
+Return, the command goes back in the box and the bar at the top says why.
+It works where the play icon does (a thread on this Mac, open in the main
+panel); anywhere else the words stay in the box and the bar says so. A
+message with a picture in it, or one that starts with a markdown picture
+(`![...](...)`), goes to the agent as usual.
 
 A link in the Terminal (one a program prints, or a path you click) opens
 the way a link in a reply does: a web page in your browser, a document in
@@ -2965,6 +3018,13 @@ Restart to Update. Threads waiting for the app to restart onto what they
 landed are listed in the panel's App section, each saying whether its fix
 is in the version that's building, in the one that's ready, or still to
 come in the next build; click one to open it.
+
+If the app's build of a new version fails, it isn't tried again by itself
+until something else lands on `main`, so the icon gets the coloured dot and
+the panel says what went wrong (the line in the build's output that says
+why, like `cargo: command not found`). Try Again builds it again straight
+away, turning while it builds, and Show the Log opens the whole build log.
+Right-clicking the icon offers Try Again too.
 
 A few parts of the runner (the program that keeps it going, and the small
 Threadbear Runner app macOS names in its privacy prompts) don't come with

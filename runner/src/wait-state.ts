@@ -32,7 +32,7 @@ export type Section = 'inbox' | 'running' | 'hibernating' | 'archived';
 type StateInfo = { section: Section; description: string };
 
 export const WAIT_STATES: Record<WaitState, StateInfo> = {
-  working: { section: 'running', description: 'A turn is running or starting.' },
+  working: { section: 'running', description: 'A turn is running or starting, or a message from the user waits in the runner\'s queue to start one.' },
   job: { section: 'running', description: 'No turn, but a background job (a shell job, sub-agent or workflow) or a coordinator\'s helper is still going, and the last turn asks nothing of the user that it is not still waiting on.' },
   onThreads: { section: 'running', description: "Its own agent put it away to hear back from other threads (end_turn's waitFor) that haven't finished yet." },
   landing: { section: 'running', description: "Its own agent put it away until something it watches for (a landing, CI going green) while its commits aren't on main yet." },
@@ -130,7 +130,12 @@ export type WaitInputs = {
 // schedule booked read as "Moved to Hibernating ... nothing needs you" while
 // its helper built what it had just promised (Omi, 26 Nov 2026). Its asks
 // still go first: a coordinator can ask Mike something while a helper works.
-export function waitStateOf(t: WaitInputs, opts: { now: number; scheduled: boolean; helpers?: number }): WaitState {
+// `queued`: a message from the user or another thread (not a schedule's or
+// the runner's) waits in the runner's queue and will start a turn by itself
+// (Runner.queueStarts). The thread is starting, so it's
+// under Running, not back in the Inbox with the last turn's "needs you" while
+// a busy Mac takes its time (Mike, 1 Dec 2026). Out of usage it stays `limit`.
+export function waitStateOf(t: WaitInputs, opts: { now: number; scheduled: boolean; helpers?: number; queued?: boolean }): WaitState {
   if (t.archivedAt) return 'archived';
   const snoozed = Boolean(t.snoozedUntilRestart) || (t.snoozedUntil !== undefined && Date.parse(t.snoozedUntil) > opts.now);
   if (snoozed) {
@@ -143,6 +148,7 @@ export function waitStateOf(t: WaitInputs, opts: { now: number; scheduled: boole
   const busy = turn || t.status === 'waiting';
   const background = Boolean(t.background?.length);
   if (t.status === 'waiting') return 'card';
+  if (opts.queued && !t.waitingForRoom) return 'working';
   if ((t.pendingReviews ?? 0) > 0 && !busy && !background) return 'review';
   // An unread reply waits for the turn and its jobs to end: a busy thread is
   // under Running even then, and back in the Inbox once it's done (Mike, 27

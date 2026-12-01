@@ -560,7 +560,10 @@
 //    only on a backend of 119 or later.
 // 120: schedule execution inputs are compared transactionally; remote run
 //    requests carry their caller ceiling and require an authority-aware claim.
+// 121: hosted HTML artifacts can declare isolated server-side tables stored in
+//    the `artifactData` Convex component, served through `/a/<slug>/data` with
+//    per-table access rules and slug-scoped owner capability tokens.
 // Note: Pocket and Quick Ask were removed without bumping API_VERSION;
 // `phone:pocket`, `phone:removePocketCard`, and `phone:quickAsk` remain as
 // legacy stubs for older mobile clients.
-export const API_VERSION = 120;
+export const API_VERSION = 121;

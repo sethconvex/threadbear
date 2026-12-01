@@ -543,6 +543,16 @@ const ANTIGRAVITY_EXHAUSTED_STATUS = /, Status: RESOURCE_EXHAUSTED\b/;
 const ANTIGRAVITY_RATE_RETRY = /\b(?:requests?|tokens?) per (?:minute|hour)\b|\bretry in \d+(?:\.\d+)?\s*(?:s|secs?|seconds?)\b/i;
 
 type State = 'starting' | 'ready' | 'turn' | 'closing' | 'closed';
+// JSON-RPC's code for an error the agent gives no reason for.
+const INTERNAL_ERROR = -32603;
+// Whether an error's data says nothing at all: any detail, even in a shape
+// rpcDataMessage can't read, may be the real reason.
+function emptyData(data: unknown): boolean {
+  if (data === undefined || data === null) return true;
+  if (typeof data === 'string') return !data.trim();
+  if (Array.isArray(data)) return data.length === 0;
+  return typeof data === 'object' && Object.keys(data).length === 0;
+}
 // ACP cannot attach a queued message to a prompt already running: the first
 // refusal tells the agent to end this response so the queued input becomes the
 // next prompt. Two refusals per held input is the backstop matching Claude and
@@ -567,6 +577,12 @@ type Turn = {
   // Whether this turn's end_turn was taken (mcpToolResult), so a turn that
   // ended without it is sent back once (runTurn), as Claude's Stop hook does.
   endTurnTaken?: boolean;
+  // Since an accepted end_turn: 'reply' until the answer it asks for
+  // starts, 'done' once it has, 'work' for good once any other tool call
+  // comes (until end_turn is accepted again). Only 'done' lets a bare
+  // internal error answering the prompt (Cursor's -32603 while it tears the
+  // turn down) leave a finished turn and its card be (finishedBeforeError).
+  afterEndTurn?: 'reply' | 'done' | 'work';
   // Refused with nextPrompt unread-message refusal: the model was instructed to
   // end this response without end_turn so the queued message runs next.
   unreadYield?: boolean;
@@ -1057,6 +1073,14 @@ export class AcpSession implements AgentSession {
           }
         }
       }
+      if (this.turn.afterEndTurn) {
+        // A call announced with its input still to come gets no row yet
+        // (normalize.ts waits for it), but the turn has opened again all the
+        // same (Codex's second review, 1 Dec 2026).
+        const announced = updateKind === 'tool_call' && isPlainObject(update) && !/end_turn/.test(String(update.title ?? ''));
+        if (announced || outputs.some((o) => o.kind === 'event' && o.event.type === 'tool.call' && o.event.name !== END_TURN_FULL_NAME)) this.turn.afterEndTurn = 'work';
+        else if (this.turn.afterEndTurn === 'reply' && outputs.some((o) => (o.kind === 'delta' && o.delta.type === 'assistant.text.delta' && o.delta.text.trim()) || (o.kind === 'event' && o.event.type === 'assistant.text' && o.event.text.trim()))) this.turn.afterEndTurn = 'done';
+      }
     }
     if (this.turn?.unsolicited) {
       if (outputs.some((o) => o.kind === 'event' && o.event.type === 'tool.call' && o.event.name !== END_TURN_FULL_NAME)) {
@@ -1439,7 +1463,10 @@ export class AcpSession implements AgentSession {
       kind: 'event',
       event: { type: 'tool.result', itemId, ok, ...truncateResultText(text, itemId, this.ctx), images: [] },
     });
-    if (endTurnTaken({ ok, text })) turn.endTurnTaken = true;
+    if (endTurnTaken({ ok, text })) {
+      turn.endTurnTaken = true;
+      turn.afterEndTurn = 'reply';
+    }
     if (!ok && endTurnRefusedUnreadNextPrompt({ text })) turn.unreadYield = true;
     if (turn.unsolicited) {
       if (ok) {
@@ -1462,12 +1489,19 @@ export class AcpSession implements AgentSession {
     }
   }
 
+  // An approval or a form the agent asks for: work in the turn, and after
+  // end_turn, work again, though no tool_call frame may have come for it.
+  private noteAsked(turn: Turn): void {
+    turn.hadToolActivity = true;
+    if (turn.afterEndTurn) turn.afterEndTurn = 'work';
+  }
+
   private request(id: RequestId, method: string, params: unknown): void {
     if (method === 'session/request_permission' && !this.replaying) {
       const p = (isPlainObject(params) ? params : {}) as { toolCall?: AcpToolCall; options?: PermissionOption[]; _meta?: unknown };
       const child = this.deps.agent.provider === 'opencode' ? (this.childSession(p.toolCall) ?? this.childSession(p)) : undefined;
       if (!child && !this.turn && this.state === 'ready' && this.deps.agent.wakesAfterTasks) this.openUnsolicitedTurn();
-      if (!child && this.turn && this.turn.dispatched) this.turn.hadToolActivity = true;
+      if (!child && this.turn && this.turn.dispatched) this.noteAsked(this.turn);
       // Its own frame counts in the call's history too, as sent.
       this.noteFrame(p.toolCall);
       const call = isPlainObject(p.toolCall) ? withoutHookNote(this.mapInput(p.toolCall) as AcpToolCall, p._meta) : p.toolCall;
@@ -1486,7 +1520,7 @@ export class AcpSession implements AgentSession {
       const p = isPlainObject(params) ? params : {};
       const child = this.deps.agent.provider === 'opencode' ? this.childSession(p) : undefined;
       if (!child && !this.turn && this.state === 'ready' && this.deps.agent.wakesAfterTasks) this.openUnsolicitedTurn();
-      if (!child && this.turn && this.turn.dispatched) this.turn.hadToolActivity = true;
+      if (!child && this.turn && this.turn.dispatched) this.noteAsked(this.turn);
       if (child) this.noteChildUpdate(child, p, { active: true });
       this.form(id, p, child).catch((e: unknown) => {
         this.deps.log.error('acp form handler threw', { threadId: this.opts.threadId, error: String(e) });
@@ -2165,12 +2199,22 @@ export class AcpSession implements AgentSession {
       if (effort) this.sink.output({ kind: 'effort', level: effort });
     } catch (e) {
       if (e instanceof AcpExitedError) return; // the exit handler reports it
-      this.closeOpenMcpCalls('Failed');
-      this.emit(this.normalizer.closeOpen('Failed'));
-      this.suppressedToolIds.clear();
-      const auth = e instanceof AcpRpcError && e.code === AUTH_REQUIRED;
-      result = { outcome: turn.interrupted ? 'interrupted' : 'failed', durationMs: Math.max(0, this.now() - turn.startedAt), ...(auth ? { errorKind: 'auth' as const } : {}) };
-      if (!turn.interrupted) Object.assign(result, auth ? { error: (e as Error).message } : this.failureFor(turn, e));
+      if (this.finishedBeforeError(turn, e)) {
+        this.deps.log.warn('acp prompt failed with a generic error after an accepted end_turn; keeping the turn', { threadId: this.opts.threadId, error: String(e) });
+        this.closeOpenMcpCalls('Stopped');
+        this.emit(this.normalizer.closeOpen('Stopped'));
+        this.suppressedToolIds.clear();
+        result = this.resultFor(turn, 'end_turn');
+        const effort = this.effortNow();
+        if (effort) this.sink.output({ kind: 'effort', level: effort });
+      } else {
+        this.closeOpenMcpCalls('Failed');
+        this.emit(this.normalizer.closeOpen('Failed'));
+        this.suppressedToolIds.clear();
+        const auth = e instanceof AcpRpcError && e.code === AUTH_REQUIRED;
+        result = { outcome: turn.interrupted ? 'interrupted' : 'failed', durationMs: Math.max(0, this.now() - turn.startedAt), ...(auth ? { errorKind: 'auth' as const } : {}) };
+        if (!turn.interrupted) Object.assign(result, auth ? { error: (e as Error).message } : this.failureFor(turn, e));
+      }
     } finally {
       clearTimeout(turn.quota?.deadline?.timer);
       clearTimeout(turn.executorDiagnosticTimer);
@@ -2208,6 +2252,23 @@ export class AcpSession implements AgentSession {
     if (this.opts.coordinator?.role === 'helper') return false;
     if (this.held.length > 0 || this.backgroundShells.size > 0 || this.backgroundSubagents.size > 0) return false;
     return this.ownTools.has('threadbear__end_turn');
+  }
+
+  // Whether a prompt that answered with an error had finished first: its
+  // end_turn accepted, the answer that asks for begun, and nothing since (no
+  // other tool call, none running, no approval or end_turn call open). Only
+  // for a bare internal error, with nothing in its data: Cursor sends -32603
+  // "Internal error" as it tears a finished turn down, and failing the turn
+  // for it threw away the card. An error with any detail (a usage limit, a
+  // sign-in, an HTTP status), or one before the turn was over, still fails
+  // it. What it can't tell is whether the answer was cut short, as ACP
+  // marks no end to it but the prompt's own reply: the card is kept anyway.
+  private finishedBeforeError(turn: Turn, e: unknown): boolean {
+    if (!(e instanceof AcpRpcError) || e.code !== INTERNAL_ERROR || e.httpStatus !== undefined) return false;
+    if (!genericRpcMessage(e.message) || !emptyData(e.data)) return false;
+    if (turn.interrupted || !turn.dispatched || !turn.endTurnTaken || turn.afterEndTurn !== 'done') return false;
+    if (turn.failure || turn.quota) return false;
+    return this.openMcpCalls.size === 0 && !this.hasMainPending() && !this.normalizer.hasRunningTools();
   }
 
   private sendResult(turn: Turn, result: TurnResult): void {

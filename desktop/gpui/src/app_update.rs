@@ -61,6 +61,12 @@ pub(crate) struct AppUpdater {
     /// again until main moves on).
     pub(crate) building: Option<String>,
     pub(crate) failed: Option<String>,
+    /// What the failed build's output says went wrong, for the Updates panel.
+    pub(crate) failed_reason: Option<String>,
+    /// Try Again was pressed and its look at main hasn't come back yet: the
+    /// panel shows it building from the click, and the look builds at once,
+    /// failed tree or quiet wait or not.
+    retry_now: bool,
     quiet_main: rules::BuildDebounce,
     settling: bool,
     /// runner.json's updateQuietMinutes, read at each look.
@@ -170,6 +176,23 @@ pub(crate) fn log_path() -> PathBuf {
         .join("Library")
         .join("Logs")
         .join("threadbear-desktop-update.log")
+}
+
+/// What the update log gained from `from` on (its last 64 KB at most), or
+/// none if it was started afresh since: a build's own output, for what it
+/// says when it fails.
+fn log_since(from: u64) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut f = std::fs::File::open(log_path()).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len < from {
+        return None;
+    }
+    f.seek(SeekFrom::Start(from.max(len.saturating_sub(64 * 1024))))
+        .ok()?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The script in the running bundle, so the app runs the copy it was built with.
@@ -748,13 +771,20 @@ impl Threadbear {
                 .spawn(async move { (main_tree(&checkout), main_commit(&checkout)) })
                 .await;
             this.update(cx, |t, cx| {
+                // Taken whatever this look comes to, so Try Again never
+                // leaves the panel saying it's building when it isn't.
+                let retry = std::mem::take(&mut t.updater.retry_now);
+                if retry {
+                    cx.notify();
+                }
                 let Some(tree) = tree else { return };
                 t.updater.quiet_minutes = rules::quiet_minutes(&runner_json());
                 let quiet = std::time::Duration::from_secs(u64::from(t.updater.quiet_minutes) * 60);
                 let ready = t
                     .updater
                     .quiet_main
-                    .ready(&tree, std::time::Instant::now(), quiet);
+                    .ready(&tree, std::time::Instant::now(), quiet)
+                    || retry;
                 // followMain can have changed while git was being read.
                 if t.runner_settings().and_then(|s| s["followMain"].as_bool()) == Some(false) {
                     t.updater.settling = false;
@@ -768,7 +798,7 @@ impl Threadbear {
                     &running,
                     t.updater.staged.as_ref(),
                     t.updater.building.as_deref(),
-                    t.updater.failed.as_deref(),
+                    t.updater.failed.as_deref().filter(|_| !retry),
                     t.updater.restarting,
                 ) {
                     Action::Nothing => {}
@@ -828,6 +858,11 @@ impl Threadbear {
             priority,
         );
         let log = open_log();
+        // Where this build's output starts, for what it says if it fails.
+        let log_from = log
+            .as_ref()
+            .and_then(|l| l.metadata().ok())
+            .map(|m| m.len());
         let (out, err) = match log
             .as_ref()
             .and_then(|l| Some((l.try_clone().ok()?, l.try_clone().ok()?)))
@@ -858,18 +893,66 @@ impl Threadbear {
         self.updater.build_pid = Some(child.id());
         self.updater.waiting_for_host = false;
         cx.spawn(async move |this, cx| {
-            let status = cx
+            let (status, reason) = cx
                 .background_executor()
-                .spawn(async move { child.wait().ok().and_then(|s| s.code()) })
+                .spawn(async move {
+                    let status = child.wait().ok().and_then(|s| s.code());
+                    // Only for a real failure: 3 to 5 are tried again by themselves.
+                    let failed = !matches!(status, Some(0 | 3 | 4 | 5));
+                    let reason = failed
+                        .then(|| log_from.and_then(log_since))
+                        .flatten()
+                        .and_then(|out| rules::failure_reason(&out));
+                    (status, reason)
+                })
                 .await;
-            this.update(cx, |t, cx| t.update_build_finished(tree, status, cx))
-                .ok();
+            this.update(cx, |t, cx| {
+                t.update_build_finished(tree, status, reason, cx)
+            })
+            .ok();
         })
         .detach();
         cx.notify();
     }
 
-    fn update_build_finished(&mut self, tree: String, status: Option<i32>, cx: &mut Context<Self>) {
+    /// Updates' Try Again on a failed build: a look at main now that builds
+    /// it straight away. The panel shows it building from the click; the
+    /// failure stays until a build gets past it, so a look that can't build
+    /// (main gone back to what's running, say) leaves it said.
+    pub(crate) fn retry_update(&mut self, cx: &mut Context<Self>) {
+        let u = &mut self.updater;
+        if u.building.is_some() || u.retry_now || u.restarting {
+            return;
+        }
+        if u.preview {
+            // A scripted app never builds: its made-up failure starts
+            // building again, as a real one would.
+            u.building = Some("def5678".to_owned());
+            u.phase = None;
+            cx.notify();
+            return;
+        }
+        if u.running.is_none()
+            || self
+                .runner_settings()
+                .and_then(|s| s["followMain"].as_bool())
+                == Some(false)
+        {
+            return;
+        }
+        self.updater.retry_now = true;
+        note("Try Again: building main again now");
+        self.check_for_update(cx);
+        cx.notify();
+    }
+
+    fn update_build_finished(
+        &mut self,
+        tree: String,
+        status: Option<i32>,
+        reason: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.updater.building = None;
         self.updater.building_commit = None;
         self.updater.build_pid = None;
@@ -887,11 +970,15 @@ impl Threadbear {
                     ));
                     self.updater.staged = Some(info);
                     self.updater.failed = None;
+                    self.updater.failed_reason = None;
                     // The next of the once-a-second looks weighs restarting
                     // into it, with what the windows have up.
                     self.menus_stale = true;
                 }
-                None => self.updater.failed = Some(tree),
+                None => {
+                    self.updater.failed = Some(tree);
+                    self.updater.failed_reason = None;
+                }
             },
             // No Mac answered, or its lease was busy: the next look tries again.
             Some(4) => self.updater.waiting_for_host = true,
@@ -902,9 +989,10 @@ impl Threadbear {
             _ => {
                 // Not tried again until main moves on or the app is opened again.
                 note(&format!(
-                    "the update build failed ({status:?}); not tried again until main moves on"
+                    "the update build failed ({status:?}); not tried again until main moves on or Try Again in Updates"
                 ));
                 self.updater.failed = Some(tree);
+                self.updater.failed_reason = reason;
             }
         }
         // Main may have moved during the build. Observe it now, considering
@@ -1358,7 +1446,7 @@ impl Threadbear {
         threadbear_core::updates::AppSide {
             running: u.running.as_ref().map(|b| b.short.clone()),
             staged: u.staged.as_ref().map(|b| b.short.clone()),
-            building: u.building.is_some(),
+            building: u.building.is_some() || u.retry_now,
             settling: u.settling
                 && self
                     .runner_settings()
@@ -1366,6 +1454,7 @@ impl Threadbear {
                     != Some(false),
             quiet_minutes: u.quiet_minutes,
             failed: u.failed.is_some() && u.staged.is_none(),
+            failed_reason: u.failed_reason.clone().filter(|_| u.failed.is_some()),
             waiting: u.waiting_for_host && u.staged.is_none() && u.building.is_none(),
             // Only the installed app's reasons: every other launch is meant
             // not to. No builder is only ever set by an installed app's build
@@ -1413,6 +1502,7 @@ impl Threadbear {
         u.settling = state == "settling";
         u.quiet_minutes = rules::DEFAULT_QUIET_MINUTES;
         u.failed = (state == "failed").then(|| "def5678".to_owned());
+        u.failed_reason = (state == "failed").then(|| "cargo: command not found".to_owned());
         u.waiting_for_host = state == "waiting";
         u.no_builder = state == "no-builder";
         // A scripted app never follows main, so its looks start here: what

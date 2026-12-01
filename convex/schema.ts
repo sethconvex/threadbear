@@ -286,8 +286,8 @@ export const moveStates = ['asking', 'ready', 'packing', 'unpacking', 'claimed',
 // defined against it.
 export const appSchema = defineSchema({
   // One current version of each uploaded HTML artifact (API 109, file storage +
-  // private/public visibility since API 110). Legacy rows keep inline `html`
-  // and default to public; new rows store bytes in `_storage`.
+  // private/public visibility since API 110, optional component tables since API 121).
+  // Legacy rows keep inline `html` and default to public; new rows store bytes in `_storage`.
   artifacts: defineTable({
     slug: v.string(),
     title: v.string(),
@@ -296,6 +296,10 @@ export const appSchema = defineSchema({
     bytes: v.optional(v.number()),
     digest: v.optional(v.string()),
     visibility: v.optional(v.union(v.literal('private'), v.literal('public'))),
+    hasTables: v.optional(v.boolean()),
+    // Bumped when the page's last table is taken out: owner tokens from an
+    // earlier generation stop working (API 121).
+    dataEpoch: v.optional(v.number()),
     source: v.optional(v.string()),
     updatedAt: v.optional(v.number()),
   })
@@ -307,9 +311,24 @@ export const appSchema = defineSchema({
   artifactViews: defineTable({
     ticketHash: v.string(),
     slug: v.string(),
+    // The browser sign-in the ticket was traded for (API 121), so an owner
+    // token minted from it ends when that sign-in is revoked.
+    tokenId: v.optional(v.id('tokens')),
     expiresAt: v.number(),
   })
     .index('by_ticketHash', ['ticketHash'])
+    .index('by_expiresAt', ['expiresAt']),
+  // Short-lived owner capability tokens scoped strictly to one artifact's
+  // /a/<slug>/data endpoint, minted when a signed-in owner loads a page with tables.
+  artifactDataTokens: defineTable({
+    tokenHash: v.string(),
+    slug: v.string(),
+    tokenId: v.id('tokens'),
+    epoch: v.number(),
+    expiresAt: v.number(),
+  })
+    .index('by_tokenHash', ['tokenHash'])
+    .index('by_slug', ['slug'])
     .index('by_expiresAt', ['expiresAt']),
   // One row per runner (the Mac, Tinker Desk later), written every minute.
   // A phone treats one not seen for 3 minutes as offline.

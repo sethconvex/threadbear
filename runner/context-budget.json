@@ -1,8 +1,8 @@
 {
   "claude": {
-    "instructions": 3254,
+    "instructions": 3487,
     "tools": 41895,
-    "total": 45149
+    "total": 45382
   },
   "codex": {
     "instructions": 2131,

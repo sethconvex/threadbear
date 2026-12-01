@@ -15,7 +15,7 @@ import { homeSlug } from './memory-sync.ts';
 
 export type ClaudeShareReport = { changes: string[]; skipped: string[] };
 
-// rules/: Claude Code's topic rules, which the memory vault writes (vault-rules.ts).
+// rules/: Claude Code's always-on rules, which the memory vault guards (vault-rules.ts).
 const TOP_LEVEL = ['CLAUDE.md', 'skills', 'rules'] as const;
 
 function realOr(p: string): string {

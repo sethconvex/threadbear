@@ -1348,6 +1348,8 @@ export const movesPart = {
     const st = this.threads.get(threadId);
     if (!st) return;
     (st.rt.holds ??= new Set()).add(reason);
+    // A queued message no longer starts by itself (Runner.queueStarts).
+    if (st.rec.queue.length) this.markDirty(st);
   },
 
   // The hold lifted; what waited in the queue goes on.
@@ -1355,7 +1357,7 @@ export const movesPart = {
     const st = this.threads.get(threadId);
     if (!st?.rt.holds?.delete(reason)) return;
     if (!st.rt.holds.size) st.rt.holds = undefined;
-    this.kickQueue(st);
+    if (!this.kickQueue(st) && st.rec.queue.length) this.markDirty(st);
   },
 
   // Box mode's save (src/box-save.ts). Every save the backend asks for is a

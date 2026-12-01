@@ -1,5 +1,5 @@
 // Shared policies imported outside convex/ and web/ must travel with both
 // their verified deployment snapshot and its change-detection fingerprint.
-export const FUNCTION_PATHS = ['convex', 'convex.json', 'package.json', 'package-lock.json', 'vendor', 'runner/src/image-budget.ts', 'runner/src/schedule-authority.ts'];
+export const FUNCTION_PATHS = ['convex', 'convex.json', 'package.json', 'package-lock.json', 'vendor', 'runner/src/image-budget.ts', 'runner/src/schedule-authority.ts', 'runner/src/artifact-tables.ts'];
 export const SITE_PATHS = ['web', 'package.json', 'package-lock.json', 'vendor', 'runner/src/image-budget.ts'];
 export const EXPORT_PATHS = [...new Set([...FUNCTION_PATHS, ...SITE_PATHS, '.npmrc'])];

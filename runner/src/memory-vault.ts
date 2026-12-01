@@ -41,6 +41,10 @@ export const VAULT_EXPERIMENT = 'memoryVault';
 const NAME = '[A-Za-z0-9][A-Za-z0-9._-]*\\.md';
 const PROJ = '[A-Za-z0-9][A-Za-z0-9_-]{0,63}';
 const REPO = '~(?:-[A-Za-z0-9-]*)?';
+// A new global rule topic's name (propose_rule): a lowercase slug, so no two
+// differ only in case (a Mac's disk would take them for one file, Neon,
+// 1 Dec 2026). One approved before keeps the name it has.
+export const RULE_TOPIC_SLUG = /^[a-z0-9][a-z0-9_-]{0,59}$/;
 
 export const VAULT_TIER1_PATH = new RegExp(`^(?:global/RULES\\.md|global/rules/${NAME}|projects/${PROJ}/(?:CREW|COORDINATOR)\\.md)$`);
 export const VAULT_TIER2_TOPIC_PATH = new RegExp(`^(?:global/topics/${NAME}|projects/${PROJ}/topics/${NAME}|repos/${REPO}/topics/${NAME})$`);
@@ -128,6 +132,11 @@ export type VaultBriefOpts = {
   // RULES.md as last approved, for when the vault's own can't be read or
   // healed (vault-rules.ts keeps a signed copy).
   rulesFallback?: string;
+  // Approved rule topics to give whole, by name (vault-rules.ts
+  // inlinesRuleTopics: Codex seldom opens one, and the providers whose brief
+  // carries the rules never see them point there). Each with the path the
+  // rules name it by.
+  ruleTopics?: { title: string; body: string }[];
 };
 
 // The snapshot views threads name (MemoryVault's viewsInUse). `complete`:
@@ -640,6 +649,10 @@ export class MemoryVault {
   private readonly gcEveryMs: number;
   private lastGc = -Infinity;
   private sigs: Record<string, string>;
+  // Signed entries whose path this version's rules don't take (one a newer or
+  // older runner wrote): never used, but kept in the signed manifest, so it
+  // still verifies whole for every runner (Codex, 1 Dec 2026).
+  private otherSigs: Record<string, string> = {};
   private sigsStamp = '';
   private pendingSigUpdates = new Map<string, string | null>();
   private warnedTamper = new Map<string, string>();
@@ -680,6 +693,7 @@ export class MemoryVault {
     this.gcEveryMs = opts.gcEveryMs ?? VIEW_GC_EVERY_MS;
     const loaded = this.loadSigsFromDisk();
     this.sigs = loaded.ok ? loaded.sigs : {};
+    if (loaded.ok && loaded.authentic) this.otherSigs = loaded.others;
     this.sigsStamp = this.sigsFileStamp();
   }
 
@@ -1000,7 +1014,9 @@ export class MemoryVault {
     if (!isDirectory(this.dir)) {
       // The vault gone from disk: the last approved rules still go out (vault-rules.ts).
       const rules = opts.rulesLoadedNatively || opts.projectsOnly ? undefined : opts.rulesFallback?.trim();
-      return rules ? { text: `[Threadbear Memory Vault] The vault can't be read right now; these are the last approved global rules.\n\n## Global Rules\n${rules}` } : undefined;
+      const topics = opts.projectsOnly ? [] : ruleTopicBlocks(opts.ruleTopics);
+      const blocks = [...(rules ? [`## Global Rules\n${rules}`] : []), ...topics];
+      return blocks.length ? { text: `[Threadbear Memory Vault] The vault can't be read right now; these are the last approved global rules.\n\n${blocks.join('\n\n')}` } : undefined;
     }
 
     const role = opts.role ?? 'normal';
@@ -1018,6 +1034,7 @@ export class MemoryVault {
     const rules = opts.rulesLoadedNatively || projectsOnly ? undefined : (verifiedFiles.get('global/RULES.md') ?? opts.rulesFallback)?.trim();
     // Whole: a CLI not loading CLAUDE.md has no other copy of them.
     if (rules) blocks.push(`## Global Rules\n${rules}`);
+    if (!projectsOnly) blocks.push(...ruleTopicBlocks(opts.ruleTopics));
 
     if (mode === 'full') {
       const globalMem = verifiedFiles.get('global/MEMORY.md')?.trim();
@@ -1651,6 +1668,7 @@ export class MemoryVault {
     } else if (loaded.authentic) {
       // Authentic _mac-verified sigs file from another runner (e.g. primary during handover).
       base = { ...loaded.sigs };
+      this.otherSigs = loaded.others;
     } else {
       // Legacy unsigned flat sigs file (e.g. rolling upgrade from an older runner, or
       // shell tampering like `echo {} >` / bogus hex). Never drop existing valid sigs,
@@ -1704,25 +1722,46 @@ export class MemoryVault {
     this.pendingSigUpdates.set(rel, null);
   }
 
-  private loadSigsFromDisk(): { ok: true; authentic: boolean; sigs: Record<string, string> } | { ok: false } {
+  // The manifest's MAC is checked over every entry as written, before any is
+  // set aside: a path rule tightened since (lowercase rule topics, 1 Dec 2026)
+  // once made the whole manifest fail and dropped every signature (Codex).
+  private loadSigsFromDisk(): { ok: true; authentic: boolean; sigs: Record<string, string>; others: Record<string, string> } | { ok: false } {
     const raw = readPlainFile(this.sigsFile, MAX_SIGS_BYTES);
     if (!raw) return { ok: false };
     try {
       const parsed = JSON.parse(raw) as unknown;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { ok: false };
       const obj = parsed as Record<string, unknown>;
-      const sigs: Record<string, string> = {};
+      const signed = '_mac' in obj;
+      const all: Record<string, string> = {};
       for (const [k, v] of Object.entries(obj)) {
-        if (normalizeVaultPath(k) && typeof v === 'string' && /^[0-9a-f]{64}$/.test(v)) sigs[k] = v;
+        if (k === '_mac') continue;
+        const plain = typeof v === 'string' && /^[0-9a-f]{64}$/.test(v) && !/[\r\n]/.test(k);
+        // A signed manifest holds only what this writes: a signature per key,
+        // nothing with a line break, as the MAC joins entries with them. Anything
+        // else could regroup entries under the same MAC (Codex, 1 Dec 2026), so
+        // the whole manifest counts as forged. An unsigned (older) one just
+        // loses the odd entry, as before.
+        if (!plain) {
+          if (signed) return { ok: false };
+          continue;
+        }
+        all[k] = v as string;
+      }
+      const sigs: Record<string, string> = {};
+      const others: Record<string, string> = {};
+      for (const [k, v] of Object.entries(all)) {
+        if (normalizeVaultPath(k)) sigs[k] = v;
+        else others[k] = v;
       }
       if ('_mac' in obj) {
         if (typeof obj._mac !== 'string' || !/^[0-9a-f]{64}$/.test(obj._mac)) return { ok: false };
-        const want = Buffer.from(this.sigsFileMac(sigs), 'utf8');
+        const want = Buffer.from(this.sigsFileMac(all), 'utf8');
         const actual = Buffer.from(obj._mac, 'utf8');
         if (actual.length !== want.length || !crypto.timingSafeEqual(actual, want)) return { ok: false };
-        return { ok: true, authentic: true, sigs };
+        return { ok: true, authentic: true, sigs, others };
       }
-      return { ok: true, authentic: false, sigs };
+      return { ok: true, authentic: false, sigs, others: {} };
     } catch {
       return { ok: false };
     }
@@ -2351,11 +2390,21 @@ export class MemoryVault {
 
   private saveSigs(): void {
     this.sigs = this.mergeLoadedSigs();
-    const payload: Record<string, string> = { _mac: this.sigsFileMac(this.sigs), ...this.sigs };
+    const signed = { ...this.otherSigs, ...this.sigs };
+    const payload: Record<string, string> = { _mac: this.sigsFileMac(signed), ...signed };
     atomicWriteFileSync(this.sigsFile, JSON.stringify(payload, null, 2) + '\n', 0o600);
     this.sigsStamp = this.sigsFileStamp();
     this.pendingSigUpdates.clear();
   }
+}
+
+// Rule topics given whole, in name order so the same topics give the same text
+// (vault-rules.ts writes the full rules other runners load the same way).
+export function ruleTopicBlocks(topics: { title: string; body: string }[] | undefined): string[] {
+  return [...(topics ?? [])]
+    .filter((t) => t.body.trim())
+    .sort((a, b) => (a.title < b.title ? -1 : a.title > b.title ? 1 : 0))
+    .map((t) => `## Rule Topic: ${t.title}\n${t.body.trim()}`);
 }
 
 // What runnerVaultHooks reads of a thread's record.
@@ -2377,7 +2426,7 @@ export function runnerVaultHooks(
     // its CLI loads them itself, the last approved when the vault's can't be
     // read. Asked for a fresh brief and a whole one re-sent mid-session alike,
     // so either way they come by exactly one route.
-    rules?: (rec: VaultThread) => Pick<VaultBriefOpts, 'rulesLoadedNatively' | 'rulesFallback'>;
+    rules?: (rec: VaultThread) => Pick<VaultBriefOpts, 'rulesLoadedNatively' | 'rulesFallback' | 'ruleTopics'>;
   },
 ): {
   memoryBrief: (rec: VaultThread, req: Omit<VaultBriefOpts, 'cwd' | 'home'>) => Partial<VaultBrief> | undefined;
@@ -2462,7 +2511,7 @@ export type MemoryThread = {
   taint?: ThreadTaint;
 };
 export type RememberArgs = { scope: VaultScope; project?: string; topic: string; type: MemoryType; hook: string; text: string };
-export type ProposeRuleArgs = { scope: 'global' | 'project'; project?: string; rule: string };
+export type ProposeRuleArgs = { scope: 'global' | 'project'; project?: string; topic?: string; rule: string };
 
 export type MemoryToolControl = {
   on(): boolean;
@@ -2525,6 +2574,24 @@ const MAX_TAINT_THREADS = 256;
 function oneLine(text: string, max: number): string {
   const s = text.replace(/\s+/g, ' ').trim();
   return s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s;
+}
+
+// A rule topic name propose_rule takes: an existing topic's, exactly, or a new
+// lowercase slug no existing topic has in another case. Never a path or .md,
+// and never flattened into another name.
+function checkRuleTopicName(vault: MemoryVault, topic: string): void {
+  const notName = `"${topic}" isn't a topic name: give just the name, in lowercase letters, digits and dashes, like testing (no path or .md).`;
+  if (/[/\\~]/.test(topic) || /\.md$/i.test(topic) || !normalizeVaultPath(`global/rules/${topic}.md`)) throw new Error(notName);
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(path.join(vault.dir, 'global', 'rules')).filter((n) => n.endsWith('.md'));
+  } catch {
+    names = [];
+  }
+  if (names.includes(`${topic}.md`)) return;
+  if (!RULE_TOPIC_SLUG.test(topic)) throw new Error(notName);
+  const other = names.find((n) => n.toLowerCase() === `${topic}.md`);
+  if (other) throw new Error(`A rule topic named ${other.slice(0, -3)} exists already; give that name to add to it.`);
 }
 
 /** A topic name as a file slug: `Deploy flags` is `deploy-flags`. */
@@ -2644,7 +2711,13 @@ export function memoryToolControl(deps: {
       const rule = a.rule.replace(/\r\n/g, '\n').trim();
       if (!rule) throw new Error('rule is empty, so nothing was proposed.');
       const project = a.scope === 'project' ? projectOf(t, a.project) : undefined;
-      const rel = project ? `projects/${project.id}/CREW.md` : 'global/RULES.md';
+      // A global rule topic (global/rules/<topic>.md), read when the rules point there.
+      const topic = a.topic?.trim() || undefined;
+      if (topic && project) throw new Error('topic is for scope global: a project has one CREW.md.');
+      if (topic) checkRuleTopicName(vault, topic);
+      // Topics are written out only once the vault has the global rules (vault-rules.ts).
+      if (topic && vault.read('global/RULES.md') === undefined) throw new Error('No global rules (RULES.md) are approved yet, so a rule topic would reach no thread. Propose the rule without topic instead.');
+      const rel = project ? `projects/${project.id}/CREW.md` : topic ? `global/rules/${topic}.md` : 'global/RULES.md';
       const current = vault.read(rel) ?? '';
       const line = /^[-*+]\s/.test(rule) ? rule : `- ${rule}`;
       // Rules are instructions by nature and the user reads each before it
@@ -2655,7 +2728,7 @@ export function memoryToolControl(deps: {
       if (r.outcome === 'rejected') throw new Error(`Not proposed: ${r.reason}`);
       deps.onChange?.();
       if (r.outcome !== 'proposed_tier1') return held(r, opts);
-      return `Proposed for ${project ? `the "${project.title}" project's crew rules (CREW.md)` : 'the global rules (RULES.md)'}. Nothing changes until the user approves it in the Memory panel.`;
+      return `Proposed for ${project ? `the "${project.title}" project's crew rules (CREW.md)` : topic ? `the global rule topic ${topic} (global/rules/${topic}.md)` : 'the global rules (RULES.md)'}. Nothing changes until the user approves it in the Memory panel.`;
     },
   };
 }

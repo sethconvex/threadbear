@@ -935,6 +935,9 @@ impl Composer {
         if self.editing.is_some() {
             return self.send_edit(cx);
         }
+        if self.run_bang_command(window, cx) {
+            return;
+        }
         let (draft_text, images) = self.draft(cx);
         // Pictures from the asks' boxes come first, numbered as the answers
         // say, then the box's own chips, whose markers go after them.
@@ -988,6 +991,69 @@ impl Composer {
             crate::draft_boxes::note_edits_sent(&thread, cx);
         }
         cx.notify();
+    }
+
+    /// A message that starts with `!` (and has no pictures) is a command for
+    /// the thread's Terminal, as in Claude Code's bash mode: the Terminal
+    /// opens, it runs there with Return pressed, and the agent never sees
+    /// it. Only ever what's typed in this box: a command out of a reply
+    /// waits at the prompt for Return. A card of asks stays as it was, as a
+    /// `!` line is never an answer (Ville, 25 Nov: it went out as one). The
+    /// box empties at once; the words come back with a note when the shell
+    /// can't take them. False when it isn't one, so it sends as usual.
+    fn run_bang_command(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (text, images) = self.draft(cx);
+        let Some(command) = threadbear_core::terminal::bang_command(&text) else {
+            return false;
+        };
+        if !images.is_empty() {
+            return false;
+        }
+        let (Some(thread), Some(app)) = (self.thread_id.clone(), self.app.upgrade()) else {
+            return false;
+        };
+        let block = threadbear_core::terminal::ShellBlock {
+            command: command.to_owned(),
+        };
+        let task = app.update(cx, |a, cx| {
+            crate::terminal::put_in_terminal(a, block, &thread, true, window, cx)
+        });
+        let Some(task) = task else {
+            // Where a play icon would be missing: the words stay in the box.
+            app.update(cx, |a, cx| {
+                a.show_error(
+                    "A ! command runs in the thread's Terminal, which only a thread on this Mac, open in the main panel, has. The words are still in the box."
+                        .into(),
+                    cx,
+                )
+            });
+            return true;
+        };
+        let typed = self.input.read(cx).value().to_string();
+        self.input.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            use crate::terminal::PutOutcome;
+            let why = match task.await {
+                Some(PutOutcome::Typed | PutOutcome::AlreadyThere) => return,
+                Some(PutOutcome::Occupied) => {
+                    "Another command is waiting for Return in the Terminal, so this one is back in the box."
+                }
+                _ => "The Terminal is busy, so the command is back in the box.",
+            };
+            this.update_in(cx, |this, window, cx| {
+                // Not over anything typed since.
+                if this.input.read(cx).value().is_empty() {
+                    this.input.update(cx, |s, cx| s.set_value(typed, window, cx));
+                }
+                if let Some(app) = this.app.upgrade() {
+                    app.update(cx, |a, cx| a.show_error(why.into(), cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+        true
     }
 
     /// `AppModel.send(threadId: nil)`: the new-thread page's box. The words

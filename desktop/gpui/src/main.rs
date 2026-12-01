@@ -416,6 +416,13 @@ fn main() {
                 .with_idle_timeout(std::time::Duration::from_secs(10));
         });
         native_text::init(cx);
+        // Up on a text box's first line goes to the start and Down on its
+        // last line to the end, as every Mac text view does; the kit leaves
+        // the caret where it is, as Windows edit boxes do (vendor/gpui-base,
+        // movement.rs).
+        cx.set_global(gpui_kit::base::input::ArrowsReachEnds(cfg!(
+            target_os = "macos"
+        )));
         // Every window's colours as sRGB, before the first opens (colour_space.rs).
         colour_space::install(cx);
         composer_media::install(cx);

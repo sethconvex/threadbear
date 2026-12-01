@@ -13,8 +13,9 @@ use crate::tips::Tip as _;
 use crate::{call, icons};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::{json, Value};
@@ -507,6 +508,59 @@ impl Threadbear {
         self.rename_field = Some((field, subscription));
         self.renaming = Some(id);
         cx.notify();
+    }
+
+    /// A menu's Rename: a small box over the window that renames that thread
+    /// where it is. The bar's title only shows the open thread, and not at
+    /// all when its panel's title is hidden, so opening the thread to edit it
+    /// there switched away from what Mike was on (ryryo, 29 Nov).
+    pub(crate) fn rename_in_box(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(title) = self.threads.get(&id).map(|t| t.title.clone()) else {
+            return;
+        };
+        let field = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Thread title")
+                .default_value(title)
+        });
+        crate::unsent::watch_in(&field, "the rename box", Some(id.clone()), cx);
+        // Selected, so typing replaces it, as in the bar.
+        field.update(cx, |s, cx| s.select_all(window, cx));
+        let (entity, typed) = (cx.entity().downgrade(), field.clone());
+        // Return is the dialog's OK and Escape its Cancel: the field passes
+        // both on. The new name shows at once (`rename_thread`).
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (entity, field, id) = (entity.clone(), typed.clone(), id.clone());
+            dialog
+                .title("Rename thread")
+                .width(px(380.))
+                .child(
+                    div()
+                        .id("rename-box")
+                        .tip("Return saves, Escape cancels")
+                        .child(Input::new(&typed)),
+                )
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text("Rename")
+                        .show_cancel(true),
+                )
+                .on_ok(move |_, _, cx| {
+                    let title = field.read(cx).value().to_string();
+                    entity
+                        .update(cx, |this, cx| this.rename_thread(&id, &title, cx))
+                        .ok();
+                    true
+                })
+        });
+        let handle = field.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        crate::web_panels::keyboard_to_app(window);
     }
 
     /// Return or clicking away saves, Escape puts it back. A name given here

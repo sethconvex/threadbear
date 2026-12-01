@@ -79,6 +79,10 @@ extern "C" {
     fn tb_canvas_has_keyboard(handle: *mut c_void) -> bool;
     fn tb_canvas_edit(handle: *mut c_void, command: *const c_char) -> bool;
     fn tb_canvas_close(handle: *mut c_void);
+    #[cfg(feature = "automation")]
+    fn tb_canvas_debug_wheel(handle: *mut c_void, x: f64, y: f64, notches: i32);
+    #[cfg(feature = "automation")]
+    fn tb_canvas_debug_card_scrolls(handle: *mut c_void) -> *const c_char;
 }
 
 #[derive(Debug, Clone)]
@@ -896,6 +900,45 @@ impl HtmlCanvas {
             return;
         }
         self.eval(&format!("window.__tbCanvas?.command({cmd});"));
+    }
+
+    /// For specs: mouse-wheel notches at a point on the board, as fractions
+    /// of its width and height, through the window's own event dispatch.
+    #[cfg(feature = "automation")]
+    pub(super) fn debug_wheel(&self, fx: f64, fy: f64, notches: i32) {
+        let (_, _, w, h) = self.frame.get();
+        // SAFETY: `self.handle` is owned by `self` on the main thread.
+        unsafe {
+            tb_canvas_debug_wheel(self.handle, fx * f64::from(w), fy * f64::from(h), notches)
+        };
+    }
+
+    /// For specs: how far each live card's page has scrolled, as
+    /// `[option, shot, scrollTop]`. Lags a call behind (see the native side).
+    #[cfg(feature = "automation")]
+    pub(super) fn debug_card_scrolls(&self) -> Vec<(usize, usize, f64)> {
+        // SAFETY: `self.handle` is owned by `self` on the main thread; the
+        // string stays valid until the next call, and is copied here.
+        let json = unsafe {
+            let ptr = tb_canvas_debug_card_scrolls(self.handle);
+            if ptr.is_null() {
+                return Vec::new();
+            }
+            std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        };
+        let Ok(Value::Object(by_token)) = serde_json::from_str::<Value>(&json) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(usize, usize, f64)> = self
+            .card_urls
+            .iter()
+            .filter_map(|(&(o, s), url)| {
+                let token = url.strip_prefix("tb-card://")?.split('/').next()?;
+                Some((o, s, by_token.get(token)?.as_f64()?))
+            })
+            .collect();
+        out.sort_by_key(|&(o, s, _)| (o, s));
+        out
     }
 
     fn eval(&self, js: &str) {

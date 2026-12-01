@@ -142,3 +142,41 @@ test('a nested snapshot digest refuses a symlink ancestor even when its target h
   fs.symlinkSync(outside, path.join(dest, 'runner/src'));
   assert.throws(() => api.snapshotDigest(dest, ['runner/src/policy.ts']), /snapshot parent is not a real directory/);
 });
+
+test('backend snapshots carry every runner file convex/ and web/ import', async () => {
+  const backend = await import(pathToFileURL(path.resolve(import.meta.dirname, '../../scripts/backend-snapshot.mjs')).href);
+  const repo = path.resolve(import.meta.dirname, '../../..');
+  for (const [dir, paths] of [['convex', backend.FUNCTION_PATHS], ['web/src', backend.SITE_PATHS]] as const) {
+    for (const file of fs.readdirSync(path.join(repo, dir), { recursive: true, encoding: 'utf8' })) {
+      if (!/\.tsx?$/.test(file) || file.includes('_generated')) continue;
+      const full = path.join(repo, dir, file);
+      for (const m of fs.readFileSync(full, 'utf8').matchAll(/from '((?:\.\.\/)+runner\/[^']+)'/g)) {
+        const target = path.relative(repo, path.resolve(path.dirname(full), m[1])).replace(/\.ts$/, '') + '.ts';
+        assert.ok(paths.includes(target.split(path.sep).join('/')), `${dir}/${file} imports ${target}, missing from backend-snapshot.mjs`);
+      }
+    }
+  }
+});
+
+// The deploy copies only FUNCTION_PATHS into its clean folder, so a runner
+// module convex/ imports and the list leaves out breaks the prod deploy
+// after landing (artifact-tables.ts, 1 Dec 2026).
+test('every runner module convex/ imports is in the deploy snapshot', async () => {
+  const { FUNCTION_PATHS } = await import(pathToFileURL(path.resolve(import.meta.dirname, '../../scripts/backend-snapshot.mjs')).href);
+  const convex = path.resolve(import.meta.dirname, '../../../convex');
+  const missing: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) { if (entry.name !== '_generated' && entry.name !== 'node_modules') walk(file); continue; }
+      if (!/\.tsx?$/.test(entry.name)) continue;
+      for (const m of fs.readFileSync(file, 'utf8').matchAll(/from '((?:\.\.\/)+runner\/[^']+)'/g)) {
+        const rel = path.relative(path.resolve(convex, '..'), path.resolve(path.dirname(file), m[1]!)).replace(/\\/g, '/');
+        const withExt = rel.endsWith('.ts') ? rel : `${rel}.ts`;
+        if (!FUNCTION_PATHS.includes(withExt)) missing.push(`${path.relative(convex, file)} -> ${withExt}`);
+      }
+    }
+  };
+  walk(convex);
+  assert.deepEqual(missing, []);
+});

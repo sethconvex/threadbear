@@ -1483,9 +1483,9 @@ impl Threadbear {
             MenuAction::PickTime => self.open_pick_time(id, window, cx),
             MenuAction::WakeWhen => self.open_wake_when(id, window, cx),
             MenuAction::Delete => self.delete_row(id, window, cx),
-            // The bar's own title, opened on the thread and selected, as the
-            // Swift menu's Rename does (`startRenaming`).
-            MenuAction::Rename => self.start_renaming(id, window, cx),
+            // A box over the window, so the thread isn't opened to rename it
+            // (header.rs). Clicking the bar's title still edits it in place.
+            MenuAction::Rename => self.rename_in_box(id, window, cx),
             MenuAction::CopyId => cx.write_to_clipboard(ClipboardItem::new_string(id)),
             // BearDock isn't in this app yet, so a thread opens in the main pane.
             MenuAction::OpenInPanel => self.open_thread_in_panel(id, cx),

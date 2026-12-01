@@ -513,12 +513,18 @@ output cannot renew image work. Rejected oversized output imports no images.
   proposal for one (once per text). From then on `~/.claude/CLAUDE.md` is
   written from it, with a first line saying so, atomically to the file's
   real path so links to it stay links, and each vault
-  `global/rules/<name>.md` to `~/.claude/rules/<name>.md` (removed only when
-  a topic is emptied by an approval). `~/.claude/rules` is the vault's own:
-  any other `.md` file, folder or link there, or the folder itself being a
-  link, is moved into `vault-rules-kept/` in the data folder (a topic's text
-  saved as a proposal). A linked `~/.claude` is left alone, and every brief
-  carries the rules instead. When the
+  `global/rules/<name>.md` to `~/.claude/rule-topics/<name>.md` (removed
+  only when a topic is emptied by an approval). `~/.claude/rules`, which
+  Claude Code loads whole at startup, and `~/.claude/rule-topics` are the
+  vault's own: any `.md` file, folder or link in `rules/` (topics it wrote
+  there before 1 Dec 2026 are cleared), or in `rule-topics/` one that isn't
+  an approved topic, or either folder being a link, is moved into
+  `vault-rules-kept/` in the data folder (a topic's text saved as a
+  proposal). A linked `~/.claude` is left alone, and every brief carries
+  the rules instead. `~/.claude/rules` is made (empty) once the rules are
+  approved, and each other Claude login's `rules/` is made a link to it: one
+  of the login's own has any `.md` file, folder or link in it moved aside
+  the same way first. When the
   runner starts, before each new session, after a rule proposal is approved
   or dismissed and once a minute, it reads those files back: an edit there
   is saved as a proposal in `memory-vault-proposals/` (one over the size a
@@ -1128,8 +1134,8 @@ output cannot renew image work. Rejected oversized output imports no images.
   writes quarantine under `memory-offers/`. On backend API 117 and newer,
   `memory-sync.ts` syncs `vault/...` files across runners through Convex
   (`runner/src/memory-vault.ts`, `runner/src/memory-sync.ts`). On the main
-  Mac it reads `~/.claude/CLAUDE.md` and the files it wrote in
-  `~/.claude/rules/` (see "With the Memory vault experiment on, your global
+  Mac it reads `~/.claude/CLAUDE.md`, `~/.claude/rules/` and
+  `~/.claude/rule-topics/` (see "With the Memory vault experiment on, your global
   rules come from the vault" above), and before each session it reads the
   file the thread's CLI loads rules from (the login's `CLAUDE.md`, or its
   `AGENTS.md` unless an `AGENTS.override.md` is there; for OpenCode

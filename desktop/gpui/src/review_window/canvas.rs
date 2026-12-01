@@ -1460,6 +1460,23 @@ impl ReviewWindow {
         cx.notify();
     }
 
+    /// Mouse-wheel notches on the live board at a point (fractions of it).
+    #[cfg(all(feature = "automation", target_os = "macos"))]
+    pub(super) fn script_canvas_wheel(&mut self, fx: f64, fy: f64, notches: i32) {
+        if let Some(html) = self.canvas.as_ref().and_then(|c| c.html.as_ref()) {
+            html.borrow().debug_wheel(fx, fy, notches);
+        }
+    }
+
+    /// How far each live HTML card's own page has scrolled, for specs.
+    fn script_card_scrolls(&self) -> serde_json::Value {
+        #[cfg(all(feature = "automation", target_os = "macos"))]
+        if let Some(html) = self.canvas.as_ref().and_then(|c| c.html.as_ref()) {
+            return serde_json::json!(html.borrow().debug_card_scrolls());
+        }
+        serde_json::Value::Null
+    }
+
     #[cfg(feature = "automation")]
     pub(super) fn script_canvas_pan(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
         if let Some(c) = self.canvas.as_mut() {
@@ -1503,6 +1520,7 @@ impl ReviewWindow {
                 "mediaNotice": self.stage.notice,
                 "playing": snap.playing,
                 "marks": self.session.draft().marks.iter().map(|m| format!("{} {} {} {}", m.n, m.kind.name(), m.option_id, m.shot)).collect::<Vec<_>>(),
+                "cardScrolls": self.script_card_scrolls(),
             });
         }
         serde_json::json!({

@@ -170,6 +170,7 @@ export function mayFinish(c: Caller, cmd: { runnerId: string; threadId?: string 
 export type Access = 'owner' | 'own' | 'shared';
 export const ACCESS: Record<string, Access> = {
   manageArtifact: 'owner',
+  artifactData: 'owner',
   upsertThreads: 'own',
   setPresence: 'own',
   removeThreads: 'own',

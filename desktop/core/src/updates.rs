@@ -438,6 +438,9 @@ pub struct AppSide {
     /// How long that wait is (runner.json's `updateQuietMinutes`).
     pub quiet_minutes: u32,
     pub failed: bool,
+    /// The failed build's own words for why (`app_update::failure_reason`),
+    /// said in the panel so nobody has to open the log to know.
+    pub failed_reason: Option<String>,
     /// The GPUI app's build found no Mac to build on, and tries again at its
     /// next look (the Swift app builds where it is, so never).
     pub waiting: bool,
@@ -609,11 +612,16 @@ pub fn icon_tooltip(app: &AppSide, runner: Option<&RunnerUpdates>, clis: &[CliSt
 /// waits on his Reinstall now, or whose reinstall failed,
 /// a release of his to bring in (they only come in when he says), a
 /// machine that isn't following GitHub's main, or an installed GPUI app that
-/// can't follow main until it's installed again. Anything else sorts itself
-/// out, a failed build included, so it gets the grey dot (27 Oct, Mike: "the
-/// blue dot usually indicates there's something for me to action").
+/// can't follow main until it's installed again or whose last build failed.
+/// Anything else sorts itself out, so it gets the grey dot (27 Oct, Mike:
+/// "the blue dot usually indicates there's something for me to action").
+/// The app's failed build doesn't: it isn't tried again until main moves,
+/// and on 20 Nov 2026 Ville's app failed every build for a day on a missing
+/// cargo with nothing to say so but a grey dot ("just an update that never
+/// arrives and leaves me wondering"). Not while another build is on its way.
 pub fn needs_you(app: &AppSide, runner: Option<&RunnerUpdates>) -> bool {
-    app.not_following.is_some()
+    (app.failed && !app.is_pending())
+        || app.not_following.is_some()
         || runner.is_some_and(launcher_needs_you)
         || from_mike(runner)
         || not_following(runner)
@@ -1124,7 +1132,10 @@ pub fn app_line(a: &AppSide) -> String {
         );
     }
     if a.failed {
-        return "The app's last build from main failed. The log says why.".to_owned();
+        return match &a.failed_reason {
+            Some(why) => format!("The app's last build from main failed: {why}"),
+            None => "The app's last build from main failed. The log says why.".to_owned(),
+        };
     }
     if let Some(why) = &a.not_following {
         return format!("The app isn't following main: {why}.");
@@ -1823,6 +1834,41 @@ mod tests {
         assert_eq!(
             managed_line(&antigravity),
             Some("Has no updater, so install new versions yourself")
+        );
+    }
+
+    // A failed app build isn't tried again until main moves, so it wants
+    // whoever runs the app, and says why (20 Nov 2026).
+    #[test]
+    fn a_failed_app_build_wants_you_and_says_why() {
+        let failed = AppSide {
+            failed: true,
+            failed_reason: Some("cargo: command not found".into()),
+            ..Default::default()
+        };
+        assert!(needs_you(&failed, None));
+        assert_eq!(
+            app_line(&failed),
+            "The app's last build from main failed: cargo: command not found"
+        );
+        // The popover stays a line; the panel says why.
+        assert_eq!(popover_line(&failed), "The app's last build failed.");
+        let building_again = AppSide {
+            building: true,
+            ..failed
+        };
+        assert!(
+            !needs_you(&building_again, None),
+            "not while the next build runs"
+        );
+        assert_eq!(app_line(&building_again), "Building the app from main.");
+        let unexplained = AppSide {
+            failed: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            app_line(&unexplained),
+            "The app's last build from main failed. The log says why."
         );
     }
 

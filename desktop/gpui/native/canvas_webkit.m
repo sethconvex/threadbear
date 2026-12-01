@@ -121,34 +121,57 @@ static NSString *const TBSubframeClientGuard =
      "    const s = document.createElement('style');"
      "    s.textContent = 'html,body{overscroll-behavior:contain!important;}';"
      "    host.appendChild(s);"
+     // WebKit's own scrollers draw a track but no thumb inside the board's scaled
+     // iframes (Mike, 1 Dec 2026), so draw one in the page. Only where
+     // scrollbars take room already (a mouse plugged in): overlay ones take
+     // none, and a gutter there could push a page into scrolling sideways. Put
+     // first, so a card's own scrollbar styles still win.
+     "    const probe = document.createElement('div');"
+     "    probe.style.cssText = 'all:initial;display:block;position:absolute;top:-9999px;width:100px;height:100px;border:0;padding:0;overflow:scroll';"
+     "    document.documentElement.appendChild(probe);"
+     "    const gutter = probe.offsetWidth - probe.clientWidth;"
+     "    probe.remove();"
+     "    if (gutter <= 0) return;"
+     "    const bar = document.createElement('style');"
+     "    bar.textContent = '::-webkit-scrollbar{width:12px;height:12px;background:transparent}'"
+     "      + '::-webkit-scrollbar-thumb{background:rgba(140,140,150,.6);border-radius:6px;border:3px solid transparent;background-clip:content-box}'"
+     "      + '::-webkit-scrollbar-thumb:hover{background-color:rgba(170,170,180,.85)}'"
+     "      + '::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}';"
+     "    host.insertBefore(bar, host.firstChild);"
      "  };"
      "  const isScrollStyle = (v) => v === 'auto' || v === 'scroll' || v === 'overlay';"
+     // Which ways the card can scroll: 1 up and down, 2 sideways. A page a
+     // little wider than its card scrolls only sideways, and an up-and-down
+     // wheel there must zoom the board, not vanish into it (1 Dec 2026).
      "  const canScroll = () => {"
+     "  let ways = 0;"
      "    const root = document.scrollingElement || document.documentElement;"
      "    const body = document.body;"
      "    if (root) {"
      "      const rs = getComputedStyle(root);"
      "      const bs = body ? getComputedStyle(body) : null;"
-     "      const oy = bs && bs.overflowY !== 'visible' ? bs.overflowY : rs.overflowY;"
-     "      const ox = bs && bs.overflowX !== 'visible' ? bs.overflowX : rs.overflowX;"
-     "      if (oy !== 'hidden' && oy !== 'clip' && root.scrollHeight > root.clientHeight + 2) return true;"
-     "      if (ox !== 'hidden' && ox !== 'clip' && root.scrollWidth > root.clientWidth + 2) return true;"
+     // The page's own overflow is html's, or body's when html leaves it visible both ways.
+     "      const fromBody = bs && rs.overflowX === 'visible' && rs.overflowY === 'visible';"
+     "      const oy = fromBody ? bs.overflowY : rs.overflowY;"
+     "      const ox = fromBody ? bs.overflowX : rs.overflowX;"
+     "      if (oy !== 'hidden' && oy !== 'clip' && root.scrollHeight > root.clientHeight + 2) ways |= 1;"
+     "      if (ox !== 'hidden' && ox !== 'clip' && root.scrollWidth > root.clientWidth + 2) ways |= 2;"
      "    }"
      "    if (body) {"
      "      const bs = getComputedStyle(body);"
-     "      if (isScrollStyle(bs.overflowY) && body.scrollHeight > body.clientHeight + 2) return true;"
-     "      if (isScrollStyle(bs.overflowX) && body.scrollWidth > body.clientWidth + 2) return true;"
+     "      if (isScrollStyle(bs.overflowY) && body.scrollHeight > body.clientHeight + 2) ways |= 1;"
+     "      if (isScrollStyle(bs.overflowX) && body.scrollWidth > body.clientWidth + 2) ways |= 2;"
      "    }"
      "    const all = body ? body.getElementsByTagName('*') : [];"
      "    const cap = Math.min(all.length, 2000);"
-     "    for (let i = 0; i < cap; i++) {"
+     "    for (let i = 0; i < cap && ways !== 3; i++) {"
      "      const el = all[i];"
      "      if (el.scrollHeight <= el.clientHeight + 2 && el.scrollWidth <= el.clientWidth + 2) continue;"
      "      const cs = getComputedStyle(el);"
-     "      if (isScrollStyle(cs.overflowY) && el.scrollHeight > el.clientHeight + 2) return true;"
-     "      if (isScrollStyle(cs.overflowX) && el.scrollWidth > el.clientWidth + 2) return true;"
+     "      if (isScrollStyle(cs.overflowY) && el.scrollHeight > el.clientHeight + 2) ways |= 1;"
+     "      if (isScrollStyle(cs.overflowX) && el.scrollWidth > el.clientWidth + 2) ways |= 2;"
      "    }"
-     "    return false;"
+     "    return ways;"
      "  };"
      "  const report = () => {"
      "    timer = 0;"
@@ -273,12 +296,19 @@ static void tb_place_in_parent(NSView *view, NSRect slot) {
 @property(nonatomic, copy) NSArray<TBScrollZone *> *scrollZones;
 // Card tokens that reported genuinely scrollable content (from defaultClientWorld).
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *scrollableCards;
+// Each card's frame, as its scrollability report came from (for specs to read
+// how far a card's page has scrolled: tb_canvas_debug_card_scrolls).
+@property(nonatomic, strong) NSMutableDictionary<NSString *, WKFrameInfo *> *cardFrames;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *cardScrolls;
+@property(nonatomic, copy) NSString *cardScrollsJSON;
 @end
 
 @implementation TBCanvasWebView {
   // The last mouse-wheel notch's time, and the originating scrollable card token (nil = board).
   NSTimeInterval _wheelAt;
   NSString *_wheelToken;
+  // Which way that spin went (1 up and down, 2 sideways): a turn the other way is a new spin.
+  NSInteger _wheelWays;
   // Latched destination for the current trackpad gesture + its momentum phase.
   BOOL _trackpadLatched;
   NSString *_trackpadToken;
@@ -309,11 +339,13 @@ static void tb_place_in_parent(NSView *view, NSRect slot) {
 // leftover notches once the pointer leaves that specific card.
 static const NSTimeInterval TBWheelLatchGap = 0.4;
 
-- (NSString * _Nullable)scrollZoneTokenAtEvent:(NSEvent *)event {
+// The scrollable card under the event that scrolls the way it asks (1 up and
+// down, 2 sideways, 3 either).
+- (NSString * _Nullable)scrollZoneTokenAtEvent:(NSEvent *)event ways:(NSInteger)ways {
   NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
   NSPoint top = NSMakePoint(pt.x, self.isFlipped ? pt.y : (NSHeight(self.bounds) - pt.y));
   for (TBScrollZone *zone in self.scrollZones) {
-    if (NSPointInRect(top, zone.rect) && [self.scrollableCards[zone.token] boolValue]) {
+    if (NSPointInRect(top, zone.rect) && ([self.scrollableCards[zone.token] integerValue] & ways)) {
       return zone.token;
     }
   }
@@ -328,11 +360,14 @@ static const NSTimeInterval TBWheelLatchGap = 0.4;
   // and the rest of that spin follows that card's token (TBWheelLatchGap). Leftover
   // notches after leaving that card are dropped rather than panning or zooming.
   if (isWheel && !zoomMod) {
-    NSString *overToken = [self scrollZoneTokenAtEvent:event];
-    BOOL latched = _wheelAt > 0 && event.timestamp - _wheelAt < TBWheelLatchGap;
+    // A wheel (or Shift-wheel) asks one way; a card that can't go that way zooms the board.
+    NSInteger ways = fabs(event.scrollingDeltaX) > fabs(event.scrollingDeltaY) ? 2 : 1;
+    NSString *overToken = [self scrollZoneTokenAtEvent:event ways:ways];
+    BOOL latched = _wheelAt > 0 && event.timestamp - _wheelAt < TBWheelLatchGap && ways == _wheelWays;
     NSString *targetToken = latched ? _wheelToken : overToken;
     _wheelAt = event.timestamp;
     _wheelToken = targetToken;
+    _wheelWays = ways;
     if (targetToken != nil) {
       if (overToken != nil && [overToken isEqualToString:targetToken]) {
         [super scrollWheel:event];
@@ -343,6 +378,7 @@ static const NSTimeInterval TBWheelLatchGap = 0.4;
     // Command or Control asks for a zoom wherever it is; the spin stays a zoom.
     _wheelAt = event.timestamp;
     _wheelToken = nil;
+    _wheelWays = fabs(event.scrollingDeltaX) > fabs(event.scrollingDeltaY) ? 2 : 1;
   }
   if (isWheel || zoomMod) {
     double dy = event.scrollingDeltaY;
@@ -373,7 +409,7 @@ static const NSTimeInterval TBWheelLatchGap = 0.4;
   // Plain two-finger trackpad scroll: latch destination at gesture start and keep
   // it across changed + momentum phases so leaving a card doesn't pan the board
   // and panning the board doesn't get hijacked by a card sliding under the cursor.
-  NSString *overToken = [self scrollZoneTokenAtEvent:event];
+  NSString *overToken = [self scrollZoneTokenAtEvent:event ways:3];
   if (event.phase == NSEventPhaseMayBegin || event.phase == NSEventPhaseBegan || !_trackpadLatched) {
     _trackpadToken = overToken;
     _trackpadLatched = YES;
@@ -562,6 +598,8 @@ static const NSTimeInterval TBWheelLatchGap = 0.4;
     TBCanvasWebView *wv = [[TBCanvasWebView alloc] initWithFrame:NSZeroRect configuration:config];
     wv.instanceId = instanceId;
     wv.scrollableCards = [NSMutableDictionary dictionary];
+    wv.cardFrames = [NSMutableDictionary dictionary];
+    wv.cardScrolls = [NSMutableDictionary dictionary];
     wv.navigationDelegate = self;
     wv.UIDelegate = self;
     wv.allowsLinkPreview = NO;
@@ -608,7 +646,25 @@ static const NSTimeInterval TBWheelLatchGap = 0.4;
     if (token.length == 0 || token.length > 64 || ![message.body isKindOfClass:[NSNumber class]]) {
       return;
     }
-    BOOL scrollable = [(NSNumber *)message.body boolValue];
+    // Which ways it scrolls (1 up and down, 2 sideways); an older guard sent a bool.
+    NSInteger ways = [(NSNumber *)message.body integerValue] & 3;
+    BOOL scrollable = ways != 0;
+    if (self.webView.cardFrames.count >= 64 && !self.webView.cardFrames[token]) {
+      // Cards gone from the board make room (the board moves on, reviews change).
+      NSMutableSet<NSString *> *live = [NSMutableSet set];
+      for (TBScrollZone *z in self.webView.scrollZones) {
+        if (z.token) [live addObject:z.token];
+      }
+      for (NSString *k in [self.webView.cardFrames.allKeys copy]) {
+        if (![live containsObject:k]) {
+          [self.webView.cardFrames removeObjectForKey:k];
+          [self.webView.cardScrolls removeObjectForKey:k];
+        }
+      }
+    }
+    if (self.webView.cardFrames.count < 64 || self.webView.cardFrames[token]) {
+      self.webView.cardFrames[token] = frame;
+    }
     if (!scrollable) {
       [self.webView.scrollableCards removeObjectForKey:token];
       return;
@@ -628,7 +684,7 @@ static const NSTimeInterval TBWheelLatchGap = 0.4;
         return;
       }
     }
-    self.webView.scrollableCards[token] = @YES;
+    self.webView.scrollableCards[token] = @(ways);
     return;
   }
   // Defense in depth: strictly allow bridge messages ONLY from our trusted main canvas frame.
@@ -1038,6 +1094,66 @@ bool tb_canvas_edit(void *handle, const char *command) {
     return false;
   }
   return [NSApp sendAction:sel to:nil from:host.webView];
+}
+
+// For specs (the automation build's canvasWheel): mouse-wheel notches handed
+// to the board's window at a point in this view (top-left origin), through
+// AppKit's own dispatch, as a notched wheel sends them. The real pointer never
+// moves, so this runs on a check host's desktop, locked or not.
+void tb_canvas_debug_wheel(void *handle, double x, double y, int32_t notches) {
+  if (!handle || notches == 0) {
+    return;
+  }
+  TBCanvasHost *host = (__bridge TBCanvasHost *)handle;
+  NSWindow *window = host.webView.window;
+  if (!window) {
+    return;
+  }
+  TBCanvasWebView *wv = host.webView;
+  NSPoint inView = NSMakePoint(x, wv.isFlipped ? y : NSHeight(wv.bounds) - y);
+  NSPoint inWindow = [wv convertPoint:inView toView:nil];
+  // A windowless event's locationInWindow is its screen point (bottom-left
+  // origin): put it where that reads as the point in the window.
+  double screenH = NSMaxY(NSScreen.screens.firstObject.frame);
+  int32_t step = notches > 0 ? 1 : -1;
+  for (int32_t i = 0; i < abs(notches); i++) {
+    CGEventRef e = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitLine, 1, step, 0, 0);
+    if (!e) {
+      return;
+    }
+    CGEventSetLocation(e, CGPointMake(inWindow.x, screenH - inWindow.y));
+    // No keys held, whatever the session thinks is down.
+    CGEventSetFlags(e, 0);
+    NSEvent *ev = [NSEvent eventWithCGEvent:e];
+    CFRelease(e);
+    [window sendEvent:ev];
+  }
+}
+
+// For specs: how far each live card's page has scrolled, as JSON
+// ({"<card token>": scrollTop}). Reads what the last call asked each card for
+// and asks again, so call it until it settles. Valid until the next call.
+const char *tb_canvas_debug_card_scrolls(void *handle) {
+  if (!handle) {
+    return "{}";
+  }
+  TBCanvasHost *host = (__bridge TBCanvasHost *)handle;
+  TBCanvasWebView *wv = host.webView;
+  for (NSString *token in wv.cardFrames.allKeys) {
+    WKFrameInfo *frame = wv.cardFrames[token];
+    __weak TBCanvasWebView *weakView = wv;
+    [wv evaluateJavaScript:@"(document.scrollingElement || document.documentElement).scrollTop"
+                   inFrame:frame
+            inContentWorld:WKContentWorld.defaultClientWorld
+         completionHandler:^(id result, NSError *error) {
+           if (!error && [result isKindOfClass:[NSNumber class]]) {
+             weakView.cardScrolls[token] = result;
+           }
+         }];
+  }
+  NSData *json = [NSJSONSerialization dataWithJSONObject:wv.cardScrolls options:0 error:nil];
+  wv.cardScrollsJSON = json ? [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] : @"{}";
+  return wv.cardScrollsJSON.UTF8String;
 }
 
 void tb_canvas_close(void *handle) {

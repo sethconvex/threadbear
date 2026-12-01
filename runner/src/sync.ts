@@ -27,6 +27,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { ConvexClient } from 'convex/browser';
+import { UNREAD_DECLARATION, mayDropTables, parseArtifactTables, type ArtifactTableSpec } from './artifact-tables.ts';
 import { phonePicture } from './project-icons.ts';
 import { RunnerStats, type MachineStats } from './runner-stats.ts';
 import { draftFromPhone, mergePhoneMarks, phoneReview, reviewStills } from './phone-reviews.ts';
@@ -175,7 +176,7 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-export const BACKEND_API_VERSION = 120;
+export const BACKEND_API_VERSION = 121;
 // Schedule saves, deletes, run requests and claims compare execution
 // authority in the backend transaction.
 export const SCHEDULE_AUTHORITY_API_VERSION = 120;
@@ -2515,10 +2516,32 @@ export class ConvexSync {
       url: string | null;
       visibility?: 'private' | 'public' | null;
       digest?: string | null;
+      hasTables?: boolean;
+      tables?: ArtifactTableSpec[];
       changed: boolean;
       error?: string;
     };
     if (current.error) throw new Error(current.error);
+
+    // A backend that knows tables (API 121, so its status says hasTables)
+    // gets the page's declaration with every upload, empty included, so
+    // taking the block out of the file drops its tables.
+    let tables: ArtifactTableSpec[] | undefined;
+    let tablesAmbiguous = false;
+    if ('hasTables' in current) {
+      const html = opts.bytes.toString('utf8');
+      const parsed = parseArtifactTables(html);
+      if (!parsed.ok) throw new Error(parsed.error);
+      const kept = new Set(parsed.tables.map((t) => t.name));
+      const drops = current.tables ? current.tables.some((t) => !kept.has(t.name)) : Boolean(current.hasTables) && kept.size === 0;
+      tablesAmbiguous = !mayDropTables(html);
+      if (drops && tablesAmbiguous) throw new Error(UNREAD_DECLARATION);
+      tables = parsed.tables;
+    }
+    // Same bytes, but the backend's tables don't match the file's (a file
+    // published before API 121, or by an older runner): upload again. Both
+    // sides are normalized (sorted tables and fields) by validateTableSpecs.
+    const tablesMissing = tables !== undefined && JSON.stringify(tables) !== JSON.stringify(current.tables ?? []);
 
     const supportsStorage = 'visibility' in current;
     if (!supportsStorage) {
@@ -2555,7 +2578,7 @@ export class ConvexSync {
 
     const expected = opts.expected !== undefined ? opts.expected : current.url;
 
-    if (current.url && current.digest === opts.digest) {
+    if (current.url && current.digest === opts.digest && !tablesMissing) {
       if (opts.visibility && (current.visibility ?? 'public') !== opts.visibility) {
         const updated = (await this.backend('mutation', 'sync:manageArtifact', {
           key,
@@ -2592,6 +2615,10 @@ export class ConvexSync {
         digest: opts.digest,
         expected,
         ...(opts.visibility ? { visibility: opts.visibility } : {}),
+        ...(tables !== undefined ? { tables } : {}),
+        // The backend checks again against what's stored as it saves: another
+        // sync may have added tables since the status above.
+        ...(tablesAmbiguous ? { tablesAmbiguous } : {}),
       },
     })) as { url: string | null; visibility?: 'private' | 'public' | null; digest?: string | null; changed: boolean; error?: string };
     if (result.error) throw new Error(result.error);

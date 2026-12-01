@@ -2223,6 +2223,7 @@ export function buildThreadbearTools(
           {
             scope: z.enum(['global', 'project']),
             project: whichProject,
+            topic: z.string().max(60).optional().describe('Global only: a rule topic name (like testing) instead of RULES.md.'),
             rule: z.string().min(1).max(2000).describe('The rule, one line.'),
           },
           handle(async (args) => memory.proposeRule(await memoryThread(), args)),
@@ -2890,6 +2891,12 @@ export const RICH_BLOCKS_LINE =
 export const LIVE_PAGES_LINE =
   'For something that moves or turns round (a 3D model, an animation, a simulation), put a self-contained .html file in your reply like a picture, ![title](/abs/path/page.html): the user can run it in the thread. All inline (scripts, models, data): it gets no network or other files. At most 10 MB.';
 
+// Hosted pages (artifactPublish, standard 1 Dec; tables API 121). Mike asked
+// for agents to know a page can live on the web and keep its own data, without
+// pushing them to make one: so this says what's there, not when to use it.
+export const WEB_PAGES_LINE =
+  'When the runner is connected to Convex, a page like this also gets a private web link (Open on web) the user can make public, and it can keep data such as RSVPs or votes in tables of its own (the guide\'s "Pages with data" says how).';
+
 // Also in the instructions, for the same reason. The librarian files
 // threads by itself, but it only sees a summary and can miss one; the
 // thread's own agent knows what it's working on. Once an agent (or the
@@ -2955,6 +2962,7 @@ export function serverInstructions(selfId: string, o: { one: boolean; bulletRepl
     `${SHOWING_THE_USER} ` +
     `${RICH_BLOCKS_LINE} ` +
     `${LIVE_PAGES_LINE} ` +
+    `${WEB_PAGES_LINE} ` +
     (o.projects ? `${FILING_PROJECTS} ` : '') +
     (o.one
       ? 'End every turn by calling end_turn, then writing your reply straight after it: the reply is the only text the user sees from the turn.'

@@ -72,6 +72,12 @@ large_enum_variant = "allow" # Boxing to even out variants costs an allocation f
 # out symmetrically past the 780 pt reading column on wide windows while prose
 # and short tables stay centred in it, falling back to horizontal scrolling
 # with a horizontal scrollbar when the pane is narrower.
+# And an `ArrowsReachEnds` global (input/base/movement.rs), off unless an app
+# sets it: Up on a multi-line box's first row goes to the start of the text
+# and Down on its last row to the end, as Mac text views do, where the kit
+# leaves the caret. The app sets it on a Mac (gpui/src/main.rs; David Clark,
+# 18 Nov: "why doesn't the up arrow bring you to the start of text box ...
+# but it does in other apps?").
 [patch.crates-io]
 gpui-component = { path = "vendor/gpui-component" }
 gpui-base = { path = "vendor/gpui-base" }

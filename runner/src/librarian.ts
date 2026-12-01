@@ -183,11 +183,20 @@ type Answer = {
   why?: unknown;
   // From the second opinion on a pick (CHECK_SYSTEM).
   belongs?: unknown;
+  // From the second opinion on a wake (WAKE_HAPPENED_SYSTEM, WAKE_TALK_SYSTEM).
+  shows?: unknown;
 };
 
 // How many picks one look may ask a second opinion on. Haiku has listed nine
 // projects for one thread; the rest of such a list wait for a later look.
 export const PICK_CHECKS_PER_LOOK = 3;
+
+// How many more times a wake check with no answer is asked (retryWake).
+export const WAKE_RETRIES = 3;
+
+type WakeRetry = { from: string; cwd: string; wait: { threadId: string; title: string; topic: string; happened?: true }; thread: string[]; tries: number; gen: number; at?: number };
+
+const wakeKey = (from: string, wait: string) => `${from}\n${wait}`;
 
 export class Librarian {
   private host: LibrarianHost;
@@ -198,6 +207,20 @@ export class Librarian {
   // only for the wait it judged, not one set since while the model ran
   // (Codex's review, 13 Nov 2026).
   private shownTopics = new Map<string, { threadId: string; title: string; topic: string; happened?: true }[]>();
+  // The thread as each look saw it (prompt), for its wake checks: what a
+  // check is shown is what the look listed the wait from, however many
+  // messages come meanwhile, and its folders are gone once it's marked.
+  private shownThread = new Map<string, string[]>();
+  // Wake checks that got no answer, asked again on their own (retryWakes).
+  private wakeRetries: WakeRetry[] = [];
+  private wakeRetryTimer?: TimerHandle;
+  private wakeRetrying = false;
+  // The retry each wait from each thread may still act on ("<from>\n<wait>"),
+  // by `gen`: a newer check takes it away, so one asked again that's in
+  // flight then can neither wake nor ask again (Codex's and Gemini's
+  // reviews, 1 Dec 2026).
+  private wakeGen = new Map<string, number>();
+  private wakeGens = 0;
   private models?: Pick<Models, 'generate'> & { unavailable?(opts?: { poolOnly?: boolean }): string | undefined; isPrivateFolder?(cwd: string): boolean };
   private clock: Clock;
   private log: Logger;
@@ -296,6 +319,7 @@ export class Librarian {
     this.notesTimer?.cancel();
     this.keywordTimer?.cancel();
     this.dreamTimer?.cancel();
+    this.wakeRetryTimer?.cancel();
     for (const u of this.unsubs) u();
   }
 
@@ -365,6 +389,8 @@ export class Librarian {
         this.iconFullDue = 0;
         this.iconsSoon();
       }
+      // Wake checks to ask again wait too, kept for when it's resumed.
+      this.armWakeRetry();
       this.changed();
     }
     return this.status();
@@ -531,6 +557,8 @@ export class Librarian {
       return;
     }
     const prompt = this.prompt(rec, job);
+    const seenThread = this.shownThread.get(rec.id) ?? [];
+    this.shownThread.delete(rec.id);
     // rec is the live record: the title as the model saw it, so a rename
     // during the call isn't undone.
     const title = rec.title;
@@ -568,14 +596,15 @@ export class Librarian {
       this.note(job, 'failed', "The model's answer wasn't JSON");
       return;
     }
-    const checked = await this.checkPicks(job, rec, answer);
+    const picked = await this.checkPicks(job, rec, answer);
+    const wakes = await this.checkWakes(rec, picked.answer, seenThread);
     // As after the first call: the thread or this librarian may have gone.
     if (this.stopped || !this.host.threadRecords().some((t) => t.id === rec.id)) {
       this.log.info('librarian dropped a look at a thread that has gone', { threadId: rec.id, stopped: this.stopped });
       return;
     }
-    this.apply(job, rec, checked.answer, prompt, title);
-    this.markLooked(rec, job, checked.refused);
+    this.apply(job, rec, wakes, prompt, title);
+    this.markLooked(rec, job, picked.refused);
   }
 
   // Picks of a project the thread shows no folder evidence for go to a
@@ -623,6 +652,147 @@ export class Librarian {
     // on the back of a pick that was turned down: it'd be a copy of it.
     return { answer: { ...a, projects: keep, ...(dropped.size ? { new: null } : {}) }, refused: [...refused] };
   }
+
+  // Every wake the look's answer gives goes to a second opinion, one wait
+  // at a time, as picks do: a wake is a turn on a long thread (about $1.50)
+  // or a thread back in Mike's inbox. Haiku's look listed every wait it was
+  // shown: on 20 Nov 2026 a thread about lost rings and a Facebook post
+  // woke six, among them one waiting until "Dad's Pixel has shown up on
+  // wireless adb", and on 1 Dec one about a Christmas lights video and an
+  // X post woke that same one again. Asked about one wait on its own, with
+  // no-for-unrelated spelled out, Opus says no to both. Only the waits the
+  // look was shown, by an id that matches one of them alone, each asked
+  // about once. Every one listed is asked about: a cap left a real wake
+  // listed fourth behind three refusals, look after look (Codex's and
+  // Gemini's reviews, 1 Dec 2026), and there are only as many as are
+  // hibernating. A check with no answer (no room, junk) wakes nothing now
+  // and is asked again by itself (retryWakes). `thread`: the thread as the
+  // look saw it.
+  private async checkWakes(rec: ThreadRecord, a: Answer, thread: string[]): Promise<Answer> {
+    if (!Array.isArray(a.wake) || !a.wake.length) return a;
+    const shown = this.shownTopics.get(rec.id) ?? [];
+    const keep: string[] = [];
+    const asked = new Set<string>();
+    for (const id of a.wake) {
+      const hits = typeof id === 'string' && id.length >= 8 ? shown.filter((x) => x.threadId.startsWith(id)) : [];
+      const w = hits.length === 1 ? hits[0] : undefined;
+      if (!w || asked.has(w.threadId)) continue;
+      asked.add(w.threadId);
+      if (this.stopped || !this.host.threadRecords().some((t) => t.id === rec.id)) break;
+      // This check is the newest word on the wait from here.
+      this.wakeGen.delete(wakeKey(rec.id, w.threadId));
+      this.wakeRetries = this.wakeRetries.filter((x) => !(x.from === rec.id && x.wait.threadId === w.threadId));
+      const shows = await this.confirmWake(rec.cwd, w, thread);
+      if (shows) keep.push(w.threadId);
+      else {
+        if (shows === undefined) {
+          const gen = ++this.wakeGens;
+          this.wakeGen.set(wakeKey(rec.id, w.threadId), gen);
+          this.retryWake({ from: rec.id, cwd: rec.cwd, wait: w, thread, tries: 1, gen });
+        }
+        this.log.info('librarian dropped a wake the check refused', { threadId: rec.id, waiting: w.threadId, topic: w.topic, shows: shows ?? null });
+      }
+    }
+    return { ...a, wake: keep };
+  }
+
+  // Whether the thread (`thread`, as its look saw it) really shows what a
+  // hibernating one waits for (or, for Mike's own topic, is him talking
+  // about it), or undefined when that couldn't be found out. Shown the
+  // wait's words alone, not the waiting thread's title or the first
+  // answer, so it judges afresh.
+  private async confirmWake(cwd: string, w: { topic: string; happened?: true }, thread: string[]): Promise<boolean | undefined> {
+    const lines = [w.happened ? `Waiting until: ${w.topic}` : `Waiting for the user to talk about: ${w.topic}`, '', ...thread];
+    const res = await this.models!.generate({ feature: 'projects', cwd, system: w.happened ? WAKE_HAPPENED_SYSTEM : WAKE_TALK_SYSTEM, prompt: lines.join('\n'), maxTokens: 300, strong: true });
+    if (!res.ok) return undefined;
+    this.rollDay();
+    this.used(res);
+    const shows = parseAnswer(res.value)?.shows;
+    return typeof shows === 'boolean' ? shows : undefined;
+  }
+
+  // A wake check with no answer is asked again on its own, on what its
+  // look saw, up to WAKE_RETRIES more times, 10, 20 and 40 minutes on:
+  // its thread may say nothing more, so no look of it comes, and a whole
+  // look again would ask Haiku afresh. Kept in memory only: a restart in
+  // between loses it, as it does the look in flight.
+  // Only the newest check's (wakeGen).
+  private retryWake(r: WakeRetry): void {
+    if (this.stopped || !this.wakeCurrent(r)) return;
+    this.wakeRetries = this.wakeRetries.filter((x) => !(x.from === r.from && x.wait.threadId === r.wait.threadId));
+    if (r.tries > WAKE_RETRIES) {
+      this.wakeGen.delete(wakeKey(r.from, r.wait.threadId));
+      this.log.info('librarian gave up on a wake check with no answer', { threadId: r.from, waiting: r.wait.threadId, topic: r.wait.topic });
+      return;
+    }
+    this.wakeRetries.push({ ...r, at: this.clock.now() + OFF_RETRY_MS * 2 ** (r.tries - 1) });
+    this.armWakeRetry();
+  }
+
+  private wakeCurrent(r: WakeRetry): boolean {
+    return this.wakeGen.get(wakeKey(r.from, r.wait.threadId)) === r.gen;
+  }
+
+  private dropWakeGen(r: WakeRetry): void {
+    if (this.wakeCurrent(r)) this.wakeGen.delete(wakeKey(r.from, r.wait.threadId));
+  }
+
+  private armWakeRetry(): void {
+    this.wakeRetryTimer?.cancel();
+    this.wakeRetryTimer = undefined;
+    if (this.stopped || this.paused || !this.wakeRetries.length) return;
+    const at = Math.min(...this.wakeRetries.map((r) => r.at!));
+    this.wakeRetryTimer = this.clock.setTimeout(() => void this.retryWakes().catch((e: unknown) => this.log.error('librarian wake retry failed', { error: String(e) })), Math.max(0, at - this.clock.now()));
+  }
+
+  private async retryWakes(): Promise<void> {
+    this.wakeRetryTimer = undefined;
+    // One run at a time: the one going arms the next as it ends.
+    if (this.wakeRetrying) return;
+    this.wakeRetrying = true;
+    try {
+      const now = this.clock.now();
+      const due = this.wakeRetries.filter((r) => r.at! <= now);
+      this.wakeRetries = this.wakeRetries.filter((r) => r.at! > now);
+      // Its thread gone, its wait set again or ended, or a newer check of it.
+      const live = (r: WakeRetry) => this.wakeCurrent(r) && this.host.threadRecords().some((t) => t.id === r.from) && Boolean(this.host.waitingTopics?.().some((w) => w.threadId === r.wait.threadId && w.topic === r.wait.topic));
+      for (const [i, r] of due.entries()) {
+        if (this.stopped || !this.models) return;
+        // Paused meanwhile: the rest keep for when it's resumed.
+        if (this.paused) {
+          this.wakeRetries.push(...due.slice(i));
+          break;
+        }
+        if (!live(r)) {
+          this.dropWakeGen(r);
+          continue;
+        }
+        const shows = await this.confirmWake(r.cwd, r.wait, r.thread);
+        // As look does after its model calls: anything may have changed.
+        if (this.stopped) return;
+        if (!live(r)) {
+          this.dropWakeGen(r);
+          continue;
+        }
+        if (shows === undefined) {
+          this.retryWake({ ...r, tries: r.tries + 1 });
+          continue;
+        }
+        if (this.paused && shows) {
+          // Not woken while paused: asked again once resumed.
+          this.wakeRetries.push(r);
+          continue;
+        }
+        this.wakeGen.delete(wakeKey(r.from, r.wait.threadId));
+        if (shows && this.host.wakeForTopic?.(r.wait.threadId, r.from, { topic: r.wait.topic, happened: Boolean(r.wait.happened) })) this.log.info('librarian woke a thread on a retried check', { threadId: r.from, waiting: r.wait.threadId, topic: r.wait.topic });
+      }
+    } finally {
+      this.wakeRetrying = false;
+      // Even after a throw, so the rest aren't stranded.
+      this.armWakeRetry();
+    }
+  }
+
 
   // The thread runs in one of these folders or has edited files there.
   // Ran-commands doesn't count: a thread may only be looking at a repo.
@@ -713,6 +883,15 @@ export class Librarian {
       for (const w of waiters) lines.push(`- ${w.threadId.slice(0, 8)} "${w.title}": until ${w.until}`);
     }
     const gist = this.host.threadGist(rec.id);
+    if (waiting.length) {
+      const where = [...new Set([...(this.edited.get(rec.id) ?? []), ...(this.workedIn.get(rec.id) ?? [])])].map((r) => this.tilde(r));
+      this.shownThread.set(rec.id, [
+        `Thread "${rec.title}", in ${this.tilde(rec.cwd)}`,
+        ...(where.length ? [`Worked in: ${where.join(', ')}`] : []),
+        ...(gist.first ? ['', `First message${attached(gist.firstImages)}: ${gist.first}`] : []),
+        ...(gist.recent.length ? ['', 'Latest messages:', ...gist.recent.map((m) => `${m.who === 'user' ? 'User' : 'Agent'}${attached(m.images)}: ${m.text}`)] : []),
+      ]);
+    } else this.shownThread.delete(rec.id);
     if (job.reason === 'first-message') lines.push("It has only just started: file it from what it's about, and don't change any project's state yet.");
     if (gist.first) lines.push('', `First message${attached(gist.firstImages)}: ${gist.first}`);
     if (gist.recent.length) {
@@ -906,13 +1085,14 @@ export class Librarian {
     const shownTopics = this.shownTopics.get(rec.id) ?? [];
     this.shownTopics.delete(rec.id);
     if (Array.isArray(a.wake)) {
-      const woke: string[] = [];
+      const woke: { id: string; title: string }[] = [];
       for (const id of a.wake) {
-        const w = typeof id === 'string' && id.length >= 8 ? shownTopics.find((x) => x.threadId.startsWith(id)) : undefined;
-        if (w && !woke.includes(w.title) && this.host.wakeForTopic?.(w.threadId, rec.id, { topic: w.topic, happened: Boolean(w.happened) })) woke.push(w.title);
+        const hits = typeof id === 'string' && id.length >= 8 ? shownTopics.filter((x) => x.threadId.startsWith(id)) : [];
+        const w = hits.length === 1 ? hits[0] : undefined;
+        if (w && !woke.some((x) => x.id === w.threadId) && this.host.wakeForTopic?.(w.threadId, rec.id, { topic: w.topic, happened: Boolean(w.happened) })) woke.push({ id: w.threadId, title: w.title });
       }
       if (woke.length) {
-        said.push(`Woke ${woke.join(' and ')}`);
+        said.push(`Woke ${woke.map((x) => x.title).join(' and ')}`);
         bump('updated');
       }
     }
@@ -1776,6 +1956,24 @@ Say yes when the thread does something for that project: building, fixing, triag
 Say no when all they share is a subject: a technology, company, person, tool or platform. Nearly everything the user builds uses Convex and they work at Convex, so Convex in common means nothing. Say no too when the project is only mentioned in passing or is one of several things listed.
 
 Reply with JSON only, no prose and no code fence: {"belongs": true or false, "why": "under 12 words"}`;
+
+// The second opinion on a wake (confirmWake), for a wait its agent set and
+// for one of Mike's own topics.
+export const WAKE_HAPPENED_SYSTEM = `You check one wake-up decision in Threadbear, an app where the user runs AI agents in threads. ${userLine()}A hibernating thread is waiting until something has happened. Another look suggested this thread's messages show it has; you decide whether they really do.
+
+Say yes when this thread's messages, the agent's or the user's, say that very thing has happened: done, arrived, replied, shipped or decided, not only planned, under way or hoped for. A line saying so counts even in a thread that's mostly about something else.
+
+Say no when no message says it has happened: the thread is about something else and only shares a person, a device, an app, a tool or a word with what's waited for, or the thing is only planned, under way or hoped for, or you can't tell. Most threads are about something else, so no is the usual answer.
+
+Reply with JSON only, no prose and no code fence: {"shows": true or false, "why": "under 12 words"}`;
+
+export const WAKE_TALK_SYSTEM = `You check one wake-up decision in Threadbear, an app where the user runs AI agents in threads. ${userLine()}A hibernating thread is waiting for the user to talk about something again. Another look suggested the user is talking about it in this thread; you decide whether they really are.
+
+Say yes only when the user's own messages in this thread are about that: working on it, planning it or asking about it.
+
+Say no when this thread is about something else, even when it shares a person, a tool or a word with it, when it comes up only in passing or only from the agent, or when you can't tell. Most threads are about something else, so no is the usual answer.
+
+Reply with JSON only, no prose and no code fence: {"shows": true or false, "why": "under 12 words"}`;
 
 const NOTES_SYSTEM = `You tidy a project's notes in Threadbear, the user's app for running AI coding agents in threads. ${userLine()}Agents add to a project's notes as they work, and these have grown into a log. Rewrite them as short markdown notes that a later agent reads before working on the project.
 

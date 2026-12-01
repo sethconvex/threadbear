@@ -600,9 +600,145 @@ pub fn build_command(
     }
 }
 
+/// What the failed build's own output says went wrong, for the Updates
+/// panel: `output` is what the update log gained during the build. Its last
+/// error line, or else its last line, without the terminal's colours, the
+/// app's own notes, or the "error: " in front, as the panel's sentence
+/// already says it failed. A compiler error beats cargo's closing "could not
+/// compile", which says nothing a person can act on. On 20 Nov 2026 Ville's
+/// app failed every update for a day on a missing cargo, and only the log
+/// said so.
+pub fn failure_reason(output: &str) -> Option<String> {
+    let lines: Vec<String> = output
+        .lines()
+        // A progress line redrawn with \r shows only its last state.
+        .map(|l| {
+            strip_ansi(l.rsplit('\r').next().unwrap_or(l))
+                .trim()
+                .to_owned()
+        })
+        .filter(|l| !l.is_empty() && !is_app_note(l))
+        .collect();
+    let tail = &lines[lines.len().saturating_sub(40)..];
+    let error = |l: &&String| {
+        l.starts_with("error")
+            || l.starts_with("fatal:")
+            || l.contains("command not found")
+            || l.contains("No such file or directory")
+            || l.contains("No space left on device")
+    };
+    let line = tail
+        .iter()
+        .rev()
+        .filter(error)
+        .find(|l| !l.contains("could not compile"))
+        .or_else(|| tail.iter().rev().find(error))
+        .or(tail.last())?;
+    // A script's "/path/stage-update.sh: line 236: cargo: command not found"
+    // reads as its end.
+    let line = line
+        .split_once(": line ")
+        .and_then(|(_, rest)| rest.split_once(": "))
+        .map_or(line.as_str(), |(_, why)| why);
+    // "error: x", "error[E0061]: x" and git's "fatal: x" are x.
+    let line = match line.split_once(": ") {
+        Some((head, why))
+            if head == "fatal"
+                || head == "error"
+                || (head.starts_with("error[") && head.ends_with(']')) =>
+        {
+            why
+        }
+        _ => line,
+    };
+    let mut why: String = line.chars().take(200).collect();
+    if line.chars().count() > 200 {
+        why.push('…');
+    }
+    Some(why)
+}
+
+/// A line the app wrote in the update log itself (`[<time>] app: …`).
+fn is_app_note(line: &str) -> bool {
+    line.starts_with('[')
+        && line
+            .split_once("] ")
+            .is_some_and(|(_, rest)| rest.starts_with("app: "))
+}
+
+/// The line without the terminal's escape sequences (colours, mostly).
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // ESC [ ... final letter; anything else after ESC is one character.
+            if chars.next() == Some('[') {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() || c == '~' {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // What the panel says of a failed build is the line that says why, not
+    // the last line of the log (20 Nov 2026, a missing cargo).
+    #[test]
+    fn a_failed_build_says_the_line_that_says_why() {
+        let missing_cargo = "Staging main (abc1234) from /x into /y\n\
+            No update build hosts or check hosts in /r.json: building here.\n\
+            /Users/v/threadbear/desktop/scripts/stage-update.sh: line 236: cargo: command not found\n\
+            [2026-11-20T08:10:50.880Z] app: the update build failed (Some(127)); not tried again until main moves on\n";
+        assert_eq!(
+            failure_reason(missing_cargo).as_deref(),
+            Some("cargo: command not found")
+        );
+        // A remote build hands back cargo's last lines, in colour.
+        let remote = "Building on tinker-desk\n\
+            \u{1b}[1m\u{1b}[31merror[E0061]\u{1b}[0m: this function takes 2 arguments but 1 argument was supplied\n\
+            For more information about this error, try `rustc --explain E0061`.\n\
+            error: could not compile `threadbear-gpui` (bin \"threadbear-gpui\") due to 1 previous error\n\
+            The build on tinker-desk failed (exit 101).\n";
+        assert_eq!(
+            failure_reason(remote).as_deref(),
+            Some("this function takes 2 arguments but 1 argument was supplied")
+        );
+        let only_could_not = "error: could not compile `threadbear-gpui` due to 1 previous error\nThe build on tinker-desk failed (exit 101).\n";
+        assert_eq!(
+            failure_reason(only_could_not).as_deref(),
+            Some("could not compile `threadbear-gpui` due to 1 previous error")
+        );
+        // Nothing error-like: the last thing it said.
+        assert_eq!(
+            failure_reason(
+                "Building on tinker-desk\nThe build on tinker-desk didn't say where it built.\n"
+            )
+            .as_deref(),
+            Some("The build on tinker-desk didn't say where it built.")
+        );
+        assert_eq!(
+            failure_reason("fatal: not a git repository\n").as_deref(),
+            Some("not a git repository")
+        );
+        assert_eq!(
+            failure_reason("\n  \n[2026-11-20T08:10:50.880Z] app: building main\n"),
+            None
+        );
+        let long = format!("error: {}", "x".repeat(300));
+        let why = failure_reason(&long).unwrap_or_default();
+        assert_eq!(why.chars().count(), 201);
+        assert!(why.ends_with('…'));
+    }
 
     #[test]
     fn a_build_staged_by_hand_is_still_noticed_with_follow_main_off() {

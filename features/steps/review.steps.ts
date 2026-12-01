@@ -233,19 +233,37 @@ Given('the agent shows options with several shots each', async function (this: T
   opened.set(this, SHOTS_REVIEW);
 });
 
-Given('the agent shows a scrollable HTML option', async function (this: ThreadbearWorld) {
-  const d = await this.app.dump();
+// Option B's page (its second shot) swapped for one that scrolls up and down,
+// fits its card, or only scrolls sideways (the wheel over that zooms the board).
+const PAGES: Record<string, string> = {
+  scrollable: '<body style="margin:0;height:2400px;background:#111;color:#fff;padding:24px;">Tall scrollable mockup</body>',
+  fitting: '<body style="margin:0;background:#111;color:#fff;">A mockup that fits its card</body>',
+  sideways: '<body style="margin:0;width:2400px;height:120px;background:#111;color:#fff;">A mockup wider than its card</body>',
+};
+async function showPage(world: ThreadbearWorld, kind: string): Promise<void> {
+  const d = await world.app.dump();
   const threadId = d.selection?.id;
   assert.ok(threadId, 'no thread open');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-scrollable-card-'));
-  const file = path.join(dir, 'tall.html');
-  fs.writeFileSync(file, '<!doctype html><html><body style="margin:0;height:2400px;background:#111;color:#fff;padding:24px;">Tall scrollable mockup</body></html>');
+  const page = PAGES[kind];
+  assert.ok(page, `no ${kind} page`);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `tb-${kind}-card-`));
+  const file = path.join(dir, `${kind}.html`);
+  fs.writeFileSync(file, `<!doctype html><html>${page}</html>`);
   const fixture = shotsReview();
   const shot = fixture.options[1]!.shots[1]!;
   if ('media' in shot && shot.media) shot.media.path = file;
-  await this.app.do({ cmd: 'mock', method: 'review', params: { threadId, review: fixture } });
-  await this.until('the scrollable review\'s card', (dump) => dump.transcript.rows.some((r) => r.kind === 'review' && r.text.includes('Picker, step by step')));
-  opened.set(this, SHOTS_REVIEW);
+  await world.app.do({ cmd: 'mock', method: 'review', params: { threadId, review: fixture } });
+  await world.until(`the ${kind} review's card`, (dump) => dump.transcript.rows.some((r) => r.kind === 'review' && r.text.includes('Picker, step by step')));
+  opened.set(world, SHOTS_REVIEW);
+}
+Given('the agent shows a scrollable HTML option', async function (this: ThreadbearWorld) {
+  await showPage(this, 'scrollable');
+});
+Given('the agent shows an HTML option that fits its card', async function (this: ThreadbearWorld) {
+  await showPage(this, 'fitting');
+});
+Given('the agent shows an HTML option that only scrolls sideways', async function (this: ThreadbearWorld) {
+  await showPage(this, 'sideways');
 });
 
 When('I open that review', async function (this: ThreadbearWorld) {

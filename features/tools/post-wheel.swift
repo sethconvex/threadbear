@@ -44,7 +44,9 @@ for (i, (p, n)) in legs.enumerated() {
     for _ in 0..<abs(n) {
         guard let e = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: step, wheel2: 0, wheel3: 0) else { exit(1) }
         e.location = p
-        if cmd { e.flags = .maskCommand }
+        // Set either way: a nil source takes the session's keys, and a stuck
+        // Command (Tinker Desk, 1 Dec) turned every plain notch into a zoom.
+        e.flags = cmd ? .maskCommand : []
         e.post(tap: .cghidEventTap)
         usleep(60_000)
     }

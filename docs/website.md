@@ -96,6 +96,20 @@ sign-in gate for private links, and its responses are never cached. Only the
 owner runner and deployment admins can upload, change visibility or remove
 artifacts.
 
+A page can declare tables of its own (API 121; the guide's "Pages with
+data"), parsed from its `<script id="threadbear-tables">` block by the runner
+(`runner/src/artifact-tables.ts`, shared with Convex) and kept in the
+`artifactData` component (`convex/components/artifactData/`), apart from
+Threadbear's tables. Only then does the viewer give the page
+`window.threadbear.data` and open `connect-src` to that one page's
+`POST /a/<slug>/data`; the page's own frame still has no network and asks the
+viewer by `postMessage`. That route answers CORS for any origin (the viewer is
+itself a sandboxed, opaque origin) and never reads cookies: a visitor gets
+only what each table's `access` allows on an **Anyone with link** page, and the
+owner, after the same sign-in gate (`?owner=1` on a public page), gets a
+two-hour bearer token that opens that one page's data (`artifactDataTokens`).
+Removing the web copy deletes its rows and tokens.
+
 ## Sharing
 
 A thread can be shared by link (docs/protocol/runners.md, "Sharing"): from the
