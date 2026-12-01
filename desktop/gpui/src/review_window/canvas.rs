@@ -1510,6 +1510,7 @@ impl ReviewWindow {
                 "lit": snap.lit,
                 "notesOn": c.notes_on,
                 "camera": snap.camera,
+                "flying": snap.flying,
                 "stopRect": c.stops.get(snap.stop.saturating_sub(1)).map(|s| [s.rect.x, s.rect.y, s.rect.w, s.rect.h]),
                 "peek": c.stops.get(snap.stop.saturating_sub(1)).and_then(|s| s.peek),
                 "agentMarks": notes,
@@ -1530,6 +1531,8 @@ impl ReviewWindow {
             "lit": c.stops.get(c.stop).map(|s| format!("{:?}", s.lit)).unwrap_or_default(),
             "notesOn": c.notes_on,
             "camera": [c.camera.s, c.camera.tx, c.camera.ty],
+            // A fly still under way, by the clock (camera_now lands it on the next frame).
+            "flying": c.flight.as_ref().is_some_and(|f| f.start.elapsed().as_secs_f32() * 1000. < FLIGHT_MS),
             "stopRect": c.stops.get(c.stop).map(|s| [s.rect.x, s.rect.y, s.rect.w, s.rect.h]),
             "peek": c.stops.get(c.stop).and_then(|s| s.peek),
             "agentMarks": notes,

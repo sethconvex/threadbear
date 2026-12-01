@@ -91,6 +91,8 @@ pub(super) struct HtmlCanvasSnapshot {
     pub(super) stops: usize,
     pub(super) lit: String,
     pub(super) roaming: bool,
+    /// A fly to a stop or a place is still under way.
+    pub(super) flying: bool,
     pub(super) camera: [f32; 3],
     pub(super) active_card: Option<(usize, usize)>,
     pub(super) playing: Option<String>,
@@ -555,6 +557,7 @@ fn parse_event(value: &Value) -> Option<CanvasEvent> {
                 .unwrap_or("")
                 .to_owned();
             let roaming = s.get("roaming").and_then(Value::as_bool).unwrap_or(false);
+            let flying = s.get("flying").and_then(Value::as_bool).unwrap_or(false);
             let cam = s.get("camera").and_then(Value::as_array);
             let camera = cam
                 .filter(|c| c.len() == 3)
@@ -591,6 +594,7 @@ fn parse_event(value: &Value) -> Option<CanvasEvent> {
                 stops,
                 lit,
                 roaming,
+                flying,
                 camera,
                 active_card,
                 playing,

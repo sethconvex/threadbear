@@ -82,6 +82,8 @@ export type CanvasSnapshot = {
   stops: number;
   lit: string;
   roaming: boolean;
+  /** A fly to a stop or a place is still under way (it lands on a frame at 650 ms). */
+  flying: boolean;
   camera: [number, number, number];
   stopRect: [number, number, number, number] | null;
   peek: number | null;
@@ -326,6 +328,8 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
   }, []);
 
   const flight = useRef<{ from: Camera; to: Camera; start: number; frame: number } | null>(null);
+  // Whether a fly is under way, as state so the host hears when one sets off and lands.
+  const [flying, setFlying] = useState(false);
   const [stop, setStop] = useState(0);
   const stopRef = useRef(stop);
   const [roaming, setRoaming] = useState(false);
@@ -348,6 +352,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
     if (!flight.current) return;
     cancelAnimationFrame(flight.current.frame);
     flight.current = null;
+    setFlying(false);
   }, []);
 
   const fly = useCallback(
@@ -360,6 +365,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
         const k = (performance.now() - f.start) / M.flightMs;
         if (k >= 1) {
           flight.current = null;
+          setFlying(false);
           setCamera(to);
           return;
         }
@@ -367,6 +373,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
         f.frame = requestAnimationFrame(stepFrame);
       };
       flight.current = f;
+      setFlying(true);
       f.frame = requestAnimationFrame(stepFrame);
     },
     [land, setCamera],
@@ -743,6 +750,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
       stops: stopsRef.current.length,
       lit: formatLit(s?.lit),
       roaming: roamingRef.current,
+      flying,
       camera: [cameraRef.current.s, cameraRef.current.tx, cameraRef.current.ty],
       stopRect: s ? [s.rect.x, s.rect.y, s.rect.w, s.rect.h] : null,
       peek: null,
@@ -750,7 +758,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
       playing: playingKind,
       liveCards: liveCardsList,
     };
-  }, [playback.key, playback.kind, liveCardsList]);
+  }, [playback.key, playback.kind, liveCardsList, flying]);
 
   // Notify host when discrete board state changes (and throttled during camera moves).
   useEffect(() => {
