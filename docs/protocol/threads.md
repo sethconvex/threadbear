@@ -365,7 +365,7 @@ idea why it exists. `ThreadSummary.startedBy` says who did; his own threads
 | --- | --- | --- |
 | `tool` | what the tool calls itself ("Sentry") | `tb new --from NAME [--why WORDS] [--icon SYMBOL]`; `icon` is an SF Symbol |
 | `thread` | "Agent" | `create_thread`, or `tb new` from inside a thread; `threadId` and `threadTitle` name it |
-| `schedule` | "Schedule" | a schedule; `ThreadSummary.schedule` has the details |
+| `schedule` | "Schedule" | a schedule; `ThreadSummary.schedule` has the details. `scheduledBy` is the thread that made the schedule, absent when Mike did, and `editedBy` the threads that changed what it sends, where or when since (kept on the runner in `schedule-authors.json`, never in the backend's row): the memory vault reads them to tell whose words the thread started from (runner/src/memory-vault.ts, `threadTaint`), and nothing draws them. Over RPC a thread's own key always names that thread (a new thread's `threadId`, a schedule's `createdBy`, an update's `by`) and can't claim `schedule` or `runner` |
 | `librarian` | "Librarian" | the librarian's fix threads, which it no longer starts (see No fix threads); older threads keep it. `threadId` and `threadTitle` name the thread Mike said it in |
 | `runner` | "Threadbear" | a notice from the runner itself, such as a dialog left on a Mac's screen |
 

@@ -419,6 +419,12 @@ export type ThreadStartedBy = {
   threadId?: string; // the thread that started it (thread, librarian)
   threadTitle?: string; // that thread's title then
   why?: string; // a few words: why it exists, then how it came out
+  // kind schedule: the thread that made the schedule (its createdBy), absent
+  // when Mike did, and the threads that changed what it sends, where or
+  // when since (kept beside schedules.json, schedule-authors.json). Not
+  // drawn; the memory vault's threadTaint follows them.
+  scheduledBy?: string;
+  editedBy?: string[];
 };
 
 // Projects (docs/protocol/projects.md, "Projects"): a grouping above folders that

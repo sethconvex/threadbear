@@ -17,7 +17,13 @@ drive Threadbear itself: `list_threads`, `read_thread`, `list_accounts`,
 and `list_projects`, `read_project`, `create_project`, `update_project`,
 `join_project` and `leave_project` (see Projects), and `pin` and
 `unpin` (see Highlights), `show_panel` (see Showing panels), and
-`wait_for_app_restart` (see App restarts).
+`wait_for_app_restart` (see App restarts). With the memoryVault experiment
+on, also `remember` (saves a topic to the memory vault: `scope` `repo`,
+`project` or `global`, `project`, `topic`, `type`, `hook`, `text`) and
+`propose_rule` (`scope` `global` or `project`, `project`, `rule`: only ever
+a proposal the user approves), neither for coordinators or their helpers
+(runner/src/experiments/memoryVault.md has who reaches live memory and who
+only `memory-offers/`).
 `list_accounts` shows each account's provider, note and room left, then
 the pools with their logins and room, and which pool a new thread starts
 on; `create_thread` and `move_thread` take Codex accounts, and

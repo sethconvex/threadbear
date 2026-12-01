@@ -1371,7 +1371,9 @@ function optStartedBy(p: Record<string, unknown>): { startedBy?: ThreadStartedBy
   const icon = words(o.icon, 60);
   const why = words(o.why, MAX_BYLINE);
   const threadId = words(o.threadId, 60);
-  return { startedBy: { kind: o.kind as ThreadStartedBy['kind'], label, ...(icon ? { icon } : {}), ...(threadId ? { threadId } : {}), ...(why ? { why } : {}) } };
+  const scheduledBy = words(o.scheduledBy, 60);
+  const editedBy = Array.isArray(o.editedBy) ? o.editedBy.map((x) => words(x, 60)).filter(Boolean).slice(0, 200) : [];
+  return { startedBy: { kind: o.kind as ThreadStartedBy['kind'], label, ...(icon ? { icon } : {}), ...(threadId ? { threadId } : {}), ...(scheduledBy ? { scheduledBy } : {}), ...(editedBy.length ? { editedBy } : {}), ...(why ? { why } : {}) } };
 }
 
 function optMode(p: Record<string, unknown>): PermissionMode | undefined {

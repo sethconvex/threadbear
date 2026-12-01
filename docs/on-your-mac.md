@@ -1104,8 +1104,9 @@ output cannot renew image work. Rejected oversized output imports no images.
   on): keeps one git-backed Markdown memory store in `memory-vault/` in the
   data folder (`global/`, `projects/<id>/` and `repos/<folder>/`), authenticated
   with HMAC signatures in `memory-vault-sigs.json` so direct disk edits are
-  never injected or synced, seeded once from existing `~/.claude/projects/*/memory/`
-  files and mirroring `projects.json` into `GOALS.md`, `STATE.md` and `NOTES.md`,
+  never injected or synced, seeded on the main Mac from existing
+  `~/.claude/projects/*/memory/` files (below) and mirroring `projects.json`
+  into `GOALS.md`, `STATE.md` and `NOTES.md`,
   and injects an index brief pointing to a read-only verified snapshot under
   `memory-vault-views/` into every provider's fresh sessions. A snapshot is
   named by a hash of its files, so sessions with the same memory share one;
@@ -1126,6 +1127,19 @@ output cannot renew image work. Rejected oversized output imports no images.
   config folder is there) to tell whether the brief needs the rules too.
   With Shared memory on as well, the `CLAUDE.md` it puts up is the one the
   vault writes, not the file as it is.
+  Once per data dir, on the main Mac's runner only, it reconciles every
+  Claude login's `projects/*/memory/` into the vault (reading them, and the vault's git
+  history; it never writes there), merges renamed repos' memory as
+  runner.json's `memoryVaultAliases` says, keeps what clashes under
+  `memory-offers/`, and writes `memory-vault-reconciled.json` (signed with
+  the runner's token); that is the only way text from those folders gets
+  into the vault. After that, Claude sessions it starts get
+  `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, so Claude Code stops writing its own
+  memory folders and agents save memory with the vault's `remember` tool
+  instead; a new file that turns up in those folders after that is only
+  saved under `memory-offers/`. The threads that change a schedule are kept
+  in `schedule-authors.json` in the data folder, so the threads it starts
+  answer for them.
 - Token Stats' files, if you have that app, and any logins you've added
   under `accounts` in its data folder (`claude-1`, `codex-1`...). Also each
   folder listed in runner.json's `claudeLogins`, as for those: its `.claude.json` (for the email),

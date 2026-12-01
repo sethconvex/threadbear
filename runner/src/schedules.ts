@@ -202,6 +202,10 @@ export type UpdateScheduleParams = {
   // RPC gate and the schedule tools say so; over RPC, ceiling left out
   // would otherwise be Mike's).
   keepCeiling?: boolean;
+  // The thread changing it (the RPC gate and update_schedule say which;
+  // left out, Mike): one that changes what its runs are told, where or
+  // when becomes one of its authors ("authors" in Scheduler).
+  by?: string;
 };
 
 // The Mac sleeps and timers stop with it, so check often rather than
@@ -341,6 +345,7 @@ export class Scheduler {
     this.savedModeElsewhere = deps.savedModeElsewhere;
     this.dropElsewhere = deps.dropElsewhere;
     this.ceilingsFile = path.join(deps.home, 'schedule-ceilings.json');
+    this.authorsFile = path.join(deps.home, 'schedule-authors.json');
     this.moving = deps.moving ?? (() => undefined);
     this.file = path.join(deps.home, 'schedules.json');
     this.runsDir = path.join(deps.home, 'schedule-runs');
@@ -427,6 +432,82 @@ export class Scheduler {
     if (!(scheduleId in all)) return;
     delete all[scheduleId];
     this.writeCeilings();
+  }
+
+  // ------------------------------------------------------------- authors
+  //
+  // Threads that changed what a schedule's runs are told (its words, title
+  // or check) or where and when they run, after it was made: the threads it
+  // starts answer for them as for its maker (memory-vault.ts threadTaint),
+  // so a thread started from outside can't put its words in Mike's schedule
+  // and have them arrive clean. Kept on this Mac beside schedules.json, as
+  // ceilings are, never in the backend's row, whose snapshots replace the
+  // record (onRows); bound to the schedule's id and creation time, and
+  // never dropped for a later author. A schedule changed here that runs on
+  // another runner doesn't carry them there (memoryVault.md, "Limits").
+  private readonly authorsFile: string;
+  private authors?: Record<string, { createdAt: string; by: string[] }>;
+  private authorsMtime?: number;
+  private readAuthors(): Record<string, { createdAt: string; by: string[] }> {
+    let mtime: number | undefined;
+    try {
+      mtime = fs.statSync(this.authorsFile).mtimeMs;
+    } catch {
+      mtime = undefined;
+    }
+    if (this.authors && mtime === this.authorsMtime) return this.authors;
+    this.authorsMtime = mtime;
+    const out: Record<string, { createdAt: string; by: string[] }> = {};
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.authorsFile, 'utf8')) as unknown;
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        for (const [id, v] of Object.entries(raw as Record<string, unknown>)) {
+          const e = v as { createdAt?: unknown; by?: unknown } | null;
+          if (e && typeof e.createdAt === 'string' && Array.isArray(e.by)) out[id] = { createdAt: e.createdAt, by: e.by.filter((x): x is string => typeof x === 'string') };
+        }
+      }
+    } catch {
+      // None yet.
+    }
+    this.authors = out;
+    return out;
+  }
+
+  private addAuthor(rec: ScheduleRecord, by: string): void {
+    const all = this.readAuthors();
+    const had = this.authorsOf(rec);
+    if (had.includes(by)) return;
+    all[rec.id] = { createdAt: rec.createdAt, by: [...had, by] };
+    try {
+      atomicWriteFileSync(this.authorsFile, JSON.stringify(all));
+      this.authorsMtime = fs.statSync(this.authorsFile).mtimeMs;
+    } catch (e) {
+      // Kept in memory meanwhile.
+      this.log.warn("couldn't save schedule-authors.json", { error: String((e as Error)?.message ?? e) });
+    }
+  }
+
+  private authorsOf(rec: ScheduleRecord): string[] {
+    const kept = this.readAuthors()[rec.id];
+    return kept && kept.createdAt === rec.createdAt ? kept.by : [];
+  }
+
+  /** The threads that changed a schedule after it was made (above), for its runs' startedBy. */
+  editedBy(scheduleId: string): string[] {
+    const rec = this.items.get(scheduleId);
+    return rec ? [...this.authorsOf(rec)] : [];
+  }
+
+  private dropAuthors(scheduleId: string): void {
+    const all = this.readAuthors();
+    if (!(scheduleId in all)) return;
+    delete all[scheduleId];
+    try {
+      atomicWriteFileSync(this.authorsFile, JSON.stringify(all));
+      this.authorsMtime = fs.statSync(this.authorsFile).mtimeMs;
+    } catch {
+      // Bound to the creation time, so a stale entry never applies to another.
+    }
   }
 
   // A schedule's ceiling by id, for a reminder queued before ceilings
@@ -1109,6 +1190,11 @@ export class Scheduler {
     }
     rec.updatedAt = this.iso();
     if (replan) this.plan(rec);
+    // A thread that changes what its runs are told (a check's output goes
+    // into each run's message too), where or when is an author of them, as
+    // its maker is ("authors" above).
+    const authored = [p.text, p.title, p.check, p.at, p.cron, p.cwd, p.timezone].some((x) => x !== undefined);
+    if (p.by && authored && p.by !== rec.createdBy) this.addAuthor(rec, p.by);
     // New words, or resuming it, are the changer's: Mike's lift its ceiling,
     // a thread's lower it to its own if that's less ("Ceilings").
     const was = this.items.get(rec.id);
@@ -1154,6 +1240,7 @@ export class Scheduler {
     this.items.delete(rec.id);
     this.dropKept(rec.id);
     this.dropCeiling(rec.id);
+    this.dropAuthors(rec.id);
     this.deleted.add(rec.id);
     this.dropQueued(rec);
     this.changed();
@@ -2032,6 +2119,9 @@ export class Scheduler {
         ...(rec.starThreads ? { starred: true } : {}),
         origin: 'schedule',
         scheduleId: rec.id,
+        // Which thread made it, so what that thread could only offer to
+        // memory its scheduled children can't write live (threadTaint).
+        startedBy: { kind: 'schedule', label: 'Schedule', ...(rec.createdBy ? { scheduledBy: rec.createdBy } : {}), ...(this.authorsOf(rec).length ? { editedBy: [...this.authorsOf(rec)] } : {}) },
       });
       record('sent', r.thread.id);
       return { outcome: 'sent', threadId: r.thread.id, turnId: r.turnId };
@@ -2120,6 +2210,7 @@ export class Scheduler {
         this.items.delete(rec.id);
         this.dropKept(rec.id);
         this.dropCeiling(rec.id);
+        this.dropAuthors(rec.id);
         gone = true;
       }
     }
@@ -2322,6 +2413,8 @@ export function scheduleMethods(s: Scheduler): Record<string, (p: Record<string,
       if (p.ifCheck !== undefined) upd.ifCheck = reqStr(p, 'ifCheck');
       if (p.expectedAuthority !== undefined) upd.expectedAuthority = reqStr(p, 'expectedAuthority');
       if (p.checkTimeoutSecs !== undefined) upd.checkTimeoutSecs = p.checkTimeoutSecs === null ? null : num(p, 'checkTimeoutSecs');
+      // The changing thread, as the RPC gate stamps it; left out, Mike.
+      if (p.by !== undefined) upd.by = reqStr(p, 'by');
       // Left out, the app's or tb's: Mike's (the RPC gate sets a thread's,
       // or keepCeiling for the thread it sends to).
       if (p.keepCeiling === true) upd.keepCeiling = true;

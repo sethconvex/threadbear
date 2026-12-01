@@ -44,7 +44,7 @@ import { experimentOn } from './experiments.ts';
 import { AgentArchive, ARCHIVE_EXPERIMENT, ARCHIVE_MCP_NAME, archiveMcpServer, archiveMethods } from './agent-archive.ts';
 import { AGENT_PLUGINS_EXPERIMENT, AgentPluginsStore, agentPluginMethods, wrapStdioWithCwd, type RunnerMcpServer } from './agent-plugins.ts';
 import { MemorySync } from './memory-sync.ts';
-import { MemoryVault, memoryVaultMethods, repoFolderForCwd, runnerVaultHooks, VAULT_EXPERIMENT } from './memory-vault.ts';
+import { MemoryVault, memoryToolControl, memoryVaultMethods, runnerVaultHooks, VAULT_EXPERIMENT } from './memory-vault.ts';
 import { RULES_PATH, rulesLoadedNatively, VaultRules, writesGlobalRules } from './vault-rules.ts';
 import { Reinstaller } from './reinstall.ts';
 import { MacScreen } from './mac-screen.ts';
@@ -471,7 +471,7 @@ async function main(): Promise<void> {
     registry,
     log,
     mcpServersFor: (threadId, opts) => ({
-      [SERVER_NAME]: threadbearMcpServer(router(), threadId, scheduleControl(), projectControl(), appRestarts, () => cfg.bulletReplies, () => cfg.oneReply, () => cfg.connectorsUrl, gatewayHealth, remoteControl, () => experimentOn(cfg.home, 'livePages'), () => runner.coordinators),
+      [SERVER_NAME]: threadbearMcpServer(router(), threadId, scheduleControl(), projectControl(), appRestarts, () => cfg.bulletReplies, () => cfg.oneReply, () => cfg.connectorsUrl, gatewayHealth, remoteControl, () => experimentOn(cfg.home, 'livePages'), () => runner.coordinators, vaultTools),
       ...Object.fromEntries(
         Object.entries(sessionMcpServers(opts)).map(([name, server]) => [
           name,
@@ -487,12 +487,13 @@ async function main(): Promise<void> {
     alwaysAsk: ALWAYS_ASK_TOOLS,
     neverAsk: NEVER_ASK_TOOLS,
     claudeMainDir: cfg.claudeMainDir,
+    autoMemoryOff: () => experimentOn(cfg.home, VAULT_EXPERIMENT) && memoryVault.autoMemoryOff(),
   });
   // The threadbear tools for an agent that isn't given them in-process.
   // What Codex and ACP agents get beside the tools: the rich blocks, and
   // live pages with that experiment on.
   const richGuidance = () => (experimentOn(cfg.home, 'livePages') ? `${RICH_BLOCKS_LINE} ${LIVE_PAGES_LINE}` : RICH_BLOCKS_LINE);
-  const codexStyleTools = (threadId: string, unreadRefusal?: 'nextPrompt') => buildThreadbearTools(router(), threadId, Date.now, scheduleControl(), projectControl(), appRestarts, { provider: 'codex', ...(unreadRefusal ? { unreadRefusal } : {}), bulletReplies: () => cfg.bulletReplies, oneReply: () => cfg.oneReply, gateway: () => cfg.connectorsUrl, gatewayHealth, remote: remoteControl, coordinators: () => runner.coordinators });
+  const codexStyleTools = (threadId: string, unreadRefusal?: 'nextPrompt') => buildThreadbearTools(router(), threadId, Date.now, scheduleControl(), projectControl(), appRestarts, { provider: 'codex', ...(unreadRefusal ? { unreadRefusal } : {}), bulletReplies: () => cfg.bulletReplies, oneReply: () => cfg.oneReply, gateway: () => cfg.connectorsUrl, gatewayHealth, remote: remoteControl, coordinators: () => runner.coordinators, memory: vaultTools });
   // One app-server per live Codex thread, each starting what E says is
   // current, with the same threadbear tools as dynamic tools.
   const codex = new CodexAdapter({
@@ -556,12 +557,34 @@ async function main(): Promise<void> {
   // (its other threads went to the new one), nor one whose draining peers
   // still have threads it hasn't loaded, or that are on their way (Handovers).
   // Meanwhile none of those goes.
+  // Renamed repos (runner.json memoryVaultAliases) are read as they're used;
+  // text from Claude's memory folders loses secret values as remember's does.
   const memoryVault = new MemoryVault({
     dataDir: cfg.home,
     token,
     log,
     viewsInUse: () => ({ views: runner ? runner.vaultViewsInUse() : [], complete: Boolean(runner) && !draining && !peers.status().length && !peers.arrivingIds().length }),
+    aliases: () => peekRunnerJson(cfg.home).memoryVaultAliases,
+    scrub: (text) => redactSecrets(scrubber.known.mask(text)).text,
   });
+  // Whether this runner follows another (a runner key or a box), known once
+  // sync is made below. Only the main Mac's runner reconciles Claude's memory
+  // folders into the vault, and a follower's thread can't write live memory.
+  let vaultFollower: (() => boolean) | undefined;
+  memoryVault.mainRunner = () => vaultFollower !== undefined && !vaultFollower() && !draining;
+  const memoryTools = memoryToolControl({
+    vault: memoryVault,
+    on: () => experimentOn(cfg.home, VAULT_EXPERIMENT),
+    home: os.homedir(),
+    remoteRunner: () => {
+      if (!vaultFollower) throw new Error('Threadbear is still starting up, so nothing was saved. Try again in a moment.');
+      return vaultFollower() ? syncRunnerId : undefined;
+    },
+    scrub: (text) => redactSecrets(scrubber.known.mask(text)).text,
+    onChange: () => runner.publish({ method: 'memoryVault.updated', params: {} }),
+  });
+  // remember and propose_rule, for sessions that start while the experiment is on.
+  const vaultTools = () => (experimentOn(cfg.home, VAULT_EXPERIMENT) ? memoryTools : undefined);
   // Not in box mode: its spawn gate (spawn-gate.ts) holds processes on the
   // main thread only, and the look runs git.
   const trustWorker = box ? undefined : new TrustOffThread();
@@ -807,7 +830,8 @@ async function main(): Promise<void> {
         return memoryVault.write(rel, content, opts);
       },
       pruneTopic: (rel, author) => memoryVault.pruneTopic(rel, author),
-      repoFolder: (cwd, home) => repoFolderForCwd(cwd, home),
+      repoFolder: (cwd, home) => memoryVault.repoFolderFor(cwd, home),
+      mainRunner: () => memoryVault.mainRunner(),
       scrub: (text) => redactSecrets(scrubber.known.mask(text)).text,
       onChange: () => runner.publish({ method: 'memoryVault.updated', params: {} }),
     },
@@ -1221,6 +1245,7 @@ async function main(): Promise<void> {
     log,
     onChange: () => runner.publish({ method: 'memoryVault.updated', params: {} }),
   });
+  vaultFollower = () => Boolean(box) || sync.secondRunner();
   // A Mac waking from sleep, or a box resumed: a new websocket at once,
   // rather than a minute on a dead one (clock-jump.ts).
   const clockJumps = new ClockJumpWatch({

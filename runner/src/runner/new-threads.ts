@@ -341,7 +341,8 @@ export const newThreadsPart = {
     // files at all (most of them) starts its CLI straight away as before.
     if (params.worktree !== false && this.mayWantWorktree(cwd)) rec.worktreePending = true;
     if (params.origin === 'schedule' && params.scheduleId) rec.schedule = { id: params.scheduleId, title: params.title?.trim() || rec.title };
-    const startedBy = params.origin === 'schedule' && params.scheduleId ? { kind: 'schedule' as const, label: 'Schedule' } : params.startedBy;
+    const { scheduledBy, editedBy } = params.startedBy?.kind === 'schedule' ? params.startedBy : {};
+    const startedBy = params.origin === 'schedule' && params.scheduleId ? { kind: 'schedule' as const, label: 'Schedule', ...(scheduledBy ? { scheduledBy } : {}), ...(editedBy?.length ? { editedBy } : {}) } : params.startedBy;
     if (startedBy) {
       // Its title as it is now, for the row's tooltip: that thread may be
       // renamed, archived or deleted later.

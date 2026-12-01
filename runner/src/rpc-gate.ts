@@ -202,6 +202,17 @@ export class CallerGate {
       const { by: _b, ...rest } = p;
       p = known?.mode === 'full' ? { ...rest, by: 'full' } : rest;
     }
+    // Who made a schedule, changed one or started a thread is the thread
+    // this key belongs to, at any access, never what the call says: the
+    // memory vault answers a thread's writes by them (memory-vault.ts
+    // threadTaint). Only the runner says a schedule or itself started one.
+    if (method === 'schedules.create') p = { ...p, createdBy: threadId };
+    if (method === 'schedules.update') p = { ...p, by: threadId };
+    if (method === 'threads.create') {
+      const given = p.startedBy && typeof p.startedBy === 'object' ? (p.startedBy as Params) : {};
+      const { scheduledBy: _s, editedBy: _e, ...said } = given;
+      p = { ...p, startedBy: { ...said, kind: given.kind === 'tool' ? 'tool' : 'thread', threadId, label: typeof given.label === 'string' && given.label ? given.label : 'Agent' } };
+    }
     // Words a thread sends are never the runner's note or the phone's, at
     // any access (Codex's review, 25 Nov): only the owner's tools say so.
     if (method === 'threads.send') {
@@ -244,7 +255,8 @@ export class CallerGate {
         // `unconfine` is only ever the user's: an older runner across a
         // handover still reads it (the sandbox taken out 16 Nov 2026).
         const { unconfine: _u, ...rest } = p;
-        return takeImages({ ...rest, permissionMode: mode, startedBy: { ...given, kind: 'thread', threadId, label: typeof given.label === 'string' && given.label ? given.label : 'Agent' } });
+        // `tool` stays: the thread it names came from outside (memory-vault.ts threadTaint).
+        return takeImages({ ...rest, permissionMode: mode, startedBy: { ...given, kind: given.kind === 'tool' ? 'tool' : 'thread', threadId, label: typeof given.label === 'string' && given.label ? given.label : 'Agent' } });
       }
       case 'threads.send': {
         const id = str(p, 'threadId');

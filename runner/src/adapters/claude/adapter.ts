@@ -150,6 +150,11 @@ export type ClaudeAdapterDeps = {
   // ~/.claude: an extra local Claude login shares CLAUDE.md, skills/ and
   // projects/<slug>/memory/ from here before starting a session (claude-home-share.ts).
   claudeMainDir?: string;
+  // The memory vault is the one memory store (experiments/memoryVault.md, "One
+  // store"): true once Claude's memory folders are reconciled into it, read
+  // as each session starts, which then runs with Claude Code's own
+  // auto-memory off so the vault's remember tool is the one way to save.
+  autoMemoryOff?: () => boolean;
 };
 
 export class ClaudeAdapter implements AgentAdapter {
@@ -493,6 +498,7 @@ class ClaudeSession implements AgentSession {
       env: {
         ...env,
         CLAUDE_CODE_TERMINAL_MCP_TOOLS: terminalMcpTools(env.CLAUDE_CODE_TERMINAL_MCP_TOOLS, this.oneReply),
+        ...(deps.autoMemoryOff?.() ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' } : {}),
         ...opts.env,
         ...(untrusted || isHome(opts.cwd) ? { CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: '1' } : {}),
       },

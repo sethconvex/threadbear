@@ -31,6 +31,7 @@ import { COORDINATOR_THREADBEAR_TOOLS, COORDINATOR_WORKER_PROMPT, HELPER_THREADB
 import { parseWhen, relativeFuture, relativeTime } from './when.ts';
 import { SAID_MAX } from './wake-when.ts';
 import { MAX_NAMED_RUNS, namedRun } from './ci-runs.ts';
+import { MEMORY_TYPES, threadTaint, type MemoryThread, type MemoryToolControl } from './memory-vault.ts';
 
 export { parseWhen, relativeFuture, relativeTime };
 import { RUNNER_VERSION, expandHome } from './config.ts';
@@ -307,6 +308,9 @@ export function buildThreadbearTools(
     // (needs.ts, projectStepNudge), off likewise.
     projectStepNote?: boolean;
     coordinators?: () => Coordinators | undefined;
+    // The memory vault's remember and propose_rule (memory-vault.ts), only
+    // while that experiment is on.
+    memory?: () => MemoryToolControl | undefined;
   } = {},
 ) {
   const codex = opts.provider === 'codex';
@@ -1227,6 +1231,8 @@ export function buildThreadbearTools(
         }
         const sc = await s.update({
           scheduleId: current.id,
+          // Its threads answer for this one's words too (memory-vault.ts threadTaint).
+          by: selfId,
           ...(caller ? { expectedAuthority: scheduleAuthority(current, targetMode) } : {}),
           text,
           title,
@@ -2182,6 +2188,48 @@ export function buildThreadbearTools(
     });
   };
 
+  // The memory vault's write path for agents (experiments/memoryVault.md):
+  // offered only while the experiment is on, and never to a coordinator or
+  // its helpers, which the filters below leave it out for.
+  const memory = opts.memory?.();
+  const memoryThread = async (): Promise<MemoryThread> => {
+    const desk = opts.coordinators?.();
+    if (desk?.forThread(selfId) || desk?.helperOwner(selfId)) throw new Error('A coordinator and its helpers read memory but never write it.');
+    const t = await control.get(selfId);
+    // Started from outside, or at another runner's request, it or any thread
+    // it came from: what it saves only reaches memory-offers/.
+    const taint = await threadTaint(t.startedBy, async (id) => control.get(id));
+    return { id: selfId, cwd: t.cwd, projects: (t.projects ?? []).map((p) => ({ id: p.id, title: p.title })), ...(taint ? { taint } : {}) };
+  };
+  const whichProject = z.string().optional().describe('Project id or title, when the thread is in more than one.');
+  const memoryTools = memory
+    ? [
+        tool(
+          'remember',
+          "Saves something later threads (on any model) should know to the memory vault they are briefed from: a correction or preference of the user's, a requirement, a non-obvious gotcha, or a design choice and why. Not progress notes or what the code says. The same topic again replaces it.",
+          {
+            scope: z.enum(['repo', 'project', 'global']).describe("repo: this thread's repo. project: one of this thread's projects. global: everywhere."),
+            project: whichProject,
+            topic: z.string().min(1).max(80).describe('Short topic name, like deploy-flags.'),
+            type: z.enum(MEMORY_TYPES).describe('requirement and preference bind later threads; implementation-choice can be revisited.'),
+            hook: z.string().min(1).max(300).describe('One line for the index: what it covers and when it matters.'),
+            text: z.string().min(1).max(8000).describe('The memory, as a few Markdown bullets.'),
+          },
+          handle(async (args) => memory.remember(await memoryThread(), args)),
+        ),
+        tool(
+          'propose_rule',
+          "Proposes a standing rule for every thread (RULES.md) or a project's threads (its CREW.md). It applies only once the user approves it.",
+          {
+            scope: z.enum(['global', 'project']),
+            project: whichProject,
+            rule: z.string().min(1).max(2000).describe('The rule, one line.'),
+          },
+          handle(async (args) => memory.proposeRule(await memoryThread(), args)),
+        ),
+      ]
+    : [];
+
   const coordinatorService = opts.coordinators?.();
   const isCoordinator = Boolean(coordinatorService?.forThread(selfId));
   const isHelper = !isCoordinator && Boolean(coordinatorService?.helperOwner(selfId));
@@ -2324,6 +2372,7 @@ export function buildThreadbearTools(
     ...secretTools,
     ...(schedules ? scheduleTools : []),
     ...(projects ? projectTools : []),
+    ...memoryTools,
     tool(
       'list_threads',
       "Lists Threadbear threads, newest activity first: short id, title, status, folder, account; another runner's say which. By default the inbox; include snoozed and archived ones to see everything. With a query, searches titles and previews across all threads.",
@@ -2914,14 +2963,14 @@ export function serverInstructions(selfId: string, o: { one: boolean; bulletRepl
   );
 }
 
-export function threadbearMcpServer(control: ThreadControl, selfId: string, schedules?: ScheduleControl, projects?: ProjectControl, appRestarts?: AppRestartControl, bulletReplies: () => boolean = () => true, oneReply: () => boolean = () => false, gateway?: () => string | undefined, gatewayHealth?: () => Promise<ConnectorService[] | undefined>, remote?: () => RemoteControl | undefined, livePages?: () => boolean, coordinators?: () => Coordinators | undefined): McpSdkServerConfigWithInstance {
+export function threadbearMcpServer(control: ThreadControl, selfId: string, schedules?: ScheduleControl, projects?: ProjectControl, appRestarts?: AppRestartControl, bulletReplies: () => boolean = () => true, oneReply: () => boolean = () => false, gateway?: () => string | undefined, gatewayHealth?: () => Promise<ConnectorService[] | undefined>, remote?: () => RemoteControl | undefined, livePages?: () => boolean, coordinators?: () => Coordinators | undefined, memory?: () => MemoryToolControl | undefined): McpSdkServerConfigWithInstance {
   const one = oneReply();
   const isHelper = Boolean(coordinators?.()?.helperOwner(selfId));
   const server = createSdkMcpServer({
     name: SERVER_NAME,
     version: RUNNER_VERSION,
     instructions: isHelper ? COORDINATOR_WORKER_PROMPT : serverInstructions(selfId, { one, bulletReplies: bulletReplies(), projects: Boolean(projects), livePages: livePages?.() ?? false }),
-    tools: buildThreadbearTools(control, selfId, Date.now, schedules, projects, appRestarts, { bulletReplies, oneReply: () => one, gateway, gatewayHealth, remote, coordinators }),
+    tools: buildThreadbearTools(control, selfId, Date.now, schedules, projects, appRestarts, { bulletReplies, oneReply: () => one, gateway, gatewayHealth, remote, coordinators, memory }),
   });
   server.tools = [...ALWAYS_ASK_TOOLS].map((name) => ({ name: name.split('__').at(-1)!, permission_policy: 'always_ask' as const }));
   return server;

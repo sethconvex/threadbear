@@ -278,12 +278,14 @@ test('finding #5: importLegacyOnce rewrites relative topic links in MEMORY.md to
   );
 
   const vault = new MemoryVault({ dataDir: path.join(root, 'data'), token: 'tok', git: false });
+  // Claude's folders come in through the main runner's reconcile alone.
+  vault.mainRunner = () => true;
   const count = vault.importLegacyOnce({
     home,
     claudeDirs: [claudeDir],
     projects: [{ id: 'p_tb', title: 'Threadbear', goals: 'Fast app', state: 'Live', notes: '## Decisions\n- GPUI primary' }],
   });
-  assert.ok(count >= 4);
+  assert.equal(count, 1);
   assert.match(vault.read('projects/p_tb/NOTES.md')!, /GPUI primary/);
   const importedIndex = vault.read('repos/~-dev-me-misc/MEMORY.md')!;
   assert.match(importedIndex, /\[Deploy\]\(topics\/deploy\.md\)/);
@@ -682,6 +684,7 @@ test('round 2 upgrade safety: importLegacyOnce preserves pre-existing unsigned d
   fs.writeFileSync(preExisting, '- Pre-upgrade custom memory\n');
 
   const vault = new MemoryVault({ dataDir, token: 'tok', git: false });
+  vault.mainRunner = () => true;
   vault.importLegacyOnce({ home, claudeDirs: [claudeDir], projects: [] });
 
   assert.match(vault.read('repos/~-dev-me-misc/MEMORY.md')!, /Legacy index/);

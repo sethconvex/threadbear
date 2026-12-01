@@ -583,6 +583,26 @@ test('pictures go to the CLI where their [Picture N] markers are, the rest befor
   state.close!();
 });
 
+// The memory vault's one store (experiments/memoryVault.md): once Claude's
+// memory folders are reconciled into it, sessions run with Claude Code's own
+// auto-memory off; until then, and with the experiment off, nothing changes.
+test("sessions turn Claude Code's auto-memory off only when the memory vault says so", (t) => {
+  const inherited = process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY;
+  delete process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY;
+  t.after(() => {
+    if (inherited !== undefined) process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = inherited;
+  });
+  const plain = start();
+  assert.equal(plain.state.options.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, undefined);
+  plain.state.close!();
+  const notYet = start([], {}, { autoMemoryOff: () => false });
+  assert.equal(notYet.state.options.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, undefined);
+  notYet.state.close!();
+  const off = start([], {}, { autoMemoryOff: () => true });
+  assert.equal(off.state.options.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1');
+  off.state.close!();
+});
+
 // Without this the CLI nudged the model after every end_turn ("[Your
 // previous response had no visible output...]") and a throwaway line
 // landed under the real answer (28 Oct 2026).

@@ -297,6 +297,10 @@ export type RunnerJson = {
   mailWatch?: MailWatchSettings;
   // Agent Archive through Threadbear (agent-archive.ts): its repo and the machines its sync is pushed to.
   archive?: ArchiveSettings;
+  // The memory vault (experiment memoryVault, memory-vault.ts): renamed
+  // repos, old path to new ({"~/dev/old-name": "~/dev/new-name"}), whose
+  // memory under the old name is merged into the new one's.
+  memoryVaultAliases?: Record<string, string>;
   // Recipes (recipes.ts): where the user's own recipes
   // and set-up recipes' working files go. Default ~/ThreadbearThreads/recipes.
   recipes?: { folder?: string };
