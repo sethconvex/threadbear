@@ -5190,6 +5190,10 @@ export class Runner {
       // What approving a plan goes back to.
       if (params.permissionMode === 'plan') rec.modeBeforePlan = rec.permissionMode;
       else delete rec.modeBeforePlan;
+      // Raised: what it said before is still words written with less (the
+      // librarian's looks hold what they write to them; projects.ts, Brief
+      // ceilings). Plan first's approval of a plan isn't this (approvals.ts).
+      if (wasMode && raises(params.permissionMode, wasMode)) rec.lowestMode = lowerMode(rec.lowestMode ?? wasMode, wasMode);
       rec.permissionMode = params.permissionMode;
       // The turn counts as having had the most access it was given: a
       // Claude CLI takes a raise now, and a lowered Codex turn carries on
@@ -6049,6 +6053,11 @@ export class Runner {
   // queued before ceilings (runner/ceiling.ts, legacyCeiling).
   scheduleCeiling?: (scheduleId: string) => PermissionMode | undefined;
 
+  // The saved mode of a thread a draining runner still has (set by main.ts
+  // from the peers), for a thread it asks to have started here
+  // (runner/new-threads.ts checkCreator).
+  modeElsewhere?: (threadId: string) => PermissionMode | undefined;
+
   // Whether a schedule has been deleted (set by main.ts from the scheduler).
   // Its reminders still queued are dropped before any turn starts, however
   // they got here: a handover adopting a queue, a retry after a lost reply,
@@ -6882,7 +6891,7 @@ export class Runner {
     const fresh = ids.filter((id) => !told?.includes(id));
     rec.projectsTold = ids;
     if (!fresh.length) return undefined;
-    return told === undefined ? this.projects.brief(rec) : this.projects.joinedLines(fresh);
+    return told === undefined ? this.projects.brief(rec) : this.projects.joinedLines(fresh, rec);
   }
 
   // The vault role a thread's session gets and the projects its memory

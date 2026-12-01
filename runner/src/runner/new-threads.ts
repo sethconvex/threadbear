@@ -10,7 +10,7 @@ import { ErrorCode, LIMITS, RpcError } from '../protocol.ts';
 import type { ThreadRecord } from '../store.ts';
 import { expandHome, peekRunnerJson } from '../config.ts';
 import { isDirectory } from '../fsutil.ts';
-import { ceilingMode } from '../access.ts';
+import { ceilingMode, LOWERED_SINCE, raises } from '../access.ts';
 import { standInFor } from '../pools.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -49,6 +49,11 @@ export const newThreadsPart = {
     // worktree per thread.
     worktree?: boolean;
     startedBy?: ThreadStartedBy;
+    // The saved mode startedBy's thread had when this was allowed (the RPC
+    // gate's, or create_thread's caller): lowered since, while the call
+    // waited, nothing is made (Daybreak finding 222). Left out, nothing is
+    // checked (Mike's, the runner's own).
+    creatorMode?: PermissionMode;
     // Not to sit under the thread in startedBy in the sidebar
     // (docs/protocol/threads.md, "Nested threads").
     detached?: boolean;
@@ -66,6 +71,7 @@ export const newThreadsPart = {
     if (!params.text && !params.images?.length && !params.videos?.length) throw new RpcError(ErrorCode.badParams, 'text or images required');
     checkImages(params.images ?? []);
     checkVideos(params.videos ?? []);
+    this.checkCreator(params.startedBy?.threadId, params.creatorMode);
     const projectIds = params.projectIds ?? [];
     if (projectIds.length) {
       const projects = this.projects;
@@ -89,6 +95,20 @@ export const newThreadsPart = {
     if (loginNote) this.emit(st, { type: 'system.note', text: loginNote, login: true }, st.rt.turn?.turnId ?? turnId);
     if (!st.rec.titleSet && params.text?.trim()) void this.titleFromModel(st, params.text);
     return { thread: this.summary(st), turnId };
+  },
+
+  // A thread a thread starts is allowed at the mode that thread had as it
+  // asked (create's creatorMode). Lowered since, while the call waited on a
+  // folder, a card or the model lists, nothing is made: create runs in one
+  // go from here, so no other call lowers it in between. One a draining
+  // runner has goes by the mode that runner says; one deleted meanwhile, or
+  // not known here at all, counts as Ask (a create relayed from another Mac
+  // carries no creatorMode: it was checked where it asked).
+  checkCreator(this: Runner, threadId: string | undefined, creatorMode: PermissionMode | undefined): void {
+    if (!threadId || creatorMode === undefined) return;
+    const st = this.threads.get(threadId);
+    const now = st && !st.rt.deleted ? (st.rec.permissionMode ?? 'ask') : (this.modeElsewhere?.(threadId) ?? 'ask');
+    if (raises(ceilingMode(creatorMode), ceilingMode(now))) throw new RpcError(ErrorCode.notAllowed, LOWERED_SINCE);
   },
 
   // Box mode: the box's thread never reached it. Its last box stopped

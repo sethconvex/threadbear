@@ -279,8 +279,10 @@ output cannot renew image work. Rejected oversized output imports no images.
   while one is busy (every five minutes once it's quiet),
   `schedule-ceilings.json`, for each schedule here that sends to a thread,
   the most access that thread may have when a run reaches it (never sent
-  to your backend), and `schedule-ceilings-since`, when this Mac first
-  kept them, and
+  to your backend), `schedule-ceilings-since`, when this Mac first
+  kept them, `schedule-activating.json`, a thread's new schedules saved
+  to the backend whose thread hasn't been checked again yet (ids, that
+  thread and the mode it had; gone within seconds), and
   `run/error-exits.json`, when the runner last restarted itself after an
   unexpected error (times only, so it can stop restarting after three in
   ten minutes),

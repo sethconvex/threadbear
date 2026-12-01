@@ -18,7 +18,8 @@ import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import type { Models, ModelFailure } from './models/index.ts';
 import type { Notification, ThreadActivity } from './runner.ts';
-import type { ImageRef, LibrarianEntry, LibrarianJob, LibrarianOutcome, LibrarianReason, LibrarianStatus } from './protocol.ts';
+import type { ImageRef, LibrarianEntry, LibrarianJob, LibrarianOutcome, LibrarianReason, LibrarianStatus, PermissionMode } from './protocol.ts';
+import { lowerMode } from './access.ts';
 import { ErrorCode, RpcError } from './protocol.ts';
 import type { ThreadRecord } from './store.ts';
 import type { ProjectRecord, Projects } from './projects.ts';
@@ -588,7 +589,20 @@ export class Librarian {
       this.log.info('librarian skipped a quiet catch-up', { threadId: rec.id });
       return;
     }
-    const prompt = this.prompt(rec, job);
+    // Its access as the prompt is read, or the least it was raised from:
+    // what comes back is from words it wrote then (projects.ts, Brief
+    // ceilings). The projects in the prompt are as a thread with that access
+    // is told them, so nothing in it is from a thread with less.
+    let readAt: PermissionMode = lowerMode(rec.permissionMode ?? 'ask', rec.lowestMode ?? rec.permissionMode ?? 'ask');
+    let prompt = this.prompt(rec, job, readAt);
+    // Other threads' words in it (titles and conditions of threads waiting on
+    // this one or on a topic): no higher than the least of them. Asked again
+    // at that, so the projects in it are as such a thread is told them.
+    const floor = this.promptFloor(rec, readAt);
+    if (floor !== readAt) {
+      readAt = floor;
+      prompt = this.prompt(rec, job, readAt);
+    }
     const seenThread = this.shownThread.get(rec.id) ?? [];
     this.shownThread.delete(rec.id);
     // rec is the live record: the title as the model saw it, so a rename
@@ -635,7 +649,7 @@ export class Librarian {
       this.log.info('librarian dropped a look at a thread that has gone', { threadId: rec.id, stopped: this.stopped });
       return;
     }
-    this.apply(job, rec, wakes, prompt, title);
+    this.apply(job, rec, wakes, prompt, title, readAt);
     this.markLooked(rec, job, picked.refused);
   }
 
@@ -870,14 +884,28 @@ export class Librarian {
     return !since.links && since.chars < CATCH_UP_MIN_CHARS;
   }
 
-  private prompt(rec: ThreadRecord, job: LibrarianJob): string {
-    const list = this.projects.list();
+  // The least access of the other threads whose words a look's prompt has
+  // (waitingFor's topics, waitedOnFor's conditions, the threads of the open
+  // questions it was shown that aren't Mike's), and `at`.
+  private promptFloor(rec: ThreadRecord, at: PermissionMode): PermissionMode {
+    const asked = (this.shownQuestions.get(rec.id) ?? []).filter((q) => q.by !== 'you');
+    const ids = [...this.waitingFor(rec).map((w) => w.threadId), ...(this.host.waitedOnFor?.(rec.id) ?? []).map((w) => w.threadId), ...asked.flatMap((q) => (q.threadIds.length ? q.threadIds : ['']))];
+    let floor = at;
+    for (const id of ids) {
+      const t = this.host.threadRecords().find((r) => r.id === id);
+      floor = lowerMode(floor, lowerMode(t?.permissionMode ?? 'ask', t?.lowestMode ?? t?.permissionMode ?? 'ask'));
+    }
+    return floor;
+  }
+
+  private prompt(rec: ThreadRecord, job: LibrarianJob, readAt: PermissionMode = 'ask'): string {
+    const list = this.projects.list().map((p) => ({ ...p, ...(this.projects.briefAt(p.id, readAt) ?? { title: '(written by a thread with less access)', folders: [], goals: '', state: '' }) }));
     const lines: string[] = [];
     lines.push('Projects:');
     if (!list.length) lines.push('(none yet)');
     for (const p of list) {
       const state = p.state.split('\n')[0]?.slice(0, 160);
-      lines.push(`- ${p.id} "${p.title}"${(p.titleBy ?? p.createdBy) === 'mike' ? ' (named by the user: keep it)' : ''}; folders: ${p.folders.map((f) => this.tilde(f)).join(', ') || 'none'}` + (p.goals ? `; goals: ${p.goals.slice(0, 200).replace(/\s+/g, ' ')}` : '') + (state ? `; state: ${state}` : '') + (p.links.length ? `; links: ${p.links.map((l) => l.url).join(' ')}` : ''));
+      lines.push(`- ${p.id} "${p.title}"${(p.titleBy ?? p.createdBy) === 'mike' ? ' (named by the user: keep it)' : ''}; folders: ${p.folders.map((f) => this.tilde(f)).join(', ') || 'none'}` + (p.goals ? `; goals: ${p.goals.slice(0, 200).replace(/\s+/g, ' ')}` : '') + (state ? `; state: ${state}` : ''));
     }
     lines.push('');
     lines.push(`Thread "${rec.title}", in ${this.tilde(rec.cwd)}${this.isRepo(rec.cwd) ? '' : ' (not a repo: a catch-all folder)'}`);
@@ -984,7 +1012,7 @@ export class Librarian {
     return { added, solved };
   }
 
-  private apply(job: LibrarianJob, rec: ThreadRecord, a: Answer, seen = '', title = rec.title): void {
+  private apply(job: LibrarianJob, rec: ThreadRecord, a: Answer, seen = '', title = rec.title, readAt: PermissionMode = 'ask'): void {
     const live = new Map(this.projects.list().map((p) => [p.id, p]));
     // A thread its agent or Mike filed is theirs to file: the look only
     // keeps its line and the state of the projects it's in.
@@ -1006,6 +1034,10 @@ export class Librarian {
       if (order.indexOf(o) > order.indexOf(outcome)) outcome = o;
     };
     // A new project, when nothing fits.
+    // What it writes into a project's brief came from this thread's
+    // conversation: as far as that thread reaches (projects.ts, Brief
+    // ceilings), as it would writing it itself.
+    const readFrom = { ceiling: lowerMode(readAt, this.host.threadRecords().find((t) => t.id === rec.id)?.permissionMode ?? 'ask'), derived: true } as const;
     const fresh = readNew(a.new);
     const given = fresh ? fresh.folders.map((f) => this.expand(f)) : [];
     const proposed = given.map((f) => this.canonical(f));
@@ -1023,7 +1055,7 @@ export class Librarian {
       this.log.info('librarian did not make a project on folders other projects have', { threadId: rec.id, title: fresh.title, folders: proposed.map((f) => this.tilde(f)) });
     } else if (fresh && !wanted.length) {
       try {
-        const p = this.projects.create({ title: fresh.title, folders, goals: fresh.goals, state: fresh.state, by: 'librarian', byThread: rec.id });
+        const p = this.projects.create({ title: fresh.title, folders, goals: fresh.goals, state: fresh.state, by: 'librarian', byThread: rec.id, ...readFrom });
         this.projects.changeMembership(rec.id, { add: [p.id], by: 'librarian', why: fresh.why ? { [p.id]: fresh.why } : undefined });
         said.push(`Made ${p.title} and put it there`);
         if (fresh.why) joinedWhy[p.id] = fresh.why;
@@ -1086,7 +1118,7 @@ export class Librarian {
           .map((f) => this.canonical(this.expand(f)))
           .filter((f) => this.freeFolder(f, pid) && !p.folders.includes(f));
         if (!add.length) continue;
-        this.projects.update(pid, { folders: [...p.folders, ...add] });
+        this.projects.update(pid, { folders: [...p.folders, ...add], ...readFrom });
         said.push(`Added ${add.map((f) => this.tilde(f)).join(', ')} to ${p.title}`);
         ids.add(pid);
         bump('updated');
@@ -1119,7 +1151,7 @@ export class Librarian {
       for (const [pid, text] of Object.entries(a.state as Record<string, unknown>)) {
         const p = this.projects.record(pid);
         if (!p || !member.has(pid) || typeof text !== 'string' || !text.trim() || text.trim() === p.state) continue;
-        this.projects.update(pid, { state: text.trim().slice(0, 2000) });
+        this.projects.update(pid, { state: text.trim().slice(0, 2000), ...readFrom });
         updated.push(p.title);
         ids.add(pid);
       }
@@ -1147,7 +1179,7 @@ export class Librarian {
         const next = projectTitle(name);
         if (!next || next.toLowerCase() === p.title.toLowerCase()) continue;
         try {
-          this.projects.update(pid, { title: next, by: 'librarian' });
+          this.projects.update(pid, { title: next, by: 'librarian', ...readFrom });
         } catch (e) {
           this.log.warn('librarian could not rename a project', { projectId: pid, error: String(e) });
           continue;
@@ -1747,7 +1779,9 @@ export class Librarian {
       return;
     }
     const kept = this.keepOldNotes(rec.id, before);
-    this.projects.update(rec.id, { notes: after });
+    // Its prompt had the brief as it stood then: held below Full, the new
+    // notes are no higher, whatever it is now (projects.ts, Brief ceilings).
+    this.projects.update(rec.id, { notes: after, ...(rec.briefCeiling !== undefined ? { ceiling: rec.briefCeiling, derived: true } : {}) });
     this.entry({
       threadId: '',
       threadTitle: '',

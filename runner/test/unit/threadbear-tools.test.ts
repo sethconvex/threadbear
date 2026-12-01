@@ -1949,6 +1949,8 @@ test('end_turn runs projectStepNote before plainCard on done-card next rows so s
   const projects = {
     list: () => [proj],
     get: () => ({ project: proj, threads: [], notes: [] }),
+    // The record, which the note reads as this thread is told it (Brief ceilings).
+    find: () => ({ ...proj, folders: [], goals: '', notes: '' }),
     create: () => proj,
     update: () => proj,
   } as unknown as Parameters<typeof buildThreadbearTools>[4];

@@ -38,6 +38,53 @@ been told about at the start of its next message, in a line beginning
 `[Threadbear project]`; a session from before projects existed gets the
 whole brief that way. An agent that joined a project itself isn't told.
 
+**Brief ceilings.** A brief keeps a ceiling, as words held for later do
+(`runner/src/projects.ts`, "Brief ceilings"; Daybreak finding 219, 1 Dec
+2026): the least access of the agents that changed its title, folders,
+goals, state, notes or Notion board. An `update_project` or `create_project` from a thread on Ask or
+Auto lowers it to that thread's mode, or, when Mike allowed the change on a
+card, to the access the card was shown for. The librarian's state,
+folders, title and new projects come from the thread it looked at, so they
+lower it to that thread's saved mode as the look began, or the least it was
+ever raised from (`lowestMode`, any raise through `threads.update`), and of any other thread whose
+words are in its prompt (threads waiting on it or on a topic, the threads
+of open questions it's shown that aren't Mike's), never
+refused; its prompt leaves project links out, and
+the projects in that look's prompt are as a thread with that mode is told
+them; its shortening of notes keeps the ceiling the brief had as it began. Taking folders off, and nothing
+else, never lowers it. A project with none is Full: every
+one from before, and every one only Mike and Full threads change. A thread
+with more access than the ceiling (raised since, or put in the project
+since) isn't told the brief as it stands: a fresh session's brief, a
+`[Threadbear project]` line and a coordinator's desk give it the brief as
+it last stood at that thread's level, ending with a line saying a thread
+with less access has changed it since and `read_project` has the newer one. end_turn's project note
+says the title and state as the thread is told them, and a coordinator
+starts its helpers only in folders a Full thread is told of (whose answer, to a thread above the ceiling, starts by saying parts were written by a thread with less access);
+with none kept at that level (a project an Auto thread made), only the
+project's id and that `read_project` has it. A change a writer at a kept
+level makes (a Full thread's, one Mike allowed on a card, or Mike's own
+save with `projects.update` from the app or `tb`, which counts as Full) goes
+into that level's copy too, as far as it's the writer's own: a new title,
+goals, state or Notion board, whole new notes (any notes Mike saves), a
+paragraph on the end or `editNotes` edits where they fit the copy, and the
+folders it adds or takes off (Mike's whole list). A field it sets to what
+the brief already says counts too, so Mike allowing on a card the words a
+lower thread wrote makes them the copy's. So the card's review (the lines a
+change alters) is worked out from the brief that thread is told now, not
+the one as it stands. A level whose copy then says what the brief says needs none, and the
+ceiling rises past it: once Mike has rewritten what a lower thread wrote,
+every thread is told the brief whole again. The memory vault's copy of a
+project's goals, state and notes is the one Full threads are told. An
+agent's change is checked again as it's saved, on the runner that owns the
+project: a thread in the project (other than the writer) with more access
+than the change was allowed for, raised since `update_project` looked or
+since its card, refuses it with `-32060` and nothing changes. The ceiling
+and the kept briefs are in `projects.json` only, never sent to the apps or
+the backend; an older draining runner (no `creationGuard`) that asks
+`drain.projects` `find` gets the project as Full threads are told it, with
+no ceiling, since it would tell it to its threads as it is.
+
 With the Memory vault experiment on, sessions also carry vault memory, and a
 project joined mid-session sends its vault memory with the next message;
 `runner/src/experiments/memoryVault.md` says what goes and when.

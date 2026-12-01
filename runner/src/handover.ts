@@ -935,7 +935,7 @@ export class PrimaryLink {
       // big first call can't be cut off. Refuse the link if hello fails:
       // its mutation capability must be acknowledged before forwarding.
       const c = RunnerClient.connect(this.url, this.token).then(async (cl) => {
-        try { await cl.call('hello', { client: 'threadbear-drain', version: RUNNER_VERSION, pid: process.pid, threadMutationGuard: 1, scheduleMutationGuard: 1 }); }
+        try { await cl.call('hello', { client: 'threadbear-drain', version: RUNNER_VERSION, pid: process.pid, threadMutationGuard: 1, scheduleMutationGuard: 1, creationGuard: 1 }); }
         catch (e) { cl.close(); throw e; }
         return cl;
       });
@@ -1373,9 +1373,9 @@ export function projectRouter(
       const l = primary();
       return l ? there(l, 'editNotes', [projectId, edits, o]) : local.editNotes(projectId, edits, o);
     },
-    appendNote: async (projectId, text) => {
+    appendNote: async (projectId, text, by) => {
       const l = primary();
-      return l ? there(l, 'appendNote', [projectId, text]) : local.appendNote(projectId, text);
+      return l ? there(l, 'appendNote', [projectId, text, by]) : local.appendNote(projectId, text, by);
     },
     addLinks: async (projectId, links) => {
       const l = primary();

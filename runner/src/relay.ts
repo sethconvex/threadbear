@@ -2234,7 +2234,9 @@ export class Relay {
   }
 
   /** threads.create with a runnerId that's another runner's: a `create` command, answered with the new thread's id. */
-  async create(runnerId: string, p: Record<string, unknown>): Promise<{ thread: Record<string, unknown> }> {
+  // `beforeSend`: checked just before the command goes, after any pictures
+  // are up (rpc.ts: the thread asking may have been lowered meanwhile).
+  async create(runnerId: string, p: Record<string, unknown>, beforeSend?: () => void): Promise<{ thread: Record<string, unknown> }> {
     const args: Record<string, unknown> = { text: String(p.text ?? '') };
     for (const k of ['cwd', 'accountId', 'model', 'effort']) if (typeof p[k] === 'string') args[k] = p[k];
     // Left out, that runner would give it full access, so every mode goes
@@ -2243,9 +2245,10 @@ export class Relay {
     Object.assign(args, remoteCreateMode(p.permissionMode));
     const started = this.deps.clock.now();
     // With pictures, the fetch is part of the wait: whatever's left of REPLY_BUDGET_MS.
-    const done = await this.withPictures(runnerId, p.images, started, (images) =>
-      this.command(runnerId, undefined, 'create', { ...args, ...(images.length ? { images } : {}) }, images.length ? { done: true, ms: REPLY_BUDGET_MS, settleBy: started + REPLY_BUDGET_MS } : { done: true, ms: CALL_MS }),
-    );
+    const done = await this.withPictures(runnerId, p.images, started, (images) => {
+      beforeSend?.();
+      return this.command(runnerId, undefined, 'create', { ...args, ...(images.length ? { images } : {}) }, images.length ? { done: true, ms: REPLY_BUDGET_MS, settleBy: started + REPLY_BUDGET_MS } : { done: true, ms: CALL_MS });
+    });
     if (!done.threadId) throw new RpcError(ErrorCode.other, `${this.runnerName(runnerId)} didn't say which thread it made.`);
     const now = new Date(this.deps.clock.now()).toISOString();
     // Opened at once, before the sidebar's list has its row.
