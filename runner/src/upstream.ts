@@ -37,7 +37,9 @@
 // to -06 went out not building on Xcode 26.6, and people installing it
 // found out before Mike did (PR #1, Maroš's fork).
 // When the tip is red, the newest older commit that passes the same checks
-// goes out instead (newestGreen).
+// goes out instead (newestGreen). So does one when main or the runner hasn't
+// sat still for an hour, if its runner build has run here an hour
+// (runnerProven, proven-runners.ts): a quiet hour came only at night.
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -188,6 +190,11 @@ export type UpstreamDeps = {
   // Whether main's tip is what this runner runs, and it has been marked
   // good and up for SETTLE_MS (main.ts). Only asked when publishing.
   runningMainSettled?: () => boolean;
+  // Whether this commit's runner build has run here, marked good, for
+  // SETTLE_MS at some point (main.ts, proven-runner-trees.json), whatever
+  // runs now. With it, a main that never sits still for an hour still
+  // releases its newest such commit that's green (publishNow).
+  runnerProven?: (commit: string) => Promise<boolean>;
   // Whether Mike is at this Mac (presence.ts): a release signed with a
   // Touch ID key is only tried then, so the prompt never sits on an empty
   // desk. Only asked for such a key.
@@ -1403,11 +1410,19 @@ export class Upstream {
         this.set({ ...this.st, weeklyKey: { ...this.st.weeklyKey, error: String((e as Error).message ?? e).slice(0, 200) } });
       });
     }
-    if (!asked && !(this.deps.runningMainSettled?.() ?? false)) return undefined;
+    // Main busy (it lands all day, and the runner restarts onto most
+    // landings): without runnerProven that waits for a quiet hour, which
+    // came only at night (none from 29 Nov to 1 Dec 2026). With it, the
+    // newest older commit that's green and whose runner ran here an hour
+    // goes out instead (below).
+    const proven = this.deps.runnerProven;
+    const runnerSettled = asked || (this.deps.runningMainSettled?.() ?? false);
+    if (!runnerSettled && !proven) return undefined;
     const now = this.deps.clock.now();
     const tip = await this.git(checkout, ['rev-parse', 'refs/heads/main']);
     const committed = Number(await this.git(checkout, ['log', '-1', '--format=%ct', tip])) * 1000;
-    if (!asked && now - committed < SETTLE_MS) return undefined;
+    const settled = runnerSettled && (asked || now - committed >= SETTLE_MS);
+    if (!settled && !proven) return undefined;
     // What it tags and signs is read as its ids name it, or not at all.
     const substituted = await this.substitutes(checkout);
     if (substituted) {
@@ -1458,9 +1473,36 @@ export class Upstream {
     // it can take (Codex's and Gemini's reviews).
     // Only main's tip itself, never one behind it (a tag made on another
     // Mac): that would take forks back (Gemini's review).
+    let reissue = false;
     if (last && (await this.isAncestor(checkout, tip, last))) {
       const same = tip === (await this.git(checkout, ['rev-parse', `refs/tags/${last}^{commit}`]).catch(() => ''));
       if (!same || !(await this.lastLapsing(checkout, last, now))) return this.hold(undefined);
+      reissue = true;
+    }
+    if (!settled) {
+      // The runner restarts many times an hour and each start looks two
+      // minutes in: GitHub's 60 an hour without a token would run out
+      // (Codex's and Gemini's reviews), so at most one such look an hour,
+      // across restarts.
+      if (!this.busyLookDue(now)) return undefined;
+      let failed = '';
+      // A weekly key's lapsing release goes out again (above): its own
+      // commit, if it's still green and its runner ran here an hour.
+      const target = reissue
+        ? (await proven!(tip)) && !(await this.checksSay(checkout, tip)) ? tip : undefined
+        : await this.newestGreen(checkout, tip, last, now, SETTLE_MS, { includeTip: true, proven }).catch((e: unknown) => void (failed = String((e as Error).message ?? e).slice(0, 200)));
+      // Its proof read again: an uncaught error while GitHub answered
+      // takes it back (Codex's review).
+      if (target && !(await proven!(target))) return undefined;
+      if (!target) {
+        const busy = runnerSettled ? "main's newest commit landed within the hour" : 'the runner restarted onto main within the hour';
+        const why = failed ? `${busy}, and GitHub's checks couldn't be read (${failed})` : `${busy}, and no commit since the last release is both green on GitHub and one whose runner ran here for an hour`;
+        this.hold({ commit: tip, why, at: new Date(now).toISOString() });
+        return undefined;
+      }
+      this.deps.log.info("main hasn't settled, so the newest commit that's green and ran here an hour goes out", { tip, commit: target });
+      this.hold(undefined);
+      return this.tagRelease(checkout, target, last, tag, now, asked);
     }
     const why = await this.checksSay(checkout, tip);
     // The tip held by a red check: the newest settled commit since the last
@@ -1468,7 +1510,7 @@ export class Upstream {
     // Not the last release's commit again while main is red: that would trust
     // a tag nobody checked here, and could take today's name from a commit
     // about to go green (Codex's and Gemini's reviews, 25 Nov 2026).
-    const target = !why ? tip : this.lastSaid ? await this.newestGreen(checkout, tip, last, now, asked ? 0 : SETTLE_MS).catch(() => undefined) : undefined;
+    const target = !why ? tip : this.lastSaid ? await this.newestGreen(checkout, tip, last, now, asked ? 0 : SETTLE_MS, { proven: asked ? undefined : proven }).catch(() => undefined) : undefined;
     if (why && !target) {
       this.hold({ commit: tip, why, at: new Date(now).toISOString() });
       return undefined;
@@ -1825,15 +1867,23 @@ Don't run anything yet: the renewal pops up a Touch ID prompt that only works wh
   // It's the same bar the Xcode 26 lesson set (release/2026-11-04 to -06
   // went out unchecked), only on an older commit. One GitHub request a
   // workflow, as the hourly look's are counted (60 an hour without a token).
-  private async newestGreen(checkout: string, tip: string, last: string | undefined, now: number, settle = SETTLE_MS): Promise<string | undefined> {
+  // With `proven`, only a commit whose runner build ran here for an hour
+  // (runnerProven); with `includeTip`, the tip itself can be the one.
+  private async newestGreen(checkout: string, tip: string, last: string | undefined, now: number, settle = SETTLE_MS, opts: { includeTip?: boolean; proven?: (commit: string) => Promise<boolean> } = {}): Promise<string | undefined> {
     const key = repoKey(this.origin ?? '');
     if (!key.startsWith('github.com/')) return undefined;
     const repo = key.slice('github.com/'.length);
     const line = (await this.git(checkout, ['log', '--first-parent', `--max-count=${GREEN_LOOKBACK}`, '--format=%H %ct', tip, ...(last ? [`^${last}`] : [])]))
       .split('\n')
       .map((l) => l.trim().split(' '))
-      .filter((p): p is [string, string] => p.length === 2 && p[0] !== tip)
+      .filter((p): p is [string, string] => p.length === 2 && (opts.includeTip || p[0] !== tip))
       .filter(([, ct]) => now - Number(ct) * 1000 >= settle);
+    // Only commits whose runner ran here, before any GitHub request.
+    if (opts.proven) {
+      const kept: [string, string][] = [];
+      for (const p of line) if (await opts.proven(p[0])) kept.push(p);
+      line.splice(0, line.length, ...kept);
+    }
     if (!line.length) return undefined;
     const histories = new Map<string, CiRun[]>();
     const historyOf = async (file: string) => {
@@ -1860,6 +1910,22 @@ Don't run anything yet: the renewal pops up a Touch ID prompt that only works wh
       if (green) return sha;
     }
     return undefined;
+  }
+
+  // Whether a busy main's look (publishNow) may ask GitHub now, noting
+  // when it did in the data folder so a restart doesn't ask again.
+  private busyLookDue(now: number): boolean {
+    const file = path.join(this.deps.home, 'runner', 'release-busy-look.txt');
+    let at = 0;
+    try {
+      at = Number(fs.readFileSync(file, 'utf8').trim()) || 0;
+    } catch {
+      // never looked
+    }
+    if (now >= at && now - at < PUBLISH_INTERVAL_MS - 5 * 60_000) return false;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    atomicWriteFileSync(file, `${now}\n`);
+    return true;
   }
 
   // Says (or stops saying) why today's release is waiting, logging only a

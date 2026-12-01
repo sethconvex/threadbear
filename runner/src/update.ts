@@ -300,7 +300,7 @@ export function releaseTreeAt(repo: string, prefix: string, rev: string): string
   } catch { return undefined; }
 }
 
-async function releaseTreeAtAsync(repo: string, prefix: string, rev: string): Promise<string | undefined> {
+export async function releaseTreeAtAsync(repo: string, prefix: string, rev: string): Promise<string | undefined> {
   try {
     return joinTreeHashes(await gitAsync(repo, ['ls-tree', rev, '--', ...RELEASE_PATHS.map((p) => prefix + p)]));
   } catch {

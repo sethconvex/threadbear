@@ -976,7 +976,11 @@ output cannot renew image work. Rejected oversized output imports no images.
   sign until you've unlocked it. With `releases.delegate`, it keeps a
   weekly signing key and its certificate in `runner/release-delegate*` in
   the data folder, and asks for Touch ID about once a week to renew them
-  (`runner/src/release-delegate.ts`).
+  (`runner/src/release-delegate.ts`). A runner with `releases.publish`
+  also notes each of its builds that ran an hour, marked good, in
+  `runner/proven-runner-trees.json` (the newest 300), so a busy main's
+  release can be an older commit whose runner already ran here
+  (`runner/src/proven-runners.ts`).
 - **Dialogs on the screen** (`runner/src/mac-screen.ts`): every 2 minutes it
   runs `osascript` to count the windows of macOS's UserNotificationCenter, so
   it can tell you when a dialog has been left waiting. It sees how many, not

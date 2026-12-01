@@ -24,7 +24,8 @@ import { RELEASE, markConfigStop, markGoodLater, onStopRequest, onSupervisorGone
 import { PatchTrust } from './patch-trust.ts';
 import type { RunnerUpdates } from './runner.ts';
 import { dropScheduled, scheduledSendMethods, sendScheduled, Peers, PrimaryLink, ThreadRouter, drainChildrenName, drainFile, listDrainInfos, peersElsewhere, phoneCommands, primaryElsewhere, primaryRemote, projectRouter, removeDrainInfo, scheduleRouter, writeDrainInfo, type CrossRunnerHooks, type Elsewhere } from './handover.ts';
-import { RunnerUpdater, releaseTreeAt } from './update.ts';
+import { RunnerUpdater, releaseTreeAt, releaseTreeAtAsync } from './update.ts';
+import { forgetProven, noteProven, readProven } from './proven-runners.ts';
 import { RELEASE_NOTES_SYSTEM, SETTLE_MS, Upstream } from './upstream.ts';
 import { BringIn } from './bring-in.ts';
 import { SwiftChanges } from './swift-changes.ts';
@@ -1407,6 +1408,30 @@ async function main(): Promise<void> {
     log: (msg, extra) => log.warn(msg, extra),
   });
   recipesHabits = () => recipes.habits();
+  // Mike's runner notes this release's runner once it has run an hour,
+  // marked good, so the publisher can tag a commit with it later, after
+  // main and this runner have moved on (proven-runners.ts).
+  // Not once it's handing over, stopping or has had an uncaught error,
+  // which also takes back a note made earlier (Codex's and Gemini's reviews).
+  const releaseTree = thisRelease?.checkout && !thisRelease.dirty ? thisRelease.tree : undefined;
+  let proving: ReturnType<typeof setInterval> | undefined;
+  const stopProving = () => {
+    if (proving) clearInterval(proving);
+    proving = undefined;
+  };
+  if (cfg.releases?.publish && releaseTree) {
+    proving = setInterval(() => {
+      if (draining || stopping || leavingAfterError) return;
+      if (Date.now() - bootedAt < SETTLE_MS || readState(cfg.home)?.lastGood !== thisRelease?.id) return;
+      try {
+        noteProven(cfg.home, releaseTree, new Date());
+        stopProving();
+      } catch (e) {
+        log.warn("couldn't note this runner as having run an hour", { error: String(e).slice(0, 200) });
+      }
+    }, 5 * 60_000);
+    proving.unref();
+  }
   const upstream = new Upstream({
     home: cfg.home,
     checkout: thisRelease?.checkout,
@@ -1421,6 +1446,12 @@ async function main(): Promise<void> {
       if (readState(cfg.home)?.lastGood !== thisRelease.id) return false;
       return releaseTreeAt(thisRelease.checkout, thisRelease.prefix ?? 'runner/', 'refs/heads/main') === thisRelease.tree;
     },
+    runnerProven: cfg.releases?.publish && thisRelease?.checkout && !thisRelease.dirty
+      ? async (commit) => {
+          const tree = await releaseTreeAtAsync(thisRelease.checkout!, thisRelease.prefix ?? 'runner/', commit);
+          return Boolean(tree && readProven(cfg.home)[tree]);
+        }
+      : undefined,
     // A release signed with a Touch ID key waits for Mike at the Mac, and
     // with it unlocked: over the lock screen the key signs nothing.
     atMac: async () => isAtMac(true, await hidIdleMs()) && !(await screenLocked()),
@@ -2321,6 +2352,7 @@ async function main(): Promise<void> {
     // something, so the stop gets a deadline (error-exits.ts).
     if (leavingAfterError) armStopDeadline();
     cancelMarkGood();
+    stopProving();
     clockJumps.stop();
     loginSharer.stop();
     updater.stop();
@@ -2421,6 +2453,7 @@ async function main(): Promise<void> {
       peers.finishProjectWaits();
       await coordinators.handover({ afterError: leavingAfterError });
       cancelMarkGood();
+      stopProving();
       clockJumps.stop();
       // The new runner sends shared logins from here on, from the same file.
       loginSharer.stop();
@@ -2577,6 +2610,8 @@ async function main(): Promise<void> {
     try {
       log.error(kind, { error: (e as Error)?.stack ?? String(e) });
       reportException(e, kind);
+      stopProving();
+      if (releaseTree && cfg.releases?.publish) forgetProven(cfg.home, releaseTree);
     } catch {
       // nothing more to say it with
     }

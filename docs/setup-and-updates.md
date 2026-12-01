@@ -128,6 +128,10 @@ changing someone's Threadbear uses the lowest layer that does the job:
 **Releases, not Mike's main.** Mike's `main` moves dozens of times a day. Once a day,
 Mike's own runner tags the newest commit it has been running as its last good release
 for at least six hours, as `release/YYYY-MM-DD`, if anything changed since the last tag.
+When main's newest commit or the runner running it is under an hour old (main lands
+all day and the runner restarts onto most landings), the newest older commit goes out
+instead whose runner build ran on Mike's Mac, marked good, for an hour, and that is an
+hour old and green on GitHub by the rule below, so releases don't wait for a quiet night.
 It also waits until GitHub's checks (the Xcode 26 builds) have passed on that exact
 commit, as the runner staying up says nothing about the apps building. Nothing else
 pushes main, so the runner pushes a settled main to GitHub first if it isn't there yet. A release held
