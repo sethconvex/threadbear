@@ -3222,7 +3222,10 @@ export class Runner {
     // drop it), so it's as fresh as looking there.
     // A turn with a worktree step below waits there, so a look now would be
     // dropped: startSession looks for itself.
-    let forStart = !rt.session && rec.provider === 'claude' && this.offThread && !rec.worktreePending && !this.leavesRemovedWorktree(rec) ? await look() : undefined;
+    // Or the look taken when the new thread's page opened, while nothing it
+    // read has changed (runner/warm-start.ts, look-ahead.ts): checked here,
+    // so the message goes on without waiting.
+    let forStart = !rt.session && rec.provider === 'claude' && this.offThread && !rec.worktreePending && !this.leavesRemovedWorktree(rec) ? (this.patchTrust.takeAhead?.(rec.cwd, lookKinds(rec, true)) ?? (await look())) : undefined;
     // The folder or access changed while it looked: look again (a few
     // times at most, then startSession looks for itself, as before).
     for (let i = 0; forStart && forStart !== 'gone' && !looksCover(forStart, rec, true) && i < 3; i++) forStart = await look();

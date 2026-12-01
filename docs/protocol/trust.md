@@ -820,6 +820,8 @@ patch trust's store and rules.
   for a thread that asks first (`heldGrants`) sends every tool call to the
   approval check, past the CLI's allow rules, from the moment the thread
   leaves Full (a PreToolUse hook answering `ask`).
+- **Looking ahead**: a first message may use the look taken as its page opened, if it found
+  nothing and all it touched stats the same; else it looks afresh (runner/src/look-ahead.ts).
 - What a command reaches is hashed up to the top of the repo, or of the
   outer repo when an `.mcp.json` or `.claude` folder above the thread's
   folder is in one (a thread in a submodule).

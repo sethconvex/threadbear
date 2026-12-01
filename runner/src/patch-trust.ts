@@ -55,6 +55,7 @@ import path from 'node:path';
 import { atomicWriteFileSync } from './fsutil.ts';
 import { claudeCommands, claudeCommandsKinds, type ClaudeCommands, type ClaudeOptions } from './claude-trust.ts';
 import type { Lane, TrustOffThread } from './trust-off-thread.ts';
+import { aheadFails, lookAhead, type AheadLook } from './look-ahead.ts';
 import { hashFileCached, isBinary, isStandardRuntimeBinary, looksRunnable, MAX_READ_BYTES, reachOf, reachOfCommand, Reads, type FollowOptions, type ScriptReach, type Writes, writeProblem } from './script-trust.ts';
 import { bareImport } from './tracked-packages.ts';
 import { fileShas, TrustedVersions, versionKey, type FileShas, type PatchChanges } from './patch-changes.ts';
@@ -202,6 +203,13 @@ export interface PatchTrustStore extends PatchGate {
   // Several kinds of thread (grants or not) in one look, the folder read
   // once after the other with nothing between, as startSession's checks were.
   lookClaudeKinds?(cwd: string, grants: boolean[], lane?: Lane): Promise<ClaudeLook[]>;
+  // Looks at the folder ahead of a new thread's first message (its page
+  // opening), kept for that message's look while nothing it read changes
+  // (look-ahead.ts). `racy`: not kept, as the folder changed too lately.
+  lookAhead?(cwd: string): Promise<{ kept: boolean; racy?: boolean; why?: string }>;
+  // That look, for these kinds of thread, when it still holds: checked
+  // here and now, on the calling thread. Taken once either way.
+  takeAhead?(cwd: string, grants: boolean[]): ClaudeLook[] | undefined;
   trustClaude(cwd: string, hash: string): boolean;
   // An agent's verified Edit or Write to `file` in a Full access thread in
   // `cwd`, which wrote bytes hashing to `sha256` from a file hashing to
@@ -243,7 +251,8 @@ export const TRUST_ALL: PatchTrustStore = {
 // for checkClaude to judge against what's trusted at the time.
 // `skipped`: not looked at, as the folder was trusted whatever it held then;
 // checkClaude looks for itself if that has changed.
-export type ClaudeLook = { cwd: string; grants: boolean; found: ClaudeCommands | undefined; skipped?: true };
+// `ahead`: the look taken ahead, which still held (look-ahead.ts).
+export type ClaudeLook = { cwd: string; grants: boolean; found: ClaudeCommands | undefined; skipped?: true; ahead?: true };
 
 const UNVOUCHED_VERSION = 2;
 
@@ -271,6 +280,8 @@ export class PatchTrust implements PatchTrustStore {
   // `file` undefined keeps it in memory (tests). `always` are folders whose
   // patches are trusted whatever they hold.
   private offThread: TrustOffThread | undefined;
+  // Looks taken ahead of a new thread's first message, by folder (lookAhead).
+  private ahead = new Map<string, AheadLook>();
   // offThread: where lookClaude looks (the runner's trust worker); without
   // one, on the calling thread.
   constructor(opts: { file?: string; always?: string[]; claudeHome?: string; offThread?: TrustOffThread } = {}) {
@@ -486,6 +497,34 @@ export class PatchTrust implements PatchTrustStore {
     if (this.alwaysFor(folderKeyOfDir(cwd), cwd)) return grants.map((g) => ({ cwd, grants: g, found: undefined, skipped: true }));
     const found = this.offThread ? await this.offThread.claudeCommands(cwd, this.claudeHome ?? os.homedir(), grants, lane) : claudeCommandsKinds(cwd, this.claudeHome, grants);
     return grants.map((g, i) => ({ cwd, grants: g, found: found[i] }));
+  }
+
+  takeAhead(cwd: string, grants: boolean[]): ClaudeLook[] | undefined {
+    const ahead = this.ahead.get(cwd);
+    if (!ahead) return undefined;
+    // Used once: a later CLI looks afresh.
+    this.ahead.delete(cwd);
+    if (aheadFails(cwd, this.claudeHome ?? os.homedir(), grants, ahead)) return undefined;
+    return grants.map((g) => ({ cwd, grants: g, found: undefined, ahead: true as const }));
+  }
+
+  async lookAhead(cwd: string): Promise<{ kept: boolean; racy?: boolean; why?: string }> {
+    this.load();
+    if (this.alwaysFor(folderKeyOfDir(cwd), cwd)) return { kept: false, why: 'trusted whatever it holds' };
+    const home = this.claudeHome ?? os.homedir();
+    // The message's look runs on the urgent lane, whose worker may not have
+    // loaded yet (it loads at its first call, about 40 ms).
+    this.offThread?.loadUrgent();
+    const reply = this.offThread ? await this.offThread.claudeAhead(cwd, home, [false, true]) : lookAhead(cwd, home, [false, true]);
+    if (!reply.ahead) {
+      this.ahead.delete(cwd);
+      return { kept: false, ...(reply.racy ? { racy: true } : {}), ...(reply.why ? { why: reply.why } : {}) };
+    }
+    this.ahead.delete(cwd);
+    this.ahead.set(cwd, reply.ahead);
+    // A few folders at most: one new-thread page is open at a time.
+    while (this.ahead.size > 4) this.ahead.delete(this.ahead.keys().next().value!);
+    return { kept: true };
   }
 
   checkClaude(cwd: string, opts: ClaudeOptions = {}, look?: ClaudeLook): ClaudeVerdict {

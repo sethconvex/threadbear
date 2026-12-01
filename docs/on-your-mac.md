@@ -1044,8 +1044,10 @@ output cannot renew image work. Rejected oversized output imports no images.
   held back the same way (`runner/src/claude-trust.ts`): the runner reads
   those files and the scripts they reach to hash them (and lists
   `~/.nvm/versions/node` for the folders a hook may run programs from),
-  runs `git ls-files` in the folder to find skills in folders under it,
-  and keeps what you
+  runs `git ls-files` in the folder to find skills in folders under it
+  (when a new thread's page opens, it also lists the folders under it, up
+  to 1,000, and stats them again as its first message goes, in memory
+  only: `runner/src/look-ahead.ts`), and keeps what you
   trusted in the same `patch-trust.json`. Beside it,
   `patch-trust-unvouched.json` lists worktrees a thread moved from another
   Mac changed the patches or Claude settings of, which Threadbear's own
