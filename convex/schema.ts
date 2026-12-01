@@ -58,6 +58,32 @@ export const lastPickerPrefs = v.object({
   models: v.optional(v.record(v.string(), v.string())),
   efforts: v.optional(v.record(v.string(), v.string())),
 });
+// A project's task or open question (docs/protocol/projects.md, "Tasks",
+// API 122). The runner that owns the project writes them; phones read them.
+const taskOwner = v.union(v.object({ kind: v.literal('you') }), v.object({ kind: v.literal('agent') }), v.object({ kind: v.literal('person'), name: v.string() }));
+export const projectTaskFields = {
+  id: v.string(),
+  number: v.number(),
+  projectId: v.string(),
+  type: v.union(v.literal('task'), v.literal('question')),
+  title: v.string(),
+  state: v.union(v.literal('todo'), v.literal('doing'), v.literal('waiting'), v.literal('done'), v.literal('dropped')),
+  owner: v.optional(taskOwner),
+  parentId: v.optional(v.string()),
+  details: v.optional(v.string()),
+  answer: v.optional(v.string()),
+  options: v.optional(v.array(v.object({ label: v.string(), does: v.optional(v.string()) }))),
+  due: v.optional(v.string()),
+  threadIds: v.array(v.string()),
+  order: v.number(),
+  by: v.union(v.literal('you'), v.literal('agent'), v.literal('librarian')),
+  rev: v.number(),
+  createdAt: v.string(),
+  updatedAt: v.string(),
+  closedAt: v.optional(v.string()),
+};
+export const projectTask = v.object(projectTaskFields);
+
 export const userPrefsPatch = v.object({
   recentSlash: v.optional(v.array(v.string())),
   lastPicker: v.optional(lastPickerPrefs),
@@ -1397,6 +1423,12 @@ export const appSchema = defineSchema({
   // `rev` increases on each change so a delayed save reply never overwrites
   // a newer live subscription snapshot from another device.
   starredModels: defineTable({ models: v.array(v.string()), rev: v.optional(v.number()) }),
+
+  // Each project's tasks and open questions (API 122), keyed like
+  // projects by (runnerId, id). docs/protocol/projects.md, "Tasks".
+  projectTasks: defineTable({ runnerId: v.string(), ...projectTaskFields })
+    .index('by_runner_id', ['runnerId', 'id'])
+    .index('by_runner_project', ['runnerId', 'projectId']),
 
   // One row: cross-device user preferences synced across Mac, iPhone and
   // Android (API 118): recent slash commands, last-used new-thread picker

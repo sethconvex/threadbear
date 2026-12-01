@@ -258,6 +258,9 @@ export const ACCESS: Record<string, Access> = {
   // its desktop app; only the main Mac's key (and paired phones) writes.
   userPrefs: 'shared',
   setUserPrefs: 'owner',
+  // Project tasks (API 122): each runner its own projects' tasks.
+  projectTasks: 'own',
+  putProjectTasks: 'own',
   threadIndexSince: 'owner',
   otherRunnersThreads: 'owner',
   addRunnerKey: 'owner',

@@ -9,8 +9,9 @@ import { ConvexError, v } from 'convex/values';
 import { internalMutation, internalQuery, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
-import { messageButton, resetHint, runnerDefaults, threadFields, updateFailedValidator, usagePool, usageResets, userPrefsPatch, userPrefsSnapshot, views } from './schema';
+import { messageButton, projectTask, resetHint, runnerDefaults, threadFields, updateFailedValidator, usagePool, usageResets, userPrefsPatch, userPrefsSnapshot, views } from './schema';
 import { API_VERSION } from './version';
+import { badProjectTask, MAX_TASKS_PER_CALL, MAX_TASKS_PER_RUNNER } from '../runner/src/project-task-limits';
 import { endpointProblem } from './webPushEndpoint';
 import { clear, command, machines } from './machines';
 import { CLEAR_RETRY_MS, clearStateFrom } from './clearStates';
@@ -5012,5 +5013,51 @@ export const scrubStoredBatch = mutation({
       if (table === 'projects') await syncHead(ctx, next as any);
     }
     return { scanned: page.page.length, changed, cursor: page.continueCursor, done: page.isDone, rulesVersion: SCRUB_RULES_VERSION };
+  },
+});
+
+// API 121: each project's tasks and open questions (docs/protocol/projects.md,
+// "Tasks"). The runner that owns the projects follows them and writes them;
+// a write with a `rev` that isn't one past the stored one is refused, so two
+// writers can't lose each other's change.
+export const projectTasks = query({
+  args: { key: v.string(), runnerId: v.string() },
+  returns: v.array(projectTask),
+  handler: async (ctx, { key, runnerId }) => {
+    const caller = await runnerAuth(ctx, key, 'projectTasks');
+    await actAs(ctx, caller, runnerId);
+    // Capped: a runner with more than this many tasks (closed ones count) sees
+    // the oldest only. Pruning closed ones is a later step.
+    const rows = await ctx.db.query('projectTasks').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId)).take(MAX_TASKS_PER_RUNNER);
+    return rows.map(({ _id, _creationTime, runnerId: _r, ...task }) => task);
+  },
+});
+
+export const putProjectTasks = mutation({
+  args: { key: v.string(), runnerId: v.string(), tasks: v.array(v.object({ task: projectTask, baseRev: v.optional(v.number()) })), adopt: v.optional(v.boolean()) },
+  returns: v.array(v.object({ id: v.string(), rev: v.optional(v.number()), conflict: v.optional(projectTask) })),
+  handler: async (ctx, { key, runnerId, tasks, adopt }) => {
+    const caller = await runnerAuth(ctx, key, 'putProjectTasks');
+    if (tasks.length > MAX_TASKS_PER_CALL) throw new ConvexError({ kind: 'badArgs', message: `Send at most ${MAX_TASKS_PER_CALL} tasks at a time` });
+    await actAs(ctx, caller, runnerId);
+    const out: { id: string; rev?: number; conflict?: typeof projectTask.type }[] = [];
+    for (const { task, baseRev } of tasks) {
+      const problem = badProjectTask(task);
+      if (problem) throw new ConvexError({ kind: 'badArgs', message: `Task ${task.id}: ${problem}` });
+      const row = await ctx.db.query('projectTasks').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', task.id)).unique();
+      if (row) {
+        const { _id, _creationTime, runnerId: _r, ...stored } = row;
+        // Adopting (a runner's first sync of its own file) never overwrites,
+        // and a write must start from the stored rev, so a change made
+        // elsewhere meanwhile isn't lost: the caller gets it back instead.
+        if (adopt || baseRev !== stored.rev) { out.push({ id: task.id, conflict: stored }); continue; }
+        await ctx.db.replace('projectTasks', _id, { runnerId, ...task, rev: stored.rev + 1 });
+        out.push({ id: task.id, rev: stored.rev + 1 });
+      } else {
+        await ctx.db.insert('projectTasks', { runnerId, ...task, rev: 1 });
+        out.push({ id: task.id, rev: 1 });
+      }
+    }
+    return out;
   },
 });

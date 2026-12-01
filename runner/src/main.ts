@@ -50,6 +50,7 @@ import { ruleProposalHost } from './rule-cards.ts';
 import { Reinstaller } from './reinstall.ts';
 import { MacScreen } from './mac-screen.ts';
 import { Projects, drainProjectMethods, projectMethods } from './projects.ts';
+import { ProjectTaskStore, taskMethods, type TasksSource } from './project-tasks-store.ts';
 import { Coordinators, coordinatorMethods } from './coordinators.ts';
 import { Librarian, librarianMethods } from './librarian.ts';
 import { ConnectorsMonitor, connectorsMethods } from './connectors.ts';
@@ -473,7 +474,7 @@ async function main(): Promise<void> {
     registry,
     log,
     mcpServersFor: (threadId, opts) => ({
-      [SERVER_NAME]: threadbearMcpServer(router(), threadId, scheduleControl(), projectControl(), appRestarts, () => cfg.bulletReplies, () => cfg.oneReply, () => cfg.connectorsUrl, gatewayHealth, remoteControl, () => runner.coordinators, vaultTools),
+      [SERVER_NAME]: threadbearMcpServer(router(), threadId, scheduleControl(), projectControl(), appRestarts, () => cfg.bulletReplies, () => cfg.oneReply, () => cfg.connectorsUrl, gatewayHealth, remoteControl, () => runner.coordinators, vaultTools, () => taskStore),
       ...Object.fromEntries(
         Object.entries(sessionMcpServers(opts)).map(([name, server]) => [
           name,
@@ -495,7 +496,7 @@ async function main(): Promise<void> {
   // What Codex and ACP agents get beside the tools: the rich blocks and
   // live pages.
   const richGuidance = () => `${RICH_BLOCKS_LINE} ${LIVE_PAGES_LINE} ${WEB_PAGES_LINE}`;
-  const codexStyleTools = (threadId: string, unreadRefusal?: 'nextPrompt') => buildThreadbearTools(router(), threadId, Date.now, scheduleControl(), projectControl(), appRestarts, { provider: 'codex', ...(unreadRefusal ? { unreadRefusal } : {}), bulletReplies: () => cfg.bulletReplies, oneReply: () => cfg.oneReply, gateway: () => cfg.connectorsUrl, gatewayHealth, remote: remoteControl, coordinators: () => runner.coordinators, memory: vaultTools });
+  const codexStyleTools = (threadId: string, unreadRefusal?: 'nextPrompt') => buildThreadbearTools(router(), threadId, Date.now, scheduleControl(), projectControl(), appRestarts, { provider: 'codex', ...(unreadRefusal ? { unreadRefusal } : {}), bulletReplies: () => cfg.bulletReplies, oneReply: () => cfg.oneReply, gateway: () => cfg.connectorsUrl, gatewayHealth, remote: remoteControl, coordinators: () => runner.coordinators, memory: vaultTools, tasks: () => taskStore });
   // One app-server per live Codex thread, each starting what E says is
   // current, with the same threadbear tools as dynamic tools.
   const codex = new CodexAdapter({
@@ -543,6 +544,17 @@ async function main(): Promise<void> {
     poolHost: { pool: (id) => runner.smallModelPool(id), ranDry: (id, message) => runner.noteRanDry(id, message), signedOut: (id, message) => runner.noteSignedOut(id, message) },
   });
   const projects = new Projects({ home: cfg.home, clock: realClock, log });
+  // Project tasks (experiments/projectTasks.md): Convex's once sync is made, below.
+  let tasksSource: () => TasksSource | undefined = () => undefined;
+  const taskStore = new ProjectTaskStore({
+    home: cfg.home,
+    clock: realClock,
+    log,
+    on: () => !box && experimentOn(cfg.home, 'projectTasks'),
+    publish: (n) => runner.publish(n),
+    source: () => tasksSource(),
+    projectExists: (id) => Boolean(projects.find(id)),
+  });
   // Presence as the Convex mirror last checked it, for the line a phone
   // message gets (Runner.forAgent). Only phone messages read it, and they
   // only come through that mirror.
@@ -821,6 +833,7 @@ async function main(): Promise<void> {
   const librarian = new Librarian({
     host: runner,
     projects,
+    tasks: taskStore,
     models,
     clock: realClock,
     log,
@@ -1627,6 +1640,7 @@ async function main(): Promise<void> {
     ...restartMethods(restarter),
     ...scheduleMethods(scheduler),
     ...projectMethods(projects),
+    ...taskMethods(taskStore),
     ...coordinatorMethods(coordinators),
     ...drainProjectMethods(projects),
     ...librarianMethods(librarian),
@@ -2320,6 +2334,8 @@ async function main(): Promise<void> {
   // model probes and temp-file sweeps.
   const handedOver = peers.status().length > 0;
   sync.start({ hold: handedOver });
+  tasksSource = () => sync.tasksSource();
+  taskStore.start();
   clockJumps.start();
   if (handedOver) {
     void (async () => {
@@ -2571,6 +2587,7 @@ async function main(): Promise<void> {
     keepAwake.stop();
       connectors.stop();
       projects.freeze();
+      taskStore.freeze();
       webRuntimeUpdates.stop();
       updates.stop();
       extraUpdates.stop();

@@ -64,6 +64,8 @@ pub struct Threadbear {
     /// thread's place (archive_search.rs).
     pub(crate) archive: crate::archive_search::ArchiveSearch,
     pub(crate) coordinators: crate::coordinators::CoordinatorsState,
+    /// Each project's tasks and open questions (project_tasks.rs).
+    pub(crate) tasks: crate::project_tasks::TasksState,
 
     // The window shell (shell.rs, rails.rs, header.rs).
     /// Holds the keyboard when nothing in the window has it (no thread open,
@@ -572,6 +574,7 @@ impl Threadbear {
             search,
             archive: Default::default(),
             coordinators: Default::default(),
+            tasks: Default::default(),
             folded,
             composers: HashMap::new(),
             drafts: crate::drafts::Drafts::load(
@@ -1090,6 +1093,7 @@ impl Threadbear {
                     self.coordinators.generation += 1;
                     self.coordinators.loading = false;
                     self.load_coordinators(cx);
+                    self.load_project_tasks(cx);
                     self.load_runner_settings(cx);
                     self.load_starred_models(cx);
                     self.load_user_prefs(cx);
@@ -1243,6 +1247,7 @@ impl Threadbear {
                     self.sync_default_folder(cx);
                     self.load_coordinators(cx);
                     self.load_memory_vault(cx);
+                    self.load_project_tasks(cx);
                 }
                 "starredModels.updated" => {
                     self.apply_starred_snapshot(&params, cx);
@@ -1294,6 +1299,7 @@ impl Threadbear {
                         self.receive_coordinators(&params["coordinators"], cx);
                     }
                 }
+                "tasks.updated" => self.receive_project_tasks(&params, cx),
                 "projects.updated" => {
                     self.librarian.projects_made =
                         crate::librarian::projects_made(&params["projects"]);
@@ -1627,6 +1633,7 @@ impl Threadbear {
                 if applied {
                     this.sync_default_folder(cx);
                     this.load_coordinators(cx);
+                    this.load_project_tasks(cx);
                     cx.notify();
                 }
             })

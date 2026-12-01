@@ -6,7 +6,8 @@ import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { checkSummary } from '../helpers/protocol-check.ts';
 import { Projects, drainProjectMethods, projectMethods, applyNoteEdits, BRIEF_MAX, NOTES_LONG, type ProjectHost } from '../../src/projects.ts';
 import { projectRouter, type PrimaryLink } from '../../src/handover.ts';
-import { Librarian, librarianMethods, saysNoFit, disclaims, mainCheckout, PICK_CHECKS_PER_LOOK, WAKE_RETRIES, WAKE_HAPPENED_SYSTEM, WAKE_TALK_SYSTEM, SETTLE_MS, CATCH_UP_MS, CATCH_UP_MIN_CHARS, FIRST_MESSAGE_MS, SWEEP_MS, KEYWORDS_SYSTEM } from '../../src/librarian.ts';
+import { Librarian, librarianMethods, saysNoFit, disclaims, mainCheckout, PICK_CHECKS_PER_LOOK, WAKE_RETRIES, WAKE_HAPPENED_SYSTEM, WAKE_TALK_SYSTEM, SETTLE_MS, CATCH_UP_MS, CATCH_UP_MIN_CHARS, FIRST_MESSAGE_MS, SWEEP_MS, KEYWORDS_SYSTEM, QUESTIONS_SYSTEM, type LibrarianTasks } from '../../src/librarian.ts';
+import { ProjectTaskStore } from '../../src/project-tasks-store.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
 import { PROJECT_STEP_NUDGE } from '../../src/needs.ts';
 import { AGENT_MESSAGE_PREFIX, type Schedule } from '../../src/protocol.ts';
@@ -19,7 +20,7 @@ import type { GenerateParams, ModelResult } from '../../src/models/index.ts';
 // A harness whose runner has projects, with a fake home holding repos.
 // `check` answers the second opinion on a pick or a wake (a `strong` call),
 // kept apart from `asked`; left out, it agrees.
-function setup(opts: { models?: (p: GenerateParams) => Promise<ModelResult<string>> | ModelResult<string>; check?: (p: GenerateParams) => ModelResult<string> | Promise<ModelResult<string>>; log?: Logger; privateFolder?: (cwd: string) => boolean } = {}) {
+function setup(opts: { models?: (p: GenerateParams) => Promise<ModelResult<string>> | ModelResult<string>; check?: (p: GenerateParams) => ModelResult<string> | Promise<ModelResult<string>>; log?: Logger; privateFolder?: (cwd: string) => boolean; tasks?: (projects: Projects, home: string) => LibrarianTasks } = {}) {
   const root = tmpDir();
   const repo = (rel: string, files: Record<string, string> = {}) => {
     const dir = path.join(root, rel);
@@ -53,7 +54,7 @@ function setup(opts: { models?: (p: GenerateParams) => Promise<ModelResult<strin
     : undefined;
   const h = makeHarness(home, {}, { projects, panelsRoot: root, actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 5000 });
   projects.start(h.runner);
-  const librarian = new Librarian({ host: h.runner, projects, models, clock: h.clock, log: opts.log ?? nullLogger, home, userHome: root });
+  const librarian = new Librarian({ host: h.runner, projects, models, clock: h.clock, log: opts.log ?? nullLogger, home, userHome: root, ...(opts.tasks ? { tasks: opts.tasks(projects, home) } : {}) });
   librarian.start();
   const create = (text = 'Work on the app', cwd = misc) => h.runner.create({ text, cwd, accountId: 'claude-3' });
   // Ends the thread's running turn as the CLI would.
@@ -1987,4 +1988,60 @@ test('retired parts: projects.create and projects.update take a parentId and ign
   const said = [(await call('list_projects', {})).text, (await call('read_project', { project: 'Threadbear' })).text].join('\n');
   assert.doesNotMatch(said, /\bparts?\b|Part of/i);
   assert.doesNotMatch(projects.brief(rec(h, thread.id))!, /Parts:|a part of/);
+});
+
+test('with project tasks on, the librarian adds open questions and ticks them off with the user\'s answer', async () => {
+  let answer: unknown = {};
+  let store!: ProjectTaskStore;
+  const prompts: GenerateParams[] = [];
+  const s = setup({
+    models: (p) => {
+      prompts.push(p);
+      return reply(typeof answer === 'function' ? (answer as (p: GenerateParams) => unknown)(p) : answer);
+    },
+    tasks: (projects, home) => (store = new ProjectTaskStore({ home, clock: new FakeClock(), log: nullLogger, on: () => true, publish: () => {}, source: () => undefined, projectExists: (id) => Boolean(projects.find(id)) })),
+  });
+  const { h, repo, create, finish, projects } = s;
+  const app = repo('dev/app');
+  const p = projects.create({ title: 'App', folders: [app], by: 'mike' });
+  const other = projects.create({ title: 'Other', by: 'mike' });
+  const { thread } = create('Where should the app go next?');
+  // The first-message look adds none, whatever it says.
+  answer = { projects: [p.id], reasons: { [p.id]: 'Plans the app' }, questions: { [p.id]: [{ title: 'Too early?' }] } };
+  h.clock.advance(FIRST_MESSAGE_MS);
+  await tick(8);
+  assert.equal(store.list().length, 0);
+  // The first turn's look: two at most, only for its projects, none twice, titles cut short.
+  store.create({ projectId: p.id, title: 'Ship on Android?', type: 'question', by: 'agent' });
+  answer = {
+    projects: [p.id],
+    reasons: { [p.id]: 'Plans the app' },
+    questions: {
+      [p.id]: [{ title: 'ship on android' }, { title: 'Charge for the app or keep it free for everyone who already signed up during the beta?', details: 'Came up planning launch' }, { title: 'Third?' }, { title: 'Fourth?' }],
+      [other.id]: [{ title: 'Not its project?' }],
+    },
+  };
+  await finish(thread.id, [path.join(app, 'plan.md')]);
+  h.clock.advance(SETTLE_MS);
+  await tick(8);
+  assert.ok(prompts.at(-1)!.system?.endsWith(QUESTIONS_SYSTEM));
+  assert.match(prompts.at(-1)!.prompt, /Open questions in this thread's projects:\n- t_\w+ \(p_\w+\): Ship on Android\?/);
+  const qs = store.list({ projectId: p.id });
+  assert.deepEqual(qs.map((q) => q.title), ['Ship on Android?', 'Charge for the app or keep it free for everyone who already signed up during…', 'Third?']);
+  assert.equal(qs[1].by, 'librarian');
+  assert.deepEqual(qs[1].threadIds, [thread.id]);
+  assert.deepEqual(qs[1].owner, { kind: 'you' });
+  assert.equal(qs[1].details, 'Came up planning launch');
+  assert.equal(store.list({ projectId: other.id }).length, 0);
+  // A later look ticks off one it was shown, with the answer; not an unknown id.
+  answer = { projects: [p.id], reasons: { [p.id]: 'Plans the app' }, solved: { [qs[0].id]: 'No, iPhone only for now', t_unknown: 'x' } };
+  h.runner.send(thread.id, 'iPhone only for now, no Android');
+  await tick();
+  await finish(thread.id, [path.join(app, 'plan.md')]);
+  h.clock.advance(CATCH_UP_MS);
+  await tick(8);
+  const done = store.get(qs[0].id)!;
+  assert.equal(done.state, 'done');
+  assert.equal(done.answer, 'No, iPhone only for now');
+  assert.match(s.librarian.status().recent[0].text, /Ticked off a question/);
 });

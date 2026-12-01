@@ -17,6 +17,13 @@ normal thread storage hidden from lists and sync; work records retain the brief,
 helper identity and latest result without copying every helper transcript into
 each wake.
 
+With the optional `projectTasks` experiment on (`runner/src/project-tasks-store.ts`),
+each project's tasks and open questions are kept in `tasks.json` in the runner
+data folder and, with sync on and a backend of API 122 or later, in your Convex
+deployment's `projectTasks` table: the runner follows that table and sends its
+changes there, checking every 30 seconds whether it can. The librarian's looks
+(below) also send a project's open question titles to the small model.
+
 Project-thread completions and literal keyword matches are batched for ten
 minutes. A coordinator may also set a one-shot wake time. Failed delivery waits
 a minute before retrying. A helper's result is saved in the same write as its

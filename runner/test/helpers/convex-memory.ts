@@ -1,4 +1,5 @@
 import { matchesScheduleAuthority, storedScheduleAuthority } from '../../src/schedule-authority.ts';
+import * as projectTaskLimits from '../../src/project-task-limits.ts';
 // The backend's functions (convex/*.ts) run against an in-memory database,
 // so a test can call a mutation's handler the way a runner or phone would
 // and look at what it left. Each module is loaded from its source with the
@@ -87,6 +88,7 @@ const fakes: Record<string, Record<string, unknown>> = {
   '../runner/src/artifact-tables': artifactTables,
   '../runner/src/artifact-tables.ts': artifactTables,
   '../../../runner/src/artifact-tables': artifactTables,
+  '../runner/src/project-task-limits': projectTaskLimits,
   'convex/values': { v, ConvexError },
   // An http.ts's router keeps its routes, so a test can call one's handler
   // (relay-clear.test.ts plays the relay's /clear).

@@ -4475,7 +4475,7 @@ function addDemoProjects() {
       { title: 'Admin', url: 'https://walkies.example.app/admin' },
       { title: 'App Store', url: 'https://apps.apple.com/app/walkies/id6700000000' },
     ],
-    // A task board from Notion (docs/protocol/projects.md, "Project tasks").
+    // A task board from Notion (docs/protocol/projects.md, "Notion task boards").
     notion: 'https://www.notion.so/Walkies-1a2b3c4d5e6f40718293a4b5c6d7e8f9',
     tasks: walkiesTasks(ago(2)),
   };

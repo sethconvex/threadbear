@@ -15,7 +15,7 @@ Coordinators run on their owning runner using any supported provider and model, 
 
 ## Lives in
 
-`runner/src/coordinators.ts` (registry, hidden helper lifecycle, event batching, timers and RPC), the shared coordinator policy in `runner/src/coordinator-policy.ts` and adapter boundaries (`claude/`, `codex/`, `acp/`, `tool-gate.ts`), session/summary integration in `runner.ts`, the coordinator tool in `threadbear-mcp.ts`, the thread-key restriction in `rpc-gate.ts`, and the project home and sidebar in `desktop/`. The shared project fields remain in `projects.json`; coordinator execution records are in `coordinators.json`. The contract is docs/protocol/projects.md, "Project coordinators".
+`runner/src/coordinators.ts` (registry, hidden helper lifecycle, event batching, timers and RPC), the shared coordinator policy in `runner/src/coordinator-policy.ts` and adapter boundaries (`claude/`, `codex/`, `acp/`, `tool-gate.ts`), session/summary integration in `runner.ts`, the coordinator tool in `threadbear-mcp.ts`, the thread-key restriction in `rpc-gate.ts`, and the project home and sidebar in `desktop/`. The shared project fields remain in `projects.json`; coordinator execution records are in `coordinators.json`. The contract is docs/protocol/coordinators.md, "Project coordinators".
 
 ## Taking it out
 

@@ -28,9 +28,23 @@ pub enum BriefUrgency {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BriefTarget {
-    CoordinatorTask { project_id: String, task_id: String },
-    CoordinatorHome { project_id: String },
-    Thread { thread_id: String },
+    CoordinatorTask {
+        project_id: String,
+        task_id: String,
+    },
+    CoordinatorHome {
+        project_id: String,
+    },
+    Thread {
+        thread_id: String,
+    },
+    /// One of the project's own tasks (project_tasks.rs): opens the thread
+    /// working on it, else the project's page.
+    ProjectTask {
+        project_id: String,
+        task_id: String,
+        thread_id: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +74,8 @@ pub struct ProjectBrief {
     pub has_coordinator: bool,
     pub has_task_board: bool,
     pub coordinator_open_tasks: usize,
+    /// The project's own open tasks (projectTasks experiment), when on.
+    pub project_tasks_open: Option<usize>,
     pub state: Option<String>,
     pub state_updated: Option<String>,
     pub items: Vec<BriefItem>,
@@ -219,6 +235,7 @@ impl ProjectBrief {
             has_coordinator: coordinator.is_some(),
             has_task_board,
             coordinator_open_tasks,
+            project_tasks_open: None,
             state,
             state_updated,
             items: merged,
@@ -236,6 +253,56 @@ impl ProjectBrief {
             ITEM_LIMIT.max(questions),
             show_all,
         )
+    }
+
+    /// Adds the project's own open tasks and questions (docs/protocol/projects.md,
+    /// "Tasks"), one row each: questions with the other questions, the rest by
+    /// how urgent, each group keeping its order.
+    pub fn add_project_tasks(
+        &mut self,
+        project_id: &str,
+        tasks: &[crate::project_tasks::ProjectTask],
+        thread: impl Fn(&str) -> Option<crate::project_tasks::ThreadLive>,
+    ) {
+        use crate::project_tasks::{open_rows, Status};
+        let rows = open_rows(tasks, &thread);
+        self.project_tasks_open = Some(tasks.iter().filter(|t| !t.state.closed()).count());
+        for (task, status) in rows {
+            let (urgency, tag) = match status {
+                Status::NeedsYou => (BriefUrgency::NeedsYou, "You →".to_owned()),
+                Status::Doing => (BriefUrgency::Working, "Working".to_owned()),
+                Status::Waiting => (
+                    BriefUrgency::Waiting,
+                    task.owner
+                        .as_ref()
+                        .filter(|o| matches!(o, crate::project_tasks::Owner::Person { .. }))
+                        .map(|o| o.label().to_owned())
+                        .unwrap_or_else(|| "Waiting".to_owned()),
+                ),
+                _ => (BriefUrgency::Waiting, "To do".to_owned()),
+            };
+            let thread_id = task
+                .thread_ids
+                .iter()
+                .rev()
+                .find(|id| thread(id).is_some())
+                .cloned();
+            self.items.push(BriefItem {
+                id: format!("ptask:{}", task.id),
+                title: task.title.clone(),
+                note: task.details.as_deref().map(|d| truncate_chars(d, 160)),
+                question: task.is_question(),
+                urgency,
+                tag,
+                target: BriefTarget::ProjectTask {
+                    project_id: project_id.to_owned(),
+                    task_id: task.id.clone(),
+                    thread_id,
+                },
+            });
+        }
+        self.items
+            .sort_by_key(|item| (!item.question, item.urgency));
     }
 
     pub fn waiting_count(&self) -> usize {
@@ -738,6 +805,44 @@ mod tests {
         let (shown, more) = brief.shown_items(false);
         assert_eq!(shown.len(), ITEM_LIMIT + 2);
         assert_eq!(more, 0);
+    }
+
+    #[test]
+    fn project_tasks_join_as_one_line_rows_questions_first() {
+        let now = now();
+        let proj = project("p_t", "Tasks", "", None);
+        let mut brief = ProjectBrief::build(Some(&proj), None, "t_cur", std::iter::empty(), &now);
+        let tasks = crate::project_tasks::decode_list(&serde_json::json!([
+            { "id": "t_a", "number": 1, "projectId": "p_t", "type": "task", "title": "Ship it", "state": "doing", "threadIds": ["th_1"], "order": 1 },
+            { "id": "t_b", "number": 2, "projectId": "p_t", "type": "question", "title": "Which way?", "state": "todo", "threadIds": [], "order": 2 },
+            { "id": "t_c", "number": 3, "projectId": "p_t", "type": "task", "title": "Done one", "state": "done", "threadIds": [], "order": 3 },
+            { "id": "t_d", "number": 4, "projectId": "p_t", "type": "task", "title": "Ask Wayne", "state": "waiting", "owner": { "kind": "person", "name": "Wayne" }, "threadIds": [], "order": 4 }
+        ]));
+        brief.add_project_tasks("p_t", &tasks, |id| {
+            (id == "th_1").then_some(crate::project_tasks::ThreadLive::Running)
+        });
+        let rows: Vec<(&str, bool, &str)> = brief
+            .items
+            .iter()
+            .map(|i| (i.title.as_str(), i.question, i.tag.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("Which way?", true, "You →"),
+                ("Ship it", false, "Working"),
+                ("Ask Wayne", false, "Wayne")
+            ]
+        );
+        assert_eq!(brief.project_tasks_open, Some(3));
+        assert_eq!(
+            brief.items[1].target,
+            BriefTarget::ProjectTask {
+                project_id: "p_t".into(),
+                task_id: "t_a".into(),
+                thread_id: Some("th_1".into())
+            }
+        );
     }
 
     #[test]

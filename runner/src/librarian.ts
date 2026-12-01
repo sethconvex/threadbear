@@ -29,6 +29,7 @@ import { SYMBOLS, fileHash, findIcons, storeIcon, storedIconOk } from './project
 import { userLine } from './user-name.ts';
 import { trimEndOf, trimStartOf } from './linear-text.ts';
 import { instructionLikeMemory, isTier1VaultPath, isTier2TopicPath, isTier2VaultPath, normalizeVaultPath, threadTaint, withDreamerSource, type VaultDreamerStatus } from './memory-vault.ts';
+import { TASK_TITLE_MAX, type ProjectTask, type ProjectTaskStore } from './project-tasks-store.ts';
 
 export type LibrarianVault = {
   on(): boolean;
@@ -99,6 +100,20 @@ const SWEEP_DAYS = 2;
 // Without a pool or room on it, how long before trying again.
 const OFF_RETRY_MS = 10 * 60_000;
 const RECENT_KEPT = 50;
+// Open questions a look is shown, and the most it adds (applyQuestions).
+const QUESTIONS_SHOWN = 20;
+const QUESTIONS_ADDED = 2;
+
+// What the librarian needs of the project task store (project-tasks-store.ts).
+export type LibrarianTasks = Pick<ProjectTaskStore, 'on' | 'list' | 'create' | 'update'>;
+
+// A question's title cut to fit, at a word.
+export function shortTitle(text: string): string {
+  const t = text.replace(/\s+/g, ' ').trim();
+  if (t.length <= TASK_TITLE_MAX) return t;
+  const cut = t.slice(0, TASK_TITLE_MAX - 1);
+  return `${cut.slice(0, Math.max(cut.lastIndexOf(' '), 40)).trimEnd()}…`;
+}
 // A backfill looks at threads active this recently.
 const BACKFILL_DAYS = 30;
 // Icons: every project's folders are looked through again this often, so
@@ -163,6 +178,10 @@ type Day = { date: string; looks: number; skipped?: number; tokens?: number; not
 // What the model is asked to answer.
 type Answer = {
   projects?: unknown;
+  // Project tasks (experiments/projectTasks.md): open questions that came
+  // up, by project id, and the shown ones the user settled, by task id.
+  questions?: unknown;
+  solved?: unknown;
   // Why it belongs in each of `projects`, by id: kept with the thread's
   // membership for Highlights' ⓘ.
   reasons?: unknown;
@@ -203,6 +222,9 @@ export class Librarian {
   private projects: Projects;
   // The conditions each look was shown (prompt), for its met (apply).
   private shownWaiters = new Map<string, { threadId: string; title: string; until: string }[]>();
+  // The open questions a look was shown, by thread: only those can be solved.
+  private shownQuestions = new Map<string, ProjectTask[]>();
+  private taskStore?: LibrarianTasks;
   // The topics each look was shown, for its wake (apply): an answer counts
   // only for the wait it judged, not one set since while the model ran
   // (Codex's review, 13 Nov 2026).
@@ -266,8 +288,9 @@ export class Librarian {
   private dreamTimer?: TimerHandle;
   private dreamRun?: Promise<void>;
 
-  constructor(deps: { host: LibrarianHost; projects: Projects; models?: Pick<Models, 'generate'> & { unavailable?(opts?: { poolOnly?: boolean }): string | undefined; isPrivateFolder?(cwd: string): boolean }; clock: Clock; log: Logger; home: string; userHome?: string; vault?: LibrarianVault }) {
+  constructor(deps: { host: LibrarianHost; projects: Projects; models?: Pick<Models, 'generate'> & { unavailable?(opts?: { poolOnly?: boolean }): string | undefined; isPrivateFolder?(cwd: string): boolean }; clock: Clock; log: Logger; home: string; userHome?: string; vault?: LibrarianVault; tasks?: LibrarianTasks }) {
     this.host = deps.host;
+    this.taskStore = deps.tasks;
     this.vault = deps.vault;
     this.projects = deps.projects;
     this.models = deps.models;
@@ -562,7 +585,7 @@ export class Librarian {
     // rec is the live record: the title as the model saw it, so a rename
     // during the call isn't undone.
     const title = rec.title;
-    const res = await this.models.generate({ feature: 'projects', cwd: rec.cwd, system: SYSTEM, prompt, maxTokens: 2000 });
+    const res = await this.models.generate({ feature: 'projects', cwd: rec.cwd, system: this.taskStore?.on() ? SYSTEM + QUESTIONS_SYSTEM : SYSTEM, prompt, maxTokens: 2000 });
     // While the model was thinking, the runner may have stopped this
     // librarian for a handover, let the thread go to the new runner, or
     // the thread may have been deleted. Nothing to say or apply then: the
@@ -882,6 +905,12 @@ export class Librarian {
       lines.push('', 'Hibernating threads waiting until this thread has done something:');
       for (const w of waiters) lines.push(`- ${w.threadId.slice(0, 8)} "${w.title}": until ${w.until}`);
     }
+    const asked = this.taskStore?.on() && job.reason !== 'first-message' ? this.taskStore.list().filter((t) => t.type === 'question' && t.state !== 'done' && t.state !== 'dropped' && (rec.projects ?? []).some((m) => m.id === t.projectId)).slice(0, QUESTIONS_SHOWN) : [];
+    this.shownQuestions.set(rec.id, asked);
+    if (asked.length) {
+      lines.push('', "Open questions in this thread's projects:");
+      for (const q of asked) lines.push(`- ${q.id} (${q.projectId}): ${q.title}`);
+    }
     const gist = this.host.threadGist(rec.id);
     if (waiting.length) {
       const where = [...new Set([...(this.edited.get(rec.id) ?? []), ...(this.workedIn.get(rec.id) ?? [])])].map((r) => this.tilde(r));
@@ -903,6 +932,49 @@ export class Librarian {
 
   // `seen` is the prompt the look was given: a link must be in it, so the
   // model can't make one up. `title` is the thread's title it was given.
+  // New open questions about where a project goes, and the ones the user
+  // settled (docs/protocol/projects.md, "Tasks"). Only for projects the
+  // thread is in, at most QUESTIONS_ADDED a look, never a second of one
+  // already open, and only shown questions can be solved.
+  private applyQuestions(rec: ThreadRecord, a: Answer, member: Set<string>, shown: ProjectTask[]): { added: number; solved: number } {
+    const tasks = this.taskStore!;
+    let added = 0;
+    let solved = 0;
+    const key = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const asked = a.questions && typeof a.questions === 'object' && !Array.isArray(a.questions) ? (a.questions as Record<string, unknown>) : {};
+    for (const [pid, list] of Object.entries(asked)) {
+      if (!member.has(pid) || !Array.isArray(list)) continue;
+      const open = new Set(tasks.list({ projectId: pid }).filter((t) => t.type === 'question' && t.state !== 'done' && t.state !== 'dropped').map((t) => key(t.title)));
+      for (const q of list as unknown[]) {
+        if (added >= QUESTIONS_ADDED) break;
+        const title = typeof q === 'string' ? q : q && typeof q === 'object' && typeof (q as { title?: unknown }).title === 'string' ? (q as { title: string }).title : '';
+        const short = shortTitle(title);
+        if (!short || open.has(key(short))) continue;
+        const details = q && typeof q === 'object' && typeof (q as { details?: unknown }).details === 'string' ? (q as { details: string }).details.slice(0, 2000) : undefined;
+        try {
+          tasks.create({ projectId: pid, title: short, type: 'question', owner: { kind: 'you' }, details, threadId: rec.id, by: 'librarian' });
+          open.add(key(short));
+          added++;
+        } catch (e) {
+          this.log.warn('librarian could not add a question', { projectId: pid, error: String(e) });
+        }
+      }
+    }
+    if (a.solved && typeof a.solved === 'object') {
+      for (const [id, answer] of Object.entries(a.solved as Record<string, unknown>)) {
+        const q = shown.find((t) => t.id === id);
+        if (!q || typeof answer !== 'string' || !answer.trim()) continue;
+        try {
+          tasks.update(q.id, { state: 'done', answer: answer.trim().slice(0, 2000), addThread: rec.id });
+          solved++;
+        } catch (e) {
+          this.log.warn('librarian could not tick off a question', { taskId: id, error: String(e) });
+        }
+      }
+    }
+    return { added, solved };
+  }
+
   private apply(job: LibrarianJob, rec: ThreadRecord, a: Answer, seen = '', title = rec.title): void {
     const live = new Map(this.projects.list().map((p) => [p.id, p]));
     // A thread its agent or Mike filed is theirs to file: the look only
@@ -1046,6 +1118,14 @@ export class Librarian {
         said.push(`Updated ${updated.join(' and ')}'s state`);
         bump('updated');
       }
+    }
+    const shownQuestions = this.shownQuestions.get(rec.id) ?? [];
+    this.shownQuestions.delete(rec.id);
+    if (this.taskStore?.on() && job.reason !== 'first-message') {
+      const n = this.applyQuestions(rec, a, member, shownQuestions);
+      if (n.added) said.push(`Added ${n.added === 1 ? 'an open question' : `${n.added} open questions`}`);
+      if (n.solved) said.push(`Ticked off ${n.solved === 1 ? 'a question' : `${n.solved} questions`}`);
+      if (n.added || n.solved) bump('updated');
     }
     // A project whose name has gone out of date: the tool it's about was
     // renamed ("Chrome browser control" after Paws became BrowserBear, 30
@@ -1945,6 +2025,13 @@ Some hibernating threads are waiting for the user to talk about something again 
 Some hibernating threads are waiting until this thread has done something ("until it reports the I/O saving"). Give each of them a verdict in met: true only when this thread's messages, the agent's or the user's, show it has: done, measured, reported or decided; false when it's only planned, started or still going. Most looks meet none, so most verdicts are false.
 
 The thread bullets are for the user glancing at the thread later: concrete, in their plain words, each under ten words, no full stops. The last one says who's waiting on whom ("Waiting on you to pick a design", "Fixing the last failing test").`;
+
+// Added to SYSTEM while project tasks are on (experiments/projectTasks.md).
+export const QUESTIONS_SYSTEM = `
+
+Projects also keep open questions: things the user has to settle about where a project goes next (what to build, which direction, what to drop), not the agent's small asks about this thread's own work. Add more keys to your JSON:
+ "questions": {"<project id>": [{"title": "the question, short and plain, under 70 characters, ending in ?", "details": "a line or two of context"}]} for questions about a project this thread is in that came up here and nobody answered yet, else {}. At most two a look; most looks add none. Never one an open question listed below already asks.
+ "solved": {"<question id>": "the answer, in the user's own words"} for listed open questions the user settled in this thread, else {}. Only the user's own words settle one: an agent's guess or plan doesn't, and nor does the user only discussing it.`;
 
 // The second opinion on a pick with no folder evidence (confirmPick).
 

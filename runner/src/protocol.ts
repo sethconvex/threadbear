@@ -463,7 +463,7 @@ export type Project = {
   archived?: boolean;
   icon?: ProjectIcon;
   // A Notion page (or database) with the project's task board on it, and
-  // the board as last read (see "Project tasks").
+  // the board as last read (see "Notion task boards").
   notion?: string;
   tasks?: ProjectTasks;
   threadCount: number;

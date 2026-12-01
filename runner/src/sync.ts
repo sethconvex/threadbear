@@ -177,7 +177,9 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-export const BACKEND_API_VERSION = 121;
+export const BACKEND_API_VERSION = 122;
+// From this one project tasks live in Convex (project-tasks-store.ts).
+export const PROJECT_TASKS_API_VERSION = 122;
 // Schedule saves, deletes, run requests and claims compare execution
 // authority in the backend transaction.
 export const SCHEDULE_AUTHORITY_API_VERSION = 120;
@@ -5452,6 +5454,22 @@ export class ConvexSync {
   /** Other runners' threads as last heard, for relay.ts. */
   remoteNow(): RemoteThreads {
     return this.index?.current() ?? { runners: [], threads: [] };
+  }
+
+  /**
+   * What project-tasks-store.ts follows and writes project tasks with: any
+   * runner key, for this runner's own projects. Undefined with sync off,
+   * before the backend says its version, or before PROJECT_TASKS_API_VERSION.
+   */
+  tasksSource(): { post: Post; subscribe: Subscribe; key: string; runnerId: string } | undefined {
+    const subscriber = this.subscriber;
+    if (this.off || !this.deps.key || !subscriber || this.deps.box || (this.backendApiVersion ?? 0) < PROJECT_TASKS_API_VERSION) return undefined;
+    return {
+      post: (kind, fn, args) => this.post(kind, fn, args),
+      subscribe: (fn, args, onUpdate, onError) => subscriber.subscribe(fn, args, onUpdate, onError),
+      key: this.deps.key,
+      runnerId: this.runnerId,
+    };
   }
 
   /**

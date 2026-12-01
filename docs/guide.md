@@ -1399,6 +1399,18 @@ it out for good.
 When a project update needs your approval, its details show the current
 project name and ID alongside the proposed changes.
 
+With the Project tasks experiment on, every project keeps its own list of
+tasks and open questions. Its page lists them under Tasks, grouped by where
+they're up to (Needs you, In progress, Waiting, To do, then Done folded
+away), each with its number, a short title, the thread working on it and who
+it's on; subtasks sit under their task. Type in New task and press Return to
+add one, click a task's circle to tick it off (or back on), and click the
+row to open its thread. Agents add and move them as they work, and open
+questions about where a project goes next fill in by themselves as you talk
+them through in its threads, then tick themselves off once you've answered.
+They're kept in your Convex deployment, so the phone and the website have
+the same list. With it on, the Notion board below isn't shown.
+
 A project can show a task board from Notion. Give it a Notion page with a
 Tasks database on it (a board grouped by Status): Add Notion page… under
 Tasks on its page, Notion Page… when you right-click it in Projects, or ask

@@ -112,6 +112,7 @@ mod popup_host;
 mod pr_view;
 mod prefs;
 mod project_page;
+mod project_tasks;
 mod projects;
 mod projects_list;
 mod projects_page;

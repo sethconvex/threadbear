@@ -563,7 +563,10 @@
 // 121: hosted HTML artifacts can declare isolated server-side tables stored in
 //    the `artifactData` Convex component, served through `/a/<slug>/data` with
 //    per-table access rules and slug-scoped owner capability tokens.
+// 122: project tasks and open questions (`projectTasks` table, sync:projectTasks,
+//    sync:putProjectTasks; docs/protocol/projects.md, "Tasks"). A runner keeps
+//    them in its own tasks.json before 122.
 // Note: Pocket and Quick Ask were removed without bumping API_VERSION;
 // `phone:pocket`, `phone:removePocketCard`, and `phone:quickAsk` remain as
 // legacy stubs for older mobile clients.
-export const API_VERSION = 121;
+export const API_VERSION = 122;

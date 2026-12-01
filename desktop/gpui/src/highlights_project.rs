@@ -186,13 +186,19 @@ impl SidePane {
         let app = app.read(cx);
         let project = app.project(project_id);
         let coordinator = app.coordinator_for_project(project_id);
-        ProjectBrief::build(
+        let mut brief = ProjectBrief::build(
             project,
             coordinator,
             &thread.id,
             app.threads.values().map(|t| &**t),
             clock,
-        )
+        );
+        if app.project_tasks_on() && project.is_some() {
+            brief.add_project_tasks(project_id, app.tasks_for(project_id), |id| {
+                app.task_thread_live(id)
+            });
+        }
+        brief
     }
 
     fn is_project_folded(&self, key: &str, primary: bool) -> bool {
@@ -589,6 +595,38 @@ impl SidePane {
             );
         }
 
+        if let (false, Some(open)) = (brief.has_task_board, brief.project_tasks_open) {
+            let open_id = project_id.clone();
+            let (fg, hover) = (p.fg, p.hover);
+            header = header.child(
+                tipped(
+                    div()
+                        .id(SharedString::from(format!(
+                            "hl-proj-all-ptasks-{project_id}"
+                        )))
+                        .flex_none()
+                        .px(px(5.))
+                        .py(px(1.5))
+                        .rounded(px(4.))
+                        .text_size(px(11.))
+                        .text_color(p.faint)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover).text_color(fg))
+                        .child(if open > 0 {
+                            format!("All {open} →")
+                        } else {
+                            "All →".to_owned()
+                        }),
+                    format!("Open {}'s tasks", row.project.title),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(app) = this.app.upgrade() {
+                        app.update(cx, |app, cx| app.open_project_page(&open_id, cx));
+                    }
+                })),
+            );
+        }
+
         let mut rows = v_flex().w_full();
         let mut prev_urgent = true;
         for (idx, item) in shown.iter().enumerate() {
@@ -663,6 +701,10 @@ impl SidePane {
                 format!("Click to open {project_title}'s coordinator")
             }
             BriefTarget::Thread { .. } => "Click to open its thread".to_owned(),
+            BriefTarget::ProjectTask {
+                thread_id: Some(_), ..
+            } => "Click to open the thread working on it".to_owned(),
+            BriefTarget::ProjectTask { .. } => format!("Click to open {project_title}'s tasks"),
         };
         // The row is the title on one line; the rest is on hover.
         let tip = match &item.note {
@@ -680,7 +722,11 @@ impl SidePane {
         };
         let target_click = item.target.clone();
         let menu_thread = match &item.target {
-            BriefTarget::Thread { thread_id } => Some(thread_id.clone()),
+            BriefTarget::Thread { thread_id }
+            | BriefTarget::ProjectTask {
+                thread_id: Some(thread_id),
+                ..
+            } => Some(thread_id.clone()),
             _ => None,
         };
         let hover_bg = if urgent { amber_row_hover(cx) } else { p.hover };
@@ -752,8 +798,15 @@ impl SidePane {
                             app.open_project_coordinator_home(project_id, cx)
                         });
                     }
-                    BriefTarget::Thread { thread_id } => {
+                    BriefTarget::Thread { thread_id }
+                    | BriefTarget::ProjectTask {
+                        thread_id: Some(thread_id),
+                        ..
+                    } => {
                         app.update(cx, |app, cx| app.open(thread_id.clone(), window, cx));
+                    }
+                    BriefTarget::ProjectTask { project_id, .. } => {
+                        app.update(cx, |app, cx| app.open_project_page(project_id, cx));
                     }
                 }
             }));
@@ -1048,6 +1101,7 @@ impl SidePane {
                         BriefTarget::CoordinatorTask { .. } => "task",
                         BriefTarget::CoordinatorHome { .. } => "coordinator",
                         BriefTarget::Thread { .. } => "thread",
+                        BriefTarget::ProjectTask { .. } => "project-task",
                     };
                     json!({
                         "id": item.id,

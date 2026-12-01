@@ -135,7 +135,7 @@ export type UpdateLoopOptions = {
 type NativeBoundary = NonNullable<StartSessionOptions['coordinator']>;
 type Start = { projectId: string; accountId?: string; poolId?: string; model?: string; effort?: EffortLevel };
 // What a thread hands a coordinator (update_project's coordinator option,
-// docs/protocol/projects.md "Handing a project to its coordinator"): a
+// docs/protocol/coordinators.md "Handing a project to its coordinator"): a
 // charter, starting to-dos and a first message, from the thread named.
 // `ceiling`: the most access its words may run with (runner/ceiling.ts):
 // the caller's own, unless the user OK'd more on a card.

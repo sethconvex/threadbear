@@ -63,6 +63,7 @@ pub mod pinned_panels;
 pub mod pools;
 pub mod private_file;
 pub mod project_brief;
+pub mod project_tasks;
 pub mod projects;
 pub mod pull_requests;
 pub mod recipes;

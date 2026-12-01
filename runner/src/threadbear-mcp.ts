@@ -56,6 +56,7 @@ import { SECRET_TIMEOUT_DEFAULT_MIN, SECRET_TIMEOUT_MAX_MIN } from './secrets.ts
 import { cutSafely, firstLineSafely } from './safe-cut.ts';
 import { pickRunner } from './moves.ts';
 import { above, ceilingMode, higherMode, LEAST, raises, type Authority } from './access.ts';
+import { TASK_STATES, TASK_TITLE_MAX, TASK_TYPES, type ProjectTask, type ProjectTaskStore, type TaskOwner } from './project-tasks-store.ts';
 export { above, LEAST, raises, type Authority };
 import { FINDINGS_REFUSALS, FINDINGS_REFUSED, MAX_FINDINGS, findingsProblem, refusalsThisTurn } from './runner/lab-review.ts';
 
@@ -176,7 +177,7 @@ export const ALWAYS_ASK_TOOLS = new Set([`mcp__${SERVER_NAME}__delete_thread`]);
 // Restart to Update asks only wake or file this thread, with the runner's
 // words, and the turn they start runs in its mode then, so they stay in.
 export const NEVER_ASK_TOOLS = new Set(
-  ['end_turn', 'list_threads', 'read_thread', 'list_accounts', 'list_schedules', 'list_projects', 'read_project', 'unpin', 'ask_secret', 'add_button'].map(
+  ['end_turn', 'list_threads', 'read_thread', 'list_accounts', 'list_schedules', 'list_projects', 'read_project', 'list_tasks', 'unpin', 'ask_secret', 'add_button'].map(
     (n) => `mcp__${SERVER_NAME}__${n}`,
   ),
 );
@@ -311,6 +312,8 @@ export function buildThreadbearTools(
     // The memory vault's remember and propose_rule (memory-vault.ts), only
     // while that experiment is on.
     memory?: () => MemoryToolControl | undefined;
+    // Project tasks (project-tasks-store.ts), offered while that experiment is on.
+    tasks?: () => ProjectTaskStore | undefined;
   } = {},
 ) {
   const codex = opts.provider === 'codex';
@@ -1401,7 +1404,7 @@ export function buildThreadbearTools(
     'The few places the user goes for this project, at most 8: its live site, admin page, dashboard, store listing, repo. Short titles ("Live site", "Admin"). Not one-off pages, PRs or docs.';
 
   // Starts a project's coordinator, or hands an existing one a charter and
-  // to-dos (docs/protocol/projects.md, "Handing a project to its
+  // to-dos (docs/protocol/coordinators.md, "Handing a project to its
   // coordinator"). A coordinator thread runs at the runner's default access
   // and its helpers do the work, so from a thread below Full access that's
   // raising access: a card first. Coordinators and helpers never get here.
@@ -1517,6 +1520,7 @@ export function buildThreadbearTools(
           `State: ${p.state || '(none yet)'}`,
           `Links: ${(p.links ?? []).map((l) => `${l.title} ${l.url}`).join(' · ') || 'none'}`,
           ...tasksLines(p),
+          ...(opts.tasks?.()?.on() ? ['', taskLines(opts.tasks()!.list({ projectId: p.id }), p.title)] : []),
           '',
           'Notes:',
           p.notes || '(none yet)',
@@ -2220,6 +2224,84 @@ export function buildThreadbearTools(
     return { id: selfId, cwd: t.cwd, projects: (t.projects ?? []).map((p) => ({ id: p.id, title: p.title })), ...(taint ? { taint } : {}) };
   };
   const whichProject = z.string().optional().describe('Project id or title, when the thread is in more than one.');
+
+  // Project tasks and open questions (experiments/projectTasks.md).
+  const taskStore = opts.tasks?.();
+  const taskProject = async (q: string | undefined): Promise<{ id: string; title: string }> => {
+    if (q) return project(q);
+    const mine = (await control.get(selfId)).projects ?? [];
+    if (mine.length === 1) return { id: mine[0].id, title: mine[0].title };
+    throw new Error(mine.length ? `This thread is in ${mine.length} projects (${mine.map((p) => p.title).join(', ')}): say which with project.` : 'This thread is in no project: join_project first, or say which with project.');
+  };
+  const ownerArg = z.string().describe('"you" (the user), "agent", or a person\'s name.');
+  const ownerOf = (o: string | null | undefined): TaskOwner | null | undefined => (o === undefined || o === null ? o : o === 'you' || o === 'agent' ? { kind: o } : { kind: 'person', name: o });
+  const optionsArg = z.array(z.object({ label: z.string(), does: z.string().optional() })).describe("A question's choices.");
+  const taskFields = {
+    state: z.enum(TASK_STATES).optional().describe('A question is open in todo and solved in done. dropped drops its subtasks too.'),
+    owner: ownerArg.nullable().optional(),
+    parent: z.string().nullable().optional().describe('#number or id of the task to nest under; for add, also "+N" for the Nth task in this add (1-based).'),
+    details: z.string().nullable().optional().describe('Markdown: what done looks like, context, links.'),
+    options: optionsArg.nullable().optional(),
+    due: z.string().nullable().optional().describe('ISO date or time.'),
+  };
+  const taskTools = taskStore?.on()
+    ? [
+        tool(
+          'list_tasks',
+          "Lists a project's tasks and open questions, nested, open ones first, by #number. Read them before planning work on a project.",
+          { project: whichProject, all: z.boolean().optional().describe('Include done and dropped ones.') },
+          handle(async ({ project: q, all }) => {
+            const p = await taskProject(q);
+            return taskLines(taskStore.list({ projectId: p.id, all: all === true }), p.title, all === true);
+          }),
+        ),
+        tool(
+          'update_tasks',
+          `Adds and changes a project's tasks and open questions, shared with the user and every thread in it. Titles are short and plain, like a Linear issue's (at most ${TASK_TITLE_MAX} characters, no ids or full stop); the rest goes in details. A task is work; a question is something the user has to settle about where the project goes. Close a question only with the user's own answer. Set a task doing when you start it (that links this thread) and done when it's done. Tasks nest with parent.`,
+          {
+            project: whichProject,
+            add: z
+              .array(z.object({ title: z.string(), type: z.enum(TASK_TYPES).optional().describe('Default task.'), ...taskFields }))
+              .optional(),
+            edit: z
+              .array(z.object({ task: z.string().describe('#number or id.'), title: z.string().optional(), type: z.enum(TASK_TYPES).optional(), answer: z.string().nullable().optional().describe("A question's answer, in the user's words."), ...taskFields }))
+              .optional(),
+          },
+          handle(async ({ project: q, add, edit }) => {
+            const p = await taskProject(q);
+            const made: ProjectTask[] = [];
+            const ref = (r: string | null | undefined): string | null | undefined => {
+              if (r === undefined || r === null) return r;
+              const plus = /^\+(\d+)$/.exec(r.trim());
+              if (plus) {
+                const t = made[Number(plus[1]) - 1];
+                if (!t) throw new Error(`parent ${r}: there's no task ${plus[1]} before it in this add.`);
+                return t.id;
+              }
+              const t = taskStore.find(r.trim(), p.id);
+              if (!t || t.projectId !== p.id) throw new Error(`No task ${r} in ${p.title}.`);
+              return t.id;
+            };
+            const lines: string[] = [];
+            for (const a of add ?? []) {
+              const t = taskStore.create({ projectId: p.id, title: a.title, type: a.type, state: a.state, owner: ownerOf(a.owner), parentId: ref(a.parent), details: a.details, options: a.options, due: a.due, threadId: selfId, by: 'agent' });
+              made.push(t);
+              lines.push(`Added #${t.number} ${t.title}`);
+            }
+            for (const e of edit ?? []) {
+              const id = ref(e.task)!;
+              const t = taskStore.update(id, {
+                title: e.title, type: e.type, state: e.state, owner: ownerOf(e.owner), parentId: e.parent === undefined ? undefined : ref(e.parent),
+                details: e.details, answer: e.answer, options: e.options, due: e.due,
+                ...(e.state === 'doing' ? { addThread: selfId } : {}),
+              });
+              lines.push(`#${t.number} ${t.title}: ${t.state}`);
+            }
+            return lines.join('\n') || 'Nothing to change.';
+          }),
+        ),
+      ]
+    : [];
   const memoryTools = memory
     ? [
         tool(
@@ -2392,6 +2474,7 @@ export function buildThreadbearTools(
     ...(schedules ? scheduleTools : []),
     ...(projects ? projectTools : []),
     ...memoryTools,
+    ...(projects ? taskTools : []),
     tool(
       'list_threads',
       "Lists Threadbear threads, newest activity first: short id, title, status, folder, account; another runner's say which. By default the inbox; include snoozed and archived ones to see everything. With a query, searches titles and previews across all threads.",
@@ -3009,14 +3092,14 @@ export function serverInstructions(selfId: string, o: { one: boolean; bulletRepl
   );
 }
 
-export function threadbearMcpServer(control: ThreadControl, selfId: string, schedules?: ScheduleControl, projects?: ProjectControl, appRestarts?: AppRestartControl, bulletReplies: () => boolean = () => true, oneReply: () => boolean = () => false, gateway?: () => string | undefined, gatewayHealth?: () => Promise<ConnectorService[] | undefined>, remote?: () => RemoteControl | undefined, coordinators?: () => Coordinators | undefined, memory?: () => MemoryToolControl | undefined): McpSdkServerConfigWithInstance {
+export function threadbearMcpServer(control: ThreadControl, selfId: string, schedules?: ScheduleControl, projects?: ProjectControl, appRestarts?: AppRestartControl, bulletReplies: () => boolean = () => true, oneReply: () => boolean = () => false, gateway?: () => string | undefined, gatewayHealth?: () => Promise<ConnectorService[] | undefined>, remote?: () => RemoteControl | undefined, coordinators?: () => Coordinators | undefined, memory?: () => MemoryToolControl | undefined, tasks?: () => ProjectTaskStore | undefined): McpSdkServerConfigWithInstance {
   const one = oneReply();
   const isHelper = Boolean(coordinators?.()?.helperOwner(selfId));
   const server = createSdkMcpServer({
     name: SERVER_NAME,
     version: RUNNER_VERSION,
     instructions: isHelper ? COORDINATOR_WORKER_PROMPT : serverInstructions(selfId, { one, bulletReplies: bulletReplies(), projects: Boolean(projects) }),
-    tools: buildThreadbearTools(control, selfId, Date.now, schedules, projects, appRestarts, { bulletReplies, oneReply: () => one, gateway, gatewayHealth, remote, coordinators, memory }),
+    tools: buildThreadbearTools(control, selfId, Date.now, schedules, projects, appRestarts, { bulletReplies, oneReply: () => one, gateway, gatewayHealth, remote, coordinators, memory, tasks }),
   });
   server.tools = [...ALWAYS_ASK_TOOLS].map((name) => ({ name: name.split('__').at(-1)!, permission_policy: 'always_ask' as const }));
   return server;
@@ -3041,4 +3124,25 @@ function tasksLines(p: Project): string[] {
   }
   if (t.more) out.push('- (only the first 100 cards)');
   return out;
+}
+
+// A project's tasks for list_tasks and read_project: nested two spaces a
+// level, open ones before closed, questions marked.
+export function taskLines(tasks: ProjectTask[], title: string, all = false): string {
+  if (!tasks.length) return `${title} has no ${all ? '' : 'open '}tasks or questions.`;
+  const ids = new Set(tasks.map((t) => t.id));
+  const closed = (t: ProjectTask) => t.state === 'done' || t.state === 'dropped';
+  const sorted = [...tasks].sort((a, b) => Number(closed(a)) - Number(closed(b)) || a.order - b.order);
+  const out: string[] = [];
+  const line = (t: ProjectTask, depth: number) => {
+    const owner = t.owner ? (t.owner.kind === 'person' ? t.owner.name : t.owner.kind) : '';
+    const bits = [t.type === 'question' ? 'question' : '', t.state, owner, t.due ? `due ${t.due}` : '', t.threadIds.length ? `threads ${t.threadIds.map((id) => id.slice(0, 8)).join(' ')}` : ''].filter(Boolean);
+    out.push(`${'  '.repeat(depth)}#${t.number} ${t.title} (${bits.join(' · ')})`);
+    if (t.details) out.push(`${'  '.repeat(depth + 1)}${t.details.replace(/\s+/g, ' ').slice(0, 300)}`);
+    if (t.options?.length) out.push(`${'  '.repeat(depth + 1)}Options: ${t.options.map((o) => o.label).join(' | ')}`);
+    if (t.answer) out.push(`${'  '.repeat(depth + 1)}Answer: ${t.answer.replace(/\s+/g, ' ').slice(0, 300)}`);
+    for (const c of sorted) if (c.parentId === t.id) line(c, depth + 1);
+  };
+  for (const t of sorted) if (!t.parentId || !ids.has(t.parentId)) line(t, 0);
+  return [`${title}'s tasks:`, ...out].join('\n');
 }
