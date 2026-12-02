@@ -1319,6 +1319,24 @@ pub(crate) fn bar_buttons(app: &Threadbear, panel_id: &str, cx: &mut App) -> Opt
             move |_| page.go_back(),
         ));
     }
+    // Pin notes on the page for the thread's box (panel_pins.rs).
+    if let (Some(page), Some(composer)) = (page.clone(), app.composers.get(&thread.id)) {
+        let key = page_key(url.clone(), pinned);
+        let on = crate::panel_pins::active(&key);
+        let composer = composer.downgrade();
+        row = row.child(bar_button(
+            "web-bar-pins",
+            if on { "paperplane" } else { "pin" },
+            if on {
+                "Send these notes to the message box".into()
+            } else {
+                "Pin notes on the page for the agent".into()
+            },
+            false,
+            p,
+            move |cx| crate::panel_pins::press(key.clone(), page.clone(), composer.clone(), cx),
+        ));
+    }
     if let Some(page) = page {
         let loading = page.loading();
         row = row.child(bar_button(

@@ -1005,16 +1005,43 @@ pub fn over_background(color: Hsla, cx: &App) -> Hsla {
     })
 }
 
-/// A label on a solid `fill` (a filled button): black on a light fill such as
-/// dark mode's bright orange, white on anything darker.
+/// A label on a solid `fill` (a filled button): whichever of white and the
+/// label black gives the higher WCAG contrast on it, so dark mode's bright
+/// orange gets black and a dark fill white.
 pub fn text_on_fill(fill: Hsla) -> Hsla {
-    let c = Rgba::from(fill);
-    let luma = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
-    if luma > 0.5 {
-        black(0.85)
+    let (dark, light) = (black(0.85), white(1.));
+    let bg = Rgba::from(fill);
+    let on_fill = |fg: Hsla| {
+        let f = Rgba::from(fg);
+        Rgba {
+            r: bg.r * (1. - f.a) + f.r * f.a,
+            g: bg.g * (1. - f.a) + f.g * f.a,
+            b: bg.b * (1. - f.a) + f.b * f.a,
+            a: 1.,
+        }
+    };
+    if contrast_ratio(on_fill(dark), bg) > contrast_ratio(on_fill(light), bg) {
+        dark
     } else {
-        white(1.)
+        light
     }
+}
+
+/// WCAG 2 relative luminance of an opaque colour.
+fn relative_luminance(c: Rgba) -> f32 {
+    let lin = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
 /// NSColor.labelColor: body text.
@@ -1584,5 +1611,45 @@ mod native_contrast_tests {
                 .expect("supported AppKit appearance and semantic colours");
             assert!(colours.iter().all(|c| c.a > 0.));
         }
+    }
+}
+
+#[cfg(test)]
+mod text_on_fill_tests {
+    use super::{black, contrast_ratio, srgb, text_on_fill};
+    use gpui_kit::{rgb, Hsla, Rgba};
+
+    fn hex(v: u32) -> Hsla {
+        rgb(v).into()
+    }
+
+    /// The label on a filled button reads at 4.5:1 or better on the fills
+    /// Threadbear uses: the default blues and both modes' needs-you orange.
+    #[test]
+    fn labels_on_fills_reach_small_text_contrast() {
+        let fills = [
+            hex(0x0a84ff),
+            hex(0x007aff),
+            srgb(1., 0.62, 0.04, 1.),
+            srgb(0.7, 0.33, 0., 1.),
+        ];
+        for fill in fills {
+            let fg = Rgba::from(text_on_fill(fill));
+            let bg = Rgba::from(fill);
+            let shown = Rgba {
+                r: bg.r * (1. - fg.a) + fg.r * fg.a,
+                g: bg.g * (1. - fg.a) + fg.g * fg.a,
+                b: bg.b * (1. - fg.a) + fg.b * fg.a,
+                a: 1.,
+            };
+            let ratio = contrast_ratio(shown, bg);
+            assert!(ratio >= 4.5, "{fill:?} label contrast {ratio}");
+        }
+    }
+
+    /// Dark mode's bright orange gets the dark label, not the fill's own colour.
+    #[test]
+    fn bright_orange_gets_a_dark_label() {
+        assert_eq!(text_on_fill(srgb(1., 0.62, 0.04, 1.)), black(0.85));
     }
 }

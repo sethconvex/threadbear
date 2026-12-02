@@ -2827,6 +2827,16 @@ Chromium it draws diagrams with: until that's installed the panel asks for
 it (Install web runtime, or Not now) and has Open in browser, and there a
 link to another site always opens in your browser.
 
+To tell the agent what to change on a panel's page, press the pin on the
+panel's bar and click anything on the page to pin a note to it (Return
+saves a note, Esc drops it). Use page switches back to clicking through the
+page as usual, with your pins kept, and Esc in the page switches between
+the two. Send, on the page or the bar, puts the notes in the message box
+with a picture of the page and its numbered pins. Each note names the
+element under its pin (its words and, in a React app, its components), and
+on Storybook the story and its file, so the agent knows what you meant.
+Nothing goes until you send the message.
+
 On a Mac, click a Simulator picture panel to open Simulator. A patch can use
 an application's icon, an icns file or a PDF for its buttons and panels too.
 

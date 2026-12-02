@@ -206,9 +206,26 @@ test('manifest merge preserves other platforms, scopes errors to attempted stori
 
   // saveBaseline must refuse to overwrite the baseline while retained errors exist in the manifest.
   assert.throws(() => saveBaseline(dir), /unresolved capture error/);
+
+  // If thread/approval is removed from catalog.json, merging drops its obsolete error so saveBaseline works.
+  const prunedCatalog = {
+    ...catalog,
+    stories: catalog.stories.filter((s) => s.id !== 'thread/approval'),
+  };
+  const afterPrune = mergePlatformCaptures(dir, prunedCatalog, 'desktop', {
+    host: 'test-mac',
+    themes: ['dark'],
+    shots: [inboxShot],
+    errors: [],
+    attemptedStoryIds: ['inbox/default'],
+    capturedAt: '2026-12-02T00:05:00Z',
+  });
+  assert.equal(afterPrune.errors.length, 0);
+  const resaved = saveBaseline(dir, '2026-12-02T00:05:01Z');
+  assert.ok(resaved.shots[shotKey('desktop', 'dark', 'inbox/default')]);
 });
 
-test('bundle deduplicates unchanged baselines using on-disk bytes and safely escapes $ replacement patterns', (t) => {
+test('bundle deduplicates unchanged baselines from one in-memory Buffer and safely escapes $ replacement patterns', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-stories-bundle-test-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -235,9 +252,9 @@ test('bundle deduplicates unchanged baselines using on-disk bytes and safely esc
   fs.writeFileSync(manifestPath, JSON.stringify(manifest));
 
   let encodes = 0;
-  const bundle = buildBundlePayload(dir, manifest, (p) => {
+  const bundle = buildBundlePayload(dir, manifest, (_p, data) => {
     encodes++;
-    return `data:image/png;base64,FAKE_${p}`;
+    return `data:image/png;base64,${data.toString('base64')}`;
   });
   // Unchanged baseline must alias the current shot rather than embedding a second copy.
   assert.equal(encodes, 1);
@@ -250,10 +267,19 @@ test('bundle deduplicates unchanged baselines using on-disk bytes and safely esc
   assert.ok(injected.includes(`bash $'quoted' $& $$`));
   assert.equal(injected.match(/<body>/g)?.length, 1);
 
-  // Overwrite current shot on disk without updating manifest.json's stale sha256:
-  // deduplication must hash actual bytes on disk and keep current + baseline separate.
-  fs.writeFileSync(full, makeFakePng(100, 80, 99));
-  const changedBundle = buildBundlePayload(dir, manifest, (p) => `data:image/png;base64,${fs.readFileSync(path.join(dir, p)).toString('base64')}`);
+  // Overwrite current shot on disk while encodeFile is running (simulating a concurrent recapture):
+  // because buildBundlePayload hashes and passes the same Buffer, the encoded asset matches its hash.
+  const oldBytes = fs.readFileSync(full);
+  const newBytes = makeFakePng(100, 80, 99);
+  const raceBundle = buildBundlePayload(dir, manifest, (p, data) => {
+    if (p === rel) fs.writeFileSync(full, newBytes);
+    return `data:image/png;base64,${data.toString('base64')}`;
+  });
+  assert.equal(raceBundle.assets[rel], `data:image/png;base64,${oldBytes.toString('base64')}`);
+
+  // And after the file on disk has changed (with manifest.json still holding the old sha256),
+  // bundling keeps the new shot and old baseline distinct.
+  const changedBundle = buildBundlePayload(dir, manifest, (_p, data) => `data:image/png;base64,${data.toString('base64')}`);
   assert.equal(Object.keys(changedBundle.assets).length, 2);
   assert.equal(changedBundle.aliases['baseline/desktop/dark/thread__approval.png'], undefined);
   assert.notEqual(changedBundle.assets[rel], changedBundle.assets['baseline/desktop/dark/thread__approval.png']);

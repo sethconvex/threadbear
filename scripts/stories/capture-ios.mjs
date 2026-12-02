@@ -268,14 +268,16 @@ const merged = mergePlatformCaptures(opts.out, catalog, 'ios', {
 });
 syncViewerHtml(repoRoot, opts.out);
 
+let baselineFailed = false;
 if (opts.saveBaseline) {
   if (errors.length === 0 && merged.errors.length === 0 && captured.length > 0) {
     const b = saveBaseline(opts.out);
     console.log(`Saved baseline (${Object.keys(b.shots).length} shots) to ${path.join(opts.out, 'baseline')}`);
   } else {
-    console.error('Skipping --save-baseline because the manifest still has capture errors.');
+    console.error('Refusing --save-baseline because the manifest still has capture errors.');
+    baselineFailed = true;
   }
 }
 
 console.log(`iOS capture done: ${captured.length} captured, ${errors.length} failed.`);
-if (errors.length > 0) process.exit(1);
+if (errors.length > 0 || baselineFailed) process.exit(1);

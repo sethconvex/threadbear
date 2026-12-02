@@ -20,6 +20,7 @@ import {
   parseThemes,
   saveBaseline,
   shotRelativePath,
+  storySlug,
   syncViewerHtml,
 } from './lib.ts';
 
@@ -93,65 +94,83 @@ for (const story of matching) {
 }
 
 const baseline = loadBaseline(opts.out);
+const stagedCaptures = [];
 const captured = [];
 const errors = [];
 let builtOnce = opts.noBuild;
 
-for (const [session, stories] of bySession.entries()) {
-  const id = `stories-${session}-${process.pid}`.slice(0, 38);
-  const emptyDir = session === 'empty' ? fs.mkdtempSync(path.join(os.tmpdir(), 'tb-stories-empty-')) : null;
-  const startArgs = ['start', '--mock', '--appearance', themes[0], '--size', size, '--id', id];
-  if (emptyDir) startArgs.push('--fixtures', emptyDir);
-  if (builtOnce) startArgs.push('--no-build');
-  else if (opts.buildHere) startArgs.push('--build-here');
+// Stage desktop screenshots into a temp directory so an app crash, start error,
+// or theme-switch failure never deletes or overwrites live PNGs ahead of manifest.json.
+const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-desktop-stories-'));
 
-  console.log(`Starting headless GPUI app (${session}, ${stories.length} stories, ${themes.join('/')})...`);
-  try {
-    runDevApp(startArgs, { inherit: true });
-    builtOnce = true;
-    let currentSize = size;
+try {
+  for (const [session, stories] of bySession.entries()) {
+    const id = `stories-${session}-${process.pid}`.slice(0, 38);
+    const emptyDir = session === 'empty' ? fs.mkdtempSync(path.join(os.tmpdir(), 'tb-stories-empty-')) : null;
+    const startArgs = ['start', '--mock', '--appearance', themes[0], '--size', size, '--id', id];
+    if (emptyDir) startArgs.push('--fixtures', emptyDir);
+    if (builtOnce) startArgs.push('--no-build');
+    else if (opts.buildHere) startArgs.push('--build-here');
 
-    for (const theme of themes) {
-      runDevApp(['do', JSON.stringify({ cmd: 'appearance', mode: theme }), '--id', id]);
-      for (const story of stories) {
-        const recipe = story.platforms.desktop;
-        const rel = shotRelativePath('desktop', theme, story.id, 'shots');
-        const dest = path.join(opts.out, rel);
-        const tmpShot = `${dest}.tmp.${process.pid}.png`;
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        try {
-          const targetSize = recipe.size || size;
-          if (targetSize !== currentSize) {
-            const [w, h] = targetSize.split('x').map(Number);
-            if (Number.isFinite(w) && Number.isFinite(h)) {
-              runDevApp(['do', JSON.stringify({ cmd: 'resize', w, h }), '--id', id]);
-              currentSize = targetSize;
+    console.log(`Starting headless GPUI app (${session}, ${stories.length} stories, ${themes.join('/')})...`);
+    try {
+      runDevApp(startArgs, { inherit: true });
+      builtOnce = true;
+      let currentSize = size;
+
+      for (const theme of themes) {
+        runDevApp(['do', JSON.stringify({ cmd: 'appearance', mode: theme }), '--id', id]);
+        for (const story of stories) {
+          const recipe = story.platforms.desktop;
+          const staged = path.join(stagingDir, theme, `${storySlug(story.id)}.png`);
+          fs.mkdirSync(path.dirname(staged), { recursive: true });
+          try {
+            const targetSize = recipe.size || size;
+            if (targetSize !== currentSize) {
+              const [w, h] = targetSize.split('x').map(Number);
+              if (Number.isFinite(w) && Number.isFinite(h)) {
+                runDevApp(['do', JSON.stringify({ cmd: 'resize', w, h }), '--id', id]);
+                currentSize = targetSize;
+              }
             }
-          }
-          const stepArgs = recipe.steps.map((step) => JSON.stringify(step));
-          runDevApp(['do', ...stepArgs, '--id', id]);
-          runDevApp(['shot', tmpShot, '--id', id]);
-          fs.renameSync(tmpShot, dest);
-          const shot = buildCapturedShot(opts.out, 'desktop', theme, story.id, baseline);
-          captured.push(shot);
-          console.log(`  ok   desktop  ${theme.padEnd(5)}  ${story.id} (${shot.width ?? '?'}x${shot.height ?? '?'}${shot.baselineDiff !== 'no-baseline' ? `, ${shot.baselineDiff}` : ''})`);
-        } catch (err) {
-          fs.rmSync(tmpShot, { force: true });
-          fs.rmSync(dest, { force: true });
-          const message = err instanceof Error ? err.message : String(err);
-          errors.push({ storyId: story.id, platform: 'desktop', theme, error: message, at: new Date().toISOString() });
-          console.error(`  fail desktop  ${theme.padEnd(5)}  ${story.id}: ${message}`);
-        } finally {
-          if (recipe.cleanup?.length) {
-            runDevApp(['do', ...recipe.cleanup.map((step) => JSON.stringify(step)), '--id', id], { allowFail: true });
+            const stepArgs = recipe.steps.map((step) => JSON.stringify(step));
+            runDevApp(['do', ...stepArgs, '--id', id]);
+            runDevApp(['shot', staged, '--id', id]);
+            stagedCaptures.push({ storyId: story.id, theme, staged });
+          } catch (err) {
+            fs.rmSync(staged, { force: true });
+            const message = err instanceof Error ? err.message : String(err);
+            errors.push({ storyId: story.id, platform: 'desktop', theme, error: message, at: new Date().toISOString() });
+            console.error(`  fail desktop  ${theme.padEnd(5)}  ${story.id}: ${message}`);
+          } finally {
+            if (recipe.cleanup?.length) {
+              runDevApp(['do', ...recipe.cleanup.map((step) => JSON.stringify(step)), '--id', id], { allowFail: true });
+            }
           }
         }
       }
+    } finally {
+      runDevApp(['stop', '--id', id], { allowFail: true });
+      if (emptyDir) fs.rmSync(emptyDir, { recursive: true, force: true });
     }
-  } finally {
-    runDevApp(['stop', '--id', id], { allowFail: true });
-    if (emptyDir) fs.rmSync(emptyDir, { recursive: true, force: true });
   }
+
+  // Commit staged captures and removals only once all sessions completed cleanly.
+  for (const item of stagedCaptures) {
+    const rel = shotRelativePath('desktop', item.theme, item.storyId, 'shots');
+    const dest = path.join(opts.out, rel);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(item.staged, dest);
+    const shot = buildCapturedShot(opts.out, 'desktop', item.theme, item.storyId, baseline);
+    captured.push(shot);
+    console.log(`  ok   desktop  ${item.theme.padEnd(5)}  ${item.storyId} (${shot.width ?? '?'}x${shot.height ?? '?'}${shot.baselineDiff !== 'no-baseline' ? `, ${shot.baselineDiff}` : ''})`);
+  }
+  for (const err of errors) {
+    const dest = path.join(opts.out, shotRelativePath('desktop', err.theme, err.storyId, 'shots'));
+    fs.rmSync(dest, { force: true });
+  }
+} finally {
+  fs.rmSync(stagingDir, { recursive: true, force: true });
 }
 
 const merged = mergePlatformCaptures(opts.out, catalog, 'desktop', {
@@ -163,14 +182,16 @@ const merged = mergePlatformCaptures(opts.out, catalog, 'desktop', {
 });
 syncViewerHtml(repoRoot, opts.out);
 
+let baselineFailed = false;
 if (opts.saveBaseline) {
   if (errors.length === 0 && merged.errors.length === 0 && captured.length > 0) {
     const b = saveBaseline(opts.out);
     console.log(`Saved baseline (${Object.keys(b.shots).length} shots) to ${path.join(opts.out, 'baseline')}`);
   } else {
-    console.error('Skipping --save-baseline because the manifest still has capture errors.');
+    console.error('Refusing --save-baseline because the manifest still has capture errors.');
+    baselineFailed = true;
   }
 }
 
 console.log(`Desktop capture done: ${captured.length} captured, ${errors.length} failed.`);
-if (errors.length > 0) process.exit(1);
+if (errors.length > 0 || baselineFailed) process.exit(1);

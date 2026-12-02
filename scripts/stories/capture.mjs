@@ -76,13 +76,15 @@ for (const platform of opts.platforms) {
 
 syncViewerHtml(repoRoot, opts.out);
 
+let baselineFailed = false;
 if (opts.saveBaseline) {
   const manifest = loadManifest(opts.out);
   if (!failed && manifest && manifest.errors.length === 0 && Object.keys(manifest.shots).length > 0) {
     const b = saveBaseline(opts.out);
     console.log(`Saved baseline (${Object.keys(b.shots).length} shots) to ${path.join(opts.out, 'baseline')}`);
   } else {
-    console.error('Skipping --save-baseline because the manifest still has capture errors.');
+    console.error('Refusing --save-baseline because the manifest still has capture errors.');
+    baselineFailed = true;
   }
 }
 
@@ -90,4 +92,4 @@ if (opts.serve) {
   spawnSync(process.execPath, [path.join(here, 'serve.mjs'), '--dir', opts.out], { cwd: repoRoot, stdio: 'inherit' });
 }
 
-if (failed) process.exit(1);
+if (failed || baselineFailed) process.exit(1);

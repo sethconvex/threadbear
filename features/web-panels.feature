@@ -73,6 +73,21 @@ Feature: Web pages in a thread's panels
     When I press the control "Back"
     Then the panel shows the page "Panel home"
 
+  # Option C of the 2 Dec mockups: pins on the live page, each naming the
+  # element under it, sent to the box with a picture of the page.
+  @panel.web @panel.bar @web-runtime
+  Scenario: Notes pinned on a panel's page go to the message box with a picture of it
+    Given the web runtime is installed
+    When I open the thread "Add dark mode to the dashboard"
+    And the thread's url panel shows the page server
+    And I show the "mock.page" section of the pane
+    Then the panel shows the page "Panel home"
+    When I press the control "Pin notes on the page for the agent"
+    And I pin the note "Make this bigger" on the panel page's "#next"
+    And I press the control "Send these notes to the message box"
+    Then the message box has a picture and '1. a#next "Another' and ": Make this bigger"
+    And the panel's bar has "Pin notes on the page for the agent"
+
   @panel.web @web-runtime
   Scenario: A new window on the panel's own site opens in the panel, and one to another site outside it
     Given the web runtime is installed

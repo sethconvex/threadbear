@@ -433,11 +433,24 @@ export function mergePlatformCaptures(
   const baseline = loadBaseline(outDir);
   const now = update.capturedAt ?? new Date().toISOString();
 
+  const validThemes = new Set<ThemeId>(catalog.themes);
+  const supportedByStory = new Map<string, Set<PlatformId>>();
+  for (const s of catalog.stories) {
+    const plats = new Set<PlatformId>();
+    for (const pid of KNOWN_PLATFORMS) {
+      if (s.platforms[pid].status === 'supported') plats.add(pid);
+    }
+    supportedByStory.set(s.id, plats);
+  }
+  const isCurrentTarget = (p: PlatformId, theme: ThemeId, storyId: string) =>
+    validThemes.has(theme) && Boolean(supportedByStory.get(storyId)?.has(p));
+
   const failedKeys = new Set(update.errors.map((e) => shotKey(e.platform, e.theme, e.storyId)));
   const mergedShots: Record<string, CapturedShot> = {};
   if (existing?.shots) {
     for (const [k, s] of Object.entries(existing.shots)) {
       if (failedKeys.has(k)) continue;
+      if (!isCurrentTarget(s.platform, s.theme, s.storyId)) continue;
       if (fs.existsSync(path.join(outDir, s.file))) {
         const diff = compareShotToBaseline(outDir, baseline, k, s.sha256);
         const { baselineFile: _staleBaseline, ...rest } = s;
@@ -454,14 +467,16 @@ export function mergePlatformCaptures(
     mergedShots[shotKey(shot.platform, shot.theme, shot.storyId)] = shot;
   }
 
-  // Keep errors from other platforms, other themes, and stories not attempted in this run.
+  // Keep errors from other platforms, other themes, and stories not attempted in this run,
+  // while pruning obsolete errors for stories removed or no longer supported in catalog.json.
   const replacedThemes = new Set<ThemeId>(update.themes);
   const attemptedSet = update.attemptedStoryIds ? new Set(update.attemptedStoryIds) : null;
   const keptErrors = (existing?.errors ?? []).filter(
     (e) =>
-      e.platform !== platform ||
-      !replacedThemes.has(e.theme) ||
-      (attemptedSet !== null && !attemptedSet.has(e.storyId)),
+      isCurrentTarget(e.platform, e.theme, e.storyId) &&
+      (e.platform !== platform ||
+        !replacedThemes.has(e.theme) ||
+        (attemptedSet !== null && !attemptedSet.has(e.storyId))),
   );
 
   const manifest: StoryManifest = {
@@ -651,7 +666,7 @@ export interface BundlePayload {
 export function buildBundlePayload(
   dir: string,
   manifest: StoryManifest,
-  encodeFile: (relPath: string) => string | null,
+  encodeFile: (relPath: string, data: Buffer) => string | null,
 ): BundlePayload {
   const assets: Record<string, string> = {};
   const aliases: Record<string, string> = {};
@@ -660,16 +675,21 @@ export function buildBundlePayload(
   const register = (relPath: string) => {
     if (assets[relPath] || aliases[relPath]) return;
     const full = path.join(dir, relPath);
-    if (!fs.existsSync(full)) return;
-    // Always hash actual bytes on disk rather than trusting manifest.json, so an updated PNG
-    // whose manifest wasn't rewritten yet can never collide with an older baseline's hash.
-    const hash = sha256File(full).sha256;
+    let data: Buffer;
+    try {
+      data = fs.readFileSync(full);
+    } catch {
+      return;
+    }
+    // Hash and encode from the same in-memory Buffer so concurrent captures can never
+    // substitute different bytes between the hash read and the encode read.
+    const hash = crypto.createHash('sha256').update(data).digest('hex');
     const existingPath = byHash.get(hash);
     if (existingPath) {
       aliases[relPath] = existingPath;
       return;
     }
-    const encoded = encodeFile(relPath);
+    const encoded = encodeFile(relPath, data);
     if (!encoded) return;
     assets[relPath] = encoded;
     byHash.set(hash, relPath);

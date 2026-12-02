@@ -39,19 +39,21 @@ const viewerHtml = fs.readFileSync(path.join(here, 'viewer.html'), 'utf8');
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-stories-bundle-'));
 const hasSips = process.platform === 'darwin' && !rawPng && spawnSync('which', ['sips']).status === 0;
 
-function encodeImage(relPath) {
-  const src = path.join(dir, relPath);
-  if (!fs.existsSync(src)) return null;
+function encodeImage(relPath, data) {
   if (hasSips) {
-    const outJpg = path.join(tmpDir, `${relPath.replace(/[^a-zA-Z0-9._-]/g, '_')}.jpg`);
-    const r = spawnSync('sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '80', '-Z', String(maxPx), src, '--out', outJpg], {
+    const safeName = relPath.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const inPng = path.join(tmpDir, `${safeName}.in.png`);
+    const outJpg = path.join(tmpDir, `${safeName}.jpg`);
+    // Write the exact hashed Buffer to a private temp file so sips encodes those exact bytes.
+    fs.writeFileSync(inPng, data);
+    const r = spawnSync('sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '80', '-Z', String(maxPx), inPng, '--out', outJpg], {
       encoding: 'utf8',
     });
     if (r.status === 0 && fs.existsSync(outJpg)) {
       return `data:image/jpeg;base64,${fs.readFileSync(outJpg).toString('base64')}`;
     }
   }
-  return `data:image/png;base64,${fs.readFileSync(src).toString('base64')}`;
+  return `data:image/png;base64,${data.toString('base64')}`;
 }
 
 let bundle;
