@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { saveBaseline, syncViewerHtml } from './lib.ts';
+import { loadManifest, saveBaseline, syncViewerHtml } from './lib.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = fs.realpathSync(path.resolve(here, '../..'));
@@ -76,9 +76,14 @@ for (const platform of opts.platforms) {
 
 syncViewerHtml(repoRoot, opts.out);
 
-if (opts.saveBaseline && !failed) {
-  const b = saveBaseline(opts.out);
-  console.log(`Saved baseline (${Object.keys(b.shots).length} shots) to ${path.join(opts.out, 'baseline')}`);
+if (opts.saveBaseline) {
+  const manifest = loadManifest(opts.out);
+  if (!failed && manifest && manifest.errors.length === 0 && Object.keys(manifest.shots).length > 0) {
+    const b = saveBaseline(opts.out);
+    console.log(`Saved baseline (${Object.keys(b.shots).length} shots) to ${path.join(opts.out, 'baseline')}`);
+  } else {
+    console.error('Skipping --save-baseline because the manifest still has capture errors.');
+  }
 }
 
 if (opts.serve) {

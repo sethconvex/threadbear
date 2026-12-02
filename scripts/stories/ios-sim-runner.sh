@@ -130,11 +130,14 @@ def is_unsettled_frame(png_path):
             return False
         raw = zlib.decompress(bytes(idat))
         stride = 1 + width * bpp
-        # Sample across 22%..88% height (strictly below status bar, nav bar, and search bar).
+        # Sample a dense ~120x120 grid across 22%..94% height (strictly below the status bar,
+        # nav bar, and inbox search bar, while still covering top sheets and bottom composers).
         y_start = int(height * 0.22)
-        y_end = int(height * 0.88)
-        step = max(1, (y_end - y_start) // 36)
-        x_points = [int(width * (0.1 + 0.08 * i)) for i in range(11)]
+        y_end = int(height * 0.94)
+        y_step = max(1, (y_end - y_start) // 120)
+        x_step = max(1, width // 120)
+        x_start = int(width * 0.04)
+        x_end = int(width * 0.96)
         prev = bytearray(width * bpp)
         samples = []
         for y in range(y_end):
@@ -161,18 +164,19 @@ def is_unsettled_frame(png_path):
                     pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
                     cur[i] = (cur[i] + pr) & 0xFF
             prev = cur
-            if y >= y_start and (y - y_start) % step == 0:
-                for x in x_points:
+            if y >= y_start and (y - y_start) % y_step == 0:
+                for x in range(x_start, x_end, x_step):
                     idx = x * bpp
                     samples.append((cur[idx], cur[idx + 1], cur[idx + 2]))
         if not samples:
             return False
         # Estimate background from median luminance pixel, then require real foreground contrast
-        # (RGB channel sum distance > 90, which rejects both solid launch screens and dimmed skeletons).
+        # (RGB channel sum distance > 90 rejects solid launch screens and dimmed loading skeletons
+        # while comfortably accepting sparse valid screens like light New Thread and Running).
         by_luma = sorted(samples, key=lambda px: px[0] + px[1] + px[2])
         bg = by_luma[len(by_luma) // 2]
         strong = sum(1 for px in samples if abs(px[0] - bg[0]) + abs(px[1] - bg[1]) + abs(px[2] - bg[2]) > 90)
-        return strong < max(3, int(len(samples) * 0.01))
+        return strong < max(12, int(len(samples) * 0.0015))
     except Exception:
         return False
 

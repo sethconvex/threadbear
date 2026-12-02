@@ -203,9 +203,12 @@ test('manifest merge preserves other platforms, scopes errors to attempted stori
   assert.ok(afterFiltered.shots[shotKey('desktop', 'dark', 'inbox/default')]);
   assert.equal(afterFiltered.errors.length, 1);
   assert.equal(afterFiltered.errors[0]?.storyId, 'thread/approval');
+
+  // saveBaseline must refuse to overwrite the baseline while retained errors exist in the manifest.
+  assert.throws(() => saveBaseline(dir), /unresolved capture error/);
 });
 
-test('bundle deduplicates unchanged baselines and safely escapes $ replacement patterns', (t) => {
+test('bundle deduplicates unchanged baselines using on-disk bytes and safely escapes $ replacement patterns', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-stories-bundle-test-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -220,11 +223,16 @@ test('bundle deduplicates unchanged baselines and safely escapes $ replacement p
     host: 'test-mac',
     themes: ['dark'],
     shots: [shot],
-    errors: [{ storyId: 'inbox/empty', platform: 'desktop', theme: 'dark', error: "bash $'quoted' $& $$", at: '2026-12-02T00:00:00Z' }],
-    attemptedStoryIds: ['thread/approval', 'inbox/empty'],
+    errors: [],
+    attemptedStoryIds: ['thread/approval'],
   });
   saveBaseline(dir);
-  const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+
+  // Add an error containing $' / $& / $$ into manifest.json to verify callback escaping.
+  const manifestPath = path.join(dir, 'manifest.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  manifest.errors.push({ storyId: 'inbox/empty', platform: 'desktop', theme: 'dark', error: "bash $'quoted' $& $$", at: '2026-12-02T00:00:00Z' });
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest));
 
   let encodes = 0;
   const bundle = buildBundlePayload(dir, manifest, (p) => {
@@ -241,6 +249,14 @@ test('bundle deduplicates unchanged baselines and safely escapes $ replacement p
   // Replacement callback must preserve $' literally instead of splicing the rest of the document.
   assert.ok(injected.includes(`bash $'quoted' $& $$`));
   assert.equal(injected.match(/<body>/g)?.length, 1);
+
+  // Overwrite current shot on disk without updating manifest.json's stale sha256:
+  // deduplication must hash actual bytes on disk and keep current + baseline separate.
+  fs.writeFileSync(full, makeFakePng(100, 80, 99));
+  const changedBundle = buildBundlePayload(dir, manifest, (p) => `data:image/png;base64,${fs.readFileSync(path.join(dir, p)).toString('base64')}`);
+  assert.equal(Object.keys(changedBundle.assets).length, 2);
+  assert.equal(changedBundle.aliases['baseline/desktop/dark/thread__approval.png'], undefined);
+  assert.notEqual(changedBundle.assets[rel], changedBundle.assets['baseline/desktop/dark/thread__approval.png']);
 });
 
 test('filterStories, parseThemes, resolveIosBundleId, pickIosHost, and decodeRequestPath behave cleanly', (t) => {

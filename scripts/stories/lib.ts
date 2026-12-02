@@ -515,6 +515,11 @@ export function mergePlatformCaptures(
 export function saveBaseline(outDir: string, savedAt: string = new Date().toISOString()): BaselineManifest {
   const manifest = loadManifest(outDir);
   if (!manifest) throw new Error(`No manifest found in ${outDir}; capture screenshots first.`);
+  if (manifest.errors.length > 0) {
+    throw new Error(
+      `Refusing to save baseline while manifest has ${manifest.errors.length} unresolved capture error(s); fix or re-capture them first.`,
+    );
+  }
   const baselineDir = path.join(outDir, 'baseline');
   fs.mkdirSync(baselineDir, { recursive: true });
 
@@ -652,11 +657,13 @@ export function buildBundlePayload(
   const aliases: Record<string, string> = {};
   const byHash = new Map<string, string>();
 
-  const register = (relPath: string, knownHash?: string) => {
+  const register = (relPath: string) => {
     if (assets[relPath] || aliases[relPath]) return;
     const full = path.join(dir, relPath);
     if (!fs.existsSync(full)) return;
-    const hash = knownHash || sha256File(full).sha256;
+    // Always hash actual bytes on disk rather than trusting manifest.json, so an updated PNG
+    // whose manifest wasn't rewritten yet can never collide with an older baseline's hash.
+    const hash = sha256File(full).sha256;
     const existingPath = byHash.get(hash);
     if (existingPath) {
       aliases[relPath] = existingPath;
@@ -669,7 +676,7 @@ export function buildBundlePayload(
   };
 
   for (const shot of Object.values(manifest.shots)) {
-    register(shot.file, shot.sha256);
+    register(shot.file);
     if (shot.baselineFile) {
       register(shot.baselineFile);
     }

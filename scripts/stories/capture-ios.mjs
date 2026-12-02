@@ -111,17 +111,16 @@ const remoteHost = pickIosHost({
 const iosShotsDir = path.join(opts.out, 'shots', 'ios');
 fs.mkdirSync(iosShotsDir, { recursive: true });
 
-// Remove any pre-existing PNGs for the requested jobs so stale files can never pass as fresh captures.
-for (const job of jobs) {
-  const full = path.join(opts.out, shotRelativePath('ios', job.theme, job.storyId, 'shots'));
-  fs.rmSync(full, { force: true });
-}
-const resultsPath = path.join(iosShotsDir, 'results.json');
-fs.rmSync(resultsPath, { force: true });
-
+// Stage captures into a temp directory so a build or transport error leaves existing
+// screenshots and manifest.json intact instead of deleting files before updating the manifest.
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-ios-stories-'));
+const stagingOut = path.join(tmpDir, 'out');
+fs.mkdirSync(stagingOut, { recursive: true });
 const jobsFile = path.join(tmpDir, 'jobs.json');
 fs.writeFileSync(jobsFile, JSON.stringify(jobs, null, 2));
+
+const captured = [];
+const errors = [];
 
 try {
   if (remoteHost) {
@@ -200,7 +199,7 @@ try {
       throw new Error(`Remote iOS capture failed on ${remoteHost} (exit ${run.status})`);
     }
 
-    const pull = spawnSync('rsync', ['-az', `${remoteHost}:${remoteOut}/`, `${iosShotsDir}/`], { encoding: 'utf8' });
+    const pull = spawnSync('rsync', ['-az', `${remoteHost}:${remoteOut}/`, `${stagingOut}/`], { encoding: 'utf8' });
     if (pull.status !== 0) throw new Error(`Failed to copy screenshots from ${remoteHost}: ${pull.stderr}`);
   } else {
     console.log(`Capturing ${jobs.length} iPhone shots locally (${opts.simName || 'worktree simulator'})...`);
@@ -208,59 +207,59 @@ try {
     if (opts.simName) env.SIM_NAME = opts.simName;
     const run = spawnSync(
       '/bin/zsh',
-      [path.join(repoRoot, 'scripts', 'stories', 'ios-sim-runner.sh'), repoRoot, jobsFile, iosShotsDir, bundleId],
+      [path.join(repoRoot, 'scripts', 'stories', 'ios-sim-runner.sh'), repoRoot, jobsFile, stagingOut, bundleId],
       { cwd: repoRoot, env, stdio: 'inherit' },
     );
     if (run.status !== 0) {
       throw new Error(`Local iOS capture failed (exit ${run.status})`);
     }
   }
+
+  const runnerResults = new Map();
+  const resultsPath = path.join(stagingOut, 'results.json');
+  if (fs.existsSync(resultsPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(resultsPath, 'utf8'));
+      if (Array.isArray(parsed)) {
+        for (const entry of parsed) {
+          runnerResults.set(`${entry.theme}:${entry.storyId}`, entry);
+        }
+      }
+    } catch {
+      // Missing or malformed results will be caught per job below.
+    }
+  }
+
+  const baseline = loadBaseline(opts.out);
+  for (const job of jobs) {
+    const rel = shotRelativePath('ios', job.theme, job.storyId, 'shots');
+    const full = path.join(opts.out, rel);
+    const staged = path.join(stagingOut, job.theme, `${job.slug}.png`);
+    const res = runnerResults.get(`${job.theme}:${job.storyId}`);
+    if (res?.ok === true && fs.existsSync(staged)) {
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.copyFileSync(staged, full);
+      const shot = buildCapturedShot(opts.out, 'ios', job.theme, job.storyId, baseline);
+      captured.push(shot);
+      console.log(`  ok   ios      ${job.theme.padEnd(5)}  ${job.storyId} (${shot.width ?? '?'}x${shot.height ?? '?'}${shot.baselineDiff !== 'no-baseline' ? `, ${shot.baselineDiff}` : ''})`);
+    } else {
+      fs.rmSync(full, { force: true });
+      const message = res?.error || `capture did not succeed for ${rel}`;
+      errors.push({
+        storyId: job.storyId,
+        platform: 'ios',
+        theme: job.theme,
+        error: message,
+        at: new Date().toISOString(),
+      });
+      console.error(`  fail ios      ${job.theme.padEnd(5)}  ${job.storyId}: ${message}`);
+    }
+  }
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
 
-const runnerResults = new Map();
-if (fs.existsSync(resultsPath)) {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(resultsPath, 'utf8'));
-    if (Array.isArray(parsed)) {
-      for (const entry of parsed) {
-        runnerResults.set(`${entry.theme}:${entry.storyId}`, entry);
-      }
-    }
-  } catch {
-    // Missing or malformed results will be caught per job below.
-  }
-  fs.rmSync(resultsPath, { force: true });
-}
-
-const baseline = loadBaseline(opts.out);
-const captured = [];
-const errors = [];
-
-for (const job of jobs) {
-  const rel = shotRelativePath('ios', job.theme, job.storyId, 'shots');
-  const full = path.join(opts.out, rel);
-  const res = runnerResults.get(`${job.theme}:${job.storyId}`);
-  if (res?.ok === true && fs.existsSync(full)) {
-    const shot = buildCapturedShot(opts.out, 'ios', job.theme, job.storyId, baseline);
-    captured.push(shot);
-    console.log(`  ok   ios      ${job.theme.padEnd(5)}  ${job.storyId} (${shot.width ?? '?'}x${shot.height ?? '?'}${shot.baselineDiff !== 'no-baseline' ? `, ${shot.baselineDiff}` : ''})`);
-  } else {
-    fs.rmSync(full, { force: true });
-    const message = res?.error || `capture did not succeed for ${rel}`;
-    errors.push({
-      storyId: job.storyId,
-      platform: 'ios',
-      theme: job.theme,
-      error: message,
-      at: new Date().toISOString(),
-    });
-    console.error(`  fail ios      ${job.theme.padEnd(5)}  ${job.storyId}: ${message}`);
-  }
-}
-
-mergePlatformCaptures(opts.out, catalog, 'ios', {
+const merged = mergePlatformCaptures(opts.out, catalog, 'ios', {
   host: remoteHost || os.hostname(),
   themes,
   shots: captured,
@@ -270,11 +269,11 @@ mergePlatformCaptures(opts.out, catalog, 'ios', {
 syncViewerHtml(repoRoot, opts.out);
 
 if (opts.saveBaseline) {
-  if (errors.length === 0 && captured.length > 0) {
+  if (errors.length === 0 && merged.errors.length === 0 && captured.length > 0) {
     const b = saveBaseline(opts.out);
     console.log(`Saved baseline (${Object.keys(b.shots).length} shots) to ${path.join(opts.out, 'baseline')}`);
   } else {
-    console.error('Skipping --save-baseline because one or more captures failed.');
+    console.error('Skipping --save-baseline because the manifest still has capture errors.');
   }
 }
 

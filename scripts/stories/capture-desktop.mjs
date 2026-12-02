@@ -117,24 +117,26 @@ for (const [session, stories] of bySession.entries()) {
         const recipe = story.platforms.desktop;
         const rel = shotRelativePath('desktop', theme, story.id, 'shots');
         const dest = path.join(opts.out, rel);
+        const tmpShot = `${dest}.tmp.${process.pid}.png`;
         fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.rmSync(dest, { force: true });
         try {
           const targetSize = recipe.size || size;
           if (targetSize !== currentSize) {
             const [w, h] = targetSize.split('x').map(Number);
             if (Number.isFinite(w) && Number.isFinite(h)) {
-              runDevApp(['do', JSON.stringify({ cmd: 'resize', width: w, height: h }), '--id', id]);
+              runDevApp(['do', JSON.stringify({ cmd: 'resize', w, h }), '--id', id]);
               currentSize = targetSize;
             }
           }
           const stepArgs = recipe.steps.map((step) => JSON.stringify(step));
           runDevApp(['do', ...stepArgs, '--id', id]);
-          runDevApp(['shot', dest, '--id', id]);
+          runDevApp(['shot', tmpShot, '--id', id]);
+          fs.renameSync(tmpShot, dest);
           const shot = buildCapturedShot(opts.out, 'desktop', theme, story.id, baseline);
           captured.push(shot);
           console.log(`  ok   desktop  ${theme.padEnd(5)}  ${story.id} (${shot.width ?? '?'}x${shot.height ?? '?'}${shot.baselineDiff !== 'no-baseline' ? `, ${shot.baselineDiff}` : ''})`);
         } catch (err) {
+          fs.rmSync(tmpShot, { force: true });
           fs.rmSync(dest, { force: true });
           const message = err instanceof Error ? err.message : String(err);
           errors.push({ storyId: story.id, platform: 'desktop', theme, error: message, at: new Date().toISOString() });
@@ -152,7 +154,7 @@ for (const [session, stories] of bySession.entries()) {
   }
 }
 
-mergePlatformCaptures(opts.out, catalog, 'desktop', {
+const merged = mergePlatformCaptures(opts.out, catalog, 'desktop', {
   host: os.hostname(),
   themes,
   shots: captured,
@@ -162,11 +164,11 @@ mergePlatformCaptures(opts.out, catalog, 'desktop', {
 syncViewerHtml(repoRoot, opts.out);
 
 if (opts.saveBaseline) {
-  if (errors.length === 0 && captured.length > 0) {
+  if (errors.length === 0 && merged.errors.length === 0 && captured.length > 0) {
     const b = saveBaseline(opts.out);
     console.log(`Saved baseline (${Object.keys(b.shots).length} shots) to ${path.join(opts.out, 'baseline')}`);
   } else {
-    console.error('Skipping --save-baseline because one or more captures failed.');
+    console.error('Skipping --save-baseline because the manifest still has capture errors.');
   }
 }
 
