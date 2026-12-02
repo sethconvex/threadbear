@@ -17,9 +17,14 @@ Feature: Projects: the list, the page of cards and a project's own page
     When I show the Projects page
     Then the first project card is "Threadbear"
     And the sidebar's first project is "Threadbear"
+    And the Coordinated heading lists "Threadbear"
     When I press the control "Hide Coordinated"
     And I press the control "Show Coordinated"
     And I press the control "Hide Other projects"
+    When I open the project "Threadbear"
+    And I pause the project coordinator
+    Then the project coordinator is "paused"
+    And the Coordinated heading lists ""
 
   @projects.home
   Scenario: The search finds a project by what it's about

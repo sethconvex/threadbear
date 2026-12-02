@@ -1387,8 +1387,8 @@ the top of the Projects page looks through their names, state, goals, notes
 and folders: Return opens the top result and Escape clears it. Each card
 shows the first sentence of the project's goals under its name, and its
 open threads' count in the corner, which spins while any is working and has
-a blue dot while one needs you. Projects with a coordinator come first, in
-the sidebar and on the page, under a Coordinated heading, with the rest under
+a blue dot while one needs you. Projects whose coordinator is running (not
+paused) come first, in the sidebar and on the page, under a Coordinated heading, with the rest under
 Other projects; in the sidebar each heading folds its projects away.
 
 To start a thread in a project, press New Thread at the top of its page

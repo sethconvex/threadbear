@@ -95,3 +95,10 @@ Then('the first project card is {string}', async function (this: ThreadbearWorld
 Then('the sidebar\'s first project is {string}', async function (this: ThreadbearWorld, title: string) {
   await this.until(`"${title}" first in the sidebar`, (d) => d.sidebar.sections[0]?.name === title);
 });
+
+// The projects under the Coordinated heading (`coordinatedProjects`), by title.
+Then('the Coordinated heading lists {string}', async function (this: ThreadbearWorld, list: string) {
+  const want = list ? list.split(', ') : [];
+  await this.until(`Coordinated listing "${list}"`, (d) =>
+    JSON.stringify((d as Dump & { coordinatedProjects?: string[] }).coordinatedProjects ?? []) === JSON.stringify(want));
+});

@@ -103,7 +103,8 @@ impl Threadbear {
             .flatten()
     }
 
-    /// The projects with a coordinator, paused ones too.
+    /// The projects whose coordinator is running: a paused one's project
+    /// goes back among the others.
     pub(crate) fn coordinated_projects(&self) -> HashSet<&str> {
         if !self.coordinators_on() {
             return HashSet::new();
@@ -111,6 +112,7 @@ impl Threadbear {
         self.coordinators
             .list
             .iter()
+            .filter(|c| c.state == State::Active)
             .map(|c| c.project_id.as_str())
             .collect()
     }
