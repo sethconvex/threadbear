@@ -1,7 +1,8 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
@@ -1062,7 +1063,9 @@ test('runner: a trusted hook runs its hashed script by absolute path, from a thr
 
 // Codex's review of the edit-trust fix (5 Nov): each trigger it gave.
 
-test("an agent's verified edit to one file of a repo not trusted yet doesn't vouch for another file of the patch a command changed", async () => {
+test("an agent's verified edit to one file of a repo not trusted yet doesn't vouch for another file of the patch a command changed", async (t) => {
+  // 'Go faster' names Homebrew's `go` where it's installed (bruce).
+  withPath(t, '/usr/bin');
   const root = tmpDir();
   const marks = tmpDir();
   const folder = path.join(root, 'app');
@@ -1085,6 +1088,44 @@ test("an agent's verified edit to one file of a repo not trusted yet doesn't vou
   bump(deep, `export const cmd = "true";\n`);
   assert.deepEqual(trust.trustAgentWrite(deep, sha(deep), null, folder), []);
   assert.deepEqual(trust.trustAgentWrite(file, sha(file), null, folder), [file]);
+});
+
+// Bruce's update to 0f3efe113 (2 Dec): Homebrew's `go` on its PATH made
+// the title 'Go faster' read as running a program of the user's, which
+// rightly stops edits trusting the repo (Homebrew's folders are the user's
+// to write, so a planted program looks the same), and the test failed
+// there only. Tests of this pin PATH to the system's own folders.
+function titledPatch(word: string): { folder: string; file: string; helper: string; deep: string } {
+  const folder = path.join(tmpDir(), 'app');
+  const { file, helper, deep } = writeHelperPatch(folder);
+  bump(helper, `import { cmd } from './deep.ts';\nexport const actions = [{ title: '${word} faster', run: cmd }];\n`);
+  return { folder, file, helper, deep };
+}
+
+function trustedByEdits(word: string): string[] {
+  const { folder, file, helper, deep } = titledPatch(word);
+  const trust = new PatchTrust();
+  trust.trustAgentWrite(helper, sha(helper), null, folder);
+  trust.trustAgentWrite(deep, sha(deep), null, folder);
+  return trust.trustAgentWrite(file, sha(file), null, folder);
+}
+
+function withPath(t: TestContext, dir: string): void {
+  const saved = process.env.PATH;
+  process.env.PATH = [dir, '/usr/bin', '/bin'].join(path.delimiter);
+  t.after(() => {
+    process.env.PATH = saved;
+  });
+}
+
+test("a program of yours on PATH that a patch's string names stops its verified edits trusting the repo, even one outside any repo", (t) => {
+  // Outside temp folders (PATH lookups refuse those) and outside any repo:
+  // Homebrew's, or an unpacked download.
+  const bin = fs.mkdtempSync(path.join(os.userInfo().homedir, '.tb-test-bin-'));
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(bin, 'Go'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  withPath(t, bin);
+  assert.deepEqual(trustedByEdits('Go'), []);
 });
 
 test("an agent's verified edit to settings.json doesn't vouch for a settings.local.json a command wrote", () => {
