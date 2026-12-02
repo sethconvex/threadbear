@@ -322,7 +322,7 @@ async function stillCamera(world: ThreadbearWorld): Promise<number[]> {
   return camera;
 }
 type WheelAt = 'middle' | 'beside';
-async function wheelOverBoard(world: ThreadbearWorld, withCommand: boolean, start: WheelAt = 'middle', carryOnBeside = false, besideNotches = 4): Promise<void> {
+async function wheelOverBoard(world: ThreadbearWorld, withCommand: boolean, start: WheelAt = 'middle', carryOn = false): Promise<void> {
   assert.equal(process.platform, 'darwin');
   assert.equal(process.env.TB_REAL_SCREEN, '1', 'Real wheel events run only on a check host desktop');
   const { guardInput, screenWindows, swiftTool } = await import('../tools/real-screen.ts');
@@ -339,7 +339,7 @@ async function wheelOverBoard(world: ThreadbearWorld, withCommand: boolean, star
   // the scenario checks, so a card there fails rather than passes).
   const point = (where: WheelAt): [number, number] => [Math.round(where === 'middle' ? x + w / 2 : x + 60), Math.round(y + h * 0.45)];
   const at = point(start);
-  const then = point('beside');
+  const then = point(start === 'middle' ? 'beside' : 'middle');
   // The pointer in place first, and only then where the board sits: the
   // pointer coming into the window can settle the board a little (16 points,
   // 1 Dec), which isn't the wheel's doing.
@@ -348,10 +348,13 @@ async function wheelOverBoard(world: ThreadbearWorld, withCommand: boolean, star
   await sleep(600);
   wheelFrom.set(world, await stillCamera(world));
   pageFrom.set(world, await cardScrolls(world).catch(() => []));
-  guardInput(pid, carryOnBeside ? [at, then] : [at]);
+  guardInput(pid, carryOn ? [at, then] : [at]);
   // Down, away from the top a page opens at: up there it has nowhere to go.
-  const args = [String(at[0]), String(at[1]), '-3', ...(withCommand ? ['cmd'] : [])];
-  if (carryOnBeside) args.push('then', String(then[0]), String(then[1]), String(-besideNotches));
+  // One notch on the board before carrying on over the card, so the zoom
+  // (anchored beside it) leaves the card under the middle.
+  const first = carryOn && start === 'beside' ? '-1' : '-3';
+  const args = [String(at[0]), String(at[1]), first, ...(withCommand ? ['cmd'] : [])];
+  if (carryOn) args.push('then', String(then[0]), String(then[1]), '-4');
   execFileSync(swiftTool('post-wheel'), args);
   await sleep(500);
 }
@@ -364,9 +367,8 @@ When('I turn the mouse wheel with Command over the middle of the board', async f
 When('I spin the mouse wheel over the middle of the board and carry on beside it', async function (this: ThreadbearWorld) {
   await wheelOverBoard(this, false, 'middle', true);
 });
-// 15 notches, 60 ms apart: well past the moment a spin carried off a page lets go.
-When('I spin the mouse wheel over the middle of the board and keep turning it beside it', async function (this: ThreadbearWorld) {
-  await wheelOverBoard(this, false, 'middle', true, 15);
+When('I spin the mouse wheel beside the middle of the board and carry on over it', async function (this: ThreadbearWorld) {
+  await wheelOverBoard(this, false, 'beside', true);
 });
 When('I turn the mouse wheel beside the middle of the board', async function (this: ThreadbearWorld) {
   await wheelOverBoard(this, false, 'beside');
