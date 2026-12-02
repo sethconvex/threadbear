@@ -120,3 +120,30 @@ export function withTicks(tasks: ProjectTask[], ticks: ReadonlyMap<string, Tick>
     return tick && tick.rev === t.rev ? { ...t, state: tick.state } : t;
   });
 }
+
+// Adding one (phone:createTask, API 125): a backend older than that has no way
+// to, so the section stays hidden there until a project has tasks.
+export const CREATE_TASK_API = 125;
+export const canAddTasks = (apiVersion: number | undefined) => apiVersion !== undefined && apiVersion >= CREATE_TASK_API;
+
+// The server's limit (runner/src/project-task-limits.ts, TASK_TITLE_MAX).
+export const TASK_TITLE_MAX = 80;
+
+// A title as the server keeps it: one line, no closing full stop.
+export const cleanTitle = (s: string) => s.replace(/\s+/g, ' ').trim().replace(/\.$/, '');
+
+// A task on its way: shown at once as a row with no number, until the live
+// list has the one the server made (`id`, once it answers).
+export type Adding = { key: string; title: string; id?: string };
+
+// The tasks with the ones still being added at the end of the top level. One
+// whose id the live list has is there already, so it isn't shown twice.
+export function withAdding(tasks: ProjectTask[], adding: readonly Adding[]): ProjectTask[] {
+  const ids = new Set(tasks.map((t) => t.id));
+  const waiting = adding.filter((a) => a.id === undefined || !ids.has(a.id));
+  if (!waiting.length) return tasks;
+  const last = Math.max(0, ...tasks.filter((t) => t.parentId === undefined).map((t) => t.order));
+  return [...tasks, ...waiting.map((a, i): ProjectTask => ({ id: `pending:${a.key}`, number: 0, type: 'task', title: a.title, state: 'todo', threadIds: [], order: last + 1 + i, rev: 0 }))];
+}
+
+export const isPending = (t: ProjectTask) => t.id.startsWith('pending:');

@@ -1,7 +1,7 @@
 // node --test web/src/project-tasks.test.ts
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { grouped, nextState, ownerLabel, statusOf, threadLive, withTicks, type ProjectTask, type ThreadLive } from './project-tasks.ts';
+import { canAddTasks, cleanTitle, grouped, isPending, nextState, ownerLabel, statusOf, threadLive, withAdding, withTicks, type ProjectTask, type ThreadLive } from './project-tasks.ts';
 import type { ThreadRow } from './sections.ts';
 
 let n = 0;
@@ -79,4 +79,44 @@ test('a tick shows at once and is spent once the task moves on', () => {
   assert.equal(withTicks([t], ticks)[0].state, 'done');
   // Landed, or changed elsewhere: the live row wins.
   assert.equal(withTicks([{ ...t, rev: 4, state: 'doing' }], ticks)[0].state, 'doing');
+});
+
+test('the New task field needs a backend with phone:createTask (API 125)', () => {
+  assert.equal(canAddTasks(undefined), false);
+  assert.equal(canAddTasks(124), false);
+  assert.equal(canAddTasks(125), true);
+  assert.equal(canAddTasks(130), true);
+});
+
+test('a title is cleaned as the server keeps it', () => {
+  assert.equal(cleanTitle('  Ship   the\nthing. '), 'Ship the thing');
+  assert.equal(cleanTitle('   '), '');
+  assert.equal(cleanTitle('Why...'), 'Why..');
+});
+
+test('one being added shows at the end of the top level until the live list has it', () => {
+  const a = task({ order: 3 });
+  const sub = task({ parentId: a.id, order: 9 });
+  const shown = withAdding([a, sub], [{ key: '1', title: 'New one' }]);
+  assert.equal(shown.length, 3);
+  const pending = shown[2];
+  assert.ok(isPending(pending));
+  assert.equal(pending.title, 'New one');
+  assert.equal(pending.order, 4);
+  assert.equal(pending.parentId, undefined);
+  assert.deepEqual(shape(shown), [['todo', [`${a.id}@0`, `${sub.id}@1`, `${pending.id}@0`]]]);
+  // Answered but not in the live list yet: still standing in.
+  assert.equal(withAdding([a], [{ key: '1', title: 'New one', id: 'made' }]).length, 2);
+  // In the live list: shown once, as the real one.
+  const made = task({ id: 'made', title: 'New one' });
+  assert.deepEqual(withAdding([a, made], [{ key: '1', title: 'New one', id: 'made' }]).map((t) => t.id), [a.id, 'made']);
+  assert.ok(!isPending(made));
+});
+
+test('several being added keep the order they were typed in, even with no tasks yet', () => {
+  const shown = withAdding([], [
+    { key: '1', title: 'First' },
+    { key: '2', title: 'Second' },
+  ]);
+  assert.deepEqual(shape(shown), [['todo', ['pending:1@0', 'pending:2@0']]]);
 });

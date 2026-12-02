@@ -404,6 +404,9 @@ button.fold:hover > svg:last-child, button.fold:focus-visible > svg:last-child {
 .tasks-problem { display: flex; align-items: center; gap: 6px; margin: 0 0 6px; font-size: 13px; color: var(--red); }
 .tasks-problem .clear { display: grid; place-items: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--faint); }
 .tasks-problem .clear svg { width: 10px; height: 10px; }
+.task-new { margin: 2px 0 4px; }
+.task-new-left { flex: none; font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.task-row.pending { opacity: 0.6; }
 .task-group-head { display: flex; align-items: center; gap: 6px; width: 100%; padding: 12px 0 4px; border: 0; background: none; font-size: 12px; color: var(--faint); text-align: left; }
 .task-group-head .tasks-heading { font-weight: 600; color: var(--muted); }
 .task-group-head > svg { width: 10px; height: 10px; transition: transform 0.15s; }

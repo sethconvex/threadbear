@@ -1413,7 +1413,8 @@ row to open its thread. Agents add and move them as they work, and open
 questions about where a project goes next fill in by themselves as you talk
 them through in its threads, then tick themselves off once you've answered.
 They're kept in your Convex deployment, so the phone and the website have
-the same list. (They replaced the Notion task boards projects could show
+the same list; on a project's page on the website you can add one in New task
+and tick them off too. (They replaced the Notion task boards projects could show
 until December 2026.)
 
 A Notion card mentioned in a message shows as a chip with its title; click
