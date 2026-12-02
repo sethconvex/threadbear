@@ -411,8 +411,6 @@ What's left:
   across. Then it goes too.
 - `runner/src/swift-changes.ts` stays: forks' own Swift commits still need
   porting after the folder's gone from Mike's copy.
-- The site's clips were filmed in the Swift app and need refilming in the
-  GPUI app (`site/scripts/clips.mjs` says so).
 - Comments saying a file was ported from `app/Sources/...` are history and
   stay.
 

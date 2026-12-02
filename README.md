@@ -46,7 +46,7 @@ When a thread needs you, it says exactly what, with the choices as buttons.
 
 When the agent isn't sure how something should look, it shows you a few side by side.
 
-<p align="center"><img src="docs/readme/options.gif" width="880" alt="The options window stepping through three designs, then showing them side by side with one picked and a note added"></p>
+<p align="center"><img src="docs/readme/options.gif" width="880" alt="The options window stepping through three designs, then showing them side by side with one picked and a reply typed"></p>
 
 ### Inbox zero
 

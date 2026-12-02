@@ -102,7 +102,7 @@ const SLIDES = [
     "A Threadbear thread whose last turn ended with three asks: accept an agreement in App Store Connect, who gets the beta and whether to send the release notes. Each is answered with a click, then the thread goes off to work and its reply streams in."],
   ["options", "columns", "Options",
     "When the agent isn't sure how something should look, it shows you a few side by side.",
-    "Threadbear's options window stepping through three designs for a walking app's walk done screen, map first, stats first and secret first, then showing them side by side with the second picked and a note added."],
+    "Threadbear's options window stepping through three designs for a walking app's walk done screen, map first, stats first and secret first, then showing them side by side with the second picked and a reply typed."],
   ["inbox", "check", "Inbox zero",
     "Working threads drop into Running and done ones archive with a click, so your inbox is only what needs you.",
     "Three finished threads archived one after another in Threadbear, each flying off into the archive and leaving the inbox shorter."],
