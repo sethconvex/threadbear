@@ -65,7 +65,7 @@ draw it ourselves with no OS code, **web** needs the embedded web engine,
 | Sidebar and inbox | build | Sections, hover buttons, row menus, hibernate presets. The rules are ported from `ThreadbearCore` with shared fixtures. | L |
 | Cards (done, needs you, approvals, questions) | build | Same text engine as the transcript, with real fields placed inside the flow. | L |
 | The window and its panels (BearDock) | build + shim | [Its own crate](#beardock). | L |
-| Highlights | kit + build | Native list, folds, Notion board. | M |
+| Highlights | kit + build | Native list, folds. | M |
 | Options review window | build + shim | Pan and zoom, video and HTML shots use the shared players. | L |
 | File previews and Quick Look | build + web | [In-app viewer](#quick-look). | L |
 | Web panels, patches panels, Convex | web | [Web view choice](#choice-1-the-web-view). | L |

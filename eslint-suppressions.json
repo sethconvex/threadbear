@@ -596,11 +596,6 @@
       "count": 3
     }
   },
-  "runner/test/unit/notion-tasks.test.ts": {
-    "mikecann-lint/no-sleep-in-tests": {
-      "count": 1
-    }
-  },
   "runner/test/unit/patch-hash-binding.test.ts": {
     "mikecann-lint/no-sleep-in-tests": {
       "count": 3

@@ -3,7 +3,7 @@
 // `projects.updated`), whose page is open, and what Mike can do to a project
 // by hand. Each change shows at once and goes back, with the runner's reason,
 // if the runner refuses (`updateProject`); what can't be guessed (a new
-// project, an icon, reading the Notion board) spins where it was asked for and
+// project, an icon) spins where it was asked for and
 // takes no second click until it lands.
 //
 // Also the parts every project view shares: a project's icon
@@ -40,7 +40,7 @@ pub(crate) struct ProjectsState {
     /// same results (`projectSearchQuery`).
     pub(crate) search: Option<(Entity<InputState>, Subscription)>,
     /// Work on its way with nothing to show till it lands (`BusyKey`): "new",
-    /// "icon:<id>", "tasks:<id>", "librarian:<thread>".
+    /// "icon:<id>", "librarian:<thread>".
     pub(crate) busy: HashSet<String>,
     /// The sidebar's Archived projects, unfolded.
     pub(crate) archived_open: bool,
@@ -94,7 +94,6 @@ pub(crate) struct Editing {
 pub(crate) enum ProjectAction {
     Open(String),
     Archive(String, bool),
-    Notion(String),
     Merge(String, String),
     CopyId(String),
     Delete(String),
@@ -654,93 +653,6 @@ impl Threadbear {
         .detach();
     }
 
-    /// Reads the project's Notion board again (`refreshProjectTasks`). Quiet
-    /// when it fails on its own: the board shows Notion's error itself.
-    /// `force` is the refresh button, which spins, and says if the runner
-    /// couldn't be asked.
-    pub(crate) fn refresh_project_tasks(&mut self, id: &str, force: bool, cx: &mut Context<Self>) {
-        let key = format!("tasks:{id}");
-        if self.project(id).is_none_or(|p| p.notion.is_none()) || self.projects.busy.contains(&key)
-        {
-            return;
-        }
-        if force {
-            self.projects.busy.insert(key.clone());
-            cx.notify();
-        }
-        let params = json!({ "projectId": id, "force": force });
-        let going = if force {
-            Some(crate::call_action(
-                self.client.clone(),
-                "projects.refreshTasks",
-                params.clone(),
-            ))
-        } else {
-            None
-        };
-        let client = self.client.clone();
-        cx.spawn(async move |this, cx| {
-            let res = match going {
-                Some(going) => going.await,
-                None => call(client, "projects.refreshTasks", params).await,
-            };
-            this.update(cx, |this, cx| {
-                this.projects.busy.remove(&key);
-                match res {
-                    Ok(v) => {
-                        if let Some(project) = Project::decode(&v["project"]) {
-                            this.replace_project(project);
-                        }
-                    }
-                    Err(e) if force => this.show_error(e.message, cx),
-                    Err(_) => {}
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Asks for the Notion page with the project's task board
-    /// (`linkProjectNotion`); left empty, it comes off.
-    pub(crate) fn link_project_notion(
-        &mut self,
-        id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(project) = self.project(id).cloned() else {
-            return;
-        };
-        let field = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("https://www.notion.so/…")
-                .default_value(project.notion.clone().unwrap_or_default())
-        });
-        let (entity, typed, id) = (cx.entity().downgrade(), field.clone(), id.to_owned());
-        let title = format!("Notion page for {}", project.title);
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let (entity, field, id, was) = (entity.clone(), typed.clone(), id.clone(), project.notion.clone().unwrap_or_default());
-            dialog
-                .title(title.clone())
-                .width(px(420.))
-                .description("Paste the link to a Notion page with a Tasks database on it, or to the database itself. Leave it empty to take it off.")
-                .child(Input::new(&typed))
-                .button_props(DialogButtonProps::default().ok_text("Save").show_cancel(true))
-                .on_ok(move |_, _, cx| {
-                    let url = field.read(cx).value().trim().to_owned();
-                    if url != was {
-                        entity.update(cx, |this, cx| this.update_project(&id, Update { notion: Some(url), ..Default::default() }, cx)).ok();
-                    }
-                    true
-                })
-        });
-        let handle = field.read(cx).focus_handle(cx);
-        window.focus(&handle, cx);
-        crate::web_panels::keyboard_to_app(window);
-    }
-
     // ---- A thread's projects ----
 
     /// What Mike does by hand (`setProjects`): an added project is pinned (so
@@ -977,7 +889,7 @@ impl Threadbear {
         MenuRow::submenu("Projects", "square.stack", rows)
     }
 
-    /// `ProjectMenu`: archive, the Notion page, parts, merge and delete. On a
+    /// `ProjectMenu`: archive, merge and delete. On a
     /// card, a sidebar heading and the bar's ... over its page.
     pub(crate) fn project_menu_rows(&self, project: &Project) -> Vec<MenuRow> {
         let id = project.id.clone();
@@ -1004,15 +916,6 @@ impl Threadbear {
                 act(ProjectAction::Archive(id.clone(), true)),
             )
         });
-        rows.push(MenuRow::item(
-            if project.notion.is_none() {
-                "Add Notion Page…"
-            } else {
-                "Notion Page…"
-            },
-            "checklist",
-            act(ProjectAction::Notion(id.clone())),
-        ));
         let others: Vec<&Project> = self
             .projects
             .list
@@ -1087,7 +990,6 @@ impl Threadbear {
                 },
                 cx,
             ),
-            ProjectAction::Notion(id) => self.link_project_notion(&id, window, cx),
             ProjectAction::Merge(id, into) => self.merge_project(&id, &into, window, cx),
             ProjectAction::CopyId(id) => cx.write_to_clipboard(ClipboardItem::new_string(id)),
             ProjectAction::Delete(id) => self.delete_project(&id, window, cx),

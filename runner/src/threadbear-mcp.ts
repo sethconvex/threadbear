@@ -1438,11 +1438,8 @@ export function buildThreadbearTools(
     ...(p.goals ? { goals: p.goals } : {}),
     ...(p.state ? { state: p.state } : {}),
     ...(p.notes ? { notes: p.notes } : {}),
-    ...(p.notion ? { notion: p.notion } : {}),
     // read_project lists them, titles and all (Codex review).
     ...(p.links?.length ? { links: p.links } : {}),
-    // Every field of each, as read_project prints them (Codex review).
-    ...(p.tasks?.items.length ? { tasks: p.tasks.items } : {}),
   });
   // The thread most above `caller` among those told about any of these
   // projects (in its own list, or saying it's in it, so a thread still on a
@@ -1597,7 +1594,6 @@ export function buildThreadbearTools(
           `Goals: ${p.goals || '(none yet)'}`,
           `State: ${p.state || '(none yet)'}`,
           `Links: ${(p.links ?? []).map((l) => `${l.title} ${l.url}`).join(' · ') || 'none'}`,
-          ...tasksLines(p),
           ...(opts.tasks?.()?.on() ? ['', taskLines(await opts.tasks()!.list({ projectId: p.id }), p.title)] : []),
           '',
           'Notes:',
@@ -1654,7 +1650,7 @@ export function buildThreadbearTools(
     ),
     tool(
       'update_project',
-      `Changes a project: title, goals, state, notes, links, folders, icon or Notion task board${opts.coordinators?.()?.on() ? ', or hands it to its coordinator' : ''}. Keep state current as work moves on (what's done, what's next, what's blocked). Notes are for what a later thread should know that the repo doesn't say: decisions and why, gotchas, what's still owed. They're not a log of what landed (git and the docs have that), so when something you note replaces an older note, fix that note with editNotes rather than adding another; notes replaces them all, for a real restructure. When the project gets a place the user will keep going back to (it goes live, gets an admin page, a dashboard, a store listing), add it with addLinks: links show at the top of every one of its threads' Highlights. The librarian finds icons by itself from the project's folders, so only set one when the user asks or the project gets a new app icon somewhere it wouldn't look.`,
+      `Changes a project: title, goals, state, notes, links, folders or icon${opts.coordinators?.()?.on() ? ', or hands it to its coordinator' : ''}. Keep state current as work moves on (what's done, what's next, what's blocked). Notes are for what a later thread should know that the repo doesn't say: decisions and why, gotchas, what's still owed. They're not a log of what landed (git and the docs have that), so when something you note replaces an older note, fix that note with editNotes rather than adding another; notes replaces them all, for a real restructure. When the project gets a place the user will keep going back to (it goes live, gets an admin page, a dashboard, a store listing), add it with addLinks: links show at the top of every one of its threads' Highlights. The librarian finds icons by itself from the project's folders, so only set one when the user asks or the project gets a new app icon somewhere it wouldn't look.`,
       {
         project: z.string().describe('Project id, id prefix or title.'),
         title: z.string().optional(),
@@ -1676,21 +1672,16 @@ export function buildThreadbearTools(
           .string()
           .optional()
           .describe('A picture\'s absolute or ~ path (PNG, ICNS or .ico), an SF Symbol name such as "film", or "auto" to let the librarian find one again.'),
-        notion: z
-          .string()
-          .optional()
-          .describe(
-            "A Notion page (or database) with the project's task board on it: a database with a Status column (To do, Doing, Waiting, Done), Who, Due and Thread (the thread id working on it). The project page shows the board, read every few minutes. Empty takes it off.",
-          ),
         ...coordinatorParam,
       },
-      // A `parent` from an older session (parts, dropped 28 Nov 2026) is ignored.
-      handle(async ({ project: q, title, mikeAsked, goals, state, notes, editNotes, appendNote, links, addLinks, removeLinks, addFolders, removeFolders, icon, notion, coordinator }, extra) => {
+      // A `parent` from an older session (parts, dropped 28 Nov 2026) is
+      // ignored, and so is a `notion` (Notion task boards, dropped 2 Dec 2026).
+      handle(async ({ project: q, title, mikeAsked, goals, state, notes, editNotes, appendNote, links, addLinks, removeLinks, addFolders, removeFolders, icon, coordinator }, extra) => {
         const pc = mustProjects();
         const p = await project(q);
         if (coordinator) coordinatorFirst(coordinator, p);
         // Only a coordinator: nothing else in the brief changes.
-        const briefUntouched = [title, goals, state, notes, editNotes, appendNote, links, addLinks, removeLinks, addFolders, removeFolders, icon, notion].every((x) => x === undefined);
+        const briefUntouched = [title, goals, state, notes, editNotes, appendNote, links, addLinks, removeLinks, addFolders, removeFolders, icon].every((x) => x === undefined);
         if (coordinator && briefUntouched) return `"${p.title}" (${p.id}).${await handToCoordinator(p.id, coordinator, extra?.signal)}`;
         if (editNotes !== undefined && notes !== undefined) throw new Error('Give notes or editNotes, not both: notes replaces them all.');
         // Edits that don't match fail here, before anyone is asked.
@@ -1699,8 +1690,6 @@ export function buildThreadbearTools(
         // goals, state, notes, folders) is a message to each of them. Its
         // threads are the project's own list and every thread that says it's
         // in it, so a thread still on a draining runner counts too.
-        // The Notion board too: its cards are listed to those threads, and
-        // the brief tells them to keep it moving.
         const caller = await restricted();
         const added = addFolders?.length ? await Promise.all(addFolders.map(folder)) : undefined;
         let judged = false;
@@ -1708,11 +1697,11 @@ export function buildThreadbearTools(
         // this thread reaches, or what the card was shown for. Checked again
         // where it's saved against every thread in the project then.
         let ceiling: PermissionMode = caller?.mode ?? 'full';
-        if (caller && ([title, goals, state, notes, editNotes, appendNote, notion, links].some((x) => x !== undefined) || addFolders?.length || addLinks?.length)) {
+        if (caller && ([title, goals, state, notes, editNotes, appendNote, links].some((x) => x !== undefined) || addFolders?.length || addLinks?.length)) {
           const top = await topTold([p.id], caller);
           if (top) {
             ceiling = higherOf(caller.mode, top.mode);
-            const fields = Object.fromEntries(Object.entries({ title, goals, state, notes, editNotes, appendNote, addFolders: added, notion, links, addLinks }).filter(([, v]) => v !== undefined));
+            const fields = Object.fromEntries(Object.entries({ title, goals, state, notes, editNotes, appendNote, addFolders: added, links, addLinks }).filter(([, v]) => v !== undefined));
             // Judged against what that thread is told now (projects.ts, Brief
             // ceilings): allowed, the change goes into that, so a reviewer
             // shown only the lines changed from the brief as it stands
@@ -1745,7 +1734,7 @@ export function buildThreadbearTools(
         // check, as for the other changes that wait).
         await sameCaller(caller);
         const authority = { ceiling, writer: selfId, ...(folders ? { foldersAdded: added ?? [], foldersRemoved: dropped } : {}) };
-        const fields = { ...authority, title, goals, state, links, folders, notion, by: mikeAsked ? ('mike' as const) : ('agent' as const),
+        const fields = { ...authority, title, goals, state, links, folders, by: mikeAsked ? ('mike' as const) : ('agent' as const),
           ...(coordinatorEdit ? { ifUnchanged: { ...(goals !== undefined ? { goals: p.goals } : {}), ...(state !== undefined ? { state: p.state } : {}), ...(notes !== undefined ? { notes: p.notes } : {}) } } : {}),
         };
         // New notes and a paragraph on the end are saved as one, as they were
@@ -3217,27 +3206,6 @@ export function threadbearMcpServer(control: ThreadControl, selfId: string, sche
   });
   server.tools = [...ALWAYS_ASK_TOOLS].map((name) => ({ name: name.split('__').at(-1)!, permission_policy: 'always_ask' as const }));
   return server;
-}
-
-// A project's Notion board for read_project: open cards by column, then
-// how many are done. Agents move cards with the Notion tools.
-function tasksLines(p: Project): string[] {
-  if (!p.notion) return [];
-  const t = p.tasks;
-  if (!t || t.loading) return [`Tasks: on Notion at ${p.notion} (not read yet)`];
-  const out = [`Tasks (Notion board ${t.url}${t.error ? `; the last read failed: ${t.error}` : ''}):`];
-  for (const c of t.columns) {
-    const items = t.items.filter((i) => i.status === c.name);
-    if (!items.length) continue;
-    if (c.kind === 'done') {
-      out.push(`- ${c.name}: ${items.length}`);
-      continue;
-    }
-    out.push(`- ${c.name}:`);
-    for (const i of items) out.push(`  - ${i.title}${i.who.length ? ` (${i.who.join(', ')})` : ''}${i.due ? `, due ${i.due}` : ''}${i.thread ? `, thread ${i.thread}` : ''} ${i.url}`);
-  }
-  if (t.more) out.push('- (only the first 100 cards)');
-  return out;
 }
 
 // A project's tasks for list_tasks and read_project: nested two spaces a

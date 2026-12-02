@@ -1,8 +1,7 @@
 // A project's inline brief in a normal thread's Highlights: its heading (icon,
 // title, folded summary, Coordinator jump and ⓘ membership popover), its live
 // state, open questions and tasks (coordinator tasks/decisions plus other open
-// threads' Needs you asks), other open threads, compact inline links, and its
-// Notion board when present.
+// threads' Needs you asks), other open threads and compact inline links.
 use crate::highlights::{icon, tipped, MenuAction, MenuItem, Palette, SidePane, LEADING, TRAILING};
 use crate::{call, style};
 use gpui_kit::base::TestSupportExt as _;

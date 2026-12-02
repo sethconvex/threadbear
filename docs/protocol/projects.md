@@ -41,7 +41,7 @@ whole brief that way. An agent that joined a project itself isn't told.
 **Brief ceilings.** A brief keeps a ceiling, as words held for later do
 (`runner/src/projects.ts`, "Brief ceilings"; Daybreak finding 219, 1 Dec
 2026): the least access of the agents that changed its title, folders,
-goals, state, notes or Notion board. An `update_project` or `create_project` from a thread on Ask or
+goals, state or notes. An `update_project` or `create_project` from a thread on Ask or
 Auto lowers it to that thread's mode, or, when Mike allowed the change on a
 card, to the access the card was shown for. The librarian's state,
 folders, title and new projects come from the thread it looked at, so they
@@ -66,7 +66,7 @@ project's id and that `read_project` has it. A change a writer at a kept
 level makes (a Full thread's, one Mike allowed on a card, or Mike's own
 save with `projects.update` from the app or `tb`, which counts as Full) goes
 into that level's copy too, as far as it's the writer's own: a new title,
-goals, state or Notion board, whole new notes (any notes Mike saves), a
+goals or state, whole new notes (any notes Mike saves), a
 paragraph on the end or `editNotes` edits where they fit the copy, and the
 folders it adds or takes off (Mike's whole list). A field it sets to what
 the brief already says counts too, so Mike allowing on a card the words a
@@ -323,61 +323,11 @@ done ones with `all`) and `update_tasks` (`add` and `edit` lists in one
 call). `read_project` lists the open ones, and a thread's brief says how
 many there are.
 
-### Notion task boards
-
-A project can name a Notion page (`notion`) with its task board on it: a
-database with a Status column, like a Notion board. The runner reads it
-through the Connectors gateway (see Connectors), with the main Claude
-login's `connectors` entry in `~/.claude.json` (its URL and its
-`headersHelper`, which prints the Authorization header;
-`runner.json`'s `connectors.headersHelper` can name another). So it's the
-same Notion login the agents use, and the runner keeps no Notion key.
-
-It finds the database on the page (the one called Tasks, else the first;
-a database or a `collection://` address is used as it is) and one of its
-views with no filter, then reads the rows through that view every 5
-minutes, and when the project page asks (`projects.refreshTasks`):
-`notion__notion-query-data-sources` in view mode, 100 a page, 300 at
-most. Not rows or SQL mode: Notion caps those per workspace, and two dozen
-boards used the allowance up in minutes (30 Oct); view queries don't
-count. A database with only filtered views is read in rows mode. Boards are read three at a time: the gateway allows 32 calls in flight, agents' included, and 73 boards read together went past it. The
-columns (`notion__notion-fetch` of the data source) are read again every
-30 minutes, or when a card is in a column they don't have. The last board
-is kept in `project-tasks.json` in the data dir, so a restart shows it at
-once.
-
-```ts
-// On Project
-notion?: string        // the page (or database) Mike or an agent set
-tasks?: ProjectTasks   // with notion only
-
-type ProjectTasks = {
-  url: string          // the database to open in Notion
-  columns: { name: string; kind: "todo" | "doing" | "done"; color?: string }[]
-                       // the Status options in Notion's order; kind is the
-                       // option's group (To do, In progress, Complete)
-  items: {
-    id: string; title: string; url: string
-    status: string     // a column's name
-    who: string[]      // a Who / Assignee / Owner multi-select or people
-    due?: string; dueEnd?: string // the first date property, ISO
-    thread?: string    // a text property called Thread: a thread id or prefix
-  }[]
-  fetchedAt?: string
-  loading?: boolean    // not read yet
-  error?: string       // the last read failed; the rest is the last good board
-  more?: boolean       // over 300 rows
-}
-```
-
-A thread's Highlights lists up to 4 open cards under each of its
-projects: the one whose Thread is this thread first, then those in an
-In progress column, then To do; more opens the project page.
-
-Threadbear only shows the board; cards are moved in Notion, by people
-or by agents with the Notion tools. `read_project` lists the open cards,
-and a thread's brief has one line saying the board is there and how many
-are open. With no gateway, `error` says so.
+Project tasks replaced Notion task boards (2 Dec 2026). A `notion` on a
+project saved by an older runner is dropped when it loads, and a `notion`
+from an older app or session (`projects.update`, `update_project`) is
+ignored. An older runner may still send `notion` and `tasks` on a
+Project: apps ignore them.
 
 ## Schedules
 

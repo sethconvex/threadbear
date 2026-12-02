@@ -1413,19 +1413,11 @@ row to open its thread. Agents add and move them as they work, and open
 questions about where a project goes next fill in by themselves as you talk
 them through in its threads, then tick themselves off once you've answered.
 They're kept in your Convex deployment, so the phone and the website have
-the same list. With it on, the Notion board below isn't shown.
+the same list. (They replaced the Notion task boards projects could show
+until December 2026.)
 
-A project can show a task board from Notion. Give it a Notion page with a
-Tasks database on it (a board grouped by Status): Add Notion page… under
-Tasks on its page, Add Notion Page… when you right-click it in Projects, or ask
-an agent to. The page shows the board, read every few minutes, with a
-column per status and who and when on each card. Cards are moved in Notion,
-by you, anyone you share the page with, or the agents, who see the open
-cards and are told to keep them moving. A card whose Thread column names a
-thread links to it. A card mentioned in a message shows as a chip with its
-title; click it to open the card. Boards are read through
-a Connectors gateway (see [Connectors](#connectors)); without one, the
-project's page says so and nothing is read.
+A Notion card mentioned in a message shows as a chip with its title; click
+it to open the card.
 
 With the **Project coordinators** experiment enabled, a project's page offers
 **Add a coordinator** with the ordinary pool and model picker, and you can switch
@@ -2446,7 +2438,7 @@ login. Now and then one needs signing in again.
 The gateway is optional: it's a small server of your own
 ([plugbear](https://github.com/mikecann/plugbear)) that signs in to each
 service once for all your logins and Macs. Without one, agents use
-claude.ai's connectors alone, and Notion boards on projects aren't read.
+claude.ai's connectors alone.
 
 Once there's a gateway, the Connectors icon (the plug) near the bottom of
 the left-hand rail opens a panel listing the gateway's services and whether each is signed in. A blue
