@@ -4,7 +4,7 @@
 // search over what each is about. A card opens the project's page; the
 // sidebar's Projects view lists the threads.
 use crate::app::Threadbear;
-use crate::projects::project_icon;
+use crate::projects::{coordinator_ringed, project_icon};
 use crate::spinner::Spinner;
 use crate::style::{self, px};
 use crate::tips::Tip as _;
@@ -16,7 +16,8 @@ use gpui_kit::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use threadbear_core::projects::{self as rules, CardPart, CardStatus, Project, Sections};
+use threadbear_core::coordinators::{Pulse, State as CoordinatorState};
+use threadbear_core::projects::{self as rules, CardPart, CardStatus, Project};
 
 /// Cards are this wide at least and at most (`GridItem(.adaptive(minimum:
 /// 240, maximum: 340))`), this far apart across and down.
@@ -30,6 +31,12 @@ struct CardView {
     project: Project,
     status: CardStatus,
     last_activity_ms: i64,
+}
+
+/// A card's coordinator, if it has one: paused, and its one line.
+struct CoordinatorView {
+    paused: bool,
+    pulse: Pulse,
 }
 
 thread_local! {
@@ -74,11 +81,7 @@ impl Threadbear {
 
     /// The cards the search leaves, in order: (title, id).
     pub(crate) fn shown_project_cards(&self, cx: &App) -> Vec<(String, String)> {
-        let sections = Sections::build(
-            &self.projects.list,
-            self.threads.values().map(|t| &**t),
-            now_ms(),
-        );
+        let (sections, _) = self.project_sections(now_ms());
         let cards = rules::cards(&sections, 3);
         rules::matching(cards, &self.projects_query(cx).unwrap_or_default())
             .into_iter()
@@ -102,12 +105,8 @@ impl Threadbear {
             window.focus(&handle, cx);
         }
         let query = self.projects_query(cx);
-        let (all, total, summary) = {
-            let sections = Sections::build(
-                &self.projects.list,
-                self.threads.values().map(|t| &**t),
-                now_ms(),
-            );
+        let (all, total, summary, coordinated) = {
+            let (sections, coordinated) = self.project_sections(now_ms());
             let all = rules::cards(&sections, 3);
             let total = all.len();
             let summary = match &query {
@@ -122,7 +121,9 @@ impl Threadbear {
                     last_activity_ms: c.last_activity_ms,
                 })
                 .collect();
-            (shown, total, summary)
+            // A search ranks by where it matched, so the cards stay one grid.
+            let coordinated = if query.is_some() { 0 } else { coordinated };
+            (shown, total, summary, coordinated)
         };
         let summary = summary.unwrap_or_else(|| rules::match_count(all.len(), total));
         let faint = style::faint_text(cx);
@@ -178,6 +179,16 @@ impl Threadbear {
                 .line_height(px(16.))
                 .text_color(secondary)
                 .child("No projects match that.")
+                .into_any_element()
+        } else if coordinated > 0 && coordinated < all.len() {
+            let mut all = all;
+            let rest = all.split_off(coordinated);
+            v_flex()
+                .w_full()
+                .gap(px(ROW_GAP))
+                .child(self.render_project_cards(all, cx))
+                .child(div().w_full().h(px(1.)).bg(cx.theme().border))
+                .child(self.render_project_cards(rest, cx))
                 .into_any_element()
         } else {
             self.render_project_cards(all, cx)
@@ -307,7 +318,17 @@ impl Threadbear {
     ) -> AnyElement {
         let id = card.project.id.clone();
         let secondary = style::secondary_text(cx);
-        let art = self.render_project_art(&card.project, card.status.open, width, cx);
+        let coordinator = self.coordinator_for_project(&id).map(|c| CoordinatorView {
+            paused: c.state == CoordinatorState::Paused,
+            pulse: c.pulse(),
+        });
+        let art = self.render_project_art(
+            &card.project,
+            card.status.open,
+            coordinator.as_ref().map(|c| c.paused),
+            width,
+            cx,
+        );
         let mut words = v_flex()
             .gap(px(5.))
             .px(px(2.))
@@ -319,6 +340,7 @@ impl Threadbear {
                     .font_semibold()
                     .child(card.project.title.clone()),
             )
+            .children(coordinator.map(|c| coordinator_line(&c, &id, cx)))
             .child(project_status_line(&card.status, card.last_activity_ms, cx));
         if !card.project.state.is_empty() {
             words = words.child(
@@ -361,6 +383,7 @@ impl Threadbear {
         &mut self,
         project: &Project,
         open: usize,
+        coordinator: Option<bool>,
         width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -401,12 +424,17 @@ impl Threadbear {
                         .opacity(0.55),
                 )
             })
-            .child(
-                div()
+            .child({
+                let icon = div()
                     .rounded(px(56. * 0.22))
                     .shadow(shadow)
-                    .child(project_icon(Some(project), "", 56., cx)),
-            );
+                    .child(project_icon(Some(project), "", 56., cx))
+                    .into_any_element();
+                match coordinator {
+                    Some(paused) => coordinator_ringed(icon, 56., 3., paused, cx),
+                    None => icon,
+                }
+            });
         if open > 0 {
             tile = tile.child(
                 div()
@@ -463,7 +491,8 @@ impl Threadbear {
     }
 
     /// The Projects page's cards in the dump (`projectCards`), while it's
-    /// showing: "Title: 1 needs you · 2 working", or "Title: quiet".
+    /// showing: "Title: 1 needs you · 2 working", or "Title: quiet", and
+    /// " | coordinator: 2 tasks for you" after for a coordinated one.
     #[cfg(feature = "automation")]
     pub(crate) fn project_cards_dump(&self) -> Option<Vec<String>> {
         if self.open_project().is_some()
@@ -471,16 +500,18 @@ impl Threadbear {
         {
             return None;
         }
-        let sections = Sections::build(
-            &self.projects.list,
-            self.threads.values().map(|t| &**t),
-            now_ms(),
-        );
+        let (sections, _) = self.project_sections(now_ms());
         let cards = rules::cards(&sections, 3);
         Some(
             cards
                 .iter()
-                .map(|card| format!("{}: {}", card.project.title, card.status.words()))
+                .map(|card| {
+                    let line = format!("{}: {}", card.project.title, card.status.words());
+                    match self.coordinator_for_project(&card.project.id) {
+                        Some(c) => format!("{line} | coordinator: {}", c.pulse().text()),
+                        None => line,
+                    }
+                })
                 .collect(),
         )
     }
@@ -584,6 +615,36 @@ fn thread_count_badge(count: usize, id: &str, cx: &App) -> AnyElement {
             .text_color(secondary),
     )
     .child(count.to_string())
+    .into_any_element()
+}
+
+/// What its coordinator's up to, under a coordinated project's name, coloured
+/// as the status line is: orange for you, the accent for work going on.
+fn coordinator_line(c: &CoordinatorView, id: &str, cx: &App) -> AnyElement {
+    let color = match c.pulse {
+        Pulse::ForYou(_) => style::needs_you(cx),
+        Pulse::InProgress(_) => style::control_accent(cx),
+        _ if c.paused => style::faint_text(cx),
+        _ => style::secondary_text(cx),
+    };
+    crate::highlights::tipped_as(
+        div()
+            .id(gpui_kit::SharedString::from(format!(
+                "project-coordinator-{id}"
+            )))
+            .truncate()
+            .text_size(px(style::size::SIDEBAR_META + 1.))
+            .line_height(px(15.))
+            .font_medium()
+            .text_color(color),
+        if c.paused {
+            "Its coordinator is paused"
+        } else {
+            "What its coordinator is working on"
+        },
+        gpui_kit::Role::GenericContainer,
+    )
+    .child(c.pulse.text())
     .into_any_element()
 }
 

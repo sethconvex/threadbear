@@ -9,7 +9,7 @@
 // whose heading it's under, as the Swift row's `heading` does.
 use crate::app::Threadbear;
 use crate::home_page::mode_header;
-use crate::projects::project_icon;
+use crate::projects::{coordinator_ringed, project_icon};
 use crate::sidebar::{icon, palette, tipped, Palette, CORNER, LEADING, OUTER_INSET, TRAILING};
 use crate::{icons, now_ms, style};
 // `tipped!` (sidebar.rs) needs TestSupportExt where it's used.
@@ -36,6 +36,8 @@ struct HeadingRow {
     count: usize,
     has_threads: bool,
     expanded: bool,
+    /// Has a coordinator: `Some(paused)`.
+    coordinator: Option<bool>,
 }
 
 /// One line of the list, worked out before anything's drawn: the sections
@@ -66,6 +68,8 @@ enum Item {
     /// Breathing room below an expanded project's threads so every heading
     /// keeps a uniform height for `FarRows`.
     SectionGap(String),
+    /// The rule under the projects with a coordinator.
+    Divider,
     Empty,
 }
 
@@ -80,6 +84,7 @@ impl Item {
             Item::ArchivedFold { project, .. } => format!("archived:{project}"),
             Item::ShowMore { project, .. } => format!("more:{project}"),
             Item::SectionGap(project) => format!("gap:{project}"),
+            Item::Divider => "divider".into(),
             Item::Empty => "empty".into(),
         }
     }
@@ -103,11 +108,15 @@ impl Threadbear {
     fn projects_list_items(
         &self,
         sections: &Sections,
+        coordinated: usize,
         nesting: Option<&Nesting>,
         now: i64,
     ) -> Vec<Item> {
         let mut items = Vec::new();
-        for section in &sections.sections {
+        for (n, section) in sections.sections.iter().enumerate() {
+            if n > 0 && n == coordinated {
+                items.push(Item::Divider);
+            }
             self.push_project_section(&mut items, section, nesting, now);
         }
         if !sections.unfiled.is_empty() {
@@ -148,6 +157,9 @@ impl Threadbear {
             count: section.threads.len(),
             has_threads,
             expanded,
+            coordinator: self
+                .coordinator_for_project(section.id())
+                .map(|c| c.state == threadbear_core::coordinators::State::Paused),
         }));
         if expanded {
             self.push_section_rows(items, section, nesting, now);
@@ -281,11 +293,7 @@ impl Threadbear {
         // Worked out once for the count and the rows: it sorts every
         // project's threads.
         let items = {
-            let sections = Sections::build(
-                &self.projects.list,
-                self.threads.values().map(|t| &**t),
-                now,
-            );
+            let (sections, coordinated) = self.project_sections(now);
             let nesting = self.nested_threads_on().then(|| {
                 Nesting::build(
                     self.threads.values(),
@@ -295,7 +303,7 @@ impl Threadbear {
             });
             (
                 sections.sections.len(),
-                self.projects_list_items(&sections, nesting.as_ref(), now),
+                self.projects_list_items(&sections, coordinated, nesting.as_ref(), now),
             )
         };
         let (top_count, items) = items;
@@ -364,6 +372,12 @@ impl Threadbear {
                         self.render_archived_more(&project, more, &p, cx)
                     }
                     Item::SectionGap(_) => div().h(px(8.)).into_any_element(),
+                    Item::Divider => div()
+                        .mx(px(LEADING))
+                        .my(px(6.))
+                        .h(px(1.))
+                        .bg(p.separator)
+                        .into_any_element(),
                     Item::Empty => div()
                         .pl(px(LEADING))
                         .pt(px(10.))
@@ -578,7 +592,16 @@ impl Threadbear {
                 this.open_project_menu(&menu_id, ev.position, window, cx)
             }),
         )
-        .child(project_icon(Some(project), "", 15., cx))
+        .child(match row.coordinator {
+            Some(paused) => coordinator_ringed(
+                project_icon(Some(project), "", 15., cx),
+                15.,
+                1.5,
+                paused,
+                cx,
+            ),
+            None => project_icon(Some(project), "", 15., cx),
+        })
         .child(
             div()
                 .flex_1()
@@ -764,11 +787,7 @@ impl Threadbear {
     /// per project (parts too) in the sidebar's order, then Not in a project.
     #[cfg(feature = "automation")]
     pub(crate) fn projects_sidebar_dump(&self) -> Value {
-        let sections = Sections::build(
-            &self.projects.list,
-            self.threads.values().map(|t| &**t),
-            now_ms(),
-        );
+        let (sections, _) = self.project_sections(now_ms());
         let thread = |t: &ThreadSummary| {
             let look = RowLook::of(t, None);
             json!({

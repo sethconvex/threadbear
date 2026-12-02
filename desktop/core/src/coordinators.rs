@@ -267,6 +267,70 @@ impl Coordinator {
     pub fn actionable_loops(&self) -> usize {
         self.waiting_count() + self.signoff_count()
     }
+
+    /// The one line under its project's name on the Projects page: paused,
+    /// else the most pressing of what's on its board (or, before boards, its
+    /// loops and helpers).
+    pub fn pulse(&self) -> Pulse {
+        if self.state == State::Paused {
+            return Pulse::Paused;
+        }
+        if let Some(board) = self.task_board.as_deref() {
+            let count = |bucket| {
+                board
+                    .status_groups()
+                    .into_iter()
+                    .find(|g| g.bucket == bucket)
+                    .map_or(0, |g| g.tasks.len())
+            };
+            return [
+                (
+                    tasks::StatusBucket::NeedsYou,
+                    Pulse::ForYou as fn(usize) -> Pulse,
+                ),
+                (tasks::StatusBucket::InProgress, Pulse::InProgress),
+                (tasks::StatusBucket::Waiting, Pulse::Waiting),
+            ]
+            .into_iter()
+            .map(|(bucket, pulse)| (count(bucket), pulse))
+            .find(|(n, _)| *n > 0)
+            .map_or(Pulse::Quiet, |(n, pulse)| pulse(n));
+        }
+        match (self.actionable_loops(), self.working()) {
+            (0, 0) => Pulse::Quiet,
+            (0, n) => Pulse::InProgress(n),
+            (n, _) => Pulse::ForYou(n),
+        }
+    }
+}
+
+/// What a coordinator is up to, in a word or three (`Coordinator::pulse`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pulse {
+    Paused,
+    ForYou(usize),
+    InProgress(usize),
+    Waiting(usize),
+    Quiet,
+}
+
+impl Pulse {
+    pub fn text(self) -> String {
+        let tasks = |n: usize| {
+            if n == 1 {
+                "1 task".to_owned()
+            } else {
+                format!("{n} tasks")
+            }
+        };
+        match self {
+            Self::Paused => "Paused".into(),
+            Self::ForYou(n) => format!("{} for you", tasks(n)),
+            Self::InProgress(n) => format!("{} in progress", tasks(n)),
+            Self::Waiting(n) => format!("{} waiting", tasks(n)),
+            Self::Quiet => "Nothing open".into(),
+        }
+    }
 }
 
 /// Splits markdown notes into `(heading, body)` cards on `## ` headings for the
@@ -363,6 +427,58 @@ mod tests {
         assert_eq!(c.actionable_loops(), 2);
         assert_eq!(open[1].options, ["Build it", "Not yet"]);
         assert_eq!(open[1].source_seq, Some(12));
+    }
+
+    #[test]
+    fn pulse_says_the_most_pressing_thing_and_paused_wins() {
+        let with = |state: &str, board: Value| {
+            Coordinator::decode(&json!({
+                "projectId":"p", "threadId":"t", "state": state, "taskBoard": board
+            }))
+            .unwrap()
+            .pulse()
+        };
+        let task = |id: &str, owner: &str, state: &str| json!({"id":id,"title":id,"owner":{"kind":owner},"state":state,"kind":"action"});
+        let board = |tasks: Vec<Value>| json!({"workItems":[], "tasks": tasks});
+        assert_eq!(with("active", board(vec![])), Pulse::Quiet);
+        assert_eq!(
+            with(
+                "active",
+                board(vec![
+                    task("a", "agent", "working"),
+                    task("b", "user", "todo"),
+                    task("c", "user", "todo")
+                ])
+            ),
+            Pulse::ForYou(2)
+        );
+        assert_eq!(
+            with(
+                "active",
+                board(vec![
+                    task("a", "agent", "working"),
+                    task("d", "agent", "done")
+                ])
+            ),
+            Pulse::InProgress(1)
+        );
+        assert_eq!(
+            with("active", board(vec![task("a", "agent", "waiting")])),
+            Pulse::Waiting(1)
+        );
+        assert_eq!(
+            with("paused", board(vec![task("b", "user", "todo")])),
+            Pulse::Paused
+        );
+        assert_eq!(Pulse::ForYou(1).text(), "1 task for you");
+        assert_eq!(Pulse::InProgress(3).text(), "3 tasks in progress");
+        // Before boards: its loops, then its helpers.
+        let old = Coordinator::decode(&json!({
+            "projectId":"p", "threadId":"t", "state":"active",
+            "tasks":[{"id":"a","title":"Fix","run":{"status":"running"}}]
+        }))
+        .unwrap();
+        assert_eq!(old.pulse(), Pulse::InProgress(1));
     }
 
     #[test]

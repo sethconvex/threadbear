@@ -86,3 +86,12 @@ Then('the project card {string} says {string}', async function (this: Threadbear
   await this.until(`the "${title}" card saying "${words}"`, (d) =>
     ((d as WithProjects).projectCards ?? []).some((line) => line.startsWith(`${title}: `) && line.includes(words)));
 });
+
+Then('the first project card is {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`"${title}" first on the Projects page`, (d) =>
+    ((d as WithProjects).projectCards ?? [])[0]?.startsWith(`${title}: `) === true);
+});
+
+Then('the sidebar\'s first project is {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`"${title}" first in the sidebar`, (d) => d.sidebar.sections[0]?.name === title);
+});
