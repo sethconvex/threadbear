@@ -166,6 +166,19 @@ message still goes ahead and the runner records the attempt as skipped.
 
 ### Tasks and work items
 
+With the `projectTasks` experiment on, the board has moved into the
+project's tasks (projects.md, "Tasks"): the runner copies each board's open
+tasks and work items there once at start (`coordinator-board-move.ts`; work
+items become parent tasks, `doneWhen`, `now` and a recommendation go into
+`details`, `postponed` and `ready_to_close` become `waiting`, the latter
+owned by Mike, a decision becomes a question with its options, an `at` due
+is kept, and the coordinator wakes for the soonest one). The coordinator is
+told to use `list_tasks` and `update_tasks`, its brief lists the project's
+tasks instead of the board, and the board actions below (`addWorkItem`
+through `closeLoop`) answer with an error pointing there. `get`, `update`,
+`answer` and the legacy helper actions stay. Needs-you asks still work as
+below. Everything else in this section is for the experiment off.
+
 The coordinator tool offers `addWorkItem`, `updateWorkItem`, `removeWorkItem`,
 `addWorkTask`, `updateWorkTask`, `moveWorkTask` and `postponeTask`.
 Select rows with `taskId` or `workItemId`. Edit older questions and decisions with `updateWorkTask` and their `taskId`.

@@ -81,10 +81,10 @@ test('a tick shows at once and is spent once the task moves on', () => {
   assert.equal(withTicks([{ ...t, rev: 4, state: 'doing' }], ticks)[0].state, 'doing');
 });
 
-test('the New task field needs a backend with phone:createTask (API 125)', () => {
+test('the New task field needs a backend with phone:createTask (API 126)', () => {
   assert.equal(canAddTasks(undefined), false);
-  assert.equal(canAddTasks(124), false);
-  assert.equal(canAddTasks(125), true);
+  assert.equal(canAddTasks(125), false);
+  assert.equal(canAddTasks(126), true);
   assert.equal(canAddTasks(130), true);
 });
 

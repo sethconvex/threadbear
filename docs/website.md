@@ -40,7 +40,7 @@ Built 28 Oct 2026 (thread 66935d23).
   the top adds one (`phone:createTask`, titles up to 80 characters): it
   clears at once and a row with no number stands in until the live list has
   it, or goes with a short note and the title back in the field if it's
-  refused. On a backend older than API 125 there's no field, and the section
+  refused. On a backend older than API 126 there's no field, and the section
   shows only when the project has tasks. A runner's page has its CPU, memory and disk, reported
   only while that view is open (docs/protocol/moves.md, Sync, "Runner figures"), and
   its tile an orange dot while it's low on memory or disk. The sidebar and rail

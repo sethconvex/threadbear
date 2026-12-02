@@ -226,7 +226,7 @@ test("the phone reads a project's tasks and ticks one off; a stale tick or a run
   await assert.rejects(call(s.ctx, phone.projectTasks, { token: 'nope', runnerId: LAPTOP, projectId: 'p1' }));
 });
 
-test('the website adds a task to a project: numbered after the rest, as Mike\'s, under a parent if asked (API 125)', async () => {
+test('the website adds a task to a project: numbered after the rest, as Mike\'s, under a parent if asked (API 126)', async () => {
   const s = await setup();
   await s.ctx.db.insert('projects', { runnerId: LAPTOP, ...project('p1', 'One') });
   const existing = { id: 't_existing1', number: 4, projectId: 'p1', type: 'task', title: 'Old', state: 'todo', threadIds: [], order: 1, by: 'agent', rev: 1, createdAt: 'c', updatedAt: 'u' };

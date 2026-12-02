@@ -5,6 +5,7 @@ import path from 'node:path';
 import { coordinatorMethods, Coordinators, runMove, type CoordinatorView } from '../../src/coordinators.ts';
 import { ProjectTaskStore } from '../../src/project-tasks-store.ts';
 import { taskRouter } from '../../src/handover.ts';
+import { moveBoards } from '../../src/coordinator-board-move.ts';
 import { acpCoordinatorTool, coordinatorTool, HELPER_THREADBEAR_TOOLS } from '../../src/coordinator-policy.ts';
 import { Projects } from '../../src/projects.ts';
 import { FakeClock } from '../../src/clock.ts';
@@ -17,7 +18,7 @@ import { makePng } from '../helpers/png.ts';
 import { CallerGate } from '../../src/rpc-gate.ts';
 import type { Account, PermissionMode, Schedule, ThreadSummary } from '../../src/protocol.ts';
 import type { Settings } from '../../src/settings.ts';
-import { buildThreadbearTools, type ProjectControl } from '../../src/threadbear-mcp.ts';
+import { buildThreadbearTools, taskLines, type ProjectControl } from '../../src/threadbear-mcp.ts';
 import { CARRY_ON_HELPER_RESTART, CARRY_ON_RESTART } from '../../src/runner/carry-on.ts';
 import { SessionNotFoundError } from '../../src/adapters/types.ts';
 import { AcpMcpServer } from '../../src/adapters/acp/mcp-http.ts';
@@ -38,13 +39,13 @@ function allAccounts(): Account[] {
   return [...withCodex(), ANTIGRAVITY_ACCOUNT];
 }
 
-function setup(home = tmpDir(), enabled = () => true) {
+function setup(home = tmpDir(), enabled = () => true, extra: Partial<ConstructorParameters<typeof Coordinators>[0]> = {}) {
   const projects = new Projects({ home, clock: new FakeClock(), log: nullLogger });
   const claude = new FakeAdapter();
   const codex = new FakeAdapter('codex', { wakesAfterTasks: false, archives: true });
   const antigravity = new FakeAdapter('antigravity', { wakesAfterTasks: false });
   const h = makeHarness(home, {}, { projects, accounts: new FakeAccounts(allAccounts()), adapters: { claude, codex, antigravity } });
-  const c = new Coordinators({ home, host: h.runner, projects, clock: h.clock, enabled, log: nullLogger });
+  const c = new Coordinators({ home, host: h.runner, projects, clock: h.clock, enabled, log: nullLogger, ...extra });
   h.runner.coordinators = c;
   projects.start(h.runner);
   c.start();
@@ -4450,4 +4451,55 @@ test('quiet coordinators can read and update their own project shared tasks (pro
   const crossProject = await callTool('update_tasks', { project: other.id, add: [{ title: 'Escape' }] });
   assert.equal(crossProject.isError, true);
   assert.match(crossProject.content[0]!.text, /own project/);
+});
+
+test("a coordinator's board moves into the project's tasks once, and its board actions point at update_tasks (projectTasks)", async (t) => {
+  let store: ProjectTaskStore | undefined;
+  const { h, c, project, projects, home } = setup(tmpDir(), () => true, {
+    tasksOn: () => true,
+    projectTaskLines: (projectId) => taskLines(store!.list({ projectId }), 'Pantry'),
+  });
+  t.after(() => c.stop());
+  store = new ProjectTaskStore({ home, clock: h.clock, log: nullLogger, on: () => true, publish: () => {}, source: () => undefined, projectExists: (id) => Boolean(projects.find(id)) });
+  const { coordinator } = c.create({ projectId: project.id, accountId: 'claude-3' });
+  await tick();
+  const { workItemId } = c.addWorkItem(project.id, 'Spring clean');
+  c.addBoardTask(project.id, { title: 'Clear the top shelf', doneWhen: 'Nothing past its date', workItemId, owner: { kind: 'agent' } });
+  c.addBoardTask(project.id, { title: 'Pick a new jar brand', doneWhen: 'A brand is chosen', kind: 'decision', owner: { kind: 'user' }, decisionOptions: [{ label: 'Kilner' }, { label: 'Weck' }], recommendation: 'Kilner' });
+  c.addBoardTask(project.id, { title: 'x'.repeat(120), doneWhen: 'Long title kept in details' });
+  const { taskId: old } = c.addBoardTask(project.id, { title: 'Already done', doneWhen: 'Done' });
+  c.updateBoardTask(project.id, old, { state: 'done' });
+  const boards = c.boardsToMove();
+  moveBoards({ home, boards, store, projectExists: () => true, log: nullLogger });
+  // Again, as after a restart: nothing twice.
+  moveBoards({ home, boards: c.boardsToMove(), store, projectExists: () => true, log: nullLogger });
+  const tasks = store.list({ projectId: project.id });
+  assert.deepEqual(tasks.map((t) => t.title).sort(), ['Clear the top shelf', 'Pick a new jar brand', 'Spring clean', `${'x'.repeat(79)}…`].sort());
+  const group = tasks.find((t) => t.title === 'Spring clean')!;
+  const shelf = tasks.find((t) => t.title === 'Clear the top shelf')!;
+  assert.equal(shelf.parentId, group.id);
+  assert.equal(shelf.owner?.kind, 'agent');
+  assert.match(shelf.details ?? '', /Done when: Nothing past its date/);
+  assert.ok(shelf.threadIds.includes(coordinator.threadId));
+  const jar = tasks.find((t) => t.type === 'question')!;
+  assert.deepEqual(jar.options?.map((o) => o.label), ['Kilner', 'Weck']);
+  assert.equal(jar.owner?.kind, 'you');
+  assert.match(jar.details ?? '', /Recommended: Kilner/);
+  assert.match(tasks.find((t) => t.title.endsWith('…'))!.details ?? '', /^x{120}/);
+
+  // The coordinator is told to use the shared list, and its board actions say so.
+  const brief = c.context(coordinator.threadId) ?? '';
+  assert.match(brief, /list_tasks and update_tasks/);
+  assert.match(brief, /Clear the top shelf/);
+  assert.doesNotMatch(brief, /Tasks board:/);
+  const tools = buildThreadbearTools(h.runner, coordinator.threadId, () => h.clock.now(), undefined, projectControl(projects), undefined, {
+    coordinators: () => c,
+    tasks: () => taskRouter(store!, () => undefined, { draining: () => false }),
+  });
+  const coord = tools.find((item) => item.name === 'coordinator') as unknown as { handler: (p: Record<string, unknown>, extra: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> };
+  const refused = await coord.handler({ action: 'addWorkTask', title: 'x', doneWhen: 'y' }, {});
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0]!.text, /update_tasks/);
+  const got = await coord.handler({ action: 'get' }, {});
+  assert.notEqual(got.isError, true, got.content[0]!.text);
 });

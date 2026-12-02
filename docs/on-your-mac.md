@@ -24,6 +24,10 @@ deployment's `projectTasks` table: the runner follows that table and sends its
 changes there, checking every 30 seconds whether it can. The librarian's looks
 (below) also send a project's open question titles to the small model. A `project-tasks.json` there is an older runner's
 copy of Notion task boards, which nothing reads now: it can be deleted.
+With it on, each project coordinator's Tasks board is copied into its
+project's tasks once (`runner/src/coordinator-board-move.ts`), and
+`coordinator-tasks-moved.json` there records what moved so it isn't copied
+twice.
 
 Project-thread completions and literal keyword matches are batched for ten
 minutes. A coordinator may also set a one-shot wake time. Failed delivery waits

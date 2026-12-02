@@ -267,6 +267,12 @@ impl ProjectBrief {
         use crate::project_tasks::{open_rows, Status};
         let rows = open_rows(tasks, &thread);
         self.project_tasks_open = Some(tasks.iter().filter(|t| !t.state.closed()).count());
+        // A coordinator's board has moved into these (coordinator-board-move.ts),
+        // so its own rows would show each task twice.
+        self.items
+            .retain(|item| !matches!(item.target, BriefTarget::CoordinatorTask { .. }));
+        self.coordinator_open_tasks = 0;
+        self.has_task_board = false;
         for (task, status) in rows {
             let (urgency, tag) = match status {
                 Status::NeedsYou => (BriefUrgency::NeedsYou, "You →".to_owned()),
@@ -752,6 +758,28 @@ mod tests {
             brief.collapsed_summary(4).as_deref(),
             Some("2 waiting · 3 open")
         );
+
+        // Once the project's tasks are in, the board has moved into them
+        // (runner coordinator-board-move.ts): its rows go, the thread ask stays.
+        let mut brief = brief;
+        let tasks = crate::project_tasks::decode_list(&serde_json::json!([
+            { "id": "t_m", "number": 1, "projectId": "p_tb", "type": "task", "title": "Moved from the board", "state": "todo", "threadIds": [], "order": 1 }
+        ]));
+        brief.add_project_tasks("p_tb", &tasks, |_| None);
+        assert!(!brief.has_task_board);
+        assert_eq!(brief.coordinator_open_tasks, 0);
+        assert!(brief
+            .items
+            .iter()
+            .all(|i| !matches!(i.target, BriefTarget::CoordinatorTask { .. })));
+        assert!(brief
+            .items
+            .iter()
+            .any(|i| i.title == "Moved from the board"));
+        assert!(brief.items.iter().any(|i| i.target
+            == BriefTarget::Thread {
+                thread_id: "t_ask".into()
+            }));
     }
 
     #[test]

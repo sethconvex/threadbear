@@ -269,6 +269,10 @@ function taskDueFromTool(due: z.infer<typeof coordinatorToolDue>): TaskDueInput 
   return { type: 'date', date: due };
 }
 
+// The coordinator actions that kept its own Tasks board, which moved into
+// the project's tasks under the projectTasks experiment.
+const BOARD_ACTIONS = new Set(['addWorkItem', 'updateWorkItem', 'removeWorkItem', 'addWorkTask', 'updateWorkTask', 'moveWorkTask', 'postponeTask', 'addTask', 'selectTask', 'completeTask', 'archiveTask', 'dropTask', 'openLoop', 'updateLoop', 'closeLoop']);
+
 export function buildThreadbearTools(
   control: ThreadControl,
   selfId: string,
@@ -2429,7 +2433,9 @@ export function buildThreadbearTools(
     endTurn(),
     ...(isCoordinator ? [tool(
       'coordinator',
-      'Organize your project Tasks board. addWorkTask and addTask need title and doneWhen. Use moveWorkTask for groups and parents, and updateWorkTask for state. Delegate concrete work via create_thread (parallel normal project threads); startHelper and resumeHelper remain only for legacy helpers. Ask for decisions via end_turn with taskId if on the board.',
+      coordinatorService?.boardMoved()
+        ? "Your coordinator desk: get it, update its charter, interests or wakeAt, answer a helper's question. The project's tasks are in list_tasks and update_tasks. Delegate concrete work via create_thread (parallel normal project threads); startHelper and resumeHelper remain only for legacy helpers."
+        : 'Organize your project Tasks board. addWorkTask and addTask need title and doneWhen. Use moveWorkTask for groups and parents, and updateWorkTask for state. Delegate concrete work via create_thread (parallel normal project threads); startHelper and resumeHelper remain only for legacy helpers. Ask for decisions via end_turn with taskId if on the board.',
       {
         action: z.enum(['get', 'addWorkItem', 'updateWorkItem', 'removeWorkItem', 'addWorkTask', 'updateWorkTask', 'moveWorkTask', 'postponeTask', 'addTask', 'selectTask', 'completeTask', 'archiveTask', 'dropTask', 'startHelper', 'resumeHelper', 'openLoop', 'updateLoop', 'closeLoop', 'update', 'answer']),
         ...workTaskEditShape,
@@ -2461,6 +2467,10 @@ export function buildThreadbearTools(
         const service = opts.coordinators?.();
         const own = service?.forThread(selfId);
         if (!service || !own) throw new Error('This session has no coordinator desk.');
+        // The board has moved into the project's tasks (coordinator-board-move.ts).
+        if (service.boardMoved() && BOARD_ACTIONS.has(p.action)) {
+          throw new Error(`The Tasks board is now the project's shared task list. Use list_tasks to read it and update_tasks to add or change tasks (owner, state, due, a question's options); ${p.action} no longer exists.`);
+        }
         if (p.action === 'addWorkItem') return JSON.stringify(service.addWorkItem(own.projectId, p.title ?? ''));
         if (p.action === 'addWorkTask') return JSON.stringify(service.addBoardTask(own.projectId, p));
         if (p.action === 'updateWorkItem') service.updateWorkItem(own.projectId, p.workItemId ?? '', {
