@@ -1391,7 +1391,12 @@ Ask/Auto shells also cannot write the managed CLI cache under `tools/`.
 Cached Codex installs keep the pinned archives they were extracted from, in
 `tools/codex/<version>/archives/`. Reuse checks each archive against the pin in the
 runner release and every file under `node_modules` against that archive's contents,
-rehashing files whose kernel identity changed. No local key vouches for the cache,
+rehashing files whose kernel identity changed. The archives are read a megabyte at a
+time on a worker thread, with the installed files, once per runner start; the start
+waits for that before its first CLI statuses without blocking the event loop, and the
+archives are never held whole (holding Codex's took the runner past 1 GB). In box
+mode, where no worker runs, that read-ahead streams in the runner's own thread, and an
+archive it hasn't read (a copy just installed) is read whole there. No local key vouches for the cache,
 so nothing a same-user process can read lets it approve altered bytes. Verified
 archive bytes go to tar through stdin from runner-owned memory,
 so a pathname replacement cannot swap an archive after verification.

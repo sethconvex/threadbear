@@ -1641,6 +1641,9 @@ async function main(): Promise<void> {
   const webRuntimeUpdates = new WebRuntimeUpdates({ home: cfg.home, clock: realClock, platform: process.arch === 'arm64' ? 'macosarm64' : 'macosx64', installed: () => runtimeInstalled(path.join(cfg.home, 'web-runtime')), changed: publishUpdates });
   updaterReady = true;
 
+  // Its first statuses check Codex's copy, which reads its archives: wait
+  // for that read-ahead here rather than blocking the event loop (seconds).
+  await updates.prepared();
   runner.attachClis(updates);
   // The thread on a held Codex version: archiving or deleting it changes
   // what its Updates row says. (Here, as the runner is made after updates.)
