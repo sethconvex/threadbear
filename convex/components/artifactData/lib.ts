@@ -84,7 +84,10 @@ export const syncTables = mutation({
       keep.add(spec.name);
       const prev = byName.get(spec.name);
       if (prev) {
-        await ctx.db.patch('tables', prev._id, { access: spec.access, maxRows: spec.maxRows, fields: spec.fields, updatedAt: now });
+        // Always later than before, so the owner's watch (watchTables'
+        // specAt) changes even when it's redeclared in the same millisecond
+        // (Windows' clock moves in steps of up to 16 ms).
+        await ctx.db.patch('tables', prev._id, { access: spec.access, maxRows: spec.maxRows, fields: spec.fields, updatedAt: Math.max(now, prev.updatedAt + 1) });
       } else {
         await ctx.db.insert('tables', {
           slug,

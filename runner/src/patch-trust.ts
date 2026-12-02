@@ -821,7 +821,7 @@ export class PatchTrust implements PatchTrustStore {
       const dir = alwaysDir(file);
       if (!dir || cardOf(fileSha(path.resolve(file)) ?? '', dir) !== hash) return false;
       return this.lift(always, file, dir, () => {
-        const now = Date.now();
+        const now = trustedAt(dir);
         this.repos.setDir(this.repos.ensure(always, 0), dir, { at: now, fp: folderFp(dir), seen: now });
       });
     }
@@ -903,7 +903,8 @@ export class PatchTrust implements PatchTrustStore {
       this.recordScripts(f, e);
     }
     const fp = folderFp(dir);
-    this.repos.setDir(rec, dir, { at: Date.now(), fp, seen: Date.now(), ...(explicit && this.isUnvouched(dir) ? { pinned: fp } : {}) });
+    const at = trustedAt(dir);
+    this.repos.setDir(rec, dir, { at, fp, seen: at, ...(explicit && this.isUnvouched(dir) ? { pinned: fp } : {}) });
   }
 
   // A runner from before repo trust kept a hash per patch version
@@ -1272,6 +1273,16 @@ export type PatchHash = {
 // A script a patch runs, by the name it's approved under: its path from
 // the folder holding `.threadbear/`, or the whole path outside it.
 type Script = { path: string; name: string; sha: string };
+
+// When a folder trusted now counts as trusted from: now, or a moment later
+// when a file in it changed earlier in this same millisecond (a ctime has a
+// fraction, Date.now doesn't), so what was trusted isn't seen as changed
+// after it.
+function trustedAt(dir: string): number {
+  const now = Date.now();
+  const newest = Math.max(0, ...folderEntries(dir).entries.map((e) => e.st.ctimeMs));
+  return newest > now && newest < now + 1 ? newest : now;
+}
 
 function scriptName(file: string, folder: string): string {
   const rel = path.relative(folder, file);
