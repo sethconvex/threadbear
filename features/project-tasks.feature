@@ -9,7 +9,7 @@ Feature: A project's own tasks and open questions
   Background:
     Given the app is connected to a runner with the demo threads
 
-  @projects.tasks @swift-pending
+  @projects.tasks
   Scenario: The project page groups its tasks, with the open question first and Done folded
     When I open the project "Threadbear"
     Then the project's Tasks say 5 open
@@ -20,7 +20,7 @@ Feature: A project's own tasks and open questions
     When I press the control "Show the closed ones"
     Then the Tasks group "Done" lists "Ship the release notes"
 
-  @projects.tasks @swift-pending
+  @projects.tasks
   Scenario: Ticking a task's circle moves it to Done at once
     When I open the project "Threadbear"
     And I tick the task "Relay keys"
@@ -28,14 +28,14 @@ Feature: A project's own tasks and open questions
     And there's no Tasks group "Waiting"
     And the project's Tasks say 4 open
 
-  @projects.tasks @swift-pending
+  @projects.tasks
   Scenario: A task typed in New task is added to To do
     When I open the project "Threadbear"
     And I add the task "Write the tasks spec"
     Then the Tasks group "To do" lists "Write the tasks spec"
     And the project's Tasks say 6 open
 
-  @projects.tasks @highlights.projects @swift-pending
+  @projects.tasks @highlights.projects
   Scenario: A thread in the project shows its questions and tasks in Highlights, and All opens the page
     When I open the thread "Rename the Settings tabs"
     Then the project brief for "Threadbear" lists the question "Pick a sidebar layout for tasks" first
@@ -45,7 +45,7 @@ Feature: A project's own tasks and open questions
     Then the project page "Threadbear" is open
     And the project's Tasks say 5 open
 
-  @projects.tasks @project-tasks-off @swift-pending
+  @projects.tasks @project-tasks-off
   Scenario: With the experiment off, the project page has no Tasks
     When I open the project "Threadbear"
     Then the project page "Threadbear" is open

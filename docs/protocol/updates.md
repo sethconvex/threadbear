@@ -295,7 +295,7 @@ release waits for the next green commit's.
 ### Your changes to the old app
 
 Someone's fork may have changed the Swift Mac app (`app/`, `dock/`) before
-it froze. The GPUI app is different code, so those changes can only be
+it was deleted on 2 Dec 2026. The GPUI app is different code, so those changes can only be
 rebuilt in `desktop/`, not copied (`runner/src/swift-changes.ts`).
 
 Theirs means a commit on the checkout's `main` that touches `app/` or
@@ -440,12 +440,11 @@ An agent that changed the Mac app lands it; the app restarts onto the new
 build by itself once Mike leaves it idle, or sooner if he picks Restart to
 Update. The agent wants to know when it has, to check the change in the
 running app. The app's `hello` carries its `build` (`commit`, `short`, and
-`tree`: the Swift app's app/ and dock/ trees as `BuildInfo.appTree`, the
-GPUI app's desktop/ tree from its bundle's build.json; a dev build sends
-none). Only `client: "threadbear-mac"` and `"threadbear-desktop"` count,
-each followed on its own, so one reconnecting on the build it had isn't the
-other restarting. The runner keeps the last build it saw of each and the
-threads waiting, in `app-restart.json` in the data dir, so both outlast its
+`tree`: the GPUI app's desktop/ tree from its bundle's build.json; a dev
+build sends none). Only `client: "threadbear-desktop"` and an old Swift
+app's `"threadbear-mac"` count, each followed on its own, so one
+reconnecting on the build it had isn't the other restarting. The runner
+keeps the last build it saw of each and the threads waiting, in `app-restart.json` in the data dir, so both outlast its
 own restarts.
 
 - While a thread is on the list (and asked under a day ago), its summary

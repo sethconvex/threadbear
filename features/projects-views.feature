@@ -36,7 +36,7 @@ Feature: Projects: the list, the page of cards and a project's own page
     And the sidebar's project "Not in a project" lists "Ship the beta to TestFlight"
 
   # The Swift app is frozen; projects start collapsed in the GPUI sidebar.
-  @projects.list @swift-pending
+  @projects.list
   Scenario: Projects in the sidebar start collapsed and expand from their thread toggle
     When I show the Projects page
     Then the sidebar's project "Threadbear" is collapsed
@@ -88,7 +88,7 @@ Feature: Projects: the list, the page of cards and a project's own page
 
   # The ⓘ's popover is a window of its own in the Swift app, which its
   # scripted click doesn't look in.
-  @highlights.projects @swift-pending
+  @highlights.projects
   Scenario: Open project in a thread's Highlights opens the project's page
     When I open the thread "Add dark mode to the dashboard"
     And I ask why the thread is in the project "Walkies"

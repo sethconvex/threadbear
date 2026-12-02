@@ -37,7 +37,7 @@ Feature: Driving a private preview of the app
   # empty (20 Nov). Linux's windows can't render to an image yet
   # (render_to_image isn't there in gpui's Linux platform); the frozen Swift
   # app shoots the screen instead.
-  @system.testharness @linux-pending @swift-pending
+  @system.testharness @linux-pending
   Scenario: A screenshot straight after a panel moves shows the panel drawn
     When I click the honey pot in the activity bar
     And I move the "usage" panel to the "right" edge

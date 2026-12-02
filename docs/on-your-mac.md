@@ -125,9 +125,10 @@ output cannot renew image work. Rejected oversized output imports no images.
   `./threadbear setup` builds and installs with
   `desktop/scripts/switch-from-swift.sh`) and
   `~/Applications/Threadbear Runner.app`, both built and signed on your Mac.
-  A Mac set up before 18 Nov 2026 has the old Swift app instead,
-  `~/Applications/Threadbear.app`, until you press its Start using the new
-  app (or run `desktop/scripts/install-app.sh`). The new app keeps its window and panel layout in `desktop-settings.json` and
+  A Mac set up before 18 Nov 2026 may still have the old Swift app,
+  `~/Applications/Threadbear.app`, which stopped updating when its code
+  left the repo on 2 Dec 2026; `./threadbear setup` installs the GPUI app
+  beside it. The GPUI app keeps its window and panel layout in `desktop-settings.json` and
   `gpui-prefs.json` in the data folder (with the local pages you chose
   Run them for, a digest of each), what a click on a link in a reply
   does (its menu's Default) and the kinds of file you said always open in their app in `desktop-links.json` there, the side pane's
@@ -137,17 +138,15 @@ output cannot renew image work. Rejected oversized output imports no images.
   was left on (its last 300 threads) in `desktop-pane.json`, and the deployment each Convex panel shows in
   `desktop-web-panels.json`. Every file it writes there (those, and its
   drafts, review drafts, crash and hang records) is readable by your account
-  only from the moment it's made (`desktop/core/src/private_file.rs`). Both apps claim `threadbear://` links (BrowserBear's
+  only from the moment it's made (`desktop/core/src/private_file.rs`). Where the old
+  Swift app is still installed, both claim `threadbear://` links (BrowserBear's
   Open thread pill), so install-app.sh makes the GPUI app the one macOS opens
-  them with (`--keep-links` leaves them where they are), and
-  `desktop/scripts/thread-links.sh swift` gives them back to the Swift app.
+  them with (`--keep-links` leaves them where they are;
+  `desktop/scripts/thread-links.sh` sets them either way).
 - **Rust, for building the Mac app** (`./threadbear setup` runs
-  `desktop/scripts/switch-from-swift.sh`, and so does the thread the old
-  Swift app's Start using the new app starts; that thread is an agent on
-  your own login, so it uses your Claude or Codex tokens like any other
-  thread): the new app is built on your Mac from your checkout's `main` with the
-  exact Rust `rust-toolchain.toml` pins, fetched by the build itself
-  (`desktop/scripts/pinned-cargo.sh`): its three parts (rustc, cargo and
+  `desktop/scripts/switch-from-swift.sh`): the app is built on your Mac
+  from your checkout's `main` with the exact Rust `rust-toolchain.toml`
+  pins, fetched by the build itself (`desktop/scripts/pinned-cargo.sh`): its three parts (rustc, cargo and
   the standard library) are downloaded once from `https://static.rust-lang.org`
   and unpacked only if each one's SHA-256 matches
   `desktop/scripts/rust-toolchain.pins`, into
@@ -158,7 +157,7 @@ output cannot renew image work. Rejected oversized output imports no images.
   2026), and keeps about 2.3 GB in
   `~/Library/Caches/Threadbear/update-desktop`, which its updates reuse. It
   checks there's room for all that before it starts. Its
-  output is in setup's terminal, or that thread. Deleting
+  output is in setup's terminal. Deleting
   `~/Library/Caches/Threadbear/rust` takes that Rust off again.
 - **The GPUI app's web runtime, only if you install it** (its Install web
   runtime button, or Settings > General > Web runtime; nothing is fetched
@@ -172,8 +171,8 @@ output cannot renew image work. Rejected oversized output imports no images.
   Web.bundle` in a folder named for the build; `profile/`, Chromium's own
   folder, where the web panels' sign-ins and site storage are kept between
   launches (its cookies aren't locked with a Keychain key, as Chromium
-  would otherwise ask the Keychain for one: like the Swift app's WebKit
-  storage, they're protected by your account's file permissions); and
+  would otherwise ask the Keychain for one: they're protected by your
+  account's file permissions); and
   `web-runtime.log`, Chromium's warnings. The download goes through
   `download/` and is deleted once it's unpacked. Chromium runs inside the
   GPUI app's own process, started the first time something needs it, and
@@ -189,10 +188,8 @@ output cannot renew image work. Rejected oversized output imports no images.
   (`desktop/web/src/mac/host.rs`, `desktop/core/src/web_runtime.rs`
   `InApp`). Removing the `web-runtime` folder uninstalls it; the bundle's
   copy goes at the next update. The pictures it draws of ```` ```mermaid ```` and
-  ```` ```html ```` blocks go in `~/Library/Caches/Threadbear/rich`, the
-  same files, under the same names, as the Mac app's (below), so a block
-  either app has drawn shows straight away in the other. Diagrams use the
-  Pele bundled with the app, as the Mac app's do.
+  ```` ```html ```` blocks go in `~/Library/Caches/Threadbear/rich` (below). Diagrams use the
+  Pele bundled with the app.
 - **A LaunchAgent:** `~/Library/LaunchAgents/com.mikerosoft.threadbear.runner.plist`,
   which keeps the runner going while you're logged in. A runner on a Linux
   server (INSTALL.md, section 6) has a systemd user service in its place,
@@ -249,7 +246,7 @@ output cannot renew image work. Rejected oversized output imports no images.
   update job logs to `<data folder>/runner/reinstall.log` and stays loaded
   but stopped until the next one replaces it. On Linux it's a transient
   `systemd-run --user` unit instead (`runner/src/reinstall.ts`).
-- **Commands:** `~/.local/bin/threadbear`, a link into your clone (only where the old Swift app was installed with `app/install.sh`), and
+- **Commands:** `~/.local/bin/threadbear`, a link into your clone (only where the old Swift app was installed with its own install script; nothing makes it now), and
   `~/.local/bin/tb`, a short script that runs the `tb` of the runner
   release this Mac runs (`runner/scripts/link-tb.sh`; it leaves a `tb` that
   isn't its own alone, and `install-runner.sh --uninstall` removes it).
@@ -257,8 +254,7 @@ output cannot renew image work. Rejected oversized output imports no images.
   shell (`$SHELL`, else zsh) in a pseudo-terminal, one per thread you open
   it on, in that thread's folder. They're its own child processes: a
   thread's shell stops when the thread is archived or deleted, and all of
-  them stop when the app quits (`app/Sources/Threadbear/Views/TerminalPanel.swift`).
-  The GPUI app does the same (`desktop/gpui/src/terminal.rs`), starting it
+  them stop when the app quits (`desktop/gpui/src/terminal.rs`). It starts each
   as `/usr/bin/env -u THREADBEAR_THREAD_ID ... $SHELL -l` so it never
   inherits a thread's id, with a reader thread per shell; program output cannot read or write the clipboard (OSC 52 is ignored). Copying a selection still works. Clicking a Terminal
   file link reads the OS hostname to recognize a link to this same machine;
@@ -274,8 +270,8 @@ output cannot renew image work. Rejected oversized output imports no images.
   preference to draw its interface. These readings stay on this Mac.
 - **Files:** the data folder `~/Library/Application Support/Threadbear`
   (threads, settings, `secrets/`, runner releases, the pinned release key
-  `upstream-signers`, the Mac app's `app-drafts.json` and the GPUI app's
-  `desktop-drafts.json`, what's typed but not sent in each message box and card's Something else box, so
+  `upstream-signers`, the GPUI app's
+  `desktop-drafts.json` (and the old Swift app's `app-drafts.json`, read once by the GPUI app), what's typed but not sent in each message box and card's Something else box, so
   a quit or relaunch doesn't lose it, and
   `sync-sent.json`, hashes of what's already in your
   Convex mirror so a restart sends only what changed,
@@ -319,8 +315,7 @@ output cannot renew image work. Rejected oversized output imports no images.
   log, only while Keep an activity log is on in Settings > General (what
   you click, open, choose and send in the app, never what you type; a file
   a day, each deleted after 30 days, left out of Time Machine and never
-  sent anywhere; the Mac app's `ActivityRecorder.swift` and the GPUI
-  app's `desktop/gpui/src/activity.rs` write the same files), and
+  sent anywhere; `desktop/gpui/src/activity.rs` writes them), and
   with the standing instructions experiment on, `instructions.md`, which every
   agent is given, and `instructions.sig`, which says Settings saved it). In `secrets/`, `asked/` holds the answers you
   type into an agent's secret card, one owner-only file each with a small
@@ -668,7 +663,7 @@ output cannot renew image work. Rejected oversized output imports no images.
   Convex deployment.
   Pairings last 90 days unless set otherwise, at most 365
   (`convex/tokens.ts`); Revoke in Settings › Phone & browser ends one.
-- **Following your main** (`runner/src/update.ts`, `app/Sources/Threadbear/AppUpdate.swift`):
+- **Following your main** (`runner/src/update.ts`, `desktop/core/src/app_update.rs`):
   the runner and the app watch your local `main`, and look again every 5
   minutes. Within seconds of it changing, they rebuild themselves from it
   and redeploy your backend, so whatever reaches your `main` runs, with no
@@ -821,11 +816,8 @@ output cannot renew image work. Rejected oversized output imports no images.
   except that a build staged by hand (`desktop/scripts/stage-update.sh`) is
   still noticed and goes in the same way.
 - **Idle benchmarks** (`features/tools/idle-perf.ts`), only when run explicitly:
-  compile CPU counters, a window watcher and (for Swift references) an
-  owned-PID activation helper into a temporary folder, removed at the end.
-  A Swift reference checks its private executable path and build UUID before
-  measurement and can activate that existing private app; it never launches
-  the installed app. Every 250 ms during a sample, the watcher reads the foreground
+  compile CPU counters and a window watcher into a temporary folder,
+  removed at the end. It never launches the installed app. Every 250 ms during a sample, the watcher reads the foreground
   process, window bounds and stacking order, display sleep and console-session
   state. It rejects covered or inactive samples without sending Accessibility
   or automation requests to the app. Closing the benchmark's owner pipe stops
@@ -980,11 +972,11 @@ output cannot renew image work. Rejected oversized output imports no images.
   watcher's recipe turns that experiment off.
 - **Your changes to the old Mac app** (`runner/src/swift-changes.ts`): a
   couple of minutes after the runner starts, then hourly, after each
-  release check and when the new desktop app connects, it reads your
+  release check and when the desktop app connects, it reads your
   checkout's git history (`git log`, nothing fetched or changed) for your
-  own commits to `app/` and `dock/` that Mike's releases don't have, for
-  the Updates panel's Not in the new app yet. The first time the new
-  desktop app connects and there are some, it starts one thread (on your
+  own commits to `app/` and `dock/` (the old Swift app, deleted on 2 Dec
+  2026) that Mike's releases don't have, for the Updates panel's Not in the
+  new app yet. The first time the desktop app connects and there are some, it starts one thread (on your
   default mode) that asks before rebuilding them; never again after that.
   What it did and what you dismissed are in `runner/swift-changes.json` in
   the data folder. In Mike's own copy it finds nothing.
@@ -1078,14 +1070,6 @@ output cannot renew image work. Rejected oversized output imports no images.
   file and the repo's HEAD, so a patch asked about again can say what
   changed: for that it runs `git rev-list`, `git cat-file` and
   `git rev-parse` in the folder (`runner/src/patch-changes.ts`).
-- **Menus on macOS 27.2** (`app/Sources/Threadbear/DragSpace.swift`, the
-  old Swift app only): every
-  5 seconds, and before a button opens a menu, the app asks the window
-  server which Spaces its own windows are on, and takes them off the drag
-  Space a window drag can leave them on, which hides their menus. A window
-  filed under another display's Space than the one it's on (after a
-  restart in the background) is put on its own display's. These are
-  private window server calls, and they only touch the app's own windows.
 
 ## What it reads
 
@@ -1219,8 +1203,8 @@ output cannot renew image work. Rejected oversized output imports no images.
 - Whether `Threadbear GPUI.app` or the old `Threadbear.app` is in
   `/Applications` or `~/Applications`, as a Mac with neither is probably one
   nobody sits at.
-- The GPUI app, the first time it opens on the data folder: the Mac app's
-  own settings (`defaults export com.mikerosoft.threadbear`) and its unsent
+- The GPUI app, the first time it opens on the data folder: the old Swift
+  app's own settings (`defaults export com.mikerosoft.threadbear`) and its unsent
   drafts (`app-drafts.json`), to fill in its own files where they have
   nothing yet (`desktop/gpui/src/swift_import.rs`). Once: `swiftImport` in
   `desktop-settings.json` says when, and neither is read again.
@@ -1257,7 +1241,7 @@ output cannot renew image work. Rejected oversized output imports no images.
 | A UnifiedPush server (ntfy.sh or whichever distributor the phone uses) | the distributor's | Only with the Android app's F-Droid build paired: each notification is posted from your Convex deployment, not the Mac, to the https address the phone's distributor gave it, encrypted so the server sees neither the text nor the thread (`convex/push.ts` `sendWebPush`, `docs/push-relay.md`, "UnifiedPush"). Private and local addresses are refused. |
 | A Connectors gateway | whoever runs it | Only if one is set in `runner.json` or `~/.claude.json`. Its `/health` every few minutes, and once more at the end of a turn where a call to one of its services failed, to see if it needs signing in |
 | Agent Archive's repo, its server, and the machines you list for it, over ssh | yours | Only with the archive experiment on: every ten minutes a GET of `/api/health` on the archive server the sync is set up with, with nothing sent but the request. With `archive.repo` set: `git ls-remote` and `git fetch` of that repo every ten minutes, `npm ci` from the npm registry when its main moves, and the built sync copied over ssh to each machine in `archive.pushTo`. The runner sends nothing to the archive itself: Agent Archive's own sync does, to the archive it was set up with, and the archive's own command sends your thread search's words when you search. |
-| Sentry | Mike's | Nothing from your copy. Only a copy whose `origin` is Mike's own repo reports errors or uploads the app's debug symbols (`runner/src/sentry.ts`, `app/Sources/Threadbear/CrashReporting.swift`, `app/build-app.sh`). The installed GPUI app of Mike's repo, on the real data folder, sends its panics, crashes and freezes of 15 seconds or more, each as one POST to Sentry's endpoint with the function names and nothing typed or opened (`desktop/core/src/crash_report.rs`, `desktop/gpui/src/crash_reporting.rs`); it uploads no symbols. The App Store iPhone app sends anonymous crash reports. |
+| Sentry | Mike's | Nothing from your copy. Only a copy whose `origin` is Mike's own repo reports errors (`runner/src/sentry.ts`). The installed GPUI app of Mike's repo, on the real data folder, sends its panics, crashes and freezes of 15 seconds or more, each as one POST to Sentry's endpoint with the function names and nothing typed or opened (`desktop/core/src/crash_report.rs`, `desktop/gpui/src/crash_reporting.rs`); it uploads no symbols. The App Store iPhone app sends anonymous crash reports. |
 
 On macOS 14+, the comparison canvas renders the shared HTML board inside a
 sealed `WKWebView` (`desktop/gpui/native/canvas_webkit.m`,
@@ -1285,22 +1269,7 @@ inline with native controls. On older macOS, Windows, and Linux, the GPUI
 canvas fallback keeps HTML as a snapshot until Interact.
 
 An HTML file opened in the side pane (a mockup or report an agent made,
-a page in a project) talks to nothing. It loads through the app's own
-`threadbear-preview:` scheme, which serves only that page and the
-styles, pictures, fonts and media its markup names in its folder:
-never another page, a script file, SVG, a dotfile, a symlink or a file
-outside it. Its web view
-blocks every other load (a WebKit content rule list, which WebKit keeps
-in its own store under `~/Library/WebKit`), sends any connection it would
-still make to a closed port on this Mac (127.0.0.1:9) so no name is
-looked up, runs none of the page's scripts (unless you choose Run them
-over that page, which turns them on for that version of the file only,
-remembered by its SHA-256 in the app's settings), has WebRTC off, and doesn't
-follow links away from it, submit
-forms, open windows or download
-(`app/Sources/Threadbear/Views/LocalPreviewSchemeHandler.swift`,
-`app/Sources/ThreadbearCore/Support/LocalPreviewSite.swift`). That's the
-old Swift app. The GPUI app shows the page in its web runtime, from an
+a page in a project) talks to nothing. The app shows the page in its web runtime, from an
 address of its own (`https://<token>.preview.threadbear.invalid/`) that
 never resolves, serving the same files; every other request is cancelled
 before it starts, its proxy goes nowhere, and scripts stay off unless you
@@ -1310,8 +1279,7 @@ choose Run them for those exact bytes (`desktop/web/src/preview_rules.rs`,
 On the Mac itself, a web link you click in the app first goes to
 BrowserBear's socket (`~/Library/Application Support/BrowserBear/browserbear.sock`),
 if you have BrowserBear, to ask whether an agent's Chrome tab is already
-on that page (`app/Sources/Threadbear/BrowserBear.swift`,
-`desktop/gpui/src/agent_browser.rs`). Only the link goes there, and only a
+on that page (`desktop/gpui/src/agent_browser.rs`). Only the link goes there, and only a
 web address.
 
 When Google Chrome is your default browser and is running, a web link's
@@ -1320,13 +1288,11 @@ right-click menu reads Chrome's `Local State`
 profiles with a window open, their names and account pictures, so it can
 offer "Open in Chrome: <profile>". Choosing one runs
 `/usr/bin/open -na "Google Chrome" --args --profile-directory=<profile> <link>`,
-only ever for a web address (`app/Sources/Threadbear/Transcript/ChromeProfiles.swift`,
-`desktop/gpui/src/open_gate.rs`). Nothing else of Chrome's is read.
+only ever for a web address (`desktop/gpui/src/open_gate.rs`). Nothing else of Chrome's is read.
 
 The Browser panel also uses that private socket to list the pages agents
 associate with threads, ask for a small still of each and bring a page's real
-window to the front (`app/Sources/Threadbear/Views/AgentBrowserPanel.swift`,
-`desktop/gpui/src/agent_browser.rs`), looking at `agent/tabs.json` and the
+window to the front (`desktop/gpui/src/agent_browser.rs`), looking at `agent/tabs.json` and the
 socket every 0.75 seconds while BrowserBear is running (every 5 seconds
 while it isn't, to notice it start), and asking for a still every 3
 seconds only while the panel is on show. A debug build run by a script never

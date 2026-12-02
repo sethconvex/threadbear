@@ -5,12 +5,12 @@ Feature: Project coordinators
   Background:
     Given the app is connected to a runner with the demo threads
 
-  @coordinators.home @coordinators @swift-pending
+  @coordinators.home @coordinators
   Scenario: Ordinary finished threads keep their Archive button
     When I open the thread "Tidy the imports in the uploader"
     Then the ordinary Done card has its Archive button
 
-  @coordinators.home @coordinators @swift-pending
+  @coordinators.home @coordinators
   Scenario: The coordinator experiment switch updates the open app
     When I open the project "Threadbear"
     Then the coordinator's "Conversation" tab is open
@@ -26,7 +26,7 @@ Feature: Project coordinators
     Then the coordinator's "Conversation" tab is open
     And the coordinator's document contains "Two helpers are working"
 
-  @coordinators.home @coordinators @swift-pending
+  @coordinators.home @coordinators
   Scenario: Reconnecting refreshes a cached experiment setting before restoring the home
     When I open Settings on "general"
     And I press "Turn Project coordinators off" in Settings
@@ -38,7 +38,7 @@ Feature: Project coordinators
     Then the coordinator's "Conversation" tab is open
     And the coordinator's document contains "Two helpers are working"
 
-  @coordinators.home @coordinators @swift-pending
+  @coordinators.home @coordinators
   Scenario: A project can add its coordinator from a pop-up dialog
     When I open the project "Photo sync"
     And I open the project's Add coordinator dialog
@@ -57,7 +57,7 @@ Feature: Project coordinators
     And the coordinator shows no Done card
     And the coordinator is listed once under Hibernating when idle
 
-  @coordinators.home @coordinators @swift-pending
+  @coordinators.home @coordinators
   Scenario: A project home opens its real coordinator conversation
     When I open the project "Threadbear"
     Then the coordinator's "Conversation" tab is open
@@ -71,7 +71,7 @@ Feature: Project coordinators
     When I pause the project coordinator
     Then the project coordinator is "paused"
 
-  @coordinators.home @coordinators @swift-pending
+  @coordinators.home @coordinators
   Scenario: Helper results update the shared project state without another thread
     When I open the project "Threadbear"
     And a coordinator helper finishes its work
@@ -81,7 +81,7 @@ Feature: Project coordinators
     And the coordinator has the to-do "Build the project home" in "Done"
     And the coordinator is listed once under Hibernating when idle
 
-  @coordinators.home @coordinators @swift-pending
+  @coordinators.home @coordinators
   Scenario: A conflicting document edit keeps the draft until the current version is reviewed
     When I open the project "Threadbear"
     And I open agent memory
@@ -99,7 +99,7 @@ Feature: Project coordinators
     And the project editor is closed
     And there's no error bar
 
-  @coordinators.home @coordinators @swift-pending
+  @coordinators.home @coordinators
   Scenario: Agent memory stays collapsed until opened
     When I open the project "Threadbear"
     Then agent memory is collapsed
@@ -108,7 +108,7 @@ Feature: Project coordinators
     When I close agent memory
     Then agent memory is collapsed
 
-  @coordinators.home @coordinators @swift-pending
+  @coordinators.home @coordinators
   Scenario: Open loops stay pinned until closed and can be undone
     When I open the project "Threadbear"
     Then the coordinator has 2 open loops
@@ -119,7 +119,7 @@ Feature: Project coordinators
     Then the coordinator has 2 open loops
     And there's no error bar
 
-  @coordinators.home @coordinators @swift-pending
+  @coordinators.home @coordinators
   Scenario: A decision waiting on me is answered on the Needs you card, not in Open loops
     When I open the project "Threadbear"
     And the coordinator asks me a decision
@@ -128,7 +128,7 @@ Feature: Project coordinators
     And I click the decision in Open loops
     Then the coordinator's "Conversation" tab is open
 
-  @coordinators.home @coordinators @swift-pending
+  @coordinators.home @coordinators
   Scenario: A background wake keeps the pick on the coordinator's open decision
     When I open the project "Threadbear"
     And the coordinator asks me a decision
@@ -138,7 +138,7 @@ Feature: Project coordinators
     When the coordinator receives its helper's report
     Then ask 1 on the card is answered "Collapse by default"
 
-  @coordinators.home @coordinators @swift-pending
+  @coordinators.home @coordinators
   Scenario: Highlights is a read-only brief and Tasks acts on the same work
     When I open the project "Threadbear"
     And the coordinator publishes a task board
@@ -169,7 +169,7 @@ Feature: Project coordinators
     And there's no error bar
 
 
-  @coordinators.home @coordinators @swift-pending
+  @coordinators.home @coordinators
   Scenario: Answering from the Tasks slide-in sheet retires the open Conversation card
     When I open the project "Threadbear"
     And the coordinator publishes a task board
@@ -183,7 +183,7 @@ Feature: Project coordinators
     And Highlights has no link to "Airport parking"
     And there's no error bar
 
-  @coordinators.home @coordinators @swift-pending
+  @coordinators.home @coordinators
   Scenario: Task details scroll to expanded postponement controls at the default viewport
     When I open the project "Threadbear"
     And the coordinator publishes a task board

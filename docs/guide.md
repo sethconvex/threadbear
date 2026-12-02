@@ -172,8 +172,8 @@ to the step it's about: click
 it and the work opens there, with that step lit up. A link to another
 thread opens that thread.
 
-To find something said earlier, press ⌘F (Ctrl-F on Windows and Linux) in
-the new desktop app: a find bar comes up over the thread and counts the
+To find something said earlier, press ⌘F (Ctrl-F on Windows and Linux): a
+find bar comes up over the thread and counts the
 matches as you type. Return or ⌘G goes to the next one and Shift-Return or
 ⇧⌘G to the one before, going round at either end; Escape or Done closes it.
 It finds words in the work too, so a match in a command's output or a
@@ -766,11 +766,11 @@ starts the next item ("2. " after "1. milk", "- " after "- milk"), and
 Shift-Return on an empty item ends the list. On a Mac, ↑ on the box's first
 line goes to the start of what you've typed and ↓ on its last line to the
 end, as in other Mac apps. You can paste or drop images
-into the composer, or add them with + (⇧⌘A in the new desktop app). Each one goes in where the cursor
+into the composer, or add them with + (⇧⌘A). Each one goes in where the cursor
 is as a small chip, "Picture 1", "Picture 2", with
 its thumbnail, which drops into a strip over your words as the box opens
 for it, and the agent gets each picture right there in your words.
-In the new app, + > Attach images or Markdown… also takes `.md` files: each
++ > Attach images or Markdown… also takes `.md` files: each
 goes in as its path, as a dropped file does, and the agent reads it from
 there.
 Let go of a file over the box's words and it goes in right there. You can
@@ -780,7 +780,7 @@ dragged out of the app itself (a picture in the transcript, a Highlights
 file) only goes in when you let go over the box, so a drag out that changes
 its mind doesn't land in your message.
 So "this one [Picture 1] should look like this one [Picture 2]" says which
-is which. In the new app, thumbnails wrap to the box's width; after three
+is which. Thumbnails wrap to the box's width; after three
 rows, their strip scrolls so the words stay in view.
 The thumbnails show over the text too; the cross on one takes it
 and its chip out. Hover a chip to see its picture, in the composer or once
@@ -1061,8 +1061,8 @@ You can also ask a thread to do it to itself ("hibernate this until
 Thursday", "archive this when you're done"). It finishes its reply first,
 then goes, with a note in the thread saying when it'll be back. A time
 works, or words like "until the phone arrives", read the same way as Wake
-when…. When the words are something to happen ("until the GPUI app
-replaces the Swift app"), the librarian wakes it once another thread shows
+when…. When the words are something to happen ("until the new
+release ships"), the librarian wakes it once another thread shows
 it has, not just when it's talked about (a second, stronger model checks
 that thread's messages against the wait first, so an unrelated thread
 can't wake it), and the thread gets a turn to
@@ -1153,14 +1153,14 @@ thread, say), right-click its tab and choose Pin. It stays where it is,
 with a pin on its tab, showing the thread it was pinned from whichever
 thread you pick; hover over the tab to see which. That thread's button on
 the rail brings it to the front. Unpin, on the same menu, puts the
-ordinary panel back. Pinned panels are in the new desktop app only.
+ordinary panel back.
 
 The View menu has the rest: Show or Hide Threads (⌃⌘S) for the list,
 Collapse or Expand Threads (⌘/), which folds the list away while the bar
 of icons on the left stays, gives its room to the thread, and brings it
 back at the same width (clicking Threads, Scheduled, Projects or
 Librarian in that bar brings it back too),
-Show or Hide Sidebar Panels (⇧⌘B, the new desktop app only), which closes
+Show or Hide Sidebar Panels (⇧⌘B), which closes
 whichever of Runners, Connectors, Updates, Usage or Setup are open and
 keeps the list, then brings the same ones back,
 Show or Hide Panels (⌥⌘P) for the panels beside the thread, Show or Hide
@@ -2317,7 +2317,7 @@ are worked examples to copy from.
 ## Open Anything
 <!-- slug: open-anything -->
 
-In the new desktop app, ⌘K or ⌘P (or Go > Open
+⌘K or ⌘P (or Go > Open
 Anything…) from anywhere in the main window puts a box over it, with the rest
 dimmed. Type part of a name and
 it finds threads, panels, projects and the app's own pages, in that order of
@@ -2340,7 +2340,7 @@ With nothing typed it shows Recent (what you've opened lately, through the
 box or not) and Go to (the pages, with their keys). ↑ and ↓ move, Return
 opens, and ⌘Return opens beside: a thread in a panel of its own, or a panel
 next to the main one. Esc or a click outside puts it away, and ⌘K again does
-too. The Mac app hasn't got it.
+too.
 
 ## Keyboard shortcuts
 <!-- slug: keyboard -->
@@ -2376,13 +2376,13 @@ key:
 - Hibernate (opens Pick a time): `hibernate`, no key
 - Stop: `stop`, ⌘.
 - Copy Transcript as Markdown: `copyTranscript`, ⇧⌘C
-- Attach Images or Markdown (the new desktop app only): `attachFiles`, ⇧⌘A, opens the message box's + > Attach images or Markdown… picker
-- Find in Thread (the new desktop app only): `findInThread`, ⌘F, in the Edit menu; ⌘G and ⇧⌘G then go to the next and previous match
+- Attach Images or Markdown: `attachFiles`, ⇧⌘A, opens the message box's + > Attach images or Markdown… picker
+- Find in Thread: `findInThread`, ⌘F, in the Edit menu; ⌘G and ⇧⌘G then go to the next and previous match
 - Back: `back`, ⌘[
 - Forward: `forward`, ⌘]
 - Next Inbox Thread: `nextInboxThread`, ⌥⌘↓
-- Open Anything (the new desktop app only): `openAnything`, ⌘K, `openAnythingAlso`, ⌘P, and `openAnythingPalette`, ⇧⌘P
-- Go to Message Box (the new desktop app only): `focusMessageBox`, ⌘L, puts the cursor in the open thread's message box
+- Open Anything: `openAnything`, ⌘K, `openAnythingAlso`, ⌘P, and `openAnythingPalette`, ⇧⌘P
+- Go to Message Box: `focusMessageBox`, ⌘L, puts the cursor in the open thread's message box
 - Show Inbox: `showInbox`, ⌘1
 - Show Scheduled: `showScheduled`, ⌘2
 - Show Projects: `showProjects`, ⌘3
@@ -2390,15 +2390,14 @@ key:
 - Show Hibernating: `showHibernating`, no key
 - Show Archived: `showArchived`, no key
 - Settings: `settings`, ⌘,
-- Quit Threadbear (the old Mac app only): `quit`, ⌘Q
 - Zoom In: `zoomIn`, ⌘=
 - Zoom Out: `zoomOut`, ⌘-
 - Actual Size: `actualSize`, ⌘0
-- Show Threads: `toggleThreads`, ⌃⌘S, and `toggleThreadsAlso`, ⌘B (the new desktop app only)
+- Show Threads: `toggleThreads`, ⌃⌘S, and `toggleThreadsAlso`, ⌘B
 - Collapse Threads: `collapseThreads`, ⌘/
-- Show Sidebar Panels (the new desktop app only): `toggleSidebarPanels`, ⇧⌘B, closes Runners, Connectors, Updates, Usage and Setup and keeps the Threads list
+- Show Sidebar Panels: `toggleSidebarPanels`, ⇧⌘B, closes Runners, Connectors, Updates, Usage and Setup and keeps the Threads list
 - Show Panels: `togglePanels`, ⌥⌘P
-- Show Terminal: `toggleTerminal`, ⌘J, and `toggleTerminalAlso`, ⌘` (the new desktop app only; it takes ⌘` from macOS's switching between Threadbear's own windows)
+- Show Terminal: `toggleTerminal`, ⌘J, and `toggleTerminalAlso`, ⌘` (it takes ⌘` from macOS's switching between Threadbear's own windows)
 - Reset Panel Layout: `resetPanelLayout`, no key
 
 In the file, a key is its modifiers and then the key, joined with `+`: `cmd`,
@@ -2408,7 +2407,7 @@ to `f20`.
 
 The rest are every Mac app's own and can't be changed: the Edit menu's (⌘Z,
 ⇧⌘Z, ⌘X, ⌘C, ⌘V, ⌥⇧⌘V, ⌘A, with Start Dictation and Emoji & Symbols under them),
-⌘Q to quit in the new desktop app, ⌘W to close the window in front, ⌘M to minimize it, ⌃⌘F for full screen, and
+⌘Q to quit, ⌘W to close the window in front, ⌘M to minimize it, ⌃⌘F for full screen, and
 ⌘H and ⌥⌘H to hide. In Settings, the up and down arrows move through its
 sections.
 
@@ -2509,7 +2508,7 @@ my-plugin/
 <!-- picture: /img/bear-sit.webp alt: macOS asks once for each thing, and what each answer means -->
 
 - **Notifications.** The first time the app has a notification for you, macOS asks whether
-  Threadbear may send them (the old Mac app asks when it first opens). Either answer is fine: with them on,
+  Threadbear may send them. Either answer is fine: with them on,
   the app tells you when a thread needs you and you aren't looking at it,
   which helps most when your threads run on Full access and you've
   wandered off. You can change it later in System Settings >
@@ -2519,8 +2518,7 @@ my-plugin/
   Click Allow if you want agents working there, or Don't Allow if not. You
   can change your mind later in System Settings > Privacy & Security >
   Files and Folders. iCloud Drive and removable drives ask too. The prompt
-  names Threadbear Runner when an agent asked, and Threadbear GPUI (Threadbear
-  for the old Mac app) when the app itself opens something there for you, such as a pinned picture on your
+  names Threadbear Runner when an agent asked, and Threadbear GPUI when the app itself opens something there for you, such as a pinned picture on your
   Desktop. Starting threads in `~/ThreadbearThreads` keeps these prompts
   away until you choose a folder that needs them.
 - **A Mac nobody's sitting at.** The agent waits for that answer, so on a
@@ -2621,9 +2619,7 @@ button uses it to start a thread that works out who a voice was). The desktop
 app also takes `threadbear://settings`, which opens Settings on General, and
 `threadbear://settings/<section>`, which opens the section it names (`general`,
 `models`, `pools`, `runners`, `devices` or `keyboard`), both from outside the
-app and from links inside a thread. With
-the new desktop app installed beside the Mac app, those links open the new
-one; `desktop/scripts/thread-links.sh swift` sends them back to the Mac app.
+app and from links inside a thread.
 
 To let someone else read a thread, click the share button beside a
 thread's ... menu and pick Anyone with the link, then Copy link. It's a
@@ -2804,7 +2800,7 @@ back to where it started. Closing a panel, or picking another thread,
 pauses anything it's playing. A panel's address can carry the thread
 it's beside, as `{threadId}` (docs/protocol/patches.md, "Patches"), and an agent
 that has changed a panel's page can have it load afresh as it shows you
-(`show_panel` with `reload`). The new desktop app shows a panel's page, and the Convex dashboard, with the same
+(`show_panel` with `reload`). The desktop app shows a panel's page, and the Convex dashboard, with the same
 Chromium it draws diagrams with: until that's installed the panel asks for
 it (Install web runtime, or Not now) and has Open in browser, and there a
 link to another site always opens in your browser.
@@ -3005,7 +3001,7 @@ see it pick back up rather than go quiet. A card nobody answers holds a thread
 on the old runner for 30 minutes; then it lapses, the thread moves to the new
 runner, and its agent asks again there.
 
-The new desktop app follows `main` too, from the
+The desktop app follows `main` too, from the
 checkout you installed it from. Its build takes every core of a Mac for
 minutes. It waits until the desktop app has had no changes for two minutes before
 asking for a build (`updateQuietMinutes` in `runner.json` sets how long), so
@@ -3042,7 +3038,7 @@ that aren't saved yet (a project's goals, say). It opens again on the list and t
 the app you're in if that's where you were, with every thread you'd
 scrolled up in where you left it rather than at its end. On a Mac its
 window stays where it is: the new version opens the same thread underneath
-and takes over, as the Swift app's does.
+and takes over.
 
 The Updates icon on the left-hand rail shows what's on its way for the app,
 the runner and the Claude Code and Codex tools. While the app's next
@@ -3121,53 +3117,38 @@ a newer release goes into the same thread. A release Mike marks important
 (a security or data fix) starts one straight away. Change how often, or
 turn it off, in Settings (⌘,) > General > Updates from Mike.
 
-### Moving to the new desktop app
+### Moving off the old Mac app
 
-A new install gets the new desktop app straight away: `./threadbear setup`
-builds and installs it (`~/Applications/Threadbear GPUI.app`), never the old
-Mac app. This part is for a Mac that already has the old one.
+`./threadbear setup` installs the desktop app (`~/Applications/Threadbear
+GPUI.app`). This part is for a Mac that still has the old Mac app, the one
+built in Swift.
 
-The Mac app is being replaced by a new desktop app that looks and works the
-same and runs on Windows and Linux too. The Mac app is frozen now: it no
-longer gets new features, everything new goes into the new app, and it stops
-being updated on 2 December 2026, when its code leaves the repo.
+The desktop app replaced it: it looks and works the same and runs on
+Windows and Linux too. The old app's code left the repo on 2 December 2026,
+so a copy still on it keeps its installed app, but that app no longer
+updates. To move across, run `./threadbear setup` in your checkout. It
+builds the desktop app from your checkout's `main`
+(`desktop/scripts/switch-from-swift.sh`, at background priority), which
+takes 20 to 40 minutes the first time and fetches the exact Rust the repo
+pins (docs/on-your-mac.md says what that puts where). It needs about 5 GB
+free the first time, 4 after, and says so before it starts if there isn't
+that much. If your `runner.json` has check hosts, it builds on a Mac named
+in `updateBuildHosts` instead, as its updates do. Then it makes the desktop
+app the one `threadbear://` links open, and opens it.
 
-The Mac app tells you about it each time it starts, in a window with Close
-and Start using the new app, and keeps a card at the top of the sidebar; the
-card's Start using it brings the window back. Start using the new app starts a thread, "Switch
-to the new Threadbear app", in your checkout, and the window closes once it's
-made. The card then shows that thread, what it's doing and Open the thread.
-The thread builds the new app on your Mac from your checkout's `main` with
-`desktop/scripts/switch-from-swift.sh`, at background priority, which takes
-20 to 40 minutes the first time and fetches the exact Rust the repo pins
-the first time it builds (docs/on-your-mac.md says what that puts where).
-It needs about 5 GB free the first time, 4 after, and says so before it starts if
-there isn't that much. If something stops
-it (Xcode's command line tools, Rust, disk space, a build error) the thread
-works out why and fixes it, or asks you. When the app's installed it asks
-whether to switch now, with Switch now and Later, and only switches when you
-say: it makes the new app the one `threadbear://` links open, and opens it.
-If your `runner.json` has check hosts, it builds on a Mac named in
-`updateBuildHosts` instead, as its updates do. The Mac app stays installed
-and keeps working, and `desktop/scripts/thread-links.sh swift` gives the
-links back to it. A few things still only work in the Mac app:
-`docs/gpui-port/PARITY.md` lists them. Neither the window nor the card shows
-once the new app is installed, except the card for a switch thread that
-isn't archived yet.
-
-The first time the new desktop app opens, it
-brings across what the Mac app remembers: the zoom, folded sections, the
+The first time the desktop app opens on a Mac that had the old one, it
+brings across what the old app remembers: the zoom, folded sections, the
 Inbox's order, the appearance, the panel layout, where the window was, the
 ding, Ask before quitting, the activity log switch, what a click on a link
 does, how files and folders show, and anything typed in a message box and
 not sent. It only fills in what it hasn't got of its own, does it once, and
 a note at the top says what came across. It also brings across whether
-you finished the Mac app's tour, which of its pages have shown you their
+you finished the old app's tour, which of its pages have shown you their
 intro, and whether you hid Finish setting up, so you only get the tour there
 if you never finished it.
 
-If your copy has changes of your own to the old Mac app (commits to `app/`
-or `dock/` that Mike's copy doesn't have), they can't come across by
+If your copy had changes of your own to the old Mac app (commits to `app/`
+or `dock/` that Mike's copy doesn't have, from before it was deleted), they can't come across by
 themselves: the new app is different code, so each has to be rebuilt in it.
 The first time the new app connects, Threadbear looks for them, and if there
 are any it starts one thread that tells you in plain words what you changed
@@ -3306,7 +3287,7 @@ you turn it on, and it stays on your Mac.
 
 <!-- picture: /docs-img/setup.webp alt: Finish setting up, bottom left: it ticks itself off as you go -->
 
-The first time the new desktop app opens, a few small cards come up before
+The first time the desktop app opens, a few small cards come up before
 the app: a hello, then one decision each. Return goes on, and each card
 after the hello has Back and Skip; Esc puts them all away:
 

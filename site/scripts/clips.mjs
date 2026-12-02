@@ -1,5 +1,10 @@
 #!/usr/bin/env node
-// Records the hero's clips: the demo app (mock runner, made-up threads, dark mode) driven through
+// Not runnable now: this filmed the clips in the Swift Mac app through app/Tools/dev-app.sh, and
+// that app was deleted on 2 Dec 2026. The clips in public/clips/ stay as they are. To refilm them,
+// port this to the desktop app's filming script, desktop/scripts/film.sh (start, do, record, cut
+// and stop, on Tinker Desk), whose commands, window and click spots differ, and check each clip.
+//
+// Recorded the hero's clips: the demo app (mock runner, made-up threads, dark mode) driven through
 // one feature each, recorded from its window and encoded into public/clips/. The results are
 // committed, so this only runs when the clips should change. Encodes use two threads, to stay
 // light on the Mac they run on.
@@ -26,6 +31,10 @@ import { CURSOR, RING, cursorPath, sendcmds } from "./clips/cursor.mjs";
 
 const site = join(dirname(fileURLToPath(import.meta.url)), "..");
 const devApp = join(site, "../app/Tools/dev-app.sh");
+if (!existsSync(devApp)) {
+  console.error("clips.mjs filmed the deleted Swift app (app/Tools/dev-app.sh), so it can't run now. The site's clips need refilming in the desktop app: port this script to desktop/scripts/film.sh (see the note at the top).");
+  process.exit(1);
+}
 const id = process.env.CLIPS_APP_ID ?? "siteclips";
 const out = join(site, "public/clips");
 // A fresh folder of our own (mkdtemp, 0700): the recorder is compiled into it and then run, so a

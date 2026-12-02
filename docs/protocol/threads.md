@@ -690,8 +690,8 @@ sub-agents, with no "coordinator" mark (mockups in
   finding 164, 22 Nov 2026). One held before ceilings counts only the
   sender's access now.
 
-Mac (GPUI) app only for now; the phone, the website and the Swift app show
-threads as before.
+The desktop app only for now; the phone and the website show threads as
+before.
 
 ## A quiet inbox
 

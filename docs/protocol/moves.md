@@ -140,7 +140,7 @@ these strings, written from it. Its one state runners don't see is
   returns, and
   `threads.move` with that `previewId` (once only, for the same thread,
   runner and picks) starts the move with it as `expect`. Without one (the
-  Swift app, an older `tb`, `move_thread`) `threads.move` looks itself and
+  old Swift app, an older `tb`, `move_thread`) `threads.move` looks itself and
   binds to that, refusing a move with a problem, or one that would clone
   (a clone is shown first, in the Move sheet). T works the digest out
   again from the description on the row and its own plan, at `asking`

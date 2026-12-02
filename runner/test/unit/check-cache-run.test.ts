@@ -44,7 +44,6 @@ function checkout() {
   const put = writer(root);
   const copy = (rel: string, mode?: number) => put(rel, fs.readFileSync(path.join(repo, rel), 'utf8'), mode);
   copy('check.sh', 0o755);
-  copy('scripts/swift-freeze.sh', 0o755);
   copy('scripts/check-cache.mjs');
   copyCheckGitFiles(root);
   copy('runner/scripts/find-node.sh');
@@ -61,7 +60,6 @@ function checkout() {
   put('runner/test/unit/two.test.ts', PASSES);
   put('package.json', JSON.stringify({ scripts: { 'convex:typecheck': 'true', 'web:typecheck': 'true', 'web:test': 'true', lint: 'true', 'lint:files': 'true' } }));
   put('node_modules/.package-lock.json', '{}');
-  put('app/Tools/ok.mjs', '');
   put('mock-runner/ok.mjs', '');
   put('mock-runner/node_modules/.package-lock.json', '{}');
   put('desktop/.keep', '');

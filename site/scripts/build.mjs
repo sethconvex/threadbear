@@ -60,8 +60,8 @@ const firstDay = (CHECK ? new Date("2026-10-01T12:00:00Z") : new Date(git("log",
   .toLocaleDateString("en-AU", { day: "numeric", month: "long", year: "numeric", timeZone: "Australia/Perth" });
 
 /**
- * The screenshots. Mac ones are the app's design screenshots (app/Tools/screenshots.sh, the mock
- * runner's demo threads), iPhone ones the FakeBackend's sample threads (ios/scripts/sim-shots.sh).
+ * The screenshots. Mac ones are the app's design screenshots (the mock runner's demo threads,
+ * taken with the Swift app's screenshots.sh before it was deleted), iPhone ones the FakeBackend's sample threads (ios/scripts/sim-shots.sh).
  * scripts/images.mjs makes the WebPs. Nothing here is from a real thread.
  */
 const MAC = {

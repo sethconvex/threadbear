@@ -237,9 +237,9 @@ impl Threadbear {
         let schedule = thread.schedule.clone();
         h_flex()
             .min_w_0()
-            // Where the Swift bar's title line sits, measured against it
-            // (features/tools/compare.ts): 7 further in and 1 lower than the
-            // dock's padding alone puts it.
+            // Where the Swift bar's title line sat, measured against it
+            // (features/tools/compare.ts, gone with the Swift app): 7 further
+            // in and 1 lower than the dock's padding alone puts it.
             .pl(px(7.))
             .relative()
             .top(px(1.))

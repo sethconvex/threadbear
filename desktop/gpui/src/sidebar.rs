@@ -2941,9 +2941,9 @@ impl Threadbear {
         )
         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
             let menu_rows = this.sort_menu_rows();
-            // As the Swift app's pull-down (a SwiftUI Menu) hangs: its
-            // edge a point left of the button's and 9 below it,
-            // measured off macOS 26's screen (features/tools/menu-shot.ts).
+            // As the Swift app's pull-down (a SwiftUI Menu) hung: its
+            // edge a point left of the button's and 9 below it, measured
+            // off macOS 26's screen (menu-shot.ts, gone with the Swift app).
             let button = this.sidebar.sort_button.get();
             let at = point(button.left() - px(1.), button.bottom() + px(9.));
             this.open_menu(None, menu_rows, at, false, window, cx);

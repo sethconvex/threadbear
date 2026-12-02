@@ -204,7 +204,6 @@ Where things are:
   `claude` and `codex` CLIs, and Grok, Cursor, OpenCode and Gemini
   (Antigravity) over the Agent Client Protocol
 - `desktop/`: the desktop app (Rust and GPUI), for Mac, Windows and Linux
-- `app/`: the old Mac app (SwiftUI and AppKit), frozen now
 - `ios/`: the iPhone app, `android-native/`: the Android app
 - `convex/`: the backend, `web/`: the website
 - `relay/`: the push relay (Mike's, shared by everyone)

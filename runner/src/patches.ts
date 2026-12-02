@@ -850,7 +850,7 @@ export function readPatchModule(id: string, source: 'home' | 'project', file: st
       const keep = w.keep;
       const relative = (p: unknown) => typeof p === 'string' && p.trim() !== '' && !path.isAbsolute(p) && !p.split('/').includes('..');
       if (!Array.isArray(keep) || !keep.length || !keep.every(relative)) {
-        return problem('worktree.keep should be a list of folders inside the repo, like "app/.build".');
+        return problem('worktree.keep should be a list of folders inside the repo, like "desktop/target".');
       }
       worktree.keep = keep as string[];
     }

@@ -752,7 +752,7 @@ test("Threadbear's own patches don't make every edit ask, from a project folder 
   // private and must not become part of this committed fixture.
   const tracked = execFileSync('git', ['-C', REPO, '-c', 'core.fsmonitor=false', 'ls-files', '-z', '--', '.threadbear', '.claude'], { encoding: 'utf8' });
   for (const file of tracked.split('\0').filter(Boolean)) put(path.join(main, file), fs.readFileSync(path.join(REPO, file), 'utf8'));
-  for (const file of ['worktree-setup.sh', 'check.sh', 'scripts/swift-freeze.sh']) put(path.join(main, file), fs.readFileSync(path.join(REPO, file), 'utf8'));
+  for (const file of ['worktree-setup.sh', 'check.sh']) put(path.join(main, file), fs.readFileSync(path.join(REPO, file), 'utf8'));
   const git = (...args: string[]) => execFileSync('git', ['-C', main, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { stdio: 'pipe' });
   git('init', '-q', '-b', 'main');
   git('add', '-A');
