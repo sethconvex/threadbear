@@ -82,6 +82,10 @@ When('I open the project {string}', async function (this: ThreadbearWorld, title
   await this.app.do({ cmd: 'project', title });
 });
 
+When('I scroll the project page down {int} points', async function (this: ThreadbearWorld, points: number) {
+  await this.app.do({ cmd: 'project', scrollBy: points });
+});
+
 Then('the project card {string} says {string}', async function (this: ThreadbearWorld, title: string, words: string) {
   await this.until(`the "${title}" card saying "${words}"`, (d) =>
     ((d as WithProjects).projectCards ?? []).some((line) => line.startsWith(`${title}: `) && line.includes(words)));

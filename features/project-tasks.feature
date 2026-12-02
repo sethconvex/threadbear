@@ -17,8 +17,8 @@ Feature: A project's own tasks and open questions
     And the Tasks group "Needs you" lists "Pick a sidebar layout for tasks"
     And the Tasks group "Waiting" lists "Relay keys"
     And the Tasks group "Done" is folded with 1
-    # Tall enough that Done is drawn: Mac CI's screen leaves it below the fold.
-    When the window is 1180 by 1000 points
+    # Done is below the fold on Mac CI's small screen, and so isn't drawn.
+    When I scroll the project page down 300 points
     And I press the control "Show the closed ones"
     Then the Tasks group "Done" lists "Ship the release notes"
 
