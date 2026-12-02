@@ -9,7 +9,7 @@
 // whose heading it's under, as the Swift row's `heading` does.
 use crate::app::Threadbear;
 use crate::home_page::mode_header;
-use crate::projects::{coordinator_ringed, project_icon};
+use crate::projects::project_icon;
 use crate::sidebar::{icon, palette, tipped, Palette, CORNER, LEADING, OUTER_INSET, TRAILING};
 use crate::{icons, now_ms, style};
 // `tipped!` (sidebar.rs) needs TestSupportExt where it's used.
@@ -30,14 +30,25 @@ use threadbear_core::sidebar::RowLook;
 /// Archived threads shown at a time.
 const ARCHIVED_STEP: usize = 5;
 
+/// The groups' keys, once any project has a coordinator.
+pub(crate) const COORDINATED: &str = "projects-coordinated";
+pub(crate) const OTHER: &str = "projects-other";
+
+/// A group's heading and symbol, on the sidebar and the Projects page.
+pub(crate) fn group_look(key: &str) -> (&'static str, &'static str) {
+    if key == COORDINATED {
+        ("Coordinated", "scope")
+    } else {
+        ("Other projects", "square.stack.3d.up")
+    }
+}
+
 /// Data for one project row in the sidebar.
 struct HeadingRow {
     project: Project,
     count: usize,
     has_threads: bool,
     expanded: bool,
-    /// Has a coordinator: `Some(paused)`.
-    coordinator: Option<bool>,
 }
 
 /// One line of the list, worked out before anything's drawn: the sections
@@ -68,8 +79,13 @@ enum Item {
     /// Breathing room below an expanded project's threads so every heading
     /// keeps a uniform height for `FarRows`.
     SectionGap(String),
-    /// The rule under the projects with a coordinator.
-    Divider,
+    /// The Coordinated or Other projects heading, as the inbox's sections
+    /// have theirs, while any project has a coordinator.
+    Group {
+        key: &'static str,
+        count: usize,
+        folded: bool,
+    },
     Empty,
 }
 
@@ -84,7 +100,7 @@ impl Item {
             Item::ArchivedFold { project, .. } => format!("archived:{project}"),
             Item::ShowMore { project, .. } => format!("more:{project}"),
             Item::SectionGap(project) => format!("gap:{project}"),
-            Item::Divider => "divider".into(),
+            Item::Group { key, .. } => format!("group:{key}"),
             Item::Empty => "empty".into(),
         }
     }
@@ -113,11 +129,21 @@ impl Threadbear {
         now: i64,
     ) -> Vec<Item> {
         let mut items = Vec::new();
+        let total = sections.sections.len();
+        let mut folded = false;
         for (n, section) in sections.sections.iter().enumerate() {
-            if n > 0 && n == coordinated {
-                items.push(Item::Divider);
+            let group = match n {
+                0 if coordinated > 0 => Some((COORDINATED, coordinated)),
+                n if n > 0 && n == coordinated => Some((OTHER, total - coordinated)),
+                _ => None,
+            };
+            if let Some((key, count)) = group {
+                folded = self.projects.folded_groups.contains(key);
+                items.push(Item::Group { key, count, folded });
             }
-            self.push_project_section(&mut items, section, nesting, now);
+            if !folded {
+                self.push_project_section(&mut items, section, nesting, now);
+            }
         }
         if !sections.unfiled.is_empty() {
             let expanded = self.projects.expanded.contains(UNFILED_ID);
@@ -157,9 +183,6 @@ impl Threadbear {
             count: section.threads.len(),
             has_threads,
             expanded,
-            coordinator: self
-                .coordinator_for_project(section.id())
-                .map(|c| c.state == threadbear_core::coordinators::State::Paused),
         }));
         if expanded {
             self.push_section_rows(items, section, nesting, now);
@@ -372,12 +395,26 @@ impl Threadbear {
                         self.render_archived_more(&project, more, &p, cx)
                     }
                     Item::SectionGap(_) => div().h(px(8.)).into_any_element(),
-                    Item::Divider => div()
-                        .mx(px(LEADING))
-                        .my(px(6.))
-                        .h(px(1.))
-                        .bg(p.separator)
-                        .into_any_element(),
+                    Item::Group { key, count, folded } => {
+                        let (title, symbol) = group_look(key);
+                        self.section_heading(
+                            key,
+                            title,
+                            symbol,
+                            count,
+                            folded,
+                            true,
+                            None,
+                            &p,
+                            move |this, cx| {
+                                if !this.projects.folded_groups.remove(key) {
+                                    this.projects.folded_groups.insert(key);
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        )
+                    }
                     Item::Empty => div()
                         .pl(px(LEADING))
                         .pt(px(10.))
@@ -592,16 +629,7 @@ impl Threadbear {
                 this.open_project_menu(&menu_id, ev.position, window, cx)
             }),
         )
-        .child(match row.coordinator {
-            Some(paused) => coordinator_ringed(
-                project_icon(Some(project), "", 15., cx),
-                15.,
-                1.5,
-                paused,
-                cx,
-            ),
-            None => project_icon(Some(project), "", 15., cx),
-        })
+        .child(project_icon(Some(project), "", 15., cx))
         .child(
             div()
                 .flex_1()

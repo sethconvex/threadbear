@@ -26,6 +26,7 @@ import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import type { ModelResult } from './models/index.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
+import { peekRunnerJson, readRunnerJson, writeRunnerJson } from './config.ts';
 import { cutSafely, tailSafely } from './safe-cut.ts';
 
 export type MailWatchSettings = {
@@ -44,6 +45,64 @@ export type MailWatchSettings = {
   // false: never act, only wake, pass on and pile.
   act?: boolean;
 };
+
+// Reads mailWatch settings from runner.json, honouring an unmigrated
+// experiments.mailWatch === false so a previously paused watcher never starts
+// sending mail to the model after upgrading.
+export function mailWatchSettings(home: string): MailWatchSettings | undefined {
+  const json = peekRunnerJson(home);
+  const mw = json.mailWatch;
+  if (!mw) return undefined;
+  if (mw.enabled === undefined && json.experiments?.mailWatch === false) {
+    return { ...mw, enabled: false };
+  }
+  return mw;
+}
+
+export function mailWatchStatus(home: string): { configured: boolean; on: boolean } {
+  const mw = mailWatchSettings(home);
+  const configured = Boolean(mw?.command?.trim());
+  return { configured, on: configured && mw?.enabled !== false };
+}
+
+// Persists mailWatch.enabled in runner.json while keeping command and all
+// other settings intact. On remove with no command configured, deletes the
+// empty mailWatch entry so runner.json stays clean.
+export function setMailWatchEnabled(home: string, on: boolean, opts?: { remove?: boolean }): void {
+  const json = readRunnerJson(home);
+  let hadExp = false;
+  if (json.experiments && 'mailWatch' in json.experiments) {
+    delete json.experiments.mailWatch;
+    if (!Object.keys(json.experiments).length) delete json.experiments;
+    hadExp = true;
+  }
+  if (opts?.remove && !json.mailWatch?.command?.trim()) {
+    if (json.mailWatch) {
+      const { mailWatch: _mw, ...rest } = json;
+      writeRunnerJson(home, rest);
+    } else if (hadExp) {
+      writeRunnerJson(home, json);
+    }
+    return;
+  }
+  json.mailWatch = { ...json.mailWatch, enabled: on };
+  writeRunnerJson(home, json);
+}
+
+// One-time migration from the old `experiments.mailWatch` switch: carries an
+// explicit `false` onto `mailWatch.enabled: false` when a command is set, and
+// removes the obsolete experiment key.
+export function migrateMailWatchSetting(home: string): void {
+  const json = readRunnerJson(home);
+  if (!json.experiments || !('mailWatch' in json.experiments)) return;
+  const was = json.experiments.mailWatch;
+  if (was === false && json.mailWatch?.command?.trim() && json.mailWatch.enabled === undefined) {
+    json.mailWatch = { ...json.mailWatch, enabled: false };
+  }
+  delete json.experiments.mailWatch;
+  if (!Object.keys(json.experiments).length) delete json.experiments;
+  writeRunnerJson(home, json);
+}
 
 // One email as the command prints it. Only id and from or subject are
 // needed; text is the start of the newest message.

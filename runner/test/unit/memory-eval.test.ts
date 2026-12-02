@@ -132,7 +132,7 @@ test('the fingerprint covers the vault code and the eval', () => {
   for (const f of ['memory-vault.ts', 'vault-rules.ts', 'dream-prompt.ts', 'eval-memory.ts', 'cases.json', 'fixture.json']) assert.ok(names.includes(f), f);
 });
 
-test('reads outside the sandbox are caught, inside ones are not', () => {
+test('reads outside the sandbox are caught, inside ones are not', { skip: process.platform === 'win32' && 'the eval runs on Mac and Linux: it reads POSIX shell commands and paths' }, () => {
   const root = '/private/var/folders/x/T/tb-memory-eval-1/recall-a';
   assert.deepEqual(strayed([`${root}/tb-data/v/topics/a.md`, 'bash:cat README.md'], [root]), []);
   const home = tmpDir('memory-eval-home-');

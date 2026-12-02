@@ -412,7 +412,6 @@ export class Recipes {
     const cwd = path.join(this.deps.folder(), id);
     fs.mkdirSync(cwd, { recursive: true });
     if (f.experiment) this.deps.setExperiment(f.experiment, true);
-    else if (f.feature) this.deps.setFeature?.(f.feature, true);
     const thread = this.deps.start({ text: setupBrief(f, cwd), title: `Set up ${f.name}`, cwd });
     this.kept[id] = { on: true, setupThreadId: thread.id, schedules: [], addedAt: new Date(this.deps.now()).toISOString(), ...this.snapshot(f) };
     this.changed();
@@ -582,7 +581,7 @@ export class Recipes {
     if (f.experiment) state = this.deps.experimentOn(f.experiment) ? 'on' : k ? 'off' : 'add';
     else if (f.feature) {
       const st = this.deps.featureStatus?.(f.feature) ?? { configured: false, on: false };
-      state = st.on ? 'on' : k ? (!st.configured && k.on ? 'settingUp' : 'off') : 'add';
+      state = st.on ? 'on' : k ? (k.on ? 'settingUp' : 'off') : 'add';
     } else if (!k) state = 'add';
     else if (instant(f)) state = k.on ? 'on' : 'off';
     else if (!schedules.length) state = 'settingUp';
@@ -715,7 +714,7 @@ function setupBrief(f: RecipeFile, cwd: string): string {
   if (f.experiment) {
     lines.push(`It switches Threadbear's ${f.experiment} experiment, which is on now. Set up what it needs to work, as the file says.`);
   } else if (f.feature) {
-    lines.push(`It configures Threadbear's built-in ${f.feature} feature. Set up what it needs to work, as the file says, without overwriting an existing enabled: false.`);
+    lines.push(`It configures Threadbear's built-in ${f.feature} feature. Set up what it needs to work, as the file says, and set enabled: true once the user has confirmed their setup (unless they asked to leave it paused).`);
   } else {
     lines.push(
       'Make its schedule here, with schedule_message (new_thread true, this folder): only schedules this thread makes count as the recipe\'s, and they appear under it in Recipes. Make one schedule unless the file says otherwise.',

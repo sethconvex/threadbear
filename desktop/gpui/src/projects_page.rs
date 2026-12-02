@@ -4,7 +4,8 @@
 // search over what each is about. A card opens the project's page; the
 // sidebar's Projects view lists the threads.
 use crate::app::Threadbear;
-use crate::projects::{coordinator_ringed, project_icon};
+use crate::projects::project_icon;
+use crate::projects_list::{group_look, COORDINATED, OTHER};
 use crate::spinner::Spinner;
 use crate::style::{self, px};
 use crate::tips::Tip as _;
@@ -16,8 +17,7 @@ use gpui_kit::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use threadbear_core::coordinators::{Pulse, State as CoordinatorState};
-use threadbear_core::projects::{self as rules, CardPart, CardStatus, Project};
+use threadbear_core::projects::{self as rules, CardStatus, Project};
 
 /// Cards are this wide at least and at most (`GridItem(.adaptive(minimum:
 /// 240, maximum: 340))`), this far apart across and down.
@@ -30,13 +30,6 @@ const ROW_GAP: f32 = 24.;
 struct CardView {
     project: Project,
     status: CardStatus,
-    last_activity_ms: i64,
-}
-
-/// A card's coordinator, if it has one: paused, and its one line.
-struct CoordinatorView {
-    paused: bool,
-    pulse: Pulse,
 }
 
 thread_local! {
@@ -118,7 +111,6 @@ impl Threadbear {
                 .map(|c| CardView {
                     project: c.project.clone(),
                     status: c.status,
-                    last_activity_ms: c.last_activity_ms,
                 })
                 .collect();
             // A search ranks by where it matched, so the cards stay one grid.
@@ -180,16 +172,21 @@ impl Threadbear {
                 .text_color(secondary)
                 .child("No projects match that.")
                 .into_any_element()
-        } else if coordinated > 0 && coordinated < all.len() {
+        } else if coordinated > 0 {
             let mut all = all;
-            let rest = all.split_off(coordinated);
-            v_flex()
-                .w_full()
-                .gap(px(ROW_GAP))
-                .child(self.render_project_cards(all, cx))
-                .child(div().w_full().h(px(1.)).bg(cx.theme().border))
-                .child(self.render_project_cards(rest, cx))
-                .into_any_element()
+            let rest = all.split_off(coordinated.min(all.len()));
+            let mut column = v_flex().w_full().gap(px(12.));
+            for (key, cards) in [(COORDINATED, all), (OTHER, rest)] {
+                if cards.is_empty() {
+                    continue;
+                }
+                column = column.child(group_heading(key, cards.len(), cx)).child(
+                    div()
+                        .pb(px(14.))
+                        .child(self.render_project_cards(cards, cx)),
+                );
+            }
+            column.into_any_element()
         } else {
             self.render_project_cards(all, cx)
         };
@@ -318,19 +315,10 @@ impl Threadbear {
     ) -> AnyElement {
         let id = card.project.id.clone();
         let secondary = style::secondary_text(cx);
-        let coordinator = self.coordinator_for_project(&id).map(|c| CoordinatorView {
-            paused: c.state == CoordinatorState::Paused,
-            pulse: c.pulse(),
-        });
-        let art = self.render_project_art(
-            &card.project,
-            card.status.open,
-            coordinator.as_ref().map(|c| c.paused),
-            width,
-            cx,
-        );
-        let mut words = v_flex()
-            .gap(px(5.))
+        let art = self.render_project_art(&card.project, &card.status, width, cx);
+        let about = rules::first_sentence(&card.project.goals);
+        let words = v_flex()
+            .gap(px(3.))
             .px(px(2.))
             .child(
                 div()
@@ -340,19 +328,16 @@ impl Threadbear {
                     .font_semibold()
                     .child(card.project.title.clone()),
             )
-            .children(coordinator.map(|c| coordinator_line(&c, &id, cx)))
-            .child(project_status_line(&card.status, card.last_activity_ms, cx));
-        if !card.project.state.is_empty() {
-            words = words.child(
-                div()
-                    .pt(px(2.))
-                    .text_size(px(style::size::LABEL))
-                    .line_height(px(16.))
-                    .text_color(secondary)
-                    .line_clamp(3)
-                    .child(rules::first_lines(&card.project.state)),
-            );
-        }
+            .when(!about.is_empty(), |s| {
+                s.child(
+                    div()
+                        .truncate()
+                        .text_size(px(style::size::LABEL))
+                        .line_height(px(16.))
+                        .text_color(secondary)
+                        .child(about),
+                )
+            });
         let (open_id, menu_id) = (id.clone(), id.clone());
         crate::highlights::tipped(
             div()
@@ -382,8 +367,7 @@ impl Threadbear {
     fn render_project_art(
         &mut self,
         project: &Project,
-        open: usize,
-        coordinator: Option<bool>,
+        status: &CardStatus,
         width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -424,24 +408,19 @@ impl Threadbear {
                         .opacity(0.55),
                 )
             })
-            .child({
-                let icon = div()
+            .child(
+                div()
                     .rounded(px(56. * 0.22))
                     .shadow(shadow)
-                    .child(project_icon(Some(project), "", 56., cx))
-                    .into_any_element();
-                match coordinator {
-                    Some(paused) => coordinator_ringed(icon, 56., 3., paused, cx),
-                    None => icon,
-                }
-            });
-        if open > 0 {
+                    .child(project_icon(Some(project), "", 56., cx)),
+            );
+        if status.open > 0 {
             tile = tile.child(
                 div()
                     .absolute()
                     .top(px(8.))
                     .right(px(8.))
-                    .child(thread_count_badge(open, &project.id, cx)),
+                    .child(thread_count_badge(status, &project.id, cx)),
             );
         }
         tile.into_any_element()
@@ -491,8 +470,7 @@ impl Threadbear {
     }
 
     /// The Projects page's cards in the dump (`projectCards`), while it's
-    /// showing: "Title: 1 needs you · 2 working", or "Title: quiet", and
-    /// " | coordinator: 2 tasks for you" after for a coordinated one.
+    /// showing: "Title: 1 needs you · 2 working", or "Title: quiet".
     #[cfg(feature = "automation")]
     pub(crate) fn project_cards_dump(&self) -> Option<Vec<String>> {
         if self.open_project().is_some()
@@ -505,13 +483,7 @@ impl Threadbear {
         Some(
             cards
                 .iter()
-                .map(|card| {
-                    let line = format!("{}: {}", card.project.title, card.status.words());
-                    match self.coordinator_for_project(&card.project.id) {
-                        Some(c) => format!("{line} | coordinator: {}", c.pulse().text()),
-                        None => line,
-                    }
-                })
+                .map(|card| format!("{}: {}", card.project.title, card.status.words()))
                 .collect(),
         )
     }
@@ -590,12 +562,32 @@ fn blurred_backdrop(path: &str) -> Result<Arc<Image>, crate::fit_picture::Missed
     Ok(Arc::new(Image::from_bytes(gpui_kit::ImageFormat::Png, png)))
 }
 
-/// `ThreadCount`: how many open threads it has, in the tile's corner.
-fn thread_count_badge(count: usize, id: &str, cx: &App) -> AnyElement {
+/// `ThreadCount`: how many open threads it has, in the tile's corner, with
+/// a spinner for its bubble while any is working and the needs-you dot on
+/// its corner while any waits on Mike.
+fn thread_count_badge(status: &CardStatus, id: &str, cx: &App) -> AnyElement {
     let secondary = style::secondary_text(cx);
+    let mark: AnyElement = if status.working > 0 {
+        Spinner::new()
+            .icon(gpui_kit::assets::IconName::LoaderCircle)
+            .color(style::control_accent(cx))
+            .with_size(px(11.))
+            .into_any_element()
+    } else {
+        icons::symbol("bubble.left.and.bubble.right")
+            .with_size(px(11.))
+            .text_color(secondary)
+            .into_any_element()
+    };
+    let tip = match (status.working, status.needs_you) {
+        (_, n) if n > 0 => format!("{}, {n} needing you", rules::open_threads_tip(status.open)),
+        (n, _) if n > 0 => format!("{}, {n} working", rules::open_threads_tip(status.open)),
+        _ => rules::open_threads_tip(status.open),
+    };
     crate::highlights::tipped_as(
         h_flex()
             .id(gpui_kit::SharedString::from(format!("project-count-{id}")))
+            .relative()
             .gap(px(4.))
             .items_center()
             .px(px(7.))
@@ -606,94 +598,57 @@ fn thread_count_badge(count: usize, id: &str, cx: &App) -> AnyElement {
             .line_height(px(14.))
             .font_medium()
             .text_color(secondary),
-        rules::open_threads_tip(count),
+        tip,
         gpui_kit::Role::GenericContainer,
     )
-    .child(
-        icons::symbol("bubble.left.and.bubble.right")
-            .with_size(px(11.))
-            .text_color(secondary),
-    )
-    .child(count.to_string())
+    .child(mark)
+    .child(status.open.to_string())
+    .when(status.needs_you > 0, |s| {
+        s.child(
+            div()
+                .absolute()
+                .top(px(-2.))
+                .right(px(-2.))
+                .size(px(8.))
+                .rounded_full()
+                .bg(style::accent(cx)),
+        )
+    })
     .into_any_element()
 }
 
-/// What its coordinator's up to, under a coordinated project's name, coloured
-/// as the status line is: orange for you, the accent for work going on.
-fn coordinator_line(c: &CoordinatorView, id: &str, cx: &App) -> AnyElement {
-    let color = match c.pulse {
-        Pulse::ForYou(_) => style::needs_you(cx),
-        Pulse::InProgress(_) => style::control_accent(cx),
-        _ if c.paused => style::faint_text(cx),
-        _ => style::secondary_text(cx),
-    };
-    crate::highlights::tipped_as(
-        div()
-            .id(gpui_kit::SharedString::from(format!(
-                "project-coordinator-{id}"
-            )))
-            .truncate()
-            .text_size(px(style::size::SIDEBAR_META + 1.))
-            .line_height(px(15.))
-            .font_medium()
-            .text_color(color),
-        if c.paused {
-            "Its coordinator is paused"
-        } else {
-            "What its coordinator is working on"
-        },
-        gpui_kit::Role::GenericContainer,
-    )
-    .child(c.pulse.text())
-    .into_any_element()
-}
-
-/// `StatusLine`: what its threads are doing, most pressing first, in the
-/// sidebar's colours (orange waiting on Mike, the accent and its spinner
-/// working); a quiet project says when it was last active instead.
-fn project_status_line(status: &CardStatus, last_activity_ms: i64, cx: &App) -> AnyElement {
-    let faint = style::faint_text(cx);
-    let line = h_flex()
-        .gap(px(5.))
+/// A group's heading on the Projects page, as the sidebar's sections have
+/// theirs: its symbol, its name, a hairline and how many.
+fn group_heading(key: &str, count: usize, cx: &App) -> AnyElement {
+    let (title, symbol) = group_look(key);
+    let secondary = style::secondary_text(cx);
+    h_flex()
+        .w_full()
+        .gap(px(7.))
         .items_center()
-        .text_size(px(style::size::SIDEBAR_META + 1.))
-        .line_height(px(15.))
-        .font_medium()
-        .whitespace_nowrap()
-        .overflow_hidden();
-    if status.is_quiet() {
-        let when = threadbear_core::sidebar::relative_short(
-            last_activity_ms,
-            &threadbear_core::sidebar::local_now(),
-        );
-        return line
-            .child(div().text_color(faint).child(format!("Last active {when}")))
-            .into_any_element();
-    }
-    let mut line = line;
-    for (n, part) in status.parts().into_iter().enumerate() {
-        if n > 0 {
-            line = line.child(div().text_color(faint).child("·"));
-        }
-        let color = match part {
-            CardPart::NeedsYou(_) => style::needs_you(cx),
-            CardPart::Working(_) => style::control_accent(cx),
-            CardPart::Failed(_) => style::failed(cx),
-            CardPart::Unread(_) => style::secondary_text(cx),
-        };
-        if matches!(part, CardPart::Working(_)) {
-            line = line.child(
-                div().flex_none().size(px(11.)).child(
-                    Spinner::new()
-                        .icon(gpui_kit::assets::IconName::LoaderCircle)
-                        .color(color)
-                        .with_size(px(11.)),
-                ),
-            );
-        }
-        line = line.child(div().text_color(color).child(part.text()));
-    }
-    line.into_any_element()
+        .child(
+            icons::symbol(symbol)
+                .with_size(px(13.))
+                .text_color(secondary),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(14.))
+                .line_height(px(18.))
+                .font_semibold()
+                .text_color(secondary)
+                .child(title),
+        )
+        .child(div().flex_1().h(px(1.)).mx(px(4.)).bg(cx.theme().border))
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(style::size::SIDEBAR_META))
+                .text_color(style::faint_text(cx))
+                .child(count.to_string()),
+        )
+        .into_any_element()
 }
 
 /// A bordered push button with a symbol before its words (SwiftUI's `Button`

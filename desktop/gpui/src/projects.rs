@@ -48,6 +48,8 @@ pub(crate) struct ProjectsState {
     /// collapsed so the list stays compact; clicking a project's count or
     /// chevron unfolds its threads.
     pub(crate) expanded: HashSet<String>,
+    /// The sidebar's Coordinated and Other projects groups, folded away.
+    pub(crate) folded_groups: HashSet<&'static str>,
     /// How many archived threads each project shows in the sidebar.
     pub(crate) archived_shown: HashMap<String, usize>,
     /// What's under the pointer in the project views (a heading, a card, a
@@ -1332,41 +1334,6 @@ impl Threadbear {
 /// `ProjectIconView`: the project's picture, else its symbol, else the title's
 /// first letter on a quiet tile. `size` is in points before zoom; `title`
 /// gives the letter for a project the list hasn't caught up with yet.
-/// A project's icon with the ring that says it has a coordinator, `gap` out
-/// from its edge; grey while the coordinator's paused. Drawn over the icon's
-/// own box, so rows keep their height.
-pub(crate) fn coordinator_ringed(
-    icon: AnyElement,
-    size: f32,
-    gap: f32,
-    paused: bool,
-    cx: &App,
-) -> AnyElement {
-    let width = (size * 0.07).clamp(1.5, 2.5);
-    let out = gap + width;
-    let color = if paused {
-        style::faint_text(cx)
-    } else {
-        style::coordinator_ring(cx)
-    };
-    div()
-        .relative()
-        .flex_none()
-        .size(px(size))
-        .child(icon)
-        .child(
-            div()
-                .absolute()
-                .top(px(-out))
-                .left(px(-out))
-                .size(px(size + 2. * out))
-                .rounded(px(size * 0.24 + out))
-                .border(px(width))
-                .border_color(color),
-        )
-        .into_any_element()
-}
-
 pub(crate) fn project_icon(
     project: Option<&Project>,
     title: &str,

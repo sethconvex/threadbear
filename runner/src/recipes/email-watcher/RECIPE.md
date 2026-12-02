@@ -71,10 +71,10 @@ their new emails, so this setup is mostly making that command.
    password in the script or a file. Run it once and show the user what it
    prints.
 3. Put the settings under `mailWatch` in the runner's `runner.json` (in its
-   data folder), merging into any existing `mailWatch` object without
-   overwriting `enabled: false`: `command` (the script's full path), and
-   `everyMinutes`, `digestAt` if they changed them. Leave `decisions` out, so
-   it never acts on an email by itself; tell the user it can, if they name files
-   of standing decisions.
+   data folder), merging into any existing `mailWatch` object: `command` (the
+   script's full path), `enabled: true` once the user has confirmed their setup
+   (unless they asked to leave it paused), and `everyMinutes`, `digestAt` if
+   they changed them. Leave `decisions` out, so it never acts on an email by
+   itself; tell the user it can, if they name files of standing decisions.
 4. Tell them it's on, and that the sender, subject and first 1,500 characters
    of each new email go to a small model to be sorted.

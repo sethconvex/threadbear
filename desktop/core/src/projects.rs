@@ -786,6 +786,18 @@ pub fn first_lines(text: &str) -> String {
         .join(" ")
 }
 
+/// What a project is, for its card: the goals' first sentence, on one run
+/// and without markdown's marks.
+pub fn first_sentence(text: &str) -> String {
+    let run = first_lines(text).replace(['*', '`'], "");
+    let run = run.trim_start_matches(['#', '-', ' ']);
+    let end = run
+        .char_indices()
+        .find(|&(i, c)| matches!(c, '.' | '!' | '?') && run[i + 1..].starts_with(' '))
+        .map_or(run.len(), |(i, c)| i + c.len_utf8());
+    run[..end].trim_end_matches('.').to_owned()
+}
+
 /// "1 open thread", "3 open threads": the card's corner count's tooltip.
 pub fn open_threads_tip(count: usize) -> String {
     if count == 1 {
@@ -1309,6 +1321,25 @@ mod tests {
             ["t3", "t2"],
             "the page lists put away ones too"
         );
+    }
+
+    #[test]
+    fn first_sentence_is_what_a_project_is() {
+        assert_eq!(
+            first_sentence(
+                "Evals that measure how well AI models write Convex code. Curated models run."
+            ),
+            "Evals that measure how well AI models write Convex code"
+        );
+        assert_eq!(
+            first_sentence("Grow Mike's X account (@mikeysee): draft posts.\nMore"),
+            "Grow Mike's X account (@mikeysee): draft posts"
+        );
+        assert_eq!(
+            first_sentence("## Goal\n**Ship** `v2` by 1.5 weeks"),
+            "Goal Ship v2 by 1.5 weeks"
+        );
+        assert_eq!(first_sentence("   "), "");
     }
 
     #[test]

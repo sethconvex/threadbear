@@ -13,11 +13,13 @@ Feature: Projects: the list, the page of cards and a project's own page
     And the project card "Threadbear" says "1 working · 1 new"
 
   @projects.home @projects.list @coordinators
-  Scenario: Projects with a coordinator come first, saying what it's up to
+  Scenario: Projects with a coordinator come first, under their own heading
     When I show the Projects page
     Then the first project card is "Threadbear"
-    And the project card "Threadbear" says "coordinator: 2 tasks for you"
     And the sidebar's first project is "Threadbear"
+    When I press the control "Hide Coordinated"
+    And I press the control "Show Coordinated"
+    And I press the control "Hide Other projects"
 
   @projects.home
   Scenario: The search finds a project by what it's about

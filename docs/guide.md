@@ -1384,7 +1384,12 @@ work lives in. The Projects view lists them, with New project at the top;
 click one for its page, with its threads, state and notes, or click its
 thread count to expand its threads in the sidebar. The search at
 the top of the Projects page looks through their names, state, goals, notes
-and folders: Return opens the top result and Escape clears it.
+and folders: Return opens the top result and Escape clears it. Each card
+shows the first sentence of the project's goals under its name, and its
+open threads' count in the corner, which spins while any is working and has
+a blue dot while one needs you. Projects with a coordinator come first, in
+the sidebar and on the page, under a Coordinated heading, with the rest under
+Other projects; in the sidebar each heading folds its projects away.
 
 To start a thread in a project, press New Thread at the top of its page
 (or New thread… by its Threads). The message box opens with the project's
@@ -1422,11 +1427,7 @@ it to open the card.
 
 With the **Project coordinators** experiment enabled, a project's page offers
 **Add a coordinator** with the ordinary pool and model picker, and you can switch
-its model or provider at any time from the composer. Projects with a coordinator
-come first in the sidebar's Projects list and on the Projects page, set apart
-by a line, with a ring round their icon (grey while the coordinator is
-paused); each one's card says in a line what its coordinator is up to (tasks
-for you, in progress or waiting). A thread can do the same
+its model or provider at any time from the composer. A thread can do the same
 for you: ask it to make a project and hand it to a coordinator, and it starts one
 with a charter, starting to-dos and a note on where things stand (a thread that
 asks before edits puts up a card first). It runs on this Mac as a quiet
@@ -2423,7 +2424,7 @@ Threadbear's data folder, read at every turn, so an agent can set them
 there too:
 
 ```json
-"experiments": { "mailWatch": true }
+"experiments": { "sharedMemory": true }
 ```
 
 Once an experiment has proved itself it becomes a standard part of
