@@ -2,7 +2,7 @@
 // patch-trust.ts), played as Gautam's scan of 6 Nov wrote them up:
 // F1 and F4, a write in Ask or Auto making patch code trusted; F21, a
 // partial Edit trusting the whole file.
-import { test } from 'node:test';
+import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -12,6 +12,7 @@ import path from 'node:path';
 import { ACCOUNTS, FakeAccounts, makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { loadPatchSet } from '../../src/patches.ts';
 import { PatchTrust, patchHash } from '../../src/patch-trust.ts';
+import { Exposure, setExposure } from '../../src/patch-exposure.ts';
 import type { Projects } from '../../src/projects.ts';
 import type { ThreadRecord } from '../../src/store.ts';
 import { ClaudeAdapter } from '../../src/adapters/claude/adapter.ts';
@@ -24,6 +25,13 @@ import { CLAUDE_PATCH_ID } from '../../src/claude-trust.ts';
 import { inPatchFolder, MAYBE_RUNS_AS_CODE, PATCH_FOLDER_REFUSED, RUNS_AS_CODE, runsAsCodeByName, type CodeWrite } from '../../src/code-writes.ts';
 import { remoteCardShowsAll } from '../../src/tools.ts';
 import type { PermissionMode } from '../../src/protocol.ts';
+
+// On Linux and Windows a session below Full access opens a window on the
+// runner's one exposure record for as long as it runs, and some tests here
+// leave one running: each test starts from a record of its own.
+beforeEach(() => {
+  setExposure(new Exposure());
+});
 
 const sha = (file: string) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const shaOf = (text: string) => crypto.createHash('sha256').update(text).digest('hex');
