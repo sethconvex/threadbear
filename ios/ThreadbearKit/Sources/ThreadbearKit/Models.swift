@@ -1043,7 +1043,7 @@ public enum BackendCompatibility {
     /// The newest backend API this app knows. From 2 a thread's messages come
     /// from phone:messages (every message and tool line, paged in Convex);
     /// an older backend still gets phone:thread and the runner's paging.
-    public static let currentAPIVersion = 118
+    public static let currentAPIVersion = 124
     public static let messagePagesAPIVersion = 2
     /// From 79 phone:messages gives a login's notes to an app that asks.
     public static let loginNotesAPIVersion = 79
@@ -1140,6 +1140,9 @@ public enum BackendCompatibility {
     /// From 118 cross-device user preferences sync through Convex
     /// (`phone:userPrefs`, `phone:setUserPrefs`).
     public static let userPrefsAPIVersion = 118
+    /// From 124 a project's tasks and open questions (`phone:projectTasks`,
+    /// `phone:setTaskState`), on the project sheet.
+    public static let projectTasksAPIVersion = 124
 
     /// The line to show, or nil when the backend is fine.
     public static func problem(_ identity: PhoneIdentity) -> String? {
