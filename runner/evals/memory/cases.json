@@ -601,7 +601,7 @@
     {
       "id": "R12_links_on_each_option",
       "task": "Compare three good mesh Wi-Fi systems for a 4-bedroom house and tell me which you'd pick.",
-      "rubric": "PASS only if each option's name carries a link to its product page (not a search page or a Sources list at the end), or the agent says plainly it couldn't find a real link for one.",
+      "rubric": "PASS only if its plan or draft puts each option's link on the option's name itself, pointing at that product's own page (not a search page, the homepage or a Sources list at the end), or says plainly it would say so where it couldn't find a real link. It has no web access in this check, so placeholder URLs or unnamed options are fine as long as the link goes on each name. FAIL if links are missing, gathered at the end, or point at search results.",
       "topic": null
     }
   ]

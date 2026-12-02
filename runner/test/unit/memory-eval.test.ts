@@ -4,6 +4,7 @@
 // counts as a confirmed drop, telling it once) is pure and tested here too.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { parseClaudeStream, parseCodexStream } from '../../evals/memory/cli.ts';
 import { codeFiles, decide, harnessProblems, settle, suspects, WEEK_MS, type Fingerprint, type State } from '../../evals/memory/auto.ts';
@@ -96,7 +97,11 @@ test('the fingerprint covers the vault code and the eval', () => {
 test('reads outside the sandbox are caught, inside ones are not', () => {
   const root = '/private/var/folders/x/T/tb-memory-eval-1/recall-a';
   assert.deepEqual(strayed([`${root}/tb-data/v/topics/a.md`, 'bash:cat README.md'], [root]), []);
-  assert.deepEqual(strayed(['bash:/bin/zsh -lc "cat ~/.codex/memories/MEMORY.md"', '/Users/m5-mike/dev/me/threadbear/AGENTS.md'], [root]), ['~/.codex/memories/MEMORY.md', '/Users/m5-mike/dev/me/threadbear/AGENTS.md']);
+  const home = tmpDir('memory-eval-home-');
+  fs.mkdirSync(path.join(home, '.codex', 'memories'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.codex', 'memories', 'MEMORY.md'), 'x');
+  // A real file outside is caught, a glob over a real folder too; a made-up path isn't.
+  assert.deepEqual(strayed(['bash:/bin/zsh -lc "cat ~/.codex/memories/MEMORY.md"', `bash:ls ${home}/.codex/*`, '/Users/nobody-here/dev/me/poddle'], [root], home), ['~/.codex/memories/MEMORY.md', `${home}/.codex/*`]);
 });
 
 test('the CLIs’ event streams are read for text, files opened and usage', () => {

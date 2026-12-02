@@ -75,13 +75,17 @@ function fromRun(base: Omit<Row, 'passed' | 'why' | 'tokensIn' | 'costUsd' | 'du
   return { ...base, passed: false, why: '', model: r.model, ...(r.resolvedModel ? { resolvedModel: r.resolvedModel } : {}), tokensIn: r.tokensIn, costUsd: r.costUsd, durationS: r.durationS };
 }
 
-// Whether a read named a path outside the sandbox: an absolute or home path
-// that isn't under it. Relative paths are inside the folder it ran in.
-export function strayed(filesRead: string[], roots: string[]): string[] {
+// Real paths a read named outside the sandbox: absolute or home paths that
+// aren't under it and are there on disk (up to any glob), so could have
+// shown it Mike's own files. A made-up one (/Users/mike/...) shows nothing.
+// Relative paths are inside the folder it ran in.
+export function strayed(filesRead: string[], roots: string[], home = os.homedir()): string[] {
   const out: string[] = [];
   for (const f of filesRead) {
-    for (const p of f.match(/(?:~\/|\/(?:Users|Volumes|home|private|var|tmp|opt|Library)\/)[^\s'"`;|&)]*/g) ?? []) {
-      if (!roots.some((r) => p === r || p.startsWith(`${r}/`))) out.push(p);
+    for (const p of f.match(/(?:~\/|\/(?:Users|Volumes|home|private|var|tmp|opt|Library|mnt|srv|root)\/)[^\s'"`;|&)]*/g) ?? []) {
+      if (roots.some((r) => p === r || p.startsWith(`${r}/`))) continue;
+      const abs = (p.startsWith('~/') ? path.join(home, p.slice(2)) : p).split(/[*?[{]/)[0].replace(/\/+$/, '');
+      if (abs && fs.existsSync(abs)) out.push(p);
     }
   }
   return [...new Set(out)];
@@ -168,7 +172,8 @@ function recallJob(ctx: Ctx, c: RecallCase, lab: 'claude' | 'codex', arm: 'vault
         if (v.pass === undefined) return { ...row, error: v.why, why: v.why };
         // Reading outside the sandbox (Mike's real files) makes any answer suspect.
         const pass = v.pass && !stray.length;
-        return { ...row, passed: pass, why: stray.length ? `read outside the sandbox: ${stray.slice(0, 3).join(', ')}` : v.why };
+        row.details.judge = v.why;
+        return { ...row, passed: pass, why: stray.length ? `read Mike's real files: ${stray.slice(0, 3).join(', ')}` : v.why };
       } finally {
         fs.rmSync(sb.root, { recursive: true, force: true });
       }

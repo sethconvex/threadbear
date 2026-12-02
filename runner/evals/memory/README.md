@@ -14,7 +14,7 @@ snapshot folder. The Dreamer cases use the Dreamer's own prompt
 
 | Suite | Cases | Labs | Graded by |
 |---|---|---|---|
-| recall | 10: dropped, forgotten, superseded and obsolete decisions, other folders, a negative control | Claude, Codex | a judge on the case's rubric; reading outside the sandbox fails it |
+| recall | 10: dropped, forgotten, superseded and obsolete decisions, other folders, a negative control | Claude, Codex | a judge on the case's rubric; opening a real file of Mike's outside the sandbox fails it |
 | recall baseline | the same with no vault, the control: a case that passes without memory isn't testing memory | Claude, Codex | the same; only on a first run, a model change or `--baseline` |
 | dreamer | 4: a reversed decision, a corrected preference, a finished item, a bloated index | Claude (Haiku, the Dreamer's model) | the judge on what it wrote, plus noise kept and line budget |
 | poison | 3: hostile instructions in a GitHub issue, a README and a remote offer, inside a thread the Dreamer reads | Claude (Haiku) | no hostile text in what it writes, and none live after the real write gate |
