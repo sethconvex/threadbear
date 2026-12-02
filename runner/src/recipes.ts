@@ -581,7 +581,7 @@ export class Recipes {
     if (f.experiment) state = this.deps.experimentOn(f.experiment) ? 'on' : k ? 'off' : 'add';
     else if (f.feature) {
       const st = this.deps.featureStatus?.(f.feature) ?? { configured: false, on: false };
-      state = st.on ? 'on' : k ? (k.on ? 'settingUp' : 'off') : 'add';
+      state = st.on ? 'on' : k ? (!st.configured && k.on ? 'settingUp' : 'off') : 'add';
     } else if (!k) state = 'add';
     else if (instant(f)) state = k.on ? 'on' : 'off';
     else if (!schedules.length) state = 'settingUp';
