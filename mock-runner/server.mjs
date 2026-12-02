@@ -4144,7 +4144,13 @@ function taskRequest(method, p) {
     task = projectTasks.find((x) => x.id === p.taskId);
     if (!task) throw rpcError(-32602, `No task ${p.taskId}.`);
     if (p.rev !== undefined && p.rev !== task.rev) throw rpcError(-32000, `Task #${task.number} changed meanwhile. Load it again.`);
-    for (const key of ['title', 'type', 'state', 'details', 'answer']) if (p[key] !== undefined) task[key] = p[key];
+    for (const key of ['title', 'type', 'state', 'details', 'answer']) {
+      if (p[key] === null) delete task[key];
+      else if (p[key] !== undefined) task[key] = p[key];
+    }
+    if (typeof p.addThread === 'string' && p.addThread && !task.threadIds.includes(p.addThread)) {
+      task.threadIds.push(p.addThread);
+    }
     if (p.state) task.closedAt = p.state === 'done' || p.state === 'dropped' ? iso() : undefined;
     task.rev += 1;
     task.updatedAt = iso();

@@ -1,6 +1,6 @@
 import { Then, When } from '@cucumber/cucumber';
 import type { Dump } from '../support/driver.ts';
-import { section } from '../support/pane.ts';
+import { pane, section } from '../support/pane.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 
 // A project's own tasks (the projectTasks experiment). The dump's
@@ -89,4 +89,23 @@ Then('the project brief for {string} lists the task {string}', async function (t
 
 Then('the project brief for {string} counts {int} open tasks', async function (this: ThreadbearWorld, project: string, open: number) {
   await this.until(`"${project}"'s brief counting ${open} open tasks`, (d) => section(d, project)?.projectTasksOpen === open);
+});
+
+Then('the project brief for {string} does not list {string}', async function (this: ThreadbearWorld, project: string, title: string) {
+  await this.until(`"${title}" gone from "${project}"'s brief`, (d) => {
+    const items = section(d, project)?.questions;
+    return Boolean(items && !items.some((q) => q.title === title));
+  });
+});
+
+When('I expand the project brief item {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`"${title}" in project brief`, (d) =>
+    (pane(d)?.sections ?? []).some((s) => s.questions?.some((q) => q.title === title)));
+  await this.app.do({ cmd: 'click', title });
+});
+
+When('I resolve the expanded question with {string}', async function (this: ThreadbearWorld, answer: string) {
+  await this.app.do({ cmd: 'click', tip: 'Optional resolution note; press Return to resolve' });
+  await this.app.do({ cmd: 'type', here: true, text: answer });
+  await this.app.do({ cmd: 'return' });
 });

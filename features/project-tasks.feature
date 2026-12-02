@@ -45,6 +45,25 @@ Feature: A project's own tasks and open questions
     Then the project page "Threadbear" is open
     And the project's Tasks say 5 open
 
+  @projects.tasks @highlights.projects
+  Scenario: Resolving a standalone open question inline in Highlights removes it and Undo puts it back
+    When I open the thread "Rename the Settings tabs"
+    And I expand the project brief item "Pick a sidebar layout for tasks"
+    And I resolve the expanded question with "Use Option A"
+    Then the project brief for "Threadbear" does not list "Pick a sidebar layout for tasks"
+    And the project brief for "Threadbear" counts 4 open tasks
+    When I press the control "Put the task back as it was"
+    Then the project brief for "Threadbear" lists the question "Pick a sidebar layout for tasks" first
+    And the project brief for "Threadbear" counts 5 open tasks
+
+  @projects.tasks @highlights.projects
+  Scenario: Dropping a standalone open question inline in Highlights removes it
+    When I open the thread "Rename the Settings tabs"
+    And I expand the project brief item "Pick a sidebar layout for tasks"
+    And I press the control "Drop this question without resolving it"
+    Then the project brief for "Threadbear" does not list "Pick a sidebar layout for tasks"
+    And the project brief for "Threadbear" counts 4 open tasks
+
   @projects.tasks @project-tasks-off
   Scenario: With the experiment off, the project page has no Tasks
     When I open the project "Threadbear"

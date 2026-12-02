@@ -296,15 +296,18 @@ Nesting goes as deep as it likes, never in a loop, and only inside one
 project. Taking a task out drops its children too (state `dropped`); done
 and dropped tasks stay listed for 30 days after `closedAt`.
 
-**Questions fill in by themselves.** When a thread in a project and Mike
-work out where to go next, the librarian's look (above) lists the open
-questions about the project that came up (`questions: [{ title, details? }]`),
-added as `type: "question"` with `by: "librarian"` and the thread in
-`threadIds`, unless an open one says the same. Its answer also names any of
-the project's open questions Mike has settled in that thread
-(`solved: [{ id, answer }]`): they move to done with the answer. Only Mike's
-own words settle one, never the agent's guess. Agents can add and close
-them too, with `update_tasks`. Mike can tick or untick any of them.
+**Questions fill in by themselves.** When a thread in a project moves on
+without waiting on the user in Needs you, the librarian's look (above) lists
+lingering open questions about where the project goes next
+(`questions: [{ title, details? }]`), added as `type: "question"` with
+`by: "librarian"` and the thread in `threadIds`, unless an open one says the
+same (threads already waiting on Mike in Needs you surface directly in
+Highlights and aren't duplicated as project questions). Its answer also names
+any of the project's open questions settled or shipped in that thread
+(`solved: [{ id, answer }]`): they move to done with the answer. Agents can add
+and close them too, with `update_tasks`. Mike can resolve any of them with an
+optional note, drop them, or start a linked discussion thread directly from
+Highlights or the project page.
 
 | Method | Params | Reply |
 | --- | --- | --- |

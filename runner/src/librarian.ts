@@ -964,13 +964,15 @@ export class Librarian {
   // New open questions about where a project goes, and the ones the user
   // settled (docs/protocol/projects.md, "Tasks"). Only for projects the
   // thread is in, at most QUESTIONS_ADDED a look, never a second of one
-  // already open, and only shown questions can be solved.
+  // already open, never while the thread itself is already waiting on the
+  // user in Needs you (that thread already surfaces the ask in Highlights),
+  // and only shown questions can be solved.
   private applyQuestions(rec: ThreadRecord, a: Answer, member: Set<string>, shown: ProjectTask[]): { added: number; solved: number } {
     const tasks = this.taskStore!;
     let added = 0;
     let solved = 0;
     const key = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-    const asked = a.questions && typeof a.questions === 'object' && !Array.isArray(a.questions) ? (a.questions as Record<string, unknown>) : {};
+    const asked = !threadWaitsOnUser(rec) && a.questions && typeof a.questions === 'object' && !Array.isArray(a.questions) ? (a.questions as Record<string, unknown>) : {};
     for (const [pid, list] of Object.entries(asked)) {
       if (!member.has(pid) || !Array.isArray(list)) continue;
       const open = new Set(tasks.list({ projectId: pid }).filter((t) => t.type === 'question' && t.state !== 'done' && t.state !== 'dropped').map((t) => key(t.title)));
@@ -2042,12 +2044,27 @@ Some hibernating threads are waiting until this thread has done something ("unti
 
 The thread bullets are for the user glancing at the thread later: concrete, in their plain words, each under ten words, no full stops. The last one says who's waiting on whom ("Waiting on you to pick a design", "Fixing the last failing test").`;
 
+// Whether a thread already owns an open Needs-you ask or pending approval
+// card (including asks deferred behind background jobs that will surface on
+// this thread once those jobs finish). While it does, the thread itself tracks
+// the ask, so the librarian shouldn't duplicate it as a project question.
+function threadWaitsOnUser(rec: ThreadRecord): boolean {
+  if (rec.pendingApprovals.length > 0) return true;
+  if (rec.needs?.needs === 'you' && rec.needs.seq === rec.lastTurnCompletedSeq) {
+    const asks = rec.needs.asks;
+    if (!asks?.length) return true;
+    const done = new Set([...(rec.needs.ticked ?? []), ...(rec.needs.resolved ?? [])]);
+    return asks.some((_, i) => !done.has(i));
+  }
+  return false;
+}
+
 // Added to SYSTEM while project tasks are on (experiments/projectTasks.md).
 export const QUESTIONS_SYSTEM = `
 
-Projects also keep open questions: things the user has to settle about where a project goes next (what to build, which direction, what to drop), not the agent's small asks about this thread's own work. Add more keys to your JSON:
- "questions": {"<project id>": [{"title": "the question, short and plain, under 70 characters, ending in ?", "details": "a line or two of context"}]} for questions about a project this thread is in that came up here and nobody answered yet, else {}. At most two a look; most looks add none. Never one an open question listed below already asks.
- "solved": {"<question id>": "the answer, in the user's own words"} for listed open questions the user settled in this thread, else {}. Only the user's own words settle one: an agent's guess or plan doesn't, and nor does the user only discussing it.`;
+Projects also keep open questions: things the user has to settle about where a project goes next (what to build, which direction, what to drop), not questions the thread is already asking the user in its active reply (the thread itself already surfaces those) and not small asks about this thread's own work. Add more keys to your JSON:
+ "questions": {"<project id>": [{"title": "the question, short and plain, under 70 characters, ending in ?", "details": "a line or two of context"}]} for unresolved project-direction questions left hanging after this thread moved on, else {}. At most two a look; most looks add none. Never one an open question listed below already asks.
+ "solved": {"<question id>": "the answer, in the user's own words or a short summary of what was decided/shipped"} for listed open questions settled in this thread (whether the user answered directly, picked a direction, or verified the shipped work), else {}. An agent's unconfirmed guess or mere discussion doesn't settle one.`;
 
 // The second opinion on a pick with no folder evidence (confirmPick).
 

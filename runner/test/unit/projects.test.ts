@@ -2076,6 +2076,33 @@ test('with project tasks on, the librarian adds open questions and ticks them of
   assert.equal(done.state, 'done');
   assert.equal(done.answer, 'No, iPhone only for now');
   assert.match(s.librarian.status().recent[0].text, /Ticked off a question/);
+  // While a thread is itself waiting on the user in Needs you, the librarian
+  // doesn't duplicate its ask as a separate project question, though it still
+  // closes any listed question the user settled.
+  const waiting = create('Should we drop patches?');
+  await finish(waiting.thread.id, [path.join(app, 'patches.ts')]);
+  const wRec = rec(h, waiting.thread.id);
+  wRec.needs = { seq: wRec.lastTurnCompletedSeq, needs: 'you', asks: [{ action: 'Drop patches?', why: 'Security' }] };
+  answer = {
+    projects: [p.id],
+    reasons: { [p.id]: 'Patches work' },
+    questions: { [p.id]: [{ title: 'Drop patches?' }] },
+    solved: { [qs[2].id]: 'Skip third' },
+  };
+  h.clock.advance(SETTLE_MS);
+  await tick(8);
+  assert.equal(store.list({ projectId: p.id }).some((q) => q.title === 'Drop patches?'), false);
+  // Solved still runs once the thread is in the project.
+  h.runner.send(waiting.thread.id, 'Skip third for now');
+  await tick();
+  await finish(waiting.thread.id, [path.join(app, 'patches.ts')]);
+  const wRec2 = rec(h, waiting.thread.id);
+  wRec2.needs = { seq: wRec2.lastTurnCompletedSeq, needs: 'you', asks: [{ action: 'Drop patches?', why: 'Security' }] };
+  h.clock.advance(CATCH_UP_MS);
+  await tick(8);
+  assert.equal(store.list({ projectId: p.id }).some((q) => q.title === 'Drop patches?'), false);
+  assert.equal(store.get(qs[2].id)?.state, 'done');
+  assert.equal(store.get(qs[2].id)?.answer, 'Skip third');
 });
 
 // Daybreak finding 219 (Codex's review of the fix): the librarian's state

@@ -1247,8 +1247,11 @@ From the top, and only when there's something to show:
   in a compact row (see [Projects](#projects)). The state shows its first two
   lines; click it for the rest. Each question and task is one line, open
   questions first with a question mark and never hidden behind Show all;
-  hover one for what's happening with it. Click any open question, task or
-  thread to jump straight to it; for a coordinated project, **Coordinator →**
+  hover one for what's happening with it. Click a live Needs you thread row to
+  jump straight to that thread; click a standalone project question or task to
+  unfold it inline to resolve it with an optional note, start a linked
+  discussion thread, or drop it (hovering also offers quick resolve and drop
+  buttons, with Undo). For a coordinated project, **Coordinator →**
   opens its project home and **All →** opens its Tasks view. When a thread is in
   more than one project, secondary projects start folded to a one-line
   summary until clicked. The ⓘ beside a project's name says who put the
@@ -1413,8 +1416,9 @@ tasks and open questions. Its page lists them under Tasks, grouped by where
 they're up to (Needs you, In progress, Waiting, To do, then Done folded
 away), each with its number, a short title, the thread working on it and who
 it's on; subtasks sit under their task. Type in New task and press Return to
-add one, click a task's circle to tick it off (or back on), and click the
-row to open its thread. Agents add and move them as they work, and open
+add one, click a task's circle to tick it off (or back on), and click a row to
+open its live Needs you thread or unfold its details inline to resolve with a
+note, start a linked discussion thread, or drop it. Agents add and move them as they work, and open
 questions about where a project goes next fill in by themselves as you talk
 them through in its threads, then tick themselves off once you've answered.
 They're kept in your Convex deployment, so the phone and the website have

@@ -176,9 +176,15 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   // The Recipes view: seeds the mock's sample recipes and demo runs.
   if (pickle.tags.some((t) => t.name === '@recipes')) process.env.TB_MOCK_RECIPES = '1';
   else delete process.env.TB_MOCK_RECIPES;
-  // The projectTasks experiment, on in the mock unless @project-tasks-off.
-  if (pickle.tags.some((t) => t.name === '@project-tasks-off')) process.env.TB_MOCK_TASKS_OFF = '1';
-  else delete process.env.TB_MOCK_TASKS_OFF;
+  // The projectTasks experiment, on in the mock unless @project-tasks-off (or
+  // @coordinators without @projects.tasks, since coordinator specs test the
+  // legacy coordinator task board that projectTasks replaces).
+  const hasTasks = pickle.tags.some((t) => t.name === '@projects.tasks');
+  if (pickle.tags.some((t) => t.name === '@project-tasks-off' || (t.name === '@coordinators' && !hasTasks))) {
+    process.env.TB_MOCK_TASKS_OFF = '1';
+  } else {
+    delete process.env.TB_MOCK_TASKS_OFF;
+  }
   if (pickle.tags.some((t) => t.name === '@coordinators')) process.env.TB_MOCK_COORDINATORS = '1';
   else delete process.env.TB_MOCK_COORDINATORS;
   // Example annotations only; the review board itself is always on.
