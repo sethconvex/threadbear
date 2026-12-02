@@ -801,7 +801,22 @@ impl Threadbear {
                     .child("Projects"),
                 )
                 .child(div().flex_none().text_color(faint).child("/"))
-                .child(project_icon(Some(&project), "", 14., cx))
+                // A project with a coordinator rings its icon, as the
+                // Projects list and the coordinator's sidebar row do.
+                .child(match self.coordinator_for_project(&project.id) {
+                    Some(c) => div()
+                        .flex_none()
+                        .px(px(2.))
+                        .child(crate::projects::coordinator_ringed(
+                            project_icon(Some(&project), "", 14., cx),
+                            14.,
+                            1.5,
+                            c.state == threadbear_core::coordinators::State::Paused,
+                            cx,
+                        ))
+                        .into_any_element(),
+                    None => project_icon(Some(&project), "", 14., cx),
+                })
                 .child(
                     div()
                         .min_w_0()

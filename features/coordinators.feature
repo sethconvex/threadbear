@@ -64,12 +64,14 @@ Feature: Project coordinators
     And the transcript shows a reply starting "The project home is taking shape."
     And the coordinator shows no Done card
     And the coordinator is listed once under Hibernating when idle
+    And the coordinator's sidebar tile has an "active" ring
     And the coordinator's document contains "Two helpers are working"
     When I open the coordinator's "Tasks" tab
     Then the coordinator's "Tasks" tab is open
     And the coordinator has the to-do "Build the project home" in "Helper working"
     When I pause the project coordinator
     Then the project coordinator is "paused"
+    And the coordinator's sidebar tile has a "paused" ring
 
   @coordinators.home @coordinators
   Scenario: Helper results update the shared project state without another thread

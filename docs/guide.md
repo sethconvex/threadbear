@@ -1427,7 +1427,10 @@ it to open the card.
 
 With the **Project coordinators** experiment enabled, a project's page offers
 **Add a coordinator** with the ordinary pool and model picker, and you can switch
-its model or provider at any time from the composer. A thread can do the same
+its model or provider at any time from the composer. The coordinator's own
+row in the sidebar and the project page's title wear an amber ring round the
+project's icon (grey while it's paused), so it stands apart from the project's
+other threads when it reaches Inbox. A thread can do the same
 for you: ask it to make a project and hand it to a coordinator, and it starts one
 with a charter, starting to-dos and a note on where things stand (a thread that
 asks before edits puts up a card first). It runs on this Mac as a quiet
