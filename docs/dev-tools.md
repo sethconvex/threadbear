@@ -717,3 +717,12 @@ rollback covers a release that doesn't come up.
 - `deploy-runner.sh` still works as before, for a deploy that shouldn't wait
   five minutes, a branch, or a dirty build; the updater sees the release
   waiting and stays out of the way until it's running.
+
+## Cross-platform UI stories
+
+`shared/stories/catalog.json` lists core Threadbear UI states across platforms
+(Mac GPUI, iPhone SwiftUI, and planned slots for Android and Web). Run
+`node scripts/stories/capture.mjs` to capture real dark and light screenshots
+into git-ignored `.stories/`, and `node scripts/stories/serve.mjs` to browse
+them side by side with zoom and baseline diffs. Everything is opt-in and stays
+out of `./check.sh` and CI (`shared/stories/README.md`).
