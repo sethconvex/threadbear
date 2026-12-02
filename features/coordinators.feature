@@ -5,6 +5,9 @@ Feature: Project coordinators
   Background:
     Given the app is connected to a runner with the demo threads
 
+  # The task board scenarios run with projectTasks off: with it on, the board
+  # moves into the project's tasks (coordinator-board-move.ts) and isn't drawn.
+
   @coordinators.home @coordinators
   Scenario: Ordinary finished threads keep their Archive button
     When I open the thread "Tidy the imports in the uploader"
@@ -140,7 +143,7 @@ Feature: Project coordinators
     When the coordinator receives its helper's report
     Then ask 1 on the card is answered "Collapse by default"
 
-  @coordinators.home @coordinators
+  @coordinators.home @coordinators @project-tasks-off
   Scenario: Highlights is a read-only brief and Tasks acts on the same work
     When I open the project "Threadbear"
     And the coordinator publishes a task board
@@ -171,7 +174,7 @@ Feature: Project coordinators
     And there's no error bar
 
 
-  @coordinators.home @coordinators
+  @coordinators.home @coordinators @project-tasks-off
   Scenario: Answering from the Tasks slide-in sheet retires the open Conversation card
     When I open the project "Threadbear"
     And the coordinator publishes a task board
@@ -185,7 +188,7 @@ Feature: Project coordinators
     And Highlights has no link to "Airport parking"
     And there's no error bar
 
-  @coordinators.home @coordinators
+  @coordinators.home @coordinators @project-tasks-off
   Scenario: Task details scroll to expanded postponement controls at the default viewport
     When I open the project "Threadbear"
     And the coordinator publishes a task board

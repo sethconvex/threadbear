@@ -85,7 +85,7 @@ Feature: Highlights, what a thread has made and shared
     When I press the control "Show Threadbear"
     Then the "Threadbear" project brief in Highlights is expanded
 
-  @highlights.projects @coordinators
+  @highlights.projects @coordinators @project-tasks-off
   Scenario: A coordinated project's inline brief jumps straight to its tasks and coordinator
     When I open the project "Threadbear"
     And the coordinator publishes a task board
