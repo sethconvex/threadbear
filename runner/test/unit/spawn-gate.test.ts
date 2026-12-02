@@ -99,7 +99,7 @@ test('nothing in runner/src starts a process past the gate', () => {
   const problems: string[] = [];
   for (const f of files) {
     const text = fs.readFileSync(f, 'utf8');
-    const rel = path.relative(SRC, f);
+    const rel = path.relative(SRC, f).split(path.sep).join('/');
     // Process bindings below child_process, or another module that starts processes.
     if (/\bprocess\.binding\(|\binternalBinding\(|spawn_wrap|process_wrap|\bposix_spawn/.test(text)) problems.push(`${rel}: a process binding`);
     if (/from ['"](node:)?(cluster|worker_threads)['"]/.test(text) && /\bexecArgv|\bfork\(/.test(text) && !WORKERS_REFUSED_IN_BOX.includes(rel)) problems.push(`${rel}: cluster or worker processes`);
