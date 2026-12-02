@@ -33,7 +33,11 @@ large_enum_variant = "allow" # Boxing to even out variants costs an allocation f
 # top: its popup menus drawn as macOS draws its own (the tick column beside
 # the icon, the metrics, the highlight), which nothing outside the crate can
 # reach (Mike, 12 Nov: the Inbox's sort menu "not spaced properly", and no
-# tick). `git log -p desktop/vendor` shows what's ours: the first commit
+# tick). And syntect on Oniguruma's regexes, not fancy-regex's: those took
+# about 100 MB to colour TypeScript and a dozen more for every thread that
+# coloured it, so five replies streaming TypeScript fences had the app at 300
+# MB where it was under 100 with plain fences (ADEMark's A7, 1 Dec; 70 MB on
+# Oniguruma, memory-perf.ts). `git log -p desktop/vendor` shows what's ours: the first commit
 # there is the crate as published. On a gpui-kit bump, copy the new version
 # in from ~/.cargo/registry/src and put those changes back on it.
 #

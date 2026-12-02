@@ -174,6 +174,12 @@ different CPU cores can take different amounts of CPU time for the same work.
 Release builds use the same locks and run at
 background priority.
 
+`tools/memory-perf.ts` is ADEMark's weight tests (A7, A10) on a dev build:
+five threads streaming long replies with TypeScript and diff fences at once,
+then twenty such threads opened, printing the app's phys footprint and
+Malloc Small as it goes. `MEMORY_PERF_FENCES=plain` streams the same replies
+with fences that have no language, to see what colouring code costs.
+
 The screen guard also checks Accessibility when the Dock's full-screen,
 layer-20 window covers a point. It accepts the ordinary window directly
 beneath it only when the Accessibility hit-test reaches that same process.

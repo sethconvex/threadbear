@@ -822,6 +822,9 @@ output cannot renew image work. Rejected oversized output imports no images.
   state. It rejects covered or inactive samples without sending Accessibility
   or automation requests to the app. Closing the benchmark's owner pipe stops
   the watcher. These helpers never run as part of the installed app.
+- **Memory benchmark** (`features/tools/memory-perf.ts`), only when run
+  explicitly: runs macOS's `footprint` on the dev app it started, against
+  the mock runner. It never touches the installed app or the real runner.
 - **Pushing main after landing** (`pushMain` in `runner/src/worktrees.ts`):
   only for repos listed in `pushAfterLanding` in `runner.json`, which
   nothing sets for you. After `tb land` moves main there, it runs `git fetch
