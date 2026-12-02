@@ -126,6 +126,7 @@ import type { RemoteThreads } from './thread-index.ts';
 import { FarReports, ROWS as FAR_ROWS, TICK_MS as FAR_TICK_MS, type FarRow } from './far-reports.ts';
 import { ceilingMode, higherMode, lowerMode } from './runner/ceiling.ts';
 import { EFFORT_LEVELS, ErrorCode, RpcError, isPermissionMode, type EffortLevel, type PermissionMode } from './protocol.ts';
+import { ArtifactWatches } from './artifact-watch.ts';
 
 // Tells launch.mjs this runner calls its listening() hook (release.ts), so
 // it may stop one that hasn't started listening in time.
@@ -1636,6 +1637,11 @@ async function main(): Promise<void> {
       }
     }
   });
+  const artifactWatches = new ArtifactWatches({
+    slug: (source) => sync.artifactWatchSlug(source),
+    subscribe: (slug, onUpdate, onError) => sync.subscribeArtifactData(slug, onUpdate, onError),
+    changed: (file) => runner.publish({ method: 'artifacts.dataChanged', params: { path: file } }),
+  });
   const methods = {
     ...restartMethods(restarter),
     ...scheduleMethods(scheduler),
@@ -1739,6 +1745,19 @@ async function main(): Promise<void> {
     const source = crypto.createHash('sha256').update(p.path).digest('hex');
     const expected = typeof p.expected === 'string' && p.expected.length <= 4096 ? p.expected : undefined;
     return sync.artifactData(source, req, expected);
+  };
+  // While a page's Data view is open the app asks every minute, naming the
+  // view; its rows changing sends `artifacts.dataChanged` with the page's
+  // file, to the app and tb only (rpc.ts), never to an agent.
+  methods['artifacts.watchData'] = (p) => {
+    if (typeof p.path !== 'string' || !path.isAbsolute(p.path) || !/\.html?$/i.test(p.path) || p.path.length > 4096) {
+      throw new RpcError(ErrorCode.badParams, 'Choose a local HTML file.');
+    }
+    if (typeof p.view !== 'string' || p.view.length === 0 || p.view.length > 200) {
+      throw new RpcError(ErrorCode.badParams, 'Name the Data view.');
+    }
+    const source = crypto.createHash('sha256').update(p.path).digest('hex');
+    return artifactWatches.watch(p.path, source, p.view, p.on !== false);
   };
   methods['artifacts.manage'] = (p) => {
     if (typeof p.path !== 'string' || !path.isAbsolute(p.path) || !/\.html?$/i.test(p.path) || p.path.length > 4096) {

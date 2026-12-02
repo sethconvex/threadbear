@@ -178,7 +178,7 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-export const BACKEND_API_VERSION = 124;
+export const BACKEND_API_VERSION = 125;
 // From this one project tasks live in Convex (project-tasks-store.ts).
 export const PROJECT_TASKS_API_VERSION = 122;
 // Schedule saves, deletes, run requests and claims compare execution
@@ -193,6 +193,8 @@ export const APPROVAL_REASON_API_VERSION = 113;
 const ARTIFACTS_API_VERSION = 109;
 // A page's rows for its owner, in pages, with table row counts.
 const ARTIFACT_DATA_API_VERSION = 123;
+// sync:artifactDataWatch: an open Data view follows its page's rows.
+const ARTIFACT_WATCH_API_VERSION = 125;
 export const INDEX_POOL_API_VERSION = 101;
 export const COORDINATORS_API_VERSION = 102;
 export const NEXT_PICK_API_VERSION = 103;
@@ -2523,6 +2525,24 @@ export class ConvexSync {
     const res = (await this.backend('mutation', 'sync:artifactData', { key, slug, req })) as { ok: boolean; result?: Record<string, unknown>; error?: string };
     if (!res.ok) throw new Error(res.error ?? 'Could not read this page\'s data.');
     return req.op === 'tables' ? { ...res.result, url: this.rewriteArtifactUrl(status.url) } : res.result;
+  }
+
+  // The web copy an open Data view follows, while the backend can be
+  // watched (API 125) and the page has tables; otherwise none, and the app
+  // keeps its Refresh.
+  async artifactWatchSlug(source: string): Promise<string | undefined> {
+    const key = this.deps.key;
+    if (this.off || !this.running || !key || !this.ownerKey() || !this.subscriber) return undefined;
+    if ((this.backendApiVersion ?? 0) < ARTIFACT_WATCH_API_VERSION) return undefined;
+    const status = (await this.backend('mutation', 'sync:manageArtifact', { key, source, change: { action: 'status' } })) as { url: string | null; hasTables?: boolean };
+    if (!status.url || !status.hasTables) return undefined;
+    return /\/a\/([a-f0-9]{32})$/.exec(new URL(status.url).pathname)?.[1];
+  }
+
+  subscribeArtifactData(slug: string, onUpdate: (value: unknown) => void, onError: (error: Error) => void): (() => void) | undefined {
+    const key = this.deps.key;
+    if (this.off || !this.running || !this.subscriber || !key) return undefined;
+    return this.subscriber.subscribe('sync:artifactDataWatch', { key, slug }, onUpdate, onError);
   }
 
   async syncArtifact(

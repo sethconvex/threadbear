@@ -570,6 +570,7 @@ impl SidePane {
                 if let Some(thread) = this.thread(cx) {
                     this.refresh_highlights(thread.id, Duration::ZERO, cx);
                 }
+                this.page_data_reconnected(cx);
                 // Files opened while the runner was away: read now, or when
                 // their thread is next shown (reread_file puts that off).
                 let waiting: Vec<String> = this

@@ -44,6 +44,7 @@ import {
   readPublished as readPublishedArtifact,
   runArtifactData,
   runArtifactDataHttp,
+  watchArtifactTables,
 } from './artifacts';
 
 export const manageArtifact = mutation({
@@ -64,6 +65,17 @@ export const artifactData = mutation({
   handler: async (ctx, { key, slug, req }) => {
     await runnerAuth(ctx, key, 'artifactData');
     return runArtifactData(ctx, { slug, isOwner: true, req });
+  },
+});
+
+// The owner's runner follows this while a page's Data view is open in the
+// app (API 125), and tells the app to read the rows again when it changes.
+export const artifactDataWatch = query({
+  args: { key: v.string(), slug: v.string() },
+  returns: v.array(v.object({ id: v.string(), rows: v.number(), version: v.number(), specAt: v.number() })),
+  handler: async (ctx, { key, slug }) => {
+    await runnerAuth(ctx, key, 'artifactDataWatch');
+    return watchArtifactTables(ctx, slug);
   },
 });
 

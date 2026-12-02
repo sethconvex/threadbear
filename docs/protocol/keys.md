@@ -455,6 +455,7 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `issueToken` | owner only | a phone token reads everything and queues commands for every runner |
 | `manageArtifact` | owner only | publishes, changes or takes down a hosted HTML page |
 | `artifactData` | owner only | reads and writes a hosted page's own tables (API 121) |
+| `artifactDataWatch` | owner only | follows a hosted page's tables while its Data view is open (API 125) |
 | `issuePairingCode` | owner only | a pairing code is traded for a phone token |
 | `listTokens` | owner only | |
 | `revokeToken` | owner only | |

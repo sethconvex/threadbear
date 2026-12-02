@@ -1245,6 +1245,13 @@ impl Threadbear {
                     ))
                 }
                 "recipes.updated" => self.load_recipes(cx),
+                "artifacts.dataChanged" => {
+                    if let Some(path) = params["path"].as_str() {
+                        let path = path.to_owned();
+                        self.side
+                            .update(cx, |side, cx| side.page_data_changed(&path, cx));
+                    }
+                }
                 "memoryVault.updated" => self.load_memory_vault(cx),
                 "plugins.updated" => {
                     self.agent_plugins_rev = self.agent_plugins_rev.wrapping_add(1);
