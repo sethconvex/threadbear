@@ -1005,6 +1005,18 @@ pub fn over_background(color: Hsla, cx: &App) -> Hsla {
     })
 }
 
+/// A label on a solid `fill` (a filled button): black on a light fill such as
+/// dark mode's bright orange, white on anything darker.
+pub fn text_on_fill(fill: Hsla) -> Hsla {
+    let c = Rgba::from(fill);
+    let luma = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    if luma > 0.5 {
+        black(0.85)
+    } else {
+        white(1.)
+    }
+}
+
 /// NSColor.labelColor: body text.
 pub fn label_text(cx: &App) -> Hsla {
     contrast_colour(cx, 0, pick(cx, white(0.85), black(0.85)))

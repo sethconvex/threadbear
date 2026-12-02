@@ -1253,7 +1253,7 @@ impl SidePane {
         } else {
             style::accent(cx)
         };
-        let primary_fg = style::over_background(primary_bg, cx);
+        let primary_fg = style::text_on_fill(primary_bg);
         let resolve_task = task.clone();
         let discuss_task = task.clone();
         let discuss_pid = project_id.to_owned();
