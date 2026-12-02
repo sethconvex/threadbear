@@ -1512,6 +1512,12 @@ impl ReviewWindow {
                 "camera": snap.camera,
                 "flying": snap.flying,
                 "stopRect": c.stops.get(snap.stop.saturating_sub(1)).map(|s| [s.rect.x, s.rect.y, s.rect.w, s.rect.h]),
+                // Where that stop sits in the window (points from its top left),
+                // for real-screen specs that aim the pointer at a card's edge.
+                "stopInWindow": c.stops.get(snap.stop.saturating_sub(1)).zip(c.bounds.get()).map(|(st, b)| {
+                    let [k, tx, ty] = snap.camera;
+                    [f32::from(b.origin.x) + st.rect.x * k + tx, f32::from(b.origin.y) + st.rect.y * k + ty, st.rect.w * k, st.rect.h * k]
+                }),
                 "peek": c.stops.get(snap.stop.saturating_sub(1)).and_then(|s| s.peek),
                 "agentMarks": notes,
                 "tool": c.tool.name(),

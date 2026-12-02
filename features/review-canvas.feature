@@ -178,6 +178,39 @@ Feature: The review as a canvas
     Then the board zoomed
     And HTML option "B", shot 2 scrolled its own page
 
+  # Mike, 2 Dec 2026: his Razer's flick coasts on for most of a second after
+  # his finger stops. The coasting stays with what the flick began over, and
+  # a fresh flick goes to what's under the pointer then, even mid-coast.
+  @review.canvas @review.media @windows-pending @linux-pending @real-screen
+  Scenario: A wheel flick that begins on the board keeps zooming it as the pointer coasts onto scrollable live HTML
+    Given the agent shows a scrollable HTML option
+    When I open that review
+    And the board flies to option "B", shot 2
+    Then HTML option "B", shot 2 is live on the board
+    When I flick the wheel on the board beside the card and move onto the card as it coasts
+    Then the board zoomed
+    And HTML option "B", shot 2 kept its own page where it was
+
+  @review.canvas @review.media @windows-pending @linux-pending @real-screen
+  Scenario: A fresh wheel flick over scrollable live HTML scrolls it while the board's flick still coasts
+    Given the agent shows a scrollable HTML option
+    When I open that review
+    And the board flies to option "B", shot 2
+    Then HTML option "B", shot 2 is live on the board
+    When I flick the wheel on the board beside the card, move onto the card and flick again
+    Then the board zoomed
+    And HTML option "B", shot 2 scrolled its own page
+
+  @review.canvas @review.media @windows-pending @linux-pending @real-screen
+  Scenario: A wheel flick that begins on scrollable live HTML keeps scrolling it as the pointer coasts off
+    Given the agent shows a scrollable HTML option
+    When I open that review
+    And the board flies to option "B", shot 2
+    Then HTML option "B", shot 2 is live on the board
+    When I flick the wheel on the card and move off it as it coasts
+    Then HTML option "B", shot 2 scrolled its own page
+    And the board kept its zoom
+
   # Mike, 1 Dec 2026: a mouse wheel over a non-scrollable HTML option must zoom
   # the board rather than chaining into a vertical board pan.
   @review.canvas @review.media @windows-pending @linux-pending @real-screen
