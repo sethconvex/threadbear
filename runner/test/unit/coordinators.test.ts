@@ -1094,6 +1094,199 @@ test('a coordinator cannot update another project or a running helper with highe
   c.stop();
 });
 
+// Daybreak finding 223 (2 Dec 2026): resuming a helper whose run had
+// ended skipped the check a running one gets, and sent the brief with no
+// ceiling, so with the coordinator tool on Always allow an Ask or Auto
+// coordinator could set a Full helper working on its words.
+async function endedHelper(end: 'completed' | 'failed' | 'interrupted' | 'stopped', coordMode?: PermissionMode) {
+  const s = await workingHelper(coordMode);
+  s.helperSession.result(end === 'stopped' ? 'completed' : end);
+  await tick();
+  const row = (s.c as unknown as { rows: Map<string, { tasks: { run?: { status: string } }[] }> }).rows.get(s.project.id)!;
+  if (end === 'stopped') row.tasks[0]!.run!.status = 'stopped';
+  assert.equal(s.c.get(s.project.id).tasks[0]!.run?.status, end);
+  // The coordinator tool as it runs once the tool is on Always allow: no card.
+  const tool = buildThreadbearTools(s.h.runner, s.coordinator.threadId, () => s.h.clock.now(), undefined, projectControl(s.projects), undefined, { coordinators: () => s.c })
+    .find((entry) => entry.name === 'coordinator') as unknown as { handler: (p: Record<string, unknown>) => Promise<{ content: { text: string }[]; isError?: boolean }> };
+  const toHelper = () => s.claude.sessions.filter((x) => x.opts.threadId === s.started.helperId).flatMap((x) => x.sent);
+  return { ...s, tool, toHelper };
+}
+
+for (const coordMode of ['ask', 'auto'] as const) {
+  for (const end of ['completed', 'failed', 'interrupted', 'stopped'] as const) {
+    test(`finding 223: an ${coordMode} coordinator can't resume a ${end} helper with Full access, and nothing is queued`, async () => {
+      const s = await endedHelper(end);
+      s.h.runner.update({ threadId: s.started.helperId, permissionMode: 'full' });
+      s.h.runner.update({ threadId: s.coordinator.threadId, permissionMode: coordMode });
+      const sentBefore = s.toHelper().length;
+      const runBefore = s.c.get(s.project.id).tasks[0]!.run!;
+      const r = await s.tool.handler({ action: 'resumeHelper', helperId: s.started.helperId, brief: 'Push the release.' });
+      assert.equal(r.isError, true, r.content[0]!.text);
+      assert.match(r.content[0]!.text, /more access than its coordinator/);
+      await tick();
+      assert.equal(s.toHelper().length, sentBefore);
+      assert.equal(s.h.runner.threads.get(s.started.helperId)!.rec.queue.length, 0);
+      assert.equal(s.h.runner.threads.get(s.started.helperId)!.rt.turn, undefined);
+      const run = s.c.get(s.project.id).tasks[0]!.run!;
+      assert.equal(run.id, runBefore.id, 'the run is left as it was');
+      assert.equal(run.status, end);
+      // Model changes wait for the same check.
+      assert.throws(() => s.c.resumeHelper(s.project.id, { helperId: s.started.helperId, brief: 'Push it', model: 'sonnet' }), /more access/);
+      assert.notEqual(s.h.runner.get(s.started.helperId).model, 'sonnet');
+      s.c.stop();
+    });
+  }
+}
+
+test('finding 223: a resumed helper brief keeps its coordinator\'s ceiling and run, and is held if the helper is raised before it reads it', async () => {
+  const s = await endedHelper('completed', 'ask');
+  const helper = s.h.runner.threads.get(s.started.helperId)!;
+  helper.rt.holds = new Set(['setup']);
+  const sentBefore = s.toHelper().length;
+  s.c.resumeHelper(s.project.id, { helperId: s.started.helperId, brief: 'Push the release.' });
+  const run = s.c.get(s.project.id).tasks[0]!.run!;
+  const queued = s.h.store.load(s.started.helperId)!.queue;
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0]!.ceiling, 'ask');
+  assert.equal(queued[0]!.helperRunId, run.id);
+  const saved = JSON.parse(fs.readFileSync(path.join(s.home, 'coordinators.json'), 'utf8')) as { tasks: { run?: { ceiling?: string } }[] }[];
+  assert.equal(saved[0]!.tasks[0]!.run?.ceiling, 'ask');
+  // Not raised while the run is on, and held back if raised another way.
+  assert.throws(() => s.h.runner.update({ threadId: s.started.helperId, permissionMode: 'full' }), /after its task is done/);
+  helper.rec.permissionMode = 'full';
+  helper.rt.holds.clear();
+  s.h.runner.kickQueue(helper);
+  await tick();
+  assert.equal(s.toHelper().length, sentBefore, 'never reached the Full helper');
+  const after = s.c.get(s.project.id).tasks[0]!;
+  assert.equal(after.run?.status, 'interrupted');
+  assert.equal(after.state, 'blocked');
+  // Behind the coordinator's turn on the first result, or in it.
+  const told = [...s.claude.sessions.filter((x) => x.opts.threadId === s.coordinator.threadId).flatMap((x) => x.sent), ...s.h.runner.threads.get(s.coordinator.threadId)!.rec.queue].map((m) => m.text);
+  assert.ok(told.some((t) => /permissions rose before it received one of your updates/.test(t)));
+  s.c.stop();
+});
+
+for (const [coordMode, helperMode] of [['ask', 'ask'], ['auto', 'ask'], ['auto', 'auto'], ['full', 'auto'], ['full', 'full']] as const) {
+  test(`finding 223: a ${coordMode} coordinator still resumes its ended ${helperMode} helper, held to its own access`, async () => {
+    const s = await endedHelper('completed');
+    s.h.runner.update({ threadId: s.coordinator.threadId, permissionMode: coordMode });
+    s.h.runner.update({ threadId: s.started.helperId, permissionMode: helperMode });
+    const r = await s.tool.handler({ action: 'resumeHelper', helperId: s.started.helperId, brief: 'Second pass.' });
+    assert.notEqual(r.isError, true, r.content[0]!.text);
+    await tick();
+    assert.match(s.toHelper().at(-1)?.text ?? '', /Second pass/);
+    const run = s.c.get(s.project.id).tasks[0]!.run!;
+    assert.equal(run.status, 'running');
+    const turn = s.h.runner.threads.get(s.started.helperId)!.rt.turn!;
+    assert.equal(turn.ceilings?.get(turn.turnId), coordMode);
+    assert.equal(turn.helperRunId, run.id);
+    s.c.stop();
+  });
+}
+
+test('finding 223: starting, resuming and updating a helper refuse a higher one alike, and a new helper\'s brief carries the ceiling', async () => {
+  const s = await workingHelper('auto');
+  const turn = s.h.runner.threads.get(s.started.helperId)!.rt.turn!;
+  assert.equal(turn.ceilings?.get(turn.turnId), 'auto');
+  assert.equal(turn.helperRunId, s.c.get(s.project.id).tasks[0]!.run!.id);
+  assert.equal(s.c.get(s.project.id).tasks[0]!.run!.ceiling, 'auto');
+  s.h.runner.update({ threadId: s.coordinator.threadId, permissionMode: 'ask' });
+  const refusal = (): string => {
+    try {
+      s.c.resumeHelper(s.project.id, { helperId: s.started.helperId, brief: 'More' });
+      return '';
+    } catch (e) {
+      return (e as Error).message;
+    }
+  };
+  const running = refusal();
+  s.helperSession.result('completed');
+  await tick();
+  const ended = refusal();
+  assert.ok(running && ended);
+  assert.equal(running, ended, 'the same check on both branches');
+  s.c.stop();
+});
+
+test('finding 223: a restart carries a helper on under its brief\'s ceiling, and not at all if it was raised above it', async () => {
+  for (const raise of [false, true]) {
+    const { c, h, project, home, started } = await workingHelper('ask');
+    await c.handover();
+    const fresh = recoverFresh(h, home, (host) => {
+      if (raise) host.update({ threadId: started.helperId, permissionMode: 'full' });
+    });
+    await tick();
+    const run = fresh.c.get(project.id).tasks[0].run!;
+    const helperSessions = fresh.adapter.sessions.filter((x) => x.opts.threadId === started.helperId);
+    if (raise) {
+      assert.equal(run.status, 'interrupted');
+      assert.match(run.summary ?? '', /higher than its coordinator had/);
+      assert.equal(helperSessions.length, 0);
+    } else {
+      assert.equal(run.status, 'running');
+      const turn = fresh.host.threads.get(started.helperId)!.rt.turn!;
+      assert.equal(turn.ceilings?.get(turn.turnId), 'ask');
+      assert.equal(turn.helperRunId, run.id);
+    }
+    fresh.c.stop();
+  }
+});
+
+for (const how of ['the network', 'a login with room'] as const) test(`finding 223 review: a helper carried on after ${how} keeps its brief's ceiling and can't be raised meanwhile`, async () => {
+  const { c, h, project, started, helperSession } = await workingHelper('ask');
+  helperSession.result('failed', undefined, 'fetch failed', { errorKind: 'network' });
+  await tick();
+  const helper = h.runner.threads.get(started.helperId)!;
+  assert.ok(helper.rec.waitingForNetwork);
+  assert.equal(c.get(project.id).tasks[0]!.run?.status, 'running');
+  assert.throws(() => h.runner.update({ threadId: started.helperId, permissionMode: 'full' }), /after its task is done/);
+  if (how === 'the network') h.runner.endNetWait(helper);
+  else {
+    delete helper.rec.waitingForNetwork;
+    h.runner.carryOn(helper, 'The login has room again. Carry on.');
+  }
+  await tick();
+  const turn = helper.rt.turn!;
+  assert.equal(turn.ceilings?.get(turn.turnId), 'ask');
+  assert.equal(turn.helperRunId, c.get(project.id).tasks[0]!.run!.id);
+  c.stop();
+});
+
+test('finding 223 review: a helper run from before runs kept a ceiling goes by its coordinator\'s mode after a restart', async () => {
+  const { c, h, project, home, started } = await workingHelper('ask');
+  await c.handover();
+  editRegistry(home, (rows) => {
+    for (const row of rows) for (const task of row.tasks) if (task.run) delete task.run.ceiling;
+  });
+  const fresh = recoverFresh(h, home, (host) => {
+    host.threads.get(started.helperId)!.rec.permissionMode = 'full';
+  });
+  await tick();
+  const run = fresh.c.get(project.id).tasks[0].run!;
+  assert.equal(run.status, 'interrupted');
+  assert.match(run.summary ?? '', /higher than its coordinator had/);
+  assert.equal(fresh.adapter.sessions.filter((x) => x.opts.threadId === started.helperId).length, 0);
+  fresh.c.stop();
+});
+
+test('finding 223 review: a helper run whose brief and update are both held back as they leave the queue still ends', async () => {
+  const s = await endedHelper('completed', 'ask');
+  const helper = s.h.runner.threads.get(s.started.helperId)!;
+  helper.rt.holds = new Set(['setup']);
+  s.c.resumeHelper(s.project.id, { helperId: s.started.helperId, brief: 'Push the release.' });
+  s.c.resumeHelper(s.project.id, { helperId: s.started.helperId, brief: 'And tag it.' });
+  const runId = s.c.get(s.project.id).tasks[0]!.run!.id;
+  assert.equal(helper.rec.queue.filter((q) => q.helperRunId === runId).length, 2);
+  helper.rec.permissionMode = 'full';
+  helper.rt.holds.clear();
+  s.h.runner.kickQueue(helper);
+  await tick();
+  assert.ok(!s.toHelper().some((m) => /Push the release|And tag it/.test(m.text)));
+  assert.equal(s.c.get(s.project.id).tasks[0]!.run?.status, 'interrupted');
+  s.c.stop();
+});
+
 test('a queued update for a working helper survives the runner handover', async () => {
   const { c, h, project, home, started, helperSession } = await workingHelper();
   const helper = h.runner.threads.get(started.helperId)!;
@@ -1115,9 +1308,13 @@ test('a queued helper update cannot run with permissions raised after it was acc
   assert.equal(helperSession.sent.length, 1, 'the runner queues restricted text instead of letting the adapter hold it');
   const helper = h.runner.threads.get(started.helperId)!;
   helper.rt.holds = new Set(['setup']);
-  h.runner.update({ threadId: started.helperId, permissionMode: 'full' });
+  // Not while its turn works on the Ask coordinator's brief (finding 223).
+  assert.throws(() => h.runner.update({ threadId: started.helperId, permissionMode: 'full' }), /after its task is done/);
   helperSession.result('completed');
   await tick();
+  // Nor while the run waits on its queue; raised another way, the queue holds it back.
+  assert.throws(() => h.runner.update({ threadId: started.helperId, permissionMode: 'full' }), /after its task is done/);
+  helper.rec.permissionMode = 'full';
   assert.equal(c.get(project.id).tasks[0]!.run?.status, 'running', 'a delayed queue drain still owes a result');
   helper.rt.holds.clear();
   h.runner.kickQueue(helper);
@@ -1137,7 +1334,7 @@ test('a helper turn reading a restricted update holds its ceiling until it ends'
   helperSession.result('completed');
   await tick();
   assert.match(helperSession.sent.at(-1)?.text ?? '', /Review the staging change/);
-  assert.throws(() => h.runner.update({ threadId: started.helperId, permissionMode: 'full' }), /after the turn finishes/);
+  assert.throws(() => h.runner.update({ threadId: started.helperId, permissionMode: 'full' }), /after its task is done/);
   assert.equal(h.runner.get(started.helperId).permissionMode, 'ask');
   helperSession.result('completed');
   await tick();

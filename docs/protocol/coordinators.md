@@ -112,14 +112,23 @@ coordinator can run multiple spawned threads in parallel (no one-at-a-time cap)
 using `create_thread` (defaulting to the project's folder and pinning the new
 thread to the project) or `coordinator` action `startHelper`, and can send
 follow-ups to a task's thread via `resumeHelper` (or `send_message`).
-Model and login changes wait for a later dispatch. An update can only reach
-a task thread or helper that has no more access than the coordinator has saved. The
-runner keeps restricted updates in its own queue so it can check that
+Model and login changes wait for a later dispatch. A start brief, a
+resume of a run that has ended (completed, failed, interrupted or stopped)
+and an update alike can only reach a task thread or helper that has no
+more access than the coordinator has saved, and carry that saved mode as
+their ceiling, bound to the run (Daybreak finding 223, 2 Dec 2026: a resume
+of an ended run skipped this). A refused resume changes nothing about the
+run or the helper. The
+runner keeps restricted words in its own queue so it can check that
 limit again just before sending. The helper report tells the coordinator if
-a change of permissions kept an update from reaching the helper. Wait
-until the turn reading a restricted update finishes before raising the
-helper's permissions above that update's limit. Pausing ends that run and
-a later explicit resume uses its new brief.
+a change of permissions kept a brief or update from reaching the helper. A
+helper can't be raised above a restricted brief's or update's limit until its
+run ends (a busy error says so), as the run can go on by itself past its
+turn. The runner's carry-ons of a helper's run (after a restart, the network
+coming back, or a move to a login with room) keep that ceiling too, and a
+restart's isn't sent to a helper raised above it. A run saved before runs
+kept their brief's ceiling goes by its coordinator's saved mode.
+Pausing ends that run and a later explicit resume uses its new brief.
 
 **Restarts.** A runner update (a handover or a plain restart), a crash or a
 reboot cuts off a helper mid-turn. Coordinator and helper sessions never stay

@@ -8,7 +8,7 @@ import { awakeTimeout, type AwakeTimer } from './awake-timer.ts';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Runner, Notification, CliControl } from './runner.ts';
 import type { Logger } from './log.ts';
-import { ARCHIVE_VERDICTS, UNARCHIVE_VERDICTS, CLI_POLICIES, EFFORT_LEVELS, ErrorCode, PROVIDERS, RpcError, isEffortLevel, isPermissionMode, isProvider } from './protocol.ts';
+import { AGENT_MESSAGE_PREFIX, ARCHIVE_VERDICTS, UNARCHIVE_VERDICTS, CLI_POLICIES, EFFORT_LEVELS, ErrorCode, PROVIDERS, RpcError, isEffortLevel, isPermissionMode, isProvider } from './protocol.ts';
 import type { AskViews } from './rule-cards.ts';
 import type { Account, ArchiveVerdict, UnarchiveVerdict, ApprovalDecision, AskAnswer, CliPolicy, EffortLevel, ImageRef, PermissionMode, Provider, ShareAccess, ThreadStartedBy, ThreadSummary } from './protocol.ts';
 import { MAX_BYLINE } from './needs.ts';
@@ -897,7 +897,10 @@ export class RpcServer {
           const by = p.startedBy && typeof p.startedBy === 'object' ? (p.startedBy as { threadId?: unknown }).threadId : undefined;
           const creatorMode = isPermissionMode(p.creatorMode) ? p.creatorMode : p.creatorMode !== undefined ? 'ask' : undefined;
           const beforeSend = typeof by === 'string' && creatorMode ? () => r.checkCreator(by, creatorMode) : undefined;
-          return this.opts.relay.create(p.runnerId, p, beforeSend).then((res) => {
+          // Named as a thread's words, so that runner holds them to the new
+          // thread's mode as it starts (sync.ts, create; Daybreak finding 224).
+          const asked = typeof by === 'string' && creatorMode ? { ...p, text: `${AGENT_MESSAGE_PREFIX}${by.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64)} on the main Mac]\n\n${optString(p, 'text') ?? ''}` } : p;
+          return this.opts.relay.create(p.runnerId, asked, beforeSend).then((res) => {
             // Never one of this runner's own: its requests would come here.
             const id = (res as { thread?: { id?: unknown } }).thread?.id;
             if (typeof id === 'string' && r.has(id)) throw new RpcError(ErrorCode.other, "The other runner named one of this Mac's threads as the new one.");
@@ -926,6 +929,9 @@ export class RpcServer {
           ...(p.creatorMode !== undefined ? { creatorMode: isPermissionMode(p.creatorMode) ? p.creatorMode : 'ask' } : {}),
           // Not to nest under the thread in startedBy (Nested threads).
           ...(p.detached === true ? { detached: true } : {}),
+          // Another thread's words (sync.ts, a create relayed from the main
+          // Mac), passed on by a draining runner: only ever lowers.
+          ...(p.fromThread === true ? { fromThread: true as const } : {}),
           ...optProjectIds(p),
           // A CLI this connection had started ahead of it (threads.warm).
           ...(typeof p.warmId === 'string' ? { warmId: p.warmId } : {}),

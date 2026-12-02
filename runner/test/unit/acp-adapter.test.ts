@@ -455,6 +455,21 @@ test('unreadMessage caps a held message at two refusals and clears when it start
   await until(() => results(r.outputs).length === 2);
 });
 
+// Daybreak finding 224 (Codex's review): a message held for a later prompt
+// starts it at the mode the session has then, so it's unstarted till then.
+test('unstarted names the messages held for a later prompt until each prompt goes', async () => {
+  const r = rig({ mode: 'full' });
+  const s = r.start();
+  const done = r.nextResult();
+  s.send({ id: 'a', text: 'start', images: [] });
+  s.send({ id: 'b', text: 'late', images: [] });
+  assert.ok(s.unstarted().includes('b'));
+  await done;
+  await until(() => r.log().filter((l) => l.prompt).length === 2);
+  assert.deepEqual(s.unstarted(), [], 'none once its prompt went');
+  await until(() => results(r.outputs).length === 2);
+});
+
 test('Plan first: the last reply is proposed as the plan', async () => {
   const r = rig({ mode: 'plan' });
   const s = r.start();

@@ -169,6 +169,7 @@ const BATCH_MS = 10 * 60_000;
 const MAX_REPORTS = 50;
 const MAX_REPORT_RETRIES = 3;
 const MAX_HELPER_BRIEF = 16_000;
+const HELPER_ABOVE = 'This helper has more access than its coordinator. Ask the user to set their permissions before sending it work.';
 const HELPER_SESSION_GONE = 'This task has no resumable helper session. Add a new to-do for the remaining work and use startHelper with its taskId. Include any saved checkpoint in the brief.';
 const RESUME_WAKE = 'Resumed by the user. Reconcile any interrupted helper before deciding what to do next.';
 const RESTART_WAKE = 'The runner restarted with interrupted helper work. Inspect the saved records and existing effects before resuming any helper.';
@@ -411,6 +412,7 @@ export class Coordinators {
     // the last crash.
     if (kind === 'stop' && (run.crashResumes ?? 0) >= 1) return 'the runner went down again during the turn it carried on';
     if (resumes >= RESTART_RESUMES_MAX) return `it was carried on ${RESTART_RESUMES_MAX} times already`;
+    if (!this.deps.host.underCeiling(helper, this.briefCeiling(row, run))) return 'its access is now higher than its coordinator had when it sent the brief';
     if (run.updates?.some(({ ceiling }) => !this.deps.host.underCeiling(helper, ceiling))) return 'its access is now higher than an update it received';
     const at = Date.parse(run.updatedAt);
     if (!(this.deps.clock.now() - at <= STOPPED_CARRY_ON_MAX_AGE_MS)) return 'it was cut off more than 12 hours ago';
@@ -435,8 +437,9 @@ export class Coordinators {
       const brief = updates.length
         ? [CARRY_ON_HELPER_RESTART, "Your coordinator's earlier updates, in order. You may already have read or acted on them. Check what is done before acting, and never repeat a side effect.", ...updates.map((update) => update.text)].join('\n\n')
         : CARRY_ON_HELPER_RESTART;
-      const ceiling = updates.reduce<PermissionMode>((mode, update) => lowerMode(mode, update.ceiling), 'full');
-      this.deps.host.send(helperId, brief, [], { origin: 'runner', messageId: dispatchId, ceiling, ...(updates.length ? { helperRunId: dispatchId } : {}) });
+      // Held to the brief's ceiling too: the session it carries on read it.
+      const ceiling = updates.reduce<PermissionMode>((mode, update) => lowerMode(mode, update.ceiling), this.briefCeiling(row, run));
+      this.deps.host.send(helperId, brief, [], { origin: 'runner', messageId: dispatchId, ceiling, ...(updates.length || ceiling !== 'full' ? { helperRunId: dispatchId } : {}) });
       this.deps.log.info('carried on a coordinator helper after a restart', { projectId: row.projectId, helperId });
       return undefined;
     } catch (e) {
@@ -1446,7 +1449,9 @@ export class Coordinators {
       createdTask = true;
     }
     const coordSt = this.deps.host.threads.get(row.threadId);
-    const permissionMode = coordSt?.rec.permissionMode;
+    // At the coordinator's saved mode, and its brief held to that (helperCeiling).
+    const sender = this.deps.host.authoritySaved(row.threadId);
+    const permissionMode = coordSt?.rec.permissionMode ?? ceilingMode(sender.mode);
     const poolId = opts.accountId ? undefined : (opts.poolId ?? coordSt?.rec.poolId);
     const accountId = opts.accountId ?? (!poolId ? coordSt?.rec.accountId : undefined);
     const model = opts.model ?? (!opts.accountId && !opts.poolId ? coordSt?.rec.model : undefined);
@@ -1463,10 +1468,17 @@ export class Coordinators {
       ...(effort ? { effort } : {}),
       coordinatorHelperFor: row.threadId,
     });
+    const helperId = helperSt.rec.id;
+    let ceiling: PermissionMode;
+    try {
+      ceiling = this.helperCeiling(row, helperId);
+    } catch (e) {
+      this.deps.host.delete(helperId);
+      throw e;
+    }
     if (createdTask) row.tasks.push(task);
     const dispatchId = crypto.randomUUID();
-    const helperId = helperSt.rec.id;
-    task.run = { id: dispatchId, agentId: helperId, helperThreadId: helperId, nativeRunId: dispatchId, status: 'running', brief, updatedAt: this.now() };
+    task.run = { id: dispatchId, agentId: helperId, helperThreadId: helperId, nativeRunId: dispatchId, status: 'running', brief, ceiling, updatedAt: this.now() };
     taskMove(task, 'working');
     if (!title || row.selectedTaskId === task.id) delete row.selectedTaskId;
     this.changed(row);
@@ -1483,7 +1495,7 @@ export class Coordinators {
       });
     }
     try {
-      this.deps.host.send(helperId, brief, [], { origin: 'runner', messageId: dispatchId });
+      this.sendHelper(helperId, brief, dispatchId, ceiling, dispatchId);
     } catch (e) {
       const why = (e as Error).message || String(e);
       if (task.run && ['queued', 'running'].includes(task.run.status)) {
@@ -1525,6 +1537,9 @@ export class Coordinators {
     if (!helperId || !this.deps.host.has(helperId)) {
       throw bad(HELPER_SESSION_GONE);
     }
+    // Checked before anything about the run or the helper changes.
+    this.deps.host.checkAccepting();
+    const ceiling = this.helperCeiling(row, helperId);
     if (opts.model || opts.effort || opts.poolId || opts.accountId) {
       this.deps.host.update({
         threadId: helperId,
@@ -1543,6 +1558,7 @@ export class Coordinators {
       nativeRunId: dispatchId,
       status: runMove(runMove(task.run.status, 'queued'), 'running'),
       brief,
+      ceiling,
       updatedAt: this.now(),
     };
     taskMove(task, 'working');
@@ -1562,7 +1578,7 @@ export class Coordinators {
       });
     }
     try {
-      this.deps.host.send(helperId, brief, [], { origin: 'runner', messageId: dispatchId });
+      this.sendHelper(helperId, brief, dispatchId, ceiling, dispatchId);
     } catch (e) {
       const why = (e as Error).message || String(e);
       if (task.run && ['queued', 'running'].includes(task.run.status)) {
@@ -1578,11 +1594,8 @@ export class Coordinators {
   }
 
   private updateRunningHelper(row: Coordinator, run: NonNullable<Coordinator['tasks'][number]['run']>, helper: ThreadState, brief: string): void {
-    const host = this.deps.host;
-    host.checkAccepting();
-    const sender = host.authoritySaved(row.threadId);
-    if (above(host.authorityNow(helper.rec.id), sender)) throw bad('This helper has more access than its coordinator. Ask the user to set their permissions before sending an update.');
-    const ceiling = ceilingMode(sender.mode);
+    this.deps.host.checkAccepting();
+    const ceiling = this.helperCeiling(row, helper.rec.id);
     const prior = run.updates;
     const size = prior?.reduce((sum, update) => sum + update.text.length, 0) ?? 0;
     if (size + brief.length > MAX_HELPER_BRIEF) throw bad('This helper run has too many updates to carry through a restart. Wait for its result and resume it with one brief.');
@@ -1594,10 +1607,7 @@ export class Coordinators {
       throw e;
     }
     try {
-      // An adapter may hold a steer until its next CLI turn, out of reach
-      // of the runner's ceiling check. Keep restricted updates in our own
-      // queue so a permission change is checked when the helper reads it.
-      host.send(helper.rec.id, `[Update from your project coordinator]\n\n${brief}`, [], { origin: 'runner', ceiling, helperRunId: run.id, queue: ceiling !== 'full' });
+      this.sendHelper(helper.rec.id, `[Update from your project coordinator]\n\n${brief}`, run.id, ceiling);
     } catch (e) {
       run.updates = prior;
       this.save();
@@ -1605,12 +1615,59 @@ export class Coordinators {
     }
   }
 
+  // A coordinator's words reach its helpers only through these two: a
+  // start, a resume of a finished run and an update to a working one alike
+  // (Daybreak finding 223, 2 Dec 2026: resuming a finished helper skipped
+  // the check, so an Ask coordinator could set a Full helper working).
+  // Refused when the helper has more access than the coordinator's saved
+  // mode; else that mode is the words' ceiling (runner/ceiling.ts).
+  private helperCeiling(row: Coordinator, helperId: string): PermissionMode {
+    const host = this.deps.host;
+    const sender = host.authoritySaved(row.threadId);
+    if (above(host.authorityNow(helperId), sender)) throw bad(HELPER_ABOVE);
+    return ceilingMode(sender.mode);
+  }
+
+  // Bound to the run, so a helper raised before its agent reads them is
+  // shown them instead and the coordinator told (helperUpdateWithheld).
+  // An adapter may hold a steer until its next CLI turn, out of reach of
+  // the runner's ceiling check, so restricted words wait in the runner's
+  // own queue, where the ceiling is checked again as they leave it.
+  private sendHelper(helperId: string, text: string, runId: string, ceiling: PermissionMode, messageId?: string): void {
+    this.deps.host.send(helperId, text, [], { origin: 'runner', ceiling, helperRunId: runId, queue: ceiling !== 'full', ...(messageId ? { messageId } : {}) });
+  }
+
+  // What a runner carry-on of a helper's active run (the network back,
+  // room on a login again) is held to: the brief's and every update's
+  // ceiling, bound to the run, as a restart's carry-on is (carryOn).
+  helperCarryOn(helperThreadId: string): { ceiling: PermissionMode; helperRunId: string } | undefined {
+    const row = this.helperOwner(helperThreadId);
+    const run = row?.tasks.find((t) => t.run?.helperThreadId === helperThreadId && ['queued', 'running'].includes(t.run.status))?.run;
+    if (!row || !run) return undefined;
+    const ceiling = (run.updates ?? []).reduce<PermissionMode>((mode, update) => lowerMode(mode, update.ceiling), this.briefCeiling(row, run));
+    return ceiling === 'full' ? undefined : { ceiling, helperRunId: run.id };
+  }
+
+  // A run's brief's ceiling. One sent before runs kept it (2 Dec 2026)
+  // goes by what its coordinator has now, as a message queued before
+  // ceilings goes by its sender's (runner/ceiling.ts, legacyCeiling).
+  private briefCeiling(row: Coordinator, run: NonNullable<Coordinator['tasks'][number]['run']>): PermissionMode {
+    return run.ceiling ?? ceilingMode(this.deps.host.authoritySaved(row.threadId).mode);
+  }
+
   helperUpdateWithheld(helperThreadId: string, runId: string): void {
     if (!this.helperRunActive(helperThreadId, runId)) return;
     const run = this.helperOwner(helperThreadId)?.tasks.find((task) => task.run?.id === runId)?.run;
-    if (!run || run.updateWithheld) return;
-    run.updateWithheld = true;
-    this.save();
+    if (!run) return;
+    if (!run.updateWithheld) {
+      run.updateWithheld = true;
+      this.save();
+    }
+    // Held as it left the queue, with no turn to end the run and none of
+    // its words left to start one: it ends here, and the coordinator hears
+    // why (onHelperTurn).
+    const st = this.deps.host.threads.get(helperThreadId);
+    if (st && !st.rt.turn && !st.rt.helperPending && !st.rec.queue.some((q) => q.helperRunId === runId)) this.onHelperTurn(helperThreadId, 'completed', '');
   }
 
   noteHelperTurn(helperThreadId: string, turnId: string): void {

@@ -664,6 +664,9 @@ export class CodexSession implements AgentSession {
   // or with turn/steer in flight), mapped to how many end_turn calls were
   // refused for each (capped at UNREAD_REFUSALS, like ClaudeSession).
   private notDelivered = new Map<UserInput, number>();
+  // The input a turn is starting with, until Codex answers its turn/start:
+  // it may wait for the folder's skills first (Codex's fifth review).
+  private starting?: UserInput;
   private early: [string, unknown][] = []; // thread traffic before the thread id is known
   private unknown = new Map<string, [string, unknown][]>(); // traffic from threads being looked up
   private resumePending = false;
@@ -1237,7 +1240,9 @@ export class CodexSession implements AgentSession {
 
   private notePending(input: UserInput): void {
     this.notDelivered.set(input, 0);
-    while (this.notDelivered.size > 50) this.notDelivered.delete(this.notDelivered.keys().next().value!);
+    // Far more than a turn is sent, so a restricted one still waiting isn't
+    // pushed out of unstarted() by those after it (Codex's third review).
+    while (this.notDelivered.size > 1000) this.notDelivered.delete(this.notDelivered.keys().next().value!);
   }
 
   // Whether a steered or queued message has not yet been acknowledged by Codex
@@ -1251,6 +1256,15 @@ export class CodexSession implements AgentSession {
       unread = true;
     }
     return unread;
+  }
+
+  // Held ones start a turn at the mode it has then (turnParams), and so
+  // may one waiting to steer or whose steer Codex hasn't answered yet
+  // (refused, it's held): each until Codex has taken it.
+  unstarted(): string[] {
+    const ids = new Set<string>();
+    for (const m of [...this.held, ...(this.starting ? [this.starting] : []), ...(this.turn?.steerQueue ?? []), ...this.notDelivered.keys()]) if (m.id) ids.add(m.id);
+    return [...ids];
   }
 
   send(input: UserInput): void {
@@ -1344,9 +1358,19 @@ export class CodexSession implements AgentSession {
     turn.cwd = this.sentCwd;
     const attempt = turn.attempt;
     this.normalizer.startingTurn?.(input.id);
+    this.starting = input;
+    const started = () => {
+      if (this.starting === input) this.starting = undefined;
+    };
     this.commandOrTurn(input, params, sentBefore, turn)
-      .then((res) => this.enqueue(() => this.turnStartAnswered(turn, attempt, res)))
-      .catch((e: unknown) => this.enqueue(() => this.turnStartFailed(turn, attempt, e)));
+      .then((res) => this.enqueue(() => {
+        started();
+        this.turnStartAnswered(turn, attempt, res);
+      }))
+      .catch((e: unknown) => this.enqueue(() => {
+        started();
+        this.turnStartFailed(turn, attempt, e);
+      }));
   }
 
   // A slash command Codex's terminal app would run, as the app-server call
@@ -1377,6 +1401,9 @@ export class CodexSession implements AgentSession {
     }
     if (name === 'review') return this.turnStart(params);
     const skill = (await this.skillPaths()).get(cmd.name);
+    // Stopped while it waited for the skills: it never goes, as the
+    // thread may be raised once its turn has ended (Gemini's sixth review).
+    if (turn.interruptRequested) throw new Error('Stopped before the turn started.');
     if (skill) params.input = [{ type: 'skill', name: cmd.name, path: skill }, ...params.input];
     return this.turnStart(params);
   }

@@ -51,6 +51,8 @@ export const mailPart = {
     const st = this.threads.get(threadId);
     if (!st || st.rt.deleted || st.rec.archivedAt || this.bucket(st.rec) !== 'snoozed') return false;
     const said = st.rec.wakeWhen?.said?.replace(/\s+/g, ' ').trim();
+    // Read before the wake clears it (Gemini's fifth review).
+    const ceiling = this.snoozeCeiling(st, st.rec.wakeWhen);
     this.wake(st, { why: 'an email came in that looks like what it was waiting for' });
     this.armSnoozeTimer();
     const back = said ? `call end_turn with needs "nothing" and snooze "${said.replace(/"/g, "'")}" to go back to sleep` : 'call end_turn with needs "nothing" and a snooze to go back to sleep';
@@ -60,7 +62,7 @@ export const mailPart = {
       [],
       // Its agent's own snooze words come back with it: held to the access
       // it had as it wrote them (runner/ceiling.ts).
-      { origin: 'runner', queue: true, wakeReason: 'An email it was waiting for came in', ...(said && this.snoozeCeiling(st, st.rec.wakeWhen) ? { ceiling: this.snoozeCeiling(st, st.rec.wakeWhen) } : {}) },
+      { origin: 'runner', queue: true, wakeReason: 'An email it was waiting for came in', ...(said && ceiling ? { ceiling } : {}) },
     );
     this.log.info('woke for an email', { threadId });
     return true;

@@ -181,7 +181,7 @@ function dropMovedPowers(rec: Record<string, any>): boolean {
   let changed = false;
   // agentNotice: a move's notice still waiting for the agent names the old
   // runner's folders, which aren't this one's (Codex's review, 1 Dec 2026).
-  for (const key of ['interruptedMessages', 'messageRecoveries', 'agentNotice']) {
+  for (const key of ['interruptedMessages', 'interruptedCeilings', 'messageRecoveries', 'agentNotice']) {
     if (rec[key] !== undefined) {
       delete rec[key];
       changed = true;
@@ -444,6 +444,13 @@ export function capMovedCeilings(rec: Record<string, unknown>): boolean {
         changed = true;
       }
     }
+  }
+  // Its runner's carry-ons (a login or the network back, a restart) go on
+  // with what that runner sent it: Ask (Gemini's sixth review of Daybreak
+  // finding 224).
+  if (rec.carryCeiling !== 'ask') {
+    rec.carryCeiling = 'ask';
+    changed = true;
   }
   // An agent's snooze in words wakes it with them later (runner/ceiling.ts).
   const ww = rec.wakeWhen as { said?: unknown; by?: unknown } | undefined;

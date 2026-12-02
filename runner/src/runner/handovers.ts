@@ -195,7 +195,7 @@ export const handoversPart = {
       const lapsed = d.lapsed.get(id);
       d.lapsed.delete(id);
       // Queued while it's going: it moves across with the thread (kickQueue).
-      if (lapsed) this.sendTo(st, lapsedCardsMessage(lapsed), [], { origin: 'runner', queue: true, wakeReason: 'A request lapsed during an update' });
+      if (lapsed) this.sendTo(st, lapsedCardsMessage(lapsed), [], { origin: 'runner', queue: true, wakeReason: 'A request lapsed during an update', ...this.carryOnCeiling(st) });
       void this.letGo(st).then(
         () => {
           d.going.delete(id);

@@ -320,6 +320,53 @@ test('unreadMessage: a message sent into a turn is unread until the CLI starts o
   state.close!();
 });
 
+// Gemini's second review of Daybreak finding 224: a message the CLI queues
+// behind a response it's still writing would start at whatever mode the
+// thread has by then, so the runner doesn't raise it meanwhile.
+test('unstarted: names the messages the CLI has queued until it starts on them', async () => {
+  const { session, state } = start([], {}, { mcpServersFor: () => ({ threadbear: { type: 'sdk', name: 'threadbear' } }) });
+  const life = (s: string, uuid: string) => state.frame!({ type: 'command_lifecycle', command_uuid: uuid, state: s });
+  session.send({ id: 'u1', text: 'First', images: [] });
+  // From the start, before any frame (Codex's and Gemini's fourth reviews).
+  assert.deepEqual(session.unstarted!(), ['u1']);
+  await life('queued', 'u1');
+  assert.deepEqual(session.unstarted!(), ['u1']);
+  await life('started', 'u1');
+  assert.deepEqual(session.unstarted!(), []);
+  session.send({ id: 'u2', text: 'From a thread with less access', images: [] });
+  await life('queued', 'u2');
+  assert.deepEqual(session.unstarted!(), ['u2']);
+  // Many sent behind it don't push it out (Codex's third review).
+  for (let i = 0; i < 60; i++) session.send({ id: `m${i}`, text: 'more', images: [] });
+  assert.ok(session.unstarted!().includes('u2'));
+  await life('started', 'u2');
+  assert.ok(!session.unstarted!().includes('u2'));
+  for (let i = 0; i < 60; i++) await life('started', `m${i}`);
+  assert.deepEqual(session.unstarted!(), []);
+  // Folded in without a frame: the result names it.
+  session.send({ id: 'u3', text: 'go', images: [] });
+  await state.frame!({ type: 'result', subtype: 'success', is_error: false, duration_ms: 1, session_id: 's', user_message_uuid: 'u2', user_message_uuids: ['u3'] });
+  assert.deepEqual(session.unstarted!(), []);
+  state.close!();
+});
+
+// A CLI that sends no lifecycle frames (before 2.1.310): its agent writing
+// is the sign it started, so nothing is held for good on it (Gemini's third
+// review: a plan approval was refused till Stop).
+test('unstarted: on a CLI with no lifecycle frames, cleared once its agent writes', async () => {
+  const { session, state } = start([], {}, { mcpServersFor: () => ({ threadbear: { type: 'sdk', name: 'threadbear' } }) });
+  session.send({ id: 'u1', text: 'First', images: [] });
+  assert.deepEqual(session.unstarted!(), ['u1']);
+  await state.frame!({ type: 'system', subtype: 'init', session_id: 's' });
+  assert.deepEqual(session.unstarted!(), ['u1'], 'started, not yet writing');
+  await state.frame!({ type: 'assistant', session_id: 's', parent_tool_use_id: null, message: { id: 'm1', role: 'assistant', content: [{ type: 'text', text: 'On it' }] } });
+  assert.deepEqual(session.unstarted!(), []);
+  session.send({ id: 'u2', text: 'Next', images: [] });
+  await state.frame!({ type: 'result', subtype: 'success', is_error: false, duration_ms: 1, session_id: 's' });
+  assert.deepEqual(session.unstarted!(), []);
+  state.close!();
+});
+
 // Thread 46de9389 (7 Nov 2026): a background `tb land` finished just before
 // end_turn, and the agent read its notification with end_turn's result. The
 // work after that is past the card it gave, so Stop asks for another.

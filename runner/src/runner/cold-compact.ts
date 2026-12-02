@@ -181,6 +181,7 @@ export const coldCompactPart = {
     if (fromMike(msg.text, msg)) {
       if (seq === undefined || rec.interruptedMessages?.includes(seq)) return;
       rec.interruptedMessages = [...(rec.interruptedMessages ?? []), seq];
+      this.noteInterruptedCeiling(st, seq, msg.ceiling);
       this.emit(st, { type: 'system.note', savedMessage: true, text: 'Your stopped message and pictures are saved for your next message.' }, turn.turnId);
     } else if (!isAutomaticInput(msg)) {
       rec.queue.unshift({ turnId: crypto.randomUUID(), retryAfterInterrupt: true, text: msg.text, images: msg.images, ...(seq !== undefined ? { seq } : {}), ...(msg.origin ? { origin: msg.origin } : {}), ...(msg.ceiling !== undefined ? { ceiling: msg.ceiling } : {}) });
@@ -288,6 +289,7 @@ export const coldCompactPart = {
           if (rt.turn) rt.turn.messages = rt.turn.messages.filter((id) => id !== q.turnId);
           if (!rec.interruptedMessages?.includes(seq)) {
             rec.interruptedMessages = [...(rec.interruptedMessages ?? []), seq];
+            this.noteInterruptedCeiling(st, seq, q.ceiling);
             this.emit(st, { type: 'system.note', savedMessage: true, text: 'Your stopped message and pictures are saved for your next message.' }, rt.turn?.turnId);
           }
         }

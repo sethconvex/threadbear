@@ -531,7 +531,9 @@ export class Scheduler {
   // (runner/ceiling.ts, legacyCeiling). One that's gone counts as Ask.
   ceilingById(scheduleId: string): PermissionMode {
     const rec = this.items.get(scheduleId);
-    return rec?.threadId ? this.ceilingOf(rec) : rec ? 'full' : 'ask';
+    if (!rec) return 'ask';
+    // A new-thread schedule's: the mode it starts its thread at (new-threads.ts, startCeiling).
+    return rec.threadId ? this.ceilingOf(rec) : ceilingMode(rec.permissionMode ?? this.runner.cfg?.defaults?.permissionMode ?? 'full');
   }
 
   // A schedule's ceiling as kept here, or one from before bound now.

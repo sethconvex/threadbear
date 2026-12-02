@@ -2344,6 +2344,14 @@ export class AcpSession implements AgentSession {
     this.next();
   }
 
+  // Held ones, and the turn's own before its prompt goes (runTurn applies
+  // the mode first).
+  unstarted(): string[] {
+    const ids = this.held.flatMap((m) => (m.id ? [m.id] : []));
+    if (this.turn?.id && !this.turn.unsolicited && !this.turn.dispatched) ids.push(this.turn.id);
+    return ids;
+  }
+
   unreadMessage(): boolean {
     let unread = false;
     for (const input of this.held) {

@@ -104,6 +104,8 @@ export function sdkPermissionMode(mode: PermissionMode): 'bypassPermissions' | '
 // for one it kept back anyway (from Codex's review), and the limit is so a
 // frame that never comes can't keep a turn from ending.
 const UNREAD_REFUSALS = 2;
+// Messages sent that the CLI may not have started on, kept at most.
+const PENDING_CAP = 1000;
 
 // Streaming input for query(): the runner pushes one user message per turn
 // and ends it to let the CLI exit.
@@ -1083,6 +1085,14 @@ class ClaudeSession implements AgentSession {
   // answered, for a CLI that folded several into one and reported on one.
   private noteLifecycle(msg: Record<string, unknown>): void {
     if (msg.parent_tool_use_id) return;
+    // A CLI that has sent no lifecycle frame yet: its agent writing (or a
+    // result) is the first sign it has started on what it was sent. One
+    // that never sends them (before 2.1.310) can't say about a message it
+    // queues, so those aren't held for it (Gemini's fourth review).
+    if (!this.lifecycle && (msg.type === 'assistant' || msg.type === 'result')) {
+      this.notStarted.clear();
+      return;
+    }
     if (msg.type === 'result') {
       const answered = [msg.user_message_uuid, ...(Array.isArray(msg.user_message_uuids) ? msg.user_message_uuids : [])];
       for (const id of answered) if (typeof id === 'string') this.handedOver(id);
@@ -1095,6 +1105,13 @@ class ClaudeSession implements AgentSession {
 
   private handedOver(uuid: string): void {
     this.notStarted.delete(uuid);
+  }
+
+  // Sent, and the CLI hasn't started on them: a mode change reaches the
+  // CLI at once, so it would start on them at the new one
+  // (Session.unstarted). From the first message, before any frame says.
+  unstarted(): string[] {
+    return [...this.notStarted.keys()];
   }
 
   // Whether a message was sent that the agent can't have read: the call
@@ -1291,7 +1308,9 @@ class ClaudeSession implements AgentSession {
     // Not the agent's to read until the CLI says it has started on it. A
     // frame that never comes mustn't keep them for ever.
     this.notStarted.set(uuid, 0);
-    while (this.notStarted.size > 50) this.handedOver(this.notStarted.keys().next().value!);
+    // Far more than a turn is sent, so a restricted one still waiting isn't
+    // pushed out of unstarted() by those after it (Codex's third review).
+    while (this.notStarted.size > PENDING_CAP) this.handedOver(this.notStarted.keys().next().value!);
     this.input.push({
       type: 'user',
       message: { role: 'user', content: content.length === 1 && content[0].type === 'text' ? input.text : (content as never) },

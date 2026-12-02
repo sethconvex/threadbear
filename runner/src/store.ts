@@ -64,7 +64,7 @@ export function cleanPresses(raw: unknown): PressNote[] | undefined {
 const OBJECT_LISTS = ['heldReports', 'heldMail', 'waitingOn', 'pendingReview', 'reviews', 'buttons', 'subagents', 'projects', 'rewinds', 'queue', 'messageRecoveries'];
 const STRING_LISTS = ['reviewDeliveries', 'allowRules', 'pendingApprovals', 'projectsLeft', 'projectsTold', 'vaultTold', 'vaultViews', 'ruleNews'];
 const NUMBER_LISTS = ['interruptedMessages', 'withheldSeqs'];
-const OBJECTS = ['wakeCeiling', 'needs', 'looseEnds', 'stoppedWork', 'stoppedMidTurn', 'highlights', 'worktree', 'handoff', 'moved', 'startedBy', 'labReview', 'labReviewOwed', 'reviewVerdict', 'finished', 'lateChecks', 'wakeNews', 'ruleAsks'];
+const OBJECTS = ['wakeCeiling', 'interruptedCeilings', 'needs', 'looseEnds', 'stoppedWork', 'stoppedMidTurn', 'highlights', 'worktree', 'handoff', 'moved', 'startedBy', 'labReview', 'labReviewOwed', 'reviewVerdict', 'finished', 'lateChecks', 'wakeNews', 'ruleAsks'];
 const NESTED: [string, string, 'object' | 'string' | 'number'][] = [
   ['needs', 'asks', 'object'],
   ['needs', 'ticked', 'number'],
@@ -227,8 +227,16 @@ export type ThreadRecord = {
   explicitModel?: 'pickerId' | 'modelId' | 'unresolved';
   // The schedule accepts other models in its pool, including after a switch.
   modelFallback?: true;
-  // Authority the new-thread schedule had when it queued its first prompt.
+  // The most access it may have when its first message reaches its agent:
+  // what the thread or schedule that started it had (new-threads.ts,
+  // startCeiling). The name is from when only a schedule's had one.
   scheduleStartCeiling?: PermissionMode;
+  // The lowest ceiling of the messages in turns since its last completed
+  // one: words its agent may not have read (a turn that failed on a limit,
+  // the network or a restart before the model got to them). The runner's
+  // own carry-ons hold to it (runner/ceiling.ts, carryOnCeiling). Cleared
+  // when a turn completes.
+  carryCeiling?: PermissionMode;
   effort?: EffortLevel;
   modelInUse?: string; // full id the CLI ran the last turn on
   effortInUse?: EffortLevel; // the level the CLI reported for the last turn
@@ -412,6 +420,10 @@ export type ThreadRecord = {
   queue: QueuedSend[];
   // User message seqs in the event log, saved by an early Stop for the next send.
   interruptedMessages?: number[];
+  // The ceilings of those saved messages that had one below Full (by seq):
+  // another thread's words, merged into Mike's next message only while the
+  // thread is still within them (withInterruptedMessages).
+  interruptedCeilings?: Record<string, PermissionMode>;
   // Which ordinary message carried saved rows, so an edit can undo delivery.
   messageRecoveries?: { seq: number; messages: number[] }[];
   pendingApprovals: string[];

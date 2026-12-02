@@ -1285,6 +1285,8 @@ test('/<skill> adds the skill to the turn; other commands and paths go as words'
   await started(h);
   h.session.send({ id: 'm1', text: '/deslop the runner', images: [] });
   const sk = await h.conn.request('skills/list');
+  // Waiting on the folder's skills, it hasn't gone yet (Codex's fifth review).
+  assert.deepEqual(h.session.unstarted(), ['m1']);
   h.conn.respond(sk.id, { data: [{ cwd: h.home, skills: [{ name: 'deslop', description: 'd', path: '/s/deslop/SKILL.md', enabled: true }] }] });
   const req = await turnStarts(h, 'u1');
   assert.deepEqual(req.params.input, [
@@ -1870,4 +1872,48 @@ test('fileChange approval omitting threadId fails closed as fromChild, and faile
   } finally {
     fs.rmSync(dirB, { recursive: true, force: true });
   }
+});
+
+// Daybreak finding 224 (Codex's review): what Codex hasn't yet started a turn
+// on, or taken as a steer, is unstarted, so the runner won't raise the thread
+// above its ceiling meanwhile (runner/ceiling.ts).
+// Gemini's sixth review: stopped while a /<skill> waited for the folder's
+// skills, it never goes to Codex.
+test('a /<skill> stopped while its skills are fetched never starts', async () => {
+  const h = await open();
+  await started(h);
+  h.session.send({ id: 'm1', text: '/deslop the runner', images: [] });
+  const sk = await h.conn.request('skills/list');
+  await h.session.interrupt();
+  h.conn.respond(sk.id, { data: [{ cwd: h.home, skills: [{ name: 'deslop', description: 'd', path: '/s/deslop/SKILL.md', enabled: true }] }] });
+  await waitFor(() => h.session.unstarted().length === 0);
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  assert.equal(h.conn.sent('turn/start').length, 0, 'no turn/start');
+  await h.session.end();
+});
+
+test('unstarted names a message held while starting, a steer in flight or refused, until Codex has it', async () => {
+  const h = await open();
+  h.session.send({ id: 'm1', text: 'start', images: [] });
+  assert.deepEqual(h.session.unstarted(), ['m1'], 'held while the CLI starts');
+  await started(h);
+  await turnStarts(h, 'u1');
+  await waitFor(() => h.session.unstarted().length === 0);
+  h.session.send({ id: 'm2', text: 'late', images: [] });
+  const steer = await h.conn.request('turn/steer');
+  assert.deepEqual(h.session.unstarted(), ['m2'], 'steer in flight');
+  complete(h, 'u1');
+  h.conn.fail(steer.id, -32600, 'expected turn u1 is not active');
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  const next = await h.conn.request('turn/start');
+  assert.equal(next.params.clientUserMessageId, 'm2');
+  assert.deepEqual(h.session.unstarted(), ['m2'], 'until Codex answers its turn/start');
+  h.conn.respond(next.id, { turn: { id: 'u2', status: 'inProgress' } });
+  await waitFor(() => h.session.unstarted().length === 0);
+  h.session.send({ id: 'm3', text: 'taken', images: [] });
+  const steer3 = await h.conn.request('turn/steer');
+  h.conn.respond(steer3.id, { turnId: 'u2' });
+  await waitFor(() => h.session.unstarted().length === 0);
+  complete(h, 'u2');
+  await h.session.end();
 });
