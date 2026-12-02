@@ -1862,10 +1862,10 @@ keeps the previous rows and their Terminal shells until a complete list arrives.
 
 If Claude stops with a safeguards refusal, a small box above the message
 field offers **Continue with Codex Sol**, when Sol is available on a Codex
-login with room. Clicking it moves this thread to GPT-6.1-Sol and asks it
-to continue, with the conversation carried across. It pins the thread to
-that Codex login. Anything you've typed in the message field stays there.
-The switch happens only when you click.
+login with room. Clicking it moves this thread to the latest Codex Sol model
+and asks it to continue, with the conversation carried across. It pins the
+thread to that Codex login. Anything you've typed in the message field stays
+there. The switch happens only when you click.
 
 OpenCode, Cursor and Grok, and other agent CLIs that speak the Agent Client
 Protocol, get threads of their own too. If one is installed and logged in

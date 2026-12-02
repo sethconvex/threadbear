@@ -482,8 +482,9 @@ can't ask for one or name one.
 
 The Mac app offers **Continue with Codex Sol** above the composer when the
 latest failed Claude turn has the provider's safeguards refusal error and
-the thread's runner has an unrestricted Codex login with room and
-`gpt-6.1-sol` in its model list. This is a user action: it awaits
+the thread's runner has an unrestricted Codex login with room and a
+`gpt-*-sol` (Codex Sol) model in its model list, picking the eligible login
+with the latest Sol version. This is a user action: it awaits
 `threads.update` with that login and model, then `threads.send` with a
 request to continue the task. The normal provider handoff carries the
 history. It pins the thread to that login, leaves any draft untouched and
