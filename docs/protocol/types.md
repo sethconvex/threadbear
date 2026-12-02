@@ -380,7 +380,7 @@ type Hook = {
   command: string       // run in `folder`, as an action's command is
   exec?: string         // for a patch trusted by its hash: what the runner
                         // really runs, `command`'s script by absolute path
-                        // (see "Trusting a folder's patches"); show `command`
+                        // (see "Trusting a repo's patches"); show `command`
   edited?: string       // only after a turn that edited a file matching this glob, relative to `folder` ("**/*.ts")
   tell: "failures" | "always" | "never"  // when its result is sent to the agent as a message (see Patches)
   patch: string
@@ -404,17 +404,18 @@ type PatchInfo = {
                         // built-in's project folder
   projectId?: string
   error?: string        // the file couldn't be loaded, and gives nothing until it's fixed
-  untrusted?: "new" | "changed" // a project's patch file that isn't trusted yet, so
-                        // wasn't loaded and gives nothing: "new" when nothing
-                        // from its folder is trusted, "changed" when an earlier
-                        // version was (see "Trusting a folder's patches")
-  hash?: string         // with untrusted: the version patches.trust would trust
-  helpers?: string[]    // with untrusted: the local files it imports or names
-                        // (absolute), whose text the hash covers too
-  changes?: {          // with untrusted "changed": what differs from the version
-                        // last trusted there (see "What changed"). Says only
-    since?: string      // ISO time that version was trusted
-    recheck?: true      // only hashes from before 6 Nov's version 3 there
+  untrusted?: "new" | "changed" // a project's patch file that isn't trusted, so
+                        // wasn't loaded and gives nothing: "new" when its repo
+                        // isn't trusted, "changed" when it is but this folder
+                        // waits again or a script it runs by itself changed
+                        // (see "Trusting a repo's patches")
+  hash?: string         // with untrusted: the version patches.trust is checked against
+  helpers?: string[]    // with untrusted: the files in its .threadbear folder
+                        // it imports (absolute)
+  changes?: {          // with untrusted "changed": why (see "What changed")
+    note?: string       // the folder waits again, and why
+    since?: string      // ISO time the scripts were last approved
+    recheck?: true      // older runners only
     files?: { path: string; was: "changed" | "added" | "removed";
               commits?: { sha: string; subject: string }[]; moreCommits?: number;
               uncommitted?: true; diff?: string }[] // path from the folder holding

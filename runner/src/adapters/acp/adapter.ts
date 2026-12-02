@@ -14,7 +14,8 @@ import { wrapStdioWithCwd, type RunnerMcpServer } from '../../agent-plugins.ts';
 import type { Logger } from '../../log.ts';
 import type { ProcessRegistry } from '../../proc.ts';
 import { cardInput, displayPath, tooLongForCard, truncateInput } from '../../tools.ts';
-import { codeWriteNote, runsAsCodeByName, type CodeWrite } from '../../code-writes.ts';
+import { agentPaths, codeWriteNote, inPatchFolder, PATCH_FOLDER_REFUSED, runsAsCodeByName, type CodeWrite } from '../../code-writes.ts';
+import { exposure } from '../../patch-exposure.ts';
 import { ACP_END_TURN_NUDGE, END_TURN_FULL_NAME, END_TURN_TOOL, endTurnRefusedUnreadNextPrompt, endTurnTaken, endTurnWantsReply } from '../../needs.ts';
 import { placePictures } from '../../pictures.ts';
 import { providerInfo, providerName } from '../../providers.ts';
@@ -1545,7 +1546,26 @@ export class AcpSession implements AgentSession {
   // allow" is kept by the runner instead (EDIT_RULE and commandRule).
   // `call`: the request's tool call id in the normalizer (noteCall), which
   // learns whether it went ahead.
+  // Permission requests whose allow opens the turn's window (permission).
+  private exposing = new Set<string>();
+  private turnWindow: (() => void) | undefined;
+  // Below Full access, from the first such allow to the turn's end: what
+  // runs then runs as you and could write a patch folder
+  // (patch-exposure.ts).
+  private exposeTurn(): void {
+    this.turnWindow ??= exposure().begin();
+  }
+  // Once no turn and nothing it left running is going: the window ends.
+  private endIdleWindow(): void {
+    if (!this.turn && !this.backgroundShells.size && !this.backgroundSubagents.size) this.endTurnWindow();
+  }
+  private endTurnWindow(): void {
+    this.turnWindow?.();
+    this.turnWindow = undefined;
+  }
+
   private answer(id: RequestId, options: PermissionOption[], allow: boolean, call?: string, refusal?: string): void {
+    if (this.exposing.delete(String(id)) && allow && this.effectiveMode() !== 'full') this.exposeTurn();
     const kind = allow ? 'allow_once' : 'reject_once';
     const optionId = options.find((o) => o?.kind === kind)?.optionId;
     if (call !== undefined) this.normalizer.answered(call, allow && optionId !== undefined, refusal);
@@ -1659,6 +1679,10 @@ export class AcpSession implements AgentSession {
     // A read of the thread's own files, for an agent whose own rules can't
     // say so (Antigravity asks before every tool).
     if (kind === 'read' && p.toolCall && !mcpName && !mcpCall && this.readGoesAhead(p.toolCall, seen.paths)) return this.answer(id, options, true, callId);
+    // From here an allow lets something run or write as you, outside any
+    // sandbox: a window patch trust watches until the turn ends (exposeTurn).
+    this.exposing.add(String(id));
+    while (this.exposing.size > 500) this.exposing.delete(this.exposing.values().next().value!);
     // Another MCP server's tool, whatever kind it says it is: never a local
     // command or edit, so no saved rule covers it and its card shows every
     // argument as an MCP tool's does. Grok's UseTool wrapper (even with an
@@ -1770,6 +1794,12 @@ export class AcpSession implements AgentSession {
       return out;
     };
     const edits = !external && writesFiles(kind);
+    // A patch folder (any `.threadbear`) is Full access's alone to write: a
+    // trusted repo's patches load as they are (code-writes.ts). An edit
+    // there is refused, as is another server's tool that names one.
+    if (this.effectiveMode() !== 'full' && ((edits && (paths.some((f) => inPatchFolder(f)) || spelled.some((f) => agentPaths(this.opts.cwd, f).some((g) => inPatchFolder(g))))) || (external && /\.threadbear/i.test(JSON.stringify(input) ?? '')))) {
+      return this.answer(id, options, false, callId, PATCH_FOLDER_REFUSED);
+    }
     const allDiffs = dedup([...(frames?.diffs ?? []), ...reqContent.filter((c): c is Record<string, unknown> => isPlainObject(c) && c.type === 'diff')]);
     const otherContent = dedup([...(frames?.otherContent ?? []), ...reqContent.filter((c) => c !== undefined && c !== null && !(isPlainObject(c) && c.type === 'diff'))]);
     const diffsAgree = edits && kind === 'edit' ? diffsAgreeWithInput(allDiffs, input, this.opts.cwd) : allDiffs.length === 0;
@@ -2219,6 +2249,10 @@ export class AcpSession implements AgentSession {
         if (!turn.interrupted) Object.assign(result, auth ? { error: (e as Error).message } : this.failureFor(turn, e));
       }
     } finally {
+      // Background shells and subagents the turn left running can still
+      // write: the window stays open for them, to a later turn's end with
+      // none left, or the session's.
+      if (!this.backgroundShells.size && !this.backgroundSubagents.size) this.endTurnWindow();
       clearTimeout(turn.quota?.deadline?.timer);
       clearTimeout(turn.executorDiagnosticTimer);
     }
@@ -2416,6 +2450,7 @@ export class AcpSession implements AgentSession {
     if (shell.status === 'ended') {
       if (this.backgroundShells.delete(shell.id)) {
         this.stopPollIfIdle();
+        this.endIdleWindow();
         this.emitBackgroundTasks();
       }
       return;
@@ -2463,6 +2498,7 @@ export class AcpSession implements AgentSession {
 
     if (sub.status !== 'running') {
       const removed = this.backgroundSubagents.delete(sub.id);
+      this.endIdleWindow();
       this.cancelChildPending(sub.id, true);
       const probe = this.probeSubagentsFn([sub.id]);
       if (probe.available) {
@@ -2516,6 +2552,7 @@ export class AcpSession implements AgentSession {
       const finalStatus = subagentStatusFromOutcome(snap.idleOutcome);
       const removed = this.backgroundSubagents.delete(sub.id);
       if (!this.backgroundSubagents.size) this.unattributedWakes = 0;
+      this.endIdleWindow();
       this.cancelChildPending(sub.id, true);
       // If this round already finished via an early child update + poll, enrich
       // its metadata without resetting status back to running.
@@ -2991,6 +3028,7 @@ export class AcpSession implements AgentSession {
   }
 
   private exited(error?: Error): void {
+    this.endTurnWindow();
     if (this.exitedCalled) return;
     this.exitedCalled = true;
     this.state = 'closed';

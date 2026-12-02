@@ -45,7 +45,8 @@ and "iPhone" read every thread through Convex, with the same functions (convex/p
 | The Convex panel's deployments | `panels.convexDeployments` | No: Patches run on that Mac. | No: No panels on the phone. | No: No panels on the phone. | No: No panels on the phone. |
 | The Convex panel's login | `panels.convexLogin` | No: Patches run on that Mac. | No: No panels on the phone. | No: No panels on the phone. | No: No panels on the phone. |
 | An action chip | `actions.run` | No: Patches run on that Mac. | No: No action chips on the phone. | No: No action chips on the phone. | No: No action chips on the phone. |
-| Trusting a folder's patches | `patches.trust` | No: Trust is given on that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
+| Trusting a repo's patches | `patches.trust` | No: Trust is given on that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
+| No longer trusting a repo's patches | `patches.untrust` | No: Trust is kept on that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
 | Approving a plan | `plans.approve` | No: Not sent through Convex from the Mac yet. | No: Not on the phone yet. | No: Not on the phone yet. | No: Not on the phone yet. |
 | Starting a design review | `reviews.create` | No: Reviews open in the Mac app from that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
 | Saving a design review | `reviews.save` | No: Reviews open in the Mac app from that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |

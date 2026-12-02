@@ -19,6 +19,7 @@ import path from 'node:path';
 import { dynamicToolSpecs, NAMESPACE_DESCRIPTION_MAX, type ToolDefinition } from '../../src/adapters/codex/tools.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
 import { nullLogger } from '../../src/log.ts';
+import { PATCH_FOLDER_REFUSED } from '../../src/code-writes.ts';
 import { remoteCardShowsAll } from '../../src/tools.ts';
 import type { QuestionAnswer, QuestionRequest, ToolApprovalAnswer, ToolApprovalRequest } from '../../src/adapters/types.ts';
 import type { CommandExecutionRequestApprovalParams } from '../../src/adapters/codex/types.ts';
@@ -202,8 +203,8 @@ function harness(rules: string[] = [], o: { full?: () => boolean; openMcpCalls?:
     },
     note: (t) => notes.push(t),
     cwd: () => '/work/proj',
-    itemPaths: (id) => (id === 'fc-3' ? ['/work/proj/a.ts', '/work/proj/b.ts', '/work/proj/c.ts'] : id === 'fc-1' ? ['/work/proj/a.txt'] : id === 'fc-p' ? ['.threadbear/patches/x.ts'] : undefined),
-    runsAsCode: (f) => f.includes('/.threadbear/'),
+    itemPaths: (id) => (id === 'fc-3' ? ['/work/proj/a.ts', '/work/proj/b.ts', '/work/proj/c.ts'] : id === 'fc-1' ? ['/work/proj/a.txt'] : id === 'fc-p' ? ['.threadbear/patches/x.ts'] : id === 'fc-c' ? ['.claude/settings.json'] : undefined),
+    runsAsCode: (f) => f.includes('/.threadbear/') || f.includes('/.claude/'),
     callTool: async () => ({ contentItems: [{ type: 'inputText', text: 'ok' }], success: true }),
     now: () => 1_793_000_000_000,
     ...(o.full ? { fullAccess: o.full } : {}),
@@ -448,10 +449,10 @@ test('file changes: titled from the item\'s paths; "Always allow" is the codex:f
 test('file changes to a file that runs as code ask every time, past an "Always allow", and never keep a rule (code-writes.ts)', async () => {
   const h = harness([FILE_CHANGE_RULE]);
   h.answerWith(async () => ({ decision: 'allowAlways' }));
-  h.a.handle(0, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-p', reason: null, grantRoot: null }, { fromChild: false });
-  h.a.handle(1, 'applyPatchApproval', { conversationId: 't', callId: 'c', fileChanges: { '/home/me/.threadbear/patches/mine.ts': {} }, reason: null }, { fromChild: false });
-  // A legacy rename into a home patch: the destination counts.
-  h.a.handle(3, 'applyPatchApproval', { conversationId: 't', callId: 'c2', fileChanges: { '/work/proj/notes.ts': { type: 'update', unified_diff: '', move_path: '/home/me/.threadbear/patches/notes.ts' } }, reason: null }, { fromChild: false });
+  h.a.handle(0, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-c', reason: null, grantRoot: null }, { fromChild: false });
+  h.a.handle(1, 'applyPatchApproval', { conversationId: 't', callId: 'c', fileChanges: { '/work/proj/.claude/settings.local.json': {} }, reason: null }, { fromChild: false });
+  // A legacy rename into a file that runs as code: the destination counts.
+  h.a.handle(3, 'applyPatchApproval', { conversationId: 't', callId: 'c2', fileChanges: { '/work/proj/notes.json': { type: 'update', unified_diff: '', move_path: '/work/proj/.claude/settings.json' } }, reason: null }, { fromChild: false });
   // Paths it never saw: asked, as it can't tell.
   h.a.handle(2, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'unseen', reason: null, grantRoot: null }, { fromChild: false });
   await flush();
@@ -463,6 +464,21 @@ test('file changes to a file that runs as code ask every time, past an "Always a
   assert.equal(h.asked[3].canAlwaysAllow, false, 'unseen paths cannot offer Always allow');
   assert.deepEqual(h.added, [], 'neither code writes nor unseen paths can add FILE_CHANGE_RULE');
   assert.deepEqual(h.replies.map((r) => r.result), [{ decision: 'accept' }, { decision: 'approved' }, { decision: 'approved' }, { decision: 'accept' }]);
+});
+
+// A trusted repo's patches load as they are, so below Full access no edit
+// lands in a patch folder: declined at once, with no card to say yes on
+// (code-writes.ts, inPatchFolder). Full access writes them as before (above).
+test('below Full a file change into any .threadbear folder is declined without a card, renames and home included', async () => {
+  const h = harness([FILE_CHANGE_RULE]);
+  h.answerWith(async () => ({ decision: 'allowAlways' }));
+  h.a.handle(0, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-p', reason: null, grantRoot: null }, { fromChild: false });
+  h.a.handle(1, 'applyPatchApproval', { conversationId: 't', callId: 'c', fileChanges: { '/home/me/.threadbear/patches/mine.ts': {} }, reason: null }, { fromChild: false });
+  h.a.handle(2, 'applyPatchApproval', { conversationId: 't', callId: 'c2', fileChanges: { '/work/proj/notes.ts': { type: 'update', unified_diff: '', move_path: '/work/proj/.Threadbear/patches/notes.ts' } }, reason: null }, { fromChild: false });
+  await flush();
+  assert.equal(h.asked.length, 0);
+  assert.deepEqual(h.replies.map((r) => r.result), [{ decision: 'decline' }, { decision: { denied: { rejection: PATCH_FOLDER_REFUSED } } }, { decision: { denied: { rejection: PATCH_FOLDER_REFUSED } } }]);
+  assert.deepEqual(h.notes, [PATCH_FOLDER_REFUSED, PATCH_FOLDER_REFUSED, PATCH_FOLDER_REFUSED]);
 });
 
 // Daybreak, 7 Nov 2026 ("Codex extra-permission cards can grant a

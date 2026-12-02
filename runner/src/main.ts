@@ -2,6 +2,7 @@
 // scripts/install-runner.sh); tests run it with THREADBEAR_HOME and
 // THREADBEAR_PORT pointing at temp places.
 // First, so every process the runner starts on Windows has no console window.
+import { Exposure, exposure, setExposure } from './patch-exposure.ts';
 import './win32-hide.ts';
 // Before any patch can run: patch trust reads files through its own copy of
 // node:fs, taken here (trusted-fs.ts, Daybreak 220).
@@ -225,6 +226,10 @@ async function main(): Promise<void> {
     process.exit(1);
   }
   process.on('exit', () => lock.release());
+  // When an agent below Full access could have written a patch folder with
+  // nothing to stop it, kept across restarts (patch-exposure.ts).
+  setExposure(new Exposure({ file: path.join(cfg.home, 'patch-exposure.json') }));
+  process.on('exit', () => exposure().flush());
 
   // Box mode's first step, before anything else talks to the backend: the
   // boot exchange, then the thread's folder (a clone, or its last save).

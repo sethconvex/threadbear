@@ -118,7 +118,7 @@ default export says so, beside its actions:
 export default {
   worktree: {
     setup: "./scripts/setup.sh",    // run in the new worktree before the first turn; optional
-                                    // (one script and plain words: see "Trusting a folder's patches")
+                                    // (one script and plain words: see "Trusting a repo's patches")
     check: "./check.sh --quick",    // run by `tb land` before main moves; optional
     teardown: "./scripts/teardown.sh", // run in the worktree's root when the thread is archived
                                     // or deleted, before the cleanup; optional (as setup)

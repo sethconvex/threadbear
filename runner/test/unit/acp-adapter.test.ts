@@ -293,7 +293,7 @@ test('no plain allow on offer: it is cancelled, never allowed', async () => {
 
 // ---- Files that run as code
 
-for (const [name, rel] of [['a patch', '.threadbear/patches/x.ts'], ['Claude settings', '.claude/settings.json'], ['an MCP config', '.mcp.json']] as const) {
+for (const [name, rel] of [['Claude settings', '.claude/settings.json'], ['an MCP config', '.mcp.json']] as const) {
   test(`editing ${name} always asks, with no Always allow, past an earlier one`, async () => {
     const r = rig({ mode: 'ask', opts: { allowRules: [EDIT_RULE] } });
     fs.mkdirSync(path.dirname(path.join(r.cwd, rel)), { recursive: true });
@@ -304,6 +304,24 @@ for (const [name, rel] of [['a patch', '.threadbear/patches/x.ts'], ['Claude set
     assert.match(r.cards[0].title, /runs this file as code/);
   });
 }
+
+// A trusted repo's patches load as they are, so below Full access a patch
+// folder can't be written at all (code-writes.ts, inPatchFolder): refused,
+// with no card to say yes on, past an earlier Always allow.
+test('editing a patch below Full is refused without a card; on Full it goes ahead', async () => {
+  const rel = '.threadbear/patches/x.ts';
+  const r = rig({ mode: 'ask', opts: { allowRules: [EDIT_RULE] } });
+  fs.mkdirSync(path.dirname(path.join(r.cwd, rel)), { recursive: true });
+  const s = r.start();
+  await turn(r, s, `write ${path.join(r.cwd, rel)} code`);
+  assert.equal(r.cards.length, 0);
+  assert.equal(fs.existsSync(path.join(r.cwd, rel)), false);
+  const full = rig({ mode: 'full' });
+  fs.mkdirSync(path.dirname(path.join(full.cwd, rel)), { recursive: true });
+  await turn(full, full.start(), `write ${path.join(full.cwd, rel)} code`);
+  assert.equal(full.cards.length, 0);
+  assert.equal(fs.existsSync(path.join(full.cwd, rel)), true);
+});
 
 test('runsAsCode from the runner counts too, and a path outside the names', async () => {
   const r = rig({ mode: 'ask', opts: { runsAsCode: (f) => f.endsWith('helper.ts') } });

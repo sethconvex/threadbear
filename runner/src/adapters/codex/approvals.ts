@@ -4,7 +4,7 @@
 // rules. Every request gets an answer: a card, a rule, or a refusal at once.
 import fs from 'node:fs';
 import path from 'node:path';
-import { canonicalPath, codeWriteNote, hasNamedStream, type CodeWrite } from '../../code-writes.ts';
+import { agentPaths, canonicalPath, codeWriteNote, hasNamedStream, inPatchFolder, PATCH_FOLDER_REFUSED, type CodeWrite } from '../../code-writes.ts';
 import type { Question } from '../../protocol.ts';
 import type { Logger } from '../../log.ts';
 import { IS_WINDOWS } from '../../platform.ts';
@@ -313,6 +313,9 @@ export type ApprovalsDeps = {
   // those itself, as a Claude thread on Full never asks (Ian, 13 Nov: a
   // GPT-6.1-Sol thread on Full access showed Allow and Deny for a command).
   fullAccess?(): boolean;
+  // A file change below Full access that made a folder writable for the
+  // rest of the session (its grantRoot) was accepted.
+  grantedRoot?(): void;
   coordinatorRole?: 'coordinator' | 'helper';
   checkCoordinator?(method: string, input: Record<string, unknown>): string | undefined;
 };
@@ -493,6 +496,13 @@ export class CodexApprovals {
       if (!boundCwd && paths.some((f) => !path.isAbsolute(f))) return 'unsure';
       return this.runsAsCode(paths, baseCwd);
     };
+    // A patch folder (any `.threadbear`) is Full access's alone to write: a
+    // trusted repo's patches load as they are (code-writes.ts).
+    if (!this.deps.fullAccess?.() && [...paths, ...(p.grantRoot ? [p.grantRoot] : [])].some((f) => agentPaths(baseCwd, f).some((g) => inPatchFolder(g)))) {
+      this.deps.note(PATCH_FOLDER_REFUSED);
+      this.deps.reply(id, { decision: 'decline' });
+      return;
+    }
     const inFolder = !fromChild && !p.grantRoot && !invalidated && Boolean(known?.length) && Boolean(inFolderPatch(paths, boundCwd));
     // A patch to a file that runs as code asks every time, past an "Always
     // allow", as does one outside the turn's folder or whose files weren't seen
@@ -547,7 +557,9 @@ export class CodexApprovals {
           }
         }
         if (a.decision === 'allowAlways' && !code && !codeNow && inFolder) this.deps.addRules([FILE_CHANGE_RULE]);
-        return { decision: commandDecision(a) };
+        const decision = commandDecision(a);
+        if (decision === 'accept' && p.grantRoot && !this.deps.fullAccess?.()) this.deps.grantedRoot?.();
+        return { decision };
       },
     );
   }
@@ -875,6 +887,11 @@ export class CodexApprovals {
       if (!boundCwd && allPaths.some((f) => !path.isAbsolute(f))) return 'unsure';
       return this.runsAsCode(allPaths, baseCwd);
     };
+    if (!this.deps.fullAccess?.() && allPaths.some((f) => agentPaths(baseCwd, f).some((g) => inPatchFolder(g)))) {
+      this.deps.note(PATCH_FOLDER_REFUSED);
+      this.deps.reply(id, { decision: { denied: { rejection: PATCH_FOLDER_REFUSED } } });
+      return;
+    }
     const code = classify();
     const inFolder = !fromChild && allPaths.length > 0 && Boolean(inFolderPatch(allPaths, boundCwd));
     if (this.deps.fullAccess?.() || (!code && inFolder && hasRule(this.deps.rules(), FILE_CHANGE_RULE))) {

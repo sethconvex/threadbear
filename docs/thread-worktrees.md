@@ -16,7 +16,7 @@ export default {
   worktree: {
     // Run in the new worktree before the first turn. Optional. One
     // script in the repo and plain words, as it runs by itself
-    // (docs/protocol/trust.md, "Trusting a folder's patches").
+    // (docs/protocol/trust.md, "Trusting a repo's patches").
     setup: "./scripts/setup.sh",
     // Run by `tb land` before main moves. Optional; a failure stops it.
     check: "./check.sh --quick",
@@ -59,7 +59,7 @@ for a folder inside an opted-in repo:
    It's the worktree's own copy of the patch that's read, and only when
    that copy (with the scripts it names, as they are in the worktree) is
    trusted; otherwise a note says the setup was skipped (docs/protocol/trust.md,
-   "Trusting a folder's patches").
+   "Trusting a repo's patches").
 4. The record keeps `worktree: { repo, mainCheckout, path, branch, base }`
    (`base` is main's commit when it was made); the summary carries
    `worktree?: { branch, mainCheckout }` so the app can show it.

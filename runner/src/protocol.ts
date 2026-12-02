@@ -610,7 +610,7 @@ export type PatchInfo = {
   // run as code").
   editsAsk?: string;
   // A project's patch file that isn't trusted yet, so wasn't loaded and
-  // gives nothing (docs/protocol/trust.md, "Trusting a folder's patches"): "new"
+  // gives nothing (docs/protocol/trust.md, "Trusting a repo's patches"): "new"
   // when nothing from its folder is trusted, "changed" when an earlier
   // version was. `hash` is the version patches.trust would trust.
   untrusted?: 'new' | 'changed';
@@ -624,11 +624,13 @@ export type PatchInfo = {
   iconFile?: string; // or its picture (absolute path: an image or a .app)
 };
 
-// What changed in a waiting patch since the version last trusted in its
-// folder (docs/protocol/trust.md, "What changed").
+// What changed in a waiting patch of a trusted repo: the scripts it runs
+// by themselves since they were approved, or why its folder waits again
+// (docs/protocol/trust.md, "What changed").
 export type PatchChanges = {
   since?: string; // ISO time that version was trusted
   recheck?: true; // nothing on record, and all that was trusted there was before 6 Nov's change to how patches are checked
+  note?: string; // why a trusted repo's patch folder waits for you again (written while a thread without Full access could have, or moved in from another Mac), in words
   files?: {
     path: string; // relative to the folder holding .threadbear/ (absolute outside it)
     was: 'changed' | 'added' | 'removed'; // added: now in the hash, not then (a new helper, or one Threadbear now follows)

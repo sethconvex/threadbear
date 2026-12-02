@@ -182,7 +182,7 @@ export const worktreesPart = {
     // still hash to the version that approved it, read afresh just now.
     if (setup.run) {
       const by = automaticTrust(setup.run);
-      if (!by || !this.patchTrust.verify(by.file, by.hash)) {
+      if (!by || !this.patchTrust.verify(by.file, by.hash) || this.patchTrust.outsideProblem?.(setup.run, path.dirname(path.dirname(path.dirname(by.file))))) {
         this.emit(st, { type: 'system.note', text: `Didn't run the worktree's setup (${patch.setup}): its patch or a script it runs changed since it was checked.` }, turnId);
         return;
       }
@@ -316,7 +316,7 @@ export const worktreesPart = {
     // still hash to the version that approved it, read afresh just now.
     if (found.run) {
       const by = automaticTrust(found.run);
-      if (!by || !this.patchTrust.verify(by.file, by.hash)) {
+      if (!by || !this.patchTrust.verify(by.file, by.hash) || this.patchTrust.outsideProblem?.(found.run, path.dirname(path.dirname(path.dirname(by.file))))) {
         say(deleted ? `its worktree's teardown (${found.command}) didn't run: its patch or a script it runs changed since it was checked.` : `Didn't run the worktree's teardown (${found.command}): its patch or a script it runs changed since it was checked.`);
         return;
       }

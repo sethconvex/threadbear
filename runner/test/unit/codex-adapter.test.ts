@@ -845,13 +845,13 @@ test('subagents: traffic is marked with the child id, approvals reach this sink 
   await h.session.end();
 });
 
-test("a file change that renames a file into .threadbear/patches asks, past the thread's file-change rule, with no Always allow", async () => {
+test("a file change that renames a file into one that runs as code asks, past the thread's file-change rule, with no Always allow; into .threadbear it's declined", async () => {
   const h = await open({ permissionMode: 'ask', allowRules: [FILE_CHANGE_RULE] });
   await started(h);
   h.session.send({ id: 'm1', text: 'tidy up', images: [] });
   await turnStarts(h, 'u1');
   const cwd = h.opts.cwd;
-  const change = { path: path.join(cwd, 'notes.ts'), kind: { type: 'update', move_path: path.join(cwd, '.threadbear', 'patches', 'notes.ts') }, diff: '' };
+  const change = { path: path.join(cwd, 'notes.json'), kind: { type: 'update', move_path: path.join(cwd, '.claude', 'settings.json') }, diff: '' };
   h.conn.notify('item/started', { threadId: 'th-1', turnId: 'u1', item: { type: 'fileChange', id: 'fc-m', changes: [change], status: 'inProgress' } });
   await sleep(30);
   const asked = h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-m', reason: null, grantRoot: null });
@@ -859,6 +859,14 @@ test("a file change that renames a file into .threadbear/patches asks, past the 
   assert.equal(h.rec.approvals[0].canAlwaysAllow, false);
   assert.match(h.rec.approvals[0].title, /Threadbear runs this file as code/);
   await asked;
+  // A patch folder is Full access's alone to write (code-writes.ts,
+  // inPatchFolder): no card to say yes on.
+  const patch = { path: path.join(cwd, 'notes.ts'), kind: { type: 'update', move_path: path.join(cwd, '.threadbear', 'patches', 'notes.ts') }, diff: '' };
+  h.conn.notify('item/started', { threadId: 'th-1', turnId: 'u1', item: { type: 'fileChange', id: 'fc-p', changes: [patch], status: 'inProgress' } });
+  await waitFor(() => h.norm.calls.some((c) => c.method === 'item/started' && (c.params as { item?: { id?: string } } | undefined)?.item?.id === 'fc-p'));
+  const declined = await h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-p', reason: null, grantRoot: null });
+  assert.deepEqual(declined.result, { decision: 'decline' });
+  assert.equal(h.rec.approvals.length, 1);
   await h.session.end();
 });
 

@@ -1,5 +1,5 @@
 // What a script a patch names runs in turn, so patch trust can hash it
-// (docs/protocol/trust.md, "Trusting a folder's patches").
+// (docs/protocol/trust.md, "Trusting a repo's patches").
 //
 // Hashing only the script a patch names left a hole: a trusted
 // `./setup.sh` that runs `./helper.sh` ran a changed helper with nobody
@@ -1966,7 +1966,7 @@ class Reach {
   // would resolve it through that: the nearest one up has this `name` and an
   // `exports` (Node's self-reference), so it loads a file of the repo's no
   // lookup in node_modules finds, as a pull renaming a package can arrange
-  // (patches' own imports are refused the same way, verified-imports.ts).
+  // (a patch may import only builtins and its own .threadbear files, patch-imports.ts).
   // Read and noticed, not hashed: an install writes package.json too.
   private ownPackage(fromDir: string, spec: string): string | undefined {
     if (inNodeModules(path.relative(this.o.top, fromDir))) return undefined;

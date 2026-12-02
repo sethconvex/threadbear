@@ -9,6 +9,7 @@ import { ProcessRegistry } from '../../src/proc.ts';
 import { nullLogger } from '../../src/log.ts';
 import { tmpDir } from '../helpers/tmp.ts';
 import { cardDecisive } from '../../src/tools.ts';
+import { PATCH_FOLDER_GLOB, PATCH_FOLDER_REFUSED } from '../../src/code-writes.ts';
 import { ALWAYS_ASK_TOOLS, NEVER_ASK_TOOLS } from '../../src/threadbear-mcp.ts';
 import { END_TURN_FULL_NAME, END_TURN_NUDGE, ONE_REPLY_END_TURN_NUDGE, ONE_REPLY_WRITE_NUDGE, ARCHIVE_ADDED, oneReplyAccepted, oneReplyAlreadyWritten, REPLY_ASKS } from '../../src/needs.ts';
 
@@ -1088,6 +1089,27 @@ test('Ask shells use a mandatory secrets sandbox and refuse escape flags', async
   const hook = state.options.hooks.PreToolUse[0].hooks[0];
   const escaped = await hook({ tool_name: 'Bash', tool_input: { command: 'echo ok', dangerouslyDisableSandbox: true } });
   assert.equal(escaped.hookSpecificOutput.permissionDecision, 'deny');
+  state.close!();
+  await session.end();
+});
+
+// A trusted repo's patches load as they are, so below Full access nothing
+// may write a patch folder (code-writes.ts, inPatchFolder): the sandbox
+// denies a shell every `.threadbear`, and an edit tool or another server's
+// MCP tool naming one is refused, whatever rule would let it through.
+test('below Full no shell, edit or other MCP tool may write a .threadbear folder', async () => {
+  const home = tmpDir();
+  const { session, state } = start(['Edit', 'Write', 'mcp__files__write'], { env: { THREADBEAR_HOME: home } }, MAC);
+  assert.ok(state.options.sandbox.filesystem.denyWrite.includes(PATCH_FOLDER_GLOB));
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  const patch = path.join(state.options.cwd, '.threadbear', 'patches', 'x.ts');
+  for (const [id, tool, input] of [['w1', 'Write', { file_path: patch, content: 'export default {}' }], ['e1', 'Edit', { file_path: patch, old_string: 'a', new_string: 'b' }], ['m1', 'mcp__files__write', { path: patch, text: 'x' }]] as const) {
+    const out = await hook({ hook_event_name: 'PreToolUse', tool_name: tool, tool_use_id: id, tool_input: input });
+    assert.equal(out?.hookSpecificOutput?.permissionDecision, 'deny', tool);
+    assert.equal(out.hookSpecificOutput.permissionDecisionReason, PATCH_FOLDER_REFUSED, tool);
+  }
+  const plain = await hook({ hook_event_name: 'PreToolUse', tool_name: 'Write', tool_use_id: 'w2', tool_input: { file_path: path.join(state.options.cwd, 'notes.txt'), content: 'hi' } });
+  assert.notEqual(plain?.hookSpecificOutput?.permissionDecision, 'deny');
   state.close!();
   await session.end();
 });

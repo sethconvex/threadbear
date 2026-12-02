@@ -9,6 +9,7 @@ import { displayPath, truncateInput } from '../../tools.ts';
 import { firstLineSafely } from '../../safe-cut.ts';
 import { isCodeModeVisualCall } from '../../visual-tool.ts';
 import { isPlainObject } from './plain-object.ts';
+import { agentPath } from '../../code-writes.ts';
 import { truncateResultText, type NormalizerContext } from '../context.ts';
 import type { AdapterOutput } from '../types.ts';
 
@@ -1034,4 +1035,4 @@ function subagentOf(t: Tool, ok: boolean): AcpSubagent | undefined {
 }
 
 // Whether a path someone reported is inside the given folder, resolved.
-export const absolutePath = (p: string, cwd: string): string => path.resolve(cwd, p);
+export const absolutePath = (p: string, cwd: string): string => agentPath(cwd, p);

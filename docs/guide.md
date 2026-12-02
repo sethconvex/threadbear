@@ -449,7 +449,7 @@ An open Terminal shell holds off an automatic update restart on Windows:
 the app cannot yet tell whether PowerShell is waiting or running a command.
 On Windows, for now, a project's patches only run what you click: their
 buttons work, but their hooks, worktree setup and teardown, and the commands
-their panels and badges run don't run, even once you've trusted the patch.
+their panels and badges run don't run, even once you've trusted the repo.
 A folder's Claude Code hooks and the settings that run commands stay off
 too. Patches says so beside each patch it affects, and a new worktree's
 thread says when its setup didn't run. A schedule's check doesn't run in a
@@ -644,7 +644,7 @@ it's a command built from something only known as it runs, like
 `node ${script}`: write it as plain text, or from constants in the patch
 (`node ${join(import.meta.dirname, 'x.mjs')}`), and edits go back to normal.
 URLs, patterns and prompt text in a patch don't count, only what it runs. Even
-once you allow it, the patch waits for you to trust it in Patches.
+once you allow it, a patch from a repo you haven't trusted waits for you in Patches.
 
 The mode belongs to one thread. On the Mac a new thread starts on the
 mode you last picked for one, as it does the model (Plan first aside, which
@@ -2859,46 +2859,42 @@ and the agent writes the patch into the folder's `.threadbear/patches/`
 Threadbear folder). It shows up within a few seconds. A patch is code that runs on your
 Mac, so keep only the ones you'd be happy to run.
 
-Patches only run once you've trusted them. One the agent writes for you in
-that folder is trusted as it wrote it (in a Claude thread on Full access;
-one written in Ask before edits or Auto, or by Codex, waits for you),
-though not if you turn the edit down, not a change made to it afterwards
-some other way, and not other files it uses that changed some other way.
-A small edit to a patch you hadn't trusted yet (one from a repo you
-cloned, or a pull) doesn't trust it either: the rest of it isn't the
-agent's. One that arrives some other way, in a repo you've
-cloned or with a `git pull`, waits: a "patch to trust" chip shows above the
-composer, and Patches lists it as "Not run yet" (or "Changed since you
-trusted it") with a Trust button. Open its file to read it first, and
-any files it imports or runs (a setup script, say), which Patches lists
-under it: a change to one of those asks again too. When it changed since you
-trusted it, Patches says which files changed, in which commits (or that
-it isn't committed), and shows the changed lines, so a re-ask after your
-own merge reads differently from code you've never seen. In a folder
-last trusted before Threadbear changed how it checks patches (on 6 Nov),
-it says it can't tell what changed. A patch that loads code
-by a name it works out as it runs (`import(name)`) can't be checked, so it
-never runs and Patches says why: import its files by a plain path instead.
-The same goes for a command a patch runs by itself, a worktree's setup or
-teardown, or a hook: it has to be one script in the repo with plain words
-after it, like `./scripts/setup.sh --fast`, so trusting the patch covers
-what runs.
-One like `cd scripts && ./setup.sh` or `npm run setup` never runs, and
-Patches says to put the steps in a script. What that script runs in turn
-(another script, a package.json script by name, a Makefile) is covered
-too, so a change to any of them asks again. A script that runs something
-worked out as it runs (`eval`, `bash -c "$x"`, `curl ... | sh`, a command
-in a variable) can't be covered, so a setup or hook naming it never runs,
-and Patches says which line. So does a chip's command: a patch with an
-action that can't be followed all the way (or a `python3` one) never runs,
-and pressing a chip checks the files again first, so one that's changed
-since you trusted it doesn't run and asks in Patches. A patch's badges and list panels run their
-commands from the folder holding its `.threadbear/`, and only while it's
-the version you trusted, with only the files trusting it covered. A
-thread's worktree counts as its repo, and patches that were already in
-your folders when this arrived are trusted for you. Patches you trusted
-before 6 Nov 2026 are asked about once more: the way their trust is
-worked out changed, so the old yes can't carry over.
+Patches only run once you've trusted the repo they're in, the way you'd
+install an editor extension: you say yes once, and after that your own
+edits, a pull and a new worktree's copy all load without asking. A
+trusted patch runs as you and can do anything you can, so trust a repo's
+patches only when you'd run its code. One the agent writes for you in a
+Claude thread on Full access is trusted as it wrote it. One that arrives
+some other way, in a repo you've cloned, waits: a "patch to trust" chip
+shows above the composer, and Patches lists it as "Not run yet" with a
+Trust button. Open its files to read them first. To stop trusting a repo
+later, run `tb untrust-patches <thread id> <patch file>`.
+
+A thread in Ask before edits, Auto or Plan, or Codex or another agent
+below Full access, can't write a `.threadbear` folder at all, so nothing
+it writes runs as you through a patch. If one could have changed it
+anyway (on Windows, or Linux outside your project folder), the repo's
+patches in that folder wait for you again, saying "Changed while a thread
+without Full access could have written it".
+
+A patch may import only files inside its own `.threadbear` folder and
+Node's built-ins (`node:fs`), as anything else is a file any agent may
+edit: one that imports a package or a file elsewhere in the repo never
+runs, and Patches says why. Put shared helpers in `.threadbear/patches/`.
+A command a patch runs by itself, a worktree's setup or teardown, or a
+hook, has to be one script in the repo with plain words after it, like
+`./scripts/setup.sh --fast`. One like `cd scripts && ./setup.sh` or `npm
+run setup` never runs, and Patches says to put the steps in a script.
+That script, what it runs in turn (another script, a package.json script
+by name, a Makefile) and the scripts a patch's badges and list panels
+run are approved when you trust the repo, and one that changes asks
+again, saying which files changed, in which commits, with the changed
+lines. A script that runs something worked out as it runs (`eval`, `bash
+-c "$x"`, `curl ... | sh`, a command in a variable) can't be covered, so
+a setup or hook naming it never runs, and Patches says which line. A
+chip's command runs as you when you press it, as if you'd typed it. A
+thread's worktree counts as its repo, and repos whose patches you'd
+trusted before this arrived stay trusted.
 
 A repo's own Claude Code settings are asked about the same way. When its
 `.claude/settings.json` or `.claude/settings.local.json` has hooks, a

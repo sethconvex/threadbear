@@ -134,6 +134,7 @@ export const THREAD_METHODS = new Set([
   'panels.convexLogin',
   'actions.run',
   'patches.trust',
+  'patches.untrust',
   'threads.subagent',
 ]);
 
@@ -1192,6 +1193,8 @@ export class RpcServer {
         });
         return r.trustPatches(reqString(p, 'threadId'), files);
       }
+      case 'patches.untrust':
+        return r.untrustPatches(reqString(p, 'threadId'), reqString(p, 'file'));
       case 'actions.run':
         return r.runAction(reqString(p, 'threadId'), reqString(p, 'actionId'));
       // Mike's click on the limit box, a Usage row or a login list; never a
