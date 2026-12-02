@@ -2279,6 +2279,12 @@ pub(crate) fn fill_pane_dump(
             if page.can_go_back() {
                 buttons.push("Back".into());
             }
+            // The pins' button, as the bar draws it (panel_pins.rs).
+            buttons.push(if crate::panel_pins::active(&url) {
+                "Send these notes to the message box".into()
+            } else {
+                "Pin notes on the page for the agent".into()
+            });
             buttons.push("Reload the panel's own page".into());
         }
         buttons.push("Open in browser".into());
