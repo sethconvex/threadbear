@@ -433,14 +433,16 @@ export function capMovedCeilings(rec: Record<string, unknown>): boolean {
   }
   // A wait's reply is filled in here, when the thread it waits on finishes:
   // one that came with the record is that runner's words.
-  for (const w of items('waitingOn')) {
-    if (w.by !== undefined && (w.by as { mode?: unknown } | null)?.mode !== 'ask') {
-      w.by = { mode: 'ask' };
-      changed = true;
-    }
-    if (w.done !== undefined) {
-      delete w.done;
-      changed = true;
+  for (const field of ['waitingOn', 'pendingReview'] as const) {
+    for (const w of items(field)) {
+      if (w.by !== undefined && (w.by as { mode?: unknown } | null)?.mode !== 'ask') {
+        w.by = { mode: 'ask' };
+        changed = true;
+      }
+      if (w.done !== undefined) {
+        delete w.done;
+        changed = true;
+      }
     }
   }
   // An agent's snooze in words wakes it with them later (runner/ceiling.ts).
