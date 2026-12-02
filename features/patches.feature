@@ -25,7 +25,7 @@ Feature: What a folder's patches give a thread
   Scenario: A patch that isn't trusted waits, and Trust brings it in
     When I open the thread "Pick a colour for the new Share button"
     And I show the "threadbear.patches" section of the pane
-    Then the patch "release" is waiting to be trusted, saying "Not run yet"
+    Then the patch "release" is waiting to be trusted, saying "Not run until you trust this repo's patches"
     When I trust the patch "release"
     Then the patch "release" gives "action Upload build"
 
@@ -36,7 +36,7 @@ Feature: What a folder's patches give a thread
   Scenario: A patch that changed since it was trusted says what changed and where from
     When I open the thread "Pick a colour for the new Share button"
     And I show the "threadbear.patches" section of the pane
-    Then the patch "stats" is waiting to be trusted, saying "Changed since you trusted it"
+    Then the patch "stats" is waiting to be trusted, saying "Changed since you trusted this repo's patches"
     And the patch "stats" says "package.json changed, in a commit: 5c3fc77 Upgrade fluent-convex to 0.15 (#57)"
     And the patch "stats" shows the changed lines of "package.json"
 
