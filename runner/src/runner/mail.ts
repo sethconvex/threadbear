@@ -1,4 +1,4 @@
-// The email watcher's hands on threads (experiment mailWatch, mail-watch.ts):
+// The email watcher's hands on threads (mail-watch.ts):
 // which threads an email might be for, waking one that waits on it, and
 // passing one along quietly for the agent's next turn. Each method's `this`
 // is the Runner; runner.ts puts them on its prototype.

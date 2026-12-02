@@ -1,7 +1,6 @@
-// The email watcher (experiment mailWatch; docs/guide.md, "Email"): every
-// few minutes it runs a command of the owner's that prints new emails, and
-// the small model sorts each batch against the threads they might be for.
-// Each email:
+// The email watcher (docs/guide.md, "Email watcher"): every few minutes it
+// runs a command of the owner's that prints new emails, and the small model
+// sorts each batch against the threads they might be for. Each email:
 //
 // - wakes a hibernating thread that was waiting on it (Peter's reply woke
 //   nothing on 19 Nov 2026: the thread that wrote to him sat parked until
@@ -29,9 +28,9 @@ import type { ModelResult } from './models/index.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import { cutSafely, tailSafely } from './safe-cut.ts';
 
-export const MAIL_WATCH = 'mailWatch';
-
 export type MailWatchSettings = {
+  // false pauses the watcher without removing its command. Default: true whenever command is set.
+  enabled?: boolean;
   // A shell command that prints new emails as a JSON list (Email below).
   command?: string;
   everyMinutes?: number;
@@ -98,8 +97,6 @@ export type MailWatchDeps = {
   clock: Clock;
   log: Logger;
   host: MailWatchHost;
-  // The experiment's switch, read each look.
-  on: () => boolean;
   // Only the main Mac's runner looks.
   looks: () => boolean;
   settings: () => MailWatchSettings | undefined;
@@ -221,9 +218,9 @@ export class MailWatch {
   // One look: new emails sorted and dealt with, then the pile's list if
   // one is due. Returns what it did, for tests and logs.
   async look(): Promise<{ emails: number; ignored?: number; woke: number; held: number; acted: number; piled: number; digest?: string } | undefined> {
-    if (this.stopped || this.busy || !this.d.on() || !this.d.looks()) return undefined;
+    if (this.stopped || this.busy || !this.d.looks()) return undefined;
     const settings = this.d.settings();
-    if (!settings?.command?.trim()) return undefined;
+    if (settings?.enabled === false || !settings?.command?.trim()) return undefined;
     this.busy = true;
     let finished = () => {};
     this.looking = new Promise((resolve) => (finished = resolve));

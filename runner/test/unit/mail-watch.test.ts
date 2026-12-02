@@ -1,4 +1,4 @@
-// The email watcher (experiment mailWatch, mail-watch.ts and runner/mail.ts):
+// The email watcher (mail-watch.ts and runner/mail.ts):
 // new emails wake the threads waiting on them, are kept for the threads
 // they're about, are acted on when a standing decision covers them, or go
 // on a pile that comes as one thread at set times.
@@ -24,7 +24,7 @@ function fakeClock(start = Date.parse('2026-11-20T01:30:00Z')) {
 }
 
 // A watcher over a fake host, mailbox and model.
-function watcher(opts: { emails?: Email[][]; answers?: string[]; settings?: MailWatchSettings; threads?: MailThread[]; check?: boolean; on?: boolean; decisions?: string; home?: string; run?: () => Promise<string> } = {}) {
+function watcher(opts: { emails?: Email[][]; answers?: string[]; settings?: MailWatchSettings; threads?: MailThread[]; check?: boolean; decisions?: string; home?: string; run?: () => Promise<string> } = {}) {
   const home = opts.home ?? tmpDir();
   const userHome = tmpDir();
   const clock = fakeClock();
@@ -48,7 +48,6 @@ function watcher(opts: { emails?: Email[][]; answers?: string[]; settings?: Mail
     clock,
     log: quietLog,
     timeZone: 'Australia/Perth',
-    on: () => opts.on ?? true,
     looks: () => true,
     settings: () => ({ command: 'fetch', ...(decisionsFile ? { decisions: [decisionsFile] } : {}), ...opts.settings }),
     run: opts.run ?? (async () => JSON.stringify(mailbox.shift() ?? [])),
@@ -152,9 +151,9 @@ test('mailWatch: a failing command is noted and nothing else happens', async () 
   assert.equal(t.state().failures, 1);
 });
 
-test('mailWatch: off, or without a command, it does nothing at all', async () => {
-  const off = watcher({ on: false, emails: [[PETER]] });
-  assert.equal(await off.w.look(), undefined);
+test('mailWatch: paused (enabled: false), or without a command, it does nothing at all', async () => {
+  const paused = watcher({ emails: [[PETER]], settings: { enabled: false } });
+  assert.equal(await paused.w.look(), undefined);
   const none = watcher({ emails: [[PETER]], settings: { command: '' } });
   assert.equal(await none.w.look(), undefined);
 });
@@ -215,7 +214,6 @@ test('mailWatch: a look given up on at handover changes nothing after', async ()
       clock: { now: () => Date.parse('2026-11-20T08:05:00Z'), setTimeout: (fn: () => void) => ((fire = fn), { cancel() {} }) },
       log: { ...quietLog, warn: (m: string) => void warned.push(m) } as unknown as Logger,
       timeZone: 'Australia/Perth',
-      on: () => true,
       looks: () => true,
       settings: () => ({ command: 'fetch', decisions: [path.join(userHome, 'MEMORY.md')] }),
       run: () => new Promise((resolve) => (printed = resolve)),
@@ -280,7 +278,6 @@ test('mailWatch: a given-up look whose save fails still lets the handover go on'
     clock: { now: () => Date.parse('2026-11-20T08:05:00Z'), setTimeout: (fn: () => void) => ((fire = fn), { cancel() {} }) },
     log: { ...quietLog, warn: (_m: string, f: object) => void warned.push(f) } as unknown as Logger,
     timeZone: 'Australia/Perth',
-    on: () => true,
     looks: () => true,
     settings: () => ({ command: 'fetch' }),
     run: () => new Promise(() => {}),
@@ -656,7 +653,6 @@ async function until(check: () => boolean, what: string): Promise<void> {
 
 function harness() {
   const home = tmpDir();
-  fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ experiments: { mailWatch: true } }));
   return makeHarness(home);
 }
 

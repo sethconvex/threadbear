@@ -2502,6 +2502,20 @@ my-plugin/
 - **MCP servers** from enabled, trusted plugins are passed into new sessions on Claude Code, Codex and OpenCode, with each plugin given its own writable `PLUGIN_DATA` folder.
 - **Safety boundaries:** Read-only project coordinators never receive plugin MCP servers, and agent threads cannot add, trust, enable, reload or remove plugins over RPC. Only you can manage plugins in **Settings > Plugins**.
 
+## Email watcher
+<!-- slug: email-watcher -->
+
+Threadbear can watch your inbox for emails your threads care about. Every few minutes the main Mac's runner runs a command of yours that prints your new emails, drops automated CI/build alerts (GitHub Actions and GitLab pipelines), and lets a small model sort the rest against your threads:
+
+- **Wake a hibernating thread:** an email a thread was waiting on (a reply, an approval, a delivery) wakes that thread with the email, and its agent checks it really is what it waited for.
+- **Pass along to an open thread:** an email about an open thread's work is kept for it without starting a turn. A note in the thread says so, and its agent reads the email on its next turn.
+- **Act on standing decisions (optional):** when one of the standing decision files you list clearly says what to do with an email and a stronger model agrees, it is handled straight away in the thread it belongs to or a new one that archives itself when done (at most four a day; never sending, posting, paying or deleting unless the decision says exactly that).
+- **Twice-daily list:** anything else that looks like it needs you goes on a pile that comes as one `"Emails to look at"` thread at 9 am and 4 pm (or the times you set), with a suggested action for each and a line for anything done without asking. Where an email only says something needs you and not what (an order on hold, say), the list's agent checks that service's own site first rather than following links in the email. Newsletters, receipts, CI build alerts and other notifications are left alone.
+
+The runner holds no mail login: your command reads the mail. The easiest way to connect an inbox is through **Recipes > Email watcher > Add**, where an agent asks which mail provider you use (Gmail, iCloud, Fastmail, work IMAP or a PlugBear Connectors gateway), writes a small script that reads credentials from the macOS Keychain, tests it, and updates `runner.json`.
+
+You can also configure `mailWatch` in `runner.json` directly: `command` (prints a JSON list of emails, each with `id`, `from`, `subject` and the start of its `text`, plus optional `account`, `date`, `url` and `threadId`; it receives `THREADBEAR_MAIL_STATE`, a file it may keep its place in), `enabled` (`false` pauses it without removing `command`), `everyMinutes` (default `5`), `digestAt` (default `["09:00", "16:00"]`), `folder` (where new threads start; default home), `decisions` (files of standing decisions; none means it never acts) and `act: false` to never act. Only the main Mac's runner looks. Each new email's sender, subject and first 1,500 characters go to the model with your recent threads' titles and briefs (never a private folder's).
+
 ## The prompts macOS shows you
 <!-- slug: macos-prompts -->
 

@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { BUILTIN_RECIPES_DIR, Recipes, parseRecipe, readRecipes, recipeMethods, type RecipesDeps } from '../../src/recipes.ts';
+import { BUILTIN_RECIPES_DIR, RECIPE_FEATURES, Recipes, parseRecipe, readRecipes, recipeMethods, type RecipesDeps } from '../../src/recipes.ts';
 import { buildEvalPrompt, checkDeterministic, parseJudgeVerdict, parseRecipeEvals, readRecipeEvals } from '../../src/recipe-evals.ts';
 import { EXPERIMENTS } from '../../src/experiments.ts';
 import type { Schedule, ThreadSummary } from '../../src/protocol.ts';
@@ -45,6 +45,7 @@ type World = {
   threads: ThreadSummary[];
   started: { text: string; title: string; cwd: string }[];
   experiments: Record<string, boolean>;
+  features: Record<string, { configured: boolean; enabled: boolean }>;
   published: number;
 };
 
@@ -52,7 +53,7 @@ function world(): World {
   const home = tmpDir();
   const folder = path.join(tmpDir(), 'recipes');
   const builtin = tmpDir();
-  const w = { home, folder, builtin, schedules: [], threads: [], started: [], experiments: {}, published: 0 } as unknown as World;
+  const w = { home, folder, builtin, schedules: [], threads: [], started: [], experiments: {}, features: {}, published: 0 } as unknown as World;
   w.deps = {
     home,
     folder: () => folder,
@@ -65,6 +66,18 @@ function world(): World {
     experimentOn: (id) => w.experiments[id] === true,
     setExperiment: (id, on) => {
       w.experiments[id] = on;
+    },
+    featureStatus: (id) => {
+      const f = w.features[id];
+      return { configured: Boolean(f?.configured), on: Boolean(f?.configured && f.enabled) };
+    },
+    setFeature: (id, on, opts) => {
+      const cur = w.features[id];
+      if (opts?.remove && !cur?.configured) {
+        delete w.features[id];
+        return;
+      }
+      w.features[id] = { configured: Boolean(cur?.configured), enabled: on };
     },
     schedules: {
       list: () => w.schedules,
@@ -125,6 +138,7 @@ test('recipes: every one that comes with Threadbear reads, can be set up, and ke
   const all = readRecipes(BUILTIN_RECIPES_DIR, undefined);
   assert.ok(all.length >= 3);
   const experiments = new Set(EXPERIMENTS.map((x) => x.id));
+  const features = new Set<string>(RECIPE_FEATURES);
   for (const r of all) {
     assert.ok(/^[a-z0-9-]+$/.test(r.id), `${r.id}: a folder name in kebab-case`);
     assert.ok(r.about.length > 40, `${r.id}: says what it's for`);
@@ -133,6 +147,7 @@ test('recipes: every one that comes with Threadbear reads, can be set up, and ke
     // One that's only a habit has nothing to set up or run.
     if (!r.habit || r.setup) assert.ok(r.setup, `${r.id}: tells the agent how to set it up`);
     if (r.experiment) assert.ok(experiments.has(r.experiment), `${r.id}: ${r.experiment} is an experiment`);
+    else if (r.feature) assert.ok(features.has(r.feature), `${r.id}: ${r.feature} is a built-in feature`);
     else if (!r.habit) assert.ok(r.eachRun, `${r.id}: says what each run does`);
     const text = fs.readFileSync(r.file, 'utf8');
     assert.ok(!text.includes('—'), `${r.id}: no em dashes`);
@@ -282,22 +297,59 @@ test('recipes: a schedule its pause has reached, resumed by hand, stays resumed'
   assert.equal(w.schedules[0].paused, false, 'nothing was owed any more');
 });
 
+test('recipes: one that switches a built-in feature tracks setup, pause, resume and remove', async () => {
+  const w = world();
+  writeRecipe(w.builtin, 'email-watcher', { name: 'Email watcher', icon: '✉️', description: 'Wakes threads.', feature: 'mailWatch' }, { About: 'Why.' });
+  assert.equal(w.recipes.get('email-watcher').state, 'add');
+  // Not added and not configured: setOn refuses.
+  await assert.rejects(() => w.recipes.setOn('email-watcher', true), /isn't added yet/);
+
+  // Add starts setup thread and stays settingUp until configured.
+  w.recipes.add('email-watcher');
+  assert.equal(w.started.length, 1);
+  assert.equal(w.recipes.get('email-watcher').state, 'settingUp');
+  assert.equal(w.features.mailWatch?.enabled, true);
+
+  // Turning off during setup records enabled: false and shows off; once configured it stays off.
+  await w.recipes.setOn('email-watcher', false);
+  assert.equal(w.features.mailWatch?.enabled, false);
+  assert.equal(w.recipes.get('email-watcher').state, 'off');
+  w.features.mailWatch.configured = true;
+  assert.equal(w.recipes.get('email-watcher').state, 'off');
+
+  // Turning back on resumes it.
+  await w.recipes.setOn('email-watcher', true);
+  assert.equal(w.recipes.get('email-watcher').state, 'on');
+  assert.equal(w.recipes.get('email-watcher').feature, 'mailWatch');
+
+  // Removing pauses it and returns to add.
+  await w.recipes.remove('email-watcher');
+  assert.equal(w.features.mailWatch?.enabled, false);
+  assert.equal(w.recipes.get('email-watcher').state, 'add');
+
+  // Already configured and enabled in runner.json (without clicking Add): shows on right away, and can be paused.
+  w.features.mailWatch = { configured: true, enabled: true };
+  assert.equal(w.recipes.get('email-watcher').state, 'on');
+  await w.recipes.setOn('email-watcher', false);
+  assert.equal(w.recipes.get('email-watcher').state, 'off');
+});
+
 test("recipes: one that switches an experiment is on while it is, and its switch is the experiment's", async () => {
   const w = world();
-  writeRecipe(w.builtin, 'email-watcher', { name: 'Email watcher', icon: '✉️', description: 'Wakes threads.', experiment: 'mailWatch' }, { About: 'Why.' });
-  assert.equal(w.recipes.get('email-watcher').state, 'add');
-  w.experiments.mailWatch = true;
-  assert.equal(w.recipes.get('email-watcher').state, 'on', 'already on from runner.json');
-  await w.recipes.setOn('email-watcher', false);
-  assert.equal(w.experiments.mailWatch, false);
-  assert.equal(w.recipes.get('email-watcher').state, 'off');
-  await w.recipes.setOn('email-watcher', true);
-  assert.equal(w.experiments.mailWatch, true);
-  await w.recipes.remove('email-watcher');
-  assert.equal(w.experiments.mailWatch, false);
-  assert.equal(w.recipes.get('email-watcher').state, 'add');
-  w.recipes.add('email-watcher');
-  assert.equal(w.experiments.mailWatch, true, 'adding it turns it on, and its thread sets up the rest');
+  writeRecipe(w.builtin, 'demo-exp', { name: 'Demo exp', icon: '🧪', description: 'Tries a thing.', experiment: 'archive' }, { About: 'Why.' });
+  assert.equal(w.recipes.get('demo-exp').state, 'add');
+  w.experiments.archive = true;
+  assert.equal(w.recipes.get('demo-exp').state, 'on', 'already on from runner.json');
+  await w.recipes.setOn('demo-exp', false);
+  assert.equal(w.experiments.archive, false);
+  assert.equal(w.recipes.get('demo-exp').state, 'off');
+  await w.recipes.setOn('demo-exp', true);
+  assert.equal(w.experiments.archive, true);
+  await w.recipes.remove('demo-exp');
+  assert.equal(w.experiments.archive, false);
+  assert.equal(w.recipes.get('demo-exp').state, 'add');
+  w.recipes.add('demo-exp');
+  assert.equal(w.experiments.archive, true, 'adding it turns it on, and its thread sets up the rest');
   assert.equal(w.started.length, 1);
 });
 
@@ -321,9 +373,9 @@ test('recipes: its numbers count the threads its schedules started in the last 3
 
 test('recipes: one whose feature starts its own threads counts those as its runs, by the label it starts them under', () => {
   const w = world();
-  writeRecipe(w.builtin, 'email-watcher', { name: 'Email watcher', icon: '✉️', description: 'Wakes threads.', experiment: 'mailWatch', runsFrom: 'Email' }, { About: 'Why.' });
+  writeRecipe(w.builtin, 'email-watcher', { name: 'Email watcher', icon: '✉️', description: 'Wakes threads.', feature: 'mailWatch', runsFrom: 'Email' }, { About: 'Why.' });
   writeRecipe(w.builtin, 'other', { name: 'Other', icon: '🧪', description: 'Another.', experiment: 'feed' }, { About: 'Why.' });
-  w.experiments.mailWatch = true;
+  w.features.mailWatch = { configured: true, enabled: true };
   w.experiments.feed = true;
   w.threads.push(
     thread('list', { startedBy: { kind: 'runner', label: 'Email', why: 'Email list' }, createdAt: new Date(NOW - DAY).toISOString(), needs: 'you', preview: '3 emails to look at' }),

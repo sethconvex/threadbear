@@ -286,9 +286,9 @@ export type RunnerJson = {
   // The gateway, when it isn't the `connectors` MCP server in
   // ~/.claude.json; url "" or enabled: false turns the panel's polling off.
   connectors?: { url?: string; enabled?: boolean };
-  // The email watcher (experiment mailWatch, mail-watch.ts): the command
-  // that prints new emails, how often, when the pile comes, and the
-  // decisions it may act on.
+  // The email watcher (mail-watch.ts): the command that prints new emails,
+  // whether it's enabled, how often, when the pile comes, and the decisions
+  // it may act on.
   mailWatch?: MailWatchSettings;
   // Agent Archive through Threadbear (agent-archive.ts): its repo and the machines its sync is pushed to.
   archive?: ArchiveSettings;

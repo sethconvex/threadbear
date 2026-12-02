@@ -18,7 +18,7 @@ import { CallerGate } from './rpc-gate.ts';
 import { MARK_NAMES, ownThreadMarks, threadOfSocket } from './peer.ts';
 import { threadKey as makeThreadKey } from './rpc-auth.ts';
 import { makePrivate } from './win-acl.ts';
-import { loadConfig, ensureHome, readToken, readRegistryKey, paths, recordListening, defaultHome, DEFAULT_CWD, RUNNER_VERSION, RunnerJsonError, peekRunnerJson, expandHome } from './config.ts';
+import { loadConfig, ensureHome, readToken, readRegistryKey, paths, recordListening, defaultHome, DEFAULT_CWD, RUNNER_VERSION, RunnerJsonError, peekRunnerJson, readRunnerJson, writeRunnerJson, expandHome } from './config.ts';
 import { startHousekeeping } from './housekeeping.ts';
 import { BuildCacheCleaner } from './build-cache-cleanup.ts';
 import { startArchivedWorktreeSweep, startBorrowSweep } from './runner/worktrees.ts';
@@ -36,7 +36,7 @@ import { commitBefore, commitOnMain, RemoteUpdateFixer, reportedOnDisk, UpdateFi
 import { followOriginOn } from './follow-origin.ts';
 import { bringInSetting, spareWeekOn } from './settings.ts';
 import { SpareWeek, looksByItself, spareWeekBinding } from './spare-week.ts';
-import { MAIL_WATCH, MailWatch } from './mail-watch.ts';
+import { MailWatch } from './mail-watch.ts';
 import { handoverResumes, Restarter, restartMethods } from './restart.ts';
 import { AppRestarts } from './app-restarts.ts';
 import { Scheduler, scheduleMethods } from './schedules.ts';
@@ -1451,10 +1451,10 @@ async function main(): Promise<void> {
     ...spareWeekBinding(runner),
   });
   runner.spareWeek = spareWeek;
-  // The email watcher (experiment mailWatch, mail-watch.ts): new emails wake
-  // the threads waiting on them, go to the threads they're about, or wait
-  // on a pile that comes as one thread at set times. Only the main Mac's
-  // runner looks, and never a copy of the real data dir's.
+  // The email watcher (mail-watch.ts): new emails wake the threads waiting
+  // on them, go to the threads they're about, or wait on a pile that comes
+  // as one thread at set times. Only the main Mac's runner looks, and never
+  // a copy of the real data dir's.
   const mailWatch = new MailWatch({
     home: cfg.home,
     clock: realClock,
@@ -1473,7 +1473,6 @@ async function main(): Promise<void> {
       start: (r) => runner.create({ text: r.text, title: r.title, cwd: r.cwd, ...(r.careful ? { permissionMode: 'auto' as const } : {}), startedBy: { kind: 'runner', label: 'Email', why: r.why } }).thread.id,
       open: openThread,
     },
-    on: () => experimentOn(cfg.home, MAIL_WATCH),
     looks: () => !sync.secondRunner(),
     settings: () => peekRunnerJson(cfg.home).mailWatch,
     generate: (p) => models.generate(p),
@@ -1500,6 +1499,25 @@ async function main(): Promise<void> {
     publish: () => runner.publish({ method: 'recipes.updated', params: {} }),
     experimentOn: (id) => experimentOn(cfg.home, id),
     setExperiment: (id, on) => settings.update({ experiments: { [id]: on } }),
+    featureStatus: (id) => {
+      if (id !== 'mailWatch') return { configured: false, on: false };
+      const mw = peekRunnerJson(cfg.home).mailWatch;
+      const configured = Boolean(mw?.command?.trim());
+      return { configured, on: configured && mw?.enabled !== false };
+    },
+    setFeature: (id, on, opts) => {
+      if (id !== 'mailWatch') return;
+      const json = readRunnerJson(cfg.home);
+      if (opts?.remove && !json.mailWatch?.command?.trim()) {
+        if (json.mailWatch) {
+          const { mailWatch: _mw, ...rest } = json;
+          writeRunnerJson(cfg.home, rest);
+        }
+        return;
+      }
+      json.mailWatch = { ...json.mailWatch, enabled: on };
+      writeRunnerJson(cfg.home, json);
+    },
     schedules: { list: () => scheduler.list(), update: (p) => scheduler.update(p), delete: (id) => scheduler.delete(id) },
     threads: (since) => runner.recipeRunsSince(since),
     start: (p) => runner.create({ text: p.text, title: p.title, cwd: p.cwd, worktree: false, startedBy: { kind: 'runner', label: 'Recipes', why: p.title } }).thread,

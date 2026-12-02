@@ -635,7 +635,11 @@ whether it's on, the thread that set it up, and the schedules that are its.
 A schedule made by its setup thread (`createdBy`) becomes its own when the
 runner next looks, so the setup agent needs no tool of its own. A recipe with
 `experiment: <id>` is on while that experiment is: its switch is the
-experiment's switch (`settings.update`'s `experiments`).
+experiment's switch (`settings.update`'s `experiments`). A recipe with
+`feature: <id>` switches a built-in runner feature (such as `mailWatch`): it
+is `on` while that feature is configured and enabled, `settingUp` after
+`recipes.add` until configured, `off` when paused, and `add` before it's added
+or after `recipes.remove`.
 
 `RecipeSummary`:
 
@@ -644,6 +648,7 @@ experiment's switch (`settings.update`'s `experiments`).
   description,               // one line, for its card
   by?,                       // who wrote it
   source: "builtin" | "yours",
+  feature?,                  // the built-in runner feature it switches (e.g. mailWatch)
   experiment?,               // the experiment it switches
   when?,                     // how often, in words: "Every day at 6:30"
   color?,                    // "#rrggbb", the header's colour when it has no picture
@@ -657,7 +662,8 @@ experiment's switch (`settings.update`'s `experiments`).
 ```
 
 `state` is `add` until it's added; `settingUp` from `recipes.add` until it
-has a schedule (or, for an experiment's, until that's on); then `on` or `off`.
+has a schedule (or, for a feature's, until configured; for an experiment's,
+until that's on); then `on` or `off`.
 `stats` count the threads its schedules started in the last 30 days: those
 that ended needing the user, and those they've read (`lastSeenSeq` at
 `lastSeq`).
@@ -702,7 +708,7 @@ back on. Each message reads the recipes afresh, so a habit whose file or
 experiment has gone stops with the next one.
 
 A recipe that is only a habit (no "Setting it up", no "Each run", no
-experiment) is `instant`: there's nothing for an agent to set up, so
+feature, no experiment) is `instant`: there's nothing for an agent to set up, so
 `recipes.add` turns it on and answers `{ recipe }` with no thread, and
 `recipes.setOn` with `on: true` adds it too. It's never `settingUp`. One
 with a habit and a setup is added by its thread as usual, and its habit is
@@ -713,9 +719,9 @@ given from then while it's on.
 | `recipes.list` | `{}` | `{ recipes: RecipeSummary[] }`, on first, then the rest by name |
 | `recipes.get` | `{ id }` | `{ recipe: RecipeSummary & { about, adds: RecipeSetupItem[], folder?, example?, examples: RecipeExample[], file, runs: RecipeRun[] } }`. `about` is Markdown (the file's section). `adds` lists what turning the recipe on creates, reads or inserts (`## What it sets up`, each `{ kind, title, detail? }`); `folder` is its local working folder path (omitted for habit-only recipes). `examples` are its made-up runs, each drawn as its thread would show it: `RecipeExample` is `{ title?, you?, reply, card?: { headline, options: string[] } }`, the thread's title, what the user said first (for a habit), the agent's reply in Markdown and its end card; `example` is the first one's `reply`, for a client from before `examples`; `file` is the `RECIPE.md` path. `RecipeRun` is `{ threadId, title, at, headline?, needsYou, seen, archived }`, the threads its schedules started in the last 30 days (and for a recipe whose feature starts its own threads, those: its file's `runsFrom` names the label they're started under), newest first, 60 at most |
 | `recipes.add` | `{ id, habit?, name? }` | For an `instant` recipe `{ recipe }`, on from now. Otherwise `{ threadId, thread }` (`thread` its `ThreadSummary`, so a client opens it at once): starts a thread in `<recipes folder>/<id>` (made if need be), on the default pool and mode, whose message points its agent at the recipe's file and has it set the recipe up with the user. The recipe is `settingUp` from now |
-| `recipes.setOn` | `{ id, on, habit?, name? }` | `{ recipe }`. Off pauses each of its schedules, stops its habit being given (and turns its experiment off); on resumes them, takes its habit as its file has it now (and turns it on). A recipe still setting up records the choice, and the schedules its setup then makes start that way (paused if it's off) |
-| `recipes.remove` | `{ id }` | `{ removed: true }`: deletes its schedules, stops its habit, turns its experiment off and forgets it, so it's `add` again. Its files stay |
-| `recipes.link` | `{ id, scheduleIds: string[] }` | `{ recipe }`: makes schedules the user already runs this recipe's own, as they are, so it isn't set up a second time beside them: it's added (or keeps the ones it has), `on` unless they're all paused, and their threads count as its runs. `-32602` for a schedule that isn't there or is another recipe's, an empty list, or a recipe that's a habit or an experiment's. `tb rpc` and a setup thread on Full access use it; the app doesn't yet |
+| `recipes.setOn` | `{ id, on, habit?, name? }` | `{ recipe }`. Off pauses each of its schedules, stops its habit being given (and turns its feature or experiment off); on resumes them, takes its habit as its file has it now (and turns it on). A recipe still setting up records the choice, and the schedules its setup then makes start that way (paused if it's off) |
+| `recipes.remove` | `{ id }` | `{ removed: true }`: deletes its schedules, stops its habit, turns its feature or experiment off and forgets it, so it's `add` again. Its files stay |
+| `recipes.link` | `{ id, scheduleIds: string[] }` | `{ recipe }`: makes schedules the user already runs this recipe's own, as they are, so it isn't set up a second time beside them: it's added (or keeps the ones it has), `on` unless they're all paused, and their threads count as its runs. `-32602` for a schedule that isn't there or is another recipe's, an empty list, or a recipe that's a habit, a feature's or an experiment's. `tb rpc` and a setup thread on Full access use it; the app doesn't yet |
 | `recipes.create` | `{ text?, fromThreadId?, editId? }` | `{ threadId, thread }`: starts a thread in the recipes folder whose agent writes a new recipe with the user (from `text`, or from what went well in `fromThreadId`), and a header picture if it can make one. A new recipe shows as `add` until it's added. With `editId` the agent changes that recipe instead, writing a built-in's changed copy into the recipes folder as the user's own |
 
 `recipes.updated` (notification, no params) says the list has changed: a
