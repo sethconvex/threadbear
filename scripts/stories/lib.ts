@@ -424,6 +424,7 @@ export function mergePlatformCaptures(
     themes: ThemeId[];
     shots: CapturedShot[];
     errors: CaptureError[];
+    attemptedStoryIds?: string[];
     capturedAt?: string;
   },
 ): StoryManifest {
@@ -432,13 +433,16 @@ export function mergePlatformCaptures(
   const baseline = loadBaseline(outDir);
   const now = update.capturedAt ?? new Date().toISOString();
 
+  const failedKeys = new Set(update.errors.map((e) => shotKey(e.platform, e.theme, e.storyId)));
   const mergedShots: Record<string, CapturedShot> = {};
   if (existing?.shots) {
     for (const [k, s] of Object.entries(existing.shots)) {
+      if (failedKeys.has(k)) continue;
       if (fs.existsSync(path.join(outDir, s.file))) {
         const diff = compareShotToBaseline(outDir, baseline, k, s.sha256);
+        const { baselineFile: _staleBaseline, ...rest } = s;
         mergedShots[k] = {
-          ...s,
+          ...rest,
           baselineDiff: diff.baselineDiff,
           ...(diff.baselineFile ? { baselineFile: diff.baselineFile } : {}),
         };
@@ -450,10 +454,14 @@ export function mergePlatformCaptures(
     mergedShots[shotKey(shot.platform, shot.theme, shot.storyId)] = shot;
   }
 
-  // Keep errors from other platforms, replace errors for the themes just captured on this platform.
+  // Keep errors from other platforms, other themes, and stories not attempted in this run.
   const replacedThemes = new Set<ThemeId>(update.themes);
+  const attemptedSet = update.attemptedStoryIds ? new Set(update.attemptedStoryIds) : null;
   const keptErrors = (existing?.errors ?? []).filter(
-    (e) => e.platform !== platform || !replacedThemes.has(e.theme),
+    (e) =>
+      e.platform !== platform ||
+      !replacedThemes.has(e.theme) ||
+      (attemptedSet !== null && !attemptedSet.has(e.storyId)),
   );
 
   const manifest: StoryManifest = {
@@ -578,6 +586,102 @@ export function configuredBuildHosts(
   } catch {
     return [];
   }
+}
+
+/**
+ * Decide which host runs the iOS build + simulator:
+ * - `--local` always returns null (local Mac).
+ * - Explicit `--host` validates the host and fails if unreachable (never silently falls back to local).
+ * - Configured `updateBuildHosts` picks the first reachable Mac+Xcode host, and fails if none answer
+ *   rather than silently running heavy Xcode/simulator work on the user's primary Mac.
+ * - With no configured hosts (e.g. a fork), returns null so it runs locally.
+ */
+export function pickIosHost(opts: {
+  host?: string;
+  local?: boolean;
+  configuredHosts: string[];
+  probeHost: (host: string) => boolean;
+}): string | null {
+  if (opts.local) return null;
+  if (opts.host) {
+    if (!SAFE_HOST_RE.test(opts.host)) {
+      throw new Error(`Invalid SSH host: ${JSON.stringify(opts.host)}`);
+    }
+    if (!opts.probeHost(opts.host)) {
+      throw new Error(`iOS build host ${opts.host} is unreachable or lacks Xcode; pass --local to run on this Mac.`);
+    }
+    return opts.host;
+  }
+  if (opts.configuredHosts.length > 0) {
+    for (const candidate of opts.configuredHosts) {
+      if (opts.probeHost(candidate)) return candidate;
+    }
+    throw new Error(
+      `None of the configured updateBuildHosts (${opts.configuredHosts.join(', ')}) answered with Xcode; pass --local to run on this Mac.`,
+    );
+  }
+  return null;
+}
+
+/** Safely parse and decode an HTTP request URL pathname, returning null on malformed escapes. */
+export function decodeRequestPath(rawUrl: string | undefined): string | null {
+  try {
+    const url = new URL(rawUrl ?? '/', 'http://127.0.0.1');
+    return decodeURIComponent(url.pathname);
+  } catch {
+    return null;
+  }
+}
+
+export interface BundlePayload {
+  manifest: StoryManifest;
+  assets: Record<string, string>;
+  aliases: Record<string, string>;
+}
+
+/**
+ * Build a deduplicated bundle payload from a manifest and image encoder.
+ * Identical files (such as unchanged baselines) are stored as aliases instead of duplicate base64 blobs.
+ */
+export function buildBundlePayload(
+  dir: string,
+  manifest: StoryManifest,
+  encodeFile: (relPath: string) => string | null,
+): BundlePayload {
+  const assets: Record<string, string> = {};
+  const aliases: Record<string, string> = {};
+  const byHash = new Map<string, string>();
+
+  const register = (relPath: string, knownHash?: string) => {
+    if (assets[relPath] || aliases[relPath]) return;
+    const full = path.join(dir, relPath);
+    if (!fs.existsSync(full)) return;
+    const hash = knownHash || sha256File(full).sha256;
+    const existingPath = byHash.get(hash);
+    if (existingPath) {
+      aliases[relPath] = existingPath;
+      return;
+    }
+    const encoded = encodeFile(relPath);
+    if (!encoded) return;
+    assets[relPath] = encoded;
+    byHash.set(hash, relPath);
+  };
+
+  for (const shot of Object.values(manifest.shots)) {
+    register(shot.file, shot.sha256);
+    if (shot.baselineFile) {
+      register(shot.baselineFile);
+    }
+  }
+
+  return { manifest, assets, aliases };
+}
+
+/** Inject a JSON bundle into viewer.html safely (callback avoids $' / $& / $$ replacement hazards). */
+export function injectBundleIntoViewer(viewerHtml: string, bundle: BundlePayload): string {
+  const payload = JSON.stringify(bundle).replace(/<\/script/gi, '<\\/script');
+  return viewerHtml.replace('</head>', () => `<script>window.__STORIES_BUNDLE__ = ${payload};</script>\n</head>`);
 }
 
 export function syncViewerHtml(repoRoot: string, outDir: string): string {

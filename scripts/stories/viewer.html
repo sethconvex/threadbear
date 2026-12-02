@@ -587,8 +587,10 @@
 
   function assetUrl(relPath) {
     if (!relPath) return '';
-    if (window.__STORIES_BUNDLE__?.assets?.[relPath]) {
-      return window.__STORIES_BUNDLE__.assets[relPath];
+    const bundle = window.__STORIES_BUNDLE__;
+    if (bundle) {
+      const target = bundle.aliases?.[relPath] ?? relPath;
+      if (bundle.assets?.[target]) return bundle.assets[target];
     }
     return `./${relPath}`;
   }
@@ -731,12 +733,12 @@
 
     let badge = '';
     let meta = '';
-    if (shot) {
+    if (err) {
+      badge = `<span class="badge error">Failed</span>`;
+    } else if (shot) {
       if (shot.width && shot.height) meta = `${shot.width}×${shot.height}`;
       if (shot.baselineDiff === 'changed') badge = `<span class="badge changed">Changed</span>`;
       else if (shot.baselineDiff === 'new') badge = `<span class="badge new">New</span>`;
-    } else if (err) {
-      badge = `<span class="badge error">Failed</span>`;
     } else if (ps.status === 'unsupported') {
       badge = `<span class="badge unsupported" title="${esc(ps.reason ?? '')}">N/A</span>`;
     } else {
@@ -744,7 +746,9 @@
     }
 
     let body = '';
-    if (shot) {
+    if (err) {
+      body = `<div class="placeholder"><div class="placeholder-error">${esc(err.error)}</div></div>`;
+    } else if (shot) {
       const curSrc = assetUrl(shot.file);
       const baseSrc = shot.baselineFile ? assetUrl(shot.baselineFile) : '';
       const key = shotKey(platform.id, state.theme, story.id);
@@ -770,8 +774,6 @@
           `<img src="${esc(curSrc)}" loading="lazy" alt="${esc(`${story.title} on ${platform.label}`)}">` +
           `</div></div>`;
       }
-    } else if (err) {
-      body = `<div class="placeholder"><div class="placeholder-error">${esc(err.error)}</div></div>`;
     } else if (ps.status === 'unsupported') {
       body = `<div class="placeholder"><span class="placeholder-label" title="${esc(ps.reason ?? '')}">Not on ${esc(platform.label)}</span></div>`;
     } else {

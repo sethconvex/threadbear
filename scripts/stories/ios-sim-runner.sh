@@ -1,8 +1,9 @@
 #!/bin/zsh
 # Builds the Debug iOS simulator app once and captures a JSON list of stories
-# into <out>/<theme>/<slug>.png. Runs identically on a local Mac (using the
-# checkout's own simulator via ios/scripts/sim.sh) or on a remote Mac build host
-# (using SIM_NAME="Threadbear Stories" and DerivedData in a caller-chosen dir).
+# into <out>/<theme>/<slug>.png, plus <out>/results.json with per-job status.
+# Runs identically on a local Mac (using the checkout's own simulator via
+# ios/scripts/sim.sh) or on a remote Mac build host (using a per-checkout
+# SIM_NAME and DerivedData in a caller-chosen dir).
 #
 #   ios-sim-runner.sh <repo-root> <jobs.json> <out-dir> <bundle-id> [derived-data-dir]
 set -euo pipefail
@@ -51,15 +52,27 @@ else
   DD=$(node scripts/private-dir.mjs "$HOME/Library/Caches/Threadbear/ios-builds/dd-$SIM") || exit 1
 fi
 
+run_build() {
+  local build_log="$OUT_DIR/.xcodebuild.log"
+  local rc=0
+  "$@" >"$build_log" 2>&1 || rc=$?
+  grep -E " error:|BUILD (SUCCEEDED|FAILED)" "$build_log" || true
+  if [[ "$rc" -ne 0 ]]; then
+    tail -n 30 "$build_log" >&2 || true
+  fi
+  rm -f "$build_log"
+  return "$rc"
+}
+
 BUILD_CMD=(xcodebuild -project Threadbear.xcodeproj -scheme Threadbear -configuration Debug -destination "id=$SIM" -derivedDataPath "$DD" build)
 if [[ -x "$REPO_ROOT/scripts/one-build.sh" ]]; then
   if command -v taskpolicy >/dev/null 2>&1 && [[ -z "${TB_STORIES_REMOTE:-}" ]]; then
-    "$REPO_ROOT/scripts/one-build.sh" taskpolicy -b "${BUILD_CMD[@]}" | grep -E " error:|BUILD (SUCCEEDED|FAILED)" || true
+    run_build "$REPO_ROOT/scripts/one-build.sh" taskpolicy -b "${BUILD_CMD[@]}"
   else
-    "$REPO_ROOT/scripts/one-build.sh" "${BUILD_CMD[@]}" | grep -E " error:|BUILD (SUCCEEDED|FAILED)" || true
+    run_build "$REPO_ROOT/scripts/one-build.sh" "${BUILD_CMD[@]}"
   fi
 else
-  "${BUILD_CMD[@]}" | grep -E " error:|BUILD (SUCCEEDED|FAILED)" || true
+  run_build "${BUILD_CMD[@]}"
 fi
 
 APP_PATH="$DD/Build/Products/Debug-iphonesimulator/Threadbear.app"
@@ -81,7 +94,8 @@ xcrun simctl status_bar "$SIM" override --time 9:41 --batteryLevel 100 --battery
 xcrun simctl uninstall "$SIM" "$BUNDLE_ID" 2>/dev/null || true
 xcrun simctl install "$SIM" "$APP_PATH"
 
-# Parse jobs.json via python3 (present on every macOS Xcode host) and drive simctl.
+# Parse jobs.json via python3 (present on every macOS Xcode host), drive simctl,
+# and write structured per-job status into <out>/results.json.
 python3 - "$JOBS_JSON" "$OUT_DIR" "$SIM" "$BUNDLE_ID" <<'PY'
 import json, os, struct, subprocess, sys, time, zlib
 
@@ -89,8 +103,8 @@ jobs_path, out_dir, sim, bundle_id = sys.argv[1:5]
 with open(jobs_path, "r", encoding="utf-8") as f:
     jobs = json.load(f)
 
-def is_blank_frame(png_path):
-    """Detect solid-background iOS launch screens (only the status bar drawn)."""
+def is_unsettled_frame(png_path):
+    """Detect solid launch screens and dimmed loading skeletons lacking real foreground contrast."""
     try:
         data = open(png_path, "rb").read()
         if data[:8] != b"\x89PNG\r\n\x1a\n":
@@ -116,11 +130,11 @@ def is_blank_frame(png_path):
             return False
         raw = zlib.decompress(bytes(idat))
         stride = 1 + width * bpp
-        # Inspect rows between 15% and 85% height (below status bar, above home indicator).
-        y_start = int(height * 0.15)
-        y_end = int(height * 0.85)
-        step = max(1, (y_end - y_start) // 40)
-        # Reconstruct only needed rows sequentially up to y_end (PNG filters depend on previous row).
+        # Sample across 22%..88% height (strictly below status bar, nav bar, and search bar).
+        y_start = int(height * 0.22)
+        y_end = int(height * 0.88)
+        step = max(1, (y_end - y_start) // 36)
+        x_points = [int(width * (0.1 + 0.08 * i)) for i in range(11)]
         prev = bytearray(width * bpp)
         samples = []
         for y in range(y_end):
@@ -148,17 +162,21 @@ def is_blank_frame(png_path):
                     cur[i] = (cur[i] + pr) & 0xFF
             prev = cur
             if y >= y_start and (y - y_start) % step == 0:
-                for x_frac in (0.15, 0.3, 0.5, 0.7, 0.85):
-                    idx = int(width * x_frac) * bpp
+                for x in x_points:
+                    idx = x * bpp
                     samples.append((cur[idx], cur[idx + 1], cur[idx + 2]))
         if not samples:
             return False
-        ref = samples[0]
-        diff = sum(1 for px in samples if abs(px[0] - ref[0]) + abs(px[1] - ref[1]) + abs(px[2] - ref[2]) > 12)
-        return diff < max(3, int(len(samples) * 0.02))
+        # Estimate background from median luminance pixel, then require real foreground contrast
+        # (RGB channel sum distance > 90, which rejects both solid launch screens and dimmed skeletons).
+        by_luma = sorted(samples, key=lambda px: px[0] + px[1] + px[2])
+        bg = by_luma[len(by_luma) // 2]
+        strong = sum(1 for px in samples if abs(px[0] - bg[0]) + abs(px[1] - bg[1]) + abs(px[2] - bg[2]) > 90)
+        return strong < max(3, int(len(samples) * 0.01))
     except Exception:
         return False
 
+results = []
 last_theme = None
 for job in jobs:
     theme = job["theme"]
@@ -169,6 +187,9 @@ for job in jobs:
 
     dest = os.path.join(out_dir, theme, f"{job['slug']}.png")
     os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if os.path.exists(dest):
+        os.unlink(dest)
+
     args = [] if job.get("unpaired") else ["-ThreadbearFake"]
     args.extend(job.get("args", []))
 
@@ -178,32 +199,46 @@ for job in jobs:
     cmd = ["xcrun", "simctl", "launch", sim, bundle_id, *args]
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0:
-        print(f"ERROR {job['storyId']} ({theme}): {res.stderr.strip()}", file=sys.stderr, flush=True)
+        err = f"simctl launch failed: {res.stderr.strip()}"
+        print(f"ERROR {job['storyId']} ({theme}): {err}", file=sys.stderr, flush=True)
+        results.append({"storyId": job["storyId"], "theme": theme, "slug": job["slug"], "ok": False, "error": err})
         continue
 
-    wait_s = float(job.get("waitSeconds", 4.0))
+    wait_s = float(job.get("waitSeconds", 4.5))
     time.sleep(wait_s)
     ok = False
+    last_err = "frame stayed blank or unsettled after retries"
     for attempt in range(5):
         shot = subprocess.run(["xcrun", "simctl", "io", sim, "screenshot", dest], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if shot.returncode != 0:
+            last_err = f"simctl screenshot failed: {shot.stderr.strip()}"
             time.sleep(1.5)
             continue
-        if not is_blank_frame(dest):
+        if not is_unsettled_frame(dest):
             ok = True
             break
+        last_err = "frame stayed blank or unsettled after retries"
         if attempt == 2:
-            # Relaunch once if SpringBoard left the app stuck on its launch screen.
             subprocess.run(["xcrun", "simctl", "terminate", sim, bundle_id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             time.sleep(0.4)
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            relaunch = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if relaunch.returncode != 0:
+                last_err = f"simctl relaunch failed: {relaunch.stderr.strip()}"
+                break
             time.sleep(wait_s)
         else:
             time.sleep(2.0)
 
-    if not ok and not os.path.exists(dest):
-        print(f"ERROR {job['storyId']} ({theme}): screenshot failed", file=sys.stderr, flush=True)
+    if not ok:
+        if os.path.exists(dest):
+            os.unlink(dest)
+        print(f"ERROR {job['storyId']} ({theme}): {last_err}", file=sys.stderr, flush=True)
+        results.append({"storyId": job["storyId"], "theme": theme, "slug": job["slug"], "ok": False, "error": last_err})
         continue
-    status = "OK" if ok else "WARN(blank)"
-    print(f"{status} {theme} {job['storyId']} -> {dest}", flush=True)
+
+    print(f"OK {theme} {job['storyId']} -> {dest}", flush=True)
+    results.append({"storyId": job["storyId"], "theme": theme, "slug": job["slug"], "ok": True})
+
+with open(os.path.join(out_dir, "results.json"), "w", encoding="utf-8") as f:
+    json.dump(results, f, indent=2)
 PY

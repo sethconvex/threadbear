@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Capture real iPhone (SwiftUI) screenshots for every supported story in shared/stories/catalog.json.
-// Automatically offloads to a Mac in runner.json's updateBuildHosts when available (respecting
-// compute offload rules) and falls back to the local worktree simulator (ios/scripts/sim.sh) on any fork.
+// Automatically offloads to a Mac in runner.json's updateBuildHosts when configured (never silently
+// falling back to local Xcode/simulator unless --local is passed or no build hosts are configured).
 //
 // Usage:
 //   node scripts/stories/capture-ios.mjs [--out .stories] [--themes dark,light]
@@ -21,6 +21,7 @@ import {
   loadCatalog,
   mergePlatformCaptures,
   parseThemes,
+  pickIosHost,
   resolveIosBundleId,
   saveBaseline,
   shotRelativePath,
@@ -70,20 +71,6 @@ function canRunXcodeOnHost(host) {
   return r.status === 0 && r.stdout.includes('Darwin') && r.stdout.includes('OK');
 }
 
-function pickHost(opts) {
-  if (opts.local) return null;
-  if (opts.host) {
-    if (!/^[A-Za-z0-9][A-Za-z0-9._@-]*$/.test(opts.host)) {
-      throw new Error(`Invalid SSH host: ${JSON.stringify(opts.host)}`);
-    }
-    return opts.host;
-  }
-  for (const candidate of configuredBuildHosts()) {
-    if (canRunXcodeOnHost(candidate)) return candidate;
-  }
-  return null;
-}
-
 function shellQuote(s) {
   return `'${String(s).replace(/'/g, `'\\''`)}'`;
 }
@@ -109,14 +96,28 @@ for (const theme of themes) {
       theme,
       unpaired: Boolean(recipe.unpaired),
       args: recipe.args,
-      waitSeconds: recipe.waitSeconds ?? 3,
+      waitSeconds: recipe.waitSeconds ?? 4.5,
     });
   }
 }
 
-const remoteHost = pickHost(opts);
+const remoteHost = pickIosHost({
+  host: opts.host || undefined,
+  local: opts.local,
+  configuredHosts: configuredBuildHosts(),
+  probeHost: canRunXcodeOnHost,
+});
+
 const iosShotsDir = path.join(opts.out, 'shots', 'ios');
 fs.mkdirSync(iosShotsDir, { recursive: true });
+
+// Remove any pre-existing PNGs for the requested jobs so stale files can never pass as fresh captures.
+for (const job of jobs) {
+  const full = path.join(opts.out, shotRelativePath('ios', job.theme, job.storyId, 'shots'));
+  fs.rmSync(full, { force: true });
+}
+const resultsPath = path.join(iosShotsDir, 'results.json');
+fs.rmSync(resultsPath, { force: true });
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-ios-stories-'));
 const jobsFile = path.join(tmpDir, 'jobs.json');
@@ -147,11 +148,14 @@ try {
     const remoteDd = `${remoteBase}/dd`;
     const remoteJobs = `${remoteBase}/jobs.json`;
 
-    console.log(`Capturing ${jobs.length} iPhone shots on ${remoteHost} (${remoteBase})...`);
+    // Unique simulator per checkout so concurrent worktree runs under heavy never collide.
+    const slotTag = path.basename(repoRoot).replace(/[^A-Za-z0-9._-]/g, '');
+    const simName = opts.simName || `Threadbear Stories ${slotTag || key}-${key.slice(0, 6)}`;
+    console.log(`Capturing ${jobs.length} iPhone shots on ${remoteHost} (${simName}, ${remoteBase})...`);
 
     const mk = spawnSync(
       'ssh',
-      ['-o', 'ServerAliveInterval=30', remoteHost, `mkdir -p ${shellQuote(remoteSrc)} ${shellQuote(remoteOut)} ${shellQuote(remoteDd)}`],
+      ['-o', 'ServerAliveInterval=30', remoteHost, `mkdir -p ${shellQuote(remoteSrc)} ${shellQuote(remoteOut)} ${shellQuote(remoteDd)} ${shellQuote(`${remoteSrc}/scripts/stories`)}`],
       { encoding: 'utf8' },
     );
     if (mk.status !== 0) throw new Error(`Remote mkdir failed: ${mk.stderr}`);
@@ -164,7 +168,6 @@ try {
       ['scripts/stories/ios-sim-runner.sh', `${remoteHost}:${remoteSrc}/scripts/stories/ios-sim-runner.sh`],
       [jobsFile, `${remoteHost}:${remoteJobs}`],
     ];
-    spawnSync('ssh', [remoteHost, `mkdir -p ${shellQuote(`${remoteSrc}/scripts/stories`)}`], { encoding: 'utf8' });
     for (const [srcRel, dst] of syncList) {
       const src = path.isAbsolute(srcRel) ? srcRel : path.join(repoRoot, srcRel);
       const r = spawnSync(
@@ -183,7 +186,6 @@ try {
       if (r.status !== 0) throw new Error(`rsync ${srcRel} failed: ${r.stderr}`);
     }
 
-    const simName = opts.simName || 'Threadbear Stories';
     const remoteCmd = [
       `chmod +x ${shellQuote(`${remoteSrc}/scripts/stories/ios-sim-runner.sh`)} ${shellQuote(`${remoteSrc}/scripts/one-build.sh`)}`,
       `rm -rf ${shellQuote(remoteOut)} && mkdir -p ${shellQuote(remoteOut)}`,
@@ -217,6 +219,21 @@ try {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
 
+const runnerResults = new Map();
+if (fs.existsSync(resultsPath)) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(resultsPath, 'utf8'));
+    if (Array.isArray(parsed)) {
+      for (const entry of parsed) {
+        runnerResults.set(`${entry.theme}:${entry.storyId}`, entry);
+      }
+    }
+  } catch {
+    // Missing or malformed results will be caught per job below.
+  }
+  fs.rmSync(resultsPath, { force: true });
+}
+
 const baseline = loadBaseline(opts.out);
 const captured = [];
 const errors = [];
@@ -224,19 +241,22 @@ const errors = [];
 for (const job of jobs) {
   const rel = shotRelativePath('ios', job.theme, job.storyId, 'shots');
   const full = path.join(opts.out, rel);
-  if (fs.existsSync(full)) {
+  const res = runnerResults.get(`${job.theme}:${job.storyId}`);
+  if (res?.ok === true && fs.existsSync(full)) {
     const shot = buildCapturedShot(opts.out, 'ios', job.theme, job.storyId, baseline);
     captured.push(shot);
     console.log(`  ok   ios      ${job.theme.padEnd(5)}  ${job.storyId} (${shot.width ?? '?'}x${shot.height ?? '?'}${shot.baselineDiff !== 'no-baseline' ? `, ${shot.baselineDiff}` : ''})`);
   } else {
+    fs.rmSync(full, { force: true });
+    const message = res?.error || `capture did not succeed for ${rel}`;
     errors.push({
       storyId: job.storyId,
       platform: 'ios',
       theme: job.theme,
-      error: `screenshot not written to ${rel}`,
+      error: message,
       at: new Date().toISOString(),
     });
-    console.error(`  fail ios      ${job.theme.padEnd(5)}  ${job.storyId}: missing ${rel}`);
+    console.error(`  fail ios      ${job.theme.padEnd(5)}  ${job.storyId}: ${message}`);
   }
 }
 
@@ -245,12 +265,17 @@ mergePlatformCaptures(opts.out, catalog, 'ios', {
   themes,
   shots: captured,
   errors,
+  attemptedStoryIds: matching.map((s) => s.id),
 });
 syncViewerHtml(repoRoot, opts.out);
 
-if (opts.saveBaseline && captured.length > 0) {
-  const b = saveBaseline(opts.out);
-  console.log(`Saved baseline (${Object.keys(b.shots).length} shots) to ${path.join(opts.out, 'baseline')}`);
+if (opts.saveBaseline) {
+  if (errors.length === 0 && captured.length > 0) {
+    const b = saveBaseline(opts.out);
+    console.log(`Saved baseline (${Object.keys(b.shots).length} shots) to ${path.join(opts.out, 'baseline')}`);
+  } else {
+    console.error('Skipping --save-baseline because one or more captures failed.');
+  }
 }
 
 console.log(`iOS capture done: ${captured.length} captured, ${errors.length} failed.`);

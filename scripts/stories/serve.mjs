@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { decodeRequestPath } from './lib.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = fs.realpathSync(path.resolve(here, '../..'));
@@ -41,8 +42,12 @@ const MIME = {
 const resolvedRoot = path.resolve(outDir);
 
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-  const pathname = decodeURIComponent(url.pathname);
+  const pathname = decodeRequestPath(req.url);
+  if (pathname === null) {
+    res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('Bad Request');
+    return;
+  }
 
   if (pathname === '/' || pathname === '/index.html') {
     const htmlFile = fs.existsSync(viewerSource) ? viewerSource : path.join(resolvedRoot, 'index.html');

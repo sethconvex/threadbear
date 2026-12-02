@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Builds a single self-contained HTML bundle from .stories/ (for sharing or viewing inline in Threadbear).
-// Optionally downscales/converts screenshots via macOS `sips` so the bundle stays well under 10 MB.
+// Deduplicates identical assets (such as unchanged baselines) via SHA-256 aliases and optionally
+// re-encodes via macOS `sips` so the bundle stays well under 10 MB.
 //
 // Usage:
 //   node scripts/stories/bundle.mjs [--dir .stories] [--out .stories/gallery.html] [--max-px 1400] [--raw]
@@ -9,7 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadManifest } from './lib.ts';
+import { buildBundlePayload, injectBundleIntoViewer, loadManifest } from './lib.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = fs.realpathSync(path.resolve(here, '../..'));
@@ -53,24 +54,16 @@ function encodeImage(relPath) {
   return `data:image/png;base64,${fs.readFileSync(src).toString('base64')}`;
 }
 
-const assets = {};
+let bundle;
 try {
-  for (const shot of Object.values(manifest.shots)) {
-    const cur = encodeImage(shot.file);
-    if (cur) assets[shot.file] = cur;
-    if (shot.baselineFile && !assets[shot.baselineFile]) {
-      const base = encodeImage(shot.baselineFile);
-      if (base) assets[shot.baselineFile] = base;
-    }
-  }
+  bundle = buildBundlePayload(dir, manifest, encodeImage);
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
 
-const payload = JSON.stringify({ manifest, assets }).replace(/<\/script/gi, '<\\/script');
-const injected = viewerHtml.replace('</head>', `<script>window.__STORIES_BUNDLE__ = ${payload};</script>\n</head>`);
-
+const injected = injectBundleIntoViewer(viewerHtml, bundle);
 fs.mkdirSync(path.dirname(outFile), { recursive: true });
 fs.writeFileSync(outFile, injected);
 const mb = (fs.statSync(outFile).size / (1024 * 1024)).toFixed(2);
-console.log(`Wrote ${outFile} (${Object.keys(assets).length} images, ${mb} MB)`);
+const aliasCount = Object.keys(bundle.aliases).length;
+console.log(`Wrote ${outFile} (${Object.keys(bundle.assets).length} unique images${aliasCount ? `, ${aliasCount} deduplicated` : ''}, ${mb} MB)`);

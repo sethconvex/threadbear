@@ -109,6 +109,7 @@ for (const [session, stories] of bySession.entries()) {
   try {
     runDevApp(startArgs, { inherit: true });
     builtOnce = true;
+    let currentSize = size;
 
     for (const theme of themes) {
       runDevApp(['do', JSON.stringify({ cmd: 'appearance', mode: theme }), '--id', id]);
@@ -117,11 +118,14 @@ for (const [session, stories] of bySession.entries()) {
         const rel = shotRelativePath('desktop', theme, story.id, 'shots');
         const dest = path.join(opts.out, rel);
         fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.rmSync(dest, { force: true });
         try {
-          if (recipe.size) {
-            const [w, h] = recipe.size.split('x').map(Number);
+          const targetSize = recipe.size || size;
+          if (targetSize !== currentSize) {
+            const [w, h] = targetSize.split('x').map(Number);
             if (Number.isFinite(w) && Number.isFinite(h)) {
               runDevApp(['do', JSON.stringify({ cmd: 'resize', width: w, height: h }), '--id', id]);
+              currentSize = targetSize;
             }
           }
           const stepArgs = recipe.steps.map((step) => JSON.stringify(step));
@@ -131,6 +135,7 @@ for (const [session, stories] of bySession.entries()) {
           captured.push(shot);
           console.log(`  ok   desktop  ${theme.padEnd(5)}  ${story.id} (${shot.width ?? '?'}x${shot.height ?? '?'}${shot.baselineDiff !== 'no-baseline' ? `, ${shot.baselineDiff}` : ''})`);
         } catch (err) {
+          fs.rmSync(dest, { force: true });
           const message = err instanceof Error ? err.message : String(err);
           errors.push({ storyId: story.id, platform: 'desktop', theme, error: message, at: new Date().toISOString() });
           console.error(`  fail desktop  ${theme.padEnd(5)}  ${story.id}: ${message}`);
@@ -152,12 +157,17 @@ mergePlatformCaptures(opts.out, catalog, 'desktop', {
   themes,
   shots: captured,
   errors,
+  attemptedStoryIds: matching.map((s) => s.id),
 });
 syncViewerHtml(repoRoot, opts.out);
 
-if (opts.saveBaseline && captured.length > 0) {
-  const b = saveBaseline(opts.out);
-  console.log(`Saved baseline (${Object.keys(b.shots).length} shots) to ${path.join(opts.out, 'baseline')}`);
+if (opts.saveBaseline) {
+  if (errors.length === 0 && captured.length > 0) {
+    const b = saveBaseline(opts.out);
+    console.log(`Saved baseline (${Object.keys(b.shots).length} shots) to ${path.join(opts.out, 'baseline')}`);
+  } else {
+    console.error('Skipping --save-baseline because one or more captures failed.');
+  }
 }
 
 console.log(`Desktop capture done: ${captured.length} captured, ${errors.length} failed.`);

@@ -231,7 +231,8 @@
         },
         "ios": {
           "status": "supported",
-          "args": ["-ThreadbearProject", "p_garden"]
+          "args": ["-ThreadbearProject", "p_garden"],
+          "waitSeconds": 5.5
         },
         "android": { "status": "planned" },
         "web": { "status": "planned" }
