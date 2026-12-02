@@ -1324,6 +1324,7 @@ impl Threadbear {
             "threads": threads.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
             "patches": rules::patches_across(project, &threads).iter().map(|(p, _)| p.id.clone()).collect::<Vec<_>>(),
             "archived": project.archived,
+            "tasks": self.project_tasks_dump(&project.id),
         })
     }
 }

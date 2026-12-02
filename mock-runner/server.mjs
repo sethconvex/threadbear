@@ -4124,8 +4124,14 @@ function tasksOf(projectId) {
   projectTasks ??= demoTasks();
   return projectTasks.filter((x) => !projectId || x.projectId === projectId);
 }
+// TB_MOCK_TASKS_OFF: the projectTasks experiment off, as a runner with it
+// off answers (no list, and changes refused).
 function taskRequest(method, p) {
   projectTasks ??= demoTasks();
+  if (process.env.TB_MOCK_TASKS_OFF) {
+    if (method === 'tasks.list') return { on: false, tasks: [] };
+    throw rpcError(-32602, 'Project tasks are an experiment that is off here.');
+  }
   if (method === 'tasks.list') return { on: true, tasks: tasksOf(p.projectId) };
   let task;
   if (method === 'tasks.create') {

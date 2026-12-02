@@ -221,6 +221,36 @@ impl Threadbear {
 }
 
 impl Threadbear {
+    /// The project page's Tasks in the dump (`project.tasks`): null with the
+    /// experiment off, else the open count and each group as drawn, a folded
+    /// group with no rows.
+    #[cfg(feature = "automation")]
+    pub(crate) fn project_tasks_dump(&self, project_id: &str) -> Value {
+        if !self.project_tasks_on() {
+            return Value::Null;
+        }
+        let tasks = self.tasks_for(project_id);
+        let done_open = self.tasks.done_open.contains(project_id);
+        let groups: Vec<Value> = grouped(tasks, |id| self.task_thread_live(id))
+            .into_iter()
+            .map(|(status, rows)| {
+                let folded = matches!(status, Status::Done | Status::Dropped) && !done_open;
+                json!({
+                    "heading": status.heading(),
+                    "count": rows.len(),
+                    "folded": folded,
+                    "rows": if folded { vec![] } else {
+                        rows.iter().map(|r| r.task.title.clone()).collect::<Vec<_>>()
+                    },
+                })
+            })
+            .collect();
+        json!({
+            "open": tasks.iter().filter(|t| !t.state.closed()).count(),
+            "groups": groups,
+        })
+    }
+
     /// The project page's Tasks: a field to add one, then a group per status
     /// (Needs you first), subtasks nested under their task, Done folded.
     pub(crate) fn render_project_tasks_section(
@@ -256,7 +286,16 @@ impl Threadbear {
         let mut section = v_flex()
             .w_full()
             .child(page_heading("Tasks", detail, None, cx))
-            .child(div().pb(px(6.)).child(Input::new(&input).small()));
+            .child(
+                crate::highlights::tipped_as(
+                    div()
+                        .id(SharedString::from(format!("task-new-{project_id}")))
+                        .pb(px(6.)),
+                    "Add a task: type it and press Return",
+                    Role::GenericContainer,
+                )
+                .child(Input::new(&input).small()),
+            );
         let groups = grouped(&tasks, |id| self.task_thread_live(id));
         let done_open = self.tasks.done_open.contains(project_id);
         for (status, rows) in groups {

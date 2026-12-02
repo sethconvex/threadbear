@@ -1137,6 +1137,7 @@ impl SidePane {
             "rows": rows,
             "hasCoordinator": brief.has_coordinator,
             "coordinatorOpenTasks": brief.coordinator_open_tasks,
+            "projectTasksOpen": brief.project_tasks_open,
             "state": if folded { None } else { brief.state.clone() },
             "stateUpdated": if folded { None } else { brief.state_updated.clone() },
             "collapsedSummary": brief.collapsed_summary(row.project.links.len()),
