@@ -2240,9 +2240,8 @@ not everyone wants.
   actually did yesterday, for Slack, Discord, Teams, email or X. You check it
   and post it.
 - **Email watcher** (every few minutes): a new email wakes the thread that was
-  waiting on it, or goes on a list of emails to look at twice a day. It's the
-  email watcher [experiment](#experiments), so its switch is that
-  experiment's.
+  waiting on it, or goes on a list of emails to look at twice a day.
+  [Email watcher](#email-watcher) says more.
 - **Nightly retro** (every night at 21:30): reads what you told your agents
   that day, finds where you had to correct or repeat yourself, and fixes the
   instruction or memory that should have caught it.
