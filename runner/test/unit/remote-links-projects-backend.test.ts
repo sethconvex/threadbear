@@ -197,3 +197,31 @@ test("a runner key's threads can't name enough project ids to stop the phones' l
   assert.equal(inbox.rows.length, 121);
   assert.ok(ranges <= 1001, `${ranges} project reads`);
 });
+
+test("the phone reads a project's tasks and ticks one off; a stale tick or a runner write that missed it is refused (API 124)", async () => {
+  const s = await setup();
+  const task = (id: string, number: number, extra: Record<string, unknown> = {}) => ({ id, number, projectId: 'p1', type: 'task', title: `Task ${number}`, state: 'todo', threadIds: [], order: number, by: 'agent', rev: 1, createdAt: 'c', updatedAt: 'u', ...extra });
+  const old = new Date(Date.now() - 40 * 24 * 3600_000).toISOString();
+  await call(s.ctx, sync.putProjectTasks, { key: OWNER, runnerId: LAPTOP, tasks: [{ task: task('t_aaaat2', 2) }, { task: task('t_aaaat1', 1) }, { task: task('t_aaaat3', 3, { state: 'done', closedAt: old }) }, { task: task('t_aaaat9', 1, { projectId: 'p2' }) }] });
+  await call(s.ctx, sync.putProjectTasks, { key: MINI_KEY, runnerId: MINI, tasks: [{ task: task('t_aaaam1', 1) }] });
+  const list = async (runnerId = LAPTOP) => (await call(s.ctx, phone.projectTasks, { token: s.token, runnerId, projectId: 'p1' })) as { id: string; state: string; rev: number; closedAt?: string }[];
+  // In order; long-closed ones and other projects' and runners' left out.
+  assert.deepEqual((await list()).map((t) => t.id), ['t_aaaat1', 't_aaaat2']);
+  assert.deepEqual((await list(MINI)).map((t) => t.id), ['t_aaaam1']);
+  const [t1] = await list();
+  assert.deepEqual(await call(s.ctx, phone.setTaskState, { token: s.token, runnerId: LAPTOP, taskId: 't_aaaat1', rev: t1.rev, state: 'done' }), { rev: t1.rev + 1 });
+  const done = (await list()).find((t) => t.id === 't_aaaat1')!;
+  assert.equal(done.state, 'done');
+  assert.ok(done.closedAt);
+  // Ticked again from a stale view: refused, nothing changed.
+  assert.equal(await call(s.ctx, phone.setTaskState, { token: s.token, runnerId: LAPTOP, taskId: 't_aaaat1', rev: t1.rev, state: 'todo' }), null);
+  // The runner, which hadn't heard yet, gets the phone's change back.
+  const [r] = (await call(s.ctx, sync.putProjectTasks, { key: OWNER, runnerId: LAPTOP, tasks: [{ task: { ...task('t_aaaat1', 1), title: 'Renamed' }, baseRev: t1.rev }] })) as { conflict?: { state: string } }[];
+  assert.equal(r.conflict?.state, 'done');
+  // Opened again.
+  await call(s.ctx, phone.setTaskState, { token: s.token, runnerId: LAPTOP, taskId: 't_aaaat1', rev: done.rev, state: 'todo' });
+  const reopened = (await list()).find((t) => t.id === 't_aaaat1')!;
+  assert.equal(reopened.state, 'todo');
+  assert.equal(reopened.closedAt, undefined);
+  await assert.rejects(call(s.ctx, phone.projectTasks, { token: 'nope', runnerId: LAPTOP, projectId: 'p1' }));
+});

@@ -329,8 +329,16 @@ rest, and `tb <command> --help` explains one.
   cover changed from main (`--all` runs them anyway). The Swift app's part is
   under a minute with a warm `app/.build` and 5 to 10 minutes in a folder
   that has never built, so run it in the background. Nothing in it touches
-  the live runner. A failure prints what failed and keeps the logs; it says
-  where, so delete them when you're done.
+  the live runner. In `--quick` (tb land's check) the runner's unit tests
+  stop at the first test file that fails, rather than finishing the rest,
+  and run that file again alone: if it fails again the step fails there,
+  with the files after it not run; if it passes (a test that only fails
+  under load), the files that hadn't passed yet carry on the same way.
+  After three of those the rest run to the end. Either way the ok line says
+  which tests needed a second run. Files that failed last time run first
+  next time, so a check after a fix hears about them in minutes. A failure
+  prints what failed and keeps the logs; it says where, so delete them
+  when you're done.
 - Where it runs: on a check host (`checkHosts` in runner.json: Tinker Desk,
   or the cloud box for a `--quick` run), never Mike's Mac, as three threads'
   suites at once took it to a load of 75 and a test window came up over his

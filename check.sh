@@ -667,16 +667,78 @@ runner_unit_tests() {
   elif [ -n "$PASSES" ]; then
     times=(--times="$PASSES/test-times")
   fi
-  if unit_tests "$log" "${run[@]}" --test-reporter-destination=stdout \
-      --test-reporter=./test/helpers/failed-files-reporter.mjs --test-reporter-destination="$list" \
-      ${record[@]+"${record[@]}"} ${UNIT_PROGRESS[@]+"${UNIT_PROGRESS[@]}"} ${times[@]+"${times[@]}"} "${targets[@]}"; then
-    printf 'ok    %-20s %4ss%s\n' "$name" "$((SECONDS - start))" "$note"
-    record_test_passes "$passed"
-    return
+  # tb land's check (--quick) stops at the first file that fails rather
+  # than finishing the rest: a 2 s failure was reported after 52 minutes
+  # (1 Dec 2026; Ville Lahdenvuo-Malta's idea). That file runs again alone:
+  # failing again, the step fails there, with the files after it not run;
+  # passing (a test that fails only under load), the files that hadn't
+  # passed yet run on, the same way. After three of those the rest run to
+  # the end, and anything that fails then goes as below. The tests that
+  # failed the first time are kept, for the line saying they needed it.
+  local fast=() stop="$LOGS/runner-unit-tests.stopped.json" flaky="$LOGS/runner-unit-tests.flaky" round=0
+  : >"$flaky"
+  if [ "$QUICK" = 1 ] && [ "${run[1]}" = ./test/helpers/run-test-files.mjs ]; then
+    fast=(--fail-fast="$stop")
   fi
-  # Each file that passed counts, though the step failed: the next check
-  # runs just the ones that failed (and whatever changed since).
-  record_test_passes "$passed"
+  while :; do
+    rm -f "$stop"
+    if unit_tests "$log" "${run[@]}" --test-reporter-destination=stdout \
+        --test-reporter=./test/helpers/failed-files-reporter.mjs --test-reporter-destination="$list" \
+        ${record[@]+"${record[@]}"} ${UNIT_PROGRESS[@]+"${UNIT_PROGRESS[@]}"} ${times[@]+"${times[@]}"} ${fast[@]+"${fast[@]}"} "${targets[@]}"; then
+      record_test_passes "$passed"
+      if [ "$round" = 0 ]; then
+        printf 'ok    %-20s %4ss%s\n' "$name" "$((SECONDS - start))" "$note"
+      else
+        unit_flaky_line "$name" "$start" "$flaky"
+      fi
+      return
+    fi
+    # Each file that passed counts, though the step failed: the next check
+    # runs just the ones that failed (and whatever changed since).
+    record_test_passes "$passed"
+    [ "${#fast[@]}" -gt 0 ] || break
+    local stopped_files=() unfinished=() kind
+    while IFS=' ' read -r kind f; do
+      case "$kind" in
+        failed) stopped_files+=("$f") ;;
+        unfinished) unfinished+=("$f") ;;
+        test) printf '        ✖ %s\n' "$f" >>"$flaky" ;;
+      esac
+    done < <("$NODE" -e 'const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+      for (const k of ["failed", "unfinished"]) for (const f of s[k]) if (/^[^\n]+$/.test(f)) console.log(k, f);
+      for (const t of s.tests) console.log("test", String(t).replace(/\s+/g, " "));' "$stop" 2>/dev/null)
+    # With no report of where it stopped, which files never ran isn't known,
+    # and running just the failed ones again could pass with those left
+    # out (Codex's review): the step fails.
+    if [ "${#stopped_files[@]}" = 0 ]; then
+      printf 'FAIL  %-20s %4ss  %s (failed, and said nothing of where it stopped)\n' "$name" "$((SECONDS - start))" "$log"
+      FAILED="$FAILED$name|$log
+"
+      return
+    fi
+    round=$((round + 1))
+    local round_log="$LOGS/runner-unit-tests.round-$round.log" alone_log="$LOGS/runner-unit-tests-alone-$round.log" alone=()
+    mv "$log" "$round_log"
+    [ "${#record[@]}" = 0 ] || alone=(--test-reporter=./test/helpers/passed-files-reporter.mjs --test-reporter-destination="$passed.alone")
+    # (With the times, so one that passes here no longer goes first.)
+    if ! unit_tests "$alone_log" "${run[@]}" --test-reporter-destination=stdout --test-concurrency=1 \
+        ${alone[@]+"${alone[@]}"} ${UNIT_PROGRESS[@]+"${UNIT_PROGRESS[@]}"} ${times[@]+"${times[@]}"} "${stopped_files[@]}"; then
+      UNIT_FAILED_FILES="${stopped_files[*]}"
+      if ! plain "$UNIT_FAILED_FILES" '^test/unit/[A-Za-z0-9._/-]+( test/unit/[A-Za-z0-9._/-]+)*$'; then UNIT_FAILED_FILES=""; fi
+      printf 'FAIL  %-20s %4ss  %s (stopped at the first file that failed, which failed again alone; %s files not run; the run: %s)\n' \
+        "$name" "$((SECONDS - start))" "$alone_log" "${#unfinished[@]}" "$round_log"
+      FAILED="$FAILED$name|$alone_log
+"
+      return
+    fi
+    record_test_passes "$passed.alone"
+    if [ "${#unfinished[@]}" = 0 ]; then
+      unit_flaky_line "$name" "$start" "$flaky"
+      return
+    fi
+    targets=("${unfinished[@]}")
+    [ "$round" -lt 3 ] || fast=()
+  done
   local files=()
   [ -f "$list" ] && while IFS= read -r f; do [ -n "$f" ] && files+=("$f"); done <"$list"
   # For the --only line a failed run ends with: the files, when they're few
@@ -700,12 +762,12 @@ runner_unit_tests() {
     local again=()
     [ "${#record[@]}" = 0 ] || again=(--test-reporter=./test/helpers/passed-files-reporter.mjs --test-reporter-destination="$passed.again")
     if unit_tests "$relog" "${run[@]}" --test-reporter-destination=stdout --test-concurrency=1 \
-        ${again[@]+"${again[@]}"} ${UNIT_PROGRESS[@]+"${UNIT_PROGRESS[@]}"} "${files[@]}"; then
-      printf 'ok    %-20s %4ss  (passed on a second run of the files that failed:)\n' "$name" "$((SECONDS - start))"
+        ${again[@]+"${again[@]}"} ${UNIT_PROGRESS[@]+"${UNIT_PROGRESS[@]}"} ${times[@]+"${times[@]}"} "${files[@]}"; then
       record_test_passes "$passed.again"
       # The tests that failed the first time: the spec reporter's ✖ lines,
       # once each (its summary at the end repeats them).
-      sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$log" | grep -E '^[[:space:]]*✖ ' | grep -v '✖ failing tests:' | sed -E 's/^[[:space:]]*/        /' | sort -u | head -n 12
+      sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$log" | grep -E '^[[:space:]]*✖ ' | grep -v '✖ failing tests:' | sed -E 's/^[[:space:]]*/        /' >>"$flaky"
+      unit_flaky_line "$name" "$start" "$flaky"
       return
     fi
     printf 'FAIL  %-20s %4ss  %s (failed again on its own; the whole run: %s)\n' "$name" "$((SECONDS - start))" "$relog" "$log"
@@ -716,6 +778,15 @@ runner_unit_tests() {
   printf 'FAIL  %-20s %4ss  %s\n' "$name" "$((SECONDS - start))" "$log"
   FAILED="$FAILED$name|$log
 "
+}
+
+# unit_flaky_line <name> <start> <file>: the ok line for unit tests that
+# passed only when the files that failed ran again by themselves, with the
+# tests that failed (the file's ✖ lines) once each. tb land reads it, by
+# "passed on a second run", as a flaky step (worktrees.ts, parseCheckTimes).
+unit_flaky_line() {
+  printf 'ok    %-20s %4ss  (passed on a second run of the files that failed:)\n' "$1" "$((SECONDS - $2))"
+  sort -u "$3" | head -n 12
 }
 
 # record_test_passes <file>: records the test files it lists (whole paths, as

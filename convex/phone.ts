@@ -9,7 +9,7 @@ import { internal } from './_generated/api';
 import { AUTH_SECRET, P256DH, endpointProblem } from './webPushEndpoint';
 import type { Doc, Id } from './_generated/dataModel';
 import { command as commandMachine, queued } from './machines';
-import { messageButton, runnerDefaults, threadFields, usagePool, userPrefsPatch, userPrefsSnapshot, views } from './schema';
+import { messageButton, projectTask, runnerDefaults, threadFields, usagePool, userPrefsPatch, userPrefsSnapshot, views } from './schema';
 import { checkPhoneToken, hasLiveKey, pageLimit, readRunnerOrder, readStarredModels, readUserPrefs, runnerStatsRows, saveRunnerOrder, saveStarredModels, saveUserPrefs, sha256, watchRunnersFor } from './lib';
 import { API_VERSION } from './version';
 import { pushOff } from './pushHealth';
@@ -731,6 +731,55 @@ export const projectThreads = query({
       if (t && t.runnerId === runnerId) out.push(await stripThread(t, owners));
     }
     return out.sort((a, b) => b.lastActivityMs - a.lastActivityMs);
+  },
+});
+
+// A project's tasks and open questions (API 124; docs/protocol/projects.md,
+// "Tasks"), for the iPhone's project sheet and the website's project page:
+// open ones, and closed ones from the last 30 days, as the Mac shows them.
+const TASKS_CLOSED_SHOWN_MS = 30 * 24 * 3600_000;
+const PROJECT_TASKS_MAX = 500;
+export const projectTasks = query({
+  args: { token: v.string(), runnerId: v.string(), projectId: v.string() },
+  returns: v.array(projectTask),
+  handler: async (ctx, { token, runnerId, projectId }) => {
+    await checkPhoneToken(ctx, token);
+    const rows = await ctx.db
+      .query('projectTasks')
+      .withIndex('by_runner_project', (q) => q.eq('runnerId', runnerId).eq('projectId', projectId))
+      .take(PROJECT_TASKS_MAX);
+    const since = Date.now() - TASKS_CLOSED_SHOWN_MS;
+    return rows
+      .filter((t) => !t.closedAt || Date.parse(t.closedAt) >= since)
+      .map(({ _id, _creationTime, runnerId: _r, ...task }) => task)
+      .sort((a, b) => a.order - b.order || a.number - b.number);
+  },
+});
+
+// Ticks a task or question off, or opens it again (API 124). Written here
+// rather than through the runner, so it lands while the Mac sleeps; the
+// runner follows the table and takes the change (project-tasks-store.ts).
+// `rev` is the one the phone showed: a task changed elsewhere since answers
+// null, and the phone shows the newer one.
+export const setTaskState = mutation({
+  args: { token: v.string(), runnerId: v.string(), taskId: v.string(), rev: v.number(), state: v.union(v.literal('todo'), v.literal('done')) },
+  returns: v.union(v.object({ rev: v.number() }), v.null()),
+  handler: async (ctx, { token, runnerId, taskId, rev, state }) => {
+    await checkPhoneToken(ctx, token);
+    const row = await ctx.db.query('projectTasks').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', taskId)).unique();
+    if (!row) throw new ConvexError({ kind: 'notFound', message: 'That task is gone.' });
+    if (row.rev !== rev) return null;
+    if (row.state === state) return { rev };
+    const now = new Date().toISOString();
+    const { _id, _creationTime, closedAt: _c, ...rest } = row;
+    await ctx.db.replace('projectTasks', _id, {
+      ...rest,
+      state,
+      updatedAt: now,
+      ...(state === 'done' ? { closedAt: now } : {}),
+      rev: rev + 1,
+    });
+    return { rev: rev + 1 };
   },
 });
 

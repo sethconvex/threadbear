@@ -318,6 +318,16 @@ the app loads it again. `tasks.updated` carries `{ projectId, tasks }`, the
 project's whole list, after every change. With the experiment off `tasks.list`
 answers `on: false` and an empty list, and writes refuse.
 
+The iPhone and the website read and tick them in Convex directly (API 124),
+so a tick lands while the Mac sleeps. `phone:projectTasks { token,
+runnerId, projectId }` gives the project's open tasks and those closed in
+the last 30 days, in order. `phone:setTaskState { token, runnerId, taskId,
+rev, state: "todo" | "done" }` ticks one off or opens it again, from the
+`rev` the app showed: it answers `{ rev }`, or `null` when the task changed
+meanwhile (the app shows the newer one). The runner follows the table and
+takes the change. On the iPhone the list is a sheet: tap the project in a
+thread's title, or a project under Projects in the Inbox's top bar.
+
 Agents get two tools: `list_tasks` (a project's tasks, open ones nested,
 done ones with `all`) and `update_tasks` (`add` and `edit` lists in one
 call). `read_project` lists the open ones, and a thread's brief says how

@@ -2051,8 +2051,13 @@ the 5-hour window as a small chip, where the login has one, and the
 login's buttons. Hover the ring, the chart or the chip for its rate. In a
 week's first half day the pace is the week before's, as a busy first hour
 says little; with no week before to go by, the line just says when it
-resets. A sign-in that's ending or has ended shows under its row even when it's
-shut.
+resets. If a login's last two weeks of tokens show its weekends are quiet
+(a weekend day using under a quarter of a weekday's), its week's pace is a
+weekday's and the weekend counts for only what it really uses: a busy
+Friday isn't said to run out on Sunday, a quiet Sunday doesn't make the
+week look slow, and the dashed line goes flat across the weekend. The
+rate's tooltip says "on weekdays, with quiet weekends" then. A sign-in
+that's ending or has ended shows under its row even when it's shut.
 
 A Gemini login on a Google AI plan shows the plan's 5-hour and weekly
 windows for the Gemini models, which Threadbear reads from Gemini's own

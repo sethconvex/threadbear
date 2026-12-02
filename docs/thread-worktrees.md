@@ -634,7 +634,9 @@ ok    runner unit tests      94s  (skipped 301 test files that passed with what 
 - Beside them, `test-times` holds how long each runner unit test file took
   last, and the next run starts the longest first (`node --test` starts
   them by name, and a long file late in the alphabet held the run up). A
-  file's time only orders the run: it never skips anything.
+  file's time only orders the run: it never skips anything. Before them
+  all go the files that failed last time (`test-times.failed`), until they
+  pass.
 
 A runner unit test file reaches about 248 files on median (down from ~592
 before `release.ts`/`restart.ts`/`patches.ts` false edges and `tmp.ts` /

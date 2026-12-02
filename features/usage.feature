@@ -75,6 +75,19 @@ Feature: The Usage panel and its honey pot
     When I click "claude-main"'s row in the Usage panel
     Then in the "Claude" card, "alex@example.com" is shut
 
+  # Ville Lahdenvuo-Malta, 30 Nov: a Monday-to-Friday week was run on
+  # around the clock, so a busy Friday said it ran out on Sunday. The demo
+  # runner has no two weeks of tokens to show it; `quiet_weekends`, the
+  # `Pace` tests and the week chart's in desktop/core/src/usage.rs cover it.
+  @usage.pools @manual @swift-pending
+  Scenario: A login that keeps weekends quiet gets a weekday pace that skips the weekend
+    Given "alex@example.com" has two weeks of tokens on weekdays only
+    And it is Friday noon with 40% of its week left, after four weekdays
+    When I click the honey pot in the activity bar
+    Then in the "Claude" card, "alex@example.com"'s line doesn't say it runs out
+    And its ring's tooltip says "15% a day on weekdays, with quiet weekends"
+    And its week chart's dashed line goes flat from Saturday to Monday
+
   # Mike, 18 Nov: the panel's settings were dumped at its foot; they're in
   # Settings › General › Usage now. The frozen Swift app keeps its card.
   @usage.pools @swift-pending

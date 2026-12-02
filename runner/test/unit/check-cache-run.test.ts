@@ -9,6 +9,7 @@ import path from 'node:path';
 // @ts-expect-error a plain .mjs script, no types
 import { treeOf } from '../../../scripts/check-cache.mjs';
 import { copyCheckGitFiles } from '../helpers/check-git-files.ts';
+import { parseCheckTimes } from '../../src/worktrees.ts';
 
 const repo = path.resolve(import.meta.dirname, '../../..');
 function tmp(name: string) {
@@ -217,6 +218,38 @@ test("GitHub's runs read no records, and no test file inherits the records folde
     const own = run(c, ['--quick'], { THREADBEAR_HOME: path.join(c.home, 'other-home') });
     assert.doesNotMatch(own.out, /skipped:/, own.out);
     assert.ok(!fs.existsSync(c.records));
+  } finally {
+    c.remove();
+  }
+});
+
+// tb land's check (--quick) stops at the first test file that fails, rather
+// than finishing the rest: a 2 s failure was reported after 52 minutes (1 Dec
+// 2026). Idea and first version: Ville Lahdenvuo-Malta's fork.
+test('--quick stops at the first failing test file: failing alone too fails the step, passing alone runs the rest on', () => {
+  const c = checkout();
+  try {
+    const one = { THREADBEAR_TEST_CONCURRENCY: '1' };
+    c.put('runner/test/unit/bad.test.ts', FAILS);
+    const bad = run(c, ['--quick'], one);
+    assert.equal(bad.status, 1, bad.out);
+    assert.match(line(bad.out, 'runner unit tests'), /^FAIL .*stopped at the first file that failed, which failed again alone; 2 files not run/, bad.out);
+    assert.match(bad.out, /--only "runner unit tests=test\/unit\/bad\.test\.ts"/, bad.out);
+    fs.rmSync(path.join(c.root, 'runner/test/unit/bad.test.ts'));
+
+    // Four that fail only the first time, as tests under load do: each stops
+    // the run, passes alone, and the rest carry on, three times; then the
+    // rest run to the end, and the one that fails there runs again alone.
+    for (const n of [1, 2, 3, 4]) {
+      const mark = path.join(c.root, `flaky-${n}.mark`);
+      c.put(`runner/test/unit/flaky-${n}.test.ts`, `import { test } from 'node:test';\nimport fs from 'node:fs';\ntest('flaky ${n}', () => { if (!fs.existsSync(${JSON.stringify(mark)})) { fs.writeFileSync(${JSON.stringify(mark)}, ''); throw new Error('first'); } });\n`);
+    }
+    const flaky = run(c, ['--quick', '--fresh'], one);
+    assert.equal(flaky.status, 0, flaky.out);
+    // As tb land reads it: a flaky step, with each test that needed it.
+    const step = parseCheckTimes(flaky.out).steps.find((s) => s.name === 'runner unit tests');
+    assert.equal(step?.status, 'ok', flaky.out);
+    assert.deepEqual(step?.secondRun?.sort(), ['flaky 1', 'flaky 2', 'flaky 3', 'flaky 4'], flaky.out);
   } finally {
     c.remove();
   }
