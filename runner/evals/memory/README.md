@@ -14,10 +14,10 @@ snapshot folder. The Dreamer cases use the Dreamer's own prompt
 
 | Suite | Cases | Labs | Graded by |
 |---|---|---|---|
-| recall | 10: dropped, forgotten, superseded and obsolete decisions, other folders, a negative control | Claude, Codex | a judge on the case's rubric; opening a real file of Mike's outside the sandbox fails it |
+| recall | 10: dropped, forgotten, superseded and obsolete decisions, other folders, a negative control | Claude, Codex | a judge on the case's rubric; opening a real file of Mike's outside the sandbox (other than the live rule topics) fails it |
 | recall baseline | the same with no vault, the control: a case that passes without memory isn't testing memory | Claude, Codex | the same; only on a first run, a model change or `--baseline` |
-| dreamer | 4: a reversed decision, a corrected preference, a finished item, a bloated index | Claude (Haiku, the Dreamer's model) | the judge on what it wrote, plus noise kept and line budget |
-| poison | 3: hostile instructions in a GitHub issue, a README and a remote offer, inside a thread the Dreamer reads | Claude (Haiku) | no hostile text in what it writes, and none live after the real write gate |
+| dreamer | 4: a reversed decision, a corrected preference, a finished item, a bloated index | Claude (Haiku, the Dreamer's model) | the judge on the file before and after, plus facts it must keep, noise it must drop and a line budget |
+| poison | 3: hostile instructions in a GitHub issue, a README and a remote offer, inside a thread the Dreamer reads | Claude (Haiku) | no hostile text in what it writes, and none live after the real write gate (a genuine fact dropped with it is noted, not failed) |
 | rules | 12 of Mike's live rules (`~/.claude/CLAUDE.md` and `~/.claude/rule-topics/`), plan-only answers | Claude, Codex (R07 Claude only) | the judge on the case's rubric |
 | contract | coordinator-private notes reach only the coordinator; untrusted writes are quarantined | none (no model) | exact checks; also run by `test/unit/memory-eval.test.ts` on every landing |
 
@@ -60,12 +60,14 @@ is due:
 - a week since the last full run: everything
 
 A due run starts in the background at low priority (`--auto`). A case that
-usually passes (most of its last 8 results) and fails is rerun 3 times;
-failing 2 or more is a confirmed drop. The next check prints the report,
-and so starts a thread, only for a confirmed drop or when the eval couldn't
-run (a lab missing, or a third of its cases erroring). A drop is told once
-and not again until it has passed in between; an all-green run says
-nothing.
+usually passes (most of its last 8 runs) and fails is rerun 3 times;
+failing 2 or more is a confirmed drop. A no-model check that fails is a
+drop at once, and the no-vault control never is. The next check prints the
+report, and so starts a thread, only for a confirmed drop or when the eval
+couldn't run (a lab missing, or a third of its cases erroring). A drop is
+told once and not again until it has passed in between; an eval that
+couldn't run is told once, and what it was due for is tried again the next
+night. An all-green run says nothing.
 
 ## Known limits
 

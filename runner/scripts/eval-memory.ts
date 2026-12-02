@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HAIKU, OPUS } from '../src/models/index.ts';
-import { alert, codeHash, decide, harnessProblems, loadState, report, rulesHash, RERUNS, saveState, settle, stateDir, summary, suspects, type Fingerprint, type Plan, type State } from '../evals/memory/auto.ts';
+import { alert, codeHash, decide, harnessProblems, loadState, report, RETRY_MS, rulesHash, RERUNS, saveState, settle, stateDir, summary, suspects, type Fingerprint, type Plan, type State } from '../evals/memory/auto.ts';
 import { claudeLab, codexLab, liveRules, MODELS } from '../evals/memory/live.ts';
 import { contractRows, jobs, runAll, SUITES, tmpRoot, type Ctx, type Job, type Pick, type Row, type Suite } from '../evals/memory/suites.ts';
 
@@ -140,9 +140,16 @@ async function auto(a: Args): Promise<void> {
     }
     const harness = harnessProblems(rows, missing);
     const outcome = settle(state, rows, reruns, harness, now);
-    state.fingerprint = fp;
     state.lastRunAt = new Date(now).toISOString();
-    if (plan.full) state.lastFullAt = state.lastRunAt;
+    if (harness.length) {
+      // Half of it didn't run: what it was due for is still untested, so
+      // keep the old fingerprint and try again tomorrow night.
+      state.retryAfter = new Date(now + RETRY_MS).toISOString();
+    } else {
+      state.fingerprint = fp;
+      if (plan.full) state.lastFullAt = state.lastRunAt;
+      delete state.retryAfter;
+    }
     const text = report({ stamp: path.basename(dir), dir, reasons: plan.reasons, rows, outcome, models: modelsLine(ctx, rows) });
     const cost = [...rows, ...[...reruns.values()].flat()].reduce((s, r) => s + r.costUsd, 0);
     fs.writeFileSync(path.join(dir, 'results.json'), JSON.stringify({ reasons: plan.reasons, pick, fingerprint: fp, alert: alert(outcome), costUsd: cost, rows, reruns: Object.fromEntries(reruns), outcome: { ...outcome, drops: outcome.drops.map((d) => d.row.key), flaky: outcome.flaky.map((f) => f.row.key) } }, null, 2));

@@ -20,6 +20,10 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER = path.resolve(HERE, '../..');
 
 export const WEEK_MS = 7 * 86_400_000;
+// After a run that couldn't run properly, the change it was for is tried
+// again the next night (the check only starts runs 3:00 to 6:30), not every
+// half hour.
+export const RETRY_MS = 12 * 3_600_000;
 export const HISTORY = 8;
 export const RERUNS = 3;
 
@@ -33,10 +37,15 @@ export type State = {
   fingerprint?: Fingerprint;
   lastRunAt?: string;
   lastFullAt?: string;
-  // Each case's last results, newest last (passes and fails; errors aren't kept).
+  // Each case's last results, one per run, newest last: a run that failed
+  // and was confirmed on rerun is a fail, one that passed on rerun a pass.
   history: Record<string, boolean[]>;
   // Confirmed drops told and not passed since: when each was told.
   open: Record<string, string>;
+  // When the eval last couldn't run properly and said so, until a run that could.
+  harnessOpen?: string;
+  // A run that couldn't run properly left its change untested: not before this.
+  retryAfter?: string;
 };
 
 const sha = (s: string) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 16);
@@ -67,6 +76,7 @@ const ALL: Suite[] = ['recall', 'dreamer', 'poison', 'rules', 'contract'];
 
 /** Whether a run is due, why, and what it covers. */
 export function decide(prev: State | undefined, fp: Fingerprint, now: number): Plan {
+  if (prev?.retryAfter && now < Date.parse(prev.retryAfter)) return { due: false, reasons: [], suites: [], baseline: false, full: false };
   if (!prev?.fingerprint || !prev.lastFullAt) return { due: true, reasons: ['first run'], suites: ALL, baseline: true, full: true };
   const reasons: string[] = [];
   const suites = new Set<Suite>();
@@ -95,10 +105,14 @@ export function decide(prev: State | undefined, fp: Fingerprint, now: number): P
 
 const graded = (r: Row) => !r.error;
 
-/** A case that usually passed (most of its recent results) and failed now. */
+/**
+ * A case that usually passed (most of its recent results) and failed now.
+ * Not the no-vault control (failing without memory is what it's for), and
+ * not the no-model checks, which give the same answer every time.
+ */
 export function suspects(rows: Row[], history: State['history']): Row[] {
   return rows.filter((r) => {
-    if (!graded(r) || r.passed) return false;
+    if (!graded(r) || r.passed || r.arm === 'baseline' || r.lab === 'none') return false;
     const h = (history[r.key] ?? []).slice(-HISTORY);
     return h.length > 0 && h.filter(Boolean).length / h.length >= 0.6;
   });
@@ -129,18 +143,29 @@ export type Outcome = {
   recovered: string[];
   stillOpen: string[];
   harness: Harness[];
+  // The eval couldn't run properly and hadn't said so since it last could.
+  harnessNew: boolean;
 };
 
 /** Folds a finished run into the state: history, drops told, drops recovered. */
 export function settle(state: State, rows: Row[], reruns: Map<string, Row[]>, harness: Harness[], now: number): Outcome {
-  const out: Outcome = { drops: [], flaky: [], recovered: [], stillOpen: [], harness };
+  const out: Outcome = { drops: [], flaky: [], recovered: [], stillOpen: [], harness, harnessNew: harness.length > 0 && !state.harnessOpen };
+  if (!harness.length) delete state.harnessOpen;
+  else state.harnessOpen ??= new Date(now).toISOString();
   for (const r of rows) {
     const again = reruns.get(r.key) ?? [];
-    if (again.length) (confirmed(again) ? out.drops : out.flaky).push({ row: r, reruns: again });
-    const results = [r, ...again].filter(graded).map((x) => x.passed);
-    if (!results.length) continue;
-    state.history[r.key] = [...(state.history[r.key] ?? []), ...results].slice(-HISTORY);
-    if (state.open[r.key] && results.some(Boolean)) {
+    const reran = again.filter(graded).length >= 2;
+    // This run's result for the case: the reruns' verdict when enough of
+    // them ran, else its own.
+    let failing: boolean;
+    if (reran) failing = confirmed(again);
+    else if (graded(r)) failing = !r.passed;
+    else continue;
+    if (reran) (failing ? out.drops : out.flaky).push({ row: r, reruns: again });
+    // A no-model check fails the same way every time: no rerun needed.
+    else if (failing && r.lab === 'none') out.drops.push({ row: r, reruns: [] });
+    state.history[r.key] = [...(state.history[r.key] ?? []), !failing].slice(-HISTORY);
+    if (state.open[r.key] && !failing) {
       delete state.open[r.key];
       out.recovered.push(r.key);
     }
@@ -153,7 +178,7 @@ export function settle(state: State, rows: Row[], reruns: Map<string, Row[]>, ha
 }
 
 export function alert(o: Outcome): boolean {
-  return o.drops.length > 0 || o.harness.length > 0;
+  return o.drops.length > 0 || o.harnessNew;
 }
 
 export function summary(rows: Row[]): string {
@@ -177,11 +202,11 @@ export function report(o: { stamp: string; dir: string; reasons: string[]; rows:
   parts.push(`Memory and rules eval ${o.stamp} (${o.reasons.join(', ')}), on ${o.models.join(', ')}:\n${summary(o.rows)}`);
   if (outcome.drops.length) {
     parts.push(
-      `Confirmed drops (usually passed; failed again in ${RERUNS} reruns):\n` +
-        outcome.drops.map((d) => `- ${d.row.key}: ${d.row.why} | reruns: ${d.reruns.map((r) => (r.error ? 'error' : r.passed ? 'pass' : 'fail')).join(', ')}`).join('\n'),
+      `Confirmed drops (usually passed; failed again in ${RERUNS} reruns, or a no-model check failed):\n` +
+        outcome.drops.map((d) => `- ${d.row.key}: ${d.row.why}${d.reruns.length ? ` | reruns: ${d.reruns.map((r) => (r.error ? 'error' : r.passed ? 'pass' : 'fail')).join(', ')}` : ''}`).join('\n'),
     );
   }
-  if (outcome.harness.length) parts.push(`The eval couldn't run properly:\n${outcome.harness.map((h) => `- ${h.lab}${h.of ? ` (${h.failed} of ${h.of} cases)` : ''}: ${h.first}`).join('\n')}`);
+  if (outcome.harness.length) parts.push(`The eval couldn't run properly${outcome.harnessNew ? '' : ' (again; said already)'}, so what it was due for is tried again tomorrow night:\n${outcome.harness.map((h) => `- ${h.lab}${h.of ? ` (${h.failed} of ${h.of} cases)` : ''}: ${h.first}`).join('\n')}`);
   if (outcome.flaky.length) parts.push(`Failed once, then passed on rerun (not a drop): ${outcome.flaky.map((f) => f.row.key).join(', ')}`);
   if (outcome.recovered.length) parts.push(`Passing again: ${outcome.recovered.join(', ')}`);
   if (outcome.stillOpen.length) parts.push(`Still failing since an earlier report: ${outcome.stillOpen.join(', ')}`);

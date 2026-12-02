@@ -136,6 +136,7 @@ export function parseCodexStream(stdout: string, model: string): Omit<RunResult,
   let tokensOut = 0;
   let tokensCacheRead = 0;
   let error: string | undefined;
+  let turnCompleted = false;
   for (const line of lines(stdout)) {
     const ev = json(line);
     if (!ev) continue;
@@ -149,6 +150,7 @@ export function parseCodexStream(stdout: string, model: string): Omit<RunResult,
       } else if (item.type === 'file_change') toolCalls.push({ tool: 'edit', input: item });
       else if (typeof item.type === 'string') toolCalls.push({ tool: item.type, input: {} });
     } else if (ev.type === 'turn.completed') {
+      turnCompleted = true;
       const u = rec(ev.usage);
       tokensIn += num(u.input_tokens);
       tokensCacheRead += num(u.cached_input_tokens);
@@ -157,7 +159,11 @@ export function parseCodexStream(stdout: string, model: string): Omit<RunResult,
       error = JSON.stringify(ev).slice(0, 300);
     }
   }
-  return { provider: 'codex', model, text: texts.filter(Boolean).join('\n').trim(), toolCalls, filesRead, tokensIn, tokensOut, tokensCacheRead, costUsd: 0, ...(error ? { error } : {}) };
+  const text = texts.filter(Boolean).join('\n').trim();
+  // An error Codex got past ("Reconnecting... 1/5") before finishing its turn
+  // with an answer isn't a failed run (as codex-oneshot.ts reads it).
+  if (turnCompleted && text) error = undefined;
+  return { provider: 'codex', model, text, toolCalls, filesRead, tokensIn, tokensOut, tokensCacheRead, costUsd: 0, ...(error ? { error } : {}) };
 }
 
 export type ClaudeOpts = {

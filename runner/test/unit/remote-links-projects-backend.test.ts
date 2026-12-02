@@ -225,3 +225,26 @@ test("the phone reads a project's tasks and ticks one off; a stale tick or a run
   assert.equal(reopened.closedAt, undefined);
   await assert.rejects(call(s.ctx, phone.projectTasks, { token: 'nope', runnerId: LAPTOP, projectId: 'p1' }));
 });
+
+test('the website adds a task to a project: numbered after the rest, as Mike\'s, under a parent if asked (API 125)', async () => {
+  const s = await setup();
+  await s.ctx.db.insert('projects', { runnerId: LAPTOP, ...project('p1', 'One') });
+  const existing = { id: 't_existing1', number: 4, projectId: 'p1', type: 'task', title: 'Old', state: 'todo', threadIds: [], order: 1, by: 'agent', rev: 1, createdAt: 'c', updatedAt: 'u' };
+  await call(s.ctx, sync.putProjectTasks, { key: OWNER, runnerId: LAPTOP, tasks: [{ task: existing }] });
+  const made = (await call(s.ctx, phone.createTask, { token: s.token, runnerId: LAPTOP, projectId: 'p1', title: '  Write  the docs. ' })) as { id: string; number: number; title: string; by: string; rev: number };
+  assert.equal(made.number, 5);
+  assert.equal(made.title, 'Write the docs');
+  assert.equal(made.by, 'you');
+  assert.match(made.id, /^t_[a-z0-9]{6,20}$/);
+  const sub = (await call(s.ctx, phone.createTask, { token: s.token, runnerId: LAPTOP, projectId: 'p1', title: 'Which tone?', type: 'question', parentId: made.id })) as { parentId?: string; type: string };
+  assert.equal(sub.parentId, made.id);
+  assert.equal(sub.type, 'question');
+  const list = (await call(s.ctx, phone.projectTasks, { token: s.token, runnerId: LAPTOP, projectId: 'p1' })) as { id: string }[];
+  assert.equal(list.length, 3);
+  // The runner reads it like any other.
+  const theirs = (await call(s.ctx, sync.projectTasks, { key: OWNER, runnerId: LAPTOP })) as { id: string }[];
+  assert.ok(theirs.some((t) => t.id === made.id));
+  await assert.rejects(call(s.ctx, phone.createTask, { token: s.token, runnerId: LAPTOP, projectId: 'p1', title: 'x'.repeat(81) }), /80 characters/);
+  await assert.rejects(call(s.ctx, phone.createTask, { token: s.token, runnerId: LAPTOP, projectId: 'nope', title: 'x' }), /project is gone/);
+  await assert.rejects(call(s.ctx, phone.createTask, { token: s.token, runnerId: LAPTOP, projectId: 'p1', title: 'x', parentId: 't_missing01' }), /parent task is gone/);
+});

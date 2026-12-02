@@ -325,7 +325,10 @@ the last 30 days, in order. `phone:setTaskState { token, runnerId, taskId,
 rev, state: "todo" | "done" }` ticks one off or opens it again, from the
 `rev` the app showed: it answers `{ rev }`, or `null` when the task changed
 meanwhile (the app shows the newer one). The runner follows the table and
-takes the change. On the iPhone the list is a sheet: tap the project in a
+takes the change. `phone:createTask { token, runnerId, projectId, title,
+type?, parentId? }` (API 125) adds one as Mike's (`by: "you"`), at the end of
+its list or its parent's, numbered after the project's highest; a runner
+adding one at the same moment can give the same number. On the iPhone the list is a sheet: tap the project in a
 thread's title, or a project under Projects in the Inbox's top bar.
 
 Agents get two tools: `list_tasks` (a project's tasks, open ones nested,
