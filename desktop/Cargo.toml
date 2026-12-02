@@ -63,10 +63,11 @@ large_enum_variant = "allow" # Boxing to even out variants costs an allocation f
 # And a press on a link in text sends a sheen across its words, which Mike
 # picked from four mockups (19 Nov; `text/link_glint.rs`).
 # And ScrollBounce::smooth_wheel, easing each mouse wheel scroll over a few
-# frames: Mike's Razer sends a notch as pixel scrolls 30 times a second, the
-# first 20 to 90 px, and each landed whole in one frame (27 Nov). With
-# ScrollbarHandle::jumps and note_jump, so a jump to the end, a track click,
-# a thumb drag or a selection stops what's left of it.
+# frames: Mike's wheel, smoothed by his Mikey Mouse tool, sent a notch as
+# pixel scrolls 30 times a second, the first 20 to 90 px, and each landed
+# whole in one frame (27 Nov). With ScrollbarHandle::jumps and note_jump, so
+# a jump to the end, a track click, a thumb drag or a selection stops what's
+# left of it.
 # And an input keeps a right-click to itself (`input/input.rs`): the press
 # went on to a dock panel's menu, which opened with the input's own and took
 # its focus, so nothing picked from the Mac's menu reached the box (Wayne,
@@ -138,7 +139,8 @@ gpui-pre = { path = "vendor/gpui-pre" }
 # And scroll events preserve NSEventPhase::Cancelled as TouchPhase::Cancelled,
 # report coasting momentumPhase as ScrollSource::Momentum { ended }, and mark a
 # scroll with neither phase nor momentum as ScrollSource::Wheel (events.rs):
-# Mike's Razer wheel reports pixels, so it looked like a trackpad.
+# Mike's wheel, smoothed into pixels by his Mikey Mouse tool, looked like a
+# trackpad.
 # And unknown macOS appearances (e.g. Increase Contrast high-contrast Aqua)
 # write with non-panicking writeln!(stderr) instead of println!
 # (window_appearance.rs): println! panics on a broken stdout pipe on the main

@@ -1717,9 +1717,9 @@ impl ReviewWindow {
         let cam = c.camera_now();
         c.flight = None;
         // A mouse's wheel zooms round the pointer, as Mike asked (22 Nov),
-        // whether it counts notches (lines) or pixels like his Razer; a
-        // trackpad's two fingers move, and zoom with ⌘ or Control held, or by
-        // pinching.
+        // whether it counts notches (lines) or pixels (his Mikey Mouse tool
+        // smoothed his wheel into pixels); a trackpad's two fingers move, and
+        // zoom with ⌘ or Control held, or by pinching.
         let wheel = ev.source == ScrollSource::Wheel;
         c.camera = match ev.delta {
             ScrollDelta::Lines(l) => cam.zoom_at(at, board::wheel_zoom(l.y)),

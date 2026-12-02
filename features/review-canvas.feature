@@ -178,9 +178,10 @@ Feature: The review as a canvas
     Then the board zoomed
     And HTML option "B", shot 2 scrolled its own page
 
-  # Mike, 2 Dec 2026: his Razer's flick coasts on for most of a second after
-  # his finger stops. The coasting stays with what the flick began over, and
-  # a fresh flick goes to what's under the pointer then, even mid-coast.
+  # Mike, 2 Dec 2026: his wheel's flick, smoothed by his Mikey Mouse tool,
+  # coasts on for most of a second after his finger stops. The coasting stays
+  # with what the flick began over, and a fresh flick goes to what's under the
+  # pointer then, even mid-coast.
   @review.canvas @review.media @windows-pending @linux-pending @real-screen
   Scenario: A wheel flick that begins on the board keeps zooming it as the pointer coasts onto scrollable live HTML
     Given the agent shows a scrollable HTML option

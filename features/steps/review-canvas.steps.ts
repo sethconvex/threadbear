@@ -374,9 +374,10 @@ When('I turn the mouse wheel beside the middle of the board', async function (th
   await wheelOverBoard(this, false, 'beside');
 });
 
-// Mike's own flick, replayed (features/tools/wheel-flick.tsv): his Razer sends
-// a big first step, then a tail that coasts down to nothing over 0.8 s, with
-// no phase to tell them apart. Even notches never showed what he hit on 2 Dec.
+// Mike's own flick, replayed (features/tools/wheel-flick.tsv): his wheel,
+// smoothed by his Mikey Mouse tool, sends a big first step, then a tail that
+// coasts down to nothing over 0.8 s, with no phase to tell them apart. Even
+// notches never showed what he hit on 2 Dec.
 // A real flick zooms the board a long way, which slides the card under the
 // window's middle, so this aims at the card's left edge: just outside it
 // (the board) and just inside it (the page), which stay either side of it

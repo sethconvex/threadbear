@@ -1,6 +1,8 @@
-# One flick down on Mike's Razer DeathAdder V3 (recorded 2 Dec 2026 with a
-# listen-only event tap): ms since the flick began, then the pixel step.
-# The first steps are the finger; the rest is the wheel coasting.
+# One flick down on Mike's Razer DeathAdder V3, smoothed by his Mikey Mouse
+# tool (recorded 2 Dec 2026 with a listen-only event tap): ms since the flick
+# began, then the pixel step. The Razer's wheel is notched; Mikey Mouse turns
+# each notch into a glide, so the first steps are the finger and the rest is
+# the glide coasting.
 0.0	-455
 0.6	-6
 37.9	-674

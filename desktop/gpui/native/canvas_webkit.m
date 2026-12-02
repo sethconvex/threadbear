@@ -329,17 +329,19 @@ static void tb_place_in_parent(NSView *view, NSRect slot) {
   [super mouseDown:event];
 }
 
-// Intercept mouse-wheel scroll (including pixel-reporting wheels like Mike's
-// Razer: phase == None && momentumPhase == None, matching gpui-pre-macos),
-// trackpad pan, and Cmd/Ctrl+trackpad scroll BEFORE WebKit dispatches to any
+// Intercept mouse-wheel scroll (including pixel-reporting wheels, such as one
+// smoothed by a tool like Mike's Mikey Mouse: phase == None &&
+// momentumPhase == None, matching gpui-pre-macos), trackpad pan, and
+// Cmd/Ctrl+trackpad scroll BEFORE WebKit dispatches to any
 // child iframe. Only a live HTML card that actually has scrollable content
 // takes plain wheel/trackpad scroll; non-scrollable cards let the wheel zoom
 // the board cleanly instead of chaining into a vertical board pan.
 //
-// A mouse wheel goes by flicks. Mike's Razer (a smooth-scrolling wheel) sends
-// each flick as a big first step and then a tail that coasts down to nothing
-// over about 0.8 s, every 17 to 40 ms, with no phase to say which is which
-// (recorded 2 Dec 2026: 196, 186, 137 ... 4, 2, 1 px). He wants the flick to
+// A mouse wheel goes by flicks. A smooth-scrolling tool (Mike's Mikey Mouse,
+// on his Razer's notched wheel) sends each flick as a big first step and then
+// a tail that coasts down to nothing over about 0.8 s, every 17 to 40 ms, with
+// no phase to say which is which (recorded 2 Dec 2026: 196, 186, 137 ... 4, 2,
+// 1 px). He wants the flick to
 // stay with what was under the pointer when it started, and a fresh flick to
 // go to what's under the pointer then, even while the last one still coasts.
 // Routing each event alone sent the coasting tail into whatever the pointer
