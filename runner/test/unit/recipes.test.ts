@@ -340,19 +340,22 @@ test('recipes: one that switches a built-in feature tracks setup, pause, resume 
   assert.deepEqual(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).mailWatch, { command: '/usr/local/bin/fetch-mail', everyMinutes: 10, enabled: true });
   assert.equal(w.recipes.get('email-watcher').state, 'on');
 
-  // Removing pauses it (preserving command + everyMinutes) and returns to add.
+  // Removing clears mailWatch from runner.json (leaving script files on disk) and returns to add.
   await w.recipes.remove('email-watcher');
-  assert.deepEqual(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).mailWatch, { command: '/usr/local/bin/fetch-mail', everyMinutes: 10, enabled: false });
+  assert.equal(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).mailWatch, undefined);
   assert.equal(w.recipes.get('email-watcher').state, 'add');
 
-  // Re-adding does NOT re-enable the old command before the new setup thread asks the user,
-  // and shows off (not switch-on settingUp) since a paused command is already configured.
+  // Re-adding starts cleanly in settingUp (so the setup-thread link shows and flipping the switch
+  // cannot run an old command before setup finishes).
   w.recipes.add('email-watcher');
-  assert.equal(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).mailWatch.enabled, false);
-  assert.equal(w.recipes.get('email-watcher').state, 'off');
+  assert.equal(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).mailWatch, undefined);
+  assert.equal(w.recipes.get('email-watcher').state, 'settingUp');
+  await w.recipes.setOn('email-watcher', true);
+  assert.equal(w.recipes.get('email-watcher').state, 'settingUp');
+  assert.equal(mailWatchStatus(w.home).on, false);
 
   // An older runner that had kept on: true in recipes.json and paused via Settings > Experiments
-  // (experiments.mailWatch: false) also shows off — one click turns it back on.
+  // (experiments.mailWatch: false) shows off — one click turns it back on.
   fs.writeFileSync(cfgPath, JSON.stringify({ experiments: { mailWatch: false }, mailWatch: { command: '/usr/local/bin/fetch-mail' } }));
   assert.equal(w.recipes.get('email-watcher').state, 'off');
   await w.recipes.setOn('email-watcher', true);
@@ -360,7 +363,6 @@ test('recipes: one that switches a built-in feature tracks setup, pause, resume 
 
   // Fresh setup finishing with enabled: false (user asked to leave it paused) also shows off.
   await w.recipes.remove('email-watcher');
-  fs.writeFileSync(cfgPath, JSON.stringify({}));
   w.recipes.add('email-watcher');
   assert.equal(w.recipes.get('email-watcher').state, 'settingUp');
   fs.writeFileSync(cfgPath, JSON.stringify({ mailWatch: { command: '/usr/local/bin/fetch-mail', enabled: false } }));

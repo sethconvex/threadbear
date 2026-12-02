@@ -200,11 +200,13 @@ test('mailWatch: old experiments.mailWatch=false stays off before and after star
   migrateMailWatchSetting(emptyHome);
   assert.deepEqual(JSON.parse(fs.readFileSync(emptyCfg, 'utf8')), {});
 
-  // setMailWatchEnabled preserves existing settings on pause/resume/remove, and drops empty mailWatch on remove.
+  // setMailWatchEnabled preserves existing settings on pause/resume, and removes mailWatch on remove.
   setMailWatchEnabled(home, true);
   assert.deepEqual(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).mailWatch, { command: 'fetch', everyMinutes: 10, digestAt: ['08:00'], enabled: true });
-  setMailWatchEnabled(home, false, { remove: true });
+  setMailWatchEnabled(home, false);
   assert.deepEqual(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).mailWatch, { command: 'fetch', everyMinutes: 10, digestAt: ['08:00'], enabled: false });
+  setMailWatchEnabled(home, false, { remove: true });
+  assert.equal(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).mailWatch, undefined);
 
   setMailWatchEnabled(emptyHome, false);
   assert.deepEqual(JSON.parse(fs.readFileSync(emptyCfg, 'utf8')).mailWatch, { enabled: false });

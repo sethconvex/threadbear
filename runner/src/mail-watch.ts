@@ -66,8 +66,10 @@ export function mailWatchStatus(home: string): { configured: boolean; on: boolea
 }
 
 // Persists mailWatch.enabled in runner.json while keeping command and all
-// other settings intact. On remove with no command configured, deletes the
-// empty mailWatch entry so runner.json stays clean.
+// other settings intact. On remove, drops the mailWatch section from
+// runner.json (like remove deletes schedules for schedule recipes; the script
+// file in the recipe folder stays on disk), so re-adding starts cleanly in
+// settingUp without a stale command lingering.
 export function setMailWatchEnabled(home: string, on: boolean, opts?: { remove?: boolean }): void {
   const json = readRunnerJson(home);
   let hadExp = false;
@@ -76,7 +78,7 @@ export function setMailWatchEnabled(home: string, on: boolean, opts?: { remove?:
     if (!Object.keys(json.experiments).length) delete json.experiments;
     hadExp = true;
   }
-  if (opts?.remove && !json.mailWatch?.command?.trim()) {
+  if (opts?.remove) {
     if (json.mailWatch) {
       const { mailWatch: _mw, ...rest } = json;
       writeRunnerJson(home, rest);
