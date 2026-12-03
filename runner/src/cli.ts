@@ -2,10 +2,11 @@
 import { parseArgs } from 'node:util';
 import { startedByFlags } from './started-by-flags.ts';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { loadConfig, runnerUrl, RunnerJsonError } from './config.ts';
 import { connectTb, onDisk, ownerOnly } from './tb-connect.ts';
-import { RunnerClient } from './client.ts';
+import { RpcClientError, RunnerClient } from './client.ts';
 import { poolLine, sameEmailWarnings } from './pools.ts';
 import { resetHintWords } from './reset-hint.ts';
 import { resetTime } from './usage.ts';
@@ -18,7 +19,8 @@ import { DEV_HELP, formatModels, logsCommand, runDev } from './tb-dev.ts';
 import { findWorktreePatch, isInside } from './patches.ts';
 import { patchCheckCommand } from './patch-check.ts';
 import { TRUST_ALL } from './patch-trust.ts';
-import { checkoutTop, land, landTargetFromGit, realpath, type LandTarget } from './worktrees.ts';
+import { checkoutTop, land, landTargetFromGit, preflightLand, realpath, type LandTarget } from './worktrees.ts';
+import { isInsideMacSandbox } from './sandbox-ready.ts';
 import { experimentOn } from './experiments.ts';
 import { findWeaveDriver } from './weave-merge.ts';
 import { landRefusal, pushAfterLanding } from './follow-origin.ts';
@@ -76,6 +78,7 @@ const OPTIONS = {
   'despite-red': { type: 'boolean' },
   quiet: { type: 'boolean' },
   'allow-format': { type: 'string' },
+  'expect-commit': { type: 'string' },
   // tb-dev.ts
   last: { type: 'string' },
   tools: { type: 'boolean' },
@@ -249,7 +252,7 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   activity: ['since', 'thread', 'summary', 'json'],
   export: ['out'],
   rpc: [],
-  land: ['dry-run', 'despite-red', 'allow-format', 'full'],
+  land: ['dry-run', 'despite-red', 'allow-format', 'full', 'expect-commit'],
   'red-watch': ['quiet'],
   runner: ['ssh', 'out', 'id', 'json', 'finish', 'replace', 'drop', 'snapshot', 'keys-checked', 'lock-out', 'purge'],
 };
@@ -259,7 +262,7 @@ const COMMAND_FLAGS: Record<string, string[]> = {
 // restart --now --force) or withdraw someone else's deploy.
 // --despite-red did something until 24 Nov, when red stopped holding a
 // landing: taken still, so a habit or an old script doesn't fail.
-const HIDDEN_FLAGS = new Set(['force', 'despite-red']);
+const HIDDEN_FLAGS = new Set(['force', 'despite-red', 'expect-commit']);
 
 // `tb show --help`: the help lines for that command (its usage line and
 // the indented lines under it), or undefined for a command it doesn't know.
@@ -330,9 +333,17 @@ async function main(argv: string[]): Promise<number> {
   // In a process of its own, which a time limit stopping this tb can't
   // reach once its check has started (land-detach.ts).
   if (cmd === 'land') {
+    const dryRun = Boolean(values['dry-run']);
+    const allowFormat = typeof values['allow-format'] === 'string' ? values['allow-format'] : undefined;
+    const full = Boolean(values.full);
+    const expectCommit = typeof values['expect-commit'] === 'string' ? values['expect-commit'] : undefined;
     const worker = landWorker();
+    if (!worker || isInsideMacSandbox() || Boolean(process.env.THREADBEAR_THREAD_KEY)) {
+      const gated = await restrictedLand(cfg, dryRun, allowFormat, full);
+      if (gated !== undefined) return gated;
+    }
     if (!worker && detachable()) return landInBackground(argv);
-    return landCommand(cfg, Boolean(values['dry-run']), worker?.onLocked, typeof values['allow-format'] === 'string' ? values['allow-format'] : undefined, Boolean(values.full));
+    return landCommand(cfg, dryRun, worker?.onLocked, allowFormat, full, expectCommit);
   }
   // Checks GitHub first and only connects to the runner when a workflow
   // actually needs a fix thread started or told, so a busy or restarting
@@ -394,14 +405,18 @@ type Flags = Record<string, string | boolean | string[] | undefined>;
 // worktrees of their own with its THREADBEAR_THREAD_ID, and went for the
 // parent's (GPUI port thread, 11 Nov). The check is the one in that
 // worktree's own patch, so a branch that changes it lands under its own.
-async function landCommand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, onLocked?: () => boolean, allowFormat?: string, full = false): Promise<number> {
-  const here = process.cwd();
+async function resolveLandTarget(
+  cfg: ReturnType<typeof loadConfig>,
+  here: string,
+  threadId: string | undefined,
+  threadSummary?: ThreadSummary,
+): Promise<{ target: Omit<LandTarget, 'check'>; from: string; ownWorktree: boolean } | { error: string }> {
   let target: Omit<LandTarget, 'check'> | undefined;
   let from = here;
-  const threadId = process.env.THREADBEAR_THREAD_ID;
+  let ownWorktree = false;
   let notThreads = '';
   if (threadId) {
-    const t = await threadFromRunner(cfg, threadId);
+    const t = threadSummary ?? (await threadFromRunner(cfg, threadId));
     if (t?.worktree) {
       const top = await checkoutTop(here);
       // Git finding no checkout where a folder above has a .git (unreadable,
@@ -409,12 +424,12 @@ async function landCommand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, 
       // a sub-agent's, so don't fall back to the thread's (Codex, 11 Nov).
       const dotGit = top ? undefined : nearestDotGit(here);
       if (dotGit && !sameDir(dotGit, t.worktree.path) && !sameDir(dotGit, t.worktree.mainCheckout)) {
-        console.error(`Git couldn't read the checkout at ${dotGit}, so nothing landed. It didn't land this thread's worktree, ${t.worktree.path}, either: run tb land in that folder to land it.`);
-        return 1;
+        return { error: `Git couldn't read the checkout at ${dotGit}, so nothing landed. It didn't land this thread's worktree, ${t.worktree.path}, either: run tb land in that folder to land it.` };
       }
       const own = !top || sameDir(top, t.worktree.path) || sameDir(top, t.worktree.mainCheckout);
       if (own) {
         target = t.worktree;
+        ownWorktree = true;
         if (!top || !sameDir(top, t.worktree.path)) from = isInside(t.cwd, t.worktree.path) ? t.cwd : t.worktree.path;
       } else {
         notThreads = ` (It didn't land this thread's worktree, ${t.worktree.path}, as you're in another checkout: run tb land in that folder to land it.)`;
@@ -423,39 +438,155 @@ async function landCommand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, 
   }
   if (!target) {
     const found = await landTargetFromGit(here, threadId);
-    if (!found.target) {
-      console.error(found.reason + notThreads);
-      return 1;
-    }
+    if (!found.target) return { error: found.reason + notThreads };
     target = found.target;
   }
   const refused = landRefusal(cfg.home, target.mainCheckout);
-  if (refused) {
-    console.error(refused);
-    return 1;
-  }
+  if (refused) return { error: refused };
+  return { target, from, ownWorktree };
+}
+
+function landMergeDriver(cfg: ReturnType<typeof loadConfig>, target: Omit<LandTarget, 'check'>, dryRun: boolean) {
   // Optional semantic merge driver during `tb land` (experiment: weaveMerge).
   const wantWeave = experimentOn(cfg.home, 'weaveMerge');
   const weaveBin = wantWeave ? findWeaveDriver({ excludeRoots: [target.path, target.mainCheckout] }) : undefined;
-  const mergeDriver = weaveBin
+  if (wantWeave && !weaveBin) {
+    console.log('weaveMerge is on, but weave-driver was not found; using git merge.');
+  }
+  return weaveBin
     ? {
         driver: weaveBin,
         ...(dryRun ? {} : { logPath: path.join(cfg.home, 'weave-merges.jsonl') }),
         repo: path.basename(target.mainCheckout),
       }
     : undefined;
-  if (wantWeave && !weaveBin) {
-    console.log('weaveMerge is on, but weave-driver was not found; using git merge.');
+}
+
+// Below Full access (or inside a macOS Seatbelt sandbox), `tb land` cannot
+// safely or reliably run landing checks inside the agent's shell sandbox.
+// For a limited thread's own worktree, rebase/preflight locally and ask the
+// runner via a commit-pinned approval card (`threads.land`) to land outside
+// the sandbox. Returns an exit code when handled, or undefined to continue
+// with an ordinary unsandboxed landing.
+async function restrictedLand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, allowFormat?: string, full = false): Promise<number | undefined> {
+  const threadId = process.env.THREADBEAR_THREAD_ID;
+  const hasThreadKey = Boolean(process.env.THREADBEAR_THREAD_KEY);
+  const sandboxed = isInsideMacSandbox();
+  if (!threadId && !hasThreadKey) {
+    if (!sandboxed) return undefined;
+    console.error("tb land cannot run landing checks inside a macOS sandbox (nested sandbox-exec, ps and ditto are blocked). Click Land in Threadbear or run tb land outside the sandbox.");
+    return 1;
   }
+  let client: RunnerClient | undefined;
+  try {
+    client = await connectTb(cfg, undefined, { hello: true, retryMs: 12_000 });
+  } catch {
+    if (sandboxed) {
+      console.error("tb land cannot run landing checks inside a macOS sandbox, and couldn't reach the runner to ask for approval. Click Land in Threadbear or run tb land outside the sandbox.");
+      return 1;
+    }
+    if (hasThreadKey) {
+      console.error("Couldn't reach the runner to check this thread's access, so tb land stopped. Click Land in Threadbear or run tb land from a terminal.");
+      return 1;
+    }
+    return undefined;
+  }
+  try {
+    let whoami: { threadId?: string; mode?: string; limited?: boolean } = {};
+    try {
+      whoami = await client.call<{ threadId?: string; mode?: string; limited?: boolean }>('auth.whoami');
+    } catch {
+      if (hasThreadKey && sandboxed) {
+        console.error("This runner is too old for landing approval cards, and tb land cannot run checks inside a macOS sandbox. Click Land in Threadbear or switch to Full access.");
+        return 1;
+      }
+    }
+    if (!whoami.limited) {
+      if (!sandboxed) return undefined;
+      console.error("tb land cannot run landing checks inside this turn's macOS sandbox (Claude's sandbox opens on the next turn after switching to Full access). Send a new message so the next turn runs unsandboxed, or click Land in Threadbear.");
+      return 1;
+    }
+    if (dryRun) {
+      console.error("tb land --dry-run cannot run landing checks from a thread below Full access. Run tb land (which asks on a card to land outside the sandbox), click Land, or switch to Full access.");
+      return 1;
+    }
+    const callerId = whoami.threadId ?? threadId;
+    if (!callerId) {
+      console.error("Couldn't identify this thread for landing approval. Click Land in Threadbear or switch to Full access.");
+      return 1;
+    }
+    const listed = await client.call<{ threads: ThreadSummary[] }>('threads.list', { include: ['inbox', 'snoozed', 'archived'] });
+    const summary = listed.threads.find((t) => t.id === callerId);
+    const resolved = await resolveLandTarget(cfg, process.cwd(), callerId, summary);
+    if ('error' in resolved) {
+      console.error(resolved.error);
+      return 1;
+    }
+    if (!resolved.ownWorktree) {
+      console.error(`This thread is on ${whoami.mode ?? 'restricted access'}, so tb land cannot run landing checks for another checkout (${resolved.target.path}). Switch to Full access or run tb land from a terminal.`);
+      return 1;
+    }
+    const prep = await preflightLand(resolved.target, {
+      ...(allowFormat ? { allowFormat } : {}),
+    });
+    if (prep.status === 'upToDate') return 0;
+    if (prep.status === 'error') return prep.code;
+
+    console.log(`Waiting for approval in Threadbear to land ${resolved.target.branch} (${prep.commit.slice(0, 9)}) outside the sandbox...`);
+    const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+    const onStop = (s: NodeJS.Signals) => {
+      client?.close();
+      process.exit(128 + (os.constants.signals[s] ?? 15));
+    };
+    for (const s of signals) process.once(s, onStop);
+    try {
+      const res = await client.call<{ ok: boolean; exitCode?: number; text?: string; denied?: boolean }>('threads.land', {
+        threadId: callerId,
+        commit: prep.commit,
+        ...(full ? { full: true } : {}),
+        ...(allowFormat ? { allowFormat } : {}),
+      });
+      if (res.text) {
+        if (res.ok) process.stdout.write(res.text.endsWith('\n') ? res.text : res.text + '\n');
+        else process.stderr.write(res.text.endsWith('\n') ? res.text : res.text + '\n');
+      }
+      return res.ok ? 0 : (res.exitCode ?? 1);
+    } catch (e) {
+      if (e instanceof RpcClientError && (e.code === -32601 || (e.code === -32060 && /calling threads\.land/i.test(e.message)))) {
+        console.error('This runner is too old for landing approval cards. Click Land in Threadbear or switch this thread to Full access.');
+        return 1;
+      }
+      console.error((e as Error).message);
+      return 1;
+    } finally {
+      for (const s of signals) process.removeListener(s, onStop);
+    }
+  } finally {
+    client.close();
+  }
+}
+
+async function landCommand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, onLocked?: () => boolean, allowFormat?: string, full = false, expectCommit?: string): Promise<number> {
+  const resolved = await resolveLandTarget(cfg, process.cwd(), process.env.THREADBEAR_THREAD_ID);
+  if ('error' in resolved) {
+    console.error(resolved.error);
+    return 1;
+  }
+  const { target, from } = resolved;
+  const mergeDriver = landMergeDriver(cfg, target, dryRun);
   // Each red workflow is said once, though the landing asks twice.
   const saidRed = new Set<string>();
+  const checkSource = expectCommit ? target.mainCheckout : from;
   return land(target, {
     dryRun,
-    checkFrom: path.relative(realpath(target.path), realpath(from)),
+    checkFrom: expectCommit ? '' : path.relative(realpath(target.path), realpath(from)),
     // Read after the landing lock and rebase: main may have changed the
-    // check while we waited. Running tb land asks for this patch's check.
-    readCheck: async () => (await findWorktreePatch(from, undefined, undefined, undefined, TRUST_ALL, true))?.check,
+    // check while we waited. For an approval-pinned landing (`expectCommit`),
+    // read from mainCheckout (the already-trusted patch shown on the card),
+    // never from the branch's worktree.
+    readCheck: async () => (await findWorktreePatch(checkSource, undefined, undefined, undefined, TRUST_ALL, true))?.check,
     ...(allowFormat ? { allowFormat } : {}),
+    ...(expectCommit ? { expectCommit } : {}),
     // The whole check, no step skipped for having passed before.
     full,
     // A workflow red on main that this sets off gets a line, and holds

@@ -133,6 +133,7 @@ export const THREAD_METHODS = new Set([
   'panels.convexDeployments',
   'panels.convexLogin',
   'actions.run',
+  'threads.land',
   'patches.trust',
   'patches.untrust',
   'threads.subagent',
@@ -1203,6 +1204,19 @@ export class RpcServer {
         return r.untrustPatches(reqString(p, 'threadId'), reqString(p, 'file'));
       case 'actions.run':
         return r.runAction(reqString(p, 'threadId'), reqString(p, 'actionId'));
+      case 'threads.land': {
+        if (this.opts.onlyOwn) {
+          throw new RpcError(ErrorCode.other, 'This runner is handing over to a new release; run tb land again once handover finishes, or click Land.');
+        }
+        const threadId = reqString(p, 'threadId');
+        const commit = reqString(p, 'commit');
+        const allowFormat = optString(p, 'allowFormat');
+        const ac = new AbortController();
+        const onClose = () => ac.abort();
+        conn.ws.once('close', onClose);
+        return r.requestLand(threadId, { commit, full: p.full === true, ...(allowFormat ? { allowFormat } : {}) }, ac.signal)
+          .finally(() => conn.ws.off('close', onClose));
+      }
       // Mike's click on the limit box, a Usage row or a login list; never a
       // thread's (rpc-gate refuses it). With another runner's runnerId, the
       // same subscription here if this runner has it, else through Convex.

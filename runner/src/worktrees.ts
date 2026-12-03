@@ -436,7 +436,200 @@ export type LandOptions = {
   // Absolute path to weave-driver (experiment: weaveMerge): passed via
   // `-c merge.default=weave` on land's rebase, merge and merge-tree calls.
   mergeDriver?: MergeDriverOption;
+  // Approved commit pin (`--expect-commit <sha>`): passed by the runner when
+  // landing a branch after user approval from a thread below Full access. Both
+  // before the first prepare and after acquiring the landing lock, HEAD must
+  // match the expected commit with a clean working tree or nothing runs.
+  expectCommit?: string;
 };
+
+export type PrepareLandResult =
+  | { status: 'ready'; commit: string; base: string; hasMerge: boolean; commits: string }
+  | { status: 'upToDate' }
+  | { status: 'error'; code: number };
+
+// Files under any `.threadbear` folder changed by `commit` relative to
+// `refs/heads/main`, parsed NUL-delimited (`-z`) with `--no-renames` so
+// quoted/Unicode names and renames out of `.threadbear/` cannot bypass the
+// check. Returns undefined when git cannot read the diff.
+export async function patchFolderChanges(cwd: string, commit: string): Promise<string[] | undefined> {
+  const r = await git(cwd, ['diff', '-z', '--no-renames', '--name-only', `refs/heads/${MAIN}...${commit}`]);
+  if (!r.ok) return undefined;
+  return r.stdout.split('\0').filter((f) => f && /(^|\/)\.threadbear(\/|$)/i.test(f));
+}
+
+// Read-only preflight for `tb land` below Full access (no lock file created,
+// no rebase writing working-tree files). Works inside Codex's read-only
+// sandbox and macOS Seatbelt even when main changed `.threadbear/`.
+export async function preflightLand(t: LandTarget, opts: Pick<LandOptions, 'out' | 'err' | 'allowFormat'> = {}): Promise<PrepareLandResult> {
+  const out = opts.out ?? ((l: string) => process.stdout.write(l + '\n'));
+  const err = opts.err ?? ((l: string) => process.stderr.write(l + '\n'));
+  const fail = (...lines: string[]): PrepareLandResult => {
+    err(lines.join('\n'));
+    return { status: 'error', code: 1 };
+  };
+  const head = await gitOut(t.path, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  if (head === undefined) return fail(`${t.path} isn't a git checkout, so there's nothing to land.`);
+  if (head !== t.branch) return fail(`The worktree at ${t.path} is on ${head}, not ${t.branch}. Check out ${t.branch} there, then run tb land again.`);
+  const notReady = await mainNotReady(t.mainCheckout);
+  if (notReady) return fail(notReady);
+  const status = await gitOut(t.path, ['status', '--porcelain', '--untracked-files=all']);
+  if (status === undefined) return fail(`Couldn't read git status in ${t.path}.`);
+  if (status) {
+    return fail(
+      `There are uncommitted changes in ${t.path}, so nothing landed:`,
+      ...status.split('\n').map((l) => `  ${l}`),
+      'Commit them (or remove them), then run tb land again.',
+    );
+  }
+  const base = await gitOut(t.path, ['rev-parse', '--verify', `refs/heads/${MAIN}`]);
+  const commit = await gitOut(t.path, ['rev-parse', 'HEAD']);
+  if (!base || !commit) return fail(`Couldn't read ${MAIN} or HEAD in ${t.path}, so nothing landed.`);
+  const commits = await gitOut(t.path, ['log', '--oneline', '--first-parent', `${base}..${commit}`]);
+  if (commits === undefined) return fail(`Couldn't read what ${t.branch} has to land in ${t.path}, so nothing landed.`);
+  if (!commits) {
+    out(`Nothing to land: ${t.branch} has no commits that aren't on ${MAIN}.`);
+    return { status: 'upToDate' };
+  }
+  const merges = await gitOut(t.path, ['rev-list', '--merges', `${base}..${commit}`]);
+  if (merges === undefined) return fail(`Couldn't read ${t.branch}'s history in ${t.path}, so nothing landed.`);
+  const hasMerge = Boolean(merges);
+  const patchFiles = await patchFolderChanges(t.path, commit);
+  if (patchFiles === undefined) return fail(`Couldn't read changed files in ${t.path}, so nothing landed.`);
+  if (patchFiles.length) {
+    return fail(
+      `This branch changes .threadbear/ patch files (${patchFiles.slice(0, 5).join(', ')}${patchFiles.length > 5 ? ` (+${patchFiles.length - 5} more)` : ''}), which cannot be landed via an approval card below Full access.`,
+      'Review those changes and click Land in Threadbear or switch this thread to Full access.',
+    );
+  }
+  const unread = await unreadImportant(t.path, `${base}..${commit}`);
+  if (unread === undefined) return fail(`Couldn't read ${t.branch}'s commit messages in ${t.path}, so nothing landed.`);
+  if (unread.length) {
+    return fail(
+      `These commits have an Important: line that git doesn't read as a trailer, so a release wouldn't flag them and nothing landed:`,
+      ...unread.map((l) => `  ${l}`),
+      'Put the Important: line in the same last paragraph as Co-Authored-By (no blank line between them), or at the end of the message if there is none. Use git commit --amend or git rebase to reword, then run tb land again.',
+    );
+  }
+  const added = await formatChanges(t.path, base, commit).catch(() => undefined);
+  if (!added) return fail(`Couldn't read ${t.branch}'s .git-blame-ignore-revs or its format config in ${t.path}, so nothing landed.`);
+  if ((added.entries.length || added.configs.length) && opts.allowFormat !== added.id) {
+    const q = (s: string) => JSON.stringify(s);
+    return fail(
+      `${t.branch} changes what later tb lands run on this Mac to format code (.git-blame-ignore-revs), so nothing landed:`,
+      ...added.entries.map((e) => `  ${e.adds ? 'format-tool' : 'format-command'} ${q(e.command)} over ${e.paths.map(q).join(' ')}${e.config.length ? `, config ${e.config.map(q).join(' ')}` : ''} (${q(e.subject)})`),
+      ...added.configs.map((p) => `  config file ${q(p)} changed`),
+      `If that's meant, land it with tb land --allow-format ${added.id}.`,
+    );
+  }
+  const behind = !(await git(t.path, ['merge-base', '--is-ancestor', base, commit])).ok;
+  if (behind) {
+    // merge-tree --write-tree writes tree objects to .git/objects, which fails
+    // in a read-only sandbox (Codex Auto/Ask). Only report a conflict when git
+    // actually reports one (exit 1 with conflict output and no write error);
+    // otherwise let the runner's landing check the rebase.
+    const mt = await git(t.path, ['merge-tree', '--write-tree', '--name-only', base, commit]);
+    if (!mt.ok && mt.code === 1 && !/unknown option|usage:|read-only|permission denied|operation not permitted|insufficient permission|unable to create|unable to write/i.test(mt.stderr)) {
+      const files = mt.stdout.split('\n').slice(1).map((l) => l.trim()).filter((l) => l && !/^CONFLICT\b|^Auto-merging\b/.test(l));
+      return fail(
+        `Merging with ${MAIN} would conflict${files.length ? ' in:\n' + files.map((f) => `  ${f}`).join('\n') : '.'}`,
+        `Sort out the conflict with ${MAIN} (or click Land / switch to Full access if .threadbear/ changed), then run tb land again.`,
+      );
+    }
+  }
+  return { status: 'ready', commit, base, hasMerge, commits };
+}
+
+type PinSnapshot = {
+  expected: string;
+  base: string;
+  hasMerge: boolean;
+  behind: boolean;
+  trail: string;
+};
+
+async function takePinSnapshot(t: LandTarget, expected: string, err: (line: string) => void): Promise<PinSnapshot | undefined> {
+  if (!(await verifyExpectedCommit(t, expected, err))) return undefined;
+  const patchFiles = await patchFolderChanges(t.path, expected);
+  if (patchFiles === undefined) {
+    err(`Couldn't read changed files for ${expected.slice(0, 9)}, so nothing ran.`);
+    return undefined;
+  }
+  if (patchFiles.length) {
+    err(`Approved landing refused: ${expected.slice(0, 9)} changes .threadbear/ patch files (${patchFiles.slice(0, 5).join(', ')}). Click Land in Threadbear or use Full access.`);
+    return undefined;
+  }
+  const base = await gitOut(t.path, ['rev-parse', '--verify', `refs/heads/${MAIN}`]);
+  const merges = base ? await gitOut(t.path, ['rev-list', '--merges', `${base}..${expected}`]) : undefined;
+  const trail = base ? await gitOut(t.path, ['log', '--format=%an%x00%ae%x00%at%x00%B', `${base}..${expected}`]) : undefined;
+  if (!base || merges === undefined || trail === undefined) {
+    err(`Couldn't read commit metadata for ${expected.slice(0, 9)}, so nothing ran.`);
+    return undefined;
+  }
+  const behind = !(await git(t.path, ['merge-base', '--is-ancestor', base, expected])).ok;
+  return { expected, base, hasMerge: Boolean(merges), behind, trail };
+}
+
+async function verifyPinnedPrepare(
+  t: LandTarget,
+  snap: PinSnapshot,
+  ready: { hasMerge: boolean; base: string; commit: string },
+  err: (line: string) => void,
+): Promise<boolean> {
+  if (!(await verifyExpectedCommit(t, ready.commit, err))) return false;
+  // Ensure prepare() resolved actual refs/heads/main (not a shadowing tag named main).
+  const realMain = await gitOut(t.path, ['rev-parse', '--verify', `refs/heads/${MAIN}`]);
+  if (!realMain || ready.base !== realMain) {
+    err(`main ref mismatch during preflight (expected ${realMain?.slice(0, 9) ?? '?'}, saw ${ready.base.slice(0, 9)}; check for a tag named ${MAIN}), so nothing ran.`);
+    return false;
+  }
+  const patchFiles = await patchFolderChanges(t.path, ready.commit);
+  if (!patchFiles || patchFiles.length) {
+    err(`The worktree changed .threadbear/ patch files during preflight, so nothing ran.`);
+    return false;
+  }
+  if (ready.commit === snap.expected) return true;
+  // If main did not move and the branch was not behind main, HEAD must remain
+  // the exact approved SHA; a different SHA means another process committed.
+  if (!snap.behind && ready.base === snap.base) {
+    err(`The worktree changed during preflight (expected ${snap.expected.slice(0, 9)}, found ${ready.commit.slice(0, 9)}), so nothing ran. Run tb land again.`);
+    return false;
+  }
+  if (snap.hasMerge) {
+    const p1 = await gitOut(t.path, ['rev-parse', `${ready.commit}^1`]);
+    const p2 = await gitOut(t.path, ['rev-parse', `${ready.commit}^2`]);
+    if (p1 !== snap.expected || p2 !== ready.base) {
+      err(`The merge commit no longer matches the approved commit ${snap.expected.slice(0, 9)}, so nothing ran. Run tb land again.`);
+      return false;
+    }
+  } else {
+    const afterTrail = await gitOut(t.path, ['log', '--format=%an%x00%ae%x00%at%x00%B', `${ready.base}..${ready.commit}`]);
+    if (afterTrail !== snap.trail) {
+      err(`The commits on ${t.branch} changed during preflight, so nothing ran. Run tb land again.`);
+      return false;
+    }
+  }
+  // Verify the exact resulting tree matches an independent clean merge of the
+  // immutable approved commit onto ready.base, so an amend with identical
+  // author metadata/message cannot slip unapproved file contents into the tree.
+  const mt = await git(t.path, ['merge-tree', '--write-tree', ready.base, snap.expected]);
+  const expectedTree = mt.ok ? mt.stdout.split('\n')[0]?.trim() : undefined;
+  const actualTree = await gitOut(t.path, ['rev-parse', `${ready.commit}^{tree}`]);
+  if (!expectedTree || !actualTree || actualTree !== expectedTree) {
+    err(`The tree of ${t.branch} after rebasing/merging does not match the approved commit ${snap.expected.slice(0, 9)}, so nothing ran. Run tb land again.`);
+    return false;
+  }
+  return true;
+}
+
+async function verifyExpectedCommit(t: LandTarget, expected: string, err: (line: string) => void): Promise<boolean> {
+  const branchNow = await gitOut(t.path, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const headNow = await gitOut(t.path, ['rev-parse', 'HEAD']);
+  const dirtyNow = await gitOut(t.path, ['status', '--porcelain', '--untracked-files=all']);
+  if (branchNow === t.branch && headNow === expected && dirtyNow === '') return true;
+  err(`The worktree changed after approval (expected clean ${t.branch} at ${expected.slice(0, 9)}, found ${branchNow ?? '?'} at ${headNow?.slice(0, 9) ?? '?'}${dirtyNow ? ' with uncommitted changes' : dirtyNow === undefined ? ' (unreadable status)' : ''}), so nothing ran. Run tb land again.`);
+  return false;
+}
 
 // The hosts a landing asked for, as check.sh would take them (an ssh host
 // name each, comma-separated), or undefined for none.
@@ -519,19 +712,25 @@ export async function land(t: LandTarget, opts: LandOptions = {}): Promise<numbe
     const unrecovered = await recoverDetached(t, gitDir, out, err);
     if (unrecovered !== undefined) return unrecovered;
     await recoverLandedFor(t, common, out);
+    const pinBefore = opts.expectCommit ? await takePinSnapshot(t, opts.expectCommit, err) : undefined;
+    if (opts.expectCommit && !pinBefore) return 1;
 
     // Refusals, and conflicts with main as it is now, come straight away
     // rather than after the wait. It's done again with the lock held, as
     // main will have moved.
     const ready = await prepare(t, out, err, opts.despiteRed ? undefined : opts.hold, opts.allowFormat, opts.mergeDriver);
     if (typeof ready === 'number') return ready;
+    if (pinBefore && !(await verifyPinnedPrepare(t, pinBefore, ready, err))) return 1;
+    const pinnedCommit = opts.expectCommit ? ready.commit : undefined;
 
-    // A dry run, and a branch with a merge on it (it's merged with main,
-    // never replayed onto others), are never put in someone else's check.
+    // A dry run, a branch with a merge on it (it's merged with main, never
+    // replayed onto others), and an approval-pinned landing (`expectCommit`,
+    // which must run alone and never join a shared queue) are never put in
+    // someone else's check.
     // The entry carries the check this branch asks for: only landings that
     // ask for the same one are checked together. Its own lock says its tb
     // is still there (a pid can be reused; a lock dies with its holder).
-    if (!opts.dryRun && !ready.hasMerge) {
+    if (!opts.dryRun && !ready.hasMerge && !opts.expectCommit) {
       try {
         const check = opts.readCheck ? await opts.readCheck() : t.check;
         const checkHost = askedHosts(opts.checkHost ?? process.env.THREADBEAR_CHECK_HOST).join(',');
@@ -654,9 +853,11 @@ export async function land(t: LandTarget, opts: LandOptions = {}): Promise<numbe
         return 1;
       }
       // An earlier tb of this branch, killed, may have landed while this one
-      // waited.
+      // waited. Verify the approved commit pin before anything else runs.
+      const pinLocked = pinnedCommit ? await takePinSnapshot(t, pinnedCommit, err) : undefined;
+      if (pinnedCommit && !pinLocked) return 1;
       await recoverLandedFor(t, common, out);
-      const code = await landLocked(t, opts, { file: timesFile, waitedMs: Date.now() - asked, entryId: entry?.id }, common, gitDir, mine?.limit === undefined ? undefined : { limit: mine.limit, at: mine.limitAt });
+      const code = await landLocked(t, opts, { file: timesFile, waitedMs: Date.now() - asked, entryId: entry?.id, pin: pinLocked }, common, gitDir, mine?.limit === undefined ? undefined : { limit: mine.limit, at: mine.limitAt });
       // Carried, with nobody to hear, and it didn't land: it stays in the
       // line for the holders after, as it would have a second earlier
       // (Gemini's review). A group it fails in refuses it in the end.
@@ -1976,7 +2177,7 @@ export function setAside(common: string, oldMain: string, newMain: string, holde
 async function landLocked(
   t: LandTarget,
   opts: LandOptions,
-  times: { file: string; waitedMs: number; entryId?: string },
+  times: { file: string; waitedMs: number; entryId?: string; pin?: PinSnapshot },
   common: string,
   gitDir: string,
   startLimit: { limit: number; at?: string } | undefined,
@@ -1993,6 +2194,7 @@ async function landLocked(
     // Steps 1 and 2 again: main has likely moved while this waited.
     const ready = await prepare(t, out, err, opts.despiteRed ? undefined : opts.hold, opts.allowFormat, opts.mergeDriver);
     if (typeof ready === 'number') return ready;
+    if (times.pin && !(await verifyPinnedPrepare(t, times.pin, ready, err))) return 1;
   const own = ready.commit;
   const main = ready.base;
   // A limit from a failed group check only holds while main is where it
@@ -2042,7 +2244,7 @@ async function landLocked(
     const formatAlone = !ownFormat || ownFormat.entries.length > 0 || ownFormat.configs.length > 0;
     groupLog?.discard();
     groupLog = undefined;
-    if (!opts.dryRun && !ready.hasMerge && !alone && !formatAlone) {
+    if (!opts.dryRun && !ready.hasMerge && !alone && !formatAlone && !opts.expectCommit) {
       groupLog = createWeaveLogBuffer(opts.mergeDriver);
       let stacked = await stackWaiting(t, common, main, limit, check ?? null, opts.checkFrom ?? '', withFixes, true, allowed, groupLog?.driver ?? opts.mergeDriver);
       let top = stacked.group.length ? await replayFormatted(t.path, main, own, stacked.tip, main, groupLog?.driver ?? opts.mergeDriver) : undefined;
@@ -2159,6 +2361,7 @@ async function landLocked(
       }
     }
     if (check && !skipCheck) {
+      if (opts.expectCommit && !(await verifyExpectedCommit(t, checked, err))) return 1;
       out(group.length
         ? `Running the check, together with ${together.join(', ')}: ${check}`
         : `Running the check: ${check}`);

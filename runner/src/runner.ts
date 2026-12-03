@@ -672,6 +672,8 @@ export type Runtime = {
   // `presses` count then, so a read that started before it keeps it.
   patches?: { cwd: string; key: string; at: number; base: PatchSet; set: PatchSet; refreshing: boolean; again?: boolean; read?: Promise<void>; loaded: boolean; live?: boolean; presses?: number; pressed?: Map<string, number> };
   runningActions?: Set<string>;
+  // A threads.land approval card is open for this thread (requestLand).
+  landApprovalPending?: boolean;
   // Turns in a row that a hook's message started, per hook. A hook that
   // keeps failing stops being told to the agent after HOOK_TELL_LIMIT, so
   // two can't go round for ever; a message from anyone else resets it.
@@ -810,6 +812,8 @@ export type RunnerDeps = {
   // tests pass /bin/sh -c and a short limit.
   actionShell?: string[];
   actionTimeoutMs?: number;
+  // Runs `tb land` for an approved threads.land request; tests pass a fake.
+  landRun?: (command: string, opts: { cwd: string; env: Record<string, string | undefined>; timeoutMs: number }) => Promise<CommandOutcome>;
   // A worktree's setup and turn hooks run at background priority
   // (background.ts) unless this is false. Tests not about priority turn it
   // off, as a background shell can wait seconds for a core on a busy Mac.
@@ -953,6 +957,7 @@ export class Runner {
   panelsRoot?: string;
   actionShell?: string[];
   actionTimeoutMs?: number;
+  landRun?: (command: string, opts: { cwd: string; env: Record<string, string | undefined>; timeoutMs: number }) => Promise<CommandOutcome>;
   backgroundJobs: boolean;
   openUrl: (url: string) => Promise<void>;
   convexKeys: ConvexKeys;
@@ -1091,6 +1096,7 @@ export class Runner {
     this.offThread = deps.offThread;
     this.actionShell = deps.actionShell;
     this.actionTimeoutMs = deps.actionTimeoutMs;
+    this.landRun = deps.landRun;
     this.backgroundJobs = deps.backgroundJobs ?? true;
     this.openUrl = deps.openUrl ?? openInBrowser;
     this.convexKeys = new ConvexKeys(

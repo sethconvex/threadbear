@@ -236,6 +236,10 @@ export class CallerGate {
       const title = this.deps.runner.has(threadId) ? this.deps.runner.get(threadId).title.replace(/\s+/g, ' ').trim() : 'Agent';
       return { ...rest, text: `${AGENT_MESSAGE_PREFIX}"${title}" (${threadId.slice(0, 8)})]\n\n${input.text}` };
     };
+    // A thread can only ask the runner to land its own worktree, never another's.
+    if (method === 'threads.land' && str(p, 'threadId') !== threadId) {
+      throw new RpcError(ErrorCode.notAllowed, "A thread can only ask to land its own worktree.");
+    }
     if (known?.mode === 'full') return method === 'threads.send' ? coordinatorInput(p) : p;
     if (GATED_READS.has(method)) return p;
     if (!known) throw new RpcError(ErrorCode.notAllowed, "This thread isn't one the runner knows now, so it can only read. Ask the user to do it in the app.");
@@ -311,6 +315,10 @@ export class CallerGate {
       }
       case 'threads.showPanel': {
         if (str(p, 'threadId') !== threadId) throw needs("opening another thread's panel", 'show_panel');
+        return p;
+      }
+      case 'threads.land': {
+        if (str(p, 'threadId') !== threadId) throw needs("landing another thread's worktree");
         return p;
       }
       case 'schedules.create':

@@ -280,6 +280,20 @@ elif [ "$E2E" = 1 ] && [ "$LOCAL" = 0 ]; then
   echo "--e2e runs on this Mac, which has the claude login it needs."
 fi
 
+# Running locally inside a macOS Seatbelt sandbox (Claude's Ask/Auto shell
+# sandbox) breaks steps that nest sandbox-exec (ThreadbearKit,
+# hang_sample_sandbox), ditto --hfsCompression (package_preview) and ps
+# (perf-lock-queue). Fail fast instead of burning tens of minutes on
+# sandbox-only failures; `--only` can still run narrow checks that work there.
+if [ "$(uname -s)" = Darwin ] && [ -z "$ONLY" ] && [ -x /usr/bin/sandbox-exec ] && [ -x /usr/bin/true ]; then
+  SANDBOX_ERR="$(/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>&1)"
+  if [ $? -ne 0 ] && plain "$SANDBOX_ERR" 'sandbox_apply|Operation not permitted'; then
+    echo "check.sh cannot run locally inside a macOS sandbox (Claude's Ask/Auto shell sandbox blocks nested sandbox-exec, ps and ditto)." >&2
+    echo "Run \`tb land\` (which asks on a card to land outside the sandbox), click Land, switch the thread to Full access, or pass --only for targeted checks." >&2
+    exit 1
+  fi
+fi
+
 export PATH="$(dirname "$NODE"):$PATH"
 export THREADBEAR_NODE="$NODE"
 FALLBACK="${THREADBEAR_CHECK_FALLBACK:-}"

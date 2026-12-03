@@ -166,7 +166,31 @@ and the repo's rulesets let it write only `cloud/**` branches: `main`, other
 branches and tags are refused, so push work as `cloud/<topic>` and say so.
 
 The Land chip has an hour for waiting and checking; other command actions
-keep their usual ten-minute limit. In an agent tool with its own shorter
+keep their usual ten-minute limit.
+
+### Landing from below Full access
+
+Threads below Full access (Claude's Ask, Auto and Plan modes run shells
+inside an OS sandbox; Codex's run in a read-only sandbox) cannot run a
+repo's landing check inside the sandbox (macOS Seatbelt forbids nested
+`sandbox-exec`, blocks `ps` and breaks `ditto --hfsCompression`), and must
+not silently trigger unsandboxed checks in the runner without the user's
+say-so. When `tb land` runs from such a thread in its own worktree, it runs
+a read-only preflight locally (clean tree, trailers, read-only conflict
+preview with `git merge-tree`, no `.threadbear/` patch changes), then calls
+`threads.land` with the exact commit SHA. Run `tb land` in the foreground
+there so the turn stays open while the approval card waits. The runner puts
+up a human-only Mac approval card (`noReview: true`) naming the branch,
+commit, commit subjects, the main checkout's trusted check command and any
+`--allow-format` changes; branches that modify `.threadbear/` patch files
+are refused with a prompt to review and click Land or switch to Full access.
+Once the user allows it, the runner re-verifies that `HEAD` still equals
+that commit with a clean tree and runs `tb land --expect-commit <sha>`
+outside the sandbox (alone, without stacking other queued landings, and
+reading the check from the main checkout). If a thread just switched to
+Full access mid-turn (whose Claude sandbox only opens on the next turn) or
+runs `tb land` inside a macOS sandbox without a runner, `tb land` fails
+fast instead of wasting time on sandbox-only test failures. In an agent tool with its own shorter
 command limit, run `tb land` in the background with a 2-hour timeout (7200000
 ms) and collect its result. On 28 Nov 2026 Gemini on OpenCode gave it 30
 minutes, which a landing waiting behind others outlasted, and OpenCode stopped

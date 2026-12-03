@@ -1510,6 +1510,9 @@ const NONE = LOADERS.map((k) => `${k}=`).join('|');
 // your environment, as running it in a terminal would.
 test('Daybreak 221: a trusted patch that sets loader variables from data it reads starts none of its hooks, live commands or checks with them', { skip: process.platform === 'win32' }, async (t) => {
   keepBuiltins(t);
+  // Start from a clean host env for the variables this test asserts are absent
+  // (e.g. a sandbox or user shell that already exports GIT_SSH_COMMAND).
+  for (const k of LOADERS) delete process.env[k];
   // As the runner does: the environment is copied as the first patch loads.
   sealsInTests(true);
   t.after(() => sealsInTests(false));

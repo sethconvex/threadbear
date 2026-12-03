@@ -5,9 +5,13 @@
 import type { Runner } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
 import type { Action, EventBody } from '../protocol.ts';
+import { ErrorCode, RpcError } from '../protocol.ts';
 import type { ThreadRecord } from '../store.ts';
 import { threadBinDir, threadEnv } from '../restart.ts';
-import { cleanUpWorktree, clearBuildCaches, git, mainCheckoutOf, makeWorktree, readPlainFile, realpath, sameSubfolder, stillCheckedOut, worktreeFolderNow, worktreeGone, type WorktreeRecord } from '../worktrees.ts';
+import { cleanUpWorktree, clearBuildCaches, git, mainCheckoutOf, makeWorktree, patchFolderChanges, readPlainFile, realpath, sameSubfolder, stillCheckedOut, worktreeFolderNow, worktreeGone, type WorktreeRecord } from '../worktrees.ts';
+import { untrustedGit } from '../safe-git.ts';
+import { landRefusal } from '../follow-origin.ts';
+import { formatChanges } from '../format-replay.ts';
 import { atomicWriteFileSync, isDirectory } from '../fsutil.ts';
 import { CLICKS_ONLY_NOTE } from '../platform.ts';
 import { sweepBorrows } from '../borrows.ts';
@@ -656,6 +660,182 @@ export const worktreesPart = {
   actionsOf(this: Runner, st: ThreadState, set: PatchSet): Action[] {
     const land = this.worktreeAction(st.rec);
     return land ? [...set.actions, land] : set.actions;
+  },
+
+  // Commit-pinned landing requested by a thread below Full access (`tb land`
+  // -> `threads.land`). Always puts up a human-only Mac approval card
+  // (`noReview: true`) naming the exact commit, re-verifies HEAD and a clean
+  // tree after approval, and runs `tb land --expect-commit <commit>` outside
+  // the agent's sandbox as the runner.
+  async requestLand(
+    this: Runner,
+    threadId: string,
+    params: { commit: string; full?: boolean; allowFormat?: string },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; exitCode?: number; text: string; truncated?: boolean; durationMs?: number; denied?: boolean }> {
+    const st = this.mustGet(threadId);
+    const w = st.rec.worktree;
+    if (!w || w.removedAt) {
+      throw new RpcError(ErrorCode.badParams, "This thread doesn't have an active worktree of its own to land.");
+    }
+    if (!/^[0-9a-f]{40,64}$/.test(params.commit)) {
+      throw new RpcError(ErrorCode.badParams, 'commit must be a full git commit SHA.');
+    }
+    if (params.allowFormat !== undefined && !/^[0-9a-f]{8,64}$/.test(params.allowFormat)) {
+      throw new RpcError(ErrorCode.badParams, 'allowFormat must be a hex id.');
+    }
+    const refused = landRefusal(this.cfg.home, w.mainCheckout);
+    if (refused) throw new RpcError(ErrorCode.other, refused);
+
+    const running = (st.rt.runningActions ??= new Set());
+    if (running.has('worktree.land') || st.rt.landApprovalPending) {
+      throw new RpcError(ErrorCode.busy, 'Land is already running or waiting for approval.');
+    }
+
+    const short = params.commit.slice(0, 9);
+    const gitText = async (args: string[]): Promise<string | undefined> => {
+      const r = await untrustedGit(w.path, args);
+      return r.ok ? r.stdout.trim() : undefined;
+    };
+    const verifyCleanHead = async (): Promise<string | undefined> => {
+      const [branchNow, headNow, statusNow] = await Promise.all([
+        gitText(['rev-parse', '--abbrev-ref', 'HEAD']),
+        gitText(['rev-parse', 'HEAD']),
+        gitText(['status', '--porcelain', '--untracked-files=all']),
+      ]);
+      if (branchNow === w.branch && headNow === params.commit && statusNow === '') return undefined;
+      return `expected clean ${w.branch} at ${short}, found ${branchNow ?? '?'} at ${headNow?.slice(0, 9) ?? '?'}${statusNow ? ' with uncommitted changes' : statusNow === undefined ? ' (unreadable status)' : ''}`;
+    };
+
+    st.rt.landApprovalPending = true;
+    try {
+      const beforeMismatch = await verifyCleanHead();
+      if (beforeMismatch) {
+        return { ok: false, exitCode: 1, text: `The worktree is not ready to land (${beforeMismatch}), so nothing ran. Run tb land again.` };
+      }
+      const [mainSha, countStr, logLines, patchFiles] = await Promise.all([
+        gitText(['rev-parse', '--verify', 'refs/heads/main']),
+        gitText(['rev-list', '--count', `refs/heads/main..${params.commit}`]),
+        gitText(['log', '--oneline', '-n', '10', `refs/heads/main..${params.commit}`]),
+        patchFolderChanges(w.path, params.commit),
+      ]);
+      if (!mainSha || countStr === undefined || patchFiles === undefined) {
+        return { ok: false, exitCode: 1, text: `Couldn't read commits ahead of main in ${w.path}, so nothing ran.` };
+      }
+      if (countStr === '0') {
+        return { ok: true, exitCode: 0, text: `${w.branch} has nothing ahead of main.` };
+      }
+      if (patchFiles.length) {
+        return {
+          ok: false,
+          exitCode: 1,
+          text: `This branch changes .threadbear/ patch files (${patchFiles.slice(0, 5).join(', ')}${patchFiles.length > 5 ? ` (+${patchFiles.length - 5} more)` : ''}), which cannot be landed via an approval card below Full access. Review those changes and click Land in Threadbear or switch this thread to Full access.`,
+        };
+      }
+      let trustedPatch: WorktreePatch | undefined;
+      try {
+        trustedPatch = await findWorktreePatch(w.mainCheckout, this.panelsRoot, this.patchCache, undefined, this.patchTrust, true);
+      } catch {
+        throw new RpcError(ErrorCode.other, "Didn't land: this repo's patches aren't trusted or couldn't load. Look in Patches.");
+      }
+      let formatDetails: string[] | undefined;
+      if (params.allowFormat) {
+        const fc = await formatChanges(w.path, mainSha, params.commit).catch(() => undefined);
+        if (!fc || fc.id !== params.allowFormat) {
+          return { ok: false, exitCode: 1, text: `The --allow-format id (${params.allowFormat}) does not match the format changes on ${short}, so nothing ran.` };
+        }
+        formatDetails = [
+          ...fc.entries.map((e) => `${e.adds ? 'format-tool' : 'format-command'} ${JSON.stringify(e.command)} over ${e.paths.join(' ')} (${e.subject})`),
+          ...fc.configs.map((p) => `config file ${p} changed`),
+        ];
+      }
+      const check = trustedPatch?.check;
+      const count = Number(countStr) || 0;
+      const commits = count > 10 && logLines ? `${logLines}\n… and ${count - 10} more` : (logLines ?? '');
+      const title = `Land ${w.branch} (${short}) onto main${params.allowFormat ? ' (--allow-format)' : ''}`;
+      const input: Record<string, unknown> = {
+        branch: w.branch,
+        commit: short,
+        ...(commits ? { commits } : {}),
+        ...(check ? { check } : {}),
+        ...(params.full ? { full: true } : {}),
+        ...(formatDetails?.length ? { formatChanges: formatDetails.join('\n') } : {}),
+        note: check
+          ? `Runs ${check} outside the sandbox and moves main to ${short}.`
+          : `Moves main to ${short} outside the sandbox.`,
+      };
+
+      const ans = await this.requestAgentApproval(threadId, { name: 'tb land', title, input, noReview: true, ...(signal ? { signal } : {}) });
+      if (ans.decision !== 'allow' && ans.decision !== 'allowAlways') {
+        if (ans.noApp) {
+          return { ok: false, exitCode: 1, denied: true, text: ans.message ?? 'No Mac app connected to approve landing. Click Land in Threadbear or switch to Full access.' };
+        }
+        if (ans.decision === 'expired') {
+          return { ok: false, exitCode: 1, denied: true, text: `Landing approval did not complete (${ans.message ?? 'expired'}), so nothing ran.` };
+        }
+        return { ok: false, exitCode: 1, denied: true, text: `Landing was declined${ans.message ? `: ${ans.message}` : ''}. Nothing ran.` };
+      }
+    } finally {
+      st.rt.landApprovalPending = false;
+    }
+
+    if (st.rt.deleted || st.rec.worktree?.removedAt) {
+      return { ok: false, exitCode: 1, text: 'The thread or its worktree was removed while waiting for approval, so nothing ran.' };
+    }
+    if (running.has('worktree.land')) {
+      throw new RpcError(ErrorCode.busy, 'Land is already running.');
+    }
+    const afterMismatch = await verifyCleanHead();
+    if (afterMismatch) {
+      return { ok: false, exitCode: 1, text: `The worktree changed while waiting for approval (${afterMismatch}), so nothing ran. Run tb land again.` };
+    }
+    try {
+      await findWorktreePatch(w.mainCheckout, this.panelsRoot, this.patchCache, undefined, this.patchTrust, true);
+    } catch {
+      throw new RpcError(ErrorCode.other, "Didn't land: this repo's patches aren't trusted or couldn't load. Look in Patches.");
+    }
+
+    const tb = path.join(threadBinDir(), 'tb');
+    const quoted = /^[\w./-]+$/.test(tb) ? tb : `'${tb.replace(/'/g, `'\\''`)}'`;
+    const parts = [quoted, 'land', '--expect-commit', params.commit];
+    if (params.full) parts.push('--full');
+    if (params.allowFormat) parts.push('--allow-format', params.allowFormat);
+    const command = parts.join(' ');
+    const env = { ...process.env, ...threadEnv(threadId, this.cfg.home) };
+
+    running.add('worktree.land');
+    try {
+      const outcome = await (this.landRun
+        ? this.landRun(command, { cwd: w.path, env, timeoutMs: 60 * 60_000 })
+        : runCommand(command, { cwd: w.path, env, shell: this.actionShell, timeoutMs: 60 * 60_000 }));
+      if (st.rt.deleted) {
+        return { ok: outcome.ok, exitCode: outcome.exitCode, text: outcome.text, truncated: outcome.truncated, durationMs: outcome.durationMs };
+      }
+      const body: EventBody = {
+        type: 'action.run',
+        actionId: 'worktree.land',
+        patch: 'worktree',
+        title: 'Land',
+        command,
+        ok: outcome.ok,
+        text: outcome.text,
+        truncated: outcome.truncated,
+        durationMs: outcome.durationMs,
+      };
+      if (outcome.exitCode !== undefined) body.exitCode = outcome.exitCode;
+      this.emit(st, body, st.rt.turn?.turnId);
+      st.rec.lastActivityAt = this.isoNow();
+      this.markDirty(st);
+      this.recheckLooseEnds(st);
+      if (st.rt.patches) {
+        this.dropFinishedLiveRuns();
+        this.rereadPatches(st);
+      }
+      return { ok: outcome.ok, exitCode: outcome.exitCode, text: outcome.text, truncated: outcome.truncated, durationMs: outcome.durationMs };
+    } finally {
+      running.delete('worktree.land');
+      if (running.size === 0) this.archiveWhenGone(st);
+    }
   },
 
   // At start (and when a thread is handed over): an archived thread whose
