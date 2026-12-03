@@ -768,11 +768,27 @@ export const worktreesPart = {
         resolvedCheckFrom = worktreePatchSubdir();
       }
       let formatDetails: string[] | undefined;
-      if (params.allowFormat) {
-        const fc = await previewFormatChanges(w.path, mainSha, params.commit);
-        if (!fc || fc.id !== params.allowFormat) {
-          return { ok: false, exitCode: 1, text: `The --allow-format id (${params.allowFormat}) does not match the format changes on ${short}, so nothing ran.` };
-        }
+      const fc = await previewFormatChanges(w.path, mainSha, params.commit);
+      if (!fc) {
+        return { ok: false, exitCode: 1, text: `Couldn't read format changes on ${short}, so nothing ran.` };
+      }
+      const hasFormatChanges = fc.entries.length > 0 || fc.configs.length > 0;
+      if (hasFormatChanges && params.allowFormat !== fc.id) {
+        const q = (s: string) => JSON.stringify(s);
+        const lines = [
+          params.allowFormat
+            ? `The --allow-format id (${params.allowFormat}) does not match the post-rebase format changes on ${short}, so nothing ran:`
+            : `${w.branch} changes what later tb lands run on this Mac to format code (.git-blame-ignore-revs), so nothing ran:`,
+          ...fc.entries.map((e) => `  ${e.adds ? 'format-tool' : 'format-command'} ${q(e.command)} over ${e.paths.map(q).join(' ')}${e.config.length ? `, config ${e.config.map(q).join(' ')}` : ''} (${q(e.subject)})`),
+          ...fc.configs.map((p) => `  config file ${q(p)} changed`),
+          `If that's meant, land it with tb land --allow-format ${fc.id}.`,
+        ];
+        return { ok: false, exitCode: 1, text: lines.join('\n') };
+      }
+      if (!hasFormatChanges && params.allowFormat) {
+        return { ok: false, exitCode: 1, text: `No format changes remain on ${short} after rebasing; run tb land without --allow-format.` };
+      }
+      if (hasFormatChanges) {
         formatDetails = [
           ...fc.entries.map((e) => `${e.adds ? 'format-tool' : 'format-command'} ${JSON.stringify(e.command)} over ${e.paths.join(' ')} (${e.subject})`),
           ...fc.configs.map((p) => `config file ${p} changed`),

@@ -668,9 +668,10 @@ async function advanceWorktreeSafely(
   }
 }
 
-// Verifies every file changed between `before` and `checked` matches the exact
-// bytes checked inside the sealed clone (catches a loose-object swap under
-// `<common>/objects` happening during `git merge --ff-only`, #8).
+// Verifies every file changed between `before` and `checked` matches the
+// verified blob checked inside the sealed clone (catches a loose-object swap
+// under `<common>/objects` happening during `git merge --ff-only`, #8), while
+// tolerating `core.autocrlf` line-ending conversion in `mainCheckout` (#21).
 async function verifyMergedWorktreeBytes(mainCheckout: string, sealedDir: string, before: string, checked: string): Promise<string | undefined> {
   const diff = await git(sealedDir, ['diff', '-z', '--no-renames', '--name-only', before, checked]);
   if (!diff.ok) return 'could not list changed files in sealed clone';
@@ -690,7 +691,15 @@ async function verifyMergedWorktreeBytes(mainCheckout: string, sealedDir: string
       continue;
     }
     if (!sealedStat.isFile() || !mainStat.isFile()) continue;
-    if (sealedStat.size !== mainStat.size || Buffer.compare(fs.readFileSync(sealedPath), fs.readFileSync(mainPath)) !== 0) {
+    if (sealedStat.size === mainStat.size && Buffer.compare(fs.readFileSync(sealedPath), fs.readFileSync(mainPath)) === 0) continue;
+    // Raw bytes differ (e.g. repo-local core.autocrlf=true wrote CRLF in
+    // mainCheckout): compare the canonical blob hash of mainCheckout's file on
+    // disk against the fsck-verified blob SHA in the sealed clone.
+    const [expectedBlob, actualBlob] = await Promise.all([
+      gitOut(sealedDir, ['rev-parse', '--verify', `${checked}:${rel}`]),
+      gitOut(mainCheckout, ['hash-object', '--', rel]),
+    ]);
+    if (!expectedBlob || !actualBlob || actualBlob !== expectedBlob) {
       return `${rel} bytes differ from checked sealed tree`;
     }
   }
@@ -744,11 +753,14 @@ async function landPinned(
     runDir = path.join(parentRoot, `run-${crypto.randomUUID()}`);
     fs.mkdirSync(runDir, { recursive: true });
 
-    // Standalone repo (NO `--shared`, NO `alternates`) with strict fsck on
-    // fetch + explicit object-hash verification so swapped loose objects in
+    // Standalone repo (NO `--shared`, NO `alternates`) matching the source
+    // repo's object format (SHA-1 or SHA-256, #23), with strict fsck on fetch
+    // + explicit object-hash verification so swapped loose objects in
     // `<common>/objects` cannot execute unapproved bytes (#8), no source tags
     // are imported (#10), and no stale locks or poisoned caches persist (#13/#16/#19).
-    if (!(await git(runDir, ['init', '-q', '--template='])).ok) {
+    const objectFormat = (await gitOut(t.mainCheckout, ['rev-parse', '--show-object-format'])) || (expected.length === 64 ? 'sha256' : 'sha1');
+    const initArgs = ['init', '-q', '--template=', ...(objectFormat === 'sha256' ? ['--object-format=sha256'] : [])];
+    if (!(await git(runDir, initArgs)).ok) {
       return fail(`Couldn't initialize sealed checkout at ${runDir}, so nothing landed.`);
     }
     await git(runDir, ['config', '--local', 'fetch.fsckObjects', 'true']);
@@ -922,7 +934,9 @@ async function landPinned(
     }
     const byteMismatch = await verifyMergedWorktreeBytes(t.mainCheckout, runDir, before, checked);
     if (byteMismatch) {
-      await git(t.mainCheckout, ['reset', '-q', '--hard', before]);
+      // Use --keep rather than --hard so any unrelated tracked edits in
+      // mainCheckout that fast-forward preserved are never destroyed (#21).
+      await git(t.mainCheckout, ['reset', '-q', '--keep', before]);
       return fail(`Main checkout files did not match the verified sealed tree after fast-forward (${byteMismatch}); reverted ${MAIN} to ${before.slice(0, 9)}.`);
     }
 

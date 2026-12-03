@@ -746,6 +746,66 @@ test('nested worktree patch under a subfolder is enforced even when the thread s
   assert.equal(sh(main, 'git rev-parse refs/heads/main'), mainBefore, 'main must stay untouched when nested check fails');
 });
 
+test('pinned landing handles core.autocrlf=true without losing unrelated main edits (#21), reveals merged --allow-format id (#22), and works on SHA-256 repos (#23)', async () => {
+  // Finding #21: core.autocrlf=true in mainCheckout + unrelated tracked edit in mainCheckout.
+  const { root, main } = makeRepo(PATCH(`{ check: "true" }`));
+  commit(main, {
+    'notes.txt': 'original notes\n',
+    '.git-blame-ignore-revs': '# format-subject: Format src\n# format-command: true\n# format-paths: src/\n# format-config: fmt.toml\n',
+    'fmt.toml': 'a = 1\n\nb = 2\n',
+  }, 'Seed notes and format config');
+  sh(main, 'git config core.autocrlf true');
+  const tCrlf = makeBranch(main, 'crlf-branch');
+  commit(tCrlf.path, { 'crlf.txt': 'line1\nline2\n' }, 'Add text file');
+  const crlfHead = sh(tCrlf.path, 'git rev-parse HEAD');
+  write(main, { 'notes.txt': 'unsaved user edits on main\n' });
+  assert.equal(await land({ ...tCrlf, check: 'true' }, { ...capture().opts, expectCommit: crlfHead }), 0);
+  assert.equal(fs.readFileSync(path.join(main, 'notes.txt'), 'utf8'), 'unsaved user edits on main\n', 'unrelated tracked edit in main must be preserved');
+  assert.equal(sh(main, 'git log -1 --format=%s'), 'Add text file');
+  sh(main, 'git checkout -- notes.txt');
+  sh(main, 'git config --unset core.autocrlf');
+
+  // Finding #22: requestLand reports the merged --allow-format id when called with a branch-only/stale id.
+  const trust = new PatchTrust();
+  trust.trustCurrent([path.join(main, '.threadbear/patches/checks.ts')]);
+  const h = makeHarness(undefined, {}, {
+    panelsRoot: root,
+    patchTrust: trust,
+    landRun: async () => ({ ok: true, exitCode: 0, text: 'ok', truncated: false, durationMs: 5 }),
+  });
+  const { thread } = h.runner.create({ text: 'Fmt', accountId: 'claude-3', permissionMode: 'auto', cwd: main });
+  await until(() => Boolean(h.runner.get(thread.id).worktree && h.adapter.last), 'fmt worktree + session');
+  h.adapter.last.init();
+  const w = h.runner.get(thread.id).worktree!;
+  commit(w.path, { 'fmt.toml': 'a = 1\n\nb = 3\n' }, 'Branch edits b');
+  commit(main, { 'fmt.toml': 'a = 2\n\nb = 2\n' }, 'Main edits a');
+  const fmtHead = sh(w.path, 'git rev-parse HEAD');
+  const badFmt = await h.runner.requestLand(thread.id, { commit: fmtHead, allowFormat: 'deadbeef0000' });
+  assert.equal(badFmt.ok, false);
+  const revealed = /tb land --allow-format ([0-9a-f]+)/.exec(badFmt.text);
+  assert.ok(revealed, `requestLand must reveal merged --allow-format id, got: ${badFmt.text}`);
+  const goodFmtReq = h.runner.requestLand(thread.id, { commit: fmtHead, allowFormat: revealed[1] });
+  await until(() => h.events(thread.id).some((e) => e.type === 'approval.requested'), 'format card');
+  const fmtCard = h.events(thread.id).find((e) => e.type === 'approval.requested') as { approvalId: string; input: Record<string, unknown> };
+  assert.match(String(fmtCard.input.formatChanges), /fmt\.toml/);
+  h.runner.respondApproval({ threadId: thread.id, approvalId: fmtCard.approvalId, decision: 'deny' });
+  await goodFmtReq;
+
+  // Finding #23: SHA-256 repository (64-char commit SHAs) lands cleanly through sealed pinned clone.
+  const sha256Root = tmpDir();
+  const sha256Main = path.join(sha256Root, 'repo256');
+  fs.mkdirSync(sha256Main, { recursive: true });
+  sh(sha256Main, 'git init -q --object-format=sha256 -b main');
+  sh(sha256Main, 'git config user.name test && git config user.email test@test');
+  commit(sha256Main, { 'README.md': 'sha256\n' }, 'Init sha256');
+  const t256 = makeBranch(sha256Main, 'sha256-feat');
+  commit(t256.path, { 'feat.txt': 'ok\n' }, 'Sha256 commit');
+  const head256 = sh(t256.path, 'git rev-parse HEAD');
+  assert.equal(head256.length, 64, 'expected 64-char SHA-256 commit id');
+  assert.equal(await land({ ...t256, check: 'true' }, { ...capture().opts, expectCommit: head256 }), 0);
+  assert.equal(sh(sha256Main, 'git rev-parse refs/heads/main'), head256);
+});
+
 test('tb land fails fast inside a macOS Seatbelt sandbox without running checks', { skip: process.platform !== 'darwin' || !fs.existsSync('/usr/bin/sandbox-exec') || isInsideMacSandbox() }, () => {
   const { root, main } = makeRepo(PATCH(`{ check: "touch '${tmpDir()}/should-not-run'" }`));
   const wt = makeBranch(main);
