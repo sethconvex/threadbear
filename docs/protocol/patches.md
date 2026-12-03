@@ -66,7 +66,12 @@ the transcript on every press. A panel needs a
 panel: rows drawn natively, with no page to serve. `{threadId}` in a
 panel's `url` is the id of the thread it's shown beside, filled in by
 the runner in each thread's summary (`http://127.0.0.1:6427/?thread={threadId}`),
-so the page can tell which thread it's in. A link in a `url` panel's page
+so the page can tell which thread it's in. A panel's `url` can also be a
+function, called with the same context as `when` (see "Live state") each
+time the patches are read, that returns the page for that thread: a dev
+server's port for each worktree, say. Until it answers, and whenever it
+throws or gives something that isn't a page, the panel isn't sent, and
+the patch's `liveError` says why. A link in a `url` panel's page
 to another site (another scheme, host or port) opens as a link from a
 highlight does, not over the page, and the app pauses a web panel's sound
 and video while it's out of sight.

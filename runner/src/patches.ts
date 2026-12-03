@@ -699,14 +699,16 @@ export function readPatchModule(id: string, source: 'home' | 'project', file: st
   // Only actions have a label and only panels a summary.
   const live: [string, LiveFunctions][] = [];
   const toggles = new Map<string, ToggleFunction>();
-  const liveOf = (kind: string, i: number, title: string, raw: { when?: unknown; badge?: unknown; label?: unknown; summary?: unknown }, itemId: string): string | undefined => {
+  const liveOf = (kind: string, i: number, title: string, raw: { when?: unknown; badge?: unknown; label?: unknown; summary?: unknown; url?: unknown }, itemId: string): string | undefined => {
     const fns: LiveFunctions = {};
     for (const key of kind === 'panels' ? (['when', 'badge', 'summary'] as const) : (['when', 'badge', 'label'] as const)) {
       if (raw[key] === undefined) continue;
       if (typeof raw[key] !== 'function') return `${kind}[${i}] ("${title}") has a ${key} that isn't a function.`;
       fns[key] = raw[key] as LiveFunction;
     }
-    if (fns.when || fns.badge || fns.label || fns.summary) live.push([itemId.slice(id.length), fns]);
+    // A panel's url worked out for each thread (a port per worktree, say).
+    if (kind === 'panels' && typeof raw.url === 'function') fns.url = raw.url as LiveFunction;
+    if (fns.when || fns.badge || fns.label || fns.summary || fns.url) live.push([itemId.slice(id.length), fns]);
     return undefined;
   };
   let worktree: WorktreeConfig | undefined;
@@ -780,9 +782,13 @@ export function readPatchModule(id: string, source: 'home' | 'project', file: st
         // What a row's switch calls (panels.toggle, "Row toggles").
         if (p.toggle !== undefined && typeof p.toggle !== 'function') return problem(`panels[${i}] ("${p.title}") has a toggle that isn't a function.`);
         if (typeof p.toggle === 'function') toggles.set(panelId.slice(id.length), p.toggle as ToggleFunction);
+      } else if (typeof p.url === 'function') {
+        // Its url comes from the function, for each thread (applyLive):
+        // none until then, and a url panel without one isn't sent.
+        panel = { id: panelId, title: p.title.trim(), kind: 'url', patch: id };
       } else {
         // A page the web view can open: a scheme with //, or a data: page.
-        if (typeof p.url !== 'string' || !/^([a-z][a-z0-9+.-]*:\/\/\S|data:)/i.test(p.url.trim())) return problem(`panels[${i}] ("${p.title}") needs a url, or an items function.`);
+        if (typeof p.url !== 'string' || !panelPage(p.url)) return problem(`panels[${i}] ("${p.title}") needs a url, or an items function.`);
         panel = { id: panelId, title: p.title.trim(), kind: 'url', url: p.url.trim(), patch: id };
       }
       // Its own icon, else the patch's: a tool's picture on its rail button.
@@ -831,10 +837,18 @@ export function readPatchModule(id: string, source: 'home' | 'project', file: st
 // A url panel's `{threadId}` filled in with the thread it's beside, so a
 // patch's page can tell which thread it's in (its "Ask in this thread",
 // say). Done as the summary is made, as the set is shared by every
-// thread in the folder.
+// thread in the folder. A url panel whose url function hasn't answered
+// yet has no page to show, so it isn't sent.
 export function withThreadId(panels: Panel[], threadId: string): Panel[] {
-  if (!panels.some((p) => p.url?.includes('{threadId}'))) return panels;
-  return panels.map((p) => (p.url?.includes('{threadId}') ? { ...p, url: p.url.replaceAll('{threadId}', encodeURIComponent(threadId)) } : p));
+  if (!panels.some((p) => p.url?.includes('{threadId}') || (p.kind === 'url' && !p.url))) return panels;
+  return panels.filter((p) => p.kind !== 'url' || p.url).map((p) => (p.url?.includes('{threadId}') ? { ...p, url: p.url.replaceAll('{threadId}', encodeURIComponent(threadId)) } : p));
+}
+
+// A url panel's page as the web view can open it: a scheme with //, or a
+// data: page. Undefined if it isn't one.
+function panelPage(v: unknown): string | undefined {
+  const s = typeof v === 'string' ? v.trim() : '';
+  return /^([a-z][a-z0-9+.-]*:\/\/\S|data:)/i.test(s) ? s : undefined;
 }
 
 // An action's url, normalised, if it's an http or https page; null if not.
@@ -1344,7 +1358,7 @@ export class NoSwitches extends Error {
 // ------------------------------------------------------------ live state
 
 type LiveFunction = (ctx: ItemsContext) => unknown;
-type LiveFunctions = { when?: LiveFunction; badge?: LiveFunction; label?: LiveFunction; summary?: LiveFunction };
+type LiveFunctions = { when?: LiveFunction; badge?: LiveFunction; label?: LiveFunction; summary?: LiveFunction; url?: LiveFunction };
 
 // The when and badge functions of loaded patch files' actions and panels,
 // keyed like listFunctions. Kept off the items, which go over the wire.
@@ -1400,7 +1414,7 @@ export async function applyLive(set: PatchSet, ctx: LiveContext): Promise<PatchS
       shIn.close();
     }
   };
-  const settle = async <T extends { id: string; patch: string; title: string; badge?: number; summary?: string }>(item: T): Promise<T | undefined> => {
+  const settle = async <T extends { id: string; patch: string; title: string; badge?: number; summary?: string; url?: string }>(item: T): Promise<T | undefined> => {
     const fns = liveFor(set, item);
     if (!fns) return item;
     // A badge, label or summary is worked out beside the `when`, not after
@@ -1417,7 +1431,18 @@ export async function applyLive(set: PatchSet, ctx: LiveContext): Promise<PatchS
             return undefined;
           })
         : undefined;
-    const [shown, badge, label, summary] = await Promise.all([
+    // A url function is as a `when`: a panel with no page isn't shown.
+    let urlFailed: string | undefined;
+    const pageNow = fns.url
+      ? call(item.patch, fns.url).then(
+          (v) => panelPage(v) ?? ((urlFailed = `its url function gave ${JSON.stringify(v)?.slice(0, 80) ?? 'nothing'}, not a page`), undefined),
+          (e: unknown) => {
+            urlFailed = firstLine(e);
+            return undefined;
+          },
+        )
+      : undefined;
+    const [shown, badge, label, summary, page] = await Promise.all([
       fns.when
         ? call(item.patch, fns.when).then(
             (v) => Boolean(v),
@@ -1430,11 +1455,13 @@ export async function applyLive(set: PatchSet, ctx: LiveContext): Promise<PatchS
       other(fns.badge, badgeCount),
       other(fns.label, labelText),
       other(fns.summary, summaryText),
+      pageNow,
     ]);
-    const problem = whenFailed ?? (shown ? otherFailed[0] : undefined);
+    const problem = whenFailed ?? (shown ? (urlFailed ?? otherFailed[0]) : undefined);
     if (problem && !errors.has(item.patch)) errors.set(item.patch, problem);
-    if (!shown) return undefined;
+    if (!shown || (fns.url && !page)) return undefined;
     const out = { ...item };
+    if (page) out.url = page;
     if (label !== undefined) out.title = label;
     delete out.badge;
     delete out.summary;
