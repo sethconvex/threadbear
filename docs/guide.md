@@ -2836,6 +2836,11 @@ element under its pin (its words and, in a React app, its components), and
 on Storybook the story and its file, so the agent knows what you meant.
 Nothing goes until you send the message.
 
+While a panel beside the thread shows a Storybook story, a chip over the
+message box names it, and your next message tells the agent which story
+you're looking at and its address. Click × on the chip to leave it out.
+Either way the chip comes back only when you move to another story.
+
 On a Mac, click a Simulator picture panel to open Simulator. A patch can use
 an application's icon, an icns file or a PDF for its buttons and panels too.
 

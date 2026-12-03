@@ -2758,6 +2758,10 @@ impl Threadbear {
             if !drafts.is_empty() {
                 out["drafts"] = json!(drafts);
             }
+            // The Storybook story going with it (story_chip.rs).
+            if let Some(story) = composer.story_chip(cx) {
+                out["story"] = json!(story.name);
+            }
         }
         out
     }

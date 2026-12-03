@@ -417,6 +417,7 @@ fn sweep(
     let kit_menus = crate::media_view::open_menus(window, cx);
     let mut covered_any = false;
     let mut kit_covered = false;
+    let mut story_flipped = false;
     for kept in &panels.read(cx).pages {
         let (mut stamp, mut b) = kept.drawn.get();
         if stamp != frame {
@@ -436,6 +437,7 @@ fn sweep(
                     && m.origin.x + m.size.width > b.origin.x)
         });
         let covered = modal || menu_over || kit_over;
+        let was_hidden = kept.page.hidden();
         covered_any |= covered && stamp == frame;
         kit_covered |= kit_over && stamp == frame;
         if stamp == frame
@@ -455,6 +457,16 @@ fn sweep(
         } else {
             kept.page.set_hidden(true);
         }
+        // A story's page coming or going changes the box's chip
+        // (story_chip.rs), which this frame has already drawn.
+        if was_hidden != kept.page.hidden()
+            && crate::story_chip::story_of(&kept.page.address(), &kept.page.title()).is_some()
+        {
+            story_flipped = true;
+        }
+    }
+    if story_flipped {
+        cx.defer(|cx| cx.refresh_windows());
     }
     if kit_covered {
         crate::media_view::look_again_soon(window, cx);
@@ -568,9 +580,16 @@ impl WebPanels {
                 }
                 crate::open_gate::open_web(&url, cx);
             }
-            PanelEvent::Changed | PanelEvent::Focused => {}
+            PanelEvent::Changed => {
+                // A move to another story changes the box's chip (story_chip.rs).
+                if let Some(page) = self.page(key) {
+                    if crate::story_chip::moved(key, &page.address(), &page.title()) {
+                        cx.refresh_windows();
+                    }
+                }
+            }
+            PanelEvent::Focused => {}
         }
-        let _ = key;
         cx.notify();
     }
 
@@ -584,6 +603,27 @@ impl WebPanels {
         self.pages.retain(|k| k.key != key);
         self.failed.remove(key);
     }
+}
+
+/// The Storybook story on a url panel beside `thread` that's showing now,
+/// for the box's chip (story_chip.rs).
+pub(crate) fn story_beside(thread: &ThreadSummary, cx: &App) -> Option<crate::story_chip::Story> {
+    let panels = panels(cx)?;
+    let pool = panels.read(cx);
+    thread
+        .panels()
+        .into_iter()
+        .filter(|p| p.kind == "url" && p.convex.is_none())
+        .filter_map(|p| p.url)
+        .find_map(|url| {
+            [false, true].into_iter().find_map(|pinned| {
+                let page = pool.page(&page_key(url.clone(), pinned))?;
+                if page.hidden() {
+                    return None;
+                }
+                crate::story_chip::story_of(&page.address(), &page.title())
+            })
+        })
 }
 
 /// show_panel's `reload` (`reloadRequested`): a url panel's page back to

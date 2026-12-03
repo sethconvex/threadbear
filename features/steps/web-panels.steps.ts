@@ -154,6 +154,34 @@ Then('the message box has a picture and {string} and {string}', async function (
   await this.until('the notes in the box', (d) => (d.composer.images ?? 0) >= 1 && d.composer.text.includes(first) && d.composer.text.includes(second), 15_000);
 });
 
+// Storybook moves between stories in the page, by history, and names the
+// story in its title (story_chip.rs reads both).
+When("the panel's page goes to the Storybook story {string} called {string}", async function (this: ThreadbearWorld, id: string, name: string) {
+  await pageScript(this, `(history.pushState(null, '', '/?path=/story/${id}'), document.title = ${JSON.stringify(`${name} \u22C5 Storybook`)})`);
+});
+
+Then('the box shows the story chip {string}', async function (this: ThreadbearWorld, name: string) {
+  await this.until(`the story chip "${name}"`, (d) => (d.composer as { story?: string }).story === name, 15_000);
+});
+
+Then('the box shows no story chip', async function (this: ThreadbearWorld) {
+  await this.until('no story chip', (d) => (d.composer as { story?: string }).story === undefined, 15_000);
+});
+
+Then('my last message says {string} and {string}', async function (this: ThreadbearWorld, first: string, second: string) {
+  // The dump gives a message's text on one line.
+  const flat = (text: string) => text.replace(/\s+/g, ' ').trim();
+  let seen = '';
+  try {
+    await this.until('my message', (d) => {
+      seen = flat([...d.transcript.rows].reverse().find((r) => r.kind === 'user')?.text ?? '');
+      return seen.startsWith(flat(first)) && seen.includes(second);
+    }, 15_000);
+  } catch (error) {
+    assert.fail(`${(error as Error).message.split('\n')[0]}; my last message was ${JSON.stringify(seen)}`);
+  }
+});
+
 Then('the link to the other site opened in the browser', async function (this: ThreadbearWorld) {
   await waitOpened(this, `${sites().other}/video`);
 });

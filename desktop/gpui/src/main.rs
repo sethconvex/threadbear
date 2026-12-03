@@ -150,6 +150,7 @@ mod sidebar;
 mod slash_palette;
 mod slash_resize;
 mod spinner;
+mod story_chip;
 mod style;
 mod svg_worker;
 mod swift_import;

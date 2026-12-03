@@ -88,6 +88,27 @@ Feature: Web pages in a thread's panels
     Then the message box has a picture and '1. ' and 'pages": Make this bigger'
     And the panel's bar has "Pin notes on the page for the agent"
 
+  # Mike, 3 Dec: tell the agent which Storybook story he's on. A chip over
+  # the box names it and goes with the next message; × takes it off, and
+  # either way it's back only when the panel moves to another story.
+  @panel.web @web-runtime
+  Scenario: The Storybook story beside the thread goes with my message, as a chip I can take off
+    Given the web runtime is installed
+    When I open the thread "Add dark mode to the dashboard"
+    And the thread's url panel shows the page server
+    And I show the "mock.page" section of the pane
+    Then the panel shows the page "Panel home"
+    And the box shows no story chip
+    When the panel's page goes to the Storybook story "screens-order--ready" called "Screens / Order - Ready"
+    Then the box shows the story chip "Screens / Order - Ready"
+    When I send "Make it warmer"
+    Then my last message says 'Make it warmer (Looking at the Storybook story "Screens / Order - Ready": ' and '/?path=/story/screens-order--ready)'
+    And the box shows no story chip
+    When the panel's page goes to the Storybook story "screens-order--shipped" called "Screens / Order - Shipped"
+    Then the box shows the story chip "Screens / Order - Shipped"
+    When I press the control "Don't tell the agent about this story"
+    Then the box shows no story chip
+
   @panel.web @web-runtime
   Scenario: A new window on the panel's own site opens in the panel, and one to another site outside it
     Given the web runtime is installed
