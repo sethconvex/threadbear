@@ -631,6 +631,7 @@ async function main(): Promise<void> {
         }
       : {}),
     threadKey: (id) => makeThreadKey(token, id),
+    followCheckout: readRelease()?.checkout,
     // The "Add this rule" card's Add and Skip: Librarian's own approve and
     // dismiss (memoryVaultMethods, made below), so it's the same path.
     ruleProposals: ruleProposalHost({ on: () => experimentOn(cfg.home, VAULT_EXPERIMENT), vault: memoryVault, methods: () => methods }),
@@ -1400,6 +1401,9 @@ async function main(): Promise<void> {
     restart: (p) => restarter.request({ when: 'idle', ...p }),
     pendingRestart: () => restarter.status().pendingRestart,
     followsOrigin: () => followOriginOn(cfg.home),
+    restrictedExposed: (t) => runner.restrictedExposure.covers(t),
+    restrictedOverlaps: (a, b) => runner.restrictedExposure.overlaps(a, b),
+    restrictedSince: (t) => runner.restrictedExposure.since(t),
     beforeBuild: () => buildCacheCleaner.ifLow('before a build'),
     onChange: () => {
       // updaterReady: the first onChange can come before the reinstaller exists.
@@ -1416,7 +1420,9 @@ async function main(): Promise<void> {
     log,
     behind: () => {
       const u = updater.status();
-      return u.launcherChanged && u.launcherReason && u.launcherKey ? { reason: u.launcherReason, key: u.launcherKey } : undefined;
+      return u.launcherChanged && u.launcherReason && u.launcherKey && u.state !== 'failed'
+        ? { reason: u.launcherReason, key: u.launcherKey, ...(u.commit ? { commit: u.commit } : {}) }
+        : undefined;
     },
     recheck: () => updater.recheckLauncher(),
     onChange: () => publishUpdates(),

@@ -6,6 +6,7 @@ import { HELD_EXTRA } from './schedule-check.ts';
 // server in rpc.ts is a thin layer over the public methods here.
 import type { ReinstallStatus } from './reinstall.ts';
 import { RELEASE } from './release.ts';
+import { Exposure } from './patch-exposure.ts';
 import type { StartSessionOptions, UserInput } from './adapters/types.ts';
 import { INSTRUCTIONS_CLEARED, INSTRUCTIONS_REWOUND } from './instructions.ts';
 import { reachable, type Reachable } from './net-probe.ts';
@@ -674,6 +675,8 @@ export type Runtime = {
   runningActions?: Set<string>;
   // A threads.land approval card is open for this thread (requestLand).
   landApprovalPending?: boolean;
+  // Exposure window while this thread's CLI runs below Full access (main-vouch.ts).
+  restrictedWindow?: () => void;
   // Turns in a row that a hook's message started, per hook. A hook that
   // keeps failing stops being told to the agent after HOOK_TELL_LIMIT, so
   // two can't go round for ever; a message from anyone else resets it.
@@ -814,6 +817,9 @@ export type RunnerDeps = {
   actionTimeoutMs?: number;
   // Runs `tb land` for an approved threads.land request; tests pass a fake.
   landRun?: (command: string, opts: { cwd: string; env: Record<string, string | undefined>; timeoutMs: number }) => Promise<CommandOutcome>;
+  // Threadbear's self-updating checkout (`readRelease()?.checkout`), write-denied
+  // to restricted threads (`main-vouch.ts`).
+  followCheckout?: string;
   // A worktree's setup and turn hooks run at background priority
   // (background.ts) unless this is false. Tests not about priority turn it
   // off, as a background shell can wait seconds for a core on a busy Mac.
@@ -958,6 +964,8 @@ export class Runner {
   actionShell?: string[];
   actionTimeoutMs?: number;
   landRun?: (command: string, opts: { cwd: string; env: Record<string, string | undefined>; timeoutMs: number }) => Promise<CommandOutcome>;
+  followCheckout?: string;
+  readonly restrictedExposure: Exposure;
   backgroundJobs: boolean;
   openUrl: (url: string) => Promise<void>;
   convexKeys: ConvexKeys;
@@ -1097,6 +1105,8 @@ export class Runner {
     this.actionShell = deps.actionShell;
     this.actionTimeoutMs = deps.actionTimeoutMs;
     this.landRun = deps.landRun;
+    this.followCheckout = deps.followCheckout;
+    this.restrictedExposure = new Exposure({ file: path.join(deps.config.home, 'runner', 'restricted-exposure.json') });
     this.backgroundJobs = deps.backgroundJobs ?? true;
     this.openUrl = deps.openUrl ?? openInBrowser;
     this.convexKeys = new ConvexKeys(
@@ -3486,6 +3496,7 @@ export class Runner {
       env: threadEnv(rec.id, this.cfg.home, undefined, this.threadKey?.(rec.id)),
       ...this.briefFor(rec, resume, st.rt),
       ...(claudeSkipped ? { untrustedProjectSettings: claudeSettingsWithoutCommands(rec.cwd) } : {}),
+      ...(this.followCheckout ? { followCheckout: this.followCheckout } : {}),
       // Read at each call, from the thread's folder then (the thread's own
       // record once there is one: a CLI started ahead of it was started
       // with a stand-in).
@@ -3494,6 +3505,20 @@ export class Runner {
       ...(this.coordinators?.session(rec.id) ? { coordinator: this.coordinators.session(rec.id) } : {}),
     };
     return { opts, claude, claudeSkipped, heldGrants };
+  }
+
+  // Tracks when any thread's CLI is active below Full access so RunnerUpdater
+  // can refuse unvouched self-updates if refs/heads/main moved during that
+  // window (`main-vouch.ts`).
+  syncRestrictedWindow(st: ThreadState): void {
+    const { rec, rt } = st;
+    const restricted = Boolean(runningSession(rt)) && (rec.permissionMode !== 'full' || (rt.turn && rt.restrictedWindow !== undefined));
+    if (restricted && !rt.restrictedWindow) {
+      rt.restrictedWindow = this.restrictedExposure.begin();
+    } else if (!restricted && rt.restrictedWindow) {
+      rt.restrictedWindow();
+      rt.restrictedWindow = undefined;
+    }
   }
 
   // `looks`: deliver's look at the folder's Claude Code settings, taken with
@@ -3513,6 +3538,9 @@ export class Runner {
     // and this CLI is the fresh one anything asked for: a release asked of
     // the last one doesn't carry over to it (thread 8a971407).
     this.cli(st, { kind: 'begin', resume });
+    if (rec.permissionMode !== 'full' && !rt.restrictedWindow) {
+      rt.restrictedWindow = this.restrictedExposure.begin();
+    }
     const gen = rt.generation;
     const sink: SessionSink = {
       output: (o) => {
@@ -4623,6 +4651,7 @@ export class Runner {
     const finished = rt.turn;
     rt.turn?.interruptTimer?.cancel();
     rt.turn = undefined;
+    this.syncRestrictedWindow(st);
     // Its agent got to the end of a turn: what it was sent, it has read.
     // Not a turn the runner answered or held itself, which ran no agent.
     // Nor housekeeping (/compact, /status), which isn't work on them. New
@@ -4825,6 +4854,7 @@ export class Runner {
     const missing = err && (err instanceof SessionNotFoundError || err.name === 'SessionNotFoundError' || /no conversation found/i.test(err.message));
     const exit = this.cli(st, { kind: 'exited', gen, ...(err && !missing ? { failed: true } : {}) });
     if (!exit.ok) return;
+    this.syncRestrictedWindow(st);
     const released = exit.out.released === true;
     // One that fell over before it got going (and wasn't asked to stop).
     if (exit.out.reportStart === false) this.tellStarted(rec.provider, rt.startVersion, false);
@@ -5295,6 +5325,7 @@ export class Runner {
       // ceilings). Plan first's approval of a plan isn't this (approvals.ts).
       if (wasMode && raises(params.permissionMode, wasMode)) rec.lowestMode = lowerMode(rec.lowestMode ?? wasMode, wasMode);
       rec.permissionMode = params.permissionMode;
+      this.syncRestrictedWindow(st);
       // The turn counts as having had the most access it was given: a
       // Claude CLI takes a raise now, and a lowered Codex turn carries on
       // as it started.

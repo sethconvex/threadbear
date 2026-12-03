@@ -172,12 +172,19 @@ to the step it's about: click
 it and the work opens there, with that step lit up. A link to another
 thread opens that thread.
 
+A message from a schedule or from another thread's agent shows as one
+line on the desktop: the schedule's name or the sending thread, then what
+the schedule's check found or the message's first sentence. Click the line
+to read the whole message, and click its top line to fold it again. The
+message a thread starts with stays open, since it says what the thread is
+for.
+
 To find something said earlier, press ⌘F (Ctrl-F on Windows and Linux): a
 find bar comes up over the thread and counts the
 matches as you type. Return or ⌘G goes to the next one and Shift-Return or
 ⇧⌘G to the one before, going round at either end; Escape or Done closes it.
-It finds words in the work too, so a match in a command's output or a
-thought opens that line, and the "Worked for" line it's folded into, and
+It finds words in the work too, so a match in a command's output, a
+thought or a folded message opens that line, and the "Worked for" line it's folded into, and
 folds them again when you move on. Matches in a reply are marked in its
 words, and a bar beside the row says which one you're on. It searches the
 part of the thread that's loaded: going back past the first match loads

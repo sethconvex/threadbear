@@ -7,6 +7,8 @@ export type Row = {
   kind: string;
   text: string;
   expanded?: boolean;
+  /** A schedule's or another thread's message, folded: the words its line shows. */
+  gist?: string;
   seq?: number;
   turn?: string;
   inGroup?: boolean;

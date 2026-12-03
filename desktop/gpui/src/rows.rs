@@ -5,6 +5,7 @@
 pub(crate) mod cards;
 pub(crate) mod diff;
 mod export;
+mod folded_message;
 mod images;
 mod lab_review;
 pub(crate) mod list;
@@ -324,6 +325,9 @@ impl ThreadPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.message_folds(row, message) && !self.row_open(row) {
+            return self.folded_message_row(ix, row, message, cx);
+        }
         if message.is_from_schedule() {
             return self.schedule_message_row(ix, row, message, cx);
         }
@@ -705,6 +709,32 @@ impl ThreadPane {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (card_bg, border) = (style::card_background(cx), style::card_border(cx));
+        // Opened from its folded line: the top line folds it again.
+        let title = match &row.content {
+            RowContent::User(message) if self.message_folds(row, message) => {
+                let (hover, faint_icon) = (style::hover_fill(cx), style::faint_icon(cx));
+                h_flex()
+                    .id(("fold-message", ix))
+                    .role(Role::Button)
+                    .aria_label("Fold to one line")
+                    .mx(px(-4.))
+                    .px(px(4.))
+                    .rounded(px(4.))
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .child(div().min_w_0().child(title))
+                    .child(div().flex_none().ml(px(3.)).child(parts::icon(
+                        "chevron.down",
+                        11.,
+                        faint_icon,
+                    )))
+                    .on_click(self.toggle_listener(row, cx))
+                    .tip("Fold to one line")
+                    .into_any_element()
+            }
+            _ => title,
+        };
         // Its pictures as a reply's: another Mac's thread draws none from
         // this Mac, and only picture files are drawn (`markdown::pictures`).
         let body = markdown::pictures(body.trim(), self.summary.runner_id.is_none()).into_owned();

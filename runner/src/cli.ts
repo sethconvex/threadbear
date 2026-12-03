@@ -30,7 +30,9 @@ import { WORKER_ENV, detachable, landInBackground, landWorker } from './land-det
 import { activityCommand } from './activity.ts';
 import { runnerKeysCommand } from './runner-keys.ts';
 import { pickRunner } from './moves.ts';
-import { staleRelease } from './release.ts';
+import { staleRelease, readRelease } from './release.ts';
+import { recordLandedMain } from './main-vouch.ts';
+import { untrustedGit } from './safe-git.ts';
 
 // As the runner does (main.ts): on Windows a program named without a path
 // is never taken from the folder tb runs in, as `tb land` runs git and gh in
@@ -350,6 +352,15 @@ async function main(argv: string[]): Promise<number> {
   // Checks GitHub first and only connects to the runner when a workflow
   // actually needs a fix thread started or told, so a busy or restarting
   // runner never breaks quiet 10-minute polls.
+  if (cmd === 'updates' && args[0] === 'approve') {
+    cfg = { ...cfg, home: onDisk(cfg.home) };
+    const why = await ownerOnly(cfg);
+    if (why) {
+      console.error(why);
+      return 1;
+    }
+    return approveUpdateCommand(cfg, args[1]);
+  }
   if (cmd === 'red-watch') return redWatchCommand(cfg, Boolean(values.quiet));
   // tb runner uses this Mac's keys straight from disk, so the runner never
   // sees them to refuse them (tb-connect.ts).
@@ -588,6 +599,7 @@ async function landCommand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, 
   const sealedRoot = expectCommit ? path.join(cfg.home, 'runner', 'land-check') : undefined;
   return land(target, {
     dryRun,
+    home: cfg.home,
     checkFrom,
     // Read after the landing lock and rebase: main may have changed the
     // check while we waited. For an approval-pinned landing (`expectCommit`),
@@ -614,6 +626,37 @@ async function landCommand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, 
     ...(onLocked ? { onLocked } : {}),
     ...(mergeDriver ? { mergeDriver } : {}),
   });
+}
+
+// `tb updates approve <commit>` (owner-only, from a terminal): vouches for the
+// current `refs/heads/main` commit of Threadbear's followed checkout when
+// `RunnerUpdater` paused because `main` moved during a restricted thread window.
+async function approveUpdateCommand(cfg: ReturnType<typeof loadConfig>, commitArg?: string): Promise<number> {
+  if (!commitArg || !/^[0-9a-f]{7,64}$/i.test(commitArg)) {
+    console.error('Usage: tb updates approve <commit>');
+    return 2;
+  }
+  const checkout = readRelease()?.checkout;
+  if (!checkout) {
+    console.error("This release doesn't record a followed checkout, so there is nothing to approve.");
+    return 1;
+  }
+  const r = await untrustedGit(checkout, ['rev-parse', '--verify', 'refs/heads/main']);
+  const head = r.ok ? r.stdout.trim() : '';
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(head)) {
+    console.error(`Couldn't read refs/heads/main in ${checkout}.`);
+    return 1;
+  }
+  if (!head.toLowerCase().startsWith(commitArg.toLowerCase())) {
+    console.error(`refs/heads/main in ${checkout} is at ${head.slice(0, 9)}, not ${commitArg}. Check git log there first.`);
+    return 1;
+  }
+  if (!recordLandedMain(cfg.home, checkout, head, 'owner')) {
+    console.error(`Couldn't write approval record under ${cfg.home}.`);
+    return 1;
+  }
+  console.log(`Approved ${head.slice(0, 9)} on main in ${checkout} for automatic self-update.`);
+  return 0;
 }
 
 const sameDir = (a: string, b: string): boolean => realpath(a) === realpath(b);

@@ -26,6 +26,8 @@ export const DEV_HELP = `Working on Threadbear itself:
   tb self [--json]                the thread this command runs in (THREADBEAR_THREAD_ID)
   tb updates [check] [--json]     Mike's newest release and what this copy's main is missing
                                   (docs/bringing-in-updates.md); check fetches upstream now
+  tb updates approve <commit>     terminal only: approve a local main commit for self-update
+                                  when main moved while a restricted thread was running
   tb updates publish [--json]     Mike's runner: tags and signs today's release now, asking for
                                   Touch ID at once (the newest commit green on every check);
                                   renews the weekly signing key first if it's due

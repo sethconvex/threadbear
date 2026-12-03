@@ -20,6 +20,7 @@ import type { WorktreePatch } from './patches.ts';
 import { inBackground } from './background.ts';
 import { mainCheckoutOf as linkedMainCheckout } from './patch-trust.ts';
 import { untrustedGit, verifyGitObjects } from './safe-git.ts';
+import { isHeldUnvouched, recordLandedMain } from './main-vouch.ts';
 import { createWeaveLogBuffer, type MergeDriverOption, stripWeaveLog, type WeaveLogBuffer, weaveMergeArgs } from './weave-merge.ts';
 import { carryAcross, formatChanges, crossings, mergeAcross, remakeOwn, touchesFormatted, TreeFormatter, type FormatCommit } from './format-replay.ts';
 import { LAND_TIMES_FILE, isCarried, joinQueue, leaveQueue, queueDir, readEntry, readRunning, ridesFree, setRunning, typicalCheckSeconds, waiting, waitingLine, writeEntry, type QueueEntry } from './land-queue.ts';
@@ -452,6 +453,10 @@ export type LandOptions = {
   // Main checkout's trusted worktree setup command, run inside the fresh
   // sealed clone after `prepare()` and before `runCheck()`.
   setup?: string;
+  // Runner home dir (`cfg.home`): when set, successful unsandboxed landings
+  // stamp `<home>/runner/landed-main.json` so `RunnerUpdater` knows `main`
+  // moved via `tb land` rather than a restricted thread (`main-vouch.ts`).
+  home?: string;
 };
 
 export type PrepareLandResult =
@@ -909,6 +914,12 @@ async function landPinned(
     if (!before || before !== realMain) {
       return fail(`${MAIN} moved while this ran, so nothing landed. Run tb land again.`);
     }
+    if (opts.home && isHeldUnvouched(opts.home, t.mainCheckout, before)) {
+      return fail(`Automatic self-update is paused on ${MAIN} (${before.slice(0, 9)}) because it moved while a thread below Full access was running. Inspect ${MAIN} and run "tb updates approve ${before.slice(0, 9)}" from a terminal before landing on top of it.`);
+    }
+    // Stamp before fast-forwarding so watchMainRef firing immediately after the
+    // ref move sees the commit as vouched (Opus #9).
+    if (opts.home) recordLandedMain(opts.home, t.mainCheckout, checked, 'land');
     const merge = await git(t.mainCheckout, ['merge', '--ff-only', checked]);
     if (!merge.ok) {
       const text = merge.stderr + merge.stdout;
@@ -946,7 +957,7 @@ async function landPinned(
     out(ready.commits);
     if (opts.push) {
       try {
-        await pushMain({ mainCheckout: t.mainCheckout, common, check, shell: opts.shell, timesFile, out, mergeDriver: opts.mergeDriver });
+        await pushMain({ mainCheckout: t.mainCheckout, common, check, shell: opts.shell, timesFile, out, mergeDriver: opts.mergeDriver, home: opts.home });
       } catch (e) {
         out(`Landed, but ${MAIN} wasn't pushed to GitHub: ${(e as Error).message}`);
       }
@@ -2923,6 +2934,11 @@ async function landLocked(
       return fail(unready);
     }
     const before = await gitOut(t.mainCheckout, ['rev-parse', `refs/heads/${MAIN}`]);
+    if (before && opts.home && isHeldUnvouched(opts.home, t.mainCheckout, before)) {
+      if (!(await back())) err(stuck);
+      return fail(`Automatic self-update is paused on ${MAIN} (${before.slice(0, 9)}) because it moved while a thread below Full access was running. Inspect ${MAIN} and run "tb updates approve ${before.slice(0, 9)}" from a terminal before landing on top of it.`);
+    }
+    if (opts.home) recordLandedMain(opts.home, t.mainCheckout, checked, 'land');
     const merge = await git(t.mainCheckout, ['merge', '--ff-only', checked]);
     if (!merge.ok) {
       if (!(await back())) err(stuck);
@@ -2998,7 +3014,7 @@ async function landLocked(
     // Never a reason to fail the landing, which is done.
     if (opts.push) {
       try {
-        await pushMain({ mainCheckout: t.mainCheckout, common, check, shell: opts.shell, timesFile: times.file, out, ...(opts.mergeDriver ? { mergeDriver: opts.mergeDriver } : {}) });
+        await pushMain({ mainCheckout: t.mainCheckout, common, check, shell: opts.shell, timesFile: times.file, out, ...(opts.mergeDriver ? { mergeDriver: opts.mergeDriver } : {}), ...(opts.home ? { home: opts.home } : {}) });
       } catch (e) {
         out(`Landed, but ${MAIN} wasn't pushed to GitHub: ${(e as Error).message}`);
       }
@@ -3035,6 +3051,7 @@ async function pushMain(a: {
   timesFile: string;
   out: (line: string) => void;
   mergeDriver?: MergeDriverOption;
+  home?: string;
 }): Promise<void> {
   const { mainCheckout: mc, out } = a;
   // Nobody's there to answer a password or host key prompt.
@@ -3164,6 +3181,7 @@ async function pushMain(a: {
         : `git merge --ff-only failed in ${mc}: ${firstLine(ff.stderr || ff.stdout)}`);
     }
     if ((await gitOut(mc, ['rev-parse', `refs/heads/${MAIN}`])) !== fold) return notPushed(`${MAIN} didn't end up at the merge; look at git reflog in ${mc}.`);
+    if (a.home) recordLandedMain(a.home, mc, fold, 'land');
     foldLog?.flush();
     if (await push(fold)) {
       fs.rmSync(memoFile, { force: true });
