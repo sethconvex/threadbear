@@ -1834,7 +1834,8 @@ impl SidePane {
             .into_owned();
         let id = thread_id.to_owned();
         let mut watch = FolderWatch::new(cx, move |this: &mut SidePane, _, paths, cx| {
-            if !paths.iter().any(|p| p.file_name() == file.as_deref()) {
+            // No paths: its watch has just started (file_watch.rs).
+            if !paths.is_empty() && !paths.iter().any(|p| p.file_name() == file.as_deref()) {
                 return;
             }
             let Some(open) = this.files.open.get_mut(&id).filter(|o| o.edit.is_none()) else {

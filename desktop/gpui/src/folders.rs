@@ -710,9 +710,7 @@ impl SidePane {
             self.folders.kept = Some((key.clone(), keeping));
         }
         if let Some((_, Keeping::Watch(watch))) = &mut self.folders.kept {
-            if watch.watching() != wanted {
-                watch.set(&wanted);
-            }
+            watch.set(&wanted);
         }
     }
 }
