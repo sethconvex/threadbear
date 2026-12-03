@@ -37,6 +37,9 @@
     },
     "@convex-dev/no-collect-in-query": {
       "count": 1
+    },
+    "mikecann-lint/no-filter-after-take": {
+      "count": 1
     }
   },
   "convex/http.ts": {
@@ -93,6 +96,9 @@
     },
     "@convex-dev/no-collect-in-query": {
       "count": 4
+    },
+    "mikecann-lint/no-filter-after-take": {
+      "count": 3
     }
   },
   "convex/projectHeads.ts": {
@@ -125,6 +131,9 @@
     },
     "machines/no-direct-state-writes": {
       "count": 2
+    },
+    "mikecann-lint/no-filter-after-take": {
+      "count": 1
     }
   },
   "convex/requestMachine.ts": {
@@ -143,10 +152,16 @@
     },
     "machines/no-optional-on-machine-tables": {
       "count": 61
+    },
+    "mikecann-lint/status-on-state-machine": {
+      "count": 2
     }
   },
   "convex/share.ts": {
     "@convex-dev/explicit-table-ids": {
+      "count": 1
+    },
+    "mikecann-lint/no-filter-after-take": {
       "count": 1
     }
   },
@@ -173,6 +188,9 @@
     },
     "machines/no-direct-state-writes": {
       "count": 10
+    },
+    "mikecann-lint/no-filter-after-take": {
+      "count": 4
     }
   },
   "convex/tokens.ts": {

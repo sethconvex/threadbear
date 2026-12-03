@@ -29,6 +29,7 @@ use crate::style::px;
 use crate::tips::Tip as _;
 use serde_json::json;
 use serde_json::Value;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -387,6 +388,9 @@ pub(crate) struct ScheduleEditor {
     /// The model picker, the composer's own (`ModelPickerView`), made when
     /// first drawn and kept so its search and column stay while it's open.
     picker: Option<Entity<ModelPickerView>>,
+    /// A copy of `state` for the model picker to read: its chip is drawn
+    /// inside the editor's own render, where reading the editor panics.
+    picker_copy: Rc<RefCell<EditorState>>,
     _subs: Vec<Subscription>,
 }
 
@@ -514,6 +518,7 @@ impl ScheduleEditor {
             saving: false,
             save_error: None,
             picker: None,
+            picker_copy: Rc::default(),
             _subs: subs,
         };
         editor.when_changed(cx);
@@ -637,41 +642,6 @@ impl ScheduleEditor {
         cx.notify();
     }
 
-    /// The settings as the model picker shows them: those of a new thread
-    /// on the login (or in the pool) each run starts on.
-    fn picker_data(&self, cx: &App) -> ChipData {
-        let logins = self
-            .app_read(cx)
-            .map(|a| a.logins.clone())
-            .unwrap_or_default();
-        let models = self.state.schedule_models(&logins);
-        let s = &self.state;
-        // Neither named: the runner's default pool, as a run would use.
-        let pool_id = s.pool_id.clone().or_else(|| {
-            s.account_id
-                .is_none()
-                .then(|| logins.defaults.pool_id.clone())
-                .flatten()
-        });
-        let summary = ThreadSummary {
-            account_id: models.account.map(|a| a.id).unwrap_or_default(),
-            provider: models.provider,
-            pool_id,
-            model: s.model.clone(),
-            effort: s.effort.clone(),
-            permission_mode: s.permission_mode.clone(),
-            cwd: s.cwd.clone(),
-            ..ThreadSummary::default()
-        };
-        ChipData {
-            summary: Some(summary),
-            logins,
-            is_new: true,
-            away: None,
-            runner: None,
-        }
-    }
-
     /// A pick in the model picker (`EditorState::apply_pick`).
     fn apply_pick(&mut self, params: &Value, cx: &mut Context<Self>) {
         let Some(app) = self.app.upgrade() else {
@@ -679,6 +649,7 @@ impl ScheduleEditor {
         };
         let logins = app.read(cx).logins.clone();
         self.state.apply_pick(params, &logins);
+        *self.picker_copy.borrow_mut() = self.state.clone();
         cx.notify();
     }
 
@@ -693,6 +664,7 @@ impl ScheduleEditor {
         let form = ScheduleForm {
             editor: cx.entity().downgrade(),
             app: self.app.clone(),
+            state: self.picker_copy.clone(),
         };
         let host = PickerHost::Form(Rc::new(form));
         let picker = cx.new(|cx| ModelPickerView::new(host, window, cx));
@@ -1152,6 +1124,37 @@ fn run_text(ms: i64) -> String {
 /// A row of the form: its label in the left column, right-aligned, and what
 /// it sets beside it (`.formStyle(.columns)`).
 impl EditorState {
+    /// The settings as the model picker shows them: those of a new thread
+    /// on the login (or in the pool) each run starts on.
+    fn picker_data(&self, logins: RunnerLogins) -> ChipData {
+        let models = self.schedule_models(&logins);
+        let s = self;
+        // Neither named: the runner's default pool, as a run would use.
+        let pool_id = s.pool_id.clone().or_else(|| {
+            s.account_id
+                .is_none()
+                .then(|| logins.defaults.pool_id.clone())
+                .flatten()
+        });
+        let summary = ThreadSummary {
+            account_id: models.account.map(|a| a.id).unwrap_or_default(),
+            provider: models.provider,
+            pool_id,
+            model: s.model.clone(),
+            effort: s.effort.clone(),
+            permission_mode: s.permission_mode.clone(),
+            cwd: s.cwd.clone(),
+            ..ThreadSummary::default()
+        };
+        ChipData {
+            summary: Some(summary),
+            logins,
+            is_new: true,
+            away: None,
+            runner: None,
+        }
+    }
+
     /// The model, effort and the login or pool each new thread starts on,
     /// as the model picker lists them.
     fn schedule_models(&self, logins: &RunnerLogins) -> ScheduleModels {
@@ -1213,20 +1216,18 @@ impl EditorState {
 struct ScheduleForm {
     editor: WeakEntity<ScheduleEditor>,
     app: WeakEntity<Threadbear>,
+    /// The editor's state as last drawn or picked (`picker_copy`).
+    state: Rc<RefCell<EditorState>>,
 }
 
 impl PickerForm for ScheduleForm {
     fn data(&self, cx: &App) -> ChipData {
-        self.editor.upgrade().map_or_else(
-            || ChipData {
-                summary: None,
-                logins: RunnerLogins::default(),
-                is_new: true,
-                away: None,
-                runner: None,
-            },
-            |e| e.read(cx).picker_data(cx),
-        )
+        let logins = self
+            .app
+            .upgrade()
+            .map(|a| a.read(cx).logins.clone())
+            .unwrap_or_default();
+        self.state.borrow().picker_data(logins)
     }
 
     fn app(&self) -> WeakEntity<Threadbear> {
@@ -1657,6 +1658,7 @@ impl Render for ScheduleEditor {
                 // The model, effort and login or pool each new thread starts
                 // on, in the composer's own model picker. Only for this Mac:
                 // another Mac's threads use its own defaults.
+                *self.picker_copy.borrow_mut() = self.state.clone();
                 let picker = self.picker_state(window, cx);
                 let host = picker.read(cx).host().clone();
                 let model = crate::composer_chips::picker_button(

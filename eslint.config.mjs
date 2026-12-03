@@ -33,6 +33,17 @@ export default [
     },
   },
   {
+    // Fields named like a lifecycle that aren't one this server moves:
+    // projects.state is free text a project's threads write about where it
+    // stands; threadIndex.status and threadIndex.waitState mirror what the
+    // runner reports for a thread (its own lifecycle, in runner/), so another
+    // Mac can sort it the same way.
+    files: ["convex/**"],
+    rules: {
+      "mikecann-lint/status-on-state-machine": ["error", { ignore: ["projects.state", "threadIndex.status", "threadIndex.waitState"] }],
+    },
+  },
+  {
     // Disables for rules this setup doesn't turn on, kept for editors that do.
     files: [
       "runner/src/adapters/acp/mcp-http.ts",
