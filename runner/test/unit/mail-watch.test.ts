@@ -12,7 +12,8 @@ import type { Logger } from '../../src/log.ts';
 import { SessionNotFoundError } from '../../src/adapters/types.ts';
 import type { ModelResult } from '../../src/models/index.ts';
 import { HELD_MAIL_HEAD } from '../../src/runner/mail.ts';
-import { MailWatch, SORT_SYSTEM, UNTRUSTED, digestText, dueSlot, isBuildEmail, mailWatchSettings, mailWatchStatus, migrateMailWatchSetting, parseEmails, quoted, readSort, setMailWatchEnabled, type Email, type MailThread, type MailWatchSettings } from '../../src/mail-watch.ts';
+import { FakeClock, type Clock } from '../../src/clock.ts';
+import { BELL_CHECK_MS, BELL_RETRY_MS, RING_GAP_MS, spawnBell, MailWatch, SORT_SYSTEM, UNTRUSTED, digestText, dueSlot, isBuildEmail, mailWatchSettings, mailWatchStatus, migrateMailWatchSetting, parseEmails, quoted, readSort, setMailWatchEnabled, type Email, type MailThread, type BellEvents, type MailWatchDeps, type MailWatchSettings } from '../../src/mail-watch.ts';
 
 const quietLog = { info() {}, warn() {}, error() {}, debug() {} } as unknown as Logger;
 
@@ -24,10 +25,11 @@ function fakeClock(start = Date.parse('2026-11-20T01:30:00Z')) {
 }
 
 // A watcher over a fake host, mailbox and model.
-function watcher(opts: { emails?: Email[][]; answers?: string[]; settings?: MailWatchSettings; threads?: MailThread[]; check?: boolean; decisions?: string; home?: string; run?: () => Promise<string> } = {}) {
+function watcher(opts: { emails?: Email[][]; answers?: string[]; settings?: MailWatchSettings; threads?: MailThread[]; check?: boolean; decisions?: string; home?: string; run?: () => Promise<string>; clock?: Clock; bell?: MailWatchDeps['bell']; looks?: () => boolean } = {}) {
   const home = opts.home ?? tmpDir();
   const userHome = tmpDir();
-  const clock = fakeClock();
+  // Tests that pass their own clock (the doorbell's) never call set.
+  const clock = (opts.clock ?? fakeClock()) as ReturnType<typeof fakeClock>;
   const calls: Call[] = [];
   const woke: { id: string; text: string }[] = [];
   const held: { id: string; text: string }[] = [];
@@ -48,7 +50,8 @@ function watcher(opts: { emails?: Email[][]; answers?: string[]; settings?: Mail
     clock,
     log: quietLog,
     timeZone: 'Australia/Perth',
-    looks: () => true,
+    looks: opts.looks ?? (() => true),
+    ...(opts.bell ? { bell: opts.bell } : {}),
     settings: () => ({ command: 'fetch', ...(decisionsFile ? { decisions: [decisionsFile] } : {}), ...opts.settings }),
     run: opts.run ?? (async () => JSON.stringify(mailbox.shift() ?? [])),
     isPrivate: (cwd) => cwd.startsWith('/private-'),
@@ -808,4 +811,146 @@ test('mailWatch runner: an email wakes a hibernating thread with a turn to check
   await until(() => sentTexts(h, id).some((t) => t.includes('From: Peter')), 'the wake message');
   assert.match(sentTexts(h, id).find((t) => t.includes('From: Peter'))!, /email watcher woke it/);
   assert.ok(h.events(id).some((e) => e.type === 'system.note' && /^Woke up/.test(String((e as { text?: string }).text))));
+});
+
+// The doorbell (mailWatch.watchCommand): a command that keeps running and
+// rings when mail may have come in, so emails reach their threads in
+// seconds rather than at the next look (Mike, 3 Dec 2026).
+function fakeBells() {
+  const bells: { command: string; on: BellEvents; stopped: boolean }[] = [];
+  const bell: MailWatchDeps['bell'] = (command, _env, on) => {
+    const b = { command, on, stopped: false };
+    bells.push(b);
+    return { stop: () => void (b.stopped = true) };
+  };
+  return { bells, bell };
+}
+
+const settle = () => new Promise((r) => setImmediate(r));
+
+test('mailWatch doorbell: a ring looks at once, with the mail command, and rings close together share a look', async () => {
+  const clock = new FakeClock();
+  const { bells, bell } = fakeBells();
+  let runs = 0;
+  const t = watcher({ clock, bell, settings: { watchCommand: 'idle-watch' }, run: async () => (runs++, '[]') });
+  t.w.start();
+  clock.advance(60_000);
+  await settle();
+  assert.equal(bells.length, 1, 'started with the first look');
+  assert.equal(bells[0].command, 'idle-watch');
+  const first = runs;
+  bells[0].on.ring();
+  clock.advance(0);
+  await settle();
+  assert.equal(runs, first + 1, 'looked at once');
+  bells[0].on.ring();
+  bells[0].on.ring();
+  clock.advance(0);
+  await settle();
+  assert.equal(runs, first + 1, 'not again within the gap');
+  clock.advance(RING_GAP_MS);
+  await settle();
+  assert.equal(runs, first + 2, 'once after the gap, for both rings');
+  t.w.stop();
+  assert.equal(bells[0].stopped, true, 'stopping the watcher (a handover) stops the doorbell');
+});
+
+test('mailWatch doorbell: a ring during a look gets a look after it, as the email may be newer than the command run', async () => {
+  const clock = new FakeClock();
+  const { bells, bell } = fakeBells();
+  let release: (out: string) => void = () => {};
+  let runs = 0;
+  const t = watcher({ clock, bell, settings: { watchCommand: 'idle-watch' }, run: () => (runs++, new Promise((r) => (release = r))) });
+  t.w.start();
+  clock.advance(60_000);
+  await settle();
+  assert.equal(runs, 1, 'the first look is under way');
+  bells[0].on.ring();
+  clock.advance(RING_GAP_MS);
+  await settle();
+  assert.equal(runs, 1, 'waits for the look under way');
+  release('[]');
+  await settle();
+  clock.advance(0);
+  await settle();
+  assert.equal(runs, 2);
+  release('[]');
+  t.w.stop();
+});
+
+test('mailWatch doorbell: paused, without a mail command, or not the main Mac, it is not run, and pausing stops it', async () => {
+  for (const [settings, looks] of [[{ watchCommand: 'w', enabled: false }, true], [{ watchCommand: 'w', command: '' }, true], [{ watchCommand: 'w' }, false], [{}, true]] as const) {
+    const clock = new FakeClock();
+    const { bells, bell } = fakeBells();
+    const t = watcher({ clock, bell, settings, looks: () => looks });
+    t.w.start();
+    clock.advance(60_000 + BELL_CHECK_MS * 2);
+    await settle();
+    assert.equal(bells.length, 0, JSON.stringify(settings));
+    t.w.stop();
+  }
+  const clock = new FakeClock();
+  const { bells, bell } = fakeBells();
+  const settings: MailWatchSettings = { watchCommand: 'w' };
+  const t = watcher({ clock, bell, settings });
+  t.w.start();
+  clock.advance(60_000);
+  await settle();
+  assert.equal(bells.length, 1);
+  settings.enabled = false;
+  clock.advance(BELL_CHECK_MS);
+  assert.equal(bells[0].stopped, true, 'an explicit pause stops it within a check');
+  settings.enabled = true;
+  settings.watchCommand = 'w2';
+  clock.advance(BELL_CHECK_MS);
+  assert.deepEqual(bells.map((b) => b.command), ['w', 'w2'], 'back on, with the new command');
+  t.w.stop();
+});
+
+test('mailWatch doorbell: one that ends is started again, later each time it ends early', async () => {
+  const clock = new FakeClock();
+  const { bells, bell } = fakeBells();
+  const t = watcher({ clock, bell, settings: { watchCommand: 'w' } });
+  t.w.start();
+  clock.advance(60_000);
+  await settle();
+  bells[0].on.ended('exited 1');
+  clock.advance(BELL_RETRY_MS - 1);
+  assert.equal(bells.length, 1);
+  clock.advance(1);
+  assert.equal(bells.length, 2, 'again after the first wait');
+  bells[1].on.ended('exited 1');
+  clock.advance(BELL_RETRY_MS);
+  assert.equal(bells.length, 2, 'the second wait is longer');
+  clock.advance(BELL_RETRY_MS);
+  assert.equal(bells.length, 3);
+  t.w.stop();
+});
+
+test('mailWatch doorbell: the real process rings on each line, and stopping it ends what the shell started', { skip: process.platform === 'win32' }, async () => {
+  const dir = tmpDir();
+  const pidFile = path.join(dir, 'pid');
+  let rings = 0;
+  let ended = '';
+  const b = spawnBell(`sh -c 'echo $$ > "${pidFile}"; echo ring; sleep 0.2; echo ring; exec sleep 30'`, {}, { ring: () => rings++, ended: (why) => (ended = why) }, dir);
+  const until = async (ok: () => boolean) => {
+    for (let i = 0; i < 100 && !ok(); i++) await new Promise((r) => setTimeout(r, 50));
+  };
+  await until(() => rings >= 2 && fs.existsSync(pidFile));
+  assert.equal(rings, 2);
+  const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+  b.stop();
+  const gone = () => {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  await until(gone);
+  assert.ok(gone(), 'the inner sleep is gone too');
+  assert.equal(ended, '', 'a stop it asked for is not reported as ending');
+  const quick = await new Promise<string>((resolve) => spawnBell('echo oops >&2; exit 3', {}, { ring() {}, ended: resolve }, dir));
+  assert.match(quick, /exited 3: oops/);
 });

@@ -1,6 +1,10 @@
 // The email watcher (docs/guide.md, "Email watcher"): every few minutes it
 // runs a command of the owner's that prints new emails, and the small model
-// sorts each batch against the threads they might be for. Each email:
+// sorts each batch against the threads they might be for. A second command
+// of theirs may stay running and ring whenever mail may have come in (IMAP
+// IDLE, a cheap check in a loop), so it looks then too: Mike asked on 3 Dec
+// 2026 for emails to reach their threads within seconds, in a way that works
+// for anyone's mail, not just his. Each email:
 //
 // - wakes a hibernating thread that was waiting on it (Peter's reply woke
 //   nothing on 19 Nov 2026: the thread that wrote to him sat parked until
@@ -21,7 +25,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import type { ModelResult } from './models/index.ts';
@@ -34,7 +38,12 @@ export type MailWatchSettings = {
   enabled?: boolean;
   // A shell command that prints new emails as a JSON list (Email below).
   command?: string;
+  // Minutes between looks; down to a quarter. With a doorbell, a fallback.
   everyMinutes?: number;
+  // The doorbell: a shell command that keeps running and prints a line
+  // whenever new mail may have come in. Each line makes it look now (with
+  // `command`; the doorbell's words are never read). Restarted if it ends.
+  watchCommand?: string;
   // When the pile comes to the owner, local "HH:MM" times.
   digestAt?: string[];
   // Where the pile's thread and a new thread to act start. Default: home.
@@ -129,6 +138,18 @@ type State = {
 };
 
 export const EVERY_MINUTES = 5;
+// The shortest gap between looks the timer takes (15 seconds).
+export const MIN_EVERY_MINUTES = 0.25;
+// Looks a doorbell asks for are at least this far apart: a chatty one (IMAP
+// IDLE says EXISTS and EXPUNGE as mail moves) doesn't run the command more.
+export const RING_GAP_MS = 5_000;
+// How often it checks a doorbell should still be running (paused, changed).
+export const BELL_CHECK_MS = 30_000;
+// A doorbell that ends is started again after this, doubling each time it
+// ends early, up to BELL_RETRY_MAX_MS; one that ran BELL_STEADY_MS counts as fine.
+export const BELL_RETRY_MS = 10_000;
+export const BELL_RETRY_MAX_MS = 5 * 60_000;
+export const BELL_STEADY_MS = 10 * 60_000;
 export const DIGEST_AT = ['09:00', '16:00'];
 export const SEEN_MAX = 3000;
 export const BATCH = 12;
@@ -165,13 +186,27 @@ export type MailWatchDeps = {
   // A private folder's threads are never shown to the model.
   isPrivate?: (cwd: string) => boolean;
   run?: (command: string, env: Record<string, string>) => Promise<string>;
+  // Starts the doorbell (spawnBell by default).
+  bell?: (command: string, env: Record<string, string>, on: BellEvents) => Bell;
   userHome?: string;
   timeZone?: string;
 };
 
+export type Bell = { stop(): void };
+export type BellEvents = { ring(): void; ended(why: string): void };
+
 export class MailWatch {
   private d: MailWatchDeps;
   private timer?: TimerHandle;
+  // The doorbell running, the command it was started with and when.
+  private bellOn?: { bell: Bell; command: string; since: number };
+  private bellTimer?: TimerHandle;
+  private bellRetry?: TimerHandle;
+  private bellFails = 0;
+  // A look the doorbell asked for, waiting for the one under way or the gap.
+  private ringTimer?: TimerHandle;
+  private rang = false;
+  private lastRing = 0;
   private busy = false;
   private stopped = false;
   // The look under way, for stopAndWait to wait on, and what it has
@@ -216,21 +251,124 @@ export class MailWatch {
   start(): void {
     const tick = () => {
       if (this.stopped) return;
-      void this.look()
-        .catch((e) => this.d.log.warn('email watch failed', { error: String((e as Error)?.message ?? e) }))
-        .finally(() => {
-          if (this.stopped) return;
-          const every = Math.max(1, Number(this.d.settings()?.everyMinutes) || EVERY_MINUTES);
-          this.timer = this.d.clock.setTimeout(tick, every * 60_000);
-        });
+      void this.lookLogged().finally(() => {
+        if (this.stopped) return;
+        const every = Math.max(MIN_EVERY_MINUTES, Number(this.d.settings()?.everyMinutes) || EVERY_MINUTES);
+        this.timer = this.d.clock.setTimeout(tick, every * 60_000);
+      });
+    };
+    const bellCheck = () => {
+      if (this.stopped) return;
+      this.syncBell();
+      this.bellTimer = this.d.clock.setTimeout(bellCheck, BELL_CHECK_MS);
     };
     // A minute in, once threads have loaded.
-    this.timer = this.d.clock.setTimeout(tick, 60_000);
+    this.timer = this.d.clock.setTimeout(() => {
+      tick();
+      bellCheck();
+    }, 60_000);
   }
 
   stop(): void {
     this.stopped = true;
     this.timer?.cancel();
+    this.bellTimer?.cancel();
+    this.ringTimer?.cancel();
+    this.stopBell();
+  }
+
+  private lookLogged(): Promise<unknown> {
+    return this.look().catch((e) => this.d.log.warn('email watch failed', { error: String((e as Error)?.message ?? e) }));
+  }
+
+  // ------------------------------------------------------------ doorbell
+
+  // The doorbell runs only while the watcher would look: not paused, on the
+  // main Mac, with both commands set. A changed command starts the new one.
+  syncBell(): void {
+    const settings = this.d.settings();
+    const want = !this.stopped && settings?.enabled !== false && Boolean(settings?.command?.trim()) && this.d.looks() ? settings?.watchCommand?.trim() || undefined : undefined;
+    if (this.bellOn && this.bellOn.command !== want) {
+      this.stopBell();
+      this.bellFails = 0;
+    }
+    if (!want) {
+      this.bellRetry?.cancel();
+      this.bellRetry = undefined;
+      return;
+    }
+    if (this.bellOn || this.bellRetry) return;
+    this.startBell(want);
+  }
+
+  private startBell(command: string): void {
+    const since = this.d.clock.now();
+    const env = { THREADBEAR_MAIL_STATE: path.join(this.d.home, 'runner', 'mail-watch-source.json') };
+    const on: BellEvents = {
+      ring: () => {
+        if (this.bellOn?.bell === bell) this.ring();
+      },
+      ended: (why) => {
+        if (this.bellOn?.bell !== bell) return;
+        this.bellOn = undefined;
+        if (this.stopped) return;
+        this.bellFails = this.d.clock.now() - since >= BELL_STEADY_MS ? 1 : this.bellFails + 1;
+        const wait = Math.min(BELL_RETRY_MAX_MS, BELL_RETRY_MS * 2 ** (this.bellFails - 1));
+        // Said once a run of failures, not every retry.
+        if (this.bellFails === 1 || this.bellFails % 12 === 0) this.d.log.warn('email watch: the doorbell command ended', { why: why.slice(0, 300), fails: this.bellFails, retryInMs: wait });
+        this.bellRetry = this.d.clock.setTimeout(() => {
+          this.bellRetry = undefined;
+          this.syncBell();
+        }, wait);
+      },
+    };
+    let bell: Bell;
+    try {
+      bell = this.d.bell ? this.d.bell(command, env, on) : spawnBell(command, env, on, this.d.userHome);
+    } catch (e) {
+      bell = { stop() {} };
+      this.bellOn = { bell, command, since };
+      on.ended(String((e as Error)?.message ?? e));
+      return;
+    }
+    this.bellOn = { bell, command, since };
+    this.d.log.info('email watch: doorbell started');
+  }
+
+  private stopBell(): void {
+    const on = this.bellOn;
+    this.bellOn = undefined;
+    this.bellRetry?.cancel();
+    this.bellRetry = undefined;
+    try {
+      on?.bell.stop();
+    } catch {
+      // Already gone.
+    }
+  }
+
+  // The doorbell rang: look now, or once the look under way is done, and
+  // never sooner than RING_GAP_MS after the last one it asked for.
+  ring(): void {
+    if (this.stopped) return;
+    this.rang = true;
+    if (this.ringTimer) return;
+    const wait = Math.max(0, this.lastRing + RING_GAP_MS - this.d.clock.now());
+    this.ringTimer = this.d.clock.setTimeout(() => this.answerRing(), wait);
+  }
+
+  private answerRing(): void {
+    this.ringTimer = undefined;
+    if (this.stopped || !this.rang) return;
+    if (this.busy) {
+      // Looked for again as the one under way finishes (look's finally).
+      return;
+    }
+    this.rang = false;
+    this.lastRing = this.d.clock.now();
+    void this.lookLogged().finally(() => {
+      if (this.rang && !this.ringTimer && !this.stopped) this.ring();
+    });
   }
 
   // A runner handing over (THREADBEAR-2G): no look starts after this, and
@@ -358,6 +496,9 @@ export class MailWatch {
       this.progress = undefined;
       this.checking = undefined;
       finished();
+      // The doorbell rang during it: the email may have come in after the
+      // command ran.
+      if (this.rang && !this.ringTimer && !this.stopped) this.ring();
     }
   }
 
@@ -487,6 +628,47 @@ export class MailWatch {
 // ------------------------------------------------------------------ pieces
 
 class GaveUp extends Error {}
+
+// The doorbell as a process of its own group, so stopping it stops whatever
+// the shell started too. Its stdin stays open while the runner lives, so it
+// can end itself when the runner goes without stopping it (stdin at EOF).
+export function spawnBell(command: string, env: Record<string, string>, on: BellEvents, cwd = os.homedir()): Bell {
+  const child = spawn('/bin/sh', ['-c', command], { cwd, env: { ...process.env, ...env }, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  let errTail = '';
+  let partial = '';
+  child.stdout?.setEncoding('utf8');
+  child.stdout?.on('data', (chunk: string) => {
+    partial += chunk;
+    const lines = partial.split('\n');
+    partial = lines.pop() ?? '';
+    if (partial.length > 4096) partial = '';
+    if (lines.some((l) => l.trim())) on.ring();
+  });
+  child.stderr?.setEncoding('utf8');
+  child.stderr?.on('data', (chunk: string) => {
+    errTail = (errTail + chunk).slice(-1000);
+  });
+  child.stdin?.on('error', () => {});
+  let done = false;
+  const end = (why: string) => {
+    if (done) return;
+    done = true;
+    on.ended(why);
+  };
+  child.on('error', (e) => end(e.message));
+  child.on('exit', (code, signal) => end(`exited ${signal ?? code}${errTail.trim() ? `: ${errTail.trim().split('\n').slice(-3).join(' | ')}` : ''}`));
+  return {
+    stop() {
+      done = true;
+      try {
+        if (child.pid) process.kill(-child.pid, 'SIGTERM');
+      } catch {
+        child.kill('SIGTERM');
+      }
+      child.stdin?.end();
+    },
+  };
+}
 
 type SortedAct = { what: string; decision: string; thread?: string };
 type Sorted = { wake: string[]; tell: string[]; act?: SortedAct; pile?: string };

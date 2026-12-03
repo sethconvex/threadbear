@@ -928,7 +928,10 @@ output cannot renew image work. Rejected oversized output imports no images.
 - **Your email, if you set it up** (`runner/src/mail-watch.ts`, off unless
   you give it a command and not paused with `enabled: false`): every five
   minutes the main Mac's runner runs the command you put in `runner.json`'s
-  `mailWatch.command`, which prints your new emails. The runner holds no mail
+  `mailWatch.command`, which prints your new emails. If you also set
+  `mailWatch.watchCommand`, it keeps that command running while the watcher
+  is on (stopping it when you pause, starting it again if it ends) and looks
+  each time it prints a line. The runner holds no mail
   login and reads no mailbox itself. Automated CI/build run notifications
   (GitHub Actions and GitLab pipelines) are dropped before sorting; each other
   new email's sender, subject and first 1,500 characters go to the model, with

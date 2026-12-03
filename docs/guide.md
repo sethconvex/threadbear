@@ -2240,7 +2240,7 @@ not everyone wants.
 - **Daily standup** (weekdays at 8:00): a draft of your standup from what you
   actually did yesterday, for Slack, Discord, Teams, email or X. You check it
   and post it.
-- **Email watcher** (every few minutes): a new email wakes the thread that was
+- **Email watcher** (every few minutes, or within seconds with a doorbell): a new email wakes the thread that was
   waiting on it, or goes on a list of emails to look at twice a day.
   [Email watcher](#email-watcher) says more.
 - **Nightly retro** (every night at 21:30): reads what you told your agents
@@ -2513,7 +2513,7 @@ my-plugin/
 ## Email watcher
 <!-- slug: email-watcher -->
 
-Threadbear can watch your inbox for emails your threads care about. Every few minutes the main Mac's runner runs a command of yours that prints your new emails, drops automated CI/build alerts (GitHub Actions and GitLab pipelines), and lets a small model sort the rest against your threads:
+Threadbear can watch your inbox for emails your threads care about. Every few minutes (or within seconds, with a doorbell, below) the main Mac's runner runs a command of yours that prints your new emails, drops automated CI/build alerts (GitHub Actions and GitLab pipelines), and lets a small model sort the rest against your threads:
 
 - **Wake a hibernating thread:** an email a thread was waiting on (a reply, an approval, a delivery) wakes that thread with the email, and its agent checks it really is what it waited for.
 - **Pass along to an open thread:** an email about an open thread's work is kept for it without starting a turn. A note in the thread says so, and its agent reads the email on its next turn.
@@ -2522,7 +2522,13 @@ Threadbear can watch your inbox for emails your threads care about. Every few mi
 
 The runner holds no mail login: your command reads the mail. The easiest way to connect an inbox is through **Recipes > Email watcher > Add**, where an agent asks which mail provider you use (Gmail, iCloud, Fastmail, work IMAP or a PlugBear Connectors gateway), writes a small script that reads credentials from the macOS Keychain, tests it, and updates `runner.json`.
 
-You can also configure `mailWatch` in `runner.json` directly: `command` (prints a JSON list of emails, each with `id`, `from`, `subject` and the start of its `text`, plus optional `account`, `date`, `url` and `threadId`; it receives `THREADBEAR_MAIL_STATE`, a file it may keep its place in), `enabled` (`false` pauses it without removing `command`), `everyMinutes` (default `5`), `digestAt` (default `["09:00", "16:00"]`), `folder` (where new threads start; default home), `decisions` (files of standing decisions; none means it never acts) and `act: false` to never act. Only the main Mac's runner looks. Each new email's sender, subject and first 1,500 characters go to the model with your recent threads' titles and briefs (never a private folder's).
+You can also configure `mailWatch` in `runner.json` directly: `command` (prints a JSON list of emails, each with `id`, `from`, `subject` and the start of its `text`, plus optional `account`, `date`, `url` and `threadId`; it receives `THREADBEAR_MAIL_STATE`, a file it may keep its place in), `enabled` (`false` pauses it without removing `command`), `everyMinutes` (default `5`, down to `0.25`), `watchCommand` (the doorbell, below), `digestAt` (default `["09:00", "16:00"]`), `folder` (where new threads start; default home), `decisions` (files of standing decisions; none means it never acts) and `act: false` to never act. Only the main Mac's runner looks. Each new email's sender, subject and first 1,500 characters go to the model with your recent threads' titles and briefs (never a private folder's).
+
+### Getting emails within seconds
+
+Looking every few minutes means an email can wait that long before its thread hears of it. A doorbell fixes that: `mailWatch.watchCommand` is a second command that keeps running and prints a line whenever new mail may have come in. Each line makes the runner look straight away (with `command`, which still reads the mail; what the doorbell prints is never read), at most once every five seconds. The timer goes on as a fallback in case the doorbell misses something. The runner starts the doorbell with the watcher, stops it when you pause, restarts it if it ends, and closes its stdin when the runner goes, so a doorbell should end when its stdin closes.
+
+What a doorbell does depends on your mail: for IMAP (iCloud, Fastmail, a work server, Gmail with an app password), log in, `SELECT INBOX`, send `IDLE` and print a line on each `EXISTS`, starting `IDLE` again every 25 minutes. With a Connectors gateway, call `gmail__wait_for_mail` in a loop, passing back the `historyId` each answer gives: it answers when a message lands, or after up to 100 seconds with nothing. **Recipes > Email watcher** sets one up for you.
 
 ## The prompts macOS shows you
 <!-- slug: macos-prompts -->

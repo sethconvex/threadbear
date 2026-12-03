@@ -122,9 +122,8 @@ jobs:
         # What INSTALL.md section 6 has a Linux runner install: ImageMagick
         # and rsvg-convert stand in for macOS's sips and Quick Look when
         # pictures are converted, and the image tests use them.
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q imagemagick librsvg2-bin
+        timeout-minutes: 15
+        run: scripts/ci-apt-install.sh imagemagick librsvg2-bin
 
       - name: Packages
         run: |
