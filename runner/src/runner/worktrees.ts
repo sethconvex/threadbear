@@ -8,10 +8,9 @@ import type { Action, EventBody } from '../protocol.ts';
 import { ErrorCode, RpcError } from '../protocol.ts';
 import type { ThreadRecord } from '../store.ts';
 import { threadBinDir, threadEnv } from '../restart.ts';
-import { cleanUpWorktree, clearBuildCaches, git, mainCheckoutOf, makeWorktree, readPlainFile, realpath, sameSubfolder, stillCheckedOut, worktreeFolderNow, worktreeGone, type WorktreeRecord } from '../worktrees.ts';
+import { cleanUpWorktree, clearBuildCaches, git, mainCheckoutOf, makeWorktree, previewFormatChanges, readPlainFile, realpath, sameSubfolder, stillCheckedOut, worktreeFolderNow, worktreeGone, type WorktreeRecord } from '../worktrees.ts';
 import { untrustedGit } from '../safe-git.ts';
 import { landRefusal } from '../follow-origin.ts';
-import { formatChanges } from '../format-replay.ts';
 import { atomicWriteFileSync, isDirectory } from '../fsutil.ts';
 import { CLICKS_ONLY_NOTE } from '../platform.ts';
 import { sweepBorrows } from '../borrows.ts';
@@ -707,6 +706,25 @@ export const worktreesPart = {
       return `expected clean ${w.branch} at ${short}, found ${branchNow ?? '?'} at ${headNow?.slice(0, 9) ?? '?'}${statusNow ? ' with uncommitted changes' : statusNow === undefined ? ' (unreadable status)' : ''}`;
     };
 
+    let approvedMainSha = '';
+    let resolvedCheckFrom = '';
+    const worktreePatchSubdir = (): string => {
+      if (w.patchFile && !path.isAbsolute(w.patchFile)) {
+        const parts = w.patchFile.split(/[\\/]/);
+        const idx = parts.findIndex((p) => p.toLowerCase() === '.threadbear');
+        if (idx > 0) return parts.slice(0, idx).join(path.sep);
+      }
+      return '';
+    };
+    const lookupDirInMain = (): string => {
+      if (isInside(st.rec.cwd, w.path)) {
+        const rel = path.relative(realpath(w.path), realpath(st.rec.cwd));
+        if (rel && !rel.startsWith('..')) return path.join(w.mainCheckout, rel);
+      }
+      const sub = worktreePatchSubdir();
+      return sub ? path.join(w.mainCheckout, sub) : w.mainCheckout;
+    };
+
     st.rt.landApprovalPending = true;
     try {
       const beforeMismatch = await verifyCleanHead();
@@ -725,6 +743,7 @@ export const worktreesPart = {
       if (countStr === '0') {
         return { ok: true, exitCode: 0, text: `${w.branch} has nothing ahead of main.` };
       }
+      approvedMainSha = mainSha;
       const changedFiles = changedDiff.stdout.split('\0').filter(Boolean);
       const patchFiles = changedFiles.filter((f) => /(^|\/)\.threadbear(\/|$)/i.test(f));
       if (patchFiles.length) {
@@ -735,30 +754,22 @@ export const worktreesPart = {
         };
       }
       // Preserve nested patch lookup (e.g. pkg/.threadbear/patches/checks.ts)
-      // by resolving the subfolder from the thread's cwd or the worktree's patchFile.
-      const patchRelSubdir = (() => {
-        if (isInside(st.rec.cwd, w.path)) {
-          const rel = path.relative(realpath(w.path), realpath(st.rec.cwd));
-          if (rel && !rel.startsWith('..')) return rel;
-        }
-        if (w.patchFile && !path.isAbsolute(w.patchFile)) {
-          const parts = w.patchFile.split(/[\\/]/);
-          const idx = parts.findIndex((p) => p.toLowerCase() === '.threadbear');
-          if (idx > 0) return parts.slice(0, idx).join(path.sep);
-        }
-        return '';
-      })();
-      const checkDirInMain = patchRelSubdir ? path.join(w.mainCheckout, patchRelSubdir) : w.mainCheckout;
+      // even when the thread's subfolder was deleted on the branch (#14).
       let trustedPatch: WorktreePatch | undefined;
       try {
-        trustedPatch = await findWorktreePatch(checkDirInMain, this.panelsRoot, this.patchCache, undefined, this.patchTrust, true);
+        trustedPatch = await findWorktreePatch(lookupDirInMain(), this.panelsRoot, this.patchCache, undefined, this.patchTrust, true);
       } catch {
         throw new RpcError(ErrorCode.other, "Didn't land: this repo's patches aren't trusted or couldn't load. Look in Patches.");
       }
+      if (trustedPatch) {
+        const rel = path.relative(realpath(w.mainCheckout), realpath(trustedPatch.folder));
+        resolvedCheckFrom = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : '';
+      } else {
+        resolvedCheckFrom = worktreePatchSubdir();
+      }
       let formatDetails: string[] | undefined;
       if (params.allowFormat) {
-        const mergeBase = (await gitText(['merge-base', mainSha, params.commit])) ?? mainSha;
-        const fc = await formatChanges(w.path, mergeBase, params.commit).catch(() => undefined);
+        const fc = await previewFormatChanges(w.path, mainSha, params.commit);
         if (!fc || fc.id !== params.allowFormat) {
           return { ok: false, exitCode: 1, text: `The --allow-format id (${params.allowFormat}) does not match the format changes on ${short}, so nothing ran.` };
         }
@@ -769,12 +780,23 @@ export const worktreesPart = {
       }
       const check = trustedPatch?.check;
       const setup = trustedPatch?.setup;
-      // Flag any changed file directly named by the repo's check or setup command
-      // (e.g. `./check.sh --quick` -> `check.sh`, `./worktree-setup.sh` -> `worktree-setup.sh`).
+      // Also inspect changes brought in from main when rebasing (mergeBase..mainSha)
+      // so edits committed to mainCheckout's check/setup scripts cannot hide behind
+      // the branch's three-dot diff (#15).
+      const mergeBase = (await gitText(['merge-base', mainSha, params.commit])) ?? mainSha;
+      let mainChangedFiles: string[] = [];
+      if (mergeBase !== mainSha) {
+        const mainDiff = await untrustedGit(w.path, ['diff', '-z', '--no-renames', '--name-only', `${mergeBase}..${mainSha}`]);
+        if (!mainDiff.ok) {
+          return { ok: false, exitCode: 1, text: `Couldn't read changes on main since ${mergeBase.slice(0, 9)}, so nothing ran.` };
+        }
+        mainChangedFiles = mainDiff.stdout.split('\0').filter(Boolean);
+      }
       const commandTargets = [check, setup]
         .filter((c): c is string => Boolean(c))
         .flatMap((c) => c.split(/\s+/).map((tok) => tok.replace(/^['"]|['"]$/g, '').replace(/^\.\//, '')).filter(Boolean));
-      const modifiedCheckFiles = changedFiles.filter((f) => commandTargets.some((t) => f === t || path.posix.basename(f) === t));
+      const allRebasedFiles = [...new Set([...changedFiles, ...mainChangedFiles])];
+      const modifiedCheckFiles = allRebasedFiles.filter((f) => commandTargets.some((t) => f === t || path.posix.basename(f) === t));
       const count = Number(countStr) || 0;
       const commits = count > 10 && logLines ? `${logLines}\n… and ${count - 10} more` : (logLines ?? '');
       const filesSummary = changedFiles.length > 15
@@ -787,13 +809,14 @@ export const worktreesPart = {
       const input: Record<string, unknown> = {
         branch: w.branch,
         commit: short,
+        base: mainSha.slice(0, 9),
         ...(commits ? { commits } : {}),
         ...(filesSummary ? { files: filesSummary } : {}),
         ...(check ? { check } : {}),
         ...(setup ? { setup } : {}),
         ...(params.full ? { full: true } : {}),
         ...(formatDetails?.length ? { formatChanges: formatDetails.join('\n') } : {}),
-        ...(modifiedCheckFiles.length ? { warning: `This branch modifies ${modifiedCheckFiles.join(', ')}, which runs outside the sandbox during landing.` } : {}),
+        ...(modifiedCheckFiles.length ? { warning: `Rebasing onto main (${mainSha.slice(0, 9)}) modifies ${modifiedCheckFiles.join(', ')}, which runs outside the sandbox during landing.` } : {}),
         note: check
           ? `Runs ${check} on this branch's code (executes branch scripts and tests as you) in an isolated checkout outside the sandbox, then moves main to ${short}.`
           : `Moves main to ${short} outside the sandbox.`,
@@ -823,20 +846,11 @@ export const worktreesPart = {
     if (afterMismatch) {
       return { ok: false, exitCode: 1, text: `The worktree changed while waiting for approval (${afterMismatch}), so nothing ran. Run tb land again.` };
     }
-    const checkSubdirAfter = (() => {
-      if (isInside(st.rec.cwd, w.path)) {
-        const rel = path.relative(realpath(w.path), realpath(st.rec.cwd));
-        if (rel && !rel.startsWith('..')) return rel;
-      }
-      if (w.patchFile && !path.isAbsolute(w.patchFile)) {
-        const parts = w.patchFile.split(/[\\/]/);
-        const idx = parts.findIndex((p) => p.toLowerCase() === '.threadbear');
-        if (idx > 0) return parts.slice(0, idx).join(path.sep);
-      }
-      return '';
-    })();
-    const checkDirInMainAfter = checkSubdirAfter ? path.join(w.mainCheckout, checkSubdirAfter) : w.mainCheckout;
-    const landCwd = checkSubdirAfter && fs.existsSync(path.join(w.path, checkSubdirAfter)) ? path.join(w.path, checkSubdirAfter) : w.path;
+    const mainAfter = await gitText(['rev-parse', '--verify', 'refs/heads/main']);
+    if (!mainAfter || mainAfter !== approvedMainSha) {
+      return { ok: false, exitCode: 1, text: `main moved while waiting for approval (expected ${approvedMainSha.slice(0, 9)}, found ${mainAfter?.slice(0, 9) ?? '?'}), so nothing ran. Run tb land again.` };
+    }
+    const checkDirInMainAfter = resolvedCheckFrom ? path.join(w.mainCheckout, resolvedCheckFrom) : lookupDirInMain();
     try {
       await findWorktreePatch(checkDirInMainAfter, this.panelsRoot, this.patchCache, undefined, this.patchTrust, true);
     } catch {
@@ -845,17 +859,21 @@ export const worktreesPart = {
 
     const tb = path.join(threadBinDir(), 'tb');
     const quoted = /^[\w./-]+$/.test(tb) ? tb : `'${tb.replace(/'/g, `'\\''`)}'`;
-    const parts = [quoted, 'land', '--expect-commit', params.commit];
+    const parts = [quoted, 'land', '--expect-commit', params.commit, '--expect-base', approvedMainSha];
     if (params.full) parts.push('--full');
     if (params.allowFormat) parts.push('--allow-format', params.allowFormat);
     const command = parts.join(' ');
-    const env = { ...process.env, ...threadEnv(threadId, this.cfg.home) };
+    const env = {
+      ...process.env,
+      ...threadEnv(threadId, this.cfg.home),
+      ...(resolvedCheckFrom ? { THREADBEAR_LAND_CHECK_FROM: resolvedCheckFrom } : {}),
+    };
 
     running.add('worktree.land');
     try {
       const outcome = await (this.landRun
-        ? this.landRun(command, { cwd: landCwd, env, timeoutMs: 60 * 60_000 })
-        : runCommand(command, { cwd: landCwd, env, shell: this.actionShell, timeoutMs: 60 * 60_000 }));
+        ? this.landRun(command, { cwd: w.path, env, timeoutMs: 60 * 60_000 })
+        : runCommand(command, { cwd: w.path, env, shell: this.actionShell, timeoutMs: 60 * 60_000 }));
       if (st.rt.deleted) {
         return { ok: outcome.ok, exitCode: outcome.exitCode, text: outcome.text, truncated: outcome.truncated, durationMs: outcome.durationMs };
       }

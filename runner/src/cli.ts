@@ -1,7 +1,6 @@
 // tb: a small command line client for testing and scripting the runner.
 import { parseArgs } from 'node:util';
 import { startedByFlags } from './started-by-flags.ts';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -80,6 +79,7 @@ const OPTIONS = {
   quiet: { type: 'boolean' },
   'allow-format': { type: 'string' },
   'expect-commit': { type: 'string' },
+  'expect-base': { type: 'string' },
   // tb-dev.ts
   last: { type: 'string' },
   tools: { type: 'boolean' },
@@ -253,7 +253,7 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   activity: ['since', 'thread', 'summary', 'json'],
   export: ['out'],
   rpc: [],
-  land: ['dry-run', 'despite-red', 'allow-format', 'full', 'expect-commit'],
+  land: ['dry-run', 'despite-red', 'allow-format', 'full', 'expect-commit', 'expect-base'],
   'red-watch': ['quiet'],
   runner: ['ssh', 'out', 'id', 'json', 'finish', 'replace', 'drop', 'snapshot', 'keys-checked', 'lock-out', 'purge'],
 };
@@ -263,7 +263,7 @@ const COMMAND_FLAGS: Record<string, string[]> = {
 // restart --now --force) or withdraw someone else's deploy.
 // --despite-red did something until 24 Nov, when red stopped holding a
 // landing: taken still, so a habit or an old script doesn't fail.
-const HIDDEN_FLAGS = new Set(['force', 'despite-red', 'expect-commit']);
+const HIDDEN_FLAGS = new Set(['force', 'despite-red', 'expect-commit', 'expect-base']);
 
 // `tb show --help`: the help lines for that command (its usage line and
 // the indented lines under it), or undefined for a command it doesn't know.
@@ -338,13 +338,14 @@ async function main(argv: string[]): Promise<number> {
     const allowFormat = typeof values['allow-format'] === 'string' ? values['allow-format'] : undefined;
     const full = Boolean(values.full);
     const expectCommit = typeof values['expect-commit'] === 'string' ? values['expect-commit'] : undefined;
+    const expectBase = typeof values['expect-base'] === 'string' ? values['expect-base'] : undefined;
     const worker = landWorker();
     if (!worker || isInsideMacSandbox() || Boolean(process.env.THREADBEAR_THREAD_KEY)) {
       const gated = await restrictedLand(cfg, dryRun, allowFormat, full);
       if (gated !== undefined) return gated;
     }
     if (!worker && detachable()) return landInBackground(argv);
-    return landCommand(cfg, dryRun, worker?.onLocked, allowFormat, full, expectCommit);
+    return landCommand(cfg, dryRun, worker?.onLocked, allowFormat, full, expectCommit, expectBase);
   }
   // Checks GitHub first and only connects to the runner when a workflow
   // actually needs a fix thread started or told, so a busy or restarting
@@ -567,7 +568,7 @@ async function restrictedLand(cfg: ReturnType<typeof loadConfig>, dryRun: boolea
   }
 }
 
-async function landCommand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, onLocked?: () => boolean, allowFormat?: string, full = false, expectCommit?: string): Promise<number> {
+async function landCommand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, onLocked?: () => boolean, allowFormat?: string, full = false, expectCommit?: string, expectBase?: string): Promise<number> {
   const resolved = await resolveLandTarget(cfg, process.cwd(), process.env.THREADBEAR_THREAD_ID);
   if ('error' in resolved) {
     console.error(resolved.error);
@@ -577,23 +578,26 @@ async function landCommand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, 
   const mergeDriver = landMergeDriver(cfg, target, dryRun);
   // Each red workflow is said once, though the landing asks twice.
   const saidRed = new Set<string>();
-  const checkFrom = path.relative(realpath(target.path), realpath(from));
+  const envCheckFrom = expectCommit ? process.env.THREADBEAR_LAND_CHECK_FROM : undefined;
+  const safeEnvCheckFrom = envCheckFrom && !path.isAbsolute(envCheckFrom) && !envCheckFrom.includes('\0') && !envCheckFrom.split(/[\\/]/).includes('..')
+    ? envCheckFrom
+    : undefined;
+  const checkFrom = safeEnvCheckFrom ?? path.relative(realpath(target.path), realpath(from));
   const checkSource = expectCommit ? (checkFrom ? path.join(target.mainCheckout, checkFrom) : target.mainCheckout) : from;
   const pinnedPatch = expectCommit ? await findWorktreePatch(checkSource, undefined, undefined, undefined, TRUST_ALL, true) : undefined;
-  const sealedDir = expectCommit
-    ? path.join(cfg.home, 'runner', 'land-check', crypto.createHash('sha256').update(realpath(target.mainCheckout)).digest('hex').slice(0, 16))
-    : undefined;
+  const sealedRoot = expectCommit ? path.join(cfg.home, 'runner', 'land-check') : undefined;
   return land(target, {
     dryRun,
     checkFrom,
     // Read after the landing lock and rebase: main may have changed the
     // check while we waited. For an approval-pinned landing (`expectCommit`),
     // read the patch's check command string from mainCheckout (preserving any
-    // subfolder `checkFrom`), while executing that command inside `sealedDir`
-    // (under cfg.home, write-denied by Seatbelt) on the branch's tree.
+    // subfolder `checkFrom`), while executing that command inside a fresh
+    // fsck-verified clone under `sealedRoot` (inside cfg.home, write-denied by
+    // Seatbelt) on the branch's tree.
     readCheck: async () => (await findWorktreePatch(checkSource, undefined, undefined, undefined, TRUST_ALL, true))?.check,
     ...(allowFormat ? { allowFormat } : {}),
-    ...(expectCommit ? { expectCommit, sealedDir, ...(pinnedPatch?.setup ? { setup: pinnedPatch.setup } : {}), ...(pinnedPatch?.keep ? { keep: pinnedPatch.keep } : {}) } : {}),
+    ...(expectCommit ? { expectCommit, ...(expectBase ? { expectBase } : {}), sealedRoot, ...(pinnedPatch?.setup ? { setup: pinnedPatch.setup } : {}) } : {}),
     // The whole check, no step skipped for having passed before.
     full,
     // A workflow red on main that this sets off gets a line, and holds
