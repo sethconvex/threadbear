@@ -86,7 +86,9 @@ export function artifactCsp(dataEndpoint?: string): string {
     "webrtc 'block'",
     checked ? `connect-src ${checked}` : "connect-src 'none'",
     "frame-src 'none'",
-    "base-uri 'none'",
+    // Only the bridge's about:srcdoc base (see buildIframeBridge); nothing
+    // can load anyway, so this only keeps a page from basing anywhere real.
+    "base-uri about:",
     "form-action 'none'",
     "frame-ancestors 'none'",
   ].join('; ');
@@ -149,17 +151,43 @@ export function injectBridge(html: string, bridge: string): string {
   return html.slice(0, at) + bridge + html.slice(at);
 }
 
+// The viewer swaps in its own #hash and its URL, as JSON strings.
+const FIRST_HASH = '"tb:first-hash"';
+const VIEWER_URL = '"tb:viewer-url"';
+
 function buildIframeBridge(dataConfig?: ArtifactDataConfig): string {
-  const linkBridge = "addEventListener('click',e=>{const a=e.target.closest?.('a[href]');if(!a)return;let u;try{u=new URL(a.href)}catch{return}if(!['http:','https:'].includes(u.protocol))return;e.preventDefault();parent.postMessage({type:'threadbear.artifact.open',url:u.href},'*')},true);{const ga=Element.prototype.getAttribute;const last=e=>{if(!(e.target instanceof HTMLFormElement))return;const m=((e.submitter?ga.call(e.submitter,'formmethod'):null)??ga.call(e.target,'method')??'').toLowerCase();if(m!=='dialog')e.preventDefault()};addEventListener('submit',()=>{removeEventListener('submit',last);addEventListener('submit',last)},true);}";
+  // #links: the bridge's <base href="about:srcdoc"> makes every #link (a,
+  // area, SVG, shadow DOM, el.click()) a native jump within the frame's own
+  // document, which sets :target and its own history entry (a srcdoc
+  // otherwise resolves them against the viewer's URL, and loading that in
+  // the frame hits frame-src). The frame tells the viewer each hash it
+  // reaches, and the viewer swaps it into the address bar without a history
+  // entry of its own. The viewer puts its hash in the frame's URL before any
+  // authored script runs (FIRST_HASH), scrolls there once the frame has
+  // loaded, and sends down a hash changed in the address bar. "#" (the top)
+  // is sent as such, since location.hash reads "" for it. Each hash sent down
+  // is numbered and the frame's reports carry the last number it had, so a
+  // report from before it (WebKit replays one on Back) can't undo it.
+  const fragmentBridge = [
+    `{const first=${FIRST_HASH};if(first[0]==='#')try{history.replaceState(history.state,'','about:srcdoc'+first)}catch{}`,
+    "const frag=()=>{const at=location.href.indexOf('#');return at===-1?'':location.href.slice(at)};",
+    "let seq=0;const report=()=>parent.postMessage({type:'threadbear.artifact.hash',hash:frag(),seq},'*');",
+    "addEventListener('message',e=>{if(e.source!==parent||e.data?.type!=='threadbear.artifact.fragment')return;if(!Number.isSafeInteger(e.data.seq))return;seq=e.data.seq;const h=e.data.hash;if(typeof h!=='string'||h.length>20000||(h&&h[0]!=='#'))return;",
+    "if(e.data.initial){if(h)location.replace('about:srcdoc'+h);else if(frag())report();return}",
+    "if(h!==frag()&&(h||frag()!=='#'))location.replace('about:srcdoc'+(h||'#'))});",
+    "addEventListener('hashchange',report);}",
+  ].join('');
+  // Other links resolve against the viewer's URL, as they would without the base.
+  const linkBridge = fragmentBridge + "addEventListener('click',e=>{const a=e.target.closest?.('a[href]');if(!a)return;const raw=(a.getAttribute('href')??'').trim();if(raw.startsWith('#'))return;let u;try{u=new URL(raw," + VIEWER_URL + ")}catch{return}if(!['http:','https:'].includes(u.protocol))return;e.preventDefault();parent.postMessage({type:'threadbear.artifact.open',url:u.href},'*')},true);{const ga=Element.prototype.getAttribute;const last=e=>{if(!(e.target instanceof HTMLFormElement))return;const m=((e.submitter?ga.call(e.submitter,'formmethod'):null)??ga.call(e.target,'method')??'').toLowerCase();if(m!=='dialog')e.preventDefault()};addEventListener('submit',()=>{removeEventListener('submit',last);addEventListener('submit',last)},true);}";
   if (!dataConfig) {
-    return `<script>${linkBridge}</script>`;
+    return `<base href="about:srcdoc"><script>${linkBridge}</script>`;
   }
   const meta = JSON.stringify({
     mode: dataConfig.mode,
     tables: dataConfig.tables,
   }).replace(/</g, '\\u003c');
   const dataBridge = `(()=>{const pending=new Map();let seq=0;const meta=${meta};addEventListener('message',e=>{if(e.source!==parent||e.data?.type!=='threadbear.artifact.data.result')return;const entry=pending.get(e.data.reqId);if(!entry)return;pending.delete(e.data.reqId);if(e.data.ok)entry.resolve(e.data.result);else{const err=new Error(e.data.error||'Request failed');err.status=e.data.status;entry.reject(err);}});const call=(req)=>new Promise((resolve,reject)=>{const reqId='tb_'+String(++seq);pending.set(reqId,{resolve,reject});parent.postMessage({type:'threadbear.artifact.data',reqId,req},'*');});const api=Object.freeze({mode:meta.mode,tables:Object.freeze(meta.tables),list:(table,opts)=>call({op:'list',table,...(opts&&typeof opts==='object'?{limit:opts.limit,order:opts.order}:{})}),add:(table,data,opts)=>call({op:'add',table,data,...(opts&&typeof opts==='object'&&opts.id!==undefined?{id:opts.id}:{})}),update:(table,id,patch)=>call({op:'update',table,id,patch}),remove:(table,id)=>call({op:'remove',table,id})});Object.defineProperty(window,'threadbear',{value:Object.freeze({data:api}),configurable:false,writable:false});})();`;
-  return `<script>${linkBridge}${dataBridge}</script>`;
+  return `<base href="about:srcdoc"><script>${linkBridge}${dataBridge}</script>`;
 }
 
 export function artifactPage(
@@ -224,11 +252,26 @@ export function artifactPage(
       document.getElementById('destination').textContent=url.href;
       link.href=url.href;box.hidden=false;
     });
+    const fragment=()=>{const at=location.href.indexOf('#');return at===-1?'':location.href.slice(at)};
+    const same=(a,b)=>a===b||(a===''&&b==='#')||(a==='#'&&b==='');
+    let loaded=false,seq=0;
+    const send=initial=>frame.contentWindow?.postMessage({type:'threadbear.artifact.fragment',hash:fragment(),seq:++seq,initial},'*');
+    frame.addEventListener('load',()=>{loaded=true;send(true)});
+    addEventListener('hashchange',()=>send(false));
+    addEventListener('message',e=>{
+      // Before load the page may still be setting up a hash of its own; the link's wins.
+      if(!loaded||e.source!==frame.contentWindow||e.data?.type!=='threadbear.artifact.hash'||e.data.seq!==seq)return;
+      const hash=e.data.hash;
+      if(typeof hash!=='string'||(hash&&hash[0]!=='#')||hash.length>20000||same(hash,fragment()))return;
+      // Safari refuses after about 100 a minute; the address bar then just lags.
+      try{history.replaceState(history.state,'',hash||location.pathname+location.search)}catch{}
+    });
     ${dataHandler}
     const decoder=new TextDecoder();let html='';
     for(const part of parts)html+=decoder.decode(Uint8Array.from(atob(part),c=>c.charCodeAt(0)),{stream:true});
     html+=decoder.decode();parts.length=0;
-    const bridge=${bridgeLit};
+    const literal=value=>()=>JSON.stringify(value).replace(/</g,'\\\\u003c');
+    const bridge=${bridgeLit}.replace(${JSON.stringify(FIRST_HASH)},literal(fragment())).replace(${JSON.stringify(VIEWER_URL)},literal(location.href.split('#')[0]));
     const doctypeEnd=${leadingDoctypeEnd.toString()};
     const inject=(h,b)=>{const at=doctypeEnd(h);return h.slice(0,at)+b+h.slice(at)};
     frame.srcdoc=inject(html,bridge);

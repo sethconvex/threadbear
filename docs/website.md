@@ -99,7 +99,11 @@ Inline styles, embedded media and inline scripts run in an opaque iframe inside 
 trusted viewer. The parent's `frame-src 'none'` also blocks the child's
 self-navigation; networking, forms, popups and top-level navigation are blocked.
 An external link appears in the viewer for a separate **Open link** click, so an
-app interaction cannot send the browser elsewhere by itself. The public
+app interaction cannot send the browser elsewhere by itself. A `#section` in
+the link scrolls the page there, and in-page `#links` move the address bar's
+hash with them: the frame's `<base href="about:srcdoc">` (CSP `base-uri
+about:`) makes them native jumps within the frame, and the viewer follows each
+hash with `replaceState`, adding no history of its own. The public
 route is `GET /a/<slug>`; it returns 404 for an unknown or removed link, a
 sign-in gate for private links, and its responses are never cached. Only the
 owner runner and deployment admins can upload, change visibility or remove
