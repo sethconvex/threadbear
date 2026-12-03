@@ -14,7 +14,7 @@
     "web:test": "node --test web/src/*.test.ts",
     "web:deploy": "static-hosting deploy --dist web/dist --build-command 'npm run web:build'",
     "web:sign-in": "swift web/scripts/sign-in.swift",
-    "lint": "eslint . --max-warnings 0",
+    "lint": "eslint . --max-warnings 0 --pass-on-unpruned-suppressions",
     "lint:files": "eslint --max-warnings 0 --no-warn-ignored --pass-on-unpruned-suppressions"
   },
   "dependencies": {
@@ -32,7 +32,7 @@
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.1.2",
     "eslint": "10.15.0",
-    "mikecann-lint": "0.3.0",
+    "mikecann-lint": "0.6.0",
     "typescript": "7.0.2",
     "vite": "8.3.5"
   }

@@ -2,9 +2,9 @@
 // Run cross-platform story captures and optionally save a baseline or start the local viewer.
 //
 // Usage:
-//   node scripts/stories/capture.mjs [--platforms desktop,ios] [--themes dark,light]
+//   node scripts/stories/capture.mjs [--platforms desktop,ios,android,web] [--themes dark,light]
 //                                    [--story FILTER] [--out .stories]
-//                                    [--save-baseline] [--no-build] [--local-ios] [--serve]
+//                                    [--save-baseline] [--no-build] [--local-ios] [--local-android] [--serve]
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -15,7 +15,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = fs.realpathSync(path.resolve(here, '../..'));
 
 const opts = {
-  platforms: ['desktop', 'ios'],
+  platforms: ['desktop', 'ios', 'android', 'web'],
   themes: 'dark,light',
   story: '',
   out: path.join(repoRoot, '.stories'),
@@ -24,6 +24,8 @@ const opts = {
   buildHere: false,
   localIos: false,
   iosHost: '',
+  localAndroid: false,
+  androidHost: '',
   serve: false,
 };
 
@@ -39,9 +41,11 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === '--build-here') opts.buildHere = true;
   else if (a === '--local-ios') opts.localIos = true;
   else if (a === '--ios-host') opts.iosHost = argv[++i] ?? '';
+  else if (a === '--local-android') opts.localAndroid = true;
+  else if (a === '--android-host') opts.androidHost = argv[++i] ?? '';
   else if (a === '--serve') opts.serve = true;
   else if (a === '-h' || a === '--help') {
-    console.log(`Usage: node scripts/stories/capture.mjs [--platforms desktop,ios] [--themes dark,light] [--story FILTER] [--out DIR] [--save-baseline] [--no-build] [--local-ios] [--ios-host HOST] [--serve]`);
+    console.log('Usage: node scripts/stories/capture.mjs [--platforms desktop,ios,android,web] [--themes dark,light] [--story FILTER] [--out DIR] [--save-baseline] [--no-build] [--local-ios] [--ios-host HOST] [--local-android] [--android-host HOST] [--serve]');
     process.exit(0);
   } else {
     console.error(`Unknown option: ${a}`);
@@ -66,8 +70,18 @@ for (const platform of opts.platforms) {
     if (opts.iosHost) args.push('--host', opts.iosHost);
     const r = spawnSync(process.execPath, args, { cwd: repoRoot, stdio: 'inherit' });
     if (r.status !== 0) failed = true;
-  } else if (platform === 'android' || platform === 'web') {
-    console.log(`Skipping ${platform}: capture script not added yet (shown as "Not captured yet" in viewer).`);
+  } else if (platform === 'android') {
+    const args = [path.join(here, 'capture-android.mjs'), '--out', opts.out, '--themes', opts.themes];
+    if (opts.story) args.push('--story', opts.story);
+    if (opts.localAndroid) args.push('--local');
+    if (opts.androidHost) args.push('--host', opts.androidHost);
+    const r = spawnSync(process.execPath, args, { cwd: repoRoot, stdio: 'inherit' });
+    if (r.status !== 0) failed = true;
+  } else if (platform === 'web') {
+    const args = [path.join(here, 'capture-web.mjs'), '--out', opts.out, '--themes', opts.themes];
+    if (opts.story) args.push('--story', opts.story);
+    const r = spawnSync(process.execPath, args, { cwd: repoRoot, stdio: 'inherit' });
+    if (r.status !== 0) failed = true;
   } else {
     console.error(`Unknown platform: ${platform}`);
     process.exit(2);

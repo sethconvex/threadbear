@@ -15,7 +15,9 @@ import {
   mergePlatformCaptures,
   parseThemes,
   pickIosHost,
+  pickRemoteHost,
   readPngSize,
+  resolveAndroidAppId,
   resolveIosBundleId,
   saveBaseline,
   shotKey,
@@ -47,8 +49,12 @@ test('shared/stories/catalog.json is valid and references existing mock-runner f
   // Every desktop story with an open step was checked against mock-runner/fixtures by loadCatalog.
   const desktopSupported = catalog.stories.filter((s) => s.platforms.desktop.status === 'supported');
   const iosSupported = catalog.stories.filter((s) => s.platforms.ios.status === 'supported');
+  const androidSupported = catalog.stories.filter((s) => s.platforms.android.status === 'supported');
+  const webSupported = catalog.stories.filter((s) => s.platforms.web.status === 'supported');
   assert.ok(desktopSupported.length >= 9);
   assert.ok(iosSupported.length >= 10);
+  assert.ok(androidSupported.length >= 10);
+  assert.ok(webSupported.length >= 10);
 });
 
 test('validateCatalog rejects unsafe ids, duplicate ids, missing fixtures, and unsupported without reason', () => {
@@ -293,13 +299,17 @@ test('filterStories, parseThemes, resolveIosBundleId, pickIosHost, and decodeReq
   assert.deepEqual(parseThemes('light,dark,light'), ['light', 'dark']);
   assert.throws(() => parseThemes('sepia'));
 
-  // Fork-safe check on real repo: any valid reverse-DNS bundle ID that isn't an extension/test target.
+  // Fork-safe check on real repo for both iOS and Android identifiers.
   const repoBundleId = resolveIosBundleId(REPO, {});
   assert.match(repoBundleId, /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/);
   assert.ok(!repoBundleId.includes('NotificationService') && !repoBundleId.includes('Tests'));
   assert.equal(resolveIosBundleId(REPO, { TB_IOS_BUNDLE_ID: 'dev.fork.threadbear' }), 'dev.fork.threadbear');
 
-  // Verify pbxproj parsing on a synthetic fork fixture.
+  const repoAndroidId = resolveAndroidAppId(REPO, {});
+  assert.match(repoAndroidId, /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/);
+  assert.equal(resolveAndroidAppId(REPO, { TB_ANDROID_APP_ID: 'dev.fork.threadbear.android' }), 'dev.fork.threadbear.android');
+
+  // Verify pbxproj and build.gradle.kts parsing on synthetic fork fixtures.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-stories-cfg-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const pbxDir = path.join(tmp, 'ios', 'Threadbear.xcodeproj');
@@ -314,17 +324,29 @@ test('filterStories, parseThemes, resolveIosBundleId, pickIosHost, and decodeReq
   );
   assert.equal(resolveIosBundleId(tmp, {}), 'com.fork.threadbear');
 
+  const gradleDir = path.join(tmp, 'android-native', 'app');
+  fs.mkdirSync(gradleDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(gradleDir, 'build.gradle.kts'),
+    'android { defaultConfig { applicationId = "com.fork.threadbear.android" } }\n',
+  );
+  assert.equal(resolveAndroidAppId(tmp, {}), 'com.fork.threadbear.android');
+
   const cfg = path.join(tmp, 'runner.json');
   fs.writeFileSync(cfg, JSON.stringify({ updateBuildHosts: ['tinker-desk', 'bad host; rm -rf /', 'mac-2.local'] }));
   assert.deepEqual(configuredBuildHosts(cfg), ['tinker-desk', 'mac-2.local']);
   assert.deepEqual(configuredBuildHosts(path.join(tmp, 'missing.json')), []);
 
-  // pickIosHost never silently falls back to local when build hosts are configured but unreachable.
+  // pickIosHost & pickRemoteHost never silently fall back to local when build hosts are configured but unreachable.
   assert.equal(pickIosHost({ local: true, configuredHosts: ['tinker-desk'], probeHost: () => false }), null);
   assert.equal(pickIosHost({ configuredHosts: [], probeHost: () => false }), null);
   assert.equal(pickIosHost({ configuredHosts: ['down', 'up'], probeHost: (h) => h === 'up' }), 'up');
   assert.throws(() => pickIosHost({ configuredHosts: ['tinker-desk'], probeHost: () => false }), /pass --local/);
   assert.throws(() => pickIosHost({ host: 'tinker-desk', configuredHosts: [], probeHost: () => false }), /unreachable/);
+  assert.throws(
+    () => pickRemoteHost({ label: 'Android', requirement: 'Android emulator', configuredHosts: ['tinker-desk'], probeHost: () => false }),
+    /Android emulator.*pass --local/,
+  );
 
   // decodeRequestPath handles valid paths and malformed escapes without throwing.
   assert.equal(decodeRequestPath('/shots/desktop/dark/inbox__default.png'), '/shots/desktop/dark/inbox__default.png');

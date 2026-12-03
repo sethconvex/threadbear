@@ -720,8 +720,8 @@ rollback covers a release that doesn't come up.
 
 ## Cross-platform UI stories
 
-`shared/stories/catalog.json` lists core Threadbear UI states across platforms
-(Mac GPUI, iPhone SwiftUI, and planned slots for Android and Web). Run
+`shared/stories/catalog.json` lists core Threadbear UI states across all four
+platforms (Mac GPUI, iPhone SwiftUI, Android Compose, and Web React). Run
 `node scripts/stories/capture.mjs` to capture real dark and light screenshots
 into git-ignored `.stories/`, and `node scripts/stories/serve.mjs` to browse
 them side by side with zoom and baseline diffs. Everything is opt-in and stays

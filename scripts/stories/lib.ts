@@ -36,6 +36,26 @@ export interface IosRecipe {
   waitSeconds?: number;
 }
 
+export interface WebRecipe {
+  status: 'supported';
+  session?: 'seeded' | 'empty';
+  path: string;
+  unauthenticated?: boolean;
+  typeText?: string;
+  waitFor?: string;
+  size?: string;
+}
+
+export interface AndroidRecipe {
+  status: 'supported';
+  session?: 'seeded' | 'empty';
+  screen: 'inbox' | 'thread' | 'new-thread' | 'slash' | 'pair';
+  threadId?: string;
+  unpaired?: boolean;
+  draftText?: string;
+  waitFor?: string;
+}
+
 export interface PlannedRecipe {
   status: 'planned';
 }
@@ -45,7 +65,7 @@ export interface UnsupportedRecipe {
   reason: string;
 }
 
-export type PlatformRecipe = DesktopRecipe | IosRecipe | PlannedRecipe | UnsupportedRecipe;
+export type PlatformRecipe = DesktopRecipe | IosRecipe | WebRecipe | AndroidRecipe | PlannedRecipe | UnsupportedRecipe;
 
 export interface StoryDefinition {
   id: string;
@@ -55,8 +75,8 @@ export interface StoryDefinition {
   platforms: {
     desktop: DesktopRecipe | PlannedRecipe | UnsupportedRecipe;
     ios: IosRecipe | PlannedRecipe | UnsupportedRecipe;
-    android: PlannedRecipe | UnsupportedRecipe;
-    web: PlannedRecipe | UnsupportedRecipe;
+    android: AndroidRecipe | PlannedRecipe | UnsupportedRecipe;
+    web: WebRecipe | PlannedRecipe | UnsupportedRecipe;
   };
 }
 
@@ -307,6 +327,24 @@ export function validateCatalog(raw: unknown, repoRoot?: string): { catalog: Sto
       } else if (pid === 'ios') {
         if (!Array.isArray(recipe.args) || !recipe.args.every((a) => typeof a === 'string')) {
           errors.push(`${id}.ios: supported recipe needs string[] args`);
+        }
+      } else if (pid === 'web') {
+        if (recipe.session !== undefined && recipe.session !== 'seeded' && recipe.session !== 'empty') {
+          errors.push(`${id}.web: invalid session ${JSON.stringify(recipe.session)}`);
+        }
+        if (typeof recipe.path !== 'string' || !recipe.path.startsWith('/')) {
+          errors.push(`${id}.web: supported recipe needs a path starting with /`);
+        }
+      } else if (pid === 'android') {
+        if (recipe.session !== undefined && recipe.session !== 'seeded' && recipe.session !== 'empty') {
+          errors.push(`${id}.android: invalid session ${JSON.stringify(recipe.session)}`);
+        }
+        const validScreens = ['inbox', 'thread', 'new-thread', 'slash', 'pair'];
+        if (typeof recipe.screen !== 'string' || !validScreens.includes(recipe.screen)) {
+          errors.push(`${id}.android: invalid screen ${JSON.stringify(recipe.screen)}`);
+        }
+        if ((recipe.screen === 'thread' || recipe.screen === 'slash') && (typeof recipe.threadId !== 'string' || !recipe.threadId)) {
+          errors.push(`${id}.android: ${String(recipe.screen)} screen needs threadId`);
         }
       }
     }
@@ -616,7 +654,34 @@ export function configuredBuildHosts(
  *   rather than silently running heavy Xcode/simulator work on the user's primary Mac.
  * - With no configured hosts (e.g. a fork), returns null so it runs locally.
  */
-export function pickIosHost(opts: {
+/**
+ * Resolve the Android app's applicationId from android-native/app/build.gradle.kts
+ * so forks with their own package name work without hardcoding Mike's app id.
+ */
+export function resolveAndroidAppId(repoRoot: string, env: NodeJS.ProcessEnv = process.env): string {
+  if (env.TB_ANDROID_APP_ID && /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(env.TB_ANDROID_APP_ID)) {
+    return env.TB_ANDROID_APP_ID;
+  }
+  const gradle = path.join(repoRoot, 'android-native', 'app', 'build.gradle.kts');
+  if (fs.existsSync(gradle)) {
+    const text = fs.readFileSync(gradle, 'utf8');
+    const m = text.match(/applicationId\s*=\s*"([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+)"/);
+    if (m?.[1]) return m[1];
+  }
+  throw new Error(`Could not determine Android applicationId from ${gradle}; set TB_ANDROID_APP_ID.`);
+}
+
+/**
+ * Generic remote build-host picker shared by iOS and Android captures:
+ * - `--local` always returns null (local machine).
+ * - Explicit `--host` validates and probes the host (never silently falls back to local).
+ * - Configured `updateBuildHosts` picks the first host passing `probeHost`, or throws rather
+ *   than silently running heavy simulator/emulator work on the user's primary Mac.
+ * - With no configured hosts (e.g. a fork), returns null so it runs locally.
+ */
+export function pickRemoteHost(opts: {
+  label: string;
+  requirement: string;
   host?: string;
   local?: boolean;
   configuredHosts: string[];
@@ -628,7 +693,7 @@ export function pickIosHost(opts: {
       throw new Error(`Invalid SSH host: ${JSON.stringify(opts.host)}`);
     }
     if (!opts.probeHost(opts.host)) {
-      throw new Error(`iOS build host ${opts.host} is unreachable or lacks Xcode; pass --local to run on this Mac.`);
+      throw new Error(`${opts.label} build host ${opts.host} is unreachable or lacks ${opts.requirement}; pass --local to run on this Mac.`);
     }
     return opts.host;
   }
@@ -637,10 +702,19 @@ export function pickIosHost(opts: {
       if (opts.probeHost(candidate)) return candidate;
     }
     throw new Error(
-      `None of the configured updateBuildHosts (${opts.configuredHosts.join(', ')}) answered with Xcode; pass --local to run on this Mac.`,
+      `None of the configured updateBuildHosts (${opts.configuredHosts.join(', ')}) answered with ${opts.requirement}; pass --local to run on this Mac.`,
     );
   }
   return null;
+}
+
+export function pickIosHost(opts: {
+  host?: string;
+  local?: boolean;
+  configuredHosts: string[];
+  probeHost: (host: string) => boolean;
+}): string | null {
+  return pickRemoteHost({ ...opts, label: 'iOS', requirement: 'Xcode' });
 }
 
 /** Safely parse and decode an HTTP request URL pathname, returning null on malformed escapes. */

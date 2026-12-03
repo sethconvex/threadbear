@@ -17,14 +17,18 @@
 // guesses, and puts it back if the runner refuses) and saved as one
 // `settings.update`.
 use super::{row_with, rows_with_dividers, SettingsWindow, ROW_INSET};
+use crate::app::Threadbear;
+use crate::composer_chips::{ChipData, ModelPickerView, PickerForm, PickerHost};
 use crate::highlights::{tipped, tipped_as};
 use crate::style::px;
 use crate::{icons, style};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::Value;
-use threadbear_core::composer::{effort_title, model_title};
+use std::rc::Rc;
+use threadbear_core::inbox::ThreadSummary;
 use threadbear_core::logins::{choice_for, ModelChoice, RunnerLogins};
 use threadbear_core::runner_settings::{
     panel_change, reviewer_dropped, reviewers_change, LabReviewer, RunnerSettings,
@@ -190,6 +194,108 @@ fn with(
     which.change(&out)
 }
 
+/// A reviewer as the model picker's form (`PickerForm`): its provider's
+/// models with no pools or logins, as a new thread's would be, its picks
+/// saved as the whole list (`with`).
+struct ReviewerForm {
+    app: WeakEntity<Threadbear>,
+    which: ReviewList,
+    index: usize,
+}
+
+impl ReviewerForm {
+    fn list(&self, cx: &App) -> Option<Vec<LabReviewer>> {
+        let settings = self
+            .app
+            .upgrade()?
+            .read(cx)
+            .runner_settings()
+            .map(RunnerSettings::decode)?;
+        match self.which {
+            ReviewList::Every => settings.lab_reviewers,
+            ReviewList::Panel => settings.lab_panel,
+        }
+    }
+}
+
+impl PickerForm for ReviewerForm {
+    fn data(&self, cx: &App) -> ChipData {
+        let mut data = ChipData {
+            summary: None,
+            logins: RunnerLogins::default(),
+            is_new: true,
+            away: None,
+            runner: None,
+        };
+        let (Some(app), Some(r)) = (
+            self.app.upgrade(),
+            self.list(cx).and_then(|l| l.get(self.index).cloned()),
+        ) else {
+            return data;
+        };
+        let mut logins = app.read(cx).logins.clone();
+        logins.pools.clear();
+        logins.accounts.retain(|a| a.provider_id() == r.provider);
+        // The one listing models first, as `models_of` reads them.
+        logins.accounts.sort_by_key(|a| a.models.is_empty());
+        let models = models_of(&logins, &r.provider);
+        let model = r
+            .model
+            .as_deref()
+            .map(|m| choice_for(m, &models).map_or_else(|| m.to_owned(), |c| c.id.clone()));
+        let levels = logins.effort_levels(model.as_deref(), &models, &r.provider);
+        // No effort named is high, as the runner starts it.
+        let effort = r
+            .effort
+            .clone()
+            .or_else(|| (!levels.is_empty()).then(|| "high".to_owned()));
+        data.summary = Some(ThreadSummary {
+            account_id: logins
+                .accounts
+                .first()
+                .map(|a| a.id.clone())
+                .unwrap_or_default(),
+            provider: r.provider.clone(),
+            model,
+            effort,
+            ..ThreadSummary::default()
+        });
+        data.logins = logins;
+        data
+    }
+
+    fn app(&self) -> WeakEntity<Threadbear> {
+        self.app.clone()
+    }
+
+    fn apply(&self, params: Value, cx: &mut App) {
+        let (Some(app), Some(list)) = (self.app.upgrade(), self.list(cx)) else {
+            return;
+        };
+        let Some(provider) = list.get(self.index).map(|r| r.provider.clone()) else {
+            return;
+        };
+        let logins = app.read(cx).logins.clone();
+        let models = models_of(&logins, &provider);
+        let change = with(self.which, &list, self.index, |x| {
+            if let Some(model) = params.get("model") {
+                x.model = model
+                    .as_str()
+                    .map(|m| choice_for(m, &models).map_or_else(|| m.to_owned(), model_id));
+                // A new model keeps the effort only if it offers it; otherwise the
+                // row would show a level the review never runs at (Grok's
+                // review, 15 Nov 2026), as create drops it (checkSettings).
+                let levels = logins.effort_levels(x.model.as_deref(), &models, &provider);
+                x.effort = x.effort.take().filter(|e| levels.contains(e));
+            }
+            if let Some(effort) = params["effort"].as_str() {
+                x.effort = Some(effort.to_owned());
+            }
+        });
+        app.update(cx, |app, cx| app.update_runner_settings(change, cx));
+    }
+}
+
 /// A model's name on its picker: an OpenCode one from another lab without
 /// that lab's prefix ("gemini-4-neon", not "google/gemini-4-neon"), as the
 /// row already says it's Gemini.
@@ -334,10 +440,6 @@ impl SettingsWindow {
     /// A reviewer's row: its name with its model and effort right after it
     /// (Mike, 19 Nov 2026: the name "so far away from the model and the
     /// effort level" was odd), and the minus out at the end.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "baselined at 203 lines when the lint was turned on (20 Nov 2026); split it when it's next worked on"
-    )]
     fn reviewer_row(
         &self,
         which: ReviewList,
@@ -422,89 +524,37 @@ impl SettingsWindow {
             );
         }
 
-        let models = models_of(logins, &provider);
+        // The composer's own model picker, on this provider's models alone:
+        // a reviewer runs on whichever of its logins has room.
         let mut pickers = h_flex().ml(px(4.)).gap(px(6.)).items_center().flex_none();
-        if here && !models.is_empty() {
-            let shown = r.model.as_deref().map(|m| {
-                choice_for(m, &models).map_or_else(
-                    || model_title(Some(m)),
-                    |c| {
-                        if c.title.is_empty() {
-                            model_title(Some(m))
-                        } else {
-                            c.title.clone()
-                        }
-                    },
-                )
-            });
-            // A new model keeps the effort only if it offers it; otherwise the
-            // row would show a level the review never runs at (Grok's
-            // review, 15 Nov 2026), as create drops it (checkSettings).
-            let keeps = |model: Option<&str>| {
-                r.effort
-                    .as_ref()
-                    .filter(|e| logins.effort_levels(model, &models, &provider).contains(e))
-                    .cloned()
-            };
-            let default_effort = keeps(None);
-            let mut choices: Vec<(String, bool, Value)> = vec![(
-                "Default".into(),
-                r.model.is_none(),
-                with(which, list, i, |x| {
-                    x.model = None;
-                    x.effort = default_effort;
-                }),
-            )];
-            for m in &models {
-                let id = model_id(m);
-                let title = if m.title.is_empty() {
-                    model_title(Some(&id))
-                } else {
-                    m.title.clone()
-                };
-                let picked = r.model.as_deref() == Some(id.as_str())
-                    || r.model.as_deref() == Some(m.id.as_str());
-                let effort = keeps(Some(&id));
-                choices.push((
-                    title,
-                    picked,
-                    with(which, list, i, |x| {
-                        x.model = Some(id.clone());
-                        x.effort = effort;
-                    }),
-                ));
-            }
-            let label = shown.map_or_else(|| "Default".into(), |t| picker_title(t, r));
-            pickers = pickers.child(self.menu_owned(
-                format!("{key}-model-{i}"),
-                label,
-                None,
-                format!("The model {name} reviews on"),
-                choices,
-                cx,
-            ));
-        }
-        let levels = logins.effort_levels(r.model.as_deref(), &models, &provider);
-        if here && !levels.is_empty() {
-            // No effort named is high, as the runner starts it.
-            let current = r.effort.clone().unwrap_or_else(|| "high".into());
-            let choices: Vec<(String, bool, Value)> = levels
-                .iter()
-                .map(|l| {
-                    let level = l.clone();
-                    (
-                        effort_title(l),
-                        *l == current,
-                        with(which, list, i, |x| x.effort = Some(level)),
-                    )
-                })
-                .collect();
-            pickers = pickers.child(self.menu_owned(
-                format!("{key}-effort-{i}"),
-                effort_title(&current),
-                None,
-                format!("How hard {name} thinks while it reviews"),
-                choices,
+        if here && !models_of(logins, &provider).is_empty() {
+            let host = PickerHost::Form(Rc::new(ReviewerForm {
+                app: self.app.clone(),
+                which,
+                index: i,
+            }));
+            let (cache, made, cached) = (
+                self.reviewer_pickers.clone(),
+                host.clone(),
+                format!("{key}-{i}"),
+            );
+            let row = r.clone();
+            pickers = pickers.child(crate::composer_chips::picker_button(
+                SharedString::from(format!("{key}-model-{i}")),
+                Button::new(SharedString::from(format!("{key}-model-button-{i}")))
+                    .small()
+                    .secondary(),
+                &host,
+                move |title| picker_title(title, &row),
+                move |window, cx| {
+                    cache
+                        .borrow_mut()
+                        .entry(cached.clone())
+                        .or_insert_with(|| {
+                            cx.new(|cx| ModelPickerView::new(made.clone(), window, cx))
+                        })
+                        .clone()
+                },
                 cx,
             ));
         }

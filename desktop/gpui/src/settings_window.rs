@@ -212,6 +212,12 @@ pub(crate) struct SettingsWindow {
     client: std::sync::Arc<threadbear_client::runner::Client>,
     pub(crate) tab: Tab,
     hovered: Option<Tab>,
+    /// Code review's model pickers, by row, made as each first opens.
+    reviewer_pickers: std::rc::Rc<
+        std::cell::RefCell<
+            std::collections::HashMap<String, Entity<crate::composer_chips::ModelPickerView>>,
+        >,
+    >,
     /// The Instructions box.
     instructions: Entity<TextareaState>,
     /// What the box was last filled from or saved as: what's typed is
@@ -476,6 +482,7 @@ impl SettingsWindow {
             client,
             tab,
             hovered: None,
+            reviewer_pickers: std::rc::Rc::default(),
             instructions,
             instructions_base: None,
             filling: false,

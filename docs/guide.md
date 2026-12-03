@@ -1534,11 +1534,11 @@ A schedule sends only words, so pictures in the box stay there.
 The Scheduled view lists them under Active, Paused and Done, with
 when each runs next. One that starts a new thread each time keeps the
 pool the composer was on when you made it, so each run starts on
-whichever of that pool's logins it would pick then; ask an agent to put
-it on another pool or one login. Its model and effort start as the
-composer's too, and you can change them in the schedule's editor (click it
-in the list). In a pool with logins of several kinds, each run starts on
-the kind you picked its model under. For a schedule with a named pool and
+whichever of that pool's logins it would pick then. Its model and effort
+start as the composer's too. To change any of them, click it in the list:
+its editor's Model opens the same model picker as the message box, with
+its pools, logins, models and effort. In a pool with logins of several
+kinds, each run starts on the kind you picked its model under. For a schedule with a named pool and
 model, an agent can let it fall back to another model in that pool when
 the selected model runs out of room. Tick **Star each new thread** in its
 editor (or ask the agent setting it up) and each thread it starts lands in
@@ -2129,7 +2129,7 @@ break the change: Codex reviews a Claude thread's change, and Claude a
 Codex one's, to begin with. Settings › General › Code review has two
 lists. Every change lists who reviews, in order: drag them into the order you want, add any other
 provider you have a login for (Grok, say), and pick each one's model and
-effort. The first that isn't the thread's own provider and has a login
+effort in the same model picker as the message box. The first that isn't the thread's own provider and has a login
 with room does the review, so when one runs out for the week, the next
 takes over. You can list a provider more than once on different models.
 Gemini reviews through the Gemini login on a Google plan (above), or
