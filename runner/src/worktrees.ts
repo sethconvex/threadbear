@@ -218,7 +218,7 @@ async function makeWorktreeNow(opts: MakeWorktreeOptions): Promise<MadeWorktree>
   if ((await git(mainCheckout, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).ok) {
     return { ok: false, reason: `the branch ${branch} already exists` };
   }
-  const base = await gitOut(mainCheckout, ['rev-parse', MAIN]);
+  const base = await gitOut(mainCheckout, ['rev-parse', '--verify', `refs/heads/${MAIN}`]);
   if (!base) return { ok: false, reason: `couldn't read ${MAIN} in ${mainCheckout}` };
   const patchFile = path.relative(top, realpath(opts.patch.file));
   const done = (where: string): MadeWorktree => ({
@@ -437,10 +437,19 @@ export type LandOptions = {
   // `-c merge.default=weave` on land's rebase, merge and merge-tree calls.
   mergeDriver?: MergeDriverOption;
   // Approved commit pin (`--expect-commit <sha>`): passed by the runner when
-  // landing a branch after user approval from a thread below Full access. Both
-  // before the first prepare and after acquiring the landing lock, HEAD must
-  // match the expected commit with a clean working tree or nothing runs.
+  // landing a branch after user approval from a thread below Full access.
+  // Rebases, runs checks and lands from an isolated runner-owned clone
+  // (`sealedDir`) of this immutable commit so the agent's sandboxed shell
+  // cannot modify files during preparation or while the check runs.
   expectCommit?: string;
+  // Persistent sealed checkout directory under the runner's home (write-denied
+  // by Claude's Seatbelt sandbox) used for `expectCommit` landings. When
+  // omitted (unit tests), a throwaway temp directory is created and removed.
+  sealedDir?: string;
+  // Main checkout's trusted worktree setup command and kept cache folders,
+  // used to prepare `sealedDir` before running the check.
+  setup?: string;
+  keep?: string[];
 };
 
 export type PrepareLandResult =
@@ -511,7 +520,8 @@ export async function preflightLand(t: LandTarget, opts: Pick<LandOptions, 'out'
       'Put the Important: line in the same last paragraph as Co-Authored-By (no blank line between them), or at the end of the message if there is none. Use git commit --amend or git rebase to reword, then run tb land again.',
     );
   }
-  const added = await formatChanges(t.path, base, commit).catch(() => undefined);
+  const mergeBase = (await gitOut(t.path, ['merge-base', base, commit])) ?? base;
+  const added = await formatChanges(t.path, mergeBase, commit).catch(() => undefined);
   if (!added) return fail(`Couldn't read ${t.branch}'s .git-blame-ignore-revs or its format config in ${t.path}, so nothing landed.`);
   if ((added.entries.length || added.configs.length) && opts.allowFormat !== added.id) {
     const q = (s: string) => JSON.stringify(s);
@@ -540,88 +550,6 @@ export async function preflightLand(t: LandTarget, opts: Pick<LandOptions, 'out'
   return { status: 'ready', commit, base, hasMerge, commits };
 }
 
-type PinSnapshot = {
-  expected: string;
-  base: string;
-  hasMerge: boolean;
-  behind: boolean;
-  trail: string;
-};
-
-async function takePinSnapshot(t: LandTarget, expected: string, err: (line: string) => void): Promise<PinSnapshot | undefined> {
-  if (!(await verifyExpectedCommit(t, expected, err))) return undefined;
-  const patchFiles = await patchFolderChanges(t.path, expected);
-  if (patchFiles === undefined) {
-    err(`Couldn't read changed files for ${expected.slice(0, 9)}, so nothing ran.`);
-    return undefined;
-  }
-  if (patchFiles.length) {
-    err(`Approved landing refused: ${expected.slice(0, 9)} changes .threadbear/ patch files (${patchFiles.slice(0, 5).join(', ')}). Click Land in Threadbear or use Full access.`);
-    return undefined;
-  }
-  const base = await gitOut(t.path, ['rev-parse', '--verify', `refs/heads/${MAIN}`]);
-  const merges = base ? await gitOut(t.path, ['rev-list', '--merges', `${base}..${expected}`]) : undefined;
-  const trail = base ? await gitOut(t.path, ['log', '--format=%an%x00%ae%x00%at%x00%B', `${base}..${expected}`]) : undefined;
-  if (!base || merges === undefined || trail === undefined) {
-    err(`Couldn't read commit metadata for ${expected.slice(0, 9)}, so nothing ran.`);
-    return undefined;
-  }
-  const behind = !(await git(t.path, ['merge-base', '--is-ancestor', base, expected])).ok;
-  return { expected, base, hasMerge: Boolean(merges), behind, trail };
-}
-
-async function verifyPinnedPrepare(
-  t: LandTarget,
-  snap: PinSnapshot,
-  ready: { hasMerge: boolean; base: string; commit: string },
-  err: (line: string) => void,
-): Promise<boolean> {
-  if (!(await verifyExpectedCommit(t, ready.commit, err))) return false;
-  // Ensure prepare() resolved actual refs/heads/main (not a shadowing tag named main).
-  const realMain = await gitOut(t.path, ['rev-parse', '--verify', `refs/heads/${MAIN}`]);
-  if (!realMain || ready.base !== realMain) {
-    err(`main ref mismatch during preflight (expected ${realMain?.slice(0, 9) ?? '?'}, saw ${ready.base.slice(0, 9)}; check for a tag named ${MAIN}), so nothing ran.`);
-    return false;
-  }
-  const patchFiles = await patchFolderChanges(t.path, ready.commit);
-  if (!patchFiles || patchFiles.length) {
-    err(`The worktree changed .threadbear/ patch files during preflight, so nothing ran.`);
-    return false;
-  }
-  if (ready.commit === snap.expected) return true;
-  // If main did not move and the branch was not behind main, HEAD must remain
-  // the exact approved SHA; a different SHA means another process committed.
-  if (!snap.behind && ready.base === snap.base) {
-    err(`The worktree changed during preflight (expected ${snap.expected.slice(0, 9)}, found ${ready.commit.slice(0, 9)}), so nothing ran. Run tb land again.`);
-    return false;
-  }
-  if (snap.hasMerge) {
-    const p1 = await gitOut(t.path, ['rev-parse', `${ready.commit}^1`]);
-    const p2 = await gitOut(t.path, ['rev-parse', `${ready.commit}^2`]);
-    if (p1 !== snap.expected || p2 !== ready.base) {
-      err(`The merge commit no longer matches the approved commit ${snap.expected.slice(0, 9)}, so nothing ran. Run tb land again.`);
-      return false;
-    }
-  } else {
-    const afterTrail = await gitOut(t.path, ['log', '--format=%an%x00%ae%x00%at%x00%B', `${ready.base}..${ready.commit}`]);
-    if (afterTrail !== snap.trail) {
-      err(`The commits on ${t.branch} changed during preflight, so nothing ran. Run tb land again.`);
-      return false;
-    }
-  }
-  // Verify the exact resulting tree matches an independent clean merge of the
-  // immutable approved commit onto ready.base, so an amend with identical
-  // author metadata/message cannot slip unapproved file contents into the tree.
-  const mt = await git(t.path, ['merge-tree', '--write-tree', ready.base, snap.expected]);
-  const expectedTree = mt.ok ? mt.stdout.split('\n')[0]?.trim() : undefined;
-  const actualTree = await gitOut(t.path, ['rev-parse', `${ready.commit}^{tree}`]);
-  if (!expectedTree || !actualTree || actualTree !== expectedTree) {
-    err(`The tree of ${t.branch} after rebasing/merging does not match the approved commit ${snap.expected.slice(0, 9)}, so nothing ran. Run tb land again.`);
-    return false;
-  }
-  return true;
-}
-
 async function verifyExpectedCommit(t: LandTarget, expected: string, err: (line: string) => void): Promise<boolean> {
   const branchNow = await gitOut(t.path, ['rev-parse', '--abbrev-ref', 'HEAD']);
   const headNow = await gitOut(t.path, ['rev-parse', 'HEAD']);
@@ -629,6 +557,262 @@ async function verifyExpectedCommit(t: LandTarget, expected: string, err: (line:
   if (branchNow === t.branch && headNow === expected && dirtyNow === '') return true;
   err(`The worktree changed after approval (expected clean ${t.branch} at ${expected.slice(0, 9)}, found ${branchNow ?? '?'} at ${headNow?.slice(0, 9) ?? '?'}${dirtyNow ? ' with uncommitted changes' : dirtyNow === undefined ? ' (unreadable status)' : ''}), so nothing ran. Run tb land again.`);
   return false;
+}
+
+async function verifyPinnedAllowed(t: LandTarget, expected: string, err: (line: string) => void): Promise<boolean> {
+  if (!(await verifyExpectedCommit(t, expected, err))) return false;
+  const patchFiles = await patchFolderChanges(t.path, expected);
+  if (patchFiles === undefined) {
+    err(`Couldn't read changed files for ${expected.slice(0, 9)}, so nothing ran.`);
+    return false;
+  }
+  if (patchFiles.length) {
+    err(`Approved landing refused: ${expected.slice(0, 9)} changes .threadbear/ patch files (${patchFiles.slice(0, 5).join(', ')}). Click Land in Threadbear or use Full access.`);
+    return false;
+  }
+  return true;
+}
+
+// Ensures a runner-owned `--shared` clone at `dir` (inside `cfg.home`, which
+// Claude's Seatbelt sandbox denies writing) for checking and landing an
+// approval-pinned commit without exposing the check tree to the agent's shell.
+async function ensureSealedClone(common: string, dir: string): Promise<boolean> {
+  const top = await gitOut(dir, ['rev-parse', '--show-toplevel']);
+  if (top && realpath(top) === realpath(dir)) return true;
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.mkdirSync(path.dirname(dir), { recursive: true });
+  } catch {
+    return false;
+  }
+  return (await git(common, ['clone', '-q', '--shared', '--no-checkout', common, dir])).ok;
+}
+
+// Preserves `node_modules` folders whose `package-lock.json` hasn't changed so
+// reused sealed clones don't pay a cold `npm ci` on every approved land, while
+// dropping stale installs when a lockfile changes.
+function keepNodeModulesExcludes(dir: string): string[] {
+  const out: string[] = [];
+  for (const rel of ['.', 'runner', 'mock-runner']) {
+    const base = rel === '.' ? dir : path.join(dir, rel);
+    const nm = path.join(base, 'node_modules');
+    const lock = path.join(base, 'package-lock.json');
+    const stamped = path.join(nm, '.package-lock.json');
+    if (!fs.existsSync(nm) || !fs.existsSync(lock) || !fs.existsSync(stamped)) continue;
+    try {
+      const lockStat = fs.statSync(lock);
+      const stampStat = fs.statSync(stamped);
+      if (stampStat.mtimeMs >= lockStat.mtimeMs) {
+        out.push('-e', rel === '.' ? '/node_modules' : `/${rel}/node_modules`);
+      }
+    } catch {
+      // Drop it on clean and let setup reinstall.
+    }
+  }
+  return out;
+}
+
+// Dedicated landing path for approval-pinned landings (`expectCommit`):
+// never joins or stacks the shared queue, never mutates `t.path` during
+// prepare or check, and runs rebase/format-replay/setup/check inside a
+// runner-owned clone (`sealedDir`) of the immutable approved commit SHA.
+async function landPinned(
+  t: LandTarget,
+  opts: LandOptions,
+  common: string,
+  timesFile: string,
+  asked: number,
+  out: (line: string) => void,
+  err: (line: string) => void,
+): Promise<number> {
+  const fail = (...lines: string[]): number => {
+    err(lines.join('\n'));
+    return 1;
+  };
+  const expected = opts.expectCommit!;
+  if (!(await verifyPinnedAllowed(t, expected, err))) return 1;
+
+  let release: (() => Promise<void>) | undefined;
+  try {
+    release = await lockLanding(path.join(common, 'threadbear-land.lock'), out, () => waitingLine(common, timesFile, undefined) + longWait(asked));
+  } catch (e) {
+    return fail(`Couldn't lock the repo for landing: ${(e as Error).message}`);
+  }
+  if (!release) return fail(`Couldn't lock the repo for landing.`);
+  if (opts.onLocked && !opts.onLocked()) {
+    await release();
+    return 129;
+  }
+
+  let tempDir: string | undefined;
+  try {
+    if (!(await verifyPinnedAllowed(t, expected, err))) return 1;
+    const realMain = await gitOut(t.mainCheckout, ['rev-parse', '--verify', `refs/heads/${MAIN}`]);
+    if (!realMain) return fail(`Couldn't read ${MAIN} in ${t.mainCheckout}, so nothing landed.`);
+
+    const sealedDir = opts.sealedDir ?? (tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-land-pinned-')));
+    if (!(await ensureSealedClone(common, sealedDir))) {
+      return fail(`Couldn't prepare a sealed checkout at ${sealedDir}, so nothing landed.`);
+    }
+    // Recover from any interrupted rebase/merge left by a killed prior run,
+    // remove any shadowing tag named `main`, and point `refs/heads/main` at
+    // the real main checkout's tip before checking out the immutable SHA.
+    await git(sealedDir, ['rebase', '--abort']);
+    await git(sealedDir, ['merge', '--abort']);
+    await git(sealedDir, ['update-ref', '-d', `refs/tags/${MAIN}`]);
+    if (!(await git(sealedDir, ['update-ref', `refs/heads/${MAIN}`, realMain])).ok) {
+      return fail(`Couldn't sync ${MAIN} in sealed checkout, so nothing landed.`);
+    }
+    const pinnedBranch = 'tb-land-pinned';
+    if (!(await git(sealedDir, ['checkout', '-q', '-f', '-B', pinnedBranch, expected])).ok) {
+      return fail(`Couldn't check out approved commit ${expected.slice(0, 9)} in sealed checkout, so nothing landed.`);
+    }
+    const keepExcludes = [
+      ...(opts.keep ?? []).flatMap((k) => ['-e', `/${k.replace(/^\/+|\/+$/g, '')}`]),
+      ...(opts.setup ? keepNodeModulesExcludes(sealedDir) : []),
+    ];
+    if (!(await git(sealedDir, ['clean', '-ffdxq', ...keepExcludes])).ok) {
+      return fail(`Couldn't clean sealed checkout, so nothing landed.`);
+    }
+
+    const sealedTarget: LandTarget = { path: sealedDir, branch: pinnedBranch, mainCheckout: t.mainCheckout };
+    const ready = await prepare(sealedTarget, out, err, opts.despiteRed ? undefined : opts.hold, opts.allowFormat, opts.mergeDriver);
+    if (typeof ready === 'number') return ready;
+    const checked = ready.commit;
+    const main = ready.base;
+
+    const patchAfter = await patchFolderChanges(sealedDir, checked);
+    if (!patchAfter || patchAfter.length) {
+      return fail(`The prepared commit touches .threadbear/ patch files, so nothing landed.`);
+    }
+
+    let check: string | undefined;
+    try {
+      check = opts.readCheck ? await opts.readCheck() : t.check;
+    } catch (e) {
+      return fail(`Couldn't read the repo's patches for its check: ${(e as Error).message}`);
+    }
+    const skipCheck = Boolean(check) &&
+      (await gitOut(sealedDir, ['rev-parse', `${checked}^{tree}`])) === (await gitOut(sealedDir, ['rev-parse', `${main}^{tree}`]));
+    if (skipCheck) out(`No files changed from ${MAIN}; skipping the check.`);
+
+    if (check && !skipCheck) {
+      if (opts.setup) {
+        const setupRes = await runCheck(opts.setup, sealedDir, opts.shell);
+        if (!setupRes.ok) {
+          return fail(
+            `Worktree setup failed in sealed checkout${setupRes.code !== undefined ? ` (exit ${setupRes.code})` : ''}, so ${MAIN} wasn't touched. The last lines of its output:`,
+            '',
+            ...setupRes.text.trimEnd().split('\n').slice(-CHECK_TAIL_LINES),
+          );
+        }
+      }
+      out(`Running the check: ${check}`);
+      setRunning(common, { startedAt: Date.now(), branches: [t.branch], pid: process.pid, entries: [] });
+      const r = await runCheck(check, sealedDir, opts.shell, { ...(opts.full ? { THREADBEAR_CHECK_FRESH: '1' } : {}) });
+      setRunning(common, undefined);
+      const intact = r.ok &&
+        (await gitOut(sealedDir, ['rev-parse', 'HEAD'])) === checked &&
+        (await gitOut(sealedDir, ['status', '--porcelain', '--untracked-files=all'])) === '';
+      logCheckTimes(timesFile, {
+        at: new Date().toISOString(),
+        branch: t.branch,
+        commit: checked,
+        ok: r.ok,
+        ...(r.ok ? {} : { exit: r.code }),
+        seconds: Math.round(r.durationMs / 1000),
+        waitedSeconds: Math.round((Date.now() - asked) / 1000),
+        ...parseCheckTimes(r.text),
+        check,
+        ...(intact ? { intact: true } : {}),
+      });
+      if (!r.ok && r.code === CHECK_HOSTS_UNAVAILABLE) {
+        return fail(
+          `No check host could run the check, so ${MAIN} wasn't touched. That's the hosts' trouble, not this landing. The last lines of its output:`,
+          '',
+          ...r.text.trimEnd().split('\n').slice(-CHECK_TAIL_LINES),
+          '',
+          'Run tb land again: the lines above say which host and why.',
+        );
+      }
+      if (!r.ok) {
+        return fail(
+          `The check failed${r.code !== undefined ? ` (exit ${r.code})` : ''}, so ${MAIN} wasn't touched. The last lines of its output:`,
+          '',
+          ...r.text.trimEnd().split('\n').slice(-CHECK_TAIL_LINES),
+          '',
+          'Fix it, commit, and run tb land again.',
+        );
+      }
+      if (!intact) {
+        return fail(`The sealed checkout changed while the check ran, so nothing landed.`);
+      }
+      out(`The check passed (${Math.round(r.durationMs / 1000)} s).`);
+    }
+
+    if (opts.hold && !opts.despiteRed) {
+      const held = await holdFor(sealedDir, main, checked, opts.hold);
+      if (held) return fail(held);
+    }
+
+    // Bring any newly rebased/merged commit objects created in sealedDir into
+    // mainCheckout's object store before fast-forwarding main.
+    const fetched = await git(t.mainCheckout, ['fetch', '-q', '--no-tags', sealedDir, checked]);
+    if (!fetched.ok) {
+      return fail(`Couldn't copy checked commit ${checked.slice(0, 9)} from sealed checkout into ${t.mainCheckout}: ${firstLine(fetched.stderr || fetched.stdout)}`);
+    }
+
+    const unready = await mainNotReady(t.mainCheckout);
+    if (unready) return fail(unready);
+    const before = await gitOut(t.mainCheckout, ['rev-parse', `refs/heads/${MAIN}`]);
+    const merge = await git(t.mainCheckout, ['merge', '--ff-only', checked]);
+    if (!merge.ok) {
+      const text = merge.stderr + merge.stdout;
+      const files = overwrittenFiles(text);
+      if (files.length) {
+        return fail(
+          `The main checkout at ${t.mainCheckout} has uncommitted changes in files this would change, so nothing landed:`,
+          ...files.map((f) => `  ${f}`),
+          `Commit or move those changes there (someone else may be working on them), then run tb land again.`,
+        );
+      }
+      if (/fast-forward/i.test(text)) return fail(`${MAIN} moved while this ran, so nothing landed. Run tb land again.`);
+      return fail(`git merge --ff-only ${t.branch} failed in ${t.mainCheckout}, so nothing landed: ${firstLine(text)}`);
+    }
+    const after = await gitOut(t.mainCheckout, ['rev-parse', `refs/heads/${MAIN}`]);
+    const logged = await gitOut(t.mainCheckout, ['reflog', '-1', '--format=%H', `refs/heads/${MAIN}`]);
+    const onMain = await gitOut(t.mainCheckout, ['symbolic-ref', '-q', 'HEAD']);
+    if (after !== checked || logged !== checked || onMain !== `refs/heads/${MAIN}`) {
+      return fail(
+        `git merge --ff-only in ${t.mainCheckout} finished, but ${MAIN} is at ${after?.slice(0, 9) ?? 'nothing git can read'} (was ${before?.slice(0, 9) ?? '?'}), not the checked ${checked.slice(0, 9)}, and HEAD there is ${onMain || 'detached'}. Nothing landed.`,
+        `Something else is working in the main checkout. Look at git status and git reflog there, then run tb land again.`,
+      );
+    }
+
+    // Move the thread's branch forward only if the worktree is still clean at
+    // the exact approved commit; otherwise leave any newer edits alone.
+    if ((await gitOut(t.path, ['rev-parse', '--abbrev-ref', 'HEAD'])) === t.branch &&
+        (await gitOut(t.path, ['rev-parse', 'HEAD'])) === expected &&
+        (await gitOut(t.path, ['status', '--porcelain', '--untracked-files=all'])) === '') {
+      await git(t.path, ['reset', '-q', '--hard', checked]);
+    } else {
+      out(`${t.branch} has moved on since, so it's left as it is; the next tb land lands only what's new.`);
+    }
+
+    out(`Landed on ${MAIN} in ${t.mainCheckout}:`);
+    out(ready.commits);
+    if (opts.push) {
+      try {
+        await pushMain({ mainCheckout: t.mainCheckout, common, check, shell: opts.shell, timesFile, out, mergeDriver: opts.mergeDriver });
+      } catch (e) {
+        out(`Landed, but ${MAIN} wasn't pushed to GitHub: ${(e as Error).message}`);
+      }
+    }
+    return 0;
+  } finally {
+    if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
+    await release();
+  }
 }
 
 // The hosts a landing asked for, as check.sh would take them (an ssh host
@@ -712,25 +896,20 @@ export async function land(t: LandTarget, opts: LandOptions = {}): Promise<numbe
     const unrecovered = await recoverDetached(t, gitDir, out, err);
     if (unrecovered !== undefined) return unrecovered;
     await recoverLandedFor(t, common, out);
-    const pinBefore = opts.expectCommit ? await takePinSnapshot(t, opts.expectCommit, err) : undefined;
-    if (opts.expectCommit && !pinBefore) return 1;
+    if (opts.expectCommit) return await landPinned(t, opts, common, timesFile, asked, out, err);
 
     // Refusals, and conflicts with main as it is now, come straight away
     // rather than after the wait. It's done again with the lock held, as
     // main will have moved.
     const ready = await prepare(t, out, err, opts.despiteRed ? undefined : opts.hold, opts.allowFormat, opts.mergeDriver);
     if (typeof ready === 'number') return ready;
-    if (pinBefore && !(await verifyPinnedPrepare(t, pinBefore, ready, err))) return 1;
-    const pinnedCommit = opts.expectCommit ? ready.commit : undefined;
 
-    // A dry run, a branch with a merge on it (it's merged with main, never
-    // replayed onto others), and an approval-pinned landing (`expectCommit`,
-    // which must run alone and never join a shared queue) are never put in
-    // someone else's check.
+    // A dry run, and a branch with a merge on it (it's merged with main,
+    // never replayed onto others), are never put in someone else's check.
     // The entry carries the check this branch asks for: only landings that
     // ask for the same one are checked together. Its own lock says its tb
     // is still there (a pid can be reused; a lock dies with its holder).
-    if (!opts.dryRun && !ready.hasMerge && !opts.expectCommit) {
+    if (!opts.dryRun && !ready.hasMerge) {
       try {
         const check = opts.readCheck ? await opts.readCheck() : t.check;
         const checkHost = askedHosts(opts.checkHost ?? process.env.THREADBEAR_CHECK_HOST).join(',');
@@ -853,11 +1032,9 @@ export async function land(t: LandTarget, opts: LandOptions = {}): Promise<numbe
         return 1;
       }
       // An earlier tb of this branch, killed, may have landed while this one
-      // waited. Verify the approved commit pin before anything else runs.
-      const pinLocked = pinnedCommit ? await takePinSnapshot(t, pinnedCommit, err) : undefined;
-      if (pinnedCommit && !pinLocked) return 1;
+      // waited.
       await recoverLandedFor(t, common, out);
-      const code = await landLocked(t, opts, { file: timesFile, waitedMs: Date.now() - asked, entryId: entry?.id, pin: pinLocked }, common, gitDir, mine?.limit === undefined ? undefined : { limit: mine.limit, at: mine.limitAt });
+      const code = await landLocked(t, opts, { file: timesFile, waitedMs: Date.now() - asked, entryId: entry?.id }, common, gitDir, mine?.limit === undefined ? undefined : { limit: mine.limit, at: mine.limitAt });
       // Carried, with nobody to hear, and it didn't land: it stays in the
       // line for the holders after, as it would have a second earlier
       // (Gemini's review). A group it fails in refuses it in the end.
@@ -1432,7 +1609,7 @@ async function prepare(
   // merges main in instead, when main has moved.
   // Unreadable (git timed out) is a failure, never "no merges": that would
   // rebase a merge flat (Codex's third look, 9 Nov).
-  const base = await gitOut(t.path, ['rev-parse', MAIN]);
+  const base = await gitOut(t.path, ['rev-parse', '--verify', `refs/heads/${MAIN}`]);
   if (!base) return fail(`Couldn't read ${MAIN} in ${t.path}, so nothing landed. Run tb land again.`);
   const merges = await gitOut(t.path, ['rev-list', '--merges', `${base}..${t.branch}`]);
   if (merges === undefined) return fail(`Couldn't read ${t.branch}'s history in ${t.path}, so nothing landed. Run tb land again.`);
@@ -1473,7 +1650,7 @@ async function prepare(
   } else if (hasMerge && behind) {
     const mergeBuf = createWeaveLogBuffer(mergeDriver);
     try {
-      const merged = await mergeGit(t.path, ['merge', '--no-edit', MAIN], mergeBuf?.driver ?? mergeDriver);
+      const merged = await mergeGit(t.path, ['merge', '--no-edit', base], mergeBuf?.driver ?? mergeDriver);
       if (!merged.ok) {
         const conflicted = (await gitOut(t.path, ['diff', '--name-only', '--diff-filter=U'])) ?? '';
         await git(t.path, ['merge', '--abort']);
@@ -2177,7 +2354,7 @@ export function setAside(common: string, oldMain: string, newMain: string, holde
 async function landLocked(
   t: LandTarget,
   opts: LandOptions,
-  times: { file: string; waitedMs: number; entryId?: string; pin?: PinSnapshot },
+  times: { file: string; waitedMs: number; entryId?: string },
   common: string,
   gitDir: string,
   startLimit: { limit: number; at?: string } | undefined,
@@ -2194,7 +2371,6 @@ async function landLocked(
     // Steps 1 and 2 again: main has likely moved while this waited.
     const ready = await prepare(t, out, err, opts.despiteRed ? undefined : opts.hold, opts.allowFormat, opts.mergeDriver);
     if (typeof ready === 'number') return ready;
-    if (times.pin && !(await verifyPinnedPrepare(t, times.pin, ready, err))) return 1;
   const own = ready.commit;
   const main = ready.base;
   // A limit from a failed group check only holds while main is where it
@@ -2244,7 +2420,7 @@ async function landLocked(
     const formatAlone = !ownFormat || ownFormat.entries.length > 0 || ownFormat.configs.length > 0;
     groupLog?.discard();
     groupLog = undefined;
-    if (!opts.dryRun && !ready.hasMerge && !alone && !formatAlone && !opts.expectCommit) {
+    if (!opts.dryRun && !ready.hasMerge && !alone && !formatAlone) {
       groupLog = createWeaveLogBuffer(opts.mergeDriver);
       let stacked = await stackWaiting(t, common, main, limit, check ?? null, opts.checkFrom ?? '', withFixes, true, allowed, groupLog?.driver ?? opts.mergeDriver);
       let top = stacked.group.length ? await replayFormatted(t.path, main, own, stacked.tip, main, groupLog?.driver ?? opts.mergeDriver) : undefined;
@@ -2361,7 +2537,6 @@ async function landLocked(
       }
     }
     if (check && !skipCheck) {
-      if (opts.expectCommit && !(await verifyExpectedCommit(t, checked, err))) return 1;
       out(group.length
         ? `Running the check, together with ${together.join(', ')}: ${check}`
         : `Running the check: ${check}`);

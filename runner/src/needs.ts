@@ -1115,10 +1115,15 @@ const ASKS_NEED_THE_REPLY =
 // that was 13 of 84 one-reply turns, one trading 2,359 characters for 96, and
 // a real answer folded under "The bear picture test is still waiting on you".
 const MESSAGE_STANDS = 'your message above is the reply';
+// With one reply, end_turn isn't in CLAUDE_CODE_TERMINAL_MCP_TOOLS (adapter.ts),
+// so obeying "Stop here, with no more text" can trigger the CLI's "Your previous
+// response had no visible output" nudge and make the agent rewrite its entire
+// reply (which the runner drops anyway, wasting tokens).
+export const EMPTY_STOP_NOTE = 'If you are then told your response had no visible output, answer "Done." alone: never write the reply again.';
 export function oneReplyAlreadyWritten(needsYou: boolean, restart = ''): string {
   return needsYou
-    ? `${ENDED} will wait in Needs you.${restart} Stop here, with no more text: ${MESSAGE_STANDS}, the asks go in a card under it, and nothing written now reaches the user.`
-    : `${ENDED} is done. Stop here, with no more text: ${MESSAGE_STANDS}, and nothing written now reaches the user.`;
+    ? `${ENDED} will wait in Needs you.${restart} Stop here, with no more text: ${MESSAGE_STANDS}, the asks go in a card under it, and nothing written now reaches the user. ${EMPTY_STOP_NOTE}`
+    : `${ENDED} is done. Stop here, with no more text: ${MESSAGE_STANDS}, and nothing written now reaches the user. ${EMPTY_STOP_NOTE}`;
 }
 
 // That answer, read back: the turn has its reply, so the Stop hook doesn't

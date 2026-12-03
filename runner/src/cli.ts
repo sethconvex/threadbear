@@ -1,6 +1,7 @@
 // tb: a small command line client for testing and scripting the runner.
 import { parseArgs } from 'node:util';
 import { startedByFlags } from './started-by-flags.ts';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -576,17 +577,23 @@ async function landCommand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, 
   const mergeDriver = landMergeDriver(cfg, target, dryRun);
   // Each red workflow is said once, though the landing asks twice.
   const saidRed = new Set<string>();
-  const checkSource = expectCommit ? target.mainCheckout : from;
+  const checkFrom = path.relative(realpath(target.path), realpath(from));
+  const checkSource = expectCommit ? (checkFrom ? path.join(target.mainCheckout, checkFrom) : target.mainCheckout) : from;
+  const pinnedPatch = expectCommit ? await findWorktreePatch(checkSource, undefined, undefined, undefined, TRUST_ALL, true) : undefined;
+  const sealedDir = expectCommit
+    ? path.join(cfg.home, 'runner', 'land-check', crypto.createHash('sha256').update(realpath(target.mainCheckout)).digest('hex').slice(0, 16))
+    : undefined;
   return land(target, {
     dryRun,
-    checkFrom: expectCommit ? '' : path.relative(realpath(target.path), realpath(from)),
+    checkFrom,
     // Read after the landing lock and rebase: main may have changed the
     // check while we waited. For an approval-pinned landing (`expectCommit`),
-    // read from mainCheckout (the already-trusted patch shown on the card),
-    // never from the branch's worktree.
+    // read the patch's check command string from mainCheckout (preserving any
+    // subfolder `checkFrom`), while executing that command inside `sealedDir`
+    // (under cfg.home, write-denied by Seatbelt) on the branch's tree.
     readCheck: async () => (await findWorktreePatch(checkSource, undefined, undefined, undefined, TRUST_ALL, true))?.check,
     ...(allowFormat ? { allowFormat } : {}),
-    ...(expectCommit ? { expectCommit } : {}),
+    ...(expectCommit ? { expectCommit, sealedDir, ...(pinnedPatch?.setup ? { setup: pinnedPatch.setup } : {}), ...(pinnedPatch?.keep ? { keep: pinnedPatch.keep } : {}) } : {}),
     // The whole check, no step skipped for having passed before.
     full,
     // A workflow red on main that this sets off gets a line, and holds

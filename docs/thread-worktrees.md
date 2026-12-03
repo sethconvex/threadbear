@@ -181,13 +181,16 @@ preview with `git merge-tree`, no `.threadbear/` patch changes), then calls
 `threads.land` with the exact commit SHA. Run `tb land` in the foreground
 there so the turn stays open while the approval card waits. The runner puts
 up a human-only Mac approval card (`noReview: true`) naming the branch,
-commit, commit subjects, the main checkout's trusted check command and any
-`--allow-format` changes; branches that modify `.threadbear/` patch files
-are refused with a prompt to review and click Land or switch to Full access.
-Once the user allows it, the runner re-verifies that `HEAD` still equals
-that commit with a clean tree and runs `tb land --expect-commit <sha>`
-outside the sandbox (alone, without stacking other queued landings, and
-reading the check from the main checkout). If a thread just switched to
+commit, commit subjects, changed files, the main checkout's trusted check
+command string (flagging if the branch modifies the check or setup script
+itself) and any `--allow-format` changes; branches that modify `.threadbear/`
+patch files are refused with a prompt to review and click Land or switch to
+Full access. Once the user allows it, the runner re-verifies that `HEAD`
+still equals that commit with a clean tree and runs `tb land --expect-commit
+<sha>` outside the sandbox (alone, without stacking other queued landings,
+rebasing and running the check on the branch's tree inside a runner-owned
+clone under `<home>/runner/land-check/` that the agent's sandbox cannot
+write). If a thread just switched to
 Full access mid-turn (whose Claude sandbox only opens on the next turn) or
 runs `tb land` inside a macOS sandbox without a runner, `tb land` fails
 fast instead of wasting time on sandbox-only test failures. In an agent tool with its own shorter
