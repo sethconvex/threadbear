@@ -990,7 +990,7 @@ function* objectChecks(roots: readonly string[], history: boolean): Generator<st
   for (let at = 0; at < objects.length; at += 32) {
     const batch = objects.slice(at, at + 32);
     const r = yield ['cat-file', '--batch', batch.join('\n') + '\n'];
-    if (!r.ok || !r.bytes) throw new Error('Cannot read the release objects for verification.');
+    if (!r.ok || !r.bytes) throw new Error(`Cannot read the release objects for verification: ${r.stderr.trim() || (r.ok ? 'git gave no output' : `git exited ${r.code}`)}`);
     const bytes = r.bytes; let pos = 0;
     for (const expected of batch) {
       const nl = bytes.indexOf(10, pos);

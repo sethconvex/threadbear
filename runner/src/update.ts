@@ -392,6 +392,9 @@ export async function syncClone(checkout: string, prefix: string, dir: string, r
     gitAsync(dir, ['rev-parse', '--short', 'HEAD']),
     gitAsync(dir, ['log', '-1', '--format=%s']),
   ]);
+  // A cut-short read can give no ID with git still exiting 0. Cached or
+  // deployed, it fails every build after, even once git reads fine again.
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) throw new Error(`git gave no commit ID for main in ${checkout}; the next update check reads it again.`);
   return { commit, short, subject, tree, buildTree };
 }
 

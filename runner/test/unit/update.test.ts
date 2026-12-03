@@ -78,6 +78,29 @@ function makeRepo(): { repo: string; first: string; commit: (msg: string, file?:
   return { repo, first, commit };
 }
 
+// A git on PATH that answers `rev-parse HEAD` with nothing and exit 0, as a
+// cut-short read can, and passes everything else to the real git.
+function emptyHeadGit(): string {
+  const bin = tmpDir('tb-update-git-');
+  const real = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\ncase "$*" in\n  *" rev-parse HEAD") exit 0 ;;\nesac\nexec '${real.replaceAll("'", "'\\''")}' "$@"\n`, { mode: 0o755 });
+  return bin;
+}
+
+test("syncClone refuses an empty commit ID rather than reporting it, and the next read works", async () => {
+  if (process.platform === 'win32') return;
+  const { repo, first } = makeRepo();
+  const dir = path.join(tmpDir('tb-update-clone-'), 'src');
+  const before = process.env.PATH;
+  process.env.PATH = `${emptyHeadGit()}${path.delimiter}${before}`;
+  try {
+    await assert.rejects(syncClone(repo, 'runner/', dir), /commit ID/);
+  } finally {
+    process.env.PATH = before;
+  }
+  assert.equal((await syncClone(repo, 'runner/', dir)).commit, first);
+});
+
 test('syncClone brings a clone to main and reports its release tree; docs and tests do not change it', async () => {
   const { repo, first, commit } = makeRepo();
   const dir = path.join(tmpDir('tb-update-clone-'), 'src');

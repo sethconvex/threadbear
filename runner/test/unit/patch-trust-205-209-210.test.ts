@@ -683,6 +683,18 @@ test('209: only GitHub-hosted CI gets the tool cache permission exception', { sk
   for (const dir of localDirs) assert.match(unsafeStatReason(stat, dir, env) ?? '', /world-writable path/, dir);
 });
 
+test('209: macOS admin-writable paths under /Applications count as standard, while other groups and users stay refused', { skip: process.platform !== 'darwin' }, () => {
+  const base = fs.statSync(tmpDir());
+  const make = (uid: number, gid: number, mode = 0o040775) => Object.assign(Object.create(Object.getPrototypeOf(base)), base, { uid, gid, mode });
+  const appBin = '/Applications/Visual Studio Code.app/Contents/Resources/app/bin';
+  const myUid = process.getuid!();
+  assert.equal(unsafeStatReason(make(0, 80), appBin, {}), undefined, 'root:admin under /Applications is standard');
+  assert.equal(unsafeStatReason(make(myUid, 80), appBin, {}), undefined, 'self:admin under /Applications is standard');
+  assert.match(unsafeStatReason(make(0, 20), appBin, {}) ?? '', /group-writable path/, 'other groups stay refused');
+  assert.match(unsafeStatReason(make(myUid + 1, 80), appBin, {}) ?? '', /owned by another user/, 'other owners stay refused');
+  assert.match(unsafeStatReason(make(0, 80), '/var/tmp/not-an-app', {}) ?? '', /group-writable path/, 'admin-writable outside allowed roots stays refused');
+});
+
 test('209: an unknown write stays unverified when the check runs a user script', { skip: IS_WINDOWS }, () => {
   const checkDir = makeRepo({});
   const scriptDir = makeRepo({ 'tool.sh': '#!/bin/sh\necho ready\n' });

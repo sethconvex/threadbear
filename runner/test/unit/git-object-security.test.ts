@@ -21,6 +21,22 @@ test('bounded object verification accepts snapshots and merge history with their
   await verifyGitObjects(dir); verifyGitObjectsSync(dir, [base, 'HEAD'], true);
 });
 
+test("object verification says why git couldn't read the objects", async () => {
+  if (process.platform === 'win32') return;
+  const { dir } = repo();
+  const bin = tmpDir();
+  const real = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\ncase "$*" in\n  *" cat-file --batch") echo 'object store unreadable' >&2; exit 1 ;;\nesac\nexec '${real.replaceAll("'", "'\\''")}' "$@"\n`, { mode: 0o755 });
+  const before = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${before}`;
+  try {
+    await assert.rejects(verifyGitObjects(dir), /object store unreadable/);
+    assert.throws(() => verifyGitObjectsSync(dir), /object store unreadable/);
+  } finally {
+    process.env.PATH = before;
+  }
+});
+
 for (const kind of ['blob', 'tree', 'commit']) {
   test(`bounded object verification rejects a substituted ${kind} under its original filename`, async () => {
     const { dir, git } = repo();

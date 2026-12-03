@@ -1025,7 +1025,8 @@ Claude logins are out of room) judges you didn't need to read the reply, with
 a note in the thread giving its reason. Not one with anything left
 open, a design review waiting for you, a pinned preview or visuals made in the
 turn (diagrams, HTML previews, generated or embedded images), one you've starred, one you had open
-as it finished, one you've brought back out of the archive before, one you
+as it finished, one holding an earlier reply to your last message you haven't read yet
+(say another lab's review woke it after it answered you), one you've brought back out of the archive before, one you
 asked for as its own thread, or a reminder you set yourself (a thread an X
 bookmark started). Right-click an archived thread and pick Should Have Shown
 Me (or run `tb unarchive <id> --wrong-hide`) to bring it straight back to your

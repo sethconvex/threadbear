@@ -392,6 +392,50 @@ test('a rejected rate limit blocks the account, fails the turn as usageLimit, an
   }
 });
 
+test("past the plan's limit on extra usage, the login isn't blocked and an unrelated failure isn't a usage limit", () => {
+  const n = normalizer();
+  const reset = Math.floor(GENERATED / 1000) + 600;
+  const info = {
+    status: 'rejected',
+    resetsAt: reset,
+    rateLimitType: 'five_hour',
+    overageStatus: 'allowed',
+    isUsingOverage: true,
+    unifiedWindows: {
+      five_hour: { utilization: 1, resetsAt: reset, status: 'rejected' },
+      seven_day: { utilization: 0.4, resetsAt: reset + 86_400, status: 'allowed' },
+    },
+  };
+  const [limits] = n.handle({ ...RATE_LIMIT_EVENT, rate_limit_info: info });
+  assert.ok(limits?.kind === 'limits');
+  assert.equal(limits.blocked, false);
+  assert.equal(limits.windows.find((w) => w.kind === 'five_hour')?.remainingPercent, 0);
+  const [res] = n.handle({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'boom', duration_ms: 5 });
+  assert.ok(res?.kind === 'result');
+  assert.equal(res.result.errorKind, undefined);
+  // Once extra usage runs out too, or if overageStatus itself is rejected, it blocks again.
+  assert.equal(rateLimitReading({ ...info, overageStatus: 'rejected', isUsingOverage: false })?.blocked, true);
+  assert.equal(rateLimitReading({ ...info, overageStatus: 'rejected', isUsingOverage: true })?.blocked, true);
+  // Older CLIs without isUsingOverage fall back to overageStatus.
+  assert.equal(rateLimitReading({ ...info, isUsingOverage: undefined, overageStatus: 'allowed_warning' })?.blocked, false);
+  // ...except for a model-specific rejection (e.g. Fable), which still triggers usageLimit.
+  const n2 = normalizer();
+  const [fableLimits] = n2.handle({
+    ...RATE_LIMIT_EVENT,
+    rate_limit_info: {
+      status: 'rejected', rateLimitType: 'seven_day_overage_included', resetsAt: reset, overageStatus: 'allowed',
+      unifiedWindows: { seven_day: { utilization: 0.1, resetsAt: reset + 86_400 } },
+    },
+  });
+  assert.ok(fableLimits?.kind === 'limits');
+  assert.deepEqual(fableLimits.windows.map((w) => [w.title, w.remainingPercent]), [['Weekly', 90], ['Weekly Fable', 0]]);
+  const [fableRes] = n2.handle({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'Could not run the model', duration_ms: 5 });
+  assert.ok(fableRes?.kind === 'result');
+  assert.equal(fableRes.result.errorKind, 'usageLimit');
+  // A refusal the CLI made itself carries isUsingOverage: false even while overage is allowed.
+  assert.equal(rateLimitReading({ ...info, isUsingOverage: false })?.blocked, true);
+});
+
 test("a rejected Fable window fails the turn without blocking the login's other models", () => {
   const n = normalizer();
   const reset = Math.floor(GENERATED / 1000) + 600;

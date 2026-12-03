@@ -600,7 +600,8 @@ function tempDirKeys(): string[] {
 
 // Whether a POSIX directory or file has unsafe ownership or write permissions
 // (world-writable, owned by another non-root user, or group-writable outside
-// the owner's own private group, root/wheel, or macOS Homebrew's admin group).
+// the owner's own private group, root/wheel, or macOS's admin group in its
+// standard roots: Homebrew prefixes, /Library/Frameworks, and /Applications).
 // The CI settings come from the environment as it was before any patch
 // ran (startup-env.ts), so a patch can't call every folder a tool cache
 // (Gemini's review of Daybreak 221).
@@ -627,7 +628,8 @@ export function unsafeStatReason(st: Stats, label: string, env: Record<string, s
       (st.uid === 0 || (myUid !== undefined && st.uid === myUid)) &&
       (insideDirKey(realKey, dirKey('/opt/homebrew')) ||
         insideDirKey(realKey, dirKey('/usr/local')) ||
-        insideDirKey(realKey, dirKey('/Library/Frameworks')));
+        insideDirKey(realKey, dirKey('/Library/Frameworks')) ||
+        insideDirKey(realKey, dirKey('/Applications')));
     if (!ownPrivateGroup && !rootGroup && !macAdminDir && !ciToolCache) {
       return `contains group-writable path "${label}"`;
     }
