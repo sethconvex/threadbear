@@ -503,6 +503,13 @@ test('a tool patch (appliesTo) applies only where its name is found, from any pr
   const viaProject = await loadPatchSet(misc, home, new Map(), [{ folder: video, projectId: 'p_v' }], [tool]);
   assert.equal(viaProject.patches[0]?.folder, video);
   assert.equal(viaProject.actions[0]?.projectId, 'p_v');
+  // A hidden name matches a glob that starts with a dot, and only that.
+  const sb = project(home, 'dev/shop', { '.storybook': null, '.git': null, 'package.json': '{}' });
+  writePatch(path.join(tool, '.threadbear/patches'), 'storybook.ts', `export default { appliesTo: ".storybook", panels: [{ title: "Storybook", url: "http://localhost:6006" }] };`);
+  writePatch(path.join(tool, '.threadbear/patches'), 'any.ts', `export default { appliesTo: "*", actions: [{ title: "Any", run: "true" }] };`);
+  const inShop = await loadPatchSet(sb, home, new Map(), [], [tool]);
+  assert.deepEqual(inShop.patches.find((p) => p.id === 'storybook')?.matched, [path.join(sb, '.storybook')]);
+  assert.deepEqual(inShop.patches.find((p) => p.id === 'any')?.matched?.map((m) => path.basename(m)), ['package.json']);
   assert.equal(readPatchModule('x', 'project', '/x.ts', { appliesTo: 'a/*.tandem' }).info.error, 'appliesTo should be a name glob like "*.tandem", or a list of them (names in a folder, no slashes).');
 });
 

@@ -192,7 +192,12 @@ async function warmPatchReads(dirs: FolderCache, cwd: string, home: string, root
 function placeTool(loaded: LoadedPatch, cwd: string, home: string, roots: ProjectFolder[], dirs: FolderCache): LoadedPatch | undefined {
   const globs = loaded.appliesTo!;
   const matching = (dir: string): string[] => {
-    return dirs.names(dir).filter((n) => !n.startsWith('.') && globs.some((g) => path.matchesGlob(n, g))).sort();
+    // A hidden name (.git, .storybook) only for a glob that starts with a
+    // dot itself, so "*" isn't every folder's .git but ".storybook" works.
+    return dirs
+      .names(dir)
+      .filter((n) => globs.some((g) => (!n.startsWith('.') || g.startsWith('.')) && path.matchesGlob(n, g)))
+      .sort();
   };
   for (const start of [{ folder: cwd } as { folder: string; projectId?: string }, ...roots]) {
     let names: string[] = [];

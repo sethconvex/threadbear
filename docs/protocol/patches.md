@@ -164,7 +164,8 @@ the pane that's open by default rather than only on the rail.
 ```
 
 **Tool patches.** A patch with `appliesTo` (a name glob, or a list of
-them, like `"*.tandem"`) belongs to a tool, not a place. It applies to a
+them, like `"*.tandem"`; a hidden name like `.storybook` matches only a
+glob that starts with a dot) belongs to a tool, not a place. It applies to a
 thread only where a folder from the thread's own up to home (else from
 one of its projects' folders) holds a matching name, and runs in that
 folder, whichever folder the patch file came from. Besides the usual
