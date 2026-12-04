@@ -826,7 +826,8 @@ test('mailWatch: markCommand receives handled, later, ignored and build decision
   assert.match(SORT_SYSTEM, /Human code reviews/i);
 });
 
-test('mailWatch: spawnMark passes JSON decisions on stdin with THREADBEAR_MAIL_STATE', async () => {
+// spawnMark runs /bin/sh, as the doorbell does: neither has a Windows form yet.
+test('mailWatch: spawnMark passes JSON decisions on stdin with THREADBEAR_MAIL_STATE', { skip: process.platform === 'win32' }, async () => {
   const dir = tmpDir();
   const outFile = path.join(dir, 'captured.json');
   const script = path.join(dir, 'mark.mjs');
