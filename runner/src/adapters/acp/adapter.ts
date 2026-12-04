@@ -679,6 +679,10 @@ export class AcpSession implements AgentSession {
   private mode: PermissionMode;
   private model?: string;
   private modelChanged = false;
+  // The model the agent opened a new session on, before we picked one: what
+  // Default goes back to when the account doesn't name one. Unknown for a
+  // resumed session, which may come back on a model picked long ago.
+  private agentDefaultModel?: string;
   private effort?: EffortLevel;
   private effortChanged = false;
   // Each model's own effort level, for going back to it (Grok's list).
@@ -927,6 +931,7 @@ export class AcpSession implements AgentSession {
       this.preamble = [!isHelper && defs.length ? toolGuidance(defs) : '', !isHelper && defs.length ? (deps.extraGuidance?.() ?? '') : '', deps.agent.folderNote?.(opts.cwd) ?? '', opts.instructions ?? ''].filter(Boolean).join('\n\n') || undefined;
     }
     await this.applyMode();
+    if (!opts.resume) this.agentDefaultModel = this.modelNow();
     if (this.model) await this.applyModel(this.model);
     if (this.effort !== undefined || opts.resume) await this.applyEffort(this.effort);
     const model = this.modelNow();
@@ -1029,9 +1034,13 @@ export class AcpSession implements AgentSession {
 
   private modeChain: Promise<unknown> = Promise.resolve();
 
-  private async applyModel(model: string): Promise<void> {
+  private async applyModel(model: string | undefined): Promise<void> {
     const option = this.configOptions.find((o) => o.category === 'model');
     if (!option?.id) return;
+    if (!model) {
+      this.sink.output({ kind: 'event', event: { type: 'system.note', text: `The default model isn't known here, so this turn stays on ${this.modelNow() ?? 'the model it had'}.` } });
+      return;
+    }
     try {
       const r = await this.proc.request<SessionResult>('session/set_config_option', { sessionId: this.sessionId, configId: option.id, value: model });
       this.noteOptions(r ?? {});
@@ -2424,7 +2433,7 @@ export class AcpSession implements AgentSession {
       const modelChanged = this.modelChanged;
       if (this.modelChanged) {
         this.modelChanged = false;
-        await this.applyModel(this.model ?? this.opts.account.defaultModel ?? '');
+        await this.applyModel(this.model ?? this.opts.account.defaultModel ?? this.agentDefaultModel);
       }
       // Again after a new model, which may start at its own level.
       if (this.effortChanged || (modelChanged && this.effort)) {

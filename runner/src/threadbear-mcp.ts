@@ -945,6 +945,7 @@ export function buildThreadbearTools(
           shots: z.array(z.object({
             path: z.string().min(1),
             title: z.string().max(200).optional().describe('What it shows: "Mid-drag". The same across options.'),
+            note: z.string().max(1000).optional().describe('Words under this one, when no one part is worth a mark (a sound, a clip).'),
             marks: marks(false),
           })).max(8).optional().describe('More images, videos or pages of this option, after path: 8 in all.'),
           marks: marks(true),

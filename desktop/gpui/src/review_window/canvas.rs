@@ -960,7 +960,9 @@ impl ReviewWindow {
             }
             parts.push(self.frame_label(index, option, review, &laid_option.title, scene, cx));
         }
-        if let (Some(words), Some(note)) = (laid_option.words, option.note.as_deref()) {
+        // Its note and each shot's, as the layout measured them.
+        let said = option.words();
+        if let (Some(words), Some(note)) = (laid_option.words, said.as_deref()) {
             if scene.visible(&words) && scene.text_on(board::WORDS_SIZE) {
                 let on = scene.lit.is_none_or(|l| l.shows_words(index));
                 parts.push(

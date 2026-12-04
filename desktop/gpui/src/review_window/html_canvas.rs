@@ -1180,6 +1180,9 @@ impl HtmlCanvas {
                         if let Some(title) = &shot.title {
                             shot_obj["title"] = json!(title);
                         }
+                        if let Some(note) = &shot.note {
+                            shot_obj["note"] = json!(note);
+                        }
                         if let Some(m_src) = media_src {
                             shot_obj["media"] = json!(m_src);
                         }
@@ -1193,7 +1196,14 @@ impl HtmlCanvas {
                     "reference": opt.reference,
                     "shots": shots,
                 });
-                if let Some(note) = &opt.note {
+                // The board has one place for an option's words, so each
+                // shot's note goes there with it; the pane has a place
+                // under each shot.
+                let note = match self.document {
+                    Document::Board => opt.words(),
+                    Document::Pane => opt.note.clone(),
+                };
+                if let Some(note) = note {
                     opt_obj["note"] = json!(note);
                 }
                 opt_obj

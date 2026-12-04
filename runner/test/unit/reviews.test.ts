@@ -324,10 +324,13 @@ test('an option keeps its shots and url, and old single-image options are unchan
   const {h,thread,source}=fixture();
   const {review}=h.runner.createReview(thread.id,{title:'Diagrams',options:[
     {id:'A',title:'Board',path:source,url:'http://localhost:5190/a',shots:[{path:source,title:'Mid-drag'},{path:source,title:'Detail'}]},
-    {id:'B',title:'Dossier',shots:[{path:source,title:'Overview'},{path:source}]},
+    {id:'B',title:'Dossier',shots:[{path:source,title:'Overview'},{path:source,note:'How it **sounds** when one lands.'}]},
     {id:'C',title:'Map',path:source},
   ]});
   const [a,b,c]=review.options;
+  // A shot's own note, for one that points at no part of a picture (Mike, 4 Dec).
+  assert.deepEqual(b.shots?.map(s=>s.note),[undefined,'How it **sounds** when one lands.']);
+  assert.deepEqual(a.shots?.map(s=>s.note),[undefined,undefined,undefined]);
   assert.equal(a.shots?.length,3);
   assert.equal(a.shots?.[0].image.path,a.image.path,'image is the first shot, for clients that show one');
   assert.deepEqual(a.shots?.map(s=>s.title),[undefined,'Mid-drag','Detail']);

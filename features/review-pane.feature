@@ -60,6 +60,28 @@ Feature: A design review beside its thread
     And I tick "C · Account pools" in the review beside the thread
     Then the message box holds no picks
 
+  # Mike, 4 Dec: "add a None of them button beside the strip of options, so
+  # I can reject them all there". It has the window's words and its rule: it
+  # takes the ticks away, and a tick takes it away.
+  @review.pane @windows-pending @linux-pending
+  Scenario: None of them is at the end of the strip, and takes the ticks away
+    When I press "Compare 4 images"
+    And I tick "C · Account pools" in the review beside the thread
+    And I press None of them in the review beside the thread
+    Then the message box holds the pick "None of them"
+    When I press None of them in the review beside the thread
+    Then the message box holds no picks
+
+  @review.pane @windows-pending @linux-pending
+  Scenario: None of them goes as the review's answer
+    When I press "Compare 4 images"
+    And I press None of them in the review beside the thread
+    And I type "Too busy, all three." in the composer
+    And I press Return
+    Then the transcript shows my message "Review: Account picker"
+    And a review card says "images · answered"
+    And the message box holds no picks
+
   @review.pane @windows-pending @linux-pending
   Scenario: An option there for reference has no tick
     When I press "Compare 4 images"

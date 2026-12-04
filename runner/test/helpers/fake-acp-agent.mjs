@@ -959,6 +959,8 @@ const handlers = {
     if (p.sessionId === 'gone') throw Object.assign(new Error('session not found'), { code: -32002 });
     sessions.set(p.sessionId, { cwd: p.cwd, dirs: p.additionalDirectories, steps: 0 });
     openedSession(p.cwd);
+    // A resumed session comes back on the model it last ran.
+    if (env.FAKE_ACP_RESUME_MODEL) model = env.FAKE_ACP_RESUME_MODEL;
     log({ resumed: p.sessionId, cwd: p.cwd, ...(p.additionalDirectories ? { additionalDirectories: p.additionalDirectories } : {}) });
     return { configOptions: configOptions() };
   },
@@ -982,6 +984,9 @@ const handlers = {
     if (env.FAKE_ACP_NO_SET_MODE && p.configId === 'mode') throw new Error('no such mode');
     if (p.configId === 'mode' && !env.FAKE_ACP_IGNORE_MODE) mode = p.value;
     if (p.configId === 'model') {
+      log({ asked: { model: p.value } });
+      // OpenCode refuses a model it doesn't know, the empty one included.
+      if (!p.value) throw new Error('Invalid params: model not found: ');
       model = p.value;
       if (AGY && model !== 'gemini-4-neon' && effort === 'xhigh') effort = 'high';
     }

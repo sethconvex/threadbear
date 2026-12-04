@@ -60,6 +60,12 @@ const PANE_KEEPS: f32 = 420.;
 /// this tall.
 const THUMB: (f32, f32) = (112., 80.);
 
+/// The None of them tile at the strip's end: narrower than a picture.
+const NONE_WIDTH: f32 = 96.;
+/// Its tooltips, the window's None of them button's (band.rs).
+pub(crate) const NONE_OFF_TIP: &str = "None of them will do";
+pub(crate) const NONE_ON_TIP: &str = "Take back none of them";
+
 pub(crate) const MARKS_ON_TIP: &str =
     "Hide the agent's marks. One still shows while you point at its note";
 pub(crate) const MARKS_OFF_TIP: &str = "Show the agent's marks on the pictures";
@@ -951,6 +957,9 @@ impl ReviewPane {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.go(index, cx))),
             );
         }
+        if let Some(none) = self.render_none(pending, cx) {
+            row = row.child(none);
+        }
         div()
             .flex_none()
             .mx(px(style::COMPOSER_PADDING))
@@ -972,6 +981,73 @@ impl ReviewPane {
             .into_any_element()
     }
 
+    /// None of them, at the strip's end where the eye finishes: a tile as the
+    /// options are, with nothing in it. The window's has the same words
+    /// (band.rs).
+    fn render_none(&self, pending: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = palette(cx);
+        let green = style::tick_green(cx);
+        let none = self.session.shown_draft().none;
+        if pending || none {
+            let tile = v_flex()
+                .id("review-pane-none")
+                .flex_none()
+                .w(px(NONE_WIDTH))
+                .gap(px(6.))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(THUMB.1))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.))
+                        .border(px(if none { 1.5 } else { 0.5 }))
+                        .border_color(if none { green } else { p.hairline })
+                        .bg(style::primary_opacity(cx, 0.04))
+                        .child(icon("nosign", 18., if none { green } else { p.faint })),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(15.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .border(px(1.5))
+                                .border_color(if none { green } else { p.faint })
+                                .when(none, |s| s.bg(green).child(icon("checkmark", 9., black()))),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(size::DETAIL))
+                                .line_height(px(style::natural_line(size::DETAIL)))
+                                .text_color(if none { p.fg } else { p.secondary })
+                                .child("None of them"),
+                        ),
+                );
+            return Some(if pending {
+                tipped(
+                    tile.cursor_pointer(),
+                    if none { NONE_ON_TIP } else { NONE_OFF_TIP },
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_none(cx)))
+                .into_any_element()
+            } else {
+                tile.into_any_element()
+            });
+        }
+        None
+    }
+
     /// `dump`'s line for it.
     #[cfg(feature = "automation")]
     fn dump(&self) -> Value {
@@ -984,6 +1060,7 @@ impl ReviewPane {
             "time": self.time,
             "marks": self.marks_on,
             "picked": self.session.shown_draft().picked_ids,
+            "none": self.session.shown_draft().none,
             "showing": self.showing,
             "page": self.page.is_some(),
             "error": self.session.error,

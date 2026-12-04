@@ -44,8 +44,10 @@ type ReviewDraft = { pickedId?: string, pickedIds?: string[], notes: Record<stri
 // media: a video (video/mp4, video/quicktime), a sound (audio/mpeg,
 // audio/mp4, audio/aac, audio/wav) or an HTML page (text/html) the window
 // plays or shows in place of image, which is then its still (a sound's is
-// its waveform).
-type ReviewShot = { title?: string, image: ImageRef, media?: ImageRef }
+// its waveform). note: what the agent says about this one shot, markdown,
+// shown under it (the option's note is about the option); for a sound, a
+// clip or how something behaves, where there's no one part to mark.
+type ReviewShot = { title?: string, note?: string, image: ImageRef, media?: ImageRef }
 type DesignReview = {
   id: string
   title: string
@@ -74,7 +76,7 @@ The following RPCs take full thread/review IDs. Unknown IDs are errors.
 
 | method | params | result |
 |---|---|---|
-| `reviews.create` | `{ threadId, title, note?, options: { id, title, path?, shots?: { path, title? }[], url?, note?, reference? }[] }` | `{ review: DesignReview }` |
+| `reviews.create` | `{ threadId, title, note?, options: { id, title, path?, shots?: { path, title?, note? }[], url?, note?, reference? }[] }` | `{ review: DesignReview }` |
 | `reviews.get` | `{ threadId, reviewId }` | `{ review: DesignReview }`; `reviewId` may be the start of one (8 or more characters) that names only it, among every review the thread has |
 | `reviews.list` | `{ threadId }` | `{ reviews: DesignReview[] }` pending reviews only, oldest first |
 | `reviews.save` | `{ threadId, reviewId, revision, draft: ReviewDraft }` | `{ review: DesignReview }` |
@@ -180,7 +182,7 @@ the pictures as before.
 // joined to the mark by a curled pointer.
 type ReviewMarkKind = "circle" | "underline" | "highlight" | "arrow"
 type AgentMark = { kind: ReviewMarkKind, box: [number, number, number, number], note?: string, ink?: "yellow" | "green" | "rose" }
-type ReviewShot = { title?: string, image: ImageRef, media?: ImageRef, marks?: AgentMark[] }
+type ReviewShot = { title?: string, note?: string, image: ImageRef, media?: ImageRef, marks?: AgentMark[] }
 ```
 
 Limits: at most 6 marks a shot and 30 a review; `box` is four numbers in

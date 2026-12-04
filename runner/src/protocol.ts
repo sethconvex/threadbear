@@ -832,7 +832,9 @@ export type ReviewUserMark = { n: number; kind: ReviewUserMarkKind; optionId: st
 // audio/aac, audio/wav) or page (text/html) the window plays or shows in
 // place of image, which is then its still (a sound's waveform).
 // marks: the agent's marks on it.
-export type ReviewShot = { title?: string; image: ImageRef; media?: ImageRef; marks?: AgentMark[] };
+// note: what the agent says about this one shot, markdown, where the option's
+// note is about the option. Shown under the shot.
+export type ReviewShot = { title?: string; note?: string; image: ImageRef; media?: ImageRef; marks?: AgentMark[] };
 
 export type DesignReview = {
   id: string;

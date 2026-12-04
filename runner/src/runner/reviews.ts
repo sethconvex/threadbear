@@ -29,13 +29,13 @@ export const reviewsPart = {
     const now = this.isoNow();
     try {
       const options = input.options.map(({shots: sources, ...option}) => {
-        const shots = sources.map(s => ({...(s.title ? {title: s.title} : {}),
+        const shots = sources.map(s => ({...(s.title ? {title: s.title} : {}), ...(s.note ? {note: s.note} : {}),
           ...(s.kind && s.kind !== 'image' ? copyReviewMedia(dir, s.path, s.kind) : {image: copyImageInto(dir, s.path)}),
           ...(s.marks?.length ? {marks: s.marks} : {})}));
         // image stays the first shot for clients that show one per option
         // (a video's, sound's or page's still); shots only when there's more to say
         // than that one picture, marks included, so marks always live on a shot.
-        return {...option, image: shots[0].image, ...(shots.length > 1 || shots[0].title || 'media' in shots[0] || 'marks' in shots[0] ? {shots} : {})};
+        return {...option, image: shots[0].image, ...(shots.length > 1 || shots[0].title || shots[0].note || 'media' in shots[0] || 'marks' in shots[0] ? {shots} : {})};
       });
       const review: DesignReview = { id, title: input.title, ...(input.note ? {note: input.note} : {}), ...(input.recommended ? {recommended: input.recommended} : {}), options,
         status: 'pending', revision: 0, createdAt: now, updatedAt: now, draft: {notes: {}} };

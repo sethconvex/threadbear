@@ -300,7 +300,7 @@ function Shot(props: {
           </svg>
         ) : null}
       </div>
-      {pointing.length || lead ? (
+      {pointing.length || lead || shot.note ? (
         <div className={`rp-notes${pointing.length ? ' rp-mixed' : ''}`}>
           {pointing.map(({ m, i }) => (
             <div
@@ -315,6 +315,11 @@ function Shot(props: {
               <span>{m.note}</span>
             </div>
           ))}
+          {shot.note ? (
+            <div className="rp-note">
+              <Note text={shot.note} />
+            </div>
+          ) : null}
           {lead ? (
             <div className="rp-note">
               <Note text={lead} />
