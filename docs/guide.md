@@ -2089,7 +2089,10 @@ fill in once it has run something. When the newest reading behind a row is
 more than fifteen minutes old, the row says when it was taken ("Numbers from
 11:55 am"). Without Token Stats polling in the background, a reading only
 moves when one of the login's own turns runs, so usage spent in other apps
-shows up here only at the next one.
+shows up here only at the next one. Codex, Grok, Gemini and Cursor logins
+can be read without a turn: opening Usage reads any not read in the last
+minute, and the refresh button beside the settings button at the top reads
+them now, along with the token counts.
 
 At the top it shows what you've spent: tokens today (and what a usual day
 had spent by this time), in the last hour and over the last 7 days, with a
