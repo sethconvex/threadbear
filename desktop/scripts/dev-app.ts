@@ -461,7 +461,7 @@ async function supervise(id: string): Promise<void> {
         THREADBEAR_PASTEBOARD: `com.mikerosoft.threadbear.automation.gpui-${id}`,
         // Not the machine's web runtime in the real data folder, whose
         // Chromium profile has Mike's sign-ins and whose helpers the installed
-        // app runs (Codex's review). One for every instance, so the 135 MB
+        // app runs (Codex's review). One for every instance, so the 141 MB
         // download happens once.
         THREADBEAR_WEB_RUNTIME_DIR: process.env.THREADBEAR_WEB_RUNTIME_DIR || path.join(stateRoot(), 'web-runtime'),
         // Chromium's profile, though, is the instance's own: two processes

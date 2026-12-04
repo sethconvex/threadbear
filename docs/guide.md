@@ -210,7 +210,7 @@ never run: its scripts are off, it can't reach the internet or your files,
 and it can't open anything, so only its own styles, SVG and `data:`
 pictures appear. Your phone draws up to four rich blocks per message; further blocks show their source. The phone captures each preview into a static image and releases its browser within three seconds, with at most two drawing at once. Embedded raster pictures pass the phone’s size and frame checks and become still thumbnails; embedded fonts use the system font. The arrows open a preview full screen. The new desktop app draws
 them with Chromium, which it downloads the first time one needs it: the box
-asks "Show this diagram? It needs the web runtime, a 135 MB download, once."
+asks "Show this diagram? It needs the web runtime, a 141 MB download, once."
 with Install web runtime and Not now, and shows the code until then (or
 after Not now, until the app restarts). Settings > Advanced > Web runtime
 says where it's got to and installs it too. If Chromium doesn't start, a
@@ -240,7 +240,9 @@ runtime is installed. Updates and
 for three days, when an agent can update it. While it's only waiting on
 cef-rs, the Rust bindings Threadbear needs for the newer CEF, that's a quiet
 line in the Updates panel, with nothing flagged. Bringing in a Threadbear update carries a newer pin when
-one is available. Chromium's sandbox is on once the
+one is available. When an update moves the pin, the app downloads the new
+build by itself if you'd installed the runtime before, rather than ask
+again. Chromium's sandbox is on once the
 runtime is inside the app's own bundle, which the app's updates do, but its
 browser process isn't sandboxed, so keep these updates current.
 
