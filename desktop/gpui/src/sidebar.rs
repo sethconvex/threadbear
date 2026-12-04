@@ -790,8 +790,29 @@ impl Threadbear {
                 self.open(next, window, cx)
             }
             None => {
+                let box_had_keys = self.pane.as_ref().is_some_and(|pane| {
+                    let composer = pane.read(cx).composer.read(cx);
+                    composer.input.read(cx).focus_handle(cx).is_focused(window)
+                });
                 self.selected = None;
                 self.leave_pane(cx);
+                // `leave_pane` takes the thread's pane out of the window. If
+                // its message box still holds the focus, GPUI sends key
+                // actions to the window's top element only, so the Undo
+                // handler on the shell's root div (shell.rs,
+                // `undo_key_is_archive`) never runs. That is why ⌘Z didn't
+                // bring back a hibernating thread archived while it was open:
+                // `neighbour_of` only looks at Starred, Inbox and Running, so
+                // there was never a next thread to take the focus. With the
+                // new-thread page now showing, its box takes the cursor on
+                // its next draw (`render_new_page`), as `new_thread` asks.
+                // Behind the Feed or a project's page that page isn't drawn,
+                // so the shell's `root_focus` takes the keys.
+                if self.home_page().is_none() && self.projects.open.is_none() {
+                    self.new_thread.focus_pending = true;
+                } else if box_had_keys {
+                    window.focus(&self.root_focus, cx);
+                }
                 cx.notify();
             }
         }
