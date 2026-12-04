@@ -4,8 +4,9 @@
 //
 //   desktop/scripts/remote.sh tinker-desk --desk -- bash -c 'cd features && TB_GPUI_BIN=... node tools/review-pane-shot.ts /tmp/review-pane'
 //
-// Writes on.png (the agent's marks showing), off.png (the pen pressed) and
-// b.png (the strip's second picture pressed) to the folder named.
+// Writes on.png (the agent's marks showing), off.png (the pen pressed),
+// b.png (the strip's second picture pressed) and none.png (None of them
+// pressed) to the folder named.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -76,6 +77,9 @@ try {
   await app.do({ cmd: 'click', tip: 'Show B · One picker' });
   await until((d) => pane(d)?.option === 'B', 'option B on show');
   await shot('b.png');
+  await app.do({ cmd: 'click', tip: 'None of them will do' });
+  await until((d) => (pane(d) as { none?: boolean } | null)?.none === true, 'None of them chosen');
+  await shot('none.png');
 } finally {
   await app.stop();
 }

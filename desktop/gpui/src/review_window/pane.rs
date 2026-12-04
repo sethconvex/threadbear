@@ -957,9 +957,10 @@ impl ReviewPane {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.go(index, cx))),
             );
         }
-        if let Some(none) = self.render_none(pending, cx) {
-            row = row.child(none);
-        }
+        // None of them stays put at the strip's end while the options scroll
+        // beside it: in the row it was off the edge of a narrow pane, where
+        // nobody would look for it.
+        let none = self.render_none(pending, cx);
         div()
             .flex_none()
             .mx(px(style::COMPOSER_PADDING))
@@ -977,7 +978,14 @@ impl ReviewPane {
                     .border(px(0.5))
                     .border_color(p.hairline),
             )
-            .child(div().p(px(style::COMPOSER_PADDING)).child(row))
+            .child(
+                h_flex()
+                    .p(px(style::COMPOSER_PADDING))
+                    .gap(px(10.))
+                    .items_start()
+                    .child(div().flex_1().min_w_0().child(row))
+                    .children(none),
+            )
             .into_any_element()
     }
 
