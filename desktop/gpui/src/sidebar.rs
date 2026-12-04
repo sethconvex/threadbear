@@ -1116,7 +1116,9 @@ impl Threadbear {
         } else {
             self.sidebar.subagents_folded.remove(thread);
         }
-        cx.notify();
+        // The Threads panel is a view of its own (`sidebar_view`): notifying
+        // only the app left the rows as they were until the pointer moved.
+        self.notify_threads_panel(cx);
     }
 
     /// The count on a starter's row: opens or folds its group, at once.
