@@ -5094,6 +5094,21 @@ pub(crate) fn automation(
                                 break;
                             }
                         }
+                        // Sideways: a tick past the right of the review
+                        // strip beside the thread.
+                        if found.is_empty() {
+                            if let Some(strip) = app.read(cx).review_pane_strip(cx) {
+                                let pane = strip.bounds();
+                                if bounds.center().y >= pane.top()
+                                    && bounds.center().y <= pane.bottom()
+                                    && crate::settings_window::scroll_to_x(&strip, bounds)
+                                {
+                                    window.refresh();
+                                    window.render_frame(cx);
+                                    found = shown(window);
+                                }
+                            }
+                        }
                     }
                 }
             }

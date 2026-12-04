@@ -1357,6 +1357,15 @@ impl Threadbear {
             .and_then(|thread| open_for(thread, cx))
             .map_or(Value::Null, |pane| pane.read(cx).dump())
     }
+
+    /// The open thread's review strip, for a script's click to scroll an
+    /// option's tick into sight: on GitHub's 1024 by 768 Macs the pane shows
+    /// only A and part of B (4 Dec).
+    #[cfg(feature = "automation")]
+    pub(crate) fn review_pane_strip(&self, cx: &App) -> Option<ScrollHandle> {
+        let thread = self.selected.as_deref()?;
+        Some(open_for(thread, cx)?.read(cx).strip.clone())
+    }
 }
 
 // ---------------------------------------------------------------- the message box

@@ -3095,6 +3095,31 @@ pub(crate) fn scroll_to(scroll: &ScrollHandle, bounds: Bounds<Pixels>) -> bool {
     true
 }
 
+/// [`scroll_to`] across: a sideways scroll moved so `bounds` is in sight.
+/// False when it already is.
+#[cfg(feature = "automation")]
+pub(crate) fn scroll_to_x(scroll: &ScrollHandle, bounds: Bounds<Pixels>) -> bool {
+    let (pane, offset, most) = (scroll.bounds(), scroll.offset(), scroll.max_offset());
+    let margin = gpui_kit::px(12.);
+    let x = if bounds.right() > pane.right() {
+        offset.x - (bounds.right() - pane.right()) - margin
+    } else if bounds.left() < pane.left() {
+        offset.x + (pane.left() - bounds.left()) + margin
+    } else {
+        return false;
+    };
+    let lowest = gpui_kit::px(0.) - most.x;
+    let x = if x < lowest {
+        lowest
+    } else if x > gpui_kit::px(0.) {
+        gpui_kit::px(0.)
+    } else {
+        x
+    };
+    scroll.set_offset(point(x, offset.y));
+    true
+}
+
 #[cfg(feature = "automation")]
 pub(crate) use keyboard::automation as keyboard_automation;
 
