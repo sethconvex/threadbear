@@ -13,8 +13,9 @@ use gpui::{
     Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    SharedString, Size, SystemWindowTab, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowKind, WindowParams, WindowVisibility, point, px, size,
+    ScrollDelta, ScrollEvent, ScrollSource, SharedString, Size, SystemWindowTab,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind,
+    WindowParams, WindowVisibility, point, px, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
@@ -660,6 +661,10 @@ struct MacWindowState {
     /// When a key was last pressed in the window (`typed`), for
     /// `frames_queue`.
     typed_at: Option<std::time::Instant>,
+    /// When a smooth-scrolling mouse wheel last scrolled the window, and
+    /// whether up (`handle_view_event`), to tell a new wheel scroll from its
+    /// coast.
+    wheeled_at: Option<(std::time::Instant, bool)>,
     renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
@@ -883,7 +888,11 @@ impl MacWindowState {
     /// keep a scroll or an animation smooth when one frame is late, where
     /// replacing shows one picture twice and then skips one. And never in
     /// full screen, native or simple, where the layer can go to the display
-    /// directly and unqueued frames could tear.
+    /// directly and unqueued frames could tear. A scroll ends that second
+    /// early (`handle_view_event`): scrolling straight after a key (opening
+    /// a thread from the palette, then scrolling up it) otherwise showed
+    /// pictures twice and skipped others, 2 to 3 gaps over 33 ms in each of
+    /// ADEMark's A11 scrolls on a Mac mini M4 against none before.
     fn frames_queue(&self) -> bool {
         self.is_fullscreen()
             || self.simple_fullscreen_state.is_some()
@@ -1112,6 +1121,7 @@ impl MacWindow {
                 ticks: ticks.clone(),
                 drew: false,
                 typed_at: None,
+                wheeled_at: None,
                 renderer,
                 request_frame_callback: None,
                 event_callback: None,
@@ -2677,11 +2687,40 @@ extern "C" fn handle_key_down(this: &AnyObject, _: Sel, native_event: *mut AnyOb
 
 /// Threadbear: a key pressed, for `frames_queue`. Not a held key's repeats:
 /// holding an arrow or Page Down scrolls, which queued frames keep smooth.
+/// Page Up and Page Down only scroll, so they end the second instead.
 fn typed(window_state: &Rc<Mutex<MacWindowState>>, native_event: *mut AnyObject) {
+    if is_page_key(native_event) {
+        window_state.lock().typed_at = None;
+        return;
+    }
     let repeat: bool = unsafe { msg_send![native_event, isARepeat] };
     if !repeat {
         window_state.lock().typed_at = Some(std::time::Instant::now());
     }
+}
+
+/// NSPageUpFunctionKey or NSPageDownFunctionKey.
+fn is_page_key(native_event: *mut AnyObject) -> bool {
+    let characters: *mut AnyObject = unsafe { msg_send![native_event, charactersIgnoringModifiers] };
+    if characters.is_null() {
+        return false;
+    }
+    let length: usize = unsafe { msg_send![characters, length] };
+    if length != 1 {
+        return false;
+    }
+    let first: u16 = unsafe { msg_send![characters, characterAtIndex: 0usize] };
+    first == 0xF72C || first == 0xF72D
+}
+
+/// Threadbear: whether a scroll packet moves anything and isn't momentum,
+/// for `handle_view_event`'s typing second.
+fn scroll_moves(scroll: &ScrollEvent) -> bool {
+    let moved = match scroll.delta {
+        ScrollDelta::Pixels(delta) => delta.x != px(0.) || delta.y != px(0.),
+        ScrollDelta::Lines(delta) => delta.x != 0. || delta.y != 0.,
+    };
+    moved && !matches!(scroll.source, ScrollSource::Momentum { .. })
 }
 
 extern "C" fn handle_key_up(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
@@ -2937,6 +2976,34 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
                 | PlatformInput::Pinch(_)
         ) {
             lock.cursor_visible.store(true, Ordering::Relaxed);
+        }
+        // Threadbear: a press (a scrollbar's drag starts with one) or a
+        // scroll isn't typing, so frames queue again (`frames_queue`), which
+        // keeps the scroll smooth. Not a fling's momentum still coasting when
+        // a key is typed, nor a trackpad packet that moves nothing (fingers
+        // resting, then lifted): those would take the key's second away. A
+        // smooth-scrolling wheel's coast comes as phase-less wheel packets,
+        // so a smooth wheel only counts when it starts again after 100 ms
+        // without one or turns the other way; a notched wheel always counts.
+        match &event {
+            PlatformInput::MouseDown(_) => lock.typed_at = None,
+            PlatformInput::Scroll(scroll) if scroll_moves(scroll) => {
+                if let (ScrollSource::Wheel, ScrollDelta::Pixels(delta)) =
+                    (scroll.source, scroll.delta)
+                {
+                    let now = std::time::Instant::now();
+                    let up = delta.y > px(0.) || (delta.y == px(0.) && delta.x > px(0.));
+                    if lock.wheeled_at.is_none_or(|(at, was_up)| {
+                        now - at > std::time::Duration::from_millis(100) || was_up != up
+                    }) {
+                        lock.typed_at = None;
+                    }
+                    lock.wheeled_at = Some((now, up));
+                } else {
+                    lock.typed_at = None;
+                }
+            }
+            _ => {}
         }
 
         match &mut event {

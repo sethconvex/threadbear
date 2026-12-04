@@ -157,8 +157,8 @@ gpui-pre = { path = "vendor/gpui-pre" }
 # at once rather than at the next tick (display_link.rs's `Ticks`, window.rs's
 # `draw_after_key`). Typed letters reached the glass 10 to 24 ms sooner
 # (docs/gpui-port/perf-typing.md).
-# And for a second after a key is pressed (not in full screen, native or
-# simple) a window's frames don't queue for the display's refresh
+# And for a second after a key is pressed, or till a scroll (not in full
+# screen, native or simple), a window's frames don't queue for the display's refresh
 # (`frames_queue` in window.rs, gpui-pre-apple's `set_display_sync`): each
 # replaces any not yet on screen, so a frame that missed its refresh while a
 # reply streamed no longer left every later one, typed letters included, a
