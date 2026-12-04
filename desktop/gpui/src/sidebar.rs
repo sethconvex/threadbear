@@ -488,6 +488,9 @@ pub(crate) struct SidebarState {
     /// Groups of nested threads Mike opened or folded himself, by starter,
     /// kept while the app runs (nested.rs `group_open`).
     pub(crate) nest_choices: HashMap<String, nested::FoldChoice>,
+    /// Threads whose sub-agent rows are folded away behind the count on the
+    /// thread's row, by thread id, kept while the app runs (`subagent_fold`).
+    pub(crate) subagents_folded: HashSet<String>,
     /// Work on the way that has no optimistic state ("delete:<id>"): its
     /// control shows a spinner and stops taking clicks (`AppModel+Busy`).
     pub(crate) busy: HashSet<String>,
@@ -632,6 +635,7 @@ impl SidebarState {
             archive_limit: rows::ARCHIVE_FIRST,
             menu: None,
             nest_choices: HashMap::new(),
+            subagents_folded: HashSet::new(),
             busy: HashSet::new(),
             loaded: false,
             project_icons: HashMap::new(),
@@ -1073,6 +1077,46 @@ impl Threadbear {
     /// `group_open` for reading only (the arrow keys, `dump`).
     pub(crate) fn group_shown(&self, starter: &str, group: &nested::Group) -> bool {
         nested::group_open(self.sidebar.nest_choices.get(starter).copied(), group).0
+    }
+
+    /// The sub-agent rows under `t` in `section` and the count on its row
+    /// that folds them (core/src/sidebar.rs `subagent_fold`). None under Hibernating and
+    /// Archived, which draw no sub-agents, and for a thread showing none.
+    pub(crate) fn subagent_fold(
+        &self,
+        t: &ThreadSummary,
+        section: &str,
+        now: i64,
+    ) -> Option<rows::SubagentFold> {
+        if matches!(section, "hibernating" | "archived")
+            || t.subagents.iter().flatten().next().is_none()
+        {
+            return None;
+        }
+        // The one whose transcript is open is marked, as a selected row is.
+        let opened = self
+            .subagent
+            .as_ref()
+            .filter(|(thread, _)| *thread == t.id)
+            .map(|(_, id)| id.as_str());
+        let selected = self.selected.as_deref() == Some(t.id.as_str());
+        // Under Inbox and Starred only a running one shows.
+        let finished_shown = section != "inbox" && section != "starred";
+        let visible =
+            rows::subagent_rows(&rows::subagents(t), selected, opened, now, finished_shown);
+        let folded = self.sidebar.subagents_folded.contains(&t.id);
+        rows::subagent_fold(visible, folded, opened)
+    }
+
+    /// The agents count on a thread's row: folds or shows its sub-agent
+    /// rows, at once. `open` is whether they show now.
+    pub(crate) fn toggle_subagents(&mut self, thread: &str, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.sidebar.subagents_folded.insert(thread.to_owned());
+        } else {
+            self.sidebar.subagents_folded.remove(thread);
+        }
+        cx.notify();
     }
 
     /// The count on a starter's row: opens or folds its group, at once.
@@ -2367,8 +2411,18 @@ impl Threadbear {
                             }
                             None => Nest::None,
                         };
-                        let row =
-                            self.render_row_with(t, section.key, wake, now, &clock, &p, nest, cx);
+                        let agents = self.subagent_fold(t, section.key, now);
+                        let row = self.render_row_with(
+                            t,
+                            section.key,
+                            wake,
+                            now,
+                            &clock,
+                            &p,
+                            nest,
+                            agents.as_ref(),
+                            cx,
+                        );
                         // The open row closes up as its page flies, lifting the
                         // heading below it, which the flight allows for.
                         if selected {
@@ -3047,6 +3101,8 @@ impl Threadbear {
 
     /// `ThreadRowView`: tile, title, place line, status or hover buttons.
     /// `nest`: as the head of a group of nested threads, or one of them.
+    /// `agents`: its sub-agent rows' fold, where the caller draws those rows
+    /// under it (`subagent_fold`); None where it doesn't.
     #[expect(
         clippy::too_many_arguments,
         reason = "baselined when the lint was turned on (20 Nov 2026); take it off when this is next split up"
@@ -3064,6 +3120,7 @@ impl Threadbear {
         clock: &Clock,
         p: &Palette,
         nest: Nest,
+        agents: Option<&rows::SubagentFold>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mode = RowMode::of(section, t, now);
@@ -3223,50 +3280,28 @@ impl Threadbear {
                 // The words in full in the tooltip too, as a narrow list cuts them short.
                 let (starter, tip, open, needs_you) =
                     (id.clone(), format!("{tip} ({words})"), *open, *needs_you);
-                let hover_fg = p.fg;
                 Some(
-                    // Never cut short: the count is the point of the line and
-                    // the group's toggle, so the place gives way first, down
-                    // to nothing.
-                    tipped!(
-                        h_flex()
-                            .flex_none()
-                            .items_baseline()
-                            .gap(px(3.))
-                            .ml(px(-2.))
-                            .text_color(secondary)
-                            .hover(move |s| s.text_color(hover_fg)),
-                        ElementId::Name(format!("group-{id}").into()),
-                        tip
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .text_size(px(style::size::SIDEBAR_META + 1.))
-                            .line_height(px(15.))
-                            .child(format!("\u{b7} {words}")),
-                    )
-                    .child(div().flex_none().child(icon(
-                        if open {
-                            "chevron.down"
-                        } else {
-                            "chevron.right"
-                        },
-                        8.,
-                        secondary,
-                    )))
-                    // Not the row's own press, which opens the thread.
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
+                    render_fold_count(format!("group-{id}"), words, tip, open, p).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.toggle_group(&starter, open, needs_you, cx)
-                        },
-                    )),
+                        }),
+                    ),
                 )
             }
             _ => None,
         };
+        // Its sub-agents' count after that, which folds or shows their rows
+        // under it ("Convex workflow component · 2 agents").
+        let agents_toggle = agents.map(|fold| {
+            let (thread, open) = (id.clone(), fold.open);
+            // The words in full in the tooltip too, as a narrow list cuts them short.
+            let tip = format!("{} ({})", fold.tip, fold.words);
+            render_fold_count(format!("agents-{id}"), &fold.words, tip, open, p).on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.toggle_subagents(&thread, open, cx)
+                }),
+            )
+        });
         let second_line = h_flex()
             .items_baseline()
             .gap(px(6.))
@@ -3310,6 +3345,7 @@ impl Threadbear {
                     .into_any_element(),
             })
             .children(group_toggle)
+            .children(agents_toggle)
             // Its own text after the place, kept whole while a long project
             // name is cut short, and capped, as a runner's name can be any
             // length (`CappedWidth(limit: 100)` in ThreadRowView).
@@ -3520,6 +3556,7 @@ impl Threadbear {
                 clock,
                 p,
                 Nest::Child { line, question },
+                None,
                 cx,
             );
             out.push((c.id.clone(), row));
@@ -3736,6 +3773,8 @@ impl Threadbear {
     }
 
     /// `SubagentList`: indented rows under the thread with a drawn trunk.
+    /// While they're folded behind the count on the thread's row, only the
+    /// one whose transcript is open has a row (`subagent_fold`).
     fn render_subagents(
         &mut self,
         t: &ThreadSummary,
@@ -3744,23 +3783,16 @@ impl Threadbear {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        // The one whose transcript is open is marked, as a selected row is.
+        let Some(fold) = self.subagent_fold(t, section, now) else {
+            return vec![];
+        };
         let selected_sub = self
             .subagent
             .as_ref()
             .filter(|(thread, _)| *thread == t.id)
             .map(|(_, id)| id.clone());
-        let all = rows::subagents(t);
-        if all.is_empty() {
-            return vec![];
-        }
-        let selected = self.selected.as_deref() == Some(t.id.as_str());
-        // Under Inbox and Starred only a running one shows.
-        let finished_shown = section != "inbox" && section != "starred";
-        let shown =
-            rows::subagent_rows(&all, selected, selected_sub.as_deref(), now, finished_shown);
-        let last = shown.len().saturating_sub(1);
-        shown
+        let last = fold.rows.len().saturating_sub(1);
+        fold.rows
             .iter()
             .enumerate()
             .map(|(i, row)| {
@@ -3808,7 +3840,6 @@ impl Threadbear {
     pub(crate) fn sidebar_dump(&self, cx: &App) -> Value {
         let now = now_ms();
         let clock: Clock = rows::local_now();
-        let selected_thread = self.selected.clone();
         let selected_sub = self.subagent.as_ref();
         let wakes = threadbear_core::inbox::wakes(&self.scheduled.list);
         let row = |t: &ThreadSummary, section: Option<&str>| -> Value {
@@ -3842,25 +3873,23 @@ impl Threadbear {
             } else {
                 None
             };
-            let finished_shown = key != "inbox" && key != "starred";
-            let subagents: Vec<Value> = if matches!(key, "hibernating" | "archived") {
-                vec![]
-            } else {
-                let is_selected = selected_thread.as_deref() == Some(t.id.as_str());
-                let opened = selected_sub
-                    .filter(|(thread, _)| thread == &t.id)
-                    .map(|(_, sub)| sub.as_str());
-                rows::subagent_rows(&rows::subagents(t), is_selected, opened, now, finished_shown)
-                    .iter()
-                    .map(|s| json!({ "id": s.subagent.id, "depth": s.depth, "status": s.subagent.status, "title": rows::subagent_title(&s.subagent), "detail": rows::subagent_detail(&s.subagent), "selected": opened == Some(s.subagent.id.as_str()) }))
-                    .collect()
-            };
+            let opened = selected_sub
+                .filter(|(thread, _)| thread == &t.id)
+                .map(|(_, sub)| sub.as_str());
+            let fold = self.subagent_fold(t, key, now);
+            let subagents: Vec<Value> = fold
+                .iter()
+                .flat_map(|f| f.rows.iter())
+                .map(|s| json!({ "id": s.subagent.id, "depth": s.depth, "status": s.subagent.status, "title": rows::subagent_title(&s.subagent), "detail": rows::subagent_detail(&s.subagent), "selected": opened == Some(s.subagent.id.as_str()) }))
+                .collect();
             json!({
                 "id": t.id, "title": t.title, "status": t.status, "needsYou": t.needs_you, "unread": look.unread, "hovered": hovered,
                 "background": (look.status == rows::RowStatus::Background).then(|| rows::background_short(&t.background_tasks())),
                 "job": rows::job_mark(t, &plain),
                 "waiting": t.waiting_for_room_until_ms().map(|u| rows::waiting_line(u, &clock)).or_else(|| t.waiting_for_network.as_ref().map(|_| "Waiting for connection".to_string())),
                 "subagents": subagents,
+                // The count on the row that folds them: its words, and whether they show.
+                "subagentsFold": fold.as_ref().map(|f| json!({ "open": f.open, "words": f.words })),
                 "origin": rows::byline(t).map(|b| b.symbol),
                 "place": t.place(),
                 "bold": plain.emphasised,
@@ -4487,6 +4516,51 @@ fn render_loading_rows(p: &Palette) -> impl IntoElement {
         }))
 }
 
+/// A count after a row's place that opens or folds the rows under it, with
+/// a chevron saying which: a group of nested threads ("· 1 needs you"), its
+/// sub-agents ("· 2 agents"). The caller adds what a click does.
+fn render_fold_count(
+    id: String,
+    words: &str,
+    tip: String,
+    open: bool,
+    p: &Palette,
+) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
+    let (secondary, hover_fg) = (p.secondary, p.fg);
+    // Never cut short: the count is the point of the line and the fold's
+    // toggle, so the place gives way first, down to nothing.
+    tipped!(
+        h_flex()
+            .flex_none()
+            .items_baseline()
+            .gap(px(3.))
+            .ml(px(-2.))
+            .text_color(secondary)
+            .hover(move |s| s.text_color(hover_fg)),
+        ElementId::Name(id.into()),
+        tip
+    )
+    .child(
+        div()
+            .flex_none()
+            .whitespace_nowrap()
+            .text_size(px(style::size::SIDEBAR_META + 1.))
+            .line_height(px(15.))
+            .child(format!("\u{b7} {words}")),
+    )
+    .child(div().flex_none().child(icon(
+        if open {
+            "chevron.down"
+        } else {
+            "chevron.right"
+        },
+        8.,
+        secondary,
+    )))
+    // Not the row's own press, which opens the thread.
+    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
 /// `SubagentRowView`: one indented row, hanging off the thread's tile.
 #[expect(
     clippy::too_many_arguments,
@@ -4837,6 +4911,17 @@ pub(crate) fn automation(
         "new" => {
             app.update(cx, |t, cx| t.new_thread(cx));
             Ok(json!("ok"))
+        }
+        // A thread's sub-agent rows shown or folded, as the agents count on
+        // its row does: `id` is the thread, `open` true or false (else it
+        // toggles).
+        "subagents" => {
+            let id = target(cx)?;
+            let shown = !app.read(cx).sidebar.subagents_folded.contains(&id);
+            if cmd["open"].as_bool().is_none_or(|want| want != shown) {
+                app.update(cx, |t, cx| t.toggle_subagents(&id, shown, cx));
+            }
+            Ok(json!(format!("ok {id}")))
         }
         // A group of nested threads opened or folded, as its count does:
         // `id` is the thread it hangs from, `open` true or false (else it

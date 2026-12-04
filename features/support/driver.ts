@@ -53,6 +53,8 @@ export type Thread = {
   background?: string | null;
   waiting?: string | null;
   subagents?: { id: string; depth: number; status: string; title: string; detail: string; selected: boolean }[];
+  /** The agents count on the row that folds its sub-agents' rows; null with none to fold. */
+  subagentsFold?: { open: boolean; words: string } | null;
   /** "On mac-mini" for another runner's thread ("On mac-mini, offline"). */
   runner?: string | null;
   /** The row is laid out within the part of the list that's showing (GPUI only; null when it isn't drawn). */

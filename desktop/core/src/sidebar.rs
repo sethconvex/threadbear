@@ -1223,6 +1223,70 @@ pub fn subagent_rows(
     rows
 }
 
+/// A thread's sub-agent rows, folded away behind the count on its row or not
+/// (`subagent_fold`).
+#[derive(Clone, Debug)]
+pub struct SubagentFold {
+    /// The rows drawn under the thread: all of `subagent_rows` while open;
+    /// folded, only the sub-agent whose transcript is open, if any.
+    pub rows: Vec<SubagentRow>,
+    pub open: bool,
+    /// The count on the thread's row: "3 agents", and folded with some still
+    /// going, "3 agents · 1 running".
+    pub words: String,
+    /// The count's tooltip: "Fold its 3 sub-agents", "Show its sub-agent".
+    pub tip: String,
+}
+
+/// What a thread's row and the rows under it show of its sub-agents:
+/// `visible` is `subagent_rows`' answer, and `folded` whether the thread's
+/// count was clicked shut. None when there is nothing to fold.
+pub fn subagent_fold(
+    visible: Vec<SubagentRow>,
+    folded: bool,
+    selected_subagent: Option<&str>,
+) -> Option<SubagentFold> {
+    if visible.is_empty() {
+        return None;
+    }
+    let n = visible.len();
+    let running = visible.iter().filter(|r| r.subagent.running()).count();
+    let mut words = if n == 1 {
+        "1 agent".to_string()
+    } else {
+        format!("{n} agents")
+    };
+    if folded && running > 0 {
+        words.push_str(&format!(" \u{b7} {running} running"));
+    }
+    let what = if n == 1 {
+        "its sub-agent".to_string()
+    } else {
+        format!("its {n} sub-agents")
+    };
+    let tip = if folded {
+        format!("Show {what}")
+    } else {
+        format!("Fold {what}")
+    };
+    let rows = if folded {
+        // Its parent's row is folded away, so it sits at the top level.
+        visible
+            .into_iter()
+            .filter(|r| Some(r.subagent.id.as_str()) == selected_subagent)
+            .map(|r| SubagentRow { depth: 0, ..r })
+            .collect()
+    } else {
+        visible
+    };
+    Some(SubagentFold {
+        rows,
+        open: !folded,
+        words,
+        tip,
+    })
+}
+
 /// The row's title: its brief, or its type for one with none (`SubagentRows.title`).
 pub fn subagent_title(s: &Subagent) -> String {
     let text = s.description.trim();
@@ -1899,6 +1963,34 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["a", "b", "c", "d"]
         );
+
+        // Folded: no rows, and the count says work is still going.
+        let folded = subagent_fold(subagent_rows(&all, true, None, now, true), true, None).unwrap();
+        assert!(folded.rows.is_empty() && !folded.open);
+        assert_eq!(folded.words, "4 agents \u{b7} 2 running");
+        assert_eq!(folded.tip, "Show its 4 sub-agents");
+        // Folded with the nested one's transcript open: it keeps its row, at the top level.
+        let reading = subagent_fold(
+            subagent_rows(&all, true, Some("c"), now, true),
+            true,
+            Some("c"),
+        )
+        .unwrap();
+        assert_eq!(
+            reading
+                .rows
+                .iter()
+                .map(|r| (r.subagent.id.as_str(), r.depth))
+                .collect::<Vec<_>>(),
+            [("c", 0)]
+        );
+        // Open: every row, and a plain count.
+        let open = subagent_fold(subagent_rows(&all, true, None, now, true), false, None).unwrap();
+        assert_eq!((open.rows.len(), open.open), (4, true));
+        assert_eq!(open.words, "4 agents");
+        assert_eq!(open.tip, "Fold its 4 sub-agents");
+        // No sub-agents shown: nothing to fold.
+        assert!(subagent_fold(vec![], true, None).is_none());
 
         assert_eq!(subagent_detail(&all[1]), "Reading files");
         assert_eq!(subagent_detail(&all[3]), "Failed: No such file");

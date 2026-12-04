@@ -377,8 +377,9 @@ impl Threadbear {
                         group,
                         nest,
                     } => {
-                        let row =
-                            self.render_row_with(&thread, section, None, now, &clock, &p, nest, cx);
+                        let row = self.render_row_with(
+                            &thread, section, None, now, &clock, &p, nest, None, cx,
+                        );
                         // Its own id per group, so the same thread under two
                         // projects is two rows to the window.
                         div()
