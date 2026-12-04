@@ -86,7 +86,7 @@ import { decidingWindows, MIN_ROOM_PERCENT, pickAccount as pickByRoom, type Usag
 import { FUNDED_DETAIL } from './adapters/acp/grok-billing.ts';
 import { outOfUsage } from './adapters/acp/connection.ts';
 import { RUNNER_VERSION, expandHome, paths, peekRunnerJson, type Config } from './config.ts';
-import { limitWhy, loginOk, nextLogin, pickInPool, poolAccounts } from './pools.ts';
+import { UNKNOWN_WAIT_MS, limitWhy, loginOk, nextLogin, pickInPool, poolAccounts } from './pools.ts';
 import { copyImageInto, copyVideoInto, imageRefFor, importImageInto, placeVideoPaths, type PhoneVideoInput } from './media.ts';
 import { ImportQuota } from './media-quota.ts';
 import { isDirectory } from './fsutil.ts';
@@ -135,7 +135,7 @@ import { networkPart, type NetworkPart } from './runner/network.ts';
 import { poolsPart, type PoolsPart } from './runner/pools.ts';
 import { handoversPart, type HandoversPart } from './runner/handovers.ts';
 import { movesPart, type MovesPart } from './runner/moves.ts';
-import { movingFreezes, type ThreadMoving } from './moves.ts';
+import { movingFreezes, movingPacked, PACKED_REFUSAL, type ThreadMoving } from './moves.ts';
 import { stoppedWorkPart, type StoppedWorkPart } from './runner/stopped-work.ts';
 import { projectsHostPart, type ProjectsHostPart } from './runner/projects-host.ts';
 import { approvalsPart, settleDeclined, type ApprovalsPart, type SecretAnswer } from './runner/approvals.ts';
@@ -2646,6 +2646,11 @@ export class Runner {
     // app sends it again on the new runner by these words
     // (AppModel.turnedAwayByRestart), so keep them.
     if (this.draining && !this.draining.keep.has(threadId)) throw new RpcError(ErrorCode.busy, 'The runner is handing over to a new one; send again in a moment.');
+    // Packed for a move: what goes with it has been read, so a message
+    // queued here now would be put away with this copy while its sender was
+    // told it went. Refused instead (a phone's command fails with this);
+    // before the pack it waits in the queue and moves with the thread.
+    if (movingPacked(st.rt.moving)) throw new RpcError(ErrorCode.busy, PACKED_REFUSAL);
     if (!text && images.length === 0 && !opts.videos?.length) throw new RpcError(ErrorCode.badParams, 'text or images required');
     if (opts.sender) this.checkSender(opts.sender);
     // Its turn was made up; a real agent picking it up would only be lost.
@@ -3831,22 +3836,49 @@ export class Runner {
         // A login that just ran dry: the reading its CLI took after the turn
         // is what it ran dry at, if less than the reading before it.
         const was = this.dryRoom.get(id);
-        const dry = was !== undefined && (this.ranDry.get(id) ?? 0) > this.clock.now();
-        if (dry) {
+        const now = this.clock.now();
+        const provider = rt.sessionProvider ?? rec.provider;
+        const noRecheck = !this.adapters[provider]?.readLimits;
+        let dry = was !== undefined && (this.ranDry.get(id) ?? 0) > now;
+        // A Claude login told by its own CLI that it's allowed again (extra
+        // usage switched on, a limit lifted early): back. Nothing rechecks
+        // it, so nothing else would lift an end markRanDry took, which can be
+        // a reset days off. Not Grok's: its CLI can read room while billing
+        // refuses (a 402), so its block holds until its own end.
+        if (dry && provider === 'claude' && o.blocked === false) {
+          this.ranDry.delete(id);
+          this.dryRoom.delete(id);
+          this.dryEmail?.delete(id);
+          dry = false;
+        }
+        // When a block no window explains ends, if the CLI said and it's ahead.
+        const ownEnd = o.blocked && o.blockedUntil !== undefined && o.blockedUntil > now ? o.blockedUntil : undefined;
+        // Else, on a login no limit recheck reads (Claude), the documented 30
+        // minutes: markRanDry may never come (a pinned thread doesn't mark,
+        // a restart or a turn that completes skips it), and nothing else
+        // would end it. A window at its limit still wins (UsageStore.record).
+        // An end an earlier reading named (days off, say) stands: a later
+        // rejection naming none doesn't cut it to those 30 minutes.
+        const named = o.blocked && noRecheck ? this.usage?.blockedUntil?.(id) : undefined;
+        const end = ownEnd ?? (o.blocked && noRecheck ? Math.max(now + UNKNOWN_WAIT_MS, named ?? 0) : undefined);
+        if (dry && was !== undefined) {
           const deciding = decidingWindows(o);
           const least = o.blocked ? 0 : deciding.length ? Math.min(...deciding.map((w) => w.remainingPercent)) : was;
           this.dryRoom.set(id, Math.min(was, least));
           // And it holds until the window at its limit resets, if it says.
           const ends = deciding.filter((w) => w.remainingPercent < MIN_ROOM_PERCENT && w.resetsAt).map((w) => Date.parse(w.resetsAt!)).filter(Number.isFinite);
+          if (ownEnd !== undefined) ends.push(ownEnd);
           if (o.blocked && ends.length) this.ranDry.set(id, Math.max(this.ranDry.get(id) ?? 0, ...ends));
         }
         try {
           this.usage?.record(id, {
             windows: o.windows,
-            // While it's dry the store keeps it blocked, whatever this
-            // session's reading says (a 402 while Grok still reads room, or
-            // another session's), so limit-recheck goes on reading it.
-            ...(dry && o.blocked !== true ? { blocked: true, blockedUntil: this.ranDry.get(id) } : o.blocked !== undefined ? { blocked: o.blocked } : {}),
+            // While it's dry the store keeps it blocked until the runner's
+            // end for it, whatever this session's reading says (a 402 while
+            // Grok still reads room, or another session's), so limit-recheck
+            // goes on reading it; a blocked reading with no end of its own
+            // mustn't leave a block nothing ends either.
+            ...(dry ? { blocked: true, blockedUntil: this.ranDry.get(id) } : o.blocked !== undefined ? { blocked: o.blocked, ...(end !== undefined ? { blockedUntil: end } : {}) } : {}),
             ...(o.email ? { email: o.email } : {}),
             ...(o.plan ? { plan: o.plan } : {}),
             ...(o.resets ? { resets: o.resets } : {}),

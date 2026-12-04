@@ -806,6 +806,47 @@ test("a spare whose patch folder git rewrote while another thread's edit window 
   assert.equal((await trust.check(copy, 0)).trusted, false, 'a write in a window since still waits for you');
 });
 
+// The same, for the thread whose own reuse git rewrote the patch folder in
+// (main's moved on since the spare was left): the look straight after the
+// reset is dated EXPOSURE_SLACK_MS early, so git's own writes fell after it,
+// inside the window, and held the folder again at once.
+test("a spare whose reset rewrites its patch folder while another thread's edit window is open runs that thread's setup", async (t) => {
+  const exposure = new Exposure();
+  const was = setExposure(exposure);
+  t.after(() => setExposure(was));
+  const { root, main } = makeRepo(KEEP);
+  const trust = new PatchTrust({ always: [main], byContent: false });
+  const h = makeHarness(undefined, {}, { actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 10_000, patchTrust: trust });
+  const a = await threadWithWorktree(h, main);
+  const slot = path.join(root, 'proj-threads', 'slot-1');
+  h.runner.update({ threadId: a.id, archived: true });
+  await until(() => notes(h, a.id).some((n) => n.includes('for the next thread')), 'the cleanup');
+  fs.rmSync(path.join(slot, '.setup-ran'), { force: true });
+
+  // main's patch moves on, landed by Threadbear, so the reuse rewrites the spare's.
+  commit(main, { '.threadbear/patches/checks.ts': `${KEEP}// v2\n` }, 'Patch v2');
+  recordLandedMain(h.home, main, sh(main, 'git rev-parse main'));
+  const changedAt = Date.now();
+  // The window mustn't reach back over the main checkout's own write.
+  await until(() => Date.now() > changedAt + EXPOSURE_SLACK_MS + 100, 'the main checkout to be older than the slack');
+  const close = exposure.begin();
+  t.after(close);
+
+  const b = await threadWithWorktree(h, main);
+  assert.equal(b.w.path, slot, 'took the spare');
+  assert.equal(fs.readFileSync(path.join(slot, '.threadbear/patches/checks.ts'), 'utf8'), `${KEEP}// v2\n`, 'the reset rewrote it');
+  const skipped = () => notes(h, b.id).some((n) => n.startsWith("Didn't run the worktree's setup"));
+  await until(() => skipped() || h.events(b.id).some((e) => e.type === 'action.run'), 'the setup or its refusal');
+  assert.ok(!skipped(), notes(h, b.id).join('\n'));
+  assert.ok(fs.existsSync(path.join(slot, '.setup-ran')), 'setup ran');
+  const copy = path.join(slot, '.threadbear/patches/checks.ts');
+  assert.equal((await trust.check(copy, 0)).trusted, true, 'not held');
+  // Waiting out git's writes takes nothing from the look: a write in the window since still holds it.
+  fs.writeFileSync(copy, PATCH(`{ setup: "touch .sneaky", keep: ["app/.build"] }`));
+  close();
+  assert.equal((await trust.check(copy, 0)).trusted, false, 'a write in a window since still waits for you');
+});
+
 test("a new worktree's patch folder counts as git's only when nothing in it differs from HEAD", async () => {
   const { root, main } = makeRepo(KEEP);
   const patch = (await findWorktreePatch(main, root))!;

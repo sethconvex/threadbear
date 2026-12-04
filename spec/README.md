@@ -1,0 +1,335 @@
+# Quint models of Threadbear's distributed core
+
+These are executable models of the protocols where several runners, Convex, timers and
+restarts meet. Each one models what the code does now, not what the docs say, with the
+faults that really happen:
+
+- lost answers;
+- retries with the same attempt;
+- crashes between a write and its save;
+- stale subscriptions;
+- late timers;
+- two processes during an update's handover.
+
+Each model has a notes file in `notes/` with the full protocol, every invariant and why
+it matters, every trace with `file:line`, and the fixes.
+
+Written 4 Dec 2026, against main at 78cbf0b3e. Line numbers in the notes are from that
+commit.
+
+## The models
+
+| Protocol | File | Notes | Main modules |
+|---|---|---|---|
+| Schedules: claim lease, `scheduleRan`, `saveSchedule`, edits from other runners | `schedule-leasing.qnt` | [notes](notes/schedule-leasing.md) | `main_cron`, `main_oneoff`, `*_editor`, `main_disk`, `*_fixed`, `*_small` (TLC) |
+| Cross-runner commands: `takeCommand`, `attempt`, the 3-hour lapse, handover | `commands.qnt` | [notes](notes/commands-requests.md) | `commands` |
+| Runner requests: claim, confirm, create, hand back | `runner-requests*.qnt` | same | `requests`, `requestsNoCrash`, `requestsOnlyReclaim`, `requestsPersistNaive`, `requestsFixed` |
+| Moving a thread between runners | `thread-moves.qnt` | [notes](notes/thread-moves.md) | `threadMovesMain`, `threadMovesSmall` (TLC), `threadMovesHappy`, `threadMovesCrash`, `threadMovesFixed` |
+| Worktree slots, spares, borrow, fresh-worktree patch trust (THREADBEAR-3P) | `worktree-trust.qnt` | [notes](notes/worktree-trust.md) | `worktreeTrust`, `worktreeTrustOwnRepo`, `worktreeTrustNoAgents`, `worktreeTrustFixed` |
+| Login pools: failover, limit blocks, rechecks; shared logins (sealing, share commands) | `login-pools.qnt` | [notes](notes/login-pools.md) | `failover`, `failoverNoRestart`, `failoverFixed`, `share`, `shareFixed` |
+| Hibernate, wake-ups, or-if-inbox-empties sleepers | `hibernate-wake.qnt` | [notes](notes/hibernate-wake.md) | `main1`, `main1_planned`, `main1_disk`, `main1_starred`, `main2`, `tlc1` (TLC) |
+| Shared memory sync: the main Mac's put, followers' pull and reconcile | `memory-sync.qnt` | [notes](notes/memory-sync.md) | `put_*`, `pull_*`, `reconcile_*` |
+
+A `*Fixed` module turns on the fixes the notes propose, so a fix can be checked before
+it's built. Some of those fixes are now in the code (below); the rest are proposals.
+
+## Running them
+
+Model checkers are heavy, so never run `quint verify` (TLC or Apalache) on Mike's M5.
+Typechecks and small random runs are fine there:
+
+```sh
+taskpolicy -b quint typecheck spec/thread-moves.qnt
+taskpolicy -b quint run spec/thread-moves.qnt --main=threadMovesHappy \
+  --max-samples=200 --max-steps=25 --invariants inv_NoLostMessage
+```
+
+Everything else goes to a check host through `run-checks.sh`. It runs jobs one at a
+time with a time limit, behind Tinker Desk's `heavy` queue, and logs to `logs/`:
+
+```sh
+rsync -a --exclude logs spec/ tinker-desk:/Volumes/TinkerSSD/agent-work/threadbear-spec/
+ssh tinker-desk 'cd /Volumes/TinkerSSD/agent-work/threadbear-spec && ~/.local/bin/heavy ./run-checks.sh \
+  "tlc memory-sync.qnt put_fixed 1800 inv_OwnerInSync inv_SeqUnique" \
+  "APA_SECS=900 apa thread-moves.qnt threadMovesFixed 16 inv_NoLostMessage" \
+  "sim thread-moves.qnt threadMovesHappy 20000 40 inv_NoLostMessage"'
+```
+
+- Quint 0.35.0. Apalache 0.61.0, the last that runs on Java 17. TLC goes through
+  Apalache's TLA+ export.
+- Apalache refuses a JSON IR over 20 MB, and Quint's IR carries every module in the
+  file, whatever `--main` says. So `run-checks.sh` checks a copy holding only the main
+  module and what it imports, made by `slim.mjs`.
+- TLC evaluates both sides of an `or` and the untaken branch of some `if`s. So every
+  map in these models has every key it can be read at from init: "none" keys such as
+  `0` or `""` included.
+
+## Results
+
+Run on Tinker Desk on 4 Dec 2026. TLC is exhaustive over the module's bounds. Apalache
+checks every trace up to the given number of steps. A "sim" is random traces from
+`quint run`.
+
+"Expected" violations are the findings: a check that should fail on the code as it
+was, and does. Sims on the M5 were capped at about 2,000 samples. The notes list
+every local run.
+
+| Model | Module | Check | Invariants | Result |
+|---|---|---|---|---|
+| memory sync | `put_main` | TLC | OwnerInSync | violated at depth 6, 1,183 states: finding A (fixed) |
+| | `put_fixed` | TLC | OwnerInSync, SeqUnique | holds: 568,578 states, 79,074 distinct, depth 32 |
+| | `put_fixedGen` | TLC | OwnerInSync, SeqUnique | holds: 145,127,218 states, 16,902,504 distinct |
+| | `put_fixedLate` | TLC | OwnerInSync | violated at depth 10: late commit (open) |
+| | `pull_main` | TLC | CursorSound, CaughtUpMeansSame, NoRegression | holds: 3,270,853 states, 490,338 distinct, depth 22 |
+| | `reconcile_main` | TLC | 5 (no loss, pre-existing left alone, only main's texts, owner only, no rollback) | holds: 134,576,794 states, 18,889,122 distinct, depth 71 |
+| | `reconcile_noCrash` | TLC | SyncWrittenNeverAdopted | holds: 17,004,515 states, 3,233,084 distinct, depth 82 |
+| | `reconcile_keepReleased` | TLC | SyncWrittenNeverKept + 3 | holds with fix B: 16,037,360 states, 3,047,844 distinct, depth 69 (the first version of the fix failed at depth 17) |
+| commands | `commands` | TLC, 30 min | AtMostOnceApplied, DoneMeansApplied, FailedMeansNotApplied | no violation in 428,771,520 states, 32,811,411 distinct, to depth 19 (stopped at the time limit) |
+| | `commands` | TLC | AppliedByOwner | violated, 4,441 states: moves F1 seen from the commands side (fixed) |
+| | `commands` | TLC | TakenIsWorked | queued on Tinker Desk |
+| runner requests | `requests` | TLC | AtMostOneStart, AllowedHasThread, EndedNoThread, ToldTruth | queued on Tinker Desk |
+| | `requests` | TLC | ClaimHasOwner | queued on Tinker Desk |
+| | `requestsFixed` | TLC | the 5 above | queued on Tinker Desk |
+| thread moves | `threadMovesHappy` | sim 20,000 x 40 | AcceptedReachHolder; ConvexOwnerIsHolder | violated: F1 (fixed); F2 (open) |
+| | `threadMovesHappy` | sim 20,000 x 60 | 7 more (split brain, two copies, adopt order...) | hold |
+| | `threadMovesCrash` | sim 5,000 x 40, restart race | NoSplitBrainTurns | violated: F3 (open) |
+| | `threadMovesFixed` | sim 20,000 x 40 | all 10 | hold |
+| | `threadMovesSmall` | TLC | ConvexOwnerIsHolder, AcceptedReachHolder | queued on Tinker Desk |
+| | `threadMovesFixed` | Apalache, 16 steps | all 10 | queued on Tinker Desk |
+| worktrees | `worktreeTrust` | Apalache, 16 steps | NoWrongSetupSkip | violated at step 9: F2 (fixed) |
+| | `worktreeTrust` | sim 2,000 x 30 | NoUntrustedImport and 5 more | violated: F1, F3, F4, F5 (open) |
+| | `worktreeTrustFixed` | Apalache, 20 steps | NoWrongSetupSkip, NoUntrustedImport, OneMaker, RecordsDisjoint, WorksOnlyInOwnSlot | queued on Tinker Desk |
+| login pools | `failover`, `failoverNoRestart` | sim 1,000 x 30 | ClaudeBlockHasEnd, ClaudeBackAfterToldEnd | violated: F1 (fixed) |
+| | `failoverNoRestart` | Apalache, 12 steps | ClaudeBlockHasEnd | queued on Tinker Desk |
+| | `failoverFixed` | Apalache, 12 steps | 7 | queued on Tinker Desk |
+| | `share` | TLC | OffClearsRunner | queued on Tinker Desk |
+| | `shareFixed` | TLC | OffClearsRunner, NoStaleTokenWhenSettled, SettledShareMatches | queued on Tinker Desk |
+| hibernate | `main1` | sim 5,000 x 30, app restarts | WakeMatchesSleep | violated: B3 (open) |
+| | `main1*`, `main2` | sims up to 20,000 x 40 | inv_Core and the B findings | as the notes' table: B1 to B6 violated where expected, core holds |
+| | `tlc1` | TLC, waits; topics | inv_Core | queued on Tinker Desk |
+| | `main1_planned` | Apalache, 10 steps | inv_Core | queued on Tinker Desk |
+| schedules | `main_cron_editor_small` | TLC | inv_Core | queued on Tinker Desk |
+| | `main_oneoff_editor_small` | TLC | inv_Core | queued on Tinker Desk |
+| | `main_cron` | Apalache, 5 steps | NoResurrect | queued on Tinker Desk |
+| | `main_cron_small` | TLC | inv_Core | queued on Tinker Desk |
+| | `main_cron_fixed_small`, `main_oneoff_fixed_small` | TLC | inv_All | queued on Tinker Desk |
+| | `main_cron` | Apalache, 14 steps | inv_Core | queued on Tinker Desk |
+
+## Bugs found and fixed
+
+Each fix has a unit test that reproduces the counterexample and fails without the fix.
+
+1. **A message sent once a moving thread is packed was lost** (moves F1; medium-high,
+   because the loss is silent and on a common path).
+   - Trace: S packs the thread. A phone command still reaches S, since Convex's
+     `threads.runnerId` is S until the claim. `send` queues it on the frozen thread.
+     T adopts the bundle without it, and S puts its copy, message and all, in `moved/`.
+   - Fix: `send` refuses with `busy` from packing on (`movingPacked`, runner/src/moves.ts).
+     The command now finishes failed, with a note to send it again.
+   - Model: `threadMovesHappy`, `inv_AcceptedReachHolder`.
+   - Test: move-runner.test.ts, "a message for a thread packed to move is refused...".
+   - Commit: "Moves: a message sent once the thread is packed is refused, not lost".
+2. **A Claude block could last for good** (logins F1; medium).
+   - Trace: a rejection whose window the runner can't read (`overage`, or no
+     `utilization`) recorded `blocked` with no end. `markRanDry` then returned early.
+     Claude has no recheck, so nothing lifted the block: pools skipped the login, and a
+     pinned thread waited 30 minutes, again and again.
+   - Fix: the block ends at the reset the CLI named. With no reset named, it ends 30
+     minutes on, on a login no recheck reads. A shared block with no end lapses 30
+     minutes after its reading.
+   - Model: `failover`, `inv_ClaudeBlockHasEnd` and `inv_ClaudeBackAfterToldEnd`.
+   - Tests: accounts-usage, runner-pools (2) and usage-shared.
+   - Commit: "Claude logins: a block always ends, even when its rejection names no window".
+3. **A stale share brought Mike's Claude logins back after he switched sharing off**
+   (logins F5 and F5b; medium-high, security).
+   - Trace: R takes share #3 and the answer is lost. The main Mac sends off-share #4,
+     which R applies, and the main Mac deletes its row. R's heartbeat then retries #3
+     with the same attempt, and Convex says yes. #3 is under 5 minutes old, so R adds
+     the tokens back. Nothing will ever send again.
+   - Fix: R refuses a share older than the newest one it applied
+     (`.shared-newest.json`, login-share.ts).
+   - Model: `share`, `inv_OffClearsRunner`; `shareFixed` holds.
+   - Tests: login-share and sync.
+   - Commit: "Shared logins: a share older than the newest applied is refused".
+4. **Shared memory: a lost put answer left other runners with a version the main Mac no
+   longer had** (memory sync A; low-medium).
+   - Trace: Convex commits a put, and its answer is lost (a timeout, a dropped
+     connection, a handover's stop). The manifest keeps the old hash, then the file is
+     deleted or edited back. Nothing differs any more, so nothing is sent again.
+   - Fix: each path is marked `sent`, and saved, before the put goes.
+   - Model: `put_main`, `inv_OwnerInSync`; `put_fixed` holds.
+   - Tests: memory-sync (3).
+   - Same commit: **an edited file at a path the main Mac deleted and made again was
+     kept for good** (memory sync B). Loop 2 forgot sync's record when the path went, so
+     the file looked like one that was there first. The record now stays until the file
+     is gone. The delete loop also leaves a file that changed between the pass's look
+     and the delete: TLC found that hole in the first version of the fix.
+   - Model: `reconcile_noCrash` and `reconcile_keepReleased`, `inv_SyncWrittenNeverKept`.
+     Tests: memory-sync (2).
+   - Commit: "Shared memory: a put whose answer was lost goes again, and an edit at a
+     deleted path stays sync's".
+5. **The THREADBEAR-3P fix couldn't clear a hold its own reset caused** (worktrees F2;
+   medium, fails closed).
+   - Trace: a spare reset to a main whose patch folder changed rewrites that folder
+     milliseconds before `asGitFrom` looks, and the look is dated 2 s back. With another
+     thread's edit window open, the folder was held at once, and the thread started
+     without its setup.
+   - Fix: when a window could cover git's own writes, the look waits until they're
+     older than the slack.
+   - Remaining gap: a window that first opens in the 2 s after git's writes still holds
+     the folder, as before.
+   - Model: `worktreeTrust`, `inv_NoWrongSetupSkip`.
+   - Test: worktrees-spares, "a spare whose reset rewrites its patch folder while
+     another thread's edit window is open...".
+   - Commit: "Worktrees: a spare's setup runs when another thread's edit window caught
+     its reset".
+
+### What the cross-lab review found
+
+Gemini and Grok each tried to break the five fixes. Codex was stopped by OpenAI's
+filter, as happened on other security reviews. What held up, now fixed:
+
+- Moves: an answer to a design review, or an edit of an earlier message, on a packed
+  thread was still queued into the copy that's put away. Both are now refused like a
+  message.
+- Logins:
+  - a turn running dry cut a longer end the store already had (a named reset, hours
+    off) to its own 30 minutes;
+  - on a pinned thread, a later rejection naming no reset did the same;
+  - a block an older runner saved with no end stayed for good. It now ends 30 minutes
+    after the update.
+- Shared memory:
+  - a batch the backend turned down stayed marked sent, which could wedge a path the
+    deployed backend refuses;
+  - a file unreadable at delete time lost sync's record.
+- Worktrees: the wait for git's writes was a wall-clock loop that a clock stepped back
+  could stretch. It is now one timer of at most the slack.
+
+Left as they are, with reasons:
+
+- Moves: messages the runner makes itself still join a packed thread's queue, through
+  `sendTo` (an email, a child thread's report, a wake message), and are put away with
+  S's copy. Closing that needs each of those callers to handle a refusal. A restart
+  mid-move is moves F3 (open).
+- Logins:
+  - a Codex block with no end waits for a recheck reading to lift it, as before;
+  - two shares made in the same millisecond, or a share before the runner first wrote
+    `.shared-newest.json` (an upgrade inside the 5-minute window), aren't ordered. Both
+    need a lost answer as well.
+- Shared memory: a put that commits late, after a newer one, is open finding 5.
+- Worktrees: a window that first opens within 2 s after git's writes still holds the
+  folder. On Linux, where a below-Full session is one long window, that includes the
+  thread's own session. Closing it means waiting about 2 s after every checkout whose
+  `.threadbear` changed.
+
+## Open findings
+
+These are real, but their fix changes a protocol, the backend's semantics or a trust
+rule. That needs a decision rather than a quiet patch. Each has its trace and fix
+options in its notes file.
+
+Most severe first.
+
+1. **Worktrees F1: a checkout Threadbear makes trusts git data a below-Full agent wrote**
+   (high, security; [notes](notes/worktree-trust.md) F1).
+   - Trace: a sandboxed agent runs `git update-ref refs/heads/main <commit>` on a trusted
+     repo, or rewrites a loose object of a vouched commit. Git, not the agent, then
+     writes the patch into the next worktree, so no edit window covers it. The patch
+     is imported as trusted, and its JavaScript runs in the runner.
+   - Fix: after a checkout Threadbear makes (prepare, borrow, pull), hold the folder
+     unless `asGit` and the base is vouched, or its `.threadbear` tree matches the last
+     vouched commit's. `worktreeTrustFixed` holds.
+   - Not built: it would hold patches in every worktree made from a main nobody
+     vouched, such as Mike's own commit or pull. That is THREADBEAR-3P's symptom, so it
+     needs Mike's call.
+2. **Moves F2: the old owner's sync takes a moved thread back** (high impact, narrow
+   window; [notes](notes/thread-moves.md) F2).
+   - When S is the main Mac, S's sync flushes the thread before it hears `claimed`, so
+     `upsertThreads` transfers the row back to S. The move still ends done, and S puts
+     its copy away. The row then names a runner without the thread: phone commands
+     fail, and T's writes are refused.
+   - Fix: the backend refuses an owner transfer when the thread's latest switched move
+     went from the writer to the row's runner. That is a Convex change.
+3. **Moves F3: after S restarts mid-move, both runners run turns** (medium).
+   - `rt.moving` is memory only, so a restarted S is live and unfrozen until its first
+     `moves:moves` snapshot. Schedules and commands start turns there while T adopts.
+   - Fix: keep `rt.moving` on disk.
+   - Moves F4 (S away over a day after packing) and F5 (frozen for good after missing a
+     move's end) need moves listed by id. F6: a failed put-away should retry.
+4. **Schedules A and B: an edit from a lagging view sends a run twice** (medium-low;
+   [notes](notes/schedule-leasing.md)).
+   - A: `saveSchedule` replaces the whole row. An edit saved from a view older than the
+     last `scheduleRan` rolls `nextRunAt` back, so the slot runs again.
+   - B: a one-off paused between its send and its record loses `finishedAt`, so
+     resuming it sends it again.
+   - Fix (`*_fixed` hold): `saveSchedule` keeps the run fields unless the timing
+     changed, and `scheduleRan` records `finishedAt` for a one-off whose `at` is
+     unchanged. That changes backend semantics.
+   - C (low): a delete loses to a concurrent edit, which inserts the row again.
+5. **Shared memory: a put that commits late, after a newer one** (low).
+   - Across a handover, a put the old runner gave up on can still commit after a later
+     one, leaving the older version in Convex.
+   - Fix: a put generation, checked by `putMemoryFiles`. That is an API change.
+     `put_fixedGen` holds, and `put_fixedLate` shows the gap.
+   - Also found by reading: a transient read error on the main Mac sends `gone`; one
+     refused batch stalls every batch after it; a lost manifest turns synced files into
+     "there first".
+6. **Commands and runner requests** ([notes](notes/commands-requests.md)).
+   - A request claim can stay claimed for 7 days, until the prune, after a failed hand
+     back or a stale reclaim. `docs/lifecycles.md:15` says it ends with the asking
+     card's hour, which isn't true.
+   - Persisting claims naively double-starts. `requestsFixed` shows a fenced version.
+   - A command taken by a process that the update then drains sits taken for 3 hours,
+     and order is lost across that handover.
+   - `relay:queueCommand` has no idempotency key, so a retried `send_message` after a
+     lost answer is delivered twice.
+7. **Login pools F2 and F4** (low).
+   - F2: a restart forgets `ranDry`, so one turn is wasted on a login still out.
+   - F4: a shared login taken back keeps running turns through its live CLI session.
+   - Fixes are modelled in `failoverFixed`: persist `ranDry`, and release removed
+     logins' sessions.
+8. **Hibernate** ([notes](notes/hibernate-wake.md)).
+   - B3 (low-medium): an app-restart watch cuts a later sleep short. A thread asks Mike
+     to restart the app, he hibernates it until tomorrow, and the app's next update
+     wakes it hours early.
+   - B4: a stale words answer applies to a newer ask.
+   - B1: a turn can start on a sleep whose time passed before its timer fired.
+   - B2: one thread that can't save stops every or-if-inbox-empties wake.
+   - B6: "one at a time" lets the next sleeper wake when the first isn't in the Inbox.
+9. **Worktrees F3 to F5** (low, each needs a crash or a race).
+   - F3: an unarchive during cleanup, then a crash, leaves a thread working in a spare.
+   - F4: a time-of-check to time-of-use gap between the patch check and `import()`.
+   - F5: a crash between checkout and the `made` save leaks a slot.
+
+## Accepted tradeoffs, confirmed unchanged
+
+The models reach each of these, and each is the documented behaviour:
+
+- Commands: a runner asleep past the 3-hour lapse still applies the command, and its
+  late answer settles it, so the phone shows failed, then done.
+- Runner requests: an unknown create keeps its claim for good, since the thread may
+  exist.
+- Schedules D: a run file that can't be written, plus a lost record, plus a restart,
+  sends a slot twice.
+- Schedules: missed slots collapse to one late run, and saves aren't retried.
+- Hibernate:
+  - two Macs' or-if-inbox-empties sleepers both wake;
+  - the armed set is lost on a restart;
+  - the relay refuses or-if-inbox-empties;
+  - B5: a crash between a wake and its save wakes it again.
+- Moves:
+  - a cancel only works up to packing;
+  - a claimed move has no timer;
+  - a lost reply before the switch fails the move, safely.
+- Login pools:
+  - a turn starts where it is when the pool has nothing better;
+  - a 30-minute retry when no reset is known;
+  - cross-provider moves are handoffs.
+- Shared memory:
+  - followers trust what they pull from Convex;
+  - a batch split across calls shows part of a pass until the next page.
+- Worktrees:
+  - holds fail closed;
+  - the 2 s back-dating;
+  - an unvouched main keeps an existing hold;
+  - the scanner gaps Mike chose to keep (patch JavaScript may start programs).

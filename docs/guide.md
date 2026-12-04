@@ -1748,8 +1748,10 @@ name; click it and pick **Move to** a machine. You can also right-click the
 thread (or use its **...** menu) and pick **Move to**, then the machine. Offline
 ones are greyed. While it moves, the machine chip spins and its menu offers
 **Cancel Move**. It waits for the turn it's on to end, and its message box
-and any open card are locked until it lands or you cancel; a message sent
-from your phone meanwhile goes with it. It goes straight away, to the
+and any open card are locked until it lands or you cancel. A message sent
+from your phone while it waits for that turn goes with it; once the thread
+is packed, one sent from your phone fails with a note saying to send it
+again when the move is done. It goes straight away, to the
 folder and login that machine guesses. If it can't go, something won't
 come (background jobs, changes in a checkout other threads share), or that
 machine has no copy of the repo and would clone it (it says from where and

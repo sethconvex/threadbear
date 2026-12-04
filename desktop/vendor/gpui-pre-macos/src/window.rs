@@ -657,6 +657,9 @@ struct MacWindowState {
     /// Whether GPUI drew (or presented again) since the tick began (`step`),
     /// which keeps the ticks coming.
     drew: bool,
+    /// When a key was last pressed in the window (`typed`), for
+    /// `frames_queue`.
+    typed_at: Option<std::time::Instant>,
     renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
@@ -869,6 +872,24 @@ impl MacWindowState {
         self.native_window()
             .styleMask()
             .contains(NSWindowStyleMask::FullScreen)
+    }
+
+    /// Threadbear: whether this window's frames queue for the display's
+    /// refresh (`MetalRenderer::set_display_sync`), as they always did,
+    /// except for a second after a key: then each replaces any frame not yet
+    /// shown. Queued, a frame that missed its refresh while a reply streamed
+    /// in left each one after it a refresh behind, a typed letter too
+    /// (docs/gpui-port/perf-typing.md). Not always: queued frames are what
+    /// keep a scroll or an animation smooth when one frame is late, where
+    /// replacing shows one picture twice and then skips one. And never in
+    /// full screen, native or simple, where the layer can go to the display
+    /// directly and unqueued frames could tear.
+    fn frames_queue(&self) -> bool {
+        self.is_fullscreen()
+            || self.simple_fullscreen_state.is_some()
+            || self
+                .typed_at
+                .is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(1))
     }
 
     fn toggle_simple_fullscreen(&mut self) -> Option<SimpleFullscreenPlan> {
@@ -1090,6 +1111,7 @@ impl MacWindow {
                 frame_source: None,
                 ticks: ticks.clone(),
                 drew: false,
+                typed_at: None,
                 renderer,
                 request_frame_callback: None,
                 event_callback: None,
@@ -2111,6 +2133,10 @@ impl PlatformWindow for MacWindow {
     fn draw(&self, scene: &gpui::Scene) {
         let mut this = self.0.lock();
         this.drew = true;
+        // Threadbear: while typing, each frame replaces any not yet on screen
+        // rather than queueing behind it (`frames_queue`).
+        let queue = this.frames_queue();
+        this.renderer.set_display_sync(queue);
         this.renderer.draw(scene);
     }
 
@@ -2590,6 +2616,7 @@ extern "C" fn handle_key_equivalent(
     }
     let window_state = unsafe { get_window_state(this) };
     let wakes = window_state.lock().ticks.wakes();
+    typed(&window_state, native_event);
     let handled = handle_key_event(this, native_event, true);
     // Backspace, the arrows and Return come this way, handled here.
     if handled.as_bool() {
@@ -2643,8 +2670,18 @@ fn is_app_shortcut_key(native_event: *mut AnyObject) -> bool {
 extern "C" fn handle_key_down(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let wakes = window_state.lock().ticks.wakes();
+    typed(&window_state, native_event);
     handle_key_event(this, native_event, false);
     draw_after_key(&window_state, wakes);
+}
+
+/// Threadbear: a key pressed, for `frames_queue`. Not a held key's repeats:
+/// holding an arrow or Page Down scrolls, which queued frames keep smooth.
+fn typed(window_state: &Rc<Mutex<MacWindowState>>, native_event: *mut AnyObject) {
+    let repeat: bool = unsafe { msg_send![native_event, isARepeat] };
+    if !repeat {
+        window_state.lock().typed_at = Some(std::time::Instant::now());
+    }
 }
 
 extern "C" fn handle_key_up(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {

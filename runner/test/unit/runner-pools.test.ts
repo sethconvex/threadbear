@@ -15,7 +15,7 @@ import type { Account, ModelChoice, Pool, Provider } from '../../src/protocol.ts
 import { RpcError } from '../../src/protocol.ts';
 import { MODEL_LIST_TIMEOUT_MS } from '../../src/adapters/types.ts';
 import { CallerGate } from '../../src/rpc-gate.ts';
-import type { UsageReading } from '../../src/usage.ts';
+import { UsageStore, type UsageReading } from '../../src/usage.ts';
 import { Scheduler } from '../../src/schedules.ts';
 import { nullLogger } from '../../src/log.ts';
 import { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_SIGNED_OUT, type SignInSink, type UsageSink } from '../../src/runner.ts';
@@ -1330,6 +1330,124 @@ test('a turn that hits the limit marks the login, moves and carries on; the carr
   h.clock.advance(122 * MIN);
   await tick();
   assert.equal(h.runner.get(thread.id).waitingForRoom, undefined);
+  assert.equal(h.adapter.last.sent.at(-1)?.text, CARRY_ON_BACK);
+  assert.equal(h.adapter.last.opts.account.id, 'claude-3');
+});
+
+// The runner with a real UsageStore on its clock, the logins' usage read
+// from it, for what the store makes of the runner's readings.
+function storeHarness() {
+  const dataDir = tmpDir();
+  let store: UsageStore | undefined;
+  const fake = new FakeAccounts();
+  const listed = fake.list.bind(fake);
+  fake.list = () =>
+    listed().map((a) => {
+      const usage = store?.usageFor(a);
+      return usage ? { ...a, usage } : a;
+    });
+  const usage: UsageSink = { record: (id, r) => store!.record(id, r), blockedUntil: (id) => store!.blockedUntil(id) };
+  const h = makeHarness(tmpDir(), {}, { accounts: fake, usage });
+  store = new UsageStore({ limitsFile: path.join(dataDir, 'limits.json'), dataDir, clock: h.clock, log: nullLogger });
+  return { h, store, fake, blocked: (id: string) => store.usageFor(fake.get(id)!)?.blocked };
+}
+
+// F1 in spec/notes/login-pools.md: a rejection with no window stored a block
+// with no end, markRanDry skipped a login already blocked, and a reading
+// while it was dry wiped the end it had. A Claude login is never rechecked,
+// so it stayed out for good.
+test('a Claude block no window explains still ends: at the reset its CLI named, else 30 minutes on', async () => {
+  const { h, store, fake, blocked } = storeHarness();
+  const { thread } = h.runner.create({ text: 'Fix the tests' });
+  const first = thread.accountId;
+  const other = first === 'claude-main' ? 'claude-3' : 'claude-main';
+  const s = h.adapter.last;
+  s.init();
+  // Rejected, no window it could read, but a reset named: it ends then.
+  s.out({ kind: 'limits', windows: [], blocked: true, blockedUntil: START + 60 * MIN });
+  limit(s);
+  await tick();
+  assert.equal(store.blockedUntil(first), START + 60 * MIN);
+  // The turn running dry doesn't cut that to its own 30 minutes, here or
+  // through a later reading while it's held out.
+  assert.equal(h.runner.dryUntil(first), START + 60 * MIN);
+  s.out({ kind: 'limits', windows: [], blocked: true });
+  assert.equal(store.blockedUntil(first), START + 60 * MIN);
+  // Moved, and the carry-on finds the other login out with no reset named:
+  // the documented 30 minutes.
+  const s2 = h.adapter.last;
+  assert.equal(s2.opts.account.id, other);
+  s2.init();
+  s2.out({ kind: 'limits', windows: [], blocked: true });
+  limit(s2);
+  await tick();
+  assert.equal(store.blockedUntil(other), START + 30 * MIN);
+  // Another reading with no end while it's held out keeps that end.
+  s2.out({ kind: 'limits', windows: [], blocked: true });
+  assert.equal(store.blockedUntil(other), START + 30 * MIN);
+  assert.equal(blocked(first), true);
+  assert.equal(blocked(other), true);
+  h.clock.advance(61 * MIN);
+  await tick();
+  assert.equal(blocked(first), undefined, 'back at the reset its CLI named');
+  assert.equal(blocked(other), undefined, 'back 30 minutes on');
+  // A block with no end from anywhere else: markRanDry gives it its own.
+  store.record(first, { windows: [], blocked: true });
+  assert.equal(store.blockedUntil(first), undefined);
+  h.runner.markRanDry(fake.get(first)!);
+  assert.equal(store.blockedUntil(first), h.clock.now() + 30 * MIN);
+});
+
+// The end markRanDry takes can be a reset days off, and Claude's login is
+// never rechecked: its own CLI saying it's allowed again brings it back.
+test('a Claude login held out until a named reset days off is back once its CLI says it is allowed', async () => {
+  const { h, store, fake, blocked } = storeHarness();
+  const first = 'claude-3';
+  h.runner.create({ text: 'Fix the tests', accountId: first });
+  const s = h.adapter.last;
+  s.init();
+  const days = START + 6 * 24 * 60 * MIN;
+  s.out({ kind: 'limits', windows: [], blocked: true, blockedUntil: days });
+  h.runner.markRanDry(fake.get(first)!);
+  await tick();
+  assert.equal(h.runner.dryUntil(first), days);
+  s.out({ kind: 'limits', windows: [], blocked: false });
+  assert.equal(h.runner.dryUntil(first), undefined);
+  assert.equal(store.blockedUntil(first), undefined);
+  assert.equal(blocked(first), undefined);
+});
+
+// A pinned thread's login isn't marked dry, so each reading sets its end: a
+// later rejection naming no reset cut an end days off to 30 minutes.
+test('a later rejection that names no reset keeps the end an earlier one named', () => {
+  const { h, store } = storeHarness();
+  h.runner.create({ text: 'x', accountId: 'claude-3' });
+  const s = h.adapter.last;
+  s.init();
+  const days = START + 6 * 24 * 60 * MIN;
+  s.out({ kind: 'limits', windows: [], blocked: true, blockedUntil: days });
+  s.out({ kind: 'limits', windows: [], blocked: true });
+  assert.equal(store.blockedUntil('claude-3'), days);
+});
+
+// A pinned thread never marks its login (markRanDry is the pool's), so a
+// refusal that named no reset left it blocked with no end: each wait found
+// it still out and waited again, for good.
+test('a pinned thread whose login was refused with no reset named carries on there 30 minutes later', async () => {
+  const { h, store, blocked } = storeHarness();
+  const { thread } = h.runner.create({ text: 'x', accountId: 'claude-3' });
+  assert.equal(thread.poolId, undefined);
+  const s = h.adapter.last;
+  s.init();
+  s.out({ kind: 'limits', windows: [], blocked: true });
+  limit(s);
+  await tick();
+  assert.equal(h.runner.get(thread.id).waitingForRoom?.accountId, 'claude-3');
+  assert.equal(store.blockedUntil('claude-3'), START + 30 * MIN);
+  h.clock.advance(32 * MIN);
+  await tick();
+  assert.equal(blocked('claude-3'), undefined);
+  assert.equal(h.runner.get(thread.id).waitingForRoom, undefined, 'not waiting again');
   assert.equal(h.adapter.last.sent.at(-1)?.text, CARRY_ON_BACK);
   assert.equal(h.adapter.last.opts.account.id, 'claude-3');
 });

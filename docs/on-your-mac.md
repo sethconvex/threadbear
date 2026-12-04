@@ -594,7 +594,9 @@ output cannot renew image work. Rejected oversized output imports no images.
   (`claude-<n>`: the token file only you can read, a `.claude.json` that is
   its own with this login's profile, links to its own `~/.claude`'s
   `CLAUDE.md`, `settings.json` and `skills`, and a `threadbear-shared.json`
-  marker). It sends again when a token here is made or renewed (looked at
+  marker), and notes when the newest share it took was sent in
+  `accounts/.shared-newest.json`, so an older one turning up late is
+  refused. It sends again when a token here is made or renewed (looked at
   on every login change and every 10 minutes), and adds those emails to
   that runner's shared-logins list in your backend. Your main Mac keeps the
   switches in `login-share.json` in its data folder: which runners, when it

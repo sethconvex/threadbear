@@ -392,6 +392,47 @@ test('a rejected rate limit blocks the account, fails the turn as usageLimit, an
   }
 });
 
+// A rejection with no window it could read (a rateLimitType it doesn't know,
+// like "overage", or no utilization, which sdk.d.ts makes optional) was
+// stored blocked with no end, and a Claude login is never rechecked: blocked
+// for good (spec/notes/login-pools.md, F1). The event's own reset ends it.
+test('a rejection with no window it can read still ends at the reset the event names', () => {
+  const reset = Math.floor(GENERATED / 1000) + 600;
+  for (const info of [
+    { status: 'rejected', rateLimitType: 'overage', resetsAt: reset },
+    { status: 'rejected', rateLimitType: 'five_hour', resetsAt: reset },
+  ]) {
+    const [limits] = normalizer().handle({ type: 'rate_limit_event', rate_limit_info: info }) as Extract<AdapterOutput, { kind: 'limits' }>[];
+    assert.deepEqual(limits, { kind: 'limits', windows: [], blocked: true, blockedUntil: reset * 1000 }, info.rateLimitType);
+    const s = setup({ now: GENERATED + 1000 });
+    const store = s.make();
+    store.record('claude-3', limits);
+    assert.equal(store.usageFor(s.accounts.three)!.blocked, true, info.rateLimitType);
+    s.clock.advance(reset * 1000 - s.clock.now());
+    assert.equal(store.usageFor(s.accounts.three)!.blocked, undefined, `${info.rateLimitType}: over at its reset`);
+  }
+  // A window at its limit says when it ends; no reset at all says nothing.
+  assert.equal(rateLimitReading({ status: 'rejected', rateLimitType: 'five_hour', utilization: 1, resetsAt: reset })?.blockedUntil, undefined);
+  assert.deepEqual(rateLimitReading({ status: 'rejected', rateLimitType: 'overage' }), { windows: [], blocked: true });
+});
+
+// An older runner saved such a block with no end: after the update it still
+// ends, rather than holding the login out for good.
+test('a block saved with no end by an older runner ends 30 minutes after this one starts', () => {
+  const s = setup({ now: GENERATED + 1000 });
+  const old = s.make();
+  old.record('claude-3', { windows: [], blocked: true });
+  assert.equal(old.blockedUntil('claude-3'), undefined);
+  const store = s.make();
+  assert.equal(store.usageFor(s.accounts.three)!.blocked, true);
+  s.clock.advance(29 * 60_000);
+  assert.equal(store.usageFor(s.accounts.three)!.blocked, true);
+  s.clock.advance(2 * 60_000);
+  assert.equal(store.usageFor(s.accounts.three)?.blocked, undefined);
+  // That end was saved: a restart after it doesn't start another 30 minutes.
+  assert.equal(s.make().usageFor(s.accounts.three)?.blocked, undefined);
+});
+
 test("past the plan's limit on extra usage, the login isn't blocked and an unrelated failure isn't a usage limit", () => {
   const n = normalizer();
   const reset = Math.floor(GENERATED / 1000) + 600;

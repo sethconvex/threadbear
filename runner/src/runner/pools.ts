@@ -435,8 +435,13 @@ export const poolsPart = {
     // Still dry from an earlier turn: its block (which this turn's reading
     // may show as the account's own) isn't a new reading of its room.
     const stillDry = prev > now && this.dryRoom.has(account.id);
-    // Never shorten an existing longer block (e.g. a weekly limit already in effect).
-    this.ranDry.set(account.id, shortLimit ? Math.max(prev, until) : until);
+    // Never shorten an existing longer block (e.g. a weekly limit already in
+    // effect), nor the end the store already has for it (the reset a
+    // rejection named, hours off): waits would end early, and a reading
+    // while it's dry would write the shorter end over it (Runner.onOutput).
+    const stored = this.usage?.blockedUntil?.(account.id);
+    const mine = shortLimit ? Math.max(prev, until) : until;
+    this.ranDry.set(account.id, stored !== undefined && stored > mine ? stored : mine);
     this.readBack.delete(account.id);
     // The room it read as when it ran dry, so only a reading with more than
     // that counts as back (recordReading): a provider can refuse (a 402)
@@ -450,7 +455,11 @@ export const poolsPart = {
       if (account.email) this.dryEmail?.set(account.id, account.email.toLowerCase());
       else this.dryEmail?.delete(account.id);
     }
-    if (account.usage?.blocked) return;
+    // The reading may already say so, with when it ends: that end stands. A
+    // block with none (a rejection that named no reset) gets this one, or
+    // nothing would end it on a login no recheck reads (Claude).
+    const hasEnd = this.usage?.blockedUntil?.(account.id) !== undefined || (account.usage?.windows ?? []).some((w) => w.remainingPercent < 1 && w.resetsAt && Date.parse(w.resetsAt) > now);
+    if (account.usage?.blocked && hasEnd) return;
     try {
       // Only write a 0% five-hour window when we have its real future reset
       // time; a synthetic 0% window without resetsAt never expires in

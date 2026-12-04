@@ -112,6 +112,59 @@ three rounds each), unchanged: main 4.9 to 5.3 interrupt wakeups a second
 and 0.51 to 0.53% of a core, the change 4.8 to 4.9 and 0.39 to 0.55%, 0.1
 frames a second both.
 
+## Frames that queue (4 Dec)
+
+ADEMark's run of 1 Dec, on a rented M4: p50 49 ms, p95 69, 9th of 12 (T3
+Code 47.9 at the 95th, Traycer 50.1, Synara 50.9, Zeron 59.3).
+
+The window's layer had `displaySyncEnabled` on (CAMetalLayer's default): a
+frame presented waits for the display's next refresh behind any frame
+already waiting. While a reply streams every tick draws, so once one frame
+missed its refresh there was always one waiting, and each frame after it,
+a typed letter's too, showed a refresh late. Off, a frame replaces any not
+yet on screen and shows at the next composite. That took a refresh off the
+median, idle as well as streaming.
+
+But queueing is also what keeps a scroll or an animation smooth when a frame
+is late: off, a late frame and the one after it can land in the same
+composite, so one picture shows twice and the next is skipped, which would
+come up most on a 120 Hz screen, where frames have half the time (Codex and
+Gemini Neon both raised it). So frames only stop queueing for a second after
+a key is pressed (`frames_queue` in gpui-pre-macos's window.rs, `typed`,
+not a held key's repeats, which scroll), and never in full screen, native or
+simple, where the layer can go to the display directly and could tear.
+Scrolling, streaming and animating with no key pressed present as before.
+
+Tinker Desk, three rounds of each turn about (medians of the rounds' p50 /
+p95, ms):
+
+| | Idle | Five streaming |
+|---|---|---|
+| Frames queue (main) | 50 / 64 | 56 / 74 |
+| Off for a second after a key (landed) | 33 / 44 | 35 / 58 |
+| Off always outside full screen | 34 / 44 | 37 / 58 |
+
+Tried and dropped: a key drawing its own frame even while ticks draw (with
+frames queued it was worse, 58 to 60 / 82; with them off it gained a
+millisecond or two, but doubled the draws and could wait on Metal for a
+drawable on the main thread); delaying the tick. Still open:
+
+- Streaming, the 95th percentile sits at 58 in every round now (main's
+  rounds were 59 to 74): the slowest keys are the ones that arrive while a
+  frame is being drawn, wait for it, then for the next tick.
+- The first key after more than a second without one may still wait behind
+  a frame already queued; whether Metal drops it when the setting changes
+  isn't documented (in these rounds the first key streaming took 57 to 67
+  ms, main's 58 to 70). Text that comes without a key (dictation, a click in an
+  input method's candidates) presents as before.
+
+`features/tools/typing-perf.ts` now writes each key's times
+(`TYPING_PERF_JSON`, `perKey`). A check that scrolling looks the same on the
+glass (ScreenCaptureKit counting repeated pictures during flings) was tried
+and didn't work yet: it saw the strip change only 11 times in 32 flings, so
+it isn't in the repo; scrolling with no key pressed presents exactly as
+before.
+
 ## What's left
 
 - The main thread is about 40% busy with five streams, and a key that

@@ -23,8 +23,8 @@ import { untrustedGit, verifyGitObjects } from './safe-git.ts';
 import { isHeldUnvouched, recordLandedMain } from './main-vouch.ts';
 import { createWeaveLogBuffer, type MergeDriverOption, stripWeaveLog, type WeaveLogBuffer, weaveMergeArgs } from './weave-merge.ts';
 import { carryAcross, formatChanges, crossings, mergeAcross, remakeOwn, touchesFormatted, TreeFormatter, type FormatCommit } from './format-replay.ts';
-import { folderScan } from './patch-repos.ts';
-import { EXPOSURE_SLACK_MS } from './patch-exposure.ts';
+import { folderEntries, folderScan } from './patch-repos.ts';
+import { EXPOSURE_SLACK_MS, exposure } from './patch-exposure.ts';
 import { LAND_TIMES_FILE, isCarried, joinQueue, leaveQueue, queueDir, readEntry, readRunning, ridesFree, setRunning, typicalCheckSeconds, waiting, waitingLine, writeEntry, type QueueEntry } from './land-queue.ts';
 
 // What a thread's record keeps about its worktree.
@@ -202,7 +202,9 @@ export function makeWorktree(opts: MakeWorktreeOptions): Promise<MadeWorktree> {
   const made = making.then(async (): Promise<MadeWorktree> => {
     const m = await makeWorktreeNow(opts);
     if (!m.ok) return m;
-    const asGit = await asGitFrom(m.worktree.path, path.dirname(path.dirname(m.patchFile)), m.worktree.base);
+    const folder = path.dirname(path.dirname(m.patchFile));
+    await gitWritesPastSlack(folder);
+    const asGit = await asGitFrom(m.worktree.path, folder, m.worktree.base);
     return asGit ? { ...m, asGit } : m;
   });
   making = made.then(
@@ -213,6 +215,44 @@ export function makeWorktree(opts: MakeWorktreeOptions): Promise<MadeWorktree> {
 }
 
 let making: Promise<void> = Promise.resolve();
+
+// What git just wrote in a worktree's patch folder (a new slot's checkout,
+// or a spare's reset to a main whose patch folder has changed) falls after
+// the moment asGitFrom takes, as that's dated EXPOSURE_SLACK_MS back. With
+// another thread's window open around those writes, they held the folder at
+// once, and the thread it was made for started without its setup
+// (THREADBEAR-3P). So then the look waits until they're older than that.
+// With no window that could cover them nothing waits: those writes hold
+// nothing anyway. A window first opening in the slack after them still
+// covers them (patch-exposure.ts, covers), and holds the folder, as before.
+async function gitWritesPastSlack(folder: string): Promise<void> {
+  let newest = -Infinity;
+  let oldest = Infinity;
+  try {
+    // Not a folder of its own (a link): asGitFrom turns it down anyway.
+    if (!fs.lstatSync(folder).isDirectory()) return;
+    const recent = Date.now() - EXPOSURE_SLACK_MS;
+    for (const { st } of folderEntries(realpath(folder)).entries) {
+      if (st.ctimeMs <= recent) continue;
+      newest = Math.max(newest, st.ctimeMs);
+      oldest = Math.min(oldest, st.ctimeMs);
+    }
+  } catch {
+    return;
+  }
+  if (newest === -Infinity || !exposure().since(oldest)) return;
+  // Until the wall clock is past them by the slack (a timer can fire a few
+  // ms early), but never longer than the slack by the monotonic clock: a
+  // ctime in the future, or the wall clock stepped back mid-wait (NTP, a VM
+  // resuming), mustn't hold every worktree being made (`making`). A look
+  // then dated before git's writes holds the folder, as it would have before.
+  const until = Math.ceil(newest) + EXPOSURE_SLACK_MS + 1;
+  const stop = performance.now() + EXPOSURE_SLACK_MS + 50;
+  while (Date.now() < until && performance.now() < stop) {
+    const ms = Math.max(1, Math.min(until - Date.now(), stop - performance.now()));
+    await new Promise((r) => setTimeout(r, ms));
+  }
+}
 
 // The moment from which `folder`, a worktree's `.threadbear` that git just
 // checked out, holds exactly what `commit` has there: the same files, each

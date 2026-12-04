@@ -8,6 +8,7 @@ import { fitReview, keepPictureMarkers, reviewImages, reviewInput, reviewDraft, 
 import type { ImageRef } from '../protocol.ts';
 import type { DesignReview, ReviewDraft, ReviewUserMark } from '../protocol.ts';
 import { ErrorCode, RpcError } from '../protocol.ts';
+import { movingPacked, PACKED_REFUSAL } from '../moves.ts';
 import type { QueuedSend } from '../store.ts';
 import { parkRecord } from '../place.ts';
 import { copyImageInto, extForMediaType, imageRefFor, readImageInfo } from '../media.ts';
@@ -97,6 +98,8 @@ export const reviewsPart = {
       return this.reviewAnswered(st, review, review.replyTurnId);
     }
     this.checkAccepting();
+    // Its reply goes in the queue the move's pack has already read.
+    if (movingPacked(st.rt.moving)) throw new RpcError(ErrorCode.busy, PACKED_REFUSAL);
     this.checkReviewRevision(review, revision);
     const turnId = crypto.randomUUID();
     const next: DesignReview = {...review, draft, response: draft, status: 'answered', revision: review.revision + 1, updatedAt: this.isoNow(), replyTurnId: turnId};

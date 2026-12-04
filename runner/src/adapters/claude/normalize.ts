@@ -618,7 +618,7 @@ export function onExtraUsage(info: AnyMsg | undefined): boolean {
 // unifiedWindows (five_hour, seven_day and, for logins that have it,
 // seven_day_overage_included) though sdk.d.ts doesn't list
 // it; without it, the documented single rateLimitType and utilization.
-export function rateLimitReading(info: AnyMsg | undefined): { windows: UsageWindow[]; blocked?: boolean } | undefined {
+export function rateLimitReading(info: AnyMsg | undefined): { windows: UsageWindow[]; blocked?: boolean; blockedUntil?: number } | undefined {
   if (!info || typeof info !== 'object') return undefined;
   const windows: UsageWindow[] = [];
   const unified = info.unifiedWindows;
@@ -644,6 +644,13 @@ export function rateLimitReading(info: AnyMsg | undefined): { windows: UsageWind
     return { windows };
   }
   if (!windows.length && typeof info.status !== 'string') return undefined;
+  // Rejected with no window at its limit to say when it ends (a
+  // rateLimitType not listed above, like "overage", or no utilization):
+  // the event's own reset does, or the block would never end, as a Claude
+  // login is never rechecked (UsageStore.record).
+  const resetsAt = info.resetsAt;
+  const unexplained = blocked && !windows.some((w) => w.remainingPercent < 1 && w.resetsAt);
+  if (unexplained && typeof resetsAt === 'number' && Number.isFinite(resetsAt) && resetsAt > 0) return { windows, blocked, blockedUntil: resetsAt * 1000 };
   return { windows, blocked };
 }
 

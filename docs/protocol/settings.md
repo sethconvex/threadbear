@@ -494,7 +494,9 @@ thread to another login when the one it's on runs out of room.
   window, and `usage.source` is `"shared"` when another runner's was the
   newest. A shared reading Token Stats called stale is left out, and one
   that says `blocked`, taken after this runner last read the login,
-  blocks it here too until a window at its limit resets. Only readings
+  blocks it here too until a window at its limit resets, or, with none
+  at its limit to say, for 30 minutes after it was read (that runner's
+  row can say blocked for good once it's away). Only readings
   marked `byOwnerKey` (backend API 53) count, the ones the main Mac's key
   wrote; a runner key's go to nobody, and a runner takes no unmarked one
   (all of them, from an older backend). Which logins a runner key's
@@ -608,7 +610,12 @@ thread to another login when the one it's on runs out of room.
     another runner. A box (virtual runner) refuses them. The runner refuses
     either call once it's over 5 minutes old (by the command's
     `createdAt`): one left waiting in the backend while it was away could
-    otherwise put back logins switched off since.
+    otherwise put back logins switched off since. It also refuses a
+    `logins.share` older than the newest one it has applied (by
+    `createdAt`, kept in `accounts/.shared-newest.json`, so across a
+    restart too): a take whose answer was lost goes again with the next
+    heartbeat, maybe after a later share landed, and would otherwise put
+    back logins switched off or removed by that later one.
   - **On that runner.** It opens each box with its private key (one that
     doesn't open, or isn't what it should be, is `failed` and the rest
     go on; the error never quotes it), tells the scrubber the token at
