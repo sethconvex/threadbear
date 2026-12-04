@@ -55,9 +55,6 @@ pub(crate) struct RowsState {
     /// Secret cards' masked fields. Never kept past the card's own answer.
     pub(crate) secrets: HashMap<String, Entity<gpui_kit::component::input::InputState>>,
     pub(crate) secret_states: HashMap<String, cards::SecretState>,
-    /// Reviews being answered in the thread itself, by review id
-    /// (review_window/inline.rs, the inlineReviews experiment).
-    pub(crate) inline_reviews: HashMap<String, crate::review_window::InlineReview>,
     /// Approvals whose answer is on its way (`ThreadSession.answering`).
     pub(crate) answering: HashSet<String>,
     /// Calls Mike has unticked on a card with queued calls, by approval id.
@@ -1292,7 +1289,7 @@ pub(crate) fn row_wrap(row: &Row, inner: impl IntoElement) -> AnyElement {
 /// Wider container for top-level replies so wide tables and wide Mermaid
 /// diagrams can break out symmetrically past `MAX_CONTENT_WIDTH`, while prose
 /// stays centred inside `reading_width`.
-pub(crate) fn wide_row_wrap(inner: impl IntoElement) -> AnyElement {
+fn wide_row_wrap(inner: impl IntoElement) -> AnyElement {
     h_flex()
         .w_full()
         .px(px(SIDE_INSET))

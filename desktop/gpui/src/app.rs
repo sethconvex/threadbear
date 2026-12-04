@@ -1115,6 +1115,7 @@ impl Threadbear {
                     self.load_recipes(cx);
                     self.load_memory_vault(cx);
                     self.load_setup_devices(cx);
+                    self.on_usage_connected(cx);
                     self.side.update(cx, |side, cx| side.connected(cx));
                     for pane in self.pane.iter().chain(self.thread_panels.panes()) {
                         pane.update(cx, |p, cx| p.load(cx));
@@ -2764,11 +2765,6 @@ impl Threadbear {
             if let Some(answers) = composer.answer_chip_lines(cx) {
                 out["answers"] = json!(answers);
             }
-            // Options ticked on a review in the thread (review_window/inline.rs).
-            let review_picks = composer.inline_pick_lines(cx);
-            if !review_picks.is_empty() {
-                out["reviewPicks"] = json!(review_picks);
-            }
             // Changed drafts going with the message (composer_drafts.rs).
             let drafts = composer.draft_chip_lines(cx);
             if !drafts.is_empty() {
@@ -3043,10 +3039,6 @@ impl Render for Threadbear {
         if std::mem::take(&mut self.menus_stale) {
             self.sync_menus(cx);
         }
-        // The thread's rows are drawn inside this update, where they can't
-        // ask whether reviews are drawn in the thread (review_window/inline.rs).
-        let inline_reviews = self.experiment_on(crate::review_window::INLINE_REVIEWS);
-        crate::review_window::set_inline_reviews_on(inline_reviews, cx);
         let open_menu = self.render_open_menu();
         #[cfg(feature = "frame-stats")]
         let open_menu = open_menu

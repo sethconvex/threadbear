@@ -375,20 +375,6 @@ small picture and name. Click one to open the comparison window on that
 option, or the card's button to start at the beginning. A review from a
 thread on another Mac opens on that Mac.
 
-With the **Reviews in the thread** [experiment](#experiments) on, the desktop
-app draws a review that's waiting in the thread itself instead: each option's
-name, the agent's note and its pictures, one option under the other, two
-pictures to a row when an option has several. Click an option's name to tick
-it, as many as you like, or None of them. What you've ticked shows as chips
-over the message box, each with × to take it back, and your next message
-(or Return with nothing typed) sends them as the review's answer with
-whatever you wrote or pasted. Click a picture to make it bigger and again
-to put it back; a clip, a sound or a page opens in the comparison window to
-play. **Open in a window** takes you to the comparison window for marking
-a picture or putting options side by side, with the same ticks. Once it's
-answered, the review goes back to its small card. A message sent with
-nothing ticked is an ordinary message, as before.
-
 On the desktop, the window is a board you drag around and zoom into. Each
 option's pages form a column under its name, on a faint glow with its big
 letter behind. Ticking an option turns its glow green and rings its pictures.

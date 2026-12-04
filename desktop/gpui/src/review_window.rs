@@ -38,10 +38,6 @@ mod band;
 mod canvas;
 #[cfg(target_os = "macos")]
 mod html_canvas;
-mod inline;
-pub(crate) use inline::{
-    set_on as set_inline_reviews_on, InlineReview, EXPERIMENT as INLINE_REVIEWS,
-};
 mod parts;
 pub(crate) use band::inline_note;
 mod reply_pictures;

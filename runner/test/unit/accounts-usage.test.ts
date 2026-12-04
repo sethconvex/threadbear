@@ -844,3 +844,35 @@ test("registry: a login whose plan lapsed is planEnded, with no plan name or usa
     mock.timers.reset();
   }
 });
+
+test('UsageStore: full snapshots drop retired windows and timeless legacy windows expire', () => {
+  const s = setup();
+  const store = s.make();
+  const codex = s.acct('codex-1', '/nowhere-codex', 'codex');
+
+  // Full snapshot replaces older live windows that were dropped.
+  store.record('codex-1', {
+    windows: [
+      { kind: 'weekly', title: 'Weekly', remainingPercent: 60 },
+      { kind: 'five_hour', title: '5-hour', remainingPercent: 80 },
+    ],
+  });
+  assert.equal(store.usageFor(codex)?.windows.length, 2);
+  s.clock.advance(60_000);
+  store.record('codex-1', {
+    full: true,
+    windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 55 }],
+  });
+  assert.deepEqual(store.usageFor(codex)?.windows.map((w) => w.kind), ['weekly']);
+
+  // Timeless window (no resetsAt) from an older non-full reading expires once a newer reading omits it past its window length.
+  store.record('codex-1', {
+    windows: [{ kind: 'five_hour', title: '5-hour', remainingPercent: 90 }],
+  });
+  assert.equal(store.usageFor(codex)?.windows.length, 2);
+  s.clock.advance(6 * 3_600_000);
+  store.record('codex-1', {
+    windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 50 }],
+  });
+  assert.deepEqual(store.usageFor(codex)?.windows.map((w) => w.kind), ['weekly']);
+});

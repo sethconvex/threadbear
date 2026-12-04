@@ -453,6 +453,7 @@ is done, so a client that waits for it can send big frames straight after.
 | `clis.update` | `{ provider: Provider, version?: string, force?: boolean }` | `{ clis: CliStatus[] }`. Starts an update and returns at once, with `update.state` `running` or `waiting`; progress comes through `clis.updated`. `version` picks a kept Codex version (how "Go back" works). `force: true` installs a held version anyway |
 | `clis.setPolicy` | `{ provider: Provider, policy: "auto" \| "notify" \| "off" }` | `{ clis: CliStatus[] }` |
 | `usage.stats` | `{ days?: number }` | `UsageStats` (see Usage history): each login's tokens by the hour and its limit readings over time, for the Usage panel's charts. `days` is 1 to 14 (default 8). A runner older than this answers `-32601` |
+| `usage.refresh` | `{ days?: number, force?: boolean }` | Runs a token tally pass and refreshes readable login limits in parallel (soft 60s cooldown on panel open/reconnect; 10s cooldown when `force: true`, capped at 20s), then returns `UsageStats`. The app's, never a thread's (the thread-key gate refuses it). A runner older than this answers `-32601` |
 
 For a thread the runner starts itself, the internal `Runner.create`
 preserves `origin: "runner"` and `wakeReason?: string` on its opening

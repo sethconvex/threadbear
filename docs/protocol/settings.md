@@ -376,7 +376,9 @@ model call.
 
 The Usage panel shows more than what's left: how many tokens each login
 has spent today, how fast, and how its limits have gone down over the
-week. `usage.stats` answers with what the runner has kept:
+week. `usage.stats` answers with what the runner has kept, and
+`usage.refresh` refreshes token counts and readable login limits on demand
+before returning the same `UsageStats`:
 
 ```ts
 type UsageStats = {

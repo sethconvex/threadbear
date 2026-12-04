@@ -65,6 +65,15 @@ pub(crate) struct UsageState {
     /// one older than `usage.stats` (its spend isn't shown, and it isn't asked
     /// again).
     pub(crate) supported: Option<bool>,
+    /// `None` until `usage.refresh` has answered; `false` on an older runner
+    /// that returns `-32601`, falling back to `usage.stats`.
+    pub(crate) refresh_supported: Option<bool>,
+    /// True while a manual Refresh click is in flight.
+    refreshing: bool,
+    /// Generation counter so a superseded refresh task cannot clear a newer one.
+    refresh_gen: u64,
+    /// In-flight manual or reconnect refresh task.
+    refresh_task: Option<Task<()>>,
     /// The chart's range, remembered as `usage.chartRange`.
     pub(crate) range: Range,
     /// Settings › General › Usage's switch, remembered as
@@ -128,6 +137,10 @@ impl UsageState {
         UsageState {
             stats: None,
             supported: None,
+            refresh_supported: None,
+            refreshing: false,
+            refresh_gen: 0,
+            refresh_task: None,
             range: range.and_then(Range::from_name).unwrap_or_default(),
             show_model_weeks: show_model_weeks.unwrap_or(true),
             finding_work: HashSet::new(),
@@ -143,10 +156,36 @@ impl UsageState {
     }
 }
 
+async fn fetch_usage(
+    client: Arc<threadbear_client::runner::Client>,
+    try_refresh: bool,
+    force: bool,
+) -> (Result<Value, threadbear_client::runner::RpcError>, bool) {
+    if try_refresh {
+        let res = call(
+            client.clone(),
+            "usage.refresh",
+            json!({ "days": 14, "force": force }),
+        )
+        .await;
+        match res {
+            Err(e) if e.code == -32601 => {
+                let fallback = call(client, "usage.stats", json!({ "days": 14 })).await;
+                return (fallback, true);
+            }
+            other => return (other, false),
+        }
+    }
+    (
+        call(client, "usage.stats", json!({ "days": 14 })).await,
+        false,
+    )
+}
+
 impl Threadbear {
-    /// The panel's charts (`loadUsageStats`): asked for when the panel opens
-    /// and once a minute while it's on screen, as the Swift panel's task does;
-    /// the task ends when the panel goes.
+    /// The panel's charts (`loadUsageStats`): asks `usage.refresh` (soft) when
+    /// the panel opens so stale quotas and token counts catch up at once, then
+    /// polls `usage.stats` once a minute while it's on screen; ends when closed.
     fn keep_usage_fresh(&mut self, cx: &mut Context<Self>) {
         if self.usage.poll.is_some() || self.usage.supported == Some(false) {
             return;
@@ -155,14 +194,25 @@ impl Threadbear {
             let mut asked: Option<Instant> = None;
             loop {
                 if asked.is_none_or(|at| at.elapsed() >= REFRESH) {
+                    let first = asked.is_none();
                     asked = Some(Instant::now());
-                    let Ok(client) = this.read_with(cx, |t, _| t.client.clone()) else {
+                    let Ok((client, try_refresh)) = this.read_with(cx, |t, _| {
+                        (
+                            t.client.clone(),
+                            first && t.usage.refresh_supported != Some(false),
+                        )
+                    }) else {
                         break;
                     };
                     // Two weeks: the charts show one, and both tell whether a
                     // login keeps its weekends quiet (`usage::quiet_weekends`).
-                    let res = call(client, "usage.stats", json!({ "days": 14 })).await;
+                    let (res, refresh_missing) = fetch_usage(client, try_refresh, false).await;
                     let more = this.update(cx, |t, cx| {
+                        if refresh_missing {
+                            t.usage.refresh_supported = Some(false);
+                        } else if try_refresh && res.is_ok() {
+                            t.usage.refresh_supported = Some(true);
+                        }
                         match res {
                             Ok(v) => {
                                 t.usage.stats = Some(Stats::decode(&v));
@@ -170,7 +220,7 @@ impl Threadbear {
                             }
                             // A runner from before usage.stats.
                             Err(e) if e.code == -32601 => t.usage.supported = Some(false),
-                            // Not connected just now: the next minute tries again.
+                            // Not connected just now: reconnect or the next minute tries again.
                             Err(_) => {}
                         }
                         cx.notify();
@@ -190,6 +240,61 @@ impl Threadbear {
             }
             this.update(cx, |t, _| t.usage.poll = None).ok();
         }));
+    }
+
+    /// Triggers an on-demand `usage.refresh` (falling back to `usage.stats` on
+    /// older runners). `force` comes from the Refresh icon button and shows a
+    /// spinner while ignoring double-clicks until the runner answers.
+    pub(crate) fn refresh_usage(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.usage.refreshing {
+            return;
+        }
+        self.usage.refresh_gen = self.usage.refresh_gen.wrapping_add(1);
+        let gen = self.usage.refresh_gen;
+        if force {
+            self.usage.refreshing = true;
+            cx.notify();
+        }
+        let client = self.client.clone();
+        let try_refresh = self.usage.refresh_supported != Some(false);
+        self.usage.refresh_task = Some(cx.spawn(async move |this, cx| {
+            let (res, refresh_missing) = fetch_usage(client, try_refresh, force).await;
+            this.update(cx, |t, cx| {
+                if t.usage.refresh_gen != gen {
+                    return;
+                }
+                if refresh_missing {
+                    t.usage.refresh_supported = Some(false);
+                } else if try_refresh && res.is_ok() {
+                    t.usage.refresh_supported = Some(true);
+                }
+                match res {
+                    Ok(v) => {
+                        t.usage.stats = Some(Stats::decode(&v));
+                        t.usage.supported = Some(true);
+                    }
+                    Err(e) if e.code == -32601 => t.usage.supported = Some(false),
+                    Err(_) => {}
+                }
+                t.usage.refreshing = false;
+                t.usage.refresh_task = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Called when the runner reconnects: resets capability flags and refreshes
+    /// immediately if the Usage panel is currently visible.
+    pub(crate) fn on_usage_connected(&mut self, cx: &mut Context<Self>) {
+        self.usage.supported = None;
+        self.usage.refresh_supported = None;
+        self.usage.refreshing = false;
+        self.usage.refresh_gen = self.usage.refresh_gen.wrapping_add(1);
+        self.usage.refresh_task = None;
+        if self.dock.read(cx).is_showing(shell::USAGE) {
+            self.refresh_usage(false, cx);
+        }
     }
 
     /// The chart's Today and 7 days: shown at once, and remembered.
@@ -254,59 +359,95 @@ impl Threadbear {
         }
     }
 
-    /// The button on the panel's header (shell.rs's `accessory`): its
-    /// settings in a menu, each ticked while it's on (option B of Mike's 3
-    /// Dec 2026 review; they stay in Settings › General › Usage too). None
-    /// while there's nothing to set.
+    /// The buttons on the panel's header (shell.rs's `accessory`): a simple
+    /// refresh icon beside the settings menu button.
     pub(crate) fn usage_panel_buttons(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.usage_settings().is_empty() {
+        let show_refresh = self.usage.supported != Some(false);
+        let has_settings = !self.usage_settings().is_empty();
+        if !show_refresh && !has_settings {
             return None;
         }
-        let app = cx.entity().downgrade();
         let secondary = palette(cx).secondary;
-        let menu = crate::popup_host::dropdown_button(
-            "usage-settings",
-            Button::new("usage-settings-button")
-                .icon(icons::symbol("slider.horizontal.3").text_color(secondary))
-                .small()
-                .ghost()
-                .tooltip(rules::SETTINGS_MENU_TIP),
-            px(260.),
-            move |mut menu: PopupMenu, _, _, cx| {
-                // Read as the menu opens, so a tick is what's set now and
-                // not what was when the header was last drawn.
-                let lines = app
-                    .upgrade()
-                    .map(|a| a.read(cx).usage_settings())
-                    .unwrap_or_default();
-                for line in lines {
-                    let app = app.clone();
-                    let (setting, on) = (line.setting, !line.on);
-                    menu = menu.item(PopupMenuItem::new(line.title).checked(line.on).on_click(
-                        move |_, _, cx| {
-                            app.update(cx, |t, cx| t.set_usage_setting(setting, on, cx))
-                                .ok();
-                        },
-                    ));
-                }
-                menu
-            },
-        );
-        Some(
-            h_flex()
-                .flex_none()
-                .items_center()
-                .pr(px(4.))
-                .child(
-                    div()
-                        .id("usage-settings")
-                        .test_support()
-                        .a11y_role(Role::GenericContainer)
-                        .aria_label(rules::SETTINGS_MENU_TIP)
-                        .child(menu),
-                )
-                .into_any_element(),
-        )
+        let mut bar = h_flex().flex_none().items_center().gap(px(2.)).pr(px(4.));
+        if show_refresh {
+            let refresh = if self.usage.refreshing {
+                div()
+                    .id("usage-refresh")
+                    .test_support()
+                    .a11y_role(Role::Button)
+                    .aria_label("Refreshing usage and quotas")
+                    .flex_none()
+                    .size(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .tip("Refreshing usage and quotas")
+                    .child(
+                        crate::spinner::Spinner::new()
+                            .color(secondary)
+                            .with_size(px(12.)),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .id("usage-refresh")
+                    .test_support()
+                    .a11y_role(Role::GenericContainer)
+                    .aria_label("Refresh usage and quotas")
+                    .child(
+                        Button::new("usage-refresh-button")
+                            .icon(icons::symbol("arrow.clockwise").text_color(secondary))
+                            .small()
+                            .ghost()
+                            .tooltip("Refresh usage and quotas")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.refresh_usage(true, cx)
+                            })),
+                    )
+                    .into_any_element()
+            };
+            bar = bar.child(refresh);
+        }
+        if has_settings {
+            let app = cx.entity().downgrade();
+            let menu = crate::popup_host::dropdown_button(
+                "usage-settings",
+                Button::new("usage-settings-button")
+                    .icon(icons::symbol("slider.horizontal.3").text_color(secondary))
+                    .small()
+                    .ghost()
+                    .tooltip(rules::SETTINGS_MENU_TIP),
+                px(260.),
+                move |mut menu: PopupMenu, _, _, cx| {
+                    // Read as the menu opens, so a tick is what's set now and
+                    // not what was when the header was last drawn.
+                    let lines = app
+                        .upgrade()
+                        .map(|a| a.read(cx).usage_settings())
+                        .unwrap_or_default();
+                    for line in lines {
+                        let app = app.clone();
+                        let (setting, on) = (line.setting, !line.on);
+                        menu = menu.item(PopupMenuItem::new(line.title).checked(line.on).on_click(
+                            move |_, _, cx| {
+                                app.update(cx, |t, cx| t.set_usage_setting(setting, on, cx))
+                                    .ok();
+                            },
+                        ));
+                    }
+                    menu
+                },
+            );
+            bar = bar.child(
+                div()
+                    .id("usage-settings")
+                    .test_support()
+                    .a11y_role(Role::GenericContainer)
+                    .aria_label(rules::SETTINGS_MENU_TIP)
+                    .child(menu),
+            );
+        }
+        Some(bar.into_any_element())
     }
 
     /// Follow the open thread provider; other views use the active/default pool.

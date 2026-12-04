@@ -408,7 +408,6 @@ It comes from reading code, not from running anything, so "(unverified)" means n
 | `review.picks` | Picks and notes | Tick, None, Send, drafts | Drawn, with `Textarea`. | build | M | `ReviewSession`, `ReviewWindow` |
 | `review.openlive` | Open live | Tries a running option | Through the open gate. | build | S | `ReviewWindow` |
 | `review.canvas` | The review as a board | Options laid out on a board to drag and zoom, the agent's handwritten notes on the pictures with a switch to hide them, a tour flying through them, and tools to circle, highlight or pin a part that drop numbered chips in the reply | GPUI-only, new in this app (the Swift app is frozen without it). `threadbear-core`'s `review_canvas` lays it out; `gpui/src/review_window/canvas.rs` draws it. | build | L | none (GPUI-only) |
-| `review.inline` | The review in the thread | With the `inlineReviews` experiment on, a waiting review's card is its options stacked down the reply, each with its name to tick and its shots; the ticks sit over the message box and its Send answers the review. The window stays behind the card's button | GPUI-only, new in this app. `gpui/src/review_window/inline.rs` draws it over the window's `ReviewSession`. | build | M | none (GPUI-only) |
 
 ## 17. Navigation, shortcuts, main menu
 
