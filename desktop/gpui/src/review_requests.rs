@@ -8,7 +8,9 @@
 // - That account's own open PRs a person has reviewed, which wait on it to
 //   fix or merge. One that a thread made is a mark on that thread's row
 //   (`render_review_mark`) while the row is in Starred, Inbox or Running.
-//   Any other is a row at the top of the Inbox (`render_inbox_reviews`).
+//   Any other is a row of "Your reviewed PRs", a second section above the
+//   Inbox (`render_reviewed_prs`). Seth didn't want PR rows among the
+//   Inbox's threads.
 //
 // A PR row can be snoozed or archived from its hover buttons. That is kept
 // in this app's settings (`Saved::review_hidden`), not on GitHub: a snoozed
@@ -39,6 +41,9 @@ use threadbear_core::sidebar as rows;
 /// The Review requests section's key among the folded headings
 /// (`Threadbear::folded`, saved as `collapsedSections`).
 pub(crate) const REQUESTS_KEY: &str = "reviews";
+
+/// The Your reviewed PRs section's key among the folded headings.
+pub(crate) const REVIEWED_KEY: &str = "reviewed";
 
 /// How often the lists are read again while the app runs. The runner keeps
 /// its answer a minute, so this is at most one GitHub call every three.
@@ -267,11 +272,13 @@ impl Threadbear {
         out
     }
 
-    /// Mike's reviewed PRs that are rows of the Inbox, newest review first,
-    /// for `render_sidebar` to place above the Inbox's threads: those with
-    /// no thread row to be marked on (`review_thread_row`) that he hasn't
-    /// snoozed or archived. None while searching.
-    pub(crate) fn render_inbox_reviews(
+    /// The Your reviewed PRs section as `render_sidebar` places it between
+    /// Review requests and the Inbox heading: its heading, then, unless it's
+    /// folded, a row for each of Mike's reviewed PRs with no thread row to
+    /// be marked on (`review_thread_row`) that he hasn't snoozed or
+    /// archived, newest review first. Left out with no rows, and while
+    /// searching.
+    pub(crate) fn render_reviewed_prs(
         &mut self,
         searching: bool,
         p: &Palette,
@@ -305,10 +312,34 @@ impl Threadbear {
             })
             .filter(|row| !self.review_is_hidden(&row.key, &row.stamp, now))
             .collect();
-        reviewed
-            .into_iter()
-            .map(|row| (row.key.clone(), self.render_review_row(row, p, cx)))
-            .collect()
+        if reviewed.is_empty() {
+            return Vec::new();
+        }
+        let folded = self.folded.contains(REVIEWED_KEY);
+        let heading = self.section_heading(
+            REVIEWED_KEY,
+            "Your reviewed PRs",
+            "checkmark.circle",
+            reviewed.len(),
+            folded,
+            true,
+            None,
+            p,
+            |this, cx| {
+                if !this.folded.remove(REVIEWED_KEY) {
+                    this.folded.insert(REVIEWED_KEY);
+                }
+                this.sidebar_settings_changed(cx);
+            },
+            cx,
+        );
+        let mut out = vec![(format!("heading:{REVIEWED_KEY}"), heading)];
+        if !folded {
+            for row in reviewed {
+                out.push((row.key.clone(), self.render_review_row(row, p, cx)));
+            }
+        }
+        out
     }
 
     /// The mark on a thread's row for a review of the PR it made: the
@@ -533,8 +564,8 @@ impl Threadbear {
     }
 
     /// The PR rows and marks for `sidebar_dump`, as drawn: scripts and specs
-    /// read it. `rows` is the Review requests section, `inbox` the reviewed
-    /// PRs listed in the Inbox, `marks` those shown on a thread's row
+    /// read it. `rows` is the Review requests section, `reviewed` the Your
+    /// reviewed PRs section, `marks` those shown on a thread's row
     /// (`thread` is its id), and `hidden` the keys snoozed or archived.
     pub(crate) fn review_requests_dump(&self) -> Value {
         let now = now_ms();
@@ -551,7 +582,7 @@ impl Threadbear {
             .iter()
             .rev()
             .partition(|r| self.review_thread_row(r, now));
-        let inbox: Vec<Value> = loose
+        let listed: Vec<Value> = loose
             .into_iter()
             .filter(|r| !self.review_is_hidden(&review_key(true, &r.url), &r.reviewed_at, now))
             .map(reviewed)
@@ -564,6 +595,6 @@ impl Threadbear {
             .iter()
             .flat_map(|h| h.keys())
             .collect();
-        json!({ "folded": self.folded.contains(REQUESTS_KEY), "rows": rows, "inbox": inbox, "marks": marks, "hidden": hidden })
+        json!({ "folded": self.folded.contains(REQUESTS_KEY), "reviewedFolded": self.folded.contains(REVIEWED_KEY), "rows": rows, "reviewed": listed, "marks": marks, "hidden": hidden })
     }
 }

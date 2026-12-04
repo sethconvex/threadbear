@@ -2342,10 +2342,13 @@ impl Threadbear {
                 .count();
             let draggable = !searching && visible_count > 1;
             for section in sections.iter() {
-                // The PRs waiting on a review, just above the Inbox
+                // The PRs waiting on a review, then Mike's own reviewed PRs
+                // that no thread row is marked for, just above the Inbox
                 // (review_requests.rs).
                 if section.key == "inbox" {
-                    for (key, row) in self.render_review_requests(searching, &p, cx) {
+                    let mut prs = self.render_review_requests(searching, &p, cx);
+                    prs.extend(self.render_reviewed_prs(searching, &p, cx));
+                    for (key, row) in prs {
                         list = list.child(motion.row(&key, row));
                         drawn.push(key);
                     }
@@ -2356,15 +2359,7 @@ impl Threadbear {
                     continue;
                 }
                 let folded = !searching && (self.folded.contains(section.key) || drag_active);
-                // Mike's reviewed PRs that no inbox thread stands for are
-                // rows of the Inbox, above its threads (review_requests.rs).
-                let inbox_prs = if section.key == "inbox" {
-                    self.render_inbox_reviews(searching, &p, cx)
-                } else {
-                    Vec::new()
-                };
-                let no_inbox_prs = inbox_prs.is_empty();
-                let total = section.rows.len() + inbox_prs.len();
+                let total = section.rows.len();
                 // The Archived section shows the most recent few (`ArchiveRows`).
                 let shown = if section.key == "archived" {
                     let selected = self
@@ -2412,9 +2407,6 @@ impl Threadbear {
                     drawn.push(key);
                     body.child(glided)
                 };
-                for (key, row) in inbox_prs {
-                    body = place(key, row, body);
-                }
                 for t in section.rows.iter().take(shown.0) {
                     let wake = (section.key == "hibernating")
                         .then(|| wakes.get(&t.id))
@@ -2494,7 +2486,7 @@ impl Threadbear {
                     body = place("more:archived".into(), more, body);
                 }
                 // Under the empty Inbox heading.
-                if section.key == "inbox" && section.rows.is_empty() && no_inbox_prs && !searching {
+                if section.key == "inbox" && section.rows.is_empty() && !searching {
                     // Confetti pops from here when the last thread leaves (confetti.rs).
                     let note = div()
                         .relative()
@@ -3335,8 +3327,8 @@ impl Threadbear {
                 }),
             )
         });
-        // Only on a live row: put away, the thread's PR is listed in the
-        // Inbox by itself (`render_inbox_reviews`).
+        // Only on a live row: put away, the thread's PR is listed in Your
+        // reviewed PRs instead (`render_reviewed_prs`).
         let review_mark = (mode == RowMode::Inbox)
             .then(|| self.render_review_mark(&t.id, cx))
             .flatten();

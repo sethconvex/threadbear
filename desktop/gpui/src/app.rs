@@ -566,7 +566,10 @@ impl Threadbear {
             // and the two review sections' (review_requests.rs).
             Some(saved) => threadbear_core::section_drag::DEFAULT_SECTION_ORDER
                 .into_iter()
-                .chain([crate::review_requests::REQUESTS_KEY])
+                .chain([
+                    crate::review_requests::REQUESTS_KEY,
+                    crate::review_requests::REVIEWED_KEY,
+                ])
                 .filter(|k| saved.iter().any(|s| s == k))
                 .collect(),
             None => HashSet::from(["hibernating", "archived"]),
