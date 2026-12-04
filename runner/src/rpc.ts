@@ -1097,7 +1097,13 @@ export class RpcServer {
         return ghCall(async () => ({ states: await prStates(p.urls as string[]) }));
       }
       case 'github.reviewRequests':
-        return ghCall(() => reviews());
+        // Each reviewed PR with the thread that made it, when one did
+        // (`prThreads`), so the app can mark that thread's row.
+        return ghCall(async () => {
+          const { requests, reviewed } = await reviews();
+          const threads = r.prThreads(reviewed.map((pr) => pr.url));
+          return { requests, reviewed: reviewed.map((pr) => (threads[pr.url] ? { ...pr, threadId: threads[pr.url] } : pr)) };
+        });
       case 'github.prAct': {
         const ref = reqPrRef(p);
         const action = { action: reqString(p, 'action'), method: optString(p, 'method'), body: optString(p, 'body') } as PrAction;

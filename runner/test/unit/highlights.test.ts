@@ -287,3 +287,25 @@ test('links in a reply: a network path is never looked for on Windows', () => {
     assert.ok(looked.includes(P('//evil.example/s/a.png')), 'a Mac or Linux looks as before');
   }
 });
+
+test('prThreads gives each PR the thread that made it', async () => {
+  const { prThreads } = await import('../../src/highlights.ts');
+  type Item = { kind: 'pr' | 'link'; url: string; how: 'created' | 'mentioned' };
+  const pr = (url: string, how: Item['how']): Item => ({ kind: 'pr', url, how });
+  const thread = (id: string, lastActivityAt: string, items: Item[], archived = false) => ({ id, archived, lastActivityAt, items });
+  const a = 'https://github.com/acme/app/pull/1';
+  const b = 'https://github.com/acme/app/pull/2';
+  const c = 'https://github.com/acme/app/pull/3';
+  const d = 'https://github.com/acme/app/pull/4';
+  const got = prThreads([a, b, c, d, 'https://example.com/x'], [
+    // Made PR 1, long ago; only mentions PR 2.
+    thread('maker', '2026-11-01T00:00:00Z', [pr('https://github.com/Acme/App/pull/1/files#diff', 'created'), pr(b, 'mentioned')]),
+    // Mentions PR 1 and PR 2 more recently.
+    thread('talker', '2026-12-01T00:00:00Z', [pr(a, 'mentioned'), pr(b, 'mentioned')]),
+    // Archived, and the latest to mention PR 2; the only one with PR 3.
+    thread('old', '2026-12-02T00:00:00Z', [pr(b, 'mentioned'), pr(c, 'mentioned')], true),
+    // A link that isn't a PR item is never a match.
+    thread('other', '2026-12-03T00:00:00Z', [{ kind: 'link', url: d, how: 'mentioned' }]),
+  ]);
+  assert.deepEqual(got, { [a]: 'maker', [b]: 'talker', [c]: 'old' });
+});

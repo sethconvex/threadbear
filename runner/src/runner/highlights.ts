@@ -7,7 +7,7 @@ import type { RunnerPart } from './part.ts';
 import type { PanelPlace, PanelRequest, ThreadSummary } from '../protocol.ts';
 import { ErrorCode, RpcError } from '../protocol.ts';
 import { cutOut } from '../store.ts';
-import { emptyHighlights, MAX_URL, observe as observeHighlights, pinItem, remove as removeHighlight, unpin as unpinHighlight, upsert as upsertHighlight, view as highlightsView, absolute, hasAddressTitle, type ThreadHighlights } from '../highlights.ts';
+import { prThreads as prThreadsOf, type PrThread, emptyHighlights, MAX_URL, observe as observeHighlights, pinItem, remove as removeHighlight, unpin as unpinHighlight, upsert as upsertHighlight, view as highlightsView, absolute, hasAddressTitle, type ThreadHighlights } from '../highlights.ts';
 import { PANEL_ACK_WAIT_MS, PANEL_PLACES, resolvePanel } from '../panel-requests.ts';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
@@ -172,6 +172,23 @@ export const highlightsPart = {
       state.seq = Math.max(state.seq, to);
     }
     this.markDirty(st);
+  },
+
+  // The thread each of these PR pages belongs to (`prThreads` in
+  // highlights.ts), for github.reviewRequests. Threads that aren't archived
+  // have their highlights brought up to date first, a few new events each;
+  // archived ones are matched on the highlights they already had, since
+  // reading every archived thread's events would take seconds.
+  prThreads(this: Runner, urls: string[]): Record<string, string> {
+    if (!urls.length) return {};
+    const threads: PrThread[] = [];
+    for (const st of this.threads.values()) {
+      const archived = Boolean(st.rec.archivedAt);
+      if (!archived) this.catchUpHighlights(st);
+      const items = st.rec.highlights?.items;
+      if (items?.length) threads.push({ id: st.rec.id, archived, lastActivityAt: st.rec.lastActivityAt, items });
+    }
+    return prThreadsOf(urls, threads);
   },
 
   highlightsChanged(this: Runner, st: ThreadState): void {

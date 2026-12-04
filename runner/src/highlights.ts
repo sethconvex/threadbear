@@ -541,3 +541,42 @@ function defaultIsFile(p: string): boolean {
     return false;
   }
 }
+
+// Which thread each of the user's reviewed PRs belongs to, for
+// github.reviewRequests (docs/protocol/panels.md, "Review requests"): the app
+// marks that thread's inbox row with the review instead of listing the PR by
+// itself. A thread has a PR when its highlights hold it as a `pr` item. With
+// several, the thread that ran `gh pr create` for it (`how: 'created'`) comes
+// before one that only mentioned it, then one that isn't archived, then the
+// one active most recently.
+export type PrThread = { id: string; archived: boolean; lastActivityAt: string; items: Pick<Highlight, 'kind' | 'url' | 'how'>[] };
+
+// "acme/app#72" for a PR page, however the link was written (`/files`, a
+// fragment, capitals in the owner), so the two sides compare equal.
+function prKey(url: string | undefined): string | undefined {
+  const m = /^https:\/\/(?:www\.)?github\.com\/([^/\s?#]+)\/([^/\s?#]+)\/pull\/(\d+)(?:[/?#]|$)/i.exec(url ?? '');
+  return m ? `${m[1]}/${m[2]}#${m[3]}`.toLowerCase() : undefined;
+}
+
+export function prThreads(urls: string[], threads: PrThread[]): Record<string, string> {
+  const wanted = new Map<string, string>();
+  for (const url of urls) {
+    const key = prKey(url);
+    if (key) wanted.set(key, url);
+  }
+  const best = new Map<string, { thread: PrThread; created: boolean }>();
+  for (const thread of threads)
+    for (const item of thread.items) {
+      const key = item.kind === 'pr' ? prKey(item.url) : undefined;
+      if (!key || !wanted.has(key)) continue;
+      const mine = { thread, created: item.how === 'created' };
+      const had = best.get(key);
+      const better =
+        !had ||
+        (mine.created !== had.created ? mine.created : thread.archived !== had.thread.archived ? !thread.archived : thread.lastActivityAt > had.thread.lastActivityAt);
+      if (better) best.set(key, mine);
+    }
+  const out: Record<string, string> = {};
+  for (const [key, { thread }] of best) out[wanted.get(key)!] = thread.id;
+  return out;
+}

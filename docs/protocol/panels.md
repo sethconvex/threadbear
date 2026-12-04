@@ -356,6 +356,7 @@ type ReviewedPr = {
   verdict: 'changes' | 'approved' | 'commented';
   by: string[];          // the reviewers who gave that verdict
   reviewedAt: string;    // ISO 8601: the last of their reviews
+  threadId?: string;     // the thread on this runner the PR belongs to
 };
 ```
 
@@ -368,6 +369,14 @@ them requested changes, else `approved` if any approved, else `commented`.
 Reviews by bots and by the author don't count, and neither does a reviewer
 the author has asked to review again, because the PR then waits on that
 reviewer. A PR with no review left after that is not listed.
+
+`threadId` is set when a thread's Highlights hold the PR (`prThreads` in
+`runner/src/highlights.ts`). With several such threads, the one that ran
+`gh pr create` for it comes before one that only mentioned it, then one that
+isn't archived, then the one active most recently. Archived threads are
+matched on the highlights they had when last looked at. An app can mark that
+thread's inbox row with the review and list only the unmatched PRs by
+themselves.
 
 The app draws how long each has waited and asks again every three minutes.
 A runner from before `reviewed` sends only `requests`.
