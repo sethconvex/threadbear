@@ -226,6 +226,31 @@ DocumentedStuck with the default step).
   from `initLostClaimNewProcess`). The fence ("no other live process") is the
   load-bearing part; in the real runner it needs the old process to have
   stopped answering requests, e.g. the handover's drain.
+  TLC (4 Dec, 77,399,154 states, 9,196,319 distinct) then broke ToldTruth at
+  depth 15: Start it, claimed, nothing made, the hand back fails so claim 1
+  is kept, but its release is queued anyway; Start it again reclaims claim 1,
+  the card says yes, a thread starts, and only then does the old release take
+  claim 1 off the card, which expires as unanswered, so the agent is told
+  nothing started. That order can't happen: the asking runner runs a thread's
+  commands in the order they were queued (`convex/sync.ts` pendingCommands by
+  `createdAt`, runner `sync.ts` takeCommands and inOrder), and the release is
+  awaited before the answer returns (`cross-runner.ts:313`), so it lands
+  before the next Start it's confirmation. The model keeps one confirmation
+  and one release per claim and can't tell which came first. A model
+  artifact, not a hole in the fix: `requestsFixed` now has
+  `MainClickAllowInOrder` (a Start it reusing a claim waits for that claim's
+  queued release to apply) and `stepInOrder`/`stepInOrderSim`; check it with
+  `--step=stepInOrder`. From the trace's prefix (`--init=initFailedHandBack`)
+  `--step=stepAfterFailedHandBack` breaks ToldTruth and
+  `stepAfterFailedHandBackInOrder` doesn't (2000 samples each), and
+  `stepInOrder` and `stepInOrderSim` hold all five (2000 x 30). The same
+  artifact is in `requests` without the fix: claim call not sent, then a
+  failed confirmation releases the kept claim, then Start it reuses it
+  (`cross-runner.ts:370, 378`), so the guard belongs in requestsCore's
+  `MainClickAllow`. In the real runner the order breaks only if a release
+  call times out here (15 s, `sync.ts:151`) yet commits in Convex after the
+  next confirmation; the fix could close that too by not releasing a claim it
+  keeps.
 
 ## Modelling choices and limits
 - Convex mutations are atomic steps; each runner call is one step that commits

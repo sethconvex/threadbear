@@ -130,6 +130,9 @@ gpui-base = { path = "vendor/gpui-base" }
 # key_dispatch.rs focus-interception regressions).
 # And Window::add_tooltip_exclusion records visible native child bounds
 # during prepaint; tooltip placement avoids those bounds (window.rs).
+# And TextSystem::try_font_id asks whether one family loads, without the
+# fallback stack, so gpui-component's theme no longer lists every installed
+# font at launch (text_system.rs).
 gpui-pre = { path = "vendor/gpui-pre" }
 # gpui-pre-macos 0.3.11 as published, except that with a native view inside
 # the window holding the keyboard (a web panel's page), a key without ⌘ or

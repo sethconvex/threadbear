@@ -14,14 +14,27 @@
 #   Prefix a job with TAG=name to keep its log apart from another run of the same module,
 #   with STEP=action to check a step action other than `step`, and with APA_SECS=n
 #   to give an Apalache run n seconds rather than 1800.
+#   Two batches at once need their own Apalache server: give the second APA_PORT=8823.
+#   Both backends use the server, and a batch that finds another's server on its port
+#   queues behind that run.
 cd "$(dirname "$0")" || exit 1
 export PATH="/opt/homebrew/bin:$PATH"
 JAVA_HOME="${JAVA_HOME:-/Volumes/TinkerSSD/tools/jdk17/jdk/Contents/Home}"
 export JAVA_HOME PATH="$JAVA_HOME/bin:$PATH"
 export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:--Xmx4g -XX:ActiveProcessorCount=3}"
 Q="npx -y @informalsystems/quint@0.35.0"
-A="--apalache-version=0.61.0" # Apalache 0.62+ needs Java 21
+APA_PORT="${APA_PORT:-8822}"
+A="--apalache-version=0.61.0 --server-endpoint=localhost:$APA_PORT" # Apalache 0.62+ needs Java 21
 mkdir -p logs
+
+# A run that `timeout` stops leaves its Apalache server running, still busy, and the
+# next run on that port waits for it. Stop the one started from this folder.
+stop_server() {
+	local pid
+	for pid in $(lsof -tiTCP:"$APA_PORT" -sTCP:LISTEN 2>/dev/null); do
+		[ "$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')" = "$PWD" ] && kill -9 "$pid"
+	done
+}
 
 # A copy of FILE with only MAIN and what it imports (slim.mjs), beside it so
 # relative imports still work: Apalache refuses a file whose JSON is over 20 MB.
@@ -37,8 +50,10 @@ tlc() {
 	{
 		echo "\$ quint verify $file --backend=tlc --main=$main --invariants $* ${STEP:+(step $STEP)}"
 		date
+		stop_server
 		timeout "$secs" $Q verify "$(slim "$file" "$main")" --backend=tlc $A --main="$main" ${STEP:+--step=$STEP} --invariants "$@"
 		echo "exit $?"
+		stop_server
 		date
 	} >"$log" 2>&1
 }
@@ -50,8 +65,10 @@ apa() {
 	{
 		echo "\$ quint verify $file --main=$main --max-steps=$steps --invariants $* ${STEP:+(step $STEP)}"
 		date
+		stop_server
 		timeout "${APA_SECS:-1800}" $Q verify "$(slim "$file" "$main")" $A --verbosity=3 --main="$main" ${STEP:+--step=$STEP} --max-steps="$steps" --invariants "$@"
 		echo "exit $?"
+		stop_server
 		date
 	} >"$log" 2>&1
 }

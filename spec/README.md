@@ -63,6 +63,16 @@ ssh tinker-desk 'cd /Volumes/TinkerSSD/agent-work/threadbear-spec && ~/.local/bi
 - TLC evaluates both sides of an `or` and the untaken branch of some `if`s. So every
   map in these models has every key it can be read at from init: "none" keys such as
   `0` or `""` included.
+- Both backends go through an Apalache server on port 8822. A second batch running at
+  the same time needs its own (`APA_PORT=8823`): on a shared port a run either queues
+  behind the other batch's run or fails to start its server. A run its time
+  limit stops leaves its server running, so `run-checks.sh` stops the one this folder
+  started before and after each run.
+- Over ssh, start a long batch with `nohup ... > logs/<name>.out 2>&1 &`. When the
+  ssh connection drops, `heavy` gives up its place in the queue, and a running batch
+  stops at its next line of output.
+- The `quint run` Rust backend manages about 2,000 traces a second on these models, so
+  sims of 100,000 or more are cheap.
 
 ## Results
 
@@ -73,6 +83,10 @@ checks every trace up to the given number of steps. A "sim" is random traces fro
 "Expected" violations are the findings: a check that should fail on the code as it
 was, and does. Sims on the M5 were capped at about 2,000 samples. The notes list
 every local run.
+
+The queue on Tinker Desk was long that evening, so the last runs were capped at 5 to 8
+minutes. A "time limit" result means no violation in the states it reached, not a full
+proof.
 
 | Model | Module | Check | Invariants | Result |
 |---|---|---|---|---|
@@ -86,34 +100,36 @@ every local run.
 | | `reconcile_keepReleased` | TLC | SyncWrittenNeverKept + 3 | holds with fix B: 16,037,360 states, 3,047,844 distinct, depth 69 (the first version of the fix failed at depth 17) |
 | commands | `commands` | TLC, 30 min | AtMostOnceApplied, DoneMeansApplied, FailedMeansNotApplied | no violation in 428,771,520 states, 32,811,411 distinct, to depth 19 (stopped at the time limit) |
 | | `commands` | TLC | AppliedByOwner | violated, 4,441 states: moves F1 seen from the commands side (fixed) |
-| | `commands` | TLC | TakenIsWorked | queued on Tinker Desk |
-| runner requests | `requests` | TLC | AtMostOneStart, AllowedHasThread, EndedNoThread, ToldTruth | queued on Tinker Desk |
-| | `requests` | TLC | ClaimHasOwner | queued on Tinker Desk |
-| | `requestsFixed` | TLC | the 5 above | queued on Tinker Desk |
+| | `commands` | TLC | TakenIsWorked | violated at depth 6: a command taken by a process the update drains (open finding 6, the 3-hour lease covers it) |
+| runner requests | `requests` | TLC | AtMostOneStart, AllowedHasThread, EndedNoThread, ToldTruth | ToldTruth violated at depth 15 (71,616,981 states, 8,470,338 distinct): a modelling artifact. The model keeps one confirmation and one release per claim, so an old release can land after a newer yes; the asking runner runs a thread's commands in order, so it can't. The other three held up to there |
+| | `requests` | TLC | ClaimHasOwner | violated at depth 6: a claim nobody can finish (open finding 6) |
+| | `requestsFixed` | TLC | the 5 above | the same artifact at depth 15 (77,399,154 states); with `--step=stepInOrder`, which keeps that order, no violation in 81,498,775 states, 9,636,138 distinct, to depth 16 (time limit) |
 | thread moves | `threadMovesHappy` | sim 20,000 x 40 | AcceptedReachHolder; ConvexOwnerIsHolder | violated: F1 (fixed); F2 (open) |
 | | `threadMovesHappy` | sim 20,000 x 60 | 7 more (split brain, two copies, adopt order...) | hold |
 | | `threadMovesCrash` | sim 5,000 x 40, restart race | NoSplitBrainTurns | violated: F3 (open) |
-| | `threadMovesFixed` | sim 20,000 x 40 | all 10 | hold |
-| | `threadMovesSmall` | TLC | ConvexOwnerIsHolder, AcceptedReachHolder | queued on Tinker Desk |
-| | `threadMovesFixed` | Apalache, 16 steps | all 10 | queued on Tinker Desk |
+| | `threadMovesFixed` | sims 20,000 x 40 and 100,000 x 40 | all 10 | hold |
+| | `threadMovesSmall` | TLC, 7 min | ConvexOwnerIsHolder, AcceptedReachHolder | no violation in 92,966,589 states, 914,704 distinct, to depth 11 (time limit). F1 and F2 need longer traces, which the sims reach |
+| | `threadMovesFixed` | Apalache, 8 min | all 10 | holds for every trace up to 5 steps; stopped at the time limit in step 6 |
 | worktrees | `worktreeTrust` | Apalache, 16 steps | NoWrongSetupSkip | violated at step 9: F2 (fixed) |
 | | `worktreeTrust` | sim 2,000 x 30 | NoUntrustedImport and 5 more | violated: F1, F3, F4, F5 (open) |
-| | `worktreeTrustFixed` | Apalache, 20 steps | NoWrongSetupSkip, NoUntrustedImport, OneMaker, RecordsDisjoint, WorksOnlyInOwnSlot | queued on Tinker Desk |
+| | `worktreeTrustFixed` | Apalache, 8 min | NoWrongSetupSkip, NoUntrustedImport, OneMaker, RecordsDisjoint, WorksOnlyInOwnSlot | holds for every trace up to 8 steps; stopped at the time limit in step 9 |
+| | `worktreeTrustFixed` | sim 100,000 x 30 | NoWrongSetupSkip | violated through the F2 residual: the look finds no window, so it doesn't wait; a window then opens within the slack after git's writes and covers them, and the folder is held. Left as it is (see the review section) |
+| | `worktreeTrustFixed` | sim 100,000 x 30 | NoUntrustedImport, OneMaker, RecordsDisjoint, WorksOnlyInOwnSlot | hold |
 | login pools | `failover`, `failoverNoRestart` | sim 1,000 x 30 | ClaudeBlockHasEnd, ClaudeBackAfterToldEnd | violated: F1 (fixed) |
-| | `failoverNoRestart` | Apalache, 12 steps | ClaudeBlockHasEnd | queued on Tinker Desk |
-| | `failoverFixed` | Apalache, 12 steps | 7 | queued on Tinker Desk |
-| | `share` | TLC | OffClearsRunner | queued on Tinker Desk |
-| | `shareFixed` | TLC | OffClearsRunner, NoStaleTokenWhenSettled, SettledShareMatches | queued on Tinker Desk |
+| | `failoverNoRestart` | sim 10,000 x 30 | ClaudeBlockHasEnd | violated: F1 (fixed). Apalache 0.61 fails on this model with an internal error (`key not found: $C$349`), so the login models were checked by sims and TLC |
+| | `failoverFixed`, `failoverFixedPooled` | sims 200,000 x 30 and 20,000 x 30 | 7 | no violation |
+| | `share` | TLC | OffClearsRunner | violated at depth 10, 1,134,736 states: F5 (fixed) |
+| | `shareFixed` | TLC, 7 min | OffClearsRunner, NoStaleTokenWhenSettled, SettledShareMatches | no violation in 166,873,066 states, 32,397,275 distinct, to depth 16 (time limit) |
 | hibernate | `main1` | sim 5,000 x 30, app restarts | WakeMatchesSleep | violated: B3 (open) |
 | | `main1*`, `main2` | sims up to 20,000 x 40 | inv_Core and the B findings | as the notes' table: B1 to B6 violated where expected, core holds |
-| | `tlc1` | TLC, waits; topics | inv_Core | queued on Tinker Desk |
-| | `main1_planned` | Apalache, 10 steps | inv_Core | queued on Tinker Desk |
-| schedules | `main_cron_editor_small` | TLC | inv_Core | queued on Tinker Desk |
-| | `main_oneoff_editor_small` | TLC | inv_Core | queued on Tinker Desk |
-| | `main_cron` | Apalache, 5 steps | NoResurrect | queued on Tinker Desk |
-| | `main_cron_small` | TLC | inv_Core | queued on Tinker Desk |
-| | `main_cron_fixed_small`, `main_oneoff_fixed_small` | TLC | inv_All | queued on Tinker Desk |
-| | `main_cron` | Apalache, 14 steps | inv_Core | queued on Tinker Desk |
+| | `tlc1` | TLC, 7 and 5 min | inv_Core | no violation (time limit): waits, 6,419,688 states, 125,417 distinct, to depth 13; topics, 3,939,325 states, 102,062 distinct, to depth 14 |
+| | `main1_planned` | Apalache, 8 min | inv_Core | holds for every trace up to 4 steps; stopped at the time limit in step 5 |
+| schedules | `main_cron_editor_small` | TLC | inv_Core | violated at depth 10, 17,366,393 states, 81,352 distinct: A (open) |
+| | `main_oneoff_editor_small` | TLC | inv_Core | violated at depth 10, 16,917,385 states, 78,441 distinct: B (open) |
+| | `main_cron` | Apalache, 5 steps | NoResurrect | violated: C (open) |
+| | `main_cron_small` | TLC, 7 min | inv_Core | no violation in 48,467,647 states, 282,836 distinct, to depth 13 (time limit) |
+| | `main_cron_fixed_small`, `main_oneoff_fixed_small` | TLC, 7 min each | inv_All | no violation, to depth 12 (time limit), past A and B's depth 10: 67,033,318 states, 298,629 distinct (cron); 65,529,729 states, 291,310 distinct (one-off) |
+| | `main_cron` | Apalache, 5 min | inv_Core | holds for every trace up to 8 steps; stopped at the time limit in step 9 |
 
 ## Bugs found and fixed
 
@@ -203,7 +219,22 @@ filter, as happened on other security reviews. What held up, now fixed:
     deployed backend refuses;
   - a file unreadable at delete time lost sync's record.
 - Worktrees: the wait for git's writes was a wall-clock loop that a clock stepped back
-  could stretch. It is now one timer of at most the slack.
+  could stretch. It is now bounded by the monotonic clock.
+
+A second round on those fixes (Gemini and Grok again) found four more, now fixed
+("final review round" commit):
+
+- Logins: once a turn ran dry, a Claude login stayed out until a reset days off even
+  after its own CLI said it was allowed again (extra usage switched on, a limit lifted
+  early). Nothing rechecks a Claude login, so an allowed reading now lifts the block.
+  Grok keeps its block, since its CLI can show room while billing refuses.
+- Logins: the 30-minute end given on load to a block saved with none wasn't saved, so
+  each restart started it again. It is saved now.
+- Moves: an edit that started while the move was still in its ready step could rewind
+  the thread as it was being packed. Edits are now refused for the whole move.
+- Worktrees: one timer can fire a few ms early (Node times it from the loop's cached
+  clock), leaving git's writes inside the slack. The wait loops on the wall clock
+  again, with the monotonic clock as its bound.
 
 Left as they are, with reasons:
 
@@ -216,7 +247,11 @@ Left as they are, with reasons:
   - two shares made in the same millisecond, or a share before the runner first wrote
     `.shared-newest.json` (an upgrade inside the 5-minute window), aren't ordered. Both
     need a lost answer as well.
-- Shared memory: a put that commits late, after a newer one, is open finding 5.
+- Shared memory:
+  - a put that commits late, after a newer one, is open finding 5;
+  - a put the backend refuses as `forbidden`, or an older backend's validator error,
+    reaches sync as a plain error (`sync.ts` rewrites them), so the batch stays marked
+    sent and goes again each pass. That's a retry, not a loss.
 - Worktrees: a window that first opens within 2 s after git's writes still holds the
   folder. On Linux, where a below-Full session is one long window, that includes the
   thread's own session. Closing it means waiting about 2 s after every checkout whose
@@ -238,7 +273,8 @@ Most severe first.
      is imported as trusted, and its JavaScript runs in the runner.
    - Fix: after a checkout Threadbear makes (prepare, borrow, pull), hold the folder
      unless `asGit` and the base is vouched, or its `.threadbear` tree matches the last
-     vouched commit's. `worktreeTrustFixed` holds.
+     vouched commit's. `worktreeTrustFixed` holds NoUntrustedImport (Apalache to 8
+     steps, a sim of 100,000 traces).
    - Not built: it would hold patches in every worktree made from a main nobody
      vouched, such as Mike's own commit or pull. That is THREADBEAR-3P's symptom, so it
      needs Mike's call.
@@ -276,8 +312,8 @@ Most severe first.
      "there first".
 6. **Commands and runner requests** ([notes](notes/commands-requests.md)).
    - A request claim can stay claimed for 7 days, until the prune, after a failed hand
-     back or a stale reclaim. `docs/lifecycles.md:15` says it ends with the asking
-     card's hour, which isn't true.
+     back or a stale reclaim. `docs/lifecycles.md` said it ended with the asking
+     card's hour; it now says what happens.
    - Persisting claims naively double-starts. `requestsFixed` shows a fenced version.
    - A command taken by a process that the update then drains sits taken for 3 hours,
      and order is lost across that handover.
