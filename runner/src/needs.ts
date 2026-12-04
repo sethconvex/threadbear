@@ -440,6 +440,7 @@ const HEADING = /^\s*(#{1,6}\s+)?(?:(\*\*)\s*)?What I need from you\s*:?\s*(\*\*
 // Without a heading, a closing "Nothing needed from you right now" says it.
 const NOTHING_LINE = /(?:^\**\s*|[.!]\s+(?:\*+\s*)?|\band\s+(?:\*+\s*)?)nothing (?:else )?(?:is )?needed from you\b/i;
 const ITEM = /^(\s*)(\d{1,2}[.)]|[-*•])\s+([\s\S]*)/;
+const EMPTY_ITEM = /^\s*(?:\d{1,2}[.)]|[-*•])\s*$/;
 const headingOf = (line: string) => noBreakInRest(HEADING.exec(line), 4);
 const itemOf = (line: string) => noBreakInRest(ITEM.exec(line), 3);
 function noBreakInRest(m: RegExpExecArray | null, rest: number): RegExpExecArray | null {
@@ -480,10 +481,18 @@ export function needsFromText(text: string): Needs | undefined {
   for (const line of body) {
     if (/^\s*```/.test(line)) inFence = !inFence;
     const m = inFence ? null : itemOf(line);
+    // An item with no words ("1." or "- " as the list was being written) is
+    // no ask. Nor does one of only marks ("- ** **") set the list's kind,
+    // though its next lines may give it words: an empty bullet before a
+    // numbered list merged its asks into one (cross-lab review, 4 Dec).
+    if (!inFence && (m ? !m[3].trim() : EMPTY_ITEM.test(line))) {
+      inItem = false;
+      continue;
+    }
     if (m) {
       const kind = { indent: m[1].length, numbered: /\d/.test(m[2]) };
-      top ??= kind;
-      if (items.length && (kind.indent > top.indent || kind.numbered !== top.numbered)) items[items.length - 1] += ` ${m[3]}`;
+      if (askFrom(m[3]).action) top ??= kind;
+      if (items.length && top && (kind.indent > top.indent || kind.numbered !== top.numbered)) items[items.length - 1] += ` ${m[3]}`;
       else items.push(m[3]);
       inItem = true;
     } else if (!line.trim()) {
@@ -493,7 +502,8 @@ export function needsFromText(text: string): Needs | undefined {
     } else if (inItem || inFence || (items.length && /^\s{2,}\S/.test(line))) {
       items[items.length - 1] += ` ${line.trim()}`;
       inItem = true;
-    } else if (!items.length) {
+    } else if (!items.some((i) => askFrom(i).action)) {
+      // No ask in the list yet (only marks): still the section's words.
       prose.push(line.trim());
     } else {
       // Prose after the list (what the agent will do meanwhile) isn't an ask.
@@ -501,14 +511,18 @@ export function needsFromText(text: string): Needs | undefined {
     }
   }
   const para = prose.join(' ').trim();
-  if (!items.length) {
-    if (!para || NOTHING.test(para)) return { needs: 'nothing' };
-    return { needs: 'you', asks: [askFrom(para)] };
+  // Nor is one whose words are only marks ("1. ** **"): it drew an empty
+  // card (needs-property.test.ts, 4 Dec).
+  const said = items.filter((i) => askFrom(i).action);
+  if (!said.length) {
+    const ask = askFrom(para);
+    if (!ask.action || NOTHING.test(para)) return { needs: 'nothing' };
+    return { needs: 'you', asks: [ask] };
   }
   // "Nothing right now. Worth doing next:" then a list: follow-ups, not asks.
-  if (NOTHING.test(para)) return done(items.map(nextFrom));
-  if (items.length === 1 && NOTHING.test(items[0])) return { needs: 'nothing' };
-  return { needs: 'you', asks: items.slice(0, MAX_ASKS).map(askFrom) };
+  if (NOTHING.test(para)) return done(said.map(nextFrom));
+  if (said.length === 1 && NOTHING.test(said[0])) return { needs: 'nothing' };
+  return { needs: 'you', asks: said.slice(0, MAX_ASKS).map(askFrom) };
 }
 
 // Mike's instructions ask for any follow-up after "Nothing needed from you

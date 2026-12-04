@@ -10,7 +10,10 @@ test('escapes the destinations agents write, so they parse as links', () => {
   );
   assert.equal(escapeDestinations('[a](thread:a1b2c3d4)'), '[a](thread:a1b2c3d4)');
   assert.equal(escapeDestinations('[done](work:npm%20test)'), '[done](work:npm%20test)');
-  assert.equal(escapeDestinations('[a](work:npm test (unit)) next'), '[a](work:npm%20test%20(unit)) next');
+  assert.equal(escapeDestinations('[a](work:npm test (unit)) next'), '[a](work:npm%20test%20%28unit%29) next');
+  // An escaped paren stays escaped: written back bare, it ended the link early.
+  assert.equal(escapeDestinations('[a](work:a%29b) next'), '[a](work:a%29b) next');
+  assert.deepEqual(readLink('work:npm%20test%20%28unit%29'), { kind: 'step', quote: 'npm test (unit)' });
   assert.equal(escapeDestinations('[odd](work:100% done)'), '[odd](work:100%25%20done)');
 });
 

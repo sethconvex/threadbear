@@ -42,8 +42,16 @@ function escapeLine(line: string): string {
   return line.replace(/\]\((work|thread):((?:[^()]|\([^()]*\))*)\)/g, (whole, scheme: string, body: string, at: number) => {
     while (next < spans.length && spans[next]![1] <= at) next++;
     if (next < spans.length && spans[next]![0] < at + whole.length) return whole;
-    return `](${scheme}:${encodeURIComponent(decoded(body))})`;
+    return `](${scheme}:${escaped(decoded(body))})`;
   });
+}
+
+// encodeURIComponent leaves parens as they are, so an escaped one ("%29")
+// written back bare ended the link early, and it throws on half a surrogate
+// pair (draft-property.test.ts, 4 Dec).
+function escaped(text: string): string {
+  const whole = text.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
+  return encodeURIComponent(whole).replace(/[()]/g, (c) => (c === '(' ? '%28' : '%29'));
 }
 
 function decoded(text: string): string {

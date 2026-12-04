@@ -431,6 +431,9 @@ export function planOutcome(plan: RelayRow, newerPlan: boolean): 'go' | 'revise'
   return newerPlan ? 'revise' : undefined;
 }
 
+// Whether a card (its request, or its answer one after) is on this seq.
+const onCard = (cards: Card[], seq: number): boolean => cards.some((c) => c.slot === seq || c.slot + 1 === seq);
+
 /** A thread's held rows and row as transcript events, oldest first, in relay seqs. Pure, so a page and the live stream agree. */
 export function relayEvents(threadId: string, rows: RelayRow[], row: RelayThreadRow | null, cards: Card[], olderMore: boolean, runnerName: string, settled = true, bodies?: Map<number, HeldBody>, pictures?: Map<number, RelayPicture[]>): RelayEvent[] {
   const out: RelayEvent[] = [];
@@ -484,7 +487,11 @@ export function relayEvents(threadId: string, rows: RelayRow[], row: RelayThread
       // Finished once anything follows it, or its turn has ended.
       if (next || !running) {
         out.push(env(base + 2, r, { type: 'tool.result', itemId, ok: true, text: `The output is kept on ${runnerName}.`, truncated: false, images: [], heldBack: { seq: r.seq } }));
-        const body = bodies?.get(r.seq);
+        // Not when an old runner's second card is on the body's seqs (a card
+        // placed after this row, at 5 and 6): emit sends a seq once, so one of
+        // the two never went, the card's request maybe (relay-property.test.ts,
+        // 4 Dec). The row says its output is kept there, as before it's read.
+        const body = onCard(cards, base + 5) || onCard(cards, base + 6) ? undefined : bodies?.get(r.seq);
         if (body?.state === 'withheld') {
           out.push(env(base + 6, r, { type: 'tool.result', itemId, ok: true, text: `This is kept on ${runnerName}: what this tool read or ran can hold secrets, so its output doesn't go through Convex.`, truncated: false, images: [] }));
         } else if (body?.state === 'text') {
@@ -506,7 +513,7 @@ export function relayEvents(threadId: string, rows: RelayRow[], row: RelayThread
           }
           // Two seqs for diffs, unless an old runner's card is on them. A tool that
           // changed more files says which.
-          const free = [base + 3, base + 4].filter((seq) => !cards.some((c) => c.slot === seq || c.slot + 1 === seq));
+          const free = [base + 3, base + 4].filter((seq) => !onCard(cards, seq));
           const shown = diffs.slice(0, free.length);
           shown.forEach((d, n) => out.push(env(free[n]!, r, { type: 'edit.diff', itemId, path: d.path, hunks: d.hunks })));
           const more = diffs.slice(shown.length).map((d) => d.path);
@@ -1795,6 +1802,11 @@ export class Relay {
   // runner, or a tool from before it): the row goes on saying it's kept there.
   private async heldBody(w: Watch, seq: number | undefined): Promise<{ state: string | null }> {
     if (seq === undefined || !Number.isSafeInteger(seq)) throw new RpcError(ErrorCode.other, 'seq is required');
+    // An old runner's card on the output's seqs: the stub stands, as
+    // relayEvents shows it, rather than saying it was read (cross-lab review,
+    // 4 Dec). Asked again after the fetch, as a card can come meanwhile.
+    const underCard = () => onCard([...w.cards.values()], seq * SCALE + 5) || onCard([...w.cards.values()], seq * SCALE + 6);
+    if (underCard()) return { state: null };
     const held = w.bodies.get(seq);
     if (held) return { state: held.state };
     let body: HeldBody = null;
@@ -1813,7 +1825,7 @@ export class Relay {
       w.bodies.set(seq, body);
       this.emit(w);
     }
-    return { state: body?.state ?? null };
+    return { state: underCard() ? null : (body?.state ?? null) };
   }
 
   private mustBeOnline(runnerId: string): void {

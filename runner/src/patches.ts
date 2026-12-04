@@ -344,9 +344,10 @@ function renamePatch(loaded: LoadedPatch, id: string): LoadedPatch {
 }
 
 // Whether `dir` is `parent` or somewhere under it.
+// A child named "..foo" is inside (path-inside-property.test.ts).
 export function isInside(dir: string, parent: string): boolean {
   const rel = path.relative(parent, dir);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 // The patch folders that apply to `cwd`: the home one, then each folder
