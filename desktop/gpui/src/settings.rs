@@ -44,6 +44,9 @@ pub struct Saved {
     /// `InboxSection`'s raw value. None means nothing saved yet (Hibernating
     /// and Archived start folded, as `storedCollapsedSections` makes them).
     pub collapsed_sections: Option<Vec<String>>,
+    /// `reviewHidden`: the sidebar's PR rows Mike snoozed or archived
+    /// (review_requests.rs), by `pull_requests::review_key`.
+    pub review_hidden: Option<threadbear_core::pull_requests::ReviewHiddenMap>,
     /// `sectionOrder`: the Threads sidebar's section keys in Mike's chosen
     /// order. None is the default (Starred above Coordinators, then Inbox,
     /// Running, Hibernating and Archived).

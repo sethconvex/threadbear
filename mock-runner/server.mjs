@@ -2265,6 +2265,27 @@ async function dispatch(client, method, p) {
       return { files: mockPr.files };
     case 'github.prStates':
       return { states: Object.fromEntries((p.urls ?? []).filter((u) => String(u).startsWith(MOCK_PR_URL)).map((u) => [u, mockPr.state])) };
+    // The sidebar's PR rows (docs/protocol/panels.md, "Review requests"):
+    // none, so every other spec's sidebar stays as it was, or with
+    // TB_MOCK_REVIEWS two review requests and three reviewed PRs of the
+    // user's own, one of them made by the demo thread "Make uploads resume
+    // after a crash" and one by an archived thread.
+    case 'github.reviewRequests': {
+      if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
+      if (!process.env.TB_MOCK_REVIEWS) return { requests: [], reviewed: [] };
+      const ago = (hours) => new Date(Date.now() - hours * 3_600_000).toISOString();
+      return {
+        requests: [
+          { url: 'https://github.com/acme/app/pull/72', owner: 'acme', repo: 'app', number: 72, title: 'Fewer approvals when a fork brings in a release', author: 'ianmacartney', draft: false, requestedAt: ago(73) },
+          { url: 'https://github.com/acme/site/pull/9', owner: 'acme', repo: 'site', number: 9, title: 'Pricing page copy', author: 'ian', draft: true, requestedAt: ago(2.5) },
+        ],
+        reviewed: [
+          { url: 'https://github.com/acme/app/pull/60', owner: 'acme', repo: 'app', number: 60, title: 'Resume uploads after a crash', draft: false, verdict: 'changes', by: ['ian'], reviewedAt: ago(26), threadId: 'demo_upload_resume' },
+          { url: 'https://github.com/acme/app/pull/61', owner: 'acme', repo: 'app', number: 61, title: 'Drop the legacy uploader', draft: false, verdict: 'commented', by: ['ann'], reviewedAt: ago(9) },
+          { url: 'https://github.com/acme/app/pull/66', owner: 'acme', repo: 'app', number: 66, title: 'Shorter retry backoff', draft: false, verdict: 'approved', by: ['ann', 'bob'], reviewedAt: ago(4.2) },
+        ],
+      };
+    }
     case 'github.prAct': {
       await new Promise((resolve) => setTimeout(resolve, 400));
       if (p.action === 'close') mockPr.state = 'closed';

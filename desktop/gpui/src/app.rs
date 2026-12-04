@@ -203,7 +203,7 @@ pub struct Threadbear {
     /// The Librarian view (librarian.rs).
     pub(crate) librarian: crate::librarian::LibrarianState,
     /// The open PRs waiting on Mike's review and his own reviewed PRs, for
-    /// the sidebar's two sections above the Inbox (review_requests.rs).
+    /// the sidebar's PR rows and marks (review_requests.rs).
     pub(crate) review_requests: crate::review_requests::ReviewRequests,
     /// The Recipes view (recipes.rs).
     pub(crate) recipes: crate::recipes::RecipesState,
@@ -566,10 +566,7 @@ impl Threadbear {
             // and the two review sections' (review_requests.rs).
             Some(saved) => threadbear_core::section_drag::DEFAULT_SECTION_ORDER
                 .into_iter()
-                .chain([
-                    crate::review_requests::REQUESTS_KEY,
-                    crate::review_requests::REVIEWED_KEY,
-                ])
+                .chain([crate::review_requests::REQUESTS_KEY])
                 .filter(|k| saved.iter().any(|s| s == k))
                 .collect(),
             None => HashSet::from(["hibernating", "archived"]),

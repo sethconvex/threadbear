@@ -430,6 +430,9 @@ pub(crate) enum MenuAction {
     /// trailing button; docs/protocol/hibernation.md, "Or if inbox empties").
     HibernateOrEmptyInbox(&'static str),
     HibernateUntilRestart,
+    /// A snooze preset picked for a PR row; the menu's `thread` is the row's
+    /// `review_key` (review_requests.rs).
+    SnoozeReview(&'static str),
     PickTime,
     WakeWhen,
     Delete,
@@ -1525,6 +1528,13 @@ impl Threadbear {
                 cx.notify();
                 return;
             }
+            MenuAction::SnoozeReview(preset) => {
+                if let Some(key) = thread {
+                    let until = rows::snooze_date(preset, &rows::local_now());
+                    self.hide_review(&key, Some(until), cx);
+                }
+                return;
+            }
             MenuAction::Runner(runner) => return self.choose_new_thread_runner(runner, true, cx),
             MenuAction::DefaultRunner(runner) => return self.set_default_runner(runner, cx),
             MenuAction::Service(id) => return self.choose_new_thread_service(id, true, cx),
@@ -1630,7 +1640,8 @@ impl Threadbear {
                 cx,
             ),
             MenuAction::CancelMove => self.cancel_move(id, cx),
-            MenuAction::Sort(_)
+            MenuAction::SnoozeReview(_)
+            | MenuAction::Sort(_)
             | MenuAction::Runner(_)
             | MenuAction::DefaultRunner(_)
             | MenuAction::Service(_)
@@ -2345,7 +2356,15 @@ impl Threadbear {
                     continue;
                 }
                 let folded = !searching && (self.folded.contains(section.key) || drag_active);
-                let total = section.rows.len();
+                // Mike's reviewed PRs that no inbox thread stands for are
+                // rows of the Inbox, above its threads (review_requests.rs).
+                let inbox_prs = if section.key == "inbox" {
+                    self.render_inbox_reviews(searching, &p, cx)
+                } else {
+                    Vec::new()
+                };
+                let no_inbox_prs = inbox_prs.is_empty();
+                let total = section.rows.len() + inbox_prs.len();
                 // The Archived section shows the most recent few (`ArchiveRows`).
                 let shown = if section.key == "archived" {
                     let selected = self
@@ -2393,6 +2412,9 @@ impl Threadbear {
                     drawn.push(key);
                     body.child(glided)
                 };
+                for (key, row) in inbox_prs {
+                    body = place(key, row, body);
+                }
                 for t in section.rows.iter().take(shown.0) {
                     let wake = (section.key == "hibernating")
                         .then(|| wakes.get(&t.id))
@@ -2472,7 +2494,7 @@ impl Threadbear {
                     body = place("more:archived".into(), more, body);
                 }
                 // Under the empty Inbox heading.
-                if section.key == "inbox" && section.rows.is_empty() && !searching {
+                if section.key == "inbox" && section.rows.is_empty() && no_inbox_prs && !searching {
                     // Confetti pops from here when the last thread leaves (confetti.rs).
                     let note = div()
                         .relative()
@@ -3313,6 +3335,11 @@ impl Threadbear {
                 }),
             )
         });
+        // Only on a live row: put away, the thread's PR is listed in the
+        // Inbox by itself (`render_inbox_reviews`).
+        let review_mark = (mode == RowMode::Inbox)
+            .then(|| self.render_review_mark(&t.id, cx))
+            .flatten();
         let second_line = h_flex()
             .items_baseline()
             .gap(px(6.))
@@ -3357,6 +3384,8 @@ impl Threadbear {
             })
             .children(group_toggle)
             .children(agents_toggle)
+            // A review on the PR this thread made (review_requests.rs).
+            .children(review_mark)
             // Its own text after the place, kept whole while a long project
             // name is cut short, and capped, as a runner's name can be any
             // length (`CappedWidth(limit: 100)` in ThreadRowView).
@@ -4826,6 +4855,10 @@ pub(crate) fn automation(
             // A schedule's row in the Scheduled view, by its id; else a thread.
             let id = match cmd["id"].as_str() {
                 Some(id) if app.read(cx).schedule(id).is_some() => Some(id.to_owned()),
+                // A PR row, by its `review_key` (review_requests.rs).
+                Some(id) if id.starts_with("request:") || id.starts_with("reviewed:") => {
+                    Some(id.to_owned())
+                }
                 Some(id) => Some(app.read(cx).thread_id_from(id)?),
                 None => None,
             };

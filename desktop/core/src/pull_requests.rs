@@ -706,6 +706,10 @@ pub struct ReviewedPr {
     /// ISO 8601: when the last of them reviewed.
     #[serde(default)]
     pub reviewed_at: String,
+    /// The thread the PR belongs to (the runner's `prThreads`), when one
+    /// made or mentioned it.
+    #[serde(default)]
+    pub thread_id: Option<String>,
 }
 
 /// What the reviews ask of the author: fix it (`Changes`), merge it
@@ -725,6 +729,15 @@ impl ReviewVerdict {
             ReviewVerdict::Changes => "Changes requested by",
             ReviewVerdict::Approved => "Approved by",
             ReviewVerdict::Commented => "Comments from",
+        }
+    }
+
+    /// One word, for the mark on a thread's row.
+    pub fn short(self) -> &'static str {
+        match self {
+            ReviewVerdict::Changes => "Changes",
+            ReviewVerdict::Approved => "Approved",
+            ReviewVerdict::Commented => "Comments",
         }
     }
 
@@ -804,6 +817,51 @@ impl ReviewedPr {
             self.verdict_words()
         )
     }
+}
+
+/// A PR row the user snoozed or archived from the sidebar, kept in the app's
+/// settings under `review_key`. `stamp` is the PR's `requested_at` or
+/// `reviewed_at` when it was hidden.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewHidden {
+    #[serde(default)]
+    pub stamp: String,
+    /// Snoozed until then. None is archived.
+    #[serde(default)]
+    pub until_ms: Option<i64>,
+}
+
+pub type ReviewHiddenMap = std::collections::BTreeMap<String, ReviewHidden>;
+
+/// The key a hidden row is kept under: "request:<url>" for a PR waiting on
+/// the user's review, "reviewed:<url>" for one of their own with a review.
+pub fn review_key(reviewed: bool, url: &str) -> String {
+    format!("{}:{url}", if reviewed { "reviewed" } else { "request" })
+}
+
+/// Whether the row under `key` is hidden now. A snoozed row is hidden until
+/// its time. An archived row is hidden while the PR's stamp is the one it
+/// was archived at, so a new review, or a review requested again, brings it
+/// back.
+pub fn review_hidden(hidden: &ReviewHiddenMap, key: &str, stamp: &str, now_ms: i64) -> bool {
+    match hidden.get(key) {
+        None => false,
+        Some(ReviewHidden {
+            until_ms: Some(until),
+            ..
+        }) => now_ms < *until,
+        Some(h) => h.stamp == stamp,
+    }
+}
+
+/// Drops the entries that no longer hide anything: a snooze that's over, and
+/// any whose PR has left both lists (`live` is the keys of the PRs the
+/// runner last sent). True if something went.
+pub fn prune_review_hidden(hidden: &mut ReviewHiddenMap, live: &[String], now_ms: i64) -> bool {
+    let before = hidden.len();
+    hidden.retain(|key, h| live.contains(key) && h.until_ms.is_none_or(|until| now_ms < until));
+    hidden.len() != before
 }
 
 /// How long a review request can wait before its time turns orange: a
@@ -1218,5 +1276,57 @@ mod tests {
             "PR 91\nDraft. acme/app #91\nApproved by ann, bob"
         );
         assert_eq!(list[2].place(), "acme/app #92 \u{b7} Comments");
+    }
+
+    #[test]
+    fn a_snoozed_row_comes_back_at_its_time_and_an_archived_one_on_a_new_review() {
+        let mut hidden = ReviewHiddenMap::new();
+        let snoozed = review_key(false, "https://github.com/acme/app/pull/1");
+        let archived = review_key(true, "https://github.com/acme/app/pull/2");
+        assert_eq!(snoozed, "request:https://github.com/acme/app/pull/1");
+        hidden.insert(
+            snoozed.clone(),
+            ReviewHidden {
+                stamp: "a".into(),
+                until_ms: Some(1000),
+            },
+        );
+        hidden.insert(
+            archived.clone(),
+            ReviewHidden {
+                stamp: "2026-12-01T00:00:00Z".into(),
+                until_ms: None,
+            },
+        );
+        assert!(review_hidden(&hidden, &snoozed, "a", 999));
+        assert!(review_hidden(&hidden, &snoozed, "a new stamp", 999));
+        assert!(!review_hidden(&hidden, &snoozed, "a", 1000));
+        assert!(review_hidden(
+            &hidden,
+            &archived,
+            "2026-12-01T00:00:00Z",
+            5000
+        ));
+        assert!(!review_hidden(
+            &hidden,
+            &archived,
+            "2026-12-03T00:00:00Z",
+            5000
+        ));
+        assert!(!review_hidden(&hidden, "request:other", "", 0));
+        // The snooze is over and goes; the archived one stays while its PR is listed.
+        assert!(prune_review_hidden(
+            &mut hidden,
+            &[snoozed, archived.clone()],
+            2000
+        ));
+        assert_eq!(hidden.keys().collect::<Vec<_>>(), vec![&archived]);
+        assert!(!prune_review_hidden(
+            &mut hidden,
+            std::slice::from_ref(&archived),
+            2000
+        ));
+        assert!(prune_review_hidden(&mut hidden, &[], 2000));
+        assert!(hidden.is_empty());
     }
 }
