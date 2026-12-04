@@ -1364,6 +1364,8 @@ impl Threadbear {
                     // An open review window hears its review change whichever
                     // thread is open here (review_window.rs).
                     crate::review_window::receive_event(&params, cx);
+                    // And its tab beside its thread (review_window/pane.rs).
+                    crate::review_window::review_pane_event(&params, cx);
                     // Each pane takes its own thread's events only: the open
                     // ones, and those kept loaded, which stay subscribed.
                     let id = params["threadId"].as_str().unwrap_or("");
@@ -2632,6 +2634,8 @@ impl Threadbear {
         dump["prPanels"] = self.pr_panels_dump(cx);
         // File and folder panels open in the dock (files.rs, folders.rs).
         dump["filePanels"] = self.file_panels_dump(cx);
+        // The open thread's review beside it (review_window/pane.rs).
+        dump["reviewPane"] = self.review_pane_dump(cx);
         // The # thread picker over the box, while it's open (thread_palette.rs).
         dump["threadPicker"] = self
             .composer(cx)
@@ -2783,6 +2787,15 @@ impl Threadbear {
             // The Storybook story going with it (story_chip.rs).
             if let Some(story) = composer.story_chip(cx) {
                 out["story"] = json!(story.name);
+            }
+            // The review beside the thread: its ticks, and which option's on
+            // show (review_window/pane.rs).
+            let (picks, at) = composer.review_pane_lines(cx);
+            if !picks.is_empty() {
+                out["reviewPicks"] = json!(picks);
+            }
+            if let Some(at) = at {
+                out["reviewAt"] = json!(at);
             }
         }
         out
@@ -3049,6 +3062,12 @@ impl Render for Threadbear {
         if std::mem::take(&mut self.menus_stale) {
             self.sync_menus(cx);
         }
+        // Whether a review opens beside its thread (review_window/pane.rs):
+        // said here, as the message box can't ask the app mid-draw.
+        crate::review_window::set_review_pane_on(
+            self.experiment_on(crate::review_window::REVIEW_PANE),
+            cx,
+        );
         let open_menu = self.render_open_menu();
         #[cfg(feature = "frame-stats")]
         let open_menu = open_menu

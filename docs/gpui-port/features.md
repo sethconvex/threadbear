@@ -408,6 +408,7 @@ It comes from reading code, not from running anything, so "(unverified)" means n
 | `review.picks` | Picks and notes | Tick, None, Send, drafts | Drawn, with `Textarea`. | build | M | `ReviewSession`, `ReviewWindow` |
 | `review.openlive` | Open live | Tries a running option | Through the open gate. | build | S | `ReviewWindow` |
 | `review.canvas` | The review as a board | Options laid out on a board to drag and zoom, the agent's handwritten notes on the pictures with a switch to hide them, a tour flying through them, and tools to circle, highlight or pin a part that drop numbered chips in the reply | GPUI-only, new in this app (the Swift app is frozen without it). `threadbear-core`'s `review_canvas` lays it out; `gpui/src/review_window/canvas.rs` draws it. | build | L | none (GPUI-only) |
+| `review.pane` | The review beside its thread | With the `reviewPane` experiment on, a review opens as a tab in the pane on the right: one option at a time, its pictures, pages, clips and sounds one under the other with the agent's notes under each and its marks on the pictures (a pen on the bar hides them), a strip of small pictures along the bottom to flick between options and tick them, the ticks and the option on show as chips over the message box, whose Send answers the review | GPUI-only, new in this app, a Mac only for now. `gpui/src/review_window/pane.rs` over the window's `ReviewSession`; the option's page is `web/src/review-pane-host.tsx` in the board's sealed web view. | build | L | none (GPUI-only) |
 
 ## 17. Navigation, shortcuts, main menu
 

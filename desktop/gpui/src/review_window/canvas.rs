@@ -2507,6 +2507,8 @@ impl ReviewWindow {
                     self.release_reply_keys(window, cx);
                 }
             }
+            // The pane's document says where it is (pane.rs); the board has stops.
+            CanvasEvent::At { .. } => {}
         }
     }
 

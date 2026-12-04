@@ -375,6 +375,25 @@ small picture and name. Click one to open the comparison window on that
 option, or the card's button to start at the beginning. A review from a
 thread on another Mac opens on that Mac.
 
+With the **Reviews beside the thread** [experiment](#experiments) on, the
+desktop app on a Mac opens a review in the pane beside the thread instead,
+which goes wide enough for it and back when you close it. You see one option
+at a time: its pictures, pages, clips and sounds one under the other, with the
+agent's notes under each. A page is live, a clip plays where it is, and a
+sound has a play bar; once you've clicked in the pane, Space plays or pauses
+the clip or sound you're on. A note with a small coloured ring points at part of the
+picture, circled there in the same colour; the pen on the pane's bar hides
+those marks, and then one shows only while you point at its note. Along the
+bottom is a small picture of every option: click one to see it, and tick the
+ones you want. Ticks show as chips over the message box, each with × to take
+it back, and your next message (or Return with nothing typed) sends them as
+the review's answer with whatever you wrote or pasted. Another chip names the
+option you're looking at, the picture, and how far into a clip: your next
+message tells the agent, so it knows which one you mean, and × leaves it out.
+The bar's other button opens the comparison window, for putting options side
+by side or marking a picture. A message sent with nothing ticked is an
+ordinary message, as before.
+
 On the desktop, the window is a board you drag around and zoom into. Each
 option's pages form a column under its name, on a faint glow with its big
 letter behind. Ticking an option turns its glow green and rings its pictures.

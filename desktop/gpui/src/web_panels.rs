@@ -49,7 +49,7 @@ thread_local! {
     static FRAME: Cell<u64> = const { Cell::new(0) };
 }
 
-fn frame_now() -> u64 {
+pub(crate) fn frame_now() -> u64 {
     FRAME.with(Cell::get)
 }
 
@@ -412,13 +412,33 @@ fn sweep(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let Some(panels) = panels(cx) else { return };
     let modal = window.has_active_dialog(cx) || window.has_active_sheet(cx) || popover;
-    let height = f32::from(window.viewport_size().height);
     // The kit's menus wherever they are, including ones the app doesn't
     // place itself (a panel tab's right-click menu is the dock's): without
     // them that menu opened behind the page (Mike, 13 Nov).
     let kit_menus = crate::media_view::open_menus(window, cx);
+    // A review beside the thread has a page's view of its own, placed by the
+    // same rules (review_window/pane.rs).
+    {
+        let under_kit_menu = Cell::new(false);
+        let covered = |b: Bounds<Pixels>| {
+            let menu_over = menu_at
+                .is_some_and(|at| at.x + px(300.) > b.origin.x && at.x < b.origin.x + b.size.width);
+            let kit_over = kit_menus.iter().any(|m| {
+                m.size.width <= px(0.)
+                    || (m.origin.x < b.origin.x + b.size.width
+                        && m.origin.x + m.size.width > b.origin.x)
+            });
+            under_kit_menu.set(under_kit_menu.get() || kit_over);
+            modal || menu_over || kit_over
+        };
+        crate::review_window::sweep_review_panes(frame, &covered, window, cx);
+        if under_kit_menu.get() {
+            crate::media_view::look_again_soon(window, cx);
+        }
+    }
+    let Some(panels) = panels(cx) else { return };
+    let height = f32::from(window.viewport_size().height);
     let mut covered_any = false;
     let mut kit_covered = false;
     let mut story_flipped = false;

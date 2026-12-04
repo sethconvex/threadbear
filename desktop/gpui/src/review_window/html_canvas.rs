@@ -1,5 +1,8 @@
 // Sealed macOS WKWebView host for the shared HTML comparison board
-// (web/src/review-canvas-view.tsx, compiled into assets/review-canvas.html).
+// (web/src/review-canvas-view.tsx, compiled into assets/review-canvas.html),
+// and for a review beside the thread (web/src/review-pane-host.tsx, compiled
+// into assets/review-pane.html; pane.rs), which is the same view showing
+// another document.
 //
 // Keeps all path allowlisting, LocalPreview Site isolation, digest checking,
 // and HTTP Range byte slicing in Rust; native/canvas_webkit.m is a thin
@@ -20,6 +23,7 @@ use threadbear_core::local_preview::Site;
 use threadbear_core::reducer::{DesignReview, ReviewDraft, UserMarkKind};
 
 const CANVAS_HTML: &str = include_str!("../../assets/review-canvas.html");
+const PANE_HTML: &str = include_str!("../../assets/review-pane.html");
 const CAVEAT_FONT: &[u8] = include_bytes!("../../fonts/caveat/Caveat-Bold.ttf");
 
 /// Maximum bytes read per HTTP Range slice (keeps scrubbing fast and memory low).
@@ -74,6 +78,7 @@ extern "C" {
     ) -> *mut c_void;
     fn tb_canvas_place(handle: *mut c_void, x: f64, y: f64, w: f64, h: f64);
     fn tb_canvas_set_hidden(handle: *mut c_void, hidden: bool);
+    fn tb_canvas_set_plain_scroll(handle: *mut c_void, plain: bool);
     fn tb_canvas_eval(handle: *mut c_void, js: *const c_char);
     fn tb_canvas_focus(handle: *mut c_void);
     fn tb_canvas_has_keyboard(handle: *mut c_void) -> bool;
@@ -117,6 +122,21 @@ pub(super) enum CanvasEvent {
     SetTool(String),
     Key(String),
     Focused(bool),
+    /// What a review beside the thread is showing: the option, the shot in
+    /// view, and how far into its clip or sound it is.
+    At {
+        option: usize,
+        shot: usize,
+        time: Option<u64>,
+    },
+}
+
+/// Which document the view shows. The native side lets its main frame load
+/// `index.html` and nothing else, so this is chosen here.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Document {
+    Board,
+    Pane,
 }
 
 #[derive(Clone)]
@@ -130,6 +150,7 @@ struct CardEntry {
 }
 
 struct ServeData {
+    document: Document,
     session_token: String,
     stills: HashMap<(usize, usize), PathBuf>,
     media: HashMap<(usize, usize), PathBuf>,
@@ -405,7 +426,12 @@ extern "C" fn tb_canvas_serve(
                     "text/html; charset=utf-8",
                     Some(CANVAS_CSP),
                     None,
-                    CANVAS_HTML.as_bytes().to_vec(),
+                    match data.document {
+                        Document::Board => CANVAS_HTML,
+                        Document::Pane => PANE_HTML,
+                    }
+                    .as_bytes()
+                    .to_vec(),
                     None,
                 );
             }
@@ -508,6 +534,11 @@ fn parse_event(value: &Value) -> Option<CanvasEvent> {
             value.get("tool")?.as_str()?.to_owned(),
         )),
         "key" => Some(CanvasEvent::Key(value.get("key")?.as_str()?.to_owned())),
+        "at" => Some(CanvasEvent::At {
+            option: value.get("option")?.as_u64()? as usize,
+            shot: value.get("shot")?.as_u64()? as usize,
+            time: value.get("time").and_then(Value::as_u64),
+        }),
         "addMark" => {
             let m = value.get("mark")?;
             let kind = match m.get("kind")?.as_str()? {
@@ -662,6 +693,7 @@ fn sha256_hex_bounded(path: &Path, limit: u64) -> Option<String> {
 }
 
 fn build_serve_data(
+    document: Document,
     session_token: &str,
     review: &DesignReview,
 ) -> (ServeData, HashMap<(usize, usize), String>) {
@@ -710,6 +742,7 @@ fn build_serve_data(
 
     (
         ServeData {
+            document,
             session_token: session_token.to_owned(),
             stills,
             media,
@@ -719,7 +752,25 @@ fn build_serve_data(
     )
 }
 
+/// A review and the files its shots show, which is all the pane's document
+/// is served.
+fn pane_key(review: &DesignReview) -> String {
+    let mut key = review.id.clone();
+    for option in &review.options {
+        for shot in option.all_shots() {
+            key.push('\n');
+            key.push_str(&shot.image.path);
+            if let Some(media) = &shot.media {
+                key.push('\t');
+                key.push_str(&media.path);
+            }
+        }
+    }
+    key
+}
+
 pub(super) struct HtmlCanvas {
+    document: Document,
     instance_id: u64,
     session_token: String,
     handle: *mut c_void,
@@ -737,12 +788,32 @@ impl HtmlCanvas {
         parent: *mut c_void,
         review: &DesignReview,
     ) -> Option<(HtmlCanvas, mpsc::UnboundedReceiver<CanvasEvent>)> {
+        Self::open_document(Document::Board, parent, review)
+    }
+
+    /// The view for a review beside the thread: the pane's document, which
+    /// scrolls as a page does.
+    pub(super) fn open_pane(
+        parent: *mut c_void,
+        review: &DesignReview,
+    ) -> Option<(HtmlCanvas, mpsc::UnboundedReceiver<CanvasEvent>)> {
+        let opened = Self::open_document(Document::Pane, parent, review)?;
+        // SAFETY: the handle was made just now, on the main thread.
+        unsafe { tb_canvas_set_plain_scroll(opened.0.handle, true) };
+        Some(opened)
+    }
+
+    fn open_document(
+        document: Document,
+        parent: *mut c_void,
+        review: &DesignReview,
+    ) -> Option<(HtmlCanvas, mpsc::UnboundedReceiver<CanvasEvent>)> {
         if parent.is_null() || !supported() {
             return None;
         }
         let instance_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let session_token = random_token();
-        let (serve_data, card_urls) = build_serve_data(&session_token, review);
+        let (serve_data, card_urls) = build_serve_data(document, &session_token, review);
         let (tx, rx) = mpsc::unbounded();
         if let Ok(mut reg) = REGISTRY.lock() {
             reg.insert(instance_id, Arc::new(serve_data));
@@ -764,13 +835,17 @@ impl HtmlCanvas {
         }
         Some((
             HtmlCanvas {
+                document,
                 instance_id,
                 session_token,
                 handle,
                 ready: false,
                 frame: Cell::new((0., 0., 0., 0.)),
                 hidden: Cell::new(true),
-                review_key: format!("{}:{}", review.id, review.revision),
+                review_key: match document {
+                    Document::Board => format!("{}:{}", review.id, review.revision),
+                    Document::Pane => pane_key(review),
+                },
                 card_urls,
                 last_sync: String::new(),
                 pending_commands: Vec::new(),
@@ -850,6 +925,7 @@ impl HtmlCanvas {
                 reg.insert(
                     self.instance_id,
                     Arc::new(ServeData {
+                        document: old.document,
                         session_token: old.session_token.clone(),
                         stills: old.stills.clone(),
                         media: old.media.clone(),
@@ -871,9 +947,49 @@ impl HtmlCanvas {
         show_notes: bool,
         initial_focus: Option<(usize, usize)>,
     ) -> bool {
-        let next_key = format!("{}:{}", review.id, review.revision);
+        self.serve(review);
+        if !self.ready {
+            return false;
+        }
+        let payload = self.build_sync_payload(review, draft, dark, tool, show_notes, initial_focus);
+        self.send_sync(&payload)
+    }
+
+    /// What the pane's document shows: the review, which of its options, and
+    /// whether the agent's marks are drawn all the time. `colors` are the
+    /// app's own, as CSS, by the names the document knows them by.
+    pub(super) fn sync_pane(
+        &mut self,
+        review: &DesignReview,
+        option: usize,
+        marks: bool,
+        dark: bool,
+        colors: &Value,
+    ) -> bool {
+        self.serve(review);
+        if !self.ready {
+            return false;
+        }
+        let mut payload =
+            self.build_sync_payload(review, &ReviewDraft::default(), dark, "", true, None);
+        payload["option"] = json!(option);
+        payload["marks"] = json!(marks);
+        payload["colors"] = colors.clone();
+        self.send_sync(&payload)
+    }
+
+    /// The files this review's document may read, made again when the review changes.
+    fn serve(&mut self, review: &DesignReview) {
+        let next_key = match self.document {
+            Document::Board => format!("{}:{}", review.id, review.revision),
+            // A tick is a new revision, and new addresses for the option's
+            // pages would load them again under the pointer: the pane keeps
+            // them while the files are the same.
+            Document::Pane => pane_key(review),
+        };
         if next_key != self.review_key {
-            let (serve_data, card_urls) = build_serve_data(&self.session_token, review);
+            let (serve_data, card_urls) =
+                build_serve_data(self.document, &self.session_token, review);
             if let Ok(mut reg) = REGISTRY.lock() {
                 reg.insert(self.instance_id, Arc::new(serve_data));
             }
@@ -881,10 +997,9 @@ impl HtmlCanvas {
             self.review_key = next_key;
             self.last_sync.clear();
         }
-        if !self.ready {
-            return false;
-        }
-        let payload = self.build_sync_payload(review, draft, dark, tool, show_notes, initial_focus);
+    }
+
+    fn send_sync(&mut self, payload: &Value) -> bool {
         let serialized = payload.to_string();
         if serialized == self.last_sync {
             return true;
