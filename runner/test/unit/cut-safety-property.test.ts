@@ -120,7 +120,13 @@ test('safeEnd and safeStart give a place that is itself safe, on the right side 
     assert.ok(s <= text.length && s >= Math.min(Math.max(0, at), text.length), `safeStart ${s} for ${at}`);
     assert.equal(safeStart(text, s), s, 'safeStart of a safe start moves it again');
     assert.ok(!splitsPairAt(text, s));
-    assert.ok(isSafeSlice(text, s, Math.max(s, safeEnd(text, Math.max(s, e)))) || s > e);
+    // A slice from a safe start to a safe end is safe: from this start to a
+    // later safe end (the old check only ever tried an empty one: review
+    // panel, 4 Dec), and the head and tail either side.
+    assert.ok(e <= s, `safe end ${e} after safe start ${s}`);
+    const later = safeEnd(text, Math.floor((s + text.length) / 2) + 1);
+    if (later > s) assert.ok(isSafeSlice(text, s, later), `slice ${s}..${later}`);
+    assert.ok(isSafeSlice(text, 0, e) && isSafeSlice(text, s, text.length));
     const secrets = scrubbedSecrets(ps);
     assert.equal(leaked(text.slice(0, e), secrets), undefined, 'head leaks');
     assert.equal(leaked(text.slice(s), secrets), undefined, 'tail leaks');
@@ -133,9 +139,16 @@ test('partial reads: the edge run is never trusted, and nothing leaks either sid
     const secrets = scrubbedSecrets(ps);
     const e = safeEndOfPartial(text, at);
     assert.ok(e <= Math.max(0, at));
+    // The last word may go on past what was read: the head never takes it,
+    // nor the tail the first ("alpha omega" kept whole passed before:
+    // review panel, 4 Dec).
+    const lastSpace = Math.max(...[...text.matchAll(/\s/g)].map((m) => m.index), -1);
+    assert.ok(e <= lastSpace + 1, `head ${e} takes the last word (space at ${lastSpace})`);
     assert.equal(leaked(text.slice(0, e), secrets), undefined, 'head leaks');
     const s = safeStartOfPartial(text, at);
     assert.ok(s >= Math.min(at, text.length));
+    const firstSpace = text.search(/\s/);
+    assert.ok(s >= (firstSpace < 0 ? text.length : firstSpace), `tail ${s} takes the first word (space at ${firstSpace})`);
     assert.equal(leaked(text.slice(s), secrets), undefined, 'tail leaks');
   });
 });

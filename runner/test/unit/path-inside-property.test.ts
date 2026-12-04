@@ -135,6 +135,10 @@ const winGotAny: Gen<WinGot> = oneOf<WinGot>(
   winGot,
   map(tuple(absWin, elementOf(...ODD_PREFIXES)), ([body, prefix]) => ({ body, prefix })),
   map(tuple(relWin, elementOf(...ODD_PREFIXES, '\\\\?\\C:', '\\\\?\\', '\\??\\')), ([body, prefix]) => ({ body, prefix })),
+  // A verbatim UNC path to the share the folders below are on.
+  map(tuple(relWin, elementOf('\\\\?\\UNC\\', '\\??\\unc\\')), ([r, prefix]) => ({ body: `main\\skills\\${r}`, prefix })),
+  // Drive-relative: from that drive's working folder, which isn't known.
+  map(tuple(drive, relWin), ([d, r]) => ({ body: d + r, prefix: '' })),
 );
 // A link folder on a share as well as a drive.
 const anyWinDir: Gen<string> = frequency<string>([3, absWin], [1, map(relWin, (r) => `\\\\main\\skills\\${r}`)]);
@@ -142,11 +146,20 @@ const PLAIN = new Set(['', '\\\\?\\', '\\??\\']);
 
 test('linkTargetInside (win32) never says inside for a target outside the folder or the folder itself', async () => {
   await check('linkTargetInside win32 sound', record({ link: anyWinDir, got: winGotAny, dir: anyWinDir }), ({ link, got, dir }) => {
-    const target = path.win32.resolve(path.win32.dirname(link), got.body);
-    // Only a plain path, or a verbatim drive path, names something the
-    // oracle can resolve; the rest are inside nothing.
-    const plain = PLAIN.has(got.prefix) && (got.prefix === '' || /^[a-z]:\\/i.test(got.body)) && !untidy(got.prefix, got.body);
-    if (linkTargetInside(link, got.prefix + got.body, dir, path.win32)) assert.ok(plain && winUnder(target, dir, true), `${got.prefix}${got.body} from ${link} said inside ${dir}`);
+    // A plain path that isn't drive-relative, a verbatim drive path, or a
+    // verbatim UNC share, each tidy, names something the oracle can resolve;
+    // the rest are inside nothing.
+    const unc = /^(?:\\\\\?|\\\?\?)\\unc\\$/i.test(got.prefix);
+    const full = unc ? `\\\\${got.body}` : got.body;
+    const target = path.win32.resolve(path.win32.dirname(link), full);
+    const plain = unc
+      ? // A server named "C:" is no host (and Node's relative() puts it on drive C:).
+        !untidy(got.prefix, got.body) && !shareless(full) && !/^[^\\/]*:/.test(got.body)
+      : PLAIN.has(got.prefix) && (got.prefix === '' ? !/^[a-z]:(?![\\/])/i.test(got.body) : /^[a-z]:\\/i.test(got.body)) && !untidy(got.prefix, got.body);
+    const said = linkTargetInside(link, got.prefix + got.body, dir, path.win32);
+    if (said) assert.ok(plain && winUnder(target, dir, true), `${got.prefix}${got.body} from ${link} said inside ${dir}`);
+    // And a verbatim UNC share is read: inside exactly when it is.
+    if (unc && plain) assert.equal(said, winUnder(target, dir, true), `${got.prefix}${got.body} in ${dir}`);
   }, {
     runs: 500,
     examples: [
@@ -160,6 +173,8 @@ test('linkTargetInside (win32) never says inside for a target outside the folder
       { link: '\\\\main\\skills\\login', got: { body: 'orphan', prefix: '\\\\?\\UNC\\' }, dir: '\\\\main\\skills' },
       { link: 'C:\\login\\skills\\a', got: { body: 'C:\\other\\..\\main\\skills\\a', prefix: '\\\\?\\' }, dir: 'C:\\main\\skills' },
       { link: 'C:\\x\\l', got: { body: 'main\\\\skills\\\\a', prefix: '\\\\' }, dir: '\\\\main\\skills' },
+      { link: 'C:\\login\\skills\\l', got: { body: 'C:foo', prefix: '' }, dir: 'C:\\login\\skills' },
+      { link: '\\\\main\\skills\\l', got: { body: 'main\\skills\\a', prefix: '\\\\?\\UNC\\' }, dir: '\\\\main\\skills' },
     ],
   });
 });

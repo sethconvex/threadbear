@@ -87,6 +87,9 @@ function field(min: number, max: number, names?: string[], weekday = false): Gen
       return map(int(0, 0), () => ({ text: `${a}-${b}/${step}`, set: range(a, b, step), star: false }));
     })],
     [1, map(tuple(int(min, top), int(1, 9)), ([a, step]) => ({ text: `${a}/${step}`, set: range(a, max, step), star: false }))],
+    // A weekday range ending in 7, Sunday at the end of the week: "5-7" is
+    // Friday to Sunday, "7-7" Sunday alone (it was every day: review panel, 4 Dec).
+    [weekday ? 1 : 0, map(tuple(int(0, 7), int(1, 3)), ([a, step]) => ({ text: `${a}-7${step > 1 ? `/${step}` : ''}`, set: new Set([...range(a, 7, step)].map((n) => n % 7)), star: false }))],
   );
   const restricted = map(array(item, { min: 1, max: 3 }), (items) => ({
     text: items.map((i) => i.text).join(','),
@@ -182,6 +185,10 @@ test('nextRuns is strictly increasing and each one is nextRun of the one before'
       assert.equal(nextRun(spec, t, zone), n);
       t = n;
     }
+    // Six, or as many as there are: fewer only when no run follows the last
+    // (an empty list passed before: review panel, 4 Dec).
+    assert.ok(list.length <= 6);
+    if (list.length < 6) assert.equal(nextRun(spec, t, zone), undefined, `${list.length} runs, but another at ${t}`);
   }, { runs: 150 });
 });
 
@@ -209,4 +216,10 @@ test('nextRun in a year below 100 stays in that year', () => {
   assert.equal(next('0 0 1 3 *', '0099-02-28T12:00:00Z'), '0099-03-01T00:00:00.000Z');
   // Intl says 1 BC for the year 0.
   assert.equal(next('* * * * *', '0000-01-01T00:00:00Z'), '0000-01-01T00:01:00.000Z');
+});
+
+// Was a bug (review panel, 4 Dec): "7-7" read as 0-7, every day.
+test('a weekday range of Sunday written 7-7 is Sunday alone', () => {
+  for (const text of ['0 9 * * 7-7', '0 9 * * 7-7/1', '0 9 * * 7']) assert.deepEqual([...parseCron(text).weekdays], [0], text);
+  assert.deepEqual([...parseCron('0 9 * * 5-7').weekdays].sort(), [0, 5, 6]);
 });

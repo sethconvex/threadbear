@@ -89,6 +89,9 @@ function plainWinPath(s: string): string | undefined {
     else return undefined;
   }
   if (/^[\\/]{2}/.test(s) && !/^[\\/]{2}[^\\/]+[\\/][^\\/]/.test(s)) return undefined;
+  // "C:foo" is from that drive's own working folder, which this process
+  // can't know: not from the link's folder (cross-lab review, 4 Dec).
+  if (/^[a-z]:(?![\\/])/i.test(s)) return undefined;
   return s;
 }
 

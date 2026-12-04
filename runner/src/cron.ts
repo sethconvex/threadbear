@@ -61,7 +61,8 @@ function parseField(field: string, name: string, min: number, max: number, names
       hi = name === 'day of week' ? 6 : max;
     } else if (range.includes('-')) {
       const [a, b] = range.split('-');
-      lo = value(a);
+      // "7-7" is Sunday alone: read as 0-7 it was every day (cross-lab review, 4 Dec).
+      lo = name === 'day of week' && a === '7' && b === '7' ? 7 : value(a);
       // "5-7" for Friday to Sunday: 7 is Sunday, the end of the week here.
       hi = name === 'day of week' && b === '7' ? 7 : value(b);
       if (hi < lo) throw new CronError(`The range ${range} in the ${name} field goes backwards.`);

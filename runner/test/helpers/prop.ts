@@ -258,7 +258,10 @@ export async function check<T>(name: string, gen: Gen<T>, prop: (v: T) => unknow
     if (err) throw new Error(`${name}: saved example failed\n  value: ${show(ex)}\n  ${err.message}`, { cause: err });
   }
   const replay = process.env.PROP_REPLAY?.match(/^(\d+):(\d+)$/);
-  const runs = replay ? 1 : Number(process.env.PROP_RUNS) || opts.runs || 200;
+  const asked = process.env.PROP_RUNS;
+  // A typo'd or negative count would skip every case and still pass.
+  if (asked !== undefined && asked !== '' && !/^[1-9]\d*$/.test(asked)) throw new Error(`PROP_RUNS must be a whole number above 0, not "${asked}"`);
+  const runs = replay ? 1 : Number(asked) || opts.runs || 200;
   const maxSize = opts.maxSize ?? 30;
   const base = (Number(process.env.PROP_SEED) || 0x5eed) >>> 0;
   const master = mulberry(base ^ hashSeed(name));

@@ -183,6 +183,14 @@ test('the text fallback: an item with no words is no ask, and sets nothing', () 
   assert.deepEqual(needsFromText(`${h}- ** **\n1. Do A\n2. Do B`), { needs: 'you', asks: [{ action: 'Do A' }, { action: 'Do B' }] });
   assert.deepEqual(needsFromText(`${h}- ** **\n\nPlease approve the deploy.`), { needs: 'you', asks: [{ action: 'Please approve the deploy.' }] });
   assert.deepEqual(needsFromText(`${h}1. Approve it\n2. ** **`), { needs: 'you', asks: [{ action: 'Approve it' }] });
+  // Review panel: an item's words on its next line, after a bare marker or
+  // marks, with its own nested options.
+  assert.deepEqual(needsFromText(`${h}1. \n Open Settings.\n2. Enter the code.`), { needs: 'you', asks: [{ action: 'Open Settings.' }, { action: 'Enter the code.' }] });
+  assert.deepEqual(needsFromText(`${h}1.\n Open Settings.\n2. Enter the code.`), { needs: 'you', asks: [{ action: 'Open Settings.' }, { action: 'Enter the code.' }] });
+  assert.deepEqual(
+    needsFromText('**What I need from you**\n1. ** **\n   Approve the deploy\n   - Option A\n   - Option B\n2. Check logs')?.asks?.map((a) => a.action),
+    ['Approve the deploy Option A Option B', 'Check logs'],
+  );
   // Round 4: marks, then the item's words on the next line.
   assert.deepEqual(needsFromText(`${h}1. ** **\n   Open Settings.\n2. Enter the code.`), { needs: 'you', asks: [{ action: 'Open Settings.' }, { action: 'Enter the code.' }] });
 });
