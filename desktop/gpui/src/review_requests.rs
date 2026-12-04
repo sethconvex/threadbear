@@ -12,18 +12,24 @@
 //   Inbox (`render_reviewed_prs`). Seth didn't want every PR row among the
 //   Inbox's threads.
 //
-// A PR row has three hover buttons. "Move to the Inbox" lists that one row
-// at the top of the Inbox instead of in its section, and back
-// (`Saved::review_in_inbox`, `render_inbox_reviews`). Snooze hides the row
-// until its time (`Saved::review_hidden`). The third depends on whose PR it
-// is: on a review request it archives the row, in this app's settings only,
-// until the review is requested again (`pull_requests::review_hidden`); on
-// one of Seth's own reviewed PRs it closes the PR on GitHub
-// (`close_reviewed_pr`), as he asked.
+// A PR row has three hover buttons. "Start a thread on it" makes a new
+// thread for that one PR with `threads.create` (`start_review_thread`) and
+// archives the row, so the PR is worked on in a thread of its own that
+// reaches the Inbox like any other. Seth asked for that on 4 Dec: the button
+// used to list the PR row itself at the top of the Inbox, and a click on it
+// there opened the PR beside whichever thread was open. Rows moved that way
+// before are still drawn in the Inbox (`Saved::review_in_inbox`,
+// `render_inbox_reviews`); a click on one starts its thread and opens it.
+// Snooze hides the row until its time (`Saved::review_hidden`). The third
+// depends on whose PR it is: on a review request it archives the row, in
+// this app's settings only, until the review is requested again
+// (`pull_requests::review_hidden`); on one of Seth's own reviewed PRs it
+// closes the PR on GitHub (`close_reviewed_pr`), as he asked.
 //
 // What a row says is threadbear_core::pull_requests' `ReviewRequest` and
-// `ReviewedPr`. A click opens the PR as a link from Highlights does: its tab
-// in the side pane with the inlinePrs experiment, else the browser.
+// `ReviewedPr`. A click on a row in either section opens the PR as a link
+// from Highlights does: its tab in the side pane with the inlinePrs
+// experiment, else the browser.
 use crate::app::Threadbear;
 use crate::sidebar::{
     below, icon, tipped, MenuAction, MenuRow, Palette, CORNER, LEADING, TILE, TRAILING,
@@ -233,17 +239,151 @@ impl Threadbear {
             .is_some_and(|keys| keys.contains(key))
     }
 
-    /// The "Move to the Inbox" button, and its way back: the row under `key`
-    /// changes place at once. It's this app's own setting, so there is no
-    /// answer to wait for.
-    fn toggle_review_inbox(&mut self, key: &str, cx: &mut Context<Self>) {
-        let in_inbox = self.settings.saved.review_in_inbox.get_or_insert_default();
-        if !in_inbox.remove(key) {
-            in_inbox.insert(key.to_owned());
+    /// The "Move out of the Inbox" button on a row moved there before
+    /// 4 Dec: the row under `key` goes back to its section at once. It's
+    /// this app's own setting, so there is no answer to wait for.
+    fn review_out_of_inbox(&mut self, key: &str, cx: &mut Context<Self>) {
+        if let Some(in_inbox) = self.settings.saved.review_in_inbox.as_mut() {
+            in_inbox.remove(key);
         }
         self.save_settings_soon(cx);
         self.notify_threads_panel(cx);
         cx.notify();
+    }
+
+    /// The folder a PR's thread starts in. First the folder of the thread
+    /// that made the PR (`made_by`, a reviewed PR's `thread_id`). Otherwise
+    /// the folder of the most recently active thread on this Mac whose
+    /// folder is named after the repo (convex/convex in ~/convex). None when
+    /// neither is known, and `threads.create` then uses the runner's default
+    /// folder; the thread's first message names the repo to `gh` either way.
+    fn review_thread_cwd(&self, repo: &str, made_by: Option<&str>) -> Option<String> {
+        if let Some(thread) = made_by.and_then(|id| self.threads.get(id)) {
+            if !thread.is_remote() && !thread.cwd.is_empty() {
+                return Some(thread.cwd.clone());
+            }
+        }
+        self.threads
+            .values()
+            .filter(|t| !t.is_remote())
+            .filter(|t| {
+                std::path::Path::new(&t.cwd)
+                    .file_name()
+                    .is_some_and(|name| name == repo)
+            })
+            .max_by(|a, b| a.last_activity_at.cmp(&b.last_activity_at))
+            .map(|t| t.cwd.clone())
+    }
+
+    /// The "Start a thread on it" button, and a click on a PR row drawn in
+    /// the Inbox: makes a new thread for the PR under `key` with
+    /// `threads.create`, whose first turn reviews the PR (a review request)
+    /// or reads its reviews (one of Seth's own). The row goes at once,
+    /// archived under `key` as `hide_review` does it and taken out of
+    /// `Saved::review_in_inbox`, so a second click can't start a second
+    /// thread. The new thread's PR tab is put in `saved_thread_tabs`, which
+    /// `main_context_maybe_changed` opens beside the thread whenever it is
+    /// opened. With `open` the thread is opened now. If the runner refuses,
+    /// the row comes back where it was and the error bar says why.
+    fn start_review_thread(
+        &mut self,
+        key: &str,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lists = &self.review_requests;
+        let request = lists.list.iter().find(|r| review_key(false, &r.url) == key);
+        let reviewed = lists
+            .reviewed
+            .iter()
+            .find(|r| review_key(true, &r.url) == key);
+        let (start, url, cwd) = match (request, reviewed) {
+            (Some(r), _) => (
+                r.thread(),
+                r.url.clone(),
+                self.review_thread_cwd(&r.repo, None),
+            ),
+            (None, Some(r)) => (
+                r.thread(),
+                r.url.clone(),
+                self.review_thread_cwd(&r.repo, r.thread_id.as_deref()),
+            ),
+            (None, None) => return,
+        };
+        crate::activity::menu_chosen(Some("Review requests > start thread".into()), None);
+        let was_in_inbox = self
+            .settings
+            .saved
+            .review_in_inbox
+            .as_mut()
+            .is_some_and(|in_inbox| in_inbox.remove(key));
+        self.hide_review(key, None, cx);
+        let mut params = json!({ "text": start.text, "title": start.title });
+        if let Some(cwd) = cwd {
+            params["cwd"] = json!(cwd);
+        }
+        let creating = crate::call_action(self.client.clone(), "threads.create", params);
+        let key = key.to_owned();
+        cx.spawn_in(window, async move |this, cx| {
+            let created = creating.await;
+            this.update_in(cx, |this, window, cx| {
+                let thread = created.map_err(|e| e.message).and_then(|v| {
+                    serde_json::from_value::<threadbear_core::inbox::ThreadSummary>(
+                        v["thread"].clone(),
+                    )
+                    .map_err(|e| e.to_string())
+                });
+                match thread {
+                    Ok(thread) => {
+                        let (id, cwd) = (thread.id.clone(), thread.cwd.clone());
+                        this.store_reply_summary(thread);
+                        let pr = threadbear_core::pull_requests::PrRef::parse(&url);
+                        if let Some(pr) = pr {
+                            this.side
+                                .update(cx, |side, _| side.remember_pr_cwd(&pr.url(), cwd));
+                            let panel = pr.panel_id();
+                            this.thread_panels.saved_thread_tabs.insert(
+                                crate::thread_panels::MainContext {
+                                    thread: Some(id.clone()),
+                                    project: None,
+                                    page: None,
+                                },
+                                crate::thread_panels::SavedThreadTabs {
+                                    panels: vec![panel.clone()],
+                                    selected: Some(panel),
+                                },
+                            );
+                        }
+                        if open {
+                            this.open(id, window, cx);
+                            this.main_context_maybe_changed(cx);
+                        }
+                    }
+                    Err(why) => {
+                        let saved = &mut this.settings.saved;
+                        if let Some(hidden) = saved.review_hidden.as_mut() {
+                            hidden.remove(&key);
+                        }
+                        if was_in_inbox {
+                            saved
+                                .review_in_inbox
+                                .get_or_insert_default()
+                                .insert(key.clone());
+                        }
+                        this.save_settings_soon(cx);
+                        this.show_error(
+                            format!("Couldn't start a thread on the pull request: {why}"),
+                            cx,
+                        );
+                    }
+                }
+                this.notify_threads_panel(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The third button on one of Seth's own reviewed PRs: closes the PR at
@@ -433,9 +573,11 @@ impl Threadbear {
         )
     }
 
-    /// The PR rows moved to the Inbox with a row's "Move to the Inbox"
-    /// button, for `render_sidebar` to place above the Inbox's threads:
-    /// review requests first, then reviewed PRs. None while searching.
+    /// The PR rows moved to the Inbox before 4 Dec, when a row's first
+    /// button listed the row there instead of starting a thread
+    /// (`Saved::review_in_inbox`), for `render_sidebar` to place above the
+    /// Inbox's threads: review requests first, then reviewed PRs. None while
+    /// searching.
     pub(crate) fn render_inbox_reviews(
         &mut self,
         searching: bool,
@@ -497,8 +639,10 @@ impl Threadbear {
     /// One PR row: a tile with the row's symbol, its title, and under it
     /// the repo, number and author or verdict, with how long it has waited
     /// at the line's end. Under the pointer, three buttons cover the time:
-    /// to the Inbox or back, Snooze, and Archive (a review request) or
-    /// Close (one of Seth's own PRs).
+    /// Start a thread on it (Move out of the Inbox on a row drawn there),
+    /// Snooze, and Archive (a review request) or Close (one of Seth's own
+    /// PRs). A click on a row drawn in the Inbox starts its thread and opens
+    /// it (`start_review_thread`); in its section it opens the PR.
     fn render_review_row(
         &mut self,
         row: ReviewRow,
@@ -540,13 +684,22 @@ impl Threadbear {
         };
         let (snooze_key, archive_key) = (row.key.clone(), row.key.clone());
         let (inbox_key, close_url, reviewed) = (row.key.clone(), row.url.clone(), row.reviewed);
-        let (inbox_symbol, inbox_tip) = if row.in_inbox {
+        let (click_key, in_inbox) = (row.key.clone(), row.in_inbox);
+        let (inbox_symbol, inbox_tip) = if in_inbox {
             (
                 "tray.and.arrow.up",
                 "Move out of the Inbox, back to its section",
             )
+        } else if reviewed {
+            (
+                "tray",
+                "Start a thread that reads the reviews. It comes to the Inbox when it's done",
+            )
         } else {
-            ("tray", "Move to the Inbox")
+            (
+                "tray",
+                "Start a thread that reviews it. It comes to the Inbox when it's done",
+            )
         };
         let (last_symbol, last_tip) = if reviewed {
             ("xmark.circle", "Close this pull request on GitHub")
@@ -564,9 +717,13 @@ impl Threadbear {
             .bg(buttons_behind)
             .child(
                 button(format!("review-inbox-{}", row.key), inbox_symbol, inbox_tip).on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.listener(move |this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
-                        this.toggle_review_inbox(&inbox_key, cx);
+                        if in_inbox {
+                            this.review_out_of_inbox(&inbox_key, cx);
+                        } else {
+                            this.start_review_thread(&inbox_key, false, window, cx);
+                        }
                     }),
                 ),
             )
@@ -632,8 +789,12 @@ impl Threadbear {
             }
             this.notify_threads_panel(cx);
         }))
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.open_review_request(&url, cx);
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            if in_inbox {
+                this.start_review_thread(&click_key, true, window, cx);
+            } else {
+                this.open_review_request(&url, cx);
+            }
         }))
         .child(
             div()
@@ -688,7 +849,8 @@ impl Threadbear {
         .into_any_element()
     }
 
-    /// A row or a mark clicked. `SidePane::follow_link` reads this app (the
+    /// A section's row or a mark clicked: the PR opens beside the open
+    /// thread. `SidePane::follow_link` reads this app (the
     /// open thread, the inlinePrs experiment), which it can't while this
     /// click's listener is still updating it, so it runs once the listener
     /// returns.

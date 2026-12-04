@@ -476,11 +476,14 @@ pub fn duration(seconds: u64) -> String {
 
 /// What "Ask Claude to review" sends as a new thread's first message.
 pub fn review_prompt(pr: &PrView) -> String {
+    review_prompt_for(&pr.url, pr.number)
+}
+
+/// `review_prompt`'s words for the PR at `url`, without reading the PR first.
+fn review_prompt_for(url: &str, number: u64) -> String {
     format!(
-        "Review this pull request: {}\n\nRead it with `gh pr view {} -R {}` and `gh pr diff`, check it out in a worktree if you need to run it, and tell me whether to merge it, with anything to ask the author. Don't merge, close or comment on it yourself.",
-        pr.url,
-        pr.number,
-        repo_of(&pr.url).unwrap_or_default()
+        "Review this pull request: {url}\n\nRead it with `gh pr view {number} -R {}` and `gh pr diff`, check it out in a worktree if you need to run it, and tell me whether to merge it, with anything to ask the author. Don't merge, close or comment on it yourself.",
+        repo_of(url).unwrap_or_default()
     )
 }
 
@@ -816,6 +819,44 @@ impl ReviewedPr {
             self.number,
             self.verdict_words()
         )
+    }
+}
+
+/// The first message and the title of the thread a sidebar PR row's "Start a
+/// thread in the Inbox" button makes (the app's `start_review_thread`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewThread {
+    pub text: String,
+    pub title: String,
+}
+
+impl ReviewRequest {
+    /// A thread that reviews the PR, as "Ask Claude to review" on its tab
+    /// starts.
+    pub fn thread(&self) -> ReviewThread {
+        ReviewThread {
+            text: review_prompt_for(&self.url, self.number),
+            title: format!("Review #{}: {}", self.number, self.title_shown()),
+        }
+    }
+}
+
+impl ReviewedPr {
+    /// A thread that reads the reviews of the user's own PR and says what
+    /// is left before it can merge.
+    pub fn thread(&self) -> ReviewThread {
+        let repo = format!("{}/{}", self.owner, self.repo);
+        ReviewThread {
+            text: format!(
+                "My pull request {} has been reviewed ({}).\n\nRead the reviews and every comment with `gh pr view {} -R {repo} --comments` and `gh api repos/{repo}/pulls/{}/comments`, and check its CI with `gh pr checks {} -R {repo}`. Tell me what each reviewer asked for and what is left to do before it can merge. Don't push, merge, close or comment on it yourself.",
+                self.url,
+                self.verdict_words(),
+                self.number,
+                self.number,
+                self.number
+            ),
+            title: format!("#{} reviewed: {}", self.number, self.title_shown()),
+        }
     }
 }
 
@@ -1276,6 +1317,30 @@ mod tests {
             "PR 91\nDraft. acme/app #91\nApproved by ann, bob"
         );
         assert_eq!(list[2].place(), "acme/app #92 \u{b7} Comments");
+    }
+
+    #[test]
+    fn a_pr_row_starts_a_thread_named_for_its_pr() {
+        let request = &ReviewRequest::decode_list(&serde_json::json!([
+            { "url": "https://github.com/convex/agent/pull/582", "owner": "convex", "repo": "agent", "number": 582, "title": "Durable turns", "author": "robelest" },
+        ]))[0];
+        let thread = request.thread();
+        assert_eq!(thread.title, "Review #582: Durable turns");
+        assert!(thread
+            .text
+            .starts_with("Review this pull request: https://github.com/convex/agent/pull/582\n"));
+        assert!(thread.text.contains("`gh pr view 582 -R convex/agent`"));
+
+        let reviewed = &ReviewedPr::decode_list(&serde_json::json!([
+            { "url": "https://github.com/acme/app/pull/90", "owner": "acme", "repo": "app", "number": 90, "title": "Resume uploads", "verdict": "approved", "by": ["ann", "bob"] },
+        ]))[0];
+        let thread = reviewed.thread();
+        assert_eq!(thread.title, "#90 reviewed: Resume uploads");
+        assert!(thread.text.starts_with(
+            "My pull request https://github.com/acme/app/pull/90 has been reviewed (Approved by ann, bob).\n"
+        ));
+        assert!(thread.text.contains("`gh pr checks 90 -R acme/app`"));
+        assert!(thread.text.contains("repos/acme/app/pulls/90/comments"));
     }
 
     #[test]
