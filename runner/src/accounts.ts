@@ -26,8 +26,12 @@ export type LoginProfile = { email?: string; planEnded?: true };
 // CLI's file without the fields, or values this doesn't know are left usable.
 const PERSONAL_PAID = new Set(['claude_pro', 'claude_max']);
 export function readLoginProfile(claudeJsonPath: string): LoginProfile | undefined {
+  const profile = parsedFile('profile', claudeJsonPath, parseLoginProfile);
+  return profile && { ...profile };
+}
+
+function parseLoginProfile(raw: string): LoginProfile | undefined {
   try {
-    const raw = fs.readFileSync(claudeJsonPath, 'utf8');
     const parsed = JSON.parse(raw) as { oauthAccount?: { emailAddress?: unknown; organizationType?: unknown; billingType?: unknown } };
     const o = parsed.oauthAccount;
     const out: LoginProfile = {};
@@ -44,12 +48,70 @@ export function readLoginProfile(claudeJsonPath: string): LoginProfile | undefin
 // which the CLI uses for a session that names none. Only that one key is
 // read. Absent, blank or not a string: the CLI's own default.
 export function readSettingsModel(settingsPath: string): string | undefined {
+  return parsedFile('model', settingsPath, parseSettingsModel);
+}
+
+function parseSettingsModel(raw: string): string | undefined {
   try {
-    const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as { model?: unknown };
+    const parsed = JSON.parse(raw) as { model?: unknown };
     return typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model.trim() : undefined;
   } catch {
     return undefined;
   }
+}
+
+// The account list is read again every 10 s (runner.ts armRescan), and a
+// .claude.json is a few hundred KB of the CLI's project history: parsing each
+// login's again every time was most of an idle runner's own work (4 Dec 2026).
+// So what a file parsed to is kept, and used again while the file's device,
+// inode, size, mtime and ctime are all as they were, which any write changes.
+// Only a file left alone for a few seconds is kept: on a disk that keeps
+// times coarsely, a second same-size write in the same tick would look like
+// the first. A file that couldn't be read (gone, EMFILE, locked) isn't kept.
+const parsedFiles = new Map<string, { stamp: string; value: unknown }>();
+const SETTLED_MS = 3_000;
+const MAX_PARSED_FILES = 256;
+function stampOf(st: fs.BigIntStats): string {
+  return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+}
+
+function parsedFile<T>(kind: string, file: string, parse: (raw: string) => T): T | undefined {
+  const key = `${kind}\0${file}`;
+  let raw: string;
+  let stamp: string;
+  let settled: boolean;
+  try {
+    const st = fs.statSync(file, { bigint: true });
+    stamp = stampOf(st);
+    const changedMs = Number((st.mtimeNs > st.ctimeNs ? st.mtimeNs : st.ctimeNs) / 1_000_000n);
+    settled = Date.now() - changedMs > SETTLED_MS;
+    const last = parsedFiles.get(key);
+    if (settled && last?.stamp === stamp) return last.value as T;
+    // Read through one open file, and kept under that file's own stamp only
+    // if nothing wrote to it meanwhile: a symlink switched to another file
+    // after the stat above can't put one file's parse under another's stamp
+    // (Codex's and Gemini's reviews, 4 Dec 2026).
+    const fd = fs.openSync(file, 'r');
+    try {
+      const opened = fs.fstatSync(fd, { bigint: true });
+      raw = fs.readFileSync(fd, 'utf8');
+      if (stampOf(opened) !== stamp || stampOf(fs.fstatSync(fd, { bigint: true })) !== stamp) settled = false;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    parsedFiles.delete(key);
+    return undefined;
+  }
+  const value = parse(raw);
+  if (!settled) {
+    parsedFiles.delete(key);
+    return value;
+  }
+  // Logins come and go: a runner that has seen this many paths starts over.
+  if (parsedFiles.size >= MAX_PARSED_FILES) parsedFiles.clear();
+  parsedFiles.set(key, { stamp, value });
+  return value;
 }
 
 // "claude-fable-5-1[1m]" is the 1M-context form of "claude-fable-5-1".
