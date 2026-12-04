@@ -2359,7 +2359,15 @@ impl Threadbear {
                     continue;
                 }
                 let folded = !searching && (self.folded.contains(section.key) || drag_active);
-                let total = section.rows.len();
+                // The PR rows Seth moved to the Inbox, above its threads
+                // (`render_inbox_reviews`).
+                let inbox_prs = if section.key == "inbox" {
+                    self.render_inbox_reviews(searching, &p, cx)
+                } else {
+                    Vec::new()
+                };
+                let no_inbox_prs = inbox_prs.is_empty();
+                let total = section.rows.len() + inbox_prs.len();
                 // The Archived section shows the most recent few (`ArchiveRows`).
                 let shown = if section.key == "archived" {
                     let selected = self
@@ -2407,6 +2415,9 @@ impl Threadbear {
                     drawn.push(key);
                     body.child(glided)
                 };
+                for (key, row) in inbox_prs {
+                    body = place(key, row, body);
+                }
                 for t in section.rows.iter().take(shown.0) {
                     let wake = (section.key == "hibernating")
                         .then(|| wakes.get(&t.id))
@@ -2486,7 +2497,7 @@ impl Threadbear {
                     body = place("more:archived".into(), more, body);
                 }
                 // Under the empty Inbox heading.
-                if section.key == "inbox" && section.rows.is_empty() && !searching {
+                if section.key == "inbox" && section.rows.is_empty() && no_inbox_prs && !searching {
                     // Confetti pops from here when the last thread leaves (confetti.rs).
                     let note = div()
                         .relative()

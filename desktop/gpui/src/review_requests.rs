@@ -9,13 +9,17 @@
 //   fix or merge. One that a thread made is a mark on that thread's row
 //   (`render_review_mark`) while the row is in Starred, Inbox or Running.
 //   Any other is a row of "Your reviewed PRs", a second section above the
-//   Inbox (`render_reviewed_prs`). Seth didn't want PR rows among the
+//   Inbox (`render_reviewed_prs`). Seth didn't want every PR row among the
 //   Inbox's threads.
 //
-// A PR row can be snoozed or archived from its hover buttons. That is kept
-// in this app's settings (`Saved::review_hidden`), not on GitHub: a snoozed
-// row comes back at its time, an archived one when the PR gets a new review
-// or the review is requested again (`pull_requests::review_hidden`).
+// A PR row has three hover buttons. "Move to the Inbox" lists that one row
+// at the top of the Inbox instead of in its section, and back
+// (`Saved::review_in_inbox`, `render_inbox_reviews`). Snooze hides the row
+// until its time (`Saved::review_hidden`). The third depends on whose PR it
+// is: on a review request it archives the row, in this app's settings only,
+// until the review is requested again (`pull_requests::review_hidden`); on
+// one of Seth's own reviewed PRs it closes the PR on GitHub
+// (`close_reviewed_pr`), as he asked.
 //
 // What a row says is threadbear_core::pull_requests' `ReviewRequest` and
 // `ReviewedPr`. A click opens the PR as a link from Highlights does: its tab
@@ -68,6 +72,11 @@ struct ReviewRow {
     key: String,
     /// `requested_at` or `reviewed_at`, kept with an archive.
     stamp: String,
+    /// One of the signed-in account's own reviewed PRs, not a review request:
+    /// its third button closes the PR (`close_reviewed_pr`).
+    reviewed: bool,
+    /// Listed in the Inbox, not in its section (`Saved::review_in_inbox`).
+    in_inbox: bool,
     url: String,
     title: String,
     /// The second line: repo, number, and the author or the verdict.
@@ -143,9 +152,6 @@ impl Threadbear {
     /// of PRs that have left both lists, so `Saved::review_hidden` doesn't
     /// grow for ever. True if any went.
     fn forget_gone_reviews(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(hidden) = self.settings.saved.review_hidden.as_mut() else {
-            return false;
-        };
         let lists = &self.review_requests;
         let live: Vec<String> = lists
             .list
@@ -153,7 +159,17 @@ impl Threadbear {
             .map(|r| review_key(false, &r.url))
             .chain(lists.reviewed.iter().map(|r| review_key(true, &r.url)))
             .collect();
-        let forgot = prune_review_hidden(hidden, &live, now_ms());
+        let saved = &mut self.settings.saved;
+        let mut forgot = saved
+            .review_hidden
+            .as_mut()
+            .is_some_and(|hidden| prune_review_hidden(hidden, &live, now_ms()));
+        // The rows moved to the Inbox whose PRs have left both lists.
+        if let Some(in_inbox) = saved.review_in_inbox.as_mut() {
+            let before = in_inbox.len();
+            in_inbox.retain(|key| live.contains(key));
+            forgot |= in_inbox.len() != before;
+        }
         if forgot {
             self.save_settings_soon(cx);
         }
@@ -208,98 +224,112 @@ impl Threadbear {
             .is_some_and(|t| !t.is_archived() && !t.snoozed(now))
     }
 
-    /// The Review requests section as `render_sidebar` places it just above
-    /// the Inbox heading: its heading, then a row a PR unless it's folded,
-    /// each with its key for the row motion. Left out with no rows to show,
-    /// and while searching (the search is of threads).
-    pub(crate) fn render_review_requests(
-        &mut self,
-        searching: bool,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> Vec<(String, AnyElement)> {
-        if searching {
-            return Vec::new();
+    /// Whether the row under `key` was moved to the Inbox.
+    fn review_in_inbox(&self, key: &str) -> bool {
+        self.settings
+            .saved
+            .review_in_inbox
+            .as_ref()
+            .is_some_and(|keys| keys.contains(key))
+    }
+
+    /// The "Move to the Inbox" button, and its way back: the row under `key`
+    /// changes place at once. It's this app's own setting, so there is no
+    /// answer to wait for.
+    fn toggle_review_inbox(&mut self, key: &str, cx: &mut Context<Self>) {
+        let in_inbox = self.settings.saved.review_in_inbox.get_or_insert_default();
+        if !in_inbox.remove(key) {
+            in_inbox.insert(key.to_owned());
         }
+        self.save_settings_soon(cx);
+        self.notify_threads_panel(cx);
+        cx.notify();
+    }
+
+    /// The third button on one of Seth's own reviewed PRs: closes the PR at
+    /// `url` on GitHub with `github.prAct`. The row goes at once, archived
+    /// under `key` as `hide_review` does it. If GitHub refuses, the row
+    /// comes back and the error bar says why. Once closed, the PR is in
+    /// neither list of the next `load_review_requests`.
+    fn close_reviewed_pr(&mut self, key: &str, url: &str, cx: &mut Context<Self>) {
+        self.hide_review(key, None, cx);
+        crate::activity::menu_chosen(Some("Review requests > close PR".into()), None);
+        let closing = crate::call_action(
+            self.client.clone(),
+            "github.prAct",
+            json!({ "url": url, "action": "close" }),
+        );
+        let key = key.to_owned();
+        cx.spawn(async move |this, cx| {
+            let closed = closing.await;
+            this.update(cx, |this, cx| match closed {
+                Ok(_) => this.load_review_requests(cx),
+                Err(e) => {
+                    if let Some(hidden) = this.settings.saved.review_hidden.as_mut() {
+                        hidden.remove(&key);
+                    }
+                    this.save_settings_soon(cx);
+                    this.notify_threads_panel(cx);
+                    this.show_error(
+                        format!("Couldn't close the pull request: {}", e.message),
+                        cx,
+                    );
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The review requests that aren't snoozed or archived, in the runner's
+    /// order (longest wait first), as rows.
+    fn request_rows(&self, p: &Palette, cx: &App) -> Vec<ReviewRow> {
         let now = now_ms();
         let (faint, secondary) = (p.faint, p.secondary);
         let (green, orange) = (style::tick_green(cx), style::needs_you_text(cx));
-        let requests: Vec<ReviewRow> = self
-            .review_requests
+        self.review_requests
             .list
             .iter()
-            .map(|r| ReviewRow {
-                key: review_key(false, &r.url),
-                stamp: r.requested_at.clone(),
-                url: r.url.clone(),
-                title: r.title_shown(),
-                place: r.place(),
-                waited: r.waited(now),
-                waited_colour: if r.late(now) { orange } else { faint },
-                tip: r.tip(now),
-                symbol: "arrow.triangle.pull",
-                symbol_colour: if r.draft { secondary } else { green },
+            .map(|r| {
+                let key = review_key(false, &r.url);
+                ReviewRow {
+                    in_inbox: self.review_in_inbox(&key),
+                    key,
+                    stamp: r.requested_at.clone(),
+                    reviewed: false,
+                    url: r.url.clone(),
+                    title: r.title_shown(),
+                    place: r.place(),
+                    waited: r.waited(now),
+                    waited_colour: if r.late(now) { orange } else { faint },
+                    tip: r.tip(now),
+                    symbol: "arrow.triangle.pull",
+                    symbol_colour: if r.draft { secondary } else { green },
+                }
             })
             .filter(|row| !self.review_is_hidden(&row.key, &row.stamp, now))
-            .collect();
-        if requests.is_empty() {
-            return Vec::new();
-        }
-        let folded = self.folded.contains(REQUESTS_KEY);
-        let heading = self.section_heading(
-            REQUESTS_KEY,
-            "Review requests",
-            "arrow.triangle.pull",
-            requests.len(),
-            folded,
-            true,
-            None,
-            p,
-            |this, cx| {
-                if !this.folded.remove(REQUESTS_KEY) {
-                    this.folded.insert(REQUESTS_KEY);
-                }
-                this.sidebar_settings_changed(cx);
-            },
-            cx,
-        );
-        let mut out = vec![(format!("heading:{REQUESTS_KEY}"), heading)];
-        if !folded {
-            for row in requests {
-                out.push((row.key.clone(), self.render_review_row(row, p, cx)));
-            }
-        }
-        out
+            .collect()
     }
 
-    /// The Your reviewed PRs section as `render_sidebar` places it between
-    /// Review requests and the Inbox heading: its heading, then, unless it's
-    /// folded, a row for each of Mike's reviewed PRs with no thread row to
-    /// be marked on (`review_thread_row`) that he hasn't snoozed or
-    /// archived, newest review first. Left out with no rows, and while
-    /// searching.
-    pub(crate) fn render_reviewed_prs(
-        &mut self,
-        searching: bool,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> Vec<(String, AnyElement)> {
-        if searching {
-            return Vec::new();
-        }
+    /// Seth's reviewed PRs with no thread row to be marked on
+    /// (`review_thread_row`) that aren't snoozed, newest review first, as
+    /// rows.
+    fn reviewed_rows(&self, p: &Palette, cx: &App) -> Vec<ReviewRow> {
         let now = now_ms();
         let faint = p.faint;
-        let reviewed: Vec<ReviewRow> = self
-            .review_requests
+        self.review_requests
             .reviewed
             .iter()
             .rev()
             .filter(|r| !self.review_thread_row(r, now))
             .map(|r| {
                 let (symbol, symbol_colour) = verdict_look(r.verdict, cx);
+                let key = review_key(true, &r.url);
                 ReviewRow {
-                    key: review_key(true, &r.url),
+                    in_inbox: self.review_in_inbox(&key),
+                    key,
                     stamp: r.reviewed_at.clone(),
+                    reviewed: true,
                     url: r.url.clone(),
                     title: r.title_shown(),
                     place: r.place(),
@@ -311,35 +341,116 @@ impl Threadbear {
                 }
             })
             .filter(|row| !self.review_is_hidden(&row.key, &row.stamp, now))
-            .collect();
-        if reviewed.is_empty() {
+            .collect()
+    }
+
+    /// One of the two PR sections as `render_sidebar` places them just above
+    /// the Inbox heading: its heading, then `rows` unless it's folded, each
+    /// with its key for the row motion. Nothing with no rows.
+    fn render_review_section(
+        &mut self,
+        key: &'static str,
+        title: &'static str,
+        symbol: &'static str,
+        rows: Vec<ReviewRow>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Vec<(String, AnyElement)> {
+        if rows.is_empty() {
             return Vec::new();
         }
-        let folded = self.folded.contains(REVIEWED_KEY);
+        let folded = self.folded.contains(key);
         let heading = self.section_heading(
-            REVIEWED_KEY,
-            "Your reviewed PRs",
-            "checkmark.circle",
-            reviewed.len(),
+            key,
+            title,
+            symbol,
+            rows.len(),
             folded,
             true,
             None,
             p,
-            |this, cx| {
-                if !this.folded.remove(REVIEWED_KEY) {
-                    this.folded.insert(REVIEWED_KEY);
+            move |this, cx| {
+                if !this.folded.remove(key) {
+                    this.folded.insert(key);
                 }
                 this.sidebar_settings_changed(cx);
             },
             cx,
         );
-        let mut out = vec![(format!("heading:{REVIEWED_KEY}"), heading)];
+        let mut out = vec![(format!("heading:{key}"), heading)];
         if !folded {
-            for row in reviewed {
+            for row in rows {
                 out.push((row.key.clone(), self.render_review_row(row, p, cx)));
             }
         }
         out
+    }
+
+    /// The Review requests section: the requests not moved to the Inbox.
+    /// Left out while searching (the search is of threads).
+    pub(crate) fn render_review_requests(
+        &mut self,
+        searching: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Vec<(String, AnyElement)> {
+        if searching {
+            return Vec::new();
+        }
+        let mut rows = self.request_rows(p, cx);
+        rows.retain(|row| !row.in_inbox);
+        self.render_review_section(
+            REQUESTS_KEY,
+            "Review requests",
+            "arrow.triangle.pull",
+            rows,
+            p,
+            cx,
+        )
+    }
+
+    /// The Your reviewed PRs section, between Review requests and the Inbox
+    /// heading: the reviewed PRs with no thread row that weren't moved to the
+    /// Inbox. Left out while searching.
+    pub(crate) fn render_reviewed_prs(
+        &mut self,
+        searching: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Vec<(String, AnyElement)> {
+        if searching {
+            return Vec::new();
+        }
+        let mut rows = self.reviewed_rows(p, cx);
+        rows.retain(|row| !row.in_inbox);
+        self.render_review_section(
+            REVIEWED_KEY,
+            "Your reviewed PRs",
+            "text.bubble",
+            rows,
+            p,
+            cx,
+        )
+    }
+
+    /// The PR rows moved to the Inbox with a row's "Move to the Inbox"
+    /// button, for `render_sidebar` to place above the Inbox's threads:
+    /// review requests first, then reviewed PRs. None while searching.
+    pub(crate) fn render_inbox_reviews(
+        &mut self,
+        searching: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Vec<(String, AnyElement)> {
+        if searching {
+            return Vec::new();
+        }
+        let mut rows = self.request_rows(p, cx);
+        rows.extend(self.reviewed_rows(p, cx));
+        rows.retain(|row| row.in_inbox);
+        rows.into_iter()
+            .map(|row| (row.key.clone(), self.render_review_row(row, p, cx)))
+            .collect()
     }
 
     /// The mark on a thread's row for a review of the PR it made: the
@@ -385,8 +496,9 @@ impl Threadbear {
 
     /// One PR row: a tile with the row's symbol, its title, and under it
     /// the repo, number and author or verdict, with how long it has waited
-    /// at the line's end. Under the pointer, Snooze and Archive buttons
-    /// cover the time.
+    /// at the line's end. Under the pointer, three buttons cover the time:
+    /// to the Inbox or back, Snooze, and Archive (a review request) or
+    /// Close (one of Seth's own PRs).
     fn render_review_row(
         &mut self,
         row: ReviewRow,
@@ -427,6 +539,20 @@ impl Threadbear {
             .child(icon(symbol, 13., secondary))
         };
         let (snooze_key, archive_key) = (row.key.clone(), row.key.clone());
+        let (inbox_key, close_url, reviewed) = (row.key.clone(), row.url.clone(), row.reviewed);
+        let (inbox_symbol, inbox_tip) = if row.in_inbox {
+            (
+                "tray.and.arrow.up",
+                "Move out of the Inbox, back to its section",
+            )
+        } else {
+            ("tray", "Move to the Inbox")
+        };
+        let (last_symbol, last_tip) = if reviewed {
+            ("xmark.circle", "Close this pull request on GitHub")
+        } else {
+            ("archivebox", "Archive until the review is requested again")
+        };
         let buttons = h_flex()
             .absolute()
             .right(px(TRAILING - 5.))
@@ -436,6 +562,14 @@ impl Threadbear {
             .gap(px(2.))
             .pl(px(6.))
             .bg(buttons_behind)
+            .child(
+                button(format!("review-inbox-{}", row.key), inbox_symbol, inbox_tip).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_review_inbox(&inbox_key, cx);
+                    }),
+                ),
+            )
             .child(
                 button(
                     format!("review-snooze-{}", row.key),
@@ -465,15 +599,16 @@ impl Threadbear {
                 })),
             )
             .child(
-                button(
-                    format!("review-archive-{}", row.key),
-                    "archivebox",
-                    "Archive until it gets a new review or request",
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.hide_review(&archive_key, None, cx);
-                })),
+                button(format!("review-archive-{}", row.key), last_symbol, last_tip).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        if reviewed {
+                            this.close_reviewed_pr(&archive_key, &close_url, cx);
+                        } else {
+                            this.hide_review(&archive_key, None, cx);
+                        }
+                    }),
+                ),
             );
         tipped!(
             h_flex()
@@ -565,7 +700,7 @@ impl Threadbear {
 
     /// The PR rows and marks for `sidebar_dump`, as drawn: scripts and specs
     /// read it. `rows` is the Review requests section, `reviewed` the Your
-    /// reviewed PRs section, `marks` those shown on a thread's row
+    /// reviewed PRs section, `inbox` the keys of the rows moved to the Inbox, `marks` those shown on a thread's row
     /// (`thread` is its id), and `hidden` the keys snoozed or archived.
     pub(crate) fn review_requests_dump(&self) -> Value {
         let now = now_ms();
@@ -573,7 +708,10 @@ impl Threadbear {
         let rows: Vec<Value> = lists
             .list
             .iter()
-            .filter(|r| !self.review_is_hidden(&review_key(false, &r.url), &r.requested_at, now))
+            .filter(|r| {
+                let key = review_key(false, &r.url);
+                !self.review_in_inbox(&key) && !self.review_is_hidden(&key, &r.requested_at, now)
+            })
             .map(|r| json!({ "url": r.url, "title": r.title_shown(), "place": r.place(), "waited": r.waited(now), "late": r.late(now), "draft": r.draft }))
             .collect();
         let reviewed = |r: &ReviewedPr| json!({ "url": r.url, "title": r.title_shown(), "place": r.place(), "waited": r.waited(now), "draft": r.draft, "thread": r.thread_id, "mark": r.verdict.short() });
@@ -584,7 +722,10 @@ impl Threadbear {
             .partition(|r| self.review_thread_row(r, now));
         let listed: Vec<Value> = loose
             .into_iter()
-            .filter(|r| !self.review_is_hidden(&review_key(true, &r.url), &r.reviewed_at, now))
+            .filter(|r| {
+                let key = review_key(true, &r.url);
+                !self.review_in_inbox(&key) && !self.review_is_hidden(&key, &r.reviewed_at, now)
+            })
             .map(reviewed)
             .collect();
         let marks: Vec<Value> = marks.into_iter().map(reviewed).collect();
@@ -595,6 +736,6 @@ impl Threadbear {
             .iter()
             .flat_map(|h| h.keys())
             .collect();
-        json!({ "folded": self.folded.contains(REQUESTS_KEY), "reviewedFolded": self.folded.contains(REVIEWED_KEY), "rows": rows, "reviewed": listed, "marks": marks, "hidden": hidden })
+        json!({ "folded": self.folded.contains(REQUESTS_KEY), "reviewedFolded": self.folded.contains(REVIEWED_KEY), "rows": rows, "reviewed": listed, "inbox": self.settings.saved.review_in_inbox, "marks": marks, "hidden": hidden })
     }
 }
