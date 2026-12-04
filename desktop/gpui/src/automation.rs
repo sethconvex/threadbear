@@ -1385,27 +1385,7 @@ fn step(
             cx,
         )),
         "menu-key" => {
-            let mut key = String::new();
-            for m in cmd["modifiers"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                key.push_str(match m {
-                    // ⌘ on the Mac, Control elsewhere.
-                    "cmd" => "secondary-",
-                    "ctrl" => "ctrl-",
-                    "opt" => "alt-",
-                    "shift" => "shift-",
-                    _ => "",
-                });
-            }
-            // GPUI calls Return "enter"; the free models write "return".
-            key.push_str(match text(cmd, "key") {
-                "return" => "enter",
-                k => k,
-            });
+            let key = menu_key_chord(cmd)?;
             window.press(&key, cx);
             Ok(json!("ok"))
         }
@@ -2221,6 +2201,66 @@ fn click_at(
             cx,
         );
         window.render_frame(cx);
+    }
+}
+
+/// `menu-key`'s chord in GPUI's words. The free models write the other
+/// names for a modifier too: on 3 Dec one sent "alt", which this dropped
+/// without a word, so ⌥⌘↓ went in as ⌘↓. An unknown one is now refused.
+fn menu_key_chord(cmd: &Value) -> Result<String, String> {
+    let mut key = String::new();
+    for m in cmd["modifiers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        key.push_str(match m {
+            // ⌘ on the Mac, Control elsewhere.
+            "cmd" | "command" => "secondary-",
+            "ctrl" | "control" => "ctrl-",
+            "opt" | "option" | "alt" => "alt-",
+            "shift" => "shift-",
+            _ => {
+                return Err(format!(
+                    "unknown modifier {m:?}: use cmd, opt, ctrl or shift"
+                ))
+            }
+        });
+    }
+    // GPUI calls Return "enter"; the free models write "return".
+    key.push_str(match text(cmd, "key") {
+        "return" => "enter",
+        k => k,
+    });
+    Ok(key)
+}
+
+#[cfg(test)]
+mod menu_key_tests {
+    use super::menu_key_chord;
+    use serde_json::json;
+
+    #[test]
+    fn takes_every_name_for_a_modifier() {
+        let chord = |mods: &[&str], key: &str| {
+            menu_key_chord(&json!({ "cmd": "menu-key", "key": key, "modifiers": mods }))
+        };
+        assert_eq!(
+            chord(&["alt", "cmd"], "down").unwrap(),
+            "alt-secondary-down"
+        );
+        assert_eq!(
+            chord(&["opt", "cmd"], "down").unwrap(),
+            "alt-secondary-down"
+        );
+        assert_eq!(
+            chord(&["option", "command"], "up").unwrap(),
+            "alt-secondary-up"
+        );
+        assert_eq!(chord(&["control", "shift"], "a").unwrap(), "ctrl-shift-a");
+        assert_eq!(chord(&[], "return").unwrap(), "enter");
+        assert!(chord(&["hyper"], "a").unwrap_err().contains("hyper"));
     }
 }
 

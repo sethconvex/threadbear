@@ -114,10 +114,18 @@ When('I choose the inbox button on {string} in the menu', async function (this: 
   await this.app.do({ cmd: 'menu-popover', click: title, trailing: true });
 });
 
+// The sidebar moves the row at once, before the snooze reaches the runner, so
+// asked straight after, a slow runner (stress's `slow`, up to 400 ms late)
+// hadn't had it yet (3 Dec): ask it again till it has, or 15 s.
 Then('the runner was asked to wake {string} when the Inbox empties', async function (this: ThreadbearWorld, title: string) {
-  const out = await this.app.do({ cmd: 'mock', method: 'threadByTitle', params: { title } });
-  const t = (JSON.parse(okValue(out)) as { thread: { wakeOnEmptyInbox?: boolean } }).thread;
-  assert.equal(t.wakeOnEmptyInbox, true, `the mock runner's summary: ${JSON.stringify(t)}`);
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    const out = await this.app.do({ cmd: 'mock', method: 'threadByTitle', params: { title } });
+    const t = (JSON.parse(okValue(out)) as { thread: { wakeOnEmptyInbox?: boolean } }).thread;
+    if (t.wakeOnEmptyInbox === true) return;
+    if (Date.now() > deadline) assert.fail(`the mock runner's summary: ${JSON.stringify(t)}`);
+    await sleep(120);
+  }
 });
 
 When('I ask to wake the thread {string} {string}', async function (this: ThreadbearWorld, title: string, said: string) {
