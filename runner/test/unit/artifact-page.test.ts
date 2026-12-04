@@ -54,6 +54,14 @@ test('artifacts allow up to 10 MiB and run authored scripts inside an opaque off
   assert.match(policy, /(?:^|; )media-src data: blob:(?:;|$)/);
 });
 
+test('a page without data gets no title strip, one with data keeps it for its access controls', async () => {
+  const plain = await artifactPage('<p>hi</p>', undefined, 'Mockup').text();
+  assert.doesNotMatch(plain, /<header>/);
+  assert.match(plain, /<title>Mockup<\/title>/);
+  const data = await artifactPage('<p>hi</p>', undefined, 'Party', { endpoint: `https://site.example/a/${slug}/data`, mode: 'owner', tables: [] }).text();
+  assert.match(data, /<header><span>Party<\/span><span class="badge">Owner access<\/span><\/header>/);
+});
+
 test('artifactPage streams stored Blob content as inert base64 for the viewer', async () => {
   const blob = new Blob(['<h1>Stored</h1>'], { type: 'application/octet-stream' });
   const response = artifactPage(blob, { 'Set-Cookie': clearArtifactTicketCookie(slug, true) });
