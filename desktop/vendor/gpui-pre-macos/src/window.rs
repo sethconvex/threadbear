@@ -892,7 +892,8 @@ impl MacWindowState {
     /// early (`handle_view_event`): scrolling straight after a key (opening
     /// a thread from the palette, then scrolling up it) otherwise showed
     /// pictures twice and skipped others, 2 to 3 gaps over 33 ms in each of
-    /// ADEMark's A11 scrolls on a Mac mini M4 against none before.
+    /// ADEMark's A11 scrolls on a Mac mini M4 against none before. Return,
+    /// Escape and Command shortcuts don't start it (`ends_typing`).
     fn frames_queue(&self) -> bool {
         self.is_fullscreen()
             || self.simple_fullscreen_state.is_some()
@@ -2626,7 +2627,6 @@ extern "C" fn handle_key_equivalent(
     }
     let window_state = unsafe { get_window_state(this) };
     let wakes = window_state.lock().ticks.wakes();
-    typed(&window_state, native_event);
     let handled = handle_key_event(this, native_event, true);
     // Backspace, the arrows and Return come this way, handled here.
     if handled.as_bool() {
@@ -2680,37 +2680,81 @@ fn is_app_shortcut_key(native_event: *mut AnyObject) -> bool {
 extern "C" fn handle_key_down(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let wakes = window_state.lock().ticks.wakes();
-    typed(&window_state, native_event);
     handle_key_event(this, native_event, false);
     draw_after_key(&window_state, wakes);
 }
 
-/// Threadbear: a key pressed, for `frames_queue`. Not a held key's repeats:
-/// holding an arrow or Page Down scrolls, which queued frames keep smooth.
-/// Page Up and Page Down only scroll, so they end the second instead.
-fn typed(window_state: &Rc<Mutex<MacWindowState>>, native_event: *mut AnyObject) {
-    if is_page_key(native_event) {
-        window_state.lock().typed_at = None;
-        return;
-    }
-    let repeat: bool = unsafe { msg_send![native_event, isARepeat] };
-    if !repeat {
-        window_state.lock().typed_at = Some(std::time::Instant::now());
+/// Threadbear: a key pressed, for `frames_queue`, once per key (after the
+/// key equivalent's copy of a key down is dropped) and knowing whether an
+/// input method is composing. Not a held key's repeats: holding an arrow or
+/// Page Down scrolls, which queued frames keep smooth. A key that isn't typing
+/// (`ends_typing`) ends the second instead. A key for a native view with the
+/// keyboard (a web panel's page) only ever ends it: the app's shortcuts reach
+/// this window then, but typing there doesn't draw here.
+fn typed(
+    window_state: &Mutex<MacWindowState>,
+    key_down: &KeyDownEvent,
+    composing: bool,
+    another_view: bool,
+) {
+    let mut lock = window_state.lock();
+    if ends_typing(&key_down.keystroke, composing) {
+        lock.typed_at = None;
+    } else if !key_down.is_held && !another_view {
+        lock.typed_at = Some(std::time::Instant::now());
     }
 }
 
-/// NSPageUpFunctionKey or NSPageDownFunctionKey.
-fn is_page_key(native_event: *mut AnyObject) -> bool {
-    let characters: *mut AnyObject = unsafe { msg_send![native_event, charactersIgnoringModifiers] };
-    if characters.is_null() {
+/// Keys that aren't typing, so frames queue again from their own frame on:
+/// Page Up and Page Down only scroll; Return (not Shift- or Option-Return, a
+/// new line) sends or opens, Escape closes, F1 to F35 and Command shortcuts
+/// run a command (opening Open Anything, going to another thread), all but
+/// Command's text edits (Delete, the arrows, Select All, Copy, Cut, Paste,
+/// Undo, with Shift selecting and Redo, and ⌥⇧⌘V Paste and Match Style).
+/// Otherwise with Option or Control too, Command is a shortcut (⌥⌘↓ goes to
+/// the next thread). While an input method composes, every key but a Command
+/// one is its, to choose, drop or convert a word, so they stay typing. What follows the others
+/// is a thread opening or a reply going out, often then scrolled, not more
+/// letters. Opening a thread from Open Anything and scrolling up it a fifth
+/// of a second later otherwise began the scroll inside the second after
+/// Return, and the layer going back to queueing at the scroll's first frame
+/// put that frame on the glass 34 to 66 ms after it was drawn, against 6 to
+/// 8 ms not queueing: a gap over 33 ms at most scrolls' start
+/// (docs/gpui-port/perf-typing.md).
+fn ends_typing(keystroke: &Keystroke, composing: bool) -> bool {
+    let key = keystroke.key.as_str();
+    let modifiers = &keystroke.modifiers;
+    if modifiers.platform {
+        if modifiers.control {
+            return true;
+        }
+        let edit = if modifiers.alt {
+            // Paste and Match Style.
+            modifiers.shift && key == "v"
+        } else if modifiers.shift {
+            // Selecting to a line's or the text's ends, and Redo.
+            matches!(key, "left" | "right" | "up" | "down" | "z")
+        } else {
+            matches!(
+                key,
+                "backspace" | "delete" | "left" | "right" | "up" | "down" | "a" | "c" | "x" | "v" | "z"
+            )
+        };
+        return !edit;
+    }
+    // An input method composing takes the keys first: Return, Escape, the
+    // function keys and the page keys choose, drop or convert a word.
+    if composing {
         return false;
     }
-    let length: usize = unsafe { msg_send![characters, length] };
-    if length != 1 {
-        return false;
+    match key {
+        "pageup" | "pagedown" | "escape" => true,
+        "enter" => !modifiers.shift && !modifiers.alt,
+        _ => key
+            .strip_prefix('f')
+            .and_then(|n| n.parse::<u8>().ok())
+            .is_some_and(|n| (1..=35).contains(&n)),
     }
-    let first: u16 = unsafe { msg_send![characters, characterAtIndex: 0usize] };
-    first == 0xF72C || first == 0xF72D
 }
 
 /// Threadbear: whether a scroll packet moves anything and isn't momentum,
@@ -2835,6 +2879,12 @@ extern "C" fn handle_key_event(
                 with_input_handler(this, |input_handler| input_handler.marked_text_range())
                     .flatten()
                     .is_some();
+            typed(
+                &window_state,
+                &key_down_event,
+                is_composing,
+                another_view_has_the_keyboard(this),
+            );
 
             // If we're composing, send the key to the input handler first;
             // otherwise we only send to the input handler if we don't have a matching binding.
@@ -4226,6 +4276,103 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(key: &str, set: impl FnOnce(&mut Modifiers)) -> Keystroke {
+        let mut modifiers = Modifiers::default();
+        set(&mut modifiers);
+        Keystroke {
+            modifiers,
+            key: key.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn keys_that_leave_the_text_end_the_typing_second() {
+        for (keystroke, composing) in [
+            (key("enter", |_| {}), false),
+            (key("escape", |_| {}), false),
+            (key("pageup", |_| {}), false),
+            (key("pagedown", |m| m.shift = true), false),
+            (key("f5", |_| {}), false),
+            (key("f35", |_| {}), false),
+            (key("k", |m| m.platform = true), false),
+            (key("]", |m| m.platform = true), false),
+            (key("enter", |m| m.platform = true), false),
+            (
+                key("down", |m| {
+                    m.platform = true;
+                    m.alt = true;
+                }),
+                false,
+            ),
+            (
+                key("c", |m| {
+                    m.platform = true;
+                    m.shift = true;
+                }),
+                false,
+            ),
+            (key("left", |m| {
+                m.platform = true;
+                m.control = true;
+            }), false),
+            (key("k", |m| m.platform = true), true),
+            (
+                key("v", |m| {
+                    m.platform = true;
+                    m.shift = true;
+                }),
+                false,
+            ),
+        ] {
+            assert!(ends_typing(&keystroke, composing), "{keystroke:?} ends it");
+        }
+    }
+
+    #[test]
+    fn typing_and_text_edits_keep_the_typing_second() {
+        for (keystroke, composing) in [
+            (key("a", |_| {}), false),
+            (key("f", |_| {}), false),
+            (key("f0", |_| {}), false),
+            (key("f36", |_| {}), false),
+            (key("backspace", |_| {}), false),
+            (key("left", |_| {}), false),
+            (key("space", |_| {}), false),
+            (key("enter", |m| m.shift = true), false),
+            (key("enter", |m| m.alt = true), false),
+            (key("enter", |_| {}), true),
+            (key("escape", |_| {}), true),
+            (key("v", |m| m.platform = true), false),
+            (key("z", |m| {
+                m.platform = true;
+                m.shift = true;
+            }), false),
+            (key("backspace", |m| m.platform = true), false),
+            (key("left", |m| m.platform = true), false),
+            (key("w", |m| m.alt = true), false),
+            (
+                key("left", |m| {
+                    m.platform = true;
+                    m.shift = true;
+                }),
+                false,
+            ),
+            (
+                key("v", |m| {
+                    m.platform = true;
+                    m.alt = true;
+                    m.shift = true;
+                }),
+                false,
+            ),
+            (key("f7", |_| {}), true),
+            (key("pagedown", |_| {}), true),
+        ] {
+            assert!(!ends_typing(&keystroke, composing), "{keystroke:?} keeps it");
+        }
+    }
 
     #[test]
     fn display_id_for_screen_handles_missing_metadata() {

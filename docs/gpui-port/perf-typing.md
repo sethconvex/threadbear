@@ -195,6 +195,74 @@ too, so that's a guess, not measured. Turning sync on as the scroll event
 arrives rather than at the next draw made no difference (2, 1, 1, 0, 2).
 It's only for a scroll begun within a second of a key.
 
+## Return, Escape and shortcuts aren't typing (5 Dec)
+
+What the late frame was, measured with a frame log on the same rented M4
+(each frame's commit time and Metal's `presentedTime`, on ADEMark's clock):
+not queueing, a frame reached the glass 6 to 8 ms after it was committed;
+queueing, about 23 ms once settled, but the first frames after the layer went
+back to queueing mid-motion took 34 to 66 ms, with the pipeline full behind
+them. A11 opens the long thread with Open Anything's Return, the thread's
+opening draws at every tick for about 170 ms, and the scroll starts about 200
+ms after Return, inside the second: so the scroll's first queued frame showed
+40 to 60 ms after the picture before it, the gap over 33 ms at most scrolls'
+start. Any switch back to queueing while something moves leaves a hole like
+that; switching while nothing moves leaves none.
+
+So Return or Enter (not Shift- or Option-Return, a new line), Escape, F1 to
+F35 and Command shortcuts now end the second instead of starting it
+(`ends_typing`, beside Page Up and Page Down): they send a reply, open or
+close something, or run a command, and what follows is a thread opening or a
+reply going out, often then scrolled, not more letters. Command's text edits
+(Delete, the arrows, Select All, Copy, Cut, Paste, Undo, with Shift selecting
+and Redo, and ⌥⇧⌘V Paste and Match Style) stay typing; otherwise with Option
+or Control too, Command is a shortcut (⌥⌘↓, the next thread). While an input
+method composes, every key but a Command one stays typing (Return, Escape,
+the function and page keys choose, drop or convert a word). The key is classified once, in `handle_key_event`, from
+GPUI's parsed keystroke, after a key equivalent's second copy is dropped; a
+key for a native view holding the keyboard (a web panel's page) can end the
+second but never starts it. Return still ends it where it doesn't send or
+open (a new line in the schedule message box, accepting a slash command, the
+terminal), Shift- and Option-Return still start it in Open Anything, which
+opens on them too, ⌘Z starts it when it reopens an archived thread rather
+than undoing an edit, and ⌘[ and ⌘] still end it where they indent (an editor, with
+Back and Forward unbound): while replies stream, that's one switch back to
+queueing, as the second's end always was. The other way, plain Down in the
+focused thread list opens the next thread and starts the second, so a scroll
+straight after it can still have the gap; telling that apart needs the app
+to say when a key opened something, which the platform layer can't see. Their own frame queues too, about a refresh
+slower than in the second (opening a thread from Open Anything, A11's open,
+went from about 31 to 49 ms; ADEMark's next best is 77).
+
+Same Mac, 5 scrolls a run, and typing while five agents stream:
+
+| | A11 gaps, each run | A8 p50 / p95, each run |
+|---|---|---|
+| Main (a scroll ends the second) | 1,1,2,0,1 / 0,1,1,1,0 / 2,0,1,2,2 | 25 / 43, 27 / 40, 28 / 46 |
+| Return, Escape, shortcuts end it | 0,0,0,1,0 / 0,1,0,0,1 / 0,0,0,1,0 / 1,0,0,0,0 | 26 / 42, 28 / 49, 28 / 45, 28 / 50 |
+
+The gaps left are single 33 ms intervals in the middle or end of a scroll,
+not its start. The one looked at in the frame log was a frame the app drew
+and presented on time that the capture saw as unchanged (two wheel events
+landing in one frame); frames always queueing had one in 5 too. A8's p95
+moves 40 to 50 between runs of the same build, so the change leaves typing
+where it was (it touches no letter key).
+
+Tried and dropped:
+
+- Always queueing, skipping a tick while two frames wait to be shown, so no
+  backlog builds (Gemini Neon's idea): scrolls 0,0,0,0,1, but typing p50 49 /
+  p95 58, since a queued frame takes about 23 ms to the glass however short
+  the queue.
+- Only a key's own frame not queueing: scrolls 0 in 5 and p95 44, but each
+  key's frame then waits behind the streaming frames already queued (p50 34),
+  and the layer switching back after every key stalled the streaming replies
+  about once a key (32 stalls in A8's 60 keys, against 1).
+- Ending the second at the first tick that draws nothing: streams have such
+  ticks between words, so it switched back often (p95 53, stalls).
+- Starting the second only for a key while the window draws at every tick:
+  Open Anything's keys come while the thread list draws, so no change.
+
 ## What's left
 
 - The main thread is about 40% busy with five streams, and a key that
