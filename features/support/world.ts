@@ -180,6 +180,9 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   // the mock's made-up PR.
   if (pickle.tags.some((t) => t.name === '@inline-prs')) process.env.TB_MOCK_PRS = '1';
   else delete process.env.TB_MOCK_PRS;
+  // Two PRs waiting on a review, for the sidebar's Review requests.
+  if (pickle.tags.some((t) => t.name === '@review-requests')) process.env.TB_MOCK_REVIEWS = '1';
+  else delete process.env.TB_MOCK_REVIEWS;
   // Its files read 3 s after the rest of it, as a big PR's are.
   if (pickle.tags.some((t) => t.name === '@slow-pr-files')) process.env.TB_MOCK_PR_FILES_MS = '3000';
   else delete process.env.TB_MOCK_PR_FILES_MS;

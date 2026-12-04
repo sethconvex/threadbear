@@ -520,6 +520,9 @@ impl SidebarState {
                     if twentieth {
                         t.refresh_dock_badge();
                     }
+                    if n.is_multiple_of(crate::review_requests::POLL_SECS) {
+                        t.load_review_requests(cx);
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -1981,6 +1984,14 @@ impl Threadbear {
             );
         } else {
             for section in sections.iter() {
+                // The PRs waiting on a review, just above the Inbox
+                // (review_requests.rs).
+                if section.key == "inbox" {
+                    for (key, row) in self.render_review_requests(searching, &p, cx) {
+                        list = list.child(motion.row(&key, row));
+                        drawn.push(key);
+                    }
+                }
                 // Empty sections other than Inbox are left out, and Inbox too
                 // while searching (`ThreadSection`).
                 if section.rows.is_empty() && (section.key != "inbox" || searching) {
@@ -3511,7 +3522,7 @@ impl Threadbear {
             .iter()
             .find(|s| s.key == "archived")
             .map_or(0, |s| s.rows.len());
-        json!({ "mode": "inbox", "sections": sections, "snoozed": snoozed, "archived": archived, "sort": self.sidebar.order.name(), "loading": !self.sidebar.loaded, "nested": nesting.is_some() })
+        json!({ "mode": "inbox", "reviewRequests": self.review_requests_dump(), "sections": sections, "snoozed": snoozed, "archived": archived, "sort": self.sidebar.order.name(), "loading": !self.sidebar.loaded, "nested": nesting.is_some() })
     }
 
     /// `row` as `dump` shows the open thread (`selection`).

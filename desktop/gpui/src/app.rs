@@ -185,6 +185,9 @@ pub struct Threadbear {
     pub(crate) restoring_place: bool,
     /// The Librarian view (librarian.rs).
     pub(crate) librarian: crate::librarian::LibrarianState,
+    /// The open PRs waiting on Mike's review and his own reviewed PRs, for
+    /// the sidebar's two sections above the Inbox (review_requests.rs).
+    pub(crate) review_requests: crate::review_requests::ReviewRequests,
     /// The Recipes view (recipes.rs), with the `recipes` experiment on.
     pub(crate) recipes: crate::recipes::RecipesState,
     /// What the Librarian page's picture says when it's poked.
@@ -527,10 +530,18 @@ impl Threadbear {
         let settings_open_rows = settings.saved.projects_open_rows.clone();
         let folded: HashSet<&'static str> = match &settings.saved.collapsed_sections {
             // The section keys are the Swift enum's raw values.
-            Some(saved) => ["starred", "inbox", "running", "hibernating", "archived"]
-                .into_iter()
-                .filter(|k| saved.iter().any(|s| s == k))
-                .collect(),
+            Some(saved) => [
+                "starred",
+                crate::review_requests::REQUESTS_KEY,
+                crate::review_requests::REVIEWED_KEY,
+                "inbox",
+                "running",
+                "hibernating",
+                "archived",
+            ]
+            .into_iter()
+            .filter(|k| saved.iter().any(|s| s == k))
+            .collect(),
             None => HashSet::from(["hibernating", "archived"]),
         };
         let mut this = Threadbear {
@@ -618,6 +629,7 @@ impl Threadbear {
             inbox_feed: Default::default(),
             restoring_place: false,
             librarian: crate::librarian::LibrarianState::new(),
+            review_requests: Default::default(),
             recipes: crate::recipes::RecipesState::new(),
             librarian_pokes: crate::home_page::Pokes::new(crate::home_page::Art::Librarian),
             usage,
@@ -1048,6 +1060,7 @@ impl Threadbear {
                     self.load_list(cx);
                     self.refresh_restart(cx);
                     self.load_projects(cx);
+                    self.load_review_requests(cx);
                     self.load_runner_settings(cx);
                     self.load_schedules(cx);
                     self.load_remote(cx);
