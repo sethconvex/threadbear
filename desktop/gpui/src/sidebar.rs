@@ -812,6 +812,7 @@ impl Threadbear {
                     self.new_thread.focus_pending = true;
                 } else if box_had_keys {
                     window.focus(&self.root_focus, cx);
+                    crate::web_panels::keyboard_to_app(window);
                 }
                 cx.notify();
             }
