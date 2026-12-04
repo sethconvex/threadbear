@@ -14,7 +14,7 @@ import type { ModelResult } from '../../src/models/index.ts';
 import { HELD_MAIL_HEAD } from '../../src/runner/mail.ts';
 import { OUTSIDE_LIFTED } from '../../src/runner/outside.ts';
 import { FakeClock, type Clock } from '../../src/clock.ts';
-import { BELL_CHECK_MS, BELL_RETRY_MS, RING_GAP_MS, PASS_CHECK_SYSTEM, spawnBell, MailWatch, SORT_SYSTEM, UNTRUSTED, digestText, dueSlot, isBuildEmail, mailWatchSettings, mailWatchStatus, migrateMailWatchSetting, parseEmails, quoted, readSort, setMailWatchEnabled, type Email, type MailThread, type BellEvents, type MailWatchDeps, type MailWatchSettings } from '../../src/mail-watch.ts';
+import { BELL_CHECK_MS, BELL_RETRY_MS, RING_GAP_MS, PASS_CHECK_SYSTEM, spawnBell, spawnMark, MailWatch, SORT_SYSTEM, UNTRUSTED, digestText, dueSlot, isBuildEmail, mailWatchSettings, mailWatchStatus, migrateMailWatchSetting, parseEmails, quoted, readSort, setMailWatchEnabled, type Email, type MailDecision, type MailThread, type BellEvents, type MailWatchDeps, type MailWatchSettings } from '../../src/mail-watch.ts';
 
 const quietLog = { info() {}, warn() {}, error() {}, debug() {} } as unknown as Logger;
 
@@ -26,7 +26,7 @@ function fakeClock(start = Date.parse('2026-11-20T01:30:00Z')) {
 }
 
 // A watcher over a fake host, mailbox and model.
-function watcher(opts: { emails?: Email[][]; answers?: string[]; settings?: MailWatchSettings; threads?: MailThread[]; check?: boolean; decisions?: string; home?: string; run?: () => Promise<string>; clock?: Clock; bell?: MailWatchDeps['bell']; looks?: () => boolean; passes?: boolean } = {}) {
+function watcher(opts: { emails?: Email[][]; answers?: string[]; settings?: MailWatchSettings; threads?: MailThread[]; check?: boolean; decisions?: string; home?: string; run?: () => Promise<string>; mark?: MailWatchDeps['mark']; log?: Logger; clock?: Clock; bell?: MailWatchDeps['bell']; looks?: () => boolean; passes?: boolean } = {}) {
   const home = opts.home ?? tmpDir();
   const userHome = tmpDir();
   // Tests that pass their own clock (the doorbell's) never call set.
@@ -37,6 +37,7 @@ function watcher(opts: { emails?: Email[][]; answers?: string[]; settings?: Mail
   const sent: { id: string; text: string; outside?: true }[] = [];
   const passed: { id: string; text: string; answers?: string }[] = [];
   const started: { text: string; title: string; cwd: string; careful?: boolean; outside?: boolean }[] = [];
+  const marked: MailDecision[][] = [];
   const opened = new Set<string>();
   const mailbox = [...(opts.emails ?? [])];
   const answers = [...(opts.answers ?? [])];
@@ -50,12 +51,15 @@ function watcher(opts: { emails?: Email[][]; answers?: string[]; settings?: Mail
     home,
     userHome,
     clock,
-    log: quietLog,
+    log: opts.log ?? quietLog,
     timeZone: 'Australia/Perth',
     looks: opts.looks ?? (() => true),
     ...(opts.bell ? { bell: opts.bell } : {}),
     settings: () => ({ command: 'fetch', ...(decisionsFile ? { decisions: [decisionsFile] } : {}), ...opts.settings }),
     run: opts.run ?? (async () => JSON.stringify(mailbox.shift() ?? [])),
+    mark: opts.mark ?? (async (_cmd, decisions) => {
+      marked.push(decisions);
+    }),
     isPrivate: (cwd) => cwd.startsWith('/private-'),
     generate: async (p): Promise<ModelResult<string>> => {
       calls.push({ system: p.system, prompt: p.prompt, ...(p.strong ? { strong: true } : {}) });
@@ -78,7 +82,7 @@ function watcher(opts: { emails?: Email[][]; answers?: string[]; settings?: Mail
       open: (id) => opened.has(id),
     },
   });
-  return { w, home, clock, calls, woke, held, passed, sent, started, opened, state: () => w.read() };
+  return { w, home, clock, calls, woke, held, passed, sent, started, marked, opened, state: () => w.read() };
 }
 
 const PETER: Email = { id: 'g:1a1f:2', account: 'mike@example.com', from: 'Peter <pb@example.com>', subject: 'Calendar voting website', text: 'Thanks Mike. 1. Everyone picks their 1st, 2nd and 3rd favourites.', threadId: '1a1f' };
@@ -758,6 +762,94 @@ test('mailWatch: build emails are marked seen without calling the model, waking,
   assert.equal(crowdedOut?.ignored, 40);
   assert.equal(crowdedOut?.woke, 1);
   assert.equal(crowded.calls.length, 1);
+});
+
+test('mailWatch: markCommand receives handled, later, ignored and build decisions with why, and failures never block seen', async () => {
+  const infos: Array<{ msg: string; fields?: Record<string, unknown> }> = [];
+  const warns: Array<{ msg: string; fields?: Record<string, unknown> }> = [];
+  const log = {
+    info(msg: string, fields?: Record<string, unknown>) {
+      infos.push({ msg, fields });
+    },
+    warn(msg: string, fields?: Record<string, unknown>) {
+      warns.push({ msg, fields });
+    },
+    error() {},
+    debug() {},
+  } as unknown as Logger;
+
+  const t = watcher({
+    log,
+    emails: [[GH_RUN_FAILED, PETER, APPLE, NEWSLETTER]],
+    threads: [PARKED, WALKIES],
+    settings: { markCommand: 'stamp' },
+    answers: [
+      sortAnswer([
+        { id: PETER.id, wake: ['403bb720'], why: 'Peter replied as waited for' },
+        { id: APPLE.id, tell: ['105a9cba'], why: 'Walkies App Store rejection' },
+        { id: NEWSLETTER.id, why: 'Weekly JS newsletter' },
+      ]),
+    ],
+  });
+  await t.w.look();
+  const flat = t.marked.flat();
+  assert.equal(flat.length, 4);
+  const byId = new Map(flat.map((d) => [d.email.id, d]));
+  assert.deepEqual(byId.get(GH_RUN_FAILED.id)?.outcome, 'ignored');
+  assert.deepEqual(byId.get(GH_RUN_FAILED.id)?.actions, ['build']);
+  assert.deepEqual(byId.get(PETER.id)?.outcome, 'handled');
+  assert.deepEqual(byId.get(PETER.id)?.actions, ['woke']);
+  assert.deepEqual(byId.get(PETER.id)?.threads, [{ id: PARKED.id, title: PARKED.title }]);
+  assert.equal(byId.get(PETER.id)?.why, 'Peter replied as waited for');
+  assert.deepEqual(byId.get(APPLE.id)?.outcome, 'later');
+  assert.deepEqual(byId.get(APPLE.id)?.actions, ['held']);
+  assert.deepEqual(byId.get(NEWSLETTER.id)?.outcome, 'ignored');
+  assert.deepEqual(byId.get(NEWSLETTER.id)?.actions, []);
+  assert.equal(byId.get(NEWSLETTER.id)?.why, 'Weekly JS newsletter');
+  const looked = infos.find((x) => x.msg === 'email watch looked');
+  assert.ok(looked?.fields && Array.isArray(looked.fields.decisions));
+  assert.equal((looked.fields.decisions as Array<{ why?: string }>).find((d) => d.why === 'Weekly JS newsletter')?.why, 'Weekly JS newsletter');
+
+  // A failing markCommand warns once and still records every email as seen.
+  const failing = watcher({
+    log,
+    emails: [[NEWSLETTER]],
+    settings: { markCommand: 'stamp' },
+    answers: [sortAnswer([{ id: NEWSLETTER.id, why: 'newsletter' }])],
+    mark: async () => {
+      throw new Error('gateway down');
+    },
+  });
+  await failing.w.look();
+  assert.deepEqual(failing.state().seen, [NEWSLETTER.id]);
+  assert.ok(warns.some((w) => w.msg === 'email watch: markCommand failed'));
+  assert.match(SORT_SYSTEM, /Human code reviews/i);
+});
+
+test('mailWatch: spawnMark passes JSON decisions on stdin with THREADBEAR_MAIL_STATE', async () => {
+  const dir = tmpDir();
+  const outFile = path.join(dir, 'captured.json');
+  const script = path.join(dir, 'mark.mjs');
+  fs.writeFileSync(
+    script,
+    `import fs from 'node:fs';
+let buf = '';
+for await (const c of process.stdin) buf += c;
+fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ state: process.env.THREADBEAR_MAIL_STATE, body: JSON.parse(buf) }));
+`,
+  );
+  const sample: MailDecision[] = [
+    {
+      email: { id: 'g:1:1', account: 'mike@example.com', threadId: 't1', subject: '🐻 "quoted" PR #27177' },
+      outcome: 'later',
+      actions: ['piled'],
+      why: 'Human PR review',
+    },
+  ];
+  await spawnMark(`${JSON.stringify(process.execPath)} ${JSON.stringify(script)}`, sample, { THREADBEAR_MAIL_STATE: '/tmp/state.json' }, dir);
+  const got = JSON.parse(fs.readFileSync(outFile, 'utf8'));
+  assert.equal(got.state, '/tmp/state.json');
+  assert.deepEqual(got.body, sample);
 });
 
 // ------------------------------------------------------- the runner's side
