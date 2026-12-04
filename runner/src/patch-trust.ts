@@ -151,6 +151,9 @@ export interface PatchTrustStore extends PatchGate {
   // repo's trust (PatchTrust).
   unvouch?(dir: string): void;
   vouch?(dir: string): void;
+  // A worktree's `.threadbear` Threadbear just checked out from main itself,
+  // as git has it from `at` on, holding `fp` then (worktrees.ts asGitFrom).
+  madeFresh?(folder: string, asGit: { at: number; fp: string }): void;
   // Whether the list of those is one this runner can rely on: written by
   // a runner that keeps it (version 2), and readable. When it isn't, the
   // runner works the list out again from its threads before anything
@@ -501,6 +504,42 @@ export class PatchTrust implements PatchTrustStore {
     if (had) this.saveUnvouched();
     // Off the trust file's old array too, by writing the file without it.
     if (this.legacyUnvouched.delete(real)) this.save();
+  }
+
+  // A `.threadbear` folder in a worktree Threadbear just made from main (or
+  // a spare it reset to main), holding what git has there and nothing else
+  // from `at` on, and `fp` then (read before git looked, so a write since
+  // isn't taken in with it). What was there before went with the reset, and a hold on
+  // it with that: its look for writes it didn't make (heldWhy) starts again
+  // from `at`, so a window some other thread had open while git rewrote it
+  // doesn't keep the next thread's setup from running (THREADBEAR-3P, 4 Dec
+  // 2026). Only for a repo already trusted; a link isn't the folder. Not
+  // where trust goes by what a folder holds (Windows): a fingerprint read
+  // apart from git's look can't say it was git's, and a setup doesn't run
+  // there by itself anyway. The record changes only once it's saved.
+  madeFresh(folder: string, { at, fp }: { at: number; fp: string }): void {
+    if (this.byContent) return;
+    let real: string;
+    try {
+      const st = fs.lstatSync(folder);
+      if (!st.isDirectory() || st.isSymbolicLink()) return;
+      real = realpath(path.resolve(folder));
+    } catch {
+      return;
+    }
+    if (this.repos.status === 'broken') return;
+    const key = folderKeyOfDir(path.dirname(path.resolve(folder)));
+    const rec = this.repos.get(key) ?? (this.alwaysFor(key, real) ? this.repos.ensure(key, 0) : undefined);
+    if (!rec) return;
+    const before = rec.dirs;
+    rec.dirs = { ...before };
+    this.repos.setDir(rec, real, { at, fp, seen: at });
+    try {
+      this.repos.save();
+    } catch (e) {
+      rec.dirs = before;
+      throw e;
+    }
   }
 
   unvouchedKnown(): boolean {

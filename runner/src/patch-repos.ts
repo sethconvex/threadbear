@@ -125,8 +125,16 @@ export class RepoStore {
   setDir(r: RepoRecord, dir: string, rec: DirRecord): void {
     delete r.dirs[dir];
     r.dirs[dir] = rec;
+    // The oldest go past the limit, but never a held one: a new worktree's
+    // record (patch-trust.ts madeFresh) mustn't end another folder's hold.
     const names = Object.keys(r.dirs);
-    for (const old of names.slice(0, Math.max(0, names.length - DIRS_KEPT))) delete r.dirs[old];
+    let over = names.length - DIRS_KEPT;
+    for (const old of names) {
+      if (over <= 0) return;
+      if (old === dir || r.dirs[old]?.held) continue;
+      delete r.dirs[old];
+      over--;
+    }
   }
 
   save(): void {
