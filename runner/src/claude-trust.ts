@@ -27,6 +27,8 @@ import { dirKey, hashFileCached, inspectPathEntry, isStandardRuntimeBinary, look
 import { allowCommand } from './shell-allowlist.ts';
 import { IS_WINDOWS, realPath } from './platform.ts';
 import { recording } from './look-record.ts';
+import { heldMode } from './runner/outside.ts';
+import type { OutsideMark } from './protocol.ts';
 
 // The id the folder's entry has in a thread's `patches`.
 export const CLAUDE_PATCH_ID = 'claude-settings';
@@ -152,12 +154,13 @@ export type ClaudeOptions = {
   grants?: boolean;
 };
 
-// A thread's options: grants count unless it's in Full. A thread switched
-// out of Full gets a fresh CLI at its next message when its folder's
-// grants aren't trusted (runner.deliver), as a mode change applies from
-// the next turn.
-export function claudeOptions(rec: { permissionMode: PermissionMode }): ClaudeOptions {
-  return { grants: rec.permissionMode !== 'full' };
+// A thread's options: grants count unless it's in Full (the mode its agent
+// works on: held below Full after an email, runner/outside.ts). A thread
+// switched out of Full gets a fresh CLI at its next message when its
+// folder's grants aren't trusted (runner.deliver), as a mode change applies
+// from the next turn.
+export function claudeOptions(rec: { permissionMode: PermissionMode; outside?: OutsideMark }): ClaudeOptions {
+  return { grants: heldMode(rec) !== 'full' };
 }
 
 // What in `cwd`'s Claude Code settings runs a command (or, with `grants`,

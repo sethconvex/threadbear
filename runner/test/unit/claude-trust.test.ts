@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { FakeAccounts, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
 import { escapeRegExp, skipOnWindows } from '../helpers/platform.ts';
 import { checkSummary } from '../helpers/protocol-check.ts';
-import { claudeCommands, claudeCommandsKinds, claudeSettingsWithoutCommands, CLAUDE_PATCH_ID, indexOddity, setMaxWalkForTests } from '../../src/claude-trust.ts';
+import { claudeCommands, claudeCommandsKinds, claudeOptions, claudeSettingsWithoutCommands, CLAUDE_PATCH_ID, indexOddity, setMaxWalkForTests } from '../../src/claude-trust.ts';
 import { PatchTrust } from '../../src/patch-trust.ts';
 import { aheadFails, lookAhead, type AheadLook } from '../../src/look-ahead.ts';
 import { RACY_MS, setRacyMsForTests } from '../../src/look-record.ts';
@@ -1645,4 +1645,10 @@ test('a git index read to its checksum: one cut short, or with an extension runn
   // An extension whose size runs past the checksum.
   const ext = Buffer.concat([index.subarray(0, index.length - 20), Buffer.from('TREE'), Buffer.from([0, 0, 0x10, 0]), index.subarray(index.length - 20)]);
   assert.match(indexOddity(ext) ?? '', /end/);
+});
+
+test("a Full thread an email holds back counts its folder's grants, as an Auto one does (runner/outside.ts)", () => {
+  assert.equal(claudeOptions({ permissionMode: 'full' }).grants, false);
+  assert.equal(claudeOptions({ permissionMode: 'full', outside: { source: 'email', since: '2026-12-03T04:00:00Z' } }).grants, true);
+  assert.equal(claudeOptions({ permissionMode: 'auto' }).grants, true);
 });

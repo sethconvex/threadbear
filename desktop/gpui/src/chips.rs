@@ -133,6 +133,11 @@ pub(crate) fn card_frame(cx: &App) -> Div {
 /// A thread's or a page's card (ThreadChipCard, LinkPeekCard): its title,
 /// where it is, and that a click opens it.
 pub(crate) fn words_card(title: &str, detail: &str, cx: &App) -> AnyElement {
+    words_card_saying(title, detail, "Click to open", cx)
+}
+
+/// `words_card` with its own last line, for what a click does.
+pub(crate) fn words_card_saying(title: &str, detail: &str, footer: &str, cx: &App) -> AnyElement {
     card_frame(cx)
         .w(px(300.))
         .px(px(12.))
@@ -163,7 +168,7 @@ pub(crate) fn words_card(title: &str, detail: &str, cx: &App) -> AnyElement {
                         .text_size(px(size::SMALL))
                         .line_height(px(style::natural_line(size::SMALL)))
                         .text_color(style::tertiary_label(cx))
-                        .child("Click to open"),
+                        .child(footer.to_owned()),
                 ),
         )
         .into_any_element()

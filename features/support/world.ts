@@ -190,6 +190,9 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   // Example annotations only; the review board itself is always on.
   if (pickle.tags.some((t) => t.name === '@review.canvas')) process.env.TB_MOCK_REVIEW_NOTES = '1';
   else delete process.env.TB_MOCK_REVIEW_NOTES;
+  // Reviews drawn in the thread: the inlineReviews experiment on.
+  if (pickle.tags.some((t) => t.name === '@review.inline')) process.env.TB_MOCK_INLINE_REVIEWS = '1';
+  else delete process.env.TB_MOCK_INLINE_REVIEWS;
   // Agent Archive in the sidebar's search: the archive experiment on, with
   // the mock's made-up sessions, and its answers slow with @slow-archive.
   if (pickle.tags.some((t) => t.name === '@archive')) process.env.TB_MOCK_ARCHIVE = '1';

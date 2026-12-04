@@ -179,10 +179,10 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   `Not ended: read this card as the user will` (`plainCardNudge`), asking the
   agent to reread its question, labels and `does` lines (or its `next` rows,
   hours later with the thread forgotten: no jargon, coined names, unexplained
-  follow-ups, or filler) and reword them plainly. Called again, it's taken as
-  it is. A card linking `review:` is left alone (lettered mockups are fine).
-  Nothing reaches the app. It's a note, not a description line: in replays of
-  cards Mike couldn't follow, the line changed nothing and the note rewrote them.
+  follow-ups, or filler) and reword them plainly. A card offering the picture
+  after the pick (`defersPicture`) is asked for rough versions in `show_options`
+  first. Called again, it's taken as it is. A card linking `review:` is left
+  alone. Nothing reaches the app. In replays a description line changed nothing.
 - **Done in a project still going.** A Done card (`needs: "nothing"`) in a
   thread Mike started (no `startedBy`) that's in a project not archived is
   refused once a turn, with an error result that starts `Not ended: this
@@ -740,9 +740,9 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   entry can be `{ thread, until }` instead of an id: `until` (up to 200
   characters, read on after "until": "it reports the I/O saving") is what
   it waits for that thread to have done. Such a wait ignores finishes and
-  is done when a librarian look at that thread says it's `met` (see the
-  librarian's `waited-on` look), or the thread is archived or deleted;
-  the wake-up message quotes `until` and the librarian's reason. The
+  is done when a librarian look at that thread says it's `met` from what it
+  has said since the `end_turn` that stands (the entry's `seq`; see the
+  librarian's `waited-on` look), or the thread is archived or deleted. The
   handler refuses its own id, an archived thread, an unknown id and
   `needs: "you"`; one gone by the time the turn ends is left out with a
   note, and if none are left the thread stays in the inbox. Any refused

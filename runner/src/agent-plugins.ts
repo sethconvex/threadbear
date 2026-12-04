@@ -663,7 +663,7 @@ export class AgentPluginsStore {
 
   add(rawDir: string): { plugin: PluginView; list: PluginsListResponse } {
     if (!this.experimentEnabled()) {
-      throw new RpcError(ErrorCode.badParams, 'Turn on the Agent plugins experiment in Settings > General first.');
+      throw new RpcError(ErrorCode.badParams, 'Turn on the Agent plugins experiment in Settings > Advanced first.');
     }
     const expanded = path.resolve(expandHome(rawDir.trim()));
     if (!fs.existsSync(expanded) || !fs.statSync(expanded).isDirectory()) {

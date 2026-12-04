@@ -725,7 +725,7 @@ impl Composer {
     }
 
     /// A card's or thread's chip is its link in the draft (composer_inline.rs).
-    fn draft(&self, cx: &App) -> (String, Vec<ImageRef>) {
+    pub(crate) fn draft(&self, cx: &App) -> (String, Vec<ImageRef>) {
         let text = self.input.read(cx).value().to_string();
         let end = text.len();
         threadbear_core::inline_chips::draft_in(&text, &self.box_chips(cx), 0..end)
@@ -903,6 +903,9 @@ impl Composer {
             || !self.card.picks.is_empty()
             || !self.card.next_picks.is_empty()
             || !self.card.explain.is_empty()
+            // Picks ticked on a review in the thread go on their own too
+            // (review_window/inline.rs).
+            || self.has_inline_picks(cx)
             // A changed draft's chip says it goes with the message, so it
             // can go on its own (composer_drafts.rs).
             || self.has_pending_drafts(cx)
@@ -936,6 +939,11 @@ impl Composer {
             return self.send_edit(cx);
         }
         if self.run_bang_command(window, cx) {
+            return;
+        }
+        // Something ticked on a review in the thread: this is its answer
+        // (review_window/inline.rs, the inlineReviews experiment).
+        if self.send_inline_answer(window, cx) {
             return;
         }
         let (draft_text, images) = self.draft(cx);
@@ -1955,7 +1963,7 @@ impl Composer {
     /// The box emptied: its chips' pictures and links go too, unless an edit
     /// is holding the box from before it, whose chips still point at them
     /// (Schedule… during an edit took them, Codex, 18 Nov).
-    fn forget_chips(&mut self) {
+    pub(crate) fn forget_chips(&mut self) {
         if self.editing.is_none() {
             self.pictures.clear();
             self.mentions.clear();
@@ -2731,6 +2739,9 @@ impl Render for Composer {
         // With the card folded, its picks as chips over the words, so they
         // don't go with no sign of them (composer_answers.rs).
         let answer_chips = self.render_answer_chips(cx);
+        // The same for options ticked on a review in the thread
+        // (review_window/inline.rs).
+        let inline_picks = self.render_inline_picks(cx);
         // Drafts he's changed in this thread's replies, which go with the
         // message: a chip each, so it's plain they do (composer_drafts.rs).
         let draft_chips = self.render_draft_chips(cx);
@@ -2771,6 +2782,7 @@ impl Render for Composer {
             .p(px(style::COMPOSER_PADDING))
             .children(editing_banner)
             .children(answer_chips)
+            .children(inline_picks)
             .children(draft_chips)
             .children(story_chip)
             .when_some(strip, |s, strip| s.child(strip))

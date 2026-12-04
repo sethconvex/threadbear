@@ -607,30 +607,33 @@ function tempDirKeys(): string[] {
 // (Gemini's review of Daybreak 221).
 export function unsafeStatReason(st: Stats, label: string, env: Record<string, string | undefined> = startupEnv()): string | undefined {
   if (IS_WINDOWS) return undefined;
-  const realKey = dirKey(realOrNearest(label));
-  const ciToolCache =
+  let cachedRealKey: string | undefined;
+  const realKey = () => (cachedRealKey ??= dirKey(realOrNearest(label)));
+  const isCiToolCache = () =>
     env.GITHUB_ACTIONS === 'true' &&
     env.RUNNER_ENVIRONMENT === 'github-hosted' &&
-    (insideDirKey(realKey, dirKey('/opt/hostedtoolcache')) ||
-      insideDirKey(realKey, dirKey('/opt/pipx_bin')) ||
-      insideDirKey(realKey, dirKey('/opt/pipx')) ||
-      (env.RUNNER_TOOL_CACHE ? insideDirKey(realKey, dirKey(env.RUNNER_TOOL_CACHE)) : false));
-  if ((st.mode & 0o002) !== 0 && !ciToolCache) return `contains world-writable path "${label}"`;
+    (insideDirKey(realKey(), dirKey('/opt/hostedtoolcache')) ||
+      insideDirKey(realKey(), dirKey('/opt/pipx_bin')) ||
+      insideDirKey(realKey(), dirKey('/opt/pipx')) ||
+      (env.RUNNER_TOOL_CACHE ? insideDirKey(realKey(), dirKey(env.RUNNER_TOOL_CACHE)) : false));
+  if ((st.mode & 0o002) !== 0 && !isCiToolCache()) return `contains world-writable path "${label}"`;
   const myUid = MY_UID;
-  if (myUid !== undefined && st.uid !== 0 && st.uid !== myUid && !ciToolCache) return `contains path "${label}" owned by another user`;
+  if (myUid !== undefined && st.uid !== 0 && st.uid !== myUid && !isCiToolCache()) return `contains path "${label}" owned by another user`;
   if ((st.mode & 0o020) !== 0) {
     const myGid = MY_GID;
     const ownPrivateGroup = myUid !== undefined && st.uid === myUid && myGid !== undefined && st.gid === myGid;
     const rootGroup = st.gid === 0;
     const macAdminDir =
+      !ownPrivateGroup &&
+      !rootGroup &&
       process.platform === 'darwin' &&
       st.gid === 80 &&
       (st.uid === 0 || (myUid !== undefined && st.uid === myUid)) &&
-      (insideDirKey(realKey, dirKey('/opt/homebrew')) ||
-        insideDirKey(realKey, dirKey('/usr/local')) ||
-        insideDirKey(realKey, dirKey('/Library/Frameworks')) ||
-        insideDirKey(realKey, dirKey('/Applications')));
-    if (!ownPrivateGroup && !rootGroup && !macAdminDir && !ciToolCache) {
+      (insideDirKey(realKey(), dirKey('/opt/homebrew')) ||
+        insideDirKey(realKey(), dirKey('/usr/local')) ||
+        insideDirKey(realKey(), dirKey('/Library/Frameworks')) ||
+        insideDirKey(realKey(), dirKey('/Applications')));
+    if (!ownPrivateGroup && !rootGroup && !macAdminDir && !isCiToolCache()) {
       return `contains group-writable path "${label}"`;
     }
   }
@@ -641,7 +644,7 @@ export function unsafeStatReason(st: Stats, label: string, env: Record<string, s
 // symlinked, case-variant and writable-folder rules (Daybreak 209).
 export function inspectPathEntry(
   rawEntry: string,
-  opts: { home?: string; top: string; strict?: boolean },
+  opts: { home?: string; top: string; strict?: boolean; topKeys?: string[]; temps?: string[] },
 ): { ok: true; dir: string; real: string } | { ok: false; reason: string } {
   if (!rawEntry) return { ok: false, reason: 'contains an empty entry (which searches the current folder)' };
   let dir = rawEntry;
@@ -651,8 +654,8 @@ export function inspectPathEntry(
     dir = w.path;
   }
   if (!path.isAbsolute(dir)) return { ok: false, reason: `contains relative entry "${rawEntry}"` };
-  const topKeys = [dirKey(opts.top), dirKey(realOrNearest(opts.top))];
-  const temps = tempDirKeys();
+  const topKeys = opts.topKeys ?? [dirKey(opts.top), dirKey(realOrNearest(opts.top))];
+  const temps = opts.temps ?? tempDirKeys();
   const real = realOrNearest(dir);
   const keys = [dirKey(dir), dirKey(real)];
   // Check dangling symlinks too: a symlink into the repo or temp that doesn't
@@ -773,6 +776,7 @@ export function resolveProgramOnPath(
 ): { ok: true; resolved?: { file: string; real: string; userOwned: boolean } } | { ok: false; reason: string; inRepoFile?: string; fatalExecutable?: boolean } {
   const topKeys = [dirKey(opts.top), dirKey(realOrNearest(opts.top))];
   const temps = tempDirKeys();
+  const entryOpts = { ...opts, topKeys, temps };
   if (!entries.length) {
     return opts.strict ? { ok: false, reason: 'is empty (which may search the current folder)' } : { ok: true };
   }
@@ -781,12 +785,12 @@ export function resolveProgramOnPath(
   // command nor anything it starts can resolve from an untrusted entry.
   if (opts.strict) {
     for (const raw of entries) {
-      const check = inspectPathEntry(raw, opts);
+      const check = inspectPathEntry(raw, entryOpts);
       if (!check.ok) return { ok: false, reason: check.reason };
     }
   }
   for (const raw of entries) {
-    const check = inspectPathEntry(raw, opts);
+    const check = inspectPathEntry(raw, entryOpts);
     if (!check.ok) {
       // Non-strict mode: if an unsafe entry actually resolves `name` to a file
       // inside the repo, report it so the caller follows, hashes and guards it.
@@ -836,10 +840,11 @@ export function sanitizeExecutionPath(
   opts: { home?: string; top: string },
 ): { path: string; stripped: string[] } {
   const entries = (rawPath ?? '').split(path.delimiter);
+  const entryOpts = { ...opts, topKeys: [dirKey(opts.top), dirKey(realOrNearest(opts.top))], temps: tempDirKeys() };
   const kept: string[] = [];
   const stripped: string[] = [];
   for (const e of entries) {
-    const check = inspectPathEntry(e, opts);
+    const check = inspectPathEntry(e, entryOpts);
     if (check.ok) kept.push(check.dir);
     else stripped.push(e);
   }
@@ -901,10 +906,11 @@ export function trustBoundEnv(
 export function trustedProgramDirs(home: string, top: string, runnerPath: string = process.env.PATH ?? ''): Set<string> {
   const nvm = path.join(home, '.nvm', 'versions', 'node');
   const fromPath = runnerPath.split(path.delimiter).filter((e) => path.isAbsolute(e));
-  const all = [...SYSTEM_PROGRAM_DIRS, ...HOME_PROGRAM_DIRS.map((d) => path.join(home, d)), ...fromPath, ...listDir(nvm).map((v) => path.join(nvm, v, 'bin'))];
+  const all = new Set([...SYSTEM_PROGRAM_DIRS, ...HOME_PROGRAM_DIRS.map((d) => path.join(home, d)), ...fromPath, ...listDir(nvm).map((v) => path.join(nvm, v, 'bin'))]);
+  const entryOpts = { home, top, topKeys: [dirKey(top), dirKey(realOrNearest(top))], temps: tempDirKeys() };
   const out = new Set<string>();
   for (const d of all) {
-    const check = inspectPathEntry(d, { home, top });
+    const check = inspectPathEntry(d, entryOpts);
     if (!check.ok) continue;
     out.add(dirKey(check.dir));
   }
@@ -2931,8 +2937,10 @@ class Reach {
       }
       // Followed all the way, a program by its path (not a script outside
       // the repo, followed as one) only from a folder programs are installed in.
-      const program = targets.find((t) => !(this.o.outside && isFile(t) && !isCompiledExecutable(t)) && !this.programDir(path.dirname(t)));
-      if (this.o.strict && program) return this.fail(ctx, line, `runs ${name}, a program in ${path.dirname(program)}, which isn't a folder programs are installed in (the system's, Homebrew's, ~/.local/bin and the like), so patch trust can't tell what it is.`);
+      if (this.o.strict) {
+        const program = targets.find((t) => !(this.o.outside && isFile(t) && !isCompiledExecutable(t)) && !this.programDir(path.dirname(t)));
+        if (program) return this.fail(ctx, line, `runs ${name}, a program in ${path.dirname(program)}, which isn't a folder programs are installed in (the system's, Homebrew's, ~/.local/bin and the like), so patch trust can't tell what it is.`);
+      }
       return this.program(path.basename(name), args, ctx, line, extra);
     }
     // In a package script, node_modules/.bin comes first on PATH.

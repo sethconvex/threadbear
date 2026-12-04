@@ -34,6 +34,7 @@ import { fitReview, keepPictureMarkers, type MovedMedia } from '../reviews.ts';
 import { cleanUpWorktree, makeWorktree, MAIN, parseCheckouts, realpath, type WorktreeRecord } from '../worktrees.ts';
 import { runningSession } from '../cli-session.ts';
 import { writeSlot } from '../slot.ts';
+import { heldMode } from './outside.ts';
 
 // What T placed for a move, so adopting after a restart and throwing it
 // away after a failure both know (<home>/moves/<moveId>/placed.json).
@@ -419,6 +420,12 @@ export function capMovedCeilings(rec: Record<string, unknown>): boolean {
   for (const q of items('queue')) {
     if (q.ceiling !== 'ask') {
       q.ceiling = 'ask';
+      changed = true;
+    }
+    // Nor is it Mike's own here, which would lift outside content's hold
+    // (runner/outside.ts; Codex's fourth review).
+    if (q.byOwner !== undefined) {
+      delete q.byOwner;
       changed = true;
     }
   }
@@ -844,7 +851,10 @@ export const movesPart = {
       ...(account?.email ? { email: account.email } : {}),
       ...(rec.model ? { model: rec.model } : {}),
       ...(rec.effort ? { effort: rec.effort } : {}),
-      permissionMode: rec.permissionMode,
+      // What its agent has now: one an email holds back goes as Auto, so
+      // the other runner, which doesn't know why, never gives it more
+      // (runner/outside.ts).
+      permissionMode: heldMode(rec),
       ...(origin ? { origin } : {}),
       ...(top ? { repoTop: own ? rec.worktree!.mainCheckout : ((await mainCheckoutOf(top)) ?? top), subdir: rel.split(path.sep).join('/') } : {}),
       worktree: own,

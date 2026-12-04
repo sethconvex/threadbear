@@ -100,7 +100,9 @@ export const reviewsPart = {
     this.checkReviewRevision(review, revision);
     const turnId = crypto.randomUUID();
     const next: DesignReview = {...review, draft, response: draft, status: 'answered', revision: review.revision + 1, updatedAt: this.isoNow(), replyTurnId: turnId};
-    const message: QueuedSend = {turnId, text: reviewReply(review, draft), images: reviewImages(draft), reviewId, reviewResponse: draft};
+    // His pick is his writing here: it lifts outside content's hold, and a
+    // Codex thread's agent gets it (runner/outside.ts; Gemini's review).
+    const message: QueuedSend = {turnId, text: reviewReply(review, draft), images: reviewImages(draft), reviewId, reviewResponse: draft, byOwner: true};
     // The answer and outbox live in one atomic thread.json write. Publish
     // the card only after it succeeds, then start the queued reply.
     this.persistReview(st, next, [...st.rec.queue, message], true);

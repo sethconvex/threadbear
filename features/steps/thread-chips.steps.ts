@@ -76,12 +76,13 @@ const fromThread = (d: Dump, title: string): Row | undefined =>
 const foldedHeight = new Map<string, number>();
 
 Then('the message from {string} is one line saying {string}', async function (this: ThreadbearWorld, title: string, gist: string) {
-  const row = await this.until(`a folded message from "${title}"`, (d) => {
+  // The first dump after it folds can still hold the height the list measured
+  // for the sent bubble (72px on CI, 3 Dec); the next frame has the line's.
+  const row = await this.until(`a folded message from "${title}" one line tall`, (d) => {
     const r = fromThread(d, title);
-    return r && r.expanded === false && r.gist === gist && (r.height ?? 0) > 0 ? r : undefined;
+    return r && r.expanded === false && r.gist === gist && (r.height ?? 0) > 0 && (r.height ?? 0) <= 40 ? r : undefined;
   });
   foldedHeight.set(title, row.height ?? 0);
-  assert.ok((row.height ?? 0) <= 40, `one line, not ${row.height}px`);
 });
 
 When('I open the message from {string}', async function (this: ThreadbearWorld, title: string) {

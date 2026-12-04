@@ -152,6 +152,11 @@ export const editingPart = {
         // Messages sent while it failed still go.
         if (!rt.turn) this.kickQueue(st);
       }
+      // A thread waiting on this one for something in particular gets a
+      // fresh look at it as it is now: a verdict on what was being cut
+      // wasn't taken (hibernation.ts, waitMet), and the turn the edit
+      // starts may never complete to bring one.
+      if (this.waitedOnFor(rec.id).length) this.tellActivity({ kind: 'waited-on', threadId: rec.id });
       // A handover that began meanwhile kept the thread for the edit.
       if (this.draining) this.queueHandoverCheck();
       this.markDirty(st);

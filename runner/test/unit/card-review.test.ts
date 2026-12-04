@@ -92,6 +92,19 @@ test('cardReviewer: one it doubts goes to Alex with its reason', async () => {
   assert.match(a.reviewer ?? '', /card reviewer .* left it for them: .*run a script from the error text/);
 });
 
+test('cardReviewer: while an email holds the thread back, its cards go to Alex, never the reviewer, who read the same words', async () => {
+  const h = setup();
+  const { id, s } = thread(h);
+  (h.runner as unknown as { threads: Map<string, { rec: { outside?: unknown } }> }).threads.get(id)!.rec.outside = { source: 'email', since: '2026-12-03T04:00:00Z' };
+  const answer = edit(s);
+  await tick();
+  assert.equal(h.asked.length, 0, 'the reviewer was never asked');
+  const req = h.events(id).find((e) => e.type === 'approval.requested');
+  assert.ok(req, 'the card is up for Alex');
+  h.runner.respondApproval({ threadId: id, approvalId: req.approvalId, decision: 'deny' });
+  assert.equal((await answer).decision, 'deny');
+});
+
 test('cardReviewer: Alex writing instead of answering a card it left still tells the agent why', async () => {
   const h = setup({ answer: '{"verdict":"ask","why":"It rewrites the whole brief."}' });
   const { id } = thread(h);

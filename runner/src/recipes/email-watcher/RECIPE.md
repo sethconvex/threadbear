@@ -25,7 +25,7 @@ receipts, CI build alerts and other notifications are left alone.
 - Feature: Turns on the mailWatch runner watcher (looks within seconds of new mail, or every few minutes)
 - Folder: Local folder for your mail script (reads passwords from macOS Keychain, never plain text)
 - Reads: Sender, subject and first 1,500 characters of new emails to match waiting threads
-- Safe: Never replies to or deletes emails by itself; switch off to stop watching at once
+- Safe: A thread an email reaches asks you before it sends anything, until you write there; never replies to or deletes emails by itself; switch off to stop watching at once
 
 ## Example
 

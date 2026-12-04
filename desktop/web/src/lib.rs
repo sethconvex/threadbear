@@ -223,6 +223,7 @@ mod elsewhere {
             rx
         }
         pub fn load(&self, _url: &str) {}
+        pub fn visit(&self, _url: &str) {}
         pub fn reload(&self) {}
         pub fn can_go_back(&self) -> bool {
             false

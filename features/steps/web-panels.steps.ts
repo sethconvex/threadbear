@@ -186,6 +186,28 @@ Then('the link to the other site opened in the browser', async function (this: T
   await waitOpened(this, `${sites().other}/video`);
 });
 
+/** A page of the panel's own site, as `/second`. */
+const ownPage = (page: string) => `${sites().home}${page.replace(/^\//, '')}`;
+
+// Followed as a click on it in a reply would be (the `link` command).
+async function followReplyLink(world: ThreadbearWorld, url: string, command: boolean) {
+  const row = await world.until('a reply from the agent', (d) => [...d.transcript.rows].reverse().find((r) => r.kind === 'assistant'));
+  const out = await world.app.do({ cmd: 'link', row: row.id, url, command });
+  assert.ok(!out.startsWith('error'), out);
+}
+
+When("I click a link in the agent's reply to the panel's page {string}", async function (this: ThreadbearWorld, page: string) {
+  await followReplyLink(this, ownPage(page), false);
+});
+
+When("I ⌘-click a link in the agent's reply to the panel's page {string}", async function (this: ThreadbearWorld, page: string) {
+  await followReplyLink(this, ownPage(page), true);
+});
+
+Then("the panel's page {string} opened in the browser", async function (this: ThreadbearWorld, page: string) {
+  await waitOpened(this, ownPage(page));
+});
+
 Then("the page server's page opened in the browser", async function (this: ThreadbearWorld) {
   await waitOpened(this, sites().home);
 });

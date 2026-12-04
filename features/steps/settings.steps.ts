@@ -3,7 +3,7 @@ import { Then, When } from '@cucumber/cucumber';
 import type { ThreadbearWorld } from '../support/world.ts';
 
 /** The Settings window while it's open, from either app's dump. */
-type SettingsInfo = { tab: string; accent?: string; compact?: boolean; keepAwake?: boolean | null; fullSync?: boolean | null; spareWeek?: boolean | null; quietInbox?: boolean | null; modelWeeks?: { switch: string; on: boolean } | null; privateFolders?: string[] | null; labReviewers?: string[] | null; labPanel?: string[] | null };
+type SettingsInfo = { tab: string; search?: string; searchResults?: string[]; accent?: string; compact?: boolean; keepAwake?: boolean | null; fullSync?: boolean | null; spareWeek?: boolean | null; quietInbox?: boolean | null; modelWeeks?: { switch: string; on: boolean } | null; privateFolders?: string[] | null; labReviewers?: string[] | null; labPanel?: string[] | null };
 const shown = (d: unknown) => (d as { settingsWindow?: SettingsInfo | null }).settingsWindow;
 
 When('I open Settings', async function (this: ThreadbearWorld) {
@@ -18,6 +18,19 @@ When('I open Settings on {string}', async function (this: ThreadbearWorld, tab: 
 
 Then('Settings shows {string}', async function (this: ThreadbearWorld, tab: string) {
   await this.until(`Settings on ${tab}`, (d) => shown(d)?.tab === tab);
+});
+
+When('I search Settings for {string}', async function (this: ThreadbearWorld, query: string) {
+  await this.app.do({ cmd: 'settings', search: query });
+  await this.until(`Settings searching "${query}"`, (d) => shown(d)?.search === query);
+});
+
+Then('Settings search lists {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`Settings search listing "${title}"`, (d) => Boolean(shown(d)?.searchResults?.includes(title)));
+});
+
+Then('Settings search is empty', async function (this: ThreadbearWorld) {
+  await this.until('Settings search cleared', (d) => (shown(d)?.search ?? '') === '');
 });
 
 When('I press {string} in Settings', async function (this: ThreadbearWorld, tip: string) {

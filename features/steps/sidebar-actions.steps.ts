@@ -1,7 +1,7 @@
 import { Given, Then, When } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
 import type { ThreadbearWorld } from '../support/world.ts';
-import { sleep } from '../support/driver.ts';
+import { okValue, sleep } from '../support/driver.ts';
 
 /** A list of titles from a dump's text: "ok [...]" or "ok shown true [...]". */
 function listIn(result: string): string[] {
@@ -108,6 +108,16 @@ Then('the menu lists {string}', async function (this: ThreadbearWorld, list: str
 
 When('I choose {string} in the menu', async function (this: ThreadbearWorld, title: string) {
   await this.app.do({ cmd: 'menu-popover', click: title });
+});
+
+When('I choose the inbox button on {string} in the menu', async function (this: ThreadbearWorld, title: string) {
+  await this.app.do({ cmd: 'menu-popover', click: title, trailing: true });
+});
+
+Then('the runner was asked to wake {string} when the Inbox empties', async function (this: ThreadbearWorld, title: string) {
+  const out = await this.app.do({ cmd: 'mock', method: 'threadByTitle', params: { title } });
+  const t = (JSON.parse(okValue(out)) as { thread: { wakeOnEmptyInbox?: boolean } }).thread;
+  assert.equal(t.wakeOnEmptyInbox, true, `the mock runner's summary: ${JSON.stringify(t)}`);
 });
 
 When('I ask to wake the thread {string} {string}', async function (this: ThreadbearWorld, title: string, said: string) {

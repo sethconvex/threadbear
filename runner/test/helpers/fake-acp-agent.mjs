@@ -313,6 +313,8 @@ async function prompt(id, p) {
   const last = text.split('\n').at(-1).trim();
   const [word, ...rest] = last.split(' ');
   if (word === 'hang') return; // answers only session/cancel
+  // Cursor's words when its API can't be reached after its own retries (3 Dec).
+  if (word === 'netdrop') return send({ id, error: { code: -32603, message: 'RetriableError: [unavailable] getaddrinfo ENOTFOUND agentn.global.api5.cursor.sh' } });
   if (GROK) return grokPrompt(id, p, s, word, rest);
   if (AGY) return agyPrompt(id, p, s, word, rest);
   if (word === 'write') await runTool(p.sessionId, s.cwd, 'edit', { filePath: rest[0], content: rest.slice(1).join(' ') }, [{ path: rest[0] }], () => fs.writeFileSync(rest[0], rest.slice(1).join(' ')));
@@ -1080,11 +1082,12 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       if (p.thought) update(sid, { sessionUpdate: 'agent_thought_chunk', messageId: 'bg-t1', content: { type: 'text', text: p.thought } });
       if (p.tool) {
         const tcId = p.tool.id ?? `bg-tool-${Math.random().toString(36).slice(2)}`;
-        update(sid, { sessionUpdate: 'tool_call', toolCallId: tcId, kind: p.tool.kind ?? 'execute', title: p.tool.command ?? 'check', status: 'in_progress', rawInput: p.tool.rawInput ?? { command: p.tool.command ?? 'check' } });
+        const toolName = p.tool.name ? { name: p.tool.name } : {};
+        update(sid, { sessionUpdate: 'tool_call', toolCallId: tcId, ...toolName, kind: p.tool.kind ?? 'execute', title: p.tool.command ?? 'check', status: 'in_progress', rawInput: p.tool.rawInput ?? { command: p.tool.command ?? 'check' } });
         if (p.tool.askPermission) {
           const ans = await ask('session/request_permission', {
             sessionId: sid,
-            toolCall: { toolCallId: tcId, kind: p.tool.kind ?? 'execute', title: p.tool.command ?? 'check', rawInput: p.tool.rawInput ?? { command: p.tool.command ?? 'check' } },
+            toolCall: { toolCallId: tcId, ...toolName, kind: p.tool.kind ?? 'execute', title: p.tool.command ?? 'check', rawInput: p.tool.rawInput ?? { command: p.tool.command ?? 'check' } },
             options: [
               { optionId: 'once', kind: 'allow_once', name: 'Allow once' },
               { optionId: 'no', kind: 'reject_once', name: 'Deny' },
@@ -1103,6 +1106,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
           });
         }
       }
+      if (p.mcpCall) {
+        const server = (s?.mcpServers ?? []).find((srv) => srv.name === 'threadbear' && srv.type === 'http');
+        const mcpRes = server ? await callHttpMcp(server, p.mcpCall.name, p.mcpCall.args ?? {}) : undefined;
+        log({ wakeOwnMcpRes: mcpRes });
+      }
       if (p.text) update(sid, { sessionUpdate: 'agent_message_chunk', messageId: p.messageId ?? 'bg-m1', content: { type: 'text', text: p.text } });
       if (p.endTurnGate) await waitWakeGate(p.endTurnGate);
       if (p.endTurn) {
@@ -1111,7 +1119,9 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         update(sid, { sessionUpdate: 'tool_call', toolCallId: tcId, title: 'threadbear_end_turn', kind: 'other', status: 'in_progress', rawInput: p.endTurn });
         const mcpRes = server ? await callHttpMcp(server, 'end_turn', p.endTurn) : undefined;
         log({ wakeMcpRes: mcpRes });
-        update(sid, { sessionUpdate: 'tool_call_update', toolCallId: tcId, status: 'completed', kind: 'other', content: [{ type: 'content', content: { type: 'text', text: mcpRes?.result?.content?.[0]?.text ?? 'Noted.' } }] });
+        if (!p.endTurnLeaveOpen) {
+          update(sid, { sessionUpdate: 'tool_call_update', toolCallId: tcId, status: 'completed', kind: 'other', content: [{ type: 'content', content: { type: 'text', text: mcpRes?.result?.content?.[0]?.text ?? 'Noted.' } }] });
+        }
       }
       if (p.textAfterEndTurn) {
         if (p.textAfterEndTurnGate) await waitWakeGate(p.textAfterEndTurnGate);

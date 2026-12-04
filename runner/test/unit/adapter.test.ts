@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { ClaudeAdapter, alwaysAllow, modelChoices, sdkPermissionMode, terminalMcpTools } from '../../src/adapters/claude/adapter.ts';
+import { ClaudeAdapter, OUTSIDE_SEND_REASON, OUTSIDE_TB_REASON, alwaysAllow, modelChoices, sdkPermissionMode, sendsOut, terminalMcpTools } from '../../src/adapters/claude/adapter.ts';
 import type { SessionSink, AdapterOutput, ToolApprovalAnswer, ToolApprovalRequest } from '../../src/adapters/types.ts';
 import { ProcessRegistry } from '../../src/proc.ts';
 import { nullLogger } from '../../src/log.ts';
@@ -230,6 +230,93 @@ test("F2/F8: a session started in Full with a folder's untrusted permission rule
   // A hook's ask comes before the CLI's allow rules, so the call reaches canUseTool.
   assert.equal(out.hookSpecificOutput.permissionDecision, 'ask');
   held.state.close!();
+});
+
+// Careful mode (runner/outside.ts): after outside content, another
+// server's tool that sends or posts asks Mike, even on Auto, never the card
+// reviewer, and never becomes a rule.
+test('sendsOut: tools that send, post or drive another app count; drafts, reads and Threadbear\'s own don\'t', () => {
+  for (const n of ['mcp__connectors__gmail__send_message', 'mcp__slack__post_message', 'mcp__connectors__gcal__create_event', 'mcp__github__create_pull_request', 'mcp__github__add_issue_comment', 'mcp__connectors__notion__notion-create-comment', 'mcp__cua-driver__click', 'mcp__cua-driver__type_text', 'mcp__browser__navigate', 'mcp__x__replies', 'mcp__gmail__sendMessage', 'mcp__calendar__createEvent', 'mcp__connectors__gmail__send_draft', 'mcp__blog__publish_draft', 'mcp__cua-driver__press_key', 'mcp__mail__send_emails', 'mcp__github__create_issues'])
+    assert.equal(sendsOut(n), true, n);
+  for (const n of ['mcp__connectors__gmail__create_draft', 'mcp__connectors__gmail__update_draft', 'mcp__connectors__gmail__search_threads', 'mcp__connectors__gcal__list_events', 'mcp__threadbear__send_message', 'Bash', 'WebFetch', 'mcp__sentry__get_issue_details'])
+    assert.equal(sendsOut(n), false, n);
+});
+
+test('outside content: a sending call asks Mike with the reason, on Auto as well, never the reviewer, and stops once he has written', async () => {
+  const { session, state, approvals } = start([], { permissionMode: 'auto', outside: true }, {}, async () => ({ decision: 'allow' }));
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  const hook = (name: string, id: string) => pre({ hook_event_name: 'PreToolUse', tool_name: name, tool_use_id: id, tool_input: { to: 'x@example.com' } });
+  const asked = await hook('mcp__connectors__gmail__send_message', 'g1');
+  assert.equal(asked.hookSpecificOutput.permissionDecision, 'ask');
+  assert.equal(asked.hookSpecificOutput.permissionDecisionReason, OUTSIDE_SEND_REASON);
+  // A read or a draft goes on as before.
+  assert.equal((await hook('mcp__connectors__gmail__create_draft', 'g2'))?.hookSpecificOutput?.permissionDecision, undefined);
+  await state.options.canUseTool('mcp__connectors__gmail__send_message', { to: 'x@example.com' }, { signal: new AbortController().signal, toolUseID: 'g1' });
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].reason, OUTSIDE_SEND_REASON);
+  assert.equal(approvals[0].noReview, true);
+  assert.equal(approvals[0].canAlwaysAllow, false);
+  // Mike wrote: back to his settings.
+  session.setOutside!(false);
+  assert.equal((await hook('mcp__connectors__gmail__send_message', 'g3'))?.hookSpecificOutput?.permissionDecision, undefined);
+  state.close!();
+});
+
+test('outside content: set on a live session, Full included, the next sending call asks, and Full doesn\'t allow it', async () => {
+  const { session, state, approvals } = start([], { permissionMode: 'full' }, {}, async () => ({ decision: 'deny' }));
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  const hook = () => pre({ hook_event_name: 'PreToolUse', tool_name: 'mcp__slack__post_message', tool_use_id: 's1', tool_input: { text: 'hi' } });
+  assert.equal((await hook())?.hookSpecificOutput?.permissionDecision, undefined);
+  session.setOutside!(true);
+  assert.equal((await hook()).hookSpecificOutput.permissionDecision, 'ask');
+  const r = await state.options.canUseTool('mcp__slack__post_message', { text: 'hi' }, { signal: new AbortController().signal, toolUseID: 's1' });
+  assert.equal(r.behavior, 'deny', 'went to the card, which said no');
+  assert.equal(approvals[0]?.reason, OUTSIDE_SEND_REASON);
+  state.close!();
+});
+
+test('outside content: a sending call the hook never listed still goes to Mike, by its name', async () => {
+  const { state, approvals } = start([], { permissionMode: 'auto', outside: true }, {}, async () => ({ decision: 'allow' }));
+  await state.options.canUseTool('mcp__slack__post_message', { text: 'hi' }, { signal: new AbortController().signal, toolUseID: 'never-hooked' });
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].noReview, true);
+  assert.equal(approvals[0].canAlwaysAllow, false);
+  assert.equal(approvals[0].reason, OUTSIDE_SEND_REASON);
+  state.close!();
+});
+
+test("outside content: Threadbear's own tools that reach other threads or open what the agent picked ask Mike, never the reviewer; reading and this thread's own don't", async () => {
+  const { session, state, approvals } = start([], { permissionMode: 'auto', outside: true }, {}, async () => ({ decision: 'allow' }));
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  const hook = (name: string, id: string) => pre({ hook_event_name: 'PreToolUse', tool_name: `mcp__threadbear__${name}`, tool_use_id: id, tool_input: { threadId: 'abc' } });
+  for (const name of ['send_message', 'create_thread', 'schedule_message', 'update_schedule', 'delete_schedule', 'move_thread', 'update_thread', 'update_project', 'join_project', 'update_tasks', 'pin', 'show_panel', 'show_options', 'wait_for_app_restart']) {
+    const out = await hook(name, `t-${name}`);
+    assert.equal(out?.hookSpecificOutput?.permissionDecision, 'ask', name);
+    assert.equal(out.hookSpecificOutput.permissionDecisionReason, OUTSIDE_TB_REASON, name);
+  }
+  for (const name of ['end_turn', 'read_thread', 'list_threads', 'list_schedules', 'remember', 'propose_rule', 'ask_secret', 'add_button'])
+    assert.equal((await hook(name, `f-${name}`))?.hookSpecificOutput?.permissionDecision, undefined, name);
+  await state.options.canUseTool('mcp__threadbear__send_message', { threadId: 'abc', text: 'hi' }, { signal: new AbortController().signal, toolUseID: 't-send_message' });
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].reason, OUTSIDE_TB_REASON);
+  assert.equal(approvals[0].noReview, true);
+  assert.equal(approvals[0].canAlwaysAllow, false);
+  // Mike wrote: back to his settings.
+  session.setOutside!(false);
+  assert.equal((await hook('send_message', 't-after'))?.hookSpecificOutput?.permissionDecision, undefined);
+  state.close!();
+});
+
+test("outside content: a subagent's sending call asks Mike too, never the reviewer", async () => {
+  const { state, approvals } = start([], { permissionMode: 'auto', outside: true }, {}, async () => ({ decision: 'allow' }));
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  await pre({ hook_event_name: 'PreToolUse', tool_name: 'mcp__connectors__gmail__send_message', tool_use_id: 'sub1', tool_input: { to: 'x@example.com' }, agent_id: 'agent-1' });
+  await state.options.canUseTool('mcp__connectors__gmail__send_message', { to: 'x@example.com' }, { signal: new AbortController().signal, toolUseID: 'sub1', agentID: 'agent-1' });
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].noReview, true);
+  assert.equal(approvals[0].canAlwaysAllow, false);
+  assert.equal(approvals[0].reason, OUTSIDE_SEND_REASON);
+  state.close!();
 });
 
 test('effort: sent at start, changed through flag settings, and read back from the Stop hook', async () => {

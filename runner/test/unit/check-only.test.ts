@@ -35,7 +35,7 @@ function checkout(webTest = 'true') {
   put('runner/node_modules/.keep', '');
   put('runner/test/helpers/clean-env.ts', '');
   put('runner/test/unit/ok.test.ts', PASSES);
-  put('package.json', JSON.stringify({ scripts: { 'convex:typecheck': 'true', 'web:typecheck': 'true', 'web:test': webTest, lint: 'true', 'lint:files': 'true' } }));
+  put('package.json', JSON.stringify({ scripts: { 'convex:typecheck': 'true', 'web:typecheck': 'true', 'web:test': webTest, lint: 'true', 'lint:files': 'true', 'lint:mock-runner': 'true' } }));
   put('node_modules/.keep', '');
   put('mock-runner/ok.mjs', '');
   put('mock-runner/node_modules/.keep', '');

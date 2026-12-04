@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { PersistedEvent } from '../../src/protocol.ts';
 import { AGENT_MESSAGE_PREFIX } from '../../src/protocol.ts';
-import { EMPTY_STOP_NOTE, endTurnMessageStands, oneReplyAlreadyWritten, handsOverAStep, offersToTakeItBack, PLAIN_CARD_NUDGE, plainCardNudge, plainCardNudged, wantsPlainCard, TRY_IT_FIRST, tryFirstNudge, archiveFromTool, snoozeFromTool, bylineFromTool, endedThisTurn, CODEX_END_TURN_DESCRIPTION, CODEX_ONE_REPLY_DESCRIPTION, END_TURN_DESCRIPTION, END_TURN_FULL_NAME, endTurnDescription, needsFromText, needsFromTool, ONE_REPLY_DESCRIPTION, replyAsks, replyAsksNudge, replyWithoutRepeat, splitReplySection, projectStepNudge, summaryFromTool, summaryMarkdown, turnReply, unansweredItems } from '../../src/needs.ts';
+import { EMPTY_STOP_NOTE, endTurnMessageStands, oneReplyAlreadyWritten, handsOverAStep, offersToTakeItBack, PLAIN_CARD_NUDGE, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, TRY_IT_FIRST, tryFirstNudge, archiveFromTool, snoozeFromTool, bylineFromTool, endedThisTurn, CODEX_END_TURN_DESCRIPTION, CODEX_ONE_REPLY_DESCRIPTION, END_TURN_DESCRIPTION, END_TURN_FULL_NAME, endTurnDescription, needsFromText, needsFromTool, ONE_REPLY_DESCRIPTION, replyAsks, replyAsksNudge, replyWithoutRepeat, splitReplySection, projectStepNudge, summaryFromTool, summaryMarkdown, turnReply, unansweredItems } from '../../src/needs.ts';
 import { END_TURN_TOOL } from '../../src/needs.ts';
 import { SERVER_NAME } from '../../src/threadbear-mcp.ts';
 import { ClaudeNormalizer, fileContext } from '../../src/adapters/claude/normalize.ts';
@@ -878,6 +878,33 @@ test('unansweredItems: items an earlier project-step note listed before a Done t
   const toSeq = rewoundEvents.at(-1)!.seq;
   rewoundEvents.push(ev({ type: 'thread.rewound', fromSeq, toSeq, files: {} }));
   assert.deepEqual(unansweredItems(rewoundEvents), ['What should the new plug be called?', 'Check "Plug" wiring']);
+});
+
+// A card that asks for a pick from words and promises the picture after it.
+// The three real cards, and the reply line from a fourth thread, each of which
+// Mike answered with "show me some examples" or "preview them all" (3 Dec 2026).
+test('a card that puts the picture off until they pick gets the sketch-first note', () => {
+  assert.ok(defersPicture([{ action: 'Hibernate menu: how should "or wake when my inbox empties" fit in, so I can mock it up?', options: ['Tick box at bottom', 'Hold Option key', 'Separate item', 'Side menu, as asked'] }]));
+  assert.ok(defersPicture([{ action: `On the docs' page 3 ("The rules"), how should the defineMachine code change as you scroll? I'll build a working preview of your pick.`, options: ['Build it up', 'Highlight each part', 'Chalk notes'] }]));
+  assert.ok(defersPicture([{ action: "Which title and thumbnail directions for the Let's Build It video should I mock up?", options: ['1 and 2', 'All four'], optionNotes: ['I mock up "how it works" and "16 cents" as real thumbnails for you to compare', 'I mock up all four directions, rough, and polish the one you pick'] }]));
+  assert.ok(defersPicture([{ action: 'Which way for the Mark up button?', why: "Once you pick, I'll mock up the button and the chip before writing any code.", options: ['Own panel', 'Add-on'] }]));
+  assert.ok(defersPicture([{ action: 'Shall I mock them up so you can see them side by side?' }]), 'with no answers to pick from too');
+  assert.ok(defersPicture([{ action: 'Which layout?', options: ['Sidebar', 'Tabs'], optionNotes: ["I'll make a quick mockup of it first", 'I sketch it and show you'] }]));
+  assert.ok(defersPicture([{ action: 'Which layout for the settings page? I can put together two rough wireframes of whichever you like.', options: ['Groups', 'Search first'] }]));
+  // Shown already: the card opens the review.
+  assert.ok(!defersPicture([{ action: 'Which thumbnail should I mock up properly?', options: ['A', 'B'], links: [{ title: 'Compare them', url: 'review:abc-123' }] }]));
+  // Not pictures, or not put off.
+  assert.ok(!defersPicture([{ action: 'Deploy the preview to production?', options: ['Deploy it', 'Hold off'] }]));
+  assert.ok(!defersPicture([{ action: 'Which way for the sync tests?', options: ['Mock it', 'Real server'], optionNotes: ['I mock the API in the tests', 'I build a preview deploy and send you the link'] }]));
+  assert.ok(!defersPicture([{ action: 'Look at the mockups and say which to build.', links: [{ title: 'See the mockups', url: '/Users/x/mockups.html' }] }]));
+  assert.ok(!defersPicture([{ action: 'Is the sketch in my reply what you meant?', options: ['Yes', 'No'] }]));
+  assert.ok(!defersPicture([]));
+  const note = plainCardNudge('sketch');
+  assert.ok(note.startsWith(PLAIN_CARD_NUDGE), 'one card note a turn, whichever it is');
+  assert.match(note, /show_options/);
+  assert.match(note, /call end_turn again as it was/);
+  assert.match(note, /once a turn/);
+  assert.match(plainCardNudge(), /judge by eye/);
 });
 
 test('plainCardNudged recognizes Antigravity-prefixed tool errors too', () => {

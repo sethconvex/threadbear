@@ -36,6 +36,7 @@ import { loginOk, pickInPool, poolAccounts, poolForFolder } from '../pools.ts';
 import { providerName } from '../providers.ts';
 import { cutSafely, safeEnd } from '../safe-cut.ts';
 import { DEFAULT_LAB_REVIEWERS, type LabReviewer } from '../lab-reviewers.ts';
+import { heldMode } from './outside.ts';
 
 export const LAB_REVIEW_ROUNDS = 3;
 // Fewer changed lines of code than this (docs and plain text don't count)
@@ -112,7 +113,7 @@ export const labReviewPart = {
     if (rec.confined) return undefined;
     const logins = this.reviewLogins(rec, panelChange(change, this.cfg.labPanelLines));
     if (!logins.length) {
-      this.emit(st, { type: 'system.note', text: 'Not reviewed: there is no other login on this runner to review the change with.' });
+      this.emit(st, { type: 'system.note', text: rec.outside ? 'Not reviewed: while an email holds this thread back only a Claude login reviews it, and none has room.' : 'Not reviewed: there is no other login on this runner to review the change with.' });
       // Said once, until the next message from Mike.
       rec.labReviews = LAB_REVIEW_ROUNDS;
       this.markDirty(st);
@@ -139,8 +140,9 @@ export const labReviewPart = {
           // come from text Mike doesn't trust, and the reviewer runs commands
           // (its tests) in the same checkout. A Full thread's review stays
           // Full, as before; an Ask or Auto one asks or checks the same way.
-          // Anything else (a record from before modes) gets Ask.
-          permissionMode: reviewMode(rec.permissionMode),
+          // Anything else (a record from before modes) gets Ask. A thread an
+          // email holds back counts as what it has now (runner/outside.ts).
+          permissionMode: reviewMode(heldMode(rec)),
           title: cutSafely(`Review: ${rec.title}`, 120),
           // The same checkout, as it is now, not a worktree of its own.
           worktree: false,
@@ -186,7 +188,7 @@ export const labReviewPart = {
       ? `A review panel is checking this change before it's done: ${who}, at once, in threads ${threads}.${started.every((x) => x.independent) ? '' : ' Not all of it is another lab.'}`
       : independent
         ? `Another lab is reviewing this change before it's done: ${who}, in thread ${threads}.`
-        : `A fresh ${who} session is reviewing this change before it's done, in thread ${threads}. It isn't another lab: none of this folder's logins are.`;
+        : `A fresh ${who} session is reviewing this change before it's done, in thread ${threads}. It isn't another lab: ${rec.outside ? 'while an email holds this thread back, only Claude reviews it' : "none of this folder's logins are"}.`;
     this.emit(st, { type: 'system.note', text });
     this.log.info('lab review started', { threadId: rec.id, reviewers: ids, accounts: logins.map((l) => l.account.id), round });
     return ids;
@@ -336,7 +338,12 @@ export const labReviewPart = {
   reviewLogin(this: Runner, rec: ThreadRecord): ReviewLogin | undefined {
     const pick = reviewPicker(this, rec);
     const order = this.cfg.labReviewers ?? DEFAULT_LAB_REVIEWERS;
-    const labs = order.filter((r) => r.provider !== rec.provider);
+    // A thread outside content holds back starts its reviewer held back too
+    // (new-threads.ts), and one on another lab's CLI would never start
+    // (runner/outside.ts, outsideOnCodex): only Claude reviews it, till
+    // Mike writes (Codex's fourth review, 3 Dec 2026).
+    if (rec.outside && rec.provider !== 'claude') return undefined;
+    const labs = rec.outside ? [] : order.filter((r) => r.provider !== rec.provider);
     for (const r of labs) {
       const account = pick(r.provider);
       if (account) return { account, independent: true, reviewer: r };
@@ -361,6 +368,7 @@ export const labReviewPart = {
       const pick = reviewPicker(this, rec);
       const out: ReviewLogin[] = [];
       for (const r of this.cfg.labPanel ?? []) {
+        if (rec.outside && r.provider !== 'claude') continue;
         const account = pick(r.provider);
         if (account) out.push({ account, independent: r.provider !== rec.provider, reviewer: r });
       }

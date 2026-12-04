@@ -356,7 +356,7 @@ enum SendStep {
 }
 
 pub struct ThreadPane {
-    client: Arc<Client>,
+    pub(crate) client: Arc<Client>,
     /// Its transcript and box on their way in as it opens (open_motion.rs).
     pub(crate) entering: crate::open_motion::Entering,
     /// The app, from the composer as the pane's made: never read from the
@@ -2496,6 +2496,7 @@ impl ThreadPane {
         &mut self,
         row: &str,
         url: &str,
+        command: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -2509,7 +2510,7 @@ impl ThreadPane {
         else {
             return Err(format!("no row starting {row:?}"));
         };
-        self.link_clicked(url, &row_id, window, cx);
+        self.follow_link(url, &row_id, command, window, cx);
         Ok(())
     }
 

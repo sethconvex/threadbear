@@ -8,6 +8,7 @@ import path from 'node:path';
 import { FarReports, farReportText, replyOf, turnsOf, type FarRow } from '../../src/far-reports.ts';
 import { AGENT_MESSAGE_PREFIX, sentByAgent } from '../../src/protocol.ts';
 import { senderPrefix } from '../../src/runner/nested.ts';
+import { holdOfNote, OUTSIDE_LIFTED, outsideNote } from '../../src/runner/outside.ts';
 import { tmpDir } from '../helpers/tmp.ts';
 
 const START = Date.parse('2026-11-20T10:00:00Z');
@@ -26,7 +27,7 @@ function turn(n: number, texts: string[], opts: { tools?: boolean; summary?: str
 }
 
 function fake(dir = tmpDir('far-reports')) {
-  const sent: { to: string; text: string }[] = [];
+  const sent: { to: string; text: string; outside?: string }[] = [];
   const s = {
     row: { status: 'running', lastActivityAt: '2026-11-20T10:00:00Z', title: 'Check the "update"] (now)' } as { status: string; lastActivityAt?: string; title?: string } | null,
     rows: [] as FarRow[],
@@ -35,6 +36,9 @@ function fake(dir = tmpDir('far-reports')) {
     now: START,
     rowReads: 0,
     failDeliver: false,
+    page: 200,
+    pagesRead: 0,
+    goneBefore: 0,
   };
   const make = () =>
     new FarReports({
@@ -43,13 +47,20 @@ function fake(dir = tmpDir('far-reports')) {
         s.rowReads++;
         return s.row;
       },
-      rows: async () => s.rows,
+      // The newest page has no notes, as the backend's (relay.ts, notes).
+      rows: async () => s.rows.filter((r) => r.role !== 'note'),
+      rowsAfter: async (_id, after) => {
+        s.pagesRead++;
+        // Rows the backend let go between the two reads.
+        const rest = s.rows.filter((r) => r.seq > after && r.seq >= s.goneBefore).sort((a, b) => a.seq - b.seq);
+        return { rows: rest.slice(0, s.page), hasMore: rest.length > s.page };
+      },
       self: () => 'm5',
       runnerName: (id) => (id === 'cloud' ? 'Cloud box' : undefined),
       has: (id) => s.here.has(id),
-      deliver: (to, text) => {
+      deliver: (to, text, _ceiling, outside) => {
         if (s.failDeliver) throw new Error('busy');
-        sent.push({ to, text });
+        sent.push({ to, text, ...(outside ? { outside } : {}) });
       },
       active: () => s.active,
       log: { warn: () => {} },
@@ -96,6 +107,89 @@ test("each ended turn's reply goes to the starter once, after a second look find
   await f.tick(fr);
   assert.equal(f.sent.length, 3);
   assert.match(f.sent[2]!.text, /Same\.$/);
+});
+
+test('an email that reaches the thread there after it started holds back what it passes on, until Mike writes there', async () => {
+  const f = fake();
+  const fr = f.make();
+  fr.add({ threadId: 'fa01aaaa-0000', runnerName: 'Pixel', starter: 'starter1', by: 'full' });
+  const note = (seq: number, text: string): FarRow => ({ seq, role: 'note', text });
+  const lifted = (seq: number) => note(seq, "You've written here, so its agent is back to your settings.");
+  f.set('idle', '2026-11-20T10:01:00Z', [...turn(1, ['Done.']), ...turn(2, ['Read the email.']), note(205, 'An email started this, so until you next write here its agent asks you before sending anything.')]);
+  await f.tick(fr);
+  await f.tick(fr);
+  assert.deepEqual(f.sent.map((x) => x.outside), [undefined, 'email'], 'the turn before the email goes as before');
+  // Mike wrote there: the reply to his message goes as before.
+  f.set('idle', '2026-11-20T10:05:00Z', [...f.s.rows, ...turn(3, ['Back to it.']), note(305, "You've written here, so its agent is back to your settings.")]);
+  await f.tick(fr);
+  await f.tick(fr);
+  assert.equal(f.sent.length, 3);
+  assert.equal(f.sent[2]!.outside, undefined);
+  // A mark long off the newest page still counts: the notes are read on
+  // from where the last look got to, and kept.
+  f.s.page = 3;
+  f.set('idle', '2026-11-20T10:09:00Z', [...f.s.rows, ...turn(4, ['One.', 'Two.', 'Three.', 'Four.']), note(405, 'An email started this, so until you next write here its agent works read-only.'), ...turn(5, ['Later.'])]);
+  await f.tick(fr);
+  await f.tick(fr);
+  assert.deepEqual(f.sent.slice(3).map((x) => x.outside), ['email', 'email']);
+  // An email's turn Mike wrote after, before it was passed on: still held
+  // back, as what it said came before he wrote (Gemini's review).
+  f.set('idle', '2026-11-20T10:12:00Z', [...f.s.rows, ...turn(6, ['Six.']), lifted(605), ...turn(7, ['Seven.']), note(705, 'An email started this, so until you next write here its agent works read-only.'), ...turn(8, ['Eight.']), lifted(805)]);
+  await f.tick(fr);
+  await f.tick(fr);
+  assert.deepEqual(f.sent.slice(5).map((x) => x.outside), [undefined, 'email', undefined]);
+  // More than a look can read: held back until it has.
+  const g = fake();
+  const gr = g.make();
+  gr.add({ threadId: 'fa02aaaa-0000', runnerName: 'Pixel', starter: 'starter1', by: 'full' });
+  g.s.page = 1;
+  g.set('idle', '2026-11-20T10:01:00Z', [...turn(1, Array.from({ length: 20 }, (_, i) => `Line ${i}.`))]);
+  await g.tick(gr);
+  await g.tick(gr);
+  assert.equal(g.sent[0]?.outside, 'outside', 'held back while unread');
+  // Rows the backend let go since the last look may have held a mark: held
+  // back from there until a lift.
+  const e = fake();
+  const er = e.make();
+  er.add({ threadId: 'fa03aaaa-0000', runnerName: 'Pixel', starter: 'starter1', by: 'full' });
+  e.set('idle', '2026-11-20T10:01:00Z', turn(1, ['One.']));
+  await e.tick(er);
+  await e.tick(er);
+  assert.equal(e.sent[0]?.outside, undefined);
+  // Turns the runner started there (a schedule, a wake), not Mike.
+  const byRunner = (n: number, text: string): FarRow[] => turn(n, [text]).map((r) => (r.role === 'user' ? { ...r, origin: 'runner' } : r));
+  e.set('idle', '2026-11-20T10:03:00Z', [...byRunner(3, 'Three.'), ...byRunner(4, 'Four.')]);
+  await e.tick(er);
+  await e.tick(er);
+  assert.deepEqual(e.sent.slice(1).map((x) => x.outside), ['outside', 'outside']);
+  // Another runner's note isn't Mike's.
+  e.set('idle', '2026-11-20T10:05:00Z', [...e.s.rows, { seq: 450, role: 'user', text: 'The runner restarted.', origin: 'runner', turn: 't4b' }, { seq: 460, role: 'assistant', text: 'Still here.', turn: 't4b' }]);
+  await e.tick(er);
+  await e.tick(er);
+  assert.equal(e.sent.at(-1)?.outside, 'outside');
+  // Mike's message there ends it, as it would a hold.
+  e.set('idle', '2026-11-20T10:07:00Z', [...e.s.rows, ...turn(5, ['Five.'])]);
+  await e.tick(er);
+  await e.tick(er);
+  assert.equal(e.sent.at(-1)?.outside, undefined, 'until Mike writes there');
+  // Let go between reading a reply and reading the notes: that reply too.
+  e.s.goneBefore = 700;
+  e.set('idle', '2026-11-20T10:09:00Z', [...e.s.rows, ...byRunner(6, 'Six.')]);
+  await e.tick(er);
+  await e.tick(er);
+  assert.equal(e.sent.at(-1)?.outside, 'outside', 'the reply read before its rows went');
+  // A new watch whose first rows went before its first look.
+  const n = fake();
+  const nr = n.make();
+  nr.add({ threadId: 'fa04aaaa-0000', runnerName: 'Pixel', starter: 'starter1', by: 'full' });
+  n.set('idle', '2026-11-20T10:01:00Z', byRunner(1, 'One.'));
+  await n.tick(nr);
+  await n.tick(nr);
+  assert.equal(n.sent[0]?.outside, 'outside');
+  // Read from the very notes the runner writes.
+  for (const provider of ['claude', 'codex'] as const) for (const mode of ['full', 'auto'] as const) assert.equal(holdOfNote(outsideNote('email', provider, mode)), 'email');
+  assert.equal(holdOfNote(OUTSIDE_LIFTED), null);
+  assert.equal(holdOfNote('Resumed session'), undefined);
 });
 
 test('a reply that reached the backend after it was passed on follows', async () => {

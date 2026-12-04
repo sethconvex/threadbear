@@ -406,6 +406,9 @@ export const handoversPart = {
     this.armRoomTimer();
     this.armNetTimer(true);
     this.resumeRunsWait(st);
+    // Waiting on a thread here for something in particular: that thread's
+    // look since may have come while this wait was over there, unseen.
+    this.askAboutWaits(st);
     this.log.info('adopted a thread', { threadId, crashed: Boolean(opts.crashed), queued: rec.queue.length });
     return this.summary(st);
   },

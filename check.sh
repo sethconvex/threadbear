@@ -798,6 +798,11 @@ if [ "$RUNNER_ONLY" = 0 ]; then
   step "convex typecheck" "$ROOT" npm run convex:typecheck
   step "web typecheck" "$ROOT" npm run web:typecheck
   step "web tests" "$ROOT" npm run web:test
+  # The mock runner is one big switch on the method: a second case of a name
+  # never runs, and a new `mock.thread` lookup shadowed the one that makes
+  # threads, failing a dozen specs on CI only (3 Dec). eslint.config.mjs
+  # ignores mock-runner/, so this rule alone, without the config.
+  step "mock runner cases" "$ROOT" npm run lint:mock-runner
   # ESLint with mikecann-lint's rules (eslint.config.mjs; old problems are
   # recorded in eslint-suppressions.json). The whole thing takes about 40 s
   # and 3 GB, so a landing lints only the code files it changed, and all of

@@ -5,18 +5,23 @@
 // row for each login in it: a ring with its week's room, its logo and name,
 // and one line saying whether it lasts. A click opens a row to its week's
 // chart, its 5-hour window, a model's own week (Fable's, which Settings can
-// hide) and its buttons. The numbers and words are worked out in
-// threadbear_core::usage; this draws them.
+// hide) and its buttons. The panel's header has a button with its settings in
+// a menu. The numbers and words are worked out in threadbear_core::usage;
+// this draws them.
 //
 // The limits come with the runner's logins (hello, then `accounts.updated`
 // and `pools.updated`); the tokens and the readings over time from
 // `usage.stats`, asked for when the panel opens and once a minute while it's
-// on screen. Nothing here sends anything to the runner, so the only clicks
-// (the icon, the chart's range, a login's row, the Settings switch) show at
-// once.
+// on screen. The icon, the chart's range, a login's row and the Show Weekly
+// Fable switch send nothing to the runner, so they show at once; the spare
+// week nudge goes through the app's runner settings, which show a change
+// before the runner has it and take it back if it's refused.
+use crate::a11y::A11yRole as _;
 use crate::app::Threadbear;
 use crate::{call, icons, now_ms, shell, style};
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::*;
@@ -220,6 +225,90 @@ impl Threadbear {
         cx.notify();
     }
 
+    /// The panel's settings as its header's menu lists them, each with
+    /// whether it's on now (`rules::settings_menu`).
+    pub(crate) fn usage_settings(&self) -> Vec<rules::SettingsLine> {
+        let spare_week = self.runner_settings().and_then(|raw| {
+            threadbear_core::runner_settings::RunnerSettings::decode(raw).spare_week
+        });
+        rules::settings_menu(
+            &self.logins.accounts,
+            self.usage.show_model_weeks,
+            spare_week,
+        )
+    }
+
+    /// A line of the header's menu, chosen: the same change its switch in
+    /// Settings › General › Usage makes.
+    fn set_usage_setting(
+        &mut self,
+        setting: rules::PanelSetting,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match setting {
+            rules::PanelSetting::ModelWeeks => self.set_show_model_weeks(on, cx),
+            rules::PanelSetting::SpareWeek => {
+                self.update_runner_settings(json!({ "spareWeek": on }), cx)
+            }
+        }
+    }
+
+    /// The button on the panel's header (shell.rs's `accessory`): its
+    /// settings in a menu, each ticked while it's on (option B of Mike's 3
+    /// Dec 2026 review; they stay in Settings › General › Usage too). None
+    /// while there's nothing to set.
+    pub(crate) fn usage_panel_buttons(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.usage_settings().is_empty() {
+            return None;
+        }
+        let app = cx.entity().downgrade();
+        let secondary = palette(cx).secondary;
+        let menu = crate::popup_host::dropdown_button(
+            "usage-settings",
+            Button::new("usage-settings-button")
+                .icon(icons::symbol("slider.horizontal.3").text_color(secondary))
+                .small()
+                .ghost()
+                .tooltip(rules::SETTINGS_MENU_TIP),
+            px(260.),
+            move |mut menu: PopupMenu, _, _, cx| {
+                // Read as the menu opens, so a tick is what's set now and
+                // not what was when the header was last drawn.
+                let lines = app
+                    .upgrade()
+                    .map(|a| a.read(cx).usage_settings())
+                    .unwrap_or_default();
+                for line in lines {
+                    let app = app.clone();
+                    let (setting, on) = (line.setting, !line.on);
+                    menu = menu.item(PopupMenuItem::new(line.title).checked(line.on).on_click(
+                        move |_, _, cx| {
+                            app.update(cx, |t, cx| t.set_usage_setting(setting, on, cx))
+                                .ok();
+                        },
+                    ));
+                }
+                menu
+            },
+        );
+        Some(
+            h_flex()
+                .flex_none()
+                .items_center()
+                .pr(px(4.))
+                .child(
+                    div()
+                        .id("usage-settings")
+                        .test_support()
+                        .a11y_role(Role::GenericContainer)
+                        .aria_label(rules::SETTINGS_MENU_TIP)
+                        .child(menu),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// Follow the open thread provider; other views use the active/default pool.
     fn honey_icon(&self) -> rules::HoneyIcon {
         let thread = self
@@ -374,7 +463,8 @@ impl Threadbear {
         let dark = cx.theme().is_dark();
         // Its settings (whether to show a model's own week, and the spare
         // week nudges) are in Settings › General › Usage since 18 Nov: Mike
-        // didn't like them dumped at the foot of the panel.
+        // didn't like them dumped at the foot of the panel. Since 3 Dec
+        // they're in a menu on its header too (`usage_panel_buttons`).
         let (open, finding, resetting) =
             (&self.usage.open, &self.usage.finding_work, &self.resetting);
         for card in rules::cards_named(
@@ -458,6 +548,8 @@ impl Threadbear {
         }
         json!({
             "shown": self.dock.read(cx).is_showing(shell::USAGE),
+            // The header's menu: each setting and whether it's ticked.
+            "menu": self.usage_settings().iter().map(|l| json!({ "title": l.title, "on": l.on })).collect::<Vec<_>>(),
             "pools": self.logins.pools.iter().map(threadbear_core::pools::to_json).collect::<Vec<_>>(),
             "lines": rules::lines_named(&self.logins.pools, accounts, stats, now, &zone, |p| self.logins.provider_title(p)),
             "icon": {

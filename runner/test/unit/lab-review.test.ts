@@ -144,6 +144,17 @@ test('labReview: with no other lab, a fresh session of the same provider reviews
   assert.ok(h.events(id).some((e) => e.type === 'system.note' && /isn't another lab/.test(e.text)));
 });
 
+test('labReview: a change by a thread an email holds back is reviewed by Claude, held back too, never on a CLI that would not start held back', () => {
+  const h = setup();
+  const id = start(h);
+  (h.runner.threads.get(id)!.rec as { outside?: unknown }).outside = { source: 'email', since: '2026-12-03T04:00:00Z' };
+  turn(h, id, { diffs: [codeDiff()] });
+  const reviewId = h.runner.get(id).waitingOn![0].threadId;
+  assert.equal(h.runner.get(reviewId).provider, 'claude');
+  assert.equal(h.runner.get(reviewId).outside?.source, 'email', 'held back too');
+  assert.ok(h.events(id).some((e) => e.type === 'system.note' && /only Claude reviews it/.test(e.text)));
+});
+
 test("labReview: a folder kept for a pool is reviewed only on that pool's logins", () => {
   const kept = tmpDir('tb-kept-');
   const h = setup({ cfg: { pools: [

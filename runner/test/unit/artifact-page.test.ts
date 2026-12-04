@@ -173,7 +173,7 @@ async function artifactInBrowser(href: string, data?: ArtifactDataConfig) {
     location: top.location, history: top.history,
     document: { querySelector: () => iframe, getElementById: element },
     parts: [...page.matchAll(/parts.push\("([^"]+)"\)/g)].map((m) => m[1]),
-    TextDecoder, atob, Uint8Array, URL,
+    TextDecoder, atob, Uint8Array, URL, URLSearchParams,
   });
   const frame = fakeWindow({ parent, location: inner.location, history: inner.history, URL, Element: class {}, HTMLFormElement: class {}, window: {} });
   runInNewContext(finish, viewer);
@@ -286,4 +286,162 @@ test('outside links still reach the Open link bar under the about:srcdoc base', 
     assert.equal(click('?tab=2'), `https://threadbear.example/a/${slug}?tab=2`);
     assert.equal(click('javascript:alert(1)'), null);
   }
+});
+
+test('artifactPage never forwards #code= or #token= fragments into the untrusted iframe', async () => {
+  for (const frag of [
+    '#code=tbp_0123456789abcdef',
+    '#%63ode=tbp_0123456789abcdef',
+    '#foo=1&code=tbp_0123456789abcdef',
+    '#token=tb_deadbeef',
+    '#%74oken=tb_deadbeef',
+  ]) {
+    const at = await artifactInBrowser(`https://threadbear.example/a/${slug}${frag}`);
+    at.load();
+    assert.equal(at.inner.hash, '', `leaked ${frag}`);
+    assert.ok(!at.srcdoc.includes('tbp_') && !at.srcdoc.includes('tb_deadbeef'), `embedded ${frag}`);
+  }
+});
+
+test('private artifact gate deep-links to Threadbear, auto-unlocks on storage, and clears expired tokens on 401', async () => {
+  async function runGate(opts?: { publicFallbackUrl?: string; initialToken?: string; authStatus?: number }) {
+    const html = await privateArtifactGate(slug, undefined, opts?.publicFallbackUrl ? { publicFallbackUrl: opts.publicFallbackUrl } : undefined).text();
+    const match = html.match(/<script nonce="[^"]+">([\s\S]+)<\/script>/);
+    assert.ok(match);
+    const store = new Map<string, string>(opts?.initialToken ? [['threadbear.token', opts.initialToken]] : []);
+    const session = new Map<string, string>();
+    const elements: Record<string, { textContent: string; href: string; hidden: boolean; attrs: Record<string, string>; listeners: Record<string, Listener[]>; setAttribute(k: string, v: string): void; addEventListener(t: string, fn: Listener): void }> = {};
+    for (const id of ['title', 'note', 'action', 'secondary', 'other', 'help']) {
+      elements[id] = {
+        textContent: '',
+        href: '',
+        hidden: true,
+        attrs: {},
+        listeners: {},
+        setAttribute(k, v) { this.attrs[k] = v; },
+        addEventListener(t, fn) { (this.listeners[t] ??= []).push(fn); },
+      };
+    }
+    let cookie = '';
+    let reloads = 0;
+    let status = opts?.authStatus ?? 204;
+    const fetches: { url: string; auth: string }[] = [];
+    const win = fakeWindow({
+      document: {
+        getElementById: (id: string) => elements[id],
+        get cookie() { return cookie; },
+        set cookie(v: string) {
+          if (v.includes('Max-Age=0')) cookie = '';
+          else cookie = v.split(';')[0] ?? '';
+        },
+      },
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => void store.set(k, v),
+        removeItem: (k: string) => void store.delete(k),
+      },
+      sessionStorage: {
+        getItem: (k: string) => session.get(k) ?? null,
+        setItem: (k: string, v: string) => void session.set(k, v),
+        removeItem: (k: string) => void session.delete(k),
+      },
+      location: { href: `https://threadbear.example/a/${slug}`, reload() { reloads++; } },
+      fetch: async (url: string, init: { headers?: Record<string, string> }) => {
+        fetches.push({ url, auth: init.headers?.Authorization ?? '' });
+        return { status };
+      },
+    });
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 4; i++) await Promise.resolve();
+    };
+    runInNewContext(match[1], win);
+    await flushMicrotasks();
+    return {
+      elements,
+      store,
+      fetches,
+      flushMicrotasks,
+      get reloads() { return reloads; },
+      setStatus(next: number) { status = next; },
+      dispatchStorage(key: string, newValue: string | null) {
+        if (newValue !== null) store.set(key, newValue);
+        win.dispatch('storage', { key, newValue });
+      },
+    };
+  }
+
+  // Unsigned browser gets the deep-link button and Other browser? toggle.
+  const unsigned = await runGate();
+  assert.equal(unsigned.elements.action.textContent, 'Sign in with Threadbear');
+  assert.equal(unsigned.elements.action.href, `threadbear://sign-in?page=${slug}`);
+  assert.equal(unsigned.elements.other.hidden, false);
+  assert.equal(unsigned.elements.help.hidden, true);
+  unsigned.elements.other.listeners.click[0]({});
+  assert.equal(unsigned.elements.help.hidden, false);
+  // Signing in from another tab fires a storage event and unlocks automatically.
+  unsigned.dispatchStorage('threadbear.token', 'tb_fresh');
+  await unsigned.flushMicrotasks();
+  assert.equal(unsigned.fetches.length, 1);
+  assert.equal(unsigned.fetches[0].auth, 'Bearer tb_fresh');
+  assert.equal(unsigned.reloads, 1);
+
+  // Public page ?owner=1 carries &owner=1 in the deep link.
+  const owner = await runGate({ publicFallbackUrl: `/a/${slug}` });
+  assert.equal(owner.elements.action.href, `threadbear://sign-in?page=${slug}&owner=1`);
+  assert.equal(owner.elements.secondary.href, `/a/${slug}`);
+
+  // Expired token (401) is cleared so a fresh sign-in does not hit ReplaceSignIn.
+  const expired = await runGate({ initialToken: 'tb_old', authStatus: 401 });
+  assert.equal(expired.store.get('threadbear.token'), undefined);
+  assert.equal(expired.elements.action.href, `threadbear://sign-in?page=${slug}`);
+
+  // Fresh token arriving via storage while an old-token check is still in flight retries and unlocks.
+  const html = await privateArtifactGate(slug).text();
+  const match = html.match(/<script nonce="[^"]+">([\s\S]+)<\/script>/);
+  assert.ok(match);
+  const store = new Map<string, string>([['threadbear.token', 'tb_old']]);
+  const session = new Map<string, string>();
+  const elements: Record<string, { textContent: string; href: string; hidden: boolean; setAttribute(): void; addEventListener(): void }> = {};
+  for (const id of ['title', 'note', 'action', 'secondary', 'other', 'help']) {
+    elements[id] = { textContent: '', href: '', hidden: true, setAttribute() {}, addEventListener() {} };
+  }
+  let cookie = '';
+  let reloads = 0;
+  const fetches: { auth: string; resolve: (res: { status: number }) => void }[] = [];
+  const win = fakeWindow({
+    document: {
+      getElementById: (id: string) => elements[id],
+      get cookie() { return cookie; },
+      set cookie(v: string) { cookie = v.includes('Max-Age=0') ? '' : (v.split(';')[0] ?? ''); },
+    },
+    localStorage: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, v),
+      removeItem: (k: string) => void store.delete(k),
+    },
+    sessionStorage: {
+      getItem: (k: string) => session.get(k) ?? null,
+      setItem: (k: string, v: string) => void session.set(k, v),
+      removeItem: (k: string) => void session.delete(k),
+    },
+    location: { href: `https://threadbear.example/a/${slug}`, reload() { reloads++; } },
+    fetch: (_url: string, init: { headers?: Record<string, string> }) =>
+      new Promise<{ status: number }>((resolve) => {
+        fetches.push({ auth: init.headers?.Authorization ?? '', resolve });
+      }),
+  });
+  runInNewContext(match[1], win);
+  assert.equal(fetches.length, 1);
+  assert.equal(fetches[0].auth, 'Bearer tb_old');
+  // Another tab signs in before the old 401 returns.
+  store.set('threadbear.token', 'tb_new');
+  win.dispatch('storage', { key: 'threadbear.token', newValue: 'tb_new' });
+  fetches[0].resolve({ status: 401 });
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  assert.equal(store.get('threadbear.token'), 'tb_new');
+  assert.equal(fetches.length, 2);
+  assert.equal(fetches[1].auth, 'Bearer tb_new');
+  fetches[1].resolve({ status: 204 });
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  assert.equal(reloads, 1);
 });

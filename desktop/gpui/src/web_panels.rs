@@ -101,6 +101,9 @@ pub(crate) struct WebPanels {
     client: Option<Arc<Client>>,
     /// Links that left a panel for the browser, newest last (the dump's).
     left: Vec<String>,
+    /// A page of its own site a panel goes to once its page is made, by the
+    /// panel's key (`visit`).
+    visits: HashMap<String, String>,
     /// Whether something could be over the pages in the last frame.
     covered: bool,
 }
@@ -119,6 +122,7 @@ pub(crate) fn init(cx: &mut App) {
         renewing: HashSet::new(),
         client: None,
         left: Vec::new(),
+        visits: HashMap::new(),
         covered: false,
     });
     cx.set_global(Shared(entity.clone()));
@@ -550,6 +554,9 @@ impl WebPanels {
                         }
                     }
                 });
+                if let Some(to) = self.visits.remove(&key) {
+                    page.visit(&to);
+                }
                 self.failed.remove(&key);
                 self.pages.push(Kept {
                     key,
@@ -624,6 +631,48 @@ pub(crate) fn story_beside(thread: &ThreadSummary, cx: &App) -> Option<crate::st
                 crate::story_chip::story_of(&page.address(), &page.title())
             })
         })
+}
+
+/// The thread's url panel on `url`'s site (scheme, host and port), so a
+/// link to it opens there rather than in the browser: a Storybook story
+/// beside the thread, say.
+pub(crate) fn panel_for_link(
+    thread: &ThreadSummary,
+    url: &str,
+) -> Option<threadbear_core::highlights::Panel> {
+    let want = threadbear_web::site(url)?;
+    thread
+        .panels()
+        .into_iter()
+        .filter(|p| p.kind == "url" && p.convex.is_none())
+        .find(|p| p.url.as_deref().and_then(threadbear_web::site).as_ref() == Some(&want))
+}
+
+/// Takes the url panel `panel_id` beside `thread` to `url`, a page of its
+/// own site, as a link in it would: now if its page is made, else once it
+/// is. Reload still goes back to the panel's own page.
+pub(crate) fn visit(thread: &ThreadSummary, panel_id: &str, url: &str, cx: &mut App) {
+    let Some(key) = thread
+        .panels()
+        .into_iter()
+        .find(|p| p.id == panel_id && p.kind == "url" && p.convex.is_none())
+        .and_then(|p| p.url)
+        .filter(|u| !u.trim().is_empty())
+    else {
+        return;
+    };
+    let Some(panels) = panels(cx) else { return };
+    panels.update(cx, |pool, _| {
+        if let Some(page) = pool.page(&pinned_key(&key)) {
+            page.visit(url);
+        }
+        match pool.page(&key) {
+            Some(page) => page.visit(url),
+            None => {
+                pool.visits.insert(key, url.to_owned());
+            }
+        }
+    });
 }
 
 /// show_panel's `reload` (`reloadRequested`): a url panel's page back to
@@ -1202,7 +1251,7 @@ fn running(
         State::Unavailable => {
             "There's no web runtime for this system yet, so this page opens in your browser."
         }
-        _ => "This page shows here once the web runtime is installed (Settings > General).",
+        _ => "This page shows here once the web runtime is installed (Settings > Advanced).",
     };
     Err(away(why, open, cx))
 }
@@ -2251,7 +2300,7 @@ pub(crate) fn fill_pane_dump(
         )),
         _ => Some((
             "note",
-            "This page shows here once the web runtime is installed (Settings > General).".into(),
+            "This page shows here once the web runtime is installed (Settings > Advanced).".into(),
         )),
     };
     let mut web = serde_json::Map::new();

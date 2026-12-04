@@ -536,6 +536,8 @@ function mockExperiments() {
     ...(process.env.TB_MOCK_COORDINATORS ? ['coordinators'] : []),
     // Agent Archive in the sidebar's search, with TB_MOCK_ARCHIVE (ARCHIVE_SESSIONS).
     ...(process.env.TB_MOCK_ARCHIVE ? ['archive'] : []),
+    // Reviews drawn in the thread, with TB_MOCK_INLINE_REVIEWS.
+    ...(process.env.TB_MOCK_INLINE_REVIEWS ? ['inlineReviews'] : []),
   ];
 }
 
@@ -1442,6 +1444,8 @@ async function dispatch(client, method, p) {
         const untilRestart = p.snoozedUntil === 'restart';
         s.snoozedUntil = untilRestart ? '9999-12-31T00:00:00.000Z' : p.snoozedUntil ?? undefined;
         s.snoozedUntilRestart = untilRestart || undefined;
+        // Or until the Inbox empties, with a time (docs/protocol/hibernation.md, "Or if inbox empties").
+        s.wakeOnEmptyInbox = (p.wakeOnEmptyInbox === true && !untilRestart && Boolean(s.snoozedUntil)) || undefined;
         delete s.wakeWhen;
         delete s.waitingOn;
         delete s.awaitingAppRestart;
@@ -1736,6 +1740,14 @@ async function dispatch(client, method, p) {
       t.convexKeyMode = p.key ?? 'none';
       broadcastSummary(t.summary.id);
       return { keyRequests: t.convexKeyRequests };
+    }
+    case 'mock.threadByTitle': {
+      // A thread's summary as the mock runner has it, found by title. Not
+      // `mock.thread`, which makes one (further down): a second case of that
+      // name never ran, and this one shadowed it (3 Dec).
+      const t = [...threads.values()].find((x) => x.summary.title === p.title);
+      if (!t) throw rpcError(-32602, `no thread called ${p.title}`);
+      return { thread: t.summary };
     }
     case 'mock.convexKeyRequests': {
       // What the app has asked panels.convexKey for so far.

@@ -39,7 +39,10 @@ the requests above, so once a restart has begun `create_thread` and
 to another thread (or as a new thread's first message) start with a line
 saying which thread sent them, `[Sent by the agent in the thread "<title>"
 (<id8>)]` (on one line); the app draws such a message as a card from that
-thread rather than as Mike's. The `then` a thread's agent gives
+thread rather than as Mike's, folded to its first sentence until opened.
+`send_message` takes an optional `subject`, which the runner puts first,
+bold on a line of its own (asterisks taken out, one line, at most 120
+characters), so the folded line shows it. The `then` a thread's agent gives
 `move_thread` starts with `[Sent by the agent before moving to <folder>]`
 instead, and the app draws it as a card from the thread's own agent. The
 runner doesn't take either kind for Mike's: they leave reviews open and

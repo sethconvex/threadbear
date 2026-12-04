@@ -5027,3 +5027,99 @@ for (const apiVersion of [undefined, 119, 120]) test(`schedule authority binding
   }
   await sync.stop();
 });
+
+test('histories backfills via ids() and skips list() and summary lookups for filled threads', async () => {
+  let listCalls = 0;
+  let suppressNotifications = false;
+  const peekIds: string[] = [];
+  const getIds: string[] = [];
+  const appended: { threadId: string; text?: string }[] = [];
+  const h = makeHarness();
+  const t1 = h.runner.create({ text: 'Hello' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  const t3 = h.runner.create({ text: 'Quiet' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  const wrapped = {
+    onNotification: (fn: Parameters<typeof h.runner.onNotification>[0]) =>
+      h.runner.onNotification((n) => {
+        if (!suppressNotifications) fn(n);
+      }),
+    list: (include: ('inbox' | 'snoozed' | 'archived')[]) => {
+      listCalls++;
+      return h.runner.list(include);
+    },
+    ids: () => h.runner.listedIds(),
+    get: (id: string) => {
+      getIds.push(id);
+      return h.runner.get(id);
+    },
+    peek: (id: string) => {
+      peekIds.push(id);
+      return h.runner.peek(id);
+    },
+    events: h.runner.events.bind(h.runner),
+    cuts: h.runner.cuts.bind(h.runner),
+  };
+  const sync = new ConvexSync({
+    config: { enabled: true, url: 'https://x.convex.cloud', name: 'TestMac', runnerId: 'r1' },
+    key: 'k',
+    runner: wrapped,
+    version: '0.1.0+test',
+    release: 'rel1',
+    startedAt: '2026-10-01T00:00:00.000Z',
+    clock: h.clock,
+    log: nullLogger,
+    post: async (_kind, fn, args) => {
+      if (fn === 'sync:appendMessages') appended.push(...(args.messages as { threadId: string; text?: string }[]));
+      return null;
+    },
+    statePath: path.join(h.home, 'sync-state.json'),
+  });
+  sync.start();
+  await tick();
+  h.clock.advance(SYNC_COALESCE_MS);
+  await tick();
+  // First flush backfills pre-existing histories for both t1 and t3.
+  assert.ok(appended.some((m) => m.threadId === t1.id && m.text === 'Hello'));
+  assert.ok(appended.some((m) => m.threadId === t3.id && m.text === 'Quiet'));
+
+  // Create t2 while live notifications are suppressed so its 'Second' message
+  // never reaches onEvent — the only way 'Second' can upload on the next flush
+  // is through histories() backfilling t2 via ids() without calling list() or
+  // peeking untouched filled threads (t3).
+  listCalls = 0;
+  peekIds.length = 0;
+  getIds.length = 0;
+  appended.length = 0;
+  suppressNotifications = true;
+  const t2 = h.runner.create({ text: 'Second' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  suppressNotifications = false;
+  // Trigger a flush via an unrelated event on t1.
+  h.runner.send(t1.id, 'Nudge');
+  h.clock.advance(SYNC_COALESCE_MS);
+  await tick();
+  assert.ok(appended.some((m) => m.threadId === t2.id && m.text === 'Second'));
+  assert.ok(appended.some((m) => m.threadId === t1.id && m.text === 'Nudge'));
+  assert.equal(listCalls, 0);
+  assert.equal(peekIds.includes(t3.id), false);
+  assert.deepEqual(getIds, []);
+
+  // Flushing another update to already-filled t1 still makes zero list() calls
+  // and never peeks untouched filled threads (t2 or t3).
+  listCalls = 0;
+  peekIds.length = 0;
+  getIds.length = 0;
+  appended.length = 0;
+  h.runner.send(t1.id, 'Follow up');
+  h.clock.advance(SYNC_COALESCE_MS);
+  await tick();
+  assert.ok(appended.some((m) => m.threadId === t1.id && m.text === 'Follow up'));
+  assert.equal(listCalls, 0);
+  assert.deepEqual(peekIds, []);
+  assert.deepEqual(getIds, []);
+  await sync.stop();
+});

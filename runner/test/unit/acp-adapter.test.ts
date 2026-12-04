@@ -2432,6 +2432,19 @@ test('Antigravity: Stop during an unanswered quota failure exits without a usage
   assert.equal(r.exitError(), undefined);
 });
 
+// Cursor, 3 Dec: its API went overnight and the thread just stopped. A turn
+// whose agent couldn't reach its API at all ends errorKind network, so the
+// runner waits and carries on (onNetworkLost); a plain error still doesn't.
+test('a turn the agent failed because its API could not be reached ends errorKind network', async () => {
+  const r = rig();
+  const s = r.start();
+  await turn(r, s, 'netdrop');
+  const result = results(r.outputs)[0];
+  assert.equal(result?.outcome, 'failed');
+  assert.match(result?.error ?? '', /ENOTFOUND/);
+  assert.equal(result?.errorKind, 'network');
+});
+
 test('Antigravity: a specific prompt error takes precedence over a quota-looking tool result', { timeout: 5000 }, async () => {
   const r = agy({ mode: 'full' });
   await turn(r, r.start(), 'quota_prompt_error');

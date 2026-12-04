@@ -2686,12 +2686,15 @@ function startedFromOutside(by: StartedByLink): boolean {
  * started from outside, else `remote` when any was started by a thread this
  * runner doesn't have (another runner asked the main Mac for it, or its
  * starter is gone), else undefined. A loop, or more threads than are worth
- * following, counts as outside. What a tainted thread saves waits in
+ * following, counts as outside, as does any of them that outside content
+ * reached with nobody watching (`outsideAt`, runner/outside.ts: an email
+ * that woke it or was passed to it). What a tainted thread saves waits in
  * memory-offers/ for review, and the Dreamer leaves its threads alone. It
  * cuts down accidental laundering; a thread on Full access with a shell
  * can still edit files and run tb as it likes (memoryVault.md, "Limits").
  */
-export async function threadTaint(startedBy: StartedByLink | undefined, starter: (threadId: string) => unknown): Promise<ThreadTaint | undefined> {
+export async function threadTaint(startedBy: StartedByLink | undefined, starter: (threadId: string) => unknown, self?: { outsideAt?: unknown }): Promise<ThreadTaint | undefined> {
+  if (self?.outsideAt !== undefined) return 'outside';
   const done = new Set<string>();
   const onPath = new Set<string>();
   let followed = 0;
@@ -2704,14 +2707,14 @@ export async function threadTaint(startedBy: StartedByLink | undefined, starter:
       if (!id || done.has(id)) continue;
       if (onPath.has(id) || ++followed > MAX_TAINT_THREADS) return true;
       onPath.add(id);
-      let parent: { startedBy?: StartedByLink } | undefined;
+      let parent: { startedBy?: StartedByLink; outsideAt?: unknown } | undefined;
       try {
-        parent = (await starter(id)) as { startedBy?: StartedByLink } | undefined;
+        parent = (await starter(id)) as { startedBy?: StartedByLink; outsideAt?: unknown } | undefined;
       } catch {
         parent = undefined;
       }
       if (!parent) worst = 'remote';
-      else if (await visit(parent.startedBy)) return true;
+      else if (parent.outsideAt !== undefined || (await visit(parent.startedBy))) return true;
       onPath.delete(id);
       done.add(id);
     }

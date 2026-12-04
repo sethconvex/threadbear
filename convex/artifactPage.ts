@@ -252,7 +252,8 @@ export function artifactPage(
       document.getElementById('destination').textContent=url.href;
       link.href=url.href;box.hidden=false;
     });
-    const fragment=()=>{const at=location.href.indexOf('#');return at===-1?'':location.href.slice(at)};
+    const hasSecret=h=>{try{const p=new URLSearchParams(h.replace(/^#/,''));for(const k of p.keys()){const l=k.toLowerCase();if(l==='code'||l==='token')return true;}}catch{}return /(?:^|[#&])(?:code|token)=/i.test(h)};
+    const fragment=()=>{const at=location.href.indexOf('#');if(at===-1)return '';const h=location.href.slice(at);return hasSecret(h)?'':h};
     const same=(a,b)=>a===b||(a===''&&b==='#')||(a==='#'&&b==='');
     let loaded=false,seq=0;
     const send=initial=>frame.contentWindow?.postMessage({type:'threadbear.artifact.fragment',hash:fragment(),seq:++seq,initial},'*');
@@ -341,11 +342,18 @@ export function privateArtifactGate(
   const script = `(() => {
   const slug = ${JSON.stringify(slug)};
   const fallbackUrl = ${JSON.stringify(fallback)};
+  const signInUrl = 'threadbear://sign-in?page=' + slug + (fallbackUrl ? '&owner=1' : '');
   const titleEl = document.getElementById('title');
   const noteEl = document.getElementById('note');
   const actionEl = document.getElementById('action');
   const secondaryEl = document.getElementById('secondary');
-  const show = (title, note, linkLabel, linkHref) => {
+  const otherBtn = document.getElementById('other');
+  const helpEl = document.getElementById('help');
+  otherBtn.addEventListener('click', () => {
+    helpEl.hidden = !helpEl.hidden;
+    otherBtn.setAttribute('aria-expanded', String(!helpEl.hidden));
+  });
+  const show = (title, note, linkLabel, linkHref, showOther) => {
     titleEl.textContent = title;
     noteEl.textContent = note;
     if (linkLabel && linkHref) {
@@ -359,62 +367,101 @@ export function privateArtifactGate(
       secondaryEl.href = fallbackUrl;
       secondaryEl.hidden = false;
     }
+    otherBtn.hidden = !showOther;
+    if (!showOther) {
+      helpEl.hidden = true;
+      otherBtn.setAttribute('aria-expanded', 'false');
+    }
   };
-  let token = '';
-  try { token = localStorage.getItem('threadbear.token') || ''; } catch {}
-  if (!token) {
-    show(
-      fallbackUrl ? 'Owner sign-in required' : 'This page is private',
-      fallbackUrl
-        ? 'Sign in to Threadbear in this browser for owner access, or return to the public page.'
-        : 'Sign in to Threadbear in this browser to view it, or ask the owner to share it.',
-      'Open Threadbear',
-      '/',
-    );
-    return;
-  }
-  const probeName = 'tb_a_probe';
-  document.cookie = probeName + '=1; Path=/a/' + slug + '; SameSite=Lax';
-  const cookiesWork = document.cookie.split(';').some((c) => c.trim() === probeName + '=1');
-  document.cookie = probeName + '=; Path=/a/' + slug + '; SameSite=Lax; Max-Age=0';
-  if (!cookiesWork) {
-    show('Cookies are needed', 'Enable cookies for this site in your browser to view private Threadbear pages.', 'Try again', location.href);
-    return;
-  }
-  const loopKey = 'tb_a_loop:' + slug;
-  try {
-    const raw = JSON.parse(sessionStorage.getItem(loopKey) || 'null');
-    const now = Date.now();
-    const recent = raw && typeof raw.at === 'number' && now - raw.at < 3000 ? Number(raw.count || 0) : 0;
-    if (recent >= 4) {
-      sessionStorage.removeItem(loopKey);
-      show('Cookies are needed', 'Your browser did not send the sign-in cookie. Enable cookies for this site and try again.', 'Try again', location.href);
+  let checking = false;
+  let retry = false;
+  const tryAuth = () => {
+    if (checking) return;
+    retry = false;
+    let token = '';
+    try { token = localStorage.getItem('threadbear.token') || ''; } catch {}
+    if (!token) {
+      show(
+        fallbackUrl ? 'Owner sign-in required' : 'This page is private',
+        fallbackUrl
+          ? 'Sign in to Threadbear in this browser for owner access, or return to the public page.'
+          : 'Sign in to Threadbear in this browser to view it.',
+        'Sign in with Threadbear',
+        signInUrl,
+        true,
+      );
       return;
     }
-    sessionStorage.setItem(loopKey, JSON.stringify({ at: now, count: recent + 1 }));
-  } catch {}
-  fetch(${JSON.stringify(ARTIFACT_AUTH_PATH)}, {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-    body: JSON.stringify({ slug }),
-  }).then((res) => {
-    if (res.status === 204) {
-      location.reload();
+    const probeName = 'tb_a_probe';
+    document.cookie = probeName + '=1; Path=/a/' + slug + '; SameSite=Lax';
+    const cookiesWork = document.cookie.split(';').some((c) => c.trim() === probeName + '=1');
+    document.cookie = probeName + '=; Path=/a/' + slug + '; SameSite=Lax; Max-Age=0';
+    if (!cookiesWork) {
+      show('Cookies are needed', 'Enable cookies for this site in your browser to view private Threadbear pages.', 'Try again', location.href, false);
       return;
     }
-    if (res.status === 401 || res.status === 403) {
-      show('Sign in to Threadbear', 'Your sign-in on this browser has expired. Open Threadbear on your Mac and sign in to the web again.', 'Open Threadbear', '/');
-      return;
+    const loopKey = 'tb_a_loop:' + slug;
+    try {
+      const raw = JSON.parse(sessionStorage.getItem(loopKey) || 'null');
+      const now = Date.now();
+      const recent = raw && typeof raw.at === 'number' && now - raw.at < 3000 ? Number(raw.count || 0) : 0;
+      if (recent >= 4) {
+        sessionStorage.removeItem(loopKey);
+        show('Cookies are needed', 'Your browser did not send the sign-in cookie. Enable cookies for this site and try again.', 'Try again', location.href, false);
+        return;
+      }
+      sessionStorage.setItem(loopKey, JSON.stringify({ at: now, count: recent + 1 }));
+    } catch {}
+    checking = true;
+    fetch(${JSON.stringify(ARTIFACT_AUTH_PATH)}, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ slug }),
+    }).then((res) => {
+      checking = false;
+      if (res.status === 204) {
+        location.reload();
+        return;
+      }
+      let currentToken = '';
+      try { currentToken = localStorage.getItem('threadbear.token') || ''; } catch {}
+      if (retry || (currentToken && currentToken !== token)) {
+        retry = false;
+        tryAuth();
+        return;
+      }
+      if (res.status === 401 || res.status === 403) {
+        if (res.status === 401) {
+          try {
+            if (localStorage.getItem('threadbear.token') === token) localStorage.removeItem('threadbear.token');
+          } catch {}
+        }
+        show('Sign in to Threadbear', 'Your sign-in on this browser has expired.', 'Sign in with Threadbear', signInUrl, true);
+        return;
+      }
+      if (res.status === 404) {
+        show('This page is unavailable', 'It may have been removed by its owner.', 'Open Threadbear', '/', false);
+        return;
+      }
+      show('Could not open this page', 'Something went wrong while checking access. Try reloading.', 'Try again', location.href, false);
+    }).catch(() => {
+      checking = false;
+      if (retry) {
+        retry = false;
+        tryAuth();
+        return;
+      }
+      show('Could not open this page', 'Check your connection and try reloading.', 'Try again', location.href, false);
+    });
+  };
+  addEventListener('storage', (e) => {
+    if (e.key === 'threadbear.token' && e.newValue) {
+      if (checking) retry = true;
+      else tryAuth();
     }
-    if (res.status === 404) {
-      show('This page is unavailable', 'It may have been removed by its owner.', 'Open Threadbear', '/');
-      return;
-    }
-    show('Could not open this page', 'Something went wrong while checking access. Try reloading.', 'Try again', location.href);
-  }).catch(() => {
-    show('Could not open this page', 'Check your connection and try reloading.', 'Try again', location.href);
   });
+  tryAuth();
 })();`;
   return new Response(`<!doctype html>
 <html lang="en">
@@ -428,12 +475,16 @@ export function privateArtifactGate(
   .card { max-width: 420px; width: 100%; padding: 24px; border-radius: 14px; background: #fff; border: 1px solid #d7d9dc; }
   h1 { margin: 0 0 8px; font-size: 18px; font-weight: 650; }
   p { margin: 0; font-size: 14px; line-height: 1.5; color: #545b69; }
-  .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 16px; }
   a { display: inline-block; padding: 8px 14px; border-radius: 8px; background: #2d6cdf; color: #fff; text-decoration: none; font-size: 14px; font-weight: 600; }
   .secondary { background: transparent; color: #191d25; border: 1px solid #d7d9dc; }
-  a[hidden] { display: none; }
+  .ghost { font: inherit; font-size: 13px; font-weight: 500; padding: 8px 6px; border: 0; background: none; color: #545b69; cursor: pointer; }
+  .ghost:hover { color: #191d25; }
+  .help { margin-top: 14px; padding-top: 14px; border-top: 1px solid #e6e7ea; font-size: 13px; line-height: 1.5; color: #545b69; }
+  .help strong { color: #191d25; font-weight: 600; }
+  a[hidden], button[hidden], .help[hidden] { display: none; }
   /* After the light rules, so the dark ones win in dark mode. */
-  @media (prefers-color-scheme: dark) { body { background: #16181a; color: #eff1ee; } .card { background: #202326; border-color: #32373c; } p { color: #a7afb8; } .secondary { color: #eff1ee; border-color: #32373c; } }
+  @media (prefers-color-scheme: dark) { body { background: #16181a; color: #eff1ee; } .card { background: #202326; border-color: #32373c; } p, .help { color: #a7afb8; } .secondary { color: #eff1ee; border-color: #32373c; } .ghost { color: #96a0ac; } .ghost:hover { color: #eff1ee; } .help { border-top-color: #2c3035; } .help strong { color: #eff1ee; } }
 </style>
 </head>
 <body data-slug="${safeSlug}">
@@ -441,9 +492,11 @@ export function privateArtifactGate(
     <h1 id="title">${fallback ? 'Checking owner access…' : 'Opening private page…'}</h1>
     <p id="note">Checking your Threadbear sign-in in this browser.</p>
     <div class="actions">
-      <a id="action" href="/" hidden>Open Threadbear</a>
+      <a id="action" href="/" hidden>Sign in with Threadbear</a>
       <a id="secondary" class="secondary" href="/" hidden>Back to public page</a>
+      <button id="other" type="button" class="ghost" aria-expanded="false" hidden>Other browser?</button>
     </div>
+    <div id="help" class="help" hidden>Open <strong>Threadbear › Settings › Phone &amp; browser</strong> on your Mac, or click <strong>Copy link</strong> in the approval dialog and paste it here.</div>
   </main>
   <script nonce="${nonce}">${script}</script>
 </body>

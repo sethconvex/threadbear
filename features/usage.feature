@@ -105,6 +105,28 @@ Feature: The Usage panel and its honey pot
     And I click the honey pot in the activity bar
     Then in the "Claude" card, "alex@example.com" has "Weekly 78% left"
 
+  # Mike, 3 Dec 2026: Show Weekly Fable was off, nothing in the panel said
+  # so, and he asked for the meter as a new feature. Option B of that day's
+  # review: the panel's two settings in a menu on its header, as well as in
+  # Settings.
+  @usage.pools
+  Scenario: The panel's header has its settings in a menu, each ticked while it's on
+    When I click the honey pot in the activity bar
+    Then Usage's settings menu has "Show Weekly Fable" ticked
+    And Usage's settings menu has "Tell me when a week's about to go unused" ticked
+    When I press "Usage settings" in the Usage panel
+    Then the open menu offers "Show Weekly Fable"
+    And the open menu offers "Tell me when a week's about to go unused"
+    When I choose "Show Weekly Fable" in Usage's settings menu
+    Then Usage's settings menu has "Show Weekly Fable" unticked
+    And in the "Claude" card, "alex@example.com" has "Weekly 78% left"
+    When I press "Usage settings" in the Usage panel
+    And I choose "Tell me when a week's about to go unused" in Usage's settings menu
+    Then Usage's settings menu has "Tell me when a week's about to go unused" unticked
+    When I open Settings
+    Then Settings' "Show Weekly Fable" switch is off
+    And Settings says spare week nudges are off
+
   # Option C of Mike's 18 Nov review: the action beside "will go unused".
   @usage.pools
   Scenario: A login whose week will go unused offers Find work for it, which opens a thread on it

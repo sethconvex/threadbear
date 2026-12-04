@@ -732,6 +732,10 @@ function execGit(dir: string, args: readonly string[], env: NodeJS.ProcessEnv, t
       const out = Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout));
       resolve({ ok: !err, code, stdout: out.toString('utf8'), stderr: String(stderr), ...(bytes ? { bytes: out } : {}) });
     });
+    // A git that exits before reading its input (a refused repo, a failing
+    // batch) closes the pipe; the exit code and stderr say why, so the
+    // write's EPIPE mustn't become an uncaught error.
+    child.stdin?.on('error', () => {});
     child.stdin?.end(input);
   });
 }
@@ -1097,7 +1101,9 @@ export async function verifyGitCheckout(dir: string, root: string): Promise<void
   const listed = await untrustedGit(dir, ['ls-tree', '-rz', '--full-tree', root], { bytes: true });
   if (!listed.ok || !listed.bytes) throw new Error('Cannot list the checked-out snapshot.');
   const parents = new Set<string>();
+  let checked = 0;
   for (const entry of UTF8.decode(listed.bytes).split('\0').filter(Boolean)) {
+    if ((++checked & 31) === 0) await new Promise<void>((resolve) => setImmediate(resolve));
     const m = /^(100644|100755|120000|160000) (blob|commit) ([0-9a-f]{40,64})\t([\s\S]+)$/.exec(entry);
     if (!m || !m[4]!.split('/').every((part) => part && part !== '.' && part !== '..' && !part.includes('\\'))) throw new Error('Invalid checkout path.');
     const parts = m[4]!.split('/'); let parent = dir;

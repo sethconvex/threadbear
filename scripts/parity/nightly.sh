@@ -29,18 +29,22 @@ set -uo pipefail
 RUNNER_JSON="${THREADBEAR_HOME:-$HOME/Library/Application Support/Threadbear}/runner.json"
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 . "$ROOT/scripts/parity/host.sh"
-HOST=$(
-  if [ -n "${THREADBEAR_PARITY_HOST:-}" ]; then
-    printf '%s\n' "$THREADBEAR_PARITY_HOST"
-  else
-    /usr/bin/python3 -c 'import json,sys
+# Only a run needs it: --check reading a finished gallery doesn't (4 Dec: the
+# host didn't answer at 04:00 and the report of the 02:00 run failed).
+pick_host() {
+  HOST=$(
+    if [ -n "${THREADBEAR_PARITY_HOST:-}" ]; then
+      printf '%s\n' "$THREADBEAR_PARITY_HOST"
+    else
+      /usr/bin/python3 -c 'import json,sys
 try:
   j=json.load(open(sys.argv[1])); h=j.get("checkHosts") or j.get("checkHost") or []
   h=[h] if isinstance(h,str) else h
   print("\n".join(x for x in h if isinstance(x,str)))
 except Exception: pass' "$RUNNER_JSON"
-  fi | parity_host
-) || { echo "Parity could not start: no reachable Mac with Desk Runner (THREADBEAR_PARITY_HOST or $RUNNER_JSON)."; exit 1; }
+    fi | parity_host
+  ) || { echo "Parity could not start: no reachable Mac with Desk Runner (THREADBEAR_PARITY_HOST or $RUNNER_JSON)."; exit 1; }
+}
 KEEP="$HOME/Library/Caches/Threadbear/parity"
 REMOTE=.cache/threadbear-parity
 mkdir -p "$KEEP"
@@ -62,9 +66,11 @@ if [ "${1:-}" = "--check" ]; then
     printf "The parity run of %s didn't finish:\n%s\n" "$(basename "$latest")" "$(tail -20 "$latest/run.log")"
     exit 0
   fi
-  nohup "$0" > /dev/null 2>&1 &
+  pick_host
+  THREADBEAR_PARITY_HOST=$HOST nohup "$0" > /dev/null 2>&1 &
   exit 0
 fi
+pick_host
 
 echo $$ > "$KEEP/.running"
 trap 'rm -f "$KEEP/.running"' EXIT

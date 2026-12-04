@@ -21,7 +21,7 @@ use threadbear_core::new_thread::abbreviate_home;
 /// Plugins tab state while the Settings window is open.
 #[derive(Default)]
 pub(crate) struct PluginsDraft {
-    snapshot: Option<PluginsSnapshot>,
+    pub(super) snapshot: Option<PluginsSnapshot>,
     loaded: bool,
     unsupported: bool,
     error: Option<String>,

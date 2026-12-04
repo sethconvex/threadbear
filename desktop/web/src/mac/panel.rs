@@ -428,6 +428,18 @@ impl PanelPage {
         }
     }
 
+    /// Goes to `url`, another of the panel's own site's pages, as a link in
+    /// the page would: Reload still goes back to the panel's own page, and
+    /// Back to where it was. Another site's address is ignored.
+    pub fn visit(&self, url: &str) {
+        if site(url).is_none_or(|s| s != self.shared.home()) {
+            return;
+        }
+        if let Some(frame) = self.browser.main_frame() {
+            frame.load_url(Some(&CefString::from(url)));
+        }
+    }
+
     /// Reload: back to the panel's own page, as the Swift bar's Reload does,
     /// wherever its links have taken it since.
     pub fn reload(&self) {

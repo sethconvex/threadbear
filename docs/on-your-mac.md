@@ -160,7 +160,7 @@ output cannot renew image work. Rejected oversized output imports no images.
   output is in setup's terminal. Deleting
   `~/Library/Caches/Threadbear/rust` takes that Rust off again.
 - **The GPUI app's web runtime, only if you install it** (its Install web
-  runtime button, or Settings > General > Web runtime; nothing is fetched
+  runtime button, or Settings > Advanced > Web runtime; nothing is fetched
   until you press one): Chromium, as CEF's official minimal build 156.0.31,
   downloaded once from Spotify's CEF builds (135 MB, checked against the
   size and hashes pinned in `desktop/core/src/web_runtime.rs` before
@@ -277,8 +277,9 @@ output cannot renew image work. Rejected oversized output imports no images.
   Convex mirror so a restart sends only what changed,
   `far-reports.json`, the threads this Mac's agents started on your other
   Macs and which thread here each one's replies go back to (ids, the last
-  turn passed on and when, and the most access that thread may have when a
-  reply reaches it), read from your Convex backend every 15 seconds
+  turn passed on and when, the most access that thread may have when a
+  reply reaches it, and when an email held it back there, from its
+  runner's notes, read on from the last one seen), read from your Convex backend every 15 seconds
   while one is busy (every five minutes once it's quiet),
   `schedule-ceilings.json`, for each schedule here that sends to a thread,
   the most access that thread may have when a run reaches it (never sent
@@ -304,7 +305,7 @@ output cannot renew image work. Rejected oversized output imports no images.
   Keyboard, which the app reads and writes and never sends anywhere
   (watching its folder for changes, with a poll every 0.6 seconds only
   where the folder can't be watched),
-  `inbox-guess.jsonl`, only with Settings > General > Quiet inbox
+  `inbox-guess.jsonl`, only with Settings > Notifications > Quiet inbox
   (`"quietInbox": true`, off by default) on: a line for each guess at whether
   you needed to see a finished thread, for each thread Quiet inbox archived for
   you, each you brought back with "Should have shown me", and each archived or
@@ -312,7 +313,7 @@ output cannot renew image work. Rejected oversized output imports no images.
   stays on this Mac,
   `schedule-runs/`, schedule runs your Convex backend hasn't been told
   of yet, a file each, kept only until it has, `activity/`, the activity
-  log, only while Keep an activity log is on in Settings > General (what
+  log, only while Keep an activity log is on in Settings > Advanced (what
   you click, open, choose and send in the app, never what you type; a file
   a day, each deleted after 30 days, left out of Time Machine and never
   sent anywhere; `desktop/gpui/src/activity.rs` writes them), and
@@ -937,9 +938,13 @@ output cannot renew image work. Rejected oversized output imports no images.
   new email's sender, subject and first 1,500 characters go to the model, with
   the titles and briefs of your recent and hibernating threads (never a
   private folder's) and the files you list in `mailWatch.decisions`. It can
-  wake a thread, add an email to a thread's next turn, start a thread (to act
-  on an email, or the twice-daily list) and keeps `runner/mail-watch.json` in
-  the data folder (the ids it has seen and the list's emails).
+  wake a thread, pass an email to an open thread's agent (after a second,
+  stronger model call agrees, at most three a day per thread), add an email
+  to a thread's next turn, start a thread (to act on an email, or the
+  twice-daily list) and keeps `runner/mail-watch.json` in the data folder
+  (the ids it has seen, the list's emails and the day's counts). A thread an
+  email woke or was passed to is held to Auto, with sending tools asking you,
+  until you next write in it (guide, "What an agent may do after an email").
 - **Agent Archive, if you run it** (`runner/src/agent-archive.ts`, the
   experiment archive, off unless you turn it on): every ten minutes it
   writes `archive-sessions.json` in the data folder, saying which Claude
@@ -1187,7 +1192,9 @@ output cannot renew image work. Rejected oversized output imports no images.
   instead; a new file that turns up in those folders after that is only
   saved under `memory-offers/`. The threads that change a schedule are kept
   in `schedule-authors.json` in the data folder, so the threads it starts
-  answer for them.
+  answer for them. Whatever the experiment, that file also keeps `outside`
+  for a schedule a thread made or changed while an email held it back, so
+  every run is held back too (docs/protocol/outside.md, "Outside content").
 - Token Stats' files, if you have that app, and any logins you've added
   under `accounts` in its data folder (`claude-1`, `codex-1`...). Also each
   folder listed in runner.json's `claudeLogins`, as for those: its `.claude.json` (for the email),
@@ -1238,7 +1245,7 @@ output cannot renew image work. Rejected oversized output imports no images.
 | index.crates.io | crates.io (Rust's package registry) | With the daily CEF check above, the installed Mac runner reads `/3/c/cef`, the list of published releases of cef-rs (CEF's Rust bindings), so the warning can say whether a newer CEF can be moved to yet. It sends nothing else and keeps only the newest version in `<home>/runner/web-runtime-check.json`. |
 | cef-builds.spotifycdn.com | Spotify (CEF's official builds) | The installed Mac runner, only while a web runtime is installed, reads `/index.json` once a day, a minute after starting if due, to warn when this release's CEF pin is over 14 days behind stable (or checks fail for 3 days). Dev runners/tests do not poll; `THREADBEAR_CLI_UPDATES=off` disables it too. It sends no user content and stores the check in `<home>/runner/web-runtime-check.json`. From the GPUI app, only when you press Install web runtime: one download of the pinned build (135 MB), which nothing is sent with. Threadbear will publish its own signed copy later. Chromium itself then goes online only for the pages the GPUI app's web panels show; its own background requests are off (`--disable-background-networking`), and an agent's html and diagrams reach nothing (`desktop/web/src/mac/sealed.rs`). |
 | downloads.claude.ai, registry.npmjs.org, github.com/openai/codex | Anthropic, npm, OpenAI | CLI version checks and installs (Codex's archives come from its GitHub releases, checked against pins in the runner first); `npm ci` |
-| Anthropic, OpenAI | yours | Your threads, through the official CLIs on your own logins, and small jobs' text (titles, summaries, the librarian and fuzzy Wake when…) on whichever pool and provider order you pick in Settings > Models (Claude first, then Codex by default, using isolated `codex exec` with tools disabled). An approval card in a thread on Auto, with the thread's first and latest messages, goes to Opus through the same CLI so it can decide in your place. With Settings > General > Quiet inbox (`"quietInbox": true`, off by default) on, when one of your own threads finishes with nothing for you, your last message to it and the agent's reply go to Opus (or Codex when the pool's Claude logins are out of room) through the same CLI to guess whether you needed to see it (not for a thread in a private folder). Unless you turn off Settings > General > Code review (`"labReview": false`), a thread's code change, with your message and the agent's reply, goes to your other provider's CLI as a review thread, as if you'd started one (or a fresh session of the same provider, with no other login). After a turn fails because the API couldn't be reached, the runner itself opens (and straight away closes) a connection to that provider's API on port 443 (api.anthropic.com, chatgpt.com, api2.cursor.sh or opencode.ai): 5 seconds after, then twice as long each time up to once a minute, for at most six hours, until one opens and the thread carries on. Nothing is sent over it; through a proxy (`HTTPS_PROXY`), the proxy is asked to connect to that host (`runner/src/net-probe.ts`). |
+| Anthropic, OpenAI | yours | Your threads, through the official CLIs on your own logins, and small jobs' text (titles, summaries, the librarian and fuzzy Wake when…) on whichever pool and provider order you pick in Settings > Models (Claude first, then Codex by default, using isolated `codex exec` with tools disabled). An approval card in a thread on Auto, with the thread's first and latest messages, goes to Opus through the same CLI so it can decide in your place. With Settings > Notifications > Quiet inbox (`"quietInbox": true`, off by default) on, when one of your own threads finishes with nothing for you, your last message to it and the agent's reply go to Opus (or Codex when the pool's Claude logins are out of room) through the same CLI to guess whether you needed to see it (not for a thread in a private folder). Unless you turn off Settings > Code review (`"labReview": false`), a thread's code change, with your message and the agent's reply, goes to your other provider's CLI as a review thread, as if you'd started one (or a fresh session of the same provider, with no other login). After a turn fails because the API couldn't be reached, the runner itself opens (and straight away closes) a connection to that provider's API on port 443 (api.anthropic.com, chatgpt.com, api2.cursor.sh or opencode.ai): 5 seconds after, then twice as long each time up to once a minute, for at most six hours, until one opens and the thread carries on. Nothing is sent over it; through a proxy (`HTTPS_PROXY`), the proxy is asked to connect to that host (`runner/src/net-probe.ts`). |
 | OpenCode's Zen (opencode.ai), models.dev, and whichever providers you've logged it into | theirs | Only with a thread on OpenCode: that thread's prompts and tool output, through the official CLI, and small jobs' text when a pool with OpenCode logins is picked for them in Settings (according to your provider order, or when earlier providers in the pool are out of room) |
 | Cursor (api2.cursor.sh) | theirs | Only with a thread on Cursor: the same, on your own login. Only if you've saved a Cursor user API key as `<data dir>/secrets/cursor-api-key` (or set `CURSOR_API_KEY` for the runner), every 10 minutes and soon after each Cursor turn: the key traded for an access token (`/auth/exchange_user_api_key`), then that token asks Cursor's dashboard for the share of your plan used, your plan's name and your account's email (`GetCurrentPeriodUsage`, `GetPlanInfo`, `GetMe`). Nothing else is sent, the token isn't kept, and with no key nothing goes (`runner/src/adapters/acp/cursor-usage.ts`). |
 | xAI (cli-chat-proxy.grok.com and Grok's other services) | theirs | Only with a thread on Grok: the same, on your own login, and small jobs' text when a pool with Grok logins is picked for them in Settings (according to your provider order, or when earlier providers in the pool are out of room). After a Grok turn fails because the API couldn't be reached, the runner opens (and closes) a connection to cli-chat-proxy.grok.com as it does for the others |
@@ -1336,7 +1343,7 @@ a thread has already been to the AI provider, so rotate it.
 show each thread's tool output and diffs, not just its messages, even when the
 machine that ran it is asleep or gone, so it only helps once there's something
 other than this Mac to read them on. Threadbear never turns it on or asks about it
-by itself: `tb settings full on|off` or Settings > General > Full sync sets it. An
+by itself: `tb settings full on|off` or Settings > Phone & browser > Full sync sets it. An
 update never changes it; a Linux
 runner has whatever its own `runner.json` says. `"sync": { "full": false }` keeps tool output,
 diffs and tool screenshots on that runner, and then nothing below happens. With it on, from then on (older tools aren't sent), that

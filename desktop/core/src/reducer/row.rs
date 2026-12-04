@@ -774,6 +774,18 @@ impl RowContent {
         matches!(self, RowContent::Note(text) if text.starts_with("This thread's earlier messages are gone"))
     }
 
+    /// The notes that an email holds the thread back until Mike writes, and
+    /// that his message lifted it (`outside`, runner/src/runner/outside.ts):
+    /// they say why its agent asks before sending, so they never fold.
+    pub fn is_outside_note(&self) -> bool {
+        const STARTS: &[&str] = &[
+            "An email started this, so",
+            "Something from outside started this, so",
+            "You've written here, so its agent is back",
+        ];
+        matches!(self, RowContent::Note(text) if STARTS.iter().any(|s| text.starts_with(s)))
+    }
+
     /// A note that never folds into a turn's work: Mike came to the thread
     /// to read it.
     pub fn is_standalone_note(&self) -> bool {
@@ -782,6 +794,7 @@ impl RowContent {
             || self.is_saved_message_note()
             || self.is_place_note()
             || self.is_box_lost_note()
+            || self.is_outside_note()
     }
 
     /// The "Hibernating until \"Review: ...\"" note left while waiting on
@@ -823,13 +836,13 @@ impl RowContent {
     }
 }
 
-/// What Quiet inbox is (Settings > General > Quiet inbox, `quietInbox` in
+/// What Quiet inbox is (Settings > Notifications > Quiet inbox, `quietInbox` in
 /// runner.json), for hovering the line it leaves in a thread it archived or
 /// that came back. Broken into lines by hand: the tooltip doesn't wrap, and
 /// one line ran off the window (Gemini's review, 25 Nov 2026).
 pub const QUIET_INBOX_TIP: &str = "When one of your own threads finishes with nothing for you,\n\
 Quiet inbox asks a model whether you needed to read the reply,\n\
-and if not, archives the thread straight away (Settings > General > Quiet inbox).\n\
+and if not, archives the thread straight away (Settings > Notifications > Quiet inbox).\n\
 If it hid one you wanted, right-click the thread and pick\n\
 Should Have Shown Me.";
 

@@ -23,6 +23,7 @@ import { above, CEILING_REFUSED, ceilingMode, higherMode, lowerMode, raises, typ
 export { CEILING_REFUSED, ceilingMode, higherMode, lowerMode };
 import { senderPrefix } from './nested.ts';
 import { ErrorCode, RpcError, sentByAgent } from '../protocol.ts';
+import { heldMode } from './outside.ts';
 
 export const ceilingPart = {
   // Whether words with this ceiling may go to the agent of a thread with
@@ -159,7 +160,7 @@ export const ceilingPart = {
     for (const st of this.threads.values()) {
       const w = st.rec.wakeWhen;
       if (!w || w.by !== 'agent' || st.rec.wakeCeiling?.said === w.said) continue;
-      st.rec.wakeCeiling = { said: w.said, ceiling: ceilingMode(st.rec.permissionMode ?? 'ask') };
+      st.rec.wakeCeiling = { said: w.said, ceiling: ceilingMode(st.rec.permissionMode ? heldMode(st.rec) : 'ask') };
       this.markDirty(st);
     }
   },

@@ -64,6 +64,8 @@ pub struct Threadbear {
     /// thread's place (archive_search.rs).
     pub(crate) archive: crate::archive_search::ArchiveSearch,
     pub(crate) coordinators: crate::coordinators::CoordinatorsState,
+    /// Browser sign-in approval modal opened by `threadbear://sign-in` (sign_in_modal.rs).
+    pub(crate) sign_in_modal: Option<crate::sign_in_modal::SignInModalState>,
     /// Each project's tasks and open questions (project_tasks.rs).
     pub(crate) tasks: crate::project_tasks::TasksState,
 
@@ -238,9 +240,9 @@ pub struct Threadbear {
     /// update, opened once the list has loaded, in the list that was showing
     /// and without bringing the window in front (app_update.rs).
     pub(crate) pending_restore: Option<String>,
-    /// A `threadbear://` link's thread waiting for the lists it could be in,
-    /// and since when (deep_links.rs).
-    pub(crate) waiting_link: Option<(String, std::time::Instant)>,
+    /// A link's thread not in the lists yet (deep_links.rs): its id, when
+    /// it came, and where the window was then, once the sidebar had loaded.
+    pub(crate) waiting_link: Option<(String, std::time::Instant, Option<crate::shell::NavPlace>)>,
     /// What the Dock badge says now (notify.rs), so it's only set when that changes.
     pub(crate) dock_badge: Option<String>,
     /// The sub-agent whose transcript is in the main panel, by its thread and
@@ -580,6 +582,7 @@ impl Threadbear {
             search,
             archive: Default::default(),
             coordinators: Default::default(),
+            sign_in_modal: None,
             tasks: Default::default(),
             folded,
             composers: HashMap::new(),
@@ -1191,6 +1194,14 @@ impl Threadbear {
                         // longer holds it under Running (`Outbox::sending`).
                         crate::thread::summary_arrived(&t.id, cx);
                         let before = self.threads.insert(t.id.clone(), Arc::new(t.clone()));
+                        // A link to it that came first (`wait_for_link`).
+                        if self
+                            .waiting_link
+                            .as_ref()
+                            .is_some_and(|(id, _, _)| *id == t.id)
+                        {
+                            self.try_waiting_link(cx);
+                        }
                         self.note_failed_account(before.as_deref(), &t);
                         self.note_failed_move(before.as_deref(), &t, cx);
                         self.thread_changed_outside(before.as_deref(), &t, cx);
@@ -2753,6 +2764,11 @@ impl Threadbear {
             if let Some(answers) = composer.answer_chip_lines(cx) {
                 out["answers"] = json!(answers);
             }
+            // Options ticked on a review in the thread (review_window/inline.rs).
+            let review_picks = composer.inline_pick_lines(cx);
+            if !review_picks.is_empty() {
+                out["reviewPicks"] = json!(review_picks);
+            }
             // Changed drafts going with the message (composer_drafts.rs).
             let drafts = composer.draft_chip_lines(cx);
             if !drafts.is_empty() {
@@ -3027,6 +3043,10 @@ impl Render for Threadbear {
         if std::mem::take(&mut self.menus_stale) {
             self.sync_menus(cx);
         }
+        // The thread's rows are drawn inside this update, where they can't
+        // ask whether reviews are drawn in the thread (review_window/inline.rs).
+        let inline_reviews = self.experiment_on(crate::review_window::INLINE_REVIEWS);
+        crate::review_window::set_inline_reviews_on(inline_reviews, cx);
         let open_menu = self.render_open_menu();
         #[cfg(feature = "frame-stats")]
         let open_menu = open_menu

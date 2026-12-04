@@ -83,6 +83,7 @@ pub mod schedules;
 pub mod section_drag;
 pub mod selection_copy;
 pub mod send_later;
+pub mod settings_search;
 pub mod shortcuts;
 pub mod sidebar;
 pub mod sign_in;

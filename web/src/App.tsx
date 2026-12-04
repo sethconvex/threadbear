@@ -34,6 +34,8 @@ import { OpenReview } from './review-open';
 import { NewThread, ProjectPage, ProjectsList, RunnerPage, RunnersList, ScheduledList, SchedulePage, UsageList, UsagePage } from './pages';
 import { duration, fold, gapLabel, isNote, splitTurns, type Item } from './turns';
 import { folderName, scheduleCard, sender } from './format';
+import { foldedMessage } from './folded-message';
+import { FoldedLine } from './folded-line';
 import * as Icon from './icons';
 import { ReviewRow } from './review-row';
 import { reviewSeq, type LabReviewLedger } from './lab-review';
@@ -86,9 +88,13 @@ function SignIn({ expired }: { expired?: boolean }) {
       <h1>Threadbear</h1>
       {note ? <p>{note}</p> : null}
       <p>{expired ? 'This browser’s sign-in has expired or been revoked.' : 'This browser isn’t signed in yet.'}</p>
-      <p>On the Mac, open Threadbear, then Settings › Phone &amp; browser › Open signed in.</p>
+      <p className="signin-actions">
+        <a className="btn primary" href="threadbear://sign-in">
+          Sign in with Threadbear
+        </a>
+      </p>
       <p className="muted small">
-        It opens this site in your browser, signed in. From a terminal instead, in the repo: <code>npm run web:sign-in</code> (add <code>-- --qr</code> for a code to scan on another device).
+        Or open Threadbear on your Mac › Settings › Phone &amp; browser › Open signed in. From a terminal: <code>npm run web:sign-in</code>.
       </p>
     </main>
   );
@@ -200,6 +206,14 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
   const seen = useRef(false);
   // The design review board over the page: a review's id, '' for the pending list.
   const [reviewShown, setReviewShown] = useState<string>();
+  // The schedule's and other threads' messages opened from their folded line.
+  const [opened, setOpened] = useState<ReadonlySet<number>>(new Set());
+  const toggleOpen = (seq: number) =>
+    setOpened((was) => {
+      const next = new Set(was);
+      if (!next.delete(seq)) next.add(seq);
+      return next;
+    });
   const lastSeq = shown?.messages.at(-1)?.seq;
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: 'end' });
@@ -251,6 +265,9 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
   const act = (c: Parameters<typeof update>[0]['change']) => void change.run(() => update({ token, threadId, change: c }), undefined);
   // Another lab's review goes over its turn's reply, as on the Mac (backend API 76).
   const reviewAt = review ? reviewSeq(messages, t.cardTurn, items) : undefined;
+  // The message the thread opened with sets it up, so it stays open where
+  // later schedules' and threads' messages fold (Model::opening_message).
+  const openingSeq = shown.hasMore ? undefined : messages.find((m) => m.role === 'user')?.seq;
 
   // The meta line under the last reply: how long its turn took and what the
   // thread has cost, as on the Mac.
@@ -299,6 +316,17 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
         </div>
       );
     }
+    const folded = m.seq === openingSeq ? undefined : foldedMessage(m);
+    if (folded && !opened.has(m.seq)) {
+      return (
+        <Fragment key={m.seq}>
+        {m.seq === reviewAt && review ? <ReviewRow review={review} threadPath={linkTo} /> : null}
+        <FoldedLine folded={folded} onOpen={() => toggleOpen(m.seq)} fullId={(id) => inbox?.find((r) => r.threadId.startsWith(id))?.threadId} />
+        </Fragment>
+      );
+    }
+    // Opened from its folded line, the card's top line folds it again.
+    const foldBack = folded ? () => toggleOpen(m.seq) : undefined;
     // A schedule's message is a card with a clock, on the left, as the Mac and the phones draw it.
     const card = scheduleCard(m);
     if (card) {
@@ -306,7 +334,15 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
         <Fragment key={m.seq}>
         {m.seq === reviewAt && review ? <ReviewRow review={review} threadPath={linkTo} /> : null}
         <div className="msg schedule-card">
-          <div className="schedule-card-head"><Icon.Clock />{card.label}</div>
+          {foldBack ? (
+            <button type="button" className="schedule-card-head fold-back" onClick={foldBack} title="Fold to one line">
+              <Icon.Clock />
+              {card.label}
+              <Icon.ChevronDown />
+            </button>
+          ) : (
+            <div className="schedule-card-head"><Icon.Clock />{card.label}</div>
+          )}
           {card.body ? <MessageText text={card.body} pictures={inText} seq={m.seq} rows={messages} threadPath={linkTo} /> : null}
           <Pictures items={after.get(m.seq) ?? []} />
         </div>
@@ -321,7 +357,12 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
       <Fragment key={m.seq}>
       {m.seq === reviewAt && review ? <ReviewRow review={review} threadPath={linkTo} /> : null}
       <div className={`msg ${m.role}`}>
-        {from ? <div className="origin">{from.who}</div> : m.role === 'user' && m.origin && m.origin !== 'user' && m.origin !== 'phone' ? <div className="origin">{originLabel(m.origin)}</div> : null}
+        {from && foldBack ? (
+          <button type="button" className="origin fold-back" onClick={foldBack} title="Fold to one line">
+            {from.who}
+            <Icon.ChevronDown />
+          </button>
+        ) : from ? <div className="origin">{from.who}</div> : m.role === 'user' && m.origin && m.origin !== 'user' && m.origin !== 'phone' ? <div className="origin">{originLabel(m.origin)}</div> : null}
         {m.plan && m.role === 'assistant' ? <PlanCard m={m} pictures={inText} rows={messages} threadPath={linkTo} button={buttonFor(m)} /> : from ? <MessageText text={from.body} pictures={inText} seq={m.seq} rows={messages} threadPath={linkTo} /> : edited && !shownText.trim() ? null : <MessageText text={shownText} pictures={inText} seq={m.seq} rows={messages} threadPath={linkTo} pictureChips={m.role === 'user'} pasted={m.role === 'user' ? pastedOf(pictures, m.seq, shownText).byNumber : undefined} button={m.role === 'assistant' ? buttonFor(m) : undefined} />}
         {edited ? <EditedDrafts drafts={edited.drafts} /> : null}
         <Pictures items={[...(after.get(m.seq) ?? []), ...(m.role === 'user' ? pastedOf(pictures, m.seq, shownText).unplaced : [])]} />

@@ -27,11 +27,20 @@ Feature: Settings
   Scenario: Up and down move through Settings' sections
     When I open Settings
     And I press the down arrow in Settings
-    Then Settings shows "models"
+    Then Settings shows "appearance"
     When I press the down arrow in Settings
-    Then Settings shows "pools"
+    Then Settings shows "notifications"
     When I press the up arrow in Settings
-    Then Settings shows "models"
+    Then Settings shows "appearance"
+
+  @settings.window
+  Scenario: Searching Settings finds sections across tabs and jumps straight to them
+    When I open Settings
+    And I search Settings for "quiet"
+    Then Settings search lists "Quiet inbox"
+    When I press "Open Notifications settings" in Settings
+    Then Settings shows "notifications"
+    And Settings search is empty
 
   # The Swift app's Settings is an AppKit form: a scripted click on one of its
   # controls starts a tracking loop that waits for a real mouse-up, so the
@@ -46,14 +55,14 @@ Feature: Settings
   # The Swift app is frozen, so it never gets this switch (AGENTS.md).
   @settings.general
   Scenario: Turning on full sync changes the runner's setting
-    When I open Settings
+    When I open Settings on "devices"
     Then Settings says full sync is off
     When I press "Send tool output and diffs to your Convex deployment" in Settings
     Then Settings says full sync is on
 
   @settings.general
   Scenario: Turning on Quiet inbox changes the runner's setting
-    When I open Settings
+    When I open Settings on "notifications"
     Then Settings says Quiet inbox is off
     When I press "Archive finished threads of yours when a model judges you didn't need to see the reply" in Settings
     Then Settings says Quiet inbox is on
@@ -67,7 +76,7 @@ Feature: Settings
 
   @settings.general
   Scenario: A reviewer can be taken off the list of who reviews code
-    When I open Settings
+    When I open Settings on "code-review"
     Then Settings lists the reviewers "codex, claude"
     When I press "Take Codex off the list" in Settings
     Then Settings lists the reviewers "claude"
@@ -76,7 +85,7 @@ Feature: Settings
   # is frozen, so it never gets them (AGENTS.md).
   @settings.general
   Scenario: Picking an accent and Compact spacing changes how Threadbear looks
-    When I open Settings
+    When I open Settings on "appearance"
     Then Settings says the accent is "system"
     When I press "Use Plum as the accent" in Settings
     Then Settings says the accent is "plum"

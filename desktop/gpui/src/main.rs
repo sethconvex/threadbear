@@ -147,6 +147,7 @@ mod shell;
 mod shell_blocks;
 mod side_sections;
 mod sidebar;
+mod sign_in_modal;
 mod slash_palette;
 mod slash_resize;
 mod spinner;

@@ -380,6 +380,49 @@ const ASKS_IN_ASK = new Set([...EDIT_TOOLS, 'NotebookEdit', 'Bash', 'WebFetch'])
 // The PreToolUse hook's tools: edits (onEditCall) and anything that can
 // queue (wouldAsk). A regex, as the CLI reads it.
 const QUEUE_HOOK_MATCHER = [...ASKS_IN_ASK, 'mcp__.*'].join('|');
+
+export const OUTSIDE_SEND_REASON = 'This thread read something from outside (an email), so sending or posting anything needs your OK until you write here.';
+
+// Whether another server's MCP tool looks like it sends or posts something
+// to other people, by its name (mcp__<server>__<tool>): send, post, reply,
+// publish, forward, share, invite or comment in it, or making or changing a
+// calendar event, an issue or a pull request, or driving another app or a
+// browser (a click, typing, a key), which can send from there. Drafts don't
+// count. Threadbear's
+// own tools have their ceilings instead (runner/ceiling.ts), and outsideAsks
+// below. A guess from the
+// name, so Auto's classifier stays the check for everything else.
+const SEND_WORDS = new Set(['send', 'post', 'reply', 'replie', 'publish', 'forward', 'share', 'invite', 'comment', 'tweet', 'dm', 'click', 'type', 'press', 'hotkey', 'drag', 'navigate', 'submit']);
+const MADE_WORDS = new Set(['event', 'issue', 'pull', 'pr', 'invitation']);
+const DRAFT_SENDS = new Set(['send', 'publish', 'post', 'submit']);
+export function sendsOut(toolName: string): boolean {
+  if (!toolName.startsWith('mcp__') || toolName.startsWith('mcp__threadbear__')) return false;
+  // sendMessage reads as send_message (Gemini's review).
+  // Each word as it is and without a plural s: send_emails, but press too
+  // (Codex's review).
+  const words = toolName.slice(5).replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean).flatMap((w) => (w.length > 3 && w.endsWith('s') ? [w, w.slice(0, -1)] : [w]));
+  // A draft is kept, unless the tool sends or publishes it (send_draft).
+  if (words.includes('draft') && !words.some((w) => DRAFT_SENDS.has(w))) return false;
+  if (words.some((w) => SEND_WORDS.has(w))) return true;
+  return words.some((w) => ['create', 'update', 'open', 'add', 'new'].includes(w)) && words.some((w) => MADE_WORDS.has(w));
+}
+// Threadbear's own tools a thread held back by outside content may still use
+// without asking: ones that read, or only reach this thread or the user
+// (NEVER_ASK_TOOLS, threadbear-mcp.ts, and its memory and rule proposals,
+// which are kept apart: memory-vault.ts, threadTaint). The rest hand its
+// words to other threads or to a later turn of its own (a schedule,
+// wait_for_app_restart's text, which comes back after the hold may have
+// lifted), change what they share (projects, tasks) or open a link or panel
+// it picked, so while it's held back they ask the user first too (Codex's
+// fourth and fifth reviews, 3 Dec 2026: closing each channel one by one
+// kept finding another).
+const OUTSIDE_FREE_TB = new Set(['end_turn', 'list_threads', 'read_thread', 'list_accounts', 'list_schedules', 'list_projects', 'read_project', 'list_tasks', 'unpin', 'ask_secret', 'add_button', 'remember', 'propose_rule'].map((n) => `mcp__threadbear__${n}`));
+export const OUTSIDE_TB_REASON = 'This thread read something from outside (an email), so anything it says to other threads, or changes for them, needs your OK until you write here.';
+// What asks the user while a thread is held back by outside content.
+export function outsideAsks(toolName: string): boolean {
+  if (toolName.startsWith('mcp__threadbear__')) return !OUTSIDE_FREE_TB.has(toolName);
+  return sendsOut(toolName);
+}
 // Tools that only read, checked for the secrets folder (secrets-guard.ts) on
 // every session: one on Full can be lowered mid-session, and the matcher is
 // fixed when it starts. The hook returns at once on Full.
@@ -430,6 +473,10 @@ class ClaudeSession implements AgentSession {
   // Edit and Write calls outside Full access to a file that runs as code,
   // which the hook made ask (code-writes.ts).
   private codeWrites = new Set<string>();
+  // Outside content holds the thread back (runner/outside.ts): calls that
+  // send or post ask Mike, never the reviewer, and the ones asked so.
+  private outside = false;
+  private outsideSends = new Set<string>();
   private exited = false;
   private exitPromise: Promise<void>;
   private resolveExit!: () => void;
@@ -501,6 +548,7 @@ class ClaudeSession implements AgentSession {
     this.sink = sink;
     this.deps = deps;
     this.mode = opts.permissionMode;
+    this.outside = opts.outside === true;
     this.normalizer = new ClaudeNormalizer(fileContext(opts.cwd, opts.mediaDir, opts.blobsDir, undefined, opts.account.configDir));
     this.exitPromise = new Promise((r) => (this.resolveExit = r));
   }
@@ -752,18 +800,31 @@ class ClaudeSession implements AgentSession {
   // refused, and the rest are each a window patch trust watches, from here
   // to the result (patch-exposure.ts). Threadbear's own tools write no
   // patch files.
-  private onMcpCall(input: HookInput): { hookSpecificOutput: { hookEventName: 'PreToolUse'; permissionDecision: 'deny'; permissionDecisionReason: string } } | undefined {
-    if (this.mode === 'full') return undefined;
+  private onMcpCall(input: HookInput): { hookSpecificOutput: { hookEventName: 'PreToolUse'; permissionDecision: 'deny' | 'ask'; permissionDecisionReason: string } } | undefined {
     const call = input as { tool_name?: string; tool_use_id?: string; tool_input?: unknown };
-    if (typeof call.tool_name !== 'string' || !call.tool_name.startsWith('mcp__') || call.tool_name.startsWith('mcp__threadbear__')) return undefined;
-    let text: string;
-    try {
-      text = JSON.stringify(call.tool_input ?? null) ?? '';
-    } catch {
-      text = '.threadbear';
+    if (typeof call.tool_name !== 'string' || !call.tool_name.startsWith('mcp__')) return undefined;
+    const own = call.tool_name.startsWith('mcp__threadbear__');
+    if (this.mode !== 'full' && !own) {
+      let text: string;
+      try {
+        text = JSON.stringify(call.tool_input ?? null) ?? '';
+      } catch {
+        text = '.threadbear';
+      }
+      if (/\.threadbear/i.test(text)) return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: PATCH_FOLDER_REFUSED } };
+      if (typeof call.tool_use_id === 'string') this.openEditWindow(call.tool_use_id);
     }
-    if (/\.threadbear/i.test(text)) return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: PATCH_FOLDER_REFUSED } };
-    if (typeof call.tool_use_id === 'string') this.openEditWindow(call.tool_use_id);
+    // Outside content reached this thread with nobody watching: a call that
+    // sends or posts asks Mike first, even on Auto, as a hook's ask comes
+    // before Auto's classifier and allow rules (runner/outside.ts).
+    // Threadbear's own that reach other threads too (outsideAsks).
+    if (this.outside && outsideAsks(call.tool_name)) {
+      if (typeof call.tool_use_id === 'string') {
+        this.outsideSends.add(call.tool_use_id);
+        while (this.outsideSends.size > 200) this.outsideSends.delete(this.outsideSends.values().next().value!);
+      }
+      return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: own ? OUTSIDE_TB_REASON : OUTSIDE_SEND_REASON } };
+    }
     return undefined;
   }
 
@@ -892,7 +953,7 @@ class ClaudeSession implements AgentSession {
   // Whether a call would come to a card in this mode, roughly (ASKS_IN_ASK).
   private wouldAsk(name: string, input: Record<string, unknown>): boolean {
     if (name === 'AskUserQuestion' || name === 'ExitPlanMode') return false;
-    if (this.deps.alwaysAsk?.has(name)) return true;
+    if (this.deps.alwaysAsk?.has(name) || (this.outside && outsideAsks(name))) return true;
     if (this.deps.neverAsk?.has(name)) return false;
     if (this.mode === 'full' || this.mode === 'plan') return false;
     if (this.askEvery) return true;
@@ -1198,8 +1259,13 @@ class ClaudeSession implements AgentSession {
         return { behavior: 'allow', updatedInput: input, toolUseID: o.toolUseID, decisionClassification: 'user_temporary' };
       }
     }
-    if (this.deps.neverAsk?.has(name) && !this.deps.alwaysAsk?.has(name)) return { behavior: 'allow', updatedInput: input, toolUseID: o.toolUseID };
-    if (this.mode === 'full' && !this.deps.alwaysAsk?.has(name)) return { behavior: 'allow', updatedInput: input, toolUseID: o.toolUseID };
+    // Sends after outside content, a subagent's too: Mike's to answer, said
+    // why, never the reviewer's, never saved as a rule, and asked even on a
+    // CLI still on Full (onMcpCall; Codex's review, 3 Dec 2026).
+    // By the name too, for one the hook's list let go of (Gemini's review).
+    const outsideSend = this.outsideSends.delete(o.toolUseID) || (this.outside && outsideAsks(name));
+    if (!outsideSend && this.deps.neverAsk?.has(name) && !this.deps.alwaysAsk?.has(name)) return { behavior: 'allow', updatedInput: input, toolUseID: o.toolUseID };
+    if (!outsideSend && this.mode === 'full' && !this.deps.alwaysAsk?.has(name)) return { behavior: 'allow', updatedInput: input, toolUseID: o.toolUseID };
     if (this.opts.coordinator && (sub || this.opts.coordinator.role === 'helper')) return { behavior: 'deny', message: HELPER_REPORT, toolUseID: o.toolUseID };
     // "Plan first": the plan goes to Mike as a plan card, and this call
     // waits on it like any approval. Approving it answers with the mode to
@@ -1221,7 +1287,7 @@ class ClaudeSession implements AgentSession {
     if (!sub) for (const out of this.normalizer.beforeApproval(o.toolUseID, name, input)) this.sink.output(out);
     const title = toolTitle(name, input, this.opts.cwd);
     // A code write's title already says why it asks.
-    const reason = code ? undefined : askReason(o.decisionReason, o.decisionReasonType);
+    const reason = outsideSend ? (name.startsWith('mcp__threadbear__') ? OUTSIDE_TB_REASON : OUTSIDE_SEND_REASON) : code ? undefined : askReason(o.decisionReason, o.decisionReasonType);
     // The rest of the reply's calls that will ask, on the same card.
     let waiting: WaitingCard | undefined;
     if (!sub && !plan) {
@@ -1239,7 +1305,8 @@ class ClaudeSession implements AgentSession {
         input: card.input,
         wholeInput: input,
         // "Always allow" would defeat a tool that's meant to ask every time.
-        canAlwaysAllow: !plan && !code && !o.suppressAlwaysAllowRule && !this.deps.alwaysAsk?.has(name),
+        canAlwaysAllow: !plan && !code && !outsideSend && !o.suppressAlwaysAllowRule && !this.deps.alwaysAsk?.has(name),
+        ...(outsideSend ? { noReview: true as const } : {}),
         signal: o.signal,
         ...(waiting?.queued.length ? { queued: waiting.queued } : {}),
       });
@@ -1373,6 +1440,10 @@ class ClaudeSession implements AgentSession {
   private modeSwitch = 0;
   askBeforeEveryTool(): void {
     this.askEvery = true;
+  }
+
+  setOutside(on: boolean): void {
+    this.outside = on;
   }
 
   private modeChanges: Promise<void> = Promise.resolve();

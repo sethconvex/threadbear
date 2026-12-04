@@ -1734,6 +1734,12 @@ impl ThreadPane {
         review: &DesignReview,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // While it waits, the options themselves down the thread, with the
+        // inlineReviews experiment on (review_window/inline.rs).
+        if self.draws_inline(review, cx) {
+            return self.inline_review_card(ix, row, review, cx);
+        }
+        self.forget_inline(&review.id);
         let (label, quiet, secondary) = (
             style::label_text(cx),
             style::quiet_text(cx),

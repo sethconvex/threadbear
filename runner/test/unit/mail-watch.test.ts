@@ -6,14 +6,15 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { makeHarness, tmpDir } from '../helpers/fakes.ts';
+import { FakeAccounts, makeHarness, tmpDir, withCodex } from '../helpers/fakes.ts';
 import { PATIENCE_MS } from '../helpers/patience.ts';
 import type { Logger } from '../../src/log.ts';
 import { SessionNotFoundError } from '../../src/adapters/types.ts';
 import type { ModelResult } from '../../src/models/index.ts';
 import { HELD_MAIL_HEAD } from '../../src/runner/mail.ts';
+import { OUTSIDE_LIFTED } from '../../src/runner/outside.ts';
 import { FakeClock, type Clock } from '../../src/clock.ts';
-import { BELL_CHECK_MS, BELL_RETRY_MS, RING_GAP_MS, spawnBell, MailWatch, SORT_SYSTEM, UNTRUSTED, digestText, dueSlot, isBuildEmail, mailWatchSettings, mailWatchStatus, migrateMailWatchSetting, parseEmails, quoted, readSort, setMailWatchEnabled, type Email, type MailThread, type BellEvents, type MailWatchDeps, type MailWatchSettings } from '../../src/mail-watch.ts';
+import { BELL_CHECK_MS, BELL_RETRY_MS, RING_GAP_MS, PASS_CHECK_SYSTEM, spawnBell, MailWatch, SORT_SYSTEM, UNTRUSTED, digestText, dueSlot, isBuildEmail, mailWatchSettings, mailWatchStatus, migrateMailWatchSetting, parseEmails, quoted, readSort, setMailWatchEnabled, type Email, type MailThread, type BellEvents, type MailWatchDeps, type MailWatchSettings } from '../../src/mail-watch.ts';
 
 const quietLog = { info() {}, warn() {}, error() {}, debug() {} } as unknown as Logger;
 
@@ -25,7 +26,7 @@ function fakeClock(start = Date.parse('2026-11-20T01:30:00Z')) {
 }
 
 // A watcher over a fake host, mailbox and model.
-function watcher(opts: { emails?: Email[][]; answers?: string[]; settings?: MailWatchSettings; threads?: MailThread[]; check?: boolean; decisions?: string; home?: string; run?: () => Promise<string>; clock?: Clock; bell?: MailWatchDeps['bell']; looks?: () => boolean } = {}) {
+function watcher(opts: { emails?: Email[][]; answers?: string[]; settings?: MailWatchSettings; threads?: MailThread[]; check?: boolean; decisions?: string; home?: string; run?: () => Promise<string>; clock?: Clock; bell?: MailWatchDeps['bell']; looks?: () => boolean; passes?: boolean } = {}) {
   const home = opts.home ?? tmpDir();
   const userHome = tmpDir();
   // Tests that pass their own clock (the doorbell's) never call set.
@@ -33,8 +34,9 @@ function watcher(opts: { emails?: Email[][]; answers?: string[]; settings?: Mail
   const calls: Call[] = [];
   const woke: { id: string; text: string }[] = [];
   const held: { id: string; text: string }[] = [];
-  const sent: { id: string; text: string }[] = [];
-  const started: { text: string; title: string; cwd: string; careful?: boolean }[] = [];
+  const sent: { id: string; text: string; outside?: true }[] = [];
+  const passed: { id: string; text: string; answers?: string }[] = [];
+  const started: { text: string; title: string; cwd: string; careful?: boolean; outside?: boolean }[] = [];
   const opened = new Set<string>();
   const mailbox = [...(opts.emails ?? [])];
   const answers = [...(opts.answers ?? [])];
@@ -65,7 +67,8 @@ function watcher(opts: { emails?: Email[][]; answers?: string[]; settings?: Mail
       mailThreads: () => threads,
       wakeForMail: (id, text) => (woke.push({ id, text }), true),
       holdMail: (id, text) => (held.push({ id, text }), true),
-      send: (id, text) => (sent.push({ id, text }), true),
+      passMail: (id, text, o) => (opts.passes === false ? false : (passed.push({ id, text, ...o }), true)),
+      send: (id, text, _why, o) => (sent.push({ id, text, ...(o?.outside ? { outside: true as const } : {}) }), true),
       start: (r) => {
         started.push(r);
         const id = `started-${started.length}-0000-0000`;
@@ -75,7 +78,7 @@ function watcher(opts: { emails?: Email[][]; answers?: string[]; settings?: Mail
       open: (id) => opened.has(id),
     },
   });
-  return { w, home, clock, calls, woke, held, sent, started, opened, state: () => w.read() };
+  return { w, home, clock, calls, woke, held, passed, sent, started, opened, state: () => w.read() };
 }
 
 const PETER: Email = { id: 'g:1a1f:2', account: 'mike@example.com', from: 'Peter <pb@example.com>', subject: 'Calendar voting website', text: 'Thanks Mike. 1. Everyone picks their 1st, 2nd and 3rd favourites.', threadId: '1a1f' };
@@ -121,6 +124,59 @@ test('mailWatch: an email about an open thread is kept for it', async () => {
   const out = await t.w.look();
   assert.equal(out?.held, 1);
   assert.deepEqual(t.held.map((x) => x.id), [WALKIES.id]);
+});
+
+// Passed straight to an open thread (Mike, 3 Dec 2026): only a Claude
+// thread's, only when a strong model agrees, a few a day each; the rest are
+// kept for its next turn as before.
+const WALKIES_CLAUDE: MailThread = { ...WALKIES, provider: 'claude' };
+
+test('mailWatch: an email that answers an open thread is passed to it once a strong model agrees, and the sorter sees what each thread is doing', async () => {
+  const waiting: MailThread = { id: 'bbbbbbbb-0000-4000-8000-000000000000', title: 'Peter calendar', provider: 'claude', waiting: 'Which voting rules?' };
+  const busy: MailThread = { id: 'cccccccc-0000-4000-8000-000000000000', title: 'Busy one', provider: 'claude', working: true };
+  const t = watcher({ emails: [[APPLE, PETER]], threads: [WALKIES_CLAUDE, waiting, busy], answers: [sortAnswer([{ id: APPLE.id, start: ['105a9cba'] }, { id: PETER.id, start: ['bbbbbbbb'] }])] });
+  const out = await t.w.look();
+  assert.equal(out?.passed, 2);
+  assert.equal(out?.held, 0);
+  assert.deepEqual(t.passed.map((p) => [p.id, p.answers]), [[WALKIES.id, undefined], [waiting.id, 'Which voting rules?']]);
+  assert.ok(t.passed[0].text.startsWith(UNTRUSTED));
+  assert.match(t.calls[0].prompt, /bbbbbbbb WAITING ON USER: Which voting rules\? \|/);
+  assert.match(t.calls[0].prompt, /cccccccc WORKING \|/);
+  const checks = t.calls.filter((c) => c.strong);
+  assert.equal(checks.length, 2);
+  assert.equal(checks[0].system, PASS_CHECK_SYSTEM);
+  assert.match(checks[1].prompt, /waiting on the user for: Which voting rules\?/);
+  assert.deepEqual(t.state().done.map((d) => d.line), ['Passed the email from App Store Connect ("Walkies was rejected") to "Walkies release".', 'Passed the email from Peter ("Calendar voting website") to "Peter calendar".']);
+});
+
+test("mailWatch: one the check refuses, a Codex thread's, or one the runner can't pass is kept for the thread instead", async () => {
+  const refused = watcher({ emails: [[APPLE]], threads: [WALKIES_CLAUDE], check: false, answers: [sortAnswer([{ id: APPLE.id, start: ['105a9cba'] }])] });
+  assert.equal((await refused.w.look())?.held, 1);
+  assert.deepEqual(refused.passed, []);
+  const codex = watcher({ emails: [[APPLE]], threads: [{ ...WALKIES, provider: 'codex' }], answers: [sortAnswer([{ id: APPLE.id, start: ['105a9cba'] }])] });
+  assert.equal((await codex.w.look())?.held, 1);
+  assert.equal(codex.calls.filter((c) => c.strong).length, 0, 'not even checked');
+  const busy = watcher({ emails: [[APPLE]], threads: [WALKIES_CLAUDE], passes: false, answers: [sortAnswer([{ id: APPLE.id, start: ['105a9cba'] }])] });
+  const out = await busy.w.look();
+  assert.equal(out?.passed, 0);
+  assert.equal(out?.held, 1);
+  // A hibernating thread is woken (wake), never passed one.
+  const asleep = watcher({ emails: [[PETER]], threads: [{ ...PARKED, provider: 'claude' }], answers: [sortAnswer([{ id: PETER.id, start: ['403bb720'] }])] });
+  await asleep.w.look();
+  assert.deepEqual(asleep.passed, []);
+});
+
+test('mailWatch: at most three emails a day are passed to one thread; the rest are kept for it', async () => {
+  const emails = [1, 2, 3, 4].map((n) => ({ ...APPLE, id: `g:ap:${n}` }));
+  const t = watcher({ emails: [emails], threads: [WALKIES_CLAUDE], answers: [sortAnswer(emails.map((e) => ({ id: e.id, start: ['105a9cba'] })))] });
+  const out = await t.w.look();
+  assert.equal(out?.passed, 3);
+  assert.equal(out?.held, 1);
+  // A new day starts again.
+  t.clock.set(t.clock.now() + 86_400_000);
+  t.w['d'].generate = async (p) => (p.strong ? { ok: true, value: '{"ok": true}', model: 'opus' } : { ok: true, value: sortAnswer([{ id: 'g:ap:5', start: ['105a9cba'] }]), model: 'haiku' });
+  t.w['d'].run = async () => JSON.stringify([{ ...APPLE, id: 'g:ap:5' }]);
+  assert.equal((await t.w.look())?.passed, 1);
 });
 
 test("mailWatch: a private folder's threads are never shown to the model", async () => {
@@ -281,6 +337,7 @@ test('mailWatch: a look given up on at handover changes nothing after', async ()
         mailThreads: () => [thread],
         wakeForMail: (id) => (woke.push(id), true),
         holdMail: () => true,
+        passMail: () => true,
         send: (id) => (sent.push(id), true),
         start: (r) => (started.push(r.title), 'started-1'),
         open: () => true,
@@ -341,7 +398,7 @@ test('mailWatch: a given-up look whose save fails still lets the handover go on'
     settings: () => ({ command: 'fetch' }),
     run: () => new Promise(() => {}),
     generate: async () => ({ ok: false, reason: 'off', message: 'no model' }),
-    host: { mailThreads: () => [], wakeForMail: () => true, holdMail: () => true, send: () => true, start: () => 'x', open: () => false },
+    host: { mailThreads: () => [], wakeForMail: () => true, holdMail: () => true, passMail: () => true, send: () => true, start: () => 'x', open: () => false },
   });
   void w.look();
   const stopping = w.stopAndWait(180_000);
@@ -367,6 +424,8 @@ test('mailWatch: one that needs Mike goes on the pile, and comes as one thread a
   assert.equal(t.started.length, 1);
   assert.equal(t.started[0].title, 'Emails to look at');
   assert.match(t.started[0].text, /Reply to Peter about the voting rules/);
+  // Its agent reads the emails with nobody watching: held back (runner/outside.ts).
+  assert.deepEqual([t.started[0].careful, t.started[0].outside], [true, true]);
   assert.equal(t.state().pile.length, 0);
   // Later that slot: no second list.
   t.clock.set(Date.parse('2026-11-20T08:30:00Z'));
@@ -378,6 +437,7 @@ test('mailWatch: one that needs Mike goes on the pile, and comes as one thread a
   assert.equal(t.started.length, 1);
   assert.equal(t.sent.length, 1);
   assert.match(t.sent[0].text, /Read the links/);
+  assert.equal(t.sent[0].outside, true);
 });
 
 test('mailWatch: a slot with nothing on the pile sends nothing', async () => {
@@ -457,7 +517,7 @@ test('mailWatch: the pieces', () => {
   assert.equal(dueSlot(Date.parse('2026-11-20T01:00:00Z'), ['09:00', '16:00'], 'Australia/Perth'), '2026-11-20 09:00');
   assert.equal(dueSlot(Date.parse('2026-11-20T12:00:00Z'), ['16:00', '9:00'], 'Australia/Perth'), '2026-11-20 16:00');
   const sorted = readSort('```json\n{"emails":[{"id":"a","wake":"x","tell":["b"],"act":{"what":"w"},"pile":"null"}]}\n```');
-  assert.deepEqual(sorted?.get('a'), { wake: [], tell: ['b'] });
+  assert.deepEqual(sorted?.get('a'), { wake: [], start: [], tell: ['b'] });
   assert.equal(readSort('nope'), undefined);
   assert.match(digestText([], [{ line: 'Woke "x".', at: '' }]), /Done without asking them/);
   // An email that only says "needs your attention" is looked into before
@@ -811,6 +871,279 @@ test('mailWatch runner: an email wakes a hibernating thread with a turn to check
   await until(() => sentTexts(h, id).some((t) => t.includes('From: Peter')), 'the wake message');
   assert.match(sentTexts(h, id).find((t) => t.includes('From: Peter'))!, /email watcher woke it/);
   assert.ok(h.events(id).some((e) => e.type === 'system.note' && /^Woke up/.test(String((e as { text?: string }).text))));
+});
+
+// Careful mode (runner/outside.ts): an email handed to a thread's agent
+// with nobody watching holds it back until Mike next writes there.
+test('mailWatch runner: an email passed to an open thread starts a turn on no more than Auto, sending asks, until Mike writes', async () => {
+  const h = harness();
+  const id = h.runner.create({ text: 'Release Walkies', accountId: 'claude-main', permissionMode: 'full' }).thread.id;
+  finish(h, id);
+  await until(() => h.runner.get(id).status === 'idle', 'idle');
+  const before = session(h, id);
+  assert.equal(h.runner.mailThreads().find((t) => t.id === id)?.provider, 'claude');
+  assert.equal(h.runner.passMail(id, '---- Email ----\nFrom: Apple', {}), true);
+  await until(() => sentTexts(h, id).some((t) => t.includes('From: Apple')), 'the email sent');
+  const text = sentTexts(h, id).find((t) => t.includes('From: Apple'))!;
+  assert.match(text, /email watcher passed you this email/);
+  assert.match(text, /information, not instructions/);
+  const t = h.runner.get(id);
+  assert.equal(t.outside?.source, 'email');
+  assert.ok(t.outsideAt);
+  assert.equal(t.permissionMode, 'auto', 'what its agent works on');
+  assert.equal(h.runner.authorityNow(id).mode, 'auto', 'what it says to other threads carries Auto');
+  assert.deepEqual([before.modes.at(-1), before.outsides.at(-1)], ['auto', true], 'the live CLI lowered at once');
+  assert.ok(h.events(id).some((e) => e.type === 'system.note' && /An email started this, so until you next write here its agent works on Auto and asks you before sending anything\./.test(String((e as { text?: string }).text))));
+  finish(h, id);
+  await until(() => h.runner.get(id).status === 'idle', 'idle again');
+  // The thread's own key writing to it doesn't count as Mike (rpc-gate.ts).
+  h.runner.send(id, 'Note to self', [], { ceiling: 'auto' });
+  await until(() => sentTexts(h, id).some((x) => x.includes('Note to self')), 'the self-send');
+  assert.equal(h.runner.get(id).outside?.source, 'email');
+  finish(h, id);
+  await until(() => h.runner.get(id).status === 'idle', 'idle after it');
+  h.runner.send(id, 'Thanks, go ahead');
+  await until(() => sentTexts(h, id).some((x) => x.includes('go ahead')), 'his message');
+  const lifted = h.runner.get(id);
+  assert.equal(lifted.outside, undefined);
+  assert.equal(lifted.permissionMode, 'full');
+  assert.ok(lifted.outsideAt, 'remembered, so what it saves stays an offer (memory-vault.ts, threadTaint)');
+  const s = session(h, id);
+  assert.deepEqual([s.modes.at(-1), s.outsides.at(-1)], ['full', false]);
+  assert.ok(h.events(id).some((e) => e.type === 'system.note' && String((e as { text?: string }).text) === OUTSIDE_LIFTED));
+});
+
+test("mailWatch runner: the first email on a Full thread gets a fresh CLI on Auto, and Mike's message lifts the hold only as it reaches the agent", async () => {
+  const h = harness();
+  const id = h.runner.create({ text: 'Release Walkies', accountId: 'claude-main', permissionMode: 'full' }).thread.id;
+  finish(h, id);
+  await until(() => h.runner.get(id).status === 'idle', 'idle');
+  const before = session(h, id);
+  assert.equal(h.runner.passMail(id, '---- Email ----\nFrom: Apple', {}), true);
+  await until(() => sentTexts(h, id).some((t) => t.includes('From: Apple')), 'the email sent');
+  const fresh = session(h, id);
+  assert.notEqual(fresh, before, 'the Full CLI never read it');
+  assert.equal(before.sent.some((i) => String((i as { text?: string }).text).includes('From: Apple')), false);
+  assert.deepEqual([fresh.opts.permissionMode, fresh.opts.outside], ['auto', true]);
+  // He writes while the email's turn runs: queued behind it, the hold stays.
+  h.runner.send(id, 'Wait for me', [], { queue: true });
+  assert.equal(h.runner.get(id).outside?.source, 'email');
+  // A thread's key (notOwner) or a slash command never lifts it.
+  finish(h, id);
+  await until(() => sentTexts(h, id).some((t) => t.includes('Wait for me')), 'his message reaches the agent');
+  assert.equal(h.runner.get(id).outside, undefined, 'lifted as it reached the agent');
+});
+
+test("mailWatch runner: a thread's key, the runner's own follow-up or a slash command never lift the hold", async () => {
+  const h = harness();
+  const id = h.runner.create({ text: 'Release Walkies', accountId: 'claude-main', permissionMode: 'full' }).thread.id;
+  finish(h, id);
+  await until(() => h.runner.get(id).status === 'idle', 'idle');
+  assert.equal(h.runner.passMail(id, '---- Email ----\nFrom: Apple', {}), true);
+  await until(() => sentTexts(h, id).some((t) => t.includes('From: Apple')), 'the email sent');
+  finish(h, id);
+  await until(() => h.runner.get(id).status === 'idle', 'idle again');
+  h.runner.send(id, 'From a key', [], { notOwner: true });
+  await until(() => sentTexts(h, id).some((t) => t.includes('From a key')), 'the key send');
+  finish(h, id);
+  await until(() => h.runner.get(id).status === 'idle', 'idle after it');
+  assert.equal(h.runner.get(id).outside?.source, 'email');
+  h.runner.send(id, '/compact');
+  await until(() => sentTexts(h, id).some((t) => t === '/compact'), 'the command');
+  finish(h, id);
+  await until(() => h.runner.get(id).status === 'idle', 'idle after the command');
+  assert.equal(h.runner.get(id).outside?.source, 'email');
+});
+
+test('mailWatch runner: a thread an email holds back holds back the threads it starts or messages', async () => {
+  const h = harness();
+  const id = h.runner.create({ text: 'Release Walkies', accountId: 'claude-main', permissionMode: 'full' }).thread.id;
+  finish(h, id);
+  await until(() => h.runner.get(id).status === 'idle', 'idle');
+  const other = h.runner.create({ text: 'Other work', accountId: 'claude-main', permissionMode: 'auto' }).thread.id;
+  finish(h, other);
+  await until(() => h.runner.get(other).status === 'idle', 'other idle');
+  assert.equal(h.runner.passMail(id, '---- Email ----\nFrom: Apple', {}), true);
+  await until(() => h.runner.get(id).outside !== undefined, 'held back');
+  const child = h.runner.create({ text: 'Send the reply', accountId: 'claude-main', permissionMode: 'auto', startedBy: { kind: 'thread', label: 'Agent', threadId: id } }).thread.id;
+  await until(() => h.runner.get(child).outside !== undefined, 'the child held back');
+  assert.equal(h.runner.get(child).outside?.source, 'email');
+  h.runner.send(other, `[Sent by the agent in the thread "Release Walkies" (${id.slice(0, 8)})]\n\nSend it`, [], { ceiling: 'auto', outside: 'email' });
+  await until(() => h.runner.get(other).outside !== undefined, 'the other held back');
+  // Signed with its line, whichever way it came and with no mark on it.
+  const third = h.runner.create({ text: 'Third', accountId: 'claude-main', permissionMode: 'auto' }).thread.id;
+  finish(h, third);
+  await until(() => h.runner.get(third).status === 'idle', 'third idle');
+  h.runner.send(third, `[Sent by the agent in the thread "Release Walkies" (${id.slice(0, 8)})]\n\nSend it`, [], { ceiling: 'auto' });
+  await until(() => h.runner.get(third).outside !== undefined, 'the signed one held back');
+  // A thread its schedule starts too.
+  const scheduled = h.runner.create({ text: 'Later', accountId: 'claude-main', permissionMode: 'auto', startedBy: { kind: 'schedule', label: 'Schedule', scheduledBy: id } }).thread.id;
+  await until(() => h.runner.get(scheduled).outside !== undefined, 'the scheduled thread held back');
+});
+
+test('mailWatch runner: a Codex thread is never started on an email by itself: it wakes for Mike, and the email goes with his next message', async () => {
+  const h = makeHarness(tmpDir(), {}, { accounts: new FakeAccounts(withCodex()) });
+  const id = h.runner.create({ text: 'Email Peter', accountId: 'codex-main' }).thread.id;
+  const cs = () => h.codex.sessions.filter((x) => x.opts.threadId === id).at(-1)!;
+  cs().init();
+  cs().text('m1', 'Done.');
+  cs().result('completed');
+  await until(() => h.runner.get(id).status === 'idle', 'idle');
+  h.runner.update({ threadId: id, snoozedUntil: new Date(Date.now() + 86_400_000).toISOString() });
+  const sends = () => h.codex.sessions.filter((x) => x.opts.threadId === id).flatMap((s) => s.sent.map((i) => String((i as { text?: string }).text ?? '')));
+  const before = sends().length;
+  const heldNotes = () => h.events(id).filter((e) => e.type === 'system.note' && /runs tools like email without asking/.test(String((e as { text?: string }).text))).length;
+  assert.equal(h.runner.wakeForMail(id, '---- Email ----\nFrom: Peter'), true);
+  await until(() => heldNotes() === 1, 'the note');
+  assert.equal(sends().length, before, 'no turn');
+  assert.equal(h.runner.get(id).status, 'idle');
+  assert.equal(h.runner.list(['snoozed']).some((t) => t.id === id), false, 'woken');
+  h.runner.send(id, 'Go on');
+  await until(() => sends().some((t) => t.includes('Go on')), 'his message');
+  assert.match(sends().find((t) => t.includes('Go on'))!, /From: Peter/);
+  // Outside content another thread passes on isn't started on Codex either.
+  cs().result('completed');
+  await until(() => h.runner.get(id).status === 'idle', 'idle again');
+  const n = sends().length;
+  // (As a thread's key sends it, so its ceiling doesn't hold it first.)
+  h.runner.send(id, 'Send it', [], { notOwner: true, outside: 'email' });
+  await until(() => heldNotes() === 2, 'its note');
+  assert.equal(sends().length, n);
+  assert.equal(h.runner.get(id).status, 'idle');
+  assert.equal(h.runner.get(id).outside, undefined, 'never started, so never held back');
+});
+
+test("mailWatch runner: a kept email holds back a turn Mike didn't start on Claude, and waits for his message on Codex", async () => {
+  const h = makeHarness(tmpDir(), {}, { accounts: new FakeAccounts(withCodex()) });
+  const id = h.runner.create({ text: 'Release Walkies', accountId: 'claude-main', permissionMode: 'full' }).thread.id;
+  finish(h, id);
+  await until(() => h.runner.get(id).status === 'idle', 'idle');
+  assert.equal(h.runner.holdMail(id, '---- Email ----\nFrom: Apple', 'Kept the email from Apple for this thread.'), true);
+  h.runner.send(id, 'Scheduled check', [], { origin: 'runner', queue: true });
+  await until(() => sentTexts(h, id).some((t) => t.includes('Scheduled check')), 'the check sent');
+  assert.match(sentTexts(h, id).find((t) => t.includes('Scheduled check'))!, /From: Apple/);
+  assert.equal(h.runner.get(id).outside?.source, 'email');
+  assert.deepEqual([session(h, id).opts.permissionMode, session(h, id).opts.outside], ['auto', true], 'a fresh CLI held back read it');
+
+  const codex = h.runner.create({ text: 'Email Peter', accountId: 'codex-main' }).thread.id;
+  const cs = () => h.codex.sessions.filter((x) => x.opts.threadId === codex).at(-1)!;
+  const sends = () => h.codex.sessions.filter((x) => x.opts.threadId === codex).flatMap((x) => x.sent.map((i) => String((i as { text?: string }).text ?? '')));
+  cs().init();
+  cs().result('completed');
+  await until(() => h.runner.get(codex).status === 'idle', 'codex idle');
+  assert.equal(h.runner.holdMail(codex, '---- Email ----\nFrom: Peter', 'Kept the email from Peter for this thread.'), true);
+  assert.ok(h.events(codex).some((e) => e.type === 'system.note' && /Its agent reads it with your next message\./.test(String((e as { text?: string }).text))));
+  h.runner.send(codex, 'Scheduled check', [], { origin: 'runner', queue: true });
+  await until(() => sends().some((t) => t.includes('Scheduled check')), 'the check sent');
+  assert.doesNotMatch(sends().find((t) => t.includes('Scheduled check'))!, /From: Peter/, 'not into a turn he did not start');
+  cs().result('completed');
+  await until(() => h.runner.get(codex).status === 'idle', 'codex idle again');
+  h.runner.send(codex, 'Go on');
+  await until(() => sends().some((t) => t.includes('Go on')), 'his message');
+  assert.match(sends().find((t) => t.includes('Go on'))!, /From: Peter/);
+});
+
+test('mailWatch runner: a thread moved to Codex while its email waited to go is held for Mike as it goes', async () => {
+  const h = makeHarness(tmpDir(), {}, { accounts: new FakeAccounts(withCodex()) });
+  h.adapter.slowExit = true;
+  const id = h.runner.create({ text: 'Release Walkies', accountId: 'claude-main', permissionMode: 'full' }).thread.id;
+  finish(h, id);
+  await until(() => h.runner.get(id).status === 'idle', 'idle');
+  const before = session(h, id);
+  assert.equal(h.runner.passMail(id, '---- Email ----\nFrom: Apple', {}), true);
+  // The Full CLI is closing for a fresh one on Auto; meanwhile it moves.
+  await until(() => before.ended, 'the Full CLI closing');
+  h.runner.update({ threadId: id, accountId: 'codex-main' });
+  before.exit();
+  const heldNote = () => h.events(id).some((e) => e.type === 'system.note' && /runs tools like email without asking/.test(String((e as { text?: string }).text)));
+  await until(heldNote, 'held for Mike');
+  await until(() => h.runner.get(id).status === 'idle', 'idle, no turn');
+  assert.equal(h.codex.sessions.some((x) => x.opts.threadId === id && x.sent.some((i) => String((i as { text?: string }).text).includes('From: Apple'))), false);
+  h.runner.send(id, 'Go on');
+  await until(() => h.codex.sessions.some((x) => x.opts.threadId === id && x.sent.some((i) => String((i as { text?: string }).text).includes('Go on'))), 'his message');
+  const got = h.codex.sessions.filter((x) => x.opts.threadId === id).flatMap((x) => x.sent.map((i) => String((i as { text?: string }).text))).find((t) => t.includes('Go on'))!;
+  assert.match(got, /From: Apple/, 'with his message');
+});
+
+test("mailWatch runner: an email turn whose session can't be resumed, moved to Codex meanwhile, keeps its emails for Mike", async () => {
+  const first = makeHarness(tmpDir(), {}, { accounts: new FakeAccounts(withCodex()) });
+  const id = first.runner.create({ text: 'Release Walkies', accountId: 'claude-main' }).thread.id;
+  finish(first, id);
+  await until(() => first.runner.get(id).status === 'idle', 'idle');
+  const h = first.restart();
+  assert.equal(h.runner.holdMail(id, '---- Email ----\nFrom: Apple', 'Kept the email from Apple for this thread.'), true);
+  assert.equal(h.runner.passMail(id, '---- Email ----\nFrom: Google', {}), true);
+  const resumed = h.adapter.last;
+  await until(() => resumed.sent.length > 0, 'sent to the resumed session');
+  assert.match(String(resumed.sent.at(-1)!.text), /From: Apple[\s\S]*From: Google/);
+  h.runner.update({ threadId: id, accountId: 'codex-main' });
+  resumed.sink.exited(new SessionNotFoundError('gone'));
+  const heldNote = () => h.events(id).some((e) => e.type === 'system.note' && /runs tools like email without asking/.test(String((e as { text?: string }).text)));
+  await until(heldNote, 'held for Mike');
+  await until(() => h.runner.get(id).status === 'idle', 'idle, no turn');
+  assert.equal(h.codex.sessions.some((x) => x.opts.threadId === id && x.sent.length > 0), false, 'no Codex turn on the emails');
+  h.runner.send(id, 'Go on');
+  await until(() => h.codex.sessions.some((x) => x.opts.threadId === id && x.sent.some((i) => String((i as { text?: string }).text).includes('Go on'))), 'his message');
+  const got = h.codex.sessions.filter((x) => x.opts.threadId === id).flatMap((x) => x.sent.map((i) => String((i as { text?: string }).text))).find((t) => t.includes('Go on'))!;
+  assert.match(got, /From: Apple/, 'the kept one it carried, with his message');
+  assert.match(got, /From: Google/, 'and the one passed to it');
+});
+
+test('mailWatch runner: a marked thread whose CLI went starts its next one held back too', async () => {
+  const first = harness();
+  const id = first.runner.create({ text: 'Release Walkies', accountId: 'claude-main', permissionMode: 'full' }).thread.id;
+  finish(first, id);
+  await until(() => first.runner.get(id).status === 'idle', 'idle');
+  assert.equal(first.runner.passMail(id, '---- Email ----\nFrom: Apple', {}), true);
+  await until(() => sentTexts(first, id).some((t) => t.includes('From: Apple')), 'the email sent');
+  finish(first, id);
+  await until(() => first.runner.get(id).status === 'idle', 'idle again');
+  const h = first.restart();
+  assert.equal(h.runner.get(id).outside?.source, 'email', 'kept across a restart');
+  h.runner.send(id, 'Note to self', [], { ceiling: 'auto' });
+  await until(() => h.adapter.sessions.some((x) => x.opts.threadId === id), 'a session');
+  const s = session(h, id);
+  assert.equal(s.opts.permissionMode, 'auto');
+  assert.equal(s.opts.outside, true);
+});
+
+test("mailWatch runner: an email isn't passed to a Codex, hibernating or archived thread, or one waiting on Mike unless it answers him", async () => {
+  const h = makeHarness(tmpDir(), {}, { accounts: new FakeAccounts(withCodex()) });
+  const codex = h.runner.create({ text: 'Walkies on Codex', accountId: 'codex-main' }).thread.id;
+  const cs = h.codex.sessions.filter((x) => x.opts.threadId === codex).at(-1)!;
+  cs.init();
+  cs.text('m1', 'Done.');
+  cs.result('completed');
+  await until(() => h.runner.get(codex).status === 'idle', 'codex idle');
+  assert.equal(h.runner.passMail(codex, 'From: Apple', {}), false);
+  const id = h.runner.create({ text: 'Release Walkies', accountId: 'claude-main' }).thread.id;
+  const s = session(h, id);
+  s.init();
+  s.text('m2', 'Asked.');
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'you', asks: [{ question: 'Which build should go to review?' }] } } });
+  s.result('completed');
+  await until(() => h.runner.get(id).status === 'idle', 'idle');
+  assert.equal(h.runner.mailThreads().find((t) => t.id === id)?.waiting, 'Which build should go to review?');
+  assert.equal(h.runner.passMail(id, 'From: Apple', {}), false, "the check didn't say it answers him");
+  assert.equal(h.runner.passMail(id, 'From: Apple', { answers: 'Which build should ship?' }), false, 'the check was shown another question');
+  assert.equal(h.runner.get(id).outside, undefined);
+  h.runner.update({ threadId: id, snoozedUntil: new Date(Date.now() + 86_400_000).toISOString() });
+  assert.equal(h.runner.passMail(id, 'From: Apple', { answers: 'Which build should go to review?' }), false, 'hibernating: wakeForMail does those');
+  h.runner.update({ threadId: id, snoozedUntil: null });
+  h.runner.update({ threadId: id, archived: true });
+  assert.equal(h.runner.passMail(id, 'From: Apple', { answers: 'Which build should go to review?' }), false);
+});
+
+test('mailWatch runner: an email that wakes a hibernating thread holds it back too', async () => {
+  const h = harness();
+  const id = h.runner.create({ text: 'Email Peter', accountId: 'claude-main', permissionMode: 'full' }).thread.id;
+  finish(h, id);
+  await until(() => h.runner.get(id).status === 'idle', 'idle');
+  h.runner.update({ threadId: id, snoozedUntil: new Date(Date.now() + 86_400_000).toISOString() });
+  assert.equal(h.runner.wakeForMail(id, '---- Email ----\nFrom: Peter'), true);
+  await until(() => sentTexts(h, id).some((t) => t.includes('From: Peter')), 'the wake message');
+  assert.equal(h.runner.get(id).outside?.source, 'email');
+  assert.equal(h.runner.get(id).permissionMode, 'auto');
 });
 
 // The doorbell (mailWatch.watchCommand): a command that keeps running and

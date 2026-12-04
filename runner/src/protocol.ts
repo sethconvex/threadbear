@@ -250,6 +250,9 @@ export type ContextUsage = {
   categories: { id?: string; name: string; tokens: number; kind: string }[];
 };
 
+// What started a thread's agent's work without Mike (ThreadSummary.outside).
+export type OutsideMark = { source: string; since: string };
+
 export type ThreadSummary = {
   id: string;
   title: string;
@@ -287,6 +290,7 @@ export type ThreadSummary = {
   snoozedUntil?: string;
   snoozedUntilRestart?: boolean; // hibernating until the runner next starts
   snoozedUntilRelease?: true; // with snoozedUntilRestart: until it starts on a new release
+  wakeOnEmptyInbox?: true; // with snoozedUntil: or until the Inbox empties, if that comes first
   // Hibernated in Mike's words ("Hibernate in words"): what he said, the
   // topic it waits for, and pending while the time is worked out.
   wakeWhen?: { said: string; topic?: string; pending?: true; agent?: true };
@@ -345,6 +349,13 @@ export type ThreadSummary = {
   // Who started it, when that wasn't Mike (docs/protocol/threads.md, "Who started
   // a thread"). Absent for his own threads.
   startedBy?: ThreadStartedBy;
+  // Outside content (an email) started its agent's work without Mike since
+  // he last wrote: until he does, it runs on no more than Auto and asks
+  // before sending (docs/protocol/outside.md, "Outside content").
+  outside?: OutsideMark;
+  // The last time outside content reached its agent without Mike: what it
+  // saves to memory is an offer (memory-vault.ts, threadTaint).
+  outsideAt?: string;
   // Started by another thread but kept out from under it in the sidebar
   // (docs/protocol/threads.md, "Nested threads").
   detached?: true;
@@ -872,6 +883,9 @@ export type ReplyButton = {
   // A panel button's threadId is its own thread's: it can be pressed again.
   pressed?: { at: string; threadId: string };
   failed?: { at: string; error: string };
+  // Made while outside content held its thread back (outside.md, "Outside
+  // content"): what its press reaches is held back too.
+  outside?: string;
 };
 
 // Persisted event bodies, without the envelope.
@@ -968,7 +982,7 @@ export type EventBody =
   // website can say what a thread did by itself. queuedUserInput: the note
   // recovery leaves for queued messages a restart stopped, true when any was
   // someone's own (restart.ts).
-  | { type: 'system.note'; text: string; wake?: true; login?: true; folder?: true; savedMessage?: true; boxLost?: true; supersededReminder?: string; queuedUserInput?: boolean }
+  | { type: 'system.note'; text: string; wake?: true; login?: true; folder?: true; savedMessage?: true; boxLost?: true; outside?: true; supersededReminder?: string; queuedUserInput?: boolean }
   | { type: 'error'; message: string }
   // A command action that ran (patches.ts): its output, truncated like a
   // tool result. Outside any turn.

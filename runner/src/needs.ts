@@ -942,13 +942,27 @@ function nudgedSince(events: PersistedEvent[], note: string): boolean {
 // times across 26 Nov to 1 Dec Mike clicked Explain on `next` rows that used
 // compressed shorthand or introduced follow-ups the reply never explained, vs
 // zero on option cards since this note landed).
-export type PlainCardKind = 'asks' | 'next';
+// A card that asks for a pick, from words, between things the user would judge
+// by eye, and promises the picture for after ('sketch'). "Hibernate menu: how
+// should "or wake when my inbox empties" fit in, so I can mock it up?" over
+// four worded layouts (7e9f3438, 3 Dec 2026); "I'll build a working preview of
+// your pick" (4e804220, 1 Dec); "Which title and thumbnail directions should I
+// mock up?" (471ff1a5, 23 Nov). Mike answered each with "show me some
+// examples" or "preview them all", and typed some form of that in four threads
+// in three days. The line asking for a picture (RICH_BLOCKS_LINE) was in every
+// one of those threads. Only the promise can be matched by rule (the reply
+// isn't written yet), so a card about looks that makes no promise gets a line
+// in the plain-card note instead. Both are the turn's one card note.
+export type PlainCardKind = 'asks' | 'next' | 'sketch';
 export const PLAIN_CARD_NUDGE = 'Not ended: read this card as the user will.';
 export function plainCardNudge(kind: PlainCardKind = 'asks'): string {
   if (kind === 'next') {
     return `${PLAIN_CARD_NUDGE} They read these follow-up rows hours later, with this thread forgotten. Would they know at once what each follow-up does and why it matters? Never use compressed jargon, coined names, or bring up something your reply doesn't explain: explain it briefly in your reply too, reword the row in plain words, or drop filler rows, then call end_turn again. If they already read plainly, call end_turn again as it was. This note comes once a turn.`;
   }
-  return `${PLAIN_CARD_NUDGE} They read it first, often on their phone, before your reply or any file it links, with this thread forgotten. Would they know what each question and button means? If a label or does uses a name you or a file coined ("plan B", "thin machine"), or a term they wouldn't use, reword it to say what that choice does in their words, then call end_turn again. If it already reads plainly, call end_turn again as it was. This note comes once a turn.`;
+  if (kind === 'sketch') {
+    return `${PLAIN_CARD_NUDGE} It asks them to choose before they have seen anything, and offers the picture afterwards. Show first: make a rough version of each choice now and put them up with show_options (for one thing rather than a choice, sketch it in a \`\`\`html block in your reply), then ask about what they can see. If nothing here is something to look at, call end_turn again as it was. This note comes once a turn.`;
+  }
+  return `${PLAIN_CARD_NUDGE} They read it first, often on their phone, before your reply or any file it links, with this thread forgotten. Would they know what each question and button means? If a label or does uses a name you or a file coined ("plan B", "thin machine"), or a term they wouldn't use, reword it to say what that choice does in their words, then call end_turn again. If the answers are things they'd judge by eye or watch happen (a layout, a menu, a look, how a feature would behave for them), show a rough version or worked example of each with show_options before asking. If it already reads plainly, call end_turn again as it was. This note comes once a turn.`;
 }
 export function wantsPlainCard(asks: Ask[], next?: string[]): boolean {
   if (asks.length) {
@@ -956,6 +970,24 @@ export function wantsPlainCard(asks: Ask[], next?: string[]): boolean {
     return asks.some((a) => (a.options?.length ?? 0) > 0);
   }
   return Boolean(next?.some((n) => n.trim() !== ''));
+}
+
+// The agent making a picture: "mock it up", "mock up all four", "sketch",
+// "wireframe". Not "mock the API", and not a preview, which is as often a
+// deploy as a picture.
+const DRAWS = String.raw`(?:mock(?:\s(?:it|them|this|that|these|those|both|each|one|two|three|four))?[\s-]?up|sketch|wireframe)`;
+const DRAWING = String.raw`(?:mock-?ups?|sketch(?:es)?|wireframes?)`;
+const PUTS_PICTURE_OFF = [
+  // "so I can mock it up", "I'll sketch", "should I mock up", "I mock up all four"
+  new RegExp(String.raw`\b(?:I|I['’]ll|I will|I can|I could|I['’]d|should I|shall I|can I|let me)\s+(?:then\s+|quickly\s+)?${DRAWS}\b`, 'i'),
+  // "I'll make a quick mockup", "I can put together two rough wireframes"
+  new RegExp(String.raw`\bI(?:['’]ll| will| can| could)?\s+(?:build|make|put together|do|draw)\s+(?:\w+\s){0,4}?${DRAWING}\b`, 'i'),
+  // "a working preview of your pick"
+  /\b(?:previews?|mock-?ups?|sketch(?:es)?|prototypes?)\s+of\s+(?:your|the|whichever)\s+(?:pick|choice|one)\b/i,
+];
+export function defersPicture(asks: Ask[]): boolean {
+  if (asks.some((a) => a.links?.some((l) => l.url.startsWith('review:')))) return false;
+  return asks.some((a) => [a.action, a.why, ...(a.options ?? []), ...(a.optionNotes ?? [])].some((t) => typeof t === 'string' && PUTS_PICTURE_OFF.some((re) => re.test(t))));
 }
 
 // A change only Mike can judge, left as a soft line at the end of a done

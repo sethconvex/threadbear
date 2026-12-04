@@ -514,6 +514,10 @@ test('a thread started from one started from outside, or at another runner\'s re
   assert.equal(await threadTaint({ kind: 'thread', label: 'Agent', threadId: 'a' }, (id) => ({ startedBy: { kind: 'thread', label: 'Agent', threadId: id === 'a' ? 'b' : 'a' } })), 'outside', 'a loop');
   assert.equal(await threadTaint({ kind: 'thread', label: 'Agent', threadId: 'p' }, () => ({ startedBy: { kind: 'schedule', label: 'Schedule' } })), undefined);
   assert.equal(await threadTaint(undefined, () => undefined), undefined);
+  // Outside content reached it, or a thread it came from, with nobody
+  // watching (runner/outside.ts), even after Mike wrote there.
+  assert.equal(await threadTaint(undefined, () => undefined, { outsideAt: '2026-12-03T04:00:00Z' }), 'outside');
+  assert.equal(await threadTaint({ kind: 'thread', label: 'Agent', threadId: 'p' }, (id) => (id === 'p' ? { startedBy: { kind: 'schedule', label: 'Schedule' }, outsideAt: '' } : undefined)), 'outside');
 
   // Through the tool: the child of an email-started thread.
   const r = rig();
