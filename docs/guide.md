@@ -53,7 +53,9 @@ you need, a job watching for you to do the step): a small grey
 arc turning by its time says the job is still going, and hovering it says what it is. Sub-agents are
 different: while they're working the thread stays in Running, even if it has
 asked you something, as what they find can change what it asks. It comes to
-the inbox when they're done, and you can still open it and answer early.
+the inbox when they're done, and you can still open it and answer early. Each
+sub-agent has a line under its thread in the list. The count after the thread's
+place ("2 agents") folds those lines away, and a click on it shows them again.
 The same goes for a job the thread is itself waiting on, like a landing or a
 build: the agent is asked which kind its job is when it has a question for
 you with one still running, and if the job has to finish first, the thread

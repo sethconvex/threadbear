@@ -39,3 +39,26 @@ Given('the runner has no record of the sub-agent {string} of {string}', async fu
   const sub = t.subagents!.find((s) => s.title === title)!;
   await this.app.do({ cmd: 'mock', method: 'forgetSubagent', params: { threadId: t.id, subagentId: sub.id } });
 });
+
+// The agents count on a thread's row, which folds its sub-agents' rows
+// (`subagentsFold` in `dump`; the `subagents` command clicks it).
+When('I fold the sub-agents of {string}', async function (this: ThreadbearWorld, title: string) {
+  const t = await this.until(`"${title}" with an agents count`, (d) => (this.thread(d, title)?.subagentsFold ? this.thread(d, title) : undefined));
+  await this.app.do({ cmd: 'subagents', id: t.id, open: false });
+});
+
+When('I show the sub-agents of {string}', async function (this: ThreadbearWorld, title: string) {
+  const t = await this.until(`"${title}" with an agents count`, (d) => (this.thread(d, title)?.subagentsFold ? this.thread(d, title) : undefined));
+  await this.app.do({ cmd: 'subagents', id: t.id, open: true });
+});
+
+Then('the row {string} lists no sub-agents', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`"${title}" listing no sub-agents`, (d) => this.thread(d, title)?.subagents?.length === 0);
+});
+
+Then('the row {string} still counts its sub-agents', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`"${title}" with a folded agents count`, (d) => {
+    const fold = this.thread(d, title)?.subagentsFold;
+    return fold?.open === false && /^\d+ agents?/.test(fold.words);
+  });
+});

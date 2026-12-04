@@ -26,3 +26,12 @@ Feature: Reading what a sub-agent did
     Then the "Inbox" section lists "Why is the build slow on CI?"
     And the row "Why is the build slow on CI?" lists the sub-agent "Find the commit that slowed the build"
     And the transcript shows the sub-agent's brief "Find which commit made the CI build slow."
+
+  @sidebar.subagents
+  Scenario: The agents count on a thread's row folds its sub-agents away
+    Then the row "Why is the build slow on CI?" lists the sub-agent "Compare the cache keys"
+    When I fold the sub-agents of "Why is the build slow on CI?"
+    Then the row "Why is the build slow on CI?" lists no sub-agents
+    And the row "Why is the build slow on CI?" still counts its sub-agents
+    When I show the sub-agents of "Why is the build slow on CI?"
+    Then the row "Why is the build slow on CI?" lists the sub-agent "Compare the cache keys"
