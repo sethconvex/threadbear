@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { ProcessRegistry, approxStartTime, followUpKillDue, groupAlive, hasExited, groupSpawner, killGroup, ownStartTime, pidExists, processInfo, sameStart, sameStartTime, startOf } from '../../src/proc.ts';
+import { ProcessRegistry, approxStartTime, descendantStartedSince, etimeSeconds, followUpKillDue, groupAlive, hasExited, groupSpawner, killGroup, ownStartTime, pidExists, processInfo, sameStart, sameStartTime, startOf } from '../../src/proc.ts';
 import { acquireLock } from '../../src/lock.ts';
 import { nullLogger } from '../../src/log.ts';
 import { tmpDir } from '../helpers/tmp.ts';
@@ -386,4 +386,35 @@ test('the process-registry key: one per home, a leftover temporary link is swept
   const outside = path.join(tmpDir(), 'stolen');
   fs.linkSync(file, outside);
   assert.throws(() => readRegistryKey(home), /signing-key file/);
+});
+
+test('etimeSeconds reads ps etime in every width', () => {
+  assert.equal(etimeSeconds('00:07'), 7);
+  assert.equal(etimeSeconds('12:34'), 754);
+  assert.equal(etimeSeconds('01:02:03'), 3723);
+  assert.equal(etimeSeconds('2-01:02:03'), 2 * 86_400 + 3723);
+  assert.equal(etimeSeconds(' 1-00:00:00 '), 86_400);
+  assert.equal(etimeSeconds('nope'), undefined);
+});
+
+test('descendantStartedSince sees a command started since below the agent or in its noted groups, not an older one', { skip: process.platform === 'win32' }, async () => {
+  // A stand-in agent whose only child is a sleep, and a worker in a group of
+  // its own that isn't below it (as a shell's worker left to launchd is).
+  const agent = spawn('/bin/sh', ['-c', 'sleep 30 & wait'], { detached: true, stdio: 'ignore' });
+  const worker = spawn('/bin/sleep', ['30'], { detached: true, stdio: 'ignore' });
+  try {
+    const since = Date.now() - 60_000;
+    const deadline = Date.now() + PATIENCE_MS;
+    while (!(await descendantStartedSince(agent.pid!, since))) {
+      assert.ok(Date.now() < deadline, 'the agent\'s sleep never showed');
+      await new Promise((r) => setImmediate(r));
+    }
+    assert.equal(await descendantStartedSince(agent.pid!, Date.now() + 60_000), false, 'one from before the shell opened');
+    assert.equal(await descendantStartedSince(process.pid + 10_000_000, since), false, 'nothing below a pid that has no children');
+    assert.equal(await descendantStartedSince(process.pid + 10_000_000, since, [worker.pid!]), true, 'a worker in a noted group');
+    assert.equal(await descendantStartedSince(worker.pid!, since), false, 'the agent itself, leading its own group, is not a command');
+  } finally {
+    try { process.kill(-agent.pid!, 'SIGKILL'); } catch { /* gone */ }
+    worker.kill('SIGKILL');
+  }
 });

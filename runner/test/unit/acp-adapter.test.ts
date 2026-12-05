@@ -51,7 +51,7 @@ afterEach(async () => {
   for (const d of made.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
 
-function rig(o: { mode?: PermissionMode; agent?: AcpAgent; env?: Record<string, string>; opts?: Partial<StartSessionOptions>; timings?: Partial<AcpTimings>; toolsFor?: (threadId: string) => ToolDefinition[]; mcpServers?: () => Record<string, { command: string; args: string[] }>; shellPidAlive?: (pid: number) => boolean; probeSubagents?: (ids: string[]) => OpencodeSubagentProbe; backgroundShellPollMs?: number; turnStallMs?: { localTool?: number; idle?: number }; deny?: boolean; answer?: (r: ToolApprovalRequest) => ToolApprovalAnswer | Promise<ToolApprovalAnswer>; question?: (r: QuestionRequest) => QuestionAnswer | Promise<QuestionAnswer>; onOutput?: (output: AdapterOutput) => void } = {}) {
+function rig(o: { mode?: PermissionMode; agent?: AcpAgent; env?: Record<string, string>; opts?: Partial<StartSessionOptions>; timings?: Partial<AcpTimings>; toolsFor?: (threadId: string) => ToolDefinition[]; mcpServers?: () => Record<string, { command: string; args: string[] }>; shellPidAlive?: (pid: number) => boolean; probeSubagents?: (ids: string[]) => OpencodeSubagentProbe; backgroundShellPollMs?: number; turnStallMs?: { localTool?: number; idle?: number }; processStartedSince?: (pid: number, since: number) => Promise<boolean | undefined>; deny?: boolean; answer?: (r: ToolApprovalRequest) => ToolApprovalAnswer | Promise<ToolApprovalAnswer>; question?: (r: QuestionRequest) => QuestionAnswer | Promise<QuestionAnswer>; onOutput?: (output: AdapterOutput) => void } = {}) {
   const root = tmp();
   made.push(root);
   const cwd = path.join(root, 'work');
@@ -97,6 +97,8 @@ function rig(o: { mode?: PermissionMode; agent?: AcpAgent; env?: Record<string, 
     ...(o.probeSubagents ? { probeSubagents: o.probeSubagents } : {}),
     ...(o.backgroundShellPollMs !== undefined ? { backgroundShellPollMs: o.backgroundShellPollMs } : {}),
     ...(o.turnStallMs ? { turnStallMs: o.turnStallMs } : {}),
+    // A shell's command counts as running unless a test says otherwise.
+    processStartedSince: o.processStartedSince ?? (async () => true),
   });
   const start = (): AcpSession => {
     const s = adapter.start(
@@ -3844,6 +3846,127 @@ test('ACP stall watchdog: does NOT fire during long shell/execute commands, even
 
   t.mock.timers.tick(ACP_TURN_SILENCE_MS * 4);
   assert.equal(r.exitError(), null);
+});
+
+// Thread 06566c70 (4 Dec 2026): OpenCode's reply to an auto-allowed shell's
+// permission hit ACPServerUnavailableError; the shell stayed "running" with no
+// process for 26 hours and the open shell kept the watchdog paused.
+test('ACP stall watchdog: a silent shell with no command running fails at ACP_TURN_SILENCE_MS', { timeout: 5000 }, async (t) => {
+  const looks: { pid: number; since: number }[] = [];
+  const r = rig({ mode: 'full', processStartedSince: async (pid, since) => (looks.push({ pid, since }), false) });
+  const s = r.start();
+  await startHangingTurn(r, s);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const before = Date.now();
+  const shell = { toolCallId: 'call_shell_wedged', name: 'shell', title: 'shell', kind: 'execute', status: 'pending', rawInput: { command: 'browserbear eval 1449 x' } };
+  frame(s, shell);
+  assert.deepEqual(fakeRequest(r, s, shell), [{ outcome: { outcome: 'selected', optionId: 'once' } }]);
+  frame(s, { sessionUpdate: 'tool_call_update', toolCallId: 'call_shell_wedged', status: 'in_progress' });
+
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS - 1);
+  assert.equal(r.exitError(), null);
+  assert.equal(looks.length, 0, 'no process look before the silence ceiling');
+  t.mock.timers.tick(1);
+  await r.exited();
+  assert.equal(looks.length, 1);
+  assert.ok(looks[0]!.pid > 0);
+  assert.ok(looks[0]!.since >= before - 30_000 && looks[0]!.since <= Date.now() - 30_000, 'looks for processes since the shell opened, with slack for a late frame');
+  assert.match(r.exitError()?.message ?? '', /OpenCode stopped responding while running shell \(20 minutes with no update and no command running\)/);
+  const closed = events(r.outputs, 'tool.result').find((e: { itemId: string }) => e.itemId === 'call_shell_wedged') as { ok: boolean; text: string } | undefined;
+  assert.ok(closed, 'the dangling shell row is closed');
+  assert.equal(closed.ok, false);
+  assert.equal(closed.text, 'Timed out');
+});
+
+test('ACP stall watchdog: a silent shell still running a command waits, looks again, and fails once nothing runs', { timeout: 5000 }, async (t) => {
+  const answers: (boolean | undefined)[] = [true, undefined, false];
+  let looks = 0;
+  const r = rig({ mode: 'full', processStartedSince: async () => answers[looks++] });
+  const s = r.start();
+  await startHangingTurn(r, s);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  frame(s, { toolCallId: 'sh-long', name: 'bash', kind: 'execute', status: 'in_progress', rawInput: { command: 'sleep 3600' } });
+  frame(s, { toolCallId: 'read-side', name: 'read', kind: 'read', status: 'in_progress', rawInput: { path: '/tmp/a' } });
+
+  // A command running, then a look that can't tell: both wait another window.
+  for (const n of [1, 2]) {
+    t.mock.timers.tick(ACP_TURN_SILENCE_MS);
+    assert.equal(looks, n);
+    await new Promise((res) => setImmediate(res));
+    assert.equal(r.exitError(), null, `look ${n} keeps waiting`);
+  }
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS - 1);
+  assert.equal(looks, 2);
+  t.mock.timers.tick(1);
+  await r.exited();
+  assert.equal(looks, 3);
+  assert.match(r.exitError()?.message ?? '', /stopped responding while running bash \(20 minutes with no update and no command running\)/);
+});
+
+test('ACP stall watchdog: the look starts from when the shell opened, even if a fetch beside it held the watchdog', { timeout: 5000 }, async (t) => {
+  const looks: number[] = [];
+  const r = rig({ mode: 'full', processStartedSince: async (_pid, since) => (looks.push(since), true) });
+  const s = r.start();
+  await startHangingTurn(r, s);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const opened = Date.now();
+  frame(s, { toolCallId: 'sh-1', name: 'bash', kind: 'execute', status: 'in_progress', rawInput: { command: 'sleep 2700' } });
+  frame(s, { toolCallId: 'web-1', name: 'webfetch', kind: 'fetch', status: 'in_progress', rawInput: { url: 'https://example.com' } });
+  // Real time passes while the fetch is open (the session's clock is the real
+  // Date.now; only setTimeout is mocked).
+  for (const end = Date.now() + 40; Date.now() < end;) { /* wait */ }
+  frame(s, { sessionUpdate: 'tool_call_update', toolCallId: 'web-1', status: 'completed' });
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS);
+  assert.equal(looks.length, 1);
+  assert.ok(looks[0]! <= opened - 30_000 + 20, `looked from ${looks[0]! - opened} ms after the shell opened`);
+});
+
+test('ACP stall watchdog: call_mcp_tool with kind execute is not taken for a shell', { timeout: 5000 }, async (t) => {
+  let looks = 0;
+  const r = rig({ mode: 'full', processStartedSince: async () => (looks++, false) });
+  const s = r.start();
+  await startHangingTurn(r, s);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  frame(s, { toolCallId: 'mcp-1', name: 'call_mcp_tool', title: 'call_mcp_tool', kind: 'execute', status: 'in_progress', rawInput: { server: 'x', tool: 'y' } });
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS * 3);
+  await new Promise((res) => setImmediate(res));
+  assert.equal(looks, 0);
+  assert.equal(r.exitError(), null);
+});
+
+test('ACP stall watchdog: an unnamed execute tool is not taken for a shell, whatever its title becomes', { timeout: 5000 }, async (t) => {
+  let looks = 0;
+  const r = rig({ mode: 'full', processStartedSince: async () => (looks++, false) });
+  const s = r.start();
+  await startHangingTurn(r, s);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  frame(s, { toolCallId: 'x-1', title: 'call_mcp_tool', kind: 'execute', status: 'in_progress', rawInput: {} });
+  frame(s, { sessionUpdate: 'tool_call_update', toolCallId: 'x-1', title: 'shell', status: 'in_progress' });
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS * 3);
+  await new Promise((res) => setImmediate(res));
+  assert.equal(looks, 0);
+  assert.equal(r.exitError(), null);
+});
+
+test('ACP stall watchdog: output from the shell during the look keeps the turn going', { timeout: 5000 }, async (t) => {
+  const pending: ((v: boolean) => void)[] = [];
+  const r = rig({ mode: 'full', processStartedSince: () => new Promise<boolean>((res) => pending.push(res)) });
+  const s = r.start();
+  await startHangingTurn(r, s);
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  frame(s, { toolCallId: 'sh-1', name: 'bash', kind: 'execute', status: 'in_progress', rawInput: { command: 'make' } });
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS);
+  assert.equal(pending.length, 1, 'the silence ceiling looks at what the agent runs');
+  frame(s, { sessionUpdate: 'tool_call_update', toolCallId: 'sh-1', status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: 'building' } }] });
+  pending[0]!(false);
+  await new Promise((res) => setImmediate(res));
+  assert.equal(r.exitError(), null, 'a stale look must not stop a shell that has spoken since');
 });
 
 test('ACP stall watchdog: does NOT fire while waiting on user approval or user question, then arms once answered', { timeout: 5000 }, async (t) => {

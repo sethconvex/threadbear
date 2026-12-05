@@ -12,7 +12,7 @@ import path from 'node:path';
 import { EFFORT_LEVELS, isEffortLevel, type Account, type EffortLevel, type ImageRef, type ModelChoice, type PermissionMode, type Question } from '../../protocol.ts';
 import { wrapStdioWithCwd, type RunnerMcpServer } from '../../agent-plugins.ts';
 import type { Logger } from '../../log.ts';
-import type { ProcessRegistry } from '../../proc.ts';
+import { descendantStartedSince, type ProcessRegistry } from '../../proc.ts';
 import { cardInput, displayPath, tooLongForCard, truncateInput } from '../../tools.ts';
 import { agentPaths, codeWriteNote, inPatchFolder, PATCH_FOLDER_REFUSED, runsAsCodeByName, type CodeWrite } from '../../code-writes.ts';
 import { exposure } from '../../patch-exposure.ts';
@@ -158,6 +158,10 @@ export type AcpAdapterDeps = {
   backgroundShellPollMs?: number;
   unsolicitedSettleMs?: { endTurn?: number; endTurnWaitText?: number; text?: number; idle?: number; toolStall?: number };
   turnStallMs?: { localTool?: number; idle?: number };
+  // Whether the agent (pid) has a process that started at or after `since`
+  // still running; undefined when it can't be told (proc.ts,
+  // descendantStartedSince).
+  processStartedSince?: (pid: number, since: number) => Promise<boolean | undefined>;
 };
 
 // How often a login whose turns don't report its limits is read (an agent
@@ -553,12 +557,21 @@ export const UNSOLICITED_IDLE_SETTLE_MS = 60_000;
 export const UNSOLICITED_TOOL_STALL_MS = 5 * 60_000;
 // Conservative stall watchdogs for a live session/prompt turn with no RPC
 // activity. Paused while waiting on user approvals/questions, any Threadbear
-// HTTP MCP call, Antigravity's quota deadline, or any open shell, MCP,
-// network, sub-agent, or unclassified tool (on parent or active OpenCode
-// sub-agents). Active OpenCode sub-agents reset the timer on child frames or
-// SQLite progress, and catch deadlocked local child tools at local-tool speed.
+// HTTP MCP call, Antigravity's quota deadline, or any open MCP, network,
+// sub-agent, or unclassified tool (on parent or active OpenCode sub-agents).
+// Active OpenCode sub-agents reset the timer on child frames or SQLite
+// progress, and catch deadlocked local child tools at local-tool speed.
+// A foreground shell silent for ACP_TURN_SILENCE_MS fails only once the agent
+// has no process left that started since the shell opened: OpenCode whose
+// permission reply hit ACPServerUnavailableError left a shell "running" with
+// nothing running for 26 hours (thread 06566c70, 4 Dec 2026). One really
+// running a command, or where that can't be told (Windows), waits as before.
 export const ACP_LOCAL_TOOL_STALL_MS = 5 * 60_000;
 export const ACP_TURN_SILENCE_MS = 20 * 60_000;
+const SHELL_TOOL_NAME = /^(?:execute|bash|shell|terminal|run_command)$/i;
+// How long before its first frame reached the runner a shell's command may
+// have started (a busy runner reads frames late; Codex's review).
+const SHELL_START_SLACK_MS = 30_000;
 const LOCAL_FAST_TOOL_KINDS = new Set(['read', 'edit', 'delete', 'move', 'search']);
 const LOCAL_FAST_TOOL_NAMES = new Set(['read', 'edit', 'write', 'delete', 'move', 'glob', 'grep', 'search', 'list', 'ls']);
 const SUBAGENT_WRAPPER_TOOL_NAME = /^(?:task|subagent|agent)$/i;
@@ -609,7 +622,7 @@ type Turn = {
   executorDiagnosticTimer?: NodeJS.Timeout;
   dispatched?: boolean;
   quota?: { message: string; earlierTools: ReadonlySet<string>; deadline?: { kind: 'idle' | 'tools'; timer: NodeJS.Timeout } };
-  stall?: { mode: 'local_tool' | 'idle'; timer: NodeJS.Timeout };
+  stall?: { mode: 'local_tool' | 'idle' | 'shell'; timer: NodeJS.Timeout };
   // Opened for an agent-initiated turn (OpenCode waking for a background shell)
   // that has no session/prompt request in flight.
   unsolicited?: boolean;
@@ -1323,7 +1336,25 @@ export class AcpSession implements AgentSession {
     turn.stall = undefined;
   }
 
-  private stallWatchdogMode(): { mode: 'local_tool' | 'idle'; label?: string } | undefined {
+  // A plain foreground shell command (not an MCP tool, not wrapped).
+  private isShellTool(tool: OpenAcpTool): boolean {
+    if (tool.wrapped || tool.unwrapped) return false;
+    if (tool.acpKind && tool.acpKind !== 'execute') return false;
+    const frames = this.callFrames.get(tool.id);
+    if (frames) {
+      if (frames.mcp || frames.grokUseTool || frames.ids.size > 0 || (frames.confirmedMcp?.size ?? 0) > 0) return false;
+      for (const k of frames.kinds) if (k !== 'execute') return false;
+    }
+    const named = (ns: unknown[]): string[] => ns.flatMap((n) => (typeof n === 'string' && n.trim() ? [n.trim()] : []));
+    // call_mcp_tool, delegate, task and the like aren't shells whatever their kind.
+    if (named([tool.name, tool.title, ...(frames ? frames.names : [])]).some((n) => canonicalToolName(n).startsWith('mcp__') || (NON_LOCAL_TOOL_NAME.test(n) && !SHELL_TOOL_NAME.test(n)))) return false;
+    // Known by its name (OpenCode's "shell"), never by a title, which a later
+    // frame can change (Codex's review): unnamed ones wait as before.
+    const names = named([tool.name, ...(frames ? frames.names : [])]);
+    return names.length > 0 && names.every((n) => SHELL_TOOL_NAME.test(n));
+  }
+
+  private stallWatchdogMode(): { mode: 'local_tool' | 'idle' | 'shell'; label?: string; since?: number } | undefined {
     const turn = this.turn;
     if (!turn || turn.unsolicited || !turn.dispatched || turn.interrupted || this.state !== 'turn') return undefined;
     if (turn.quota) return undefined;
@@ -1331,7 +1362,16 @@ export class AcpSession implements AgentSession {
     const open = this.normalizer.openTools();
     if (!this.backgroundSubagents.size) {
       if (!open.length) return { mode: 'idle' };
-      if (!open.every((t) => this.isLocalFastTool(t))) return undefined;
+      if (!open.every((t) => this.isLocalFastTool(t))) {
+        if (!open.every((t) => this.isLocalFastTool(t) || this.isShellTool(t))) return undefined;
+        const shells = open.filter((t) => !this.isLocalFastTool(t));
+        // From the first frame, not when the watchdog first counted it: a
+        // fetch open beside it would otherwise move this past the command's
+        // start (Codex's review).
+        const since = Math.min(...shells.map((t) => t.startedAt ?? turn.startedAt)) - SHELL_START_SLACK_MS;
+        const first = shells[0]!;
+        return { mode: 'shell', label: firstLineSafely(first.title || first.name || 'a shell command', 60, '…'), since };
+      }
       const first = open[0]!;
       const label = firstLineSafely(first.name || first.title || first.acpKind || 'a local tool', 60, '…');
       return { mode: 'local_tool', label };
@@ -1379,6 +1419,18 @@ export class AcpSession implements AgentSession {
     return { mode: 'idle' };
   }
 
+  // Never rejects: a failed look is "can't tell" (undefined).
+  private async startedSince(since: number): Promise<boolean | undefined> {
+    const pid = this.proc.processId;
+    if (!pid) return undefined;
+    try {
+      if (this.deps.processStartedSince) return await this.deps.processStartedSince(pid, since);
+      return await descendantStartedSince(pid, since, this.deps.registry.groupsOf(pid));
+    } catch {
+      return undefined;
+    }
+  }
+
   private syncTurnStallWatchdog(opts: { reset?: boolean } = {}): void {
     const turn = this.turn;
     if (!turn) return;
@@ -1401,6 +1453,21 @@ export class AcpSession implements AgentSession {
       }
       const name = providerName(this.deps.agent.provider);
       const wait = formatStallDuration(ms);
+      if (current.mode === 'shell') {
+        // Silent is fine while the command runs; stopped only once the agent
+        // has nothing running that started since the shell opened.
+        const stall = turn.stall;
+        void this.startedSince(current.since ?? turn.startedAt).then((running) => {
+          if (this.turn !== turn || turn.stall !== stall || this.state !== 'turn' || turn.interrupted) return;
+          const again = this.stallWatchdogMode();
+          if (running !== false || again?.mode !== 'shell') {
+            this.syncTurnStallWatchdog({ reset: true });
+            return;
+          }
+          this.failFatal(`${name} stopped responding while running ${again.label ?? 'a shell command'} (${wait} with no update and no command running), so the session was stopped. Send a message to continue.`, 'stall');
+        });
+        return;
+      }
       const detail = current.mode === 'local_tool'
         ? `${name} stopped responding while running ${current.label ?? 'a local tool'} (${wait} with no update), so the session was stopped. Send a message to continue.`
         : `${name} stopped responding (${wait} with no update), so the session was stopped. Send a message to continue.`;
