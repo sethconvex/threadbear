@@ -14,7 +14,8 @@ const DAY = 24 * 60 * 60_000;
 
 const { sha256 } = load('lib') as { sha256: (s: string) => Promise<string> };
 const sync = load('sync');
-const { parseArtifactDataRequest } = load('http');
+const { parseArtifactDataRequest, requestSource } = load('http');
+const artifacts = load('artifacts');
 
 const decl = (json: unknown) => `<!doctype html><html><head><script id="threadbear-tables" type="application/json">${JSON.stringify(json)}</script></head><body>RSVP</body></html>`;
 
@@ -40,8 +41,8 @@ async function ownerToken(b: ReturnType<typeof memoryBackend>, slug: string): Pr
   return out.dataToken;
 }
 
-const visitor = (b: ReturnType<typeof memoryBackend>, slug: string, req: unknown, token?: string) =>
-  call(b.ctx, sync.artifactDataHttp, { slug, req, ...(token ? { token } : {}) });
+const visitor = (b: ReturnType<typeof memoryBackend>, slug: string, req: unknown, token?: string, source?: string) =>
+  call(b.ctx, sync.artifactDataHttp, { slug, req, ...(token ? { token } : {}), ...(source !== undefined ? { source } : {}) });
 
 test('a page declares its tables in one JSON script, with defaults and strict options', () => {
   assert.deepEqual(parseArtifactTables('<html><body>no tables</body></html>'), { ok: true, tables: [] });
@@ -100,8 +101,9 @@ test('an RSVP page: visitors add on a public page, only the owner reads, and own
   assert.equal((await visitor(b, slug, { op: 'add', table: 'rsvps', data: { name: 7 } })).status, 400);
   assert.equal((await visitor(b, slug, { op: 'list', table: 'rsvps' })).status, 403);
   assert.equal((await visitor(b, slug, { op: 'remove', table: 'rsvps', id: 'ann' })).status, 403);
-  assert.equal((await visitor(b, slug, { op: 'add', table: 'rsvps', data: { name: 'Cat' } })).ok, true);
-  assert.equal((await visitor(b, slug, { op: 'add', table: 'rsvps', data: { name: 'Dan' } })).status, 409);
+  // Each from a place of their own: one place may hold only a share of a table (Daybreak 233).
+  assert.equal((await visitor(b, slug, { op: 'add', table: 'rsvps', data: { name: 'Cat' } }, undefined, 'cat')).ok, true);
+  assert.equal((await visitor(b, slug, { op: 'add', table: 'rsvps', data: { name: 'Dan' } }, undefined, 'dan')).status, 409);
   // A visitor sees no owner-only tables in the list of tables.
   assert.deepEqual((await visitor(b, slug, { op: 'tables' })).result.tables.map((t: { name: string }) => t.name), ['rsvps']);
 
@@ -157,12 +159,12 @@ test('a table taken out and put back before its purge runs starts empty, and the
 test('a full table answers from its count, and removing a row makes room', async () => {
   const b = await setup();
   const { slug } = await publish(b, decl({ votes: { access: 'public-read-write', maxRows: 2 } }), 'public');
-  const first = await visitor(b, slug, { op: 'add', table: 'votes', data: {} });
-  await visitor(b, slug, { op: 'add', table: 'votes', data: {} });
-  assert.equal((await visitor(b, slug, { op: 'add', table: 'votes', data: {} })).status, 409);
+  const first = await visitor(b, slug, { op: 'add', table: 'votes', data: {} }, undefined, 'a');
+  await visitor(b, slug, { op: 'add', table: 'votes', data: {} }, undefined, 'b');
+  assert.equal((await visitor(b, slug, { op: 'add', table: 'votes', data: {} }, undefined, 'c')).status, 409);
   assert.equal(b.componentRows('tables')[0]!.rowCount, 2);
-  assert.equal((await visitor(b, slug, { op: 'remove', table: 'votes', id: first.result.row.id })).result.removed, true);
-  assert.equal((await visitor(b, slug, { op: 'add', table: 'votes', data: {} })).ok, true);
+  assert.equal((await visitor(b, slug, { op: 'remove', table: 'votes', id: first.result.row.id }, undefined, 'c')).result.removed, true);
+  assert.equal((await visitor(b, slug, { op: 'add', table: 'votes', data: {} }, undefined, 'c')).ok, true);
 });
 
 test('taking every table out ends owner tokens, even if tables come back before cleanup', async () => {
@@ -334,6 +336,9 @@ test('the bridge goes after a leading doctype or first, never inside authored ma
   assert.ok(performance.now() - started < 500);
   assert.equal(leadingDoctypeEnd('<!--x--!> <!--> <!DOCTYPE html><p>'), '<!--x--!> <!--> <!DOCTYPE html>'.length);
   assert.ok(!leadingDoctypeEnd.toString().includes('<'));
+  // Only the whitespace the parser skips: a no-break space (or \v) before the doctype starts the body.
+  assert.equal(leadingDoctypeEnd(' \t\n\f\r<!doctype html>'), ' \t\n\f\r<!doctype html>'.length);
+  for (const ws of ['\u00a0', '\v', '\u2028', '\u3000']) assert.equal(leadingDoctypeEnd(`${ws}<!doctype html><p>`), 0);
   const B = '<script>bridge</script>';
   assert.equal(injectBridge('<!doctype html><!-- <head> --><html><head></head></html>', B), `<!doctype html>${B}<!-- <head> --><html><head></head></html>`);
   assert.equal(injectBridge('<p>x</p><script>const s = "<head></head>";</script>', B), `${B}<p>x</p><script>const s = "<head></head>";</script>`);
@@ -386,4 +391,215 @@ test('the owner\'s watch changes with every row added, changed or removed, and o
   // A page without tables, or an unknown one, has nothing to follow.
   assert.deepEqual(await call(b.ctx, sync.artifactDataWatch, { key: OWNER, slug: 'f'.repeat(32) }), []);
   await assert.rejects(call(b.ctx, sync.artifactDataWatch, { key: 'not-a-key', slug }));
+});
+
+// Daybreak 233: one visitor can't fill a public table and lock everyone else out.
+async function withClock(fn: (advance: (ms: number) => void) => Promise<void>) {
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    await fn((ms) => { now += ms; });
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+test('visitors\' writes are limited per source and per page, and the owner\'s are not', async () => {
+  const b = await setup();
+  const { slug, res } = await publish(b, decl({ rsvps: { access: 'public-read-write', maxRows: 1000 }, notes: {} }), 'public');
+  const add = (source: string) => visitor(b, slug, { op: 'add', table: 'rsvps', data: { from: source } }, undefined, source);
+  const rows = () => b.componentRows('tables').find((t) => t.name === 'rsvps')!.rowCount;
+  await withClock(async (advance) => {
+    // One source is throttled long before the table is full.
+    for (let i = 0; i < 30; i++) assert.equal((await add('203.0.113.7')).ok, true);
+    const throttled = await add('203.0.113.7');
+    assert.equal(throttled.status, 429);
+    assert.match(throttled.error, /Try again in 10 minutes/);
+    // Changes count too, and a refused write takes no room.
+    assert.equal((await visitor(b, slug, { op: 'remove', table: 'rsvps', id: 'nope' }, undefined, '203.0.113.7')).status, 429);
+    assert.equal(rows(), 30);
+
+    // Others still get in, and the owner's own writes never count.
+    assert.equal((await add('198.51.100.2')).ok, true);
+    const token = await ownerToken(b, slug);
+    for (let i = 0; i < 40; i++) assert.equal((await visitor(b, slug, { op: 'add', table: 'notes', data: { i } }, token, '203.0.113.7')).ok, true);
+    assert.equal((await call(b.ctx, sync.artifactData, { key: OWNER, slug, req: { op: 'add', table: 'rsvps', data: { from: 'owner' } } })).ok, true);
+
+    // Many sources (or one making them up) still meet the page's own limit...
+    for (let i = 0; (await add(`made-up-${i}`)).ok; i++);
+    assert.equal(rows(), 1 + 200, 'the owner\'s row and 200 from visitors');
+    assert.equal((await add('192.0.2.1')).status, 429);
+    // ...and its day's 400, however the windows fall.
+    advance(10 * 60_000);
+    assert.equal((await add('203.0.113.7')).ok, true, 'the source is back once its window is over');
+    for (let i = 0; (await add(`more-${i}`)).ok; i++);
+    assert.equal(rows(), 1 + 400);
+    advance(10 * 60_000);
+    const day = await add('192.0.2.1');
+    assert.equal(day.status, 429);
+    assert.match(day.error, /Try again in 24 hours/);
+
+    // A day on, the page takes writes again; limits long over are pruned a batch at a time.
+    advance(24 * 60 * 60_000);
+    assert.equal((await add('192.0.2.1')).ok, true);
+    const before = b.componentRows('writeLimits').length;
+    for (let i = 0; i < 10; i++) await call(b.ctx, artifacts.pruneWriteLimits, {});
+    assert.ok(b.componentRows('writeLimits').length < before);
+    assert.ok(b.componentRows('writeLimits').every((r) => r.windowEnd > Date.now()));
+  });
+
+  // Removing the web copy takes all of the page's limits with it, however many.
+  await call(b.ctx, sync.manageArtifact, { key: OWNER, source: SOURCE, change: { action: 'unpublish', expected: res.url } });
+  await b.drainComponent();
+  // What's left counts across pages (the deployment's, and each source's), and is pruned as it ends.
+  assert.deepEqual(b.componentRows('writeLimits').filter((r) => r.slug !== undefined || !/^(everyone|visitor:)/.test(r.key as string)), []);
+});
+
+test('one visitor can hold only a share of a table, and the owner removing rows frees it', async () => {
+  const b = await setup();
+  const { slug } = await publish(b, decl({ rsvps: { access: 'public-write', maxRows: 20 } }), 'public');
+  const add = (source: string) => visitor(b, slug, { op: 'add', table: 'rsvps', data: {} }, undefined, source);
+  for (let i = 0; i < 5; i++) assert.equal((await add('203.0.113.7')).ok, true);
+  const capped = await add('203.0.113.7');
+  assert.equal(capped.status, 429);
+  assert.match(capped.error, /as many rows to "rsvps" as one visitor can \(5\)/);
+  // Room stays for everyone else.
+  for (let i = 0; i < 15; i++) assert.equal((await add(`guest-${i}`)).ok, true, `guest ${i}`);
+  assert.equal((await add('guest-x')).status, 409);
+  // The owner clears one of the first visitor's rows: there's room again, for them too.
+  const token = await ownerToken(b, slug);
+  const listed = await visitor(b, slug, { op: 'list', table: 'rsvps', order: 'asc' }, token);
+  assert.equal((await visitor(b, slug, { op: 'remove', table: 'rsvps', id: listed.result.rows[0].id }, token)).result.removed, true);
+  assert.equal((await add('203.0.113.7')).ok, true);
+  // Who added a row is never shown, not even to the owner.
+  const again = await visitor(b, slug, { op: 'list', table: 'rsvps' }, token);
+  assert.ok(again.result.rows.every((r: Record<string, unknown>) => !('source' in r)));
+  assert.ok(b.componentRows('rows').every((r) => r.source === undefined || /^[0-9a-f]{64}$/.test(r.source as string)));
+});
+
+test('a table of a few rows can\'t be taken by one visitor either', async () => {
+  const { visitorShare } = artifacts as { visitorShare: (n: number) => number };
+  assert.deepEqual([1, 2, 5, 10, 20, 100, 500, 1000].map(visitorShare), [1, 1, 2, 5, 5, 10, 50, 100]);
+  const b = await setup();
+  const { slug } = await publish(b, decl({ seats: { access: 'public-write', maxRows: 5 } }), 'public');
+  const add = (source: string) => visitor(b, slug, { op: 'add', table: 'seats', data: {} }, undefined, source);
+  assert.equal((await add('one')).ok, true);
+  assert.equal((await add('one')).ok, true);
+  assert.equal((await add('one')).status, 429);
+  for (const other of ['two', 'three', 'four']) assert.equal((await add(other)).ok, true);
+});
+
+test('only a change counts: repeated adds and removes of rows already gone cost nothing', async () => {
+  const b = await setup();
+  const { slug } = await publish(b, decl({ votes: { access: 'public-read-write', maxRows: 1000 } }), 'public');
+  assert.equal((await visitor(b, slug, { op: 'add', table: 'votes', data: {}, id: 'mine' }, undefined, 'one')).ok, true);
+  for (let i = 0; i < 300; i++) {
+    const again = await visitor(b, slug, { op: 'add', table: 'votes', data: {}, id: 'mine' }, undefined, `s${i}`);
+    assert.equal(again.result.deduplicated, true);
+    assert.equal((await visitor(b, slug, { op: 'remove', table: 'votes', id: 'gone' }, undefined, `s${i}`)).result.removed, false);
+  }
+  const counts = b.componentRows('writeLimits').filter((r) => r.key.startsWith('page:')).map((r) => r.count);
+  assert.deepEqual(counts, [1, 1]);
+  assert.equal((await visitor(b, slug, { op: 'add', table: 'votes', data: {} }, undefined, 'one')).ok, true);
+});
+
+test('removing a page clears its limits however many there are', async () => {
+  const b = await setup();
+  const { slug, res } = await publish(b, decl({ votes: { access: 'public-write', maxRows: 1000 } }), 'public');
+  await withClock(async (advance) => {
+    for (let i = 0; i < 250; i++) {
+      if (i === 200) advance(10 * 60_000);
+      assert.equal((await visitor(b, slug, { op: 'add', table: 'votes', data: {} }, undefined, `s${i}`)).ok, true, `vote ${i}`);
+    }
+  });
+  assert.ok(b.componentRows('writeLimits').length > 250);
+  await call(b.ctx, sync.manageArtifact, { key: OWNER, source: SOURCE, change: { action: 'unpublish', expected: res.url } });
+  await b.drainComponent();
+  // What's left counts across pages (the deployment's, and each source's), and is pruned as it ends.
+  assert.deepEqual(b.componentRows('writeLimits').filter((r) => r.slug !== undefined || !/^(everyone|visitor:)/.test(r.key as string)), []);
+});
+
+test('requests for missing pages, tables or rights cost nothing', async () => {
+  const b = await setup();
+  const { slug } = await publish(b, decl({ rsvps: { access: 'public-write', maxRows: 1000 } }), 'public');
+  for (let i = 0; i < 1100; i++) {
+    const missing = await visitor(b, i.toString(16).padStart(32, '0'), { op: 'add', table: 'x', data: {} }, undefined, 'one');
+    assert.equal(missing.status, 404);
+  }
+  for (let i = 0; i < 250; i++) assert.equal((await visitor(b, slug, { op: 'remove', table: 'rsvps', id: 'a' }, undefined, `s${i}`)).status, 403);
+  assert.equal((await visitor(b, slug, { op: 'add', table: 'nope', data: {} }, undefined, 'one')).status, 404);
+  assert.deepEqual(b.componentRows('writeLimits'), []);
+  assert.equal((await visitor(b, slug, { op: 'add', table: 'rsvps', data: {} }, undefined, 'one')).ok, true);
+  // Past a limit, a request that isn't allowed still says why, not "too many".
+  for (let i = 0; i < 29; i++) await visitor(b, slug, { op: 'add', table: 'rsvps', data: {} }, undefined, 'one');
+  assert.equal((await visitor(b, slug, { op: 'add', table: 'rsvps', data: {} }, undefined, 'one')).status, 429);
+  assert.equal((await visitor(b, slug, { op: 'add', table: 'nope', data: {} }, undefined, 'one')).status, 404);
+  assert.equal((await visitor(b, slug, { op: 'remove', table: 'rsvps', id: 'a' }, undefined, 'one')).status, 403);
+});
+
+test('the deployment takes only so many visitor writes in all', async () => {
+  const b = await setup();
+  const pages = [];
+  for (let i = 0; i < 6; i++) pages.push((await call(b.ctx, sync.manageArtifact, { key: OWNER, source: String(i).repeat(64), change: { action: 'sync', title: 'Vote', html: decl({ votes: { access: 'public-write', maxRows: 1000 } }), visibility: 'public' } })).url);
+  let taken = 0;
+  for (const url of pages) {
+    for (let i = 0; i < 200; i++) if ((await visitor(b, slugFromUrl(url)!, { op: 'add', table: 'votes', data: {} }, undefined, `s${i}`)).ok) taken++;
+  }
+  assert.equal(taken, 1000);
+});
+
+test('one source takes at most a quarter of a page\'s day, so it can\'t shut the page for everyone', async () => {
+  const b = await setup();
+  const { slug } = await publish(b, decl({ votes: { access: 'public-read-write', maxRows: 1000 } }), 'public');
+  const listed = await visitor(b, slug, { op: 'add', table: 'votes', data: { n: 0 } }, undefined, '203.0.113.7');
+  const id = listed.result.row.id as string;
+  await withClock(async (advance) => {
+    let taken = 1;
+    for (let w = 0; w < 10; w++, advance(10 * 60_000)) {
+      for (let i = 0; i < 30; i++) if ((await visitor(b, slug, { op: 'update', table: 'votes', id, patch: { n: i } }, undefined, '203.0.113.7')).ok) taken++;
+    }
+    assert.equal(taken, 100);
+    const day = await visitor(b, slug, { op: 'update', table: 'votes', id, patch: { n: 1 } }, undefined, '203.0.113.7');
+    assert.equal(day.status, 429);
+    assert.match(day.error, /Try again in \d+ hours/);
+    assert.equal((await visitor(b, slug, { op: 'add', table: 'votes', data: {} }, undefined, '198.51.100.2')).ok, true, 'others still get in');
+  });
+});
+
+test('with no address to go on, every visitor counts as one source', async () => {
+  const b = await setup();
+  const { slug } = await publish(b, decl({ rsvps: { access: 'public-write', maxRows: 1000 } }), 'public');
+  let taken = 0;
+  for (let i = 0; i < 250; i++) if ((await visitor(b, slug, { op: 'add', table: 'rsvps', data: {} }, undefined, i % 2 ? '' : undefined)).ok) taken++;
+  assert.equal(taken, 30);
+});
+
+test('one source can\'t use up the deployment\'s allowance across many pages', async () => {
+  const b = await setup();
+  const slugs: string[] = [];
+  for (let i = 0; i < 6; i++) slugs.push(slugFromUrl((await call(b.ctx, sync.manageArtifact, { key: OWNER, source: String(i).repeat(64), change: { action: 'sync', title: 'Vote', html: decl({ votes: { access: 'public-write', maxRows: 1000 } }), visibility: 'public' } })).url)!);
+  let taken = 0;
+  for (const slug of slugs) for (let i = 0; i < 30; i++) if ((await visitor(b, slug, { op: 'add', table: 'votes', data: {} }, undefined, '203.0.113.7')).ok) taken++;
+  assert.equal(taken, 100);
+  assert.equal((await visitor(b, slugs[5]!, { op: 'add', table: 'votes', data: {} }, undefined, '198.51.100.2')).ok, true, 'others still get in');
+});
+
+test('a request\'s source is its forwarded address, an IPv6 one by its /56', () => {
+  const req = (xff?: string) => new Request('https://site.example/a/x/data', { method: 'POST', ...(xff ? { headers: { 'x-forwarded-for': xff } } : {}) });
+  assert.equal(requestSource(req('203.0.113.7, 10.0.0.1')), '203.0.113.7');
+  assert.equal(requestSource(req(' , 203.0.113.7')), '203.0.113.7');
+  assert.equal(requestSource(req()), '');
+  assert.equal(requestSource(req('x'.repeat(500))).length, 64);
+  // One IPv6 connection can pick any address in its allocation: all of these are one source.
+  const one = ['2001:db8:12:3400::1', '2001:0db8:0012:34ff:ffff:ffff:ffff:ffff', '[2001:db8:12:3456::9]:443', '2001:DB8:12:3401:a:b:c:d%eth0'];
+  assert.deepEqual(new Set(one.map((ip) => requestSource(req(ip)))), new Set(['2001:db8:12:3400::/56']));
+  assert.notEqual(requestSource(req('2001:db8:12:3500::1')), requestSource(req('2001:db8:12:3400::1')));
+  assert.equal(requestSource(req('::ffff:198.51.100.2')), '198.51.100.2');
+  assert.equal(requestSource(req('::ffff:c633:6402')), '198.51.100.2');
+  assert.equal(requestSource(req('0:0:0:0:0:ffff:198.51.100.2')), '198.51.100.2');
+  assert.equal(requestSource(req('2001:db8:12:3456::192.0.2.1')), '2001:db8:12:3400::/56');
+  // Malformed addresses are kept as they are, never thrown on.
+  for (const bad of ['1:2:3:4:5::6:7:8:9', '1:2:3', '::ffff:999.1.1.1', 'a::b::c', '1:2:3:4:5:6:7:8:9']) assert.equal(requestSource(req(bad)), bad);
+  assert.equal(requestSource(req('::1')), '0:0:0:0::/56');
 });

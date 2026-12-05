@@ -29,4 +29,6 @@ crons.interval('reap boxes', { minutes: 5 }, internal.boxService.reapBoxes, {});
 crons.interval('prune box saves', { hours: 6 }, internal.boxService.pruneSaves, {});
 // Expired boxes past their days again, with their thread and runner rows (boxService.ts).
 crons.interval('purge expired boxes', { hours: 6 }, internal.boxService.purgeExpiredBoxes, {});
+// Hosted pages' visitor write limits whose windows are over (artifacts.ts).
+crons.interval('prune artifact write limits', { hours: 1 }, internal.artifacts.pruneWriteLimits, {});
 export default crons;

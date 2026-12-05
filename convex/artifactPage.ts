@@ -98,6 +98,9 @@ export const ARTIFACT_CSP = artifactCsp();
 
 const baseHeaders = {
   'Cache-Control': 'no-store',
+  // A tab that opened this one could otherwise hear from the page through
+  // top.opener.postMessage, round connect-src (cross-lab review of 229).
+  'Cross-Origin-Opener-Policy': 'same-origin',
   'Referrer-Policy': 'no-referrer',
   'X-Content-Type-Options': 'nosniff',
   'X-DNS-Prefetch-Control': 'off',
@@ -132,7 +135,9 @@ export function leadingDoctypeEnd(h: string): number {
   const lt = String.fromCharCode(60);
   let i = h.charCodeAt(0) === 0xfeff ? 1 : 0;
   for (;;) {
-    while (i !== h.length && /\s/.test(h[i]!)) i++;
+    // Only what the parser skips before a doctype: anything else (a no-break
+    // space, say) starts the body, where the bridge's CSP meta would be ignored.
+    while (i !== h.length && ' \t\n\f\r'.includes(h[i]!)) i++;
     if (!h.startsWith(lt + '!--', i)) break;
     if (h.startsWith(lt + '!-->', i)) { i += 5; continue; }
     if (h.startsWith(lt + '!--->', i)) { i += 6; continue; }
@@ -154,6 +159,64 @@ export function injectBridge(html: string, bridge: string): string {
 // The viewer swaps in its own #hash and its URL, as JSON strings.
 const FIRST_HASH = '"tb:first-hash"';
 const VIEWER_URL = '"tb:viewer-url"';
+
+// No browser enforces CSP `webrtc 'block'` yet, and an RTCPeerConnection
+// reaches STUN/TURN servers round connect-src. So the frame's first script,
+// before anything authored:
+// - takes WebRTC away (workers never had RTCPeerConnection: it's Window-only);
+// - removes every nested frame as soon as one appears, since a nested srcdoc
+//   gets fresh globals of its own (and is cross-origin, so it can't be
+//   guarded from here). A mutation observer runs before the nested document
+//   can load, on the light DOM and on every shadow root, which attachShadow
+//   now reports; one we can't see (window.length still counts it) clears the
+//   whole page. A shadow root made without attachShadow can't be seen, so
+//   declarative ones are switched off: the viewer renames shadowrootmode in
+//   the page, and here in what scripts parse; a document.write ending with
+//   the start of that name, where an attribute name could start, gets a
+//   zero-width space, so what's parsed next (the next write, or the page after
+//   the script) can't finish it (writeln's newline already ends a name); and
+//   clones never copy one (clonable is turned off).
+// It never [[Set]]s on anything the page could give a setter (roots grow by
+// defineProperty, with a descriptor of its own), so Array.prototype or
+// Object.prototype accessors can't hide a root from it; if a root still
+// can't be added, the page is cleared.
+// The frame also gets connect-src 'none' of its own: on a page with tables
+// only the viewer talks to the data URL, so the frame can't even make a
+// synchronous request (a nested event loop in some engines) to the one
+// address the viewer's policy allows. That meta only counts in the head, so
+// a guard that finds the body already started stops the page.
+// Anything this can't set up stops the page before authored markup loads.
+// Everything it uses later is taken now, before the page can replace it.
+export const DSD_OFF = 'tbDsdOff';
+const FRAME_GUARD = `(()=>{const W=window,D=document,O=Object,apply=Reflect.apply,def=O.defineProperty,own=O.getOwnPropertyDescriptor,proto=O.getPrototypeOf;
+try{
+if(D.body!==null)throw 0;
+const names=O.getOwnPropertyNames(W);for(const n of ['RTCPeerConnection','webkitRTCPeerConnection','mozRTCPeerConnection','RTCDataChannel','RTCIceTransport','RTCRtpSender','RTCRtpReceiver','RTCRtpTransceiver'])names.push(n);
+for(const n of names)if(/^(?:webkit|moz)?RTC/.test(n)){delete W[n];def(W,n,{value:undefined,writable:false,configurable:false})}
+if(W.RTCPeerConnection!==undefined||W.webkitRTCPeerConnection!==undefined)throw 0;
+const getter=(o,k)=>{for(;o;o=proto(o)){const d=own(o,k);if(d)return d.get}};
+const len=getter(W,'length'),count=getter(NodeList.prototype,'length'),item=NodeList.prototype.item,remove=Element.prototype.remove,clear=Document.prototype.replaceChildren,qsD=Document.prototype.querySelectorAll,qsF=DocumentFragment.prototype.querySelectorAll,attach=Element.prototype.attachShadow,observe=MutationObserver.prototype.observe,cc=String.prototype.charCodeAt,slice=String.prototype.slice,str=String,create=O.create;
+if(typeof len!=='function'||typeof count!=='function')throw 0;
+const roots=[];const frames='iframe,frame,object,embed,fencedframe,portal';
+const sweep=(root,qs)=>{const l=apply(qs,root,[frames]);for(let i=apply(count,l,[]);i--;)apply(remove,apply(item,l,[i]),[])};
+const check=()=>{sweep(D,qsD);for(let i=0;i<roots.length;i++)sweep(roots[i],qsF);if(apply(len,W,[]))apply(clear,D,[])};
+const mo=new MutationObserver(check);const opts=create(null);opts.childList=true;opts.subtree=true;
+apply(observe,mo,[D,opts]);
+const lock=(o,k,value)=>def(o,k,{value,writable:false,configurable:false});
+const keys=['mode','delegatesFocus','slotAssignment','serializable','customElementRegistry','referenceTarget'];
+lock(Element.prototype,'attachShadow',function attachShadow(init){const o=create(null);if(init!==null&&init!==undefined)for(let i=0;i<keys.length;i++)o[keys[i]]=init[keys[i]];o.clonable=false;const root=apply(attach,this,[o]);try{apply(observe,mo,[root,opts]);const d=create(null);d.value=root;d.writable=d.enumerable=d.configurable=true;def(roots,roots.length,d)}catch(e){apply(clear,D,[]);throw e}return root});
+const T=[];for(const c of 'shadowrootmode')T[T.length]=c.charCodeAt(0);
+const at=(s,i)=>{if(i<0||i+14>s.length)return false;for(let k=0;k<14;k++)if((apply(cc,s,[i+k])|32)!==T[k])return false;return true};
+const off=s=>{let out='',from=0;for(let i=0;i+14<=s.length;i++)if(at(s,i)){out+=apply(slice,s,[from,i])+'${DSD_OFF}';from=i+14;i+=13}return out+apply(slice,s,[from])};
+const wrap=f=>function(html,options){return apply(f,this,arguments.length>1?[off(str(html)),options]:[off(str(html))])};
+for(const [o,names] of [[Element.prototype,['setHTMLUnsafe','setHTML']],[ShadowRoot.prototype,['setHTMLUnsafe','setHTML']],[Document,['parseHTMLUnsafe','parseHTML']]])for(const k of names)if(typeof o[k]==='function')lock(o,k,wrap(o[k]));
+for(const o of [Element.prototype,ShadowRoot.prototype,Document.prototype,Document,Range.prototype])for(const k of O.getOwnPropertyNames(o))if(/^stream\\w*HTML/i.test(k))lock(o,k,()=>{throw new TypeError('Not available here')});
+const delim=c=>c===9||c===10||c===12||c===13||c===32||c===47||c===34||c===39;
+const opensName=s=>{for(let n=s.length<13?s.length:13;n>0;n--){const b=s.length-n;if(b>0&&!delim(apply(cc,s,[b-1])))continue;let k=0;while(k<n&&(apply(cc,s,[b+k])|32)===T[k])k++;if(k===n)return true}return false};
+for(const k of ['write','writeln']){const f=Document.prototype[k];lock(Document.prototype,k,function(){let s='';for(let i=0;i<arguments.length;i++)s+=str(arguments[i]);s=off(s);if(k==='write'&&opensName(s))s+='\u200b';return apply(f,this,[s])})}
+}catch{try{W.stop()}finally{D.documentElement.replaceChildren()}}})();`;
+
+const FRAME_OFFLINE = `<meta http-equiv="Content-Security-Policy" content="connect-src 'none'">`;
 
 function buildIframeBridge(dataConfig?: ArtifactDataConfig): string {
   // #links: the bridge's <base href="about:srcdoc"> makes every #link (a,
@@ -180,14 +243,14 @@ function buildIframeBridge(dataConfig?: ArtifactDataConfig): string {
   // Other links resolve against the viewer's URL, as they would without the base.
   const linkBridge = fragmentBridge + "addEventListener('click',e=>{const a=e.target.closest?.('a[href]');if(!a)return;const raw=(a.getAttribute('href')??'').trim();if(raw.startsWith('#'))return;let u;try{u=new URL(raw," + VIEWER_URL + ")}catch{return}if(!['http:','https:'].includes(u.protocol))return;e.preventDefault();parent.postMessage({type:'threadbear.artifact.open',url:u.href},'*')},true);{const ga=Element.prototype.getAttribute;const last=e=>{if(!(e.target instanceof HTMLFormElement))return;const m=((e.submitter?ga.call(e.submitter,'formmethod'):null)??ga.call(e.target,'method')??'').toLowerCase();if(m!=='dialog')e.preventDefault()};addEventListener('submit',()=>{removeEventListener('submit',last);addEventListener('submit',last)},true);}";
   if (!dataConfig) {
-    return `<base href="about:srcdoc"><script>${linkBridge}</script>`;
+    return `<base href="about:srcdoc">${FRAME_OFFLINE}<script>${FRAME_GUARD}</script><script>${linkBridge}</script>`;
   }
   const meta = JSON.stringify({
     mode: dataConfig.mode,
     tables: dataConfig.tables,
   }).replace(/</g, '\\u003c');
   const dataBridge = `(()=>{const pending=new Map();let seq=0;const meta=${meta};addEventListener('message',e=>{if(e.source!==parent||e.data?.type!=='threadbear.artifact.data.result')return;const entry=pending.get(e.data.reqId);if(!entry)return;pending.delete(e.data.reqId);if(e.data.ok)entry.resolve(e.data.result);else{const err=new Error(e.data.error||'Request failed');err.status=e.data.status;entry.reject(err);}});const call=(req)=>new Promise((resolve,reject)=>{const reqId='tb_'+String(++seq);pending.set(reqId,{resolve,reject});parent.postMessage({type:'threadbear.artifact.data',reqId,req},'*');});const api=Object.freeze({mode:meta.mode,tables:Object.freeze(meta.tables),list:(table,opts)=>call({op:'list',table,...(opts&&typeof opts==='object'?{limit:opts.limit,order:opts.order}:{})}),add:(table,data,opts)=>call({op:'add',table,data,...(opts&&typeof opts==='object'&&opts.id!==undefined?{id:opts.id}:{})}),update:(table,id,patch)=>call({op:'update',table,id,patch}),remove:(table,id)=>call({op:'remove',table,id})});Object.defineProperty(window,'threadbear',{value:Object.freeze({data:api}),configurable:false,writable:false});})();`;
-  return `<base href="about:srcdoc"><script>${linkBridge}${dataBridge}</script>`;
+  return `<base href="about:srcdoc">${FRAME_OFFLINE}<script>${FRAME_GUARD}</script><script>${linkBridge}${dataBridge}</script>`;
 }
 
 export function artifactPage(
@@ -272,7 +335,7 @@ export function artifactPage(
     ${dataHandler}
     const decoder=new TextDecoder();let html='';
     for(const part of parts)html+=decoder.decode(Uint8Array.from(atob(part),c=>c.charCodeAt(0)),{stream:true});
-    html+=decoder.decode();parts.length=0;
+    html=(html+decoder.decode()).replace(/shadowrootmode/gi,${JSON.stringify(DSD_OFF)});parts.length=0;
     const literal=value=>()=>JSON.stringify(value).replace(/</g,'\\\\u003c');
     const bridge=${bridgeLit}.replace(${JSON.stringify(FIRST_HASH)},literal(fragment())).replace(${JSON.stringify(VIEWER_URL)},literal(location.href.split('#')[0]));
     const doctypeEnd=${leadingDoctypeEnd.toString()};

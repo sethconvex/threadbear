@@ -181,6 +181,41 @@ http.route({
   }),
 });
 
+// Where a request came from, for limiting visitors' writes (artifacts.ts
+// VISITOR_WRITE_LIMITS): the X-Forwarded-For address. Convex's cloud edge sets
+// that header to the caller's address itself, replacing whatever the client
+// sent, so a visitor can't make up new sources there (a self-hosted backend
+// may pass a client's header through; the page's own limits hold either way).
+// An IPv6 caller counts by its /56, as one connection can pick any address in
+// its allocation; an IPv4 one by its address.
+export function requestSource(request: Request): string {
+  const first = (request.headers.get('x-forwarded-for') ?? '').split(',').map((part) => part.trim()).find((part) => part !== '') ?? '';
+  return sourcePrefix(first).slice(0, 64);
+}
+
+function sourcePrefix(address: string): string {
+  let ip = address.replace(/^\[|\](?::\d+)?$/g, '').replace(/%.*$/, '').toLowerCase();
+  if (!ip.includes(':')) return ip;
+  // A dotted IPv4 tail (::ffff:198.51.100.2) as the two groups it stands for.
+  const dotted = /^(.*:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (dotted) {
+    const b = dotted.slice(2).map(Number);
+    if (b.some((n) => n > 255)) return ip;
+    ip = `${dotted[1]}${((b[0]! << 8) | b[1]!).toString(16)}:${((b[2]! << 8) | b[3]!).toString(16)}`;
+  }
+  const halves = ip.split('::');
+  if (halves.length > 2) return ip;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 2 ? missing < 1 : missing !== 0) return ip;
+  const groups = [...head, ...Array<string>(halves.length === 2 ? missing : 0).fill('0'), ...tail];
+  if (!groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return ip;
+  const words = groups.map((g) => parseInt(g, 16));
+  if (words.slice(0, 5).every((w) => w === 0) && words[5] === 0xffff) return [words[6]! >> 8, words[6]! & 0xff, words[7]! >> 8, words[7]! & 0xff].join('.');
+  return `${words.slice(0, 3).map((w) => w.toString(16)).join(':')}:${(words[3]! & 0xff00).toString(16)}::/56`;
+}
+
 http.route({
   pathPrefix: ARTIFACT_PATH,
   method: 'POST',
@@ -205,7 +240,7 @@ http.route({
     try {
       const res = req.op === 'tables' || req.op === 'list'
         ? await ctx.runQuery(internal.sync.artifactDataHttpRead, args)
-        : await ctx.runMutation(internal.sync.artifactDataHttp, args);
+        : await ctx.runMutation(internal.sync.artifactDataHttp, { ...args, source: requestSource(request) });
       return artifactDataJson(res.status, res.ok ? { ok: true, result: res.result } : { ok: false, error: res.error });
     } catch {
       return artifactDataJson(500, { ok: false, error: 'Something went wrong. Try again.' });

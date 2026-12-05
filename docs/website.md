@@ -100,6 +100,16 @@ a visibility menu (**Private** / **Anyone with link**), and **Copy link**.
 Inline styles, embedded media and inline scripts run in an opaque iframe inside a
 trusted viewer. The parent's `frame-src 'none'` also blocks the child's
 self-navigation; networking, forms, popups and top-level navigation are blocked.
+No browser enforces CSP `webrtc 'block'` yet, so the frame's first script (the
+frame guard in `convex/artifactPage.ts`, Daybreak 229) takes WebRTC away before
+the page runs and removes any nested frame the moment it appears (a nested
+`srcdoc` frame would get WebRTC back), on the light DOM and in every shadow
+root; declarative shadow roots, which it couldn't watch, are switched off by
+renaming `shadowrootmode`. Workers never had `RTCPeerConnection`. The viewer
+and gate send `Cross-Origin-Opener-Policy: same-origin`, so a page opened from
+another site has no opener to post to.
+`runner/test/unit/artifact-sandbox-browser.test.ts` tries all of it in
+Chromium, WebKit and Firefox when playwright-core is around.
 An external link appears in the viewer for a separate **Open link** click, so an
 app interaction cannot send the browser elsewhere by itself. A `#section` in
 the link scrolls the page there, and in-page `#links` move the address bar's
@@ -123,7 +133,18 @@ itself a sandboxed, opaque origin) and never reads cookies: a visitor gets
 only what each table's `access` allows on an **Anyone with link** page, and the
 owner, after the same sign-in gate (`?owner=1` on a public page), gets a
 two-hour bearer token that opens that one page's data (`artifactDataTokens`).
-Removing the web copy deletes its rows and tokens.
+Removing the web copy deletes its rows and tokens. Writes from anyone without
+the owner's token are limited per source (the `X-Forwarded-For`
+address, hashed with the slug and keyed with `RUNNER_KEY`): a share of each
+table's rows (kept on the row as `source`, never returned) and a rate; and
+per page and deployment-wide (`VISITOR_WRITE_LIMITS` in `convex/artifacts.ts`,
+Daybreak 233). Only writes that go through count. The rates are counted in
+the component's `writeLimits` table, pruned hourly. Convex's cloud edge sets
+`X-Forwarded-For` to the caller's address itself, so a visitor can't make up
+sources; an IPv6 caller counts by its /56, and a source also has a limit
+across all pages. A self-hosted backend needs a proxy in front that does the
+same: without one a client's header passes through, and with no forwarded
+address at all every visitor counts as one source.
 
 ## Sharing
 

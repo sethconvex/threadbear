@@ -32,6 +32,8 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           data: any;
           id?: string;
           slug: string;
+          source?: string;
+          sourceMax?: number;
           table: string;
         },
         | {
@@ -44,7 +46,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               updatedAt: number;
             };
           }
-        | { code: "missing" | "invalid" | "full"; error: string; ok: false },
+        | {
+            code: "missing" | "invalid" | "full" | "share";
+            error: string;
+            ok: false;
+          },
         Name
       >;
       listRows: FunctionReference<
@@ -156,6 +162,41 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         { slug: string },
         Array<{ id: string; rows: number; specAt: number; version: number }>,
+        Name
+      >;
+      checkWrite: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          limits: Array<{
+            key: string;
+            max: number;
+            slug?: string;
+            windowMs: number;
+          }>;
+        },
+        { ok: true } | { ok: false; retryAfterMs: number },
+        Name
+      >;
+      countWrite: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          limits: Array<{
+            key: string;
+            max: number;
+            slug?: string;
+            windowMs: number;
+          }>;
+        },
+        null,
+        Name
+      >;
+      pruneWriteLimits: FunctionReference<
+        "mutation",
+        "internal",
+        {},
+        boolean,
         Name
       >;
     };

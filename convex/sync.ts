@@ -129,9 +129,9 @@ export const artifactDataHttpRead = internalQuery({
 });
 
 export const artifactDataHttp = internalMutation({
-  args: { slug: v.string(), token: v.optional(v.string()), req: artifactDataRequest },
+  args: { slug: v.string(), token: v.optional(v.string()), source: v.optional(v.string()), req: artifactDataRequest },
   returns: artifactDataResponse,
-  handler: (ctx, { slug, token, req }) => runArtifactDataHttp(ctx, { slug, token, req }),
+  handler: (ctx, { slug, token, source, req }) => runArtifactDataHttp(ctx, { slug, token, source, req }),
 });
 
 // The second pass on anything a runner sends (docs/convex-backend.md, "Secret

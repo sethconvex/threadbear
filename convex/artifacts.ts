@@ -588,37 +588,51 @@ export async function readArtifactData(ctx: QueryCtx, opts: { slug: string; isOw
   return { ok: true, status: 200, result: { rows: res.rows, ...(res.cursor ? { cursor: res.cursor } : {}) } };
 }
 
-export async function runArtifactData(ctx: MutationCtx, opts: { slug: string; isOwner: boolean; req: DataRequest }): Promise<DataResult> {
-  const { slug, isOwner, req } = opts;
+export async function runArtifactData(ctx: MutationCtx, opts: { slug: string; isOwner: boolean; req: DataRequest; visitor?: Visitor }): Promise<DataResult> {
+  const { slug, isOwner, req, visitor } = opts;
   if (isReadRequest(req)) return readArtifactData(ctx, opts);
   const allowed = await authorize(ctx, slug, isOwner, req);
   if (!allowed.ok) return allowed.res;
+  if (visitor === undefined) return (await writeRow(ctx, slug, req, allowed, isOwner, undefined)).result;
+  const limits = visitorLimits(slug, visitor);
+  const room = await ctx.runMutation(components.artifactData.lib.checkWrite, { limits });
+  if (!room.ok) return tooMany(room.retryAfterMs);
+  const res = await writeRow(ctx, slug, req, allowed, isOwner, visitor.who);
+  if (res.changed) await ctx.runMutation(components.artifactData.lib.countWrite, { limits });
+  return res.result;
+}
+
+// The write itself, and whether it changed anything: only a change counts
+// against a visitor's limits.
+async function writeRow(ctx: MutationCtx, slug: string, req: DataRequest, allowed: { visibility: ArtifactVisibility; spec?: ArtifactTableSpec }, isOwner: boolean, visitor: string | undefined): Promise<{ result: DataResult; changed: boolean }> {
+  const done = (result: DataResult, changed = result.ok) => ({ result, changed });
   if (req.op === 'add') {
     // A visitor who can add but not list gets the same answer whether or not
     // the id was there already, so adding can't be used to read rows.
     const blind = !canPerformTableOp({ visibility: allowed.visibility, access: allowed.spec!.access, isOwner, op: 'list' });
     // Ids are for callers who can read the table: a blind add with an id
     // could still learn whether that id exists (from the room left after it).
-    if (blind && req.id !== undefined) return { ok: false, status: 400, error: 'Only add with an id to a table you can list.' };
+    if (blind && req.id !== undefined) return done({ ok: false, status: 400, error: 'Only add with an id to a table you can list.' });
     const res = await ctx.runMutation(components.artifactData.lib.addRow, {
       slug,
       table: req.table,
       data: req.data,
       ...(req.id !== undefined ? { id: req.id } : {}),
       ...(blind ? { blind: true } : {}),
+      ...(visitor !== undefined ? { source: visitor, sourceMax: visitorShare(allowed.spec!.maxRows) } : {}),
     });
-    if (!res.ok) return { ok: false, status: res.code === 'missing' ? 404 : res.code === 'full' ? 409 : 400, error: res.error };
-    return { ok: true, status: 200, result: { row: res.row, deduplicated: res.deduplicated } };
+    if (!res.ok) return done({ ok: false, status: res.code === 'missing' ? 404 : res.code === 'full' ? 409 : res.code === 'share' ? 429 : 400, error: res.error });
+    return done({ ok: true, status: 200, result: { row: res.row, deduplicated: res.deduplicated } }, !res.deduplicated);
   }
   if (req.op === 'update') {
     const res = await ctx.runMutation(components.artifactData.lib.updateRow, { slug, table: req.table, id: req.id, patch: req.patch });
-    if (!res.ok) return { ok: false, status: res.code === 'missing' ? 404 : 400, error: res.error };
-    return { ok: true, status: 200, result: { row: res.row } };
+    if (!res.ok) return done({ ok: false, status: res.code === 'missing' ? 404 : 400, error: res.error });
+    return done({ ok: true, status: 200, result: { row: res.row } });
   }
-  if (req.op !== 'remove') return { ok: false, status: 400, error: 'Unknown operation.' };
+  if (req.op !== 'remove') return done({ ok: false, status: 400, error: 'Unknown operation.' });
   const res = await ctx.runMutation(components.artifactData.lib.removeRow, { slug, table: req.table, id: req.id, ...(req.tableId !== undefined ? { tableId: req.tableId } : {}), ...(req.createdAt !== undefined ? { createdAt: req.createdAt } : {}) });
-  if (!res.ok) return { ok: false, status: res.code === 'missing' ? 404 : 400, error: res.error };
-  return { ok: true, status: 200, result: { removed: res.removed } };
+  if (!res.ok) return done({ ok: false, status: res.code === 'missing' ? 404 : 400, error: res.error });
+  return done({ ok: true, status: 200, result: { removed: res.removed } }, res.removed);
 }
 
 async function visitorIsOwner(ctx: QueryCtx, slug: string, token: string | undefined): Promise<boolean | null> {
@@ -634,11 +648,77 @@ export async function readArtifactDataHttp(ctx: QueryCtx, opts: { slug: string; 
   return readArtifactData(ctx, { slug: opts.slug, isOwner, req: opts.req });
 }
 
-export async function runArtifactDataHttp(ctx: MutationCtx, opts: { slug: string; token?: string; req: DataRequest }): Promise<DataResult> {
+// Writes from visitors without owner access (Daybreak 233), so one visitor
+// can't fill a page's table and lock everyone else out:
+// - a source (where the request came from, as the HTTP route saw it) may
+//   hold a share of a table's rows (visitorShare) and make 30 changes in ten
+//   minutes and 100 a day to a page (a quarter of its day), and 100 in ten
+//   minutes across all of them (so one address can't use
+//   up the deployment's allowance for every page). Requests with no address
+//   all count as one source;
+// - a page takes 200 changes in ten minutes and 400 a day from visitors,
+//   however many sources they come from;
+// - the deployment takes 1000 in ten minutes.
+// Limits are checked once the request is allowed, and only a write that
+// changed something counts, so requests for missing pages, tables or rights,
+// repeated adds and removes of rows already gone cost nothing. The owner's
+// writes never count.
+const MINUTE = 60_000;
+export const VISITOR_WRITE_LIMITS = {
+  source: [{ max: 30, windowMs: 10 * MINUTE }, { max: 100, windowMs: 24 * 60 * MINUTE }],
+  sourceAnywhere: { max: 100, windowMs: 10 * MINUTE },
+  share: { fraction: 0.1, min: 5 },
+  page: [{ max: 200, windowMs: 10 * MINUTE }, { max: 400, windowMs: 24 * 60 * MINUTE }],
+  everyone: { max: 1000, windowMs: 10 * MINUTE },
+} as const;
+
+// Keyed with the owner key, so the hash can't be turned back into an address.
+// One hash for the page (rows and its limits go with it), one for anywhere.
+type Visitor = { who: string; anywhere: string };
+async function visitorSource(slug: string, source: string): Promise<Visitor> {
+  const key = process.env.RUNNER_KEY ?? '';
+  return { who: await sha256(`${key}\n${slug}\n${source}`), anywhere: await sha256(`${key}\n*\n${source}`) };
+}
+
+function visitorLimits(slug: string, { who, anywhere }: Visitor) {
+  const { source, sourceAnywhere, page, everyone } = VISITOR_WRITE_LIMITS;
+  return [
+    ...source.map((l) => ({ key: `source:${l.windowMs}:${who}`, slug, ...l })),
+    { key: `visitor:${anywhere}`, ...sourceAnywhere },
+    ...page.map((l) => ({ key: `page:${l.windowMs}:${slug}`, slug, ...l })),
+    { key: 'everyone', ...everyone },
+  ];
+}
+
+// Rows one source may hold at once: a tenth of the table, at least 5 (a
+// household on one address), but never more than half of it.
+export function visitorShare(maxRows: number): number {
+  const { fraction, min } = VISITOR_WRITE_LIMITS.share;
+  return Math.min(Math.max(min, Math.ceil(maxRows * fraction)), Math.max(1, Math.floor(maxRows / 2)));
+}
+
+function tooMany(retryAfterMs: number): DataResult {
+  const minutes = Math.max(1, Math.ceil(retryAfterMs / MINUTE));
+  const hours = Math.ceil(minutes / 60);
+  const wait = minutes === 1 ? 'a minute' : minutes <= 60 ? `${minutes} minutes` : hours === 1 ? 'an hour' : `${hours} hours`;
+  return { ok: false, status: 429, error: `Too many changes to this page right now. Try again in ${wait}.` };
+}
+
+export async function runArtifactDataHttp(ctx: MutationCtx, opts: { slug: string; token?: string; source?: string; req: DataRequest }): Promise<DataResult> {
   const isOwner = await visitorIsOwner(ctx, opts.slug, opts.token);
   if (isOwner === null) return SESSION_EXPIRED;
-  return runArtifactData(ctx, { slug: opts.slug, isOwner, req: opts.req });
+  const visitor = isOwner ? undefined : await visitorSource(opts.slug, opts.source ?? '');
+  return runArtifactData(ctx, { slug: opts.slug, isOwner, req: opts.req, ...(visitor !== undefined ? { visitor } : {}) });
 }
+
+export const pruneWriteLimits = internalMutation({
+  args: {},
+  returns: v.null(),
+  handler: async (ctx) => {
+    if (await ctx.runMutation(components.artifactData.lib.pruneWriteLimits, {})) await ctx.scheduler.runAfter(0, internal.artifacts.pruneWriteLimits, {});
+    return null;
+  },
+});
 
 async function deleteUnusedArtifactBlob(ctx: MutationCtx, storageId: Id<'_storage'>) {
   if (await ctx.db.query('artifacts').withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first()) return;
