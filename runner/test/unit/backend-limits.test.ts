@@ -1114,3 +1114,362 @@ test("limitsMigration keeps Android phones' Firebase and UnifiedPush rows, which
   await migrate(s);
   assert.deepEqual(s.rows('devices').map((d) => d.apnsToken).sort(), [endpoint, firebase].sort());
 });
+
+// ---------------------------------------------------------------- Daybreak 230
+// A runner key filled to its thread cap (3,000 rows of 8 KB, about 24 MB,
+// more than Convex's 16 MiB a call), each thread with a message of its own
+// and shared by link: rows put straight in, as the caps let a runner key
+// build them up one write at a time.
+const FULL_THREADS = 3_000;
+async function fillThreads(s: S) {
+  const big = 'p'.repeat(7_400);
+  for (let i = 0; i < FULL_THREADS; i++) {
+    const threadId = `full-${String(i).padStart(4, '0')}`;
+    await s.ctx.db.insert('threads', { ...thread(threadId, MINI), preview: big, share: { access: 'link', slug: `slug${i}` } });
+    await s.ctx.db.insert('messages', { threadId, seq: 1, role: 'assistant', text: 'm'.repeat(11_000), at: 'now', runnerId: MINI });
+  }
+  await s.ctx.db.insert('viewCounts', { runnerId: MINI, hibernating: 0, den: 0, inbox: FULL_THREADS, overflow: 0, total: FULL_THREADS });
+}
+// What one call may read here: well under Convex's 16 MiB.
+const PAGE_BUDGET = 8 * 1024 * 1024;
+
+test("Daybreak 230: every runner-wide list of a runner key's full allocation completes through bounded pages", async () => {
+  const s = await setup();
+  await fillThreads(s);
+  const all = new Set(s.rows('threads').map((t) => t.threadId as string));
+  for (const fn of ['threadsOf', 'messageHeads', 'sharedThreads'] as const) {
+    const seen = new Set<string>();
+    let cursor: string | null = null;
+    let pages = 0;
+    for (;;) {
+      s.resetReads();
+      const r = (await call(s.ctx, sync[fn], { key: MINI_KEY, runnerId: MINI, cursor })) as { page: (string | { threadId: string })[]; cursor: string; done: boolean };
+      assert.ok(s.bytesRead() < PAGE_BUDGET, `${fn} page ${pages} read ${s.bytesRead()}`);
+      for (const x of r.page) seen.add(typeof x === 'string' ? x : x.threadId);
+      pages++;
+      assert.ok(pages <= 100, `${fn} took too many pages`);
+      if (r.done) break;
+      cursor = r.cursor;
+    }
+    assert.deepEqual([...seen].sort(), [...all].sort(), `${fn} listed every thread`);
+  }
+  // A runner from before pages (no cursor) is refused once its list is
+  // past the legacy budget, after reading no more than that.
+  for (const fn of ['threadsOf', 'messageHeads', 'sharedThreads'] as const) {
+    s.resetReads();
+    assert.equal(await outcome(call(s.ctx, sync[fn], { key: MINI_KEY, runnerId: MINI })), 'badArgs', fn);
+    assert.ok(s.bytesRead() < 9 * 1024 * 1024, `legacy ${fn} read ${s.bytesRead()}`);
+  }
+  // The main key's own list is read whole, as before.
+  await call(s.ctx, sync.upsertThreads, { key: OWNER, threads: [thread('own-1', LAPTOP)] });
+  assert.deepEqual((await call(s.ctx, sync.threadsOf, { key: OWNER, runnerId: LAPTOP })).map((t: { threadId: string }) => t.threadId), ['own-1']);
+});
+
+test('Daybreak 230: prune of a full runner key goes in bounded batches and finishes', async () => {
+  const s = await setup();
+  await fillThreads(s);
+  const ids = s.rows('threads').map((t) => t.threadId as string);
+  const keep = ids.filter((_, i) => i % 3 === 0);
+  // A runner from before pages: one bounded batch, its count.
+  s.resetReads();
+  const first = await call(s.ctx, sync.prune, { key: MINI_KEY, runnerId: MINI, keep });
+  assert.equal(typeof first, 'number');
+  assert.ok(first > 0 && first <= 25, `legacy prune dropped ${first}`);
+  assert.ok(s.bytesRead() < PAGE_BUDGET, `legacy prune read ${s.bytesRead()}`);
+  let cursor: string | null = null;
+  let calls = 0;
+  for (;;) {
+    s.resetReads();
+    const r = (await call(s.ctx, sync.prune, { key: MINI_KEY, runnerId: MINI, keep, cursor })) as { removed: number; cursor: string | null; done: boolean };
+    assert.ok(s.bytesRead() < PAGE_BUDGET, `prune call ${calls} read ${s.bytesRead()}`);
+    assert.ok(r.removed <= 25);
+    calls++;
+    assert.ok(calls <= 200, 'prune never finished');
+    if (r.done) break;
+    cursor = r.cursor;
+  }
+  assert.deepEqual(s.rows('threads').map((t) => t.threadId).sort(), [...keep].sort());
+  // Each drop kept the counts (moveView), with nothing read whole to recount.
+  const vc = s.rows('viewCounts').find((r) => r.runnerId === MINI)!;
+  assert.equal(vc.total, keep.length);
+  assert.equal(vc.inbox, keep.length);
+  assert.equal(s.rows('threadGone').length, ids.length - keep.length);
+});
+
+test('Daybreak 230: repeated list and prune calls each stay inside the per-call budget', async () => {
+  const s = await setup();
+  await fillThreads(s);
+  const keep = s.rows('threads').map((t) => t.threadId as string);
+  let total = 0;
+  for (let i = 0; i < 20; i++) {
+    for (const fn of ['threadsOf', 'messageHeads', 'sharedThreads'] as const) {
+      s.resetReads();
+      await outcome(call(s.ctx, sync[fn], { key: MINI_KEY, runnerId: MINI }));
+      assert.ok(s.bytesRead() < 9 * 1024 * 1024, `legacy ${fn} read ${s.bytesRead()}`);
+      total += s.bytesRead();
+      s.resetReads();
+      await call(s.ctx, sync[fn], { key: MINI_KEY, runnerId: MINI, cursor: null });
+      assert.ok(s.bytesRead() < PAGE_BUDGET, `${fn} read ${s.bytesRead()}`);
+      total += s.bytesRead();
+    }
+    s.resetReads();
+    await call(s.ctx, sync.prune, { key: MINI_KEY, runnerId: MINI, keep, cursor: null });
+    assert.ok(s.bytesRead() < PAGE_BUDGET, `prune read ${s.bytesRead()}`);
+    total += s.bytesRead();
+  }
+  // 140 calls, none near the limit, so none of them a whole-allocation read.
+  assert.ok(total < 140 * PAGE_BUDGET);
+  assert.equal(s.rows('threads').length, FULL_THREADS, 'kept rows stay');
+});
+
+// ---------------------------------------------------------------- Daybreak 231
+const task = (id: string, extra: Record<string, unknown> = {}) => ({ id, number: 1, projectId: 'p1', type: 'task', title: 'T', state: 'todo', threadIds: [], order: 1, by: 'agent', rev: 1, createdAt: 'now', updatedAt: 'now', ...extra });
+const tid = (i: number) => `t_${String(i).padStart(8, '0')}`;
+const taskCounts = (s: S, runnerId = MINI) => {
+  const row = s.rows('runnerStorage').find((r) => r.runnerId === runnerId);
+  return { rows: row?.taskRows, bytes: row?.taskBytes };
+};
+const storedTaskBytes = (s: S, runnerId = MINI) =>
+  s
+    .rows('projectTasks')
+    .filter((t) => t.runnerId === runnerId)
+    .reduce((n, { _id, _creationTime, runnerId: _r, ...t }) => n + Buffer.byteLength(JSON.stringify(t)), 0);
+
+test('Daybreak 231: a runner key can keep only so many project tasks, in rows and bytes, refused per task', async () => {
+  const s = await setup();
+  const put = (tasks: { task: object; baseRev?: number }[]) => call(s.ctx, sync.putProjectTasks, { key: MINI_KEY, runnerId: MINI, tasks });
+  // Rows from before the counts are counted the first time.
+  for (let i = 0; i < 3_990; i++) await s.ctx.db.insert('projectTasks', { runnerId: MINI, ...task(tid(i)) });
+  const res = (await put(Array.from({ length: 50 }, (_, i) => ({ task: task(tid(10_000 + i)) })))) as { id: string; rev?: number; full?: boolean }[];
+  assert.equal(res.filter((r) => r.rev === 1).length, 10);
+  assert.equal(res.filter((r) => r.full).length, 40);
+  assert.equal(s.rows('projectTasks').length, 4_000);
+  assert.deepEqual(taskCounts(s), { rows: 4_000, bytes: storedTaskBytes(s) });
+  // More batches add nothing.
+  for (let b = 0; b < 3; b++) assert.ok(((await put([{ task: task(tid(20_000 + b)) }])) as { full?: boolean }[])[0]!.full);
+  assert.equal(s.rows('projectTasks').length, 4_000);
+  // A change to one it has still goes in.
+  const [changed] = (await put([{ task: task(tid(0), { title: 'Renamed' }), baseRev: 1 }])) as { rev?: number }[];
+  assert.equal(changed!.rev, 2);
+  assert.deepEqual(taskCounts(s), { rows: 4_000, bytes: storedTaskBytes(s) });
+  // A batch with a bad task writes nothing at all.
+  const before = s.rows('projectTasks').length;
+  assert.equal(await outcome(put([{ task: task(tid(0), { title: 'X' }), baseRev: 2 }, { task: task('bad id') }])), 'badArgs');
+  assert.equal(s.rows('projectTasks').length, before);
+  assert.equal(s.rows('projectTasks').find((t) => t.id === tid(0))!.title, 'Renamed');
+});
+
+test('Daybreak 231: bytes are capped too, and growing, shrinking and the phone keep the count right', async () => {
+  const s = await setup();
+  const put = (tasks: { task: object; baseRev?: number }[]) => call(s.ctx, sync.putProjectTasks, { key: MINI_KEY, runnerId: MINI, tasks });
+  const opts = Array.from({ length: 8 }, () => ({ label: 'l'.repeat(240), does: 'd'.repeat(1000) }));
+  const fat = (id: string, extra: Record<string, unknown> = {}) => task(id, { details: 'é'.repeat(2000), answer: 'é'.repeat(2000), options: opts, ...extra });
+  let accepted = 0;
+  for (let b = 0; b < 20; b++) {
+    const res = (await put(Array.from({ length: 50 }, (_, i) => ({ task: fat(tid(b * 50 + i)) })))) as { rev?: number; full?: boolean }[];
+    accepted += res.filter((r) => r.rev).length;
+    if (res.some((r) => r.full)) break;
+  }
+  // Topped up with small ones until even one of those doesn't fit.
+  for (let i = 0; i < 1_000; i++) {
+    const [r] = (await put([{ task: task(tid(50_000 + i)) }])) as { rev?: number; full?: boolean }[];
+    if (r!.full) break;
+    accepted++;
+  }
+  const counts = taskCounts(s);
+  assert.ok(counts.bytes! <= 4 * 1024 * 1024 && counts.bytes! > 4 * 1024 * 1024 - 1024, `kept ${counts.bytes} bytes`);
+  assert.equal(counts.rows, accepted);
+  assert.equal(counts.bytes, storedTaskBytes(s));
+  // Full: a small new one waits until there's room.
+  const small = task(tid(90_000));
+  assert.ok(((await put([{ task: small }])) as { full?: boolean }[])[0]!.full);
+  // Growing one past the budget is refused and leaves it as it was.
+  const smallOne = s.rows('projectTasks').find((t) => t.id === tid(50_000))!;
+  assert.ok(((await put([{ task: fat(tid(50_000)), baseRev: smallOne.rev as number }])) as { full?: boolean }[])[0]!.full);
+  assert.equal(s.rows('projectTasks').find((t) => t.id === tid(50_000))!.details, undefined);
+  // Shrinking one gives its bytes back.
+  const lastRev = s.rows('projectTasks').find((t) => t.id === tid(1))!.rev as number;
+  assert.equal(((await put([{ task: task(tid(1)), baseRev: lastRev }])) as { rev?: number }[])[0]!.rev, lastRev + 1);
+  assert.equal(taskCounts(s).bytes, storedTaskBytes(s));
+  assert.equal(((await put([{ task: small }])) as { rev?: number }[])[0]!.rev, 1);
+  assert.deepEqual(taskCounts(s), { rows: accepted + 1, bytes: storedTaskBytes(s) });
+  // The phone's writes (Mike's own) are counted, never refused.
+  const phoneToken = TOKEN;
+  await s.ctx.db.insert('projects', { runnerId: MINI, id: 'p1', title: 'P', updatedAt: 'now' } as never);
+  const made = await call(s.ctx, phone.createTask, { token: phoneToken, runnerId: MINI, projectId: 'p1', title: 'From the phone' });
+  const madeRow = s.rows('projectTasks').find((t) => t.id === made.id)!;
+  await call(s.ctx, phone.setTaskState, { token: phoneToken, runnerId: MINI, taskId: made.id, rev: madeRow.rev, state: 'done' });
+  assert.deepEqual(taskCounts(s), { rows: accepted + 2, bytes: storedTaskBytes(s) });
+});
+
+test("Daybreak 231: every task field is bounded, a task in all too", async () => {
+  const s = await setup();
+  const put = (t: object) => outcome(call(s.ctx, sync.putProjectTasks, { key: MINI_KEY, runnerId: MINI, tasks: [{ task: t }] }));
+  const long = 'x'.repeat(5_000);
+  for (const extra of [{ projectId: long }, { projectId: '' }, { threadIds: [long] }, { owner: { kind: 'person', name: long } }, { parentId: long }, { due: long }, { createdAt: long }, { updatedAt: long }, { closedAt: long }, { order: Infinity }, { number: 1e20 }, { rev: 2 ** 60 }]) {
+    assert.equal(await put(task(tid(1), extra)), 'badArgs', JSON.stringify(Object.keys(extra)));
+  }
+  const opts = Array.from({ length: 8 }, () => ({ label: '漢'.repeat(240), does: '漢'.repeat(1000) }));
+  assert.equal(await put(task(tid(1), { details: '漢'.repeat(2000), answer: '漢'.repeat(2000), options: opts })), 'badArgs', 'a task over its whole-row bytes');
+  assert.equal(await put(task(tid(1), { details: 'ok', threadIds: ['abc'], parentId: tid(2), due: '2026-12-05' })), 'ok');
+  assert.equal(s.rows('projectTasks').length, 1);
+});
+
+test("Daybreak 231: purging a runner takes its project tasks and their counts", async () => {
+  const s = await setup();
+  for (let b = 0; b < 4; b++) await call(s.ctx, sync.putProjectTasks, { key: MINI_KEY, runnerId: MINI, tasks: Array.from({ length: 50 }, (_, i) => ({ task: task(tid(b * 50 + i)) })) });
+  await call(s.ctx, sync.putProjectTasks, { key: OWNER, runnerId: LAPTOP, tasks: [{ task: task(tid(9)) }] });
+  assert.equal(taskCounts(s).rows, 200);
+  // A scrub of the table (scrub-stored.mjs) keeps the count of bytes right.
+  await call(s.ctx, sync.putProjectTasks, { key: MINI_KEY, runnerId: MINI, tasks: [{ task: task(tid(0), { details: `key sk-${'a1'.repeat(40)}` }), baseRev: 1 }] });
+  const scrub = await call(s.ctx, sync.scrubStoredBatch, { key: OWNER, table: 'projectTasks', cursor: null, apply: true, limit: 500 });
+  assert.equal(scrub.changed.length, 1);
+  assert.match(s.rows('projectTasks').find((t) => t.id === tid(0))!.details as string, /REDACTED/);
+  assert.deepEqual(taskCounts(s), { rows: 200, bytes: storedTaskBytes(s) });
+  await call(s.ctx, sync.revokeRunnerKey, { key: OWNER, runnerId: MINI });
+  let done = false;
+  for (let i = 0; i < 50 && !done; i++) {
+    s.resetReads();
+    done = (await call(s.ctx, sync.purgeRunner, { key: OWNER, runnerId: MINI })).done;
+    assert.ok(s.bytesRead() < READ_LIMIT);
+  }
+  assert.ok(done);
+  assert.equal(s.rows('projectTasks').filter((t) => t.runnerId === MINI).length, 0);
+  assert.deepEqual(taskCounts(s), { rows: undefined, bytes: undefined });
+  // Another runner's stay.
+  assert.equal(s.rows('projectTasks').filter((t) => t.runnerId === LAPTOP).length, 1);
+});
+
+test('Daybreak 231: reading tasks at the most a runner may keep, or rows from before the caps, stays inside a read', async () => {
+  const s = await setup();
+  // 4,000 tasks at the byte budget, as the caps allow. What's returned
+  // is no more than what's read: under Convex's 8 MiB a return value.
+  const each = Math.floor((4 * 1024 * 1024) / 4_000) - 250;
+  for (let i = 0; i < 4_000; i++) await s.ctx.db.insert('projectTasks', { runnerId: MINI, ...task(tid(i), { details: 'd'.repeat(each) }) });
+  s.resetReads();
+  const all = await call(s.ctx, sync.projectTasks, { key: MINI_KEY, runnerId: MINI });
+  assert.equal(all.length, 4_000);
+  assert.ok(s.bytesRead() < 7 * 1024 * 1024, `read ${s.bytesRead()}`);
+  // Rows put in before the caps, far bigger: the read stops at its bytes.
+  for (let i = 0; i < 600; i++) await s.ctx.db.insert('projectTasks', { runnerId: LAPTOP, ...task(tid(i), { details: 'd'.repeat(100_000) }) });
+  s.resetReads();
+  const some = await call(s.ctx, sync.projectTasks, { key: OWNER, runnerId: LAPTOP });
+  assert.ok(some.length < 600);
+  assert.ok(s.bytesRead() < 7 * 1024 * 1024, `read ${s.bytesRead()}`);
+  s.resetReads();
+  await call(s.ctx, phone.projectTasks, { token: TOKEN, runnerId: LAPTOP, projectId: 'p1' });
+  assert.ok(s.bytesRead() < 7 * 1024 * 1024, `phone read ${s.bytesRead()}`);
+  // And a runner key whose rows from before the counts are more than a
+  // call may read counts as full, so nothing more goes in.
+  for (let i = 0; i < 200; i++) await s.ctx.db.insert('projectTasks', { runnerId: MINI, ...task(tid(10_000 + i), { details: 'd'.repeat(50_000) }) });
+  s.resetReads();
+  const r = (await call(s.ctx, sync.putProjectTasks, { key: MINI_KEY, runnerId: MINI, tasks: [{ task: task(tid(99_999)) }] })) as { full?: boolean }[];
+  assert.ok(r[0]!.full);
+  assert.ok(s.bytesRead() < READ_LIMIT, `count read ${s.bytesRead()}`);
+});
+
+// Codex's review of the fix: a live query reads a page again up to where its
+// first answer ended (Convex's journal), whatever numItems says, so a page
+// subscribed to while the runner had no threads would read every one later.
+test('Daybreak 230: a page read past its size (a live query held open) is refused, and its lookups are bounded', async () => {
+  const s = await setup();
+  for (let i = 0; i < 300; i++) {
+    const threadId = `live-${String(i).padStart(4, '0')}`;
+    await s.ctx.db.insert('threads', thread(threadId, MINI));
+    await s.ctx.db.insert('messages', { threadId, seq: 1, role: 'assistant', text: 'p'.repeat(78_000), at: 'now', runnerId: MINI });
+  }
+  // A journal's rerun: paginate hands back everything to the pinned end.
+  const query = s.ctx.db.query.bind(s.ctx.db);
+  type Paged = { paginate: (o: { cursor: string | null; numItems: number }) => unknown };
+  type Indexed = { withIndex: (...a: unknown[]) => Paged };
+  s.ctx.db.query = ((table: string) => {
+    const q = query(table) as unknown as Indexed;
+    const withIndex = q.withIndex.bind(q);
+    q.withIndex = (...a: unknown[]) => {
+      const r = withIndex(...a);
+      const paginate = r.paginate.bind(r);
+      r.paginate = (o) => paginate({ ...o, numItems: 100_000 });
+      return r;
+    };
+    return q;
+  }) as unknown as typeof s.ctx.db.query;
+  for (const fn of ['threadsOf', 'messageHeads', 'sharedThreads'] as const) {
+    s.resetReads();
+    const got = await outcome(call(s.ctx, sync[fn], { key: MINI_KEY, runnerId: MINI, cursor: null }));
+    // sharedThreads has no shared rows here, so nothing past its size to refuse.
+    if (fn !== 'sharedThreads') assert.equal(got, 'badArgs', fn);
+    assert.ok(s.bytesRead() < PAGE_BUDGET, `${fn} read ${s.bytesRead()}`);
+  }
+});
+
+test('Daybreak 230: prune keeps the view counts right when a drop brings back a thread it then drops too', async () => {
+  const s = await setup();
+  // Inbox full at 300 for a runner key, one more in overflow waiting for room.
+  for (let i = 0; i < 300; i++) await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [{ ...thread(`in-${String(i).padStart(3, '0')}`, MINI), lastActivityMs: Date.parse(THREAD_BASICS.lastActivityAt) + 1000 + i }] });
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [thread('aa-over', MINI)] });
+  assert.equal(s.rows('threads').find((t) => t.threadId === 'aa-over')!.view, 'overflow');
+  // Both the oldest inbox thread and the overflow one go.
+  const keep = s.rows('threads').map((t) => t.threadId as string).filter((id) => id !== 'in-000' && id !== 'aa-over');
+  for (let cursor: string | null = null, i = 0; i < 50; i++) {
+    const r = (await call(s.ctx, sync.prune, { key: MINI_KEY, runnerId: MINI, keep, cursor })) as { cursor: string | null; done: boolean };
+    if (r.done) break;
+    cursor = r.cursor;
+  }
+  const views = s.rows('threads').filter((t) => t.runnerId === MINI);
+  const vc = s.rows('viewCounts').find((r) => r.runnerId === MINI)!;
+  assert.equal(views.length, 299);
+  assert.equal(vc.total, 299);
+  assert.equal(vc.inbox, views.filter((t) => t.view === 'inbox').length);
+  assert.equal(vc.overflow, views.filter((t) => t.view === 'overflow').length);
+});
+
+test("Daybreak 230: a thread of many small rows is cleared a bounded number of deletes a call", async () => {
+  const s = await setup();
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [thread('tiny', MINI), thread('kept', MINI)] });
+  for (let seq = 1; seq <= 5_000; seq++) await s.ctx.db.insert('eventBodies', { threadId: 'tiny', seq, at: 1, runnerId: MINI });
+  let deletes = 0;
+  const del = s.ctx.db.delete.bind(s.ctx.db);
+  s.ctx.db.delete = (async (...a: [string, string?]) => (deletes++, del(...a))) as typeof s.ctx.db.delete;
+  await call(s.ctx, sync.prune, { key: MINI_KEY, runnerId: MINI, keep: ['kept'], cursor: null });
+  assert.ok(deletes <= 1_100, `prune deleted ${deletes} rows in one call`);
+  for (let runs = 0; runs < 20; runs++) {
+    const i = s.scheduled.findIndex((x) => /dropThreadRows/.test((x as { fn: string }).fn));
+    if (i < 0) break;
+    const [next] = s.scheduled.splice(i, 1) as { args: Record<string, unknown> }[];
+    deletes = 0;
+    await call(s.ctx, sync.dropThreadRows, next!.args);
+    assert.ok(deletes <= 1_100, `a run deleted ${deletes}`);
+  }
+  assert.equal(s.rows('eventBodies').length, 0);
+});
+
+test('Daybreak 231: rows from before the counts that are too many to count keep a runner full, whatever it shrinks', async () => {
+  const s = await setup();
+  for (let i = 0; i < 100; i++) await s.ctx.db.insert('projectTasks', { runnerId: MINI, ...task(tid(i), { details: 'd'.repeat(300_000) }) });
+  const put = (tasks: { task: object; baseRev?: number }[]) => call(s.ctx, sync.putProjectTasks, { key: MINI_KEY, runnerId: MINI, tasks });
+  assert.ok(((await put([{ task: task(tid(500)) }])) as { full?: boolean }[])[0]!.full);
+  // Shrinking one is taken, but makes no room.
+  assert.equal(((await put([{ task: task(tid(0)), baseRev: 1 }])) as { rev?: number }[])[0]!.rev, 2);
+  assert.ok(((await put([{ task: task(tid(501)) }])) as { full?: boolean }[])[0]!.full);
+  assert.ok(((await put([{ task: task(tid(1), { details: 'more' }), baseRev: 1 }])) as { rev?: number }[])[0]!.rev, 'shrinking a big one still goes in');
+  // A batch over many big old rows is refused before it reads past a call's limit.
+  s.resetReads();
+  assert.equal(await outcome(put(Array.from({ length: 50 }, (_, i) => ({ task: task(tid(i + 2)), baseRev: 1 })))), 'badArgs');
+  assert.ok(s.bytesRead() < READ_LIMIT, `read ${s.bytesRead()}`);
+  // A purge takes them, and the count with them; a key made again starts afresh.
+  await call(s.ctx, sync.revokeRunnerKey, { key: OWNER, runnerId: MINI });
+  for (let i = 0; i < 50; i++) if ((await call(s.ctx, sync.purgeRunner, { key: OWNER, runnerId: MINI })).done) break;
+  const row = s.rows('runnerStorage').find((r) => r.runnerId === MINI);
+  assert.equal(row?.taskCountFull, undefined);
+  assert.equal(s.rows('projectTasks').length, 0);
+});
+
+test('Daybreak 230: an older runner\'s prune (no cursor) reads on past a long run of kept rows', async () => {
+  const s = await setup();
+  for (let i = 0; i < 201; i++) await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [{ ...thread(`k-${String(i).padStart(3, '0')}`, MINI), view: 'den' }] });
+  const keep = s.rows('threads').map((t) => t.threadId as string).filter((id) => id !== 'k-200');
+  s.resetReads();
+  assert.equal(await call(s.ctx, sync.prune, { key: MINI_KEY, runnerId: MINI, keep }), 1);
+  assert.ok(s.bytesRead() < PAGE_BUDGET);
+  assert.equal(s.rows('threads').some((t) => t.threadId === 'k-200'), false);
+});

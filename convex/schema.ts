@@ -754,6 +754,13 @@ export const appSchema = defineSchema({
     bodyBytes: v.optional(v.number()),
     // messageBytes counted again from its rows (sync.ts recountMessageBytes), once.
     messagesRecounted: v.optional(v.boolean()),
+    // Its project tasks, rows and bytes (sync.ts taskUsage), against
+    // MAX_TASKS_PER_RUNNER and MAX_TASK_BYTES_PER_RUNNER. Unset: not counted yet.
+    taskRows: v.optional(v.number()),
+    taskBytes: v.optional(v.number()),
+    // Its rows from before the counts were more than a call may count: full
+    // until they're purged, whatever is taken out meanwhile.
+    taskCountFull: v.optional(v.boolean()),
     pushMinute: v.optional(v.number()),
     pushes: v.optional(v.number()),
   }).index('by_runnerId', ['runnerId']),

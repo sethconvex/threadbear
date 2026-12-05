@@ -578,7 +578,13 @@
 //    deleted schedule) and preserves run state unless timing changed;
 //    sync:scheduleRan takes `expectAt` so a paused one-off still records
 //    `finishedAt`; moves:move looks up an unlisted move by id (and owner).
+// 128: sync:threadsOf, messageHeads, sharedThreads and prune take an optional
+//    `cursor` and go a page at a time (`{ page, cursor, done }`; prune
+//    `{ removed, cursor, done }`), as a runner key's whole lists can be more
+//    than one call may read (Daybreak 230); without it, the old answers,
+//    bounded for a runner key. A runner key's project tasks are capped in rows
+//    and bytes, a task past them answered `full` by putProjectTasks (231).
 // Note: Pocket and Quick Ask were removed without bumping API_VERSION;
 // `phone:pocket`, `phone:removePocketCard`, and `phone:quickAsk` remain as
 // legacy stubs for older mobile clients.
-export const API_VERSION = 127;
+export const API_VERSION = 128;

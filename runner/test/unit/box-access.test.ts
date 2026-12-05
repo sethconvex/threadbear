@@ -268,3 +268,23 @@ test('a box\'s heartbeat drops any updateFailed it sends', async () => {
   await call(s.ctx, sync.heartbeat, { key: MINI_KEY, runner: { runnerId: MINI, name: 'mini', version: 'v', startedAt: AT, draining: false, threadCount: 1, updateFailed } });
   assert.equal((s.rows('runners').find((r) => r.runnerId === MINI)!.updateFailed as { commit: string }).commit, updateFailed.commit);
 });
+
+// Daybreak 230 (Gemini's review of the fix): a box's lists read its own
+// thread's row by id, never every thread its virtual runner holds, so
+// however many that runner has its save still works and reads little.
+test("a box's lists read only its own row, whatever its runner id holds", async () => {
+  const s = await setup();
+  await s.write(THREAD);
+  for (let i = 0; i < 2_500; i++) await s.ctx.db.insert('threads', { ...THREAD_BASICS, threadId: `other-${i}`, runnerId: BOX_RUNNER, title: 'o', view: 'den', needsYou: false, preview: 'p'.repeat(4_000) });
+  for (const cursor of [undefined, null]) {
+    s.resetReads();
+    const listed = await call(s.ctx, sync.threadsOf, { key: s.boxKey, runnerId: BOX_RUNNER, ...(cursor === undefined ? {} : { cursor }) });
+    const rows = cursor === undefined ? listed : listed.page;
+    assert.deepEqual(rows.map((t: { threadId: string }) => t.threadId), [THREAD]);
+    assert.ok(s.bytesRead() < 64 * 1024, `read ${s.bytesRead()}`);
+  }
+  s.resetReads();
+  await call(s.ctx, sync.messageHeads, { key: s.boxKey, runnerId: BOX_RUNNER });
+  assert.deepEqual(await call(s.ctx, sync.sharedThreads, { key: s.boxKey, runnerId: BOX_RUNNER }), []);
+  assert.ok(s.bytesRead() < 64 * 1024, `read ${s.bytesRead()}`);
+});

@@ -330,6 +330,11 @@ type ProjectTask = {
 }
 ```
 
+A runner keeps at most 4,000 tasks (closed ones count) and, under a runner
+key, 4 MB of them, 24 KB a task: past that Convex answers a new one `full`
+and it isn't kept (docs/protocol/keys.md, "Caps"); the runner refuses a new
+one past 4,000 itself, so the agent hears why.
+
 Nesting goes as deep as it likes, never in a loop, and only inside one
 project. Taking a task out drops its children too (state `dropped`); done
 and dropped tasks stay listed for 30 days after `closedAt`.

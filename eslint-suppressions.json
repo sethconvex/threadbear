@@ -96,9 +96,6 @@
     },
     "@convex-dev/no-collect-in-query": {
       "count": 4
-    },
-    "mikecann-lint/no-filter-after-take": {
-      "count": 3
     }
   },
   "convex/projectHeads.ts": {

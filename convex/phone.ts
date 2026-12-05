@@ -14,10 +14,10 @@ import { checkPhoneToken, hasLiveKey, pageLimit, readRunnerOrder, readStarredMod
 import { API_VERSION } from './version';
 import { pushOff } from './pushHealth';
 import { imagesFrom, phoneImage, replyImagesFrom, siteUrl } from './share';
-import { commandStorageIds, deleteIfUnused, endCommandFiles, eventBodyAnswer, finishedArgs, MAX_FILES_PER_COMMAND, readEventBody } from './sync';
+import { commandStorageIds, countTasks, deleteIfUnused, endCommandFiles, eventBodyAnswer, finishedArgs, MAX_FILES_PER_COMMAND, readEventBody, storedTask, takeBounded, TASK_READ_BYTES } from './sync';
 import { webLinksOnly, docBytes, holdReviewNumbers, holdThreadTimes, isReadableTime } from './runnerAccess';
 import { HEADS_MARK } from './projectHeads';
-import { badProjectTask, TASK_TITLE_MAX } from '../runner/src/project-task-limits';
+import { badProjectTask, TASK_NUMBER_MAX, TASK_TITLE_MAX, taskBytes } from '../runner/src/project-task-limits';
 import { notesOf } from './projectNotes';
 import { UPLOAD_CLAIM_MS, newClaim } from './uploads';
 
@@ -745,10 +745,11 @@ export const projectTasks = query({
   returns: v.array(projectTask),
   handler: async (ctx, { token, runnerId, projectId }) => {
     await checkPhoneToken(ctx, token);
-    const rows = await ctx.db
-      .query('projectTasks')
-      .withIndex('by_runner_project', (q) => q.eq('runnerId', runnerId).eq('projectId', projectId))
-      .take(PROJECT_TASKS_MAX);
+    const { page: rows } = await takeBounded(
+      ctx.db.query('projectTasks').withIndex('by_runner_project', (q) => q.eq('runnerId', runnerId).eq('projectId', projectId)),
+      PROJECT_TASKS_MAX,
+      TASK_READ_BYTES,
+    );
     const since = Date.now() - TASKS_CLOSED_SHOWN_MS;
     return rows
       .filter((t) => !t.closedAt || Date.parse(t.closedAt) >= since)
@@ -773,13 +774,12 @@ export const setTaskState = mutation({
     if (row.state === state) return { rev };
     const now = new Date().toISOString();
     const { _id, _creationTime, closedAt: _c, ...rest } = row;
-    await ctx.db.replace('projectTasks', _id, {
-      ...rest,
-      state,
-      updatedAt: now,
-      ...(state === 'done' ? { closedAt: now } : {}),
-      rev: rev + 1,
-    });
+    const next = { ...rest, state, updatedAt: now, ...(state === 'done' ? { closedAt: now } : {}), rev: rev + 1 };
+    // Its runner's count of task bytes (sync.ts taskUsage) keeps up.
+    const { runnerId: _r, ...after } = next;
+    const grew = taskBytes(after) - taskBytes(storedTask(row));
+    await ctx.db.replace('projectTasks', _id, next);
+    await countTasks(ctx, runnerId, 0, grew);
     return { rev: rev + 1 };
   },
 });
@@ -798,16 +798,17 @@ export const createTask = mutation({
     if (clean.length > TASK_TITLE_MAX) throw new ConvexError({ kind: 'badArgs', message: `Keep the title to ${TASK_TITLE_MAX} characters or fewer.` });
     const project = await ctx.db.query('projects').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', projectId)).unique();
     if (!project) throw new ConvexError({ kind: 'notFound', message: 'That project is gone.' });
-    const rows = await ctx.db
-      .query('projectTasks')
-      .withIndex('by_runner_project', (q) => q.eq('runnerId', runnerId).eq('projectId', projectId))
-      .take(PROJECT_TASKS_MAX * 8);
+    const { page: rows } = await takeBounded(
+      ctx.db.query('projectTasks').withIndex('by_runner_project', (q) => q.eq('runnerId', runnerId).eq('projectId', projectId)),
+      PROJECT_TASKS_MAX * 8,
+      TASK_READ_BYTES,
+    );
     if (parentId && !rows.some((t) => t.id === parentId)) throw new ConvexError({ kind: 'badArgs', message: 'That parent task is gone.' });
     const siblings = rows.filter((t) => (t.parentId ?? null) === (parentId ?? null));
     const now = new Date().toISOString();
     const task = {
       id: `t_${Math.random().toString(36).slice(2, 12).padEnd(10, '0')}`,
-      number: Math.max(0, ...rows.map((t) => t.number)) + 1,
+      number: Math.min(TASK_NUMBER_MAX, Math.max(0, ...rows.map((t) => t.number)) + 1),
       projectId,
       type: type ?? ('task' as const),
       title: clean,
@@ -823,6 +824,8 @@ export const createTask = mutation({
     const problem = badProjectTask(task);
     if (problem) throw new ConvexError({ kind: 'badArgs', message: problem });
     await ctx.db.insert('projectTasks', { runnerId, ...task });
+    // Mike's own, so never refused for its runner's cap, but counted in it.
+    await countTasks(ctx, runnerId, 1, taskBytes(task));
     return task;
   },
 });
