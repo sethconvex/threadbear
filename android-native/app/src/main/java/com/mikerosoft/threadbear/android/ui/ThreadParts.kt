@@ -187,7 +187,7 @@ fun ReviewRow(review: PhoneLabReview) {
                     LabReviewText.Outcome.FIXED -> Line.CheckCircle to signals.done
                     LabReviewText.Outcome.DISPUTED -> Line.MessageAlert to signals.needsYou
                     LabReviewText.Outcome.LEFT -> Line.UserCircle to signals.accent
-                    LabReviewText.Outcome.NONE -> Line.Circle to colors.onSurfaceVariant
+                    LabReviewText.Outcome.PARKED, LabReviewText.Outcome.NONE -> Line.Circle to colors.onSurfaceVariant
                 }
                 Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.Top) {
                     Icon(icon, kind.words, Modifier.padding(top = 2.dp).size(16.dp), tint = tint)

@@ -1014,6 +1014,7 @@ impl SettingsWindow {
         vec![
             self.appearance_section(None, cx),
             self.panels_section(None, cx),
+            self.message_box_section(None, cx),
         ]
     }
 
@@ -1709,6 +1710,42 @@ impl SettingsWindow {
                 row("Move panels by their background", drag, cx),
                 row("Open pull requests in the pane", prs, cx),
             ],
+            cx,
+        )
+    }
+
+    fn message_box_section(
+        &mut self,
+        crumb: Option<SearchCrumb>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let on = self
+            .app
+            .upgrade()
+            .is_none_or(|a| a.read(cx).settings.shows_send_later_arrow());
+        let switch = self.switch(
+            "settings-send-later-arrow",
+            on,
+            "Show the arrow beside Send that offers to send the message later",
+            cx,
+            |this, on, cx| {
+                this.app
+                    .update(cx, |app, cx| {
+                        app.settings.saved.send_later_arrow = Some(on);
+                        app.save_settings_soon(cx);
+                        cx.notify();
+                    })
+                    .ok();
+                cx.refresh_windows();
+            },
+        );
+        section_in(
+            "settings-message-box",
+            "Message box",
+            "The arrow beside Send offers to send the message tonight, tomorrow morning or when your tokens reset. With it hidden, right-click Send for the same menu.",
+            "change it for you.",
+            crumb,
+            vec![row("Show the Send later arrow", switch, cx)],
             cx,
         )
     }

@@ -750,3 +750,30 @@ test('moved event logs are bounded before JSON parsing and failed staging is rem
     assert.equal(t.runner.threads.has(id), false);
   }
 });
+
+test('moving freeze state survives a restart on S and is stripped when packed or adopted on T (Moves F3)', async () => {
+  const work = tmpDir('tb-move-f3-');
+  const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S', configDir: tmpDir() }]);
+  const t = machine([{ id: 'claude-1', provider: 'claude', title: 'T', configDir: tmpDir() }]);
+  const id = s.runner.create({ text: 'hello', accountId: 'claude-main', cwd: work }).thread.id;
+  s.adapter.last.init();
+  s.adapter.last.result('completed');
+  await tick();
+  const r = row(id, { info: (await s.runner.describeForMove(id, 0))! });
+  const plan = await t.runner.planMove(r);
+  assert.ok(!('problem' in plan));
+  if ('problem' in plan) return;
+  r.plan = plan;
+  s.runner.setMoving(id, { moveId: r.moveId, to: 'r-t', toName: 'T', state: 'packing' });
+  const packed = await s.runner.packForMove(id, r);
+  // Restart S before Convex delivers any moves snapshot: thread stays frozen and refuses sends.
+  const s2 = s.restart();
+  assert.equal(s2.runner.get(id).moving?.state, 'packing');
+  assert.equal(s2.runner.movingThreads().length, 1);
+  assert.throws(() => s2.runner.send(id, 'late message'), /packed already/);
+  // T adopts the packed bundle: T must NOT inherit S's frozen `moving` state.
+  await t.runner.placeMove(r, packed.entries);
+  await t.runner.adoptMoved(r);
+  assert.equal(t.runner.get(id).moving, undefined, 'T adopts thread unfrozen');
+  assert.equal(t.runner.movingThreads().length, 0);
+});

@@ -85,7 +85,7 @@ class HeldLocal extends Error {
 export type ScheduleBackend = {
   // The whole table now and whenever it changes. Returns the unsubscribe.
   subscribe(onRows: (rows: StoredSchedule[]) => void, onError: (e: Error) => void): () => void;
-  save(s: StoredSchedule, expectedAuthority?: string): Promise<void>;
+  save(s: StoredSchedule, expectedAuthority?: string, opts?: { mustExist?: boolean; rearm?: boolean }): Promise<void>;
   remove(scheduleId: string, expectedAuthority?: string): Promise<void>;
   // This runner's schedules.json, moved up once. `held`: ones a runner key
   // couldn't bring up (convex/sync.ts adoptSchedules), when nothing moved.
@@ -102,6 +102,7 @@ export type ScheduleBackend = {
     nextRunAt?: string;
     finishedAt?: string;
     request?: string;
+    expectAt?: string;
   }): Promise<void>;
   requestRun(scheduleId: string, at: string, authority: string, by: PermissionMode): Promise<boolean>;
   runners(): Promise<BackendRunner[]>;
@@ -115,7 +116,7 @@ type UnrecordedRun = RanParams & { since: number; slot?: string };
 // What only this process keeps about one: how often it's been tried, whether
 // that's been warned of, and whether the backend has said yes (it's
 // forgotten once a row shows it, as a yes can come with the row edited).
-type HeldRun = UnrecordedRun & { tries?: number; warned?: boolean; acked?: boolean };
+type HeldRun = UnrecordedRun & { tries?: number; warned?: boolean; acked?: boolean; retriedFor?: string };
 type Hold = { kind: 'due' | 'request'; expect: string; lost: boolean; timer?: TimerHandle };
 // convex/sync.ts claimSchedule's claim lasts 2 minutes; renewed well inside it.
 const CLAIM_RENEW_MS = 45_000;
@@ -744,7 +745,7 @@ export class Scheduler {
       const left: ScheduleRecord = { ...(this.items.get(rec.id) ?? rec), paused: true };
       this.plan(left);
       this.setItem(left.id, left);
-      await this.put(left).catch(() => undefined);
+      await this.put(left, undefined, { mustExist: true }).catch(() => undefined);
     });
   }
 
@@ -1060,11 +1061,11 @@ export class Scheduler {
 
   // Writes a made or changed schedule: to the backend, which answers once
   // it has it, or straight into the file.
-  private async put(rec: ScheduleRecord, expectedAuthority?: string): Promise<void> {
+  private async put(rec: ScheduleRecord, expectedAuthority?: string, opts?: { mustExist?: boolean; rearm?: boolean }): Promise<void> {
     if (this.mode === 'backend') {
       const b = this.mustHaveBackend();
       try {
-        await b.save(this.stored({ ...rec, runnerId: rec.runnerId ?? this.self.id }), expectedAuthority);
+        await b.save(this.stored({ ...rec, runnerId: rec.runnerId ?? this.self.id }), expectedAuthority, opts);
       } catch (e) {
         throw new RpcError(ErrorCode.other, `Couldn't save the schedule to the backend: ${(e as Error).message ?? e}`);
       }
@@ -1300,7 +1301,7 @@ export class Scheduler {
         // maker was lowered while that save was out.
         if (away) this.notBefore(live, this.clock.now() + ACTIVATE_GRACE_MS);
         // Not resumed there: it doesn't stay paused for nobody to find.
-        await this.put(live).catch(async (e: unknown) => {
+        await this.put(live, undefined, { mustExist: true }).catch(async (e: unknown) => {
           await this.revoke(live);
           throw e;
         });
@@ -1456,7 +1457,7 @@ export class Scheduler {
     // A lowered one before the save, a lifted one after it: a run in
     // between goes by the lower.
     if (ceiling !== undefined && raises(this.ceilingOf(rec), ceiling)) this.setCeiling(rec, ceiling);
-    await this.put(rec, p.expectedAuthority);
+    await this.put(rec, p.expectedAuthority, { mustExist: true, ...(p.at !== undefined || p.cron !== undefined ? { rearm: true } : {}) });
     if (ceiling !== undefined && ceiling !== this.ceilingOf(rec)) this.setCeiling(rec, ceiling);
     this.tick();
     return this.view(rec);
@@ -1579,6 +1580,7 @@ export class Scheduler {
       expectUpdatedAt: rec.updatedAt,
       ...(rec.nextRunAt ? { nextRunAt: rec.nextRunAt } : {}),
       ...(rec.finishedAt ? { finishedAt: rec.finishedAt } : {}),
+      ...(rec.finishedAt && rec.at ? { expectAt: rec.at } : {}),
       ...(request ? { request } : {}),
       since: this.clock.now(),
       ...(slot ? { slot } : {}),
@@ -1602,7 +1604,7 @@ export class Scheduler {
       if (this.recording.has(key)) return;
       this.recording.add(key);
       try {
-        const { since: _s, slot: _sl, tries: _t, warned: _w, acked: _a, ...p } = run;
+        const { since: _s, slot: _sl, tries: _t, warned: _w, acked: _a, retriedFor: _rf, ...p } = run;
         await backend.ran(p);
         // A yes for what was sent: if an edit came in meanwhile and the run
         // took its updatedAt (overlayUnrecorded), it's told again with that.
@@ -1640,12 +1642,18 @@ export class Scheduler {
       }
       const recorded = sameRun(rec.lastRun, run.lastRun);
       const stale = run.slot !== undefined && rec.nextRunAt === run.slot && !rec.paused;
-      if ((recorded || run.acked) && !stale) {
+      // If we already retried this recorded run against the row's current
+      // `updatedAt` and the backend kept `nextRunAt` on `run.slot`, the backend
+      // deliberately preserved a same-time rearm: forget the superseded run so
+      // the replacement can fire instead of spinning forever.
+      const superseded = recorded && Boolean(run.acked) && run.retriedFor === rec.updatedAt;
+      if (((recorded || run.acked) && !stale) || superseded) {
         this.forgetRun(key);
         continue;
       }
       if (stale && rec.updatedAt !== run.expectUpdatedAt) {
         run.expectUpdatedAt = rec.updatedAt;
+        run.retriedFor = rec.updatedAt;
         run.acked = false;
         this.saveRun(run);
       } else if (stale && run.acked) run.acked = false;

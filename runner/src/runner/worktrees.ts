@@ -169,11 +169,21 @@ export const worktreesPart = {
   // say) is only the old look, and the worktree still has to be recorded,
   // so it's logged, not thrown.
   madeFresh(this: Runner, made: Extract<MadeWorktree, { ok: true }>): void {
-    if (!made.asGit || !isMainVouched(this.cfg.home, made.worktree.mainCheckout, made.worktree.base)) return;
-    try {
-      this.patchTrust.madeFresh?.(path.dirname(path.dirname(made.patchFile)), made.asGit);
-    } catch (e) {
-      this.log.warn("couldn't record a new worktree's patch folder as made", { path: made.worktree.path, error: String(e) });
+    const primaryDir = path.dirname(path.dirname(made.patchFile));
+    const vouched = isMainVouched(this.cfg.home, made.worktree.mainCheckout, made.worktree.base);
+    const targets = made.asGitDirs?.length ? made.asGitDirs : [{ dir: primaryDir, ...(made.asGit ? { asGit: made.asGit } : {}) }];
+    for (const { dir, asGit } of targets) {
+      const rel = path.relative(made.worktree.path, dir);
+      const mainFolder = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? path.join(made.worktree.mainCheckout, rel) : undefined;
+      try {
+        if (this.patchTrust.gateFresh) {
+          this.patchTrust.gateFresh(dir, { ...(asGit ? { asGit } : {}), vouched, ...(mainFolder ? { mainFolder } : {}) });
+        } else if (asGit && vouched) {
+          this.patchTrust.madeFresh?.(dir, asGit);
+        }
+      } catch (e) {
+        this.log.warn("couldn't record a new worktree's patch folder as made", { path: made.worktree.path, dir, error: String(e) });
+      }
     }
   },
 

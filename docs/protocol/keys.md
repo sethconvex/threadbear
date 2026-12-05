@@ -486,6 +486,7 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `startMove` | owner only | starts moving a thread to another runner (`convex/moves.ts`, Moving a thread to another runner) |
 | `cancelMove` | owner only | before anything is unpacked |
 | `moves` | its own | the moves its runner is in, either side |
+| `move` | its own | looks up a single move by id (API 127), for a runner whose persisted move aged out of `moves` |
 | `moveInfo` | its own | the move's old runner: what the thread is (folder, repo, login), once |
 | `moveReady` | its own | the move's new runner: its plan and sealing key |
 | `moveFrozen` | its own | the move's old runner: the thread is frozen |

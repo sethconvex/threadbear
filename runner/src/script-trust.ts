@@ -506,6 +506,27 @@ export function isCompiledExecutable(file: string): boolean {
   }
 }
 
+// Whether `file` starts as a program this OS runs itself: Mach-O on a Mac,
+// ELF on Linux, PE on Windows. Any other file a shell is asked to run, even
+// one isCompiledExecutable takes (an `MZ...` script, an ELF on a Mac), is
+// run as a shell script when the exec fails (Codex's review, 5 Dec 2026).
+export function isNativeProgram(file: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (!isCompiledExecutable(file)) return false;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(4);
+    if (fs.readSync(fd, buf, 0, 4, 0) < 4) return false;
+    if (platform === 'win32') return buf[0] === 0x4d && buf[1] === 0x5a;
+    if (platform === 'darwin') return [0xfeedface, 0xcefaedfe, 0xfeedfacf, 0xcffaedfe, 0xcafebabe, 0xbebafeca, 0xcafebabf, 0xbfbafeca].includes(buf.readUInt32BE(0));
+    return buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
 // Homebrew's prefixes, whose Cellar holds each formula's real files: what
 // /opt/homebrew/bin/bun links to is /opt/homebrew/Cellar/bun/<version>/bin/bun.
 const HOMEBREW_PREFIXES = ['/opt/homebrew', '/usr/local', '/home/linuxbrew/.linuxbrew'];
@@ -773,7 +794,7 @@ export function resolveProgramOnPath(
   name: string,
   entries: string[],
   opts: { home?: string; top: string; strict?: boolean; cwd?: string },
-): { ok: true; resolved?: { file: string; real: string; userOwned: boolean } } | { ok: false; reason: string; inRepoFile?: string; fatalExecutable?: boolean } {
+): { ok: true; resolved?: { file: string; real: string; userOwned: boolean } } | { ok: false; reason: string; inRepoFile?: string; inRepoName?: string; fatalExecutable?: boolean } {
   const topKeys = [dirKey(opts.top), dirKey(realOrNearest(opts.top))];
   const temps = tempDirKeys();
   const entryOpts = { ...opts, topKeys, temps };
@@ -800,7 +821,7 @@ export function resolveProgramOnPath(
         if (hit) {
           const real = realOrNearest(hit);
           if ([dirKey(hit), dirKey(real)].some((k) => topKeys.some((t) => insideDirKey(k, t)))) {
-            return { ok: false, reason: `resolves "${name}" to repository file ${hit}`, inRepoFile: real };
+            return { ok: false, reason: `resolves "${name}" to repository file ${hit}`, inRepoFile: real, inRepoName: hit };
           }
           const aliasWhy = executableAliasProblem(name, hit, real);
           if (aliasWhy) return { ok: false, reason: aliasWhy, fatalExecutable: true };
@@ -813,7 +834,7 @@ export function resolveProgramOnPath(
     const real = realOrNearest(candidate);
     const keys = [dirKey(candidate), dirKey(real)];
     if (keys.some((k) => topKeys.some((t) => insideDirKey(k, t)))) {
-      return { ok: false, reason: `resolves "${name}" to repository file ${candidate}`, inRepoFile: real };
+      return { ok: false, reason: `resolves "${name}" to repository file ${candidate}`, inRepoFile: real, inRepoName: candidate };
     }
     if (keys.some((k) => temps.some((t) => insideDirKey(k, t)))) {
       return { ok: false, reason: `resolves "${name}" to temporary file ${candidate}`, fatalExecutable: true };
@@ -2993,6 +3014,26 @@ class Reach {
         // temporary target, or world-writable target fails closed even outside
         // strict mode (Gemini R3 #3).
         if (strictPath || res.fatalExecutable) return this.fail(ctx, line, `runs ${called}, and PATH ${res.reason}, so patch trust can't tell which program runs.`);
+        // A JS runtime installed where runtimes go (~/.nvm's, the runner's
+        // own...), found by name: the runtime, as it is when that folder isn't
+        // the repo's (noteBins), not a script to read. A home patch's folder
+        // is home, which holds ~/.nvm, so npx's `#!/usr/bin/env node` reached
+        // node itself, 140 MB, unreadable, and every edit in every Ask and
+        // Auto thread asked (Mike's Storybook patch, 3 Dec 2026). What it's
+        // given is still checked (program, after this), so only by its own
+        // name (`report-node` linked to node isn't checked as node), and only
+        // a program this OS runs as one: a shell runs anything else as a
+        // script. Noted as a program it runs, by the name found and the file,
+        // as one outside is: a check's digest hashes it and its write guard
+        // knows it (Codex's reviews, 5 Dec 2026).
+        const named = res.inRepoName ?? res.inRepoFile;
+        if (res.inRepoFile && named && programName(path.basename(res.inRepoFile)) === prog && isNativeProgram(res.inRepoFile) && isStandardRuntimeBinary(named, this.home)) {
+          for (const f of new Set([named, res.inRepoFile])) {
+            this.reached.add(f);
+            this.resolvedBins.add(f);
+          }
+          continue;
+        }
         if (res.inRepoFile) this.follow(res.inRepoFile, 'run', ctx, line);
         continue;
       }

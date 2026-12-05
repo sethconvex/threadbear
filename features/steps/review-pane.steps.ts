@@ -7,7 +7,7 @@ import { Then, When } from '@cucumber/cucumber';
 import type { Dump } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 
-type Pane = { review: string; status: string; option?: string | null; shot: number; marks: boolean; picked: string[]; none?: boolean; showing: boolean; page: boolean; error?: string | null };
+type Pane = { review: string; status: string; option?: string | null; recommended?: string | null; shot: number; marks: boolean; picked: string[]; showing: boolean; page: boolean; error?: string | null };
 const pane = (d: Dump) => (d as { reviewPane?: Pane | null }).reviewPane ?? null;
 const box = (d: Dump) => d.composer as { reviewPicks?: string[]; reviewAt?: string };
 
@@ -33,14 +33,6 @@ When('I tick {string} in the review beside the thread', async function (this: Th
   const ticked = JSON.parse(before).includes(id);
   await this.app.do({ cmd: 'click', tip: `${ticked ? 'Take back' : 'Pick'} ${name}` });
   await this.until(`the ticks changing from ${before}`, (d) => JSON.stringify(pane(d)?.picked ?? []) !== before);
-});
-
-When('I press None of them in the review beside the thread', async function (this: ThreadbearWorld) {
-  await this.until('the review beside the thread', (d) => pane(d) !== null);
-  const was = pane(await this.app.dump())?.none === true;
-  // The tile's tooltip, the window's None of them button's (review_window/pane.rs).
-  await this.app.do({ cmd: 'click', tip: was ? 'Take back none of them' : 'None of them will do' });
-  await this.until(`None of them ${was ? 'taken back' : 'chosen'}`, (d) => (pane(d)?.none === true) !== was);
 });
 
 Then('{string} can\'t be ticked in the review beside the thread', async function (this: ThreadbearWorld, name: string) {
@@ -87,4 +79,8 @@ When('I press the pen on the review\'s bar', async function (this: ThreadbearWor
 
 When('I open the comparison window from the review\'s bar', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'click', tip: WINDOW });
+});
+
+Then('{string} is marked recommended in the review beside the thread', async function (this: ThreadbearWorld, id: string) {
+  await this.until(`${id} marked recommended on the strip`, (d) => pane(d)?.recommended === id);
 });

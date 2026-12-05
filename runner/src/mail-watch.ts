@@ -53,7 +53,8 @@ export type MailWatchSettings = {
   // labels). Receives a JSON array of MailDecision entries on stdin and
   // THREADBEAR_MAIL_STATE in env. Failures are logged and never block looks.
   markCommand?: string;
-  // When the pile comes to the owner, local "HH:MM" times.
+  // When the pile comes to the owner, local "HH:MM" times. Empty [] turns
+  // piling and the list off (only wake, pass, hold and act run).
   digestAt?: string[];
   // Where the pile's thread and a new thread to act start. Default: home.
   folder?: string;
@@ -431,7 +432,9 @@ export class MailWatch {
         let saveError: string | undefined;
         try {
           if (this.progress && this.checking) {
-            this.progress.pile.push({ email: this.checking.email, action: this.checking.what, at: new Date(this.d.clock.now()).toISOString() });
+            if (digestTimes(this.d.settings() ?? {}).length) {
+              this.progress.pile.push({ email: this.checking.email, action: this.checking.what, at: new Date(this.d.clock.now()).toISOString() });
+            }
             this.progress.seen.push(this.checking.email.id);
           }
           if (this.progress) this.write(this.progress);
@@ -465,8 +468,14 @@ export class MailWatch {
     this.looking = new Promise((resolve) => (finished = resolve));
     try {
       const out = { emails: 0, woke: 0, passed: 0, held: 0, acted: 0, piled: 0 } as { emails: number; ignored?: number; woke: number; passed: number; held: number; acted: number; piled: number; digest?: string };
+      const hasDigest = digestTimes(settings).length > 0;
       const s = this.read();
-      s.pile = s.pile.filter((p) => !isBuildEmail(p.email));
+      if (hasDigest) {
+        s.pile = s.pile.filter((p) => !isBuildEmail(p.email));
+      } else {
+        s.pile = [];
+        s.done = [];
+      }
       this.progress = s;
       const now = this.d.clock.now();
       s.lastRun = new Date(now).toISOString();
@@ -521,7 +530,7 @@ export class MailWatch {
         const decisions = settings.act === false ? '' : readDecisions(settings.decisions ?? [], this.d.userHome);
         for (let i = 0; i < fresh.length; i += BATCH) {
           const batch = fresh.slice(i, i + BATCH);
-          const answer = await this.sort(batch, threads, decisions);
+          const answer = await this.sort(batch, threads, decisions, hasDigest);
           this.carryOn();
           // No answer (no model, a failure): left unseen, for the next look.
           if (!answer) break;
@@ -529,7 +538,7 @@ export class MailWatch {
           for (const email of batch) {
             const a = answer.get(email.id);
             const d = a
-              ? await this.apply(email, a, threads, decisions, settings, s, out)
+              ? await this.apply(email, a, threads, decisions, settings, s, out, hasDigest)
               : ({ email: decisionEmail(email), outcome: 'ignored', actions: [] } satisfies MailDecision);
             batchDecisions.push(d);
             loggedDecisions.push({ id: d.email.id, outcome: d.outcome, actions: d.actions, ...(d.why ? { why: d.why } : {}) });
@@ -586,8 +595,8 @@ export class MailWatch {
     }
   }
 
-  private async sort(batch: Email[], threads: MailThread[], decisions: string): Promise<Map<string, Sorted> | undefined> {
-    const res = await this.d.generate({ feature: 'mail-watch', system: SORT_SYSTEM, prompt: sortPrompt(batch, threads, decisions, this.d.clock.now(), this.tz()), maxTokens: 3000 });
+  private async sort(batch: Email[], threads: MailThread[], decisions: string, hasDigest: boolean): Promise<Map<string, Sorted> | undefined> {
+    const res = await this.d.generate({ feature: 'mail-watch', system: SORT_SYSTEM, prompt: sortPrompt(batch, threads, decisions, this.d.clock.now(), this.tz(), hasDigest), maxTokens: 3000 });
     if (!res.ok) {
       this.d.log.warn('email watch: no answer from the model', { reason: res.reason, message: res.message });
       return undefined;
@@ -599,7 +608,7 @@ export class MailWatch {
     return answer ?? new Map();
   }
 
-  private async apply(email: Email, a: Sorted, threads: MailThread[], decisions: string, settings: MailWatchSettings, s: State, out: { woke: number; passed: number; held: number; acted: number; piled: number }): Promise<MailDecision> {
+  private async apply(email: Email, a: Sorted, threads: MailThread[], decisions: string, settings: MailWatchSettings, s: State, out: { woke: number; passed: number; held: number; acted: number; piled: number }, hasDigest: boolean): Promise<MailDecision> {
     const byId8 = (id8: string) => threads.find((t) => t.id.startsWith(id8.trim().toLowerCase()) && id8.trim().length >= 6);
     const now = new Date(this.d.clock.now()).toISOString();
     const block = emailBlock(email);
@@ -621,7 +630,7 @@ export class MailWatch {
         out.woke++;
         addAction('woke');
         addThread(t);
-        s.done.push({ line: `Woke "${t.title}" for ${name}.`, at: now });
+        if (hasDigest) s.done.push({ line: `Woke "${t.title}" for ${name}.`, at: now });
       }
     }
     // Straight to the open thread it answers, if a stronger model agrees
@@ -644,7 +653,7 @@ export class MailWatch {
         addAction('passed');
         addThread(t);
         s.passes.counts[t.id] = (s.passes.counts[t.id] ?? 0) + 1;
-        s.done.push({ line: `Passed ${name} to "${t.title}".`, at: now });
+        if (hasDigest) s.done.push({ line: `Passed ${name} to "${t.title}".`, at: now });
       } else keep.push(id8);
     }
     for (const id8 of [...keep, ...a.tell].slice(0, 3)) {
@@ -681,15 +690,15 @@ export class MailWatch {
         out.acted++;
         addAction('acted');
         s.acts.count++;
-        s.done.push({ line: `${a.act.what} (${name}), in ${where}, because: ${a.act.decision}`, at: now });
+        if (hasDigest) s.done.push({ line: `${a.act.what} (${name}), in ${where}, because: ${a.act.decision}`, at: now });
       }
     }
-    if (!acted && a.pile) {
+    if (hasDigest && !acted && a.pile) {
       const thread = a.act?.thread ? byId8(a.act.thread)?.id : undefined;
       s.pile.push({ email, action: a.pile, at: now, ...(thread ? { thread } : {}) });
       out.piled++;
       addAction('piled');
-    } else if (!acted && a.act && !a.pile) {
+    } else if (hasDigest && !acted && a.act && !a.pile) {
       // Wanted to act and couldn't (no decision quoted, the check said no,
       // the day's acts used up): it's for the owner, then.
       s.pile.push({ email, action: a.act.what, at: now });
@@ -743,7 +752,9 @@ export class MailWatch {
   // The pile as one thread, at the first look past each set time. A list
   // still open from before gets the new ones instead of a second thread.
   private digestIfDue(s: State, settings: MailWatchSettings): string | undefined {
-    const slot = dueSlot(this.d.clock.now(), settings.digestAt?.length ? settings.digestAt : DIGEST_AT, this.tz());
+    const times = digestTimes(settings);
+    if (!times.length) return undefined;
+    const slot = dueSlot(this.d.clock.now(), times, this.tz());
     if (!slot || s.digest.slot === slot) return undefined;
     // The first look ever only notes where it is, so turning it on at 5 pm
     // doesn't send a list straight away.
@@ -1004,6 +1015,13 @@ function folderOf(settings: MailWatchSettings, userHome = os.homedir()): string 
   return f === '~' ? userHome : f.startsWith('~/') ? path.join(userHome, f.slice(2)) : f;
 }
 
+// An explicit empty digestAt ([]) turns piling and the list off; leaving it
+// out keeps the default twice-daily times.
+function digestTimes(settings: MailWatchSettings): string[] {
+  if (!Array.isArray(settings.digestAt)) return DIGEST_AT;
+  return settings.digestAt.filter((t) => typeof t === 'string' && /^\d{1,2}:\d{2}$/.test(t.trim()));
+}
+
 // "2026-11-20 09:00", the latest set time today that has passed.
 export function dueSlot(now: number, times: string[], timeZone: string): string | undefined {
   const parts = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(new Date(now));
@@ -1036,7 +1054,7 @@ export const SORT_SYSTEM = [
   'Reply with JSON only, no prose and no code fence: {"emails": [{"id": "<email id>", "wake": ["<thread id>"], "start": ["<thread id>"], "tell": ["<thread id>"], "act": {"what": "what to do, in a few words", "decision": "the decision, quoted", "thread": "<thread id> or null"} or null, "pile": "suggested action, or null", "why": "a few words"}]}. Thread ids are the 8-character ids given.',
 ].join('\n\n');
 
-export function sortPrompt(batch: Email[], threads: MailThread[], decisions: string, now: number, timeZone: string): string {
+export function sortPrompt(batch: Email[], threads: MailThread[], decisions: string, now: number, timeZone: string, hasDigest = true): string {
   const parts: string[] = [`Now: ${new Date(now).toLocaleString('en-GB', { timeZone, weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true })} (${timeZone})`];
   const lines = threads.map((t) => {
     const state = t.working ? ' WORKING |' : t.waiting ? ` WAITING ON USER: ${cutSafely(t.waiting.replace(/\s+/g, ' '), 160)} |` : '';
@@ -1045,6 +1063,7 @@ export function sortPrompt(batch: Email[], threads: MailThread[], decisions: str
   });
   parts.push(lines.length ? `Threads:\n${lines.join('\n')}` : 'Threads: none.');
   parts.push(decisions ? `The user's standing decisions:\n${decisions}` : "The user's standing decisions: none, so never act.");
+  if (!hasDigest) parts.push('The digest list is off, so always set "pile": null.');
   parts.push(
     'Emails:\n\n' +
       batch

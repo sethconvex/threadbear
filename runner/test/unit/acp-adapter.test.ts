@@ -3196,6 +3196,12 @@ test("Auto mode: explicit canonical read/search outside cwd goes to the card rev
   const c5 = fakeRequest(r, s, { toolCallId: 's5', kind: 'search', rawInput: { dir: siblingDir, pattern: '**/*.{rs,toml}' } });
   await until(() => c5.length === 1);
   assert.equal(r.cards.at(-1)!.noReview, undefined, 'canonical outside dir with benign extension brace glob is reviewable');
+  // A grep pattern escaping a regex character (Gemini Neon's fork watch, 4 Dec 2026).
+  if (process.platform !== 'win32') {
+    const c6 = fakeRequest(r, s, { toolCallId: 's6', kind: 'search', name: 'grep', rawInput: { pattern: '\\.observe\\(', path: siblingDir } });
+    await until(() => c6.length === 1);
+    assert.equal(r.cards.at(-1)!.noReview, undefined, 'an escaped grep pattern is reviewable');
+  }
 
   // 4. Every non-canonical, escaping, aliased, non-existent, or non-read/search case MUST stay noReview: true.
   const mustSkip: { label: string; call: Record<string, unknown> }[] = [
@@ -3230,6 +3236,10 @@ test("Auto mode: explicit canonical read/search outside cwd goes to the card rev
     { label: 'nested brace glob', call: { toolCallId: 'b29', kind: 'search', rawInput: { path: siblingDir, pattern: '*.{rs,{ts,js}}' } } },
     { label: 'bracket dot traversal [.][.]/secret/*', call: { toolCallId: 'b30', kind: 'search', rawInput: { path: siblingDir, pattern: '[.][.]/secret/*' } } },
     { label: 'working_directory outside symlink with traversing pattern', call: { toolCallId: 'b31', kind: 'search', rawInput: { working_directory: symDirOutside, pattern: '../secret/*' } } },
+    { label: 'escaped absolute glob', call: { toolCallId: 'b33', kind: 'search', rawInput: { path: siblingDir, pattern: '\\/etc/*' } } },
+    { label: 'escaped tilde glob', call: { toolCallId: 'b34', kind: 'search', rawInput: { path: siblingDir, pattern: '\\~/*' } } },
+    // Off Windows a backslash escapes; on Windows it's a separator, and `\\.` a folder named `.`.
+    ...(process.platform === 'win32' ? [] : [{ label: 'escaped dotdot glob', call: { toolCallId: 'b35', kind: 'search', rawInput: { path: siblingDir, pattern: 'x/\\.\\./\\.\\./.ssh/*' } } }]),
     { label: 'working_directory outside symlink with unknown extra arg', call: { toolCallId: 'b32', kind: 'search', rawInput: { working_directory: symDirOutside, extraFlag: true } } },
   ];
   for (const { label, call } of mustSkip) {

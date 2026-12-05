@@ -52,6 +52,10 @@ pub(crate) const BODY_PRESS: PressKind = PressKind {
     needs_hold: true,
 };
 
+/// The widest a tab gets beside others, as a browser's: past it the title is
+/// cut short, so the × stays on the tab.
+const MAX_TAB_WIDTH: f32 = 200.;
+
 /// Waiting for the hold or the first 5 points of movement; then which of the
 /// three it became. Swift's HoldDrag.Mode.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1174,8 +1178,11 @@ impl DockView {
                 .gap(px(2.))
                 .overflow_x_scroll()
                 .track_scroll(&handle);
+            // Each tab is capped so a long title is cut short inside it: left
+            // at its full length, a file's tab ran past the bar's end and its
+            // × with it, closable only from the right-click menu (5 Dec 2026).
             for panel in &group.panels {
-                strip = strip.child(div().flex_none().child(self.tab(
+                strip = strip.child(div().flex_none().max_w(px(MAX_TAB_WIDTH)).child(self.tab(
                     panel,
                     *panel == group.selected,
                     false,

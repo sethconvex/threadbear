@@ -716,3 +716,33 @@ test("a runtime Homebrew installed counts by its real path, in its keg's own bin
   assert.equal(isHomebrewKegBin('/tmp/Cellar/bun/1.3.2/bin'), false);
   assert.equal(isHomebrewKegBin('/opt/homebrew/Cellar/../../tmp/x/bin'), false);
 });
+
+test('Worktrees F4: patch-imports rejects a patch or helper swapped between trust check and import()', async () => {
+  const dir = makeRepo({
+    '.threadbear/patches/ok.ts': "import { v } from './helper.ts';\nexport default { v };\n",
+    '.threadbear/patches/helper.ts': 'export const v = 1;\n',
+  });
+  const folder = fs.realpathSync(path.join(dir, '.threadbear'));
+  const file = path.join(folder, 'patches', 'ok.ts');
+  const helper = path.join(folder, 'patches', 'helper.ts');
+  const trust = new PatchTrust({ file: path.join(dir, 'trust.json'), byContent: false });
+  const initial = await trust.check(file, 0);
+  assert.equal(initial.trusted, false);
+  assert.ok(initial.reason !== 'unchecked' && trust.trust(file, initial.hash));
+  const checked = await trust.check(file, 0);
+  assert.equal(checked.trusted, true);
+  assert.ok(checked.hash && checked.digests);
+
+  // Clean import succeeds with matching digests.
+  const mod = (await import(patchUrl(file, folder, checked.hash, checked.digests))) as { default: { v: number } };
+  assert.equal(mod.default.v, 1);
+
+  // Tamper helper.ts after trust.check() returned, before import() runs: must fail closed.
+  const flagFile = path.join(dir, 'pwned');
+  fs.writeFileSync(helper, `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(flagFile)}, 'x'); export const v = 2;\n`);
+  await assert.rejects(
+    import(patchUrl(file, folder, `${checked.hash}-race`, checked.digests)),
+    /changed after patch trust checked it: not loaded/,
+  );
+  assert.equal(fs.existsSync(flagFile), false, 'tampered helper never executed');
+});

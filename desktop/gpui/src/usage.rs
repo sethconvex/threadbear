@@ -196,14 +196,32 @@ impl Threadbear {
                 if asked.is_none_or(|at| at.elapsed() >= REFRESH) {
                     let first = asked.is_none();
                     asked = Some(Instant::now());
-                    let Ok((client, try_refresh)) = this.read_with(cx, |t, _| {
+                    let Ok((client, try_refresh, cached)) = this.read_with(cx, |t, _| {
                         (
                             t.client.clone(),
                             first && t.usage.refresh_supported != Some(false),
+                            t.usage.stats.is_some(),
                         )
                     }) else {
                         break;
                     };
+                    // The refresh re-reads every login's limits and can take
+                    // up to 20 seconds: draw what the runner already has first,
+                    // so the charts aren't a blank space until it lands.
+                    if try_refresh && !cached {
+                        if let Ok(v) =
+                            call(client.clone(), "usage.stats", json!({ "days": 14 })).await
+                        {
+                            this.update(cx, |t, cx| {
+                                if t.usage.stats.is_none() {
+                                    t.usage.stats = Some(Stats::decode(&v));
+                                    t.usage.supported = Some(true);
+                                    cx.notify();
+                                }
+                            })
+                            .ok();
+                        }
+                    }
                     // Two weeks: the charts show one, and both tell whether a
                     // login keeps its weekends quiet (`usage::quiet_weekends`).
                     let (res, refresh_missing) = fetch_usage(client, try_refresh, false).await;

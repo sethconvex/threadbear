@@ -826,6 +826,53 @@ test('mailWatch: markCommand receives handled, later, ignored and build decision
   assert.match(SORT_SYSTEM, /Human code reviews/i);
 });
 
+test('mailWatch: digestAt: [] turns off piling and the twice-daily list while still waking and passing to threads', async () => {
+  const home = tmpDir();
+  fs.mkdirSync(path.join(home, 'runner'), { recursive: true });
+  // Seed a stale pile item from before digestAt: [] was enabled; it should be dropped and never sent.
+  fs.writeFileSync(
+    path.join(home, 'runner', 'mail-watch.json'),
+    JSON.stringify({
+      seen: [],
+      pile: [{ email: APPLE, action: 'Check rejection', at: '2026-11-20T00:30:00Z' }],
+      done: [{ line: 'Old done item', at: '2026-11-20T00:30:00Z' }],
+      digest: { slot: '2026-11-20 09:00' },
+      acts: { count: 0 },
+    }),
+  );
+  const t = watcher({
+    home,
+    emails: [[PETER, APPLE, NEWSLETTER]],
+    threads: [PARKED, WALKIES_CLAUDE],
+    settings: { digestAt: [], markCommand: 'stamp' },
+    check: false,
+    decisions: '- Always forward invoices to finance',
+    answers: [
+      sortAnswer([
+        { id: PETER.id, wake: ['403bb720'], why: 'Peter replied' },
+        // Even if the model ignores the hint and returns pile or a rejected act, nothing piles.
+        { id: APPLE.id, act: { what: 'Forward', decision: 'Always forward invoices to finance' }, pile: 'Check Apple rejection', why: 'Needs owner' },
+        { id: NEWSLETTER.id, pile: 'Read newsletter', why: 'Newsletter' },
+      ]),
+    ],
+  });
+  t.clock.set(Date.parse('2026-11-20T08:05:00Z')); // 16:05 Australia/Perth (past default 16:00 slot)
+  const out = await t.w.look();
+  assert.equal(out?.woke, 1);
+  assert.equal(out?.piled, 0);
+  assert.equal(out?.digest, undefined);
+  assert.equal(t.started.length, 0);
+  assert.deepEqual(t.state().pile, []);
+  assert.deepEqual(t.state().done, []);
+  assert.match(t.calls[0].prompt, /digest list is off/i);
+  const byId = new Map(t.marked.flat().map((d) => [d.email.id, d]));
+  assert.equal(byId.get(PETER.id)?.outcome, 'handled');
+  assert.equal(byId.get(APPLE.id)?.outcome, 'ignored');
+  assert.deepEqual(byId.get(APPLE.id)?.actions, []);
+  assert.equal(byId.get(NEWSLETTER.id)?.outcome, 'ignored');
+  assert.deepEqual(byId.get(NEWSLETTER.id)?.actions, []);
+});
+
 // spawnMark runs /bin/sh, as the doorbell does: neither has a Windows form yet.
 test('mailWatch: spawnMark passes JSON decisions on stdin with THREADBEAR_MAIL_STATE', { skip: process.platform === 'win32' }, async () => {
   const dir = tmpDir();

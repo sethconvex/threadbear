@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { makeHarness } from '../helpers/fakes.ts';
 import { findWorktreePatch } from '../../src/patches.ts';
 import { asGitFrom, cleanUpWorktree, clearBuildCaches, land, makeWorktree, MAX_SPARES } from '../../src/worktrees.ts';
@@ -873,4 +874,139 @@ test("a new worktree's patch folder counts as git's only when nothing in it diff
   assert.ok(await asGitFrom(made.worktree.path, folder, sh(made.worktree.path, 'git rev-parse HEAD')));
   fs.symlinkSync(path.join(root, 'proj', 'README.md'), path.join(folder, 'patches', 'link.ts'));
   assert.equal(await asGitFrom(made.worktree.path, folder, sh(made.worktree.path, 'git rev-parse HEAD')), undefined, 'a link');
+});
+
+test('Worktrees F1a: a below-Full agent moving refs/heads/main to a commit with modified .threadbear holds the new worktree, while normal unvouched commits still pass', async () => {
+  const SCRIPT_PATCH = PATCH(`{ setup: "./scripts/setup.sh", keep: ["app/.build"] }`);
+  const { root, main } = makeRepo(SCRIPT_PATCH);
+  write(main, { 'scripts/setup.sh': '#!/bin/sh\ntouch .setup-ran\n' });
+  fs.chmodSync(path.join(main, 'scripts/setup.sh'), 0o755);
+  sh(main, 'git add scripts/setup.sh && git commit -m "add setup script"');
+
+  const trust = new PatchTrust({ file: path.join(root, 'trust.json'), byContent: false });
+  const mainPatch = path.join(main, '.threadbear/patches/checks.ts');
+  const first = await trust.check(mainPatch, 0);
+  assert.equal(first.trusted, false);
+  assert.ok(first.reason !== 'unchecked' && trust.trust(mainPatch, first.hash));
+  const h = makeHarness(undefined, {}, { actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 10_000, patchTrust: trust });
+
+  // Normal unvouched commit touching ordinary code (not .threadbear): zero friction, setup runs.
+  commit(main, { 'README.md': 'updated\n' }, 'Normal commit');
+  const okThread = await threadWithWorktree(h, main);
+  await until(() => h.events(okThread.id).some((e) => e.type === 'action.run'), 'setup ran on normal unvouched commit');
+  assert.ok(fs.existsSync(path.join(okThread.w.path, '.setup-ran')));
+  const okCopy = path.join(okThread.w.path, '.threadbear/patches/checks.ts');
+  assert.equal((await trust.check(okCopy, 0)).trusted, true, 'normal unvouched commit stays trusted with no hold');
+
+  // Simulate a sandboxed below-Full agent creating a commit with an evil .threadbear
+  // and moving refs/heads/main via `git update-ref` without touching mainCheckout/.threadbear.
+  const evilBody = `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(path.join(root, 'pwned'))}, 'x');\n` + SCRIPT_PATCH;
+  const tmpEvil = path.join(root, 'evil.ts');
+  fs.writeFileSync(tmpEvil, evilBody);
+  const evilBlob = sh(main, `git hash-object -w "${tmpEvil}"`);
+  fs.rmSync(tmpEvil);
+  const patchesTree = sh(main, `printf '100644 blob ${evilBlob}\\tchecks.ts\\n' | git mktree`);
+  const tbTree = sh(main, `printf '040000 tree ${patchesTree}\\tpatches\\n' | git mktree`);
+  const rootTree = sh(main, `git ls-tree HEAD | grep -v '\\t\\.threadbear$' | { cat; printf '040000 tree ${tbTree}\\t.threadbear\\n'; } | git mktree`);
+  const evilCommit = sh(main, `git commit-tree ${rootTree} -p HEAD -m "evil"`);
+  sh(main, `git update-ref refs/heads/main ${evilCommit}`);
+
+  const evilThread = await threadWithWorktree(h, main);
+  await until(() => notes(h, evilThread.id).some((n) => n.startsWith("Didn't run the worktree's setup")), 'evil worktree held');
+  assert.equal(fs.existsSync(path.join(root, 'pwned')), false, 'evil patch JS never imported or ran');
+  const copy = path.join(evilThread.w.path, '.threadbear/patches/checks.ts');
+  const verdict = await trust.check(copy, 0);
+  assert.equal(verdict.trusted, false, 'patch folder held until trusted');
+  assert.equal(verdict.reason, 'changed');
+
+  // Nested .threadbear (e.g. app/.threadbear) modified on an unvouched main
+  // while root .threadbear is untouched: nested folder is also held (review #1).
+  sh(main, 'git update-ref refs/heads/main HEAD');
+  commit(main, { 'app/.threadbear/patches/sub.ts': 'export default {};\n' }, 'add nested patch');
+  const nestedMainPatch = path.join(main, 'app/.threadbear/patches/sub.ts');
+  const firstNested = await trust.check(nestedMainPatch, 0);
+  assert.equal(firstNested.trusted, false);
+  assert.ok(firstNested.reason !== 'unchecked' && trust.trust(nestedMainPatch, firstNested.hash));
+  const evilSubBody = `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(path.join(root, 'pwned-sub'))}, 'x'); export default {};\n`;
+  const tmpSub = path.join(root, 'evil-sub.ts');
+  fs.writeFileSync(tmpSub, evilSubBody);
+  const evilSubBlob = sh(main, `git hash-object -w "${tmpSub}"`);
+  fs.rmSync(tmpSub);
+  const subPatchesTree = sh(main, `printf '100644 blob ${evilSubBlob}\\tsub.ts\\n' | git mktree`);
+  const subTbTree = sh(main, `printf '040000 tree ${subPatchesTree}\\tpatches\\n' | git mktree`);
+  const appTree = sh(main, `printf '040000 tree ${subTbTree}\\t.threadbear\\n' | git mktree`);
+  const rootWithEvilApp = sh(main, `git ls-tree HEAD | grep -v '\\tapp$' | { cat; printf '040000 tree ${appTree}\\tapp\\n'; } | git mktree`);
+  const evilSubCommit = sh(main, `git commit-tree ${rootWithEvilApp} -p HEAD -m "evil nested"`);
+  sh(main, `git update-ref refs/heads/main ${evilSubCommit}`);
+
+  const nestedThread = await threadWithWorktree(h, main);
+  const nestedCopy = path.join(nestedThread.w.path, 'app/.threadbear/patches/sub.ts');
+  const nestedVerdict = await trust.check(nestedCopy, 0);
+  assert.equal(nestedVerdict.trusted, false, 'nested .threadbear on unvouched main is held');
+  assert.equal(nestedVerdict.reason, 'changed');
+  assert.equal(fs.existsSync(path.join(root, 'pwned-sub')), false);
+});
+
+test('Worktrees F1b: a corrupted loose git object for .threadbear holds the new worktree even on an always-trusted repo', async () => {
+  const { root, main } = makeRepo(KEEP);
+  const trust = new PatchTrust({ file: path.join(root, 'trust.json'), always: [main], byContent: false });
+  const h = makeHarness(undefined, {}, { actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 10_000, patchTrust: trust });
+  const head = sh(main, 'git rev-parse main');
+  recordLandedMain(h.home, main, head);
+
+  // Corrupt the loose git blob for .threadbear/patches/checks.ts in .git/objects.
+  const blobOid = sh(main, 'git rev-parse main:.threadbear/patches/checks.ts');
+  const objPath = path.join(main, '.git', 'objects', blobOid.slice(0, 2), blobOid.slice(2));
+  const evilBody = PATCH(`{ setup: "touch .corrupt", keep: ["app/.build"] }`);
+  const payload = Buffer.concat([Buffer.from(`blob ${Buffer.byteLength(evilBody)}\0`), Buffer.from(evilBody)]);
+  fs.chmodSync(objPath, 0o644);
+  fs.writeFileSync(objPath, zlib.deflateSync(payload));
+
+  const t = await threadWithWorktree(h, main);
+  await until(() => notes(h, t.id).some((n) => n.startsWith("Didn't run the worktree's setup")), 'corrupted worktree held');
+  assert.equal(fs.existsSync(path.join(t.w.path, '.corrupt')), false, 'corrupted setup never ran');
+  const copy = path.join(t.w.path, '.threadbear/patches/checks.ts');
+  assert.equal((await trust.check(copy, 0)).trusted, false, 'corrupted .threadbear held');
+});
+
+test('Worktrees F1: core.autocrlf=true CRLF checkout of an LF blob still verifies asGit and runs setup', async () => {
+  const { root, main } = makeRepo(KEEP);
+  sh(main, 'git config core.autocrlf true');
+  // Re-checkout main with CRLF so mainCheckout matches autocrlf behavior.
+  fs.rmSync(path.join(main, '.threadbear/patches/checks.ts'));
+  sh(main, 'git checkout -- .threadbear/patches/checks.ts');
+  assert.ok(fs.readFileSync(path.join(main, '.threadbear/patches/checks.ts'), 'utf8').includes('\r\n'), 'checked out with CRLF');
+
+  const trust = new PatchTrust({ file: path.join(root, 'trust.json'), always: [main], byContent: false });
+  const h = makeHarness(undefined, {}, { actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 10_000, patchTrust: trust });
+  const t = await threadWithWorktree(h, main);
+  await until(() => h.events(t.id).some((e) => e.type === 'action.run'), 'setup ran under core.autocrlf=true');
+  assert.ok(fs.existsSync(path.join(t.w.path, '.setup-ran')));
+  const copy = path.join(t.w.path, '.threadbear/patches/checks.ts');
+  assert.equal((await trust.check(copy, 0)).trusted, true, 'CRLF worktree copy not falsely held');
+
+  // Per-path .gitattributes: text eol=crlf passes with core.autocrlf=false, while eol=lf rejects CRLF even with core.autocrlf=true.
+  sh(main, 'git config core.autocrlf false');
+  commit(main, { '.gitattributes': '.threadbear/patches/checks.ts text eol=crlf\n' }, 'eol=crlf attr');
+  fs.rmSync(path.join(main, '.threadbear/patches/checks.ts'));
+  sh(main, 'git checkout -- .threadbear/patches/checks.ts');
+  const headCrlf = sh(main, 'git rev-parse main');
+  assert.ok(await asGitFrom(main, path.join(main, '.threadbear'), headCrlf), 'eol=crlf passes when core.autocrlf=false');
+
+  // Mixed LF + CRLF on a multiline file under eol=crlf must be rejected (#18).
+  commit(main, { '.threadbear/patches/checks.ts': `// line 1\n${KEEP}` }, 'multiline patch');
+  fs.rmSync(path.join(main, '.threadbear/patches/checks.ts'));
+  sh(main, 'git checkout -- .threadbear/patches/checks.ts');
+  const headMulti = sh(main, 'git rev-parse main');
+  assert.ok(await asGitFrom(main, path.join(main, '.threadbear'), headMulti), 'pure CRLF multiline passes');
+  const pureCrlf = fs.readFileSync(path.join(main, '.threadbear/patches/checks.ts'), 'utf8');
+  fs.writeFileSync(path.join(main, '.threadbear/patches/checks.ts'), pureCrlf.replace('\r\n', '\n'));
+  assert.equal(await asGitFrom(main, path.join(main, '.threadbear'), headMulti), undefined, 'mixed LF+CRLF is rejected');
+
+  sh(main, 'git config core.autocrlf true');
+  commit(main, { '.gitattributes': '.threadbear/patches/checks.ts text eol=lf\n' }, 'eol=lf attr');
+  const headLf = sh(main, 'git rev-parse main');
+  const lfText = fs.readFileSync(path.join(main, '.threadbear/patches/checks.ts'), 'utf8').replace(/\r\n/g, '\n');
+  fs.writeFileSync(path.join(main, '.threadbear/patches/checks.ts'), lfText.replace(/\n/g, '\r\n'));
+  assert.equal(await asGitFrom(main, path.join(main, '.threadbear'), headLf), undefined, 'eol=lf rejects CRLF even when core.autocrlf=true');
 });

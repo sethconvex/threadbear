@@ -574,7 +574,11 @@
 //    is open, so new rows show up without a Refresh.
 // 126: phone:createTask adds a task or question to a project from the website
 //    or the phone.
+// 127: sync:saveSchedule takes `mustExist` (updates refuse to resurrect a
+//    deleted schedule) and preserves run state unless timing changed;
+//    sync:scheduleRan takes `expectAt` so a paused one-off still records
+//    `finishedAt`; moves:move looks up an unlisted move by id (and owner).
 // Note: Pocket and Quick Ask were removed without bumping API_VERSION;
 // `phone:pocket`, `phone:removePocketCard`, and `phone:quickAsk` remain as
 // legacy stubs for older mobile clients.
-export const API_VERSION = 126;
+export const API_VERSION = 127;

@@ -29,11 +29,12 @@ import { atomicWriteFileSync } from './fsutil.ts';
 import { digestOf } from './trusted-fs.ts';
 
 export type DirRecord = { at: number; fp?: string; seen?: number; held?: string; heldAt?: number; heldFp?: string; pinned?: string };
-export type RepoRecord = { at: number; scripts: Record<string, string[]>; dirs: Record<string, DirRecord>; migrated?: true };
+export type RepoRecord = { at: number; scripts: Record<string, string[]>; dirs: Record<string, DirRecord>; vouchedFps?: string[]; migrated?: true };
 
 const VERSION = 1;
 // Versions kept per script: enough for a few branches.
 const SCRIPT_SHAS_KEPT = 20;
+const VOUCHED_FPS_KEPT = 20;
 const DIRS_KEPT = 200;
 
 export class RepoStore {
@@ -122,6 +123,15 @@ export class RepoStore {
     return !had;
   }
 
+  vouchFp(r: RepoRecord, fp: string): boolean {
+    const prev = r.vouchedFps ?? [];
+    const list = prev.filter((s) => s !== fp);
+    const had = list.length !== prev.length;
+    list.push(fp);
+    r.vouchedFps = list.slice(-VOUCHED_FPS_KEPT);
+    return !had;
+  }
+
   setDir(r: RepoRecord, dir: string, rec: DirRecord): void {
     delete r.dirs[dir];
     r.dirs[dir] = rec;
@@ -175,7 +185,14 @@ function readRecord(v: unknown): RepoRecord | undefined {
       };
     }
   }
-  return { at: o.at, scripts, dirs, ...(o.migrated === true ? { migrated: true as const } : {}) };
+  const vouchedFps = Array.isArray(o.vouchedFps) ? o.vouchedFps.filter((s): s is string => typeof s === 'string').slice(-VOUCHED_FPS_KEPT) : undefined;
+  return {
+    at: o.at,
+    scripts,
+    dirs,
+    ...(vouchedFps?.length ? { vouchedFps } : {}),
+    ...(o.migrated === true ? { migrated: true as const } : {}),
+  };
 }
 
 // Each entry of a `.threadbear` folder (the folder itself too), by real
@@ -221,9 +238,10 @@ export function folderEntries(dir: string): { entries: FolderEntry[]; more: bool
 // show every change, and the caller fails closed.
 const FP_FILE_BYTES = 32 * 1024 * 1024;
 const FP_TOTAL_BYTES = 128 * 1024 * 1024;
-export function folderScan(dir: string): { fp: string; complete: boolean } {
+export function folderScan(dir: string): { fp: string; complete: boolean; more: boolean; digests: Record<string, string> } {
   const { entries, more } = folderEntries(dir);
   const parts: unknown[] = [];
+  const digests: Record<string, string> = Object.create(null) as Record<string, string>;
   let complete = !more;
   let total = 0;
   for (const e of entries) {
@@ -246,6 +264,7 @@ export function folderScan(dir: string): { fp: string; complete: boolean } {
       let sha = 'unreadable';
       try {
         sha = digestOf('sha256', fs.readFileSync(e.path));
+        digests[e.path] = sha;
       } catch {
         complete = false;
       }
@@ -253,9 +272,56 @@ export function folderScan(dir: string): { fp: string; complete: boolean } {
     } else parts.push([e.rel, kind]);
   }
   if (more) parts.push(['more']);
-  return { fp: digestOf('sha256', JSON.stringify(parts)), complete };
+  return { fp: digestOf('sha256', JSON.stringify(parts)), complete, more, digests };
 }
 
 export function folderFp(dir: string): string {
   return folderScan(dir).fp;
+}
+
+// Same canonical fingerprint as `folderScan`, computed directly from already-read
+// verified file SHA-256s and directory relative paths (no second disk read,
+// closing the A->B->A scan/verify race in `worktrees.ts` `asGitFrom`).
+export function fingerprintFromFiles(fileShas: ReadonlyMap<string, string>, dirs: ReadonlySet<string>): string {
+  const children = new Map<string, { name: string; rel: string; kind: 'd' | 'f' }[]>();
+  const add = (parent: string, item: { name: string; rel: string; kind: 'd' | 'f' }) => {
+    let list = children.get(parent);
+    if (!list) {
+      list = [];
+      children.set(parent, list);
+    }
+    list.push(item);
+  };
+  const seenDirs = new Set<string>(['']);
+  const ensureDir = (rel: string) => {
+    if (!rel || seenDirs.has(rel)) return;
+    const slash = rel.lastIndexOf('/');
+    const parent = slash < 0 ? '' : rel.slice(0, slash);
+    const name = slash < 0 ? rel : rel.slice(slash + 1);
+    ensureDir(parent);
+    seenDirs.add(rel);
+    add(parent, { name, rel, kind: 'd' });
+  };
+  for (const d of dirs) ensureDir(d);
+  for (const rel of fileShas.keys()) {
+    const slash = rel.lastIndexOf('/');
+    const parent = slash < 0 ? '' : rel.slice(0, slash);
+    const name = slash < 0 ? rel : rel.slice(slash + 1);
+    ensureDir(parent);
+    add(parent, { name, rel, kind: 'f' });
+  }
+  const parts: unknown[] = [];
+  const walk = (rel: string) => {
+    parts.push([rel, 'd']);
+    const list = children.get(rel);
+    if (!list) return;
+    // Match `fs.readdirSync(d).sort()` UTF-16 code-unit order.
+    list.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const item of list) {
+      if (item.kind === 'd') walk(item.rel);
+      else parts.push([item.rel, 'f', fileShas.get(item.rel)!]);
+    }
+  };
+  walk('');
+  return digestOf('sha256', JSON.stringify(parts));
 }

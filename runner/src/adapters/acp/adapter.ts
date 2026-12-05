@@ -90,8 +90,14 @@ function isSafeSearchPattern(s: string): boolean {
     if (norm.includes("{") || norm.includes("}")) return false;
   }
   if (/\[[^\]]*[./\\~]/.test(norm)) return false;
-  if (norm.startsWith("~") || norm.startsWith("/") || norm.startsWith("\\") || /^[a-zA-Z]:/.test(norm)) return false;
-  return !/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(norm);
+  // Off Windows a backslash escapes the character after it, as in a grep
+  // pattern (`\.observe\(`), so a leading one isn't a root there; it's
+  // checked again with the escapes taken out, where `\/etc` is a root and
+  // `\.\./` a way up. On 4 Dec 2026 the fork watch's every escaped grep of
+  // Threadbear's own repo went to Mike, past the reviewer.
+  const windows = process.platform === "win32";
+  const forms = windows ? [norm] : [norm, norm.replace(/\\(.)/gs, "$1")];
+  return forms.every((f) => !(f.startsWith("~") || f.startsWith("/") || (windows && f.startsWith("\\")) || /^[a-zA-Z]:/.test(f)) && !/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(f));
 }
 
 function inspectReadSearchArgs(inputs: Record<string, unknown>[]): { paths: string[]; valid: boolean } {

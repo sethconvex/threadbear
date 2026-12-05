@@ -128,7 +128,9 @@ export function untrustedGitSync(dir: string, args: readonly string[]): string {
 // closed with guidance to move owner-approved settings to global config.
 // `bytes`: stdout as git wrote it, with UntrustedGitOptions.bytes (a blob that
 // isn't UTF-8 would not survive the string).
-export type UntrustedGitResult = { ok: boolean; code: number; stdout: string; stderr: string; bytes?: Buffer };
+// timedOut: git was killed for running past its time. Node's timers count
+// time the Mac spent asleep, so a git frozen by sleep times out on waking.
+export type UntrustedGitResult = { ok: boolean; code: number; stdout: string; stderr: string; bytes?: Buffer; timedOut?: true };
 export type UntrustedGitOptions = {
   // Extra variables (GIT_INDEX_FILE, the author), set after the runner's
   // own GIT_ ones are dropped.
@@ -727,10 +729,11 @@ function* checkTransfer(dir: string, sub: string, rest: readonly string[], entri
 function execGit(dir: string, args: readonly string[], env: NodeJS.ProcessEnv, timeoutMs: number, bytes = false, input?: string | Buffer, maxOutputBytes = 64 * 1024 * 1024): Promise<UntrustedGitResult> {
   return new Promise((resolve) => {
     const child = execFile(gitProgram(), args as string[], { cwd: dir, env, maxBuffer: Math.min(64 * 1024 * 1024, Math.max(1, maxOutputBytes)), timeout: timeoutMs, killSignal: 'SIGKILL', encoding: 'buffer' }, (err, stdout, stderr) => {
-      const e = err as { code?: unknown; signal?: unknown } | null;
+      const e = err as { code?: unknown; signal?: unknown; killed?: unknown } | null;
       const code = !e ? 0 : typeof e.code === 'number' ? e.code : e.signal ? -1 : 1;
       const out = Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout));
-      resolve({ ok: !err, code, stdout: out.toString('utf8'), stderr: String(stderr), ...(bytes ? { bytes: out } : {}) });
+      const timedOut = !!e && e.killed === true && e.signal === 'SIGKILL' && typeof e.code !== 'string';
+      resolve({ ok: !err, code, stdout: out.toString('utf8'), stderr: String(stderr), ...(bytes ? { bytes: out } : {}), ...(timedOut ? { timedOut: true as const } : {}) });
     });
     // A git that exits before reading its input (a refused repo, a failing
     // batch) closes the pipe; the exit code and stderr say why, so the
@@ -745,8 +748,8 @@ function execGitSync(dir: string, args: readonly string[], env: NodeJS.ProcessEn
     const out = execFileSync(gitProgram(), args as string[], { cwd: dir, env, maxBuffer: Math.min(64 * 1024 * 1024, Math.max(1, maxOutputBytes)), timeout: timeoutMs, killSignal: 'SIGKILL', input, stdio: ['pipe', 'pipe', 'pipe'] });
     return { ok: true, code: 0, stdout: out.toString('utf8'), stderr: '', ...(bytes ? { bytes: out } : {}) };
   } catch (error) {
-    const e = error as { status?: number; stdout?: Buffer; stderr?: Buffer; message?: string };
-    return { ok: false, code: e.status ?? -1, stdout: e.stdout?.toString('utf8') ?? '', stderr: e.stderr?.toString('utf8') || e.message || 'git failed' };
+    const e = error as { status?: number; stdout?: Buffer; stderr?: Buffer; message?: string; code?: unknown };
+    return { ok: false, code: e.status ?? -1, stdout: e.stdout?.toString('utf8') ?? '', stderr: e.stderr?.toString('utf8') || e.message || 'git failed', ...(e.code === 'ETIMEDOUT' ? { timedOut: true as const } : {}) };
   }
 }
 
@@ -884,24 +887,30 @@ function* prepare(dir: string, args: readonly string[], opts: UntrustedGitOption
 // setting -c can't reach, runs nothing and fails.
 export async function untrustedGit(dir: string, args: readonly string[], opts: UntrustedGitOptions = {}): Promise<UntrustedGitResult> {
   const steps = prepare(dir, args, opts);
-  let step = steps.next();
+  let step = steps.next(), timedOut = false;
   while (!step.done) {
     const s = step.value;
-    step = steps.next(await execGit(s.cwd, s.args, s.env, s.timeoutMs, s.bytes, s.input));
+    const r = await execGit(s.cwd, s.args, s.env, s.timeoutMs, s.bytes, s.input);
+    timedOut ||= !!r.timedOut;
+    step = steps.next(r);
   }
-  if ('result' in step.value) return step.value.result;
+  // A check that timed out says so, whatever the failure it led to.
+  if ('result' in step.value) return timedOut && !step.value.result.ok ? { ...step.value.result, timedOut: true } : step.value.result;
   const s = step.value.run;
   return execGit(s.cwd, s.args, s.env, s.timeoutMs, s.bytes, s.input, opts.maxOutputBytes);
 }
 
 export function untrustedGitRunSync(dir: string, args: readonly string[], opts: UntrustedGitOptions = {}): UntrustedGitResult {
   const steps = prepare(dir, args, opts);
-  let step = steps.next();
+  let step = steps.next(), timedOut = false;
   while (!step.done) {
     const s = step.value;
-    step = steps.next(execGitSync(s.cwd, s.args, s.env, s.timeoutMs, s.bytes, s.input));
+    const r = execGitSync(s.cwd, s.args, s.env, s.timeoutMs, s.bytes, s.input);
+    timedOut ||= !!r.timedOut;
+    step = steps.next(r);
   }
-  if ('result' in step.value) return step.value.result;
+  // A check that timed out says so, whatever the failure it led to.
+  if ('result' in step.value) return timedOut && !step.value.result.ok ? { ...step.value.result, timedOut: true } : step.value.result;
   const s = step.value.run;
   return execGitSync(s.cwd, s.args, s.env, s.timeoutMs, s.bytes, s.input, opts.maxOutputBytes);
 }
@@ -909,7 +918,7 @@ export function untrustedGitRunSync(dir: string, args: readonly string[], opts: 
 // What untrustedGit runs. `git submodule` isn't one: it runs git in each
 // submodule with that submodule's own config. check-ignore reads ignore
 // rules only (the build cache cleanup asks it what a worktree ignores).
-const SUBCOMMANDS = new Set(['add', 'checkout', 'checkout-index', 'check-ignore', 'cherry', 'cherry-pick', 'clean', 'commit', 'config', 'diff-tree', 'hash-object', 'init', 'log', 'ls-tree', 'merge', 'merge-tree', 'push', 'rebase', 'reflog', 'show', 'var', 'update-index', 'branch', 'bundle', 'cat-file', 'clone', 'commit-tree', 'diff', 'diff-files', 'diff-index', 'fetch', 'for-each-ref', 'fsck', 'ls-files', 'ls-remote', 'merge-base', 'read-tree', 'remote', 'reset', 'rev-list', 'rev-parse', 'status', 'symbolic-ref', 'update-ref', 'worktree', 'write-tree']);
+const SUBCOMMANDS = new Set(['add', 'checkout', 'checkout-index', 'check-attr', 'check-ignore', 'cherry', 'cherry-pick', 'clean', 'commit', 'config', 'diff-tree', 'hash-object', 'init', 'log', 'ls-tree', 'merge', 'merge-tree', 'push', 'rebase', 'reflog', 'show', 'var', 'update-index', 'branch', 'bundle', 'cat-file', 'clone', 'commit-tree', 'diff', 'diff-files', 'diff-index', 'fetch', 'for-each-ref', 'fsck', 'ls-files', 'ls-remote', 'merge-base', 'read-tree', 'remote', 'reset', 'rev-list', 'rev-parse', 'status', 'symbolic-ref', 'update-ref', 'worktree', 'write-tree']);
 
 // A submodule is a repo of its own, with its own config (.git/modules/<name>/
 // config, or a .git inside it), and the settings above only switch off what
@@ -1029,20 +1038,30 @@ function* objectChecks(roots: readonly string[], history: boolean): Generator<st
   for (const ref of refs) if (verified.get(ref.id) !== ref.type) throw new Error(`A release ${ref.type} object was not verified: ${ref.id}`);
 }
 
-export async function verifyGitObjects(dir: string, roots: readonly string[] = ['HEAD'], history = false): Promise<void> {
+// Every git here only reads, so one that timed out is run once more: a Mac
+// that slept through a deploy's check (5 Dec 2026, 17 minutes asleep) woke
+// to a cat-file past its five minutes. A git that really hangs fails twice.
+// timeoutMs is for tests.
+export async function verifyGitObjects(dir: string, roots: readonly string[] = ['HEAD'], history = false, timeoutMs?: number): Promise<void> {
   const checks = objectChecks(roots, history);
   let step = checks.next();
   while (!step.done) {
     const args = step.value, input = args[0] === 'cat-file' ? args.pop() : undefined;
-    step = checks.next(await untrustedGit(dir, args, { input, bytes: true }));
+    const opts = { input, bytes: true, ...(timeoutMs ? { timeoutMs } : {}) };
+    let r = await untrustedGit(dir, args, opts);
+    if (r.timedOut) r = await untrustedGit(dir, args, opts);
+    step = checks.next(r);
   }
 }
-export function verifyGitObjectsSync(dir: string, roots: readonly string[] = ['HEAD'], history = false): void {
+export function verifyGitObjectsSync(dir: string, roots: readonly string[] = ['HEAD'], history = false, timeoutMs?: number): void {
   const checks = objectChecks(roots, history);
   let step = checks.next();
   while (!step.done) {
     const args = step.value, input = args[0] === 'cat-file' ? args.pop() : undefined;
-    step = checks.next(untrustedGitRunSync(dir, args, { input, bytes: true }));
+    const opts = { input, bytes: true, ...(timeoutMs ? { timeoutMs } : {}) };
+    let r = untrustedGitRunSync(dir, args, opts);
+    if (r.timedOut) r = untrustedGitRunSync(dir, args, opts);
+    step = checks.next(r);
   }
 }
 

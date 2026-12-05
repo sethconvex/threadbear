@@ -6,6 +6,8 @@ Feature: The Usage panel and its honey pot
   Background:
     Given the app is connected to a runner with the demo threads
 
+  # The numbers come at once, from what the runner has kept: the refresh the
+  # panel asks for as it opens can take 20 seconds (the mock's does).
   @usage.spend
   Scenario: The panel says what's been spent, by the hour today or by the day this week
     When I click the honey pot in the activity bar

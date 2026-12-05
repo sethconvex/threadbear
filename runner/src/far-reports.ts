@@ -116,6 +116,9 @@ const hash = (s: string) => crypto.createHash('sha256').update(s).digest('hex').
 // end the quotes or the brackets, on one line.
 const plain = (s: string, max: number) => s.replace(/[\s"[\]()]+/g, ' ').trim().slice(0, max).trim();
 
+// How one of these reads, for telling it from another thread's message
+// (Runner.noteFromThread).
+export const FAR_REPORT = /^[^\n]*\n\nFrom [^\n]*?, where this thread started it\. /;
 export function farReportText(p: { title: string; threadId: string; runnerName: string; reply: string; again?: boolean }): string {
   const title = plain(p.title, 80) || 'Untitled';
   const runner = plain(p.runnerName, 40) || 'another runner';

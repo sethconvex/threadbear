@@ -8,14 +8,20 @@ import { paths } from './config.ts';
 import type { WorktreeRecord } from './worktrees.ts';
 import type { LateChecks, WakeWhen } from './wake-when.ts';
 import type { RuleAsk } from './rule-cards.ts';
+import type { ThreadMoving } from './moves.ts';
 
 // Review by another lab's ledger as the runner keeps it: what goes on the
 // card (LabReviewLedger), plus where it is. delivered: the latest round's
 // findings went to the agent; answered: the round whose answers the
 // agent's turn gave (and the card showed).
-export type LabLedger = LabReviewLedger & { delivered?: number; answered?: number };
+// baseLines: how many lines the change round 1 reviewed came to; fixLines:
+// how many the fixes since have (lab-review.ts, fixLimit).
+// cause: the reviewer's word on whether the change caused a finding or it
+// was there before. The runner's own: the card and the backend don't get it.
+export type LedgerFinding = ReviewFinding & { cause?: 'change' | 'before' };
+export type LabLedger = Omit<LabReviewLedger, 'findings'> & { findings: LedgerFinding[]; delivered?: number; answered?: number; baseLines?: number; fixLines?: number; basePanel?: true };
 // A reviewer's verdict: its findings, none when nothing holds up.
-export type ReviewVerdict = { findings: Pick<ReviewFinding, 'severity' | 'claim' | 'where' | 'case'>[] };
+export type ReviewVerdict = { findings: Pick<LedgerFinding, 'severity' | 'claim' | 'where' | 'case' | 'cause'>[] };
 
 export type QueuedSend = { helperRunId?: string; beforeMessage?: true; retryAfterInterrupt?: true; preserveSchedule?: boolean; scheduledSince?: number; waitForRoom?: 'reset' | 'message'; turnId: string; text: string; images: ImageRef[]; videos?: ImageRef[]; origin?: MessageOrigin; wakeReason?: string; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number; ceiling?: PermissionMode; seq?: number; outside?: string; byOwner?: true };
 
@@ -347,6 +353,14 @@ export type ThreadRecord = {
   // makes no threads), for the runner that adopts or loads this one to start.
   // `seq`: where that turn's events end, which its diff is read back from.
   labReviewOwed?: { turnId: string; seq?: number; reply?: string };
+  // The turn the review under way checks, as labReviewOwed keeps one: a
+  // reviewer whose login turns out to be out of usage hands the same round
+  // to the next one with room, and its brief is built again from this
+  // (lab-review.ts, replaceReviewer). `ask`: Mike's message it answered,
+  // as the brief gave it; `cwd`: its folder then (moved since, it isn't
+  // handed on); `reviewers`: who the round is on now; `tried`:
+  // logins that turned out out of usage or wouldn't start, this round.
+  labReviewSource?: { turnId: string; seq: number; cwd?: string; reply?: string; ask?: string; reviewers?: { threadId: string; accountId: string; provider: Provider }[]; tried?: string[] };
   snoozedByAgent?: true; // its snooze until a time was its agent's, not Mike's (place.ts)
   wakeOnEmptyInbox?: true; // Mike's "or if inbox empties": the Inbox emptying wakes it before its time (inbox-empty.ts)
   snoozedAt?: string; // when it was last put away, for how long it slept; may be stale once awake
@@ -414,6 +428,10 @@ export type ThreadRecord = {
   // itself (Codex) is waiting for the next turn, which says so. The
   // session carries on; there's no handoff.
   moved?: { fromCwd: string };
+  // Persisted while a cross-runner move is actively freezing this thread on S,
+  // so a runner restart mid-move keeps it frozen until Convex settles the move
+  // (Moves F3). Stripped when packed or adopted on T.
+  moving?: ThreadMoving;
   sessionUsed?: boolean; // nativeSessionId has a transcript, so the next start resumes it
   sessionCostTotal?: number; // the CLI's running total_cost_usd for this native session
   lastTurnCompletedSeq: number;

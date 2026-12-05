@@ -16,10 +16,9 @@ import { waitForFromTool, type WaitFor } from '../needs.ts';
 import { cutOut } from '../store.ts';
 import { NEW_WATCH, inboxStep, type Sleeper } from '../inbox-empty.ts';
 import { sectionOf } from '../wait-state.ts';
-import path from 'node:path';
 import crypto from 'node:crypto';
 import { providerName } from '../providers.ts';
-import { LAB_REVIEW_REPLY_CHARS, addVerdict, addVerdicts, answerEach, findingLine, panelWake } from './lab-review.ts';
+import { LAB_REVIEW_REPLY_CHARS, addVerdict, addVerdicts, answerEach, findingLine, panelWake, reviewEdits } from './lab-review.ts';
 import { cutSafely, safeEnd } from '../safe-cut.ts';
 import { above, LEAST, raises, type Authority } from '../threadbear-mcp.ts';
 import { ceilingMode } from './ceiling.ts';
@@ -768,7 +767,7 @@ export const hibernationPart = {
         text = `${who} reviewed the change you just made${round} (thread ${id8}) and found nothing that holds up.${edits}\n\nIts reply:\n\n${findings}\n\nSay so in a line in your reply and finish as you were.`;
       } else if (added.length) {
         text = `${who} reviewed the change you just made${round} (thread ${id8}). Its findings, numbered:\n\n${added.map(findingLine).join('\n')}\n\nIts reply, with the detail:\n\n${findings}${edits}\n\n` +
-          answerEach(added[0].id);
+          answerEach(added[0].id, ledger);
       } else {
         text = `${who} reviewed the change you just made (thread ${id8}). Its findings:\n\n${findings}${edits}\n\n` +
           'Check each finding against the code: fix what holds up and run the tests again. In your reply, say briefly what it found, what you fixed, and anything you left and why. If it found nothing, say so in a line and finish as you were.';
@@ -1198,14 +1197,3 @@ function waitsLine(list: { title: string; until?: string }[]): string {
   return list.map(one).join('; ');
 }
 
-// The files a review thread changed, though it was told not to.
-function reviewEdits(runner: Runner, st: ThreadState): Set<string> {
-  const out = new Set<string>();
-  const last = st.rec.lastSeq ?? 0;
-  try {
-    for (const e of runner.store.log(st.rec.id).read(1, last)) if (e.type === 'edit.diff') out.add(path.basename((e as unknown as { path: string }).path));
-  } catch {
-    // Unreadable: said as no edits.
-  }
-  return out;
-}

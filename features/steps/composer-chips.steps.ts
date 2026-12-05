@@ -375,6 +375,20 @@ When('I open the Send later menu beside Send', async function (this: ThreadbearW
   await this.app.do({ cmd: 'click', title: 'Send later' });
 });
 
+Then("there's no Send later arrow beside Send", async function (this: ThreadbearWorld) {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    try {
+      await this.app.do({ cmd: 'click', title: 'Send later' });
+    } catch (e) {
+      if (e instanceof Error && /no button called/.test(e.message)) return;
+      throw e;
+    }
+    if (Date.now() > deadline) assert.fail('the Send later arrow is still beside Send');
+    await new Promise((r) => setTimeout(r, 250));
+  }
+});
+
 Then('the Send later menu offers {string} and a time for when tokens reset', async function (this: ThreadbearWorld, item: string) {
   const out = await this.app.do({ cmd: 'context-menus' });
   assert.ok(out.includes(item), out);

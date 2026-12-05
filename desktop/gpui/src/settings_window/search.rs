@@ -103,6 +103,9 @@ impl SettingsWindow {
         if rules::matches_section(SettingsSection::Panels, query, &[]) {
             titles.push(SettingsSection::Panels.title().to_owned());
         }
+        if rules::matches_section(SettingsSection::MessageBox, query, &[]) {
+            titles.push(SettingsSection::MessageBox.title().to_owned());
+        }
         if rules::matches_section(SettingsSection::Notifications, query, &[]) {
             titles.push(SettingsSection::Notifications.title().to_owned());
         }
@@ -249,6 +252,9 @@ impl SettingsWindow {
         }
         if rules::matches_section(SettingsSection::Panels, query, &[]) {
             out.push(self.panels_section(Some(self.crumb(Tab::Appearance, cx)), cx));
+        }
+        if rules::matches_section(SettingsSection::MessageBox, query, &[]) {
+            out.push(self.message_box_section(Some(self.crumb(Tab::Appearance, cx)), cx));
         }
         if rules::matches_section(SettingsSection::Notifications, query, &[]) {
             out.push(self.notifications_section(Some(self.crumb(Tab::Notifications, cx)), cx));

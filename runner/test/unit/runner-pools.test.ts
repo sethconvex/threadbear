@@ -18,6 +18,7 @@ import { CallerGate } from '../../src/rpc-gate.ts';
 import { UsageStore, type UsageReading } from '../../src/usage.ts';
 import { Scheduler } from '../../src/schedules.ts';
 import { nullLogger } from '../../src/log.ts';
+import { discoverAccounts } from '../../src/accounts.ts';
 import { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_SIGNED_OUT, type SignInSink, type UsageSink } from '../../src/runner.ts';
 
 const MIN = 60_000;
@@ -926,6 +927,48 @@ test('a cold OpenCode list defers ambiguous names and retries a failed probe wit
   assert.deepEqual(created.map(({ thread }) => thread.accountId), ['open', 'open', 'open', 'open']);
   assert.deepEqual(created.map(({ thread }) => thread.model), [...requests.map((r) => r.model), requests[0].model]);
   assert.equal(open.sessions.length, 4);
+});
+
+test("a model another login lists by alias still starts when an ACP model list won't load", async () => {
+  const cursor = new FakeAdapter('cursor');
+  let probes = 0;
+  cursor.models = async () => {
+    probes++;
+    throw new Error('The agent exited (code 1)');
+  };
+  const claude = new FakeAdapter();
+  const h = makeHarness(undefined, {}, {
+    adapters: { claude, cursor },
+    accounts: new FakeAccounts([
+      listedLogin('claude', 'claude', [modelChoice('opus', 'claude-opus-5-5')]),
+      listedLogin('cursor', 'cursor'),
+    ]),
+  });
+  await tick();
+  const { thread } = await h.runner.createAfterModelProbe({ text: 'Start', model: 'claude-opus-5-5', origin: 'schedule' });
+  assert.ok(probes >= 1);
+  assert.equal(thread.accountId, 'claude');
+  assert.equal(cursor.sessions.length, 0);
+});
+
+test("a signed-out alias match does not bypass a failed ACP model probe", async () => {
+  const cursor = new FakeAdapter('cursor');
+  cursor.models = async () => { throw new Error('The agent exited (code 1)'); };
+  const claude = new FakeAdapter();
+  const h = makeHarness(undefined, {}, {
+    adapters: { claude, cursor },
+    accounts: new FakeAccounts([
+      { ...listedLogin('claude', 'claude', [modelChoice('opus', 'claude-opus-5-5')]), signedOut: true },
+      listedLogin('cursor', 'cursor'),
+    ]),
+  });
+  await tick();
+  await assert.rejects(
+    h.runner.createAfterModelProbe({ text: 'Start', model: 'claude-opus-5-5', origin: 'schedule' }),
+    (e: RpcError) => e.code === -32020 && /model lists/.test(e.message),
+  );
+  assert.equal(claude.sessions.length, 0);
+  assert.equal(cursor.sessions.length, 0);
 });
 
 test('a create waits for the OpenCode deadline before returning busy without a thread', async () => {
@@ -2176,4 +2219,138 @@ test('unhinted new threads prefer a main provider while explicit backup provider
   assert.equal(h.runner.pickForNew({ poolId: 'main', cwd: '/x', provider: 'claude' })?.accountId, 'claude-main');
   h.setUsage('codex-main', room(0, 30, true));
   assert.equal(h.runner.pickForNew({ poolId: 'main', cwd: '/x' })?.accountId, 'claude-main');
+});
+
+test('a removed login releases its live CLI session and cannot run further turns', async () => {
+  const h = poolHarness();
+  const { thread } = h.runner.create({ text: 'first', accountId: 'claude-3' });
+  const s = h.adapter.last;
+  s.init();
+  s.result();
+  assert.equal(s.ended, false);
+  // Shared login taken back and rescanned: idle session is released right away.
+  h.fake.base = h.fake.base.filter((a) => a.id !== 'claude-3');
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(s.ended, true, 'idle CLI session released on rescan');
+  // Next message fails cleanly instead of reusing the revoked session.
+  h.runner.send(thread.id, 'second');
+  await tick();
+  assert.equal(s.sent.length, 1, 'old CLI never received the second turn');
+  assert.equal(h.runner.get(thread.id).status, 'error');
+});
+
+test('deliver drops a live session whose login disappeared even before a rescan', async () => {
+  const h = poolHarness();
+  const { thread } = h.runner.create({ text: 'first', accountId: 'claude-3' });
+  const s = h.adapter.last;
+  s.init();
+  s.result();
+  // Account removed without calling rescanAccounts yet.
+  h.fake.base = h.fake.base.filter((a) => a.id !== 'claude-3');
+  h.runner.send(thread.id, 'second');
+  await tick();
+  assert.equal(s.ended, true, 'live CLI session released by deliver');
+  assert.equal(s.sent.length, 1, 'revoked CLI never got the turn');
+  assert.equal(h.runner.get(thread.id).status, 'error');
+});
+
+test('an incomplete account scan does not drop live sessions, and a revoked login keeps running background shells until they finish', async () => {
+  const h = poolHarness();
+  const { thread } = h.runner.create({ text: 'first', accountId: 'claude-3' });
+  const s = h.adapter.last;
+  s.init();
+  s.result();
+  // Transient I/O error during account scan: session stays alive.
+  (h.fake as { lastScanIncomplete?: boolean }).lastScanIncomplete = true;
+  h.fake.base = h.fake.base.filter((a) => a.id !== 'claude-3');
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(s.ended, false, 'incomplete scan must not drop live session');
+
+  // Clear incomplete flag, attach a running background shell: rescan marks leave without killing the shell.
+  (h.fake as { lastScanIncomplete?: boolean }).lastScanIncomplete = false;
+  s.out({ kind: 'tasks', tasks: [{ id: 'sh-1', type: 'local_bash', kind: 'shell', description: 'long build' }] });
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(s.ended, false, 'background shell is not killed immediately on rescan');
+  // A follow-up message fails cleanly without killing the still-running background shell.
+  h.runner.send(thread.id, 'follow-up');
+  await tick();
+  assert.equal(s.ended, false, 'follow-up on revoked login must not kill running background shell');
+  assert.equal(s.sent.length, 1, 'revoked CLI never received the follow-up');
+  assert.equal(h.runner.get(thread.id).status, 'error');
+  // Once the background shell finishes and its wake grace passes, idle release closes the session.
+  s.out({ kind: 'tasks', tasks: [] });
+  h.clock.advance(10_000);
+  await tick();
+  assert.equal(s.ended, true, 'session released once background shell ends');
+});
+
+test('a login that reappears before its background shell finishes clears removal-only leave (#17)', async () => {
+  const h = poolHarness();
+  const original = h.fake.base.find((a) => a.id === 'claude-3')!;
+  const { thread } = h.runner.create({ text: 'first', accountId: 'claude-3' });
+  const s = h.adapter.last;
+  s.init();
+  s.result();
+  s.out({ kind: 'tasks', tasks: [{ id: 'sh-1', type: 'local_bash', kind: 'shell', description: 'build' }] });
+  // Temporarily missing on a complete scan, then reappears before the shell ends.
+  h.fake.base = h.fake.base.filter((a) => a.id !== 'claude-3');
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(s.ended, false);
+  h.fake.base = [...h.fake.base, original];
+  h.runner.rescanAccounts();
+  await tick();
+  // Follow-up message runs on the same CLI without killing the background shell.
+  h.runner.send(thread.id, 'continue');
+  await tick();
+  assert.equal(s.ended, false, 'reappeared login does not kill background shell on follow-up');
+  assert.equal(s.sent.length, 2, 'follow-up delivered to existing CLI');
+});
+
+test('discoverAccounts flags non-ENOENT I/O errors on individual logins, Codex config.toml, and configured claudeLogins (#9/#16)', () => {
+  const root = tmpDir();
+  const claudeDir = path.join(root, 'claude-3');
+  const codexDir = path.join(root, 'codex-1');
+  const extraDir = path.join(tmpDir(), 'custom-claude');
+  fs.mkdirSync(claudeDir);
+  fs.mkdirSync(codexDir);
+  fs.mkdirSync(extraDir);
+  const codexToml = path.join(codexDir, 'config.toml');
+  fs.writeFileSync(codexToml, 'cli_auth_credentials_store = "keyring"\n');
+
+  const realStat = fs.statSync;
+  const realRead = fs.readFileSync;
+  const runWithFault = (faultPath: string, kind: 'stat' | 'read', extra?: { id: string; dir: string }[]) => {
+    let flagged = false;
+    if (kind === 'stat') {
+      (fs as { statSync: typeof fs.statSync }).statSync = ((p: fs.PathLike, opts?: fs.StatSyncOptions) => {
+        if (String(p) === faultPath) throw Object.assign(new Error('EIO'), { code: 'EIO' });
+        return realStat(p, opts as never);
+      }) as typeof fs.statSync;
+    } else {
+      (fs as { readFileSync: typeof fs.readFileSync }).readFileSync = ((p: fs.PathOrFileDescriptor, opts?: unknown) => {
+        if (String(p) === faultPath) throw Object.assign(new Error('EIO'), { code: 'EIO' });
+        return realRead(p, opts as never);
+      }) as typeof fs.readFileSync;
+    }
+    try {
+      discoverAccounts(
+        { claudeMainDir: path.join(root, 'missing-main'), claudeMainJson: path.join(root, 'missing.json'), tokenStatsAccountsDir: root, userHome: root, pathEnv: '', ...(extra ? { claudeLogins: extra } : {}) },
+        () => {
+          flagged = true;
+        },
+      );
+      return flagged;
+    } finally {
+      (fs as { statSync: typeof fs.statSync }).statSync = realStat;
+      (fs as { readFileSync: typeof fs.readFileSync }).readFileSync = realRead;
+    }
+  };
+
+  assert.equal(runWithFault(claudeDir, 'stat'), true, 'EIO on claude-3 stat flags incomplete');
+  assert.equal(runWithFault(codexToml, 'read'), true, 'EIO on Keychain Codex config.toml flags incomplete');
+  assert.equal(runWithFault(extraDir, 'stat', [{ id: 'custom', dir: extraDir }]), true, 'EIO on runner.json claudeLogins stat flags incomplete');
 });

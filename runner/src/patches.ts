@@ -410,7 +410,7 @@ export type ChildLoad = {
   mtimeMs: number;
   // A trusted repo's patch: its `.threadbear` folder (real path) and
   // version, which its imports are held to (patch-imports.ts).
-  guarded?: { dir: string; hash: string };
+  guarded?: { dir: string; hash: string; digests?: Record<string, string> };
 };
 
 // The reply comes on a channel of its own (fd 3), one line of JSON, so
@@ -502,7 +502,7 @@ async function loadPatchFile(file: string, source: 'home' | 'project', cache: Pa
   // (or whose folder waits again) gives nothing, whatever's cached for it.
   let files: string[] | undefined;
   let blocked: Record<string, string> | undefined;
-  let guarded: { dir: string; hash: string } | undefined;
+  let guarded: { dir: string; hash: string; digests?: Record<string, string> } | undefined;
   // Home's patches load as they are, unless their folder waits for you
   // (patch-trust.ts, checkAlways).
   if (source === 'home') {
@@ -514,7 +514,7 @@ async function loadPatchFile(file: string, source: 'home' | 'project', cache: Pa
     }
     if (verdict && !verdict.trusted && verdict.reason === 'unchecked') return { info: { id, source, file, error: `Not run: ${verdict.problem}` }, panels: [], actions: [], hooks: [] };
     if (verdict && !verdict.trusted) return { info: { id, source, file, untrusted: verdict.reason, hash: verdict.hash, ...(verdict.changes ? { changes: verdict.changes } : {}) }, panels: [], actions: [], hooks: [] };
-    if (verdict?.trusted && verdict.guard) guarded = { dir: verdict.guard.dir, hash: verdict.guard.version };
+    if (verdict?.trusted && verdict.guard) guarded = { dir: verdict.guard.dir, hash: verdict.guard.version, ...(verdict.digests ? { digests: verdict.digests } : {}) };
   }
   if (source === 'project') {
     let verdict;
@@ -529,12 +529,12 @@ async function loadPatchFile(file: string, source: 'home' | 'project', cache: Pa
     if (!verdict.trusted) return { info: { id, source, file, untrusted: verdict.reason, hash: verdict.hash, ...(verdict.helpers ? { helpers: verdict.helpers } : {}), ...(verdict.changes ? { changes: verdict.changes } : {}) }, panels: [], actions: [], hooks: [] };
     files = verdict.files ? [...verdict.files] : undefined;
     blocked = verdict.blocked;
-    if (verdict.guard) guarded = { dir: verdict.guard.dir, hash: verdict.guard.version };
+    if (verdict.guard) guarded = { dir: verdict.guard.dir, hash: verdict.guard.version, ...(verdict.digests ? { digests: verdict.digests } : {}) };
     if (verdict.hash) {
       // Its imports held to its `.threadbear` folder (patch-imports.ts).
       const placed = patchFolderOf(file);
       if ('problem' in placed) return { info: { id, source, file, error: `Not run: ${placed.problem}` }, panels: [], actions: [], hooks: [] };
-      guarded = { dir: placed.dir, hash: verdict.hash };
+      guarded = { dir: placed.dir, hash: verdict.hash, ...(verdict.digests ? { digests: verdict.digests } : {}) };
     } else if (files) return { info: { id, source, file, error: "Not run: patch trust didn't say which version it checked." }, panels: [], actions: [], hooks: [] };
   }
   const key = guarded ? `t:${guarded.hash}` : `m:${mtimeMs}`;
@@ -547,7 +547,7 @@ async function loadPatchFile(file: string, source: 'home' | 'project', cache: Pa
     // is loaded once per process.
     if (isolated) loaded = await loadInChild({ id, source, file, mtimeMs, ...(guarded ? { guarded } : {}) });
     else {
-      const url = guarded ? patchUrl(file, guarded.dir, guarded.hash) : `${pathToFileURL(file).href}?mtime=${mtimeMs}`;
+      const url = guarded ? patchUrl(file, guarded.dir, guarded.hash, guarded.digests) : `${pathToFileURL(file).href}?mtime=${mtimeMs}`;
       // What automatic commands start from is the environment as it was
       // before any patch's code ran here (startup-env.ts).
       sealStartupEnv();

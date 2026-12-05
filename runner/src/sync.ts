@@ -178,7 +178,9 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-export const BACKEND_API_VERSION = 126;
+export const BACKEND_API_VERSION = 127;
+export const SCHEDULE_SAFE_SAVE_API_VERSION = 127;
+export const MOVE_LOOKUP_API_VERSION = 127;
 // From this one project tasks live in Convex (project-tasks-store.ts).
 export const PROJECT_TASKS_API_VERSION = 122;
 // Schedule saves, deletes, run requests and claims compare execution
@@ -3102,6 +3104,10 @@ export class ConvexSync {
     return {
       watch: (onMoves, onError) => subscriber.subscribe('moves:moves', { key, runnerId: this.runnerId }, (value) => onMoves(Array.isArray(value) ? (value as MoveRow[]) : []), onError),
       call: (fn, args) => this.post(fn === 'moveChunks' ? 'query' : 'mutation', `moves:${fn}`, { key, ...args }),
+      move:
+        (this.backendApiVersion ?? 0) >= MOVE_LOOKUP_API_VERSION
+          ? (moveId, threadId) => this.post('query', 'moves:move', { key, moveId, threadId }) as Promise<{ move: MoveRow | null; owner?: string }>
+          : undefined,
       upload: (url, bytes) => this.upload(url, bytes, 'application/octet-stream'),
       download: (url) => moveDownload(url),
       stream: (url) => moveStream(url),
@@ -4213,6 +4219,7 @@ export class ConvexSync {
     let row: ThreadDoc | undefined;
     const done = await this.rowTurn();
     try {
+      if (this.deps.movedAway?.(threadId)) return;
       this.mark(this.getThread(threadId), true);
       const doc = this.dirty.get(threadId);
       if (!doc) return;
@@ -5699,12 +5706,18 @@ export class ConvexSync {
         }
         return subscriber.subscribe('sync:schedules', { key }, (v) => onRows(Array.isArray(v) ? (v as StoredSchedule[]) : []), onError);
       },
-      save: async (sc, expectedAuthority) => {
+      save: async (sc, expectedAuthority, opts) => {
         if (expectedAuthority !== undefined && (this.backendApiVersion ?? 0) < SCHEDULE_AUTHORITY_API_VERSION) throw new Error('The backend needs an update before restricted schedule edits are safe.');
         if (sc.modelFallback && (this.backendApiVersion ?? 0) < SCHEDULE_MODEL_FALLBACK_API_VERSION) {
           throw new Error('The backend needs an update before this schedule can fall back to another model.');
         }
-        await call('mutation', 'sync:saveSchedule', { schedule: toOwnedScheduleDoc(sc, this.backendApiVersion ?? 0), ...(expectedAuthority !== undefined ? { expectedAuthority } : {}) });
+        const safeSave = (this.backendApiVersion ?? 0) >= SCHEDULE_SAFE_SAVE_API_VERSION;
+        await call('mutation', 'sync:saveSchedule', {
+          schedule: toOwnedScheduleDoc(sc, this.backendApiVersion ?? 0),
+          ...(expectedAuthority !== undefined ? { expectedAuthority } : {}),
+          ...(opts?.mustExist && safeSave ? { mustExist: true } : {}),
+          ...(opts?.rearm && safeSave ? { rearm: true } : {}),
+        });
       },
       remove: async (scheduleId, expectedAuthority) => {
         if (expectedAuthority !== undefined && (this.backendApiVersion ?? 0) < SCHEDULE_AUTHORITY_API_VERSION) throw new Error('The backend needs an update before restricted schedule deletes are safe.');
@@ -5725,7 +5738,12 @@ export class ConvexSync {
         await call('mutation', 'sync:releaseSchedule', { scheduleId, holder });
       },
       ran: async (p) => {
-        await call('mutation', 'sync:scheduleRan', { holder, ...p });
+        const { expectAt, ...rest } = p;
+        await call('mutation', 'sync:scheduleRan', {
+          holder,
+          ...rest,
+          ...(expectAt !== undefined && (this.backendApiVersion ?? 0) >= SCHEDULE_SAFE_SAVE_API_VERSION ? { expectAt } : {}),
+        });
       },
       requestRun: async (scheduleId, at, authority, by) => {
         if ((this.backendApiVersion ?? 0) < SCHEDULE_AUTHORITY_API_VERSION) throw new Error('The backend needs an update before remote schedule runs are safe.');

@@ -221,6 +221,14 @@ export const coldCompactPart = {
     }
     // Raised above its ceiling while it compacted (runner/ceiling.ts).
     if (this.heldAtDispatch(st, pre.msg)) return;
+    // Login removed while /compact ran (Login pools F4): drop the session
+    // instead of dispatching the held prompt on a revoked token.
+    if (this.accountRemoved(rec.accountId)) {
+      this.releaseSession(st);
+      turn.precompact = pre;
+      this.failTurn(st, `Account ${rec.accountId} isn't available on this Mac.`);
+      return;
+    }
     try {
       pre.send();
     } catch (e) {

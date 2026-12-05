@@ -4,6 +4,7 @@
 // is the Runner; runner.ts puts them on its prototype.
 import { neutraliseCopied, realCopy } from '../real-copy.ts';
 import { openCardEvents } from '../open-cards.ts';
+import { movingFreezes } from '../moves.ts';
 import type { Runner } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
 import type { PersistedEvent, ThreadSummary } from '../protocol.ts';
@@ -373,6 +374,7 @@ export const handoversPart = {
     if (w && w.unvouched === true && typeof w.path === 'string' && !w.removedAt) this.patchTrust.unvouch?.(w.path);
     rec.lastSeq = this.store.log(rec.id).lastSeq;
     const st: ThreadState = { rec, rt: newRuntime(Date.parse(rec.lastActivityAt) || 0) };
+    if (movingFreezes(rec.moving)) st.rt.moving = { ...rec.moving! };
     this.threads.set(rec.id, st);
     this.promoteLegacyReview(st);
     // A thread that was busy on the old runner comes across here, not at

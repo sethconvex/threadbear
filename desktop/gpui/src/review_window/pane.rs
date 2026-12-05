@@ -60,12 +60,6 @@ const PANE_KEEPS: f32 = 420.;
 /// this tall.
 const THUMB: (f32, f32) = (112., 80.);
 
-/// The None of them tile at the strip's end: narrower than a picture.
-const NONE_WIDTH: f32 = 96.;
-/// Its tooltips, the window's None of them button's (band.rs).
-pub(crate) const NONE_OFF_TIP: &str = "None of them will do";
-pub(crate) const NONE_ON_TIP: &str = "Take back none of them";
-
 pub(crate) const MARKS_ON_TIP: &str =
     "Hide the agent's marks. One still shows while you point at its note";
 pub(crate) const MARKS_OFF_TIP: &str = "Show the agent's marks on the pictures";
@@ -880,6 +874,27 @@ impl ReviewPane {
                             p.hairline
                         }),
                 );
+            // The agent's pick, on its picture where the eye goes first and
+            // no long name can push it out of sight (Mike's pick, 5 Dec).
+            if review.recommended.as_deref() == Some(option.id.as_str()) {
+                picture = picture.child(
+                    h_flex()
+                        .absolute()
+                        .top(px(5.))
+                        .left(px(5.))
+                        .gap(px(4.))
+                        .items_center()
+                        .pl(px(5.))
+                        .pr(px(6.))
+                        .rounded(px(4.))
+                        .bg(black().opacity(0.7))
+                        .text_color(white())
+                        .text_size(px(10.5))
+                        .line_height(px(15.))
+                        .child(icon("star.fill", 10., style::recommended_star(cx)))
+                        .child("Recommended"),
+                );
+            }
             // How many things it has to scroll through.
             if shots.len() > 1 {
                 picture = picture.child(
@@ -957,10 +972,6 @@ impl ReviewPane {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.go(index, cx))),
             );
         }
-        // None of them stays put at the strip's end while the options scroll
-        // beside it: in the row it was off the edge of a narrow pane, where
-        // nobody would look for it.
-        let none = self.render_none(pending, cx);
         div()
             .flex_none()
             .mx(px(style::COMPOSER_PADDING))
@@ -978,82 +989,8 @@ impl ReviewPane {
                     .border(px(0.5))
                     .border_color(p.hairline),
             )
-            .child(
-                h_flex()
-                    .p(px(style::COMPOSER_PADDING))
-                    .gap(px(10.))
-                    .items_start()
-                    .child(div().flex_1().min_w_0().child(row))
-                    .children(none),
-            )
+            .child(div().p(px(style::COMPOSER_PADDING)).child(row))
             .into_any_element()
-    }
-
-    /// None of them, at the strip's end where the eye finishes: a tile as the
-    /// options are, with nothing in it. The window's has the same words
-    /// (band.rs).
-    fn render_none(&self, pending: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let p = palette(cx);
-        let green = style::tick_green(cx);
-        let none = self.session.shown_draft().none;
-        if pending || none {
-            let tile = v_flex()
-                .id("review-pane-none")
-                .flex_none()
-                .w(px(NONE_WIDTH))
-                .gap(px(6.))
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(THUMB.1))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(7.))
-                        .border(px(if none { 1.5 } else { 0.5 }))
-                        .border_color(if none { green } else { p.hairline })
-                        .bg(style::primary_opacity(cx, 0.04))
-                        .child(icon("nosign", 18., if none { green } else { p.faint })),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap(px(6.))
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(px(15.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .border(px(1.5))
-                                .border_color(if none { green } else { p.faint })
-                                .when(none, |s| s.bg(green).child(icon("checkmark", 9., black()))),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(size::DETAIL))
-                                .line_height(px(style::natural_line(size::DETAIL)))
-                                .text_color(if none { p.fg } else { p.secondary })
-                                .child("None of them"),
-                        ),
-                );
-            return Some(if pending {
-                tipped(
-                    tile.cursor_pointer(),
-                    if none { NONE_ON_TIP } else { NONE_OFF_TIP },
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_none(cx)))
-                .into_any_element()
-            } else {
-                tile.into_any_element()
-            });
-        }
-        None
     }
 
     /// `dump`'s line for it.
@@ -1064,11 +1001,11 @@ impl ReviewPane {
             "review": review.id,
             "status": review.status,
             "option": review.options.get(self.option).map(|o| o.id.clone()),
+            "recommended": review.recommended,
             "shot": self.shot,
             "time": self.time,
             "marks": self.marks_on,
             "picked": self.session.shown_draft().picked_ids,
-            "none": self.session.shown_draft().none,
             "showing": self.showing,
             "page": self.page.is_some(),
             "error": self.session.error,

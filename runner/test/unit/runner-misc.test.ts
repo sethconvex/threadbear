@@ -307,7 +307,10 @@ describe('claude-short-limit', () => {
       s.result('failed', undefined, "You've hit your 5-hour limit", { errorKind: 'usageLimit' });
       await tick();
 
-      assert.equal(h.runner.ranDry.get('claude-main'), undefined, 'pinned thread does not mark ranDry');
+      // The login counts as out for everything else until then, as it
+      // would for a pool thread (a Grok review pinned to a login its
+      // balance had run out on, 4 Dec 2026).
+      assert.equal(h.runner.ranDry.get('claude-main'), Date.parse(shortReset), 'pinned thread marks its login out until the 5-hour reset');
       assert.equal(h.runner.get(thread.id).waitingForRoom?.until, new Date(Date.parse(shortReset) + WAIT_SLACK_MS).toISOString());
 
       // Toggling carryOnAtReset off and back on must preserve the 5-hour wait

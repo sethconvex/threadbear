@@ -199,6 +199,46 @@ Each fix has a unit test that reproduces the counterexample and fails without th
      another thread's edit window is open...".
    - Commit: "Worktrees: a spare's setup runs when another thread's edit window caught
      its reset".
+6. **Below-Full git patch-trust escape and patch import TOCTOU** (worktrees F1 + F4;
+   high security).
+   - F1 fix: `gateFresh` holds any new worktree whose `.threadbear` failed `asGitFrom`
+     (corrupted git objects, even on `always`-trusted repos) or whose unvouched `main`
+     changed `.threadbear` relative to vouched fingerprints (`vouchedFps`) and the clean
+     main checkout. Normal unvouched commits/pulls that don't touch `.threadbear` pass
+     with zero extra prompts.
+   - F4 fix: `PatchTrust.check`/`checkAlways` return per-file SHA-256 `digests`, and
+     `patch-imports.ts`'s `load` hook verifies every loaded module's raw bytes against
+     those digests before execution (both in-process and in `patch-child.ts`).
+   - Tests: `worktrees-spares.test.ts` (F1a + F1b), `patch-trust-205-209-210.test.ts` (F4).
+7. **Thread moves owner takeover race, restart split-brain, unlisted moves, put-away retry**
+   (moves F2 + F3 + F4 + F5 + F6).
+   - F2 fix: `convex/sync.ts` `upsertThreads` skips an owner transfer when the thread's
+     latest switched move transferred it from the writer to the row's current runner.
+   - F3 fix: `setMoving` persists `rec.moving` synchronously while frozen, restored on
+     `start`/`adopt` and stripped on `packForMove`/`sanitizeMoved`.
+   - F4/F5/F6 fix: `moves:moves` keeps active (`GOING`) moves listed past 24 h;
+     `moves:move` (API 127) looks up unlisted moves by id so a restarted/long-asleep
+     runner finishes put-away or unfreezes; `Moves.step` retries failed `putAway` and
+     unfreezes S once `moveFailed` succeeds.
+   - Tests: `moves-backend.test.ts` (F2, F4), `move-runner.test.ts` (F3), `moves.test.ts` (F4/F5, F6).
+8. **Schedule edits rolling back run state, pausing one-offs mid-run, and delete resurrection**
+   (schedules A + B + C).
+   - Fix (API 127): `saveSchedule` preserves server-owned `lastRun`/`runs`, keeps
+     `nextRunAt`/`finishedAt` unless timing changed, keeps finished one-offs finished on
+     pause/resume, and refuses to insert when `mustExist: true`; `scheduleRan` records
+     `finishedAt` for a one-off whose `at` (`expectAt`) is unchanged even if edited/paused
+     mid-run.
+   - Tests: `runner-keys-backend.test.ts` (Schedules A, B, C).
+9. **Revoked shared logins keeping live CLI sessions alive** (login pools F4).
+   - Fix: `rescanAccounts`/`renewTokens` immediately release idle sessions and mark
+     running ones `leave` when an account disappears; `canSteer` and `deliver` drop any
+     live session whose account is gone before sending another turn.
+   - Tests: `runner-pools.test.ts` (2).
+10. **App-restart watch waking a thread hibernating for something else** (hibernate B3).
+    - Fix: `AppRestarts.tell` logs a note without waking when
+      `runner.isHibernatingForOtherThanApp(threadId)` is true; threads hibernating for
+      the app restart itself (`forApp`) still wake.
+    - Tests: `app-restarts.test.ts` (2).
 
 ### What the cross-lab review found
 
@@ -257,52 +297,12 @@ Left as they are, with reasons:
   thread's own session. Closing it means waiting about 2 s after every checkout whose
   `.threadbear` changed.
 
-## Open findings
+## Open findings (deferred by Mike, 5 Dec 2026)
 
-These are real, but their fix changes a protocol, the backend's semantics or a trust
-rule. That needs a decision rather than a quiet patch. Each has its trace and fix
-options in its notes file.
+Items 1–4, Login pools F4, Hibernate B3, and Worktrees F4 from the initial triage are now
+fixed above. The remaining low-risk / rare edge cases were intentionally left as-is:
 
-Most severe first.
-
-1. **Worktrees F1: a checkout Threadbear makes trusts git data a below-Full agent wrote**
-   (high, security; [notes](notes/worktree-trust.md) F1).
-   - Trace: a sandboxed agent runs `git update-ref refs/heads/main <commit>` on a trusted
-     repo, or rewrites a loose object of a vouched commit. Git, not the agent, then
-     writes the patch into the next worktree, so no edit window covers it. The patch
-     is imported as trusted, and its JavaScript runs in the runner.
-   - Fix: after a checkout Threadbear makes (prepare, borrow, pull), hold the folder
-     unless `asGit` and the base is vouched, or its `.threadbear` tree matches the last
-     vouched commit's. `worktreeTrustFixed` holds NoUntrustedImport (Apalache to 8
-     steps, a sim of 100,000 traces).
-   - Not built: it would hold patches in every worktree made from a main nobody
-     vouched, such as Mike's own commit or pull. That is THREADBEAR-3P's symptom, so it
-     needs Mike's call.
-2. **Moves F2: the old owner's sync takes a moved thread back** (high impact, narrow
-   window; [notes](notes/thread-moves.md) F2).
-   - When S is the main Mac, S's sync flushes the thread before it hears `claimed`, so
-     `upsertThreads` transfers the row back to S. The move still ends done, and S puts
-     its copy away. The row then names a runner without the thread: phone commands
-     fail, and T's writes are refused.
-   - Fix: the backend refuses an owner transfer when the thread's latest switched move
-     went from the writer to the row's runner. That is a Convex change.
-3. **Moves F3: after S restarts mid-move, both runners run turns** (medium).
-   - `rt.moving` is memory only, so a restarted S is live and unfrozen until its first
-     `moves:moves` snapshot. Schedules and commands start turns there while T adopts.
-   - Fix: keep `rt.moving` on disk.
-   - Moves F4 (S away over a day after packing) and F5 (frozen for good after missing a
-     move's end) need moves listed by id. F6: a failed put-away should retry.
-4. **Schedules A and B: an edit from a lagging view sends a run twice** (medium-low;
-   [notes](notes/schedule-leasing.md)).
-   - A: `saveSchedule` replaces the whole row. An edit saved from a view older than the
-     last `scheduleRan` rolls `nextRunAt` back, so the slot runs again.
-   - B: a one-off paused between its send and its record loses `finishedAt`, so
-     resuming it sends it again.
-   - Fix (`*_fixed` hold): `saveSchedule` keeps the run fields unless the timing
-     changed, and `scheduleRan` records `finishedAt` for a one-off whose `at` is
-     unchanged. That changes backend semantics.
-   - C (low): a delete loses to a concurrent edit, which inserts the row again.
-5. **Shared memory: a put that commits late, after a newer one** (low).
+1. **Shared memory: a put that commits late, after a newer one** (low).
    - Across a handover, a put the old runner gave up on can still commit after a later
      one, leaving the older version in Convex.
    - Fix: a put generation, checked by `putMemoryFiles`. That is an API change.
@@ -310,7 +310,7 @@ Most severe first.
    - Also found by reading: a transient read error on the main Mac sends `gone`; one
      refused batch stalls every batch after it; a lost manifest turns synced files into
      "there first".
-6. **Commands and runner requests** ([notes](notes/commands-requests.md)).
+2. **Commands and runner requests** ([notes](notes/commands-requests.md)).
    - A request claim can stay claimed for 7 days, until the prune, after a failed hand
      back or a stale reclaim. `docs/lifecycles.md` said it ended with the asking
      card's hour; it now says what happens.
@@ -319,22 +319,15 @@ Most severe first.
      and order is lost across that handover.
    - `relay:queueCommand` has no idempotency key, so a retried `send_message` after a
      lost answer is delivered twice.
-7. **Login pools F2 and F4** (low).
+3. **Login pools F2** (low).
    - F2: a restart forgets `ranDry`, so one turn is wasted on a login still out.
-   - F4: a shared login taken back keeps running turns through its live CLI session.
-   - Fixes are modelled in `failoverFixed`: persist `ranDry`, and release removed
-     logins' sessions.
-8. **Hibernate** ([notes](notes/hibernate-wake.md)).
-   - B3 (low-medium): an app-restart watch cuts a later sleep short. A thread asks Mike
-     to restart the app, he hibernates it until tomorrow, and the app's next update
-     wakes it hours early.
+4. **Hibernate B1, B2, B4, B6** (low; [notes](notes/hibernate-wake.md)).
    - B4: a stale words answer applies to a newer ask.
    - B1: a turn can start on a sleep whose time passed before its timer fired.
    - B2: one thread that can't save stops every or-if-inbox-empties wake.
    - B6: "one at a time" lets the next sleeper wake when the first isn't in the Inbox.
-9. **Worktrees F3 to F5** (low, each needs a crash or a race).
+5. **Worktrees F3 and F5** (low, each needs a hard crash).
    - F3: an unarchive during cleanup, then a crash, leaves a thread working in a spare.
-   - F4: a time-of-check to time-of-use gap between the patch check and `import()`.
    - F5: a crash between checkout and the `made` save leaks a slot.
 
 ## Accepted tradeoffs, confirmed unchanged

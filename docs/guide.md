@@ -389,7 +389,7 @@ the clip or sound you're on. A note with a small coloured ring points at part of
 picture, circled there in the same colour; the pen on the pane's bar hides
 those marks, and then one shows only while you point at its note. Along the
 bottom is a small picture of every option: click one to see it, and tick the
-ones you want, or None of them at the end of the row. Ticks show as chips over the message box, each with × to take
+ones you want. Ticks show as chips over the message box, each with × to take
 it back, and your next message (or Return with nothing typed) sends them as
 the review's answer with whatever you wrote or pasted. Another chip names the
 option you're looking at, the picture, and how far into a clip: your next
@@ -653,7 +653,7 @@ shown on the composer (the box you type in) and changed by clicking it.
   harm, it goes ahead and the thread says "Allowed by the reviewer" with its
   reason. If the reviewer has doubts, or can't run (no pool, a private folder,
   a card or brief too long to read whole), the card comes to you after a note
-  with its reason. It treats everything it reads as data, and text trying to
+  with its reason. If it ran out of time or failed, the note says just that. It treats everything it reads as data, and text trying to
   tell it what to answer is a reason to hand you the card. Cards that hand out
   access lasting past the one action (switching a thread to more access,
   starting a thread with more, a schedule, moving a thread, changing its
@@ -1064,6 +1064,12 @@ started, and ones a tool or a schedule started, don't archive this way,
 unless you turn on Settings > Notifications > Quiet inbox (`"quietInbox": true`
 in `runner.json`, off by default).
 
+Any thread, yours too, can archive itself when another thread messages it
+that its work is done or handled there and it has nothing left for you: the
+thread that fixed what a Sentry thread was asking about tells it so, and it
+goes. Not over a reply to your own message you haven't read yet: that one
+stays in the inbox, with a note saying why.
+
 With Quiet inbox on, one of your own threads that finishes with nothing for
 you is archived too when a strong model (Opus, or Codex when your pool's
 Claude logins are out of room) judges you didn't need to read the reply, with
@@ -1337,7 +1343,9 @@ From the top, and only when there's something to show:
   check, an open review thread, changes asked for, or a new review or
   comment from someone else goes to the thread as a message to fix it. If
   `~/.threadbear/pr-auto-fix.md` is there, the message says to follow its
-  rules. Once the PR is approved, the thread asks you whether to merge it:
+  rules. A merge conflict is resolved by merging the base branch into the
+  PR branch rather than rebasing or force-pushing. Once the PR is approved,
+  the thread asks you whether to merge it:
   it never merges by itself. While all the PRs a thread watches wait for
   review, the thread snoozes for a day. A thread on Auto can turn the wand
   on for its own PRs.
@@ -1575,6 +1583,8 @@ editor on Once with that time filled in, ready to check and save, and
 a minute after the thread's login has room again (or, on a pool, the first
 of its logins of that kind), or with room left, after the next reset of a
 limit it has used. With old readings, or none saying when, it's greyed out.
+To hide the arrow, turn off Settings > Appearance > Message box > Show
+the Send later arrow; right-clicking Send still offers the same menu.
 A schedule sends only words, so pictures in the box stay there.
 
 The Scheduled view lists them under Active, Paused and Done, with
@@ -2186,7 +2196,10 @@ lists. Every change lists who reviews, in order: drag them into the order you wa
 provider you have a login for (Grok, say), and pick each one's model and
 effort in the same model picker as the message box. The first that isn't the thread's own provider and has a login
 with room does the review, so when one runs out for the week, the next
-takes over. You can list a provider more than once on different models.
+takes over. A reviewer that only finds out it's out once it starts (a
+spent Grok balance, say) hands the review to the next with room straight
+away, and its login is passed over until it has room again (on a panel,
+to a lab not already on it). You can list a provider more than once on different models.
 Gemini reviews through the Gemini login on a Google plan (above), or
 through OpenCode: give OpenCode a Google AI Studio key
 (`opencode auth login google`) and its Gemini models show up under
@@ -2211,11 +2224,20 @@ its severity dot, clickable file and line, and claim (click a row for the
 reviewer's case and what the agent did about it, and Full reply for the
 reviewer's own words). Your thread is asked to answer each one before it finishes,
 and anything left for you comes as a question. Anything it fixed gets reviewed
-again, just the new change, until a round finds nothing. Once the review rounds
+again, just the new change, until a round finds nothing.
+
+A review shouldn't grow the job. The reviewer says of each finding whether
+your change caused it or it was already there, and one that was already
+there, in code the change didn't touch, is set aside: not fixed, and listed
+in the reply and on the checklist as Set aside, with what it is, so you can
+ask for it as a job of its own. The fixes may come to as many lines as the
+change itself (50 at least). Past that the thread stops and asks you whether
+to keep the bigger fix, and no further review runs until you answer. A
+fix is reviewed by one reviewer unless the change itself went to the panel. Once the review rounds
 finish, any round that ended quietly (nothing asked of you and no error) folds
 into `Worked for …`, including its wait and wake lines, checklist, tool steps,
 and fix reply (expanding `Worked for …` shows each round's checklist with Fixed,
-Disputed or Left for you), leaving one quiet line over the reply saying who
+Disputed, Set aside or Left for you), leaving one quiet line over the reply saying who
 reviewed and how it came out (how many are still open); click it to see every
 finding. A round that asks you something or hits an error stays visible. Either
 way it stays off the done card, as it happens in the background. The review thread is archived when it's
@@ -2579,7 +2601,7 @@ Threadbear can watch your inbox for emails your threads care about. Every few mi
 
 The runner holds no mail login: your command reads the mail. The easiest way to connect an inbox is through **Recipes > Email watcher > Add**, where an agent asks which mail provider you use (Gmail, iCloud, Fastmail, work IMAP or a PlugBear Connectors gateway), writes a small script that reads credentials from the macOS Keychain, tests it, and updates `runner.json`.
 
-You can also configure `mailWatch` in `runner.json` directly: `command` (prints a JSON list of emails, each with `id`, `from`, `subject` and the start of its `text`, plus optional `account`, `date`, `url` and `threadId`; it receives `THREADBEAR_MAIL_STATE`, a file it may keep its place in), `enabled` (`false` pauses it without removing `command`), `everyMinutes` (default `5`, down to `0.25`), `watchCommand` (the doorbell, below), `markCommand` (optional command run after sorting with a JSON array of `{ email, outcome, actions, threads, why }` on stdin, e.g. to apply Gmail status labels so you can see in your inbox whether each email was handled, saved for later or ignored), `digestAt` (default `["09:00", "16:00"]`), `folder` (where new threads start; default home), `decisions` (files of standing decisions; none means it never acts) and `act: false` to never act. Only the main Mac's runner looks. Each new email's sender, subject and first 1,500 characters go to the model with your recent threads' titles and briefs (never a private folder's).
+You can also configure `mailWatch` in `runner.json` directly: `command` (prints a JSON list of emails, each with `id`, `from`, `subject` and the start of its `text`, plus optional `account`, `date`, `url` and `threadId`; it receives `THREADBEAR_MAIL_STATE`, a file it may keep its place in), `enabled` (`false` pauses it without removing `command`), `everyMinutes` (default `5`, down to `0.25`), `watchCommand` (the doorbell, below), `markCommand` (optional command run after sorting with a JSON array of `{ email, outcome, actions, threads, why }` on stdin, e.g. to apply Gmail status labels so you can see in your inbox whether each email was handled, saved for later or ignored), `digestAt` (default `["09:00", "16:00"]`; set to `[]` to turn off piling and the twice-daily list so it only wakes, passes, holds or acts), `folder` (where new threads start; default home), `decisions` (files of standing decisions; none means it never acts) and `act: false` to never act. Only the main Mac's runner looks. Each new email's sender, subject and first 1,500 characters go to the model with your recent threads' titles and briefs (never a private folder's).
 
 ### What an agent may do after an email
 

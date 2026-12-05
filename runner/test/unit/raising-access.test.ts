@@ -36,7 +36,7 @@ function setup(callerMode: PermissionMode, control?: (h: H) => H['runner'], sche
   const other = start(h, 'Other work', 'full');
   const askOther = start(h, 'Careful work', 'ask');
   const me = start(h, 'Me', callerMode);
-  const list = buildThreadbearTools(control ? control(h) : h.runner, me.id, () => h.clock.now(), schedules ? schedules(sched) : sched, projects, undefined, { sleep: async () => {} });
+  const list = buildThreadbearTools(control ? control(h) : h.runner, me.id, () => h.clock.now(), schedules ? schedules(sched) : sched, projects, undefined, { sleep: async () => {}, otherThreadsNote: false });
   // The handler as the SDK runs it: what Claude's CLI does once its own
   // allowedTools rule (from a tool-wide "Always allow") or Auto's
   // classifier has let the call through.

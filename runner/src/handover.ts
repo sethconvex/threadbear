@@ -1074,6 +1074,10 @@ export class ThreadRouter implements ThreadControl {
     return this.runner.unreadMessage(threadId);
   }
 
+  threadMessages(threadId: string): ReturnType<Runner['threadMessages']> {
+    return this.runner.threadMessages(threadId);
+  }
+
   cardReopened(threadId: string): boolean {
     return this.runner.cardReopened(threadId);
   }

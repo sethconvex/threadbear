@@ -949,7 +949,7 @@ output cannot renew image work. Rejected oversized output imports no images.
   wake a thread, pass an email to an open thread's agent (after a second,
   stronger model call agrees, at most three a day per thread), add an email
   to a thread's next turn, start a thread (to act on an email, or the
-  twice-daily list) and keeps `runner/mail-watch.json` in the data folder
+  twice-daily list unless `mailWatch.digestAt` is `[]`) and keeps `runner/mail-watch.json` in the data folder
   (the ids it has seen, the list's emails and the day's counts). A thread an
   email woke or was passed to is held to Auto, with sending tools asking you,
   until you next write in it (guide, "What an agent may do after an email").

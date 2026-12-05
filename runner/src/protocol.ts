@@ -770,7 +770,8 @@ export type TurnErrorKind = 'usageLimit' | 'contextWindow' | 'auth' | 'network';
 // an id that stays the same across rounds; outcome is the reviewed
 // agent's answer (end_turn's findings), absent until it gives one.
 export type ReviewSeverity = 'high' | 'medium' | 'low';
-export type ReviewOutcome = 'fixed' | 'disputed' | 'left';
+// parked: true, but already there before the change, so not fixed here.
+export type ReviewOutcome = 'fixed' | 'disputed' | 'left' | 'parked';
 // by: which of a panel found it (its reviewer line), on a round several
 // reviewed.
 export type ReviewFinding = { id: number; round: number; severity: ReviewSeverity; claim: string; where?: string; case?: string; outcome?: ReviewOutcome; note?: string; by?: string };

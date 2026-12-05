@@ -1343,6 +1343,14 @@ export const appSchema = defineSchema({
     runRequestedAt: v.optional(v.string()),
     runRequestedAuthority: v.optional(v.string()),
     runRequestedBy: v.optional(v.union(v.literal('full'), v.literal('ask'), v.literal('auto'))),
+    // Internal rearm tracking (stripped from schedules/schedulesSince queries):
+    // `postRearm` lists the `updatedAt` strings written at or after the latest
+    // explicit `rearm: true` (clock-skew-safe), and `supersededRunAt` records a
+    // pre-rearm run's `lastRun.at` so runner retries with the rearmed revision
+    // cannot cancel the replacement. (`rearmedAt` kept optional for rows from 8e437fe06.)
+    rearmedAt: v.optional(v.string()),
+    postRearm: v.optional(v.array(v.string())),
+    supersededRunAt: v.optional(v.string()),
     // When what a runner reads last changed (API 48), for sync:schedulesSince.
     // A claim doesn't move it: runners aren't told about claims, so a claim
     // re-runs nobody. Rows from before have none until they're next written,

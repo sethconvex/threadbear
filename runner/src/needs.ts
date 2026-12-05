@@ -747,6 +747,71 @@ export function deadEndNudged(events: PersistedEvent[]): boolean {
   return nudgedSince(events, DEAD_END_NUDGE);
 }
 
+// Work that another open thread owns, finished here and left in the inbox
+// anyway. On 3 and 4 Dec 2026 Mike opened such threads four times to say
+// "another thread is on this, archive it": an Omi sweep that had sent its
+// bugs and cost numbers to the thread doing that work (20fcb4ca) and then
+// asked him that thread's question itself (b54f1d46), and a Sentry thread
+// still asking him what to do about runner freezes after the thread he had
+// pointed at it (asking "is this related?") fixed them (456da79f). So
+// end_turn asks once a turn, naming the threads by id only: their titles
+// and cards are other agents' words (read_thread has its own checks).
+export const HANDOFF_NUDGE = 'Not ended: this turn you passed work to another thread that is still open';
+export function handoffNudge(ids: string[]): string {
+  return `${HANDOFF_NUDGE} (${ids.map((id) => `thread:${id}`).join(', ')}). If that thread owns what's left, put anything still for the user (a question, a follow-up, a number they wanted) in a send_message to it, so they deal with it where the work is, and end with needs "nothing" and archive: true. If something on this card is this thread's own, call end_turn again as you were: this note comes once a turn.`;
+}
+export function handoffNudged(events: PersistedEvent[]): boolean {
+  return nudgedSince(events, HANDOFF_NUDGE);
+}
+export const SETTLED_ELSEWHERE_NUDGE = 'Not ended: the user pointed you this turn at another thread that is still waiting on them';
+export function settledElsewhereNudge(ids: string[]): string {
+  return `${SETTLED_ELSEWHERE_NUDGE} (${ids.map((id) => `thread:${id}`).join(', ')}). If your work here answers or settles what it asks, tell it so with send_message (what settled it, and that it can archive itself), so the user doesn't have to. If not, call end_turn again as you were: this note comes once a turn.`;
+}
+export function settledElsewhereNudged(events: PersistedEvent[]): boolean {
+  return nudgedSince(events, SETTLED_ELSEWHERE_NUDGE);
+}
+// The other end of those: a thread told by another this turn that its work
+// is done or handled there, still ending as a Done card in Mike's inbox. The
+// Sentry thread 456da79f, told by a3c171b9 that 8336117de fixed its runner
+// freezes (5 Dec 2026), had only archive's "when the user asked" to go on.
+// Asked once a turn, only in a turn another thread's message was in (not a
+// report from one it started: Runner.threadMessages).
+export const SETTLED_HERE_NUDGE = 'Not ended: another thread messaged you this turn';
+export function settledHereNudge(ids: string[]): string {
+  return `${SETTLED_HERE_NUDGE} (${ids.map((id) => `thread:${id}`).join(', ')}). If it says the work here is done or handled there, and nothing on your card is still for the user, end with needs "nothing" and archive: true, so they needn't archive it. If not, call end_turn again as you were: this note comes once a turn.`;
+}
+export function settledHereNudged(events: PersistedEvent[]): boolean {
+  return nudgedSince(events, SETTLED_HERE_NUDGE);
+}
+// And never over a reply to the user's own message they haven't read.
+export const KEEPS_ANSWER = "Not ended: archiving now would hide your earlier reply to the user, which they haven't read yet. Leave archive out, so it stays where they'll see it.";
+// Threads Mike linked (thread:<id>) in his messages this turn: whole ids
+// only, as a short one may be anyone's.
+const THREAD_LINK = /\(thread:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)/gi;
+export function threadsMikeLinked(events: PersistedEvent[]): string[] {
+  const out = new Set<string>();
+  for (const e of events) {
+    if (e.type !== 'user.message' || (e.origin && e.origin !== 'phone') || sentByAgent(e.text)) continue;
+    for (const m of e.text.matchAll(THREAD_LINK)) out.add(m[1].toLowerCase());
+  }
+  return [...out];
+}
+
+// A one-off schedule_message to a new thread from a thread whose own work it
+// checks on. 20fcb4ca, moving Earshot onto Modal, booked "24h Modal spend &
+// Earshot batching latency check" as a new thread (3 Dec 2026); it ran the
+// next morning as a thread of its own in Mike's inbox while 20fcb4ca was
+// still on the same costs, and he had to say so and archive it (1de0b9db).
+// Asked once a turn, as a reminder for Mike or another project's job is
+// rightly a thread of its own.
+export const SCHEDULE_HERE_NUDGE = "Not scheduled: a one-off run in a new thread lands in the user's inbox as a thread of its own.";
+export function scheduleHereNudge(): string {
+  return `${SCHEDULE_HERE_NUDGE} If it checks on this thread's own work (how a change held up, a cost or a number after a day), schedule it here instead: leave out new_thread and its folder and thread settings, so it runs where the work and its context are (this thread hibernates while idle and wakes for it). If it's separate from this thread's work (a reminder for the user, a job for another project), call schedule_message again as it was: this note comes once a turn.`;
+}
+export function scheduleHereNudged(events: PersistedEvent[]): boolean {
+  return nudgedSince(events, SCHEDULE_HERE_NUDGE);
+}
+
 // An answer that hands a step back to the agent. By its label, as the wording
 // asks for these words and agents keep to them: "Can you do it?", "Can you do
 // it in Chrome?", "Connected, you do it", "Do it for me later".

@@ -93,7 +93,7 @@ export const newThreadsPart = {
     // held back until Mike writes there (runner/outside.ts). A thread that
     // a held-back one starts is held back too.
     outside?: string;
-  }): { thread: ThreadSummary; turnId: string } {
+  }, { probed }: { probed?: ReadonlySet<string> } = {}): { thread: ThreadSummary; turnId: string } {
     if (!params.text && !params.images?.length && !params.videos?.length) throw new RpcError(ErrorCode.badParams, 'text or images required');
     checkImages(params.images ?? []);
     checkVideos(params.videos ?? []);
@@ -106,7 +106,7 @@ export const newThreadsPart = {
       for (const p of projectIds) projects.get(p);
     }
     const warmId = params.id === undefined && !projectIds.length ? params.warmId : undefined;
-    const { st, notes, loginNote, spare } = this.makeThread(params, warmId);
+    const { st, notes, loginNote, spare } = this.makeThread(params, warmId, probed);
     if (params.starred) st.rec.starredAt = this.isoNow();
     if (spare) this.cli(st, { kind: 'claim', spare });
     if (projectIds.length) this.projects!.changeMembership(st.rec.id, { add: projectIds, by: 'mike' });
@@ -255,13 +255,13 @@ export const newThreadsPart = {
     coordinatorHelperFor?: string;
     id?: string;
     keepPick?: boolean;
-  }, warmId?: string): { st: ThreadState; notes: string[]; loginNote?: string; spare?: Spare } {
+  }, warmId?: string, probed?: ReadonlySet<string>): { st: ThreadState; notes: string[]; loginNote?: string; spare?: Spare } {
     // A request waiting for model catalogs can try again with the warm CLI.
     const warm = warmId && this.spare?.id === warmId && !this.threads.has(warmId) ? this.spare : undefined;
     let draft;
     try {
       this.checkAccepting();
-      draft = this.draftRecord(params, warm);
+      draft = this.draftRecord(params, warm, probed);
     } catch (e) {
       if (!(e instanceof ModelListsPending)) this.claimSpare(warm?.id)?.session.kill();
       throw e;
@@ -311,7 +311,7 @@ export const newThreadsPart = {
     detached?: boolean;
     coordinatorHelperFor?: string;
     id?: string;
-  }, ids?: { id: string; sessionId: string }): { rec: ThreadRecord; account: Account; poolId?: string; notes: string[]; loginNote?: string } {
+  }, ids?: { id: string; sessionId: string }, probed?: ReadonlySet<string>): { rec: ThreadRecord; account: Account; poolId?: string; notes: string[]; loginNote?: string } {
     // A box runs one thread (docs/virtual-runners.md, decision 1): only that
     // one, once, under its own id. Anything else asks the main Mac
     // (create_thread from a box files a request, as from any runner key).
@@ -331,7 +331,7 @@ export const newThreadsPart = {
     let usesFallback = false;
     const modelFallback = Boolean(params.origin === 'schedule' && params.poolId && params.model && params.modelFallback && !accountId);
     if (accountId === undefined && (params.poolId !== undefined || !peekRunnerJson(this.cfg.home).defaults?.keepAccount)) {
-      const picked = this.pickForNew({ poolId: params.poolId, cwd, model, modelFallback, provider: params.provider, onlyProvider: params.onlyProvider });
+      const picked = this.pickForNew({ poolId: params.poolId, cwd, model, modelFallback, provider: params.provider, onlyProvider: params.onlyProvider, probed });
       if (picked) {
         ({ poolId, accountId } = picked);
         usesFallback = picked.useDefaultModel === true;
