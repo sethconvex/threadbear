@@ -663,6 +663,31 @@ test('Mike writing to a quietly archived thread writes a revive line, and an age
   assert.match(String(second.putAwayWhy), /^Hibernated by you on .*, until the runner next starts\.$/);
 });
 
+test("tb red-watch's note to a hibernated fix thread writes no revive line, with the owner's token or a thread's key", async () => {
+  const h = setup();
+  const id = mine(h, 'Runner tests (runner.yml) is red on main');
+  finish(h, id);
+  await settle();
+  const hibernate = () => h.runner.update({ threadId: id, snoozedUntil: 'restart', byAgent: true });
+  const red = 'Runner tests (runner.yml) failed on main again: https://github.com/o/r/actions/runs/1';
+  hibernate();
+  // As tb red-watch sends it on the owner's token (red-watch.ts sendParams).
+  h.runner.send(id, red, [], { origin: 'runner', wakeReason: "Main's CI failed again" });
+  await settle();
+  // Run with a thread's key, the gate drops its origin and says notOwner (4 Dec 2026).
+  finish(h, id);
+  await settle();
+  hibernate();
+  h.runner.send(id, red, [], { notOwner: true });
+  await settle();
+  assert.deepEqual(h.lines().filter((l) => l.kind === 'revive'), []);
+  finish(h, id);
+  await settle();
+  hibernate();
+  h.runner.send(id, 'Did that fix land?');
+  await until(() => h.lines().some((l) => l.kind === 'revive'), 'the revive line');
+});
+
 test('replyHasVisuals detects rendered diagrams, html blocks and inline images while ignoring code examples', () => {
   assert.equal(replyHasVisuals('Here is the chart:\n![chart](/tmp/chart.png)'), true);
   assert.equal(replyHasVisuals('Interactive version:\n![demo](/tmp/demo.html)'), true);

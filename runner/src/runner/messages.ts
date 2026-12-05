@@ -25,9 +25,12 @@ export function scheduledMessageId(threadId: string, scheduleId: string, run: st
 // from move_thread, which once stopped the turn that sent it on a move to
 // another login). Never one carrying outside content (runner/outside.ts),
 // which a thread's own key can send with no origin (Gemini's review, 3 Dec
-// 2026: it could steer into a compacting turn as his would).
-export function fromMike(text: string, opts: Pick<SendOptions, 'origin' | 'outside'>): boolean {
-  if (opts.outside) return false;
+// 2026: it could steer into a compacting turn as his would). Nor one sent
+// with a thread's key (notOwner, rpc-gate.ts), which drops any origin it
+// gave: tb red-watch's "failed on main again" note, run with one, revived a
+// hibernated fix thread as if he had picked it back up (4 Dec 2026).
+export function fromMike(text: string, opts: Pick<SendOptions, 'origin' | 'outside' | 'notOwner'>): boolean {
+  if (opts.outside || opts.notOwner) return false;
   if (opts.origin && opts.origin !== 'phone') return false;
   return !sentByAgent(text);
 }
