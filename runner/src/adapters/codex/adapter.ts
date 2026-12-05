@@ -760,6 +760,7 @@ export class CodexSession implements AgentSession {
       requestQuestion: (req) => this.sink.requestQuestion(req),
       rules: () => this.rules,
       addRules: (rules) => this.addRules(rules),
+      planFirst: () => this.mode === 'plan',
       note: (text) => this.sink.output({ kind: 'event', event: { type: 'system.note', text } }),
       cwd: () => this.cwd,
       turnCwd: (turnId) => {

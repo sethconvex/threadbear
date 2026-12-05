@@ -2117,7 +2117,7 @@ export class AcpSession implements AgentSession {
       // has no gate of its own for that; Codex's review, 29 Nov 2026).
       outside = reachesOut || !paths.every((f) => this.inFolder(f));
       const diffsHavePaths = allDiffs.every((d) => typeof d.path === 'string' && d.path.length > 0);
-      if (!code && !outside && diffsHavePaths && otherContent.length === 0 && this.rules.has(EDIT_RULE)) return this.answer(id, options, true, callId);
+      if (!code && !outside && diffsHavePaths && otherContent.length === 0 && this.mode !== 'plan' && this.rules.has(EDIT_RULE)) return this.answer(id, options, true, callId);
     } else if (checkPaths.length && kind !== 'read' && kind !== 'search' && kind !== 'fetch' && kind !== 'think') {
       // A kind that doesn't say what it does, naming a file that runs.
       codeBefore = this.runsAsCode(checkPaths);
@@ -2125,8 +2125,9 @@ export class AcpSession implements AgentSession {
     } else if (codePaths.length) {
       codeBefore = this.runsAsCode(codePaths);
     }
-    // A saved rule doesn't stand in for a file that runs as code.
-    if (!code && rule && this.rules.has(rule)) return this.answer(id, options, true, callId);
+    // A saved rule doesn't stand in for a file that runs as code, nor apply
+    // in Plan first, where every change waits on Mike (Daybreak 232).
+    if (!code && rule && this.mode !== 'plan' && this.rules.has(rule)) return this.answer(id, options, true, callId);
 
     const title = command
       ? firstLineSafely(command, 200, '…')
@@ -2298,7 +2299,7 @@ export class AcpSession implements AgentSession {
         input: card.input,
         wholeInput: shellCard ? shown : fullData!,
         ...(opaque ? { noReview: true as const } : {}),
-        canAlwaysAllow: !code && (editRule || Boolean(rule)),
+        canAlwaysAllow: !code && this.mode !== 'plan' && (editRule || Boolean(rule)),
         fullAllows: true,
         signal: pending.abort.signal,
       });
@@ -2335,7 +2336,7 @@ export class AcpSession implements AgentSession {
       this.sink.output({ kind: 'event', event: { type: 'system.note', text: `The folder for "${firstLineSafely(command, 80, '…')}" changed while it waited for an answer, so it wasn't run. The agent can ask again.` } });
       return this.answer(id, options, false, callId);
     }
-    if (a.decision === 'allowAlways' && !code) {
+    if (a.decision === 'allowAlways' && !code && this.mode !== 'plan') {
       if (editRule) this.addRules([EDIT_RULE]);
       else if (rule) this.addRules([rule]);
     }

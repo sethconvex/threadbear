@@ -92,8 +92,9 @@ import { RpcServer } from './rpc.ts';
 import { AppSeen } from './app-seen.ts';
 import { realClock } from './clock.ts';
 import { acquireLock } from './lock.ts';
-import { guardRunnerPaths, isDirectory, removeTempFiles, removeTempFilesAsync } from './fsutil.ts';
+import { guardRunnerPaths, isDirectory, isRunnerSecret, removeTempFiles, removeTempFilesAsync } from './fsutil.ts';
 import { protectedRunnerPaths } from './secrets-guard.ts';
+import { useGitSnapshotHome } from './safe-git.ts';
 import { Models } from './models/index.ts';
 import { SettingsService, modelMethods, settingsMethods } from './settings.ts';
 import { SelfProfiler, profileMethods, watchStalls } from './self-profile.ts';
@@ -304,6 +305,8 @@ async function main(): Promise<void> {
   // the server is listening so startup doesn't stall on it.
   removeTempFiles(cfg.home, paths.run(cfg.home));
   guardRunnerPaths(protectedRunnerPaths(cfg.home));
+  // git's private copies of a repo's config go in there too (safe-git.ts).
+  useGitSnapshotHome(cfg.home, isRunnerSecret);
 
   const registry = new ProcessRegistry(paths.run(cfg.home), log);
   const registryKey = readRegistryKey(cfg.home);

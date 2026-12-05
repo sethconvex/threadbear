@@ -51,7 +51,7 @@ import type {
 import { agentsStillWorking, ErrorCode, LIMITS, PROTOCOL_VERSION, RpcError, sentByAgent } from './protocol.ts';
 import { cliName, providerName, providersForHello } from './providers.ts';
 import { unsupportedResetMessage } from './reset-hint.ts';
-import { ceilingMode, lowerMode, raises } from './access.ts';
+import { ceilingMode, leavesPlan, lowerMode, PLAN_EXIT_REFUSED, raises } from './access.ts';
 import type { ArchivedBy, ArchiveVerdict, UnarchiveVerdict, LibrarianStatus, LooseEnd, Project, Schedule } from './protocol.ts';
 import type { ProjectTask } from './project-tasks-store.ts';
 import { Projects } from './projects.ts';
@@ -5382,6 +5382,10 @@ export class Runner {
     this.checkControlCeiling(params.threadId, params.controlCeiling);
     const { rec, rt } = st;
     if (params.permissionMode !== undefined) this.checkRaiseOverCeiling(st, params.permissionMode);
+    // An agent never takes a thread out of Plan first: Mike does, by
+    // approving its plan (approvals.ts) or picking a mode in the app
+    // (Daybreak 232). Checked here too, below every agent path.
+    if (params.byAgent && params.permissionMode !== undefined && rec.permissionMode && leavesPlan(params.permissionMode, rec.permissionMode)) throw new RpcError(ErrorCode.notAllowed, PLAN_EXIT_REFUSED);
     if (this.activeCoordinator(rec.id) && params.archived) {
       throw new RpcError(ErrorCode.badParams, 'Pause this project’s coordinator before archiving its conversation.');
     }

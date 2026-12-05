@@ -288,6 +288,20 @@ test("an agent's own \"always\" is never picked: Always allow stays Threadbear's
   assert.equal(r.cards.length, 1, 'the second edit needed no card');
 });
 
+// Daybreak 232 (5 Dec 2026): a rule saved before doesn't answer in Plan
+// first, and none is saved there.
+test('Plan first: a saved edit rule asks, with no Always allow, and none is kept', async () => {
+  const r = rig({ mode: 'plan', opts: { allowRules: [EDIT_RULE] }, answer: () => ({ decision: 'allowAlways' }) });
+  const s = r.start();
+  await turn(r, s, `write ${path.join(r.cwd, 'a.txt')} hi`);
+  assert.equal(r.cards.length, 1, 'it asked');
+  assert.equal(r.cards[0].canAlwaysAllow, false);
+  assert.ok(!r.outputs.some((o) => o.kind === 'allowRules'), 'no rule kept');
+  await s.setPermissionMode('ask');
+  await turn(r, s, `write ${path.join(r.cwd, 'b.txt')} hi`, 'turn-2');
+  assert.equal(r.cards.length, 1, 'in Ask the rule answers again');
+});
+
 test('no plain allow on offer: it is cancelled, never allowed', async () => {
   const r = rig({ mode: 'full', env: { FAKE_ACP_NO_ONCE: '1' } });
   const s = r.start();

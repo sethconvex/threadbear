@@ -12,6 +12,7 @@ import type { PermissionMode } from './protocol.ts';
 import { AGENT_MESSAGE_PREFIX, ErrorCode, RpcError, sentByAgent } from './protocol.ts';
 import { above, MODE_NAMES, raises, scheduleModes, type Authority } from './threadbear-mcp.ts';
 import { ceilingMode } from './runner/ceiling.ts';
+import { leavesPlan, PLAN_EXIT_REFUSED } from './access.ts';
 import { scheduleAuthority } from './schedule-authority.ts';
 
 type Params = Record<string, unknown>;
@@ -163,6 +164,12 @@ export class CallerGate {
     // A snooze too (`tb snooze` from a thread): its waking then follows the
     // agent's rules, not Mike's (HibernationPart.wake, quietWake).
     if (method === 'threads.update' && (p.cwd !== undefined || p.accountId !== undefined || p.poolId !== undefined || (p.snoozedUntil !== undefined && p.snoozedUntil !== null))) p = { ...p, byAgent: true };
+    // A mode change too, so the runner that has the thread checks it left
+    // Plan first by Mike alone, whatever this one knows of it (runner.ts).
+    if (method === 'threads.update' && p.permissionMode !== undefined) p = { ...p, byAgent: true };
+    // Out of Plan first only by Mike, approving the plan or picking the mode
+    // in the app: never a thread's key, at any access (Daybreak 232).
+    if (method === 'threads.update' && typeof p.permissionMode === 'string' && str(p, 'threadId') && leavesPlan(p.permissionMode as PermissionMode, this.savedMode(str(p, 'threadId')!))) throw new RpcError(ErrorCode.notAllowed, PLAN_EXIT_REFUSED);
     // A CLI started ahead of a new thread is for the app's new-thread page
     // (runner/warm-start.ts): a thread neither starts one nor takes the app's.
     if (method === 'threads.warm') throw new RpcError(ErrorCode.notAllowed, "Starting a CLI ahead of a new thread is the app's to do.");
