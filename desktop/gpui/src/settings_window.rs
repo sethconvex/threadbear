@@ -274,7 +274,7 @@ pub(crate) struct SettingsWindow {
     resolve_error: Option<String>,
     /// Pools, as edited (`settings_window/pools.rs`).
     pools: pools::PoolsDraft,
-    /// Agent Plugins (experimental, `settings_window/plugins.rs`).
+    /// Agent Plugins (`settings_window/plugins.rs`).
     plugins: plugins::PluginsDraft,
     /// Phone & browser's list and pairing (`settings_window/devices.rs`).
     devices: devices::DevicesDraft,
@@ -570,17 +570,6 @@ impl SettingsWindow {
         this
     }
 
-    fn visible_tabs(&self, cx: &App) -> Vec<Tab> {
-        let plugins_on = self
-            .app
-            .upgrade()
-            .is_some_and(|a| a.read(cx).agent_plugins_enabled());
-        Tab::ALL
-            .into_iter()
-            .filter(|t| *t != Tab::Plugins || plugins_on)
-            .collect()
-    }
-
     pub(crate) fn show(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         let was_searching = !self.search_query(cx).is_empty();
         if self.tab == tab && !was_searching {
@@ -608,7 +597,7 @@ impl SettingsWindow {
 
     /// The section above or below the one showing, stopping at the ends.
     fn step_section(&mut self, step: i32, window: &mut Window, cx: &mut Context<Self>) {
-        let tabs = self.visible_tabs(cx);
+        let tabs = Tab::ALL.to_vec();
         let at = tabs.iter().position(|t| *t == self.tab).unwrap_or(0) as i32 + step;
         if let Some(tab) = usize::try_from(at).ok().and_then(|i| tabs.get(i)) {
             self.show(*tab, window, cx);
@@ -864,7 +853,7 @@ impl SettingsWindow {
             });
 
         let mut nav_items: Vec<AnyElement> = Vec::new();
-        for tab in self.visible_tabs(cx) {
+        for tab in Tab::ALL {
             if tab.divider_before() {
                 nav_items.push(
                     div()
@@ -2880,16 +2869,7 @@ impl Render for SettingsWindow {
                 )
                 .child(crate::tips::window_presses());
         }
-        let active_tab = if self.tab == Tab::Plugins
-            && !self
-                .app
-                .upgrade()
-                .is_some_and(|a| a.read(cx).agent_plugins_enabled())
-        {
-            Tab::General
-        } else {
-            self.tab
-        };
+        let active_tab = self.tab;
         let mut sections = if searching {
             self.render_search(&query, settings.as_ref(), window, cx)
         } else {

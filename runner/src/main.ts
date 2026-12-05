@@ -46,7 +46,7 @@ import { FrozenClis } from './frozen-cli.ts';
 import { KeepAwake } from './keep-awake.ts';
 import { experimentOn } from './experiments.ts';
 import { AgentArchive, ARCHIVE_EXPERIMENT, ARCHIVE_MCP_NAME, archiveMcpServer, archiveMethods } from './agent-archive.ts';
-import { AGENT_PLUGINS_EXPERIMENT, AgentPluginsStore, agentPluginMethods, wrapStdioWithCwd, type RunnerMcpServer } from './agent-plugins.ts';
+import { AgentPluginsStore, agentPluginMethods, wrapStdioWithCwd, type RunnerMcpServer } from './agent-plugins.ts';
 import { MemorySync } from './memory-sync.ts';
 import { MemoryVault, memoryToolControl, memoryVaultMethods, runnerVaultHooks, VAULT_EXPERIMENT } from './memory-vault.ts';
 import { RULES_PATH, rulesForThread, VaultRules, writesGlobalRules } from './vault-rules.ts';
@@ -469,7 +469,6 @@ async function main(): Promise<void> {
     publish: (payload) => runner.publish({ method: 'plugins.updated', params: payload }),
   });
   agentPlugins.syncSkills();
-  let lastPluginsOn = experimentOn(cfg.home, AGENT_PLUGINS_EXPERIMENT);
   const sessionMcpServers = (opts?: { coordinator?: boolean }): Record<string, RunnerMcpServer> => {
     const out: Record<string, RunnerMcpServer> = {};
     const archive = experimentOn(cfg.home, ARCHIVE_EXPERIMENT) ? archiveMcpServer() : undefined;
@@ -1677,13 +1676,6 @@ async function main(): Promise<void> {
   runner.onNotification((n) => {
     if (n.method === 'thread.updated') updates.threadChanged(n.params.thread.id);
     else if (n.method === 'thread.deleted') updates.threadChanged(n.params.threadId);
-    else if (n.method === 'settings.updated') {
-      const pluginsOn = experimentOn(cfg.home, AGENT_PLUGINS_EXPERIMENT);
-      if (pluginsOn !== lastPluginsOn) {
-        lastPluginsOn = pluginsOn;
-        agentPlugins.reload();
-      }
-    }
   });
   const artifactWatches = new ArtifactWatches({
     slug: (source) => sync.artifactWatchSlug(source),

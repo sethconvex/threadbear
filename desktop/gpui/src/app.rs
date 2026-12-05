@@ -1644,15 +1644,6 @@ impl Threadbear {
         self.runner_settings_state.unsupported()
     }
 
-    pub(crate) fn agent_plugins_enabled(&self) -> bool {
-        self.runner_settings().is_some_and(|raw| {
-            threadbear_core::runner_settings::RunnerSettings::decode(raw)
-                .experiments
-                .iter()
-                .any(|e| e.id == "agentPlugins" && e.on)
-        })
-    }
-
     /// The runner's settings (`settings.get`), for the pages that show some
     /// of them (the Librarian's Runs on), and Settings once it's here.
     pub(crate) fn load_runner_settings(&mut self, cx: &mut Context<Self>) {

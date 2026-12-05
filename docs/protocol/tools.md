@@ -163,12 +163,12 @@ version of the runner that started it, which may since have updated.
 
 ## Agent plugins
 
-Experimental support for local [agent-plugins.org](https://agent-plugins.org/)
-v1.0.0 folders (`runner/src/agent-plugins.ts`, `agentPlugins` experiment). Off
-by default; turn on `experiments.agentPlugins` in `runner.json` (or Settings >
-General > Experiments) to show Settings > Plugins.
+Support for local [agent-plugins.org](https://agent-plugins.org/) v1.0.0
+folders (`runner/src/agent-plugins.ts`), managed in Settings > Plugins. It was
+the `agentPlugins` experiment until 5 Dec 2026.
 
-- **`plugins.list`** `{}` -> `{ enabled: boolean, plugins: PluginView[] }`.
+- **`plugins.list`** `{}` -> `{ enabled: boolean, plugins: PluginView[] }`
+  (`enabled` is always `true` now, kept for tolerance).
   Each entry carries `id`, `dir`, `name`, optional `version` and
   `description`, `enabled`, `valid`, `trustState` (`"not-needed"`,
   `"untrusted"`, `"changed"`, `"trusted"`), `mcpCommands`, `skills`,

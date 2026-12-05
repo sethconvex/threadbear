@@ -1380,16 +1380,16 @@ The publishing runner also keeps `<home>/release-builds-requested.json`, the las
 release tags and whether their Mac builds are pending or requested on GitHub's `main`. A failed dispatch
 retries at the next hourly release check. This file contains tag names only.
 
-**Agent plugins** (`agentPlugins` experiment, off by default; `runner/src/agent-plugins.ts`).
-When switched on, Threadbear stores your added local plugin folders and trust
+**Agent plugins** (`runner/src/agent-plugins.ts`).
+Threadbear stores your added local plugin folders and trust
 digests in `<home>/agent-plugins.json`, keeps per-plugin writable `PLUGIN_DATA`
 folders under `<home>/agent-plugins-data/<id>/`, and records the exact skill
 symlinks it creates in `<home>/agent-plugins-links.json`. Enabled plugins link
 their `skills/<name>` folders into existing `~/.claude/skills`, `~/.codex/skills`
 and `~/.config/opencode/skills` folders (never overwriting user-owned skills)
-and pass trusted `mcp.json` servers into new threads. Turning the experiment
-off removes every Threadbear-managed skill symlink and stops injecting plugin
-MCP servers.
+and pass trusted `mcp.json` servers into new threads. Turning a plugin off or
+removing it removes its Threadbear-managed skill symlinks and stops injecting
+its MCP servers.
 
 Managed Codex downloads use approved SHA-256 pins in the runner release for the
 OpenAI GitHub npm archives. They are hashed before extraction, without npm lifecycle

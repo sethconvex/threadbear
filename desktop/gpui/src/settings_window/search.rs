@@ -138,7 +138,7 @@ impl SettingsWindow {
         if self.pools_matches(query, cx) {
             titles.push(SettingsSection::Pools.title().to_owned());
         }
-        if self.plugins_matches(query, cx) {
+        if self.plugins_matches(query) {
             titles.push(SettingsSection::Plugins.title().to_owned());
         }
         if self.runners_matches(query, cx) {
@@ -309,7 +309,7 @@ impl SettingsWindow {
             let sections = self.render_pools(window, cx);
             out.push(self.search_tab_group(Tab::Pools, sections, cx));
         }
-        if self.plugins_matches(query, cx) {
+        if self.plugins_matches(query) {
             let sections = self.render_plugins(window, cx);
             out.push(self.search_tab_group(Tab::Plugins, sections, cx));
         }
@@ -411,14 +411,7 @@ impl SettingsWindow {
         rules::matches_section(SettingsSection::Pools, query, &extra)
     }
 
-    fn plugins_matches(&self, query: &str, cx: &App) -> bool {
-        let plugins_on = self
-            .app
-            .upgrade()
-            .is_some_and(|a| a.read(cx).agent_plugins_enabled());
-        if !plugins_on {
-            return false;
-        }
+    fn plugins_matches(&self, query: &str) -> bool {
         let extra: Vec<&str> = self
             .plugins
             .snapshot
