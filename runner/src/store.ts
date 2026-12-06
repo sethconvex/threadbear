@@ -9,6 +9,7 @@ import type { WorktreeRecord } from './worktrees.ts';
 import type { LateChecks, WakeWhen } from './wake-when.ts';
 import type { RuleAsk } from './rule-cards.ts';
 import type { ThreadMoving } from './moves.ts';
+import type { SiblingNote } from './cross-thread.ts';
 
 // Review by another lab's ledger as the runner keeps it: what goes on the
 // card (LabReviewLedger), plus where it is. delivered: the latest round's
@@ -502,6 +503,19 @@ export type ThreadRecord = {
   // a move); `told` once a message carried it, `inFlight` until that turn
   // completes, and `seq` so an edit back past that message tells it again.
   presses?: PressNote[];
+  // Related recent threads handed to a fresh thread with its first message
+  // (cross-thread.ts, crossThreadSharing experiment). `inFlight` until that
+  // turn completes; `text`/`ceiling` kept only while inFlight for session retry.
+  siblingsTold?: { seq: number; inFlight?: true; text?: string; ceiling?: PermissionMode };
+  // Passive cross-thread updates queued by the librarian for this thread's
+  // next message (cross-thread.ts, crossThreadSharing experiment).
+  siblingNotes?: SiblingNote[];
+  // Highest event seq of a direct user message from Mike, for anti-ping-pong
+  // checks in cross-thread relays (cross-thread.ts).
+  lastMikeSeq?: number;
+  // Thread previously ran in a private folder (cross-thread.ts): stays set
+  // after moving out so earlier private messages are never shared.
+  wasPrivate?: true;
   // Highlights (highlights.ts): what's been found and pinned, and the
   // event it had read up to. Brought up to date when a client asks.
   highlights?: HighlightState;

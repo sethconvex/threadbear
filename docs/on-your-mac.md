@@ -1023,6 +1023,11 @@ output cannot renew image work. Rejected oversized output imports no images.
   When a project's notes pass 12,000 characters, the librarian sends them
   the same way to be rewritten shorter, and keeps the old notes in the
   data folder's `project-notes/` (the last 5 for each project).
+  With the `crossThreadSharing` experiment on, each librarian look also
+  checks status-stratified recent sibling threads on Haiku (with an Opus
+  second opinion on any proposed relay) to steer running threads, settle
+  stale inbox duplicates, or queue quiet notes for the next turn without
+  pushing into snoozed, archived, private or outside-tainted threads.
   Mike's publishing runner also sends commit messages to Opus through its
   Claude pool when preparing a daily release, to write the plain-language release notes.
   The input includes subjects and bodies of merged commits, including pull requests.

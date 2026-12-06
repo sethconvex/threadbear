@@ -669,6 +669,7 @@ async function main(): Promise<void> {
         }),
     }),
     projects,
+    crossThreadOn: () => !box && experimentOn(cfg.home, 'crossThreadSharing'),
     atMac: () => atMac,
     config: cfg,
     store,
@@ -867,6 +868,7 @@ async function main(): Promise<void> {
     clock: realClock,
     log,
     home: cfg.home,
+    crossThread: { on: () => !box && experimentOn(cfg.home, 'crossThreadSharing') },
     vault: {
       on: () => experimentOn(cfg.home, VAULT_EXPERIMENT),
       read: (rel) => memoryVault.read(rel),

@@ -33,6 +33,24 @@ import { trimEndOf, trimStartOf } from './linear-text.ts';
 import { instructionLikeMemory, isTier1VaultPath, isTier2TopicPath, isTier2VaultPath, mergeIndexLines, normalizeVaultPath, threadTaint, withDreamerSource, type VaultDreamerStatus } from './memory-vault.ts';
 import { TASK_TITLE_MAX, type ProjectTask, type ProjectTaskStore } from './project-tasks-store.ts';
 import { heldMode } from './runner/outside.ts';
+import {
+  buildCrossThreadGatePrompt,
+  buildCrossThreadShortlistPrompt,
+  canRelayPair,
+  CROSS_THREAD_GATE_SYSTEM,
+  CROSS_THREAD_SHORTLIST_SYSTEM,
+  isEligibleSiblingRecord,
+  parseGateVerdict,
+  parseRelayProposals,
+  pruneRelayedRecords,
+  rankSiblingThreads,
+  relayPairKey,
+  type RelayAction,
+  type RelayDeliveryOutcome,
+  type RelayRecord,
+  type SiblingCandidate,
+  type SiblingStatus,
+} from './cross-thread.ts';
 
 export type LibrarianVault = {
   on(): boolean;
@@ -88,6 +106,11 @@ export type LibrarianHost = {
   // A look at each thread waited on so that has said something since its
   // wait began (Runner.askAboutWaits), as the librarian starts listening.
   askAboutWaits?(): void;
+  // Cross-thread sharing (cross-thread.ts, crossThreadSharing experiment):
+  // live thread status, permission-ceiling check, and status-gated delivery.
+  threadStatus?(threadId: string): SiblingStatus | undefined;
+  mayShareThreads?(senderId: string, receiverId: string): PermissionMode | undefined;
+  deliverCrossThreadRelay?(req: { senderId: string; receiverId: string; action: RelayAction; summary: string; why: string }): RelayDeliveryOutcome;
 };
 
 // How long after a turn ends before a look, so a quick follow-up turn
@@ -182,6 +205,7 @@ type Saved = {
   looks?: Record<string, Look>;
   day?: Day;
   dream?: DreamState;
+  relayed?: Record<string, RelayRecord>;
 };
 
 // The day's looks, skips and what they used. notionalUsd is what they'd
@@ -298,14 +322,17 @@ export class Librarian {
   private keywordTimer?: TimerHandle;
   private keywordRun?: Promise<void>;
   private vault?: LibrarianVault;
+  private crossThread?: { on(): boolean };
+  private relayed: Record<string, RelayRecord> = {};
   private dream: DreamState = {};
   private dreamTimer?: TimerHandle;
   private dreamRun?: Promise<void>;
 
-  constructor(deps: { host: LibrarianHost; projects: Projects; models?: Pick<Models, 'generate'> & { unavailable?(opts?: { poolOnly?: boolean }): string | undefined; isPrivateFolder?(cwd: string): boolean }; clock: Clock; log: Logger; home: string; userHome?: string; vault?: LibrarianVault; tasks?: LibrarianTasks }) {
+  constructor(deps: { host: LibrarianHost; projects: Projects; models?: Pick<Models, 'generate'> & { unavailable?(opts?: { poolOnly?: boolean }): string | undefined; isPrivateFolder?(cwd: string): boolean }; clock: Clock; log: Logger; home: string; userHome?: string; vault?: LibrarianVault; tasks?: LibrarianTasks; crossThread?: { on(): boolean } }) {
     this.host = deps.host;
     this.taskStore = deps.tasks;
     this.vault = deps.vault;
+    this.crossThread = deps.crossThread;
     this.projects = deps.projects;
     this.models = deps.models;
     this.clock = deps.clock;
@@ -323,6 +350,7 @@ export class Librarian {
     this.looks = saved?.looks ?? {};
     if (saved?.day) this.day = saved.day;
     if (saved?.dream) this.dream = saved.dream;
+    if (saved?.relayed) this.relayed = pruneRelayedRecords(saved.relayed, this.clock.now());
     if (!this.models) this.off = 'Model calls are off in this runner.';
     this.unsubs.push(this.host.onThreadActivity((a) => this.onActivity(a)));
     // Waits on threads that have said something since they began: what the
@@ -341,6 +369,9 @@ export class Librarian {
         const id = n.params.threadId;
         delete this.looks[id];
         if (this.dream.seen) delete this.dream.seen[id];
+        for (const key of Object.keys(this.relayed)) {
+          if (key.startsWith(`${id}->`) || key.endsWith(`->${id}`)) delete this.relayed[key];
+        }
         this.edited.delete(id);
         this.workedIn.delete(id);
         if (this.queue.delete(id)) this.changed();
@@ -684,6 +715,163 @@ export class Librarian {
     }
     this.apply(job, rec, mets, prompt, title, readAt);
     this.markLooked(rec, job, picked.refused);
+    await this.lookCrossThread(job, rec);
+  }
+
+  // Cross-thread sharing pass (cross-thread.ts, crossThreadSharing experiment):
+  // Haiku shortlist over status-stratified siblings -> Opus strict second opinion
+  // -> status-gated delivery (steer running, settle idle duplicate, or queue a
+  // quiet note for the next turn; never push into snoozed or archived threads).
+  private async lookCrossThread(job: LibrarianJob, rec: ThreadRecord): Promise<void> {
+    if (!this.crossThread?.on() || !this.models || !this.host.deliverCrossThreadRelay || this.stopped || this.paused) return;
+    if (job.reason === 'notes') return;
+    const isPrivate = (cwd: string) => Boolean(this.models?.isPrivateFolder?.(cwd));
+    if (!isEligibleSiblingRecord(rec, isPrivate)) return;
+    const nowMs = this.clock.now();
+    this.relayed = pruneRelayedRecords(this.relayed, nowMs);
+    const records = this.host.threadRecords();
+    const byId = new Map(records.map((t) => [t.id, t]));
+    const liveSource = byId.get(rec.id);
+    if (!liveSource || !isEligibleSiblingRecord(liveSource, isPrivate)) return;
+    const statusOf = (t: ThreadRecord): SiblingStatus =>
+      this.host.threadStatus?.(t.id) ?? (t.archivedAt ? 'archived' : t.snoozedUntil && Date.parse(t.snoozedUntil) > nowMs ? 'snoozed' : 'inbox');
+    const toCandidate = (t: ThreadRecord): SiblingCandidate => ({
+      id: t.id,
+      shortId: t.id.slice(0, 8),
+      title: t.title,
+      cwd: t.cwd,
+      projects: (t.projects ?? []).map((p) => p.id),
+      keywords: t.keywords ?? '',
+      brief: t.brief?.text ?? '',
+      preview: t.preview ?? '',
+      status: statusOf(t),
+      lastActivityMs: Date.parse(t.lastActivityAt) || nowMs,
+      startedBy: t.startedBy?.threadId,
+    });
+    const sourceCand = toCandidate(liveSource);
+    const candidates: SiblingCandidate[] = [];
+    for (const t of records) {
+      if (t.id === liveSource.id || !isEligibleSiblingRecord(t, isPrivate)) continue;
+      if (this.host.mayShareThreads && !this.host.mayShareThreads(liveSource.id, t.id) && !this.host.mayShareThreads(t.id, liveSource.id)) continue;
+      candidates.push(toCandidate(t));
+    }
+    const sourceGist = this.host.threadGist(liveSource.id, { recent: 4, chars: 750 });
+    const ranked = rankSiblingThreads(sourceCand, candidates, nowMs, { sourceExtraText: sourceGist.first ?? '' });
+    if (!ranked.length) return;
+    const prompt = buildCrossThreadShortlistPrompt(
+      sourceCand,
+      sourceGist,
+      ranked,
+      (id) => this.host.threadGist(id, { recent: 3, chars: 450 }),
+      (p) => this.tilde(p),
+    );
+    const shortRes = await this.models.generate({
+      feature: 'cross-thread',
+      cwd: liveSource.cwd,
+      system: CROSS_THREAD_SHORTLIST_SYSTEM,
+      prompt,
+      maxTokens: 600,
+    });
+    if (this.stopped || !shortRes.ok) return;
+    this.rollDay();
+    this.used(shortRes);
+    const proposals = parseRelayProposals(shortRes.value, ranked.map((r) => r.candidate.id));
+    if (!proposals.length) return;
+    const candMap = new Map(ranked.map((r) => [r.candidate.id, r.candidate]));
+    for (const proposal of proposals) {
+      if (this.stopped || this.paused) return;
+      const otherCand = candMap.get(proposal.otherId);
+      if (!otherCand) continue;
+      const senderCand = proposal.direction === 'source_to_target' ? sourceCand : otherCand;
+      const receiverCand = proposal.direction === 'source_to_target' ? otherCand : sourceCand;
+      // Hard status gate: never push into snoozed or archived threads.
+      if (receiverCand.status !== 'running' && receiverCand.status !== 'inbox') continue;
+      const liveNow = new Map(this.host.threadRecords().map((t) => [t.id, t]));
+      const senderRec = liveNow.get(senderCand.id);
+      const receiverRec = liveNow.get(receiverCand.id);
+      if (!senderRec || !receiverRec || !isEligibleSiblingRecord(senderRec, isPrivate) || !isEligibleSiblingRecord(receiverRec, isPrivate)) continue;
+      if (this.host.mayShareThreads && !this.host.mayShareThreads(senderRec.id, receiverRec.id)) continue;
+      if (!canRelayPair(this.relayed, senderRec.id, receiverRec.id, senderRec.lastSeq, senderRec.lastMikeSeq ?? 0, this.clock.now())) continue;
+      const senderSeqBefore = senderRec.lastSeq;
+      const receiverSeqBefore = receiverRec.lastSeq;
+      const gatePrompt = buildCrossThreadGatePrompt(
+        { ...senderCand, status: statusOf(senderRec) },
+        this.host.threadGist(senderRec.id, { recent: 4, chars: 700 }),
+        { ...receiverCand, status: statusOf(receiverRec) },
+        this.host.threadGist(receiverRec.id, { recent: 4, chars: 700 }),
+        proposal,
+        (p) => this.tilde(p),
+      );
+      const gateRes = await this.models.generate({
+        feature: 'cross-thread',
+        cwd: receiverRec.cwd,
+        system: CROSS_THREAD_GATE_SYSTEM,
+        prompt: gatePrompt,
+        maxTokens: 350,
+        strong: true,
+      });
+      if (this.stopped || !gateRes.ok) continue;
+      this.rollDay();
+      this.used(gateRes);
+      const verdict = parseGateVerdict(gateRes.value);
+      // Require Opus to write both the action and summary itself: never fall
+      // back to Haiku's shortlist text or action, which Opus may not agree with.
+      if (!verdict?.send || !verdict.summary || !verdict.action) {
+        this.log.info('librarian cross-thread gate rejected proposal', {
+          senderId: senderRec.id,
+          receiverId: receiverRec.id,
+          action: proposal.action,
+          why: verdict?.why ?? proposal.why,
+        });
+        continue;
+      }
+      // Re-check live state after the async Opus gate call. If the sender's
+      // transcript changed or rewound while Opus ran (or the receiver moved on
+      // before a settled_elsewhere verdict), drop the stale verdict.
+      const after = new Map(this.host.threadRecords().map((t) => [t.id, t]));
+      const senderAfter = after.get(senderRec.id);
+      const receiverAfter = after.get(receiverRec.id);
+      if (!senderAfter || !receiverAfter || senderAfter.lastSeq !== senderSeqBefore) continue;
+      if (verdict.action === 'settled_elsewhere' && receiverAfter.lastSeq !== receiverSeqBefore) continue;
+      if (!isEligibleSiblingRecord(senderAfter, isPrivate) || !isEligibleSiblingRecord(receiverAfter, isPrivate)) continue;
+      if (!canRelayPair(this.relayed, senderAfter.id, receiverAfter.id, senderSeqBefore, senderAfter.lastMikeSeq ?? 0, this.clock.now())) continue;
+      const action = verdict.action;
+      const summary = verdict.summary;
+      const why = verdict.why || proposal.why;
+      const outcome = this.host.deliverCrossThreadRelay({
+        senderId: senderAfter.id,
+        receiverId: receiverAfter.id,
+        action,
+        summary,
+        why,
+      });
+      if (outcome === 'skipped') continue;
+      const at = new Date(this.clock.now()).toISOString();
+      this.relayed[relayPairKey(senderAfter.id, receiverAfter.id)] = {
+        at,
+        srcSeq: senderSeqBefore,
+        tgtSeq: receiverAfter.lastSeq,
+      };
+      this.relayed = pruneRelayedRecords(this.relayed, this.clock.now());
+      const verb = outcome === 'steered' ? 'Steered' : outcome === 'settled' ? 'Notified' : 'Left a note for';
+      this.entry({
+        threadId: receiverAfter.id,
+        threadTitle: receiverAfter.title,
+        reason: job.reason,
+        outcome: 'updated',
+        text: `${verb} "${receiverAfter.title}" from "${senderAfter.title}": ${why || summary.slice(0, 120)}`,
+      });
+      // Persist dedupe state straight away so a crash during a later gate call
+      // cannot resend this relay on restart.
+      this.changed(false);
+      this.log.info('librarian cross-thread relay delivered', {
+        senderId: senderAfter.id,
+        receiverId: receiverAfter.id,
+        action,
+        outcome,
+        why,
+      });
+    }
   }
 
   // Picks of a project the thread shows no folder evidence for go to a
@@ -1897,7 +2085,7 @@ export class Librarian {
       }
       atomicWriteFileSync(
         this.file,
-        JSON.stringify({ paused: this.paused, queue, recent: this.recent, looks: this.looks, day: this.day, dream: this.dream } satisfies Saved),
+        JSON.stringify({ paused: this.paused, queue, recent: this.recent, looks: this.looks, day: this.day, dream: this.dream, ...(Object.keys(this.relayed).length ? { relayed: this.relayed } : {}) } satisfies Saved),
       );
     } catch (e) {
       this.log.warn('could not save librarian.json', { error: String(e) });
