@@ -81,6 +81,14 @@ Feature: Settings
     When I press "Take Codex off the list" in Settings
     Then Settings lists the reviewers "claude"
 
+  # Add Reviewer opens the model picker every model choice opens (6 Dec 2026).
+  @settings.general
+  Scenario: A reviewer is added by picking its model
+    When I open Settings on "code-review"
+    Then Settings lists the reviewers "codex, claude"
+    When I pick "Opus 5.5" from Add Reviewer in Settings
+    Then Settings lists the reviewers "codex, claude, claude"
+
   # Appearance's accent and spacing (Mike picked them, 17 Nov). The Swift app
   # is frozen, so it never gets them (AGENTS.md).
   @settings.general

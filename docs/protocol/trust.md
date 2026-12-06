@@ -680,6 +680,15 @@ patch trust's store and rules.
   (`settingSources: ["user", "local"]`, home named as an extra directory
   for its CLAUDE.md), as the project source would have Claude pick up the
   `.claude/skills` of any folder under home as the agent works there.
+  Similarly, a non-git container folder (a folder outside any git checkout
+  with no `.claude/settings.json`, `.claude/settings.local.json`,
+  `.mcp.json`, `.claude/agents`, `.claude/commands`, `.claude/skills`,
+  `.claude/rules`, `.claude/CLAUDE.md`, `CLAUDE.local.md`, or ancestor
+  `CLAUDE.md` up to home) that holds nested git repositories or more than
+  500 subfolders stops the nested-skills walk early and starts Claude
+  without project or local settings (`settingSources: ["user"]`, with the
+  folder named as an extra directory for its `CLAUDE.md`), with no
+  `patches` entry or thread `system.note`.
   Frontmatter is read as top-level keys at the left margin.
 - Otherwise the hash covers those parts, by file, and every file inside
   the repo that they reach: each word in them that is a file there, with

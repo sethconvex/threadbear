@@ -728,7 +728,11 @@ rollback covers a release that doesn't come up.
 
 `shared/stories/catalog.json` lists core Threadbear UI states across all four
 platforms (Mac GPUI, iPhone SwiftUI, Android Compose, and Web React). Run
-`node scripts/stories/capture.mjs` to capture real dark and light screenshots
-into git-ignored `.stories/`, and `node scripts/stories/serve.mjs` to browse
-them side by side with zoom and baseline diffs. Everything is opt-in and stays
-out of `./check.sh` and CI (`shared/stories/README.md`).
+`node scripts/stories/capture.mjs --status` (works from worktrees too, falling
+back to the main checkout's cache) to see which platforms are fresh or stale,
+`node scripts/stories/capture.mjs --stale-only --bundle` to refresh only out-of-date
+platforms into git-ignored `.stories/`, and `node scripts/stories/serve.mjs` to
+browse them side by side with freshness badges, zoom, and baseline diffs.
+`scripts/stories/nightly.sh --check` provides an optional silent schedule check
+for nightly stale-only refreshes. Everything is opt-in and stays out of
+`./check.sh` and CI (`shared/stories/README.md`).

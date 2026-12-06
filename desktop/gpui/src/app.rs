@@ -2766,7 +2766,11 @@ impl Threadbear {
             if let Some(card) = composer.card_lines(cx) {
                 out["card"] = json!(card);
             }
-            // The picks shown as chips under a folded card (composer_answers.rs).
+            if let Some(sticky) = composer.sticky_bar_line(cx) {
+                out["stickyCard"] = json!(sticky);
+            }
+            // The picks shown as chips while the open card is scrolled out of
+            // view (composer_answers.rs).
             if let Some(answers) = composer.answer_chip_lines(cx) {
                 out["answers"] = json!(answers);
             }

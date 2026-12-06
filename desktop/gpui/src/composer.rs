@@ -1446,7 +1446,11 @@ impl Composer {
         self.take_clipboard_in(&target, item, window, cx)
     }
 
-    fn take_native_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn take_native_paste(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.can_take_pictures(cx) {
             return false;
         }
@@ -1685,6 +1689,9 @@ impl Composer {
         for (id, path) in ids.into_iter().zip(paths) {
             self.import_picture(id, path, target.downgrade(), window, cx);
         }
+        if *target != self.input {
+            self.notify_transcript_card(cx);
+        }
         cx.notify();
     }
 
@@ -1847,6 +1854,9 @@ impl Composer {
                 }
             }
         }
+        if target != self.input {
+            self.notify_transcript_card(cx);
+        }
         cx.notify();
     }
 
@@ -1933,6 +1943,9 @@ impl Composer {
     ) {
         if let Some(range) = Self::chip_range(target, &id, cx) {
             Self::remove_chip_range(target, range, window, cx);
+        }
+        if *target != self.input {
+            self.notify_transcript_card(cx);
         }
         cx.notify();
     }

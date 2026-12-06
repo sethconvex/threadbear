@@ -79,6 +79,13 @@ Then('Settings lists the reviewers {string}', async function (this: ThreadbearWo
   await this.until(`reviewers ${list}`, (d) => JSON.stringify(shown(d)?.labReviewers) === JSON.stringify(want));
 });
 
+// Add Reviewer's model picker, opened and picked from as a person does.
+When('I pick {string} from Add Reviewer in Settings', async function (this: ThreadbearWorld, title: string) {
+  await this.app.do({ cmd: 'resize', settings: true, w: 880, h: 1600 });
+  await this.app.do({ cmd: 'click', tipPrefix: 'Add a reviewer on the model you pick', settings: true });
+  await this.app.do({ cmd: 'click', title, settings: true });
+});
+
 // Where the keyboard is in the Settings window: its list of sections, as it opens.
 When('I press the {word} arrow in Settings', async function (this: ThreadbearWorld, dir: string) {
   await this.app.do({ cmd: 'arrow', dir, settings: true });

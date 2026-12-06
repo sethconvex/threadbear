@@ -249,9 +249,23 @@ impl ThreadPane {
             RowContent::Plan(entries) => self.plan_row(ix, entries, cx),
             RowContent::PlanCard(card) => self.plan_card(ix, &row, card, window, cx),
             RowContent::Footer(done) => self.footer_row(done, cx),
-            // The open card is drawn in the composer (ComposerCard), joined to the
-            // box it's answered in. Height nothing here, as the Swift row is.
-            RowContent::Asks(asks) if asks.is_open => div().into_any_element(),
+            // Done cards stay pinned in the composer (usually one line with
+            // Archive); open Needs you / Decision cards live right here at the
+            // bottom of the transcript and scroll naturally with it. While a
+            // reply is pending, the open card hides immediately (and comes back
+            // if the send fails).
+            RowContent::Asks(asks) if asks.is_open => {
+                let is_current_open = self
+                    .feed
+                    .model()
+                    .open_card()
+                    .is_some_and(|open| open.id == row.id);
+                if !is_current_open || asks.is_done() {
+                    div().into_any_element()
+                } else {
+                    self.open_asks_row(&row, asks, window, cx)
+                }
+            }
             RowContent::Asks(asks) => self.asks_row(ix, asks, cx),
             RowContent::Note(note) if row.in_group => self.grouped_note_row(ix, &row, note, cx),
             RowContent::Note(note) => self.note_row(&row, note, cx),
@@ -1079,6 +1093,49 @@ impl ThreadPane {
                 built
             }
         }
+    }
+
+    /// The open Needs you / Decision card at the bottom of the transcript:
+    /// scrolls naturally with the thread instead of pinning over the composer
+    /// (the composer shows a slim sticky jump bar once this row scrolls out
+    /// of view).
+    fn open_asks_row(
+        &mut self,
+        row: &Row,
+        asks: &threadbear_core::reducer::AsksCard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let origin = if self.summary.is_remote() {
+            crate::open_gate::Origin::OtherMac
+        } else {
+            crate::open_gate::Origin::ThisMac
+        };
+        let cwd = self.summary.cwd.clone();
+        // Pre-build any hovered link peek card while we hold `&self`, so the
+        // composer never reads back into this pane while it is being updated.
+        let home = crate::files::home_dir();
+        let mut link_cards = HashMap::new();
+        for (a, ask) in asks.asks.iter().enumerate() {
+            for (n, link) in ask.links.iter().enumerate() {
+                let Some(target) = link.target(&home) else {
+                    continue;
+                };
+                if !crate::reply_links::has_card(&target) {
+                    continue;
+                }
+                let key = format!("ask-link:{}:{a}:{n}", self.summary.id);
+                if crate::chips::card_shown(&key, crate::chips::SLOWER) {
+                    if let Some(card) = self.ask_link_card(&link.title, &target, cx) {
+                        link_cards.insert((link.title.clone(), target), card);
+                    }
+                }
+            }
+        }
+        let body = self.composer.update(cx, |composer, cx| {
+            composer.render_transcript_asks_card(asks, origin, cwd, link_cards, window, cx)
+        });
+        cards::card_row(row, cards::card_frame(body, Some(style::needs_you(cx)), cx))
     }
 
     /// A closed card left in the transcript (`asksText` once `isOpen` is

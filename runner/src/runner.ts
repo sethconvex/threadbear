@@ -603,6 +603,8 @@ export type Runtime = {
   // skipped (claude-trust.ts). `claudeNoted` is the last one said in the
   // thread, so a session restart doesn't say it again.
   claudeSkipped?: string;
+  // True when `claudeSkipped` was a silent container skip (no note emitted).
+  claudeSkippedSilent?: boolean;
   // A look at the folder's Claude Code settings on the trust worker for the
   // message at the front of the queue, before it starts a turn on the live
   // CLI (kickQueue). Taken before the turn exists, so the CLI's own turns
@@ -3426,7 +3428,11 @@ export class Runner {
     // reads the folder's settings again.
     // Not for one already closing: the turn waits for it below, then looks
     // for the new one.
-    else if (runningSession(rt) && rec.provider === 'claude' && Boolean(rt.claudeSkipped) === this.patchTrust.checkClaude(rec.cwd, claudeOptions(rec), lookFor(live && !('failed' in live) ? live : undefined, rec.cwd, claudeOptions(rec))).trusted) this.releaseSession(st);
+    else if (runningSession(rt) && rec.provider === 'claude') {
+      const v = this.patchTrust.checkClaude(rec.cwd, claudeOptions(rec), lookFor(live && !('failed' in live) ? live : undefined, rec.cwd, claudeOptions(rec)));
+      const silentNow = !v.trusted && v.reason === 'unchecked' && Boolean(v.silent);
+      if (Boolean(rt.claudeSkipped) === v.trusted || (rt.claudeSkippedSilent && !silentNow)) this.releaseSession(st);
+    }
     // Never two live CLIs on one session: wait for a releasing one to exit.
     while (rt.closing) await rt.closing;
     // An archive's worktree cleanup still running: where this turn starts
@@ -3779,6 +3785,7 @@ export class Runner {
     rt.startVersion = this.cliList()?.find((c) => c.provider === rec.provider)?.installedVersion;
     const { opts, claude, claudeSkipped, heldGrants } = this.sessionOptions(st, account, looks, resume);
     rt.claudeSkipped = claudeSkipped;
+    rt.claudeSkippedSilent = Boolean(claude && !claude.trusted && claude.reason === 'unchecked' && claude.silent);
     rt.claudeHeldGrants = heldGrants;
     // A CLI started ahead of this thread with these same options takes the
     // place of a new one (runner/warm-start.ts).
@@ -3790,7 +3797,7 @@ export class Runner {
     // pictures as they were).
     const send = session.send.bind(session);
     session.send = (input) => send(this.ownInput(st, input));
-    if (claude && !claude.trusted) this.noteClaudeSkipped(st, claude);
+    if (claude && !claude.trusted && !(claude.reason === 'unchecked' && claude.silent)) this.noteClaudeSkipped(st, claude);
     this.log.info('session started', { threadId: rec.id, resume, accountId: account.id, ...(rec.resumeAt ? { resumeAt: rec.resumeAt } : {}) });
     this.markDirty(st);
   }

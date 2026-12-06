@@ -15,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   buildCapturedShot,
+  captureSourceSnapshot,
   decodeRequestPath,
   filterStories,
   loadBaseline,
@@ -237,11 +238,14 @@ const webInfo = catalog.platforms.find((p) => p.id === 'web');
 const defaultSize = opts.size || webInfo?.defaultSize || '1280x820';
 const [defaultW, defaultH] = defaultSize.split('x').map(Number);
 
+const allSupportedWeb = catalog.stories.filter((s) => s.platforms.web.status === 'supported');
 const matching = filterStories(catalog, opts.story).filter((s) => s.platforms.web.status === 'supported');
 if (matching.length === 0) {
   console.log('No supported web stories matched.');
   process.exit(0);
 }
+const sourceSnapshot = captureSourceSnapshot(repoRoot, 'web');
+const isPartial = matching.length < allSupportedWeb.length || themes.length < catalog.themes.length;
 
 const bySession = new Map();
 for (const story of matching) {
@@ -385,7 +389,7 @@ try {
     const dest = path.join(opts.out, rel);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.copyFileSync(item.staged, dest);
-    const shot = buildCapturedShot(opts.out, 'web', item.theme, item.storyId, baseline);
+    const shot = buildCapturedShot(opts.out, 'web', item.theme, item.storyId, baseline, undefined, sourceSnapshot);
     captured.push(shot);
     console.log(`  ok   web      ${item.theme.padEnd(5)}  ${item.storyId} (${shot.width ?? '?'}x${shot.height ?? '?'}${shot.baselineDiff !== 'no-baseline' ? `, ${shot.baselineDiff}` : ''})`);
   }
@@ -404,6 +408,8 @@ const merged = mergePlatformCaptures(opts.out, catalog, 'web', {
   shots: captured,
   errors,
   attemptedStoryIds: matching.map((s) => s.id),
+  source: sourceSnapshot,
+  partial: isPartial,
 });
 syncViewerHtml(repoRoot, opts.out);
 

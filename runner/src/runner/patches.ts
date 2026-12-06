@@ -32,6 +32,7 @@ import path from 'node:path';
 import type { ThreadState, Turn } from '../runner.ts';
 import type { ThreadRecord } from '../store.ts';
 import { FOLDER_CACHE_MS, HOOK_TELL_CHARS, HOOK_TELL_LIMIT, LIVE_POLL_MS, LIVE_SHARE_MS, PATCHES_TTL_MS } from './timings.ts';
+import { runningSession } from '../cli-session.ts';
 import { safeStart } from '../safe-cut.ts';
 
 // The files in a Claude login's folder that hold its user settings.
@@ -541,8 +542,18 @@ export const patchesPart = {
       // that can't be followed makes every edit in its repo ask: what it
       // runs there isn't known.
       const checks = this.scheduleChecks?.() ?? [];
-      // A check the runner handing over is running, that doesn't say what.
-      let checkUnsure = (checks as { unknown?: boolean }).unknown === true;
+      // A check the runner handing over is running, that doesn't say what;
+      // or any live Claude session in this folder (or in a child folder
+      // containing the edited file) that started with project settings before
+      // this folder became an unchecked container, so no thread here can
+      // silently edit its hook helpers.
+      const cwdCanon = canonicalPath(cwd).toLowerCase();
+      const liveTrustedClaude = Boolean(found?.silent) && [...this.threads.values()].some((t) => {
+        if (!runningSession(t.rt) || t.rec.provider !== 'claude' || t.rt.claudeSkipped) return false;
+        const tCwd = canonicalPath(t.rec.cwd).toLowerCase();
+        return tCwd === cwdCanon || (isInside(tCwd, cwdCanon) && isInside(real, tCwd));
+      });
+      let checkUnsure = (checks as { unknown?: boolean }).unknown === true || liveTrustedClaude;
       const seenChecks = new Set<string>();
       for (const c of checks) {
         const key = `${c.cwd}\0${c.command}`;
@@ -652,7 +663,7 @@ export const patchesPart = {
       if (gen === this.claudeChecksGen && (!now || now.at <= at)) this.claudeChecks.set(key, hit);
     }
     const v = hit.verdict ?? this.patchTrust.checkClaude(cwd, opts, hit.look);
-    if (v.trusted) return undefined;
+    if (v.trusted || (v.reason === 'unchecked' && v.silent)) return undefined;
     if (v.reason === 'unchecked') return { id: CLAUDE_PATCH_ID, source: 'claude', ...(v.files.length ? { file: v.files[0] } : {}), error: `Skipped, and can't be trusted as they are: ${v.problem}` };
     const helpers = [...v.files.slice(1), ...v.named];
     return { id: CLAUDE_PATCH_ID, source: 'claude', file: v.files[0], untrusted: v.reason, hash: v.hash, ...(helpers.length ? { helpers } : {}), ...(v.grants?.length ? { grants: v.grants } : {}) };
@@ -666,7 +677,10 @@ export const patchesPart = {
     rt.claudeNoted = v.hash;
     const what = v.files.map((f) => path.relative(st.rec.cwd, f)).join(' and ') || 'its .claude folders';
     if (v.reason === 'unchecked') {
-      this.emit(st, { type: 'system.note', text: `Skipped this folder's Claude Code hooks, commands, permissions and environment settings (${what}): ${v.problem} Its other settings and CLAUDE.md still apply.` }, rt.turn?.turnId);
+      const lead = v.files.length
+        ? `Skipped this folder's Claude Code hooks, commands, permissions and environment settings (${what})`
+        : `Skipped this folder's project Claude Code settings`;
+      this.emit(st, { type: 'system.note', text: `${lead}: ${v.problem} Its other settings and CLAUDE.md still apply.` }, rt.turn?.turnId);
       return;
     }
     const why = v.reason === 'changed' ? 'they changed since you trusted them' : "you haven't trusted them yet";

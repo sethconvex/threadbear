@@ -83,7 +83,7 @@ export type ClaudeVerdict =
   | { trusted: true }
   // `read`: each file the hash was made from, by the hash of the bytes read.
   | { trusted: false; reason: 'new' | 'changed'; hash: string; files: string[]; named: string[]; read: Record<string, string>; grants?: string[] }
-  | { trusted: false; reason: 'unchecked'; problem: string; hash: string; files: string[]; named: string[]; read: Record<string, string>; grants?: string[] };
+  | { trusted: false; reason: 'unchecked'; problem: string; hash: string; files: string[]; named: string[]; read: Record<string, string>; grants?: string[]; silent?: true };
 
 // Claude settings hashes go in the same per-folder list as patch files',
 // with this in front, so a runner from before them keeps them when it
@@ -975,7 +975,7 @@ export class PatchTrust implements PatchTrustStore {
     const known = (this.folders.get(key) ?? []).filter((h) => h.startsWith(CLAUDE_PREFIX));
     const base = { hash: found.hash, files: found.files, named: found.named, read: found.read, ...(found.grants ? { grants: found.grants } : {}) };
     // Before the stored hashes: a yes can't vouch for code the hash didn't see.
-    if (found.incomplete) return { trusted: false, reason: 'unchecked', problem: found.incomplete, ...base };
+    if (found.incomplete) return { trusted: false, reason: 'unchecked', problem: found.incomplete, ...(found.silent ? { silent: true as const } : {}), ...base };
     // Windows, for now (platform.ts, clicksOnly): they'd run by themselves,
     // so they stay off whatever was trusted.
     if (clicksOnly()) return { trusted: false, reason: 'unchecked', problem: "on Windows, a folder's Claude Code hooks and settings that run commands stay off for now.", ...base };

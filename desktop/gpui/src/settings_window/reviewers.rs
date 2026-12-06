@@ -23,6 +23,7 @@ use crate::highlights::{tipped, tipped_as};
 use crate::style::px;
 use crate::{icons, style};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -141,45 +142,6 @@ fn model_id(m: &ModelChoice) -> String {
     }
 }
 
-/// The rows Add Reviewer offers: one per provider with a login here, in the
-/// order the runner lists its providers. One already listed is offered
-/// again so it can review on another model too, starting on a model none of
-/// its rows has yet (the runner drops an exact repeat, so a second row on
-/// the same model would vanish); with every model taken it isn't offered.
-fn addable(logins: &RunnerLogins, list: &[LabReviewer]) -> Vec<LabReviewer> {
-    let mut seen: Vec<String> = Vec::new();
-    let mut out = Vec::new();
-    let ids = logins
-        .providers
-        .iter()
-        .map(|p| p.id.clone())
-        .chain(logins.accounts.iter().map(|a| a.provider_id().to_owned()));
-    for id in ids {
-        if !has_login(logins, &id) || seen.contains(&id) {
-            continue;
-        }
-        seen.push(id.clone());
-        let taken: Vec<Option<&str>> = list
-            .iter()
-            .filter(|r| r.provider == id)
-            .map(|r| r.model.as_deref())
-            .collect();
-        if !taken.contains(&None) {
-            out.push(LabReviewer::new(&id));
-        } else if let Some(free) = models_of(logins, &id)
-            .iter()
-            .map(model_id)
-            .find(|m| !taken.contains(&Some(m.as_str())))
-        {
-            out.push(LabReviewer {
-                model: Some(free),
-                ..LabReviewer::new(&id)
-            });
-        }
-    }
-    out
-}
-
 /// The list with one reviewer changed.
 fn with(
     which: ReviewList,
@@ -203,18 +165,26 @@ struct ReviewerForm {
     index: usize,
 }
 
+/// One of the two lists as the runner last sent it.
+fn review_list(
+    app: &WeakEntity<Threadbear>,
+    which: ReviewList,
+    cx: &App,
+) -> Option<Vec<LabReviewer>> {
+    let settings = app
+        .upgrade()?
+        .read(cx)
+        .runner_settings()
+        .map(RunnerSettings::decode)?;
+    match which {
+        ReviewList::Every => settings.lab_reviewers,
+        ReviewList::Panel => settings.lab_panel,
+    }
+}
+
 impl ReviewerForm {
     fn list(&self, cx: &App) -> Option<Vec<LabReviewer>> {
-        let settings = self
-            .app
-            .upgrade()?
-            .read(cx)
-            .runner_settings()
-            .map(RunnerSettings::decode)?;
-        match self.which {
-            ReviewList::Every => settings.lab_reviewers,
-            ReviewList::Panel => settings.lab_panel,
-        }
+        review_list(&self.app, self.which, cx)
     }
 }
 
@@ -293,6 +263,130 @@ impl PickerForm for ReviewerForm {
             }
         });
         app.update(cx, |app, cx| app.update_runner_settings(change, cx));
+    }
+}
+
+/// Not a provider: Add Reviewer's picker is on none of them, so no model is
+/// ticked and every provider's column is somewhere to move to.
+const ADDING: &str = "@add-reviewer";
+
+/// What Add Reviewer's picker lists: each provider with a login here once
+/// (its first login listing models), in the order the runner lists its
+/// providers, less the models the list already has it on (the runner drops
+/// an exact repeat, so a second row on one would vanish; a row on no model
+/// is on the provider's default). A provider with every model taken, or
+/// none known yet, isn't listed.
+fn add_logins(logins: &RunnerLogins, list: &[LabReviewer]) -> RunnerLogins {
+    let mut out = RunnerLogins {
+        accounts: Vec::new(),
+        ..logins.clone()
+    };
+    out.pools.clear();
+    let ids = logins
+        .providers
+        .iter()
+        .map(|p| p.id.clone())
+        .chain(logins.accounts.iter().map(|a| a.provider_id().to_owned()));
+    for id in ids {
+        if out.accounts.iter().any(|a| a.provider_id() == id) {
+            continue;
+        }
+        let Some(mut account) = logins
+            .accounts
+            .iter()
+            .filter(|a| a.provider_id() == id)
+            .find(|a| !a.models.is_empty())
+            .cloned()
+        else {
+            continue;
+        };
+        let default = logins
+            .defaults
+            .model_for(&id)
+            .map(str::to_owned)
+            .or_else(|| account.default_model.clone());
+        let taken: Vec<String> = list
+            .iter()
+            .filter(|r| r.provider == id)
+            .filter_map(|r| r.model.clone().or_else(|| default.clone()))
+            .map(|m| choice_for(&m, &account.models).map_or(m, model_id))
+            .collect();
+        account.models.retain(|m| !taken.contains(&model_id(m)));
+        if !account.models.is_empty() {
+            out.accounts.push(account);
+        }
+    }
+    out
+}
+
+/// The list with the picked model added at the end (`accountId` names the
+/// provider: picks in Add Reviewer's picker are all moves to a provider's
+/// column), or None when it's one the list already has.
+fn added(logins: &RunnerLogins, list: &[LabReviewer], params: &Value) -> Option<Vec<LabReviewer>> {
+    let provider = logins
+        .account(params["accountId"].as_str()?)?
+        .provider_id()
+        .to_owned();
+    let models = models_of(logins, &provider);
+    let picked = params["model"].as_str()?;
+    let model = choice_for(picked, &models).map_or_else(|| picked.to_owned(), model_id);
+    let offered = add_logins(logins, list);
+    if !models_of(&offered, &provider)
+        .iter()
+        .any(|m| model_id(m) == model)
+    {
+        return None;
+    }
+    let mut next = list.to_vec();
+    next.push(LabReviewer {
+        model: Some(model),
+        ..LabReviewer::new(&provider)
+    });
+    Some(next)
+}
+
+/// Add Reviewer as the model picker's form: every provider's models not
+/// already on the list, a pick adding a row on it at the end. Effort is the
+/// new row's own picker's, as a row starts on high.
+struct AddReviewerForm {
+    app: WeakEntity<Threadbear>,
+    which: ReviewList,
+}
+
+impl PickerForm for AddReviewerForm {
+    fn data(&self, cx: &App) -> ChipData {
+        let list = review_list(&self.app, self.which, cx).unwrap_or_default();
+        let logins = self
+            .app
+            .upgrade()
+            .map(|app| add_logins(&app.read(cx).logins, &list))
+            .unwrap_or_default();
+        ChipData {
+            summary: Some(ThreadSummary {
+                provider: ADDING.to_owned(),
+                ..ThreadSummary::default()
+            }),
+            logins,
+            is_new: true,
+            away: None,
+            runner: None,
+        }
+    }
+
+    fn app(&self) -> WeakEntity<Threadbear> {
+        self.app.clone()
+    }
+
+    fn apply(&self, params: Value, cx: &mut App) {
+        let (Some(app), Some(list)) = (self.app.upgrade(), review_list(&self.app, self.which, cx))
+        else {
+            return;
+        };
+        let logins = app.read(cx).logins.clone();
+        if let Some(next) = added(&logins, &list, &params) {
+            let change = self.which.change(&next);
+            app.update(cx, |app, cx| app.update_runner_settings(change, cx));
+        }
     }
 }
 
@@ -380,7 +474,8 @@ impl SettingsWindow {
     }
 
     /// A list's rows, then Add Reviewer when there's a provider with a login
-    /// to add.
+    /// to add. It opens the model picker every model choice opens (Mike, 6
+    /// Dec 2026: a menu of providers was missed when the rest moved to it).
     fn reviewer_rows(
         &self,
         which: ReviewList,
@@ -396,29 +491,37 @@ impl SettingsWindow {
             .enumerate()
             .map(|(i, r)| self.reviewer_row(which, i, r, list, &logins, cx))
             .collect();
-        let more = addable(&logins, list);
-        if !more.is_empty() {
-            let choices: Vec<(String, bool, Value)> = more
-                .into_iter()
-                .map(|r| {
-                    let title = logins.provider_title(&r.provider);
-                    let mut next = list.to_vec();
-                    next.push(r);
-                    (title, false, which.change(&next))
-                })
-                .collect();
-            let tip = match which {
-                ReviewList::Every => "Add a provider you have a login for to the end of the list. One already listed can go on again with another model",
-                ReviewList::Panel => "Add a provider you have a login for. One already listed can go on again with another model",
-            };
-            let add = self.menu_owned(
-                format!("{}-add", which.id()),
-                "Add Reviewer".into(),
-                None,
-                tip.into(),
-                choices,
-                cx,
-            );
+        let tip = match which {
+            ReviewList::Every => "Add a reviewer on the model you pick, at the end of the list. One already listed can go on again with another model",
+            ReviewList::Panel => "Add a reviewer on the model you pick. One already listed can go on again with another model",
+        };
+        if !add_logins(&logins, list).accounts.is_empty() {
+            let id = format!("{}-add", which.id());
+            let host = PickerHost::Form(Rc::new(AddReviewerForm {
+                app: self.app.clone(),
+                which,
+            }));
+            let (cache, cached) = (self.reviewer_pickers.clone(), id.clone());
+            let add = Popover::new(SharedString::from(format!("{id}-popover")))
+                .anchor(Anchor::TopLeft)
+                .trigger(
+                    Button::new(SharedString::from(id))
+                        .label("Add Reviewer")
+                        .small()
+                        .secondary()
+                        .dropdown_caret(true)
+                        .tooltip(tip),
+                )
+                .content(move |_, window, cx| {
+                    let picker = cache
+                        .borrow_mut()
+                        .entry(cached.clone())
+                        .or_insert_with(|| {
+                            cx.new(|cx| ModelPickerView::new(host.clone(), window, cx))
+                        })
+                        .clone();
+                    div().m(gpui_kit::px(-12.)).child(picker)
+                });
             rows.push(row_with(
                 h_flex().child(add).into_any_element(),
                 div().into_any_element(),
@@ -619,59 +722,76 @@ impl SettingsWindow {
 #[cfg(test)]
 mod tests {
     // Not super::*: gpui's prelude has a `test` of its own.
-    use super::{addable, models_of, picker_title};
+    use super::{add_logins, added, model_id, picker_title};
     use serde_json::json;
     use threadbear_core::logins::RunnerLogins;
     use threadbear_core::runner_settings::LabReviewer;
 
-    fn logins() -> RunnerLogins {
+    fn two_codex_models() -> RunnerLogins {
         RunnerLogins::from_hello(&json!({
             "accounts": [
+                { "id": "codex-main", "provider": "codex", "defaultModel": "gpt-6.2-astra",
+                  "models": [{ "id": "gpt-6.2-astra" }, { "id": "gpt-6.2-sol" }] },
+                { "id": "codex-spare", "provider": "codex", "models": [{ "id": "gpt-6.2-astra" }] },
+                { "id": "grok-main", "provider": "grok", "models": [{ "id": "grok-4.7" }] },
                 { "id": "claude-main", "provider": "claude" },
-                { "id": "codex-main", "provider": "codex", "models": [{ "id": "gpt-6.1-sol" }] },
-                { "id": "grok-main", "provider": "grok" },
             ],
-            "providers": [{ "id": "claude" }, { "id": "codex" }, { "id": "grok" }, { "id": "cursor" }],
+            "providers": [{ "id": "claude" }, { "id": "codex" }, { "id": "grok" }],
         }))
     }
 
+    fn offered(list: &[LabReviewer]) -> Vec<(String, Vec<String>)> {
+        add_logins(&two_codex_models(), list)
+            .accounts
+            .iter()
+            .map(|a| (a.id.clone(), a.models.iter().map(model_id).collect()))
+            .collect()
+    }
+
     #[test]
-    fn add_offers_providers_with_a_login_on_a_model_not_listed() {
-        let list = vec![LabReviewer::new("codex"), LabReviewer::new("claude")];
-        let offered = |list: &[LabReviewer]| {
-            addable(&logins(), list)
-                .into_iter()
-                .map(|r| (r.provider, r.model))
-                .collect::<Vec<_>>()
-        };
+    fn add_reviewer_lists_each_provider_once_without_models_already_listed() {
         assert_eq!(
-            offered(&list),
-            vec![("codex".into(), Some("gpt-6.1-sol".into())), ("grok".into(), None)],
-            "Codex again on its other model; Claude has no other model to go on; Cursor has no login here"
+            offered(&[]),
+            vec![
+                (
+                    "codex-main".into(),
+                    vec!["gpt-6.2-astra".into(), "gpt-6.2-sol".into()]
+                ),
+                ("grok-main".into(), vec!["grok-4.7".into()]),
+            ],
+            "one login per provider; Claude's lists no models, so it can't be picked from"
         );
-        let both = vec![
-            LabReviewer::new("codex"),
-            LabReviewer {
-                model: Some("gpt-6.1-sol".into()),
-                ..LabReviewer::new("codex")
-            },
-        ];
         assert_eq!(
-            offered(&both),
-            vec![("claude".into(), None), ("grok".into(), None)],
-            "every Codex model is taken"
+            offered(&[LabReviewer::new("codex"), LabReviewer::new("grok")]),
+            vec![("codex-main".into(), vec!["gpt-6.2-sol".into()])],
+            "a row on no model is on the default; Grok has nothing left, so it goes"
         );
-        let picked = vec![LabReviewer {
-            model: Some("gpt-6.1-sol".into()),
-            ..LabReviewer::new("codex")
-        }];
-        assert_eq!(
-            offered(&picked)[1],
-            ("codex".into(), None),
-            "the default is free while no Codex row is on it"
+    }
+
+    #[test]
+    fn a_pick_in_add_reviewer_adds_a_row_on_that_model_unless_it_repeats_one() {
+        let logins = two_codex_models();
+        let list = vec![LabReviewer::new("grok")];
+        let next = added(
+            &logins,
+            &list,
+            &json!({ "accountId": "codex-spare", "model": "gpt-6.2-sol" }),
+        )
+        .expect("a new row");
+        assert_eq!(next.len(), 2);
+        assert_eq!(next[1].provider, "codex");
+        assert_eq!(next[1].model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(next[1].effort, None, "it starts on high, as any row does");
+        assert!(
+            added(
+                &logins,
+                &list,
+                &json!({ "accountId": "grok-main", "model": "grok-4.7" })
+            )
+            .is_none(),
+            "Grok's row is already on its default"
         );
-        assert_eq!(models_of(&logins(), "codex").len(), 1);
-        assert!(models_of(&logins(), "grok").is_empty());
+        assert!(added(&logins, &list, &json!({ "model": "gpt-6.2-sol" })).is_none());
     }
 
     #[test]

@@ -79,10 +79,17 @@
 // and stop); quota keeps its timer while the deadline kind stays; diagnosing
 // waits out its 5 s whatever comes, but stop and end.
 //
+// The silent windows count only time the Mac was awake: Node's timers run
+// on through sleep, so a turn quiet when the lid shut was failed on a DarkWake
+// half an hour later (THREADBEAR-3S, 6 Dec 2026). A silent timer that fires
+// with sleep inside its window waits out the awake time still owed.
+//
 // What isn't here: the turn's words and end_turn (reply-phase.ts, and the
 // Turn's endTurnAccepted, sawText and lastActivity, which only pick the settle
 // window), the session's own state (starting, ready, turn, closing, closed),
 // and background shells and sub-agents between turns (the runner's tasks).
+
+import { sleepClock } from '../../awake-timer.ts';
 
 export const ACP_LOCAL_TOOL_STALL_MS = 5 * 60_000;
 export const ACP_TURN_SILENCE_MS = 20 * 60_000;
@@ -347,6 +354,8 @@ export type TurnWatchDeps = {
   timings: () => WatchTimings;
   // A move nothing makes, for the log.
   refused?: (state: Watch, event: WatchEvent) => void;
+  // The time now and the time asleep so far (awake-timer.ts sleepClock).
+  clock?: { now: () => number; slept: () => number };
 };
 
 // The holder: the state, its one timer and its one look. `read` is what the
@@ -386,9 +395,29 @@ export class TurnWatch {
     this.timer = undefined;
     this.current = next;
     const ms = timerOf(next);
-    if (ms === undefined) return;
+    if (ms !== undefined) this.arm(next, ms);
+  }
+
+  // The state's timer. A silence window counts only awake time; the short
+  // ones (Stop's, which must stay inside the runner's own wait, the settle,
+  // quota and diagnosis graces, the look's) stay plain.
+  private arm(state: Watch, ms: number): void {
+    if (state.kind !== 'silent') {
+      this.timer = setTimeout(() => {
+        if (this.current === state) this.send({ kind: 'timer' });
+      }, ms);
+      this.timer.unref();
+      return;
+    }
+    const clock = this.d.clock ?? sleepClock();
+    const at = clock.now();
+    const slept = clock.slept();
     this.timer = setTimeout(() => {
-      if (this.current === next) this.send({ kind: 'timer' });
+      if (this.current !== state) return;
+      const asleep = clock.slept() - slept;
+      const owed = Math.min(asleep, ms - (clock.now() - at - asleep));
+      if (owed > 0) this.arm(state, owed);
+      else this.send({ kind: 'timer' });
     }, ms);
     this.timer.unref();
   }
