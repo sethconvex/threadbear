@@ -89,6 +89,9 @@ export type Play = {
   fail(error: string): void;
   /** Stop before the model received any tokens. */
   earlyStop(): void;
+  /** The CLI stops by itself mid-turn with this error (an ACP stall stop),
+   * naming the messages sent into the turn it never read. */
+  stalled(error: string): void;
   /** The runner stops this turn while handing a coordinator to a new release. */
   stopForHandover(): Promise<void>;
   /** The thread's login ran out and the runner moved it to another (runner/pools.ts moveLogin). */
@@ -273,6 +276,10 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
       earlyStop: () => {
         h.runner.interrupt(thread.id, { byMike: true });
         s.result('interrupted', 0, undefined, { usage: { inputTokens: 0, outputTokens: 0 }, queuedTurns: 0 });
+      },
+      stalled: (error) => {
+        const unread = (h.runner.mustGet(thread.id).rt.turn?.messages ?? []).slice(1);
+        h.adapter.last.sink.exited(new Error(error), unread);
       },
       stopForHandover: () => h.runner.stopThreadForHandover(h.runner.mustGet(thread.id)),
       loginMoved: () => {

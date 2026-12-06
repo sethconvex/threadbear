@@ -1,0 +1,313 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  ACP_LOCAL_TOOL_STALL_MS, ACP_LOOK_MS, ACP_OPEN_WORK_SILENCE_MS, ACP_STOP_GRACE_MS, ACP_TURN_SILENCE_MS, EXECUTOR_DIAGNOSTIC_GRACE_MS, UNSOLICITED_TOOL_STALL_MS,
+  moveWatch, stallText, timerOf, TurnWatch, type Wait, type Watch, type WatchEvent, type WatchFacts, type WatchMove, type WatchOut, type WatchTimings,
+} from '../../src/adapters/acp/turn-watch.ts';
+
+const T: WatchTimings = {
+  localTool: ACP_LOCAL_TOOL_STALL_MS,
+  silence: ACP_TURN_SILENCE_MS,
+  openWork: ACP_OPEN_WORK_SILENCE_MS,
+  unsolicitedLocal: UNSOLICITED_TOOL_STALL_MS,
+  quotaIdle: 30_000,
+  quotaTools: 30 * 60_000,
+  diagnosis: EXECUTOR_DIAGNOSTIC_GRACE_MS,
+  stop: ACP_STOP_GRACE_MS,
+  look: ACP_LOOK_MS,
+};
+
+const W = {
+  you: { on: 'you' },
+  threadbear: { on: 'threadbear' },
+  nothing: { on: 'nothing' },
+  local: { on: 'local', label: 'read' },
+  shell: { on: 'shell', label: 'tb land', since: 1000 },
+  work: { on: 'work', label: 'mcp__archive__read', since: 1000 },
+} satisfies Record<string, Wait>;
+
+const facts = (wait: Wait, more: Partial<WatchFacts> = {}): WatchFacts => ({ wait, settleMs: 60_000, ...more });
+
+// One of each state, with what the session reads while it's in it.
+const STATES: Record<string, { state: Watch; facts: WatchFacts }> = {
+  idle: { state: { kind: 'idle' }, facts: facts(W.nothing) },
+  preparing: { state: { kind: 'preparing', turn: 'prompted' }, facts: facts(W.nothing) },
+  pausedYou: { state: { kind: 'paused', turn: 'prompted', on: 'you' }, facts: facts(W.you) },
+  pausedThreadbear: { state: { kind: 'paused', turn: 'unsolicited', on: 'threadbear' }, facts: facts(W.threadbear) },
+  silentNothing: { state: { kind: 'silent', turn: 'prompted', wait: W.nothing, ms: T.silence, quiet: 0 }, facts: facts(W.nothing) },
+  silentLocal: { state: { kind: 'silent', turn: 'prompted', wait: W.local, ms: T.localTool, quiet: 0 }, facts: facts(W.local) },
+  silentShell: { state: { kind: 'silent', turn: 'prompted', wait: W.shell, ms: T.silence, quiet: 0 }, facts: facts(W.shell) },
+  silentWork: { state: { kind: 'silent', turn: 'prompted', wait: W.work, ms: T.openWork, quiet: 0 }, facts: facts(W.work) },
+  wakeShell: { state: { kind: 'silent', turn: 'unsolicited', wait: W.shell, ms: T.silence, quiet: 0 }, facts: facts(W.shell) },
+  lookingShell: { state: { kind: 'looking', turn: 'prompted', wait: W.shell, ms: T.silence, quiet: T.silence, lookMs: T.look }, facts: facts(W.shell) },
+  settling: { state: { kind: 'settling', turn: 'unsolicited', ms: 60_000 }, facts: facts(W.nothing) },
+  quota: { state: { kind: 'quota', turn: 'prompted', deadline: 'idle', ms: T.quotaIdle }, facts: facts(W.nothing, { quota: { deadline: 'idle' } }) },
+  quotaAsking: { state: { kind: 'quota', turn: 'prompted' }, facts: facts(W.you, { quota: {} }) },
+  diagnosing: { state: { kind: 'diagnosing', turn: 'prompted', ms: T.diagnosis }, facts: facts(W.nothing) },
+  stopping: { state: { kind: 'stopping', turn: 'prompted', ms: T.stop }, facts: facts(W.nothing) },
+};
+
+const EVENTS: Record<string, WatchEvent> = {
+  prepare: { kind: 'prepare' },
+  wake: { kind: 'wake' },
+  dispatch: { kind: 'dispatch' },
+  progress: { kind: 'progress' },
+  aside: { kind: 'progress', aside: true },
+  changed: { kind: 'changed' },
+  timer: { kind: 'timer' },
+  running: { kind: 'looked', running: true },
+  none: { kind: 'looked', running: false },
+  unsure: { kind: 'looked', running: undefined },
+  diagnose: { kind: 'diagnose' },
+  stop: { kind: 'stop' },
+  end: { kind: 'end' },
+};
+
+// What each event does in each state: `=` stays (the same state, its timer
+// kept), `!` refused (stays, logged), else the kind moved to (a fresh one,
+// with a fresh timer) and `+what` it asks for.
+const TABLE: Record<string, Record<string, string>> = {
+  idle: { prepare: 'preparing', wake: 'settling', dispatch: '!', progress: '=', aside: '=', changed: '=', timer: '!', running: '!', none: '!', unsure: '!', diagnose: '=', stop: '=', end: 'idle' },
+  preparing: { prepare: '!', wake: '!', dispatch: 'silent', progress: '=', aside: '=', changed: '=', timer: '!', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
+  pausedYou: { prepare: '!', wake: '!', dispatch: 'paused', progress: 'paused', aside: 'paused', changed: '=', timer: '!', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
+  pausedThreadbear: { prepare: '!', wake: '!', dispatch: '!', progress: 'paused', aside: '=', changed: 'paused', timer: '!', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'idle', end: 'idle' },
+  silentNothing: { prepare: '!', wake: '!', dispatch: 'silent', progress: 'silent', aside: 'silent', changed: '=', timer: 'idle+fail:nothing', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
+  silentLocal: { prepare: '!', wake: '!', dispatch: 'silent', progress: 'silent', aside: 'silent', changed: '=', timer: 'idle+fail:local', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
+  silentShell: { prepare: '!', wake: '!', dispatch: 'silent', progress: 'silent', aside: 'silent', changed: '=', timer: 'looking+look', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
+  silentWork: { prepare: '!', wake: '!', dispatch: 'silent', progress: 'silent', aside: 'silent', changed: '=', timer: 'looking+look', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
+  wakeShell: { prepare: '!', wake: '!', dispatch: '!', progress: 'silent', aside: '=', changed: 'silent', timer: 'looking+look', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'idle', end: 'idle' },
+  lookingShell: { prepare: '!', wake: '!', dispatch: 'silent', progress: 'silent', aside: 'silent', changed: '=', timer: 'silent', running: 'silent', none: 'idle+fail:shell', unsure: 'silent', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
+  settling: { prepare: '!', wake: '!', dispatch: '!', progress: 'settling', aside: '=', changed: 'settling', timer: 'idle+settle', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'idle', end: 'idle' },
+  quota: { prepare: '!', wake: '!', dispatch: 'quota', progress: '=', aside: '=', changed: '=', timer: 'idle+fail:quota', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'idle+kill', end: 'idle' },
+  quotaAsking: { prepare: '!', wake: '!', dispatch: 'quota', progress: '=', aside: '=', changed: '=', timer: '!', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'idle+kill', end: 'idle' },
+  diagnosing: { prepare: '!', wake: '!', dispatch: '!', progress: '=', aside: '=', changed: '=', timer: 'idle+fail:diagnosis', running: '!', none: '!', unsure: '!', diagnose: '=', stop: '=', end: 'idle' },
+  stopping: { prepare: '!', wake: '!', dispatch: '!', progress: '=', aside: '=', changed: '=', timer: 'idle+fail:stop', running: '!', none: '!', unsure: '!', diagnose: '=', stop: '=', end: 'idle' },
+};
+
+function said(before: Watch, move: WatchMove): string {
+  if (move.refused) {
+    assert.equal(move.state, before, 'a refused move changes nothing');
+    return '!';
+  }
+  if (move.state === before) return '=';
+  const out = move.out;
+  const what = !out ? '' : out.do === 'fail' ? `+fail:${out.why.kind}` : `+${out.do}`;
+  return `${move.state.kind}${what}`;
+}
+
+test('every event in every state moves as the table says', () => {
+  assert.deepEqual(Object.keys(TABLE).sort(), Object.keys(STATES).sort(), 'a row for every state');
+  for (const [name, { state, facts: f }] of Object.entries(STATES)) {
+    assert.deepEqual(Object.keys(TABLE[name]!).sort(), Object.keys(EVENTS).sort(), `${name}: a cell for every event`);
+    for (const [ev, event] of Object.entries(EVENTS)) {
+      const move = moveWatch(state, event, f, T);
+      assert.equal(said(state, move), TABLE[name]![ev], `${name} x ${ev}`);
+    }
+  }
+});
+
+test('a move away from a state on a timer is a fresh state, so its timer goes', () => {
+  for (const { state, facts: f } of Object.values(STATES)) {
+    for (const event of Object.values(EVENTS)) {
+      const move = moveWatch(state, event, f, T);
+      if (move.state !== state && move.out?.do !== 'look') assert.notEqual(move.state, state);
+      if (move.out && move.out.do !== 'look') assert.equal(move.state.kind, 'idle', 'a fail, settle or kill ends the watch');
+    }
+  }
+});
+
+// Every state has a way out: a timer, or it waits on Mike (a card, one of
+// Threadbear's tools: Stop or an answer ends it). preparing's requests each
+// have their own timeout.
+test('no state waits forever: each has a timer or waits on Mike', () => {
+  const ok = (s: Watch, f: WatchFacts) => timerOf(s) !== undefined || s.kind === 'idle' || s.kind === 'preparing' || s.kind === 'paused' ||
+    (s.kind === 'quota' && f.wait.on === 'you');
+  for (const [name, { state, facts: f }] of Object.entries(STATES)) assert.ok(ok(state, f), name);
+  // A random walk over every event and every wait reaches only such states.
+  const waits = [...Object.values(W)];
+  let seed = 7;
+  const rnd = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31), seed % n);
+  const events = Object.values(EVENTS);
+  for (let walk = 0; walk < 200; walk++) {
+    let s: Watch = { kind: 'idle' };
+    // What the state was entered on: what's open changes only with an
+    // event that reads it again (a card answered is progress).
+    let entered = facts(W.nothing);
+    for (let step = 0; step < 60; step++) {
+      const wait = waits[rnd(waits.length)]!;
+      const f = facts(wait, rnd(8) === 0 ? { quota: wait.on === 'you' ? {} : { deadline: rnd(2) ? 'idle' : 'tools' } } : {});
+      const next: Watch = moveWatch(s, events[rnd(events.length)]!, f, T).state;
+      if (next !== s) entered = f;
+      s = next;
+      assert.ok(ok(s, entered), `walk ${walk} step ${step}: ${JSON.stringify(s)}`);
+    }
+  }
+});
+
+// ---- The incidents, as walks.
+
+function walk(steps: [WatchEvent, WatchFacts][]): { state: Watch; outs: (WatchOut | undefined)[] } {
+  let state: Watch = { kind: 'idle' };
+  const outs: (WatchOut | undefined)[] = [];
+  for (const [e, f] of steps) {
+    const m = moveWatch(state, e, f, T);
+    assert.ok(!m.refused, `${state.kind} x ${e.kind} refused`);
+    state = m.state;
+    outs.push(m.out);
+  }
+  return { state, outs };
+}
+
+test('7effa613 (2 Dec, 95d5c05da): a read left open after its permission reply failed stops after 5 minutes', () => {
+  const r = walk([
+    [EVENTS.prepare!, facts(W.nothing)],
+    [EVENTS.dispatch!, facts(W.nothing)],
+    [EVENTS.progress!, facts(W.local)],
+  ]);
+  assert.equal(timerOf(r.state), ACP_LOCAL_TOOL_STALL_MS);
+  const m = moveWatch(r.state, EVENTS.timer!, facts(W.local), T);
+  assert.deepEqual(m.out, { do: 'fail', why: { kind: 'local', label: 'read', ms: ACP_LOCAL_TOOL_STALL_MS } });
+  assert.equal(stallText('OpenCode', m.out.why as never), 'OpenCode stopped responding while running read (5 minutes with no update), so the session was stopped. Send a message to continue.');
+});
+
+test('e4828320 (3 Dec, a9a5cfb12): a wake running a 600 s foreground shell is never settled as completed under it', () => {
+  const r = walk([[EVENTS.wake!, facts(W.shell)]]);
+  assert.equal(r.state.kind, 'silent');
+  assert.ok(timerOf(r.state)! > 600_000, 'the window outlasts OpenCode\'s 600 s foreground timeout');
+  // The shell moves to the background: nothing open, the wake settles.
+  const moved = moveWatch(r.state, EVENTS.progress!, facts(W.nothing), T);
+  assert.equal(moved.state.kind, 'settling');
+  assert.deepEqual(moveWatch(moved.state, EVENTS.timer!, facts(W.nothing), T).out, { do: 'settle' });
+  // And a settle timer that finds a shell open starts again on it.
+  assert.equal(moveWatch(moved.state, EVENTS.timer!, facts(W.shell), T).state.kind, 'silent');
+});
+
+test('06566c70 (4 Dec, 4732f3a27): a shell with nothing running behind it stops after 20 minutes and a look', () => {
+  let s = walk([[EVENTS.prepare!, facts(W.nothing)], [EVENTS.dispatch!, facts(W.shell)]]).state;
+  const look = moveWatch(s, EVENTS.timer!, facts(W.shell), T);
+  assert.deepEqual(look.out, { do: 'look', since: 1000 });
+  s = look.state;
+  const m = moveWatch(s, EVENTS.none!, facts(W.shell), T);
+  assert.deepEqual(m.out, { do: 'fail', why: { kind: 'shell', label: 'tb land', ms: ACP_TURN_SILENCE_MS } });
+  assert.match(stallText('OpenCode', m.out.why as never), /running tb land \(20 minutes with no update and no command running\)/);
+  // Output during the look wins.
+  assert.equal(moveWatch(s, EVENTS.none!, facts(W.nothing), T).state.kind, 'silent');
+});
+
+test('hole (a): a wake with a dead shell, or other work open, no longer waits forever', () => {
+  const shell = walk([[EVENTS.wake!, facts(W.shell)], [EVENTS.timer!, facts(W.shell)], [EVENTS.none!, facts(W.shell)]]);
+  assert.equal(shell.outs.at(-1)?.do, 'fail');
+  const work = walk([[EVENTS.wake!, facts(W.work)]]);
+  assert.equal(timerOf(work.state), ACP_OPEN_WORK_SILENCE_MS);
+  const done = walk([[EVENTS.wake!, facts(W.work)], [EVENTS.timer!, facts(W.work)], [EVENTS.none!, facts(W.work)]]);
+  assert.deepEqual(done.outs.at(-1), { do: 'fail', why: { kind: 'work', label: 'mcp__archive__read', ms: ACP_OPEN_WORK_SILENCE_MS } });
+});
+
+test('hole (b): a turn whose sub-agent runs a shell or other work looks, then stops when nothing runs', () => {
+  // waitOf reads a sub-agent's shell as a shell and its MCP tool as open work.
+  for (const wait of [W.shell, W.work]) {
+    const r = walk([[EVENTS.prepare!, facts(W.nothing)], [EVENTS.dispatch!, facts(wait)], [EVENTS.aside!, facts(wait)]]);
+    assert.equal(r.state.kind, 'silent', 'sub-agent progress starts the window again');
+    const looked = walk([[EVENTS.prepare!, facts(W.nothing)], [EVENTS.dispatch!, facts(wait)], [EVENTS.timer!, facts(wait)], [EVENTS.running!, facts(wait)]]);
+    assert.equal(looked.state.kind, 'silent', 'a command running keeps it going');
+    const dead = walk([[EVENTS.prepare!, facts(W.nothing)], [EVENTS.dispatch!, facts(wait)], [EVENTS.timer!, facts(wait)], [EVENTS.none!, facts(wait)]]);
+    assert.equal(dead.outs.at(-1)?.do, 'fail');
+  }
+});
+
+test('a look that can\'t tell waits window after window, up to the 2 hour ceiling', () => {
+  let s = walk([[EVENTS.prepare!, facts(W.nothing)], [EVENTS.dispatch!, facts(W.shell)]]).state;
+  let looks = 0;
+  for (;;) {
+    const t = moveWatch(s, EVENTS.timer!, facts(W.shell), T);
+    assert.equal(t.out?.do, 'look');
+    looks++;
+    const m = moveWatch(t.state, EVENTS.unsure!, facts(W.shell), T);
+    if (m.out) {
+      assert.deepEqual(m.out, { do: 'fail', why: { kind: 'shell', label: 'tb land', ms: ACP_OPEN_WORK_SILENCE_MS, unseen: true } });
+      assert.match(stallText('OpenCode', m.out.why as never), /\(2 hours with no update\)/);
+      break;
+    }
+    s = m.state;
+  }
+  assert.equal(looks, ACP_OPEN_WORK_SILENCE_MS / ACP_TURN_SILENCE_MS);
+});
+
+test('a Stop the agent never answers stops the session after 8 seconds, inside the runner\'s 10', () => {
+  const runner = fs.readFileSync(path.resolve(import.meta.dirname, '../../src/runner.ts'), 'utf8');
+  const grace = Number(/const INTERRUPT_GRACE_MS = ([\d_]+);/.exec(runner)![1]!.replace(/_/g, ''));
+  assert.ok(ACP_STOP_GRACE_MS < grace, 'the agent goes while the stopped turn is still the runner\'s');
+  const r = walk([[EVENTS.prepare!, facts(W.nothing)], [EVENTS.dispatch!, facts(W.shell)], [EVENTS.stop!, facts(W.shell)]]);
+  assert.equal(r.state.kind, 'stopping');
+  assert.equal(timerOf(r.state), ACP_STOP_GRACE_MS);
+  const m = moveWatch(r.state, EVENTS.timer!, facts(W.shell), T);
+  assert.equal(m.out?.do, 'fail');
+  assert.match(stallText('OpenCode', (m.out as Extract<WatchOut, { do: 'fail' }>).why as never), /didn't stop when asked \(8 seconds with no answer\)/);
+});
+
+// ---- The holder: one timer, the current state's.
+
+test('a look that never answers counts as one that can\'t tell', () => {
+  const look = walk([[EVENTS.prepare!, facts(W.nothing)], [EVENTS.dispatch!, facts(W.shell)], [EVENTS.timer!, facts(W.shell)]]).state;
+  assert.equal(timerOf(look), ACP_LOOK_MS);
+  const m = moveWatch(look, EVENTS.timer!, facts(W.shell), T);
+  assert.deepEqual(m.state, moveWatch(look, EVENTS.unsure!, facts(W.shell), T).state);
+});
+
+test('TurnWatch keeps one timer, the state\'s, and drops a late look', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let f = facts(W.nothing);
+  const acts: WatchOut[] = [];
+  let answer!: (r: boolean | undefined) => void;
+  const w = new TurnWatch({ read: () => f, act: (o) => acts.push(o), look: () => new Promise((r) => (answer = r)), timings: () => T });
+  w.send({ kind: 'prepare' });
+  w.send({ kind: 'dispatch' });
+  f = facts(W.you);
+  w.send({ kind: 'changed' });
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS * 10);
+  assert.deepEqual(acts, [], 'leaving silent cleared its timer');
+  f = facts(W.shell);
+  w.send({ kind: 'progress' });
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS);
+  assert.equal(w.state.kind, 'looking');
+  w.send({ kind: 'progress' });
+  answer(false);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(acts, [], 'a look answering after the state moved on does nothing');
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS);
+  answer(false);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(acts.length, 1);
+  assert.equal((acts[0] as WatchOut).do, 'fail');
+  assert.equal(w.state.kind, 'idle');
+});
+
+// ---- The guard: the adapter moves the watch only through TurnWatch.send.
+test('only turn-watch.ts moves an ACP turn\'s watch, and only its moves end a quiet turn', () => {
+  const dir = path.resolve(import.meta.dirname, '../../src/adapters/acp');
+  const strip = (t: string) => t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"`])\/\/.*$/gm, '$1');
+  const found: string[] = [];
+  for (const name of fs.readdirSync(dir).filter((n) => n.endsWith('.ts') && n !== 'turn-watch.ts')) {
+    const lines = strip(fs.readFileSync(path.join(dir, name), 'utf8')).split('\n');
+    let method = '';
+    lines.forEach((line, i) => {
+      const m = /^ {2}(?:private |async |static |get )*(\w+)\s*[(<]/.exec(line);
+      if (m) method = m[1]!;
+      const at = `${name}:${i + 1} (${method})`;
+      if (/\bmoveWatch\b/.test(line)) found.push(`${at}: calls moveWatch`);
+      // The old hand-kept fields and syncs.
+      if (/\.(stall|settleTimer|executorDiagnosticTimer)\b|quota\??\.deadline|sync(TurnStallWatchdog|UnsolicitedSettle|QuotaDeadline)|stallWatchdogMode/.test(line)) found.push(`${at}: ${line.trim()}`);
+      // A stall or quota stop, or a wake settled as completed, only as a watch move asks.
+      if (/failFatal\([^;]*'(stall|quota)'/.test(line) && method !== 'watched') found.push(`${at}: ${line.trim()}`);
+      if (/finishUnsolicitedTurn\([^;]*'completed'/.test(line) && !['watched', 'send'].includes(method)) found.push(`${at}: ${line.trim()}`);
+      // No timer of a turn's own outside the watch (not even an alias).
+      if (/\bset(Timeout|Interval|Immediate)\b/.test(line) && name === 'adapter.ts' && !['shortLived', 'ensureBackgroundPoll'].includes(method)) found.push(`${at}: ${line.trim()}`);
+    });
+  }
+  assert.deepEqual(found, [], 'An ACP turn\'s watch (what ends a quiet turn) moves only through TurnWatch.send in src/adapters/acp/turn-watch.ts. ' +
+    'Send it an event (add one to WatchEvent and moveWatch if none fits), rather than keeping a timer or a flag beside it.');
+});

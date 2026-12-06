@@ -113,6 +113,78 @@ there (which fixed a refused setting restarting the CLI after it). Drawn in docs
 
 **Relayed field overrides** (`runner/src/relay-overrides.ts`, 30 Nov 2026): tracks per-`(threadId, field)` overrides in `Relay` (`idle`, `pending`, `settling`) with monotonic `opToken`s and fallback restoration.
 
+**An ACP turn's watch** (`runner/src/adapters/acp/turn-watch.ts`, 6 Dec 2026):
+what ends an ACP turn (OpenCode, Gemini, Cursor, Grok, Antigravity) whose
+agent goes quiet. It replaced nine loose things on `AcpSession` and its Turn
+(`turn.stall` and its async process look, `turn.settleTimer`,
+`quota.deadline`, `executorDiagnosticTimer`, `unsolicited`, `dispatched`,
+`interrupted`, the session's state) that `syncTurnStallWatchdog` and
+`syncUnsolicitedSettle` recomputed from some forty call sites, after three
+fixes in four days each patched one hole (95d5c05da, a9a5cfb12, 4732f3a27).
+The session reads what the turn waits on (`AcpSession.waitOf`: a card, one of
+Threadbear's tools, nothing, local tools, shells, or other open work,
+counting a prompted turn's sub-agents) and sends every event to
+`TurnWatch.send`, the only caller of `moveWatch`; the holder keeps the one
+timer and the one `ps` look, both the current state's, so leaving a state
+clears them. Every state has a way out: a timer, a look under way, or Mike (a
+card, a Threadbear tool). Holes it closed: a wake (OpenCode starting a turn
+by itself) or a sub-agent with a shell or other non-local tool open waited
+forever; a look that couldn't tell (Windows) waited forever; a Stop the agent
+never answered held the next message forever (now 8 s, inside the runner's
+own 10 s, so the exit lands on the stopped turn); and a message typed into a turn
+a stall stop ended was lost (now saved for the next message, as after Stop,
+for any CLI that exits mid-turn: `Runner.saveUnreadAtExit`).
+`turn-watch.test.ts` holds the table of every state and event and the guard
+on adapter.ts.
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  state "idle" as idle
+  state "preparing" as preparing
+  state "paused" as paused
+  note right of paused
+a card or a Threadbear tool:
+Mike or Stop ends it
+  end note
+  state "silent" as silent
+  note right of silent
+nothing 20 min, local 5 min (fail);
+shell 20 min, other work 2 h (look)
+  end note
+  state "looking" as looking
+  state "settling" as settling
+  note right of settling
+a wake with nothing open:
+5 to 60 s, then completed
+  end note
+  state "quota" as quota
+  state "diagnosing" as diagnosing
+  state "stopping" as stopping
+  [*] --> idle
+  idle --> preparing: prepare
+  idle --> settling: wake
+  idle --> silent: wake (open)
+  preparing --> silent: dispatch
+  silent --> silent: progress (fresh), changed (kept)
+  silent --> paused: changed (card, our call)
+  paused --> silent: progress (answered)
+  silent --> settling: progress (wake, nothing open)
+  settling --> silent: progress (something opened)
+  silent --> looking: timer (shell, work)
+  looking --> silent: looked running, or can't tell (or no answer in 1 min) under 2 h
+  looking --> idle: looked none, or can't tell at 2 h (fail)
+  silent --> idle: timer (nothing, local: fail)
+  settling --> idle: timer (completed)
+  silent --> quota: Antigravity's quota note
+  quota --> idle: timer (fail), stop (kill)
+  silent --> diagnosing: diagnose
+  diagnosing --> idle: timer (fail)
+  silent --> stopping: stop (prompted)
+  stopping --> idle: timer 8 s (stop the process)
+  silent --> idle: end, stop (wake)
+```
+
 ## Moving them onto @convex-dev/state-machines
 
 Mike's apps put lifecycles on his state machines library, vendored in

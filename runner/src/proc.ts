@@ -840,7 +840,7 @@ export function etimeSeconds(etime: string): number | undefined {
 export function descendantStartedSince(pid: number, since: number, groups: number[] = [], now = Date.now()): Promise<boolean | undefined> {
   if (IS_WINDOWS) return Promise.resolve(undefined);
   return new Promise((resolve) => {
-    execFile('/bin/ps', ['-axo', 'pid=,ppid=,pgid=,etime=,stat='], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => {
+    execFile('/bin/ps', ['-axo', 'pid=,ppid=,pgid=,etime=,stat='], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 30_000 }, (err, stdout) => {
       if (err) return resolve(undefined);
       type Row = { pid: number; pgid: number; fresh: boolean };
       const kids = new Map<number, Row[]>();

@@ -72,6 +72,17 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    name: 'a message typed into a turn the agent stopped responding in is saved',
+    shows: ['Run the build.', 'Also check the logs.', 'Your stopped message and pictures are saved for your next message.', 'OpenCode stopped responding'],
+    play: (p) => {
+      p.say('Ready.');
+      p.endTurn({ needs: 'nothing' });
+      p.send('Run the build.');
+      p.send('Also check the logs.');
+      p.stalled('OpenCode stopped responding (20 minutes with no update), so the session was stopped. Send a message to continue.');
+    },
+  },
+  {
     name: 'a coordinator turn stopped by a runner update',
     shows: ['Use the canvas.', 'I saved your choice.'],
     play: async (p) => {

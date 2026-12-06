@@ -255,8 +255,11 @@ export interface SessionSink {
   output(o: AdapterOutput): void;
   requestApproval(req: ToolApprovalRequest): Promise<ToolApprovalAnswer>;
   requestQuestion(req: QuestionRequest): Promise<QuestionAnswer>;
-  // The CLI process is gone (input ended, crashed or killed).
-  exited(error?: Error): void;
+  // The CLI process is gone (input ended, crashed or killed). unreceived:
+  // the messages sent to it that it never took (held for its next turn,
+  // or the turn's own before its prompt went), which the runner saves for
+  // the next message as it does after Stop (Runner.onExited).
+  exited(error?: Error, unreceived?: string[]): void;
 }
 
 // id is the runner's turnId; the CLI echoes it so its turns can be told

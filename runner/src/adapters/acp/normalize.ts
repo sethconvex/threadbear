@@ -990,6 +990,7 @@ export class AcpNormalizer {
         emitted: tool.emitted,
         asked: tool.asked,
         allowed: tool.allowed,
+        startedAt: tool.startedAt,
       });
     }
     return out;
