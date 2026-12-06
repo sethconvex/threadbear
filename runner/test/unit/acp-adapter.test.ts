@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { AcpAdapter, AcpSession, ACP_LOCAL_TOOL_STALL_MS, ACP_STOP_GRACE_MS, ACP_TURN_SILENCE_MS, ANTIGRAVITY_QUOTA_GRACE_MS, ANTIGRAVITY_QUOTA_TOOL_GRACE_MS, EDIT_RULE, EXECUTOR_DIAGNOSTIC_GRACE_MS, LIMITS_POLL_MS, modelChoices } from '../../src/adapters/acp/adapter.ts';
+import { AcpAdapter, AcpSession, ACP_LOCAL_TOOL_STALL_MS, ACP_NETWORK_TEXT, ACP_STOP_GRACE_MS, ACP_TURN_SILENCE_MS, ANTIGRAVITY_QUOTA_GRACE_MS, ANTIGRAVITY_QUOTA_TOOL_GRACE_MS, EDIT_RULE, EXECUTOR_DIAGNOSTIC_GRACE_MS, LIMITS_POLL_MS, modelChoices } from '../../src/adapters/acp/adapter.ts';
 import type { OpencodeSubagentProbe } from '../../src/adapters/acp/opencode-subagents.ts';
 import type { AcpTimings } from '../../src/adapters/acp/connection.ts';
 import { ACP_AGENTS, acpAccounts, antigravityInput, cursorMcpToolName, folderPlugins, isCursorBinary, isGoogleSigned, opencodeEnv } from '../../src/adapters/acp/agents.ts';
@@ -4453,6 +4453,86 @@ test('Runner + ACP stall watchdog: a hung OpenCode local read fails cleanly so t
     await until(() => h.runner.get(thread.id).status === 'idle', 5000);
     const recovered = h.events(thread.id).findLast((e) => e.type === 'turn.completed');
     assert.equal(recovered?.outcome, 'completed');
+  } finally {
+    await h.runner.shutdown();
+    await registry.killAll(200);
+  }
+});
+
+test('ACP_NETWORK_TEXT matches Bun, undici, TLS and WebSocket drops without matching model parse errors', () => {
+  for (const s of [
+    'Unable to connect. Is the computer able to access the url?',
+    'fetch failed (UND_ERR_CONNECT_TIMEOUT)',
+    'The socket connection was closed unexpectedly',
+    'API Error: Unable to connect to API (EPROTO)',
+    'Harness process exited unexpectedly (WS close code 1006).',
+  ]) {
+    assert.ok(ACP_NETWORK_TEXT.test(s), s);
+  }
+  for (const s of [
+    'Internal error: Model generated a malformed response that could not be parsed. Please retry the request.',
+    'API Error: 500 Internal server error',
+    'Invalid API key',
+  ]) {
+    assert.ok(!ACP_NETWORK_TEXT.test(s), s);
+  }
+});
+
+test('Runner + ACP stall watchdog: an offline or post-sleep OpenCode stall enters waitingForNetwork and carries on once back online', { timeout: 60_000 }, async () => {
+  const root = tmp();
+  made.push(root);
+  const registry = new ProcessRegistry(path.join(root, 'run'), nullLogger);
+  const accounts = new FakeAccounts([{ id: 'opencode-main', provider: 'opencode', title: 'OpenCode', configDir: root }]);
+  let online = false;
+  let runnerRef!: ReturnType<typeof makeHarness>['runner'];
+  const adapter = new AcpAdapter({
+    agent: ACP_AGENTS.opencode,
+    binary: () => FAKE,
+    registry,
+    log: nullLogger,
+    env: { PATH: process.env.PATH, FAKE_ACP_LOG: path.join(root, 'agent.log') },
+    timings: { closeWaitMs: 300 },
+    turnStallMs: { localTool: 120, idle: 200, wakeGrace: 80 },
+    reachable: async () => online,
+    hadNetworkDisruptionSince: (since) => runnerRef.hadNetworkDisruptionSince(since),
+  });
+  const h = makeHarness(path.join(root, 'home'), {}, { accounts, adapters: { opencode: adapter }, reachable: async () => online });
+  runnerRef = h.runner;
+  try {
+    const { thread } = h.runner.create({ text: 'hang', accountId: 'opencode-main', permissionMode: 'full' });
+    await until(() => Boolean(h.runner['threads'].get(thread.id)?.rt.session), 5000);
+    await until(() => Boolean((h.runner['threads'].get(thread.id)?.rt.session as unknown as { turn?: { dispatched?: boolean } })?.turn?.dispatched), 5000);
+
+    // Offline stall triggers SessionNetworkError -> waitingForNetwork instead of staying Failed.
+    await until(() => Boolean(h.store.load(thread.id)?.waitingForNetwork), 5000);
+    const failed = h.events(thread.id).findLast((e) => e.type === 'turn.completed');
+    assert.equal(failed?.outcome, 'failed');
+    assert.equal(failed?.errorKind, 'network');
+    assert.doesNotMatch(failed?.error ?? '', /Send a message to continue/);
+
+    // Internet comes back and the probe fires: the runner sends CARRY_ON_NETWORK automatically.
+    online = true;
+    h.clock.advance(5_000);
+    await until(() => h.events(thread.id).some((e) => e.type === 'user.message' && e.origin === 'runner'), 5000);
+    await until(() => h.runner.get(thread.id).status === 'idle', 5000);
+    assert.equal(h.store.load(thread.id)?.waitingForNetwork, undefined);
+
+    // Online stall with no network disruption or sleep stays Failed and never auto-retries.
+    const { thread: t2 } = h.runner.create({ text: 'hang', accountId: 'opencode-main', permissionMode: 'full' });
+    await until(() => h.runner.get(t2.id).status === 'error', 5000);
+    const plainFail = h.events(t2.id).findLast((e) => e.type === 'turn.completed');
+    assert.equal(plainFail?.outcome, 'failed');
+    assert.equal(plainFail?.errorKind, undefined);
+    assert.equal(h.store.load(t2.id)?.waitingForNetwork, undefined);
+
+    // Post-sleep stall (onClockJump >= 60s) enters waitingForNetwork even when online is already true on wake.
+    const { thread: t3 } = h.runner.create({ text: 'hang', accountId: 'opencode-main', permissionMode: 'full' });
+    await until(() => Boolean((h.runner['threads'].get(t3.id)?.rt.session as unknown as { turn?: { dispatched?: boolean } })?.turn?.dispatched), 5000);
+    h.runner.onClockJump(90_000);
+    await until(() => Boolean(h.store.load(t3.id)?.waitingForNetwork), 5000);
+    h.clock.advance(5_000);
+    await until(() => h.runner.get(t3.id).status === 'idle', 5000);
+    assert.ok(h.events(t3.id).some((e) => e.type === 'user.message' && e.origin === 'runner'));
   } finally {
     await h.runner.shutdown();
     await registry.killAll(200);

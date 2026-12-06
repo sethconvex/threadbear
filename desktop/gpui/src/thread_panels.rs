@@ -631,7 +631,7 @@ impl Threadbear {
                     .insert(panel.to_owned(), group.id);
                 let layout = self.dock.read(cx).layout().clone();
                 self.settings.saved.dock_layout =
-                    serde_json::to_value(self.layout_for_save(&layout)).ok();
+                    serde_json::to_value(self.layout_for_save(&layout, cx)).ok();
                 self.save_settings_soon(cx);
             }
         }

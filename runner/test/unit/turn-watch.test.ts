@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  ACP_LOCAL_TOOL_STALL_MS, ACP_LOOK_MS, ACP_OPEN_WORK_SILENCE_MS, ACP_STOP_GRACE_MS, ACP_TURN_SILENCE_MS, EXECUTOR_DIAGNOSTIC_GRACE_MS, UNSOLICITED_TOOL_STALL_MS,
+  ACP_LOCAL_TOOL_STALL_MS, ACP_LOOK_MS, ACP_NET_CHECK_MS, ACP_OPEN_WORK_SILENCE_MS, ACP_SLEEP_GRACE_MS, ACP_SLEEP_JUMP_MS, ACP_STOP_GRACE_MS, ACP_TURN_SILENCE_MS, EXECUTOR_DIAGNOSTIC_GRACE_MS, UNSOLICITED_TOOL_STALL_MS,
   moveWatch, stallText, timerOf, TurnWatch, type Wait, type Watch, type WatchEvent, type WatchFacts, type WatchMove, type WatchOut, type WatchTimings,
 } from '../../src/adapters/acp/turn-watch.ts';
 import { SleepClock, SLEEP_TICK_MS } from '../../src/awake-timer.ts';
@@ -18,6 +18,8 @@ const T: WatchTimings = {
   diagnosis: EXECUTOR_DIAGNOSTIC_GRACE_MS,
   stop: ACP_STOP_GRACE_MS,
   look: ACP_LOOK_MS,
+  wakeGrace: ACP_SLEEP_GRACE_MS,
+  netCheck: ACP_NET_CHECK_MS,
 };
 
 const W = {
@@ -43,6 +45,7 @@ const STATES: Record<string, { state: Watch; facts: WatchFacts }> = {
   silentWork: { state: { kind: 'silent', turn: 'prompted', wait: W.work, ms: T.openWork, quiet: 0 }, facts: facts(W.work) },
   wakeShell: { state: { kind: 'silent', turn: 'unsolicited', wait: W.shell, ms: T.silence, quiet: 0 }, facts: facts(W.shell) },
   lookingShell: { state: { kind: 'looking', turn: 'prompted', wait: W.shell, ms: T.silence, quiet: T.silence, lookMs: T.look }, facts: facts(W.shell) },
+  checkingNothing: { state: { kind: 'checking', turn: 'prompted', why: { kind: 'nothing', ms: T.silence }, ms: T.netCheck }, facts: facts(W.nothing) },
   settling: { state: { kind: 'settling', turn: 'unsolicited', ms: 60_000 }, facts: facts(W.nothing) },
   quota: { state: { kind: 'quota', turn: 'prompted', deadline: 'idle', ms: T.quotaIdle }, facts: facts(W.nothing, { quota: { deadline: 'idle' } }) },
   quotaAsking: { state: { kind: 'quota', turn: 'prompted' }, facts: facts(W.you, { quota: {} }) },
@@ -57,10 +60,13 @@ const EVENTS: Record<string, WatchEvent> = {
   progress: { kind: 'progress' },
   aside: { kind: 'progress', aside: true },
   changed: { kind: 'changed' },
+  clockJump: { kind: 'clockJump', gapMs: ACP_SLEEP_JUMP_MS },
   timer: { kind: 'timer' },
   running: { kind: 'looked', running: true },
   none: { kind: 'looked', running: false },
   unsure: { kind: 'looked', running: undefined },
+  netUp: { kind: 'checked', up: true },
+  netDown: { kind: 'checked', up: false },
   diagnose: { kind: 'diagnose' },
   stop: { kind: 'stop' },
   end: { kind: 'end' },
@@ -70,21 +76,22 @@ const EVENTS: Record<string, WatchEvent> = {
 // kept), `!` refused (stays, logged), else the kind moved to (a fresh one,
 // with a fresh timer) and `+what` it asks for.
 const TABLE: Record<string, Record<string, string>> = {
-  idle: { prepare: 'preparing', wake: 'settling', dispatch: '!', progress: '=', aside: '=', changed: '=', timer: '!', running: '!', none: '!', unsure: '!', diagnose: '=', stop: '=', end: 'idle' },
-  preparing: { prepare: '!', wake: '!', dispatch: 'silent', progress: '=', aside: '=', changed: '=', timer: '!', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
-  pausedYou: { prepare: '!', wake: '!', dispatch: 'paused', progress: 'paused', aside: 'paused', changed: '=', timer: '!', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
-  pausedThreadbear: { prepare: '!', wake: '!', dispatch: '!', progress: 'paused', aside: '=', changed: 'paused', timer: '!', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'idle', end: 'idle' },
-  silentNothing: { prepare: '!', wake: '!', dispatch: 'silent', progress: 'silent', aside: 'silent', changed: '=', timer: 'idle+fail:nothing', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
-  silentLocal: { prepare: '!', wake: '!', dispatch: 'silent', progress: 'silent', aside: 'silent', changed: '=', timer: 'idle+fail:local', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
-  silentShell: { prepare: '!', wake: '!', dispatch: 'silent', progress: 'silent', aside: 'silent', changed: '=', timer: 'looking+look', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
-  silentWork: { prepare: '!', wake: '!', dispatch: 'silent', progress: 'silent', aside: 'silent', changed: '=', timer: 'looking+look', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
-  wakeShell: { prepare: '!', wake: '!', dispatch: '!', progress: 'silent', aside: '=', changed: 'silent', timer: 'looking+look', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'idle', end: 'idle' },
-  lookingShell: { prepare: '!', wake: '!', dispatch: 'silent', progress: 'silent', aside: 'silent', changed: '=', timer: 'silent', running: 'silent', none: 'idle+fail:shell', unsure: 'silent', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
-  settling: { prepare: '!', wake: '!', dispatch: '!', progress: 'settling', aside: '=', changed: 'settling', timer: 'idle+settle', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'idle', end: 'idle' },
-  quota: { prepare: '!', wake: '!', dispatch: 'quota', progress: '=', aside: '=', changed: '=', timer: 'idle+fail:quota', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'idle+kill', end: 'idle' },
-  quotaAsking: { prepare: '!', wake: '!', dispatch: 'quota', progress: '=', aside: '=', changed: '=', timer: '!', running: '!', none: '!', unsure: '!', diagnose: 'diagnosing', stop: 'idle+kill', end: 'idle' },
-  diagnosing: { prepare: '!', wake: '!', dispatch: '!', progress: '=', aside: '=', changed: '=', timer: 'idle+fail:diagnosis', running: '!', none: '!', unsure: '!', diagnose: '=', stop: '=', end: 'idle' },
-  stopping: { prepare: '!', wake: '!', dispatch: '!', progress: '=', aside: '=', changed: '=', timer: 'idle+fail:stop', running: '!', none: '!', unsure: '!', diagnose: '=', stop: '=', end: 'idle' },
+  idle: { prepare: 'preparing', wake: 'settling', dispatch: '!', progress: '=', aside: '=', changed: '=', clockJump: '=', timer: '!', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: '=', stop: '=', end: 'idle' },
+  preparing: { prepare: '!', wake: '!', dispatch: 'silent', progress: '=', aside: '=', changed: '=', clockJump: '=', timer: '!', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
+  pausedYou: { prepare: '!', wake: '!', dispatch: 'paused', progress: 'paused', aside: 'paused', changed: '=', clockJump: '=', timer: '!', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
+  pausedThreadbear: { prepare: '!', wake: '!', dispatch: '!', progress: 'paused', aside: '=', changed: 'paused', clockJump: '=', timer: '!', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: 'diagnosing', stop: 'idle', end: 'idle' },
+  silentNothing: { prepare: '!', wake: '!', dispatch: 'silent', progress: 'silent', aside: 'silent', changed: '=', clockJump: 'silent', timer: 'checking+checkNet', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
+  silentLocal: { prepare: '!', wake: '!', dispatch: 'silent', progress: 'silent', aside: 'silent', changed: '=', clockJump: 'silent', timer: 'idle+fail:local', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
+  silentShell: { prepare: '!', wake: '!', dispatch: 'silent', progress: 'silent', aside: 'silent', changed: '=', clockJump: 'silent', timer: 'looking+look', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
+  silentWork: { prepare: '!', wake: '!', dispatch: 'silent', progress: 'silent', aside: 'silent', changed: '=', clockJump: 'silent', timer: 'looking+look', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
+  wakeShell: { prepare: '!', wake: '!', dispatch: '!', progress: 'silent', aside: '=', changed: 'silent', clockJump: 'silent', timer: 'looking+look', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: 'diagnosing', stop: 'idle', end: 'idle' },
+  lookingShell: { prepare: '!', wake: '!', dispatch: 'silent', progress: 'silent', aside: 'silent', changed: '=', clockJump: '=', timer: 'silent', running: 'silent', none: 'idle+fail:shell', unsure: 'silent', netUp: '!', netDown: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
+  checkingNothing: { prepare: '!', wake: '!', dispatch: 'silent', progress: 'silent', aside: 'silent', changed: '=', clockJump: '=', timer: 'idle+fail:nothing', running: '!', none: '!', unsure: '!', netUp: 'idle+fail:nothing', netDown: 'idle+fail:nothing', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
+  settling: { prepare: '!', wake: '!', dispatch: '!', progress: 'settling', aside: '=', changed: 'settling', clockJump: 'settling', timer: 'idle+settle', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: 'diagnosing', stop: 'idle', end: 'idle' },
+  quota: { prepare: '!', wake: '!', dispatch: 'quota', progress: '=', aside: '=', changed: '=', clockJump: '=', timer: 'idle+fail:quota', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: 'diagnosing', stop: 'idle+kill', end: 'idle' },
+  quotaAsking: { prepare: '!', wake: '!', dispatch: 'quota', progress: '=', aside: '=', changed: '=', clockJump: '=', timer: '!', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: 'diagnosing', stop: 'idle+kill', end: 'idle' },
+  diagnosing: { prepare: '!', wake: '!', dispatch: '!', progress: '=', aside: '=', changed: '=', clockJump: '=', timer: 'idle+fail:diagnosis', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: '=', stop: '=', end: 'idle' },
+  stopping: { prepare: '!', wake: '!', dispatch: '!', progress: '=', aside: '=', changed: '=', clockJump: '=', timer: 'idle+fail:stop', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: '=', stop: '=', end: 'idle' },
 };
 
 function said(before: Watch, move: WatchMove): string {
@@ -113,8 +120,9 @@ test('a move away from a state on a timer is a fresh state, so its timer goes', 
   for (const { state, facts: f } of Object.values(STATES)) {
     for (const event of Object.values(EVENTS)) {
       const move = moveWatch(state, event, f, T);
-      if (move.state !== state && move.out?.do !== 'look') assert.notEqual(move.state, state);
-      if (move.out && move.out.do !== 'look') assert.equal(move.state.kind, 'idle', 'a fail, settle or kill ends the watch');
+      const asyncProbe = move.out?.do === 'look' || move.out?.do === 'checkNet';
+      if (move.state !== state && !asyncProbe) assert.notEqual(move.state, state);
+      if (move.out && !asyncProbe) assert.equal(move.state.kind, 'idle', 'a fail, settle or kill ends the watch');
     }
   }
 });
@@ -202,8 +210,10 @@ test('hole (a): a wake with a dead shell, or other work open, no longer waits fo
   assert.equal(shell.outs.at(-1)?.do, 'fail');
   const work = walk([[EVENTS.wake!, facts(W.work)]]);
   assert.equal(timerOf(work.state), ACP_OPEN_WORK_SILENCE_MS);
-  const done = walk([[EVENTS.wake!, facts(W.work)], [EVENTS.timer!, facts(W.work)], [EVENTS.none!, facts(W.work)]]);
+  const done = walk([[EVENTS.wake!, facts(W.work)], [EVENTS.timer!, facts(W.work)], [EVENTS.none!, facts(W.work)], [EVENTS.netUp!, facts(W.work)]]);
   assert.deepEqual(done.outs.at(-1), { do: 'fail', why: { kind: 'work', label: 'mcp__archive__read', ms: ACP_OPEN_WORK_SILENCE_MS } });
+  const netDown = walk([[EVENTS.wake!, facts(W.work)], [EVENTS.timer!, facts(W.work)], [EVENTS.none!, facts(W.work)], [EVENTS.netDown!, facts(W.work)]]);
+  assert.deepEqual(netDown.outs.at(-1), { do: 'fail', why: { kind: 'work', label: 'mcp__archive__read', ms: ACP_OPEN_WORK_SILENCE_MS, network: true } });
 });
 
 test('hole (b): a turn whose sub-agent runs a shell or other work looks, then stops when nothing runs', () => {
@@ -213,9 +223,62 @@ test('hole (b): a turn whose sub-agent runs a shell or other work looks, then st
     assert.equal(r.state.kind, 'silent', 'sub-agent progress starts the window again');
     const looked = walk([[EVENTS.prepare!, facts(W.nothing)], [EVENTS.dispatch!, facts(wait)], [EVENTS.timer!, facts(wait)], [EVENTS.running!, facts(wait)]]);
     assert.equal(looked.state.kind, 'silent', 'a command running keeps it going');
-    const dead = walk([[EVENTS.prepare!, facts(W.nothing)], [EVENTS.dispatch!, facts(wait)], [EVENTS.timer!, facts(wait)], [EVENTS.none!, facts(wait)]]);
+    const steps: [WatchEvent, WatchFacts][] = [[EVENTS.prepare!, facts(W.nothing)], [EVENTS.dispatch!, facts(wait)], [EVENTS.timer!, facts(wait)], [EVENTS.none!, facts(wait)]];
+    if (wait.on === 'work') steps.push([EVENTS.netUp!, facts(wait)]);
+    const dead = walk(steps);
     assert.equal(dead.outs.at(-1)?.do, 'fail');
   }
+});
+
+test('travel sleep and offline stalls: clockJump gives a 2-min grace then fails as network; offline check marks network; progress cancels check', async (t) => {
+  // Mac sleep (>= 1 min) while waiting on the model: short grace window, then network fail.
+  const slept = walk([[EVENTS.prepare!, facts(W.nothing)], [EVENTS.dispatch!, facts(W.nothing)], [EVENTS.clockJump!, facts(W.nothing)]]);
+  assert.equal(slept.state.kind, 'silent');
+  assert.equal(timerOf(slept.state), ACP_SLEEP_GRACE_MS);
+  const failed = moveWatch(slept.state, EVENTS.timer!, facts(W.nothing), T);
+  assert.deepEqual(failed.out, { do: 'fail', why: { kind: 'nothing', ms: ACP_SLEEP_GRACE_MS, network: true } });
+  assert.equal(stallText('OpenCode', (failed.out as Extract<WatchOut, { do: 'fail' }>).why as never), 'OpenCode stopped responding (2 minutes with no update), so the session was stopped.');
+  // A local tool doesn't get marked as network on sleep; it gets a fresh window.
+  const localSlept = walk([[EVENTS.prepare!, facts(W.nothing)], [EVENTS.dispatch!, facts(W.local)], [EVENTS.clockJump!, facts(W.local)]]);
+  assert.equal(timerOf(localSlept.state), ACP_LOCAL_TOOL_STALL_MS);
+
+  // TurnWatch holder: checkNet runs on silence timeout, and progress cancels it cleanly.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const acts: WatchOut[] = [];
+  let answer!: (up: boolean) => void;
+  const seenSince: number[] = [];
+  let now = 1000;
+  const w = new TurnWatch({
+    read: () => facts(W.nothing),
+    act: (o) => acts.push(o),
+    look: async () => undefined,
+    checkNet: (since) => {
+      seenSince.push(since);
+      return new Promise((r) => (answer = r));
+    },
+    now: () => now,
+    timings: () => T,
+  });
+  w.send({ kind: 'prepare' });
+  w.send({ kind: 'dispatch' });
+  now = 5000;
+  w.send({ kind: 'progress' });
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS);
+  assert.equal(w.state.kind, 'checking');
+  assert.deepEqual(seenSince, [5000]);
+  // Progress arrives while checking: cancels the fail and drops the late answer.
+  w.send({ kind: 'progress' });
+  answer(false);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(acts, []);
+  // Next silence timeout with offline answer fails with network: true.
+  t.mock.timers.tick(ACP_TURN_SILENCE_MS);
+  assert.equal(w.state.kind, 'checking');
+  answer(false);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(acts, [{ do: 'fail', why: { kind: 'nothing', ms: ACP_TURN_SILENCE_MS, network: true } }]);
 });
 
 test('a look that can\'t tell waits window after window, up to the 2 hour ceiling', () => {

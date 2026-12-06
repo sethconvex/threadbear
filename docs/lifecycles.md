@@ -29,7 +29,7 @@ before, every virtual-runner thread left its `runners` row for good. A login's c
 (`cloudTokens.tokenState`: valid, with legacy dead rows)
 became one on 19 Nov 2026 (`convex/cloudTokenMachine.ts`), with a
 `tokenState` backfill (rows set before it are valid), and boxes gained
-`needsToken`, waiting for one. Refusals now belong to `boxTokenGrants.grantState` (`boxTokenGrantMachine.ts`: issued/refused), one per box; an owner SET releases previously refused grants. The catalog’s Machines page includes it. Its approved sealed token stays on the grant row, outside event/state history.
+`needsToken`, waiting for one. Refusals now belong to `boxTokenGrants.grantState` (`boxTokenGrantMachine.ts`: issued/refused), one per box; an owner SET releases previously refused grants. The catalog’s Machines page includes it. Its approved sealed token stays on the grant row, outside event/state history. Visitor access requests on private hosted HTML pages (`artifactAccessRequests.requestState`, `convex/artifactAccessRequestMachine.ts`: pending/approved/ignored/expired, API 129) were also born as a state machine with a 24-hour expiry timer.
 
 ## Still to do, most worth it first
 
@@ -155,6 +155,12 @@ nothing 20 min, local 5 min (fail);
 shell 20 min, other work 2 h (look)
   end note
   state "looking" as looking
+  state "checking" as checking
+  note right of checking
+nothing or work timed out:
+check network/disruption; offline fails
+as network so runner carries on
+  end note
   state "settling" as settling
   note right of settling
 a wake with nothing open:
@@ -168,15 +174,19 @@ a wake with nothing open:
   idle --> settling: wake
   idle --> silent: wake (open)
   preparing --> silent: dispatch
-  silent --> silent: progress (fresh), changed (kept)
+  silent --> silent: progress (fresh), changed (kept), clockJump (2 min grace on nothing >= 1 min, else fresh)
   silent --> paused: changed (card, our call)
   paused --> silent: progress (answered)
   silent --> settling: progress (wake, nothing open)
   settling --> silent: progress (something opened)
   silent --> looking: timer (shell, work)
   looking --> silent: looked running, or can't tell (or no answer in 1 min) under 2 h
-  looking --> idle: looked none, or can't tell at 2 h (fail)
-  silent --> idle: timer (nothing, local: fail)
+  looking --> checking: looked none or 2 h (work)
+  looking --> idle: looked none or 2 h (shell: fail)
+  silent --> checking: timer (nothing, not after sleep)
+  silent --> idle: timer (local: fail; nothing after sleep: network fail)
+  checking --> silent: progress
+  checking --> idle: checked / timer 10 s (fail; network if !up)
   settling --> idle: timer (completed)
   silent --> quota: Antigravity's quota note
   quota --> idle: timer (fail), stop (kill)
@@ -186,6 +196,12 @@ a wake with nothing open:
   stopping --> idle: timer 8 s (stop the process)
   silent --> idle: end, stop (wake)
 ```
+
+**`tb land`'s queue entry and check loop** (`runner/src/land-machine.ts`, 6 Dec 2026):
+replaces loose optional flags (`inCheckAt`, `limit`, `limitAt`, `ordinaryAt`, `result`, `refused`, `alone`) and an unbounded `for (;;)` check loop with two explicit state machines plus a sleep-aware `ActiveClock`.
+- **Entry lifecycle (`classifyLandEntry` / `moveLandEntry`)**: `queued`, `checking`, `carried`, `alone`, `landed`, `refused`, `dropped`. Dead carried entries expire after `CARRY_MS` (2 hours, down from 12 hours), drop after `CARRIED_MAX_FAILS` (2 failed group checks without being cleared), drop when superseded by a live entry on the same branch, and drop when a failed carried entry's branch moves on with new commits. Orphaned `.lock` files are pruned after `STALE_ENTRY_LOCK_MS` (10 minutes).
+- **Holder check/retry lifecycle (`moveLandRun`)**: `ready`, `checking` (`checkMaxMs` 45 min active / 4 h wall), `waiting_hosts` (bounded backoff up to `offlineMaxMs` 15 min active when configured check hosts are unreachable after laptop sleep or offline travel, instead of falling back onto this Mac), `isolating`, `committing`, `landed`, `failed`. `lockLanding` also enforces `waitMaxMs` (3 h active) and aborts `lockf` cleanly on signal so no orphaned `lockf` processes remain.
+`land-machine.test.ts` holds both machines, `ActiveClock`, offline retries, timeouts, and stale carried entry cleanup.
 
 ## Moving them onto @convex-dev/state-machines
 

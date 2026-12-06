@@ -41,9 +41,14 @@
 //                           delegate, a sub-agent's shell or tool): after 2 h,
 //                           the same look.
 //   looking     that look is out. A process running: silent again for
-//               another window. None: fail. Can't tell (Windows, ps failing,
-//               or no answer within a minute): silent again, until the quiet
-//               adds up to the 2 h ceiling, then fail.
+//               another window. None: fail (work checks the network first).
+//               Can't tell (Windows, ps failing, or no answer within a minute):
+//               silent again, until the quiet adds up to the 2 h ceiling, then
+//               fail (work checks the network first).
+//   checking    a quiet turn (nothing open, or work with no process left) is
+//               checking whether the connection dropped: offline or timed out
+//               fails as a network loss so the runner carries on once back;
+//               online fails as a plain stall. Real progress cancels it.
 //   settling    unsolicited, nothing open: the wake ends as completed after
 //               its settle window (5 s after an accepted end_turn and text,
 //               15 s after one waiting for text, 30 s after text, 60 s else).
@@ -65,9 +70,13 @@
 //   changed   something opened or moved that isn't   by what's open, keeping the
 //             progress (a card, a call of ours)      timer if it waits on the same
 //                                                    (unsolicited: fresh, as before)
-//   timer     the state's own timer                  fail, look, settle, or (what's
-//                                                    open moved meanwhile) fresh
+//   clockJump Mac woke from sleep                    silent(nothing, >= 1 min):
+//                                                    2 min post-sleep grace;
+//                                                    other silent/settling: fresh
+//   timer     the state's own timer                  fail, look, checkNet, settle,
+//                                                    or (what's open moved meanwhile) fresh
 //   looked    the look's answer                      see looking
+//   checked   the network check's answer             idle (fail, network if !up)
 //   diagnose  executor banner without detail         diagnosing
 //   stop      Stop                                   stopping (prompted; diagnosing
 //                                                    stays); idle
@@ -97,6 +106,13 @@ export const ACP_TURN_SILENCE_MS = 20 * 60_000;
 // it running (its look can't tell, or it isn't a shell's): 2 hours.
 export const ACP_OPEN_WORK_SILENCE_MS = 2 * 60 * 60_000;
 export const UNSOLICITED_TOOL_STALL_MS = 5 * 60_000;
+// A Mac sleep jump at least this long likely killed an open API stream; give
+// the quiet turn a short post-sleep grace window before stopping it as a
+// network drop so it carries on automatically once back online.
+export const ACP_SLEEP_JUMP_MS = 60_000;
+export const ACP_SLEEP_GRACE_MS = 2 * 60_000;
+// How long a network check on stall may take before counting as offline.
+export const ACP_NET_CHECK_MS = 10_000;
 // The executor can send its banner in one chunk and its HTTP error in the next.
 export const EXECUTOR_DIAGNOSTIC_GRACE_MS = 5_000;
 // How long a Stop waits for the agent to answer session/cancel: under the
@@ -141,6 +157,8 @@ export type WatchTimings = {
   diagnosis: number;
   stop: number;
   look: number;
+  wakeGrace: number;
+  netCheck: number;
 };
 
 // quiet: silence already waited out across looks that couldn't tell.
@@ -148,8 +166,9 @@ export type Watch =
   | { kind: 'idle' }
   | { kind: 'preparing'; turn: 'prompted' }
   | { kind: 'paused'; turn: TurnKind; on: 'you' | 'threadbear' }
-  | { kind: 'silent'; turn: TurnKind; wait: Quiet; ms: number; quiet: number }
+  | { kind: 'silent'; turn: TurnKind; wait: Quiet; ms: number; quiet: number; afterSleep?: true }
   | { kind: 'looking'; turn: TurnKind; wait: Looked; ms: number; quiet: number; lookMs: number }
+  | { kind: 'checking'; turn: TurnKind; why: Extract<StallWhy, { kind: 'nothing' | 'work' }>; ms: number }
   | { kind: 'settling'; turn: 'unsolicited'; ms: number }
   | { kind: 'quota'; turn: TurnKind; deadline?: 'idle' | 'tools'; ms?: number }
   | { kind: 'diagnosing'; turn: TurnKind; ms: number }
@@ -164,17 +183,20 @@ export type WatchEvent =
   // turn only, as an unsolicited one settles on its own frames.
   | { kind: 'progress'; aside?: true }
   | { kind: 'changed'; aside?: true }
+  | { kind: 'clockJump'; gapMs: number }
   | { kind: 'timer' }
   | { kind: 'looked'; running: boolean | undefined }
+  | { kind: 'checked'; up: boolean }
   | { kind: 'diagnose' }
   | { kind: 'stop' }
   | { kind: 'end' };
 
 // Why a turn is stopped, for its words (stallText).
 export type StallWhy =
-  | { kind: 'nothing'; ms: number }
+  | { kind: 'nothing'; ms: number; network?: true }
   | { kind: 'local'; label: string; ms: number }
-  | { kind: 'shell' | 'work'; label: string; ms: number; unseen?: true }
+  | { kind: 'shell'; label: string; ms: number; unseen?: true }
+  | { kind: 'work'; label: string; ms: number; unseen?: true; network?: true }
   | { kind: 'quota' }
   | { kind: 'diagnosis' }
   | { kind: 'stop'; ms: number };
@@ -182,6 +204,7 @@ export type StallWhy =
 // What a move asks the session to do.
 export type WatchOut =
   | { do: 'look'; since: number }
+  | { do: 'checkNet' }
   | { do: 'fail'; why: StallWhy }
   | { do: 'settle' }
   | { do: 'kill' };
@@ -192,6 +215,7 @@ export type WatchMove = { state: Watch; out?: WatchOut; refused?: true };
 export function timerOf(state: Watch): number | undefined {
   switch (state.kind) {
     case 'silent':
+    case 'checking':
     case 'settling':
     case 'diagnosing':
     case 'stopping':
@@ -236,6 +260,7 @@ function sameWait(state: Watch, facts: WatchFacts): boolean {
   const wait = facts.wait;
   if (state.kind === 'paused') return state.on === wait.on;
   if (state.kind === 'silent' || state.kind === 'looking') return state.wait.on === wait.on;
+  if (state.kind === 'checking') return state.why.kind === wait.on;
   if (state.kind === 'settling') return wait.on === 'nothing';
   return false;
 }
@@ -274,6 +299,25 @@ export function moveWatch(state: Watch, event: WatchEvent, facts: WatchFacts, t:
       if (keep) return stay;
       return { state: fresh(turn, facts, t) };
     }
+    case 'clockJump': {
+      if (state.kind === 'settling') return { state: fresh(state.turn, facts, t) };
+      if (state.kind !== 'silent') return stay;
+      if (facts.quota || !sameWait(state, facts)) return { state: fresh(state.turn, facts, t) };
+      const wait = facts.wait as Quiet;
+      if (wait.on === 'nothing' && event.gapMs >= ACP_SLEEP_JUMP_MS) {
+        return {
+          state: {
+            kind: 'silent',
+            turn: state.turn,
+            wait,
+            ms: Math.min(windowFor(state.turn, wait, t), t.wakeGrace),
+            quiet: state.quiet,
+            afterSleep: true,
+          },
+        };
+      }
+      return { state: { kind: 'silent', turn: state.turn, wait, ms: windowFor(state.turn, wait, t), quiet: state.quiet } };
+    }
     case 'timer':
       switch (state.kind) {
         case 'stopping':
@@ -293,11 +337,15 @@ export function moveWatch(state: Watch, event: WatchEvent, facts: WatchFacts, t:
             return { state: { kind: 'looking', turn: state.turn, wait, ms: state.ms, quiet: state.quiet + state.ms, lookMs: t.look }, out: { do: 'look', since: wait.since } };
           }
           if (wait.on === 'local') return { state: { kind: 'idle' }, out: { do: 'fail', why: { kind: 'local', label: wait.label, ms: state.ms } } };
-          return { state: { kind: 'idle' }, out: { do: 'fail', why: { kind: 'nothing', ms: state.ms } } };
+          if (state.afterSleep) return { state: { kind: 'idle' }, out: { do: 'fail', why: { kind: 'nothing', ms: state.ms, network: true } } };
+          return { state: { kind: 'checking', turn: state.turn, why: { kind: 'nothing', ms: state.ms }, ms: t.netCheck }, out: { do: 'checkNet' } };
         }
         case 'looking':
           // A look with no answer (ps hung) is one that can't tell.
           return moveWatch(state, { kind: 'looked', running: undefined }, facts, t);
+        case 'checking':
+          // A network check that never answers counts as offline.
+          return moveWatch(state, { kind: 'checked', up: false }, facts, t);
         default:
           return refuse;
       }
@@ -310,10 +358,18 @@ export function moveWatch(state: Watch, event: WatchEvent, facts: WatchFacts, t:
       if (event.running === undefined && state.quiet < t.openWork) {
         return { state: { kind: 'silent', turn: state.turn, wait, ms: Math.min(windowFor(state.turn, wait, t), t.openWork - state.quiet), quiet: state.quiet } };
       }
+      if (wait.on === 'work') {
+        const why = { kind: 'work' as const, label: wait.label, ms: event.running === undefined ? state.quiet : state.ms, ...(event.running === undefined ? { unseen: true as const } : {}) };
+        return { state: { kind: 'checking', turn: state.turn, why, ms: t.netCheck }, out: { do: 'checkNet' } };
+      }
       return {
         state: { kind: 'idle' },
-        out: { do: 'fail', why: { kind: wait.on, label: wait.label, ms: event.running === undefined ? state.quiet : state.ms, ...(event.running === undefined ? { unseen: true as const } : {}) } },
+        out: { do: 'fail', why: { kind: 'shell', label: wait.label, ms: event.running === undefined ? state.quiet : state.ms, ...(event.running === undefined ? { unseen: true as const } : {}) } },
       };
+    }
+    case 'checked': {
+      if (state.kind !== 'checking') return refuse;
+      return { state: { kind: 'idle' }, out: { do: 'fail', why: event.up ? state.why : { ...state.why, network: true } } };
     }
   }
 }
@@ -331,7 +387,8 @@ export function formatStallDuration(ms: number): string {
 // What the thread shows for a stall stop (quota and diagnosis say their own).
 export function stallText(name: string, why: Exclude<StallWhy, { kind: 'quota' | 'diagnosis' }>): string {
   const wait = formatStallDuration(why.ms);
-  const end = 'so the session was stopped. Send a message to continue.';
+  const net = (why.kind === 'nothing' || why.kind === 'work') && why.network === true;
+  const end = net ? 'so the session was stopped.' : 'so the session was stopped. Send a message to continue.';
   switch (why.kind) {
     case 'nothing':
       return `${name} stopped responding (${wait} with no update), ${end}`;
@@ -351,6 +408,11 @@ export type TurnWatchDeps = {
   read: () => WatchFacts;
   act: (out: WatchOut) => void;
   look: (since: number) => Promise<boolean | undefined>;
+  // Whether the connection looks up (false when offline or disrupted since
+  // the turn's last activity). Returning undefined means no checker is wired,
+  // so the watch fails synchronously as a plain stall.
+  checkNet?: (sinceMs: number) => Promise<boolean> | undefined;
+  now?: () => number;
   timings: () => WatchTimings;
   // A move nothing makes, for the log.
   refused?: (state: Watch, event: WatchEvent) => void;
@@ -365,6 +427,7 @@ export class TurnWatch {
   private current: Watch = { kind: 'idle' };
   private timer?: NodeJS.Timeout;
   private d: TurnWatchDeps;
+  private lastActivityAt = 0;
   constructor(d: TurnWatchDeps) {
     this.d = d;
   }
@@ -375,6 +438,10 @@ export class TurnWatch {
 
   send(event: WatchEvent): void {
     if (this.current.kind === 'idle' && event.kind !== 'prepare' && event.kind !== 'wake' && event.kind !== 'end') return;
+    const now = this.d.now ?? Date.now;
+    if (event.kind === 'prepare' || event.kind === 'wake' || event.kind === 'dispatch' || (event.kind === 'progress' && !(event.aside && turnOf(this.current) === 'unsolicited'))) {
+      this.lastActivityAt = now();
+    }
     const move = moveWatch(this.current, event, this.d.read(), this.d.timings());
     if (move.refused) this.d.refused?.(this.current, event);
     this.enter(move.state);
@@ -383,6 +450,20 @@ export class TurnWatch {
       const looking = move.state;
       void this.d.look(move.out.since).then((running) => {
         if (this.current === looking) this.send({ kind: 'looked', running });
+      });
+      return;
+    }
+    if (move.out.do === 'checkNet') {
+      const checking = move.state;
+      const probe = this.d.checkNet?.(this.lastActivityAt);
+      if (!probe) {
+        this.send({ kind: 'checked', up: true });
+        return;
+      }
+      void probe.then((up) => {
+        if (this.current === checking) this.send({ kind: 'checked', up });
+      }, () => {
+        if (this.current === checking) this.send({ kind: 'checked', up: false });
       });
       return;
     }

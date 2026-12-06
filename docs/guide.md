@@ -545,28 +545,29 @@ of the pencil, a menu in its bar switches between Preview (drawn) and
 Markdown (the raw text, ready to type in, saved as above), and the next
 Markdown file you open shows the way you last picked.
 
-An HTML file opens in the side pane as a static page, with the styles,
+An HTML file opens in the side pane with the styles,
 pictures, fonts and media beside it that its markup names. Script files,
 SVGs and other pages beside it don't load, so a mockup made of several
 HTML or JS files shows only its main page. It's kept off the internet
 too, so a font or picture from the web is left out, and its links don't
-open. A page with scripts of its own opens with them off and a bar over
-it: Run them turns them on for that page, still kept off the internet,
-until the file changes, when it asks again. Open the file in your
-browser to see it with everything. The GPUI app shows these pages with its
-web runtime: until that's installed, the pane asks for it where the page
-would be. A page's scripts, there, on a live page's card or in a design
-review, run only once the runtime is inside the app itself, where macOS
-seals Chromium off from your files too: the app puts it there at its next
-update after you install it, and until then the bar says "Can't run yet".
+open. Inline scripts run straight away inside that same offline seal once
+the web runtime is inside the app itself, where macOS seals Chromium off
+from your files too: the app puts it there at its next update after you
+install it, and until then a page with scripts stays static with a bar
+saying "Can't run yet". Open the file in your browser to see it with
+everything. The GPUI app shows these pages with its web runtime: until
+that's installed, the pane asks for it where the page would be.
 
 When your Threadbear deployment is connected, opening a local HTML preview
 uploads it automatically to your deployment's file storage (UTF-8, up
 to 10 MB) as a **Private** link that only you can open when signed in to
-Threadbear in your browser (if that browser isn't signed in yet, clicking
-**Sign in with Threadbear** on the page opens an approval modal in Threadbear
-on your Mac and signs you straight back into the page). Choose **Open on web**
-to open it in your browser,
+Threadbear in your browser (if you open it in a browser that isn't signed in
+yet, **Owner? Sign in with Threadbear** opens an approval modal in Threadbear
+on your Mac and signs you straight back into the page). If you send a private
+link to someone else, they can click **Request access** (with an optional name);
+Threadbear alerts you on your Mac, phone, and web with a one-click **Make
+public** or **Ignore** button, and their page opens automatically once you make
+it public. Choose **Open on web** to open it in your browser,
 **Copy link** to copy the address, or switch the visibility menu between
 **Private** and **Anyone with link** when you want to share it. The menu also
 lets you **Update web copy** after local edits or **Remove web copy** to take
@@ -619,8 +620,9 @@ To share a file somewhere else, drag it out of the app: a file link in a
 reply, a picture in the transcript, a file in Highlights, a row in a folder
 in the side pane, or the picture showing there. It drops as the file itself, so you can
 drag a clip straight into a post on X, or onto the Finder.
-To paste a picture instead, right-click it in the side pane and choose
-Copy Image. Reveal in Finder is in the panel's bar.
+To paste a picture instead, right-click it in the transcript and choose
+Copy image, or in the side pane and choose Copy Image. Reveal in Finder is
+in the panel's bar.
 
 ## Full access or Ask before edits
 <!-- slug: full-access -->

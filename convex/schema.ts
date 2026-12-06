@@ -15,6 +15,7 @@ import { requiredUnlessStepping } from './stepping';
 import { tokenStateV } from './cloudTokenStates';
 import { installStateV } from './relayInstallStates';
 import { grantStateV } from './boxTokenGrantStates';
+import { accessRequestStateV } from './artifactAccessRequestStates';
 
 // A thread's sharing, as the runner mirrors it (ThreadShare in
 // docs/protocol.md): "link" is readable by anyone with /s/<slug>; "off"
@@ -328,10 +329,35 @@ export const appSchema = defineSchema({
     dataEpoch: v.optional(v.number()),
     source: v.optional(v.string()),
     updatedAt: v.optional(v.number()),
+    // Last time an access-request push went out for this page (API 129), so
+    // repeated visitors can't flood the owner's phone.
+    lastAccessPushAt: v.optional(v.number()),
   })
     .index('by_slug', ['slug'])
     .index('by_source', ['source'])
     .index('by_storageId', ['storageId']),
+  // Visitor requests to view a private hosted HTML page (API 129), managed by
+  // artifactAccessRequestMachine.ts.
+  artifactAccessRequests: defineTable({
+    slug: v.string(),
+    artifactTitle: v.string(),
+    // Opaque push thread-id derived from slug so the raw slug never leaves the deployment.
+    pushId: v.string(),
+    // eslint-disable-next-line machines/no-optional-on-machine-tables -- Visitor name is optional user-supplied metadata in every state.
+    requesterName: v.optional(v.string()),
+    sourceHash: v.string(),
+    globalSourceHash: v.string(),
+    requestedAt: v.number(),
+    requestState: accessRequestStateV,
+    requestStateTimers: machineTimers,
+  })
+    .index('by_slug_state', ['slug', 'requestState.kind'])
+    .index('by_slug_sourceHash_state', ['slug', 'sourceHash', 'requestState.kind'])
+    .index('by_state_requestedAt', ['requestState.kind', 'requestedAt'])
+    .index('by_sourceHash_requestedAt', ['sourceHash', 'requestedAt'])
+    .index('by_globalSourceHash_requestedAt', ['globalSourceHash', 'requestedAt'])
+    .index('by_slug_requestedAt', ['slug', 'requestedAt'])
+    .index('by_requestedAt', ['requestedAt']),
   // One-use 30 s view tickets minted by POST /a/auth so a browser signed in to
   // Threadbear can load a private artifact at its clean /a/<slug> URL.
   artifactViews: defineTable({

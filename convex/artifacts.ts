@@ -2,7 +2,7 @@ import { ConvexError, v } from 'convex/values';
 import { components, internal } from './_generated/api';
 import { env, internalMutation, type MutationCtx, type QueryCtx } from './_generated/server';
 import type { Id } from './_generated/dataModel';
-import { ARTIFACT_PATH, ARTIFACT_SLUG, MAX_ARTIFACT_BYTES, slugFromUrl } from './artifactPage';
+import { ARTIFACT_PATH, ARTIFACT_SLUG, MAX_ARTIFACT_BYTES, sanitizeRequesterName, slugFromUrl } from './artifactPage';
 import {
   UNREAD_DECLARATION,
   canPerformTableOp,
@@ -12,6 +12,7 @@ import {
   type ArtifactTableSpec,
 } from '../runner/src/artifact-tables';
 import { checkPhoneToken, sha256 } from './lib';
+import { artifactAccessRequest } from './machines';
 import { utf8Bytes } from './runnerAccess';
 
 export const artifactVisibility = v.union(v.literal('private'), v.literal('public'));
@@ -400,6 +401,7 @@ export async function manageArtifact(
       await ctx.runMutation(components.artifactData.lib.purgeArtifact, { slug: oldSlug });
       await revokeDataTokensForSlug(ctx, oldSlug);
     }
+    await settlePendingAccessRequests(ctx, oldSlug, 'EXPIRE');
     return { url: null, visibility: null, digest: null, hasTables: false, changed: true };
   }
 
@@ -412,6 +414,9 @@ export async function manageArtifact(
       visibility: change.visibility,
       updatedAt: Date.now(),
     });
+    if (change.visibility === 'public') {
+      await settlePendingAccessRequests(ctx, current.slug, 'APPROVE');
+    }
     return { url, visibility: change.visibility, digest, hasTables, changed: true };
   }
 
@@ -431,6 +436,9 @@ export async function manageArtifact(
     // Return validation errors instead of throwing so any freed storageId deletion commits.
     if (!saved.ok) {
       return { url, visibility, digest, hasTables, changed: false, error: saved.error };
+    }
+    if (saved.visibility === 'public' && current) {
+      await settlePendingAccessRequests(ctx, current.slug, 'APPROVE');
     }
     return { url: saved.url, visibility: saved.visibility, digest: saved.digest, hasTables: saved.hasTables, changed: true };
   }
@@ -752,6 +760,9 @@ export const publish = internalMutation({
       },
     );
     if (!saved.ok) throw new ConvexError({ kind: 'badArgs', message: saved.error });
+    if (saved.visibility === 'public' && slug) {
+      await settlePendingAccessRequests(ctx, slug, 'APPROVE');
+    }
     return saved.url;
   },
 });
@@ -770,6 +781,7 @@ export const unpublish = internalMutation({
       await ctx.runMutation(components.artifactData.lib.purgeArtifact, { slug });
       await revokeDataTokensForSlug(ctx, slug);
     }
+    await settlePendingAccessRequests(ctx, slug, 'EXPIRE');
     return true;
   },
 });
@@ -804,4 +816,291 @@ export async function readArtifactTables(ctx: QueryCtx, slug: string): Promise<A
   const current = await bySlug(ctx, slug);
   if (!current || !current.hasTables) return [];
   return ctx.runQuery(components.artifactData.lib.listTables, { slug });
+}
+
+// ------------------------------------------------ private page access requests (API 129)
+
+export const ARTIFACT_ACCESS_PUSH_PREFIX = 'artifact-access-';
+
+export const ACCESS_REQUEST_LIMITS = {
+  perSourceSlugHour: 3,
+  perSourceGlobalHour: 10,
+  perSlugPending: 10,
+  perSlugHour: 15,
+  // High deployment-wide hourly ceiling against pure DoS; never shares a small
+  // pending cap across unrelated pages so one leaked slug cannot lock out others.
+  deploymentHour: 200,
+  windowMs: 60 * 60_000,
+  pushCooldownMs: 10 * 60_000,
+  maxPendingPages: 10,
+  maxPendingScan: 200,
+  keepResolvedMs: 7 * 24 * 60 * 60_000,
+} as const;
+
+export const artifactAccessRequestItem = v.object({
+  id: v.string(),
+  slug: v.string(),
+  title: v.string(),
+  pushId: v.string(),
+  count: v.number(),
+  requesterName: v.optional(v.string()),
+  requestedAt: v.number(),
+  artifactUpdatedAt: v.optional(v.number()),
+});
+
+export const artifactAccessResolveAction = v.union(v.literal('makePublic'), v.literal('ignore'));
+
+export const artifactAccessResolveResult = v.object({
+  ok: v.boolean(),
+  slug: v.optional(v.string()),
+  visibility: v.optional(artifactVisibility),
+  changed: v.boolean(),
+  error: v.optional(v.string()),
+});
+
+export type ArtifactAccessRequestItem = {
+  id: string;
+  slug: string;
+  title: string;
+  pushId: string;
+  count: number;
+  requesterName?: string;
+  requestedAt: number;
+  artifactUpdatedAt?: number;
+};
+
+async function accessRequestHashes(slug: string, source: string): Promise<{ sourceHash: string; globalSourceHash: string; pushId: string }> {
+  const key = process.env.RUNNER_KEY ?? '';
+  return {
+    sourceHash: await sha256(`${key}\naccess-req\n${slug}\n${source}`),
+    globalSourceHash: await sha256(`${key}\naccess-req-all\n${source}`),
+    pushId: `${ARTIFACT_ACCESS_PUSH_PREFIX}${(await sha256(`${key}\naccess-push\n${slug}`)).slice(0, 24)}`,
+  };
+}
+
+async function settlePendingAccessRequests(ctx: MutationCtx, slug: string, eventType: 'APPROVE' | 'IGNORE' | 'EXPIRE'): Promise<number> {
+  const pending = await ctx.db
+    .query('artifactAccessRequests')
+    .withIndex('by_slug_state', (q) => q.eq('slug', slug).eq('requestState.kind', 'pending'))
+    .take(50);
+  let settled = 0;
+  let pushId: string | undefined;
+  for (const row of pending) {
+    pushId ??= row.pushId;
+    const r = await artifactAccessRequest.send(ctx, row._id, { type: eventType });
+    if (r.status === 'done') settled++;
+  }
+  if (settled > 0 && pushId) {
+    await ctx.scheduler.runAfter(0, internal.push.clear, { threadId: pushId });
+  }
+  return settled;
+}
+
+export async function requestArtifactAccess(
+  ctx: MutationCtx,
+  opts: { slug: string; name?: string; source?: string },
+): Promise<
+  | { ok: true; status: 200; state: 'public' | 'pending' }
+  | { ok: false; status: 404 | 429; error: string }
+> {
+  const current = await bySlug(ctx, opts.slug);
+  if (!current) return { ok: false, status: 404, error: 'This page is unavailable.' };
+  const visibility = current.visibility ?? 'public';
+  if (visibility === 'public') return { ok: true, status: 200, state: 'public' };
+
+  const requesterName = sanitizeRequesterName(opts.name);
+  const now = Date.now();
+  const since = now - ACCESS_REQUEST_LIMITS.windowMs;
+  const { sourceHash, globalSourceHash, pushId } = await accessRequestHashes(opts.slug, opts.source ?? '');
+
+  // Idempotent across the full 24h TTL: if this source already has a pending
+  // request for this page, reuse it without duplicating or re-notifying.
+  const existingPending = await ctx.db
+    .query('artifactAccessRequests')
+    .withIndex('by_slug_sourceHash_state', (q) =>
+      q.eq('slug', opts.slug).eq('sourceHash', sourceHash).eq('requestState.kind', 'pending'),
+    )
+    .first();
+  if (existingPending) {
+    return { ok: true, status: 200, state: 'pending' };
+  }
+
+  const recentBySourceSlug = await ctx.db
+    .query('artifactAccessRequests')
+    .withIndex('by_sourceHash_requestedAt', (q) => q.eq('sourceHash', sourceHash).gte('requestedAt', since))
+    .take(ACCESS_REQUEST_LIMITS.perSourceSlugHour);
+  if (recentBySourceSlug.length >= ACCESS_REQUEST_LIMITS.perSourceSlugHour) {
+    return { ok: false, status: 429, error: 'Too many requests right now. Try again later.' };
+  }
+
+  const recentBySourceGlobal = await ctx.db
+    .query('artifactAccessRequests')
+    .withIndex('by_globalSourceHash_requestedAt', (q) => q.eq('globalSourceHash', globalSourceHash).gte('requestedAt', since))
+    .take(ACCESS_REQUEST_LIMITS.perSourceGlobalHour);
+  if (recentBySourceGlobal.length >= ACCESS_REQUEST_LIMITS.perSourceGlobalHour) {
+    return { ok: false, status: 429, error: 'Too many requests right now. Try again later.' };
+  }
+
+  const pendingForSlug = await ctx.db
+    .query('artifactAccessRequests')
+    .withIndex('by_slug_state', (q) => q.eq('slug', opts.slug).eq('requestState.kind', 'pending'))
+    .take(ACCESS_REQUEST_LIMITS.perSlugPending);
+  if (pendingForSlug.length >= ACCESS_REQUEST_LIMITS.perSlugPending) {
+    return { ok: false, status: 429, error: 'Too many requests right now. Try again later.' };
+  }
+
+  const recentForSlug = await ctx.db
+    .query('artifactAccessRequests')
+    .withIndex('by_slug_requestedAt', (q) => q.eq('slug', opts.slug).gte('requestedAt', since))
+    .take(ACCESS_REQUEST_LIMITS.perSlugHour);
+  if (recentForSlug.length >= ACCESS_REQUEST_LIMITS.perSlugHour) {
+    return { ok: false, status: 429, error: 'Too many requests right now. Try again later.' };
+  }
+
+  const recentDeployment = await ctx.db
+    .query('artifactAccessRequests')
+    .withIndex('by_requestedAt', (q) => q.gte('requestedAt', since))
+    .take(ACCESS_REQUEST_LIMITS.deploymentHour);
+  if (recentDeployment.length >= ACCESS_REQUEST_LIMITS.deploymentHour) {
+    return { ok: false, status: 429, error: 'Too many requests right now. Try again later.' };
+  }
+
+  const made = await artifactAccessRequest.create(
+    ctx,
+    {
+      slug: opts.slug,
+      artifactTitle: current.title,
+      pushId,
+      ...(requesterName ? { requesterName } : {}),
+      sourceHash,
+      globalSourceHash,
+      requestedAt: now,
+    } as never,
+    { type: 'REQUEST' },
+  );
+  if (made.status !== 'done') {
+    return { ok: false, status: 429, error: 'Could not send request. Try again later.' };
+  }
+
+  if (now - (current.lastAccessPushAt ?? 0) >= ACCESS_REQUEST_LIMITS.pushCooldownMs) {
+    await ctx.db.patch('artifacts', current._id, { lastAccessPushAt: now });
+    await ctx.scheduler.runAfter(0, internal.push.notifyAccessRequest, {
+      slug: opts.slug,
+      ...(requesterName ? { requesterName } : {}),
+    });
+  }
+  return { ok: true, status: 200, state: 'pending' };
+}
+
+export async function readArtifactAccessStatus(ctx: QueryCtx, slug: string): Promise<{ exists: boolean; isPublic: boolean }> {
+  const current = await bySlug(ctx, slug);
+  if (!current) return { exists: false, isPublic: false };
+  return { exists: true, isPublic: (current.visibility ?? 'public') === 'public' };
+}
+
+export async function readArtifactVisibility(ctx: QueryCtx, slug: string): Promise<ArtifactVisibility | null> {
+  const current = await bySlug(ctx, slug);
+  return current ? (current.visibility ?? 'public') : null;
+}
+
+// Grouped one banner per private page (using the artifact's live title so an
+// approval never publishes replacement content under an old title).
+export async function listPendingArtifactAccessRequests(ctx: QueryCtx): Promise<ArtifactAccessRequestItem[]> {
+  const rows = await ctx.db
+    .query('artifactAccessRequests')
+    .withIndex('by_state_requestedAt', (q) => q.eq('requestState.kind', 'pending'))
+    .order('desc')
+    .take(ACCESS_REQUEST_LIMITS.maxPendingScan);
+  const grouped = new Map<string, { id: string; slug: string; pushId: string; count: number; requesterName?: string; requestedAt: number; fallbackTitle: string }>();
+  for (const row of rows) {
+    const existing = grouped.get(row.slug);
+    if (existing) {
+      existing.count++;
+      if (!existing.requesterName && row.requesterName) existing.requesterName = row.requesterName;
+    } else if (grouped.size < ACCESS_REQUEST_LIMITS.maxPendingPages) {
+      grouped.set(row.slug, {
+        id: row._id,
+        slug: row.slug,
+        pushId: row.pushId,
+        count: 1,
+        ...(row.requesterName ? { requesterName: row.requesterName } : {}),
+        requestedAt: row.requestedAt,
+        fallbackTitle: row.artifactTitle,
+      });
+    }
+  }
+  const out: ArtifactAccessRequestItem[] = [];
+  for (const item of grouped.values()) {
+    const current = await bySlug(ctx, item.slug);
+    if (!current || (current.visibility ?? 'public') !== 'public') {
+      if (!current) continue;
+      out.push({
+        id: item.id,
+        slug: item.slug,
+        title: current.title || item.fallbackTitle,
+        pushId: item.pushId,
+        count: item.count,
+        ...(item.requesterName ? { requesterName: item.requesterName } : {}),
+        requestedAt: item.requestedAt,
+        ...(current.updatedAt !== undefined ? { artifactUpdatedAt: current.updatedAt } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+export async function resolveArtifactAccessRequest(
+  ctx: MutationCtx,
+  opts: { id: string; action: 'makePublic' | 'ignore'; expectedUpdatedAt?: number },
+): Promise<{ ok: boolean; slug?: string; visibility?: ArtifactVisibility; changed: boolean; error?: string }> {
+  const normalized = ctx.db.normalizeId('artifactAccessRequests', opts.id);
+  if (!normalized) return { ok: false, changed: false, error: 'Access request not found.' };
+  const row = await ctx.db.get('artifactAccessRequests', normalized);
+  if (!row) return { ok: false, changed: false, error: 'Access request not found.' };
+  const current = await bySlug(ctx, row.slug);
+  const currentVisibility = current ? (current.visibility ?? 'public') : undefined;
+  if (row.requestState.kind !== 'pending') {
+    return {
+      ok: true,
+      slug: row.slug,
+      ...(currentVisibility ? { visibility: currentVisibility } : {}),
+      changed: false,
+    };
+  }
+
+  if (opts.action === 'ignore') {
+    await settlePendingAccessRequests(ctx, row.slug, 'IGNORE');
+    return {
+      ok: true,
+      slug: row.slug,
+      ...(currentVisibility ? { visibility: currentVisibility } : {}),
+      changed: true,
+    };
+  }
+
+  if (!current) {
+    await settlePendingAccessRequests(ctx, row.slug, 'EXPIRE');
+    return { ok: false, slug: row.slug, changed: false, error: 'This page was removed.' };
+  }
+  if (
+    opts.expectedUpdatedAt !== undefined &&
+    current.updatedAt !== undefined &&
+    current.updatedAt !== opts.expectedUpdatedAt
+  ) {
+    return {
+      ok: false,
+      slug: row.slug,
+      visibility: currentVisibility,
+      changed: false,
+      error: 'This page was updated. Check the latest version and try again.',
+    };
+  }
+  if (currentVisibility !== 'public') {
+    await ctx.db.patch('artifacts', current._id, {
+      visibility: 'public',
+      updatedAt: Date.now(),
+    });
+  }
+  await settlePendingAccessRequests(ctx, row.slug, 'APPROVE');
+  return { ok: true, slug: row.slug, visibility: 'public', changed: true };
 }

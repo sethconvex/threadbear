@@ -21,6 +21,8 @@ import {
   ARTIFACT_AUTH_PATH,
   ARTIFACT_PATH,
   ARTIFACT_SLUG,
+  artifactAccessRequestSlug,
+  artifactAccessStatusSlug,
   artifactDataSlug,
   artifactPage,
   artifactSlug,
@@ -68,6 +70,20 @@ http.route({
   method: 'GET',
   handler: httpAction(async (ctx, request) => {
     const url = new URL(request.url);
+    const statusSlug = artifactAccessStatusSlug(url.pathname);
+    if (statusSlug) {
+      const status = await ctx.runQuery(internal.sync.artifactAccessStatus, { slug: statusSlug });
+      if (!status.exists) {
+        return new Response(JSON.stringify({ ok: false }), {
+          status: 404,
+          headers: { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, public: status.isPublic }), {
+        status: 200,
+        headers: { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
+      });
+    }
     const slug = artifactSlug(url.pathname);
     if (!slug) return artifactPage(null);
     const artifact = await ctx.runQuery(internal.sync.hostedArtifact, { slug });
@@ -220,7 +236,46 @@ http.route({
   pathPrefix: ARTIFACT_PATH,
   method: 'POST',
   handler: httpAction(async (ctx, request) => {
-    const slug = artifactDataSlug(new URL(request.url).pathname);
+    const reqUrl = new URL(request.url);
+    const pathname = reqUrl.pathname;
+    const accessSlug = artifactAccessRequestSlug(pathname);
+    if (accessSlug) {
+      const accessHeaders = { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' };
+      const contentType = (request.headers.get('content-type') ?? '').split(';')[0]?.trim().toLowerCase();
+      if (contentType !== 'application/json') {
+        return new Response(JSON.stringify({ ok: false, error: 'Unsupported media type.' }), { status: 415, headers: accessHeaders });
+      }
+      const fetchSite = (request.headers.get('sec-fetch-site') ?? '').trim().toLowerCase();
+      if (fetchSite && fetchSite !== 'same-origin') {
+        return new Response(JSON.stringify({ ok: false, error: 'Cross-site requests are not allowed.' }), { status: 403, headers: accessHeaders });
+      }
+      const origin = request.headers.get('origin');
+      if (origin !== null) {
+        let originHost: string | null = null;
+        try { originHost = new URL(origin).host; } catch {}
+        if (!originHost || originHost !== reqUrl.host) {
+          return new Response(JSON.stringify({ ok: false, error: 'Cross-origin requests are not allowed.' }), { status: 403, headers: accessHeaders });
+        }
+      }
+      const body = await cappedJson(request, 512);
+      if (body === 'tooBig') {
+        return new Response(JSON.stringify({ ok: false, error: 'Request is too large.' }), { status: 413, headers: accessHeaders });
+      }
+      if (body === null) {
+        return new Response(JSON.stringify({ ok: false, error: 'Invalid JSON request.' }), { status: 400, headers: accessHeaders });
+      }
+      const name = typeof body.name === 'string' ? body.name : undefined;
+      const res = await ctx.runMutation(internal.sync.requestArtifactAccess, {
+        slug: accessSlug,
+        ...(name !== undefined ? { name } : {}),
+        source: requestSource(request),
+      });
+      if (!res.ok) {
+        return new Response(JSON.stringify({ ok: false, error: res.error }), { status: res.status, headers: accessHeaders });
+      }
+      return new Response(JSON.stringify({ ok: true, status: res.state }), { status: 200, headers: accessHeaders });
+    }
+    const slug = artifactDataSlug(pathname);
     if (!slug) return artifactDataJson(404, { ok: false, error: 'Not found.' });
     const auth = request.headers.get('authorization');
     let token: string | undefined;

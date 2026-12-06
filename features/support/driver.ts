@@ -125,6 +125,8 @@ export type Dump = {
   subagent?: string | null;
   /** The error bar's text, when it's up. */
   error?: string | null;
+  /** Pending visitor access requests on private hosted HTML pages (GPUI). */
+  artifactAccessRequests?: { id: string; slug: string; title: string; requesterName?: string | null; requestedAt: number; resolving?: string | null }[];
   /** The window's panels, in one line ("row[threads (no title) 29% | thread 47% | ...]"). */
   dock?: string;
   /** The Threads panel is on screen: in the layout and not folded away with ⌘/. */

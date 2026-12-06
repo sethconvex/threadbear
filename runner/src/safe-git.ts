@@ -155,7 +155,7 @@ export type UntrustedGitOptions = {
 export const TRUSTED_SCOPES: ReadonlySet<string> = new Set(['system', 'global', 'unknown']); // 'unknown': Apple's own git config
 // diff.external too: a blank one is no program, even with --ext-diff (git
 // fails rather than run one).
-const ALWAYS: readonly string[] = ['-c', 'diff.external=', '-c', 'safe.bareRepository=explicit', '-c', 'http.saveCookies=false', '-c', 'commit.gpgSign=false', '-c', 'tag.gpgSign=false', '-c', 'submodule.recurse=false', '-c', 'fetch.recurseSubmodules=false', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'core.commitGraph=false', '-c', 'core.sparseCheckout=false', '-c', 'core.sparseCheckoutCone=false', '-c', 'merge.autoStash=false', '-c', 'rebase.autoStash=false', '-c', 'rebase.updateRefs=false', '-c', 'rebase.instructionFormat=%s', '-c', 'core.pager=cat', '-c', 'log.showSignature=false', '-c', 'format.pretty=medium', '-c', 'gpg.program=', '-c', 'gpg.openpgp.program=', '-c', 'gpg.x509.program=', '-c', 'gpg.ssh.program=', '-c', 'gpg.ssh.defaultKeyCommand=', '-c', 'merge.verifySignatures=false', '-c', 'push.gpgSign=false', '-c', 'push.recurseSubmodules=no', '-c', 'core.attributesFile=/dev/null', '-c', 'merge.default=text', '-c', 'init.templateDir=', '-c', 'core.alternateRefsCommand=true', '-c', 'diff.ignoreSubmodules=all', '-c', 'status.submoduleSummary=false', '-c', 'fsck.skipList=/dev/null', '-c', 'advice.graftFileDeprecated=false', '-c', 'log.showRoot=true', '-c', 'diff.relative=false', '-c', 'color.ui=false', '-c', 'log.follow=false', '-c', 'core.protectNTFS=true', '-c', 'core.protectHFS=true', '-c', 'rebase.backend=merge', '-c', 'rerere.enabled=false', '-c', 'rerere.autoUpdate=false', '-c', 'pull.twohead=ort', '-c', 'pull.octopus=octopus', '-c', 'fetch.all=false', '-c', 'commit.template=', '-c', 'rebase.rebaseMerges=false', '-c', 'rebase.autoSquash=false', '-c', 'rebase.missingCommitsCheck=ignore', '-c', 'merge.directoryRenames=conflict', '-c', 'merge.renames=true', '-c', 'diff.renames=true', '-c', 'merge.renormalize=false', '-c', 'merge.ff=true', '-c', 'push.followTags=false', '-c', 'push.default=simple'];
+const ALWAYS: readonly string[] = ['-c', 'diff.external=', '-c', 'safe.bareRepository=explicit', '-c', 'http.saveCookies=false', '-c', 'commit.gpgSign=false', '-c', 'tag.gpgSign=false', '-c', 'submodule.recurse=false', '-c', 'fetch.recurseSubmodules=false', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'core.commitGraph=false', '-c', 'core.sparseCheckout=false', '-c', 'core.splitIndex=false', '-c', 'core.sparseCheckoutCone=false', '-c', 'merge.autoStash=false', '-c', 'rebase.autoStash=false', '-c', 'rebase.updateRefs=false', '-c', 'rebase.instructionFormat=%s', '-c', 'core.pager=cat', '-c', 'log.showSignature=false', '-c', 'format.pretty=medium', '-c', 'gpg.program=', '-c', 'gpg.openpgp.program=', '-c', 'gpg.x509.program=', '-c', 'gpg.ssh.program=', '-c', 'gpg.ssh.defaultKeyCommand=', '-c', 'merge.verifySignatures=false', '-c', 'push.gpgSign=false', '-c', 'push.recurseSubmodules=no', '-c', 'core.attributesFile=/dev/null', '-c', 'merge.default=text', '-c', 'init.templateDir=', '-c', 'core.alternateRefsCommand=true', '-c', 'diff.ignoreSubmodules=all', '-c', 'status.submoduleSummary=false', '-c', 'fsck.skipList=/dev/null', '-c', 'advice.graftFileDeprecated=false', '-c', 'log.showRoot=true', '-c', 'diff.relative=false', '-c', 'color.ui=false', '-c', 'log.follow=false', '-c', 'core.protectNTFS=true', '-c', 'core.protectHFS=true', '-c', 'rebase.backend=merge', '-c', 'rerere.enabled=false', '-c', 'rerere.autoUpdate=false', '-c', 'pull.twohead=ort', '-c', 'pull.octopus=octopus', '-c', 'fetch.all=false', '-c', 'commit.template=', '-c', 'rebase.rebaseMerges=false', '-c', 'rebase.autoSquash=false', '-c', 'rebase.missingCommitsCheck=ignore', '-c', 'merge.directoryRenames=conflict', '-c', 'merge.renames=true', '-c', 'diff.renames=true', '-c', 'merge.renormalize=false', '-c', 'merge.ff=true', '-c', 'push.followTags=false', '-c', 'push.default=simple'];
 // Transport programs a fetch or clone may run, with what stands in when the
 // owner's config has none.
 const TRANSPORT: { key: RegExp; name: string; fallback: string }[] = [
@@ -881,7 +881,7 @@ function snapshotRoot(): string {
 // without waiting. The copy is somewhere a thread's sandbox may read, so
 // never one of the runner's secrets, whatever name it has here (Codex's
 // third review).
-function fileBytes(file: string, own = false): Buffer | undefined {
+function fileBytes(file: string, own = false, cap = SNAPSHOT_CAP): Buffer | undefined {
   let fd: number;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0));
@@ -895,7 +895,7 @@ function fileBytes(file: string, own = false): Buffer | undefined {
     // The copy's own files are in the secrets' company now
     // (protectedRunnerPaths), so they're read without that check.
     if (!own && runnerSecret(st)) throw new Error(`${file} is one of Threadbear's own secrets, so Threadbear left git alone.`);
-    if (st.size > SNAPSHOT_CAP) throw new Error(`${file} is too big for Threadbear to copy.`);
+    if (st.size > cap) throw new Error(`${file} is too big for Threadbear to copy.`);
     // At most the size it had: one that grows meanwhile isn't read on
     // (Codex's fifth review).
     const buf = Buffer.alloc(st.size);
@@ -1023,25 +1023,49 @@ function relinkWorktrees(s: Snapshot): void {
 // stays (Codex's eighth review).
 // Under git's own lock for it, so no other git replaces it in between
 // (Codex's eleventh); one holding it now keeps it.
+// Only in the folder that was copied: one swapped for a link meanwhile
+// isn't the owner's to change (Gemini's twelfth). Either way it's said,
+// not skipped (Gemini's seventeenth).
 function removeRemoved(s: Snapshot): void {
   for (const { name, dev, ino } of s.removable) {
     if (fs.lstatSync(path.join(s.dir, name), { throwIfNoEntry: false })) continue;
+    if (fs.realpathSync(s.common) !== s.realCommon) throw new Error(`this repository's git folder moved, so git's removal of ${name} wasn't made.`);
     const real = path.join(s.common, name);
     let lock: number;
     try {
       lock = fs.openSync(`${real}.lock`, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'EEXIST') continue;
+      // Said, not skipped: the command would otherwise report a change it
+      // didn't make (Codex's sixteenth review).
+      if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw new Error(`another git is using ${real}, so git's removal of it wasn't made.`);
       throw e;
     }
     try {
+      // The folder checked again under the lock (Gemini's nineteenth).
+      if (fs.realpathSync(s.common) !== s.realCommon) throw new Error(`this repository's git folder moved, so git's removal of ${name} wasn't made.`);
       const st = fs.lstatSync(real, { throwIfNoEntry: false });
+      if (!holding(lock, `${real}.lock`)) throw new Error(`another git took ${real}.lock, so git's removal of ${real} wasn't made.`);
       if (st?.isFile() && st.dev === dev && st.ino === ino) fs.unlinkSync(real);
     } finally {
-      fs.closeSync(lock);
-      fs.unlinkSync(`${real}.lock`);
+      letGo(lock, `${real}.lock`);
     }
   }
+}
+// Whether the lock file at `file` is still the one open as `fd` (not one
+// another git took after this one's went, nor a link swapped in).
+function holding(fd: number, file: string): boolean {
+  try {
+    const held = fs.fstatSync(fd), there = fs.lstatSync(file, { throwIfNoEntry: false });
+    return !!there?.isFile() && there.dev === held.dev && there.ino === held.ino;
+  } catch {
+    return false;
+  }
+}
+// Closes a lock this took and removes it, only while it's still this one's.
+function letGo(fd: number, file: string): void {
+  const mine = holding(fd, file);
+  try { fs.closeSync(fd); } catch { /* Closed already. */ }
+  if (mine) try { fs.unlinkSync(file); } catch { /* Gone already. */ }
 }
 function finishSnapshot(s: Snapshot): string | undefined {
   try {
@@ -1095,11 +1119,164 @@ function finishSnapshot(s: Snapshot): string | undefined {
   }
 }
 
+// git add looks inside each submodule its index has, running git there
+// with the submodule's own config (its filters as the owner), and no
+// setting or flag of add's stops it (it reads no diff.ignoreSubmodules,
+// whatever .gitmodules says). So add runs on a copy of the index taken
+// under git's own index.lock, held till it ends: one with a submodule in it
+// is refused, and none can be added to it after that check (Daybreak 228's
+// follow-up). A new nested repository add puts in is added after git
+// looks, as a gitlink, not looked inside. Its result goes back by the same
+// lock, only over the index that was copied.
+type IndexCopy = { real: string; lock: string; fd: number; dir: string; copy: string; before?: Buffer; file?: { dev: number; ino: number; mode: number }; folder: string; parent?: { dev: number; ino: number } };
+const INDEX_CAP = 1024 * 1024 * 1024;
+function takeIndex(real: string, given: boolean): IndexCopy {
+  const lock = `${real}.lock`;
+  // A caller's own index file is in a folder of its own, which a thread
+  // could swap for a link (a temp folder: Gemini's sixteenth review): it
+  // must be a folder, the same one at the end.
+  const parent = given ? fs.lstatSync(path.dirname(real), { throwIfNoEntry: false }) : undefined;
+  if (given && (!parent?.isDirectory() || parent.isSymbolicLink())) throw new Error("the index file's folder isn't a plain folder, so Threadbear left git add alone.");
+  let fd: number;
+  try {
+    fd = fs.openSync(lock, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw new Error(`another git is using this repository's index (${lock} is there), so Threadbear left git add alone.`);
+    throw e;
+  }
+  let dir: string | undefined;
+  try {
+    // And still that folder once the lock's in it (Gemini's nineteenth).
+    const again = given ? fs.lstatSync(path.dirname(real), { throwIfNoEntry: false }) : undefined;
+    if (parent && (!again?.isDirectory() || again.isSymbolicLink() || again.dev !== parent.dev || again.ino !== parent.ino)) throw new Error("the index file's folder changed, so Threadbear left git add alone.");
+    const folder = fs.realpathSync(path.dirname(real));
+    const st = fs.lstatSync(real, { throwIfNoEntry: false });
+    if (st && !st.isFile()) throw new Error("this repository's index isn't a plain file, so Threadbear left git add alone.");
+    const before = st ? fileBytes(real, false, INDEX_CAP) : undefined;
+    // Gone or swapped between the two looks: not read as no index (Gemini's twelfth).
+    if (st && !before) throw new Error("this repository's index changed as Threadbear read it, so it left git add alone.");
+    dir = fs.mkdtempSync(path.join(snapshotRoot(), 'index-'));
+    const copy = path.join(dir, 'index');
+    if (before) {
+      fs.writeFileSync(copy, before, { flag: 'wx', mode: 0o600 });
+      // Its time too: git checks entries as new as the index by content
+      // (Codex's sixteenth review).
+      fs.utimesSync(copy, st!.atime, st!.mtime);
+    }
+    return { real, lock, fd, dir, copy, folder, ...(parent ? { parent: { dev: parent.dev, ino: parent.ino } } : {}), ...(before ? { before } : {}), ...(st ? { file: { dev: st.dev, ino: st.ino, mode: st.mode } } : {}) };
+  } catch (e) {
+    letGo(fd, lock);
+    if (dir) removeSnapshot(dir);
+    throw e;
+  }
+}
+// The paths a git add reaches, from the top of its work tree, as this
+// reads them without asking git (whose pathspec rules ls-files doesn't
+// share for submodules: Gemini's thirteenth review). Only the plainest
+// shape is read: `--`, with only options that take no value before it,
+// then :(literal) paths, each a/b/c (no ., .., empty part, or / at either
+// end: Gemini's fourteenth). Anything else is undefined: every submodule
+// counts. The command is then given these, from the top (:(top,literal)),
+// so where git starts from can't move them (Gemini's fifteenth).
+const ADD_FLAGS = new Set(['-A', '--all', '-u', '--update', '-f', '--force', '-q', '--quiet', '-v', '--verbose', '--ignore-errors', '--ignore-removal', '--no-ignore-removal', '--no-all', '-N', '--intent-to-add', '--renormalize', '--sparse']);
+const LITERAL = ':(literal)';
+function addTargets(rest: readonly string[], prefix: string | undefined): string[] | undefined {
+  if (prefix === undefined) return undefined;
+  const dd = rest.indexOf('--');
+  if (dd < 0 || !rest.slice(0, dd).every((a) => ADD_FLAGS.has(a))) return undefined;
+  const out: string[] = [];
+  for (const word of rest.slice(dd + 1)) {
+    if (!word.startsWith(LITERAL)) return undefined;
+    const p = word.slice(LITERAL.length);
+    if (p.split('/').some((part) => part === '' || part === '.' || part === '..')) return undefined;
+    out.push(prefix ? `${prefix}/${p}` : p);
+  }
+  return out.length ? out : undefined;
+}
+// Whether add with those paths would look at submodule `link` (in it, or
+// inside it, which git refuses anyway), in either case.
+function addReaches(targets: readonly string[] | undefined, link: string): boolean {
+  if (!targets) return true;
+  // git composes a decomposed name on macOS, and may ignore case.
+  const fold = (v: string) => v.normalize('NFC').toLowerCase();
+  const g = fold(link);
+  return targets.some((p) => {
+    const t = fold(p);
+    return t === '' || t === g || g.startsWith(`${t}/`) || t.startsWith(`${g}/`);
+  });
+}
+// Puts git add's index in place of the one copied (when it ran and changed
+// it), and lets the lock go either way.
+function finishIndex(x: IndexCopy, ok: boolean): string | undefined {
+  let renamed = false;
+  try {
+    if (!ok) return undefined;
+    const after = fileBytes(x.copy, true, INDEX_CAP);
+    if (!after || (x.before && after.equals(x.before))) return undefined;
+    const changed = "this repository's index changed while Threadbear's git add ran, so what it added wasn't saved.";
+    if (fs.realpathSync(path.dirname(x.real)) !== x.folder) return changed;
+    if (x.parent) {
+      const now = fs.lstatSync(path.dirname(x.real));
+      if (now.isSymbolicLink() || now.dev !== x.parent.dev || now.ino !== x.parent.ino) return changed;
+    }
+    const st = fs.lstatSync(x.real, { throwIfNoEntry: false });
+    if (x.file ? !st?.isFile() || st.dev !== x.file.dev || st.ino !== x.file.ino : st) return changed;
+    const current = st ? fileBytes(x.real, false, INDEX_CAP) : undefined;
+    if (!!current !== !!x.before || (current && x.before && !current.equals(x.before))) return changed;
+    // Still the lock this took, not one swapped in for it, and only what
+    // git wrote in it (a thread can write to it too).
+    if (!holding(x.fd, x.lock)) return changed;
+    fs.ftruncateSync(x.fd, 0);
+    fs.fchmodSync(x.fd, x.file ? x.file.mode & 0o777 : 0o644);
+    fs.writeFileSync(x.fd, after);
+    // And still after writing (Codex's sixteenth review).
+    if (!holding(x.fd, x.lock)) return changed;
+    // Closed once it's in place, so a failed rename still lets it go.
+    fs.renameSync(x.lock, x.real);
+    renamed = true;
+    try { fs.closeSync(x.fd); } catch { /* Closed already. */ }
+    return undefined;
+  } catch (e) {
+    return `Threadbear couldn't save what git add put in this repository's index: ${e instanceof Error ? e.message : String(e)}`;
+  } finally {
+    if (!renamed) letGo(x.fd, x.lock);
+    removeSnapshot(x.dir);
+  }
+}
+
+// What would undo a flag of NO_SUBMODULES's, or run a paused rebase's own
+// exec lines: by its start, as git reads it, after git's shortest. Only
+// the flags themselves, spelled in full, are let through.
+const IGNORING = ['--ignore-submodules', '--no-ignore-submodules', '--ext-diff', '--textconv'];
+const UNDOES: Record<string, readonly string[]> = {
+  checkout: ['--no-quiet', '--recurse-submodules'],
+  rebase: ['--continue', '--skip', '--edit-todo'],
+  clone: ['--recurse-submodules', '--recursive', '--template'],
+  ...Object.fromEntries(['fetch', 'reset', 'read-tree', 'ls-files', 'push'].map((s) => [s, ['--recurse-submodules']])),
+  ...Object.fromEntries(['status', 'diff', 'diff-tree', 'diff-index', 'diff-files', 'show', 'log'].map((s) => [s, IGNORING])),
+};
+// And --text, an option of its own, not a short --textconv.
+// Each only where it means that: clone's --recurse-submodules=no is a
+// pathspec, recursing into a submodule at no (Codex's and Gemini's
+// nineteenth reviews).
+const DIFFS = ['--ignore-submodules=all', '--ignore-submodules', '--text'];
+const KEEPS: Record<string, readonly string[]> = {
+  push: ['--recurse-submodules=no'],
+  fetch: ['--recurse-submodules=no'],
+  clone: ['--template='],
+  ...Object.fromEntries(['status', 'diff', 'diff-tree', 'diff-index', 'diff-files', 'show', 'log'].map((s) => [s, DIFFS])),
+};
+function undoes(sub: string | undefined, arg: string): boolean {
+  if ((KEEPS[sub ?? ''] ?? []).includes(arg)) return false;
+  const name = arg.split('=')[0]!;
+  return name.length > 2 && (UNDOES[sub ?? ''] ?? []).some((o) => o.startsWith(name) && (!o.startsWith('--no-') || name.length > 5));
+}
+
 // Everything untrustedGit and untrustedGitRunSync do before the command:
 // read the repo's config (the same variables as the command, so it reads
 // the config the command will), the checks above, and the -c settings. Ends
 // with the command to run, or the failure to return instead.
-type Prepared = { run: GitStep; source?: Snapshot; targets: Snapshot[]; scratch?: string } | { result: UntrustedGitResult };
+type Prepared = { run: GitStep; source?: Snapshot; targets: Snapshot[]; scratch?: string; index?: IndexCopy } | { result: UntrustedGitResult };
 function* prepare(dir: string, args: readonly string[], opts: UntrustedGitOptions): Generator<GitStep, Prepared, UntrustedGitResult> {
   // An empty GIT_ASKPASS stops git asking any program, core.askPass too.
   // No lazy fetch even for a fetch: a local origin's upload-pack inherits
@@ -1119,6 +1296,16 @@ function* prepare(dir: string, args: readonly string[], opts: UntrustedGitOption
   // Commands used by moves, worktrees, format replay and deployment. Each
   // is covered by the configuration and per-command overrides below. Stash
   // and submodule commands remain out: they have their own execution paths.
+  // Nor what would undo the flags below, or run a paused rebase's own
+  // exec lines (Codex's sixteenth review): no caller needs them.
+  // By any spelling git takes, as git reads only an option's start
+  // (Gemini's seventeenth), anywhere in the words: a -- can be an
+  // option's value (Gemini's eighteenth). And a worktree removal only as
+  // `remove --force <path>`: git's own check runs git status in it past
+  // every flag here, which looks inside a submodule with its own config
+  // (removeWorktree does that check without it).
+  const undone = rest.find((a) => undoes(sub, a)) ?? (sub === 'worktree' && rest[0] === 'remove' && !(rest.length >= 3 && rest.slice(1, -1).every((a) => a === '--force' || /^-f+$/.test(a)) && !rest.at(-1)!.startsWith('-')) ? 'remove without --force' : undefined);
+  if (undone) return { result: { ok: false, code: 1, stdout: '', stderr: `untrustedGit doesn't run git ${sub} ${undone}.` } };
   if (!sub || !SUBCOMMANDS.has(sub)) return { result: { ok: false, code: 1, stdout: '', stderr: `untrustedGit doesn't run git ${[sub, sub === 'worktree' ? rest[0] : undefined].filter(Boolean).join(' ')}: nobody has looked at what a repo's config could make it run.` } };
   const started = Date.now();
   const short = Math.min(10_000, timeout);
@@ -1130,6 +1317,7 @@ function* prepare(dir: string, args: readonly string[], opts: UntrustedGitOption
   let source: Snapshot | undefined;
   const targets: Snapshot[] = [];
   let scratch: string | undefined;
+  let index: IndexCopy | undefined;
   let handedOff = false;
   try {
     let where: UntrustedGitResult | undefined;
@@ -1158,7 +1346,7 @@ function* prepare(dir: string, args: readonly string[], opts: UntrustedGitOption
         // parent, as git finds it (Codex's eleventh).
         const base = path.resolve(from) + path.sep;
         const repo = at === undefined ? undefined : rest[at];
-        if (at !== undefined && repo !== undefined && !path.isAbsolute(repo) && !/^[^/]*:/.test(repo) && ENTER_REPO_SUFFIXES.some((x) => fs.existsSync(`${base}${repo}${x}`))) rest = rest.map((a, i) => (i === at ? `${base}${a}` : a));
+        if (at !== undefined && repo !== undefined && !path.isAbsolute(repo) && !/^[^/]*:/.test(repo) && ENTER_REPO_SUFFIXES.some((x) => fs.existsSync(`${base}${repo.replace(/\/+$/, '')}${x}`))) rest = rest.map((a, i) => (i === at ? `${base}${a}` : a));
         scratch = fs.mkdtempSync(path.join(snapshotRoot(), 'none-'));
         dir = scratch;
         for (const e of [env, listEnv, outsideEnv]) e.GIT_CEILING_DIRECTORIES = path.dirname(scratch);
@@ -1168,6 +1356,10 @@ function* prepare(dir: string, args: readonly string[], opts: UntrustedGitOption
       const lines = where.stdout.replace(/\n$/, '').split('\n');
       if (lines.length !== 4 || lines[0] !== 'false' || !lines.slice(1).every((l) => path.isAbsolute(l))) return { result: { ok: false, code: 128, stdout: '', stderr: "Threadbear couldn't tell where this repository's git folder is, so it left git alone." } };
       const [, gitDir, common, top] = lines as [string, string, string, string];
+      // Where the git folder is, by its real path, as git looked: a .git
+      // that's a link is fine (Gemini's sixteenth review), one moving after
+      // this isn't taken for add.
+      const realGitDir = fs.realpathSync(gitDir);
       // The top git named, which every git from here is told, is the
       // checkout around dir and nowhere else: a core.worktree there when
       // git looked and gone by the copy would otherwise pin the command to
@@ -1194,6 +1386,55 @@ function* prepare(dir: string, args: readonly string[], opts: UntrustedGitOption
         if (!off.ok) throw new Error("Threadbear couldn't read this repository's per-worktree git config.");
         snap.written = fs.readFileSync(own);
         snap.merged = true;
+      }
+      if (sub === 'add') {
+        const given = opts.env?.GIT_INDEX_FILE;
+        // The git folder where it was when git named it: one swapped for a
+        // link since isn't the owner's to lock or write (Gemini's
+        // thirteenth review).
+        if (!given && fs.realpathSync(gitDir) !== realGitDir) throw new Error("this repository's git folder moved while Threadbear looked at it, so it left git add alone.");
+        // Where git -C dir finds it: from dir's real path, as git's own
+        // folder is (so a checkout reached through a link works: Gemini's
+        // seventeenth review). Only a plain path, no . or .. in it, whose
+        // folder a link could stand in for unseen.
+        // A relative one only as a bare name, so no folder in its path is
+        // one a thread could link elsewhere (Gemini's nineteenth).
+        if (given && (path.normalize(given) !== given || given.endsWith(path.sep) || given.split(/[\\/]/).some((p) => p === '..' || p === '.') || (!path.isAbsolute(given) && /[\\/]/.test(given)))) throw new Error("the index file's path isn't a plain one, so Threadbear left git add alone.");
+        index = takeIndex(given ? (path.isAbsolute(given) ? given : `${fs.realpathSync(dir)}${path.sep}${given}`) : path.join(gitDir, 'index'), !!given);
+        if (!given && index.folder !== realGitDir) throw new Error("this repository's git folder moved while Threadbear looked at it, so it left git add alone.");
+        for (const e of [env, listEnv]) e.GIT_INDEX_FILE = index.copy;
+        // Every submodule in the copy, then those add's paths reach.
+        const staged = yield { cwd: dir, args: [...LISTING_GIT_CONFIG, '-C', top, 'ls-files', '--sparse', '--stage', '--full-name', '-z'], env: listEnv, timeoutMs: short };
+        if (!staged.ok) throw new Error(`Threadbear couldn't read this repository's index: ${staged.stderr.trim() || `git ls-files exited ${staged.code}`}`);
+        // A sparse folder is read from objects a thread can change once
+        // this has looked: never taken (Gemini's fourteenth review).
+        // By the mode's type bits, as git reads it: 160000 or 040000 with
+        // other bits set still counts (Codex's sixteenth review).
+        const kind = (l: string) => parseInt(l.slice(0, l.indexOf(' ')), 8) & 0o170000;
+        const sparse = staged.stdout.split('\0').find((l) => l && kind(l) === 0o040000);
+        if (sparse) throw new Error("This repository's index is sparse, so Threadbear can't see whether git add would look inside a submodule, and doesn't run it here.");
+        // A split index reads its base from the live git folder, which a
+        // thread can change after this looked (Codex's sixteenth review).
+        // Asked with splitting on, as core.splitIndex=false would have git
+        // read the base in and say there's none; an index that isn't split
+        // then shows the empty name (Gemini's seventeenth).
+        const shared = yield { cwd: dir, args: [...LISTING_GIT_CONFIG, '-c', 'core.splitIndex=true', '-C', top, 'rev-parse', '--shared-index-path'], env: listEnv, timeoutMs: short };
+        if (!shared.ok || (shared.stdout.trim() && !/sharedindex\.0+$/.test(shared.stdout.trim()))) throw new Error("This repository's index is split (core.splitIndex), so Threadbear can't see whether git add would look inside a submodule, and doesn't run it here.");
+        // dir's place in the work tree: one work tree given, by its full
+        // path, or the top; undefined (every submodule) when it can't be read.
+        const trees = extra.filter((a) => a.startsWith('--work-tree=')).map((a) => a.slice('--work-tree='.length));
+        let prefix: string | undefined;
+        try {
+          const root = trees.length === 0 ? top : trees.length === 1 && path.isAbsolute(trees[0]!) ? trees[0]! : undefined;
+          if (root !== undefined) {
+            const rel = path.relative(fs.realpathSync.native(root), fs.realpathSync.native(dir));
+            prefix = rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel) ? '' : rel.split(path.sep).join('/');
+          }
+        } catch { /* Every submodule counts. */ }
+        const targets = addTargets(rest, prefix);
+        if (targets) rest = [...rest.slice(0, rest.indexOf('--') + 1), ...targets.map((t) => `:(top,literal)${t}`)];
+        const module = staged.stdout.split('\0').filter((l) => l && kind(l) === 0o160000).find((l) => addReaches(targets, l.slice(l.indexOf('\t') + 1)));
+        if (module) throw new Error(`This repository has a submodule (${module.slice(module.indexOf('\t') + 1)}), and git add would run git inside it with the submodule's own config, so Threadbear doesn't run git add here.`);
       }
     }
     const listed = yield { cwd: dir, args: [...LISTING_GIT_CONFIG, '-C', dir, 'config', '--list', '--show-scope', '-z'], env: listEnv, timeoutMs: short, bytes: true };
@@ -1300,11 +1541,14 @@ function* prepare(dir: string, args: readonly string[], opts: UntrustedGitOption
     // What's left of the caller's time, when it gave one.
     const left = opts.timeoutMs === undefined ? timeout : Math.max(1, timeout - (Date.now() - started));
     handedOff = true;
-    return { source, targets, ...(scratch ? { scratch } : {}), run: { cwd: dir, args: [...config, ...extra, '-C', dir, sub, ...inside, ...pack, ...rest], env, timeoutMs: left, ...(opts.bytes ? { bytes: true } : {}), ...(opts.input !== undefined ? { input: opts.input } : {}) } };
+    return { source, targets, ...(scratch ? { scratch } : {}), ...(index ? { index } : {}), run: { cwd: dir, args: [...config, ...extra, '-C', dir, sub, ...inside, ...pack, ...rest], env, timeoutMs: left, ...(opts.bytes ? { bytes: true } : {}), ...(opts.input !== undefined ? { input: opts.input } : {}) } };
   } catch (e) {
     return { result: { ok: false, code: 1, stdout: '', stderr: e instanceof Error ? e.message : String(e) } };
   } finally {
-    if (!handedOff) for (const x of [...(source ? [source] : []), ...targets, ...(scratch ? [{ dir: scratch }] : [])]) removeSnapshot(x.dir);
+    if (!handedOff) {
+      for (const x of [...(source ? [source] : []), ...targets, ...(scratch ? [{ dir: scratch }] : [])]) removeSnapshot(x.dir);
+      if (index) finishIndex(index, false);
+    }
   }
 }
 
@@ -1355,10 +1599,12 @@ export function untrustedGitRunSync(dir: string, args: readonly string[], opts: 
 
 // The command's result, once its snapshots are put away: a config change
 // git made that couldn't be saved fails it.
-function finished({ source, targets, scratch }: { source?: Snapshot; targets: readonly Snapshot[]; scratch?: string }, r: UntrustedGitResult): UntrustedGitResult {
+function finished({ source, targets, scratch, index }: { source?: Snapshot; targets: readonly Snapshot[]; scratch?: string; index?: IndexCopy }, r: UntrustedGitResult): UntrustedGitResult {
   for (const t of targets) removeSnapshot(t.dir);
   if (scratch) removeSnapshot(scratch);
-  const why = source && finishSnapshot(source);
+  // git writes its index whole or not at all, so one it changed is kept
+  // even when it exits non-zero (add --ignore-errors: Codex's sixteenth).
+  const why = [index && finishIndex(index, true), source && finishSnapshot(source)].filter(Boolean).join('\n');
   return why ? { ...r, ok: false, code: r.code || 1, stderr: `${r.stderr}${r.stderr && !r.stderr.endsWith('\n') ? '\n' : ''}${why}` } : r;
 }
 
@@ -1392,7 +1638,9 @@ const NO_SUBMODULES: Record<string, readonly string[]> = {
   show: ['--no-show-signature', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all'],
   log: ['--no-show-signature', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all'],
   'diff-tree': DIFF,
-  checkout: NO_RECURSE,
+  // Quiet too: a checkout that lists local changes reads .gitmodules'
+  // ignore = none over diff.ignoreSubmodules (Gemini's sixteenth review).
+  checkout: [...NO_RECURSE, '-q'],
   diff: DIFF,
   'diff-index': DIFF,
   'diff-files': DIFF,

@@ -1017,3 +1017,96 @@ fn restoring_after_a_divider_drag_keeps_the_dragged_size() {
     c.close("transcript");
     assert!(!c.restore_width(&w));
 }
+
+#[test]
+fn widening_with_per_panel_minimums_shrinks_a_narrow_threads_sidebar() {
+    // 1426pt laptop dock (356 | 712 | 356, less two 1pt gaps): with a single
+    // 400pt floor the threads sidebar couldn't budge; with its own 200pt floor
+    // both threads and transcript share the give and highlights reaches 700pt.
+    let mut c = drawn(threeColumns(), 1426.);
+    let keep = |p: &str| if p == "threads" { 200. } else { 400. };
+    let w = c
+        .widen_with("highlights", 700., &keep, &|_| true, 1.)
+        .expect("widened");
+    let now = widths(&c, &|_| true);
+    assert!((now["hl"] - 700.).abs() < 1e-6, "{now:?}");
+    assert!(
+        now["left"] < 300. && now["left"] >= 200. - 1e-6,
+        "threads should shrink cleanly above its 200pt floor: {now:?}"
+    );
+    assert!(
+        now["mid"] > 450.,
+        "transcript should keep room when threads shares the give: {now:?}"
+    );
+    assert!(c.restore_width(&w));
+    assert!(near(&fractions(&c, "root"), &[0.25, 0.5, 0.25]));
+}
+
+#[test]
+fn widening_with_stacked_sidebar_uses_its_children_minimums() {
+    // Left column stacks threads over usage; both use the 200pt sidebar floor.
+    let root = h(
+        "root",
+        vec![
+            v(
+                "side",
+                vec![g("threads", &["threads"]), g("usage", &["usage"])],
+                &[0.7, 0.3],
+            ),
+            g("mid", &["transcript"]),
+            g("right", &["highlights"]),
+        ],
+        &[0.25, 0.5, 0.25],
+    );
+    let mut c = drawn(layout(root), 1202.);
+    let keep = |p: &str| {
+        if matches!(p, "threads" | "usage") {
+            200.
+        } else {
+            400.
+        }
+    };
+    let w = c
+        .widen_with("highlights", 600., &keep, &|_| true, 1.)
+        .expect("widened");
+    let now = widths(&c, &|_| true);
+    assert!((now["right"] - 600.).abs() < 1e-6, "{now:?}");
+    assert!(
+        (now["threads"] - 200.).abs() < 1e-6 && (now["mid"] - 400.).abs() < 1e-6,
+        "{now:?}"
+    );
+    assert!(c.restore_width(&w));
+    assert!(near(&fractions(&c, "root"), &[0.25, 0.5, 0.25]));
+}
+
+#[test]
+fn restoring_after_closing_a_solo_widened_panel_restores_siblings_ratio() {
+    // No right pane open beforehand: 30% threads | 70% transcript.
+    let root = h(
+        "root",
+        vec![g("left", &["threads"]), g("mid", &["transcript"])],
+        &[0.3, 0.7],
+    );
+    let mut c = drawn(layout(root), 1201.);
+    c.open("review", DockDrop::window(DockEdge::Right));
+    let keep = |p: &str| if p == "threads" { 200. } else { 400. };
+    let w = c
+        .widen_with("review", 600., &keep, &|_| true, 1.)
+        .expect("widened");
+    // Closing the solo review removes its group from the split, leaving
+    // threads and transcript with their widened (unequal-give) ratio.
+    c.close("review");
+    assert!(!near(&fractions(&c, "root"), &[0.3, 0.7]));
+    assert!(c.restore_width(&w));
+    assert!(near(&fractions(&c, "root"), &[0.3, 0.7]));
+    // A manual drag between threads and transcript before closing keeps the dragged ratio.
+    c.open("review", DockDrop::window(DockEdge::Right));
+    let w = c
+        .widen_with("review", 600., &keep, &|_| true, 1.)
+        .expect("widened");
+    c.layout.set_fractions("root", &[0.15, 0.45, 0.4]);
+    c.close("review");
+    let dragged = fractions(&c, "root");
+    assert!(!c.restore_width(&w));
+    assert_eq!(fractions(&c, "root"), dragged);
+}

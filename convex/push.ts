@@ -250,7 +250,7 @@ type SendSummary = { sent: number; failed: number; skipped?: string; broken?: nu
 const vSendResult = v.object({ sent: v.number(), failed: v.number(), skipped: v.optional(v.string()) });
 
 // The payload the phone app expects (docs/convex-backend.md, section 6).
-async function sendAlert(ctx: ActionCtx, alert: { title: string; body: string; threadId: string }, which: (notify: 'away' | 'always' | 'off') => boolean = (n) => n !== 'off'): Promise<SendSummary> {
+async function sendAlert(ctx: ActionCtx, alert: { title: string; body: string; threadId: string }, which: (notify: 'away' | 'always' | 'off', target: Target) => boolean = (n) => n !== 'off'): Promise<SendSummary> {
   const viaRelay = !apnsConfig() || process.env.PUSH_VIA === 'relay';
   // A throw (a malformed APNS_KEY_P8 makes signing throw) counts as a
   // failure too, or a broken key would never be reported.
@@ -273,10 +273,10 @@ function both(a: SendSummary, b: SendSummary): SendSummary {
   return { sent: a.sent + b.sent, failed: a.failed + b.failed, ...(bad ? { broken: bad } : {}), ...(why ? { failure: why } : {}) };
 }
 
-async function deliver(ctx: ActionCtx, alert: { title: string; body: string; threadId: string }, which: (notify: 'away' | 'always' | 'off') => boolean): Promise<SendSummary> {
+async function deliver(ctx: ActionCtx, alert: { title: string; body: string; threadId: string }, which: (notify: 'away' | 'always' | 'off', target: Target) => boolean): Promise<SendSummary> {
   // Not to a phone that has this thread open on screen (phone:setViewing).
   const all: Target[] = await ctx.runQuery(internal.devices.targets, { about: alert.threadId });
-  const chosen = all.filter((t) => which(t.notify));
+  const chosen = all.filter((t) => which(t.notify, t));
   if (!chosen.length) return { sent: 0, failed: 0, skipped: 'noDevices' };
   // UnifiedPush phones are sent to from here, whatever else is set up.
   const web = chosen.filter((t) => t.platform === 'webpush');
@@ -481,6 +481,37 @@ export const notify = internalAction({
     await ctx.runMutation(internal.devices.holdPush, { threadId });
     const r = await delivered(await sendAlert(ctx, alert, (n) => n === 'always'));
     return r.skipped === 'noDevices' ? { ...r, skipped: 'atMac' } : r;
+  },
+});
+
+// Scheduled by requestArtifactAccess when a visitor asks to view a private
+// hosted HTML page (API 129). Re-checks live state before and after sending so
+// a delayed push never lingers after approval/ignore/removal, uses an opaque
+// pushId so the page slug never leaves the deployment, and targets Apple
+// devices (Android does not yet show the approve UI).
+export const notifyAccessRequest = internalAction({
+  args: { slug: v.string(), requesterName: v.optional(v.string()) },
+  returns: vSendResult,
+  handler: async (ctx, { slug, requesterName }): Promise<SendSummary> => {
+    const info: { title: string; pushId: string; atMac: boolean } | null = await ctx.runQuery(internal.devices.accessRequestForPush, { slug });
+    if (!info) return { sent: 0, failed: 0, skipped: 'noLongerPending' };
+    const who = requesterName?.trim();
+    const alert = {
+      title: 'Access request',
+      body: who ? `“${who}” asked to view “${info.title}”` : `Someone asked to view “${info.title}”`,
+      threadId: info.pushId,
+    };
+    const isApple = (t: Target) => t.platform !== 'android' && t.platform !== 'webpush';
+    const r = info.atMac
+      ? await sendAlert(ctx, alert, (n, t) => n === 'always' && isApple(t))
+      : await sendAlert(ctx, alert, (n, t) => n !== 'off' && isApple(t));
+    if (r.sent > 0) {
+      const stillPending = await ctx.runQuery(internal.devices.accessRequestForPush, { slug });
+      if (!stillPending) {
+        await ctx.scheduler.runAfter(0, internal.push.clear, { threadId: info.pushId });
+      }
+    }
+    return info.atMac && r.skipped === 'noDevices' ? { ...r, skipped: 'atMac' } : r;
   },
 });
 

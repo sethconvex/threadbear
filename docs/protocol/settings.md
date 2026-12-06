@@ -858,20 +858,24 @@ thread to another login when the one it's on runs out of room.
 - **A turn that lost the network.** Not only pool threads: any turn
   that ends `failed` with `errorKind: "network"` (the CLI couldn't reach
   the API at all, after its own retries: DNS, no route, a dropped or
-  refused connection) waits, with a `system.note` ("Lost the connection
-  to the API partway through that turn. This thread carries on by itself
-  once it's back."). The runner probes the provider's API host (a TCP
-  connection to api.anthropic.com or chatgpt.com on 443, or a CONNECT
-  through `HTTPS_PROXY`, over TLS with its certificate checked when that's
-  an `https://` URL; each probe gets 5 seconds in all and reads at most
-  1 KB of the proxy's answer) 5, 10, 20, 40 seconds apart and then every
-  minute, and once it answers sends a runner-origin message: "The
-  connection to the API dropped partway through that turn and is back
-  now. Carry on from where you left off." A carry-on that can't get
-  through either waits again, with no new note; after five carry-ons, or
-  six hours from the first failure, it stops with a note saying to send
-  a message. A message already queued goes instead of a carry-on, and
-  any turn ends the wait. The thread's summary has
+  refused connection, a TLS/captive-portal failure, or an ACP turn whose
+  silence watchdog fired while offline or after laptop sleep) waits, with
+  a `system.note` ("Lost the connection to the API partway through that
+  turn. This thread carries on by itself once it's back."). The runner
+  probes the provider's API host (a verified TLS handshake to the host on
+  443 — for OpenCode, the selected model vendor's API host when known,
+  otherwise `opencode.ai` — or a CONNECT through `HTTPS_PROXY`, over TLS
+  with its certificate checked when that's an `https://` URL; each probe
+  gets 5 seconds in all and reads at most 1 KB of the proxy's answer) 5,
+  10, 20, 40 seconds apart and then every minute (resetting to 5 seconds
+  when the Mac wakes from sleep), and once it answers sends a
+  runner-origin message: "The connection to the API dropped partway
+  through that turn and is back now. Carry on from where you left off."
+  A carry-on that can't get through either waits again, with no new note;
+  after five carry-ons, or 24 hours from the first failure, it stops with
+  a note saying to send a message. A message already queued goes instead
+  of a carry-on, saved unread messages stay for the user's next message,
+  and any turn ends the wait. The thread's summary has
   `waitingForNetwork: { since }` while it waits, kept in `thread.json`
   so it survives a restart. Other failures never
   retry by themselves.

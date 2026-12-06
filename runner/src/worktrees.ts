@@ -25,7 +25,24 @@ import { createWeaveLogBuffer, type MergeDriverOption, stripWeaveLog, type Weave
 import { carryAcross, formatChanges, crossings, mergeAcross, remakeOwn, touchesFormatted, TreeFormatter, type FormatCommit } from './format-replay.ts';
 import { fingerprintFromFiles, folderEntries } from './patch-repos.ts';
 import { EXPOSURE_SLACK_MS, exposure } from './patch-exposure.ts';
-import { LAND_TIMES_FILE, isCarried, joinQueue, leaveQueue, queueDir, readEntry, readRunning, ridesFree, setRunning, typicalCheckSeconds, waiting, waitingLine, writeEntry, type QueueEntry } from './land-queue.ts';
+import { LAND_TIMES_FILE, isCarried, isPidAlive, joinQueue, leaveQueue, newQueueEntryId, queueDir, readEntry, readRunning, ridesFree, setRunning, typicalCheckSeconds, waiting, waitingLine, writeEntry, type QueueEntry } from './land-queue.ts';
+import {
+  CHECK_MAX_MS,
+  CHECK_WALL_MAX_MS,
+  MAX_CHECK_ROUNDS,
+  OFFLINE_RETRY_DELAYS_MS,
+  OFFLINE_RETRY_MAX_MS,
+  SLEEP_TICK_MS,
+  WAIT_LOCK_MAX_MS,
+  WAIT_LOCK_WALL_MAX_MS,
+  createActiveClock,
+  createInitialLandRun,
+  moveLandEntry,
+  moveLandRun,
+  type LandEntrySnapshot,
+  type LandRunLimits,
+  type LandRunState,
+} from './land-machine.ts';
 
 // What a thread's record keeps about its worktree.
 export type WorktreeRecord = {
@@ -87,6 +104,51 @@ export function git(cwd: string, args: string[], extraEnv: NodeJS.ProcessEnv = {
   const env = Object.fromEntries(Object.entries(extraEnv).filter((v): v is [string, string] => v[1] !== undefined));
   const network = ['fetch', 'push', 'clone'].includes(args[0] ?? '') ? 'remote' as const : undefined;
   return untrustedGit(cwd, args, { env, network, timeoutMs: gitLimits.timeoutMs });
+}
+
+// What git worktree remove would refuse without --force, asked through
+// untrustedGit: git's own check runs git status in the worktree past
+// untrustedGit's flags, which looks inside a submodule with that
+// submodule's own config (Gemini's seventeenth review), so untrustedGit
+// only removes with --force. A checked-out submodule (git's test: its
+// folder has a .git) or modules folder, a change, or an untracked file
+// unless `untracked` lets them go (git's --force). Why, or undefined.
+export async function worktreeRemovable(where: string, untracked = false): Promise<string | undefined> {
+  if (untracked) return undefined;
+  const staged = await git(where, ['ls-files', '--stage', '-z']);
+  const committed = await git(where, ['ls-tree', '-r', '-z', '--full-tree', 'HEAD']);
+  const gitDir = await gitOut(where, ['rev-parse', '--absolute-git-dir']);
+  if (!staged.ok || !committed.ok || !gitDir) return `git couldn't read ${where}`;
+  const isLink = (l: string) => (parseInt(l.slice(0, l.indexOf(' ')), 8) & 0o170000) === 0o160000;
+  const name = (l: string) => l.slice(l.indexOf('\t') + 1);
+  // Each gitlink as path and commit, in the index and in HEAD: a staged
+  // change to one is a change status (which never looks at submodules
+  // here) doesn't show (Codex's nineteenth review).
+  const links = staged.stdout.split('\0').filter((l) => l && isLink(l));
+  const inIndex = new Set(links.map((l) => `${l.split(' ')[1]} ${name(l)}`));
+  const inHead = new Set(committed.stdout.split('\0').filter((l) => l && isLink(l)).map((l) => `${l.split(' ')[2]?.split('\t')[0]} ${name(l)}`));
+  if (inIndex.size !== inHead.size || [...inIndex].some((k) => !inHead.has(k))) return `'${where}' has a staged submodule change, use --force to delete it`;
+  try {
+    // A name that isn't UTF-8 can't be looked for, so counts as checked out.
+    const checkedOut = links.some((l) => name(l).includes('\uFFFD') || fs.existsSync(path.join(where, name(l), '.git')));
+    if (checkedOut || fs.statSync(path.join(gitDir, 'modules'), { throwIfNoEntry: false })?.isDirectory()) return 'working trees containing submodules cannot be moved or removed';
+  } catch (e) {
+    return `couldn't look for submodules in ${where}: ${e instanceof Error ? e.message : String(e)}`;
+  }
+  // Untracked files shown whatever the config says (Gemini's eighteenth).
+  const status = await git(where, ['status', '--porcelain', '--untracked-files=normal']);
+  if (!status.ok) return `git couldn't read ${where}`;
+  if (status.stdout.trim()) return `'${where}' contains modified or untracked files, use --force to delete it`;
+  return undefined;
+}
+
+// That check, then the removal. `ready`, asked just before it, says it's
+// still fine to go (the caller's own checks, as they were before).
+export async function removeWorktree(mainCheckout: string, where: string, ready: () => boolean = () => true): Promise<GitResult> {
+  const refused = await worktreeRemovable(where);
+  if (refused) return { ok: false, code: 128, stdout: '', stderr: `fatal: ${refused}` };
+  if (!ready()) return { ok: false, code: 1, stdout: '', stderr: 'it changed while it was checked' };
+  return git(mainCheckout, ['worktree', 'remove', '--force', where]);
 }
 
 function mergeGit(cwd: string, args: string[], mergeDriver?: MergeDriverOption, extraEnv: NodeJS.ProcessEnv = {}): Promise<GitResult> {
@@ -1015,11 +1077,37 @@ async function landPinned(
   const expected = opts.expectCommit!;
   if (!(await verifyPinnedAllowed(t, expected, err))) return 1;
 
+  const pinStop = new AbortController();
+  let pinStoppedCode: number | undefined;
+  let pinFallbackTimer: NodeJS.Timeout | undefined;
+  const onPinSignal = (signal: NodeJS.Signals): void => {
+    if (pinStoppedCode !== undefined) return;
+    pinStoppedCode = 128 + (os.constants.signals[signal] ?? 15);
+    err(`tb land was stopped (${signal}) while waiting for the landing lock.`);
+    pinStop.abort();
+    pinFallbackTimer = setTimeout(() => process.exit(pinStoppedCode), 3_000);
+    pinFallbackTimer.unref();
+  };
+  const pinSignals: NodeJS.Signals[] = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+  if (opts.sayWhenStopped) for (const s of pinSignals) process.once(s, onPinSignal);
   let release: (() => Promise<void>) | undefined;
   try {
-    release = await lockLanding(path.join(common, 'threadbear-land.lock'), out, () => waitingLine(common, timesFile, undefined) + longWait(asked));
+    release = await lockLanding(
+      path.join(common, 'threadbear-land.lock'),
+      out,
+      () => waitingLine(common, timesFile, undefined) + longWait(asked),
+      () => false,
+      pinStop.signal,
+    );
   } catch (e) {
     return fail(`Couldn't lock the repo for landing: ${(e as Error).message}`);
+  } finally {
+    for (const s of pinSignals) process.removeListener(s, onPinSignal);
+    if (pinFallbackTimer) clearTimeout(pinFallbackTimer);
+  }
+  if (pinStoppedCode !== undefined) {
+    if (release) await release();
+    return pinStoppedCode;
   }
   if (!release) return fail(`Couldn't lock the repo for landing.`);
   if (opts.onLocked && !opts.onLocked()) {
@@ -1115,7 +1203,7 @@ async function landPinned(
 
     if (check && !skipCheck) {
       if (opts.setup) {
-        const setupRes = await runCheck(opts.setup, runDir, opts.shell);
+        const setupRes = await runCheck(opts.setup, runDir, opts.shell, {}, landLimits.checkMaxMs, landLimits.checkWallMaxMs);
         if (!setupRes.ok) {
           return fail(
             `Worktree setup failed in sealed checkout${setupRes.code !== undefined ? ` (exit ${setupRes.code})` : ''}, so ${MAIN} wasn't touched. The last lines of its output:`,
@@ -1126,7 +1214,7 @@ async function landPinned(
       }
       out(`Running the check: ${check}`);
       setRunning(common, { startedAt: Date.now(), branches: [t.branch], pid: process.pid, entries: [] });
-      const r = await runCheck(check, runDir, opts.shell, { ...(opts.full ? { THREADBEAR_CHECK_FRESH: '1' } : {}) });
+      const r = await runCheck(check, runDir, opts.shell, { ...(opts.full ? { THREADBEAR_CHECK_FRESH: '1' } : {}) }, landLimits.checkMaxMs, landLimits.checkWallMaxMs);
       setRunning(common, undefined);
       const intact = r.ok &&
         (await gitOut(runDir, ['rev-parse', 'HEAD'])) === checked &&
@@ -1144,7 +1232,7 @@ async function landPinned(
         check,
         ...(intact ? { intact: true } : {}),
       });
-      if (!r.ok && r.code === CHECK_HOSTS_UNAVAILABLE) {
+      if (!r.ok && (r.code === CHECK_HOSTS_UNAVAILABLE || r.code === CHECK_HOSTS_OFFLINE)) {
         return fail(
           `No check host could run the check, so ${MAIN} wasn't touched. That's the hosts' trouble, not this landing. The last lines of its output:`,
           '',
@@ -1316,16 +1404,45 @@ export async function land(t: LandTarget, opts: LandOptions = {}): Promise<numbe
   // One tb land at a time in a worktree: it rebases before taking the
   // repo's lock now, and two at once would abort each other's rebase.
   let mineOnly: () => Promise<void>;
+  const wtStop = new AbortController();
+  let wtStoppedCode: number | undefined;
+  let wtFallbackTimer: NodeJS.Timeout | undefined;
+  const onWtSignal = (signal: NodeJS.Signals): void => {
+    if (wtStoppedCode !== undefined) return;
+    wtStoppedCode = 128 + (os.constants.signals[signal] ?? 15);
+    err(`tb land was stopped (${signal}) while waiting for another tb land in this worktree.`);
+    wtStop.abort();
+    wtFallbackTimer = setTimeout(() => process.exit(wtStoppedCode), 3_000);
+    wtFallbackTimer.unref();
+  };
+  const wtSignals: NodeJS.Signals[] = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+  if (opts.sayWhenStopped) for (const s of wtSignals) process.once(s, onWtSignal);
   try {
     const now = await holdLock(path.join(gitDir, 'threadbear-land-worktree.lock'), false);
+    if (wtStoppedCode !== undefined) {
+      if (now) await now();
+      return wtStoppedCode;
+    }
     if (now) mineOnly = now;
     else {
       out('Another tb land is running in this worktree; waiting for it to finish...');
-      mineOnly = (await holdLock(path.join(gitDir, 'threadbear-land-worktree.lock'), true))!;
+      const waited = await holdLock(path.join(gitDir, 'threadbear-land-worktree.lock'), true, wtStop.signal);
+      if (wtStoppedCode !== undefined) {
+        if (waited) await waited();
+        return wtStoppedCode;
+      }
+      if (!waited) {
+        err(`Couldn't lock the worktree for landing.`);
+        return 1;
+      }
+      mineOnly = waited;
     }
   } catch (e) {
     err(`Couldn't lock the worktree for landing: ${(e as Error).message}`);
     return 1;
+  } finally {
+    for (const s of wtSignals) process.removeListener(s, onWtSignal);
+    if (wtFallbackTimer) clearTimeout(wtFallbackTimer);
   }
   let entry: QueueEntry | undefined;
   let entryHeld: (() => Promise<void>) | undefined;
@@ -1348,47 +1465,79 @@ export async function land(t: LandTarget, opts: LandOptions = {}): Promise<numbe
     // ask for the same one are checked together. Its own lock says its tb
     // is still there (a pid can be reused; a lock dies with its holder).
     if (!opts.dryRun && !ready.hasMerge) {
+      let pendingId: string | undefined;
       try {
         const check = opts.readCheck ? await opts.readCheck() : t.check;
         const checkHost = askedHosts(opts.checkHost ?? process.env.THREADBEAR_CHECK_HOST).join(',');
+        // Inspect any dead carried entries for this branch BEFORE publishing
+        // our live JSON entry, so a concurrent waiting() cannot drop the old
+        // entry as superseded before we inherit its carry state (Codex review).
+        const inRunning = readRunning(common)?.entries ?? [];
+        const superseded: QueueEntry[] = [];
+        let inheritedFrom: { id: string; fields: Partial<Pick<QueueEntry, 'inCheckAt' | 'limit' | 'limitAt' | 'ordinaryAt' | 'carriedFails'>> } | undefined;
+        const count = async (base: string, commit: string): Promise<string | undefined> =>
+          gitOut(t.path, ['rev-list', '--count', `${base}..${commit}`]);
+        for (const other of waiting(common, Date.now(), { dropSuperseded: false })) {
+          if (other.branch !== t.branch || inRunning.includes(other.id) || (await ownerWaiting(common, other))) continue;
+          // Only when it asks for just what was checked: the same commits,
+          // as they were or rebased (stillAsked), and nothing more. A
+          // rewritten branch, or more on top, hasn't been in a check, so
+          // it earns its own mark (Codex's review).
+          const same = ready.commit === other.commit ||
+            ((await stillAsked(t.path, other)) && (await count(ready.base, ready.commit)) === (await count(other.base, other.commit)));
+          if (same && isCarried(other)) {
+            const kept = {
+              inCheckAt: other.inCheckAt,
+              limit: other.limit,
+              limitAt: other.limitAt,
+              ordinaryAt: other.ordinaryAt,
+              carriedFails: other.carriedFails,
+            };
+            inheritedFrom = {
+              id: other.id,
+              fields: Object.fromEntries(Object.entries(kept).filter(([, v]) => v !== undefined)),
+            };
+          }
+          superseded.push(other);
+        }
+        // Acquire the entry lock BEFORE writing the JSON file so stackWaiting()
+        // can never see our JSON before ownerWaiting() sees the lock held.
+        fs.mkdirSync(queueDir(common), { recursive: true });
+        pendingId = newQueueEntryId();
+        entryHeld = await holdLock(entryLockFile(common, pendingId), false);
+        if (!entryHeld) throw new Error('entry lock taken');
+        // Re-verify the carried entry still exists and is carried right before
+        // publishing so we never resurrect one dropped at CARRIED_MAX_FAILS.
+        let inherited: Partial<Pick<QueueEntry, 'inCheckAt' | 'limit' | 'limitAt' | 'ordinaryAt' | 'carriedFails'>> = {};
+        if (inheritedFrom) {
+          const fresh = readEntry(common, inheritedFrom.id);
+          if (fresh && isCarried(fresh)) {
+            const kept = {
+              inCheckAt: fresh.inCheckAt,
+              limit: fresh.limit,
+              limitAt: fresh.limitAt,
+              ordinaryAt: fresh.ordinaryAt,
+              carriedFails: fresh.carriedFails,
+            };
+            inherited = Object.fromEntries(Object.entries(kept).filter(([, v]) => v !== undefined));
+          }
+        }
         entry = joinQueue(common, {
+          id: pendingId,
           branch: t.branch, path: t.path, base: ready.base, commit: ready.commit, check: check ?? null, checkFrom: opts.checkFrom ?? '',
           ...(checkHost ? { checkHost } : {}),
           ...(opts.despiteRed ? { fix: true } : {}),
           // Read by scripts/sync-main.sh: only a landing that will push is
           // one it leaves GitHub's main to.
           ...(opts.push ? { push: true } : {}),
+          ...inherited,
         });
-        entryHeld = await holdLock(entryLockFile(common, entry.id), false);
-        if (!entryHeld) throw new Error('entry lock taken');
-        // An earlier tb land of this branch whose tb has gone, carried since
-        // a check of it started, is this one's now: one entry for a branch,
-        // so it can't be checked after this one failed (Gemini's review).
-        // This one takes over its place as carried, and its limits, so it
-        // isn't lost if this tb goes too (Codex's review). Not one in the
-        // check running now, which may still land it or refuse it: then the
-        // two never go in one group (stackWaiting), and this one's
-        // recoverLandedFor or rebase finds what landed.
-        const inRunning = readRunning(common)?.entries ?? [];
-        for (const other of waiting(common)) {
-          if (other.id === entry.id || other.branch !== t.branch || inRunning.includes(other.id) || (await ownerWaiting(common, other))) continue;
-          const mine = readEntry(common, entry.id);
-          // Only when it asks for just what was checked: the same commits,
-          // as they were or rebased (stillAsked), and nothing more. A
-          // rewritten branch, or more on top, hasn't been in a check, so
-          // it earns its own mark (Codex's review).
-          const count = async (e: QueueEntry): Promise<string | undefined> => gitOut(t.path, ['rev-list', '--count', `${e.base}..${e.commit}`]);
-          const same = !!mine && (mine.commit === other.commit ||
-            ((await stillAsked(t.path, other)) && (await count(mine)) === (await count(other))));
-          if (mine && same && isCarried(other)) {
-            const kept = { inCheckAt: other.inCheckAt, limit: other.limit, limitAt: other.limitAt, ordinaryAt: other.ordinaryAt };
-            entry = { ...mine, ...Object.fromEntries(Object.entries(kept).filter(([, v]) => v !== undefined)) };
-            writeEntry(common, entry);
-          }
-          leaveQueue(common, other.id);
-        }
+        for (const other of superseded) leaveQueue(common, other.id);
       } catch {
         if (entry) leaveQueue(common, entry.id);
+        await entryHeld?.();
+        entryHeld = undefined;
+        if (pendingId) fs.rmSync(entryLockFile(common, pendingId), { force: true });
         entry = undefined; // it still lands, by itself
       }
     }
@@ -1400,14 +1549,16 @@ export async function land(t: LandTarget, opts: LandOptions = {}): Promise<numbe
       return now?.result ? now : undefined;
     };
     let release: (() => Promise<void>) | undefined;
+    const waitStop = new AbortController();
+    let stoppedBySignal: { signal: NodeJS.Signals; inCheck: boolean; exitCode: number } | undefined;
+    let stopFallbackTimer: NodeJS.Timeout | undefined;
     // Stopped while it waits (an agent's time limit, Ctrl-C): it's out of
     // the line, as nobody would hear how its landing went, so it says so in
-    // what its thread reads. On 17 Nov two waits killed by the two-hour
-    // limit left their threads thinking they were still queued.
-    // One already in a group check stays in the line, and the holders land
-    // it once a check with it passes (isCarried, in land-queue.ts), and one
-    // whose group has landed has: it says which (Codex's review).
+    // what its thread reads. Aborting `waitStop` kills the waiting lockf child
+    // cleanly so no orphaned lockf processes stay under launchd, and lets the
+    // finally block release entryHeld/mineOnly and delete the entry .lock file.
     const stopped = (signal: NodeJS.Signals): void => {
+      if (stoppedBySignal) return;
       const now = entry && readEntry(common, entry.id);
       const running = !!now && !now.result && !now.refused && !now.alone && !!readRunning(common)?.entries?.includes(now.id);
       const inCheck = !!now && (isCarried(now) || running);
@@ -1419,22 +1570,63 @@ export async function land(t: LandTarget, opts: LandOptions = {}): Promise<numbe
           ? `${t.branch} stays in the line, as it was in a group check: the landings after it carry it and land it once a check with it passes, unless ${t.branch} drops those commits first. Its next tb land says whether it landed, and lands it if not.`
           : `${t.branch} is out of the line and nothing of it landed. Run tb land again to rejoin (in the background, with a 2-hour timeout).`;
       if (entry && !now?.result && !inCheck) leaveQueue(common, entry.id);
+      const exitCode = 128 + (os.constants.signals[signal] ?? 15);
+      stoppedBySignal = { signal, inCheck: Boolean(now?.result || inCheck), exitCode };
       err(`tb land was stopped (${signal}) while it waited in the landing queue: ${said}`);
-      process.exit(128 + (os.constants.signals[signal] ?? 15));
+      waitStop.abort();
+      // Safety net in case cleanup stalls on a wedged lock release.
+      stopFallbackTimer = setTimeout(() => process.exit(exitCode), 3_000);
+      stopFallbackTimer.unref();
     };
     const signals: NodeJS.Signals[] = ['SIGTERM', 'SIGINT', 'SIGHUP'];
     if (opts.sayWhenStopped) for (const s of signals) process.once(s, stopped);
+    let waitTimedOut = false;
     try {
       // Landed with its group meanwhile: it stops waiting too. The lock had
       // nothing left for it to do (its own worktree is moved below), and on
       // 24 Nov such waits sat about an hour while other groups took the lock
       // in turn.
-      release = await lockLanding(path.join(common, 'threadbear-land.lock'), out, () => waitingLine(common, timesFile, entry) + longWait(asked), () => !!refused() || !!landedMeanwhile());
+      release = await lockLanding(
+        path.join(common, 'threadbear-land.lock'),
+        out,
+        () => waitingLine(common, timesFile, entry) + longWait(asked),
+        () => !!refused() || !!landedMeanwhile(),
+        waitStop.signal,
+        () => { waitTimedOut = true; },
+      );
     } catch (e) {
       err(`Couldn't lock the repo for landing: ${(e as Error).message}`);
       return 1;
     } finally {
       for (const s of signals) process.removeListener(s, stopped);
+      if (stopFallbackTimer) clearTimeout(stopFallbackTimer);
+    }
+    if (stoppedBySignal) {
+      if (release) await release();
+      if (stoppedBySignal.inCheck) keepEntry = true;
+      return stoppedBySignal.exitCode;
+    }
+    if (waitTimedOut) {
+      if (release) await release();
+      const now = entry && readEntry(common, entry.id);
+      if (now?.result) {
+        opts.onLocked?.();
+        return await landedByAnother(t, now, out);
+      }
+      if (now?.refused) {
+        err(now.refused.text);
+        return 1;
+      }
+      const running = !!now && !now.alone && !!readRunning(common)?.entries?.includes(now.id);
+      const inCheck = !!now && (isCarried(now) || running);
+      if (now && running && now.inCheckAt === undefined) writeEntry(common, { ...now, inCheckAt: Date.now() });
+      if (inCheck) {
+        keepEntry = true;
+        err(`Timed out waiting for the landing lock after ${Math.round(landLimits.waitMaxMs / 60_000)} min, while ${t.branch} was already in a group check: it stays carried in the line and lands if that check passes. Run tb land again to check or retry.`);
+      } else {
+        err(`Timed out waiting for the landing lock after ${Math.round(landLimits.waitMaxMs / 60_000)} min: ${t.branch} left the line and nothing landed. Run tb land again.`);
+      }
+      return 1;
     }
     // Its tb gone just as the lock came: it stops before its check, unless
     // a check of it has already started (carried) or it has landed, which
@@ -1848,15 +2040,53 @@ export function lockHolderCommand(file: string, wait: boolean, platform: NodeJS.
   return { bin: mac ? '/usr/bin/lockf' : 'flock', args: [...args, file, process.execPath, '-e', UNIX_LOCK_HOLDER] };
 }
 
+const activeLockChildren = new Set<ReturnType<typeof spawn>>();
+let lockExitHookRegistered = false;
+
+function registerLockChild(child: ReturnType<typeof spawn>): void {
+  activeLockChildren.add(child);
+  if (!lockExitHookRegistered) {
+    lockExitHookRegistered = true;
+    process.once('exit', () => {
+      for (const c of activeLockChildren) {
+        try {
+          if (c.exitCode === null) c.kill('SIGKILL');
+        } catch {
+          // Gone already.
+        }
+      }
+      activeLockChildren.clear();
+    });
+  }
+}
+
 async function holdLock(file: string, wait: boolean, stop?: AbortSignal): Promise<(() => Promise<void>) | undefined> {
+  if (stop?.aborted) return undefined;
   const cmd = lockHolderCommand(file, wait);
   const child = spawn(cmd.bin, cmd.args, {
     stdio: ['pipe', 'pipe', 'pipe'],
   });
-  const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
+  let killEscalation: NodeJS.Timeout | undefined;
+  const killChild = (sig: NodeJS.Signals = 'SIGTERM'): void => {
+    try {
+      if (child.exitCode === null) child.kill(sig);
+    } catch {
+      // Gone already.
+    }
+  };
+  registerLockChild(child);
+  const closed = new Promise<void>((resolve) => child.once('close', () => {
+    activeLockChildren.delete(child);
+    if (killEscalation) clearTimeout(killEscalation);
+    resolve();
+  }));
   let errors = '';
   child.stderr.on('data', (d) => { errors += d; });
-  const giveUp = (): void => { child.kill(); };
+  const giveUp = (): void => {
+    killChild('SIGTERM');
+    killEscalation = setTimeout(() => killChild('SIGKILL'), 500);
+    killEscalation.unref();
+  };
   stop?.addEventListener('abort', giveUp);
   const acquired = await new Promise<boolean>((resolve, reject) => {
     child.once('error', reject);
@@ -1872,7 +2102,7 @@ async function holdLock(file: string, wait: boolean, stop?: AbortSignal): Promis
   stop?.removeEventListener('abort', giveUp);
   if (stop?.aborted) {
     child.stdin.end();
-    child.kill();
+    giveUp();
     await closed;
     return undefined;
   }
@@ -1883,38 +2113,64 @@ async function holdLock(file: string, wait: boolean, stop?: AbortSignal): Promis
   };
 }
 
-// Undefined when `gone` says, while it waits, that there's nothing to wait
-// for any more.
-async function lockLanding(file: string, out: (line: string) => void, where: () => string, gone: () => boolean = () => false): Promise<(() => Promise<void>) | undefined> {
+// Undefined when `gone`, `externalStop`, or the wait timeout says there's
+// nothing left to wait for.
+async function lockLanding(
+  file: string,
+  out: (line: string) => void,
+  where: () => string,
+  gone: () => boolean = () => false,
+  externalStop?: AbortSignal,
+  onTimeout?: () => void,
+): Promise<(() => Promise<void>) | undefined> {
+  if (externalStop?.aborted) return undefined;
   const stop = new AbortController();
+  const forwardAbort = (): void => stop.abort();
+  externalStop?.addEventListener('abort', forwardAbort, { once: true });
   const take = (wait: boolean) => holdLock(file, wait, wait ? stop.signal : undefined);
-  const release = await take(false);
-  if (release) return release;
-  const say = (first: boolean) => {
-    let line: string;
-    try {
-      line = where();
-    } catch {
-      line = '...';
-    }
-    out(`${first ? 'Waiting for another landing of this repo to finish' : 'Still waiting to land'}${line}`);
-  };
-  say(true);
-  const timer = setInterval(() => say(false), landLimits.progressMs);
-  const watch = setInterval(() => {
-    let is = false;
-    try {
-      is = gone();
-    } catch {
-      // Asked again next time.
-    }
-    if (is) stop.abort();
-  }, landLimits.goneMs);
   try {
-    return await take(true);
+    const release = await take(false);
+    if (release) return release;
+    const say = (first: boolean) => {
+      let line: string;
+      try {
+        line = where();
+      } catch {
+        line = '...';
+      }
+      out(`${first ? 'Waiting for another landing of this repo to finish' : 'Still waiting to land'}${line}`);
+    };
+    say(true);
+    const waitClock = createActiveClock(Date.now(), Math.min(SLEEP_TICK_MS, Math.max(100, landLimits.goneMs)));
+    const timer = setInterval(() => say(false), landLimits.progressMs);
+    const watch = setInterval(() => {
+      let is = false;
+      try {
+        is = gone();
+      } catch {
+        // Asked again next time.
+      }
+      if (is) {
+        stop.abort();
+        return;
+      }
+      const sample = waitClock.sample();
+      if (
+        (landLimits.waitMaxMs > 0 && sample.activeMs >= landLimits.waitMaxMs) ||
+        (landLimits.waitWallMaxMs > 0 && sample.wallMs >= landLimits.waitWallMaxMs)
+      ) {
+        onTimeout?.();
+        stop.abort();
+      }
+    }, landLimits.goneMs);
+    try {
+      return await take(true);
+    } finally {
+      clearInterval(timer);
+      clearInterval(watch);
+    }
   } finally {
-    clearInterval(timer);
-    clearInterval(watch);
+    externalStop?.removeEventListener('abort', forwardAbort);
   }
 }
 
@@ -1927,11 +2183,35 @@ function longWait(asked: number, now = Date.now()): string {
 }
 
 // How often a waiting landing says where it is, and looks for having been
-// left out of its group; and the longest a failed group's landings are each
-// run alone for (findBroken; otherwise about one check's time). Tests
-// shorten them.
-export const landLimits: { progressMs: number; goneMs: number; aloneMs?: number; aloneMinMs: number; aloneGraceMs: number; longWaitMs: number } = {
-  progressMs: 3 * 60_000, goneMs: 5_000, aloneMinMs: 60_000, aloneGraceMs: 30_000, longWaitMs: 90 * 60_000,
+// left out of its group; plus explicit timeouts for checks, lock waits,
+// offline retries, and check rounds. Tests shorten them.
+export const landLimits: {
+  progressMs: number;
+  goneMs: number;
+  aloneMs?: number;
+  aloneMinMs: number;
+  aloneGraceMs: number;
+  longWaitMs: number;
+  checkMaxMs: number;
+  checkWallMaxMs: number;
+  waitMaxMs: number;
+  waitWallMaxMs: number;
+  offlineMaxMs: number;
+  offlineRetryDelaysMs: readonly number[];
+  maxRounds: number;
+} = {
+  progressMs: 3 * 60_000,
+  goneMs: 5_000,
+  aloneMinMs: 60_000,
+  aloneGraceMs: 30_000,
+  longWaitMs: 90 * 60_000,
+  checkMaxMs: CHECK_MAX_MS,
+  checkWallMaxMs: CHECK_WALL_MAX_MS,
+  waitMaxMs: WAIT_LOCK_MAX_MS,
+  waitWallMaxMs: WAIT_LOCK_WALL_MAX_MS,
+  offlineMaxMs: OFFLINE_RETRY_MAX_MS,
+  offlineRetryDelaysMs: OFFLINE_RETRY_DELAYS_MS,
+  maxRounds: MAX_CHECK_ROUNDS,
 };
 
 // A passing check prints nothing of its own, so on 9 Nov finding out where
@@ -2442,12 +2722,27 @@ async function stackWaiting(
   // Not once main has been shown to pass what a group with it failed
   // (ordinaryAt): then it's counted and halved like any other.
   const all = waiting(common);
+  const liveById = new Map<string, boolean>();
+  const liveBranches = new Set<string>();
+  for (const e of all) {
+    const asking = await ownerWaiting(common, e);
+    liveById.set(e.id, asking);
+    if (asking) liveBranches.add(e.branch);
+  }
   const free = (e: QueueEntry): boolean => ridesFree(e, main);
   const ordered = withFixes ? [...all.filter(free), ...all.filter((e) => !free(e))] : all.filter((e) => !free(e));
   for (const e of ordered) {
     if (e.pid === process.pid && e.path === t.path) continue; // this one
     if (e.alone) continue; // its own tb checks it by itself
-    const asking = await ownerWaiting(common, e);
+    const asking = liveById.get(e.id) ?? (await ownerWaiting(common, e));
+    // A dead carried entry whose branch now has a live tb waiting in the line
+    // is superseded: drop it so the live entry (with the branch's latest
+    // commits and an alive owner) runs instead (6 Dec 2026: slot-7's old dead
+    // entry stayed ahead of its fixed live entry).
+    if (!asking && liveBranches.has(e.branch)) {
+      leaveQueue(common, e.id);
+      continue;
+    }
     // A carried one has no tb to be checked by itself: halved to one, it's
     // still checked with one holder, or it waits until main moves
     // (Gemini's review).
@@ -2464,8 +2759,9 @@ async function stackWaiting(
     if ((e.check ?? null) !== check || (e.checkFrom ?? '') !== checkFrom) continue;
     // A landing whose tb has gone after a check of it started is carried:
     // stacked as it asked, while its branch still has those commits.
-    // Dropped once it doesn't, or once they're on main by another way (its
-    // next tb land landed them).
+    // Dropped once it doesn't, once they're on main by another way, or once a
+    // failed carried entry's branch has moved on with new commits (e.g. a fix
+    // committed on top while its old tb was gone).
     if (asking) {
       if ((await gitOut(e.path, ['rev-parse', 'HEAD'])) !== e.commit) continue;
       // Landed already for an earlier tb of its branch: its own tb moves
@@ -2473,10 +2769,24 @@ async function stackWaiting(
       // a commit made empty on purpose twice (Gemini's review).
       if (await landedFor(t.path, common, e.commit, main)) continue;
     } else {
-      if (!isCarried(e)) continue;
+      if (!isCarried(e)) {
+        leaveQueue(common, e.id);
+        continue;
+      }
       if (!(await stillAsked(t.path, e)) || (await landedOn(t.path, e, main))) {
         leaveQueue(common, e.id);
         continue;
+      }
+      if (e.limit !== undefined || (e.carriedFails ?? 0) > 0) {
+        const tip = await gitOut(t.path, ['rev-parse', '--verify', '-q', `refs/heads/${e.branch}`]);
+        if (tip && tip !== e.commit) {
+          const currentList = await gitOut(t.path, ['rev-list', '--reverse', '--no-merges', `${main}..${tip}`]);
+          const current = currentList ? currentList.split('\n').filter(Boolean) : [];
+          if (current.length > 0 && !(await madeAgainIn(t.path, current, `${e.base}..${e.commit}`))) {
+            leaveQueue(common, e.id);
+            continue;
+          }
+        }
       }
     }
     if (!(await git(t.path, ['merge-base', '--is-ancestor', e.base, main])).ok) continue;
@@ -2643,7 +2953,7 @@ async function findBroken(a: {
     // group's own line can be lost off the front of a long output; with no
     // host known the runs aren't sent to one, and then none may name one).
     // Nor one no host could run (out of disk, every host unreachable).
-    if (r.stopped || !sameCheckHost(times.host, a.host) || r.code === CHECK_HOSTS_UNAVAILABLE) return { state: 'unknown', text: r.text };
+    if (r.stopped || !sameCheckHost(times.host, a.host) || r.code === CHECK_HOSTS_UNAVAILABLE || r.code === CHECK_HOSTS_OFFLINE) return { state: 'unknown', text: r.text };
     // Failed means the check ran to its end and named a step that failed.
     return { state: r.ok ? 'passed' : onlyFailed(r.text) ? 'failed' : 'unknown', text: r.text };
   };
@@ -2708,33 +3018,24 @@ const halvedLimit = (common: string, main: string, group: { entry: QueueEntry }[
 // back as it was, for a failure findBroken then explains by name, where
 // halving would only slow the rest down, or one main fails by itself.
 export function halveGroup(common: string, main: string, group: { entry: QueueEntry }[], fixesToo: boolean): () => void {
-  const before = new Map<string, Pick<QueueEntry, 'limit' | 'limitAt' | 'ordinaryAt'>>();
+  const before = new Map<string, LandEntrySnapshot>();
   const live = group.map((g) => readEntry(common, g.entry.id)).filter((e): e is QueueEntry => !!e && !e.result);
-  for (const e of live) before.set(e.id, { limit: e.limit, limitAt: e.limitAt, ordinaryAt: e.ordinaryAt });
+  for (const e of live) before.set(e.id, { limit: e.limit, limitAt: e.limitAt, ordinaryAt: e.ordinaryAt, carriedFails: e.carriedFails });
   const counted = group.filter((g) => {
     const e = readEntry(common, g.entry.id) ?? g.entry;
     return fixesToo || !ridesFree(e, main);
   }).length;
   const limit = Math.max(1, Math.ceil((counted + 1) / 2));
   for (const e of live) {
-    writeEntry(common, {
-      ...e,
-      limit: Math.min(e.limitAt === main ? e.limit ?? Infinity : Infinity, limit),
-      limitAt: main,
-      ...(fixesToo && ridesFree(e, main) ? { ordinaryAt: main } : {}),
-    });
+    const move = moveLandEntry(e, { kind: 'group_failed', main, limit, demoteFix: fixesToo }, { ownerAlive: isPidAlive(e.pid), inRunning: false });
+    if (move.action === 'write') writeEntry(common, move.entry);
   }
   return () => {
     for (const [id, was] of before) {
       const now = readEntry(common, id);
       if (!now || now.result) continue;
-      const { limit: _l, limitAt: _a, ordinaryAt: _o, ...rest } = now;
-      writeEntry(common, {
-        ...rest,
-        ...(was.limit !== undefined ? { limit: was.limit } : {}),
-        ...(was.limitAt !== undefined ? { limitAt: was.limitAt } : {}),
-        ...(was.ordinaryAt !== undefined ? { ordinaryAt: was.ordinaryAt } : {}),
-      });
+      const move = moveLandEntry(now, { kind: 'restore_halve', before: was }, { ownerAlive: isPidAlive(now.pid), inRunning: false });
+      if (move.action === 'write') writeEntry(common, move.entry);
     }
   };
 }
@@ -2774,17 +3075,22 @@ export function setAside(common: string, oldMain: string, newMain: string, holde
   const one = rest.length === 1;
   const aside: string[] = [];
   for (const e of rest) {
+    const ownerAlive = isPidAlive(e.pid);
     if (one || ridesFree(e, oldMain)) {
-      writeEntry(common, {
-        ...e,
-        alone: {
-          at: Date.now(),
-          why: `Checking ${e.branch} by itself: a group check with it and ${holder} failed, and ${holder}'s next check without it passed.`,
-        },
-      });
+      const move = moveLandEntry(e, {
+        kind: 'set_aside',
+        at: Date.now(),
+        why: `Checking ${e.branch} by itself: a group check with it and ${holder} failed, and ${holder}'s next check without it passed.`,
+      }, { ownerAlive, inRunning: false });
+      if (move.action === 'drop') {
+        leaveQueue(common, e.id);
+      } else if (move.action === 'write') {
+        writeEntry(common, move.entry);
+      }
       aside.push(e.branch);
-    } else if (e.limit !== undefined && e.limitAt === oldMain) {
-      writeEntry(common, { ...e, limitAt: newMain, ...(e.ordinaryAt === oldMain ? { ordinaryAt: newMain } : {}) });
+    } else {
+      const move = moveLandEntry(e, { kind: 'move_limit', oldMain, newMain }, { ownerAlive, inRunning: false });
+      if (move.action === 'write') writeEntry(common, move.entry);
     }
   }
   if (aside.length) out(`Set aside to be checked by ${aside.length > 1 ? 'themselves' : 'itself'}, as the group failed with ${aside.length > 1 ? 'them' : 'it'} and passed without: ${aside.join(', ')}.`);
@@ -2806,6 +3112,11 @@ async function landLocked(
   };
 
   let groupLog: WeaveLogBuffer | undefined;
+  let offlineSampler: NodeJS.Timeout | undefined;
+  const clearOfflineClock = (): void => {
+    if (offlineSampler) clearInterval(offlineSampler);
+    offlineSampler = undefined;
+  };
   try {
     // Steps 1 and 2 again: main has likely moved while this waited.
     const ready = await prepare(t, out, err, opts.despiteRed ? undefined : opts.hold, opts.allowFormat, opts.mergeDriver);
@@ -2829,6 +3140,14 @@ async function landLocked(
   // own failure in another step (Codex's review, 18 Nov), and only a run on
   // main says that's what it is.
   const looked = new Set<string>();
+  // Parts already proven to fail on main itself so later halved retries that
+  // skip findBroken (`looked`) still know main caused the failure and never
+  // evict unrelated carried landings (Codex review, 6 Dec 2026).
+  const mainFailedParts = new Set<string>();
+  // Parts each member already passed alone in findBroken, so later halved
+  // retries that skip findBroken (`looked`) never blame an already-cleared
+  // carried landing for the same failure (Codex review, 6 Dec 2026).
+  const clearedPartsByEntry = new Map<string, Set<string>>();
   // Once findBroken has seen main fail some of what failed by itself: then
   // a fix may be its repair, so this holder's later halvings leave the
   // fixes riding free, as before 18 Nov.
@@ -2838,8 +3157,21 @@ async function landLocked(
   // check without some of them passes, those it left out are where the
   // failure was (setAside).
   let lastFailed: QueueEntry[] | undefined;
+  const runLimits = (): LandRunLimits => ({
+    checkMaxMs: landLimits.checkMaxMs,
+    offlineMaxMs: landLimits.offlineMaxMs,
+    offlineRetryDelaysMs: landLimits.offlineRetryDelaysMs,
+    maxRounds: landLimits.maxRounds,
+  });
+  let runState: LandRunState = createInitialLandRun();
+  let offlineClock: ReturnType<typeof createActiveClock> | undefined;
 
   for (;;) {
+    if (runState.kind === 'failed') {
+      return fail(runState.reason === 'max_rounds'
+        ? `Stopped after ${landLimits.maxRounds} check rounds without landing, so ${MAIN} wasn't touched. Run tb land again.`
+        : `Landing stopped (${runState.reason}), so ${MAIN} wasn't touched.`);
+    }
     // 3. The others waiting go on main first, then this branch on top. The
     // check runs here, on that stack, with HEAD detached at it: the branch
     // itself only moves once it has all landed, so a tb killed partway never
@@ -2963,7 +3295,9 @@ async function landLocked(
       if (!left.length) {
         for (const g of group) {
           const now = readEntry(common, g.entry.id);
-          if (now && now.inCheckAt === undefined) writeEntry(common, { ...now, inCheckAt: Date.now() });
+          if (!now) continue;
+          const move = moveLandEntry(now, { kind: 'mark_in_check', at: Date.now() }, { ownerAlive: isPidAlive(now.pid), inRunning: true });
+          if (move.action === 'write') writeEntry(common, move.entry);
         }
         left = await gone();
       }
@@ -2971,17 +3305,24 @@ async function landLocked(
         const what = `${left.join(', ')} left the line before the check started`;
         if (!(await back())) return fail(`${what}, so nothing landed. ${stuck}`);
         if (carried) return fail(committedMeanwhile);
+        runState = moveLandRun(runState, { kind: 'restack_before_check' }, runLimits());
         out(`${what}, so the others are stacked again without ${left.length > 1 ? 'them' : 'it'}.`);
         continue;
       }
     }
     if (check && !skipCheck) {
+      runState = moveLandRun(runState, { kind: 'start_check', groupSize: group.length + 1 }, runLimits());
+      if (runState.kind === 'failed') {
+        if (!(await back())) return fail(`Stopped after ${landLimits.maxRounds} check rounds, so nothing landed. ${stuck}`);
+        return fail(`Stopped after ${landLimits.maxRounds} check rounds without landing, so ${MAIN} wasn't touched. Run tb land again.`);
+      }
       out(group.length
         ? `Running the check, together with ${together.join(', ')}: ${check}`
         : `Running the check: ${check}`);
+      const runningEntries = [...(times.entryId ? [times.entryId] : []), ...group.map((g) => g.entry.id)];
       setRunning(common, {
         startedAt: Date.now(), branches: [t.branch, ...together], pid: process.pid,
-        entries: [...(times.entryId ? [times.entryId] : []), ...group.map((g) => g.entry.id)],
+        entries: runningEntries,
       });
       const prefer = group.length
         ? checkPreference(opts.checkHost ?? process.env.THREADBEAR_CHECK_HOST, group.map((g) => g.entry.checkHost))
@@ -2990,7 +3331,14 @@ async function landLocked(
       // asked for a host, so check.sh never takes the holder's own (an empty
       // one would run everyone's check on this Mac; Codex's second review).
       const groupEnv: NodeJS.ProcessEnv = group.length ? { THREADBEAR_CHECK_GROUP: '1', ...(prefer ? { THREADBEAR_CHECK_PREFER: prefer } : {}) } : {};
-      const r = await runCheck(check, t.path, opts.shell, { ...groupEnv, ...(opts.full ? { THREADBEAR_CHECK_FRESH: '1' } : {}) });
+      const r = await runCheck(
+        check,
+        t.path,
+        opts.shell,
+        { ...groupEnv, ...(opts.full ? { THREADBEAR_CHECK_FRESH: '1' } : {}) },
+        runState.kind === 'checking' ? runState.timeoutMs : landLimits.checkMaxMs,
+        landLimits.checkWallMaxMs,
+      );
       setRunning(common, undefined);
       // Whether the check ran on the commit it's logged for: asked before the
       // line is written, as the runner's updater takes a passing line as
@@ -3015,12 +3363,73 @@ async function landLocked(
         check,
         ...(intact ? { intact: true } : {}),
       });
+      if (!r.ok && r.stopped) {
+        runState = moveLandRun(runState, { kind: 'check_timed_out' }, runLimits());
+        if (!(await back())) return fail(`The check timed out, so nothing landed. ${stuck}`);
+        if (carried) return fail(committedMeanwhile);
+        return fail(
+          `The check timed out after ${Math.round(landLimits.checkMaxMs / 60_000)} min${group.length ? ` (checking ${group.length + 1} landings together)` : ''}, so ${MAIN} wasn't touched. The last lines of its output:`,
+          '',
+          ...r.text.trimEnd().split('\n').slice(-CHECK_TAIL_LINES),
+          '',
+          'Run tb land again.',
+        );
+      }
+      // All configured check hosts were unreachable (offline or waking from
+      // laptop sleep): wait with bounded backoff for connectivity to return
+      // rather than falling back onto this Mac or blaming the landings.
+      if (!r.ok && r.code === CHECK_HOSTS_OFFLINE) {
+        if (!(await back())) return fail(`No check host could be reached, so nothing landed. ${stuck}`);
+        if (carried) return fail(committedMeanwhile);
+        if (!offlineClock) {
+          offlineClock = createActiveClock();
+          offlineSampler = setInterval(() => offlineClock?.sample(), SLEEP_TICK_MS);
+          offlineSampler.unref();
+        }
+        const elapsed = offlineClock.activeMs();
+        runState = moveLandRun(runState, { kind: 'hosts_offline', elapsedActiveMs: elapsed }, runLimits());
+        if (runState.kind === 'waiting_hosts') {
+          const waitSecs = Math.max(1, Math.round(runState.retryAfterMs / 1000));
+          out(`No check host could be reached (offline or waking from sleep); waiting ${waitSecs}s before retrying (attempt ${runState.attempt}).`);
+          const retryAt = Date.now() + runState.retryAfterMs;
+          setRunning(common, {
+            startedAt: Date.now(),
+            branches: [t.branch, ...together],
+            pid: process.pid,
+            entries: runningEntries,
+            waitingHosts: { attempt: runState.attempt, retryAt },
+          });
+          let leftWait = runState.retryAfterMs;
+          while (leftWait > 0) {
+            const slice = Math.min(leftWait, SLEEP_TICK_MS);
+            await new Promise((res) => setTimeout(res, slice));
+            offlineClock.sample();
+            leftWait -= slice;
+          }
+          setRunning(common, undefined);
+          runState = moveLandRun(runState, { kind: 'retry_due', elapsedActiveMs: offlineClock.activeMs() }, runLimits());
+          if (runState.kind === 'ready') continue;
+        }
+        clearOfflineClock();
+        offlineClock = undefined;
+        return fail(
+          `No check host could be reached after retrying${group.length ? ` (${group.length + 1} landings)` : ''}, so ${MAIN} wasn't touched. That's the network or hosts, not ${group.length ? 'any landing in it' : 'this landing'}. The last lines of its output:`,
+          '',
+          ...r.text.trimEnd().split('\n').slice(-CHECK_TAIL_LINES),
+          '',
+          'Run tb land again once a check host is reachable (or pass THREADBEAR_CHECK_HOST="" to check locally).',
+        );
+      }
+      // Connectivity worked for this check: reset any prior offline budget.
+      clearOfflineClock();
+      offlineClock = undefined;
       // No check host could run it: one ran out of disk partway (and again
       // when tried elsewhere), or none had room or answered. That's the
       // hosts' trouble, not any landing's, so nothing is halved or looked
       // for: on 20 Nov a group failed when the cloud box ran out of disk,
       // and each landing in it was checked alone for a fault none had.
       if (!r.ok && r.code === CHECK_HOSTS_UNAVAILABLE) {
+        runState = moveLandRun(runState, { kind: 'hosts_unavailable' }, runLimits());
         if (!(await back())) return fail(`No check host could run the check, so nothing landed. ${stuck}`);
         if (carried) return fail(committedMeanwhile);
         return fail(
@@ -3068,12 +3477,14 @@ async function landLocked(
         // fail one file of a step and a pair of landings another.
         const parts = said ? lookedFor(said) : [];
         const only = parts.some((k) => !looked.has(k)) ? said : undefined;
+        runState = moveLandRun(runState, { kind: 'check_failed', hasGroup: true, canIsolate: Boolean(only) }, runLimits());
+        let mainCausedFailure = parts.length > 0 && parts.every((k) => mainFailedParts.has(k) || mainFailedParts.has(k.split('=')[0]));
         if (only) {
           for (const k of parts) looked.add(k);
           out('Running only what failed on each of them by itself, to find which broke it.');
           setRunning(common, {
             startedAt: Date.now(), branches: [t.branch, ...together], pid: process.pid,
-            entries: [...(times.entryId ? [times.entryId] : []), ...group.map((g) => g.entry.id)],
+            entries: runningEntries,
           });
           const failedOn = parseCheckTimes(r.text).host;
           const result = await findBroken({
@@ -3082,6 +3493,22 @@ async function landLocked(
             ...(opts.mergeDriver ? { mergeDriver: stripWeaveLog(opts.mergeDriver) } : {}),
           });
           const found = typeof result === 'object' ? result : undefined;
+          if (result === 'main fails it') {
+            mainCausedFailure = true;
+            for (const k of parts) mainFailedParts.add(k);
+          }
+          if (found) {
+            for (const stepName of found.mainFailed) mainFailedParts.add(stepName);
+            const checkedParts = lookedFor(found.only);
+            for (const id of found.passed) {
+              let cleared = clearedPartsByEntry.get(id);
+              if (!cleared) {
+                cleared = new Set<string>();
+                clearedPartsByEntry.set(id, cleared);
+              }
+              for (const k of checkedParts) cleared.add(k);
+            }
+          }
           // Main fails some of what failed by itself: a fix may be its
           // repair, so fixes ride in every group again, outside the limit,
           // as on 13 Nov. Otherwise what failed is in the landings, fixes
@@ -3111,11 +3538,14 @@ async function landLocked(
               if (text === undefined) continue;
               const now = readEntry(common, g.entry.id);
               if (!now || now.result || now.refused) continue;
-              writeEntry(common, { ...now, refused: { text: why(g.entry.branch, text), at: main } });
+              const move = moveLandEntry(now, { kind: 'refuse', text: why(g.entry.branch, text), at: main }, { ownerAlive: isPidAlive(now.pid), inRunning: false });
+              if (move.action === 'drop') leaveQueue(common, g.entry.id);
+              else if (move.action === 'write') writeEntry(common, move.entry);
               leftOut.push(g.entry.branch);
             }
             if (leftOut.length) out(`Left out, as what failed fails on ${leftOut.length > 1 ? 'each of them' : 'it'} alone: ${leftOut.join(', ')}.`);
             if (found.own === 'failed') {
+              runState = moveLandRun(runState, { kind: 'isolated_own_failed' }, runLimits());
               unhalve();
               return fail(why(t.branch, found.ownText));
             }
@@ -3126,11 +3556,37 @@ async function landLocked(
               // Found by name, so nobody is left to check alone for it.
               if (found.failed.size) lastFailed = undefined;
               allowed = found.passed;
+              runState = moveLandRun(runState, { kind: 'isolated_retry' }, runLimits());
               out(allowed.size ? 'Checking again with the ones that passed it.' : 'Checking this one again without them.');
               continue;
             }
             if (!found.left && found.own === 'passed') out('Each of them passes it alone, so it takes more than one of them (or it fails only now and then).');
             if (!found.brokeOnMain && group.some((g) => g.entry.fix)) out(`${MAIN} passes what failed by itself, so the fixes (--despite-red) in the group are halved with the rest.`);
+          }
+          runState = moveLandRun(runState, { kind: 'halve_retry' }, runLimits());
+        }
+        // Record a failed group check against dead carried members only when
+        // main itself was not what failed and findBroken did not already clear
+        // that member (never tentatively inside halveGroup, where a concurrent
+        // waiting() could delete an entry before unhalve() restores it).
+        if (!mainCausedFailure) {
+          for (const g of group) {
+            const cleared = clearedPartsByEntry.get(g.entry.id);
+            if (
+              cleared &&
+              parts.length > 0 &&
+              parts.every((k) => {
+                const step = k.split('=')[0];
+                return mainFailedParts.has(k) || mainFailedParts.has(step) || cleared.has(k) || cleared.has(step);
+              })
+            ) {
+              continue;
+            }
+            const now = readEntry(common, g.entry.id);
+            if (!now) continue;
+            const move = moveLandEntry(now, { kind: 'record_carried_fail' }, { ownerAlive: isPidAlive(now.pid), inRunning: false });
+            if (move.action === 'drop') leaveQueue(common, g.entry.id);
+            else if (move.action === 'write') writeEntry(common, move.entry);
           }
         }
         // Fixes come along outside the limit, so once it's down to this one
@@ -3141,6 +3597,7 @@ async function landLocked(
         continue;
       }
       if (!r.ok) {
+        runState = moveLandRun(runState, { kind: 'check_failed', hasGroup: false, canIsolate: false }, runLimits());
         const tail = r.text.trimEnd().split('\n').slice(-CHECK_TAIL_LINES);
         return fail(
           `The check failed${r.code !== undefined ? ` (exit ${r.code})` : ''}, so ${MAIN} wasn't touched. The last lines of its output:`,
@@ -3150,7 +3607,10 @@ async function landLocked(
           'Fix it, commit, and run tb land again.',
         );
       }
+      runState = moveLandRun(runState, { kind: 'check_passed' }, runLimits());
       out(`The check passed (${Math.round(r.durationMs / 1000)} s).`);
+    } else {
+      runState = moveLandRun(runState, { kind: 'skip_check' }, runLimits());
     }
 
     if ((await gitOut(t.path, ['rev-parse', 'HEAD'])) !== checked ||
@@ -3187,6 +3647,7 @@ async function landLocked(
         const what = `${movedOn.join(', ')} stopped waiting and ${movedOn.length > 1 ? 'their branches no longer have' : 'its branch no longer has'} what was checked`;
         if (!(await back())) return fail(`${what}, so nothing landed. ${stuck}`);
         if (carried) return fail(committedMeanwhile);
+        runState = moveLandRun(runState, { kind: 'recheck_moved_on' }, runLimits());
         out(`${what}, so it's checked again without ${movedOn.length > 1 ? 'them' : 'it'}.`);
         continue;
       }
@@ -3306,6 +3767,7 @@ async function landLocked(
     return 0;
   }
   } finally {
+    clearOfflineClock();
     groupLog?.discard();
   }
 }
@@ -3424,7 +3886,7 @@ async function pushMain(a: {
       // THREADBEAR_CHECK_HOST.
       // From the root, as a landing's own check runs (checkFrom is only where
       // the patch was read from).
-      const r = await runCheck(a.check, dir, a.shell, { THREADBEAR_CHECK_GROUP: '1' });
+      const r = await runCheck(a.check, dir, a.shell, { THREADBEAR_CHECK_GROUP: '1' }, landLimits.checkMaxMs, landLimits.checkWallMaxMs);
       // A check that changed files or moved HEAD didn't check `fold` itself,
       // as for a landing (Codex, 17 Nov).
       const intact = (await gitOut(dir, ['rev-parse', 'HEAD'])) === fold &&
@@ -3443,9 +3905,10 @@ async function pushMain(a: {
         ...(r.ok && intact ? { intact: true } : {}),
       });
       if (r.ok && !intact) return gave(`the check changed files or HEAD in ${dir} as it ran, so it didn't check the merge itself`);
-      // The hosts' trouble, not the merge's: the next landing tries again,
-      // rather than the merge being put off for hours as a failed one is.
-      if (r.code === CHECK_HOSTS_UNAVAILABLE) return notPushed(`no check host could run the check on the merge. The next landing tries again.`);
+      // The hosts' trouble (or timeout), not the merge's: the next landing
+      // tries again, rather than putting off the merge for six hours.
+      if (r.stopped) return notPushed(`the check on the merge timed out. The next landing tries again.`);
+      if (r.code === CHECK_HOSTS_UNAVAILABLE || r.code === CHECK_HOSTS_OFFLINE) return notPushed(`no check host could run the check on the merge. The next landing tries again.`);
       if (!r.ok) {
         const tail = r.text.trimEnd().split('\n').slice(-CHECK_TAIL_LINES).join('\n').slice(-8000);
         return gave(`the check failed on the merge${r.code !== undefined ? ` (exit ${r.code})` : ''}`, ` The last lines of its output:\n\n${tail}`);
@@ -3529,11 +3992,82 @@ export function overwrittenFiles(text: string): string[] {
 // process group, and says so: `stopped`.
 // The exit a check sent to the check hosts (scripts/check-remote.sh) ends
 // with when no host could run it, rather than a failed step's: none had room,
-// none could be reached, or each ran out of disk partway. EX_UNAVAILABLE, as
-// the runner's self-update has it (runner/scripts/deploy-steps.mjs).
+// or each ran out of disk partway. EX_UNAVAILABLE, as the runner's self-update
+// has it (runner/scripts/deploy-steps.mjs).
 export const CHECK_HOSTS_UNAVAILABLE = 69;
 
-function runCheck(command: string, cwd: string, shell = plainShell(), extraEnv: NodeJS.ProcessEnv = {}, limitMs?: number): Promise<{ ok: boolean; code?: number; text: string; durationMs: number; stopped?: boolean }> {
+// The exit check.sh ends with during `tb land` when check-remote.sh reports
+// that none of the configured check hosts can be reached (offline or waking
+// from laptop sleep), rather than falling back to run the full suite on this
+// Mac. EX_NOHOST.
+export const CHECK_HOSTS_OFFLINE = 68;
+
+// Guard wrapper for Unix checks run in their own detached process group:
+//   - Keeps the guard process (PID == PGID) alive after the check command
+//     exits until Node confirms stdout/stderr closed (`OK` on fd 3) or sends
+//     SIGKILL, so:
+//       1) The fd-3 parent-death watcher stays alive even if a wrapper exits
+//          early leaving a background worker holding stdout/stderr open — if
+//          the landing process gets SIGKILL, EOF on fd 3 kills the group.
+//       2) PID/PGID `child.pid` cannot be recycled while Node is still waiting
+//          on pipes inherited by a helper in another session, so timeout
+//          signals can never hit an unrelated process group.
+//   - Reports the check command's exit code on fd 4 once it exits so Node knows
+//     both the command and its stdout/stderr pipes have finished before
+//     releasing the guard.
+const UNIX_CHECK_GUARD = `
+trap ':' TERM
+"$@" 3<&- 4>&- &
+kid=$!
+exec 1>/dev/null 2>&1
+trap '' TERM
+(
+  line=""
+  if IFS= read -r line <&3 && [ "$line" = "OK" ]; then
+    exit 0
+  fi
+  kill -TERM -$$ 2>/dev/null
+  sleep 1
+  kill -KILL -$$ 2>/dev/null
+) 4>&- &
+watcher=$!
+exec 3<&-
+wait "$kid"
+rc=$?
+printf '%s\\n' "$rc" >&4 2>/dev/null
+exec 4>&-
+wait "$watcher"
+exit "$rc"
+`;
+
+const activeCheckGroups = new Set<number>();
+let checkExitHookRegistered = false;
+
+function registerCheckGroup(pgid: number): void {
+  activeCheckGroups.add(pgid);
+  if (!checkExitHookRegistered) {
+    checkExitHookRegistered = true;
+    process.once('exit', () => {
+      for (const p of activeCheckGroups) {
+        try {
+          process.kill(-p, 'SIGKILL');
+        } catch {
+          // Gone already.
+        }
+      }
+      activeCheckGroups.clear();
+    });
+  }
+}
+
+function runCheck(
+  command: string,
+  cwd: string,
+  shell = plainShell(),
+  extraEnv: NodeJS.ProcessEnv = {},
+  limitMs?: number,
+  wallLimitMs?: number,
+): Promise<{ ok: boolean; code?: number; text: string; durationMs: number; stopped?: boolean }> {
   const started = Date.now();
   // At background priority: a land's check is the full quick suite.
   const [bin, args] = inBackground(shell[0], [...shell.slice(1), command]);
@@ -3552,50 +4086,142 @@ function runCheck(command: string, cwd: string, shell = plainShell(), extraEnv: 
     if (!extraEnv.THREADBEAR_CHECK_FRESH) delete env.THREADBEAR_CHECK_FRESH;
     if (!extraEnv.THREADBEAR_CHECK_HOST_ONLY) delete env.THREADBEAR_CHECK_HOST_ONLY;
     env.THREADBEAR_CHECK_BUSY_EXIT = extraEnv.THREADBEAR_CHECK_BUSY_EXIT ?? String(CHECK_HOSTS_UNAVAILABLE);
+    env.THREADBEAR_CHECK_OFFLINE_EXIT = extraEnv.THREADBEAR_CHECK_OFFLINE_EXIT ?? String(CHECK_HOSTS_OFFLINE);
     // A landing's check: every landing waits while it does, so on a check
     // host it goes ahead of agents' builds and checks waiting there, and it
     // never stays in line on a busy host while another could take it
     // (scripts/host-turn.sh, check-remote.sh). 23 Nov: 2.6 hours of them.
     env.THREADBEAR_CHECK_FIRST = '1';
-    if (!extraEnv.THREADBEAR_CHECK_MAX_SECS && limitMs !== undefined) delete env.THREADBEAR_CHECK_MAX_SECS;
-    // A group of its own when it has a limit, so the ssh and whatever else
-    // it started go with it.
-    const child = spawn(bin, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], ...(limitMs !== undefined ? { detached: true } : {}) });
+    if (!extraEnv.THREADBEAR_CHECK_MAX_SECS && extraEnv.THREADBEAR_CHECK_ONLY) delete env.THREADBEAR_CHECK_MAX_SECS;
+    const bounded = limitMs !== undefined && limitMs > 0;
+    const unixGuarded = bounded && process.platform !== 'win32';
+    const child = unixGuarded
+      ? spawn('/bin/sh', ['-c', UNIX_CHECK_GUARD, 'tb-check-guard', bin, ...args], {
+          cwd,
+          env,
+          detached: true,
+          stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
+        })
+      : spawn(bin, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], ...(bounded ? { detached: true } : {}) });
+    const guardPipe = unixGuarded ? (child.stdio[3] as NodeJS.WritableStream | null) : null;
+    const statusPipe = unixGuarded ? (child.stdio[4] as NodeJS.ReadableStream | null) : null;
+    guardPipe?.on('error', () => {});
+    statusPipe?.on('error', () => {});
+    if (unixGuarded && child.pid) registerCheckGroup(child.pid);
     let stopped = false;
+    let childExited = false;
+    let groupKilled = false;
+    let guardReleased = false;
+    let stdoutEnded = !child.stdout;
+    let stderrEnded = !child.stderr;
+    let statusEnded = !statusPipe;
     let timers: NodeJS.Timeout[] = [];
+    let poll: NodeJS.Timeout | undefined;
     let finished = false;
-    // `closed`: the run's own process has just ended. Past its limit,
-    // whatever is left of its group goes at that moment: the shell ending on
-    // SIGTERM says nothing about a child of it that ignored it, and the timer
-    // that would have killed it is cleared here. Only then, and only once:
-    // later the group's id may be some other group's (Codex's reviews, 17 Nov).
-    const done = (r: { ok: boolean; code?: number; text: string }, closed = false): void => {
-      if (finished) return;
-      finished = true;
-      if (closed && stopped) signal('SIGKILL');
-      for (const t of timers) clearTimeout(t);
-      timers = [];
-      resolve({ ...r, durationMs: Date.now() - started, ...(stopped ? { stopped: true } : {}) });
-    };
-    const signal = (s: NodeJS.Signals): void => {
+    const signalGroup = (s: NodeJS.Signals): void => {
+      if (childExited || groupKilled || !child.pid) return;
+      if (s === 'SIGKILL') {
+        groupKilled = true;
+        if (unixGuarded) activeCheckGroups.delete(child.pid);
+      }
       try {
-        if (child.pid) process.kill(-child.pid, s);
+        if (process.platform === 'win32') {
+          if (s === 'SIGKILL') {
+            spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' }).on('error', () => {});
+          }
+          child.kill(s);
+          return;
+        }
+        process.kill(-child.pid, s);
       } catch {
         // Gone already.
       }
     };
-    if (limitMs !== undefined) {
-      timers.push(setTimeout(() => {
+    const maybeReleaseGuard = (): void => {
+      if (!unixGuarded || guardReleased || !stdoutEnded || !stderrEnded || !statusEnded) return;
+      guardReleased = true;
+      if (stopped) {
+        signalGroup('SIGKILL');
+        return;
+      }
+      if (poll) {
+        clearInterval(poll);
+        poll = undefined;
+      }
+      try {
+        guardPipe?.end('OK\n');
+      } catch {
+        // Already closed.
+      }
+    };
+    // `closed`: the run's own process has just ended and its pipes closed.
+    // Past its limit, whatever is left of its process group goes at that moment
+    // before timers are cleared (Codex's reviews), provided the guard is still
+    // alive so PID/PGID cannot have been recycled.
+    const done = (r: { ok: boolean; code?: number; text: string }, closed = false): void => {
+      if (finished) return;
+      finished = true;
+      if (closed && stopped) signalGroup('SIGKILL');
+      if (unixGuarded && child.pid) activeCheckGroups.delete(child.pid);
+      try {
+        if (stopped) (guardPipe as { destroy?: () => void } | null)?.destroy?.();
+        else guardPipe?.end();
+      } catch {
+        // Already closed.
+      }
+      if (!closed) {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        (statusPipe as { destroy?: () => void } | null)?.destroy?.();
+      }
+      if (poll) clearInterval(poll);
+      poll = undefined;
+      for (const t of timers) clearTimeout(t);
+      timers = [];
+      resolve({ ...r, durationMs: Date.now() - started, ...(stopped ? { stopped: true } : {}) });
+    };
+    if (bounded) {
+      const tickMs = Math.min(SLEEP_TICK_MS, Math.max(50, Math.floor(limitMs / 4)));
+      const clock = createActiveClock(started, tickMs);
+      const triggerStop = (): void => {
+        if (stopped || guardReleased) return;
         stopped = true;
-        signal('SIGTERM');
-        timers.push(setTimeout(() => signal('SIGKILL'), 5_000));
+        if (poll) {
+          clearInterval(poll);
+          poll = undefined;
+        }
+        signalGroup('SIGTERM');
+        timers.push(setTimeout(() => signalGroup('SIGKILL'), 5_000));
         // Something of it may have left the group and kept the pipes open:
         // the landing lock isn't held for that.
         timers.push(setTimeout(() => done({ ok: false, text: `${text}\nStopped: it had run for ${Math.round(limitMs / 1000)} s.` }), 15_000));
-      }, limitMs));
+      };
+      poll = setInterval(() => {
+        const s = clock.sample();
+        if (s.activeMs >= limitMs || (wallLimitMs !== undefined && wallLimitMs > 0 && s.wallMs >= wallLimitMs)) {
+          triggerStop();
+        }
+      }, tickMs);
     }
-    child.stdout.on('data', take);
-    child.stderr.on('data', take);
+    child.stdout?.on('data', take);
+    child.stderr?.on('data', take);
+    child.stdout?.on('end', () => {
+      stdoutEnded = true;
+      maybeReleaseGuard();
+    });
+    child.stderr?.on('end', () => {
+      stderrEnded = true;
+      maybeReleaseGuard();
+    });
+    statusPipe?.on('data', () => {});
+    statusPipe?.on('end', () => {
+      statusEnded = true;
+      maybeReleaseGuard();
+    });
+    child.on('exit', () => {
+      childExited = true;
+      if (unixGuarded && child.pid) activeCheckGroups.delete(child.pid);
+    });
     child.on('error', (e) => done({ ok: false, text: `${text}\n${e.message}` }));
     child.on('close', (code) => done({ ok: code === 0 && !stopped, code: code ?? undefined, text }, true));
   });
@@ -3889,7 +4515,6 @@ export async function cleanUpWorktree(w: WorktreeRecord, stillOurs: () => boolea
       }
       // Couldn't be set aside: removed instead, below.
     }
-    const args = ['worktree', 'remove', ...(lines.length ? ['--force'] : []), w.path];
     if (!stillOurs()) return LET_GO;
     // On its branch still, or detached just above (a spare that couldn't be
     // locked), and nothing else.
@@ -3903,9 +4528,11 @@ export async function cleanUpWorktree(w: WorktreeRecord, stillOurs: () => boolea
     if (!(here = worktreeFolderNow(w, head))) return CHANGED;
     const edited = await editedSince(here);
     if (edited) return edited;
+    const refused = await worktreeRemovable(w.path, lines.length > 0);
+    if (refused) return { removed: false, reason: `git worktree remove failed: ${refused}` };
     if (!stillOurs()) return LET_GO;
     if (!worktreeFolderNow(w, head)) return CHANGED;
-    const rm = await git(w.mainCheckout, args);
+    const rm = await git(w.mainCheckout, ['worktree', 'remove', '--force', w.path]);
     if (!rm.ok) return { removed: false, reason: `git worktree remove failed: ${firstLine(rm.stderr)}` };
   } else {
     if (!stillOurs()) return LET_GO;

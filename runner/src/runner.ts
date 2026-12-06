@@ -67,7 +67,7 @@ import type {
   ToolApprovalAnswer,
   TurnResult,
 } from './adapters/types.ts';
-import { MODEL_LIST_TIMEOUT_MS, SessionNotFoundError, SessionUsageLimitError } from './adapters/types.ts';
+import { MODEL_LIST_TIMEOUT_MS, SessionNetworkError, SessionNotFoundError, SessionUsageLimitError } from './adapters/types.ts';
 import type { UseResetOutcome } from './adapters/types.ts';
 import type { EventLog, HeldMail, ThreadRecord, ThreadStore, QueuedSend, SubagentRecord } from './store.ts';
 import { cutOut } from './store.ts';
@@ -215,6 +215,8 @@ export type Notification =
   | { method: 'librarian.updated'; params: { librarian: LibrarianStatus } }
   | { method: 'connectors.updated'; params: { connectors: ConnectorsStatus } }
   | { method: 'artifacts.dataChanged'; params: { path: string } }
+  | { method: 'artifacts.accessRequests'; params: { requests: import('./sync.ts').ArtifactAccessRequest[] } }
+  | { method: 'artifacts.visibilityChanged'; params: { slug: string; visibility: 'public' | 'private' } }
   | { method: 'recipes.updated'; params: Record<string, never> }
   | { method: 'memoryVault.updated'; params: Record<string, never> }
   | { method: 'plugins.updated'; params: import('./agent-plugins.ts').PluginsListResponse }
@@ -1120,6 +1122,8 @@ export class Runner {
   netProbes = 0;
   probing = false;
   reachable: Reachable;
+  lastNetworkDisruptionAt?: number;
+  checkClockJump?: () => void;
   appRestartAsked?: (threadId: string) => void;
   awaitingAppRestart?: (threadId: string) => boolean;
   appRestartWant?: (threadId: string) => { commit?: string; short?: string } | undefined;
@@ -4519,6 +4523,7 @@ export class Runner {
     const limitHit = outcome === 'failed' && r.errorKind === 'usageLimit' ? turn.turnId : undefined;
     // One that couldn't reach the API carries on once it's back (afterTurn).
     const netLost = outcome === 'failed' && r.errorKind === 'network' ? turn.turnId : undefined;
+    if (netLost) this.noteNetworkDisruption();
     // A refused login counts as signed out, and a pool thread moves off it
     // (afterTurn); a turn that went through says it's signed in.
     const signedOut = outcome === 'failed' && r.errorKind === 'auth' ? turn.turnId : undefined;
@@ -4990,7 +4995,7 @@ export class Runner {
     this.coordinators?.onHelperTurn(rec.id, p.outcome, p.text, p.turnId);
   }
 
-  failTurn(st: ThreadState, message: string, errorKind?: 'usageLimit' | 'auth'): void {
+  failTurn(st: ThreadState, message: string, errorKind?: 'usageLimit' | 'auth' | 'network'): void {
     const { rec, rt } = st;
     const turn = rt.turn;
     if (!turn) return;
@@ -5008,8 +5013,10 @@ export class Runner {
     const interrupted = turn.interruptRequested;
     const limit = !interrupted && (errorKind === 'usageLimit' || outOfUsage({ message }));
     const auth = !interrupted && !limit && (errorKind === 'auth' || (rec.provider === 'codex' && isCodexAuthError(message)));
+    const network = !interrupted && !limit && !auth && errorKind === 'network';
     if (!interrupted) this.emit(st, { type: 'error', message }, turn.turnId);
     if (auth) this.signIn?.noteRefused(rt.sessionAccountId ?? rec.accountId, refusalHoldMs(message));
+    if (network) this.noteNetworkDisruption();
     const body: EventBody = {
       type: 'turn.completed',
       turnId: turn.turnId,
@@ -5020,13 +5027,14 @@ export class Runner {
       body.error = message;
       if (limit) body.errorKind = 'usageLimit';
       else if (auth) body.errorKind = 'auth';
+      else if (network) body.errorKind = 'network';
     }
     const ev = this.emit(st, body, turn.turnId);
-    this.endTurn(st, ev.seq, interrupted ? 'idle' : 'error', interrupted ? 'interrupted' : 'failed', limit ? turn.turnId : undefined, undefined, false, auth ? turn.turnId : undefined, limit ? message : undefined);
+    this.endTurn(st, ev.seq, interrupted ? 'idle' : 'error', interrupted ? 'interrupted' : 'failed', limit ? turn.turnId : undefined, network ? turn.turnId : undefined, false, auth ? turn.turnId : undefined, limit ? message : undefined);
     // A crash, Stop, or terminal limit/auth failure (no carry-on turn and no
-    // room wait) ends a scheduled run for good so a later run can't silently
-    // archive the failed thread.
-    if (rec.unarchivedBySchedule && !rt.turn && !rec.waitingForRoom) this.park(st, { kind: 'scheduleRunEnded' });
+    // room/network wait) ends a scheduled run for good so a later run can't
+    // silently archive the failed thread.
+    if (rec.unarchivedBySchedule && !rt.turn && !rec.waitingForRoom && !rec.waitingForNetwork) this.park(st, { kind: 'scheduleRunEnded' });
     // A coordinator's helper whose CLI died, wouldn't start or was stopped:
     // its coordinator hears, as it does when a helper's turn ends
     // (completeTurn). Before, the run stayed "running" for good: the
@@ -5041,15 +5049,16 @@ export class Runner {
       }
     }
     const wasAwaitedReview = this.awaitedReview(rec);
+    const waitingNet = Boolean(rec.waitingForNetwork);
     // A review whose CLI died or wouldn't start: the thread it reviews
-    // hears, rather than sleeping a day. Not one Mike stopped.
-    if (!interrupted) this.releaseFailedReview(st, message, turn.lastText, limit);
+    // hears, rather than sleeping a day. Not one Mike stopped or still waiting for the network.
+    if (!interrupted && !waitingNet) this.releaseFailedReview(st, message, turn.lastText, limit);
     if (interrupted && this.hasPendingReview(rec)) {
       rt.reviewPausedByStop = true;
-    } else if (!interrupted && !limit && !auth && !rt.turn && !rec.queue.length && !this.stopping && this.hasPendingReview(rec)) {
+    } else if (!interrupted && !limit && !auth && !waitingNet && !rt.turn && !rec.queue.length && !this.stopping && this.hasPendingReview(rec)) {
       this.reconcilePendingReview(st);
     }
-    if (!wasAwaitedReview && !interrupted && !limit && !auth && !rt.turn && !rec.queue.length && !this.stopping && this.reviewUntouched(st) && !this.awaitedReview(rec)) {
+    if (!wasAwaitedReview && !interrupted && !limit && !auth && !waitingNet && !rt.turn && !rec.queue.length && !this.stopping && this.reviewUntouched(st) && !this.awaitedReview(rec)) {
       this.update({ threadId: rec.id, archived: true, archivedBy: 'threadbear', why: 'the thread it was reviewing moved on' });
     }
   }
@@ -5306,7 +5315,8 @@ export class Runner {
         }
       }
       this.saveUnreadAtExit(st, unreceived);
-      this.failTurn(st, err?.message || 'The CLI stopped unexpectedly.', err instanceof SessionUsageLimitError ? 'usageLimit' : undefined);
+      const exitKind = err instanceof SessionUsageLimitError ? 'usageLimit' : err instanceof SessionNetworkError ? 'network' : undefined;
+      this.failTurn(st, err?.message || 'The CLI stopped unexpectedly.', exitKind);
     } else {
       if (unread.length && !this.nudgeUnreadShells(st, unread.length, ended.filter((t) => unread.includes(t.id)))) {
         this.settlePendingFinish(st);

@@ -79,10 +79,10 @@ Then('Settings lists the reviewers {string}', async function (this: ThreadbearWo
   await this.until(`reviewers ${list}`, (d) => JSON.stringify(shown(d)?.labReviewers) === JSON.stringify(want));
 });
 
-// Add Reviewer's model picker, opened and picked from as a person does.
+// Every change's Add Reviewer (by its tip, so not Big or risky changes' one), opened and picked from as a person does.
 When('I pick {string} from Add Reviewer in Settings', async function (this: ThreadbearWorld, title: string) {
   await this.app.do({ cmd: 'resize', settings: true, w: 880, h: 1600 });
-  await this.app.do({ cmd: 'click', tipPrefix: 'Add a reviewer on the model you pick', settings: true });
+  await this.app.do({ cmd: 'click', tipPrefix: 'Add a reviewer on the model you pick, at the end of the list', settings: true });
   await this.app.do({ cmd: 'click', title, settings: true });
 });
 

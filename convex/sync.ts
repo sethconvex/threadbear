@@ -13,7 +13,7 @@ import { messageButton, projectTask, resetHint, runnerDefaults, threadFields, up
 import { API_VERSION } from './version';
 import { badProjectTask, MAX_TASK_BYTES_PER_RUNNER, MAX_TASKS_PER_CALL, MAX_TASKS_PER_RUNNER, TASK_DOC_MAX, taskBytes } from '../runner/src/project-task-limits';
 import { endpointProblem } from './webPushEndpoint';
-import { clear, command, machines } from './machines';
+import { artifactAccessRequest, clear, command, machines } from './machines';
 import { CLEAR_RETRY_MS, clearStateFrom } from './clearStates';
 import { steppingFor } from './stepping';
 import { COMMAND_KEEP_MS as KEEP_MS, TAKEN_LEASE_MS as LEASE_MS } from './commandMachine';
@@ -29,6 +29,10 @@ import { archiveSoon } from './boxHooks';
 import { UPLOAD_CLAIM_MS, newClaim } from './uploads';
 import { issueToken as makeToken, issuePairingCode as makePairingCode, listTokens as allTokens, revokeToken as revokeOne, tokenInfo, tokenKind, MAX_DAYS } from './tokens';
 import {
+  ACCESS_REQUEST_LIMITS,
+  artifactAccessRequestItem,
+  artifactAccessResolveAction,
+  artifactAccessResolveResult,
   artifactChange,
   artifactDataRequest,
   artifactDataResponse,
@@ -38,10 +42,15 @@ import {
   consumeViewTicket,
   consumeViewTicketAndMintDataToken,
   issueViewTicket,
+  listPendingArtifactAccessRequests,
   manageArtifact as manageHostedArtifact,
+  readArtifactAccessStatus,
   readArtifactDataHttp,
   readArtifactTables,
+  readArtifactVisibility,
   readPublished as readPublishedArtifact,
+  requestArtifactAccess as createArtifactAccessRequest,
+  resolveArtifactAccessRequest as settleArtifactAccessRequest,
   runArtifactData,
   runArtifactDataHttp,
   watchArtifactTables,
@@ -132,6 +141,48 @@ export const artifactDataHttp = internalMutation({
   args: { slug: v.string(), token: v.optional(v.string()), source: v.optional(v.string()), req: artifactDataRequest },
   returns: artifactDataResponse,
   handler: (ctx, { slug, token, source, req }) => runArtifactDataHttp(ctx, { slug, token, source, req }),
+});
+
+export const requestArtifactAccess = internalMutation({
+  args: { slug: v.string(), name: v.optional(v.string()), source: v.optional(v.string()) },
+  returns: v.union(
+    v.object({ ok: v.literal(true), status: v.literal(200), state: v.union(v.literal('public'), v.literal('pending')) }),
+    v.object({ ok: v.literal(false), status: v.union(v.literal(404), v.literal(429)), error: v.string() }),
+  ),
+  handler: (ctx, args) => createArtifactAccessRequest(ctx, args),
+});
+
+export const artifactAccessStatus = internalQuery({
+  args: { slug: v.string() },
+  returns: v.object({ exists: v.boolean(), isPublic: v.boolean() }),
+  handler: (ctx, { slug }) => readArtifactAccessStatus(ctx, slug),
+});
+
+export const artifactAccessRequests = query({
+  args: { key: v.string() },
+  returns: v.array(artifactAccessRequestItem),
+  handler: async (ctx, { key }) => {
+    await runnerAuth(ctx, key, 'artifactAccessRequests');
+    return listPendingArtifactAccessRequests(ctx);
+  },
+});
+
+export const artifactVisibilityOf = query({
+  args: { key: v.string(), slug: v.string() },
+  returns: v.union(artifactVisibility, v.null()),
+  handler: async (ctx, { key, slug }) => {
+    await runnerAuth(ctx, key, 'artifactVisibilityOf');
+    return readArtifactVisibility(ctx, slug);
+  },
+});
+
+export const resolveArtifactAccessRequest = mutation({
+  args: { key: v.string(), id: v.string(), action: artifactAccessResolveAction, expectedUpdatedAt: v.optional(v.number()) },
+  returns: artifactAccessResolveResult,
+  handler: async (ctx, { key, id, action, expectedUpdatedAt }) => {
+    await runnerAuth(ctx, key, 'resolveArtifactAccessRequest');
+    return settleArtifactAccessRequest(ctx, { id, action, ...(expectedUpdatedAt !== undefined ? { expectedUpdatedAt } : {}) });
+  },
 });
 
 // The second pass on anything a runner sends (docs/convex-backend.md, "Secret
@@ -4323,6 +4374,16 @@ export const pruneOld = machines.internalMutation({
     for (const t of await ctx.db.query('artifactDataTokens').withIndex('by_expiresAt', (q) => q.lt('expiresAt', Date.now())).take(Math.max(0, left))) {
       await ctx.db.delete('artifactDataTokens', t._id);
       left--;
+    }
+    const accessCutoff = Date.now() - ACCESS_REQUEST_LIMITS.keepResolvedMs;
+    for (const kind of ['approved', 'ignored', 'expired'] as const) {
+      for (const r of await ctx.db
+        .query('artifactAccessRequests')
+        .withIndex('by_state_requestedAt', (q) => q.eq('requestState.kind', kind).lt('requestedAt', accessCutoff))
+        .take(Math.max(0, left))) {
+        await artifactAccessRequest.purge(machineCtx, r._id);
+        left--;
+      }
     }
     // Thread index tombstones (API 29), once watchers have had a day to see them.
     for (const t of await ctx.db.query('threadIndex').withIndex('by_deleted_updated', (q) => q.eq('deleted', true).lt('updatedMs', cutoff)).take(Math.max(0, left))) {

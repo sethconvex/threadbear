@@ -281,11 +281,20 @@ export class SessionUsageLimitError extends Error {
   override name = 'SessionUsageLimitError';
 }
 
+// A CLI that exits before returning a TurnResult (or is stopped after a
+// network- or sleep-caused stall) can still report a lost connection.
+export class SessionNetworkError extends Error {
+  override name = 'SessionNetworkError';
+}
+
 export interface AgentSession {
   // Starts a turn, or, sent while one runs, goes into it (steering): the
   // CLI then lists it in TurnResult.answered or counts it in queuedTurns.
   send(input: UserInput): void;
   interrupt(): Promise<void>;
+  // The Mac woke from sleep (ClockJumpWatch): active turns can treat the
+  // jump as a network disruption rather than a normal silence stall.
+  onClockJump?(gapMs: number): void;
   setModel(model: string | undefined): Promise<void>;
   setEffort(effort: EffortLevel | undefined): Promise<void>;
   setPermissionMode(mode: PermissionMode): Promise<void>;

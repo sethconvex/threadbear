@@ -2973,11 +2973,15 @@ impl Paragraph {
                     );
                 }
                 let link_click_handler = node_cx.link_click_handler.clone();
+                let pressed = image.url.clone();
                 child_nodes.push(
                     img(node_cx.image_source(image))
                         .id(ix)
                         .object_fit(ObjectFit::Contain)
                         .max_w(relative(1.))
+                        .on_mouse_down(gpui::MouseButton::Right, move |event, _, _| {
+                            super::pressed_image::note_pressed_image(pressed.clone(), event.position)
+                        })
                         .when_some(image.width, |this, width| this.w(width))
                         .when_some(image.link.clone(), |this, link| {
                             let link_click_handler = link_click_handler.clone();
@@ -3201,6 +3205,7 @@ impl Paragraph {
 
                 items.push(InlineFlowItem::Image {
                     source: node_cx.image_source(image),
+                    url: image.url.clone(),
                     link: image.link.clone(),
                     title: image.title(),
                     width: image.width,

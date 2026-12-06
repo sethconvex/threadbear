@@ -243,6 +243,18 @@ impl DockView {
         keep: f32,
         cx: &mut Context<Self>,
     ) -> Option<dl::Widened> {
+        self.widen_panel_with(panel, width, &|_| keep, cx)
+    }
+
+    /// As [`Self::widen_panel`], with each sibling panel's own minimum width
+    /// from `keep`.
+    pub fn widen_panel_with(
+        &mut self,
+        panel: &str,
+        width: f32,
+        keep: &dyn Fn(&str) -> f32,
+        cx: &mut Context<Self>,
+    ) -> Option<dl::Widened> {
         let content = self.content.clone();
         let available: HashSet<PanelId> = self
             .model
@@ -253,7 +265,7 @@ impl DockView {
             .filter(|p| content.available(p, cx))
             .collect();
         self.model.update(cx, |m, cx| {
-            m.widen_panel(panel, width, keep, &|p: &str| available.contains(p), cx)
+            m.widen_panel_with(panel, width, keep, &|p: &str| available.contains(p), cx)
         })
     }
 

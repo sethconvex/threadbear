@@ -224,8 +224,8 @@ impl PanelPage {
             },
         );
         let (settings, mut client) = match &kind {
-            // A local page: the sealed rules, its scripts off unless Mike
-            // chose Run them (mac/preview.rs, preview_rules.rs).
+            // A local page: the sealed rules, with scripts on when enabled by
+            // the caller (mac/preview.rs, preview_rules.rs).
             Kind::Preview(preview) => {
                 let scripts = if preview.scripts {
                     State::ENABLED

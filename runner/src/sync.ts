@@ -178,7 +178,10 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-export const BACKEND_API_VERSION = 128;
+export const BACKEND_API_VERSION = 129;
+// From this one sync:artifactAccessRequests and sync:resolveArtifactAccessRequest
+// carry visitor access requests for private hosted HTML pages.
+export const ARTIFACT_ACCESS_REQUESTS_API_VERSION = 129;
 // From this one sync:threadsOf, messageHeads, sharedThreads and prune go a
 // page at a time (`cursor`), as a runner key's whole lists can be more than
 // one call may read (Daybreak 230).
@@ -595,6 +598,17 @@ export const REPLY_IMAGES_LOOKBACK_MS = 14 * 24 * 60 * 60 * 1000;
 // Logs read per flush, so a start with many threads doesn't hold the runner up.
 export const REPLY_IMAGES_SCANS_PER_FLUSH = 3;
 
+export type ArtifactAccessRequest = {
+  id: string;
+  slug: string;
+  title: string;
+  pushId?: string;
+  count?: number;
+  requesterName?: string;
+  requestedAt: number;
+  artifactUpdatedAt?: number;
+};
+
 export type SyncStatus = {
   state: 'off' | 'ok' | 'error';
   reason?: string; // why it's off
@@ -940,6 +954,9 @@ export type SyncDeps = {
   sharedUsage?: { setShared(rows: SharedReading[]): void };
   // This machine's figures (runner-stats.ts). Absent in tests, which report none.
   sample?: () => Promise<MachineStats>;
+  // Called when a sync flush fails because of a transport/network error, so
+  // the runner knows connectivity was disrupted.
+  onNetworkError?: () => void;
   // What this machine has to say about following GitHub's main, for the
   // heartbeat (update.ts, status().followProblem).
   followProblem?: () => string | undefined;
@@ -2114,6 +2131,8 @@ export class ConvexSync {
   private userPrefsHeard = false;
   private userPrefsSeedState: 'idle' | 'seeding' | 'done' = 'idle';
   private userPrefsSeedTimer?: TimerHandle;
+  private unsubAccessRequests?: () => void;
+  private accessRequestsVal: ArtifactAccessRequest[] = [];
   private heartbeatRefused?: string;
   private keyRejected = false;
   private restartAsked = false;
@@ -2336,6 +2355,12 @@ export class ConvexSync {
     this.starredSeedState = 'idle';
     this.unsubUserPrefs?.();
     this.unsubUserPrefs = undefined;
+    this.unsubAccessRequests?.();
+    this.unsubAccessRequests = undefined;
+    if (this.accessRequestsVal.length) {
+      this.accessRequestsVal = [];
+      this.deps.publish?.({ method: 'artifacts.accessRequests', params: { requests: [] } });
+    }
     this.userPrefsSeedTimer?.cancel();
     this.userPrefsSeedTimer = undefined;
     this.userPrefsVal = undefined;
@@ -2415,6 +2440,7 @@ export class ConvexSync {
     }
     if (v >= STARRED_MODELS_API_VERSION && this.running) this.watchStarredModels();
     if (v >= USER_PREFS_API_VERSION && this.running) this.watchUserPrefs();
+    if (v >= ARTIFACT_ACCESS_REQUESTS_API_VERSION && this.running) this.watchArtifactAccessRequests();
   }
 
   status(): SyncStatus {
@@ -3059,6 +3085,100 @@ export class ConvexSync {
         this.deps.log.warn('the user prefs subscription failed', { error: String(error) });
       },
     );
+  }
+
+  private parseAccessRequests(value: unknown): ArtifactAccessRequest[] {
+    if (!Array.isArray(value)) return [];
+    const out: ArtifactAccessRequest[] = [];
+    for (const item of value) {
+      if (!item || typeof item !== 'object') continue;
+      const r = item as Record<string, unknown>;
+      if (typeof r.id !== 'string' || typeof r.slug !== 'string' || typeof r.title !== 'string' || typeof r.requestedAt !== 'number') continue;
+      out.push({
+        id: r.id,
+        slug: r.slug,
+        title: r.title,
+        ...(typeof r.pushId === 'string' && r.pushId ? { pushId: r.pushId } : {}),
+        ...(typeof r.count === 'number' && Number.isInteger(r.count) && r.count > 0 ? { count: r.count } : {}),
+        ...(typeof r.requesterName === 'string' && r.requesterName ? { requesterName: r.requesterName } : {}),
+        requestedAt: r.requestedAt,
+        ...(typeof r.artifactUpdatedAt === 'number' ? { artifactUpdatedAt: r.artifactUpdatedAt } : {}),
+      });
+    }
+    return out;
+  }
+
+  private watchArtifactAccessRequests(): void {
+    if (this.unsubAccessRequests || !this.running || !this.subscriber || !this.ownerKey() || this.deps.box) return;
+    if ((this.backendApiVersion ?? 0) < ARTIFACT_ACCESS_REQUESTS_API_VERSION) return;
+    this.unsubAccessRequests = this.subscriber.subscribe(
+      'sync:artifactAccessRequests',
+      { key: this.deps.key },
+      (value) => {
+        const prevSlugs = new Set(this.accessRequestsVal.map((r) => r.slug));
+        const next = this.parseAccessRequests(value);
+        const nextSlugs = new Set(next.map((r) => r.slug));
+        this.accessRequestsVal = next;
+        this.deps.publish?.({ method: 'artifacts.accessRequests', params: { requests: next } });
+        // If a pending page vanished (e.g. approved from iPhone or web), check
+        // whether it is now public so open Mac previews update their badge.
+        for (const slug of prevSlugs) {
+          if (nextSlugs.has(slug)) continue;
+          void this.backend('query', 'sync:artifactVisibilityOf', { key: this.deps.key, slug })
+            .then((vis) => {
+              if (vis === 'public') {
+                this.deps.publish?.({ method: 'artifacts.visibilityChanged', params: { slug, visibility: 'public' } });
+              }
+            })
+            .catch(() => {});
+        }
+      },
+      (error) => {
+        this.deps.log.warn('the artifact access requests subscription failed', { error: String(error) });
+      },
+    );
+  }
+
+  artifactAccessRequests(): ArtifactAccessRequest[] {
+    return this.accessRequestsVal;
+  }
+
+  async resolveArtifactAccessRequest(
+    id: string,
+    action: 'makePublic' | 'ignore',
+    expectedUpdatedAt?: number,
+  ): Promise<{ ok: boolean; slug?: string; visibility?: 'private' | 'public'; changed: boolean; error?: string }> {
+    this.mustBeOn();
+    if (!this.ownerKey()) throw new Error('Only the owner Mac can answer page access requests.');
+    if ((this.backendApiVersion ?? 0) < ARTIFACT_ACCESS_REQUESTS_API_VERSION) {
+      throw new Error('Update the Threadbear backend before answering page access requests.');
+    }
+    const res = (await this.backend('mutation', 'sync:resolveArtifactAccessRequest', {
+      key: this.deps.key,
+      id,
+      action,
+      ...(expectedUpdatedAt !== undefined ? { expectedUpdatedAt } : {}),
+    })) as { ok?: boolean; slug?: string; visibility?: 'private' | 'public'; changed?: boolean; error?: string };
+    const out = {
+      ok: Boolean(res?.ok),
+      ...(typeof res?.slug === 'string' ? { slug: res.slug } : {}),
+      ...(res?.visibility === 'public' || res?.visibility === 'private' ? { visibility: res.visibility } : {}),
+      changed: Boolean(res?.changed),
+      ...(typeof res?.error === 'string' ? { error: res.error } : {}),
+    };
+    if (out.ok) {
+      // Only remove by slug once the page is actually public; on ignore, remove
+      // only this id so a newer request arriving concurrently is never hidden.
+      this.accessRequestsVal =
+        out.slug && out.visibility === 'public'
+          ? this.accessRequestsVal.filter((r) => r.slug !== out.slug)
+          : this.accessRequestsVal.filter((r) => r.id !== id);
+      this.deps.publish?.({ method: 'artifacts.accessRequests', params: { requests: this.accessRequestsVal } });
+      if (out.slug && out.visibility === 'public') {
+        this.deps.publish?.({ method: 'artifacts.visibilityChanged', params: { slug: out.slug, visibility: 'public' } });
+      }
+    }
+    return out;
   }
 
   async listTokens(): Promise<Device[]> {
@@ -4788,6 +4908,9 @@ export class ConvexSync {
       this.backoffMs = this.backoffMs ? Math.min(this.backoffMs * 2, BACKOFF_MAX_MS) : BACKOFF_MIN_MS;
       this.retryAt = this.deps.clock.now() + this.backoffMs;
       this.lastError = String((e as Error)?.message ?? e);
+      if (/\b(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENETDOWN|EADDRNOTAVAIL|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET)\b/i.test(this.lastError)) {
+        this.deps.onNetworkError?.();
+      }
       if (this.lastError !== this.lastLogged) {
         this.lastLogged = this.lastError;
         this.deps.log.warn('convex sync failed; will retry', { error: this.lastError, pending: this.dirty.size + this.removed.size + this.messages.length, retryInMs: this.backoffMs });

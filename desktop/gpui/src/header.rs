@@ -1118,6 +1118,15 @@ impl Threadbear {
         if let Some(error) = self.error_message.clone() {
             column = column.child(self.render_error_banner(error, cx));
         }
+        let access_requests: Vec<_> = self
+            .artifact_access_requests
+            .iter()
+            .take(4)
+            .cloned()
+            .collect();
+        for req in access_requests {
+            column = column.child(self.render_artifact_access_banner(req, cx));
+        }
         if let Some(thread) = &thread {
             // A thread at its limit says so in a box on its composer
             // (composer.rs, `LimitBox`), not across the top: Mike's call on
@@ -1424,6 +1433,98 @@ impl Threadbear {
                     }),
                 )
             })
+            .into_any_element()
+    }
+
+    fn render_artifact_access_banner(
+        &mut self,
+        req: crate::app::ArtifactAccessRequest,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let accent = style::accent(cx);
+        let fill = accent.opacity(0.11);
+        let text = req.headline();
+        let tip = text.clone();
+        let resolving = self.resolving_access_requests.get(&req.id).copied();
+        let busy = resolving.is_some();
+        let id_pub = req.id.clone();
+        let id_ign = req.id.clone();
+        let pub_btn = tipped!(
+            div()
+                .id(SharedString::from(format!("access-req-pub-{}", req.id)))
+                .flex_none()
+                .h(px(24.))
+                .px(px(11.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.))
+                .bg(accent)
+                .text_size(px(13.))
+                .line_height(px(style::natural_line(13.)))
+                .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .text_color(gpui::white())
+                .when(busy, |s| s.opacity(0.65))
+                .when(!busy, |s| {
+                    s.cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .active(|s| s.opacity(0.8))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.resolve_artifact_access_request(id_pub.clone(), "makePublic", cx);
+                        }))
+                })
+                .when(resolving == Some("makePublic"), |s| {
+                    s.child(
+                        Spinner::new()
+                            .icon(IconName::LoaderCircle)
+                            .color(gpui::white())
+                            .with_size(px(12.)),
+                    )
+                })
+                .child("Make public"),
+            "Switch this page to Anyone with link"
+        );
+        let ign_btn = crate::push_button::PushButton::new(
+            SharedString::from(format!("access-req-ign-{}", req.id)),
+            "Ignore",
+            "Dismiss this access request and keep the page private",
+        )
+        .busy(resolving == Some("ignore"))
+        .render(
+            cx,
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if this.resolving_access_requests.contains_key(&id_ign) {
+                    return;
+                }
+                this.resolve_artifact_access_request(id_ign.clone(), "ignore", cx);
+            }),
+        );
+        h_flex()
+            .flex_none()
+            .px(px(14.))
+            .py(px(7.))
+            .gap(px(8.))
+            .items_center()
+            .bg(fill)
+            .border_b(gpui_kit::px(0.5))
+            .border_color(style::hairline(cx))
+            .text_size(px(style::size::LABEL))
+            .child(icon("globe", 13., accent))
+            .child(
+                tipped!(
+                    div()
+                        .id(SharedString::from(format!("access-req-text-{}", req.id)))
+                        .flex_1()
+                        .min_w_0(),
+                    tip,
+                    gpui_kit::Role::GenericContainer
+                )
+                .child(div().truncate().child(text)),
+            )
+            .child(pub_btn)
+            .child(ign_btn)
             .into_any_element()
     }
 

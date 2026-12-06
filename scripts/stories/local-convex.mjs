@@ -141,34 +141,52 @@ export async function startLocalConvex(repoRoot, { empty = false, serveCommands 
       throw new Error(`convex-local-backend keygen failed: ${keygen.stderr}`);
     }
     const adminKey = keygen.stdout.trim();
+    const localEnvFile = path.join(workDir, 'local.env');
+    fs.writeFileSync(
+      localEnvFile,
+      `CONVEX_SELF_HOSTED_URL=${url}\nCONVEX_SELF_HOSTED_ADMIN_KEY=${adminKey}\n`,
+      { mode: 0o600 },
+    );
     const deployEnv = {
       ...process.env,
       PATH: backendPathWithNode24(process.env.PATH),
       CONVEX_SELF_HOSTED_URL: url,
       CONVEX_SELF_HOSTED_ADMIN_KEY: adminKey,
     };
+    delete deployEnv.CONVEX_DEPLOYMENT;
+    delete deployEnv.CONVEX_URL;
+    delete deployEnv.CONVEX_DEPLOY_KEY;
 
-    const deploy = spawnSync('npx', ['convex', 'deploy', '-y'], {
+    const convexBin = path.join(repoRoot, 'node_modules', '.bin', process.platform === 'win32' ? 'convex.cmd' : 'convex');
+    const cmd = fs.existsSync(convexBin) ? convexBin : 'npx';
+    const prefix = cmd === 'npx' ? ['convex'] : [];
+
+    // Pass --env-file pointing to our throwaway local.env so a checkout's .env.local
+    // (which sets CONVEX_DEPLOYMENT) never collides with CONVEX_SELF_HOSTED_URL.
+    const deploy = spawnSync(cmd, [...prefix, 'deploy', '-y', '--env-file', localEnvFile], {
       cwd: repoRoot,
       env: deployEnv,
       encoding: 'utf8',
       maxBuffer: 20 * 1024 * 1024,
     });
     if (deploy.status !== 0) {
-      throw new Error(`npx convex deploy failed:\n${deploy.stderr}\n${deploy.stdout}`);
+      throw new Error(`convex deploy failed:\n${deploy.stderr}\n${deploy.stdout}`);
     }
 
+    // `convex env set` requires package.json with convex in cwd and reads .env.local from cwd,
+    // so run it from workDir with a copy of package.json and no .env.local.
+    fs.copyFileSync(path.join(repoRoot, 'package.json'), path.join(workDir, 'package.json'));
     for (const [envName, envVal] of [
       ['RUNNER_KEY', key],
       ['PUSH_RELAY', 'off'],
     ]) {
-      const r = spawnSync('npx', ['convex', 'env', 'set', envName, envVal], {
-        cwd: repoRoot,
+      const r = spawnSync(cmd, [...prefix, 'env', 'set', envName, envVal], {
+        cwd: workDir,
         env: deployEnv,
         encoding: 'utf8',
       });
       if (r.status !== 0) {
-        throw new Error(`npx convex env set ${envName} failed: ${r.stderr}`);
+        throw new Error(`convex env set ${envName} failed: ${r.stderr}\n${r.stdout}`);
       }
     }
 

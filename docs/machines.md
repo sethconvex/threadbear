@@ -863,3 +863,55 @@ From `refused`:
 - `REFUSED(setAt, afterSetAt) (grantHolder)` stays put. A repeated report changes no grant or login state.
 - `QUARANTINE(setAt, afterSetAt) (backend)` stays put. A legacy key replaces an older quarantined grant.
 - `ISSUE(setAt) (backend)` → `issued`. The owner sets a new token after this report, or a new boot exchange issues one.
+
+## artifactAccessRequest
+
+A visitor request to view a private hosted HTML page, waiting for the owner to make the page public or ignore it.
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  state "pending" as pending
+  pending : requestedAt, expiresAt
+  note right of pending
+Waiting for the owner to make the page
+public or ignore the request.
+  end note
+  state "approved" as approved
+  approved : resolvedAt
+  note right of approved
+The page was made public.
+  end note
+  state "ignored" as ignored
+  ignored : resolvedAt
+  note right of ignored
+The owner dismissed the request without
+changing visibility.
+  end note
+  state "expired" as expired
+  expired : resolvedAt
+  note right of expired
+The request expired or the page was
+unpublished.
+  end note
+  [*] --> pending : REQUEST (backend) / startPending
+  pending --> approved : APPROVE (backend) / approve
+  pending --> ignored : IGNORE (backend) / ignore
+  pending --> expired : EXPIRE (backend) / expire
+  pending --> expired : TIMED_OUT at expiresAt / expire
+  approved --> [*]
+  ignored --> [*]
+  expired --> [*]
+```
+
+How a row is born:
+
+- `REQUEST (backend)` → `pending`. A visitor on a private page asks the owner for access.
+
+From `pending`:
+
+- The clock sends `TIMED_OUT` at expiresAt. 24 hours passed without owner action, so the request expires.
+- `APPROVE (backend)` → `approved`. The owner made the page Anyone with link.
+- `IGNORE (backend)` → `ignored`. The owner ignored the request.
+- `EXPIRE (backend)` → `expired`. The page was removed before the owner answered.
+- `TIMED_OUT at expiresAt` → `expired`. 24 hours passed without owner action.

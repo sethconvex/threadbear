@@ -1010,6 +1010,7 @@ impl Composer {
             card: picks,
             as_sent: None,
         };
+        let is_command = text.trim_start().starts_with('/');
         pane.update(cx, |p, cx| {
             p.send_message(text, images_to_send, answers, Some(restore), composer, cx)
         });
@@ -1021,6 +1022,9 @@ impl Composer {
         }
         if let Some(at) = &review_at {
             self.review_pane_told(at, cx);
+        }
+        if !is_command {
+            self.close_review_pane_on_send(cx);
         }
         cx.notify();
     }

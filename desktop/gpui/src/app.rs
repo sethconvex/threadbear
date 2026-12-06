@@ -143,6 +143,10 @@ pub struct Threadbear {
     pub(crate) toast_hovered: bool,
     /// The error bar's text (`errorMessage`).
     pub(crate) error_message: Option<String>,
+    /// Pending visitor access requests on private hosted HTML pages (API 129).
+    pub(crate) artifact_access_requests: Vec<ArtifactAccessRequest>,
+    /// Request ids currently being answered (`"makePublic"` or `"ignore"`).
+    pub(crate) resolving_access_requests: HashMap<String, &'static str>,
     /// The error bar's text when it's about not being connected, so it goes
     /// once the app is again (`connectionErrorMessage`).
     pub(crate) connection_error: Option<String>,
@@ -529,6 +533,24 @@ impl Threadbear {
                 cx,
             );
         });
+        // The element with the keyboard went from the window while its focus
+        // handle lived on (Back from a thread to the new-thread page leaves
+        // its message box focused in the kept pane, pane_cache.rs): GPUI then
+        // sends every key to the window's root, past the shell's actions, so
+        // ⌘], ⌥⌘↓ and ⌘K did nothing until a click (night of 5 Dec). The
+        // nearest focusable place still drawn has it instead, else the shell.
+        let focus_lost = cx.on_focus_lost(window, |this, window, cx| {
+            let to = window
+                .focus_lost_restore_target(cx)
+                .unwrap_or_else(|| this.root_focus.clone());
+            // Leaves AppKit's keyboard where it is: a drawing's fallback, not a request.
+            window.focus(&to, cx);
+            // GPUI draws no frame for a focus moved from this listener, so
+            // the frame on screen would still have none and a second loss
+            // (⌘L into a box behind a page, Codex's and Gemini's reviews)
+            // would go unnoticed: one more frame records it.
+            window.defer(cx, |window, _| window.refresh());
+        });
         // A pin an agent asked to show may only be in Highlights once they've
         // been fetched: their coming is a moment to try it again.
         let side_changed = cx.observe(&side, |this: &mut Threadbear, _, cx| {
@@ -638,6 +660,8 @@ impl Threadbear {
             archived_task: None,
             toast_hovered: false,
             error_message: None,
+            artifact_access_requests: Vec::new(),
+            resolving_access_requests: HashMap::new(),
             connection_error: None,
             busy_notes: Vec::new(),
             done_note: None,
@@ -728,6 +752,7 @@ impl Threadbear {
                 side_changed,
                 main_context,
                 browser_watch,
+                focus_lost,
             ],
         };
         // Records nothing unless it's switched on in Settings (activity.rs).
@@ -1124,6 +1149,7 @@ impl Threadbear {
                     self.load_connectors(cx);
                     self.load_recipes(cx);
                     self.load_memory_vault(cx);
+                    self.load_artifact_access_requests(cx);
                     self.load_setup_devices(cx);
                     self.on_usage_connected(cx);
                     self.side.update(cx, |side, cx| side.connected(cx));
@@ -1272,6 +1298,20 @@ impl Threadbear {
                         let path = path.to_owned();
                         self.side
                             .update(cx, |side, cx| side.page_data_changed(&path, cx));
+                    }
+                }
+                "artifacts.accessRequests" => {
+                    self.apply_artifact_access_requests(&params["requests"]);
+                }
+                "artifacts.visibilityChanged" => {
+                    if let (Some(slug), Some(vis)) =
+                        (params["slug"].as_str(), params["visibility"].as_str())
+                    {
+                        let slug = slug.to_owned();
+                        let public = vis == "public";
+                        self.side.update(cx, |side, cx| {
+                            side.page_visibility_changed(&slug, public, cx);
+                        });
                     }
                 }
                 "memoryVault.updated" => self.load_memory_vault(cx),
@@ -2625,6 +2665,18 @@ impl Threadbear {
         dump["prPanels"] = self.pr_panels_dump(cx);
         // File and folder panels open in the dock (files.rs, folders.rs).
         dump["filePanels"] = self.file_panels_dump(cx);
+        dump["artifactAccessRequests"] = json!(self
+            .artifact_access_requests
+            .iter()
+            .map(|r| json!({
+                "id": r.id,
+                "slug": r.slug,
+                "title": r.title,
+                "requesterName": r.requester_name,
+                "requestedAt": r.requested_at,
+                "resolving": self.resolving_access_requests.get(&r.id),
+            }))
+            .collect::<Vec<_>>());
         // The open thread's review beside it (review_window/pane.rs).
         dump["reviewPane"] = self.review_pane_dump(cx);
         // The # thread picker over the box, while it's open (thread_palette.rs).
@@ -3104,6 +3156,164 @@ impl Render for Threadbear {
             .child(pages)
             .child(media)
             .child(crate::tips::window_presses())
+    }
+}
+
+/// One pending visitor access request group on a private hosted HTML page (API 129).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArtifactAccessRequest {
+    pub(crate) id: String,
+    pub(crate) slug: String,
+    pub(crate) title: String,
+    pub(crate) count: u64,
+    pub(crate) requester_name: Option<String>,
+    pub(crate) requested_at: u64,
+    pub(crate) artifact_updated_at: Option<u64>,
+}
+
+impl ArtifactAccessRequest {
+    fn decode_list(value: &Value) -> Vec<Self> {
+        let Some(items) = value.as_array() else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|item| {
+                let id = item["id"].as_str()?.to_owned();
+                let slug = item["slug"].as_str()?.to_owned();
+                let title = item["title"].as_str()?.to_owned();
+                let count = item["count"].as_u64().unwrap_or(1).max(1);
+                let requested_at = item["requestedAt"].as_u64().unwrap_or(0);
+                let artifact_updated_at = item["artifactUpdatedAt"].as_u64();
+                let requester_name = item["requesterName"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                Some(Self {
+                    id,
+                    slug,
+                    title,
+                    count,
+                    requester_name,
+                    requested_at,
+                    artifact_updated_at,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn headline(&self) -> String {
+        let more = self.count.saturating_sub(1);
+        match (self.requester_name.as_deref(), more) {
+            (Some(who), 0) => format!(
+                "\u{201c}{who}\u{201d} asked to view \u{201c}{}\u{201d}",
+                self.title
+            ),
+            (Some(who), 1) => format!(
+                "\u{201c}{who}\u{201d} and 1 other asked to view \u{201c}{}\u{201d}",
+                self.title
+            ),
+            (Some(who), n) => format!(
+                "\u{201c}{who}\u{201d} and {n} others asked to view \u{201c}{}\u{201d}",
+                self.title
+            ),
+            (None, 0) => format!("Someone asked to view \u{201c}{}\u{201d}", self.title),
+            (None, _) => format!(
+                "{} people asked to view \u{201c}{}\u{201d}",
+                self.count, self.title
+            ),
+        }
+    }
+}
+
+impl Threadbear {
+    pub(crate) fn load_artifact_access_requests(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(v) = crate::call(client, "artifacts.accessRequests", json!({})).await {
+                this.update(cx, |this, cx| {
+                    this.apply_artifact_access_requests(&v["requests"]);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_artifact_access_requests(&mut self, value: &Value) {
+        self.artifact_access_requests = ArtifactAccessRequest::decode_list(value);
+        let live: HashSet<&str> = self
+            .artifact_access_requests
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        self.resolving_access_requests
+            .retain(|id, _| live.contains(id.as_str()));
+    }
+
+    pub(crate) fn resolve_artifact_access_request(
+        &mut self,
+        id: String,
+        action: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.resolving_access_requests.contains_key(&id) {
+            return;
+        }
+        let expected_updated_at = self
+            .artifact_access_requests
+            .iter()
+            .find(|r| r.id == id)
+            .and_then(|r| r.artifact_updated_at);
+        self.resolving_access_requests.insert(id.clone(), action);
+        cx.notify();
+        let client = self.client.clone();
+        let req_id = id.clone();
+        cx.spawn(async move |this, cx| {
+            let mut params = json!({ "id": req_id, "action": action });
+            if action == "makePublic" {
+                if let Some(ts) = expected_updated_at {
+                    params["expectedUpdatedAt"] = json!(ts);
+                }
+            }
+            let res = crate::call_action(client, "artifacts.resolveAccessRequest", params).await;
+            this.update(cx, |this, cx| {
+                this.resolving_access_requests.remove(&id);
+                match res {
+                    Ok(v) if v["ok"] == true => {
+                        let slug = v["slug"].as_str().map(str::to_owned);
+                        let now_public = v["visibility"].as_str() == Some("public");
+                        if now_public {
+                            if let Some(slug) = slug {
+                                this.artifact_access_requests.retain(|r| r.slug != slug);
+                                this.side.update(cx, |side, cx| {
+                                    side.page_visibility_changed(&slug, true, cx);
+                                });
+                            } else {
+                                this.artifact_access_requests.retain(|r| r.id != id);
+                            }
+                        } else {
+                            this.artifact_access_requests.retain(|r| r.id != id);
+                        }
+                    }
+                    Ok(v) => {
+                        let msg = v["error"]
+                            .as_str()
+                            .unwrap_or("Could not update page access.")
+                            .to_owned();
+                        this.show_error(msg, cx);
+                    }
+                    Err(e) => {
+                        this.show_error(e.message, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 }
 

@@ -117,9 +117,15 @@ hash with them: the frame's `<base href="about:srcdoc">` (CSP `base-uri
 about:`) makes them native jumps within the frame, and the viewer follows each
 hash with `replaceState`, adding no history of its own. The public
 route is `GET /a/<slug>`; it returns 404 for an unknown or removed link, a
-sign-in gate for private links, and its responses are never cached. Only the
-owner runner and deployment admins can upload, change visibility or remove
-artifacts.
+private gate for private links, and its responses are never cached. On a
+private link, visitors can click **Request access** (`POST /a/<slug>/access-request`,
+rate-limited per IP and per page; API 129) with an optional name, then wait
+while the page polls `GET /a/<slug>/access-status` and reloads automatically
+once the owner flips it to **Anyone with link** from Mac, phone, or web (phones
+get a push when away, throttled per page, using an opaque push id so the page slug never leaves the deployment). Only the
+owner runner, deployment admins, and signed-in owner phones/browsers answering
+an access request can change visibility; only the owner runner and deployment
+admins can upload or remove artifacts.
 
 A page can declare tables of its own (API 121; the guide's "Pages with
 data"), parsed from its `<script id="threadbear-tables">` block by the runner

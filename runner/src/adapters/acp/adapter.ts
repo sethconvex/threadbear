@@ -27,13 +27,14 @@ import { toolGuidance, type ToolDefinition } from '../codex/tools.ts';
 import { fileContext, truncateResultText, type NormalizerContext } from '../context.ts';
 import { formContent, formQuestions, type FormSchema } from '../elicitation.ts';
 import { acpCoordinatorTool, archiveReadTool, HELPER_REPORT, isHelperQuestionTool, threadbearToolName } from '../../coordinator-policy.ts';
+import type { Reachable } from '../../net-probe.ts';
 import type { AdapterOutput, AgentAdapter, AgentSession, BackgroundTask, QuestionAnswer, SessionSink, StartSessionOptions, SubagentUpdate, ToolApprovalAnswer, TurnResult, UserInput } from '../types.ts';
-import { SessionNotFoundError, SessionUsageLimitError } from '../types.ts';
+import { SessionNetworkError, SessionNotFoundError, SessionUsageLimitError } from '../types.ts';
 import { antigravityMcpSchemaDir, type AcpAgent } from './agents.ts';
 import { AcpExitedError, AcpProcess, AcpRpcError, AUTH_REQUIRED, DEFAULT_ACP_TIMINGS, failureNote, genericRpcMessage, isFatalExecutionError, laterFailure, outOfUsage, textFromUpdate, USAGE_LIMIT_REPLY_MAX, usageLimitReply, type AcpTimings, type InitializeResult, type RequestId } from './connection.ts';
 import { AcpMcpServer } from './mcp-http.ts';
 import { AcpNormalizer, absolutePath, canonicalToolName, childSessionOf, diffsAgreeWithInput, hasEditContent, hasOddPatchHeader, isPlainEdit, isPlainObject, requestPaths, writesFiles, type AcpBackgroundShell, type AcpOutput, type AcpSubagent, type AcpToolCall, type OpenAcpTool, type OpencodeChildSession } from './normalize.ts';
-import { ACP_LOCAL_TOOL_STALL_MS, ACP_LOOK_MS, ACP_OPEN_WORK_SILENCE_MS, ACP_STOP_GRACE_MS, ACP_TURN_SILENCE_MS, EXECUTOR_DIAGNOSTIC_GRACE_MS, stallText, TurnWatch, UNSOLICITED_TOOL_STALL_MS, type Wait, type WatchFacts, type WatchOut, type WatchTimings } from './turn-watch.ts';
+import { ACP_LOCAL_TOOL_STALL_MS, ACP_LOOK_MS, ACP_NET_CHECK_MS, ACP_OPEN_WORK_SILENCE_MS, ACP_SLEEP_GRACE_MS, ACP_STOP_GRACE_MS, ACP_TURN_SILENCE_MS, EXECUTOR_DIAGNOSTIC_GRACE_MS, stallText, TurnWatch, UNSOLICITED_TOOL_STALL_MS, type Wait, type WatchFacts, type WatchOut, type WatchTimings } from './turn-watch.ts';
 import { defaultOpencodeDb, isOpencodeSubagentIdle, probeOpencodeSubagents, subagentStatusFromOutcome, type IdleGate, type OpencodeSubagentProbe } from './opencode-subagents.ts';
 
 // Where an execute call can say it runs (OpenCode's bash tool: workdir).
@@ -158,11 +159,15 @@ export type AcpAdapterDeps = {
   opencodeDbPath?: string;
   backgroundShellPollMs?: number;
   unsolicitedSettleMs?: { endTurn?: number; endTurnWaitText?: number; text?: number; idle?: number; toolStall?: number };
-  turnStallMs?: { localTool?: number; idle?: number; openWork?: number; stop?: number };
+  turnStallMs?: { localTool?: number; idle?: number; openWork?: number; stop?: number; wakeGrace?: number; netCheck?: number };
   // Whether the agent (pid) has a process that started at or after `since`
   // still running; undefined when it can't be told (proc.ts,
   // descendantStartedSince).
   processStartedSince?: (pid: number, since: number) => Promise<boolean | undefined>;
+  // Connectivity probe and disruption tracker so a silence stall caused by
+  // offline travel or laptop sleep hands off to waitingForNetwork.
+  reachable?: Reachable;
+  hadNetworkDisruptionSince?: (sinceMs: number) => boolean;
 };
 
 // How often a login whose turns don't report its limits is read (an agent
@@ -293,10 +298,18 @@ export const TURN_LIMITS_MS = 5_000;
 export const LIMITS_EVERY_MS = 5 * 60_000;
 
 // What an ACP agent says when its API couldn't be reached: a DNS miss, no
-// route, a dropped or refused connection. Codes only, so an agent's own
-// words about a tool that hit one (a failed fetch it ran) don't count:
-// failureFor sees only the turn's own failure.
-export const ACP_NETWORK_TEXT = /\b(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENETDOWN|EADDRNOTAVAIL)\b|getaddrinfo|\[unavailable\]/;
+// route, a dropped, reset or refused connection, a TLS/captive-portal error,
+// or an abnormal WebSocket close. failureFor sees only the turn's own failure
+// and requires httpStatus === undefined so HTTP 4xx/5xx answers never match.
+export const ACP_NETWORK_TEXT = /\b(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ECONNABORTED|ETIMEDOUT|ESOCKETTIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENETDOWN|EADDRNOTAVAIL|EPIPE|EPROTO|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|ConnectionRefused|ConnectionReset)\b|getaddrinfo|\[unavailable\]|WS close code 1006|Unable to connect|socket connection was closed unexpectedly|fetch failed|network connection was lost|TLS handshake/i;
+
+function exitErrorFor(fail: Pick<TurnResult, 'error' | 'errorKind'>, fallback: string, cause?: unknown): Error {
+  const message = fail.error ?? fallback;
+  const opts = cause !== undefined ? { cause } : undefined;
+  if (fail.errorKind === 'usageLimit') return new SessionUsageLimitError(message, opts);
+  if (fail.errorKind === 'network') return new SessionNetworkError(message, opts);
+  return new Error(message, opts);
+}
 
 export class AcpAdapter implements AgentAdapter {
   readonly provider;
@@ -797,11 +810,14 @@ export class AcpSession implements AgentSession {
     this.proc.onRequest = (id, method, params) => this.request(id, method, params);
     this.proc.onExit = (err) => {
       const turn = this.turn;
-      if (err && turn && (turn.quota || this.watch.state.kind === 'diagnosing') && !turn.interrupted) {
-        this.exited(new Error(this.failureFor(turn).error ?? err.message, { cause: err }));
-      } else {
-        this.exited(err);
+      if (err && turn && !turn.interrupted) {
+        const fail = turn.quota ? this.failureFor(turn) : this.failureFor(turn, err);
+        if (fail.errorKind === 'usageLimit' || fail.errorKind === 'network' || turn.quota || this.watch.state.kind === 'diagnosing') {
+          this.exited(exitErrorFor(fail, err.message, err));
+          return;
+        }
       }
+      this.exited(err);
     };
   }
 
@@ -1318,9 +1334,18 @@ export class AcpSession implements AgentSession {
     read: () => this.watchFacts(),
     act: (out) => this.watched(out),
     look: (since) => this.startedSince(since),
+    checkNet: (sinceMs) => this.checkNetworkForStall(sinceMs),
+    now: () => this.now(),
     timings: () => this.watchTimings(),
     refused: (state, event) => this.deps.log.info('acp turn watch refused a move', { threadId: this.opts.threadId, state: state.kind, event: event.kind }),
   });
+
+  private checkNetworkForStall(sinceMs: number): Promise<boolean> | undefined {
+    if (!this.deps.hadNetworkDisruptionSince && !this.deps.reachable) return undefined;
+    if (this.deps.hadNetworkDisruptionSince?.(sinceMs)) return Promise.resolve(false);
+    if (!this.deps.reachable) return Promise.resolve(true);
+    return this.deps.reachable(this.deps.agent.provider, this.model ?? this.opts.model ?? this.opts.account.defaultModel).catch(() => false);
+  }
 
   private watchTimings(): WatchTimings {
     const t = this.deps.turnStallMs;
@@ -1334,6 +1359,8 @@ export class AcpSession implements AgentSession {
       diagnosis: EXECUTOR_DIAGNOSTIC_GRACE_MS,
       stop: t?.stop ?? ACP_STOP_GRACE_MS,
       look: ACP_LOOK_MS,
+      wakeGrace: t?.wakeGrace ?? ACP_SLEEP_GRACE_MS,
+      netCheck: t?.netCheck ?? ACP_NET_CHECK_MS,
     };
   }
 
@@ -1442,11 +1469,12 @@ export class AcpSession implements AgentSession {
     if (!turn || this.state !== 'turn') return;
     if (out.do === 'settle') return this.finishUnsolicitedTurn(turn, 'completed');
     if (out.do === 'kill') return this.kill();
-    if (out.do === 'look') return;
+    if (out.do === 'look' || out.do === 'checkNet') return;
     const why = out.why;
     if (why.kind === 'quota') return this.failFatal(turn.quota?.message ?? 'The agent ran out of quota.', 'quota');
     if (why.kind === 'diagnosis') return this.failFatal(turn.failure?.message ?? 'The agent stopped with an error.');
-    this.failFatal(stallText(providerName(this.deps.agent.provider), why), 'stall');
+    const net = (why.kind === 'nothing' || why.kind === 'work') && why.network === true;
+    this.failFatal(stallText(providerName(this.deps.agent.provider), why), 'stall', net ? 'network' : undefined);
   }
 
   // Never rejects: a failed look is "can't tell" (undefined).
@@ -1464,17 +1492,18 @@ export class AcpSession implements AgentSession {
   // A fatal harness crash, agent execution termination, or unresponsive stall
   // leaves the agent's process hanging without answering session/prompt.
   // Terminate the session so the turn ends in error rather than hanging forever.
-  private failFatal(detail: string, reason: 'fatal' | 'quota' | 'stall' = 'fatal'): void {
+  private failFatal(detail: string, reason: 'fatal' | 'quota' | 'stall' = 'fatal', forcedKind?: 'network'): void {
     if (this.state === 'closed' || this.state === 'closing') return;
     this.state = 'closing';
     this.stopShellPoll();
     // What's held stays for exited(), which says it was never sent.
     const fail = this.turn ? this.failureFor(this.turn, new Error(detail)) : { error: detail };
+    const errorKind = fail.errorKind ?? forcedKind;
     const errorText = fail.error ?? detail;
-    const err = fail.errorKind === 'usageLimit' ? new SessionUsageLimitError(errorText) : new Error(errorText);
+    const err = exitErrorFor({ error: errorText, ...(errorKind ? { errorKind } : {}) }, detail);
     if (reason === 'quota') this.deps.log.info('antigravity did not finish the prompt after reaching its quota', { threadId: this.opts.threadId });
-    else if (reason === 'stall') this.deps.log.warn('acp turn stalled without activity; terminating session', { threadId: this.opts.threadId, error: errorText });
-    else this.deps.log.error('acp fatal execution error; terminating session', { threadId: this.opts.threadId, error: errorText, errorKind: fail.errorKind });
+    else if (reason === 'stall') this.deps.log.warn('acp turn stalled without activity; terminating session', { threadId: this.opts.threadId, error: errorText, ...(errorKind ? { errorKind } : {}) });
+    else this.deps.log.error('acp fatal execution error; terminating session', { threadId: this.opts.threadId, error: errorText, errorKind });
     this.proc.kill(new AcpExitedError(errorText));
     this.exited(err, reason === 'stall' ? 'Timed out' : 'Interrupted');
   }
@@ -3258,6 +3287,11 @@ export class AcpSession implements AgentSession {
     }
     this.proc.notify('session/cancel', { sessionId: this.sessionId });
     this.watch.send({ kind: 'stop' });
+  }
+
+  onClockJump(gapMs: number): void {
+    if (this.state !== 'turn' || !this.turn || this.turn.interrupted) return;
+    this.watch.send({ kind: 'clockJump', gapMs });
   }
 
   // ---- Settings: from the next turn (settingsApplyNextTurn), except the

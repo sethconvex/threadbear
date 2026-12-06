@@ -20,6 +20,13 @@ import { HEADS_MARK } from './projectHeads';
 import { badProjectTask, TASK_NUMBER_MAX, TASK_TITLE_MAX, taskBytes } from '../runner/src/project-task-limits';
 import { notesOf } from './projectNotes';
 import { UPLOAD_CLAIM_MS, newClaim } from './uploads';
+import {
+  artifactAccessRequestItem,
+  artifactAccessResolveAction,
+  artifactAccessResolveResult,
+  listPendingArtifactAccessRequests,
+  resolveArtifactAccessRequest as settleArtifactAccessRequest,
+} from './artifacts';
 
 // A runner not heard from for this long is offline, and a command with no
 // runnerId goes to the main one still online (mainRunner).
@@ -1236,6 +1243,25 @@ async function existingMarkSeen(ctx: QueryCtx, t: Doc<'threads'>) {
   }
   return undefined;
 }
+
+// Pending visitor requests to view private hosted HTML pages (API 129).
+export const artifactAccessRequests = query({
+  args: { token: v.string() },
+  returns: v.array(artifactAccessRequestItem),
+  handler: async (ctx, { token }) => {
+    await checkPhoneToken(ctx, token);
+    return listPendingArtifactAccessRequests(ctx);
+  },
+});
+
+export const resolveArtifactAccessRequest = mutation({
+  args: { token: v.string(), id: v.string(), action: artifactAccessResolveAction, expectedUpdatedAt: v.optional(v.number()) },
+  returns: artifactAccessResolveResult,
+  handler: async (ctx, { token, id, action, expectedUpdatedAt }) => {
+    await checkPhoneToken(ctx, token);
+    return settleArtifactAccessRequest(ctx, { id, action, ...(expectedUpdatedAt !== undefined ? { expectedUpdatedAt } : {}) });
+  },
+});
 
 // Shares the thread by link, stops sharing it, or gives it a new link
 // (API 8; docs/website.md, "Sharing"), from the website. The runner

@@ -198,6 +198,16 @@ test('a run that is for a check host or nowhere never runs on this Mac', () => {
     assert.equal(local.status, 4, local.out);
     assert.match(local.out, /this run was only for a check host/);
     assert.doesNotMatch(local.out, /^(ok|skip|FAIL) /m);
+    // With THREADBEAR_CHECK_OFFLINE_EXIT (tb land), unreachable hosts exit with
+    // that code instead of falling back onto this Mac.
+    const offline = run(c.root, ['--quick', '--only', 'web tests'], { THREADBEAR_CHECK_HOST: 'nowhere', THREADBEAR_CHECK_OFFLINE_EXIT: '68' }, false);
+    assert.equal(offline.status, 68, offline.out);
+    assert.match(offline.out, /No check host could be reached \(nowhere\), and this landing check stays off this Mac\./);
+    assert.doesNotMatch(offline.out, /So the checks run on this Mac instead|^(ok|skip|FAIL) /m);
+    // Pre-fix tb land (THREADBEAR_CHECK_FIRST + BUSY_EXIT, no OFFLINE_EXIT) stays off this Mac too.
+    const legacyOffline = run(c.root, ['--quick', '--only', 'web tests'], { THREADBEAR_CHECK_HOST: 'nowhere', THREADBEAR_CHECK_FIRST: '1', THREADBEAR_CHECK_BUSY_EXIT: '69' }, false);
+    assert.equal(legacyOffline.status, 69, legacyOffline.out);
+    assert.doesNotMatch(legacyOffline.out, /So the checks run on this Mac instead|^(ok|skip|FAIL) /m);
     // Without it, as ever: the run comes here.
     const here = run(c.root, ['--quick', '--only', 'web tests'], { THREADBEAR_CHECK_HOST: 'nowhere', THREADBEAR_JOB_PRIORITY: 'normal' }, false);
     assert.equal(here.status, 0, here.out);

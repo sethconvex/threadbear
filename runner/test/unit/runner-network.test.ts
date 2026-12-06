@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { makeHarness, tick } from '../helpers/fakes.ts';
 import { checkSummary } from '../helpers/protocol-check.ts';
 import { CARRY_ON_NETWORK } from '../../src/runner.ts';
+import { SessionNetworkError } from '../../src/adapters/types.ts';
 import type { Provider } from '../../src/protocol.ts';
 
 const DOWN = "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)";
@@ -185,4 +186,63 @@ test('a turn the CLI opens by itself during the wait is part of the same outage'
   h.clock.advance(120_000);
   await tick();
   assert.equal(runnerMessages(h, thread.id).length, 0);
+});
+
+test('a CLI exiting with SessionNetworkError enters waitingForNetwork and carries on once reachable', async () => {
+  const h = netHarness();
+  const { thread } = h.runner.create({ text: 'build the thing' });
+  const s = h.adapter.last;
+  s.init();
+  s.sink.exited(new SessionNetworkError('OpenCode stopped responding (20 minutes with no update), so the session was stopped.'));
+  await tick();
+  assert.equal(h.store.load(thread.id)!.waitingForNetwork?.tries, 0);
+  const completed = h.events(thread.id).findLast((e) => e.type === 'turn.completed');
+  assert.equal(completed?.outcome, 'failed');
+  assert.equal(completed?.errorKind, 'network');
+  assert.ok(h.runner.hadNetworkDisruptionSince(0));
+  // Still down: probes back off.
+  h.clock.advance(5_000);
+  await tick();
+  assert.equal(h.net.probes.length, 1);
+  // Waking from sleep (onClockJump) resets the backoff so the next probe goes in 5s, not 10s.
+  h.net.up = true;
+  h.runner.onClockJump(120_000);
+  h.clock.advance(5_000);
+  await tick();
+  assert.equal(h.net.probes.length, 2);
+  assert.equal(h.adapter.sessions.length, 2);
+  assert.equal(h.adapter.last.opts.resume, true);
+  assert.equal(h.adapter.last.sent[0]?.text, CARRY_ON_NETWORK);
+  assert.equal(h.store.load(thread.id)!.waitingForNetwork, undefined);
+});
+
+test('a CLI exiting with SessionNetworkError and an unread message does not queue a stuck carry-on behind it', async () => {
+  const h = netHarness();
+  const { thread } = h.runner.create({ text: 'first' });
+  const s = h.adapter.last;
+  s.init();
+  const sentId = s.sent[0]!.id!;
+  s.sink.exited(new SessionNetworkError('lost connection before taking input'), [sentId]);
+  await tick();
+  assert.ok(h.store.load(thread.id)!.interruptedMessages?.length, 'unread message was saved');
+  assert.equal(h.store.load(thread.id)!.waitingForNetwork, undefined);
+});
+
+test('a continuously offline wait expires after 24 hours instead of carrying on after a day', async () => {
+  const h = netHarness();
+  const { thread } = h.runner.create({ text: 'build the thing' });
+  const s = h.adapter.last;
+  s.init();
+  lose(s);
+  await tick();
+  assert.ok(h.store.load(thread.id)!.waitingForNetwork);
+  // Advance past 24 hours while still offline, then reconnect: wait expires with a note and no carry-on.
+  h.clock.advance(25 * 3_600_000);
+  await tick();
+  h.net.up = true;
+  h.clock.advance(60_000);
+  await tick();
+  assert.equal(h.store.load(thread.id)!.waitingForNetwork, undefined);
+  assert.equal(runnerMessages(h, thread.id).length, 0);
+  assert.equal(notes(h, thread.id).at(-1), "Still can't reach the API, so this thread has stopped trying by itself. Send a message to carry on.");
 });

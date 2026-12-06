@@ -34,13 +34,16 @@ Feature: A design review beside its thread
     And the message box says I'm looking at "B · One picker"
 
   @review.pane @windows-pending @linux-pending
-  Scenario: A message carries which option is on show, once
-    When I press "Compare 4 images"
+  Scenario: A message carries which option is on show, once, and closes the review
+    When I note the dock widths before opening the review
+    And I press "Compare 4 images"
     And I show "B · One picker" in the review beside the thread
     And I type "Why is the menu so long?" in the composer
     And I press Return
     Then my last message says "Why is the menu so long?" and "(Looking at \"B. One picker\" in the review \"Account picker\")"
     And the message box doesn't say what I'm looking at
+    And the review beside the thread is closed
+    And the dock widths are back to how they were
 
   @review.pane @windows-pending @linux-pending
   Scenario: A tick shows over the message box, and Return sends it as the review's answer
@@ -52,6 +55,18 @@ Feature: A design review beside its thread
     Then the transcript shows my message "Review: Account picker"
     And a review card says "images · answered"
     And the message box holds no picks
+    And the review beside the thread is closed
+
+  @review.pane @windows-pending @linux-pending
+  Scenario: Opening a review widens the sidebar, shrinks the threads list, and sending puts both back
+    When I note the dock widths before opening the review
+    And I press "Compare 4 images"
+    Then the review beside the thread widened the sidebar and narrowed the threads list
+    When I tick "C · Account pools" in the review beside the thread
+    And I type "C, please." in the composer
+    And I press Return
+    Then the review beside the thread is closed
+    And the dock widths are back to how they were
 
   @review.pane @windows-pending @linux-pending
   Scenario: Ticking it again takes it back

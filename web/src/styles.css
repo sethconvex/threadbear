@@ -857,3 +857,11 @@ a.lab-review-head:hover { color: var(--muted); }
 .rb-entry svg { width: 12px; height: 12px; opacity: 0.6; }
 .rb-entry:hover { background: var(--rb-hover); }
 .rb-list .rb-problem .btn { color: var(--text); }
+
+.app-frame { display: flex; flex-direction: column; height: 100%; }
+.app-frame > .shell { flex: 1; min-height: 0; height: auto; }
+.access-banners { display: flex; flex-direction: column; flex: none; }
+.access-banner { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 14px; background: var(--accent-soft); border-bottom: 1px solid var(--line); font-size: 13px; }
+.access-banner-text { flex: 1; min-width: 160px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.access-banner-actions { display: flex; gap: 6px; flex: none; }
+.access-banner-error { padding: 6px 14px; font-size: 12.5px; color: var(--red); background: var(--bg); border-bottom: 1px solid var(--line); }

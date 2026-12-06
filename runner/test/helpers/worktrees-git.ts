@@ -53,7 +53,8 @@ export function makeRepo(patch = PATCH(`{ setup: "echo setting up in $PWD; touch
 // A thread/ worktree of `main` by hand, for the landing tests.
 export function makeBranch(main: string, id8 = 'abcd1234'): LandTarget {
   const wt = path.join(path.dirname(main), 'proj-threads', id8);
-  sh(main, `git worktree add -q -b thread/${id8} ${wt} main`);
+  // git directly, not through bash: an unquoted Windows path loses its backslashes there.
+  execFileSync('git', ['worktree', 'add', '-q', '-b', `thread/${id8}`, wt, 'main'], { cwd: main, stdio: 'ignore' });
   return { path: wt, branch: `thread/${id8}`, mainCheckout: main };
 }
 

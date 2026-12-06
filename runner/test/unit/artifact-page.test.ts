@@ -5,6 +5,8 @@ import {
   ARTIFACT_CSP,
   ARTIFACT_TICKET_COOKIE,
   MAX_ARTIFACT_BYTES,
+  artifactAccessRequestSlug,
+  artifactAccessStatusSlug,
   artifactPage,
   artifactSlug,
   artifactTicketCookie,
@@ -13,6 +15,7 @@ import {
   type ArtifactDataConfig,
   privateArtifactGate,
   readArtifactTicket,
+  sanitizeRequesterName,
   slugFromUrl,
 } from '../../../convex/artifactPage.ts';
 
@@ -315,18 +318,42 @@ test('artifactPage never forwards #code= or #token= fragments into the untrusted
   }
 });
 
-test('private artifact gate deep-links to Threadbear, auto-unlocks on storage, and clears expired tokens on 401', async () => {
-  async function runGate(opts?: { publicFallbackUrl?: string; initialToken?: string; authStatus?: number }) {
+test('private artifact gate offers request access for visitors, deep-links owners, auto-unlocks on storage, and polls until public', async () => {
+  type FakeEl = {
+    textContent: string;
+    href: string;
+    value: string;
+    disabled: boolean;
+    hidden: boolean;
+    attrs: Record<string, string>;
+    listeners: Record<string, Listener[]>;
+    setAttribute(k: string, v: string): void;
+    addEventListener(t: string, fn: Listener): void;
+  };
+  const ALL_GATE_IDS = [
+    'title', 'note', 'actions', 'action', 'secondary',
+    'req-form', 'req-name', 'req-submit', 'req-error', 'req-wait',
+    'owner-footer', 'owner-signin', 'other', 'other-primary', 'help',
+  ];
+  async function runGate(opts?: {
+    publicFallbackUrl?: string;
+    initialToken?: string;
+    authStatus?: number;
+    requestResponse?: { status: number; body?: unknown };
+    statusResponse?: { status: number; body?: unknown };
+  }) {
     const html = await privateArtifactGate(slug, undefined, opts?.publicFallbackUrl ? { publicFallbackUrl: opts.publicFallbackUrl } : undefined).text();
     const match = html.match(/<script nonce="[^"]+">([\s\S]+)<\/script>/);
     assert.ok(match);
     const store = new Map<string, string>(opts?.initialToken ? [['threadbear.token', opts.initialToken]] : []);
     const session = new Map<string, string>();
-    const elements: Record<string, { textContent: string; href: string; hidden: boolean; attrs: Record<string, string>; listeners: Record<string, Listener[]>; setAttribute(k: string, v: string): void; addEventListener(t: string, fn: Listener): void }> = {};
-    for (const id of ['title', 'note', 'action', 'secondary', 'other', 'help']) {
+    const elements: Record<string, FakeEl> = {};
+    for (const id of ALL_GATE_IDS) {
       elements[id] = {
         textContent: '',
         href: '',
+        value: '',
+        disabled: false,
         hidden: true,
         attrs: {},
         listeners: {},
@@ -334,13 +361,20 @@ test('private artifact gate deep-links to Threadbear, auto-unlocks on storage, a
         addEventListener(t, fn) { (this.listeners[t] ??= []).push(fn); },
       };
     }
+    const docListeners = new Map<string, Listener[]>();
+    let visibilityState = 'visible';
     let cookie = '';
     let reloads = 0;
     let status = opts?.authStatus ?? 204;
-    const fetches: { url: string; auth: string }[] = [];
+    let statusResp = opts?.statusResponse ?? { status: 200, body: { ok: true, public: false } };
+    const intervals = new Map<number, () => void>();
+    let nextTimer = 1;
+    const fetches: { url: string; auth: string; body?: string }[] = [];
     const win = fakeWindow({
       document: {
         getElementById: (id: string) => elements[id],
+        addEventListener: (t: string, fn: Listener) => { docListeners.set(t, [...(docListeners.get(t) ?? []), fn]); },
+        get visibilityState() { return visibilityState; },
         get cookie() { return cookie; },
         set cookie(v: string) {
           if (v.includes('Max-Age=0')) cookie = '';
@@ -357,14 +391,23 @@ test('private artifact gate deep-links to Threadbear, auto-unlocks on storage, a
         setItem: (k: string, v: string) => void session.set(k, v),
         removeItem: (k: string) => void session.delete(k),
       },
+      setInterval: (fn: () => void) => { const id = nextTimer++; intervals.set(id, fn); return id; },
+      clearInterval: (id: number) => { intervals.delete(id); },
       location: { href: `https://threadbear.example/a/${slug}`, reload() { reloads++; } },
-      fetch: async (url: string, init: { headers?: Record<string, string> }) => {
-        fetches.push({ url, auth: init.headers?.Authorization ?? '' });
+      fetch: async (url: string, init: { headers?: Record<string, string>; body?: string } = {}) => {
+        fetches.push({ url, auth: init.headers?.Authorization ?? '', body: init.body });
+        if (url.endsWith('/access-request')) {
+          const r = opts?.requestResponse ?? { status: 200, body: { ok: true, status: 'pending' } };
+          return { status: r.status, ok: r.status >= 200 && r.status < 300, json: async () => r.body };
+        }
+        if (url.endsWith('/access-status')) {
+          return { status: statusResp.status, ok: statusResp.status >= 200 && statusResp.status < 300, json: async () => statusResp.body };
+        }
         return { status };
       },
     });
     const flushMicrotasks = async () => {
-      for (let i = 0; i < 4; i++) await Promise.resolve();
+      for (let i = 0; i < 6; i++) await Promise.resolve();
     };
     runInNewContext(match[1], win);
     await flushMicrotasks();
@@ -375,6 +418,9 @@ test('private artifact gate deep-links to Threadbear, auto-unlocks on storage, a
       flushMicrotasks,
       get reloads() { return reloads; },
       setStatus(next: number) { status = next; },
+      setStatusResponse(next: { status: number; body?: unknown }) { statusResp = next; },
+      setVisibility(v: string) { visibilityState = v; },
+      tickPoll() { for (const fn of [...intervals.values()]) fn(); },
       dispatchStorage(key: string, newValue: string | null) {
         if (newValue !== null) store.set(key, newValue);
         win.dispatch('storage', { key, newValue });
@@ -382,30 +428,51 @@ test('private artifact gate deep-links to Threadbear, auto-unlocks on storage, a
     };
   }
 
-  // Unsigned browser gets the deep-link button and Other browser? toggle.
+  // Unsigned visitor on a private page sees Request access form + subtle Owner sign-in footer.
   const unsigned = await runGate();
-  assert.equal(unsigned.elements.action.textContent, 'Sign in with Threadbear');
-  assert.equal(unsigned.elements.action.href, `threadbear://sign-in?page=${slug}`);
-  assert.equal(unsigned.elements.other.hidden, false);
+  assert.equal(unsigned.elements['req-form'].hidden, false);
+  assert.equal(unsigned.elements['owner-footer'].hidden, false);
+  assert.equal(unsigned.elements['owner-signin'].href, `threadbear://sign-in?page=${slug}`);
   assert.equal(unsigned.elements.help.hidden, true);
   unsigned.elements.other.listeners.click[0]({});
   assert.equal(unsigned.elements.help.hidden, false);
-  // Signing in from another tab fires a storage event and unlocks automatically.
-  unsigned.dispatchStorage('threadbear.token', 'tb_fresh');
+
+  // Submitting Request access posts name, enters waiting state, and reloads once public.
+  unsigned.elements['req-name'].value = 'Mike';
+  unsigned.elements['req-form'].listeners.submit[0]({ preventDefault() {} });
   await unsigned.flushMicrotasks();
-  assert.equal(unsigned.fetches.length, 1);
-  assert.equal(unsigned.fetches[0].auth, 'Bearer tb_fresh');
+  assert.equal(unsigned.fetches[0].url, `/a/${slug}/access-request`);
+  assert.equal(unsigned.fetches[0].body, JSON.stringify({ name: 'Mike' }));
+  assert.equal(unsigned.elements.title.textContent, 'Request sent');
+  assert.equal(unsigned.elements['req-wait'].hidden, false);
+  assert.equal(unsigned.reloads, 0);
+  unsigned.tickPoll();
+  await unsigned.flushMicrotasks();
+  assert.equal(unsigned.reloads, 0);
+  unsigned.setStatusResponse({ status: 200, body: { ok: true, public: true } });
+  unsigned.tickPoll();
+  await unsigned.flushMicrotasks();
   assert.equal(unsigned.reloads, 1);
 
-  // Public page ?owner=1 carries &owner=1 in the deep link.
+  // Signing in from another tab fires a storage event and unlocks automatically.
+  const unsignedOwner = await runGate();
+  unsignedOwner.dispatchStorage('threadbear.token', 'tb_fresh');
+  await unsignedOwner.flushMicrotasks();
+  assert.equal(unsignedOwner.fetches.length, 1);
+  assert.equal(unsignedOwner.fetches[0].auth, 'Bearer tb_fresh');
+  assert.equal(unsignedOwner.reloads, 1);
+
+  // Public page ?owner=1 carries &owner=1 in the deep link and does not show Request access.
   const owner = await runGate({ publicFallbackUrl: `/a/${slug}` });
+  assert.equal(owner.elements['req-form'].hidden, true);
   assert.equal(owner.elements.action.href, `threadbear://sign-in?page=${slug}&owner=1`);
   assert.equal(owner.elements.secondary.href, `/a/${slug}`);
 
-  // Expired token (401) is cleared so a fresh sign-in does not hit ReplaceSignIn.
+  // Expired token (401) is cleared and shows the request gate with owner sign-in footer.
   const expired = await runGate({ initialToken: 'tb_old', authStatus: 401 });
   assert.equal(expired.store.get('threadbear.token'), undefined);
-  assert.equal(expired.elements.action.href, `threadbear://sign-in?page=${slug}`);
+  assert.equal(expired.elements['req-form'].hidden, false);
+  assert.equal(expired.elements['owner-signin'].href, `threadbear://sign-in?page=${slug}`);
 
   // Fresh token arriving via storage while an old-token check is still in flight retries and unlocks.
   const html = await privateArtifactGate(slug).text();
@@ -413,9 +480,9 @@ test('private artifact gate deep-links to Threadbear, auto-unlocks on storage, a
   assert.ok(match);
   const store = new Map<string, string>([['threadbear.token', 'tb_old']]);
   const session = new Map<string, string>();
-  const elements: Record<string, { textContent: string; href: string; hidden: boolean; setAttribute(): void; addEventListener(): void }> = {};
-  for (const id of ['title', 'note', 'action', 'secondary', 'other', 'help']) {
-    elements[id] = { textContent: '', href: '', hidden: true, setAttribute() {}, addEventListener() {} };
+  const elements: Record<string, { textContent: string; href: string; value: string; disabled: boolean; hidden: boolean; setAttribute(): void; addEventListener(): void }> = {};
+  for (const id of ALL_GATE_IDS) {
+    elements[id] = { textContent: '', href: '', value: '', disabled: false, hidden: true, setAttribute() {}, addEventListener() {} };
   }
   let cookie = '';
   let reloads = 0;
@@ -423,6 +490,8 @@ test('private artifact gate deep-links to Threadbear, auto-unlocks on storage, a
   const win = fakeWindow({
     document: {
       getElementById: (id: string) => elements[id],
+      addEventListener() {},
+      visibilityState: 'visible',
       get cookie() { return cookie; },
       set cookie(v: string) { cookie = v.includes('Max-Age=0') ? '' : (v.split(';')[0] ?? ''); },
     },
@@ -436,6 +505,8 @@ test('private artifact gate deep-links to Threadbear, auto-unlocks on storage, a
       setItem: (k: string, v: string) => void session.set(k, v),
       removeItem: (k: string) => void session.delete(k),
     },
+    setInterval: () => 1,
+    clearInterval: () => {},
     location: { href: `https://threadbear.example/a/${slug}`, reload() { reloads++; } },
     fetch: (_url: string, init: { headers?: Record<string, string> }) =>
       new Promise<{ status: number }>((resolve) => {
@@ -456,6 +527,18 @@ test('private artifact gate deep-links to Threadbear, auto-unlocks on storage, a
   fetches[1].resolve({ status: 204 });
   for (let i = 0; i < 6; i++) await Promise.resolve();
   assert.equal(reloads, 1);
+});
+
+test('access-request path parsers and requester name sanitizer enforce strict bounds and strip bidi/combining spoofing', () => {
+  assert.equal(artifactAccessRequestSlug(`/a/${slug}/access-request`), slug);
+  assert.equal(artifactAccessRequestSlug(`/a/${slug}`), null);
+  assert.equal(artifactAccessStatusSlug(`/a/${slug}/access-status`), slug);
+  assert.equal(artifactAccessStatusSlug(`/a/bad/access-status`), null);
+  assert.equal(sanitizeRequesterName('  Mike\t\nCann  '), 'Mike Cann');
+  assert.equal(sanitizeRequesterName('   \u0007  '), undefined);
+  assert.equal(sanitizeRequesterName('a'.repeat(80))?.length, 40);
+  // Bidi override, zero-width joiner, and combining marks are stripped.
+  assert.equal(sanitizeRequesterName('Mike\u202E\u200B\u0301'), 'Mike');
 });
 
 // The frame guard on its own, in a stand-in for the frame's window: just

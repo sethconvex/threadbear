@@ -1017,16 +1017,15 @@ impl Threadbear {
     }
 
     /// The layout as persisted to disk: transient per-thread panels (PRs,
-    /// files, folders) are omitted so they don't pile up across launches,
-    /// while panels Mike dragged out stay saved where he put them.
-    pub(crate) fn layout_for_save(&self, layout: &DockLayout) -> DockLayout {
-        if self.thread_panels.thread_tabs.is_empty() {
-            return layout.clone();
-        }
+    /// files, folders, reviews) are omitted so they don't pile up across
+    /// launches, and any temporary review widening is undone in the saved
+    /// copy, while panels Mike dragged out stay saved where he put them.
+    pub(crate) fn layout_for_save(&self, layout: &DockLayout, cx: &App) -> DockLayout {
         let mut saved = layout.clone();
         for panel in self.thread_panels.thread_tabs.keys() {
             saved.close(panel);
         }
+        self.restore_review_widths(&mut saved, cx);
         saved
     }
 
@@ -1039,7 +1038,8 @@ impl Threadbear {
         self.thread_panels_layout_changed(&layout, cx);
         self.thread_tabs_layout_changed(&layout, cx);
         self.review_panels_layout_changed(&layout, cx);
-        self.settings.saved.dock_layout = serde_json::to_value(self.layout_for_save(&layout)).ok();
+        self.settings.saved.dock_layout =
+            serde_json::to_value(self.layout_for_save(&layout, cx)).ok();
         self.save_settings_soon(cx);
         // A patch panel come into sight goes in ⌘K's Recent.
         self.note_panels_shown(&layout, cx);

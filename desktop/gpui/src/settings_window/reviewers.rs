@@ -17,11 +17,13 @@
 // guesses, and puts it back if the runner refuses) and saved as one
 // `settings.update`.
 use super::{row_with, rows_with_dividers, SettingsWindow, ROW_INSET};
+use crate::a11y::A11yRole as _;
 use crate::app::Threadbear;
 use crate::composer_chips::{ChipData, ModelPickerView, PickerForm, PickerHost};
 use crate::highlights::{tipped, tipped_as};
 use crate::style::px;
 use crate::{icons, style};
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
@@ -522,6 +524,14 @@ impl SettingsWindow {
                         .clone();
                     div().m(gpui_kit::px(-12.)).child(picker)
                 });
+            // Found by its tip, as menu_owned's holder is (the specs click it).
+            let add = div()
+                .id(SharedString::from(format!("{}-add-holder", which.id())))
+                .test_support()
+                .a11y_role(gpui_kit::Role::GenericContainer)
+                .aria_label(tip)
+                .flex_none()
+                .child(add);
             rows.push(row_with(
                 h_flex().child(add).into_any_element(),
                 div().into_any_element(),
@@ -733,7 +743,7 @@ mod tests {
                 { "id": "codex-main", "provider": "codex", "defaultModel": "gpt-6.2-astra",
                   "models": [{ "id": "gpt-6.2-astra" }, { "id": "gpt-6.2-sol" }] },
                 { "id": "codex-spare", "provider": "codex", "models": [{ "id": "gpt-6.2-astra" }] },
-                { "id": "grok-main", "provider": "grok", "models": [{ "id": "grok-4.7" }] },
+                { "id": "grok-main", "provider": "grok", "defaultModel": "grok-4.7", "models": [{ "id": "grok-4.7" }] },
                 { "id": "claude-main", "provider": "claude" },
             ],
             "providers": [{ "id": "claude" }, { "id": "codex" }, { "id": "grok" }],

@@ -50,10 +50,14 @@ pub(crate) const EXPERIMENT: &str = "reviewPane";
 const PANEL_PREFIX: &str = "threadbear.review:";
 
 /// How wide the pane opens for a review, at 100% zoom, and what that leaves
-/// the transcript: a page is laid out 1024 wide and scaled down to it, and
-/// the dock's usual quarter of the window made that too small to judge.
-const PANE_WIDTH: f32 = 660.;
-const PANE_KEEPS: f32 = 420.;
+/// the transcript and the threads list: a page is laid out 1024 wide and
+/// scaled down to it, and the dock's usual quarter of the window made that
+/// too small to judge. Taking room from the threads list too (down to its
+/// own minimum) gives a review real width on a laptop screen without
+/// crushing the thread.
+const PANE_WIDTH: f32 = 700.;
+const PANE_KEEPS: f32 = 400.;
+const THREADS_KEEPS: f32 = 200.;
 
 /// An option's small picture on the strip: at least this wide (they share
 /// the strip's width, and scroll sideways when there are too many), and
@@ -76,6 +80,21 @@ pub(crate) fn panel(thread_id: &str) -> String {
 /// The thread a review's panel belongs to, from the panel's id.
 pub(crate) fn panel_thread(panel: &str) -> Option<&str> {
     panel.strip_prefix(PANEL_PREFIX).filter(|id| !id.is_empty())
+}
+
+/// Panels that live in the left sidebar column and can shrink to
+/// `THREADS_KEEPS` while a review widens (kept by id to avoid a module cycle
+/// with `shell`).
+fn is_left_sidebar_panel(panel: &str) -> bool {
+    matches!(
+        panel,
+        "threadbear.threads"
+            | "threadbear.usage"
+            | "threadbear.updates"
+            | "threadbear.setup"
+            | "threadbear.connectors"
+            | "threadbear.runners"
+    )
 }
 
 // ---------------------------------------------------------------- the page's view
@@ -427,6 +446,8 @@ impl ReviewPane {
 
     fn receive(&mut self, review: DesignReview, cx: &mut Context<Self>) {
         let has = self.review();
+        let became_answered =
+            review.id == has.id && has.is_pending() && review.status == "answered";
         if review.id == has.id {
             if review.revision == has.revision && review.status == has.status {
                 return;
@@ -439,7 +460,20 @@ impl ReviewPane {
             return;
         }
         self.tell_box(cx);
+        if became_answered {
+            self.close_self(cx);
+        }
         cx.notify();
+    }
+
+    /// Closes this review's panel from the dock, freeing its widened space.
+    fn close_self(&self, cx: &mut Context<Self>) {
+        let (app, thread) = (self.app.clone(), self.thread_id.clone());
+        cx.defer(move |cx| {
+            if let Some(app) = app.upgrade() {
+                app.update(cx, |app, cx| app.close_review_pane(&thread, cx));
+            }
+        });
     }
 
     fn go(&mut self, option: usize, cx: &mut Context<Self>) {
@@ -801,6 +835,9 @@ impl ReviewPane {
                 }
                 write_drafts(cx);
                 this.tell_box(cx);
+                if answered && still(this) {
+                    this.close_self(cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -1133,14 +1170,68 @@ impl Threadbear {
             .into_iter()
             .filter(|p| self.panel_available(p, cx))
             .collect();
-        let (width, keep) = (style::zoomed(PANE_WIDTH), style::zoomed(PANE_KEEPS));
+        let (width, keep_main, keep_threads) = (
+            style::zoomed(PANE_WIDTH),
+            style::zoomed(PANE_KEEPS),
+            style::zoomed(THREADS_KEEPS),
+        );
+        let keep = |p: &str| {
+            if is_left_sidebar_panel(p) {
+                keep_threads
+            } else {
+                keep_main
+            }
+        };
         let widened = self.dock.update(cx, |m, cx| {
-            m.widen_panel(panel, width, keep, &|p: &str| available.contains(p), cx)
+            m.widen_panel_with(panel, width, &keep, &|p: &str| available.contains(p), cx)
         });
         // Nothing changed (wide enough already) leaves an earlier widening's
         // record be, so that one can still be put back.
         if let Some(widened) = widened {
             pane.update(cx, |p, _| p.widened = Some(widened));
+        }
+    }
+
+    /// Closes a thread's review panel once its answer has landed, freeing its
+    /// widened space. If the user switched threads while the send was in
+    /// flight, forgets the saved tab so it doesn't reopen when they return.
+    pub(crate) fn close_review_pane(&mut self, thread_id: &str, cx: &mut Context<Self>) {
+        let p = panel(thread_id);
+        if self.dock.read(cx).layout().contains(&p) {
+            self.dock.update(cx, |m, cx| m.close(&p, cx));
+            return;
+        }
+        for saved in self.thread_panels.saved_thread_tabs.values_mut() {
+            saved.panels.retain(|id| id != &p);
+            if saved.selected.as_deref() == Some(p.as_str()) {
+                saved.selected = None;
+            }
+        }
+        if let Some(pane) = panes(cx).open.remove(thread_id) {
+            let widened = pane.update(cx, |pane, _| {
+                pane.rest();
+                pane.widened.take()
+            });
+            if let Some(widened) = widened {
+                self.dock.update(cx, |m, cx| m.restore_width(&widened, cx));
+            }
+        }
+        if let Some(composer) = self.composers.get(thread_id) {
+            composer.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    /// Puts back any temporary review widening in a layout copy before it's
+    /// written to `desktop-settings.json`, so quitting mid-review doesn't
+    /// leave the sidebar stuck wide on the next launch.
+    pub(crate) fn restore_review_widths(&self, layout: &mut threadbear_dock::DockLayout, cx: &App) {
+        let Some(open) = cx.try_global::<Panes>() else {
+            return;
+        };
+        for pane in open.open.values() {
+            if let Some(widened) = &pane.read(cx).widened {
+                widened.restore(layout);
+            }
         }
     }
 
@@ -1153,29 +1244,46 @@ impl Threadbear {
     /// After a dock layout change: a review's panel that's gone was closed
     /// (its review is let go) or went with its thread (kept for the thread
     /// coming back, without its page's view). Either way the pane's width
-    /// goes back, unless a divider there has been dragged since.
+    /// goes back, unless a divider there has been dragged since or another
+    /// thread's review is open in its place.
     pub(crate) fn review_panels_layout_changed(
         &mut self,
-        layout: &threadbear_dock::DockLayout,
+        _layout: &threadbear_dock::DockLayout,
         cx: &mut Context<Self>,
     ) {
+        let current = self.dock.read(cx).layout().clone();
         let gone: Vec<(String, Entity<ReviewPane>)> = cx
             .try_global::<Panes>()
             .map(|p| {
                 p.open
                     .iter()
-                    .filter(|(thread, _)| !layout.contains(&panel(thread)))
+                    .filter(|(thread, _)| !current.contains(&panel(thread)))
                     .map(|(thread, pane)| (thread.clone(), pane.clone()))
                     .collect()
             })
             .unwrap_or_default();
+        let active_review = current
+            .panels()
+            .into_iter()
+            .find_map(|p| panel_thread(&p).and_then(|t| open_for(t, cx)));
         for (thread, pane) in gone {
             let widened = pane.update(cx, |p, _| {
                 p.rest();
                 p.widened.take()
             });
             if let Some(widened) = widened {
-                self.dock.update(cx, |m, cx| m.restore_width(&widened, cx));
+                if let Some(other) = &active_review {
+                    // Switching straight from one thread's review to another:
+                    // keep the widened space and hand the original widths over
+                    // so closing the second review puts them back.
+                    other.update(cx, |p, _| {
+                        if p.widened.is_none() {
+                            p.widened = Some(widened);
+                        }
+                    });
+                } else {
+                    self.dock.update(cx, |m, cx| m.restore_width(&widened, cx));
+                }
             }
             if self.selected.as_deref() == Some(thread.as_str()) {
                 panes(cx).open.remove(&thread);
@@ -1349,6 +1457,14 @@ impl Composer {
     pub(crate) fn review_pane_told(&self, at: &At, cx: &mut Context<Self>) {
         if let Some(pane) = self.review_pane(cx) {
             pane.update(cx, |p, cx| p.settle(at, cx));
+        }
+    }
+
+    /// Closes the review beside the thread once the user sends a message,
+    /// freeing its widened space.
+    pub(crate) fn close_review_pane_on_send(&self, cx: &mut Context<Self>) {
+        if let Some(pane) = self.review_pane(cx) {
+            pane.update(cx, |p, cx| p.close_self(cx));
         }
     }
 
