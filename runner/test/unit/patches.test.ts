@@ -510,6 +510,17 @@ test('a tool patch (appliesTo) applies only where its name is found, from any pr
   const inShop = await loadPatchSet(sb, home, new Map(), [], [tool]);
   assert.deepEqual(inShop.patches.find((p) => p.id === 'storybook')?.matched, [path.join(sb, '.storybook')]);
   assert.deepEqual(inShop.patches.find((p) => p.id === 'any')?.matched?.map((m) => path.basename(m)), ['package.json']);
+  // Home itself is never matched: tools keep user-level settings there (like
+  // ~/.storybook), which must not apply to every thread or shadow a project's.
+  fs.mkdirSync(path.join(home, '.storybook'));
+  const miscPlain = await loadPatchSet(misc, home, new Map(), [], [tool]);
+  assert.equal(miscPlain.patches.find((p) => p.id === 'storybook'), undefined);
+  const inHome = await loadPatchSet(home, home, new Map(), [], [tool]);
+  assert.equal(inHome.patches.find((p) => p.id === 'storybook'), undefined);
+  const miscWithSb = await loadPatchSet(misc, home, new Map(), [{ folder: sb, projectId: 'p_sb' }], [tool]);
+  assert.equal(miscWithSb.patches.find((p) => p.id === 'storybook')?.folder, sb);
+  assert.deepEqual(miscWithSb.patches.find((p) => p.id === 'storybook')?.matched, [path.join(sb, '.storybook')]);
+  assert.equal(miscWithSb.panels.find((p) => p.id === 'storybook.storybook')?.projectId, 'p_sb');
   assert.equal(readPatchModule('x', 'project', '/x.ts', { appliesTo: 'a/*.tandem' }).info.error, 'appliesTo should be a name glob like "*.tandem", or a list of them (names in a folder, no slashes).');
 });
 

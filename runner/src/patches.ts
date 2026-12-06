@@ -186,11 +186,14 @@ async function warmPatchReads(dirs: FolderCache, cwd: string, home: string, root
 }
 
 // Where a tool patch applies for a thread: the first folder from the
-// thread's own up to home holding a name its globs match, else the same
-// from each of its projects' folders. Undefined when there's none, and the
-// patch isn't the thread's at all.
+// thread's own up to (not including) home holding a name its globs match,
+// else the same from each of its projects' folders. Home itself is skipped:
+// tools keep user-level settings there (like ~/.storybook), which would
+// otherwise match every thread under ~ and shadow a project folder's own.
+// Undefined when there's none, and the patch isn't the thread's at all.
 function placeTool(loaded: LoadedPatch, cwd: string, home: string, roots: ProjectFolder[], dirs: FolderCache): LoadedPatch | undefined {
   const globs = loaded.appliesTo!;
+  const homeDir = path.resolve(home);
   const matching = (dir: string): string[] => {
     // A hidden name (.git, .storybook) only for a glob that starts with a
     // dot itself, so "*" isn't every folder's .git but ".storybook" works.
@@ -201,7 +204,7 @@ function placeTool(loaded: LoadedPatch, cwd: string, home: string, roots: Projec
   };
   for (const start of [{ folder: cwd } as { folder: string; projectId?: string }, ...roots]) {
     let names: string[] = [];
-    const dir = findUp(start.folder, home, (d) => (names = matching(d)).length > 0);
+    const dir = findUp(start.folder, home, (d) => d !== homeDir && (names = matching(d)).length > 0);
     if (!dir) continue;
     const tag = start.projectId ? { projectId: start.projectId } : {};
     return {
