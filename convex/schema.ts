@@ -976,6 +976,14 @@ export const appSchema = defineSchema({
     // quickAsk is legacy (retained so existing rows still validate on deploy).
     kind: v.union(v.literal('send'), v.literal('respond'), v.literal('update'), v.literal('create'), v.literal('page'), v.literal('share'), v.literal('quickAsk'), v.literal('interrupt'), v.literal('call'), v.literal('schedule'), v.literal('picture'), v.literal('press'), v.literal('slashCommands'), v.literal('designReviews'), v.literal('respondReview'), v.literal('save')),
     args: v.any(),
+    // The phone or browser token that queued it (phone.ts queue), so only that
+    // token can cancel it. None on a runner's or the backend's own, and on a
+    // phone's from before 7 Dec 2026, which no token can cancel. The id as
+    // plain text, not v.id('tokens'): an id field on a machine's table makes
+    // the Machines page list the table it names (viewer.ts), and tokens has
+    // every token's hash.
+    // eslint-disable-next-line machines/no-optional-on-machine-tables -- app data set once at insert and the same in every state; absent on rows no token queued
+    issuerTokenId: v.optional(v.string()),
     state: v.union(v.literal('pending'), v.literal('taken'), v.literal('done'), v.literal('failed')),
     // The same, as its state machine has it (commandMachine.ts), which writes
     // `state` from it on every move. Required, once the backfill has given
