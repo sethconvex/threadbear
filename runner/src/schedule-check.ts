@@ -22,6 +22,7 @@ import fs, { digestOf } from './trusted-fs.ts';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { sleepClock } from './awake-timer.ts';
 import { atomicWriteFileSync } from './fsutil.ts';
 import { realpath, repoTop } from './module-scan.ts';
 import { IS_WINDOWS } from './platform.ts';
@@ -319,7 +320,7 @@ export function prepareCheckSpawn(p: {
   return { bin: shell, args: [...shellArgs, p.command], cwd, env };
 }
 
-export function runCheck(p: { command: string; cwd: string; home: string; scheduleId: string; timeoutMs?: number; env?: NodeJS.ProcessEnv }): Promise<CheckResult> {
+export function runCheck(p: { command: string; cwd: string; home: string; scheduleId: string; timeoutMs?: number; env?: NodeJS.ProcessEnv; clock?: { now(): number; slept(): number } }): Promise<CheckResult> {
   const state = checkStateFile(p.home, p.scheduleId);
   try {
     fs.mkdirSync(path.dirname(state), { recursive: true });
@@ -357,11 +358,24 @@ export function runCheck(p: { command: string; cwd: string; home: string; schedu
     };
     child.stdout?.on('data', take);
     child.stderr?.on('data', take);
-    const timer = setTimeout(() => {
+    const limit = p.timeoutMs ?? CHECK_TIMEOUT_MS;
+    const timeOut = () => {
       if (child.pid && !killGroup(child.pid, 'SIGKILL')) child.kill('SIGKILL');
       // Says how to give it longer, for the agent that reads it.
-      finish({ ok: false, output: clip(out, cutFront), why: `it took longer than ${Math.round((p.timeoutMs ?? CHECK_TIMEOUT_MS) / 1000)} seconds; the schedule's checkTimeoutSecs can give it up to ${MAX_CHECK_TIMEOUT_SECS}` });
-    }, p.timeoutMs ?? CHECK_TIMEOUT_MS);
+      finish({ ok: false, output: clip(out, cutFront), why: `it took longer than ${Math.round(limit / 1000)} seconds; the schedule's checkTimeoutSecs can give it up to ${MAX_CHECK_TIMEOUT_SECS}` });
+    };
+    // Only awake time counts: on a Mac setTimeout runs on through sleep, and
+    // a check begun in a dark wake timed out on waking (red-watch, 7 Dec 2026).
+    const clock = p.clock ?? sleepClock();
+    const at = clock.now();
+    const sleptAtStart = clock.slept();
+    const arm = (ms: number): NodeJS.Timeout =>
+      setTimeout(() => {
+        const awake = clock.now() - at - (clock.slept() - sleptAtStart);
+        if (awake < limit) timer = arm(limit - awake);
+        else timeOut();
+      }, ms);
+    let timer = arm(limit);
     child.on('error', (e) => finish({ ok: false, output: clip(out, cutFront), why: e.message }));
     child.on('close', (code, signal) => {
       if (code === 0) finish({ ok: true, output: clip(out, cutFront) });

@@ -119,6 +119,18 @@ test('runCheck: runs in the folder with a state file, keeps what it prints, and 
   assert.deepEqual(checkOutcome({ ok: true, output: '' }), { skip: 'Its check found nothing new.' });
 });
 
+// On a Mac, setTimeout runs on through sleep: a check begun in a dark wake
+// timed out on waking without having had its time (red-watch, 7 Dec 2026).
+test('runCheck: time the Mac slept mid-check does not count toward its timeout', async () => {
+  const home = tmpDir();
+  const cwd = tmpDir('tb-check-cwd-');
+  // Says it slept for the whole limit, the first time it's asked after starting.
+  let asks = 0;
+  const clock = { now: () => performance.now(), slept: () => (asks++ === 0 ? 0 : 300) };
+  const r = await runCheck({ command: `${sleepCommand(0.45)}; echo done`, cwd, home, scheduleId: 'abc', timeoutMs: 300, clock });
+  assert.deepEqual(r, { ok: true, output: 'done' });
+});
+
 // A check that keeps state reports each thing once, so what it printed has
 // to reach a thread even when a restart lands between the check and the
 // send (6 Nov 2026: schedule 54f11e8a's report was lost in a handover, and
