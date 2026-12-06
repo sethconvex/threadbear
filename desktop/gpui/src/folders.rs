@@ -2908,8 +2908,11 @@ impl Threadbear {
                     "Open in Finder".to_owned(),
                 )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // A folder panel of its own opens from a link's preview, so
+                // it opens as a link's file does (Daybreak 235; Gemini's
+                // review): an `.app` comes here too.
                 .on_click(move |_, _, cx| {
-                    crate::files::open_file_in_app(
+                    crate::open_gate::open_link_file(
                         &open_path,
                         crate::open_gate::Origin::ThisMac,
                         cx,

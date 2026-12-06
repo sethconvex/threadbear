@@ -544,7 +544,7 @@ impl ThreadPane {
             FileLinkAction::Finder => open_gate::reveal(&path, Origin::ThisMac, cx),
             // The pane belongs to the selected thread: a sub-agent's or a
             // project page's link goes to its app.
-            _ => open_gate::open_file(&path, Origin::ThisMac, cx),
+            _ => open_gate::open_link_file(&path, Origin::ThisMac, cx),
         }
     }
 

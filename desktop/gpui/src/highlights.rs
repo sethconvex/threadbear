@@ -337,6 +337,11 @@ pub(crate) enum MenuAction {
     OpenFile {
         path: String,
     },
+    /// A link row's `file:` URL, decoded: opened as a link's file is
+    /// (`open_link_file`, Daybreak 235).
+    OpenLinkFile {
+        path: String,
+    },
     OpenUrl {
         url: String,
     },
@@ -1157,6 +1162,9 @@ impl SidePane {
             }
             MenuAction::PreviewPage { url } => crate::files::open_web(&url, cx),
             MenuAction::OpenFile { path } => self.open_externally(&path, cx),
+            MenuAction::OpenLinkFile { path } => {
+                crate::open_gate::open_link_file(&path, self.origin(cx), cx)
+            }
             MenuAction::OpenUrl { url } => {
                 if core::is_web_page(&url) {
                     crate::files::open_web(&url, cx);
@@ -1387,7 +1395,7 @@ impl SidePane {
             items.push(MenuItem::action(
                 "Open",
                 "arrow.up.forward.app",
-                MenuAction::OpenFile { path },
+                MenuAction::OpenLinkFile { path },
             ));
         } else {
             let profiles = crate::reply_links::offered_profiles();
