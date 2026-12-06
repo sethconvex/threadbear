@@ -1012,6 +1012,16 @@ impl Composer {
             && self.done_heading_dropped(cx)
     }
 
+    /// Whether this composer is currently drawing an open Done card with its
+    /// Archive / Back to Inbox button (for key-hint automation dump).
+    #[cfg(feature = "automation")]
+    pub(crate) fn shows_done_archive(&self, cx: &App) -> bool {
+        let Some(card) = self.open_card(cx) else {
+            return false;
+        };
+        card.is_done() && !card.still_running() && !self.done_heading_dropped(cx)
+    }
+
     fn render_done_archive(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let pane = self.pane.upgrade()?;
         let summary = &pane.read(cx).summary;
@@ -1021,18 +1031,37 @@ impl Composer {
         // Already archived, it offers the way back instead (26 Nov: an
         // archived thread's card still said Archive).
         let (label, tip) = done_archive_words(summary.is_archived());
+        let archive_key = self.app.upgrade().and_then(|a| {
+            a.read(cx)
+                .shortcut_display(threadbear_core::shortcuts::ShortcutCommand::Archive)
+        });
+        let full_tip = match &archive_key {
+            Some(key) => format!("{tip} ({key})"),
+            None => tip.to_owned(),
+        };
         let this = cx.entity().downgrade();
         Some(
-            card_button(("done-archive", 0usize), label, ButtonLook::Plain, tip, cx)
-                .test_support()
-                .role(Role::Button)
-                .aria_label(tip)
-                .on_click(move |_event, window, cx| {
-                    if let Some(this) = this.upgrade() {
-                        this.update(cx, |this, cx| this.archive_thread(window, cx));
-                    }
-                })
-                .into_any_element(),
+            card_button(
+                ("done-archive", 0usize),
+                label,
+                ButtonLook::Plain,
+                full_tip,
+                cx,
+            )
+            .relative()
+            .test_support()
+            .role(Role::Button)
+            .aria_label(tip)
+            .on_click(move |_event, window, cx| {
+                if let Some(this) = this.upgrade() {
+                    this.update(cx, |this, cx| this.archive_thread(window, cx));
+                }
+            })
+            .children(crate::key_hints::hint(
+                archive_key,
+                crate::key_hints::Placement::Before,
+            ))
+            .into_any_element(),
         )
     }
 
@@ -3060,13 +3089,14 @@ pub(crate) fn card_button(
     id: impl Into<ElementId>,
     title: &str,
     look: ButtonLook,
-    tip: &'static str,
+    tip: impl Into<SharedString>,
     cx: &App,
 ) -> Stateful<Div> {
+    let tip: SharedString = tip.into();
     let (fill, text, edge) = match look {
         ButtonLook::Picked => (
             style::control_accent(cx),
-            gpui_kit::white(),
+            style::on_accent_text(cx),
             gpui_kit::transparent_black(),
         ),
         ButtonLook::Suggested => (
@@ -3169,7 +3199,7 @@ fn picking_button(
         .shadow(button_shadow())
         // The words turn as the fill passes their middle.
         .text_color(if filled > 0.5 {
-            gpui_kit::white()
+            style::on_accent_text(cx)
         } else {
             style::label_text(cx)
         })

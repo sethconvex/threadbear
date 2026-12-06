@@ -99,3 +99,40 @@ Feature: Settings
     Then Settings says the accent is "plum"
     When I press "Rows and turns closer together" in Settings
     Then Settings says the spacing is compact
+
+  @settings.general
+  Scenario: Picking a custom accent hex remembers it across preset switches and warns when low contrast
+    When I open Settings on "appearance"
+    And I press "Always dark, whatever the system is set to" in Settings
+    And I set the custom accent hex to "#E8006A"
+    Then Settings says the accent is "custom"
+    And Settings says the custom accent is "#e8006a"
+    And Settings says there is no accent contrast warning
+    When I set the custom accent hex to "not-a-hex"
+    Then Settings says the custom accent is "#e8006a"
+    When I press "Use Plum as the accent" in Settings
+    Then Settings says the accent is "plum"
+    And Settings says the custom accent is "#e8006a"
+    When I set the custom accent hex to "#111111"
+    Then Settings says there is an accent contrast warning
+
+  @settings.general
+  Scenario: Picking a background preset or custom hex applies to that look and refuses unreadable colours
+    When I open Settings on "appearance"
+    And I press "Always dark, whatever the system is set to" in Settings
+    And I press "Use Pure black as the background" in Settings
+    Then Settings says the dark background is "#000000"
+    And Settings says the window background is "#000000"
+    When I set the custom background hex to "#ffffff"
+    Then Settings says the dark background is "#000000"
+    And Settings says there is a background contrast warning
+    When I set the custom background hex to "#120c18"
+    Then Settings says the dark background is "#120c18"
+    And Settings says the window background is "#120c18"
+    And Settings says there is no background contrast warning
+    When I press "Always light, whatever the system is set to" in Settings
+    And I press "Use Paper as the background" in Settings
+    Then Settings says the light background is "#faf6ee"
+    And Settings says the window background is "#faf6ee"
+    When I press "Always dark, whatever the system is set to" in Settings
+    Then Settings says the window background is "#120c18"

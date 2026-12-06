@@ -2,6 +2,7 @@
 // app's ThreadbearCore: the inbox's rules and how a thread's events become
 // rows. Keeping it out of the GPUI crate means its tests need no graphics
 // libraries and take seconds.
+pub mod accent;
 pub mod activity;
 pub mod agent_plugins;
 pub mod app_update;

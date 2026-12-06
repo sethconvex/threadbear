@@ -64,6 +64,19 @@ pub struct Saved {
     pub appearance: Option<String>,
     /// Appearance's accent, `style::Accent`'s name. None is the system's.
     pub accent: Option<String>,
+    /// `accentCustom`: remembered custom accent hex ("#rrggbb"), kept apart
+    /// from `accent` so switching to a preset and back brings it again.
+    pub accent_custom: Option<String>,
+    /// `backgroundDark`: custom dark window background ("#rrggbb"). None uses
+    /// the system dark window background.
+    pub background_dark: Option<String>,
+    /// `backgroundLight`: custom light window background ("#rrggbb"). None uses
+    /// the system light window background.
+    pub background_light: Option<String>,
+    /// `backgroundDarkCustom`: remembered custom dark background hex.
+    pub background_dark_custom: Option<String>,
+    /// `backgroundLightCustom`: remembered custom light background hex.
+    pub background_light_custom: Option<String>,
     /// Appearance's Spacing: Some(true) is Compact. None is Roomy.
     pub compact: Option<bool>,
     /// Appearance's Font, `style::Font`'s name. None is the system's.
@@ -442,5 +455,41 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(written["somethingNewer"], serde_json::json!({ "on": true }));
         assert_eq!(written["textZoomPercent"], 110);
+    }
+
+    #[test]
+    fn custom_accent_and_background_keys_round_trip() {
+        let path = temp_file("custom-colours");
+        let mut s = Settings::load_from(path.clone());
+        s.saved.accent = Some("custom".into());
+        s.saved.accent_custom = Some("#e8006a".into());
+        s.saved.background_dark = Some("#000000".into());
+        s.saved.background_light = Some("#faf6ee".into());
+        s.saved.background_dark_custom = Some("#140c18".into());
+        s.saved.background_light_custom = Some("#f4f0ff".into());
+        s.save();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for key in [
+            "\"accentCustom\": \"#e8006a\"",
+            "\"backgroundDark\": \"#000000\"",
+            "\"backgroundLight\": \"#faf6ee\"",
+            "\"backgroundDarkCustom\": \"#140c18\"",
+            "\"backgroundLightCustom\": \"#f4f0ff\"",
+        ] {
+            assert!(text.contains(key), "{key} in {text}");
+        }
+        let read = Settings::load_from(path);
+        assert_eq!(read.saved.accent.as_deref(), Some("custom"));
+        assert_eq!(read.saved.accent_custom.as_deref(), Some("#e8006a"));
+        assert_eq!(read.saved.background_dark.as_deref(), Some("#000000"));
+        assert_eq!(read.saved.background_light.as_deref(), Some("#faf6ee"));
+        assert_eq!(
+            read.saved.background_dark_custom.as_deref(),
+            Some("#140c18")
+        );
+        assert_eq!(
+            read.saved.background_light_custom.as_deref(),
+            Some("#f4f0ff")
+        );
     }
 }

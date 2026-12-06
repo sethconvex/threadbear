@@ -3,7 +3,7 @@ import { Then, When } from '@cucumber/cucumber';
 import type { ThreadbearWorld } from '../support/world.ts';
 
 /** The Settings window while it's open, from either app's dump. */
-type SettingsInfo = { tab: string; search?: string; searchResults?: string[]; accent?: string; compact?: boolean; keepAwake?: boolean | null; fullSync?: boolean | null; spareWeek?: boolean | null; quietInbox?: boolean | null; modelWeeks?: { switch: string; on: boolean } | null; privateFolders?: string[] | null; labReviewers?: string[] | null; labPanel?: string[] | null };
+type SettingsInfo = { tab: string; search?: string; searchResults?: string[]; accent?: string; accentCustom?: string | null; accentWarning?: boolean; backgroundDark?: string | null; backgroundLight?: string | null; backgroundWarning?: boolean; windowBackground?: string; compact?: boolean; keepAwake?: boolean | null; fullSync?: boolean | null; spareWeek?: boolean | null; quietInbox?: boolean | null; modelWeeks?: { switch: string; on: boolean } | null; privateFolders?: string[] | null; labReviewers?: string[] | null; labPanel?: string[] | null };
 const shown = (d: unknown) => (d as { settingsWindow?: SettingsInfo | null }).settingsWindow;
 
 When('I open Settings', async function (this: ThreadbearWorld) {
@@ -98,6 +98,46 @@ Then('Settings says the accent is {string}', async function (this: ThreadbearWor
 
 Then('Settings says the spacing is compact', async function (this: ThreadbearWorld) {
   await this.until('Compact spacing', (d) => shown(d)?.compact === true);
+});
+
+When('I set the custom accent hex to {string}', async function (this: ThreadbearWorld, hex: string) {
+  await this.app.do({ cmd: 'accent-hex', hex });
+});
+
+When('I set the custom background hex to {string}', async function (this: ThreadbearWorld, hex: string) {
+  await this.app.do({ cmd: 'background-hex', hex });
+});
+
+Then('Settings says the custom accent is {string}', async function (this: ThreadbearWorld, hex: string) {
+  await this.until(`custom accent ${hex}`, (d) => shown(d)?.accentCustom === hex);
+});
+
+Then('Settings says there is an accent contrast warning', async function (this: ThreadbearWorld) {
+  await this.until('accent contrast warning', (d) => shown(d)?.accentWarning === true);
+});
+
+Then('Settings says there is no accent contrast warning', async function (this: ThreadbearWorld) {
+  await this.until('no accent contrast warning', (d) => shown(d)?.accentWarning === false);
+});
+
+Then('Settings says the dark background is {string}', async function (this: ThreadbearWorld, hex: string) {
+  await this.until(`dark background ${hex}`, (d) => shown(d)?.backgroundDark === hex);
+});
+
+Then('Settings says the light background is {string}', async function (this: ThreadbearWorld, hex: string) {
+  await this.until(`light background ${hex}`, (d) => shown(d)?.backgroundLight === hex);
+});
+
+Then('Settings says the window background is {string}', async function (this: ThreadbearWorld, hex: string) {
+  await this.until(`window background ${hex}`, (d) => shown(d)?.windowBackground === hex);
+});
+
+Then('Settings says there is a background contrast warning', async function (this: ThreadbearWorld) {
+  await this.until('background contrast warning', (d) => shown(d)?.backgroundWarning === true);
+});
+
+Then('Settings says there is no background contrast warning', async function (this: ThreadbearWorld) {
+  await this.until('no background contrast warning', (d) => shown(d)?.backgroundWarning === false);
 });
 
 // Settings > General > Usage (features/usage.feature).

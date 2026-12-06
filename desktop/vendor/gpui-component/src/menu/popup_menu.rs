@@ -59,6 +59,9 @@ pub enum PopupMenuItem {
         handler: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
         // Threadbear's change (MenuTrailing).
         trailing: Option<MenuTrailing>,
+        // Threadbear's change: a shortcut label shown on the right when the item
+        // uses an on_click handler instead of a bound GPUI action.
+        shortcut: Option<SharedString>,
     },
     /// A menu item with custom element render.
     ElementItem {
@@ -92,7 +95,17 @@ impl PopupMenuItem {
             is_link: false,
             handler: None,
             trailing: None,
+            shortcut: None,
         }
+    }
+
+    /// Threadbear's change: a shortcut display string ("⌘E") shown right-aligned
+    /// like a bound action's key. Only for [`PopupMenuItem::Item`].
+    pub fn shortcut(mut self, text: impl Into<SharedString>) -> Self {
+        if let PopupMenuItem::Item { shortcut, .. } = &mut self {
+            *shortcut = Some(text.into());
+        }
+        self
     }
 
     /// Threadbear's change: a button at the line's right end while it's
@@ -250,6 +263,7 @@ impl PopupMenuItem {
             is_link: true,
             handler: Some(Rc::new(move |_, _, cx| cx.open_url(&href))),
             trailing: None,
+            shortcut: None,
         }
     }
 
@@ -1438,6 +1452,7 @@ impl PopupMenu {
                 disabled,
                 is_link,
                 trailing,
+                shortcut,
                 ..
             } => {
                 // Its space is kept while the line isn't highlighted, so the
@@ -1468,9 +1483,19 @@ impl PopupMenu {
                 });
                 let show_link_icon = *is_link && self.external_link_icon;
                 let action = action.as_ref().map(|action| action.boxed_clone());
-                let key = self
+                let key: Option<AnyElement> = self
                     .render_key_binding(action, window, cx)
-                    .map(|key| key.text_color(secondary));
+                    .map(|key| key.text_color(secondary).into_any_element())
+                    .or_else(|| {
+                        shortcut.clone().map(|text| {
+                            div()
+                                .flex_none()
+                                .text_color(secondary)
+                                .whitespace_nowrap()
+                                .child(text)
+                                .into_any_element()
+                        })
+                    });
 
                 this.when(!disabled, |this| {
                     this.on_click(cx.listener(move |this, event, window, cx| {

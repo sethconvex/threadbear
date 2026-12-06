@@ -677,6 +677,9 @@ shown on the composer (the box you type in) and changed by clicking it.
   ahead (or Return in an empty message box) lets it start, back in the mode
   the thread had before. Send back, or just writing what you'd change, has
   it plan again. Once it's working, the same card ticks off its steps.
+  While it plans, your saved Always allow rules don't apply and its cards
+  offer no Always allow, and only you take it out of Plan first (Go ahead,
+  or changing its mode): the agent can't switch itself, or another thread.
   On the iPhone app the plan shows as a card in the thread: tap it to read
   the whole plan, copy it, or share it as a Markdown file (Save to Files,
   Notes, AirDrop). Typing what should change sends it back. Go ahead is
@@ -1042,9 +1045,10 @@ next thread comes in. If it was the last one in the Inbox (archived or
 hibernated), confetti pops from the empty Inbox. When you archive one, a note saying so floats at
 the top of the thread panel for a few seconds (longer while the pointer's
 on it): Undo puts the thread back, and a click anywhere else on it opens
-the thread. Its x, or a sideways two-finger swipe on it, puts the note
+the thread. Hibernating a thread that was awake shows the same note, saying
+Hibernated, and its Undo wakes it. Its x, or a sideways two-finger swipe on it, puts the note
 away early. In the desktop app on a Mac, ⌘Z brings back the last thread you
-archived, then the one before, up to seven, even after the note has
+archived or hibernated, then the one before, up to seven, even after the note has
 gone. It works outside a text box or in an empty message box; while
 there's typing in the box to undo (words, or ones you've just cleared),
 ⌘Z undoes that first. The Archived section at the foot of the list has
@@ -2020,7 +2024,9 @@ of their first message as their title.
 
 Logins are grouped into pools, one for Claude and one for Codex to begin
 with (Settings > Pools). Picking a model starts the thread on a login
-that offers it. A new thread in a pool starts on the login with room whose
+that offers it. A pool kept for certain folders is where new threads in
+them start; picked for a thread anywhere else, it's for that thread only,
+and the next one goes back to your usual pool. A new thread in a pool starts on the login with room whose
 weekly limit resets soonest, so a week's leftover gets spent before it's
 lost rather than draining the login with the most room. A login is used
 until it's all but out (under 1% left), so none of a week goes to waste. When
@@ -2485,6 +2491,7 @@ key:
 - Show Scheduled: `showScheduled`, ⌘2
 - Show Projects: `showProjects`, ⌘3
 - Show Librarian: `showLibrarian`, ⌘4
+- Show Recipes: `showRecipes`, ⌘5
 - Show Hibernating: `showHibernating`, no key
 - Show Archived: `showArchived`, no key
 - Settings: `settings`, ⌘,
@@ -3320,10 +3327,20 @@ app opens.
 - **Light or dark**: three pictures. Same as the Mac (Same as Windows on
   Windows) follows the system's own setting: System Settings > Appearance,
   or Settings > Personalization > Colors > Choose your mode on Windows.
+- **Background**: the window and sidebar background for the look currently
+  showing (Light and Dark each remember their own colour, so Same as the Mac
+  switches between them). Pick the system default, one of four presets
+  (Pure black, Midnight, Warm dark and Forest in Dark; Pure white, Paper,
+  Mist and Blush in Light), or **+** to pick any custom hex colour. Colours
+  whose text contrast falls below 4.5:1 are refused so text stays readable.
 - **Accent**: the colour of buttons, ticks, the outline of a card that
   needs you and the tint behind your own messages. The first dot is the
-  Mac's accent (blue elsewhere); the rest are bear colours (Fur, Honey,
-  Berry, Rose, Plum, Sky, Moss and Slate), from Wayne Sutton's fork.
+  Mac's accent (blue elsewhere); the next eight are bear colours (Fur, Honey,
+  Berry, Rose, Plum, Sky, Moss and Slate), from Wayne Sutton's fork; the
+  last dot (**+**) picks any custom hex colour (kept per device). Text on
+  accent fills switches automatically between white and near-black for
+  contrast, and a line warns if the accent is under 3:1 against the active
+  background.
 - **Spacing**: Roomy, or Compact for shorter sidebar rows and less room
   around each of your messages, so more fits.
 - **Text size**: Smaller, Normal or Larger, the same as View > Zoom

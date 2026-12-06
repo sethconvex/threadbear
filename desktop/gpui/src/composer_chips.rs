@@ -544,11 +544,20 @@ impl Composer {
             }
             // This Mac: "+", then the machine chip on a new thread.
             (None, _) => {
+                let attach_key = self.app.upgrade().and_then(|a| {
+                    a.read(cx)
+                        .shortcut_display(threadbear_core::shortcuts::ShortcutCommand::AttachFiles)
+                });
                 row = row.child(
                     div()
+                        .relative()
                         .flex_none()
                         .ml(px(-7.))
-                        .child(self.render_plus(&data, window, cx)),
+                        .child(self.render_plus(&data, window, cx))
+                        .children(crate::key_hints::hint(
+                            attach_key,
+                            crate::key_hints::Placement::Above,
+                        )),
                 );
                 let others = self.app.upgrade().is_some_and(|a| {
                     let remote = &a.read(cx).remote;
@@ -655,6 +664,18 @@ impl Composer {
                 .app
                 .upgrade()
                 .is_some_and(|a| a.read(cx).schedules_supported);
+        let attach_key = self.app.upgrade().and_then(|a| {
+            a.read(cx)
+                .shortcut_display(threadbear_core::shortcuts::ShortcutCommand::AttachFiles)
+        });
+        let plus_tip = match &attach_key {
+            Some(key) => {
+                format!(
+                    "Attach images or Markdown, change the folder or schedule the message ({key})"
+                )
+            }
+            None => "Attach images or Markdown, change the folder or schedule the message".into(),
+        };
         let trigger = ChipTrigger {
             busy: self.chips_busy(cx).1,
             badge: None,
@@ -662,7 +683,7 @@ impl Composer {
             kind: TriggerKind::Plus,
             title: SharedString::default(),
             icon: None,
-            tip: "Attach images or Markdown, change the folder or schedule the message".into(),
+            tip: plus_tip.into(),
             selected: false,
         };
         // Spinning while a folder change lands, and no menu till then.
@@ -679,11 +700,12 @@ impl Composer {
                 let (popover2, c2) = (popover.clone(), composer.clone());
                 v_flex()
                     .w(gpui_kit::px(260.))
-                    .child(menu_row(
+                    .child(menu_row_with_shortcut(
                         "attach",
                         Some(IconName::Image),
                         "Attach images or Markdown…",
                         None,
+                        attach_key.as_deref(),
                         false,
                         window,
                         cx,
@@ -1678,6 +1700,24 @@ fn menu_row(
     cx: &mut App,
     action: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    menu_row_with_shortcut(id, icon, title, subtitle, None, checked, window, cx, action)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches menu_row plus an optional right-aligned shortcut label"
+)]
+fn menu_row_with_shortcut(
+    id: impl Into<ElementId>,
+    icon: Option<IconName>,
+    title: &str,
+    subtitle: Option<&str>,
+    shortcut: Option<&str>,
+    checked: bool,
+    window: &mut Window,
+    cx: &mut App,
+    action: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     let _ = window;
     style::menu::row(id, icon.map(Icon::from), cx)
         // Found by its words, as scripts click a menu's line.
@@ -1700,6 +1740,17 @@ fn menu_row(
                     )
                 }),
         )
+        .when_some(shortcut, |s, key| {
+            s.child(
+                div()
+                    .flex_none()
+                    .ml(gpui_kit::px(10.))
+                    .text_size(gpui_kit::px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .whitespace_nowrap()
+                    .child(key.to_owned()),
+            )
+        })
         .when(checked, |s| s.child(style::menu::tick(cx)))
 }
 

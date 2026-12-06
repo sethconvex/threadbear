@@ -433,10 +433,11 @@ impl Threadbear {
             self.new_thread.picks.account = None;
             self.new_thread.picks.pool = Some(pool.to_owned());
             self.new_thread.picks.provider = provider.clone();
+            let folder_kept = logins.pool(pool).is_some_and(|p| !p.folders.is_empty());
             self.new_thread
                 .prefs
                 .remembered
-                .used_pool(pool, provider.as_deref());
+                .used_pool(pool, folder_kept, provider.as_deref());
         }
         let provider = self.with_draft(&logins, |d| d.provider());
         if let Some(model) = params.get("model") {

@@ -129,7 +129,7 @@ impl SettingsSection {
             Self::Quitting => "general quitting ask before quitting quit confirm cmd+q close app",
             Self::Updates => "general updates from mike bring them in releases fork upstream",
             Self::Appearance => {
-                "appearance theme look same as the mac windows light dark accent color colour bear spacing roomy compact text size zoom font allo system serif mono"
+                "appearance theme look same as the mac windows light dark background pure black midnight paper custom hex accent color colour bear spacing roomy compact text size zoom font allo system serif mono"
             }
             Self::Panels => {
                 "appearance panels move panels by their background drag open pull requests in the pane pr github dock layout"

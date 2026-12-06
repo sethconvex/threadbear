@@ -17,6 +17,7 @@ use crate::spinner::Spinner;
 use crate::{call, icons, style};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -284,6 +285,17 @@ pub(crate) struct SettingsWindow {
     search: Entity<InputState>,
     /// The ding's volume (Notifications).
     volume: Entity<SliderState>,
+    /// Appearance's Custom accent picker, and open/sync guards.
+    accent_picker: Entity<ColorPickerState>,
+    accent_picker_open: bool,
+    accent_picker_syncing: bool,
+    /// Appearance's Custom background picker (active look), and open/sync guards.
+    background_picker: Entity<ColorPickerState>,
+    background_picker_open: bool,
+    background_picker_syncing: bool,
+    /// Shown quietly under Background when a picked hex fails the 4.5:1 text
+    /// contrast guard for the active look: `(for_dark, message)`.
+    background_rejected: Option<(bool, &'static str)>,
     scroll: ScrollHandle,
     /// The list of sections down the left: up and down move through them
     /// while it has the keyboard, which it has as the window opens and
@@ -539,6 +551,92 @@ impl SettingsWindow {
                 })
                 .ok();
         }));
+        let accent_start = style::custom_accent()
+            .unwrap_or_else(|| style::rgba_u32(Rgba::from(style::control_accent(cx))));
+        let accent_picker = cx.new(|cx| {
+            ColorPickerState::new(window, cx).default_value(Hsla::from(rgb(accent_start)))
+        });
+        subs.push(cx.subscribe_in(
+            &accent_picker,
+            window,
+            |this, _, ev: &ColorPickerEvent, window, cx| {
+                if this.accent_picker_syncing {
+                    return;
+                }
+                if let ColorPickerEvent::Change(Some(colour)) = ev {
+                    this.apply_custom_accent(style::rgba_u32(Rgba::from(*colour)), window, cx);
+                }
+            },
+        ));
+        let accent_hex_input = accent_picker.read(cx).hex_input().clone();
+        subs.push(cx.subscribe_in(
+            &accent_hex_input,
+            window,
+            |this, input, ev: &InputEvent, window, cx| {
+                if !this.accent_picker_syncing && matches!(ev, InputEvent::Change) {
+                    let text = input.read(cx).value();
+                    if let Some(colour) = threadbear_core::accent::parse_hex(text.as_str()) {
+                        this.apply_custom_accent(colour, window, cx);
+                    }
+                }
+            },
+        ));
+        subs.push(
+            cx.observe_in(&accent_picker, window, |this, picker, window, cx| {
+                let open = picker.read(cx).is_open();
+                if open && !this.accent_picker_open {
+                    this.accent_picker_opened(&picker, window, cx);
+                }
+                this.accent_picker_open = open;
+            }),
+        );
+
+        let dark_now = cx.theme().is_dark();
+        let bg_start = style::custom_background(dark_now)
+            .or_else(|| style::background_override(dark_now))
+            .unwrap_or_else(|| style::rgba_u32(Rgba::from(cx.theme().background)));
+        let background_picker =
+            cx.new(|cx| ColorPickerState::new(window, cx).default_value(Hsla::from(rgb(bg_start))));
+        subs.push(cx.subscribe_in(
+            &background_picker,
+            window,
+            |this, _, ev: &ColorPickerEvent, window, cx| {
+                if this.background_picker_syncing {
+                    return;
+                }
+                if let ColorPickerEvent::Change(Some(colour)) = ev {
+                    this.apply_custom_background(
+                        cx.theme().is_dark(),
+                        style::rgba_u32(Rgba::from(*colour)),
+                        window,
+                        cx,
+                    );
+                }
+            },
+        ));
+        let bg_hex_input = background_picker.read(cx).hex_input().clone();
+        subs.push(cx.subscribe_in(
+            &bg_hex_input,
+            window,
+            |this, input, ev: &InputEvent, window, cx| {
+                if !this.background_picker_syncing && matches!(ev, InputEvent::Change) {
+                    let text = input.read(cx).value();
+                    if let Some(colour) = threadbear_core::accent::parse_hex(text.as_str()) {
+                        this.apply_custom_background(cx.theme().is_dark(), colour, window, cx);
+                    }
+                }
+            },
+        ));
+        subs.push(
+            cx.observe_in(&background_picker, window, |this, picker, window, cx| {
+                let open = picker.read(cx).is_open();
+                if open && !this.background_picker_open {
+                    this.background_picker_opened(&picker, window, cx);
+                }
+                this.background_picker_open = open;
+            }),
+        );
+
         let mut this = SettingsWindow {
             app,
             client,
@@ -559,6 +657,13 @@ impl SettingsWindow {
             keyboard: Default::default(),
             search,
             volume,
+            accent_picker,
+            accent_picker_open: false,
+            accent_picker_syncing: false,
+            background_picker,
+            background_picker_open: false,
+            background_picker_syncing: false,
+            background_rejected: None,
             scroll: ScrollHandle::new(),
             sidebar_focus: cx.focus_handle(),
             _subs: subs,
@@ -1497,10 +1602,279 @@ impl SettingsWindow {
         )
     }
 
+    pub(crate) fn apply_custom_accent(
+        &mut self,
+        colour: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if style::accent_choice() == style::Accent::Custom && style::custom_accent() == Some(colour)
+        {
+            return;
+        }
+        self.app
+            .update(cx, |app, cx| app.set_custom_accent(colour, window, cx))
+            .ok();
+        cx.notify();
+    }
+
+    fn accent_picker_opened(
+        &mut self,
+        picker: &Entity<ColorPickerState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let kept = style::custom_accent();
+        let shown = kept.unwrap_or_else(|| style::rgba_u32(Rgba::from(style::control_accent(cx))));
+        self.accent_picker_syncing = true;
+        picker.update(cx, |p, cx| p.set_value(Hsla::from(rgb(shown)), window, cx));
+        self.accent_picker_syncing = false;
+        if kept.is_some() && style::accent_choice() != style::Accent::Custom {
+            self.app
+                .update(cx, |app, cx| {
+                    app.set_accent(style::Accent::Custom, window, cx)
+                })
+                .ok();
+        }
+    }
+
+    pub(crate) fn apply_custom_background(
+        &mut self,
+        dark: bool,
+        colour: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !threadbear_core::accent::background_readable(colour, dark) {
+            self.background_rejected = Some((
+                dark,
+                if dark {
+                    "Too bright for dark text (needs 4.5:1 contrast)"
+                } else {
+                    "Too dark for light text (needs 4.5:1 contrast)"
+                },
+            ));
+            cx.notify();
+            return;
+        }
+        self.background_rejected = None;
+        if style::background_override(dark) == Some(colour)
+            && style::custom_background(dark) == Some(colour)
+        {
+            return;
+        }
+        self.app
+            .update(cx, |app, cx| {
+                app.set_background(dark, Some(colour), true, window, cx)
+            })
+            .ok();
+        cx.notify();
+    }
+
+    fn background_picker_opened(
+        &mut self,
+        picker: &Entity<ColorPickerState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dark = cx.theme().is_dark();
+        let kept = style::custom_background(dark);
+        let shown = kept
+            .or_else(|| style::background_override(dark))
+            .unwrap_or_else(|| style::rgba_u32(Rgba::from(cx.theme().background)));
+        self.background_picker_syncing = true;
+        picker.update(cx, |p, cx| p.set_value(Hsla::from(rgb(shown)), window, cx));
+        self.background_picker_syncing = false;
+        if let Some(colour) = kept.filter(|c| style::background_override(dark) != Some(*c)) {
+            self.background_rejected = None;
+            self.app
+                .update(cx, |app, cx| {
+                    app.set_background(dark, Some(colour), false, window, cx)
+                })
+                .ok();
+        }
+    }
+
+    fn custom_colour_dot(
+        id: &'static str,
+        tip: &'static str,
+        colour: Option<u32>,
+        on: bool,
+        picker: &Entity<ColorPickerState>,
+        cx: &App,
+    ) -> AnyElement {
+        const FILLED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="12" fill="black"/></svg>"#;
+        const EMPTY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="10.8"/><path d="M12 7.5v9M7.5 12h9"/></svg>"#;
+        let (data, tint) = match colour {
+            Some(hex) => (FILLED, Hsla::from(rgb(hex))),
+            None => (EMPTY, style::secondary_text(cx)),
+        };
+        let swatch = Icon::default()
+            .data(data)
+            .with_size(px(16.))
+            .text_color(tint);
+        div()
+            .id(id)
+            .test_support()
+            .a11y_role(Role::Button)
+            .aria_label(tip)
+            .tip(tip)
+            .cursor_pointer()
+            .size(px(24.))
+            .rounded_full()
+            .border(px(2.))
+            .border_color(if on {
+                style::primary_opacity(cx, 0.6)
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .p(px(2.))
+            .child(ColorPicker::new(picker).icon(swatch))
+            .into_any_element()
+    }
+
+    fn appearance_background_row(&self, dark_now: bool, cx: &mut Context<Self>) -> AnyElement {
+        let app = self.app.clone();
+        let (sys_light, sys_dark) = style::system_window_backgrounds();
+        let sys_bg = if dark_now { sys_dark } else { sys_light };
+        let bg_now = style::background_override(dark_now);
+        let presets = threadbear_core::accent::background_presets(dark_now);
+        let is_preset = bg_now.is_some_and(|c| presets.iter().any(|p| p.rgb == c));
+        let bg_custom_on = bg_now.is_some() && !is_preset;
+        let bg_sys_tip: SharedString = if dark_now {
+            if cfg!(target_os = "macos") {
+                "Use the Mac's dark background".into()
+            } else {
+                "Use the default dark background".into()
+            }
+        } else if cfg!(target_os = "macos") {
+            "Use the Mac's light background".into()
+        } else {
+            "Use the default light background".into()
+        };
+        let mut backgrounds = h_flex().gap(px(8.)).items_center().child({
+            let app = app.clone();
+            let me = cx.entity().downgrade();
+            background_dot(
+                "settings-background-system",
+                sys_bg,
+                bg_now.is_none(),
+                bg_sys_tip,
+                cx,
+                move |_, window, cx| {
+                    me.update(cx, |this, _| this.background_rejected = None)
+                        .ok();
+                    if let Some(app) = app.upgrade() {
+                        app.update(cx, |app, cx| {
+                            app.set_background(dark_now, None, false, window, cx);
+                        });
+                    }
+                },
+            )
+        });
+        for preset in presets {
+            let app = app.clone();
+            let me = cx.entity().downgrade();
+            let rgb_val = preset.rgb;
+            let tip: SharedString = format!("Use {} as the background", preset.title).into();
+            backgrounds = backgrounds.child(background_dot(
+                SharedString::from(format!("settings-background-{}", preset.name)),
+                rgb_val,
+                bg_now == Some(rgb_val),
+                tip,
+                cx,
+                move |_, window, cx| {
+                    me.update(cx, |this, _| this.background_rejected = None)
+                        .ok();
+                    if let Some(app) = app.upgrade() {
+                        app.update(cx, |app, cx| {
+                            app.set_background(dark_now, Some(rgb_val), false, window, cx);
+                        });
+                    }
+                },
+            ));
+        }
+        backgrounds = backgrounds.child(Self::custom_colour_dot(
+            "settings-background-custom",
+            if dark_now {
+                "Pick your own dark background colour"
+            } else {
+                "Pick your own light background colour"
+            },
+            style::custom_background(dark_now),
+            bg_custom_on,
+            &self.background_picker,
+            cx,
+        ));
+        let bg_label = h_flex()
+            .gap(px(6.))
+            .items_center()
+            .child(div().text_size(px(13.)).child("Background"))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(style::secondary_text(cx))
+                    .child(if dark_now { "(Dark)" } else { "(Light)" }),
+            )
+            .into_any_element();
+        let mut bg_row = v_flex().child(row_with(bg_label, backgrounds.into_any_element(), cx));
+        if let Some((_, message)) = self
+            .background_rejected
+            .filter(|(for_dark, _)| *for_dark == dark_now)
+        {
+            bg_row = bg_row.child(
+                div()
+                    .id("settings-background-warning")
+                    .px(px(ROW_INSET))
+                    .pb(px(8.))
+                    .text_size(px(12.))
+                    .text_color(style::needs_you_text(cx))
+                    .child(message),
+            );
+        }
+        bg_row.into_any_element()
+    }
+
+    fn appearance_accent_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let app = self.app.clone();
+        let accent_now = style::accent_choice();
+        let accents = h_flex()
+            .gap(px(8.))
+            .items_center()
+            .children(style::Accent::PRESETS.into_iter().map(|choice| {
+                let app = app.clone();
+                accent_dot(choice, choice == accent_now, cx, move |_, window, cx| {
+                    if let Some(app) = app.upgrade() {
+                        app.update(cx, |app, cx| app.set_accent(choice, window, cx));
+                    }
+                })
+            }))
+            .child(Self::custom_colour_dot(
+                "settings-accent-custom",
+                "Pick your own accent colour",
+                style::custom_accent(),
+                accent_now == style::Accent::Custom,
+                &self.accent_picker,
+                cx,
+            ));
+        let mut accent_row = v_flex().child(row("Accent", accents, cx));
+        if style::accent_hard_to_see(cx) {
+            accent_row = accent_row.child(
+                div()
+                    .id("settings-accent-warning")
+                    .px(px(ROW_INSET))
+                    .pb(px(8.))
+                    .text_size(px(12.))
+                    .text_color(style::needs_you_text(cx))
+                    .child("Hard to see on this background"),
+            );
+        }
+        accent_row.into_any_element()
+    }
+
     /// The appearance is this app's own, so it's here while the runner's away
-    /// too. Light or dark as pictures, then the accent, spacing, text size
-    /// and font (Mike picked these from three directions, 17 Nov). Each
-    /// changes every window as it's clicked.
+    /// too. Light or dark as pictures, then the background, accent, spacing,
+    /// text size and font. Each changes every window as it's clicked.
     fn appearance_section(
         &mut self,
         crumb: Option<SearchCrumb>,
@@ -1508,6 +1882,7 @@ impl SettingsWindow {
     ) -> AnyElement {
         let app = self.app.clone();
         let current = style::appearance();
+        let dark_now = cx.theme().is_dark();
         let looks = h_flex()
             .gap(px(14.))
             .children(style::Appearance::ALL.into_iter().map(|choice| {
@@ -1523,19 +1898,8 @@ impl SettingsWindow {
                     }
                 })
             }));
-        let accent_now = style::accent_choice();
-        let accents =
-            h_flex()
-                .gap(px(8.))
-                .items_center()
-                .children(style::Accent::ALL.into_iter().map(|choice| {
-                    let app = app.clone();
-                    accent_dot(choice, choice == accent_now, cx, move |_, window, cx| {
-                        if let Some(app) = app.upgrade() {
-                            app.update(cx, |app, cx| app.set_accent(choice, window, cx));
-                        }
-                    })
-                }));
+        let bg_row = self.appearance_background_row(dark_now, cx);
+        let accent_row = self.appearance_accent_row(cx);
         let compact = style::compact();
         let spacing = segmented(
             [
@@ -1661,7 +2025,8 @@ impl SettingsWindow {
                     .pb(px(10.))
                     .child(looks)
                     .into_any_element(),
-                row("Accent", accents, cx),
+                bg_row,
+                accent_row,
                 row("Spacing", spacing, cx),
                 row("Text size", text_size, cx),
                 row("Font", font, cx),
@@ -2649,12 +3014,15 @@ fn look_tile(
     let ring = style::control_accent(cx);
     let tint = style::control_accent(cx);
     let half = |dark: bool| {
-        let (side, main, line) = if dark {
+        if let Some(custom) = style::background_override(dark) {
+            let bg = rgb(custom);
+            let line = if dark { rgb(0x3a3a3a) } else { rgb(0xcfcfcf) };
+            (bg, bg, line)
+        } else if dark {
             (rgb(0x262626), rgb(0x1c1c1c), rgb(0x4a4a4a))
         } else {
             (rgb(0xececec), rgb(0xffffff), rgb(0xcfcfcf))
-        };
-        (side, main, line)
+        }
     };
     let picture = |dark: bool| {
         let (side, main, line) = half(dark);
@@ -2747,6 +3115,44 @@ fn look_tile(
                 .text_size(px(12.))
                 .text_color(if on { fg } else { faint })
                 .child(choice.title()),
+        )
+        .into_any_element()
+}
+
+/// One background preset dot: a circle in its colour with a subtle hairline
+/// border so Pure black and Pure white remain distinct against the window.
+fn background_dot(
+    id: impl Into<ElementId>,
+    colour: u32,
+    on: bool,
+    tip: SharedString,
+    cx: &App,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .test_support()
+        .a11y_role(Role::Button)
+        .aria_label(tip.clone())
+        .tip(tip)
+        .cursor_pointer()
+        .size(px(24.))
+        .rounded_full()
+        .border(px(2.))
+        .border_color(if on {
+            style::primary_opacity(cx, 0.6)
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .p(px(2.))
+        .on_click(click)
+        .child(
+            div()
+                .size_full()
+                .rounded_full()
+                .bg(rgb(colour))
+                .border_1()
+                .border_color(style::primary_opacity(cx, 0.2)),
         )
         .into_any_element()
 }
@@ -3012,6 +3418,14 @@ impl SettingsWindow {
             "searchResults": search_results,
             "appearance": style::appearance().name(),
             "accent": style::accent_choice().name(),
+            "accentCustom": style::custom_accent().map(threadbear_core::accent::format_hex),
+            "accentWarning": style::accent_hard_to_see(cx),
+            "backgroundDark": style::background_override(true).map(threadbear_core::accent::format_hex),
+            "backgroundLight": style::background_override(false).map(threadbear_core::accent::format_hex),
+            "backgroundWarning": self
+                .background_rejected
+                .is_some_and(|(for_dark, _)| for_dark == cx.theme().is_dark()),
+            "windowBackground": threadbear_core::accent::format_hex(style::rgba_u32(gpui_kit::Rgba::from(cx.theme().background))),
             "compact": style::compact(),
             "font": style::font_choice().name(),
             "defaultFolder": settings.as_ref().map(|s| s.default_cwd.clone()),

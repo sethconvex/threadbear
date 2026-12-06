@@ -11,6 +11,7 @@
 // spec presses what a person would press.
 use crate::app::Threadbear;
 use crate::{call, RT};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::*;
 use serde_json::{json, Value};
@@ -923,6 +924,40 @@ fn step(
         | "open-archived" | "error" | "mouse-button" | "copy-thread-id" | "menus" | "menu-item"
         | "app-menu" | "data-dir" | "share" | "signin" | "edit-message" | "message-words"
         | "refusal" | "appearance" | "resize" => shell_step(app, cmd, window, cx),
+        // Appearance's Custom accent and Custom background from scripts.
+        "accent-hex" => {
+            if let Some(colour) = threadbear_core::accent::parse_hex(text(cmd, "hex")) {
+                app.update(cx, |t, cx| t.set_custom_accent(colour, window, cx));
+            }
+            Ok(json!("ok"))
+        }
+        "background-hex" => {
+            let dark = cmd["dark"]
+                .as_bool()
+                .unwrap_or_else(|| cx.theme().is_dark());
+            let raw = text(cmd, "hex").trim();
+            if raw.eq_ignore_ascii_case("system") {
+                app.update(cx, |t, cx| {
+                    t.set_background(dark, None, false, window, cx);
+                });
+            } else if let Some(colour) = threadbear_core::accent::parse_hex(raw) {
+                let settings_view = app
+                    .read(cx)
+                    .settings_window
+                    .as_ref()
+                    .map(|(_, v)| v.clone());
+                if let Some(view) = settings_view {
+                    view.update(cx, |this, cx| {
+                        this.apply_custom_background(dark, colour, window, cx);
+                    });
+                } else {
+                    app.update(cx, |t, cx| {
+                        t.set_background(dark, Some(colour), true, window, cx);
+                    });
+                }
+            }
+            Ok(json!("ok"))
+        }
         "search" => {
             let words = text(cmd, "text").to_string();
             let search = app.read(cx).search.clone();

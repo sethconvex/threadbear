@@ -2281,9 +2281,17 @@ export class Runner {
   // out again each time so it follows usage. Without usage it's the last
   // one used.
   defaultAccountId(all = this.accounts.list()): string {
-    // Only accounts this runner can start a CLI for.
-    const accounts = all.filter((a) => this.adapters[a.provider]);
+    // Only accounts this runner can start a CLI for, and not a login only
+    // pools kept for certain folders hold: that's for their folders' work.
+    const pools = this.pools(all);
+    const keptOnly = (id: string) => {
+      const holding = pools.filter((p) => p.accountIds.includes(id));
+      return holding.length > 0 && holding.every((p) => p.folders?.length);
+    };
+    const runnable = all.filter((a) => this.adapters[a.provider]);
+    const open = runnable.filter((a) => !keptOnly(a.id));
     const json = peekRunnerJson(this.cfg.home).defaults;
+    const accounts = open.length && !json?.keepAccount ? open : runnable;
     const saved = json?.accountId ?? this.cfg.defaults.accountId;
     const last = saved && accounts.some((a) => a.id === saved) ? saved : (accounts.find((a) => a.id === 'claude-main')?.id ?? accounts[0]?.id);
     // A dev runner's keepAccount pins its login, unless that login's plan

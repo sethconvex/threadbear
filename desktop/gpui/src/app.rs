@@ -49,6 +49,8 @@ pub struct Threadbear {
     /// (pane_cache.rs).
     pub(crate) kept: crate::pane_cache::PaneCache,
     pub(crate) search: Entity<InputState>,
+    /// Last placeholder pushed into `search`, so changing shortcuts.json updates it.
+    pub(crate) shown_search_placeholder: SharedString,
     /// The sections folded away under their headings, by key.
     pub(crate) folded: HashSet<&'static str>,
     /// The runner's accounts, pools and defaults, from its `hello`, for the
@@ -125,7 +127,7 @@ pub struct Threadbear {
     sections_cache: std::cell::RefCell<Option<SectionsCache>>,
     pub(crate) last_window_title: String,
     pub(crate) archived_note: Option<ArchivedNote>,
-    /// The last few threads archived here, newest last, for ⌘Z
+    /// The last few threads archived or hibernated here, newest last, for ⌘Z
     /// (`shell::ARCHIVE_UNDO_DEPTH`). Kept after the note goes.
     pub(crate) archive_history: Vec<ArchivedNote>,
     /// How far a swipe has carried the archived note so far, while a
@@ -368,9 +370,46 @@ impl Threadbear {
             window,
             cx,
         );
-        // The rest of Appearance: accent, spacing and font.
+        // The rest of Appearance: backgrounds, accent, spacing and font.
+        // Restore custom colours before applying the active accent/theme.
+        let custom_accent = settings
+            .saved
+            .accent_custom
+            .as_deref()
+            .and_then(threadbear_core::accent::parse_hex);
+        crate::style::remember_custom_accent(custom_accent);
+        let dark_bg_custom = settings
+            .saved
+            .background_dark_custom
+            .as_deref()
+            .and_then(threadbear_core::accent::parse_hex);
+        let light_bg_custom = settings
+            .saved
+            .background_light_custom
+            .as_deref()
+            .and_then(threadbear_core::accent::parse_hex);
+        crate::style::remember_custom_background(true, dark_bg_custom);
+        crate::style::remember_custom_background(false, light_bg_custom);
+        let dark_bg = settings
+            .saved
+            .background_dark
+            .as_deref()
+            .and_then(threadbear_core::accent::parse_hex);
+        let light_bg = settings
+            .saved
+            .background_light
+            .as_deref()
+            .and_then(threadbear_core::accent::parse_hex);
+        let _ = crate::style::set_background_override(true, dark_bg, cx);
+        let _ = crate::style::set_background_override(false, light_bg, cx);
+        let accent =
+            crate::style::Accent::from_name(settings.saved.accent.as_deref().unwrap_or("system"));
         crate::style::set_accent_choice(
-            crate::style::Accent::from_name(settings.saved.accent.as_deref().unwrap_or("system")),
+            if accent == crate::style::Accent::Custom && custom_accent.is_none() {
+                crate::style::Accent::System
+            } else {
+                accent
+            },
             cx,
         );
         crate::style::set_compact(settings.saved.compact.unwrap_or(false));
@@ -443,7 +482,9 @@ impl Threadbear {
         crate::terminal::install(&cx.entity(), cx);
         // A key with ⌘ held puts the keys shown beside the buttons away.
         crate::key_hints::install(cx.entity().downgrade(), cx);
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads (⌘P)"));
+        let initial_search_placeholder: SharedString = "Search threads (⌘P)".into();
+        let search = cx
+            .new(|cx| InputState::new(window, cx).placeholder(initial_search_placeholder.clone()));
         // The filter is worked out at render, so a change only needs a redraw.
         let searching = cx.subscribe(&search, |_, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -610,6 +651,7 @@ impl Threadbear {
             pane_events: None,
             kept: Default::default(),
             search,
+            shown_search_placeholder: initial_search_placeholder,
             archive: Default::default(),
             coordinators: Default::default(),
             sign_in_modal: None,
@@ -1831,16 +1873,15 @@ impl Threadbear {
     fn local_user_prefs_patch(&self) -> threadbear_core::user_prefs::UserPrefsPatch {
         use threadbear_core::user_prefs::{LastPickerPrefs, UserPrefsPatch};
         let last_picker = LastPickerPrefs::from_remembered(&self.new_thread.prefs.remembered);
+        let synced_accent = match self.settings.saved.accent.as_deref() {
+            Some("custom") => None,
+            Some(other) => Some(other.to_owned()),
+            None => Some("system".to_owned()),
+        };
         UserPrefsPatch {
             recent_slash: Some(self.new_thread.prefs.recent_slash.clone()),
             last_picker: (!last_picker.is_empty()).then_some(last_picker),
-            accent: Some(
-                self.settings
-                    .saved
-                    .accent
-                    .clone()
-                    .unwrap_or_else(|| "system".to_owned()),
-            ),
+            accent: synced_accent,
             dictation_words: None,
         }
     }
@@ -1881,7 +1922,10 @@ impl Threadbear {
             self.new_thread.save();
             cx.notify();
         }
-        if let Some(accent_name) = patch.accent {
+        if let Some(accent_name) = patch
+            .accent
+            .filter(|_| crate::style::accent_choice() != crate::style::Accent::Custom)
+        {
             let accent = crate::style::Accent::from_name(&accent_name);
             let saved_val =
                 (accent != crate::style::Accent::System).then(|| accent.name().to_owned());
@@ -2089,27 +2133,72 @@ impl Threadbear {
         cx: &mut Context<Self>,
     ) {
         use threadbear_core::user_prefs::UserPrefsPatch;
-        let before = self
-            .settings
-            .saved
-            .accent
-            .clone()
-            .unwrap_or_else(|| "system".to_owned());
+        let before = match self.settings.saved.accent.as_deref() {
+            Some("custom") | None => "system".to_owned(),
+            Some(other) => other.to_owned(),
+        };
         crate::style::set_accent_choice(accent, cx);
         self.settings.saved.accent =
             (accent != crate::style::Accent::System).then(|| accent.name().to_owned());
         self.look_changed(window, cx);
-        self.save_user_prefs(
-            UserPrefsPatch {
-                accent: Some(accent.name().to_owned()),
-                ..Default::default()
-            },
-            UserPrefsPatch {
-                accent: Some(before),
-                ..Default::default()
-            },
-            cx,
-        );
+        if accent != crate::style::Accent::Custom {
+            self.save_user_prefs(
+                UserPrefsPatch {
+                    accent: Some(accent.name().to_owned()),
+                    ..Default::default()
+                },
+                UserPrefsPatch {
+                    accent: Some(before),
+                    ..Default::default()
+                },
+                cx,
+            );
+        }
+    }
+
+    /// Appearance's Custom accent hex (`0xrrggbb`), per-device.
+    pub(crate) fn set_custom_accent(
+        &mut self,
+        colour: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::style::set_custom_accent(colour, cx);
+        self.settings.saved.accent = Some(crate::style::Accent::Custom.name().to_owned());
+        self.settings.saved.accent_custom = Some(threadbear_core::accent::format_hex(colour));
+        self.look_changed(window, cx);
+    }
+
+    /// Appearance's Background colour for the Dark (`dark = true`) or Light
+    /// (`dark = false`) look. `None` restores the system window background.
+    /// Returns `false` if `Some(colour)` fails the 4.5:1 text-readability guard.
+    pub(crate) fn set_background(
+        &mut self,
+        dark: bool,
+        colour: Option<u32>,
+        remember_as_custom: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !crate::style::set_background_override(dark, colour, cx) {
+            return false;
+        }
+        let hex = colour.map(threadbear_core::accent::format_hex);
+        if dark {
+            self.settings.saved.background_dark = hex.clone();
+            if remember_as_custom {
+                crate::style::remember_custom_background(true, colour);
+                self.settings.saved.background_dark_custom = hex;
+            }
+        } else {
+            self.settings.saved.background_light = hex.clone();
+            if remember_as_custom {
+                crate::style::remember_custom_background(false, colour);
+                self.settings.saved.background_light_custom = hex;
+            }
+        }
+        self.look_changed(window, cx);
+        true
     }
 
     /// Appearance's Spacing: Compact or Roomy.
@@ -2647,6 +2736,8 @@ impl Threadbear {
             "terminal": crate::terminal::dump(self, cx),
         });
         dump["coordinatedProjects"] = json!(coordinated_projects);
+        // Whether the archived note is a hibernate's, outside the macro too.
+        dump["archivedNoteHibernated"] = json!(self.archived_note.as_ref().map(|n| n.hibernated));
         // An archived session in the thread's place (archive_search.rs),
         // outside the macro, which is at its recursion limit.
         dump["archivePage"] = self.archive_page_dump(cx);
@@ -3108,6 +3199,13 @@ impl Render for Threadbear {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.menus_stale) {
             self.sync_menus(cx);
+        }
+        let search_placeholder: SharedString = self.search_placeholder().into();
+        if self.shown_search_placeholder != search_placeholder {
+            self.shown_search_placeholder = search_placeholder.clone();
+            self.search.update(cx, |s, cx| {
+                s.set_placeholder(search_placeholder, window, cx)
+            });
         }
         // Whether a review opens beside its thread (review_window/pane.rs):
         // said here, as the message box can't ask the app mid-draw.

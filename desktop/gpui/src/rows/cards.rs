@@ -43,8 +43,9 @@ pub(crate) fn pill(
         style::label_text(cx),
         style::tertiary_label(cx),
     );
+    let on_accent = style::on_accent_text(cx);
     let (bg, border, fg): (Hsla, Hsla, Hsla) = match (prominent, enabled) {
-        (true, true) => (accent, gpui_kit::transparent_black(), gpui_kit::white()),
+        (true, true) => (accent, gpui_kit::transparent_black(), on_accent),
         (true, false) => (inline_bg, gpui_kit::transparent_black(), tertiary),
         (false, true) => (card_bg, card_border, label),
         (false, false) => (card_bg, card_border, tertiary),
@@ -80,7 +81,7 @@ pub(crate) fn pill(
                 div()
                     .text_size(px(size::SMALL))
                     .text_color(if prominent && enabled {
-                        gpui_kit::white().opacity(0.7)
+                        on_accent.opacity(0.75)
                     } else {
                         tertiary
                     })

@@ -148,13 +148,18 @@ export const poolsPart = {
   // The pool a new thread with nothing named starts on: the last one named
   // (runner.json's defaults.poolId), else the first pool holding the
   // default account, else the first pool. Only pools with a login this
-  // runner can use.
+  // runner can use, and never one kept for certain folders while another
+  // will do: its folders' threads get it by poolForFolder, and as the
+  // default it sent every other folder's threads after one picked there
+  // (6 Dec 2026).
   defaultPoolId(this: Runner, pools: Pool[], usable: Account[], defaultAccount?: string): string | undefined {
     const live = pools.filter((p) => poolAccounts(p, usable).length);
+    const open = live.filter((p) => !p.folders?.length);
+    const candidates = open.length ? open : live;
     const saved = peekRunnerJson(this.cfg.home).defaults?.poolId ?? this.cfg.defaults.poolId;
-    if (saved && live.some((p) => p.id === saved)) return saved;
+    if (saved && open.some((p) => p.id === saved)) return saved;
     const account = defaultAccount ?? this.defaultAccountId();
-    return (live.find((p) => p.accountIds.includes(account)) ?? live[0])?.id;
+    return (candidates.find((p) => p.accountIds.includes(account)) ?? candidates[0])?.id;
   },
 
   // Start in the named, folder or default pool. An advertised model limits
@@ -174,9 +179,13 @@ export const poolsPart = {
     let preferredWithoutRoom: string | undefined;
     if (p.model) {
       const model = p.model;
-      const search = pool ? [pool, ...pools.filter((x) => !named && x !== pool)] : [];
+      // Pools kept for other folders, and logins only they hold, aren't
+      // this folder's fallback.
+      const here = (x: Pool) => !x.folders?.length || poolForFolder([x], p.cwd) !== undefined;
+      const search = pool ? [pool, ...pools.filter((x) => !named && x !== pool && here(x))] : [];
       const pooledIds = new Set(search.flatMap((x) => x.accountIds));
-      const canPin = (a: Account) => !named && !a.signedOut && !a.planEnded && !a.note;
+      const kept = new Set(pools.filter((x) => !here(x)).flatMap((x) => x.accountIds));
+      const canPin = (a: Account) => !named && !a.signedOut && !a.planEnded && !a.note && !kept.has(a.id);
       const members = accounts.filter((a) => (!hint || a.provider === hint) && (pooledIds.has(a.id) || canPin(a)));
       const matches = modelAccounts(members, model);
       // An unresolved ACP login can still publish the requested picker
@@ -747,8 +756,10 @@ export const poolsPart = {
 
   // The pool named last is where a new thread with nothing named starts
   // (runner.json's defaults.poolId); a pool that came from the folder or
-  // the model isn't a choice, so it isn't kept.
+  // the model isn't a choice, so it isn't kept. Nor is one kept for
+  // certain folders: naming it is for that thread only.
   rememberPool(this: Runner, poolId: string): void {
+    if (this.poolById(poolId)?.folders?.length) return;
     try {
       const json = readRunnerJson(this.cfg.home);
       if (json.defaults?.poolId === poolId) return;
@@ -760,6 +771,9 @@ export const poolsPart = {
   },
 
   rememberAccount(this: Runner, accountId: string): void {
+    // A login only folder-kept pools hold is for those folders' work.
+    const holding = this.pools().filter((p) => p.accountIds.includes(accountId));
+    if (holding.length && holding.every((p) => p.folders?.length)) return;
     try {
       const json = readRunnerJson(this.cfg.home);
       // keepAccount pins the default (a dev runner's claude-3): using

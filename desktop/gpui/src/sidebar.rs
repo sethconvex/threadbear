@@ -305,6 +305,8 @@ pub(crate) struct MenuRow {
     /// something else than the line: its symbol, tip and action (the
     /// Hibernate presets' "Or if inbox empties").
     trailing: Option<(&'static str, &'static str, MenuAction)>,
+    /// Shortcut display string ("⌘E", "⇧⌘C") shown right-aligned on the line.
+    shortcut: Option<String>,
 }
 
 impl MenuRow {
@@ -318,6 +320,7 @@ impl MenuRow {
             children: vec![],
             separator: false,
             trailing: None,
+            shortcut: None,
         }
     }
     pub(crate) fn separator() -> Self {
@@ -330,7 +333,12 @@ impl MenuRow {
             children: vec![],
             separator: true,
             trailing: None,
+            shortcut: None,
         }
+    }
+    pub(crate) fn with_shortcut(mut self, shortcut: Option<String>) -> Self {
+        self.shortcut = shortcut;
+        self
     }
     pub(crate) fn with_trailing(
         mut self,
@@ -359,6 +367,7 @@ impl MenuRow {
             children,
             separator: false,
             trailing: None,
+            shortcut: None,
         }
     }
     /// A line of the new-thread box's Runs on menu: `star` marks the default
@@ -385,6 +394,7 @@ impl MenuRow {
             children: vec![],
             separator: false,
             trailing: None,
+            shortcut: None,
         }
     }
     /// A folder on the runner a new thread will start on (Runs on's Folder).
@@ -398,6 +408,7 @@ impl MenuRow {
             children: vec![],
             separator: false,
             trailing: None,
+            shortcut: None,
         }
     }
     /// Other… under it, to type a path on that Mac.
@@ -411,6 +422,7 @@ impl MenuRow {
             children: vec![],
             separator: false,
             trailing: None,
+            shortcut: None,
         }
     }
 }
@@ -1252,6 +1264,8 @@ impl Threadbear {
         let from_inbox = self.in_inbox(&id, cx);
         // The open thread's page sinks into the moon (archive_flight.rs).
         self.launch_flight(&id, crate::archive_flight::Destination::Hibernate, cx);
+        // "Hibernated" and Undo, at the top of the panel, as archiving has.
+        self.show_hibernated_note(&id, cx);
         let until = iso_time(until_ms);
         let local = until.clone();
         self.update_thread(
@@ -1326,6 +1340,7 @@ impl Threadbear {
     ) {
         let next = self.neighbour_of(&id, cx, now_ms());
         self.launch_flight(&id, crate::archive_flight::Destination::Hibernate, cx);
+        self.show_hibernated_note(&id, cx);
         self.update_thread(
             &id,
             |t| {
@@ -1354,6 +1369,7 @@ impl Threadbear {
     ) {
         let next = self.neighbour_of(&id, cx, now_ms());
         self.launch_flight(&id, crate::archive_flight::Destination::Hibernate, cx);
+        self.show_hibernated_note(&id, cx);
         let before = self.threads.get(&id).cloned();
         if let Some(t) = self.threads.get_mut(&id).map(std::sync::Arc::make_mut) {
             t.snoozed_until = Some(threadbear_core::pending_updates::UNTIL_RESTART.into());
@@ -1731,11 +1747,12 @@ impl Threadbear {
                     MenuAction::ShouldHaveShown,
                 ));
             }
-            rows.push(MenuRow::item(
-                "Unarchive",
-                "tray.and.arrow.up",
-                MenuAction::Unarchive,
-            ));
+            rows.push(
+                MenuRow::item("Unarchive", "tray.and.arrow.up", MenuAction::Unarchive)
+                    .with_shortcut(
+                        self.shortcut_display(threadbear_core::shortcuts::ShortcutCommand::Archive),
+                    ),
+            );
             // Another runner's thread can't be deleted through Convex
             // (runner/src/parity.ts): greyed out, naming where it can be.
             // A virtual runner's thread has no such Mac: the backend deletes it.
@@ -1756,7 +1773,11 @@ impl Threadbear {
                     .disabled(),
             );
         } else {
-            rows.push(MenuRow::item("Archive", "archivebox", MenuAction::Archive));
+            rows.push(
+                MenuRow::item("Archive", "archivebox", MenuAction::Archive).with_shortcut(
+                    self.shortcut_display(threadbear_core::shortcuts::ShortcutCommand::Archive),
+                ),
+            );
         }
         // Move Out From Under, or Put Back Under, the thread that started it
         // (nested threads). Dragging it in or out is planned, once Mike has
@@ -2683,13 +2704,34 @@ impl Threadbear {
         })
     }
 
+    /// Placeholder for the sidebar search box, following `shortcuts.json`.
+    pub(crate) fn search_placeholder(&self) -> String {
+        use threadbear_core::shortcuts::ShortcutCommand as C;
+        match self
+            .shortcut_display(C::OpenAnythingAlso)
+            .or_else(|| self.shortcut_display(C::OpenAnything))
+        {
+            Some(key) => format!("Search threads ({key})"),
+            None => "Search threads".to_owned(),
+        }
+    }
+
     fn render_search(&mut self, p: &Palette, _cx: &mut Context<Self>) -> impl IntoElement {
+        use threadbear_core::shortcuts::ShortcutCommand as C;
         // A field, not a row: a lighter fill and a hairline (`SearchField`).
         // The glass and the prompt sit on the same columns as a button row's
         // icon and title, so the Input's own padding is dropped.
+        let open_key = self
+            .shortcut_display(C::OpenAnything)
+            .or_else(|| self.shortcut_display(C::OpenAnythingAlso));
+        let tip = match &open_key {
+            Some(key) => format!("Search threads ({key})"),
+            None => "Search threads".to_owned(),
+        };
         h_flex()
             .id("search-field")
-            .tip("Search threads")
+            .relative()
+            .tip(tip)
             .flex_1()
             .min_w_0()
             // 29 tall as the Swift field is (6 over and under a 14 pt line):
@@ -2720,6 +2762,10 @@ impl Threadbear {
                         .pl(px(0.)),
                 ),
             )
+            .children(crate::key_hints::hint(
+                open_key,
+                crate::key_hints::Placement::Below,
+            ))
     }
 
     /// `NewThreadButton`: the compose icon, lit while the new thread's
@@ -2732,6 +2778,10 @@ impl Threadbear {
     ) -> impl IntoElement {
         let (hover, selected, fg, secondary) = (p.hover, p.selected, p.fg, p.secondary);
         let color = if active { fg } else { secondary };
+        let tip = self.shortcut_tip(
+            "Start a new thread",
+            threadbear_core::shortcuts::ShortcutCommand::NewThread,
+        );
         tipped!(
             div()
                 .w(px(32.))
@@ -2743,7 +2793,7 @@ impl Threadbear {
                 .when(active, |s| s.bg(selected))
                 .when(!active, |s| s.hover(move |h| h.bg(hover).text_color(fg))),
             "new-thread",
-            "Start a new thread"
+            tip
         )
         .on_mouse_down(
             MouseButton::Left,
@@ -3008,13 +3058,26 @@ impl Threadbear {
             } else {
                 // The padding is inside the fold button, so the whole band
                 // above the rows folds.
-                let tip = if folded {
+                let section_key = match key {
+                    "hibernating" => self.shortcut_display(
+                        threadbear_core::shortcuts::ShortcutCommand::ShowHibernating,
+                    ),
+                    "archived" => self.shortcut_display(
+                        threadbear_core::shortcuts::ShortcutCommand::ShowArchived,
+                    ),
+                    _ => None,
+                };
+                let base_tip = if folded {
                     format!("Show {title}")
                 } else {
                     format!("Hide {title}")
                 };
+                let tip = match &section_key {
+                    Some(k) => format!("{base_tip} ({k})"),
+                    None => base_tip,
+                };
                 tipped!(
-                    div().flex_1().min_w_0(),
+                    div().relative().flex_1().min_w_0(),
                     SharedString::from(format!("fold-{key}")),
                     tip
                 )
@@ -3044,6 +3107,10 @@ impl Threadbear {
                     cx.notify();
                 }))
                 .child(label)
+                .children(crate::key_hints::hint(
+                    section_key,
+                    crate::key_hints::Placement::InsideRight,
+                ))
                 .into_any_element()
             })
             .children(trailing)
@@ -3730,13 +3797,32 @@ impl Threadbear {
                         .into_any_element()
                     } else {
                         let id = id.clone();
+                        let archive_key = self
+                            .shortcut_display(threadbear_core::shortcuts::ShortcutCommand::Archive);
+                        let archive_tip = match &archive_key {
+                            Some(k) => format!("{tip} ({k})"),
+                            None => tip.to_owned(),
+                        };
                         let listener = cx.listener(move |this, _: &ClickEvent, window, cx| {
                             let confirmed_id = id.clone();
                             this.confirm_if_busy(&id, true, window, cx, move |this, window, cx| {
                                 this.archive_row_sliding(confirmed_id.clone(), window, cx)
                             });
                         });
-                        icon_button(key, icon(symbol, 13., p.secondary), tip, &p, listener)
+                        div()
+                            .relative()
+                            .flex_none()
+                            .child(icon_button(
+                                key,
+                                icon(symbol, 13., p.secondary),
+                                archive_tip,
+                                &p,
+                                listener,
+                            ))
+                            .children(crate::key_hints::hint(
+                                archive_key,
+                                crate::key_hints::Placement::Above,
+                            ))
                             .into_any_element()
                     }
                 }
@@ -3753,14 +3839,29 @@ impl Threadbear {
                 }
                 RowAction::Unarchive => {
                     let id = id.clone();
-                    icon_button(
-                        key,
-                        icon(symbol, 13., p.secondary),
-                        tip,
-                        &p,
-                        cx.listener(move |this, _: &ClickEvent, _, cx| this.unarchive_row(&id, cx)),
-                    )
-                    .into_any_element()
+                    let archive_key =
+                        self.shortcut_display(threadbear_core::shortcuts::ShortcutCommand::Archive);
+                    let unarchive_tip = match &archive_key {
+                        Some(k) => format!("{tip} ({k})"),
+                        None => tip.to_owned(),
+                    };
+                    div()
+                        .relative()
+                        .flex_none()
+                        .child(icon_button(
+                            key,
+                            icon(symbol, 13., p.secondary),
+                            unarchive_tip,
+                            &p,
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.unarchive_row(&id, cx)
+                            }),
+                        ))
+                        .children(crate::key_hints::hint(
+                            archive_key,
+                            crate::key_hints::Placement::Above,
+                        ))
+                        .into_any_element()
                 }
                 RowAction::Delete => {
                     let busy_key = format!("delete:{id}");
@@ -4813,6 +4914,9 @@ fn fill_menu(
             });
         if let Some(symbol) = symbol {
             item = item.icon(symbol);
+        }
+        if let Some(shortcut) = &row.shortcut {
+            item = item.shortcut(shortcut.clone());
         }
         if let Some((symbol, tip, action)) = row.trailing.clone() {
             let (entity2, thread2) = (entity.clone(), thread.clone());

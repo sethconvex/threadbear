@@ -295,6 +295,11 @@ impl Threadbear {
             ));
         }
         pages.push(entry(
+            Page::Recipes,
+            "Recipes",
+            Some(ShortcutCommand::ShowRecipes),
+        ));
+        pages.push(entry(
             Page::Settings(None),
             "Settings",
             Some(ShortcutCommand::Settings),
@@ -397,6 +402,7 @@ impl Threadbear {
             Page::Scheduled => Command::ShowScheduled,
             Page::Projects => Command::ShowProjects,
             Page::Librarian => Command::ShowLibrarian,
+            Page::Recipes => Command::ShowRecipes,
             Page::Settings(tab) => {
                 self.open_settings(
                     tab.as_deref()

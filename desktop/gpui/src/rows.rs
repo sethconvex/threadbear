@@ -1170,6 +1170,13 @@ impl ThreadPane {
             let (app, id) = (self.app.clone(), self.summary.id.clone());
             let archive_words =
                 crate::composer_card::done_archive_words(self.summary.is_archived());
+            let archive_tip = match app.upgrade().and_then(|a| {
+                a.read(cx)
+                    .shortcut_display(threadbear_core::shortcuts::ShortcutCommand::Archive)
+            }) {
+                Some(key) => format!("{} ({key})", archive_words.1),
+                None => archive_words.1.to_owned(),
+            };
             body = body.child(
                 h_flex()
                     .w_full()
@@ -1191,7 +1198,7 @@ impl ThreadPane {
                             ("past-done-archive", ix),
                             archive_words.0,
                             ButtonLook::Plain,
-                            archive_words.1,
+                            archive_tip,
                             cx,
                         )
                         .on_click(move |_ev, window, cx| {
