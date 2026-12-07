@@ -19,6 +19,7 @@ pub mod context_breakdown;
 pub mod convex_panel;
 pub mod coordinators;
 pub mod crash_report;
+pub mod data_pictures;
 pub mod den;
 pub mod devices;
 pub mod draft_block;

@@ -35,6 +35,9 @@ cef-dll-sys = { version = "=158.0.0", features = ["dox"] }
 # dlopen and dlsym for the loader. Already in the build at this version.
 libc = "=0.2.191"
 
+[dev-dependencies]
+base64 = "=0.22.1"
+
 [build-dependencies]
 # Compiles native/appkit_hooks.m on a Mac. Already in the build.
 cc = "=1.11.0"

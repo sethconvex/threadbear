@@ -1524,6 +1524,28 @@ export const appSchema = defineSchema({
     // sync:upsertAccounts (API 37) finds the one account it changes.
     .index('by_runner_id', ['runnerId', 'id']),
 
+  // A copy of each accounts row's usage reading and nothing else, which is
+  // all sync:sharedUsage needs. Reading accounts rows for it read their model
+  // lists too (48 of 58 KB on Mike's runners, about 44 MB a day). Kept in step
+  // by setAccounts and upsertAccounts; filled from accounts the first time
+  // either runs on a deployment (backendMarks `usage-readings-filled`).
+  usageReadings: defineTable({
+    runnerId: v.string(),
+    accountId: v.string(),
+    provider: v.string(),
+    email: v.string(),
+    usage: v.object({
+      windows: v.array(v.object({ kind: v.string(), title: v.string(), remainingPercent: v.number(), resetsAt: v.optional(v.string()), detail: v.optional(v.string()) })),
+      readAt: v.string(),
+      source: v.string(),
+      stale: v.optional(v.boolean()),
+      blocked: v.optional(v.boolean()),
+      notice: v.optional(v.string()),
+      resets: v.optional(usageResets),
+    }),
+  })
+    .index('by_runner_account', ['runnerId', 'accountId']),
+
   // APNs tokens for push (step 4), one row per phone install.
   devices: defineTable({
     apnsToken: v.string(),

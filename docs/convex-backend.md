@@ -855,6 +855,15 @@ Confirmed live on 5 Nov: `phone:threadsSince` costs 2.4 KB a run against
 schedule write makes every runner read all 113 rows, 61 of them finished
 one-offs. It could follow only what changed, as the inbox does.
 
+On 6 Dec `sync:sharedUsage` was the biggest steady cost left, 44 MB a day on
+Mike's four runners: each 5-minute poll read every other runner's `accounts`
+rows, 58 KB of which 48 KB was model lists and 5 KB the readings it wanted. It
+now reads `usageReadings`, a copy of each row's reading alone that
+`setAccounts` and `upsertAccounts` keep in step. The first of those on a
+deployment fills it from `accounts` and marks it in `backendMarks`
+(`usage-readings-filled`); until then it reads `accounts` as before. A runner
+with no other runner (a free account's usual case) read next to nothing either way.
+
 Not urgent: messages are kept forever, so storage grows about 10 MB a month
 for a typical user. Dropping the messages of threads archived more than a
 month ago would hold it flat if it ever matters.

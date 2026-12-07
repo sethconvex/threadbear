@@ -433,8 +433,9 @@ cursor there, so you can dictate just after ticking an option.
 Short tables in replies stay aligned with the prose and as wide as their words
 need. Wide tables, wide Mermaid diagrams, and wide or expanded HTML pages grow
 symmetrically past the reading column when the window has room, and wide tables
-scroll sideways inside the reply on narrower panes so words don't snap
-mid-word. List items have space between their lines.
+scroll sideways inside the reply on narrower panes (with a visible horizontal
+scrollbar, edge fades, two-finger trackpad swipes, and Shift-scroll) so words
+don't snap mid-word. List items have space between their lines.
 
 Inside a thread, rest the pointer on a link for a moment, in a reply or on a
 Needs you card's buttons, to see where it goes: a picture of the file, or
@@ -1111,7 +1112,9 @@ middle of the window says which thread or page you'll land on, and fills the
 way your fingers go, turning blue once letting go will go. With nowhere to go
 that way, it says so. A swipe that starts mostly up or down is a scroll, so a long thread still
 scrolls. It follows Swipe between pages in System Settings > Trackpad (two or
-three fingers). Over a thread's row a swipe left still archives it. A thread
+three fingers). Over a thread's row a swipe left still archives it, and over a
+wide table that still has room to scroll that way, the swipe scrolls the table
+first. A thread
 you start takes the place of the new-thread screen, so Back from it goes to
 wherever you were before you pressed New thread.
 

@@ -88,6 +88,13 @@ fn extension(name: &str) -> String {
     }
 }
 
+/// Whether a file name is a picture's (its type is `image/...`): one a
+/// preview hands the browser only once the app has made it fit
+/// (desktop/web's pictures.rs, Daybreak 238).
+pub fn is_picture_name(name: &str) -> bool {
+    mime_type(&extension(name)).starts_with("image/")
+}
+
 /// Whether a file name is one a preview shows as a page.
 pub fn is_page(name: &str) -> bool {
     let last = name.rsplit('/').next().unwrap_or(name);

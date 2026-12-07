@@ -1407,6 +1407,8 @@ export async function land(t: LandTarget, opts: LandOptions = {}): Promise<numbe
   const wtStop = new AbortController();
   let wtStoppedCode: number | undefined;
   let wtFallbackTimer: NodeJS.Timeout | undefined;
+  let wtTimedOut: 'active' | 'wall' | undefined;
+  let wtWatch: NodeJS.Timeout | undefined;
   const onWtSignal = (signal: NodeJS.Signals): void => {
     if (wtStoppedCode !== undefined) return;
     wtStoppedCode = 128 + (os.constants.signals[signal] ?? 15);
@@ -1426,10 +1428,42 @@ export async function land(t: LandTarget, opts: LandOptions = {}): Promise<numbe
     if (now) mineOnly = now;
     else {
       out('Another tb land is running in this worktree; waiting for it to finish...');
+      const activeLimit = landLimits.waitMaxMs > 0 ? landLimits.waitMaxMs : Infinity;
+      const wallLimit = landLimits.waitWallMaxMs > 0 ? landLimits.waitWallMaxMs : Infinity;
+      const minLimit = Math.min(activeLimit, wallLimit);
+      if (Number.isFinite(minLimit)) {
+        const pollMs = Math.max(25, Math.min(SLEEP_TICK_MS, landLimits.goneMs, Math.floor(minLimit / 4)));
+        const wtClock = createActiveClock(Date.now(), Math.min(SLEEP_TICK_MS, Math.max(50, pollMs)));
+        wtWatch = setInterval(() => {
+          const sample = wtClock.sample();
+          if (landLimits.waitMaxMs > 0 && sample.activeMs >= landLimits.waitMaxMs) {
+            wtTimedOut = 'active';
+            if (wtWatch) clearInterval(wtWatch);
+            wtWatch = undefined;
+            wtStop.abort();
+          } else if (landLimits.waitWallMaxMs > 0 && sample.wallMs >= landLimits.waitWallMaxMs) {
+            wtTimedOut = 'wall';
+            if (wtWatch) clearInterval(wtWatch);
+            wtWatch = undefined;
+            wtStop.abort();
+          }
+        }, pollMs);
+      }
       const waited = await holdLock(path.join(gitDir, 'threadbear-land-worktree.lock'), true, wtStop.signal);
+      if (wtWatch) {
+        clearInterval(wtWatch);
+        wtWatch = undefined;
+      }
       if (wtStoppedCode !== undefined) {
         if (waited) await waited();
         return wtStoppedCode;
+      }
+      if (wtTimedOut) {
+        if (waited) await waited();
+        const limitMs = wtTimedOut === 'active' ? landLimits.waitMaxMs : landLimits.waitWallMaxMs;
+        const kind = wtTimedOut === 'wall' ? ' (wall time)' : '';
+        err(`Timed out waiting for another tb land in this worktree after ${Math.round(limitMs / 60_000)} min${kind}. Check for a stuck or suspended tb land process in ${t.path}, then run tb land again.`);
+        return 1;
       }
       if (!waited) {
         err(`Couldn't lock the worktree for landing.`);
@@ -1441,6 +1475,7 @@ export async function land(t: LandTarget, opts: LandOptions = {}): Promise<numbe
     err(`Couldn't lock the worktree for landing: ${(e as Error).message}`);
     return 1;
   } finally {
+    if (wtWatch) clearInterval(wtWatch);
     for (const s of wtSignals) process.removeListener(s, onWtSignal);
     if (wtFallbackTimer) clearTimeout(wtFallbackTimer);
   }

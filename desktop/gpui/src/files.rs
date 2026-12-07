@@ -732,7 +732,17 @@ impl SidePane {
     /// unsaved edits and drops its open state.
     pub(crate) fn drop_file_panel(&mut self, panel_id: &str, cx: &mut Context<Self>) {
         self.leave_edit(panel_id, cx);
-        self.files.open.remove(panel_id);
+        // A local page's view goes with it, and what it holds of the
+        // picture budget, rather than waiting hidden in the pages' pool.
+        if let Some(OpenFile {
+            body: FileBody::Page(page),
+            ..
+        }) = self.files.open.remove(panel_id)
+        {
+            if !page.live {
+                crate::web_panels::close_local_pages(&page.real, cx);
+            }
+        }
         self.file_panels.remove(panel_id);
         self.files.reads.remove(panel_id);
         if self

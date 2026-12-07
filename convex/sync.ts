@@ -3690,12 +3690,22 @@ export const sharedUsage = query({
     // sending no runnerId (from before 45) is told about everyone's, and leaves
     // out its own.
     const me = caller.owner ? runnerId : caller.runnerId;
-    const rows = me
-      ? [
-          ...(await ctx.db.query('accounts').withIndex('by_runnerId', (q) => q.lt('runnerId', me)).collect()),
-          ...(await ctx.db.query('accounts').withIndex('by_runnerId', (q) => q.gt('runnerId', me)).collect()),
-        ]
-      : await ctx.db.query('accounts').collect();
+    // From usageReadings, the readings alone, once this deployment has filled
+    // it; accounts rows (with their model lists) only before then.
+    const filled = await readingsFilled(ctx);
+    const rows: { runnerId: string; provider: string; email?: string; usage?: UsageDoc }[] = filled
+      ? me
+        ? [
+            ...(await ctx.db.query('usageReadings').withIndex('by_runner_account', (q) => q.lt('runnerId', me)).take(READINGS_MAX)),
+            ...(await ctx.db.query('usageReadings').withIndex('by_runner_account', (q) => q.gt('runnerId', me)).take(READINGS_MAX)),
+          ]
+        : await ctx.db.query('usageReadings').take(READINGS_MAX)
+      : me
+        ? [
+            ...(await ctx.db.query('accounts').withIndex('by_runnerId', (q) => q.lt('runnerId', me)).collect()),
+            ...(await ctx.db.query('accounts').withIndex('by_runnerId', (q) => q.gt('runnerId', me)).collect()),
+          ]
+        : await ctx.db.query('accounts').collect();
     const now = Date.now();
     const out = [];
     for (const row of rows) {
@@ -3734,10 +3744,40 @@ export const setAccounts = mutation({
     // A runner key's: fitted (fitAccount), ones too big left out, and at most CAP.accounts.
     const now = Date.now();
     const fitting = caller.owner ? accounts : accounts.flatMap((a) => fitAccount(a, now) ?? []).slice(0, CAP.accounts);
+    await fillReadings(ctx);
     await replaceRows(ctx, 'accounts', runnerId, fitting);
+    for await (const r of ctx.db.query('usageReadings').withIndex('by_runner_account', (q) => q.eq('runnerId', runnerId))) await ctx.db.delete('usageReadings', r._id);
+    for (const a of fitting) await putReading(ctx, runnerId, a);
     return null;
   },
 });
+
+// usageReadings (schema.ts): each accounts row's reading alone, for
+// sharedUsage. A deployment from before it gets them copied from accounts by
+// the first setAccounts or upsertAccounts, which marks it done.
+const READINGS_FILLED = 'usage-readings-filled';
+// Every login of every runner, many times over.
+const READINGS_MAX = 1000;
+async function readingsFilled(ctx: QueryCtx | MutationCtx): Promise<boolean> {
+  return (await ctx.db.query('backendMarks').withIndex('by_name', (q) => q.eq('name', READINGS_FILLED)).first())?.at !== undefined;
+}
+async function fillReadings(ctx: MutationCtx): Promise<void> {
+  if (await readingsFilled(ctx)) return;
+  for await (const a of ctx.db.query('accounts')) await putReading(ctx, a.runnerId, a);
+  await ctx.db.insert('backendMarks', { name: READINGS_FILLED, at: Date.now() });
+}
+// An account's reading as its row now has it: written, left as it is, or
+// taken out when the row has no email or reading (or is gone).
+async function putReading(ctx: MutationCtx, runnerId: string, a: { id: string; provider: string; email?: string; usage?: UsageDoc }): Promise<void> {
+  const existing = await ctx.db.query('usageReadings').withIndex('by_runner_account', (q) => q.eq('runnerId', runnerId).eq('accountId', a.id)).first();
+  if (!a.email || !a.usage) {
+    if (existing) await ctx.db.delete('usageReadings', existing._id);
+    return;
+  }
+  const row = { runnerId, accountId: a.id, provider: a.provider, email: a.email, usage: a.usage };
+  if (!existing) await ctx.db.insert('usageReadings', row);
+  else if (existing.provider !== row.provider || existing.email !== row.email || JSON.stringify(existing.usage) !== JSON.stringify(row.usage)) await ctx.db.replace('usageReadings', existing._id, row);
+}
 
 // API 37: only the accounts that changed, and the ones gone. Usage moves one
 // login at a time, and setAccounts read and rewrote every login's row for it
@@ -3754,6 +3794,7 @@ export const upsertAccounts = mutation({
     // A runner key's, as setAccounts: fitted, ones too big left out, at most CAP.accounts.
     let count = caller.owner ? 0 : (await ctx.db.query('accounts').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).take(CAP.accounts + 1)).length;
     const now = Date.now();
+    await fillReadings(ctx);
     for (const given of accounts) {
       const a = caller.owner ? given : fitAccount(given, now);
       if (!a) continue;
@@ -3762,11 +3803,13 @@ export const upsertAccounts = mutation({
       else if (caller.owner || count < CAP.accounts) {
         await ctx.db.insert('accounts', { ...a, runnerId });
         count++;
-      }
+      } else continue;
+      await putReading(ctx, runnerId, a);
     }
     for (const id of removed) {
       const existing = await one(id);
       if (existing) await ctx.db.delete(existing._id);
+      await putReading(ctx, runnerId, { id, provider: '' });
     }
     return null;
   },
@@ -5227,6 +5270,11 @@ export async function purgeRunnerRows(ctx: MutationCtx, runnerId: string): Promi
       }
       if (spent()) return false;
     }
+  }
+  for await (const r of ctx.db.query('usageReadings').withIndex('by_runner_account', (q) => q.eq('runnerId', runnerId))) {
+    read(r);
+    await ctx.db.delete('usageReadings', r._id);
+    if (spent()) return false;
   }
   for await (const icon of ctx.db.query('projectIcons').withIndex('by_runner_project', (q) => q.eq('runnerId', runnerId))) {
     read(icon, 1);

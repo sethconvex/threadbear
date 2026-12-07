@@ -238,7 +238,12 @@ section 3 said, needs no second ask: show them its diff once it's landed.
 Ask again first, saying what and why, if a check that was there before
 the release failed, if the fix would mean changing a check rather than
 their code, if anything else failed, or if you had to rework something
-you hadn't told them about. The runner, the backend and the app
+you hadn't told them about. If the release added or changed a format
+command in `.git-blame-ignore-revs` or one of its config files (such as
+`scripts/split-protocol.mjs`), `tb land` stops before running checks and
+shows what changed with a `tb land --allow-format <id>` command; show
+them that diff and ask before passing `--allow-format <id>` (see
+`docs/thread-worktrees.md`). The runner, the backend and the app
 then update themselves from main, as they do for any change.
 
 If something goes wrong afterwards, `git revert -m 1 <merge commit>` on

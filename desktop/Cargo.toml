@@ -72,11 +72,14 @@ large_enum_variant = "allow" # Boxing to even out variants costs an allocation f
 # went on to a dock panel's menu, which opened with the input's own and took
 # its focus, so nothing picked from the Mac's menu reached the box (Wayne,
 # 25 Nov; mikecann/threadbear#94).
-# And TextViewStyle's `reading_width` / `table_column_min_width` plus
-# `MarkdownNode::wide` (30 Nov): wide tables and wide Mermaid diagrams break
-# out symmetrically past the 780 pt reading column on wide windows while prose
+# And TextViewStyle's `reading_width` / `table_column_min_width` /
+# `table_scrollbar_mode` / `table_overflow_fade` plus `MarkdownNode::wide`
+# (30 Nov, 7 Dec): wide tables and wide Mermaid diagrams break out
+# symmetrically past the 780 pt reading column on wide windows while prose
 # and short tables stay centred in it, falling back to horizontal scrolling
-# with a horizontal scrollbar when the pane is narrower.
+# with an always-visible horizontal scrollbar strip below the rows, subtle
+# edge fades, Shift+wheel scrolling, and `horizontal_scroll_room` so page
+# swipes yield to overflowing tables first.
 # And an `ArrowsReachEnds` global (input/base/movement.rs), off unless an app
 # sets it: Up on a multi-line box's first row goes to the start of the text
 # and Down on its last row to the end, as Mac text views do, where the kit

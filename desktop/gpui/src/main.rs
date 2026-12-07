@@ -412,6 +412,11 @@ fn main() {
     let links = deep_links::receive(&application);
     application.run(|cx| {
         gpui_kit::init(cx);
+        // Pictures handed to Chromium and WebKit are made fit within the
+        // books first (fit_picture.rs, Daybreak 236-238), and the janitor
+        // that makes room for them is running.
+        threadbear_web::pictures::set_bounder(fit_picture::browser_bounder);
+        fit_picture::start_janitor(cx);
         // Fonts the app carries (fonts.rs), before anything is measured in one.
         fonts::register(cx);
         // An untouched caret should not redraw the window indefinitely.

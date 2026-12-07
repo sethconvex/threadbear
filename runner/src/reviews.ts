@@ -28,6 +28,8 @@ export const maxReviewShots = 8;
 export const maxShotNote = 1000;
 export const maxReviewImages = 40;
 const maxImageBytes = 25 * 1024 * 1024;
+/** As the desktop's DecodeLimits::DEFAULT.source_pixels. */
+export const maxImagePixels = 64 * 1024 * 1024;
 const maxVideoBytes = 200 * 1024 * 1024;
 const maxAudioBytes = 100 * 1024 * 1024;
 const maxPageBytes = 10 * 1024 * 1024;
@@ -61,7 +63,12 @@ function shotFile(raw: unknown, cwd: string): { path: string; kind: ReviewShotKi
   }
   if (size <= maxImageBytes) {
     const info = readImageInfo(file);
-    if (info?.width && info.height) return { path: file, kind: 'image', size };
+    if (info?.width && info.height) {
+      // The desktop decodes at most this many (image_budget.rs's
+      // source_pixels): a few KB of PNG can declare far more (Daybreak 236).
+      if (info.width * info.height > maxImagePixels) bad(`An image must be at most ${maxImagePixels / (1024 * 1024)} million pixels: ${file}`);
+      return { path: file, kind: 'image', size };
+    }
   }
   // Before videos: an M4A is an MP4 with no picture.
   if (readAudioInfo(file)) {
@@ -253,6 +260,10 @@ function movedRef(ref: unknown, reviewId: string, media: MovedMedia, still: bool
   else if (/\.(mp3|m4a|aac|wav)$/i.test(file.now)) info = size <= maxAudioBytes ? readAudioInfo(file.now) : null;
   else info = /\.(mp4|m4v|mov)$/i.test(file.now) && size <= maxVideoBytes ? readVideoInfo(file.now) : null;
   if (!info) return undefined;
+  // A moved review's picture held to the same pixels as one shown here, and
+  // one whose size can't be read refused, as shotFile does (Daybreak 236;
+  // Gemini's third review).
+  if (still && (!info.width || !info.height || info.width * info.height > maxImagePixels)) return undefined;
   const { width: _w, height: _h, ...rest } = ref as ImageRef;
   return { ...rest, path: file.here, mediaType: info.mediaType, ...('width' in info && info.width ? { width: info.width } : {}), ...('height' in info && info.height ? { height: info.height } : {}) };
 }

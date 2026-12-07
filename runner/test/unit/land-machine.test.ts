@@ -526,3 +526,80 @@ test('a setsid helper holding stderr open keeps the guard PGID reserved until ti
     }
   }
 });
+
+test('a second land waiting on the same worktree lock times out cleanly instead of hanging forever', async () => {
+  const { main } = makeRepo();
+  const a = makeBranch(main, 'a0000000');
+  commit(a.path, { 'a.txt': 'a\n' }, 'Add a');
+  const readyFile = path.join(path.dirname(main), 'holder-ready');
+  const gateFile = path.join(path.dirname(main), 'holder-gate');
+  const firstCheck =
+    `"${process.execPath}" -e ` +
+    JSON.stringify(
+      `const fs = require('fs'); fs.writeFileSync(${JSON.stringify(readyFile)}, '1'); ` +
+      `const end = Date.now() + 30000; const t = setInterval(() => { if (fs.existsSync(${JSON.stringify(gateFile)}) || Date.now() >= end) { clearInterval(t); process.exit(0); } }, 50);`,
+    );
+  const before = { ...landLimits };
+  Object.assign(landLimits, { waitMaxMs: 350, waitWallMaxMs: 15_000, checkMaxMs: 35_000, checkWallMaxMs: 35_000 });
+  const cap1 = capture();
+  const cap2 = capture();
+  try {
+    const firstPromise = land({ ...a, check: firstCheck }, cap1.opts);
+    for (let i = 0; i < 200 && !fs.existsSync(readyFile); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(fs.existsSync(readyFile), true, 'first land should be holding the worktree lock inside its check');
+
+    const startedAt = Date.now();
+    const secondCode = await land({ ...a, check: 'true' }, cap2.opts);
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(secondCode, 1);
+    assert.ok(elapsedMs < 5_000, `second land should time out quickly, took ${elapsedMs}ms`);
+    assert.match(cap2.out.join('\n'), /Another tb land is running in this worktree/);
+    assert.match(cap2.err.join('\n'), /Timed out waiting for another tb land in this worktree/);
+
+    // First land still holds its worktree lock cleanly and finishes once released.
+    fs.writeFileSync(gateFile, 'go');
+    const firstCode = await firstPromise;
+    assert.equal(firstCode, 0);
+  } finally {
+    fs.writeFileSync(gateFile, 'go');
+    Object.assign(landLimits, before);
+  }
+});
+
+test('worktree lock wait respects waitWallMaxMs ceiling when active waitMaxMs is disabled', async () => {
+  const { main } = makeRepo();
+  const a = makeBranch(main, 'a0000000');
+  commit(a.path, { 'a.txt': 'a\n' }, 'Add a');
+  const readyFile = path.join(path.dirname(main), 'holder-ready-wall');
+  const gateFile = path.join(path.dirname(main), 'holder-gate-wall');
+  const firstCheck =
+    `"${process.execPath}" -e ` +
+    JSON.stringify(
+      `const fs = require('fs'); fs.writeFileSync(${JSON.stringify(readyFile)}, '1'); ` +
+      `const end = Date.now() + 30000; const t = setInterval(() => { if (fs.existsSync(${JSON.stringify(gateFile)}) || Date.now() >= end) { clearInterval(t); process.exit(0); } }, 50);`,
+    );
+  const before = { ...landLimits };
+  Object.assign(landLimits, { waitMaxMs: 0, waitWallMaxMs: 350, checkMaxMs: 35_000, checkWallMaxMs: 35_000 });
+  const cap1 = capture();
+  const cap2 = capture();
+  try {
+    const firstPromise = land({ ...a, check: firstCheck }, cap1.opts);
+    for (let i = 0; i < 200 && !fs.existsSync(readyFile); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(fs.existsSync(readyFile), true, 'first land should be holding the worktree lock');
+
+    const secondCode = await land({ ...a, check: 'true' }, cap2.opts);
+    assert.equal(secondCode, 1);
+    assert.match(cap2.err.join('\n'), /Timed out waiting for another tb land in this worktree.*wall time/);
+
+    fs.writeFileSync(gateFile, 'go');
+    assert.equal(await firstPromise, 0);
+  } finally {
+    fs.writeFileSync(gateFile, 'go');
+    Object.assign(landLimits, before);
+  }
+});
