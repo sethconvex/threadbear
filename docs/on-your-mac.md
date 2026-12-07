@@ -160,7 +160,7 @@ output cannot renew image work. Rejected oversized output imports no images.
   `~/Library/Caches/Threadbear/rust` takes that Rust off again.
 - **The GPUI app's web runtime, only if you install it** (its Install web
   runtime button, or Settings > Advanced > Web runtime; nothing is fetched
-  until you press one): Chromium, as CEF's official minimal build 158.0.6,
+  until you press one): Chromium, as CEF's official minimal build 158.0.7,
   downloaded once from Spotify's CEF builds (141 MB, checked against the
   size and hashes pinned in `desktop/core/src/web_runtime.rs` before
   anything is unpacked), into

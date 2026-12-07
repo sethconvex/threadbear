@@ -494,14 +494,12 @@ for real browsing. I'd skip it: two engines means two sandboxes to prove.
 
 ### Keeping Chromium current
 
-Checked on 4 Dec 2026 against [Spotify's CEF index](https://cef-builds.spotifycdn.com/index.json),
+Checked on 7 Dec 2026 against [Spotify's CEF index](https://cef-builds.spotifycdn.com/index.json),
 [cef-rs releases](https://crates.io/crates/cef) and
 [Chrome's security releases](https://chromereleases.googleblog.com/search/label/Stable%20updates):
-CEF stable is 158.0.7, Chromium 158.0.8127.108. The newest published Rust
-bindings are cef/cef-dll-sys 158.0.0+158.0.6, so Threadbear uses that exact
-CEF build, 158.0.6 with Chromium 158.0.8127.89 (25 Nov), up from 156.0.31
-(Chromium 156.0.8078.100). The generated loader came out the same: the C
-API's functions didn't change, only the structs the `cef` crate wraps.
+CEF stable is 158.0.7, Chromium 158.0.8127.108, and the newest published Rust
+bindings, cef/cef-dll-sys 158.1.0+158.0.7, bind it, so Threadbear uses that
+exact CEF build (3 Dec), up from 158.0.6 (Chromium 158.0.8127.89).
 
 The installed Mac runner checks the CDN index once a day while a web runtime
 is installed, starting a minute after launch. CEF-only patches count too;
@@ -549,7 +547,7 @@ app update after that takes it into the bundle (`wants_runtime_in_bundle`).
 
 - **Where it comes from.** Threadbear has no place of its own to publish the
   runtime yet, so the app downloads CEF's official minimal build from
-  Spotify's CDN (cef-builds.spotifycdn.com), pinned to 158.0.6, the build
+  Spotify's CDN (cef-builds.spotifycdn.com), pinned to 158.0.7, the build
   the `cef` crate's bindings were made from. It's held to the size and the
   SHA-1 Spotify publishes for it and a SHA-256 worked out from that same
   file, all before anything is unpacked (`desktop/core/src/web_runtime.rs`).

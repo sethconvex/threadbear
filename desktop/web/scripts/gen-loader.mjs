@@ -11,7 +11,7 @@
 // exactly the ones the `cef` crate calls them with.
 //
 //   node desktop/web/scripts/gen-loader.mjs \
-//     <cargo registry>/cef-dll-sys-158.0.0+158.0.6/src/bindings/aarch64_apple_darwin.rs \
+//     <cargo registry>/cef-dll-sys-158.1.0+158.0.7/src/bindings/aarch64_apple_darwin.rs \
 //     > desktop/web/src/mac/loader.rs
 //
 // Run it again when the cef pin in desktop/web/Cargo.toml moves (the two Mac

@@ -15,9 +15,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The CEF build this Threadbear runs. It has to be the one desktop/web's
-/// `cef` crate was generated from (cef 158.0.0+158.0.6), or the two sides of
+/// `cef` crate was generated from (cef 158.1.0+158.0.7), or the two sides of
 /// the C API disagree, so moving it means moving that pin too.
-pub const CEF_VERSION: &str = "158.0.6+g23f1736+chromium-158.0.8127.89";
+pub const CEF_VERSION: &str = "158.0.7+g8900448+chromium-158.0.8127.108";
 
 /// Where the builds come from while Threadbear has no place of its own to
 /// publish one: Spotify's CDN, which builds and hosts CEF's official binaries
@@ -27,7 +27,7 @@ pub const CDN: &str = "https://cef-builds.spotifycdn.com";
 
 /// One system's build, pinned. `sha1` is what Spotify's index.json (and the
 /// `.sha1` file beside the archive) says; `sha256` was worked out from the
-/// file that matched it, on 4 Dec 2026, so a download is checked against a
+/// file that matched it, on 7 Dec 2026, so a download is checked against a
 /// hash that isn't SHA-1 alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Archive {
@@ -44,17 +44,17 @@ pub struct Archive {
 pub const ARCHIVES: &[Archive] = &[
     Archive {
         platform: "macosarm64",
-        file: "cef_binary_158.0.6+g23f1736+chromium-158.0.8127.89_macosarm64_minimal.tar.bz2",
-        bytes: 140_851_604,
-        sha1: "63faae7ccd6a497430c06d26b17c4cac20dca387",
-        sha256: "53f687e1a662820c352ceb884e342ddcf5ff1610bc166c4ae09f1e0cbb278d9d",
+        file: "cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_macosarm64_minimal.tar.bz2",
+        bytes: 140_860_980,
+        sha1: "065a3f6ef3b792f634a000043e66904435a40b9f",
+        sha256: "45a375d112040bd5b1aa38df1dedb6152b5bc44fd5cf5ee5fca85a3050aa7647",
     },
     Archive {
         platform: "macosx64",
-        file: "cef_binary_158.0.6+g23f1736+chromium-158.0.8127.89_macosx64_minimal.tar.bz2",
-        bytes: 149_303_893,
-        sha1: "49f270a76788af4ff8d5d6de05b1adf22377108c",
-        sha256: "8452a95fd8d90fdcd70450efc10ad46a6dc34b19bbebd6f294d6a7d8c475edf6",
+        file: "cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_macosx64_minimal.tar.bz2",
+        bytes: 149_281_486,
+        sha1: "7bbdda4e68b311ad5b62aa163b64e3afbfd870c1",
+        sha256: "6f1e4bd48023e639dbdca3fa16beaffcefe2903fdace7cb45a1e5a0a7295acd8",
     },
 ];
 
@@ -600,7 +600,7 @@ fn framework_path(entry: &Path, top: &str) -> Result<Option<PathBuf>, InstallErr
 /// The framework out of a checked archive (`file`, at its start) into
 /// `dest`: its files, with their executable bit but no set-id bits or
 /// owners, and its folders. Nothing else. CEF's framework has no links
-/// (158.0.6's two archives have none, of either kind), and a link is how an
+/// (158.0.7's two archives have none, of either kind), and a link is how an
 /// archive gets a later entry written somewhere else: checks of where links
 /// point were got round twice in review (Codex, 11 Nov: `a -> .`, then
 /// `escape -> a/..`, then a file written to `escape/planted-file`; then two
@@ -1677,7 +1677,7 @@ mod tests {
         assert_eq!(State::Missing.words(), "Not installed");
         let s = State::Downloading {
             received: 45_200_000,
-            total: 140_851_604,
+            total: 140_860_980,
         };
         assert_eq!(s.words(), "Downloading, 45 of 141 MB");
         assert_eq!(s.percent(), Some(32));
@@ -1688,7 +1688,7 @@ mod tests {
         );
         assert_eq!(ARCHIVES[0].megabytes(), 141);
         assert!(ARCHIVES[0].url().ends_with(
-            "cef_binary_158.0.6%2Bg23f1736%2Bchromium-158.0.8127.89_macosarm64_minimal.tar.bz2"
+            "cef_binary_158.0.7%2Bg8900448%2Bchromium-158.0.8127.108_macosarm64_minimal.tar.bz2"
         ));
         for archive in ARCHIVES {
             assert!(
