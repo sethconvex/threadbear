@@ -42,6 +42,13 @@ Feature: Links into the app from outside
     And I click the link "the settings"
     Then Settings shows "models"
 
+  @nav.deeplink @settings.window
+  Scenario: A pinned settings link opens Settings too
+    When I open the thread "Morning brief"
+    And the agent pins the link "threadbear://settings/models" as "the settings"
+    And I click the highlight "the settings"
+    Then Settings shows "models"
+
   # A link is input from outside the app: anything but a thread, new-thread,
   # settings or sign-in link under the scheme (the phone's pairing link, say)
   # does nothing at all.

@@ -31,6 +31,12 @@ When('the link {string} comes from outside the app', async function (this: Threa
   await this.app.do({ cmd: 'open-url', url });
 });
 
+When('the agent pins the link {string} as {string}', async function (this: ThreadbearWorld, url: string, title: string) {
+  const threadId = (await this.app.dump()).selection?.id;
+  assert.ok(threadId, 'no thread open');
+  await this.app.do({ cmd: 'mock', method: 'pin', params: { threadId, url, title } });
+});
+
 Then('the browser sign-in modal is open', async function (this: ThreadbearWorld) {
   await signInModalUp(this, true);
 });

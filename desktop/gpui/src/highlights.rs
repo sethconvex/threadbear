@@ -962,49 +962,57 @@ impl SidePane {
         }
     }
 
-    /// A link from a row: a file in the pane, a page in the browser (for
-    /// now). Anything else (a `slack:` link and the like) isn't opened from
-    /// here: an agent's links only start other apps once Mike has been
-    /// asked, which the app can't do yet (`LinkPolicy.ask`).
+    /// A link from a row: a file in the pane, a Threadbear settings link in
+    /// Settings, a PR in its own panel, or a web page in the browser/pane.
+    /// Anything else (a `slack:` link and the like) isn't opened from here:
+    /// an agent's links only start other apps after asking (`LinkPolicy.ask`).
     pub(crate) fn follow_link(&mut self, url: &str, cx: &mut Context<Self>) {
-        if let Some(path) = url.strip_prefix("file://") {
-            if let Some(thread) = self.thread(cx) {
-                let decoded = crate::files::percent_decode(path);
-                self.preview_path(&decoded, None, &thread, cx);
-            }
-            return;
-        }
-        // A PR opens as its own panel beside Highlights, unless Settings says otherwise.
-        if crate::reply_links::prs_in_pane() && crate::pr_view::pr_url(url).is_some() {
-            let cwd = self.thread(cx).map(|t| t.cwd);
-            let url = url.to_owned();
-            if let Some(app) = self.app.upgrade() {
-                cx.defer(move |cx| {
-                    app.update(cx, |app, cx| app.open_pr_panel(&url, cwd, cx));
-                });
-            }
-            return;
-        }
-        if core::is_web_page(url) {
-            // Where Default says, as a web link in a reply goes: the browser
-            // unless Mike picked the pane (`openLink`).
-            if crate::reply_links::web_click() == threadbear_core::reply_links::WebLinkAction::Panel
-            {
+        match classify_follow_link(url, crate::reply_links::prs_in_pane()) {
+            FollowTarget::File(path) => {
                 if let Some(thread) = self.thread(cx) {
-                    let from = self.section_for(&thread);
-                    self.show_preview(
-                        PanePreview::new(
-                            Target::Page(url.to_owned()),
-                            core::text::address(url),
-                            from,
-                        ),
-                        &thread.id,
-                        cx,
-                    );
-                    return;
+                    let decoded = crate::files::percent_decode(path);
+                    self.preview_path(&decoded, None, &thread, cx);
                 }
             }
-            crate::files::open_web(url, cx);
+            FollowTarget::Settings(tab) => {
+                if let Some(app) = self.app.upgrade() {
+                    cx.defer(move |cx| {
+                        app.update(cx, |app, cx| app.open_settings(Some(tab), cx));
+                    });
+                }
+            }
+            FollowTarget::Pr => {
+                let cwd = self.thread(cx).map(|t| t.cwd);
+                let url = url.to_owned();
+                if let Some(app) = self.app.upgrade() {
+                    cx.defer(move |cx| {
+                        app.update(cx, |app, cx| app.open_pr_panel(&url, cwd, cx));
+                    });
+                }
+            }
+            FollowTarget::Web => {
+                // Where Default says, as a web link in a reply goes: the browser
+                // unless the pane is set (`openLink`).
+                if crate::reply_links::web_click()
+                    == threadbear_core::reply_links::WebLinkAction::Panel
+                {
+                    if let Some(thread) = self.thread(cx) {
+                        let from = self.section_for(&thread);
+                        self.show_preview(
+                            PanePreview::new(
+                                Target::Page(url.to_owned()),
+                                core::text::address(url),
+                                from,
+                            ),
+                            &thread.id,
+                            cx,
+                        );
+                        return;
+                    }
+                }
+                crate::files::open_web(url, cx);
+            }
+            FollowTarget::Ignore => {}
         }
     }
 
@@ -3904,4 +3912,63 @@ fn highlight_command(
         return Ok(json!(format!("ok {copied}")));
     }
     Err("highlight needs tick, edited, showAll, open, menu or choose".into())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FollowTarget<'a> {
+    File(&'a str),
+    Settings(crate::settings_window::Tab),
+    Pr,
+    Web,
+    Ignore,
+}
+
+fn classify_follow_link(url: &str, prs_in_pane: bool) -> FollowTarget<'_> {
+    if let Some(path) = url.strip_prefix("file://") {
+        return FollowTarget::File(path);
+    }
+    if let Some(tab) = crate::deep_links::settings_tab(url) {
+        return FollowTarget::Settings(tab);
+    }
+    if prs_in_pane && crate::pr_view::pr_url(url).is_some() {
+        return FollowTarget::Pr;
+    }
+    if core::is_web_page(url) {
+        return FollowTarget::Web;
+    }
+    FollowTarget::Ignore
+}
+
+#[cfg(test)]
+mod follow_link_tests {
+    use super::{classify_follow_link, FollowTarget};
+    use crate::settings_window::Tab;
+
+    #[test]
+    fn pinned_settings_link_resolves_to_its_tab() {
+        assert_eq!(
+            classify_follow_link("threadbear://settings/models", true),
+            FollowTarget::Settings(Tab::Models)
+        );
+        assert_eq!(
+            classify_follow_link("threadbear://settings", true),
+            FollowTarget::Settings(Tab::General)
+        );
+        assert_eq!(
+            classify_follow_link("threadbear://settings/not-a-tab", true),
+            FollowTarget::Ignore
+        );
+        assert_eq!(
+            classify_follow_link("threadbear://pair?url=x", true),
+            FollowTarget::Ignore
+        );
+        assert_eq!(
+            classify_follow_link("file:///tmp/readme.md", true),
+            FollowTarget::File("/tmp/readme.md")
+        );
+        assert_eq!(
+            classify_follow_link("https://example.com", true),
+            FollowTarget::Web
+        );
+    }
 }
