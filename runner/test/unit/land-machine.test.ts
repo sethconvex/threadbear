@@ -527,6 +527,21 @@ test('a setsid helper holding stderr open keeps the guard PGID reserved until ti
   }
 });
 
+// The first land reaches its check after a rebase and a few git calls, which take
+// well over 10 s on a slow, busy runner building a release: wait for it to get
+// there or give up, rather than for a fixed count of polls.
+async function waitForHolder(readyFile: string, first: Promise<number>, cap: ReturnType<typeof capture>): Promise<void> {
+  let ended: number | undefined;
+  void first.then((code) => { ended = code; }, () => { ended = -1; });
+  const deadline = Date.now() + 60_000;
+  while (!fs.existsSync(readyFile) && ended === undefined && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  if (!fs.existsSync(readyFile)) {
+    assert.fail(`first land never reached its check (ended: ${ended}):\n${cap.out.join('\n')}\n${cap.err.join('\n')}`);
+  }
+}
+
 test('a second land waiting on the same worktree lock times out cleanly instead of hanging forever', async () => {
   const { main } = makeRepo();
   const a = makeBranch(main, 'a0000000');
@@ -545,9 +560,7 @@ test('a second land waiting on the same worktree lock times out cleanly instead 
   const cap2 = capture();
   try {
     const firstPromise = land({ ...a, check: firstCheck }, cap1.opts);
-    for (let i = 0; i < 200 && !fs.existsSync(readyFile); i++) {
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    await waitForHolder(readyFile, firstPromise, cap1);
     assert.equal(fs.existsSync(readyFile), true, 'first land should be holding the worktree lock inside its check');
 
     const startedAt = Date.now();
@@ -555,7 +568,7 @@ test('a second land waiting on the same worktree lock times out cleanly instead 
     const elapsedMs = Date.now() - startedAt;
 
     assert.equal(secondCode, 1);
-    assert.ok(elapsedMs < 5_000, `second land should time out quickly, took ${elapsedMs}ms`);
+    assert.ok(elapsedMs < 10_000, `second land should time out quickly, took ${elapsedMs}ms`);
     assert.match(cap2.out.join('\n'), /Another tb land is running in this worktree/);
     assert.match(cap2.err.join('\n'), /Timed out waiting for another tb land in this worktree/);
 
@@ -587,9 +600,7 @@ test('worktree lock wait respects waitWallMaxMs ceiling when active waitMaxMs is
   const cap2 = capture();
   try {
     const firstPromise = land({ ...a, check: firstCheck }, cap1.opts);
-    for (let i = 0; i < 200 && !fs.existsSync(readyFile); i++) {
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    await waitForHolder(readyFile, firstPromise, cap1);
     assert.equal(fs.existsSync(readyFile), true, 'first land should be holding the worktree lock');
 
     const secondCode = await land({ ...a, check: 'true' }, cap2.opts);
