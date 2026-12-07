@@ -20,6 +20,10 @@ export default [
       "docs/**",
       "scripts/**",
       "runner/box/spike/**",
+      // Gone since 2 Dec 2026, but a checkout that once built them keeps an
+      // ignored app/.build or dock/.build that lint would otherwise read.
+      "app/**",
+      "dock/**",
     ],
     untyped: ["runner/scripts/**"],
     notReact: ["runner/**", "relay/**", "features/**"],

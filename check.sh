@@ -793,6 +793,22 @@ record_test_passes() {
   done
 }
 
+# A worktree's node_modules may be a link to the main checkout's
+# (worktree-setup.sh). Once this branch's lock differs from the one there
+# (a release bring-in, a package bump), the link runs lint and tests against
+# the old packages: two forks' bring-ins failed lint on an old mikecann-lint
+# (4 Dec). The link goes (not the files it points at), so the steps below
+# install this branch's own.
+for dir in . runner mock-runner features; do
+  link="$ROOT/$dir/node_modules"
+  [ -L "$link" ] || continue
+  target="$(readlink "$link")"
+  case "$target" in /*) ;; *) target="$ROOT/$dir/$target" ;; esac
+  if ! cmp -s "$ROOT/$dir/package-lock.json" "$(dirname "$target")/package-lock.json"; then
+    echo "$dir: package-lock.json differs from the linked checkout's, so its own npm ci"
+    rm "$link"
+  fi
+done
 if [ ! -d "$ROOT/runner/node_modules" ]; then
   step "runner packages" "$ROOT/runner" npm ci --no-audit --no-fund
 fi
