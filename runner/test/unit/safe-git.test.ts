@@ -399,9 +399,11 @@ test('the raced filter and hook really run under plain git, so the checks below 
   if (CONFIG_HOOKS) assert.ok(hooked.ran(), 'the hook ran');
 });
 
-test("a filter or hook added to the repo's config between Threadbear's check and its git never runs, at any step", { skip: process.platform === 'win32' }, async () => {
-  const commands: string[][] = [['add', '-A'], ['update-ref', 'refs/heads/x', 'HEAD'], ['commit', '-qam', 'second'], ['status', '--porcelain'], ['checkout', '-q', '-b', 'other']];
-  for (const args of commands) for (const sync of [false, true]) for (const where of ['checkout', 'info'] as const) {
+// A test per command: all five in one took 68 s on the M5 and over the 300 s
+// test timeout on bruce, an 8 GB M1 mini.
+const racedCommands: string[][] = [['add', '-A'], ['update-ref', 'refs/heads/x', 'HEAD'], ['commit', '-qam', 'second'], ['status', '--porcelain'], ['checkout', '-q', '-b', 'other']];
+for (const args of racedCommands) test(`a filter or hook added to the repo's config between Threadbear's check and its git never runs, at any step of ${args[0]}`, { skip: process.platform === 'win32' }, async () => {
+  for (const sync of [false, true]) for (const where of ['checkout', 'info'] as const) {
     // How many checks the command has: each is a boundary to change it at.
     let steps = 0;
     gitStepsForTests.after = () => { steps++; };
