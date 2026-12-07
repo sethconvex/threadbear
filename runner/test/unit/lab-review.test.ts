@@ -1177,41 +1177,23 @@ test('labReview: the next round is told what was parked, to check it really was 
   assert.match(brief, /parked/);
 });
 
-test('labReview: fixes bigger than the change are refused at end_turn until the agent asks, and get no further round', async () => {
+test('labReview: fixes bigger than the change are neither capped nor refused, and still get another round', () => {
   const h = setup();
   const id = start(h);
   turn(h, id, { diffs: [codeDiff()] });
   finishReview(h, id, { needs: 'nothing', findings: FINDINGS.slice(0, 1) });
   const msg = h.events(id).filter((e) => e.type === 'user.message').at(-1).text as string;
-  assert.match(msg, /more than about 50 lines/, 'a small change still has room for a real fix');
+  assert.doesNotMatch(msg, /more than about/);
   const s = h.adapter.sessions.filter((x) => x.opts.threadId === id).at(-1)!;
-  s.out({ kind: 'event', event: codeDiff('src/store.ts', 60) as never });
+  s.out({ kind: 'event', event: codeDiff('src/store.ts', 600) as never });
   const owes = h.runner.reviewOwes(id)!;
-  assert.deepEqual(owes.over, { fix: 60, limit: 50 });
-  const fixed = { findings: [{ id: 1, outcome: 'fixed' }] };
-  assert.match(findingsProblem(owes, { needs: 'nothing', ...fixed }, 'nothing')!, /60 lines.*needs "you"/);
-  assert.ok(findingsProblem(owes, { needs: 'nothing', ...fixed }, 'nothing')!.startsWith(FINDINGS_REFUSED));
-  assert.equal(findingsProblem(owes, { asks: [{ question: 'Carry on with the bigger fix?' }], ...fixed }, 'you'), undefined);
-  // Taken anyway after the refusals: the card says nobody looked, and no round starts.
-  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e-over', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', ...fixed } } });
-  s.text('m-over', 'Fixed it.');
+  assert.deepEqual(Object.keys(owes), ['open']);
+  assert.equal(findingsProblem(owes, { needs: 'nothing', findings: [{ id: 1, outcome: 'fixed' }] }, 'nothing'), undefined);
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e-big', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', findings: [{ id: 1, outcome: 'fixed' }] } } });
+  s.text('m-big', 'Fixed it.');
   s.result();
-  assert.equal(lastCard(h, id).review.unchecked, true);
-  assert.ok(!h.runner.threads.get(id)!.rec.waitingOn?.some((w) => !w.done), 'no review of a fix that outgrew the change');
-  assert.match(h.events(id).filter((e) => e.type === 'system.note').at(-1).text, /Not reviewed again: the fixes came to 60 lines/);
-});
-
-test('labReview: the limit is the size of the change when that is over the floor, counted across fix rounds', () => {
-  const h = setup();
-  const id = start(h);
-  turn(h, id, { diffs: [codeDiff('src/app.ts', 80)] });
-  finishReview(h, id, { needs: 'nothing', findings: FINDINGS.slice(0, 1) });
-  turn(h, id, { diffs: [codeDiff('src/app.ts', 60)], input: { needs: 'nothing', findings: [{ id: 1, outcome: 'fixed' }] } });
-  assert.ok(h.runner.threads.get(id)!.rec.waitingOn?.some((w) => !w.done), '60 of 80: reviewed again');
-  finishReview(h, id, { needs: 'nothing', findings: [{ claim: 'Still wrong.' }] });
-  const s = h.adapter.sessions.filter((x) => x.opts.threadId === id).at(-1)!;
-  s.out({ kind: 'event', event: codeDiff('src/more.ts', 30) as never });
-  assert.deepEqual(h.runner.reviewOwes(id)!.over, { fix: 90, limit: 80 });
+  assert.notEqual(lastCard(h, id).review.unchecked, true);
+  assert.ok(h.runner.threads.get(id)!.rec.waitingOn?.some((w) => !w.done), 'the big fix is reviewed again');
 });
 
 function reviewsOf(h: ReturnType<typeof setup>, id: string) {

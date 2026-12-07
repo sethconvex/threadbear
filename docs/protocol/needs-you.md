@@ -650,7 +650,7 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
     rounds: number, threadId: string /* the latest round's review thread (a panel's first) */, passed: boolean,
     panel?: { reviewer: string, threadId: string, independent: boolean }[] /* the latest round's, when several reviewed at once */,
     unstructured?: true /* a round gave no verdict: its reply is all there is */,
-    unchecked?: true /* fixes no review looked at: the last round's, or ones that outgrew the change */,
+    unchecked?: true /* fixes no review looked at: the last round's */,
     findings: ReviewFinding[] }
   ```
 

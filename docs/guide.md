@@ -2257,9 +2257,7 @@ A review shouldn't grow the job. The reviewer says of each finding whether
 your change caused it or it was already there, and one that was already
 there, in code the change didn't touch, is set aside: not fixed, and listed
 in the reply and on the checklist as Set aside, with what it is, so you can
-ask for it as a job of its own. The fixes may come to as many lines as the
-change itself (50 at least). Past that the thread stops and asks you whether
-to keep the bigger fix, and no further review runs until you answer. A
+ask for it as a job of its own. A
 fix is reviewed by one reviewer unless the change itself went to the panel. Once the review rounds
 finish, any round that ended quietly (nothing asked of you and no error) folds
 into `Worked for …`, including its wait and wake lines, checklist, tool steps,

@@ -15,8 +15,8 @@ import type { SiblingNote } from './cross-thread.ts';
 // card (LabReviewLedger), plus where it is. delivered: the latest round's
 // findings went to the agent; answered: the round whose answers the
 // agent's turn gave (and the card showed).
-// baseLines: how many lines the change round 1 reviewed came to; fixLines:
-// how many the fixes since have (lab-review.ts, fixLimit).
+// baseLines, fixLines: a fix-size cap's counts, gone since 7 Dec 2026; kept
+// in the type so ledgerCard still strips them from older records.
 // cause: the reviewer's word on whether the change caused a finding or it
 // was there before. The runner's own: the card and the backend don't get it.
 export type LedgerFinding = ReviewFinding & { cause?: 'change' | 'before' };

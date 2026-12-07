@@ -173,7 +173,7 @@ import { hibernationPart, leastAuthority, type HibernationPart } from './runner/
 import { NEW_WATCH, type InboxWatch } from './inbox-empty.ts';
 import { newThreadsPart, type NewThreadsPart } from './runner/new-threads.ts';
 import { warmStartPart, type WarmStartPart, type Spare } from './runner/warm-start.ts';
-import { LAB_REVIEW_ROUNDS, applyAnswers, changeLines, fixedSinceLastRound, overLimit, labReviewPart, ledgerCard, openFindings, parseVerdict, type LabReviewPart } from './runner/lab-review.ts';
+import { LAB_REVIEW_ROUNDS, applyAnswers, fixedSinceLastRound, labReviewPart, ledgerCard, openFindings, parseVerdict, type LabReviewPart } from './runner/lab-review.ts';
 import { looseEndsPart, WAITING_TO_LAND_RECHECK_MS, type LooseEndsPart } from './runner/loose-ends.ts';
 import { quietInboxPart, type QuietInboxPart } from './runner/quiet-inbox.ts';
 import { earlierAnswer, GUESS_CATCH_UP_MS, inboxGuessPart, turnVisualOrPinWhy, unseenAnswerWhy, type InboxGuessPart } from './runner/inbox-guess.ts';
@@ -4500,10 +4500,8 @@ export class Runner {
       const ledger = rec.labReview;
       if (ledger && !noReach && ledger.delivered === ledger.rounds && ledger.answered !== ledger.rounds) {
         applyAnswers(ledger, turn.endTurn);
-        ledger.fixLines = (ledger.fixLines ?? 0) + changeLines(this.turnChange(st, turn.turnId));
-        // Fixes in the last round there is, or that outgrew the change
-        // (lab-review.ts, fixLimit): no review will look at them.
-        if (fixedSinceLastRound(ledger) && (ledger.rounds >= LAB_REVIEW_ROUNDS || overLimit(ledger, 0))) ledger.unchecked = true;
+        // Fixes in the last round there is: no review will look at them.
+        if (fixedSinceLastRound(ledger) && ledger.rounds >= LAB_REVIEW_ROUNDS) ledger.unchecked = true;
         body.review = ledgerCard(ledger);
         this.markDirty(st);
       }
