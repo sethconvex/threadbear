@@ -26,7 +26,7 @@
 // - Scripts run automatically once Chromium is sandboxed; the page is served
 //   only while its scanned bytes match (`Site::page_digest`), and
 //   `CLIPBOARD_GUARD` and `COPY_GUARD` run before its own.
-use crate::pictures::Shelf;
+use crate::pictures::{token, Shelf};
 use std::sync::Arc;
 use threadbear_core::local_preview::Site;
 
@@ -98,22 +98,6 @@ impl PartialEq for PreviewSite {
 }
 
 impl Eq for PreviewSite {}
-
-/// 128 random bits as hex: the std hasher's keys are fresh random ones each
-/// time it's made, and a counter keeps two made at once apart. Lowercase, as
-/// a host is.
-pub(crate) fn token() -> String {
-    use std::hash::{BuildHasher as _, Hasher as _};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNT: AtomicU64 = AtomicU64::new(0);
-    let n = COUNT.fetch_add(1, Ordering::Relaxed);
-    let half = || {
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u64(n);
-        h.finish()
-    };
-    format!("{:016x}{:016x}", half(), half())
-}
 
 /// A file name for an address's path: each byte that isn't plainly safe
 /// escaped, `/` kept.

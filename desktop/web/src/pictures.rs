@@ -73,6 +73,22 @@ pub fn bound(bytes: Vec<u8>) -> Result<Bounded, Refused> {
     }
 }
 
+/// 128 random bits as hex: the std hasher's keys are fresh random ones each
+/// time it's made, and a counter keeps two made at once apart. Lowercase, as
+/// a host is.
+pub(crate) fn token() -> String {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    let half = || {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(n);
+        h.finish()
+    };
+    format!("{:016x}{:016x}", half(), half())
+}
+
 /// The most pictures a shelf takes out of a page, and their bytes together:
 /// past either, the rest stay as data: addresses and the policy refuses them.
 pub const MAX_PICTURES: usize = 512;
@@ -108,7 +124,7 @@ static SHELVES: LazyLock<Mutex<HashMap<String, Weak<Shelf>>>> = LazyLock::new(De
 
 impl Shelf {
     pub fn new() -> Arc<Shelf> {
-        let token = crate::preview_rules::token();
+        let token = token();
         Shelf::made_at(format!("{}/{token}", data_pictures::ORIGIN), token)
     }
 
@@ -116,7 +132,7 @@ impl Shelf {
     /// it (`made`), never through `find`.
     pub fn at(base: String) -> Arc<Shelf> {
         Arc::new(Shelf {
-            token: crate::preview_rules::token(),
+            token: token(),
             base,
             inner: Mutex::new(Inner::default()),
         })
