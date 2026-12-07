@@ -33,8 +33,9 @@ Its runner ran it and it worked.
   note right of failed
 It didn't happen or didn't work: its
 runner said so, the phone took it back,
-nobody took it in time, or its thread
-moved or went.
+nobody took it in time, its thread moved
+or went, or the phone or browser that
+asked was signed out.
   end note
   state "lapsed" as lapsed
   lapsed : doneAt, lapsedAt
@@ -47,6 +48,7 @@ late answer still settles it.
   pending --> taken : TAKE(attempt?) (runner) / take
   pending --> failed : CANCEL (phone) / cancel
   pending --> failed : THREAD_ELSEWHERE (runner) / elsewhere
+  pending --> failed : SENDER_GONE (runner) / senderGone
   pending --> failed : EXPIRED after 14 days / expire
   pending --> failed : EXPIRE (server) / expire
   taken --> taken : TAKE(attempt?) (runner) [sameAttempt]
@@ -70,6 +72,7 @@ From `pending`:
 - `TAKE(attempt?) (runner)` → `taken`. Its runner takes it, once: any other take is refused.
 - `CANCEL (phone)` → `failed`. The phone takes the message back before its runner has it.
 - `THREAD_ELSEWHERE (runner)` → `failed`. Its thread moved to another runner or was deleted before it was taken, so this runner never runs it.
+- `SENDER_GONE (runner)` → `failed`. The phone or browser that asked was signed out, or its sign-in ran out, before its runner took it: nothing it asked for runs after that.
 - `EXPIRED after 14 days` → `failed`. Nobody took it in two weeks.
 - `EXPIRE (server)` → `failed`. The sweep finds it waiting past two weeks (rows from before timers).
 

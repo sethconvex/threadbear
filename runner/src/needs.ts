@@ -1171,6 +1171,9 @@ const CODEX_MESSAGE_END_TURN_DESCRIPTION =
 // earlier question without saying which, and refused "Merge these 8 in
 // this order: #38, #24, #25..." for want of what each one was and how
 // serious ("I need more context on what these things are").
+// "Before archiving": from 30 Nov to 7 Dec 2026 Mike asked "anything else
+// to consider?" after ~10 done reports, and the agent then listed what it
+// already knew (ad6221fe: the fix wasn't in his running app yet).
 const ONE_REPLY_REPLY =
   'Then write your reply as ordinary text straight after it, as your final message. ' +
   'That reply is the only text the user sees from this turn: everything you write before end_turn folds away into your working, out of sight. So don\'t write your answer before calling it, and call no tools after it. ' +
@@ -1178,6 +1181,7 @@ const ONE_REPLY_REPLY =
   'If they may have lost track (a long turn, work picked up from another thread, a thread they didn\'t start), open with one line on what the work is for and where it stands, before the latest step. ' +
   'If it answers something they asked earlier (a note on a card, a follow-up question), open by saying what they asked. ' +
   'A work report is a few bullets of what changed and the result, each linked to where it can be checked: [tests pass](work:npm test) quotes a few words of a step in your working (the command you ran or its description) and opens it there, lit up; [its own thread](thread:<its id from list_threads>) opens another thread; web pages and files link as usual. ' +
+  'The bullets also say, in a few words each, anything they\'d want to know before archiving: a fix not yet in their running app, a limit left on purpose, something untested. If there\'s none, add nothing. ' +
   'An explanation, a draft or an answer to their question is prose, at the length it needs. ' +
   'When they\'re deciding about several things (PRs, commits, findings), give each a few words on what it is, as they\'d see it, and how serious: never bare numbers or ids. A security question first says who could do what. ' +
   'When you\'re asking something, include the full draft to approve or the options to choose from in the reply. The question itself, and what each answer would do, are in the card under the reply, so don\'t repeat them. ' +

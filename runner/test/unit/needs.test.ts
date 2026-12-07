@@ -443,6 +443,8 @@ test('one reply: its description says the reply comes after end_turn, and keeps 
   assert.equal(endTurnDescription('codex', false, true), CODEX_ONE_REPLY_DESCRIPTION);
   assert.match(ONE_REPLY_DESCRIPTION, /write your reply as ordinary text straight after it/);
   assert.match(ONE_REPLY_DESCRIPTION, /Never write a "What I need from you" section/);
+  assert.match(ONE_REPLY_DESCRIPTION, /anything they'd want to know before archiving/);
+  assert.match(CODEX_ONE_REPLY_DESCRIPTION, /anything they'd want to know before archiving/);
   assert.match(CODEX_ONE_REPLY_DESCRIPTION, /your final answer/);
   // Far shorter than the bullets' one.
   assert.ok(ONE_REPLY_DESCRIPTION.length < END_TURN_DESCRIPTION.length * 0.6);

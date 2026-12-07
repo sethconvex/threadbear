@@ -982,7 +982,7 @@ export const waiting = query({
 // Only the token that sent it may (issuerTokenId): every token sees a thread's
 // waiting messages, and another's cancel would drop its words and photos. A
 // row from before issuerTokenId (7 Dec 2026) has no sender to match, so no
-// token can take it back; it runs, or expires, as before.
+// token can take it back; nor does its runner take it (commandSender.ts senderGone).
 export const cancel = mutation({
   args: { token: v.string(), commandId: v.id('commands') },
   returns: v.boolean(),
@@ -1212,7 +1212,7 @@ export const update = mutation({
     }
     const t = await findThread(ctx, threadId);
     if ('markSeen' in change) {
-      const existing = await existingMarkSeen(ctx, t);
+      const existing = await existingMarkSeen(ctx, t, me.id);
       if (existing) return existing;
     }
     return queue(ctx, me.id, t.runnerId, 'update', threadId, change);
@@ -1223,11 +1223,14 @@ export const update = mutation({
 // stops a phone re-sending markSeen (for example an older client on a thread
 // whose needsYou stays true for a pending review) from flooding the runner's
 // per-thread command queue and stalling later commands behind it.
-async function existingMarkSeen(ctx: QueryCtx, t: Doc<'threads'>) {
+async function existingMarkSeen(ctx: QueryCtx, t: Doc<'threads'>, issuer: Id<'tokens'>) {
   const isMarkSeen = (c: Doc<'commands'>) =>
     c.runnerId === t.runnerId && c.kind === 'update' && (c.args as { markSeen?: unknown } | undefined)?.markSeen === true;
+  // Only this token's waiting one: another's fails if that phone is signed
+  // out before its runner takes it (commandSender.ts senderGone), and this
+  // one's ask would go with it. One per token still stops the flood.
   for await (const c of ctx.db.query('commands').withIndex('by_thread_state', (q) => q.eq('threadId', t.threadId).eq('state', 'pending'))) {
-    if (isMarkSeen(c)) return c._id;
+    if (isMarkSeen(c) && c.issuerTokenId === issuer) return c._id;
   }
   const updatedMs = t.updatedMs;
   if (typeof updatedMs !== 'number') return undefined;
@@ -1757,7 +1760,8 @@ async function knownRunner(ctx: QueryCtx, runnerId: string): Promise<string> {
 // (sync:pruneFiles, COMMAND_KEEP_MS). Its photos are recorded in commandFiles
 // so a delete elsewhere sees they're still on their way (sync.ts storageInUse).
 // `issuer`: the phone or browser token that asked, kept on the row as
-// issuerTokenId so only that token can take it back (cancel).
+// issuerTokenId so only that token can take it back (cancel), and so its
+// runner runs it only while that token is still good (commandSender.ts senderGone).
 async function queue(ctx: MutationCtx, issuer: Id<'tokens'>, runnerId: string, kind: 'send' | 'respond' | 'update' | 'create' | 'page' | 'share' | 'schedule' | 'picture' | 'press' | 'slashCommands' | 'interrupt' | 'designReviews' | 'respondReview', threadId: string | undefined, args: Record<string, unknown>) {
   let n = 0;
   let bytes = docBytes(args);

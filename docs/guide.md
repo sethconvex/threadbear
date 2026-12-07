@@ -594,7 +594,7 @@ Declare them once in the page:
 
 and the page's scripts get `window.threadbear.data` on the web copy:
 `list(table, {limit, order})`, `add(table, data, {id})`, `update(table, id,
-patch)` and `remove(table, id)`, each a promise. `list` returns the newest 100 rows unless `limit` (up to 200) and `order: 'asc'` say otherwise. An `id` makes a repeated add
+patch)` and `remove(table, id)`, each a promise. `list` returns the newest 100 rows unless `limit` (up to 200) and `order: 'asc'` say otherwise, with a `cursor` when there are more: pass it back as `cursor` for the next page. An `id` makes a repeated add
 a no-op, and works on tables the caller can list; `null` in a patch clears
 that field. `window.threadbear` is missing in the app's own preview, so a
 page should check for it.
@@ -611,8 +611,14 @@ changes from anyone without your access are limited: one place can hold a
 tenth of a table's rows (at least 5, never more than half) and make 30
 changes every ten minutes (100 a day), and a page takes 200 changes every
 ten minutes and 400 a day. Past that the
-call fails with status 429 and says how long to wait. Yours never count, and
-deleting rows makes room again. Taking a table out of the
+call fails with status 429 and says how long to wait. Yours don't count
+against those, and deleting rows makes room again. So a page's own scripts
+can't flood your deployment either, your writes through the page stop at 1000
+every ten minutes (5000 a day; the Data view in the app never counts), reads
+at 1200 every ten minutes from each place (3000 across pages, 6000 for a
+page, yours apart),
+and the page itself sends at most 4 requests at once, about 2 a second after
+a first 40, each given up after 20 seconds. Taking a table out of the
 declaration deletes its rows, but only when the page names `threadbear-tables` in just that one declaration (or nowhere): anything less clear keeps the stored tables and says why. **Remove web copy** deletes them all.
 
 In the Mac app, a page with tables gets a **Data** button beside **Copy link**, with how many rows it holds. It swaps the page for its saved rows: a tab per table, newest first, **Export CSV** (every row, to Downloads), **Refresh**, and the bin on a row to delete it (a second click confirms). While it's open, new rows show up by themselves within a second or so; if you've loaded older rows with **Load more**, only the counts update, so you don't lose your place, and **Refresh** brings in the newest.
@@ -2714,7 +2720,9 @@ yourself: it works once, for ten minutes, and whoever scans it first can run
 your agents. To pair a phone that's paired already, Unpair it in its Settings
 first. The same tab lists each paired phone and browser with
 when it was paired and until when (90 days), and Revoke signs one out and
-stops its notifications; Settings > Unpair this phone on the iPhone forgets it from that side. The
+stops its notifications. Anything it sent that a runner hasn't picked up yet
+(a message for a Mac that's asleep, say) is dropped then too, and shows as
+failed, as it is once a phone's or browser's sign-in runs out; Settings > Unpair this phone on the iPhone forgets it from that side. The
 terminal command setup used to print still works too:
 
     swift ios/scripts/pair-qr.swift --prod --url <your deployment URL>

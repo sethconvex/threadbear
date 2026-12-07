@@ -1575,7 +1575,7 @@ test('design-review results are validated before command storage', async () => {
     { reviews: [{ id: 'r', title: 'Ordinary review' }] },
     { reviews: Array.from({ length: 101 }, (_, i) => ({ id: `r${i}`, title: 'x' })) },
   ]) {
-    const id = await s.ctx.db.insert('commands', { runnerId: MINI, kind: 'designReviews', args: { threadId: 'T' }, state: 'pending', createdAt: Date.now() });
+    const id = await s.ctx.db.insert('commands', { runnerId: MINI, kind: 'designReviews', args: { threadId: 'T', from: 'mac' }, state: 'pending', createdAt: Date.now() });
     await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: id });
     await call(s.ctx, sync.finishCommand, { key: MINI_KEY, commandId: id, ok: true, result: JSON.stringify(result) });
     const stored = s.rows('commands').find((c) => c._id === id);

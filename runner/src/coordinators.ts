@@ -1839,6 +1839,9 @@ export class Coordinators {
       const end = this.turnEnd(row.threadId, report.sentAs, report.at);
       if (end.end === 'completed') { this.dropReport(row, report); this.cutOff.delete(report.id); continue; }
       if (end.end !== 'failed' && end.end !== 'interrupted') continue;
+      // Mid-outage, or the runner's carry-on still to finish: an earlier
+      // turn that never reached the API isn't delivery.
+      if (st && (st.rec.waitingForNetwork || st.rec.netCarryOn)) { retry = true; continue; }
       if (end.seq !== undefined && this.completedAfter(row.threadId, end.seq)) { this.dropReport(row, report); this.cutOff.delete(report.id); continue; }
       // Found cut off by a restart or a pause: sent again even when it has
       // to wait first, rather than read as someone's stop later.
@@ -1905,6 +1908,9 @@ export class Coordinators {
   // on (turn.completed comes before that).
   private reportTurnEnded(row: Coordinator, turnId: string, outcome: string): void {
     if (!row.reports?.length) return;
+    // A turn that never reached the API (the CLI's own, during a wait for
+    // the network) read nothing: the runner's carry-on's turn settles them.
+    if (outcome === 'completed' && this.deps.host.threads.get(row.threadId)?.rec.waitingForNetwork) return;
     if (outcome === 'completed') {
       const before = row.reports.length;
       row.reports = row.reports.filter((r) => {

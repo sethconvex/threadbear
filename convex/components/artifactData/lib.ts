@@ -314,30 +314,44 @@ const limitsArg = v.array(v.object({ key: v.string(), slug: v.optional(v.string(
 // by the first write after the last one ended), and if not, how long until
 // all of them do. Nothing is counted: countWrite does that, once the write
 // has gone through, in the same transaction.
+const roomArgs = { limits: limitsArg };
+const roomReturns = v.union(v.object({ ok: v.literal(true) }), v.object({ ok: v.literal(false), retryAfterMs: v.number() }));
+async function room(ctx: QueryCtx, limits: (typeof limitsArg.type)) {
+  const now = Date.now();
+  let wait = 0;
+  for (const limit of limits) {
+    const row = await ctx.db.query('writeLimits').withIndex('by_key', (q) => q.eq('key', limit.key)).first();
+    if (row && row.windowEnd > now && row.count >= limit.max) wait = Math.max(wait, row.windowEnd - now);
+  }
+  return wait > 0 ? { ok: false as const, retryAfterMs: wait } : { ok: true as const };
+}
+
 export const checkWrite = mutation({
-  args: { limits: limitsArg },
-  returns: v.union(v.object({ ok: v.literal(true) }), v.object({ ok: v.literal(false), retryAfterMs: v.number() })),
-  handler: async (ctx, { limits }) => {
-    const now = Date.now();
-    let wait = 0;
-    for (const limit of limits) {
-      const row = await ctx.db.query('writeLimits').withIndex('by_key', (q) => q.eq('key', limit.key)).first();
-      if (row && row.windowEnd > now && row.count >= limit.max) wait = Math.max(wait, row.windowEnd - now);
-    }
-    return wait > 0 ? { ok: false as const, retryAfterMs: wait } : { ok: true as const };
-  },
+  args: roomArgs,
+  returns: roomReturns,
+  handler: (ctx, { limits }) => room(ctx, limits),
 });
 
+// The same, from a query: reads through a page's data URL check their
+// limits here, and count only now and then (artifacts.ts, READ_SAMPLE).
+export const checkLimits = query({
+  args: roomArgs,
+  returns: roomReturns,
+  handler: (ctx, { limits }) => room(ctx, limits),
+});
+
+// `by` counts a sampled read as the reads it stands for.
 export const countWrite = mutation({
-  args: { limits: limitsArg },
+  args: { limits: limitsArg, by: v.optional(v.number()) },
   returns: v.null(),
-  handler: async (ctx, { limits }) => {
+  handler: async (ctx, { limits, by }) => {
     const now = Date.now();
+    const n = by !== undefined && Number.isInteger(by) && by > 0 ? by : 1;
     for (const limit of limits) {
       const row = await ctx.db.query('writeLimits').withIndex('by_key', (q) => q.eq('key', limit.key)).first();
-      if (row && row.windowEnd > now) await ctx.db.patch('writeLimits', row._id, { count: row.count + 1 });
-      else if (row) await ctx.db.patch('writeLimits', row._id, { windowStart: now, windowEnd: now + limit.windowMs, count: 1 });
-      else await ctx.db.insert('writeLimits', { key: limit.key, ...(limit.slug !== undefined ? { slug: limit.slug } : {}), windowStart: now, windowEnd: now + limit.windowMs, count: 1 });
+      if (row && row.windowEnd > now) await ctx.db.patch('writeLimits', row._id, { count: row.count + n });
+      else if (row) await ctx.db.patch('writeLimits', row._id, { windowStart: now, windowEnd: now + limit.windowMs, count: n });
+      else await ctx.db.insert('writeLimits', { key: limit.key, ...(limit.slug !== undefined ? { slug: limit.slug } : {}), windowStart: now, windowEnd: now + limit.windowMs, count: n });
     }
     return null;
   },

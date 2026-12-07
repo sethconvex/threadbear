@@ -16,6 +16,7 @@ import { takeUpload } from './uploads';
 import { safeDecode, withCard } from './shareCard';
 import { promoteRoute } from './boxImage';
 import { cappedJson } from './httpJson';
+import { READ_SAMPLE } from './artifacts';
 import { validateRowData } from '../runner/src/artifact-tables';
 import {
   ARTIFACT_AUTH_PATH,
@@ -28,6 +29,7 @@ import {
   artifactSlug,
   artifactTicketCookie,
   clearArtifactTicketCookie,
+  DATA_BRIDGE_LIMITS,
   privateArtifactGate,
   readArtifactTicket,
 } from './artifactPage';
@@ -134,7 +136,7 @@ const ARTIFACT_DATA_CORS = {
   'Access-Control-Max-Age': '600',
   'Cache-Control': 'no-store',
 } as const;
-const ARTIFACT_DATA_MAX_BODY = 32 * 1024;
+const ARTIFACT_DATA_MAX_BODY = DATA_BRIDGE_LIMITS.maxBytes;
 
 function artifactDataJson(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -291,11 +293,21 @@ http.route({
     if (rowCheck && !rowCheck.ok) return artifactDataJson(400, { ok: false, error: rowCheck.error });
     const req = body ? parseArtifactDataRequest(body) : null;
     if (!req) return artifactDataJson(400, { ok: false, error: 'Invalid request.' });
-    const args = { slug, req, ...(token !== undefined ? { token } : {}) };
+    const args = { slug, req, source: requestSource(request), ...(token !== undefined ? { token } : {}) };
     try {
-      const res = req.op === 'tables' || req.op === 'list'
-        ? await ctx.runQuery(internal.sync.artifactDataHttpRead, args)
-        : await ctx.runMutation(internal.sync.artifactDataHttp, { ...args, source: requestSource(request) });
+      let res;
+      if (req.op === 'tables' || req.op === 'list') {
+        res = await ctx.runQuery(internal.sync.artifactDataHttpRead, args);
+        // Reads are counted one in READ_SAMPLE (artifacts.ts), so most cost no write.
+        if (res.counted && Math.random() * READ_SAMPLE < 1) {
+          // A count lost to a busy moment only undercounts; the read stands.
+          try {
+            await ctx.runMutation(internal.sync.countArtifactRead, { slug, source: args.source, counted: res.counted });
+          } catch {}
+        }
+      } else {
+        res = await ctx.runMutation(internal.sync.artifactDataHttp, args);
+      }
       return artifactDataJson(res.status, res.ok ? { ok: true, result: res.result } : { ok: false, error: res.error });
     } catch {
       return artifactDataJson(500, { ok: false, error: 'Something went wrong. Try again.' });

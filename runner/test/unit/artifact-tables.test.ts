@@ -603,3 +603,180 @@ test('a request\'s source is its forwarded address, an IPv6 one by its /56', () 
   for (const bad of ['1:2:3:4:5::6:7:8:9', '1:2:3', '::ffff:999.1.1.1', 'a::b::c', '1:2:3:4:5:6:7:8:9']) assert.equal(requestSource(req(bad)), bad);
   assert.equal(requestSource(req('::1')), '0:0:0:0::/56');
 });
+
+// Daybreak 244: reads through the data URL, and the owner's writes through a
+// page, have limits too. The route plays the real HTTP handler; reads are
+// counted one in READ_SAMPLE, so Math.random decides which.
+type DataRoute = { pathPrefix?: string; method: string; handler: (ctx: unknown, req: Request) => Promise<Response> };
+const dataRoute = (load('http').__default as { routes: DataRoute[] }).routes.find((r) => r.pathPrefix === '/a/' && r.method === 'POST')!;
+function viaRoute(b: ReturnType<typeof memoryBackend>) {
+  const run = (fn: unknown, args: Record<string, unknown>) => call(b.ctx, sync[String(fn).split('.').at(-1)!], args);
+  const ctx = { runQuery: run, runMutation: run };
+  return async (slug: string, req: unknown, opts: { token?: string; from?: string } = {}) => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
+    if (opts.from) headers['x-forwarded-for'] = opts.from;
+    const res = await dataRoute.handler(ctx, new Request(`https://site.example/a/${slug}/data`, { method: 'POST', headers, body: JSON.stringify(req) }));
+    return { status: res.status, ...(await res.json()) as { ok: boolean; result: { rows: unknown[]; cursor?: string; row: { id: string } }; error?: string } };
+  };
+}
+async function withRandom(value: number, fn: () => Promise<void>) {
+  const real = Math.random;
+  Math.random = () => value;
+  try { await fn(); } finally { Math.random = real; }
+}
+const { READ_LIMITS, READ_SAMPLE, OWNER_WRITE_LIMITS } = artifacts;
+
+test('reads through the data URL are limited per source, per page and in all, a write only one read in ten', async () => {
+  const b = await setup();
+  const { slug } = await publish(b, decl({ votes: { access: 'public-read-write', maxRows: 1000 } }), 'public');
+  const route = viaRoute(b);
+  const list = { op: 'list', table: 'votes' };
+  const token = await ownerToken(b, slug);
+  await withClock(async (advance) => {
+    // Most reads write nothing at all.
+    await withRandom(0.5, async () => {
+      for (let i = 0; i < 50; i++) assert.equal((await route(slug, list, { from: '203.0.113.7' })).ok, true);
+    });
+    assert.deepEqual(b.componentRows('writeLimits'), []);
+    // The one in ten that's counted stands for ten.
+    await withRandom(0, async () => {
+      const perSource = READ_LIMITS.source.max / READ_SAMPLE;
+      for (let i = 0; i < perSource; i++) assert.equal((await route(slug, list, { from: '203.0.113.7' })).ok, true, `read ${i}`);
+      const refused = await route(slug, list, { from: '203.0.113.7' });
+      assert.equal(refused.status, 429);
+      assert.match(refused.error!, /Too many requests to this page right now. Try again in 10 minutes/);
+      assert.equal((await route(slug, { op: 'tables' }, { from: '203.0.113.7' })).status, 429, 'tables too');
+      // Others, the owner through the page, and the owner's Data view still read.
+      assert.equal((await route(slug, list, { from: '198.51.100.2' })).ok, true);
+      assert.equal((await route(slug, list, { token, from: '203.0.113.7' })).ok, true);
+      assert.equal((await call(b.ctx, sync.artifactData, { key: OWNER, slug, req: list })).ok, true);
+    });
+    // A page that doesn't exist counts against nothing.
+    await withRandom(0, async () => {
+      for (let i = 0; i < 20; i++) assert.equal((await route('f'.repeat(32), list, { from: '192.0.2.9' })).status, 404);
+    });
+    assert.equal(b.componentRows('writeLimits').filter((r) => !String(r.key).startsWith('read:')).length, 0);
+    assert.ok(b.componentRows('writeLimits').every((r) => r.slug === undefined || r.slug === slug));
+
+    // The page's own limit, however many sources share it.
+    const fill = async (s: string, source: string, n: number) => { for (let i = 0; i < n; i++) await call(b.ctx, sync.countArtifactRead, { slug: s, source, counted: 'visitor' }); };
+    for (let k = 0; k < READ_LIMITS.page.max / READ_LIMITS.source.max; k++) await fill(slug, `filler-${k}`, READ_LIMITS.source.max / READ_SAMPLE);
+    assert.equal((await route(slug, list, { from: '192.0.2.50' })).status, 429, 'the page is full');
+    assert.equal((await route(slug, list, { token })).ok, true, 'the owner keeps reading');
+
+    // Ten minutes on, the page reads again.
+    advance(10 * 60_000);
+    assert.equal((await route(slug, list, { from: '203.0.113.7' })).ok, true);
+
+    // And the deployment's limit, across pages.
+    const others: string[] = [];
+    for (let i = 0; i < READ_LIMITS.everyone.max / READ_LIMITS.page.max; i++) {
+      const other = slugFromUrl((await call(b.ctx, sync.manageArtifact, { key: OWNER, source: String(i + 3).repeat(64), change: { action: 'sync', title: 'Vote', html: decl({ votes: { access: 'public-read' } }), visibility: 'public' } })).url)!;
+      others.push(other);
+      for (let k = 0; k < READ_LIMITS.page.max / READ_LIMITS.source.max; k++) await fill(other, `filler-${k}`, READ_LIMITS.source.max / READ_SAMPLE);
+    }
+    assert.equal((await route(slug, list, { from: '192.0.2.77' })).status, 429, 'the deployment is full');
+
+    // The owner's reads through a page have a limit of their own too.
+    for (let i = 0; i < READ_LIMITS.owner.max / READ_SAMPLE; i++) await call(b.ctx, sync.countArtifactRead, { slug: others[0]!, counted: 'owner' });
+    const ownerOther = await ownerToken(b, others[0]!);
+    assert.equal((await route(others[0]!, list, { token: ownerOther })).status, 429);
+    assert.equal((await call(b.ctx, sync.artifactData, { key: OWNER, slug: others[0]!, req: list })).ok, true, 'the Data view still reads');
+  });
+});
+
+test('reads of a page without tables still count; a page that isn\'t there leaves nothing behind', async () => {
+  const b = await setup();
+  const { slug } = await publish(b, '<p>no tables</p>', 'public');
+  const route = viaRoute(b);
+  await withRandom(0, async () => {
+    for (let i = 0; i < READ_LIMITS.source.max / READ_SAMPLE; i++) assert.equal((await route(slug, { op: 'list', table: 'x' }, { from: '203.0.113.7' })).status, 404);
+    assert.equal((await route(slug, { op: 'list', table: 'x' }, { from: '203.0.113.7' })).status, 429);
+    const before = b.componentRows('writeLimits').length;
+    assert.equal((await route('e'.repeat(32), { op: 'list', table: 'x' }, { from: '198.51.100.2' })).status, 404);
+    assert.equal(b.componentRows('writeLimits').length, before);
+  });
+});
+
+test('one source can\'t use up the deployment\'s reads across many pages', async () => {
+  const b = await setup();
+  const route = viaRoute(b);
+  const slugs: string[] = [];
+  for (let i = 0; i < 3; i++) slugs.push(slugFromUrl((await call(b.ctx, sync.manageArtifact, { key: OWNER, source: String(i + 3).repeat(64), change: { action: 'sync', title: 'Vote', html: decl({ votes: { access: 'public-read' } }), visibility: 'public' } })).url)!);
+  let taken = 0;
+  await withRandom(0, async () => {
+    for (const slug of slugs) for (let i = 0; i < READ_LIMITS.source.max / READ_SAMPLE; i++) if ((await route(slug, { op: 'list', table: 'votes' }, { from: '203.0.113.7' })).ok) taken++;
+    assert.equal(taken, READ_LIMITS.sourceAnywhere.max / READ_SAMPLE);
+    assert.equal((await route(slugs[2]!, { op: 'list', table: 'votes' }, { from: '198.51.100.2' })).ok, true, 'others still read');
+  });
+});
+
+test('the owner\'s writes through a page count even when they change nothing', async () => {
+  const b = await setup();
+  const { slug } = await publish(b, decl({ notes: {} }), 'public');
+  const route = viaRoute(b);
+  const token = await ownerToken(b, slug);
+  let taken = 0;
+  for (let i = 0; i < OWNER_WRITE_LIMITS[0].max / 2; i++) if ((await route(slug, { op: 'remove', table: 'notes', id: 'gone' }, { token })).ok) taken++;
+  // Writes to a table that isn't there count as well.
+  for (let i = 0; i < OWNER_WRITE_LIMITS[0].max / 2; i++) assert.equal((await route(slug, { op: 'remove', table: 'nope', id: 'gone' }, { token })).status, 404);
+  assert.equal(taken, OWNER_WRITE_LIMITS[0].max / 2);
+  assert.equal((await route(slug, { op: 'remove', table: 'notes', id: 'gone' }, { token })).status, 429);
+  assert.equal((await route(slug, { op: 'remove', table: 'nope', id: 'gone' }, { token })).status, 429);
+});
+
+test('normal paging through a page\'s rows stays well inside the read limits', async () => {
+  const b = await setup();
+  const { slug } = await publish(b, decl({ votes: { access: 'public-read-write', maxRows: 1000 } }), 'public');
+  const route = viaRoute(b);
+  await withClock(async (advance) => {
+    for (let i = 0; i < 1000; i++, advance(1)) await call(b.ctx, sync.artifactData, { key: OWNER, slug, req: { op: 'add', table: 'votes', data: { i } } });
+  });
+  await withRandom(0, async () => {
+    // A visitor opening the page ten times, reading every row each time.
+    for (let visit = 0; visit < 10; visit++) {
+      assert.equal((await route(slug, { op: 'tables' }, { from: '203.0.113.7' })).ok, true);
+      let cursor: string | undefined;
+      let rows = 0;
+      do {
+        const page = await route(slug, { op: 'list', table: 'votes', order: 'asc', limit: 200, ...(cursor ? { cursor } : {}) }, { from: '203.0.113.7' });
+        assert.equal(page.ok, true, page.error ?? '');
+        rows += page.result.rows.length;
+        cursor = page.result.cursor;
+      } while (cursor);
+      assert.equal(rows, 1000);
+    }
+  });
+});
+
+test('the owner\'s writes through a page have a budget of their own; the app\'s Data view has none', async () => {
+  const b = await setup();
+  const { slug } = await publish(b, decl({ notes: { maxRows: 10 }, rsvps: { access: 'public-write' } }), 'public');
+  const route = viaRoute(b);
+  const token = await ownerToken(b, slug);
+  const id = (await route(slug, { op: 'add', table: 'notes', data: { n: 0 } }, { token })).result.row.id as string;
+  await withClock(async (advance) => {
+    let taken = 1;
+    for (let i = 1; i <= OWNER_WRITE_LIMITS[0].max; i++) if ((await route(slug, { op: 'update', table: 'notes', id, patch: { n: i } }, { token })).ok) taken++;
+    assert.equal(taken, OWNER_WRITE_LIMITS[0].max);
+    const refused = await route(slug, { op: 'update', table: 'notes', id, patch: { n: -1 } }, { token });
+    assert.equal(refused.status, 429);
+    assert.match(refused.error!, /Too many changes to this page right now. Try again in 10 minutes/);
+    assert.equal((await route(slug, { op: 'remove', table: 'notes', id: 'gone' }, { token })).status, 429, 'writes that change nothing are refused too');
+    // Visitors' allowance is apart from it, and the app's Data view never counts.
+    assert.equal((await route(slug, { op: 'add', table: 'rsvps', data: {} }, { from: '203.0.113.7' })).ok, true);
+    assert.equal((await call(b.ctx, sync.artifactData, { key: OWNER, slug, req: { op: 'update', table: 'notes', id, patch: { n: -2 } } })).ok, true);
+    advance(10 * 60_000);
+    assert.equal((await route(slug, { op: 'update', table: 'notes', id, patch: { n: -3 } }, { token })).ok, true);
+    // And a day's worth, however the windows fall.
+    taken += 1;
+    for (; taken < OWNER_WRITE_LIMITS[1].max; advance(10 * 60_000)) {
+      for (let i = 0; i < OWNER_WRITE_LIMITS[0].max && taken < OWNER_WRITE_LIMITS[1].max; i++) if ((await route(slug, { op: 'update', table: 'notes', id, patch: { n: i } }, { token })).ok) taken++;
+    }
+    advance(10 * 60_000);
+    const day = await route(slug, { op: 'update', table: 'notes', id, patch: { n: -4 } }, { token });
+    assert.equal(day.status, 429);
+    assert.match(day.error!, /Try again in \d+ hours/);
+  });
+});

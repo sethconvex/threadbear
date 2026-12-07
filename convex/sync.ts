@@ -14,6 +14,7 @@ import { API_VERSION } from './version';
 import { badProjectTask, MAX_TASK_BYTES_PER_RUNNER, MAX_TASKS_PER_CALL, MAX_TASKS_PER_RUNNER, TASK_DOC_MAX, taskBytes } from '../runner/src/project-task-limits';
 import { endpointProblem } from './webPushEndpoint';
 import { artifactAccessRequest, clear, command, machines } from './machines';
+import { senderGone } from './commandSender';
 import { CLEAR_RETRY_MS, clearStateFrom } from './clearStates';
 import { steppingFor } from './stepping';
 import { COMMAND_KEEP_MS as KEEP_MS, TAKEN_LEASE_MS as LEASE_MS } from './commandMachine';
@@ -35,12 +36,14 @@ import {
   artifactAccessResolveResult,
   artifactChange,
   artifactDataRequest,
+  artifactDataReadResponse,
   artifactDataResponse,
   artifactManageResult,
   artifactTableSpec,
   artifactVisibility,
   consumeViewTicket,
   consumeViewTicketAndMintDataToken,
+  countArtifactRead as countArtifactDataRead,
   issueViewTicket,
   listPendingArtifactAccessRequests,
   manageArtifact as manageHostedArtifact,
@@ -132,9 +135,16 @@ export const consumeArtifactViewWithData = internalMutation({
 });
 
 export const artifactDataHttpRead = internalQuery({
-  args: { slug: v.string(), token: v.optional(v.string()), req: artifactDataRequest },
-  returns: artifactDataResponse,
-  handler: (ctx, { slug, token, req }) => readArtifactDataHttp(ctx, { slug, token, req }),
+  args: { slug: v.string(), token: v.optional(v.string()), source: v.optional(v.string()), req: artifactDataRequest },
+  returns: artifactDataReadResponse,
+  handler: (ctx, { slug, token, source, req }) => readArtifactDataHttp(ctx, { slug, token, source, req }),
+});
+
+// One read in READ_SAMPLE through the data URL, counted for all of them.
+export const countArtifactRead = internalMutation({
+  args: { slug: v.string(), source: v.optional(v.string()), counted: v.union(v.literal('owner'), v.literal('visitor')) },
+  returns: v.null(),
+  handler: (ctx, args) => countArtifactDataRead(ctx, args),
 });
 
 export const artifactDataHttp = internalMutation({
@@ -3839,6 +3849,17 @@ export const COMMAND_KEEP_MS = KEEP_MS;
 export const TAKEN_LEASE_MS = LEASE_MS;
 const ATTEMPT = /^[A-Za-z0-9_-]{8,64}$/;
 
+// A pending command its runner won't run, failed with a note for the phone.
+// Its words go, and its photos and videos once nothing else names them, as
+// a finished one's. False if the machine refused (it isn't pending now).
+export async function failUntaken(ctx: MutationCtx, c: Doc<'commands'>, type: 'THREAD_ELSEWHERE' | 'SENDER_GONE', note: string): Promise<boolean> {
+  if ((await command.send(ctx, c._id, { type })).status !== 'done') return false;
+  await ctx.db.patch('commands', c._id, { args: finishedArgs(c.args), note });
+  await endCommandFiles(ctx, c._id);
+  for (const storageId of new Set(commandStorageIds(c.args))) await deleteIfUnused(ctx, storageId);
+  return true;
+}
+
 export const pendingCommands = query({
   args: { key: v.string(), runnerId: v.string() },
   returns: v.array(v.object({ commandId: v.id('commands'), kind: v.string(), threadId: v.optional(v.string()), args: v.any(), createdAt: v.number() })),
@@ -3852,6 +3873,9 @@ export const pendingCommands = query({
       for await (const c of ctx.db.query('commands').withIndex('by_runner_state', (q) => q.eq('runnerId', target).eq('state', 'pending'))) {
         // A box hears of its own thread's only (runnerAccess.ts mayTake).
         if (caller.box && !mayTake(caller, c)) continue;
+        // One whose phone was signed out is never handed out: takeCommand
+        // fails it if asked, and the revoke's sweep does (dropSenderCommands).
+        if (await senderGone(ctx, c)) continue;
         out.push({ commandId: c._id, kind: c.kind, ...(c.threadId ? { threadId: c.threadId } : {}), args: c.args, createdAt: c.createdAt });
       }
     }
@@ -3881,17 +3905,27 @@ export const takeCommand = mutation({
     if (attempt !== undefined && !ATTEMPT.test(attempt)) throw new ConvexError({ kind: 'badArgs', message: 'attempt must be 8 to 64 letters, digits, - or _' });
     const c = await ctx.db.get(commandId);
     if (!c) return false;
-    if (Array.isArray(c.args?.videos) && c.args.videos.length > 0 && videos !== true) return false;
+    const cantStitch = Array.isArray(c.args?.videos) && c.args.videos.length > 0 && videos !== true;
     // This same take, asked again: it committed, but its answer never reached
     // the runner (a dropped connection), which would otherwise drop the
     // command and leave it taken with nobody running it. The machine's
     // sameAttempt guard says yes, and nothing changes.
     if (c.state === 'taken' && attempt !== undefined) {
+      if (cantStitch) return false;
       if (!(await mayConsume(ctx, caller, c))) throw forbidden("take that command: it isn't for its runner");
       return (await command.send(ctx, commandId, { type: 'TAKE', attempt })).status === 'done';
     }
     if (c.state !== 'pending') return false;
     if (!(await mayConsume(ctx, caller, c))) throw forbidden("take that command: it isn't for its runner");
+    // In the same transaction as the take, so a revoke either comes first
+    // and this fails it, or comes after a take that already had it.
+    const gone = await senderGone(ctx, c);
+    if (gone) {
+      await failUntaken(ctx, c, 'SENDER_GONE', gone);
+      return false;
+    }
+    // After that check, so an older runner asking still settles a dead sender's video.
+    if (cantStitch) return false;
     // A thread's command is for the runner that has the thread now: one
     // queued before the thread moved to another runner (or went) isn't
     // applied by the runner that had it, which may keep a copy.
@@ -3901,14 +3935,103 @@ export const takeCommand = mutation({
       // thread has a row (boxes.ts beginThread names it): that's its row's start.
       const boxStart = !t && c.kind === 'create' && caller.box?.threadId === c.threadId;
       if (!boxStart && (!t || t.runnerId !== c.runnerId)) {
-        await command.send(ctx, commandId, { type: 'THREAD_ELSEWHERE' });
-        await ctx.db.patch(commandId, { args: finishedArgs(c.args), note: t ? 'That thread is on another runner now.' : 'That thread has gone.' });
-        await endCommandFiles(ctx, commandId);
-        for (const storageId of new Set(commandStorageIds(c.args))) await deleteIfUnused(ctx, storageId);
+        await failUntaken(ctx, c, 'THREAD_ELSEWHERE', t ? 'That thread is on another runner now.' : 'That thread has gone.');
         return false;
       }
     }
     return (await command.send(ctx, commandId, { type: 'TAKE', ...(attempt !== undefined ? { attempt } : {}) })).status === 'done';
+  },
+});
+
+// What a revoked phone or browser token left waiting, failed (tokens.ts
+// afterRevoke schedules this): nothing it asked for runs now, and its words
+// and photos go at once rather than in two weeks. A batch at a time, in
+// bytes too, as lapseCommands: a waiting message can be hundreds of KB.
+// takeCommand checks the token itself, so a take racing this sweep never
+// runs one either.
+// And in files: each one let go is a handful of indexed reads (deleteIfUnused),
+// and a command can carry 30 (6 photos and 24 video chunks).
+const SENDER_BATCH = 100;
+const SENDER_BYTES = 4 * 1024 * 1024;
+const SENDER_FILES = 150;
+export const dropSenderCommands = internalMutation({
+  args: { tokenId: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { tokenId }) => {
+    let left = SENDER_BATCH;
+    let read = 0;
+    let files = 0;
+    let more = false;
+    for await (const c of ctx.db.query('commands').withIndex('by_issuer_state', (q) => q.eq('issuerTokenId', tokenId).eq('state', 'pending'))) {
+      const its = new Set(commandStorageIds(c.args)).size;
+      // Always at least one, so a single big row can't stop it for good.
+      if (left <= 0 || (read > 0 && (read + docBytes(c) > SENDER_BYTES || files + its > SENDER_FILES))) {
+        more = true;
+        break;
+      }
+      read += docBytes(c);
+      files += its;
+      left--;
+      // Only ever a token that's no good now: a live one's are its to run.
+      const gone = await senderGone(ctx, c);
+      if (!gone) return null;
+      await failUntaken(ctx, c, 'SENDER_GONE', gone);
+    }
+    if (more) await ctx.scheduler.runAfter(0, internal.sync.dropSenderCommands, { tokenId });
+    return null;
+  },
+});
+
+// The same for tokens whose sign-in ran out in the last day, hourly: their
+// commands are never handed out or taken (senderGone) but would otherwise
+// wait, words and photos and all, for their two weeks. A day's window so a
+// missed run or two still gets them, a page of tokens at a time so however
+// many ran out together all get swept; a second sweep of one finds nothing.
+const EXPIRED_SENDER_WINDOW_MS = 24 * 60 * 60_000;
+const EXPIRED_SENDER_TOKENS = 100;
+export const dropExpiredSenders = internalMutation({
+  args: { from: v.optional(v.number()), until: v.optional(v.number()), cursor: v.optional(v.string()) },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const until = args.until ?? Date.now();
+    const from = args.from ?? until - EXPIRED_SENDER_WINDOW_MS;
+    const page = await ctx.db
+      .query('tokens')
+      .withIndex('by_expiresAt', (q) => q.gte('expiresAt', from).lt('expiresAt', until))
+      .paginate({ numItems: EXPIRED_SENDER_TOKENS, cursor: args.cursor ?? null, maximumBytesRead: 4 * 1024 * 1024 });
+    for (const t of page.page) await ctx.scheduler.runAfter(0, internal.sync.dropSenderCommands, { tokenId: t._id });
+    if (!page.isDone) await ctx.scheduler.runAfter(0, internal.sync.dropExpiredSenders, { from, until, cursor: page.continueCursor });
+    if (args.cursor === undefined && until < LEGACY_SWEEP_UNTIL) await ctx.scheduler.runAfter(0, internal.sync.dropLegacyCommands, {});
+    return null;
+  },
+});
+
+// A phone's commands from before issuerTokenId: their runner never takes
+// them (senderGone fails them closed), and this lets them go sooner than
+// their two weeks, by the same hourly cron. Only rows from before Mike's
+// backend kept the token (deployed by 03:00 UTC on 7 Dec 2026), read
+// through by_state_created: past their two weeks there are none, and the
+// cron stops asking. A copy deployed later still fails its own closed at
+// take time; they just wait out their two weeks. A page at a time, small,
+// as each may carry 30 files to let go.
+const LEGACY_BEFORE = Date.UTC(2026, 11, 7, 3);
+const LEGACY_SWEEP_UNTIL = LEGACY_BEFORE + KEEP_MS + 24 * 60 * 60_000;
+const LEGACY_PAGE = 5;
+export const dropLegacyCommands = internalMutation({
+  args: { cursor: v.optional(v.string()) },
+  returns: v.null(),
+  handler: async (ctx, { cursor }) => {
+    const page = await ctx.db
+      .query('commands')
+      .withIndex('by_state_created', (q) => q.eq('state', 'pending').lt('createdAt', LEGACY_BEFORE))
+      .paginate({ numItems: LEGACY_PAGE, cursor: cursor ?? null });
+    for (const c of page.page) {
+      if (c.issuerTokenId !== undefined) continue;
+      const gone = await senderGone(ctx, c);
+      if (gone) await failUntaken(ctx, c, 'SENDER_GONE', gone);
+    }
+    if (!page.isDone) await ctx.scheduler.runAfter(0, internal.sync.dropLegacyCommands, { cursor: page.continueCursor });
+    return null;
   },
 });
 

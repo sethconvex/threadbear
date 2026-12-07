@@ -977,8 +977,10 @@ export const appSchema = defineSchema({
     kind: v.union(v.literal('send'), v.literal('respond'), v.literal('update'), v.literal('create'), v.literal('page'), v.literal('share'), v.literal('quickAsk'), v.literal('interrupt'), v.literal('call'), v.literal('schedule'), v.literal('picture'), v.literal('press'), v.literal('slashCommands'), v.literal('designReviews'), v.literal('respondReview'), v.literal('save')),
     args: v.any(),
     // The phone or browser token that queued it (phone.ts queue), so only that
-    // token can cancel it. None on a runner's or the backend's own, and on a
-    // phone's from before 7 Dec 2026, which no token can cancel. The id as
+    // token can cancel it, and its runner runs it only while that token is
+    // still good (commandSender.ts senderGone). None on a runner's or the backend's own
+    // (commandSender.ts queuedByBackend), and on a phone's from before 7 Dec 2026,
+    // which no token can cancel and no runner takes. The id as
     // plain text, not v.id('tokens'): an id field on a machine's table makes
     // the Machines page list the table it names (viewer.ts), and tokens has
     // every token's hash.
@@ -1013,6 +1015,8 @@ export const appSchema = defineSchema({
     .index('by_state', ['state'])
     // phone:waiting (API 57): a thread's messages its runner hasn't taken yet.
     .index('by_thread_state', ['threadId', 'state'])
+    // sync:dropSenderCommands: what a revoked phone or browser left waiting (Daybreak 242).
+    .index('by_issuer_state', ['issuerTokenId', 'state'])
     // pruneOld: finished ones by when they finished.
     .index('by_state_done', ['state', 'doneAt'])
     // pruneOld: ones no runner took in COMMAND_KEEP_MS, by when they were made.
@@ -1174,7 +1178,9 @@ export const appSchema = defineSchema({
   })
     .index('by_hash', ['hash'])
     // The audit's live tokens, without reading revoked ones.
-    .index('by_revokedAt', ['revokedAt']),
+    .index('by_revokedAt', ['revokedAt'])
+    // sync:dropExpiredSenders: the ones whose sign-in just ran out (Daybreak 242).
+    .index('by_expiresAt', ['expiresAt']),
 
   // One-use pairing codes (API 80, tokens.ts): what the Mac's QR code
   // carries in place of a token. Only the code's SHA-256; the phone trades

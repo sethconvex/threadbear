@@ -203,6 +203,40 @@ replaces loose optional flags (`inCheckAt`, `limit`, `limitAt`, `ordinaryAt`, `r
 - **Holder check/retry lifecycle (`moveLandRun`)**: `ready`, `checking` (`checkMaxMs` 45 min active / 4 h wall), `waiting_hosts` (bounded backoff up to `offlineMaxMs` 15 min active when configured check hosts are unreachable after laptop sleep or offline travel, instead of falling back onto this Mac), `isolating`, `committing`, `landed`, `failed`. Both the per-worktree lock wait and `lockLanding` enforce `waitMaxMs` (3 h active / 12 h wall) and abort `lockf` cleanly on timeout or signal so no orphaned `lockf` processes remain.
 `land-machine.test.ts` holds both machines, `ActiveClock`, offline retries, timeouts, and stale carried entry cleanup.
 
+**A thread's wait for the network** (`runner/src/net-wait.ts`, 7 Dec 2026):
+none, waiting or carrying (the runner's carry-on sent), the record's two
+fields (`waitingForNetwork`, `netCarryOn`, kept as they were) read by
+`netWaitOf` and written only by `moveNetWaitRecord` (`Runner.netWait`), which
+`net-wait.test.ts` holds the rest of runner/src to. Before, seven sites wrote
+them by hand, and two holes stopped threads dead on plane wifi (thread
+96dea95b): a turn the Claude CLI opened by itself right after the lost one
+came back "completed" in 5 ms with no tokens and was taken as the agent
+carrying on (now a turn ends the wait only if it reached the API, someone
+stopped it, or it failed some other way, such as a limit), and a probe finding
+the API back while such a turn ran ended the wait before that turn said how it
+went (now the wait stays until it does). While a wait holds, what finishes a
+thread's work (a review's findings, a scheduled run going back to the archive,
+the carry ceiling) waits for the carry-on, as it does for a turn that lost the line.
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  state "none" as none
+  state "waiting" as waiting
+  note right of waiting
+probes 5 s to 1 min apart;
+24 hours or 5 carry-ons at most
+  end note
+  state "carrying" as carrying
+  [*] --> none
+  none --> waiting: lost (note)
+  waiting --> waiting: lost (same outage), up while a turn runs, turnEnded (never reached the API)
+  waiting --> none: up (idle: carry on), turnStarted, turnEnded (reached or stopped), up (moved on), tick or lost past the limit (note)
+  none --> carrying: carriedOn
+  carrying --> waiting: lost (its turn)
+  carrying --> none: turnEnded (its turn), turnStarted (another), reset
+```
+
 ## Moving them onto @convex-dev/state-machines
 
 Mike's apps put lifecycles on his state machines library, vendored in

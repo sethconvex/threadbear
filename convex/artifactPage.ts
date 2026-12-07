@@ -147,7 +147,20 @@ export type ArtifactDataConfig = {
   tables: readonly ArtifactTableSpec[];
   ownerToken?: string;
   ownerSignInUrl?: string;
+  // Tests only: tighter bridge limits than DATA_BRIDGE_LIMITS.
+  bridgeLimits?: Partial<DataBridgeLimits>;
 };
+
+// What one page's scripts may ask of its data URL (Daybreak 244). The frame
+// runs authored code, which can post requests to the viewer itself, past the
+// helper, so the viewer holds the limits: so many requests going at once,
+// a queue behind them (past it a request fails at once with 429), a budget
+// that refills (`burst` straight away, then `perSecond`), a time limit on
+// each, and a size check before anything goes out (the data URL's own cap).
+// A new document in the frame (a reload) cancels what the old one asked for,
+// but the budget carries on.
+export const DATA_BRIDGE_LIMITS = { inFlight: 4, queue: 64, burst: 40, perSecond: 2, timeoutMs: 20_000, maxBytes: 32 * 1024 };
+export type DataBridgeLimits = typeof DATA_BRIDGE_LIMITS;
 
 // The bridge goes first, straight after a leading doctype so the page stays
 // in standards mode, and before any authored markup: a search for <head>
@@ -276,7 +289,7 @@ function buildIframeBridge(dataConfig?: ArtifactDataConfig): string {
     mode: dataConfig.mode,
     tables: dataConfig.tables,
   }).replace(/</g, '\\u003c');
-  const dataBridge = `(()=>{const pending=new Map();let seq=0;const meta=${meta};addEventListener('message',e=>{if(e.source!==parent||e.data?.type!=='threadbear.artifact.data.result')return;const entry=pending.get(e.data.reqId);if(!entry)return;pending.delete(e.data.reqId);if(e.data.ok)entry.resolve(e.data.result);else{const err=new Error(e.data.error||'Request failed');err.status=e.data.status;entry.reject(err);}});const call=(req)=>new Promise((resolve,reject)=>{const reqId='tb_'+String(++seq);pending.set(reqId,{resolve,reject});parent.postMessage({type:'threadbear.artifact.data',reqId,req},'*');});const api=Object.freeze({mode:meta.mode,tables:Object.freeze(meta.tables),list:(table,opts)=>call({op:'list',table,...(opts&&typeof opts==='object'?{limit:opts.limit,order:opts.order}:{})}),add:(table,data,opts)=>call({op:'add',table,data,...(opts&&typeof opts==='object'&&opts.id!==undefined?{id:opts.id}:{})}),update:(table,id,patch)=>call({op:'update',table,id,patch}),remove:(table,id)=>call({op:'remove',table,id})});Object.defineProperty(window,'threadbear',{value:Object.freeze({data:api}),configurable:false,writable:false});})();`;
+  const dataBridge = `(()=>{parent.postMessage({type:'threadbear.artifact.data.reset'},'*');const pending=new Map();let seq=0;const doc=Math.random().toString(36).slice(2,12);const meta=${meta};addEventListener('message',e=>{if(e.source!==parent||e.data?.type!=='threadbear.artifact.data.result')return;const entry=pending.get(e.data.reqId);if(!entry)return;pending.delete(e.data.reqId);if(e.data.ok)entry.resolve(e.data.result);else{const err=new Error(e.data.error||'Request failed');err.status=e.data.status;entry.reject(err);}});const call=(req)=>new Promise((resolve,reject)=>{const reqId='tb_'+doc+'_'+String(++seq);pending.set(reqId,{resolve,reject});parent.postMessage({type:'threadbear.artifact.data',reqId,req},'*');});const api=Object.freeze({mode:meta.mode,tables:Object.freeze(meta.tables),list:(table,opts)=>call({op:'list',table,...(opts&&typeof opts==='object'?{limit:opts.limit,order:opts.order,...(typeof opts.cursor==='string'?{cursor:opts.cursor}:{})}:{})}),add:(table,data,opts)=>call({op:'add',table,data,...(opts&&typeof opts==='object'&&opts.id!==undefined?{id:opts.id}:{})}),update:(table,id,patch)=>call({op:'update',table,id,patch}),remove:(table,id)=>call({op:'remove',table,id})});Object.defineProperty(window,'threadbear',{value:Object.freeze({data:api}),configurable:false,writable:false});})();`;
   return `<base href="about:srcdoc">${FRAME_OFFLINE}<script>${FRAME_GUARD}</script><script>${linkBridge}${dataBridge}</script>`;
 }
 
@@ -313,22 +326,84 @@ export function artifactPage(
   </style></head><body>${header}<div id="link" hidden><span id="destination"></span> <a id="open" target="_blank" rel="noopener noreferrer">Open link</a> <button id="dismiss">Dismiss</button></div><iframe title="Page content" sandbox="allow-scripts allow-forms allow-downloads"></iframe><script>const parts=[];</script>`;
 
   const bridgeLit = JSON.stringify(buildIframeBridge(activeData)).replace(/</g, '\\u003c');
+  const bridgeLimits: DataBridgeLimits = { ...DATA_BRIDGE_LIMITS };
+  for (const [k, n] of Object.entries(activeData?.bridgeLimits ?? {})) {
+    if (k in bridgeLimits && Number.isFinite(n) && n > 0) bridgeLimits[k as keyof DataBridgeLimits] = n;
+  }
   const dataHandler = activeData
     ? `const dataEndpoint=${JSON.stringify(activeData.endpoint).replace(/</g, '\\u003c')};
     const ownerToken=${JSON.stringify(activeData.ownerToken ?? '').replace(/</g, '\\u003c')};
+    const L=${JSON.stringify(bridgeLimits)};
+    const headers={'Content-Type':'application/json'};
+    if(ownerToken)headers.Authorization='Bearer '+ownerToken;
+    // DATA_BRIDGE_LIMITS: each document in the frame is a generation; a reset
+    // aborts the last one's requests and drops their answers.
+    const active=new Set();const queue=[];let gen=0,tokens=L.burst,last=Date.now(),timer=0;
+    const reply=(job,ok,status,result,error)=>{if(job.gen===gen)frame.contentWindow?.postMessage({type:'threadbear.artifact.data.result',reqId:job.reqId,ok,status,result,error},'*')};
+    const refill=()=>{const now=Date.now();tokens=Math.min(L.burst,tokens+Math.max(0,now-last)*L.perSecond/1000);last=now};
+    const pump=()=>{
+      refill();
+      while(queue.length&&active.size<L.inFlight&&tokens>=1){tokens--;start(queue.shift())}
+      if(queue.length&&active.size<L.inFlight&&!timer)timer=setTimeout(()=>{timer=0;pump()},Math.max(1,Math.ceil((1-tokens)*1000/L.perSecond)));
+    };
+    const start=job=>{
+      const ctl=new AbortController();job.ctl=ctl;active.add(job);
+      const limit=setTimeout(()=>{job.timedOut=true;ctl.abort()},L.timeoutMs);
+      fetch(dataEndpoint,{method:'POST',credentials:'omit',headers,body:job.body,signal:ctl.signal}).then(async res=>{
+        let body=null;try{body=await res.json()}catch{}
+        if(job.timedOut)throw new Error('timeout');
+        const ok=Boolean(res.ok&&body&&body.ok);
+        reply(job,ok,res.status,body?.result,body?.error||(ok?undefined:'Request failed'));
+      }).catch(()=>{
+        reply(job,false,job.timedOut?408:0,undefined,job.timedOut?'The data service took too long. Try again.':'Could not reach Threadbear data service.');
+      }).finally(()=>{clearTimeout(limit);if(active.delete(job))pump()});
+    };
+    // Request ids are the document's own (the helper numbers them after a
+    // random prefix), so an answer the old document missed can't settle a
+    // new one's call. What a reset drops goes unanswered: the document that
+    // asked is gone.
+    const dropped=job=>reply(job,false,0,undefined,'Could not reach Threadbear data service.');
+    const reset=()=>{gen++;queue.length=0;for(const job of active)job.ctl.abort();active.clear()};
+    // Leaving the page stops its requests; each still answers (an error), so
+    // a page brought back from the back-forward cache isn't left waiting.
+    addEventListener('pagehide',()=>{for(const job of queue.splice(0))dropped(job);for(const job of active)job.ctl.abort()});
+    let encoder;
+    // Before JSON.stringify: a small message can share one value many times
+    // over, which stringify writes out each time. This walks it the same way
+    // but stops once it's past the cap, and takes only plain objects, arrays
+    // and JSON's own values: true, 'big', or false for anything else.
+    const fits=req=>{
+      let left=L.maxBytes;
+      const walk=(v,depth)=>{
+        if(depth>64||left<0)return left<0?'big':false;
+        if(v===undefined){left-=1;return true}
+        if(v===null||typeof v==='boolean'){left-=String(v).length;return true}
+        if(typeof v==='number'){if(!Number.isFinite(v))return false;left-=String(v).length;return true}
+        if(typeof v==='string'){left-=v.length+2;return true}
+        if(typeof v!=='object')return false;
+        if(Array.isArray(v)){left-=2;if(v.length>left)return 'big';for(let i=0;i<v.length;i++){left-=1;const r=walk(v[i],depth+1);if(r!==true)return r}return true}
+        if(Object.getPrototypeOf(v)!==Object.prototype)return false;
+        left-=2;
+        for(const k in v){left-=k.length+4;const r=walk(v[k],depth+1);if(r!==true)return r}
+        return true;
+      };
+      const r=walk(req,0);
+      return left<0?'big':r;
+    };
     addEventListener('message',e=>{
-      if(e.source!==frame.contentWindow||e.data?.type!=='threadbear.artifact.data')return;
+      if(e.source!==frame.contentWindow)return;
+      if(e.data?.type==='threadbear.artifact.data.reset'){reset();return}
+      if(e.data?.type!=='threadbear.artifact.data')return;
       const reqId=e.data.reqId;const req=e.data.req;
       if(typeof reqId!=='string'||!reqId||reqId.length>64||!req||typeof req!=='object')return;
-      const headers={'Content-Type':'application/json'};
-      if(ownerToken)headers.Authorization='Bearer '+ownerToken;
-      fetch(dataEndpoint,{method:'POST',credentials:'omit',headers,body:JSON.stringify(req)}).then(async res=>{
-        let body=null;try{body=await res.json()}catch{}
-        const ok=Boolean(res.ok&&body&&body.ok);
-        frame.contentWindow?.postMessage({type:'threadbear.artifact.data.result',reqId,ok,status:res.status,result:body?.result,error:body?.error||(ok?undefined:'Request failed')},'*');
-      }).catch(()=>{
-        frame.contentWindow?.postMessage({type:'threadbear.artifact.data.result',reqId,ok:false,status:0,error:'Could not reach Threadbear data service.'},'*');
-      });
+      const job={reqId,gen};
+      if(queue.length>=L.queue){reply(job,false,429,undefined,'Too many requests from this page at once. Wait for some to finish.');return}
+      const size=fits(req);
+      if(size==='big'){reply(job,false,413,undefined,'Request is too large.');return}
+      let body;if(size)try{body=JSON.stringify(req)}catch{}
+      if(typeof body!=='string'){reply(job,false,400,undefined,'Invalid request.');return}
+      if(body.length>L.maxBytes||(encoder??=new TextEncoder()).encode(body).length>L.maxBytes){reply(job,false,413,undefined,'Request is too large.');return}
+      job.body=body;queue.push(job);pump();
     });`
     : '';
 

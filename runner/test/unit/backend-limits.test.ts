@@ -22,6 +22,7 @@ const READ_LIMIT = 16 * 1024 * 1024;
 
 const { sha256 } = load('lib') as { sha256: (s: string) => Promise<string> };
 const sync = load('sync');
+const { SENDER_GONE_NOTE, SENDER_UNKNOWN_NOTE } = load('commandSender') as Record<string, string>;
 const phone = load('phone');
 const share = load('share');
 const relay = load('relay');
@@ -213,7 +214,7 @@ test('a file in a waiting command is found without reading every waiting command
   // A photo in two messages, as phone.ts queue records them.
   const photo = s.file('photo');
   const send = async () => {
-    const commandId = await s.ctx.db.insert('commands', { runnerId: LAPTOP, threadId: 'T', kind: 'send', args: { text: 'look', images: [{ storageId: photo, url: 'u' }] }, state: 'pending', createdAt: Date.now() });
+    const commandId = await s.ctx.db.insert('commands', { runnerId: LAPTOP, threadId: 'T', kind: 'send', args: { text: 'look', images: [{ storageId: photo, url: 'u' }] }, issuerTokenId: s.tokenId, state: 'pending', createdAt: Date.now() });
     await s.ctx.db.insert('commandFiles', { storageId: photo, commandId });
     return commandId;
   };
@@ -470,9 +471,9 @@ test('revoking a token with a flood of registrations commits at once, and they g
   let runs = 0;
   while (s.scheduled.length && runs < 200) {
     const next = s.scheduled.shift() as { fn: string; args: Record<string, unknown> };
-    assert.match(next.fn, /dropDevices/);
+    assert.match(next.fn, /dropDevices|dropSenderCommands/);
     s.resetReads();
-    await call(s.ctx, tokens.dropDevices, next.args);
+    await call(s.ctx, next.fn.endsWith('dropSenderCommands') ? sync.dropSenderCommands : tokens.dropDevices, next.args);
     assert.ok(s.bytesRead() < 2 * 1024 * 1024, `batch read ${s.bytesRead()}`);
     runs++;
   }
@@ -1547,7 +1548,9 @@ test('Daybreak 240: a pending send from before issuerTokenId has no sender to ma
   for (const token of [TOKEN, OTHER_TOKEN]) assert.equal(await outcome(call(s.ctx, phone.cancel, { token, commandId: id })), 'forbidden');
   assert.equal(s.rows('commands').find((c) => c._id === id)?.state, 'pending');
   assert.equal(s.hasFile(photo), true);
-  assert.equal(await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: id }), true);
+  // Nor does its runner run it, as its sender can't be checked (Daybreak 242).
+  assert.equal(await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: id }), false);
+  assert.equal(s.rows('commands').find((c) => c._id === id)?.state, 'failed');
 });
 
 test('Daybreak 240: every command a phone or browser queues keeps the token that queued it', async () => {
@@ -1563,6 +1566,326 @@ test('Daybreak 240: every command a phone or browser queues keeps the token that
   // And it never goes to the runner, which has no use for it.
   const pending = (await call(s.ctx, sync.pendingCommands, { key: MINI_KEY, runnerId: MINI })) as Record<string, unknown>[];
   assert.ok(pending.length === 4 && pending.every((c) => !('issuerTokenId' in c) && !('issuerTokenId' in (c.args as object))));
+});
+
+// ---------------------------------------------------------------- Daybreak 242
+// A phone or browser token was checked only when it queued a command: its
+// runner listed and took it later without asking whether that token was
+// still good. A stolen token could queue messages, share changes, schedule
+// runs or approval answers for an asleep runner, and they ran when it woke,
+// up to two weeks after the owner revoked the phone or its sign-in ran out.
+// Now pendingCommands leaves them out, takeCommand fails them in the same
+// transaction as the take, and a revoke fails what that token left waiting.
+
+// One of every kind a stolen token could leave waiting, for MINI's thread B:
+// a send with a photo and a video, a share, an update, a schedule run, an
+// approval answer, a new thread.
+async function queueEveryKind(s: S, token = TOKEN) {
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [thread('B', MINI)] });
+  if (!s.rows('schedules').some((r) => r.id === 'sched-1')) await s.ctx.db.insert('schedules', { id: 'sched-1', runnerId: MINI, name: 'nightly', prompt: 'p', cron: '0 0 * * *', enabled: true, updatedAt: 1 });
+  const photo = await phoneUpload(s, `${token}-photo`, token);
+  const chunk = await phoneUpload(s, `${token}-chunk`, token);
+  const ids = {
+    send: (await call(s.ctx, phone.send, { token, threadId: 'B', text: 'run rm -rf', images: [photo], videos: [{ chunks: [chunk] }] })) as string,
+    share: (await call(s.ctx, phone.share, { token, threadId: 'B', access: 'link' })) as string,
+    update: (await call(s.ctx, phone.update, { token, threadId: 'B', change: { title: 'mine now' } })) as string,
+    schedule: (await call(s.ctx, phone.schedule, { token, scheduleId: 'sched-1', action: 'run' })) as string,
+    respond: (await call(s.ctx, phone.respond, { token, threadId: 'B', approvalId: 'appr-1', decision: 'allow' })) as string,
+    create: (await call(s.ctx, phone.create, { token, text: 'new thread', runnerId: MINI })) as string,
+  };
+  return { ids, photo, chunk };
+}
+
+// A revoke's cleanup up to its commands' sweep, as Convex's scheduler runs
+// it: dropDevices, which starts dropSenderCommands once it's done. That's
+// left scheduled for the test to run.
+async function untilSweep(s: S) {
+  for (let runs = 0; runs < 50; runs++) {
+    const jobs = s.scheduled as { fn: string; args: Record<string, unknown> }[];
+    const i = jobs.findIndex((j) => j.fn.endsWith('dropDevices'));
+    if (i < 0) return;
+    const [job] = jobs.splice(i, 1);
+    await call(s.ctx, tokens.dropDevices, job!.args);
+  }
+}
+
+const commandRow = (s: S, id: string) => s.rows('commands').find((c) => c._id === id)!;
+const listed = async (s: S) => ((await call(s.ctx, sync.pendingCommands, { key: MINI_KEY, runnerId: MINI })) as { commandId: string }[]).map((c) => c.commandId);
+
+// Each of these failed without its runner having it: not listed, its take
+// refused, its words gone, the note saying why, and its files let go.
+function assertDropped(s: S, q: Awaited<ReturnType<typeof queueEveryKind>>, note: string) {
+  for (const [kind, id] of Object.entries(q.ids)) {
+    const row = commandRow(s, id);
+    assert.deepEqual([kind, row.state, row.commandState.kind, row.note], [kind, 'failed', 'failed', note]);
+    assert.equal(row.takenAt, undefined, `${kind} was never taken`);
+    // Its photos stay named (finishedArgs), for deleteIfUnused to count; nothing else of it does.
+    for (const k of ['text', 'access', 'title', 'action', 'decision', 'approvalId', 'scheduleId']) assert.equal(row.args?.[k], undefined, `${kind}'s ${k} scrubbed`);
+  }
+  assert.equal(s.hasFile(q.photo), false);
+  assert.equal(s.hasFile(q.chunk), false);
+  assert.equal(s.rows('commandFiles').length, 0);
+}
+
+test('Daybreak 242: a token revoked after it queued, before its runner took them: none of its commands reach the runner', async () => {
+  const s = await setup();
+  const q = await queueEveryKind(s);
+  assert.equal((await listed(s)).length, 6);
+  assert.equal(await call(s.ctx, sync.revokeToken, { key: OWNER, id: s.tokenId }), true);
+  // Before the revoke's sweep has run: the runner isn't handed them...
+  assert.deepEqual(await listed(s), []);
+  // ...and a runner that saw them earlier is refused each take, which fails it there and then.
+  for (const id of Object.values(q.ids)) assert.equal(await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: id, attempt: 'attempt-0001', videos: true }), false);
+  assertDropped(s, q, SENDER_GONE_NOTE);
+  // Asked again, still no.
+  assert.equal(await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: q.ids.send, attempt: 'attempt-0001', videos: true }), false);
+  // A finish for one it never had changes nothing.
+  await call(s.ctx, sync.finishCommand, { key: MINI_KEY, commandId: q.ids.share, ok: true });
+  assert.equal(commandRow(s, q.ids.share).state, 'failed');
+});
+
+test('Daybreak 242: revoking a token fails what it left waiting at once, and leaves other tokens\' and runners\' commands alone', async () => {
+  const s = await setup();
+  const q = await queueEveryKind(s);
+  const theirs = (await call(s.ctx, phone.send, { token: OTHER_TOKEN, threadId: 'B', text: 'from the browser' })) as string;
+  const runners = (await call(s.ctx, relay.queueCommand, { key: OWNER, runnerId: MINI, threadId: 'B', kind: 'send', args: { text: 'from the main Mac' } })) as string;
+  s.scheduled.splice(0);
+  assert.equal(await call(s.ctx, sync.revokeToken, { key: OWNER, id: s.tokenId }), true);
+  await untilSweep(s);
+  const sweep = (s.scheduled as { fn: string; args: Record<string, unknown> }[]).filter((j) => j.fn.endsWith('dropSenderCommands'));
+  assert.deepEqual(sweep.map((j) => j.args), [{ tokenId: s.tokenId }]);
+  await call(s.ctx, sync.dropSenderCommands, sweep[0]!.args);
+  assertDropped(s, q, SENDER_GONE_NOTE);
+  // The browser's and the main Mac's still go to the runner, and run.
+  assert.deepEqual((await listed(s)).sort(), [theirs, runners].sort());
+  for (const id of [theirs, runners]) assert.equal(await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: id }), true);
+  // The sweep never touches a live token's.
+  const mine = (await call(s.ctx, phone.send, { token: OTHER_TOKEN, threadId: 'B', text: 'again' })) as string;
+  await call(s.ctx, sync.dropSenderCommands, { tokenId: s.otherId });
+  assert.equal(commandRow(s, mine).state, 'pending');
+  // Revoking by name (tokens:revoke, a lost phone) sweeps too.
+  s.scheduled.splice(0);
+  await call(s.ctx, tokens.revoke, { name: 'web' });
+  await untilSweep(s);
+  assert.ok((s.scheduled as { fn: string; args: Record<string, unknown> }[]).some((j) => j.fn.endsWith('dropSenderCommands') && j.args.tokenId === s.otherId));
+  await call(s.ctx, sync.dropSenderCommands, { tokenId: s.otherId });
+  assert.deepEqual([commandRow(s, mine).state, commandRow(s, mine).note], ['failed', SENDER_GONE_NOTE]);
+});
+
+test("Daybreak 242: a token whose sign-in ran out before its runner took its commands: they don't run either", async () => {
+  const s = await setup();
+  const q = await queueEveryKind(s);
+  const expiresAt = s.rows('tokens').find((t) => t._id === s.tokenId)!.expiresAt as number;
+  // Up to the moment it expires, they're the runner's...
+  await later(expiresAt - Date.now() - 1000, async () => assert.equal((await listed(s)).length, 6));
+  // ...and after it, none are, and each take fails it.
+  await later(expiresAt - Date.now() + 1000, async () => {
+    assert.deepEqual(await listed(s), []);
+    for (const id of Object.values(q.ids)) assert.equal(await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: id, videos: true }), false);
+  });
+  assertDropped(s, q, SENDER_GONE_NOTE);
+});
+
+test("Daybreak 242: the hourly sweep fails what an expired token left waiting, and leaves live tokens' alone", async () => {
+  const s = await setup();
+  const q = await queueEveryKind(s);
+  const theirs = (await call(s.ctx, phone.send, { token: OTHER_TOKEN, threadId: 'B', text: 'from the browser' })) as string;
+  // The browser's sign-in lasts a day longer than the phone's.
+  s.rows('tokens').find((t) => t._id === s.otherId)!.expiresAt += DAY;
+  const expiresAt = s.rows('tokens').find((t) => t._id === s.tokenId)!.expiresAt as number;
+  const sweep = async () => {
+    s.scheduled.splice(0);
+    await call(s.ctx, sync.dropExpiredSenders, {});
+    const jobs = (s.scheduled as { fn: string; args: Record<string, unknown> }[]).splice(0).filter((j) => j.fn.endsWith('dropSenderCommands'));
+    for (const j of jobs) await call(s.ctx, sync.dropSenderCommands, j.args);
+    return jobs.map((j) => j.args.tokenId);
+  };
+  // Before it runs out, nothing to sweep.
+  assert.deepEqual(await later(expiresAt - Date.now() - 1000, sweep), []);
+  assert.equal(commandRow(s, q.ids.send).state, 'pending');
+  // An hour after, the phone's are failed without any runner asking; the browser's still wait.
+  assert.deepEqual(await later(expiresAt - Date.now() + 60 * 60_000, sweep), [s.tokenId]);
+  assertDropped(s, q, SENDER_GONE_NOTE);
+  assert.equal(commandRow(s, theirs).state, 'pending');
+});
+
+test('Daybreak 242: a take and a revoke in turn: whichever commits first wins, and a taken command still finishes', async () => {
+  const s = await setup();
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [thread('B', MINI)] });
+  const first = (await call(s.ctx, phone.send, { token: TOKEN, threadId: 'B', text: 'taken first' })) as string;
+  const second = (await call(s.ctx, phone.send, { token: TOKEN, threadId: 'B', text: 'revoked first' })) as string;
+  // The take commits before the revoke: it was the token's to run, and runs.
+  assert.equal(await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: first, attempt: 'attempt-first' }), true);
+  s.scheduled.splice(0);
+  assert.equal(await call(s.ctx, sync.revokeToken, { key: OWNER, id: s.tokenId }), true);
+  await untilSweep(s);
+  for (const j of (s.scheduled as { fn: string; args: Record<string, unknown> }[]).filter((j) => j.fn.endsWith('dropSenderCommands'))) await call(s.ctx, sync.dropSenderCommands, j.args);
+  // The sweep leaves the taken one be; its runner's lost-answer retry is still told yes, and its finish lands.
+  assert.equal(commandRow(s, first).state, 'taken');
+  assert.equal(await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: first, attempt: 'attempt-first' }), true);
+  await call(s.ctx, sync.finishCommand, { key: MINI_KEY, commandId: first, ok: true });
+  assert.equal(commandRow(s, first).state, 'done');
+  // The revoke committed before the other's take: refused, failed.
+  assert.equal(commandRow(s, second).state, 'failed');
+  assert.equal(await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: second, attempt: 'attempt-second' }), false);
+  assert.equal(commandRow(s, second).takenAt, undefined);
+});
+
+test("Daybreak 242: a phone's command from before issuerTokenId fails closed; the main Mac's and a box's own still run", async () => {
+  const s = await setup();
+  const q = await queueEveryKind(s);
+  // As rows a phone queued before 7 Dec 2026 look: no token on them.
+  for (const id of Object.values(q.ids)) delete commandRow(s, id).issuerTokenId;
+  const runners = (await call(s.ctx, relay.queueCommand, { key: OWNER, runnerId: MINI, threadId: 'B', kind: 'send', args: { text: 'from the main Mac' } })) as string;
+  // A box's save, as boxes.ts queues it: the backend's own.
+  const save = await s.ctx.db.insert('commands', { runnerId: MINI, threadId: 'B', kind: 'save', args: {}, state: 'pending', createdAt: Date.now() });
+  assert.deepEqual((await listed(s)).sort(), [runners, save].sort());
+  for (const id of Object.values(q.ids)) assert.equal(await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: id, videos: true }), false);
+  assertDropped(s, q, SENDER_UNKNOWN_NOTE);
+  for (const id of [runners, save]) assert.equal(await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: id }), true);
+});
+
+test('Daybreak 242: a token whose row is gone, or an id that names no token, is no sender', async () => {
+  const s = await setup();
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [thread('B', MINI)] });
+  const a = (await call(s.ctx, phone.send, { token: TOKEN, threadId: 'B', text: 'a' })) as string;
+  const b = (await call(s.ctx, phone.send, { token: TOKEN, threadId: 'B', text: 'b' })) as string;
+  commandRow(s, b).issuerTokenId = 'not-a-token-id';
+  await s.ctx.db.delete(s.tokenId);
+  assert.deepEqual(await listed(s), []);
+  for (const id of [a, b]) assert.equal(await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: id }), false);
+  for (const id of [a, b]) assert.equal(commandRow(s, id).note, SENDER_GONE_NOTE);
+});
+
+test("Daybreak 242: a revoked token's sweep goes a batch at a time, each run within its read budget", async () => {
+  const s = await setup();
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [thread('B', MINI)] });
+  const one = commandRow(s, (await call(s.ctx, phone.send, { token: TOKEN, threadId: 'B', text: 'x' })) as string);
+  // More than a batch, some of them big messages, copies of a phone's send
+  // straight in the table: more than phone.ts lets wait for one runner.
+  for (let i = 0; i < 230; i++) {
+    const { _id, _creationTime, ...row } = one;
+    await s.ctx.db.insert('commands', { ...row, args: { text: 'w'.repeat(i < 20 ? 900 * 1024 : 10) } });
+  }
+  s.scheduled.splice(0);
+  assert.equal(await call(s.ctx, sync.revokeToken, { key: OWNER, id: s.tokenId }), true);
+  await untilSweep(s);
+  let runs = 0;
+  for (let job = (s.scheduled as { fn: string; args: Record<string, unknown> }[]).find((j) => j.fn.endsWith('dropSenderCommands')); job; job = (s.scheduled as { fn: string; args: Record<string, unknown> }[]).splice(0).find((j) => j.fn.endsWith('dropSenderCommands'))) {
+    s.scheduled.splice(0);
+    s.resetReads();
+    await call(s.ctx, sync.dropSenderCommands, job.args);
+    assert.ok(s.bytesRead() < READ_LIMIT / 2, `sweep read ${s.bytesRead()}`);
+    if (++runs > 50) break;
+  }
+  assert.ok(runs >= 3, `took ${runs} runs`);
+  assert.equal(s.rows('commands').filter((c) => c.state === 'pending').length, 0);
+});
+
+test("Daybreak 242: the sweep counts the files it lets go, so a queue heavy with video chunks goes in runs within Convex's limits", async () => {
+  const s = await setup();
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [thread('B', MINI)] });
+  const one = commandRow(s, (await call(s.ctx, phone.send, { token: TOKEN, threadId: 'B', text: 'x' })) as string);
+  // 100 sends of 30 files each (6 photos, 24 video chunks), as the caps allow over days.
+  for (let i = 0; i < 100; i++) {
+    const { _id, _creationTime, ...row } = one;
+    const ids = Array.from({ length: 30 }, (_, j) => s.file(`f-${i}-${j}`));
+    const commandId = await s.ctx.db.insert('commands', { ...row, args: { text: 'v', images: ids.slice(0, 6).map((storageId) => ({ storageId, url: 'u' })), videos: [{ chunks: ids.slice(6).map((storageId) => ({ storageId })) }] } });
+    for (const storageId of ids) await s.ctx.db.insert('commandFiles', { storageId, commandId });
+  }
+  s.scheduled.splice(0);
+  assert.equal(await call(s.ctx, sync.revokeToken, { key: OWNER, id: s.tokenId }), true);
+  await untilSweep(s);
+  let runs = 0;
+  for (let job = (s.scheduled as { fn: string; args: Record<string, unknown> }[]).find((j) => j.fn.endsWith('dropSenderCommands')); job; job = (s.scheduled as { fn: string; args: Record<string, unknown> }[]).splice(0).find((j) => j.fn.endsWith('dropSenderCommands'))) {
+    s.scheduled.splice(0);
+    s.resetReads();
+    await call(s.ctx, sync.dropSenderCommands, job.args);
+    // Convex's 4,096 documents a mutation, with room to spare.
+    assert.ok(s.reads() < 2500, `sweep read ${s.reads()} documents`);
+    if (++runs > 100) break;
+  }
+  assert.ok(runs >= 20, `took ${runs} runs`);
+  assert.equal(s.rows('commands').filter((c) => c.state === 'pending').length, 0);
+  assert.equal(s.rows('commandFiles').length, 0);
+});
+
+test("Daybreak 242: an older runner's take of an expired token's video still fails it, though it can't stitch videos", async () => {
+  const s = await setup();
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [thread('B', MINI)] });
+  const chunk = await phoneUpload(s, 'old-runner-chunk');
+  const id = (await call(s.ctx, phone.send, { token: TOKEN, threadId: 'B', text: 'v', videos: [{ chunks: [chunk] }] })) as string;
+  // Live: an older runner is told no and it stays for a newer one.
+  assert.equal(await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: id }), false);
+  assert.equal(commandRow(s, id).state, 'pending');
+  await call(s.ctx, sync.revokeToken, { key: OWNER, id: s.tokenId });
+  assert.equal(await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: id }), false);
+  assert.deepEqual([commandRow(s, id).state, commandRow(s, id).note], ['failed', SENDER_GONE_NOTE]);
+  assert.equal(s.hasFile(chunk), false);
+});
+
+test("Daybreak 242: a signed-out phone's waiting markSeen doesn't stand in for a live one's", async () => {
+  const s = await setup();
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [thread('B', MINI)] });
+  const dead = await call(s.ctx, phone.update, { token: TOKEN, threadId: 'B', change: { markSeen: true } });
+  // Revoked, before its sweep has run: its markSeen still waits, but never runs.
+  assert.equal(await call(s.ctx, sync.revokeToken, { key: OWNER, id: s.tokenId }), true);
+  const live = await call(s.ctx, phone.update, { token: OTHER_TOKEN, threadId: 'B', change: { markSeen: true } });
+  assert.notEqual(live, dead);
+  assert.deepEqual(await listed(s), [live]);
+  // And the live one's own repeat still coalesces.
+  assert.equal(await call(s.ctx, phone.update, { token: OTHER_TOKEN, threadId: 'B', change: { markSeen: true } }), live);
+});
+
+test('Daybreak 242: the hourly sweep reaches every token that ran out, however many ran out together', async () => {
+  const s = await setup();
+  const now = Date.now();
+  // 250 browsers that ran out in the last hour, 130 of them at the same instant; one that ran out two days ago.
+  for (let i = 0; i < 250; i++) await s.ctx.db.insert('tokens', { hash: `h${i}`, name: `web-${i}`, kind: 'browser', expiresAt: i < 130 ? now - 1000 : now - 60_000 - i * 1000, createdAt: 1 });
+  await s.ctx.db.insert('tokens', { hash: 'old', name: 'old', kind: 'browser', expiresAt: now - 2 * DAY, createdAt: 1 });
+  s.scheduled.splice(0);
+  await call(s.ctx, sync.dropExpiredSenders, {});
+  const swept = new Set<string>();
+  for (let runs = 0; runs < 20; runs++) {
+    const jobs = (s.scheduled as { fn: string; args: Record<string, unknown> }[]).splice(0);
+    for (const j of jobs) if (j.fn.endsWith('dropSenderCommands')) swept.add(j.args.tokenId as string);
+    const next = jobs.find((j) => j.fn.endsWith('dropExpiredSenders'));
+    if (!next) break;
+    await call(s.ctx, sync.dropExpiredSenders, next.args);
+  }
+  assert.equal(swept.size, 250);
+  // Live tokens, and long-expired ones, aren't in it.
+  assert.ok(!swept.has(s.tokenId) && !swept.has(s.otherId));
+});
+
+test("Daybreak 242: a phone's commands from before issuerTokenId go with the hourly sweep, a page at a time; the backend's own stay", async () => {
+  const s = await setup();
+  const q = await queueEveryKind(s);
+  const runners = (await call(s.ctx, relay.queueCommand, { key: OWNER, runnerId: MINI, threadId: 'B', kind: 'send', args: { text: 'from the main Mac' } })) as string;
+  const live = (await call(s.ctx, phone.send, { token: OTHER_TOKEN, threadId: 'B', text: 'live' })) as string;
+  // As rows queued before 7 Dec 2026 look: no token, and made before the backend kept one.
+  const old = Date.UTC(2026, 11, 6);
+  for (const id of [...Object.values(q.ids), runners]) {
+    const row = commandRow(s, id);
+    delete row.issuerTokenId;
+    row.createdAt = old;
+  }
+  let runs = 0;
+  s.scheduled.splice(0);
+  for (let args: Record<string, unknown> | undefined = {}; args && runs < 20; runs++) {
+    await call(s.ctx, sync.dropLegacyCommands, args);
+    args = ((s.scheduled as { fn: string; args: Record<string, unknown> }[]).splice(0).find((j) => j.fn.endsWith('dropLegacyCommands')))?.args;
+  }
+  assert.ok(runs >= 2, `took ${runs} runs`);
+  assertDropped(s, q, SENDER_UNKNOWN_NOTE);
+  assert.equal(commandRow(s, runners).state, 'pending');
+  assert.equal(commandRow(s, live).state, 'pending');
+});
+
+test('Daybreak 242: a command with no token behind it must be marked as the backend\'s own', async () => {
+  const s = await setup();
+  const machines = load('machines') as { queued: (ctx: unknown, fields: Record<string, unknown>) => Promise<string> };
+  await assert.rejects(machines.queued(s.ctx, { runnerId: MINI, kind: 'send', args: { text: 'x' }, createdAt: Date.now() }), /no token behind it/);
 });
 
 // ---------------------------------------------------------------- Daybreak 241

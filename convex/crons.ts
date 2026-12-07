@@ -7,6 +7,9 @@ crons.interval('prune old rows', { hours: 6 }, internal.sync.pruneOld, {});
 // Stored files whose rows ran out (tool pictures, uploads never sent) and
 // commands no runner took in two weeks: on their own, so neither holds up the other.
 crons.interval('prune old files', { hours: 6 }, internal.sync.pruneFiles, {});
+// What a phone or browser whose sign-in ran out left waiting, failed, as a
+// revoke does at once (sync.ts dropExpiredSenders, Daybreak 242).
+crons.interval('drop expired senders', { hours: 1 }, internal.sync.dropExpiredSenders, {});
 // Taken commands whose runner never finished them in the lease, for rows from
 // before the command machine's own timer (sync.ts lapseCommands).
 crons.interval('lapse taken commands', { minutes: 15 }, internal.sync.lapseCommands, {});

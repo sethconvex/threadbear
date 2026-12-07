@@ -75,7 +75,11 @@ dashboard panel.
   kind (`phone` or `browser`). Since API 6 the Mac app issues them through
   the runner instead: `sync:issueToken`, `sync:listTokens` and
   `sync:revokeToken` take the runner key (docs/protocol/moves.md "Devices"), so
-  pairing needs no Convex CLI.
+  pairing needs no Convex CLI. A command a token queued keeps it
+  (`issuerTokenId`), and its runner is handed it and may take it only while
+  that token is good (`commandSender.ts senderGone`, Daybreak 242); revoking a token
+  fails what it left waiting (`sync:dropSenderCommands`), as an hourly cron
+  does for tokens that ran out (`sync:dropExpiredSenders`).
 - `runner/src/sync.ts`: the mirror, documented in docs/protocol/moves.md
   ("Sync"): on with `sync.url` in `runner.json` and `secrets/convex-key`;
   threads, messages (all of them, backfilled once), the pending

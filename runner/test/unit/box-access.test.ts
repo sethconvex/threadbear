@@ -70,9 +70,9 @@ test("a box hears and takes its own thread's commands, never another thread's or
   // A create for no thread, as one queued before boxes:startThread named its thread. The
   // main Mac can't ask a box for a new thread any more (relay.ts), but a call it can.
   assert.equal(await outcome(call(s.ctx, relay.queueCommand, { key: OWNER, runnerId: BOX_RUNNER, kind: 'create', args: { text: 'go', cwd: '/w' } })), 'badArgs');
-  const create = await machinesModule.queued(s.ctx, { runnerId: BOX_RUNNER, kind: 'create', args: { text: 'go', cwd: '/w' }, createdAt: Date.now() });
+  const create = await machinesModule.queued(s.ctx, { runnerId: BOX_RUNNER, kind: 'create', args: { text: 'go', cwd: '/w', from: 'mac' }, createdAt: Date.now() });
   // Only the owner or the phone queue for a box's runner; one naming another thread is hidden and refused.
-  const other = await machinesModule.queued(s.ctx, { runnerId: BOX_RUNNER, threadId: 'B', kind: 'send', args: { text: 'x' }, createdAt: Date.now() });
+  const other = await machinesModule.queued(s.ctx, { runnerId: BOX_RUNNER, threadId: 'B', kind: 'send', args: { text: 'x', from: 'mac' }, createdAt: Date.now() });
   const minis = await call(s.ctx, relay.queueCommand, { key: OWNER, runnerId: MINI, threadId: 'B', kind: 'send', args: { text: 'y' } });
   const pending = await call(s.ctx, sync.pendingCommands, { key: s.boxKey, runnerId: BOX_RUNNER });
   assert.deepEqual(pending.map((c: { commandId: string }) => c.commandId).sort(), [mine, create].sort());
@@ -174,7 +174,7 @@ test("a box neither sees nor touches another thread's rows under its own runner 
   const uRow = s.rows('threadIndex').find((r) => r.threadId === U && r.runnerId === BOX_RUNNER)!;
   assert.equal(uRow.deleted, undefined, "U's sidebar row stands");
   // A create it finishes can't name U as the thread it made.
-  const create = await machinesModule.queued(s.ctx, { runnerId: BOX_RUNNER, kind: 'create', args: { text: 'go', cwd: '/w' }, createdAt: Date.now() });
+  const create = await machinesModule.queued(s.ctx, { runnerId: BOX_RUNNER, kind: 'create', args: { text: 'go', cwd: '/w', from: 'mac' }, createdAt: Date.now() });
   await call(s.ctx, sync.takeCommand, { key: s.boxKey, commandId: create });
   await call(s.ctx, sync.finishCommand, { key: s.boxKey, commandId: create, ok: true, resultThreadId: U });
   assert.equal(s.rows('commands').find((c) => c._id === create)!.resultThreadId, undefined);
