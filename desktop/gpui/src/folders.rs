@@ -2098,6 +2098,25 @@ impl SidePane {
                 },
             ));
             items.push(MenuItem::separator());
+        } else if let Some(view) = view {
+            // The empty space stands for the folder that's showing.
+            if !thread.is_remote() && view.away.is_none() {
+                items.push(MenuItem::action(
+                    "Open in Finder",
+                    "arrow.up.forward.app",
+                    A::OpenEach {
+                        paths: vec![view.root.clone()],
+                    },
+                ));
+            }
+            items.push(MenuItem::action(
+                "Copy path",
+                "doc.on.doc",
+                A::Copy {
+                    text: view.root.clone(),
+                },
+            ));
+            items.push(MenuItem::separator());
         }
         let prefs = self.files.prefs;
         let (hidden, sort, mode) = (prefs.show_hidden, prefs.folder_sort, prefs.folder_mode);
