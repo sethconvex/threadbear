@@ -1879,7 +1879,7 @@ export const heartbeat = mutation({
   handler: async (ctx, { key, runner, held }) => {
     const caller = await runnerAuth(ctx, key, 'heartbeat', { housekeeping: held === true });
     runner = clean(runner);
-    if (runner.usagePools) runner.usagePools = runner.usagePools.slice(0, 50).map((p) => ({ id: cutBytes(p.id, 128), title: cutBytes(p.title, 200), accountIds: p.accountIds.slice(0, 50).map((id) => cutBytes(id, 128)), ...(p.backup ? { backup: Object.fromEntries(Object.entries(p.backup).filter(([id]) => p.accountIds.includes(id)).slice(0, 50).map(([id, value]) => [cutBytes(id, 128), value])) } : {}) }));
+    if (runner.usagePools) runner.usagePools = runner.usagePools.slice(0, 50).map((p) => ({ id: cutBytes(p.id, 128), title: cutBytes(p.title, 200), accountIds: p.accountIds.slice(0, 50).map((id) => cutBytes(id, 128)), ...(p.backup ? { backup: Object.fromEntries(Object.entries(p.backup).filter(([id]) => p.accountIds.includes(id)).slice(0, 50).map(([id, value]) => [cutBytes(id, 128), value])) } : {}), ...(p.folderKept ? { folderKept: true } : {}) }));
     if (runner.defaults) {
       const cutMap = (m?: Record<string, string>) =>
         m ? Object.fromEntries(Object.entries(m).slice(0, 20).map(([k, val]) => [cutBytes(k, 64), cutBytes(val, 128)])) : undefined;
@@ -5517,16 +5517,17 @@ export const TASK_READ_BYTES = MAX_TASK_BYTES_PER_RUNNER + MAX_TASKS_PER_RUNNER 
 // says whether that was every one. Read as they come rather than by page,
 // so a live query (the runner's, the phones') isn't held to where its
 // first page ended.
-export async function takeBounded<T>(q: AsyncIterable<T>, rows: number, bytes: number): Promise<{ page: T[]; all: boolean }> {
+export async function takeBounded<T>(q: AsyncIterable<T>, rows: number, bytes: number, startBytes = 0): Promise<{ page: T[]; all: boolean; bytes: number }> {
   const page: T[] = [];
-  let read = 0;
+  let read = startBytes;
   for await (const row of q) {
-    if (page.length >= rows) return { page, all: false };
-    read += docBytes(row);
-    if (read > bytes && page.length) return { page, all: false };
+    if (page.length >= rows) return { page, all: false, bytes: read };
+    const size = docBytes(row);
+    if (read + size > bytes && (page.length || startBytes > 0)) return { page, all: false, bytes: read };
+    read += size;
     page.push(row);
   }
-  return { page, all: true };
+  return { page, all: true, bytes: read };
 }
 export type TaskUsage = { id: Id<'runnerStorage'> | null; rows: number; bytes: number; full: boolean };
 export const storedTask = ({ _id, _creationTime, runnerId: _r, ...task }: Doc<'projectTasks'>) => task;

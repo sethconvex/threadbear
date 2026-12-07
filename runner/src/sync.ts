@@ -178,7 +178,10 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-export const BACKEND_API_VERSION = 129;
+export const BACKEND_API_VERSION = 130;
+// API 130: usagePools entries carry optional `folderKept: true` for pools tied
+// to specific folders, so phones skip them as defaults and don't remember them.
+export const POOL_FOLDER_KEPT_API_VERSION = 130;
 // From this one sync:artifactAccessRequests and sync:resolveArtifactAccessRequest
 // carry visitor access requests for private hosted HTML pages.
 export const ARTIFACT_ACCESS_REQUESTS_API_VERSION = 129;
@@ -3001,7 +3004,9 @@ export class ConvexSync {
       }
       if (!(revs.lastPicker! > 0)) {
         const lp: LastPickerPrefs = {};
-        if (validPrefStr(raw.lastPool, 100)) lp.poolId = raw.lastPool;
+        if (validPrefStr(raw.lastPool, 100) && !this.deps.runner.listPools?.().pools.find((p) => p.id === raw.lastPool)?.folders?.length) {
+          lp.poolId = raw.lastPool;
+        }
         const cleanMap = (v: unknown, maxK: number, maxV: number) => {
           if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
           const out: Record<string, string> = {};
@@ -5567,7 +5572,15 @@ export class ConvexSync {
       draining: false,
       threadCount: this.allIds().length,
       ...((this.backendApiVersion ?? 0) >= INDEX_POOL_API_VERSION && this.deps.runner.listPools
-        ? { usagePools: this.deps.runner.listPools().pools.map(({ id, title, accountIds, backup }) => ({ id, title, accountIds, ...((this.backendApiVersion ?? 0) >= POOL_BACKUPS_API_VERSION && backup ? { backup } : {}) })) }
+        ? {
+            usagePools: this.deps.runner.listPools().pools.map(({ id, title, accountIds, backup, folders }) => ({
+              id,
+              title,
+              accountIds,
+              ...((this.backendApiVersion ?? 0) >= POOL_BACKUPS_API_VERSION && backup ? { backup } : {}),
+              ...((this.backendApiVersion ?? 0) >= POOL_FOLDER_KEPT_API_VERSION && folders?.length ? { folderKept: true } : {}),
+            })),
+          }
         : {}),
       ...((this.backendApiVersion ?? 0) >= MOBILE_PICKER_API_VERSION && this.deps.runner.defaults
         ? (() => {

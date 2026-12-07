@@ -770,6 +770,20 @@ export class MemoryVault {
     return text;
   }
 
+  /** Whether any entry exists at `relPath` on disk (even if unsigned, oversized, or a symlink). */
+  hasFile(relPath: string): boolean {
+    const rel = normalizeVaultPath(relPath);
+    if (!rel) return false;
+    const target = safeTarget(this.dir, rel);
+    if (!target) return true;
+    try {
+      fs.lstatSync(target);
+      return true;
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code !== 'ENOENT';
+    }
+  }
+
   /**
    * Writes a memory file through the 2-tier trust boundary:
    * - Tier 1 (RULES.md, CREW.md, COORDINATOR.md): never overwritten by agents;
@@ -2858,7 +2872,11 @@ export function memoryToolControl(deps: {
       // Held for review: the index isn't touched, so no live line points at it.
       if (topic.outcome !== 'written') return held(topic, opts);
       const indexRel = `${dir}/MEMORY.md`;
-      const index = vault.write(indexRel, upsertIndexLine(vault.read(indexRel) ?? '', slug, `- [${slug}](topics/${slug}.md) — ${hook}`), opts);
+      const existingIndex = vault.read(indexRel);
+      if (existingIndex === undefined && vault.hasFile(indexRel)) {
+        return `Saved topics/${slug}.md to ${label}, but ${indexRel} exists on disk without a valid signature, so it was left untouched to avoid losing existing entries.`;
+      }
+      const index = vault.write(indexRel, upsertIndexLine(existingIndex ?? '', slug, `- [${slug}](topics/${slug}.md) — ${hook}`), opts);
       if (index.outcome !== 'written') return `Saved topics/${slug}.md to ${label}, but its line in MEMORY.md was not: ${index.reason}`;
       return `Saved to ${label} as topics/${slug}.md, with a line in its MEMORY.md index. Threads that start from now on are briefed with it; saving the same topic again replaces it.`;
     },

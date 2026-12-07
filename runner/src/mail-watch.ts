@@ -676,12 +676,15 @@ export class MailWatch {
       if (ok) {
         const text = actText(email, a.act);
         let where: string | undefined;
-        if (t && this.d.host.send(t.id, text, 'An email it can deal with came in')) {
+        if (t && (!t.provider || t.provider === 'claude') && this.d.host.send(t.id, text, 'An email it can deal with came in', { outside: true })) {
           where = `"${t.title}"`;
           addThread(t);
         } else {
           const cwd = folderOf(settings, this.d.userHome);
           const title = cutSafely(`Email: ${email.subject ?? name}`, 80);
+          // A new act thread follows docs/protocol/outside.md: starts on Auto
+          // (`careful: true`, tainted by startedBy), not held back from acting
+          // on the user's standing decision.
           const id = this.d.host.start({ text, title, cwd, why: `Email from ${email.from ?? 'someone'}`, careful: true });
           where = `a new thread (${id.slice(0, 8)})`;
           addThread({ id, title });

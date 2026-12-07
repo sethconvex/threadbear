@@ -589,6 +589,9 @@
 //    `/a/<slug>/access-status`, sync:artifactAccessRequests,
 //    sync:resolveArtifactAccessRequest, phone:artifactAccessRequests,
 //    phone:resolveArtifactAccessRequest).
+// 130: usagePools entries carry optional `folderKept: true` when a pool is
+//    tied to specific folders, so phones skip them as defaults and don't
+//    remember them in synced `lastPicker.poolId`.
 // Note: Pocket and Quick Ask were removed without bumping API_VERSION;
 // `phone:pocket`, `phone:removePocketCard`, and `phone:quickAsk` remain as
 // legacy stubs for older mobile clients.
@@ -596,4 +599,4 @@
 // for anything new: phone:cancel refuses another token's send, and
 // phone:registerDevice, setNotifications and setViewing another token's phone
 // (registerDevice moves one with its pushKey).
-export const API_VERSION = 129;
+export const API_VERSION = 130;

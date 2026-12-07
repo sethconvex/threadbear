@@ -372,7 +372,14 @@ final class AppModel {
             seed.recentSlash = recentSlashCommands
         }
         if lastServerUserPrefs.rev(for: "lastPicker") == 0, !lastPickerPrefs.isEmpty {
-            seed.lastPicker = lastPickerPrefs
+            var seeded = lastPickerPrefs
+            if let pid = seeded.poolId,
+               runners.contains(where: { ($0.usagePools ?? []).contains { $0.id == pid && $0.isFolderKept } }) {
+                seeded.poolId = nil
+            }
+            if !seeded.isEmpty {
+                seed.lastPicker = seeded
+            }
         }
         if lastServerUserPrefs.rev(for: "accent") == 0, accentChoice != .system {
             seed.accent = accentChoice.rawValue
@@ -533,11 +540,15 @@ final class AppModel {
         }
     }
 
-    func rememberNewThreadPicker(poolId: String?, provider: String?, modelId: String?, effort: String?) {
+    func rememberNewThreadPicker(poolId: String?, folderKept: Bool = false, provider: String?, modelId: String?, effort: String?) {
         let before = lastPickerPrefs
         var next = before
         if let poolId, !poolId.isEmpty {
-            next.poolId = poolId
+            if folderKept {
+                if next.poolId == poolId { next.poolId = nil }
+            } else {
+                next.poolId = poolId
+            }
             if let provider, !provider.isEmpty {
                 var pp = next.poolProviders ?? [:]
                 pp[poolId] = provider

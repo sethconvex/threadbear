@@ -882,7 +882,11 @@ impl Remembered {
     /// AppModel.rememberPool. A pool kept for certain folders keeps its
     /// provider but isn't the last pool: it's for that draft only.
     pub fn used_pool(&mut self, pool: &str, folder_kept: bool, provider: Option<&str>) {
-        if !folder_kept {
+        if folder_kept {
+            if self.last_pool.as_deref() == Some(pool) {
+                self.last_pool = None;
+            }
+        } else {
             self.last_pool = Some(pool.to_owned());
         }
         if let Some(provider) = provider {

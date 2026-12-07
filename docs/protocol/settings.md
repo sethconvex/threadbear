@@ -511,7 +511,7 @@ thread to another login when the one it's on runs out of room.
   hold as `defaults.accountId`, nor picked as the default login): it's
   for its folders' threads and the one it was named for, and a named
   `model` doesn't spill over into it from another folder. The Mac app
-  keeps the same rule for its own last pool and for Unpin. When a `model` is named, the runner looks for
+  keeps the same rule for its own last pool, its synced `lastPicker` and for Unpin. Runner heartbeats carry `folderKept: true` on `usagePools` entries with `folders` (backend API 130) so phones skip them when falling back and never remember them as `lastPicker.poolId` either. When a `model` is named, the runner looks for
   logins listing that model. With a named pool it looks inside that pool,
   using `provider` if given. Otherwise it tries the preferred pool first,
   then the other pools in order, looking for a matching login with room.

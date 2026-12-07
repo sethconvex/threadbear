@@ -466,6 +466,7 @@ test('mailWatch: a standing decision that covers it, checked by the strong model
   assert.equal(out?.acted, 1);
   assert.equal(t.calls.filter((c) => c.strong).length, 1);
   assert.deepEqual(t.sent.map((x) => x.id), [WALKIES.id]);
+  assert.equal(t.sent[0].outside, true, 'acting in an existing thread still marks raw email as outside content');
   assert.match(t.sent[0].text, /standing decision of theirs: "Resubmit to App Review without asking"/);
   assert.match(t.sent[0].text, /archive: true/);
   assert.match(t.state().done[0].line, /Fix and resubmit Walkies/);
@@ -509,9 +510,23 @@ test('mailWatch: at most four acts a day', async () => {
   const out = await t.w.look();
   assert.equal(out?.acted, 4);
   assert.equal(t.state().pile.length, 2);
-  // No thread named: each starts one, never on full access.
+  // No thread named: each starts one on Auto (careful: true; docs/protocol/outside.md).
   assert.equal(t.started.length, 4);
   assert.ok(t.started.every((r) => r.careful === true));
+
+  // Existing Codex thread: act does not send raw email into it (which outsideOnCodex would hold);
+  // it starts a careful thread instead.
+  const codexThread: MailThread = { ...WALKIES, provider: 'codex' };
+  const c = watcher({
+    emails: [[APPLE]],
+    threads: [codexThread],
+    decisions: DECISIONS,
+    answers: [sortAnswer([{ id: APPLE.id, act: { what: 'Fix and resubmit Walkies', decision: 'Resubmit to App Review without asking', thread: '105a9cba' } }])],
+  });
+  await c.w.look();
+  assert.equal(c.sent.length, 0);
+  assert.equal(c.started.length, 1);
+  assert.equal(c.started[0].careful, true);
 });
 
 test('mailWatch: the pieces', () => {

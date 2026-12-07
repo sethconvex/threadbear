@@ -43,7 +43,7 @@ export const messageButton = v.object({
   failed: v.optional(v.string()),
 });
 
-export const usagePool = v.object({ id: v.string(), title: v.string(), accountIds: v.array(v.string()), backup: v.optional(v.record(v.string(), v.boolean())) });
+export const usagePool = v.object({ id: v.string(), title: v.string(), accountIds: v.array(v.string()), backup: v.optional(v.record(v.string(), v.boolean())), folderKept: v.optional(v.boolean()) });
 // API 107: the runner's default pool, login, model per provider and effort per
 // provider, for the phone's model picker and new-thread defaults.
 export const runnerDefaults = v.object({
@@ -1483,7 +1483,7 @@ export const appSchema = defineSchema({
   // projects by (runnerId, id). docs/protocol/projects.md, "Tasks".
   projectTasks: defineTable({ runnerId: v.string(), ...projectTaskFields })
     .index('by_runner_id', ['runnerId', 'id'])
-    .index('by_runner_project', ['runnerId', 'projectId']),
+    .index('by_runner_project_closedAt', ['runnerId', 'projectId', 'closedAt']),
 
   // One row: cross-device user preferences synced across Mac, iPhone and
   // Android (API 118): recent slash commands, last-used new-thread picker

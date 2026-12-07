@@ -752,14 +752,40 @@ export const projectTasks = query({
   returns: v.array(projectTask),
   handler: async (ctx, { token, runnerId, projectId }) => {
     await checkPhoneToken(ctx, token);
-    const { page: rows } = await takeBounded(
-      ctx.db.query('projectTasks').withIndex('by_runner_project', (q) => q.eq('runnerId', runnerId).eq('projectId', projectId)),
+    // Read open tasks first (closedAt === undefined) so hundreds of older
+    // closed tasks can never push open ones past PROJECT_TASKS_MAX, then fill
+    // the remaining budget with tasks closed in the last 30 days, newest first.
+    const open = await takeBounded(
+      ctx.db
+        .query('projectTasks')
+        .withIndex('by_runner_project_closedAt', (q) => q.eq('runnerId', runnerId).eq('projectId', projectId).eq('closedAt', undefined)),
       PROJECT_TASKS_MAX,
       TASK_READ_BYTES,
     );
-    const since = Date.now() - TASKS_CLOSED_SHOWN_MS;
-    return rows
-      .filter((t) => !t.closedAt || Date.parse(t.closedAt) >= since)
+    const now = Date.now();
+    const since = now - TASKS_CLOSED_SHOWN_MS;
+    const remainingRows = PROJECT_TASKS_MAX - open.page.length;
+    const closed =
+      remainingRows > 0 && open.bytes < TASK_READ_BYTES
+        ? (
+            await takeBounded(
+              ctx.db
+                .query('projectTasks')
+                .withIndex('by_runner_project_closedAt', (q) =>
+                  q
+                    .eq('runnerId', runnerId)
+                    .eq('projectId', projectId)
+                    .gte('closedAt', new Date(since - 24 * 3600_000).toISOString())
+                    .lte('closedAt', new Date(now + 24 * 3600_000).toISOString()),
+                )
+                .order('desc'),
+              remainingRows,
+              TASK_READ_BYTES,
+              open.bytes,
+            )
+          ).page.filter((t) => !t.closedAt || Date.parse(t.closedAt) >= since)
+        : [];
+    return [...open.page, ...closed]
       .map(({ _id, _creationTime, runnerId: _r, ...task }) => task)
       .sort((a, b) => a.order - b.order || a.number - b.number);
   },
@@ -806,7 +832,7 @@ export const createTask = mutation({
     const project = await ctx.db.query('projects').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', projectId)).unique();
     if (!project) throw new ConvexError({ kind: 'notFound', message: 'That project is gone.' });
     const { page: rows } = await takeBounded(
-      ctx.db.query('projectTasks').withIndex('by_runner_project', (q) => q.eq('runnerId', runnerId).eq('projectId', projectId)),
+      ctx.db.query('projectTasks').withIndex('by_runner_project_closedAt', (q) => q.eq('runnerId', runnerId).eq('projectId', projectId)),
       PROJECT_TASKS_MAX * 8,
       TASK_READ_BYTES,
     );

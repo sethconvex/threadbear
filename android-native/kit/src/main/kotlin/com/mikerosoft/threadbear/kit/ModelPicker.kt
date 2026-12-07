@@ -1108,8 +1108,11 @@ data class ModelPickerContext(
                 resolvedAccountId = explicitAccount.id
                 resolvedProvider = settings.provider ?: explicitAccount.providerId
             } else if (pools.isNotEmpty()) {
+                val openPools = pools.filterNot { it.folderKept }
                 val pool = settings.poolId?.let { id -> pools.firstOrNull { it.id == id } }
-                    ?: remembered?.poolId?.let { id -> pools.firstOrNull { it.id == id } }
+                    ?: remembered?.poolId?.let { id -> openPools.firstOrNull { it.id == id } }
+                    ?: defaults?.poolId?.let { id -> openPools.firstOrNull { it.id == id } }
+                    ?: openPools.firstOrNull()
                     ?: defaults?.poolId?.let { id -> pools.firstOrNull { it.id == id } }
                     ?: pools.firstOrNull()
                 resolvedPoolId = pool?.id
