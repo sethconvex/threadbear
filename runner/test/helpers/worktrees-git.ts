@@ -75,7 +75,14 @@ export function capture() {
   return { out, err, opts: { out: (l: string) => out.push(l), err: (l: string) => err.push(l) } };
 }
 
-export async function until(check: () => boolean, what: string, ms = PATIENCE_MS): Promise<void> {
+// Three times the usual patience: these waits often span several whole
+// landings, each with its rebase and check. One took 42 s on the M5 and 83 s
+// on bruce (an 8 GB M1 mini) building a release, past a 60 s limit, which kept
+// it off main (7 Dec). The wait still ends the moment it holds, and stays well
+// inside the suite's 5-minute limit per test.
+export const LANDING_PATIENCE_MS = 3 * PATIENCE_MS;
+
+export async function until(check: () => boolean, what: string, ms = LANDING_PATIENCE_MS): Promise<void> {
   const end = Date.now() + ms;
   while (!check()) {
     if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`);
