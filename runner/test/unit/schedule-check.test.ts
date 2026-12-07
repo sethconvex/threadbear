@@ -124,10 +124,14 @@ test('runCheck: runs in the folder with a state file, keeps what it prints, and 
 test('runCheck: time the Mac slept mid-check does not count toward its timeout', async () => {
   const home = tmpDir();
   const cwd = tmpDir('tb-check-cwd-');
-  // Says it slept for the whole limit, the first time it's asked after starting.
-  let asks = 0;
-  const clock = { now: () => performance.now(), slept: () => (asks++ === 0 ? 0 : 300) };
+  // Every moment since it started was sleep, so it never runs out of awake time.
+  const start = performance.now();
+  const clock = { now: () => performance.now(), slept: () => performance.now() - start };
+  markCheckRunning(home, 'abc', 1000, 300);
   const r = await runCheck({ command: `${sleepCommand(0.45)}; echo done`, cwd, home, scheduleId: 'abc', timeoutMs: 300, clock });
+  // Its running marker moved on too, so another runner doesn't take it as over.
+  const marker = JSON.parse(fs.readFileSync(path.join(home, 'schedule-checks', 'abc.running.json'), 'utf8'));
+  assert.ok(marker.at >= 1000 + 250, `marker at ${marker.at}`);
   assert.deepEqual(r, { ok: true, output: 'done' });
 });
 

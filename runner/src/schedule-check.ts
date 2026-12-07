@@ -144,6 +144,19 @@ export function checkLimitMs(checkTimeoutSecs: unknown): number {
   return Math.min(checkTimeoutSecs, MAX_CHECK_TIMEOUT_SECS) * 1000;
 }
 
+// Moves this process's marker on by time the Mac slept mid-check, so it
+// stays live as long as the check's awake-time limit does (runCheck).
+function pushMarkerOn(home: string, scheduleId: string, sleptMs: number): void {
+  const file = runningCheckFile(home, scheduleId);
+  const m = readMarker(file);
+  if (m?.pid !== process.pid || typeof m.at !== 'number') return;
+  try {
+    atomicWriteFileSync(file, JSON.stringify({ ...m, at: m.at + sleptMs }), 0o600);
+  } catch {
+    // Another process just can't see it's still running.
+  }
+}
+
 export function clearCheckRunning(home: string, scheduleId: string): void {
   fs.rmSync(runningCheckFile(home, scheduleId), { force: true });
 }
@@ -371,10 +384,14 @@ export function runCheck(p: { command: string; cwd: string; home: string; schedu
     const sleptAtStart = clock.slept();
     const arm = (ms: number): NodeJS.Timeout =>
       setTimeout(() => {
-        const awake = clock.now() - at - (clock.slept() - sleptAtStart);
-        if (awake < limit) timer = arm(limit - awake);
-        else timeOut();
+        const slept = clock.slept() - sleptAtStart;
+        const awake = clock.now() - at - slept;
+        if (awake >= limit) return timeOut();
+        pushMarkerOn(p.home, p.scheduleId, slept - pushed);
+        pushed = slept;
+        timer = arm(limit - awake);
       }, ms);
+    let pushed = 0;
     let timer = arm(limit);
     child.on('error', (e) => finish({ ok: false, output: clip(out, cutFront), why: e.message }));
     child.on('close', (code, signal) => {
