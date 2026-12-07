@@ -696,6 +696,18 @@ data class ModelPickerContext(
         return resolvePickerProvider(column, picked)
     }
 
+    /**
+     * Category tab to keep when switching to [nextColumn] from a pool whose
+     * active tab was [currentProvider]: keeps Starred, keeps any provider that
+     * also exists in [nextColumn], and returns null otherwise so the target
+     * pool falls back to its own default tab.
+     */
+    fun providerAfterPoolSwitch(nextColumn: String, currentProvider: String?): String? {
+        if (currentProvider == null) return null
+        if (currentProvider == ModelPicker.STARRED_PROVIDER) return ModelPicker.STARRED_PROVIDER
+        return if (currentProvider in pickerProviders(nextColumn)) currentProvider else null
+    }
+
     fun starredRows(column: String, starred: List<String>): List<StarredModelRow> {
         if (starred.isEmpty()) return emptyList()
         val providers = pickerProviders(column)

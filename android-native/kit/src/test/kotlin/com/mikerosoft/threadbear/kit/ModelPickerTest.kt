@@ -313,5 +313,16 @@ class ModelPickerTest {
         val onSonnet = ctx.copy(model = "sonnet")
         assertEquals("claude", onSonnet.resolvePickerProvider("main", null, starred))
         assertEquals(ModelPicker.STARRED_PROVIDER, onSonnet.resolvePickerProvider("main", ModelPicker.STARRED_PROVIDER, emptyList()))
+
+        val initial = ctx.resolvePickerProvider("main", null, starred)
+        assertEquals(ModelPicker.STARRED_PROVIDER, initial)
+        val carriedStar = ctx.providerAfterPoolSwitch("work", initial)
+        assertEquals(ModelPicker.STARRED_PROVIDER, carriedStar)
+        assertEquals(ModelPicker.STARRED_PROVIDER, ctx.resolvePickerProvider("work", carriedStar, starred))
+
+        assertEquals("claude", ctx.providerAfterPoolSwitch("work", "claude"))
+        val missing = ctx.providerAfterPoolSwitch("work", "codex")
+        assertNull(missing)
+        assertEquals("claude", ctx.resolvePickerProvider("work", missing, starred))
     }
 }

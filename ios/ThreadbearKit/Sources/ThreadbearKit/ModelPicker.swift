@@ -1034,6 +1034,16 @@ public struct ModelPickerContext: Sendable, Hashable {
         return resolvePickerProvider(for: column, picked: picked)
     }
 
+    /// The category tab to keep when switching to `nextColumn` from a pool whose
+    /// active tab was `currentProvider`: keeps Starred, keeps any provider that
+    /// also exists in `nextColumn`, and returns `nil` otherwise so the target
+    /// pool falls back to its own default tab.
+    public func providerAfterPoolSwitch(to nextColumn: String, from currentProvider: String?) -> String? {
+        guard let currentProvider else { return nil }
+        if currentProvider == ModelPicker.starredProvider { return ModelPicker.starredProvider }
+        return pickerProviders(for: nextColumn).contains(currentProvider) ? currentProvider : nil
+    }
+
     /// Starred models available in `column`, preserving the order the user starred them.
     public func starredRows(for column: String, starred: [String]) -> [StarredModelRow] {
         guard !starred.isEmpty else { return [] }

@@ -77,6 +77,27 @@ Feature: The chips under the message box
     When I open the model picker
     And I click "Unstar: Opus 5.5" in the model picker
 
+  @composer.modelpicker
+  Scenario: Switching pools stays on the active category from the previous pool
+    When I open the model picker
+    And I click "Star: Fable 5.1" in the model picker
+    And I click "Pool: Personal" in the model picker
+    And I click "Provider: Codex" in the model picker
+    And I click "Star: GPT-6.1-Sol" in the model picker
+    And I click "GPT-6.1-Sol" in the model picker
+    Then the model chip says "Personal · GPT-6.1-Sol · Low"
+    When I open the model picker
+    And I click "Pool: Claude" in the model picker
+    And I click "Fable 5.1" in the model picker
+    Then the model chip says "Claude · Fable 5.1"
+    When I open the model picker
+    And I click "Pool: Personal" in the model picker
+    And I click "GPT-6.1-Sol" in the model picker
+    Then the model chip says "Personal · GPT-6.1-Sol · Low"
+    When I open the model picker
+    And I click "Unstar: GPT-6.1-Sol" in the model picker
+    And I click "Unstar: Fable 5.1" in the model picker
+
   # Logins not in any pool get a "No pool" tab at the end of the pool strip
   # (Mike's pick, Option A, 26 Nov): the Swift app is frozen.
   @composer.modelpicker

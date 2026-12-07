@@ -1173,6 +1173,28 @@ impl<'a> ChipSettings<'a> {
         self.resolve_picker_provider(column, picked)
     }
 
+    /// The category tab to keep when switching to `next_column` from a pool
+    /// whose active tab was `current_provider`:
+    /// - keeps `STARRED_PROVIDER` (every pool has a Starred tab);
+    /// - keeps any provider that also exists in `next_column`;
+    /// - otherwise returns `None` so `resolve_picker_provider_with_starred`
+    ///   falls back to `next_column`'s default tab.
+    pub fn provider_after_pool_switch(
+        &self,
+        next_column: &str,
+        current_provider: Option<&str>,
+    ) -> Option<String> {
+        let current = current_provider?;
+        if current == STARRED_PROVIDER {
+            return Some(STARRED_PROVIDER.to_owned());
+        }
+        let next_providers = self.picker_providers(next_column);
+        next_providers
+            .iter()
+            .any(|p| p == current)
+            .then(|| current.to_owned())
+    }
+
     /// Starred models available in `column`, preserving the order the user
     /// starred them in and skipping models whose provider isn't in `column`.
     pub fn starred_rows(&self, column: &str, starred: &[String]) -> Vec<StarredPickerRow> {
@@ -2128,6 +2150,43 @@ mod tests {
             s.resolve_picker_provider_with_starred("mixed", Some(STARRED_PROVIDER), &[])
                 .as_deref(),
             Some(STARRED_PROVIDER)
+        );
+    }
+
+    #[test]
+    fn switching_pools_keeps_the_active_category_when_available() {
+        let l = logins();
+        let starred = vec!["opencode:google/gemini-4-neon".into(), "claude:opus".into()];
+        let mut s = settings(&l);
+        s.pool_id = Some("mixed".into());
+        s.model = Some("opus".into());
+
+        // Picker opened on Starred (provider was None before any tab click):
+        // switching from mixed -> claude stays on Starred.
+        let initial = s.resolve_picker_provider_with_starred("mixed", None, &starred);
+        assert_eq!(initial.as_deref(), Some(STARRED_PROVIDER));
+        let carried = s.provider_after_pool_switch("claude", initial.as_deref());
+        assert_eq!(carried.as_deref(), Some(STARRED_PROVIDER));
+        assert_eq!(
+            s.resolve_picker_provider_with_starred("claude", carried.as_deref(), &starred)
+                .as_deref(),
+            Some(STARRED_PROVIDER)
+        );
+
+        // Staying on a provider that exists in the target pool keeps it.
+        assert_eq!(
+            s.provider_after_pool_switch("claude", Some("claude"))
+                .as_deref(),
+            Some("claude")
+        );
+
+        // Switching to a pool without that provider drops it so resolution falls back.
+        let missing = s.provider_after_pool_switch("claude", Some("codex"));
+        assert_eq!(missing, None);
+        assert_eq!(
+            s.resolve_picker_provider_with_starred("claude", missing.as_deref(), &starred)
+                .as_deref(),
+            Some("claude")
         );
     }
 

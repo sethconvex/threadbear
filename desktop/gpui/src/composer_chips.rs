@@ -1842,6 +1842,19 @@ impl ModelPickerView {
             .unwrap_or_default()
     }
 
+    fn select_pool(&mut self, pool_id: String, cx: &mut Context<Self>) {
+        let data = self.host.data(cx);
+        let current_provider = self
+            .listed(&data, cx)
+            .and_then(|listing| listing.active_provider);
+        self.pool = Some(pool_id.clone());
+        self.login_expanded = false;
+        self.provider = data
+            .settings()
+            .and_then(|s| s.provider_after_pool_switch(&pool_id, current_provider.as_deref()));
+        cx.notify();
+    }
+
     fn toggle_star(
         &mut self,
         current_tab: Option<String>,
@@ -2095,8 +2108,6 @@ impl ModelPickerView {
                     logins.len(),
                     threadbear_core::new_thread::best_room_of(&logins),
                 );
-                let pool_providers =
-                    threadbear_core::new_thread::pool_providers(p, &data.logins.accounts);
                 let this = this.clone();
                 h_flex()
                     .id(("picker-pool", i))
@@ -2114,15 +2125,7 @@ impl ModelPickerView {
                     .on_click(move |_, _, cx| {
                         if let Some(this) = this.upgrade() {
                             this.update(cx, |this, cx| {
-                                this.pool = Some(pool_id.clone());
-                                this.login_expanded = false;
-                                let keep = this.provider.as_deref().is_some_and(|p| {
-                                    p == STARRED_PROVIDER || pool_providers.iter().any(|x| x == p)
-                                });
-                                if !keep {
-                                    this.provider = None;
-                                }
-                                cx.notify();
+                                this.select_pool(pool_id.clone(), cx);
                             });
                         }
                     })
@@ -2141,10 +2144,6 @@ impl ModelPickerView {
             let tip_sub = format_tip_sub(
                 unpooled.len(),
                 threadbear_core::new_thread::best_room_of(&unpooled),
-            );
-            let providers = threadbear_core::new_thread::unpooled_providers(
-                &data.logins.pools,
-                &data.logins.accounts,
             );
             strip = strip
                 .child(
@@ -2172,15 +2171,7 @@ impl ModelPickerView {
                         .on_click(move |_, _, cx| {
                             if let Some(this) = this.upgrade() {
                                 this.update(cx, |this, cx| {
-                                    this.pool = Some(UNPOOLED_COLUMN.to_owned());
-                                    this.login_expanded = false;
-                                    let keep = this.provider.as_deref().is_some_and(|p| {
-                                        p == STARRED_PROVIDER || providers.iter().any(|x| x == p)
-                                    });
-                                    if !keep {
-                                        this.provider = None;
-                                    }
-                                    cx.notify();
+                                    this.select_pool(UNPOOLED_COLUMN.to_owned(), cx);
                                 });
                             }
                         })
