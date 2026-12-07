@@ -8,19 +8,28 @@ runner starts or wakes a thread's agent on outside content by itself (the
 email watcher waking a hibernating thread or passing an email to an open
 one: `runner/src/runner/mail.ts`), the message carries `QueuedSend.outside`
 (the source, `"email"`), and as its turn starts the thread is marked:
-`ThreadSummary.outside: { source, since }` and `outsideAt` (both kept on the
-record). Until a message Mike wrote in the thread reaches its agent (from
-any app, or his pick on a `show_options` review; not a slash command;
-queued behind a running turn, it lifts the hold as it goes in, not when
-sent; any thread's key writing to it says `notOwner`, `rpc-gate.ts`, and
-doesn't count, nor does the runner's own release follow-up or the Go ahead
-a plan card sends):
+`ThreadSummary.outside: { source, since, savedMode? }` (`savedMode` is set when
+the hold caps the thread below Mike's saved `permissionMode`) and `outsideAt`
+(both kept on the record, `savedMode` computed for the summary). Until a message
+Mike wrote in the thread reaches its agent (from any app, or his pick on a
+`show_options` review; not a slash command; queued behind a running turn, it
+lifts the hold as it goes in, not when sent; any thread's key writing to it says
+`notOwner`, `rpc-gate.ts`, and doesn't count, nor does the runner's own release
+follow-up or the Go ahead a plan card sends), or Mike explicitly picks **Full
+access** in the app's permission menu (`threads.update({ permissionMode: 'full',
+liftOutsideSince?: string })`, never `byAgent`; while an outside-held turn is
+active in `starting`, `running`, or `waiting` or outside content is queued, the
+runner requires `liftOutsideSince` matching the current `outside.since` and the
+desktop app confirms first via an alert dialog before sending it):
 
 - its agent runs on no more than Auto: a Claude thread on Full access is
   put on Auto for its turns, so each action goes past Claude Code's check,
   and a Codex thread runs read-only (`turnPolicy`). The record keeps what
-  Mike picked, and a change from the menu meanwhile is kept for after;
-  the summary's `permissionMode` is what the agent has now, the lower one,
+  Mike picked, and lowering the mode from the menu meanwhile is kept for
+  after; picking Full access from the menu (without `byAgent`) lifts the
+  hold and switches to Full access straight away (subject to
+  `checkRaiseOverCeiling`, which checks against the held mode).
+  The summary's `permissionMode` is what the agent has now, the lower one,
   as are `accessOf` and the ceilings of everything it sends or starts
   (`runner/src/runner/ceiling.ts`), so its words can't reach a Full access
   thread without him.
@@ -100,9 +109,10 @@ a plan card sends):
   (`capMovedCeilings`).
 - a `system.note` says so as the mark is made ("An email started this, so
   until you next write here its agent works on Auto and asks you before
-  sending anything."), and another as Mike's message lifts it, both with
-  `outside: true`, so they go to the phone, the website and other Macs, and
-  the desktop never folds them into a turn's work.
+  sending anything."), and another as Mike's message or Full access pick lifts
+  it (`OUTSIDE_LIFTED` or `OUTSIDE_LIFTED_BY_MODE`), both with `outside: true`,
+  so they go to the phone, the website and other Macs, and the desktop never
+  folds them into a turn's work.
 
 `outsideAt` stays: what such a thread saves to memory (and every thread it
 starts or schedules) is an offer, as for a thread started from outside

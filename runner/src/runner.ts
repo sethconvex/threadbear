@@ -181,7 +181,7 @@ import { nestedPart, senderPrefix, type NestedPart } from './runner/nested.ts';
 import { FAR_REPORT } from './far-reports.ts';
 import { ceilingPart, type CeilingPart } from './runner/ceiling.ts';
 import { HELD_MAIL_MAX, mailPart, type MailPart } from './runner/mail.ts';
-import { heldMode, outsidePart, type OutsidePart } from './runner/outside.ts';
+import { heldMode, OUTSIDE_LIFTED_BY_MODE, outsidePart, type OutsidePart } from './runner/outside.ts';
 import { coldCompactPart, compactionResult, type ColdCompactPart, type Precompact } from './runner/cold-compact.ts';
 import { COPIED_REFUSAL, neutraliseCopied, realCopy } from './real-copy.ts';
 import type { YearTokenAnswer, YearTokenParams } from './year-token-maker.ts';
@@ -397,6 +397,10 @@ export type Turn = {
   // Its first message carried outside content (QueuedSend.outside), for a
   // fresh session told it again (onExited).
   outside?: string;
+  // Set whenever this turn started or became held back by outside content,
+  // kept even if Mike lifts the hold mid-turn so a waited-on thread's finish
+  // reply never loses its outside marker.
+  hadOutside?: string;
   fromCoordinatorTasks?: true;
   // Already reminded this non-Mike wake turn about pending carry-on items.
   nextReminded?: true;
@@ -679,7 +683,7 @@ export type Runtime = {
   // that result. Mid-turn the CLI usually folds the result into the turn
   // it's in and opens none, so once the wake grace passes with no turn
   // (or the CLI exits) it finishes after all (settlePendingFinish).
-  finishPending?: { seq: number; turnId: string; lastText?: string; next: string[]; owed?: { turnId: string; seq?: number; reply?: string }; report?: () => void };
+  finishPending?: { seq: number; turnId: string; lastText?: string; next: string[]; outside?: string; owed?: { turnId: string; seq?: number; reply?: string; outside?: string }; report?: () => void };
   // The helper's last result, held while a queued update, background job
   // or network retry could start another turn (settleHelperPending). Keep
   // its CLI for the same interval rather than evicting it for room.
@@ -3284,6 +3288,7 @@ export class Runner {
     rt.turn = { turnId: msg.turnId, startedAt: this.clock.now(), interruptRequested: false, messages: [msg.turnId], edited: new Set(), access: this.modeOf(rec) };
     if (msg.byOwner) rt.turn.byOwner = true;
     if (msg.outside) rt.turn.outside = msg.outside;
+    if (msg.outside || rec.outside) rt.turn.hadOutside = msg.outside ?? rec.outside!.source;
     rt.turn.skipIdleCompaction = /^\/(compact|clear)(?:\s|$)/i.test(msg.text.trimStart());
     rt.turn.inputs = new Map([[msg.turnId, messageSeq]]);
     if (!isCarryOn(msg)) rt.turn.newWork = true;
@@ -4345,7 +4350,7 @@ export class Runner {
     // Mark the turn open before cancelling wakeTimer, withdrawing nudges, or
     // emitting turn.started (which calls markDirty -> queueHandoverCheck): a
     // draining runner must never see a gap with neither wakeTimer nor rt.turn.
-    rt.turn = { turnId, startedAt: this.clock.now(), interruptRequested: false, auto: true, messages: [], edited: new Set(), access: this.modeOf(rec) };
+    rt.turn = { turnId, startedAt: this.clock.now(), interruptRequested: false, auto: true, messages: [], edited: new Set(), access: this.modeOf(rec), ...(rec.outside ? { hadOutside: rec.outside.source } : {}) };
     try {
       this.emit(st, wokeBy.length ? { type: 'turn.started', turnId, wokeBy } : { type: 'turn.started', turnId }, turnId);
     } catch (e) {
@@ -4693,13 +4698,14 @@ export class Runner {
     // rt.turn is still undefined — treat both as busy so markFinished /
     // startLabReview never fire over queued findings.
     const nextQueued = Boolean(rt.turn) || rec.queue.length > 0 || reviewDelivered;
-    if (done && !finished && !turn.local && !nextQueued) rt.finishPending = { seq: ev.seq, turnId: turn.turnId, ...(turn.lastText !== undefined ? { lastText: turn.lastText } : {}), next: said?.next ?? [], ...(owed ? { owed } : {}) };
-    let review = finished && !nextQueued && !this.hasPendingReview(rec) ? this.startLabReview(st, turn.turnId, turn.lastText) : undefined;
-    if (!review && owed && finished && !nextQueued && !rec.labReviewOwed && !this.hasPendingReview(rec)) review = this.startLabReview(st, owed.turnId, owed.reply, owed.seq);
+    const turnOutside = rec.outside?.source ?? turn.hadOutside;
+    if (done && !finished && !turn.local && !nextQueued) rt.finishPending = { seq: ev.seq, turnId: turn.turnId, ...(turn.lastText !== undefined ? { lastText: turn.lastText } : {}), next: said?.next ?? [], ...(turnOutside ? { outside: turnOutside } : {}), ...(owed ? { owed } : {}) };
+    let review = finished && !nextQueued && !this.hasPendingReview(rec) ? this.startLabReview(st, turn.turnId, turn.lastText, undefined, turnOutside) : undefined;
+    if (!review && owed && finished && !nextQueued && !rec.labReviewOwed && !this.hasPendingReview(rec)) review = this.startLabReview(st, owed.turnId, owed.reply, owed.seq, owed.outside ?? turnOutside);
     if (review) this.waitOnReview(st, review);
     else if (finished && !nextQueued && this.hasPendingReview(rec)) this.reattachReviewWait(st);
     // Owed to the next runner (a handover): finished once it's reviewed.
-    else if (finished && !nextQueued && !rec.labReviewOwed && !this.hasPendingReview(rec)) this.markFinished(st, turn.lastText);
+    else if (finished && !nextQueued && !rec.labReviewOwed && !this.hasPendingReview(rec)) this.markFinished(st, turn.lastText, turnOutside);
     // A failed review that won't carry on by itself on another login (a
     // pool move) or once the network is back: a pinned login at its limit
     // would sleep until it resets, and a refused one until Mike signs in.
@@ -4875,9 +4881,9 @@ export class Runner {
       }
     }
     let review = asleep ? undefined : this.startLabReview(st, p.turnId, p.lastText);
-    if (!review && !asleep && p.owed && !rec.labReviewOwed) review = this.startLabReview(st, p.owed.turnId, p.owed.reply, p.owed.seq);
+    if (!review && !asleep && p.owed && !rec.labReviewOwed) review = this.startLabReview(st, p.owed.turnId, p.owed.reply, p.owed.seq, p.owed.outside ?? p.outside);
     if (review) this.waitOnReview(st, review);
-    else if (!rec.labReviewOwed) this.markFinished(st, p.lastText);
+    else if (!rec.labReviewOwed) this.markFinished(st, p.lastText, p.outside);
     if (review || rec.labReviewOwed || rec.archivedAt || asleep || this.stopping || rt.holds?.has('handover')) return;
     if (p.report) {
       try {
@@ -5426,6 +5432,10 @@ export class Runner {
     model?: string | null;
     effort?: EffortLevel | null;
     permissionMode?: PermissionMode;
+    // Explicit user confirmation scoped to `rec.outside.since` to lift an
+    // outside-content hold while a turn is active (`starting`, `running`,
+    // `waiting`, or queued outside content). Never passed by an agent (`rpc-gate.ts`).
+    liftOutsideSince?: string;
     snoozedUntil?: string | null; // an ISO time, 'restart' for until the runner next starts, or 'release' for until it starts on a new release
     // With an ISO snoozedUntil from Mike: or until his Inbox empties, if that
     // comes first (inbox-empty.ts). Ignored from an agent or with anything else.
@@ -5469,6 +5479,23 @@ export class Runner {
     this.checkControlCeiling(params.threadId, params.controlCeiling);
     const { rec, rt } = st;
     if (params.permissionMode !== undefined) this.checkRaiseOverCeiling(st, params.permissionMode);
+    // Mike explicitly picking Full access from the app's permission menu lifts
+    // an outside-content hold (docs/protocol/outside.md); an agent call
+    // (`byAgent`) never lifts it. While an outside-held turn is active (or
+    // outside mail is queued ahead), require explicit confirmation
+    // (`liftOutside: true`) so a race or older client never lifts a live email
+    // turn unconfirmed.
+    const liftsOutside = !params.byAgent && params.permissionMode === 'full' && Boolean(rec.outside);
+    const activeForOutside = Boolean(rt.turn) || rec.status === 'starting' || rec.status === 'running' || rec.status === 'waiting' || rec.queue.some((q) => Boolean(q.outside));
+    const currentStamp = rec.outsideAt || rec.outside?.since || '';
+    if (liftsOutside) {
+      if (activeForOutside && (!currentStamp || params.liftOutsideSince !== currentStamp)) {
+        throw new RpcError(ErrorCode.busy, 'An email or outside content is still active in this thread. Confirm lifting the hold before switching to Full access.');
+      }
+      if (!activeForOutside && params.liftOutsideSince !== undefined && params.liftOutsideSince !== currentStamp) {
+        throw new RpcError(ErrorCode.busy, 'A newer email or outside hold arrived. Confirm again before switching to Full access.');
+      }
+    }
     // An agent never takes a thread out of Plan first: Mike does, by
     // approving its plan (approvals.ts) or picking a mode in the app
     // (Daybreak 232). Checked here too, below every agent path.
@@ -5652,19 +5679,36 @@ export class Runner {
         if (sayNextTurn()) nextTurn.push(effort ? `${effortTitle(effort)} effort` : "The model's own effort level");
       }
     }
-    if (params.permissionMode !== undefined && params.permissionMode !== rec.permissionMode) {
+    if (params.permissionMode !== undefined && (params.permissionMode !== rec.permissionMode || liftsOutside)) {
       const wasMode = rec.permissionMode;
+      const wasHeld = this.modeOf(rec);
+      // Emit the lift note before mutating in-memory state so a failed log
+      // append leaves `rec.outside` and `rec.permissionMode` intact.
+      if (liftsOutside) {
+        this.emit(st, { type: 'system.note', text: OUTSIDE_LIFTED_BY_MODE, outside: true }, rt.turn?.turnId);
+        delete rec.outside;
+      }
       // What approving a plan goes back to.
       if (params.permissionMode === 'plan') rec.modeBeforePlan = rec.permissionMode;
       else delete rec.modeBeforePlan;
       // Raised: what it said before is still words written with less (the
       // librarian's looks hold what they write to them; projects.ts, Brief
       // ceilings). Plan first's approval of a plan isn't this (approvals.ts).
-      if (wasMode && raises(params.permissionMode, wasMode)) rec.lowestMode = lowerMode(rec.lowestMode ?? wasMode, wasMode);
+      const modeBefore = wasMode ? lowerMode(wasMode, wasHeld) : wasHeld;
+      if (modeBefore && raises(params.permissionMode, modeBefore)) rec.lowestMode = lowerMode(rec.lowestMode ?? modeBefore, modeBefore);
       rec.permissionMode = params.permissionMode;
+      // Flush the cleared hold right after the lift note is appended so a
+      // crash can't leave the persisted lift note and thread.json out of step.
+      if (liftsOutside) {
+        try {
+          this.store.save(rec);
+        } catch {
+          // markDirty below retries on the next save tick.
+        }
+      }
       this.syncRestrictedWindow(st);
       // What its agent gets: held to Auto while outside content holds it
-      // back, whatever he picks (runner/outside.ts).
+      // back, unless Mike just lifted the hold above (runner/outside.ts).
       const held = this.modeOf(rec);
       // The turn counts as having had the most access it was given: a
       // Claude CLI takes a raise now, and a lowered Codex turn carries on
@@ -5681,6 +5725,7 @@ export class Runner {
       // call) still hears it: its turn runs on till the next message, and
       // on Full a Codex one answers its own approvals.
       if (rt.session) {
+        if (liftsOutside) rt.session.setOutside?.(false);
         const gen = rt.generation;
         rt.session.setPermissionMode(held).catch(() => {
           // A CLI started since started in this mode.
@@ -6905,7 +6950,7 @@ export class Runner {
       // What its agent works on: held to Auto while outside content holds it
       // back (runner/outside.ts); the record keeps Mike's pick.
       permissionMode: this.modeOf(rec),
-      ...(rec.outside ? { outside: { ...rec.outside } } : {}),
+      ...(rec.outside ? { outside: { ...rec.outside, ...(rec.permissionMode !== this.modeOf(rec) ? { savedMode: rec.permissionMode } : {}) } } : {}),
       ...(rec.outsideAt !== undefined ? { outsideAt: rec.outsideAt } : {}),
       status: rec.status,
       live: Boolean(rt.session),

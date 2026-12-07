@@ -782,6 +782,7 @@ impl RowContent {
             "An email started this, so",
             "Something from outside started this, so",
             "You've written here, so its agent is back",
+            "You switched to Full access, so ",
         ];
         matches!(self, RowContent::Note(text) if STARTS.iter().any(|s| text.starts_with(s)))
     }

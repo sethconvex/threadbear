@@ -2865,6 +2865,7 @@ impl Threadbear {
                 } else {
                     t.permission_mode.as_str()
                 });
+                out["outside"] = json!(t.outside.as_ref().map(|o| o.source.as_str()));
             }
             if let Some(away) = &data.away {
                 out["runner"] = json!(away.name);

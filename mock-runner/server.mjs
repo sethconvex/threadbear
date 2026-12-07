@@ -1468,6 +1468,11 @@ async function dispatch(client, method, p) {
         s.effort = defaults.efforts[s.provider];
       }
       for (const key of ['title', 'cwd', 'accountId', 'permissionMode']) if (p[key] !== undefined) s[key] = p[key];
+      if (p.permissionMode === 'full' && s.outside) {
+        delete s.outside;
+      } else if (p.permissionMode !== undefined && s.outside) {
+        delete s.outside.savedMode;
+      }
       // A login named pins the thread; null pins it where it is; a pool id
       // puts it in that pool, moving it onto one of the pool's logins if
       // its own isn't in it.
@@ -2857,6 +2862,20 @@ async function dispatch(client, method, p) {
       const t = need(p.threadId);
       if (p.needs !== undefined) t.summary.needs = p.needs;
       setStatus(t.summary.id, p.status ?? t.summary.status, p.needsYou);
+      return { thread: t.summary };
+    }
+    case 'mock.outside': {
+      const t = need(p.threadId);
+      if (p.source) {
+        const saved = t.summary.permissionMode || 'full';
+        t.summary.outside = { source: String(p.source), since: iso(), ...(saved === 'full' ? { savedMode: 'full' } : {}) };
+        if (saved === 'full') t.summary.permissionMode = 'auto';
+      } else {
+        const saved = t.summary.outside?.savedMode;
+        delete t.summary.outside;
+        if (saved) t.summary.permissionMode = saved;
+      }
+      broadcastSummary(t.summary.id);
       return { thread: t.summary };
     }
     // A thread with the id and title given, idle with nothing in it, for a

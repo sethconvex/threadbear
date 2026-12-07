@@ -1018,6 +1018,7 @@ export class RpcServer {
         if (p.model !== undefined) upd.model = p.model === null ? null : reqString(p, 'model');
         if (p.effort !== undefined) upd.effort = p.effort === null ? null : optEffort(p);
         if (p.permissionMode !== undefined) upd.permissionMode = optMode(p);
+        if (typeof p.liftOutsideSince === 'string' && p.liftOutsideSince) upd.liftOutsideSince = p.liftOutsideSince;
         if (p.snoozedUntil !== undefined) upd.snoozedUntil = p.snoozedUntil === null ? null : reqString(p, 'snoozedUntil');
         if (p.archived !== undefined) {
           if (typeof p.archived !== 'boolean') throw bad('archived must be a boolean');

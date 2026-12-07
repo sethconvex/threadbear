@@ -251,7 +251,9 @@ export type ContextUsage = {
 };
 
 // What started a thread's agent's work without Mike (ThreadSummary.outside).
-export type OutsideMark = { source: string; since: string };
+// `savedMode` is set on the summary when the hold caps the thread below Mike's
+// saved permissionMode (e.g. Full access held on Auto).
+export type OutsideMark = { source: string; since: string; savedMode?: PermissionMode };
 
 export type ThreadSummary = {
   id: string;

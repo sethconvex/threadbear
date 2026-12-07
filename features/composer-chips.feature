@@ -14,6 +14,17 @@ Feature: The chips under the message box
     Then the composer's permission mode is "ask"
     And the "permission" menu shows "Ask before edits" ticked
 
+  @composer.permission
+  Scenario: Picking Full access lifts an email hold and clears the hold indicator
+    When an email holds "Morning brief" on Auto
+    Then the composer's permission mode is "auto"
+    And the composer shows an "email" outside hold
+    And the "permission" menu has a row "[ ] Full access [Lifts email hold]"
+    When I pick "Full access" from the "permission" menu
+    Then the composer's permission mode is "full"
+    And the composer shows no outside hold
+    And the "permission" menu shows "Full access" ticked
+
   @composer.modelpicker
   Scenario: The model picker lists the models, marking the default
     Then the "model" menu has a row "[x] Fable 5.1 *"

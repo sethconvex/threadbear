@@ -48,8 +48,9 @@ export const ceilingPart = {
   // Keep the helper within the run's ceiling until the run ends, since the
   // runner cannot tell when every provider has read the input.
   checkRaiseOverCeiling(this: Runner, st: ThreadState, mode: PermissionMode): void {
-    // Lowering it, or setting what it has, gives no words more access.
-    if (!raises(mode, st.rec.permissionMode)) return;
+    // Lowering it, or setting what it has (effective, including any outside
+    // hold), gives no words more access.
+    if (!raises(mode, this.modeOf(st.rec))) return;
     const turn = st.rt.turn;
     const ceiling = turn?.helperRunId ? turn.ceilings?.get(turn.turnId) : undefined;
     const run = st.rec.coordinatorHelperFor ? this.coordinators?.helperCarryOn(st.rec.id)?.ceiling : undefined;

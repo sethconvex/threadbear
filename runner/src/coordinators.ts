@@ -1649,7 +1649,8 @@ export class Coordinators {
   }
 
   private outsideOf(threadId: string): string | undefined {
-    return this.deps.host.threads.get(threadId)?.rec.outside?.source;
+    const t = this.deps.host.threads.get(threadId);
+    return t?.rec.outside?.source ?? t?.rt.turn?.hadOutside ?? t?.rec.finished?.outside;
   }
 
   // What a runner carry-on of a helper's active run (the network back,

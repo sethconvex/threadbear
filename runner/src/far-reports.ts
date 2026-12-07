@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import { atomicWriteFileSync } from './fsutil.ts';
 import { AGENT_MESSAGE_PREFIX, sentByAgent, type PermissionMode } from './protocol.ts';
 import { ceilingMode } from './runner/ceiling.ts';
-import { holdOfNote } from './runner/outside.ts';
+import { holdOfNote, isModeLiftNote } from './runner/outside.ts';
 
 type Rec = {
   threadId: string;
@@ -37,7 +37,7 @@ type Rec = {
   // each mark and lift with its row's seq, oldest first (`held` unset for a
   // lift), the newest row they were read up to, and whether older ones
   // were let go.
-  holds?: { seq: number; held?: string; gap?: true }[];
+  holds?: { seq: number; held?: string; gap?: true; byMode?: true; turn?: string }[];
   holdsCut?: true;
   notesSeq?: number;
   at: number;
@@ -257,7 +257,7 @@ export class FarReports {
       for (const r of rows) {
         if (read !== undefined && r.seq <= read) continue;
         const said = r.role === 'note' ? holdOfNote(r.text) : undefined;
-        if (said !== undefined) holds.push({ seq: r.seq, ...(said ? { held: said } : {}) });
+        if (said !== undefined) holds.push({ seq: r.seq, ...(said ? { held: said } : {}), ...(said === null && isModeLiftNote(r.text) ? { byMode: true, ...(r.turn ? { turn: r.turn } : {}) } : {}) });
         else if (holds.at(-1)?.gap && r.role === 'user' && (r.origin === undefined || r.origin === 'phone') && !sentByAgent(r.text)) holds.push({ seq: r.seq });
       }
       if (rows.length) {
@@ -279,13 +279,17 @@ export class FarReports {
   // message starting it). A lift after it doesn't count, as what it said
   // came while held (Gemini's fifth review). Not yet read, or let go, it's
   // held.
-  private heldFor(rec: Rec, first: number, last: number, allRead: boolean): string | undefined {
+  private heldFor(rec: Rec, turn: string, first: number, last: number, allRead: boolean): string | undefined {
     if (!allRead && last > (rec.notesSeq ?? -1)) return 'outside';
     const holds = rec.holds ?? [];
     if (rec.holdsCut && (!holds.length || first < holds[0]!.seq)) return 'outside';
     let held: string | undefined;
     for (const h of holds) {
       if (h.seq > last) break;
+      // A mid-turn Full-access pick lifts the hold without a new user turn,
+      // so text written earlier in this same turn stays held (even when a long
+      // turn's newest page starts after the lift note); later turns start clear.
+      if (h.byMode && ((h.turn && h.turn === turn) || (!h.turn && h.seq >= first))) continue;
       if (h.seq >= first && h.held) return h.held;
       held = h.held;
     }
@@ -358,7 +362,7 @@ export class FarReports {
         // since (Codex's fourth and fifth reviews).
         allRead ??= await this.readHolds(rec);
         const seqs = rows.filter((r) => r.turn === turn).map((r) => r.seq);
-        const outside = (typeof rec.outside === 'string' && rec.outside ? rec.outside : undefined) ?? this.heldFor(rec, Math.min(...seqs), Math.max(...seqs), allRead);
+        const outside = (typeof rec.outside === 'string' && rec.outside ? rec.outside : undefined) ?? this.heldFor(rec, turn, Math.min(...seqs), Math.max(...seqs), allRead);
         this.deps.deliver(rec.starter, farReportText({ title: row.title ?? 'a thread', threadId: rec.threadId, runnerName: rec.runnerName, reply, again: hashes[turn] !== undefined }), ceilingMode(rec.by), outside);
         rec.sends.push(now);
       }

@@ -12,7 +12,7 @@ import type { Logger } from '../../src/log.ts';
 import { SessionNotFoundError } from '../../src/adapters/types.ts';
 import type { ModelResult } from '../../src/models/index.ts';
 import { HELD_MAIL_HEAD } from '../../src/runner/mail.ts';
-import { OUTSIDE_LIFTED } from '../../src/runner/outside.ts';
+import { OUTSIDE_LIFTED, OUTSIDE_LIFTED_BY_MODE } from '../../src/runner/outside.ts';
 import { FakeClock, type Clock } from '../../src/clock.ts';
 import { BELL_CHECK_MS, BELL_RETRY_MS, RING_GAP_MS, PASS_CHECK_SYSTEM, spawnBell, spawnMark, MailWatch, SORT_SYSTEM, UNTRUSTED, digestText, dueSlot, isBuildEmail, mailWatchSettings, mailWatchStatus, migrateMailWatchSetting, parseEmails, quoted, readSort, setMailWatchEnabled, type Email, type MailDecision, type MailThread, type BellEvents, type MailWatchDeps, type MailWatchSettings } from '../../src/mail-watch.ts';
 
@@ -1066,6 +1066,72 @@ test('mailWatch runner: an email passed to an open thread starts a turn on no mo
   const s = session(h, id);
   assert.deepEqual([s.modes.at(-1), s.outsides.at(-1)], ['full', false]);
   assert.ok(h.events(id).some((e) => e.type === 'system.note' && String((e as { text?: string }).text) === OUTSIDE_LIFTED));
+});
+
+test('mailWatch runner: picking Full access lifts an email hold for Mike, never for an agent', async () => {
+  const h = harness();
+  const id = h.runner.create({ text: 'Release Walkies', accountId: 'claude-main', permissionMode: 'full' }).thread.id;
+  finish(h, id);
+  await until(() => h.runner.get(id).status === 'idle', 'idle');
+  assert.equal(h.runner.passMail(id, '---- Email ----\nFrom: Apple', {}), true);
+  await until(() => sentTexts(h, id).some((t) => t.includes('From: Apple')), 'the email sent');
+  finish(h, id);
+  await until(() => h.runner.get(id).status === 'idle', 'idle again');
+
+  const held = h.runner.get(id);
+  assert.equal(held.permissionMode, 'auto');
+  assert.equal(held.outside?.source, 'email');
+  assert.equal(held.outside?.savedMode, 'full');
+
+  // An agent update never lifts the hold.
+  const byAgent = h.runner.update({ threadId: id, permissionMode: 'full', byAgent: true }).thread;
+  assert.equal(byAgent.permissionMode, 'auto');
+  assert.equal(byAgent.outside?.source, 'email');
+  assert.equal(byAgent.outside?.savedMode, 'full');
+
+  // Lowering while held keeps the hold and drops savedMode (no longer capped).
+  const lowered = h.runner.update({ threadId: id, permissionMode: 'ask' }).thread;
+  assert.equal(lowered.permissionMode, 'ask');
+  assert.equal(lowered.outside?.source, 'email');
+  assert.equal(lowered.outside?.savedMode, undefined);
+
+  // Picking Full access directly lifts the hold, updates the live CLI, and keeps outsideAt.
+  const lifted = h.runner.update({ threadId: id, permissionMode: 'full' }).thread;
+  assert.equal(lifted.permissionMode, 'full');
+  assert.equal(lifted.outside, undefined);
+  assert.ok(lifted.outsideAt, 'outsideAt stays set so memory saves remain offers');
+  const s = session(h, id);
+  assert.deepEqual([s.modes.at(-1), s.outsides.at(-1)], ['full', false]);
+  assert.ok(h.events(id).some((e) => e.type === 'system.note' && String((e as { text?: string }).text) === OUTSIDE_LIFTED_BY_MODE));
+
+  // Same when the thread's saved mode was already Full (rec.permissionMode === 'full' underneath).
+  assert.equal(h.runner.passMail(id, '---- Email ----\nFrom: Apple again', {}), true);
+  await until(() => sentTexts(h, id).some((t) => t.includes('Apple again')), 'second email');
+  // While the email turn is still running, lifting without a matching confirmation is refused.
+  assert.throws(
+    () => h.runner.update({ threadId: id, permissionMode: 'full' }),
+    /Confirm lifting the hold/,
+  );
+  assert.throws(
+    () => h.runner.update({ threadId: id, permissionMode: 'full', liftOutsideSince: '1999-01-01T00:00:00.000Z' }),
+    /Confirm lifting the hold/,
+  );
+  assert.equal(h.runner.get(id).permissionMode, 'auto');
+  assert.equal(h.runner.get(id).outside?.source, 'email');
+  // Explicit confirmation scoped to the current hold's latest `outsideAt` lifts mid-turn.
+  const stamp = h.runner.get(id).outsideAt!;
+  const liftedMidTurn = h.runner.update({ threadId: id, permissionMode: 'full', liftOutsideSince: stamp }).thread;
+  assert.equal(liftedMidTurn.permissionMode, 'full');
+  assert.equal(liftedMidTurn.outside, undefined);
+  const s2 = session(h, id);
+  assert.deepEqual([s2.modes.at(-1), s2.outsides.at(-1)], ['full', false]);
+  s2.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e_done', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  s2.out({ kind: 'event', event: { type: 'assistant.text', itemId: 'm_done', text: 'Finished after mid-turn lift.' } });
+  finish(h, id);
+  await until(() => h.runner.get(id).status === 'idle', 'idle after second email');
+  // Even after a mid-turn lift, that turn's finished record keeps the outside marker for local waits.
+  const inner = h.runner as unknown as { threads: Map<string, { rec: { finished?: { outside?: string } } }> };
+  assert.equal(inner.threads.get(id)?.rec.finished?.outside, 'email');
 });
 
 test("mailWatch runner: the first email on a Full thread gets a fresh CLI on Auto, and Mike's message lifts the hold only as it reaches the agent", async () => {

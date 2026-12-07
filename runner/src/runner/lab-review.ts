@@ -92,8 +92,10 @@ export const labReviewPart = {
   // running. Starts the review and returns its threads' ids (the caller then
   // waits on them: one, or a panel's several), or undefined when there's
   // none to do.
-  startLabReview(this: Runner, st: ThreadState, turnId: string, reply: string | undefined, upTo?: number): string[] | undefined {
+  startLabReview(this: Runner, st: ThreadState, turnId: string, reply: string | undefined, upTo?: number, turnOutside?: string): string[] | undefined {
     const { rec } = st;
+    const effectiveOutside = rec.outside ?? (turnOutside ? { source: turnOutside, since: rec.outsideAt ?? '' } : undefined);
+    const effectiveRec = effectiveOutside && !rec.outside ? { ...rec, outside: effectiveOutside } : rec;
     if (rec.reviewOf || rec.archivedAt || this.activeCoordinator(rec.id) || this.hasPendingReview(rec)) return undefined;
     if (!this.cfg.labReview) return undefined;
     if ((rec.labReviews ?? 0) >= LAB_REVIEW_ROUNDS) return undefined;
@@ -111,7 +113,7 @@ export const labReviewPart = {
     if (this.draining || this.refusing || this.stopping || st.rt.holds?.has('handover')) {
       // Where its events end, so a long turn in between can't push them
       // out of turnChange's reach.
-      rec.labReviewOwed = { turnId, seq: upTo ?? rec.lastSeq ?? 0, ...(reply ? { reply } : {}) };
+      rec.labReviewOwed = { turnId, seq: upTo ?? rec.lastSeq ?? 0, ...(reply ? { reply } : {}), ...(effectiveOutside ? { outside: effectiveOutside.source } : {}) };
       this.markDirty(st);
       this.log.info('lab review owed to the next runner', { threadId: rec.id });
       return undefined;
@@ -122,9 +124,9 @@ export const labReviewPart = {
     if (rec.confined) return undefined;
     // A fix round keeps the kind of review the change began with: a big
     // fix to a small change doesn't bring in the panel.
-    const logins = this.reviewLogins(rec, fixing ? Boolean(rec.labReview?.basePanel) : panelChange(change, this.cfg.labPanelLines));
+    const logins = this.reviewLogins(effectiveRec, fixing ? Boolean(rec.labReview?.basePanel) : panelChange(change, this.cfg.labPanelLines));
     if (!logins.length) {
-      this.emit(st, { type: 'system.note', text: rec.outside ? 'Not reviewed: while an email holds this thread back only a Claude login reviews it, and none has room.' : 'Not reviewed: there is no other login on this runner to review the change with.' });
+      this.emit(st, { type: 'system.note', text: effectiveOutside ? 'Not reviewed: while an email holds this thread back only a Claude login reviews it, and none has room.' : 'Not reviewed: there is no other login on this runner to review the change with.' });
       // Said once, until the next message from Mike.
       rec.labReviews = LAB_REVIEW_ROUNDS;
       this.markDirty(st);
@@ -136,7 +138,7 @@ export const labReviewPart = {
     const started: ReturnType<Runner['startReviewer']>[] = [];
     for (const login of logins) {
       try {
-        started.push(this.startReviewer(st, login, brief));
+        started.push(this.startReviewer(st, login, brief, effectiveOutside?.source));
       } catch (e) {
         // One of a panel that won't start leaves the rest to it.
         this.log.warn('lab review failed to start', { threadId: rec.id, account: login.account.id, error: e instanceof Error ? e.message : String(e) });
@@ -168,7 +170,7 @@ export const labReviewPart = {
       ? `A review panel is checking this change before it's done: ${who}, at once, in threads ${threads}.${started.every((x) => x.independent) ? '' : ' Not all of it is another lab.'}`
       : independent
         ? `Another lab is reviewing this change before it's done: ${who}, in thread ${threads}.`
-        : `A fresh ${who} session is reviewing this change before it's done, in thread ${threads}. It isn't another lab: ${rec.outside ? 'while an email holds this thread back, only Claude reviews it' : "none of this folder's logins are"}.`;
+        : `A fresh ${who} session is reviewing this change before it's done, in thread ${threads}. It isn't another lab: ${effectiveOutside ? 'while an email holds this thread back, only Claude reviews it' : "none of this folder's logins are"}.`;
     this.emit(st, { type: 'system.note', text });
     this.log.info('lab review started', { threadId: rec.id, reviewers: ids, accounts: logins.map((l) => l.account.id), round });
     return ids;
@@ -176,8 +178,9 @@ export const labReviewPart = {
 
   // One review thread for `st`'s change on `login`: started with the brief,
   // marked as reviewing `st`. Throws when it won't start.
-  startReviewer(this: Runner, st: ThreadState, login: ReviewLogin, b: { ask: string; reply?: string; change: TurnChange; round: number; earlier?: ReviewFinding[]; panel: boolean }): { threadId: string; who: string; independent: boolean; accountId: string; provider: Provider } {
+  startReviewer(this: Runner, st: ThreadState, login: ReviewLogin, b: { ask: string; reply?: string; change: TurnChange; round: number; earlier?: ReviewFinding[]; panel: boolean }, turnOutside?: string): { threadId: string; who: string; independent: boolean; accountId: string; provider: Provider } {
     const { rec } = st;
+    const effectiveRec = turnOutside && !rec.outside ? { ...rec, outside: { source: turnOutside, since: rec.outsideAt ?? '' } } : rec;
     const { thread } = this.create({
       text: reviewBrief({ rec, ...b, independent: login.independent, lean: paidPerToken(login) }),
       cwd: rec.cwd,
@@ -194,7 +197,8 @@ export const labReviewPart = {
       // Full, as before; an Ask or Auto one asks or checks the same way.
       // Anything else (a record from before modes) gets Ask. A thread an
       // email holds back counts as what it has now (runner/outside.ts).
-      permissionMode: reviewMode(heldMode(rec)),
+      permissionMode: reviewMode(heldMode(effectiveRec)),
+      ...(turnOutside ? { outside: turnOutside } : {}),
       title: cutSafely(`Review: ${rec.title}`, 120),
       // The same checkout, as it is now, not a worktree of its own.
       worktree: false,
@@ -370,10 +374,10 @@ export const labReviewPart = {
     if (this.bucket(rec) === 'snoozed') return;
     delete rec.labReviewOwed;
     this.markDirty(st);
-    const review = this.startLabReview(st, owed.turnId, owed.reply, owed.seq);
+    const review = this.startLabReview(st, owed.turnId, owed.reply, owed.seq, owed.outside);
     if (review) this.waitOnReview(st, review);
     // Owed again if this runner is handing over too.
-    else if (!rec.labReviewOwed) this.markFinished(st, owed.reply);
+    else if (!rec.labReviewOwed) this.markFinished(st, owed.reply, owed.outside);
   },
 
   // What the turn changed, from its edit.diff events (the CLI's own edits;

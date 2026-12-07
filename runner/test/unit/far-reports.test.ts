@@ -8,7 +8,7 @@ import path from 'node:path';
 import { FarReports, farReportText, replyOf, turnsOf, type FarRow } from '../../src/far-reports.ts';
 import { AGENT_MESSAGE_PREFIX, sentByAgent } from '../../src/protocol.ts';
 import { senderPrefix } from '../../src/runner/nested.ts';
-import { holdOfNote, OUTSIDE_LIFTED, outsideNote } from '../../src/runner/outside.ts';
+import { holdOfNote, OUTSIDE_LIFTED, OUTSIDE_LIFTED_BY_MODE, outsideNote } from '../../src/runner/outside.ts';
 import { tmpDir } from '../helpers/tmp.ts';
 
 const START = Date.parse('2026-11-20T10:00:00Z');
@@ -189,7 +189,60 @@ test('an email that reaches the thread there after it started holds back what it
   // Read from the very notes the runner writes.
   for (const provider of ['claude', 'codex'] as const) for (const mode of ['full', 'auto'] as const) assert.equal(holdOfNote(outsideNote('email', provider, mode)), 'email');
   assert.equal(holdOfNote(OUTSIDE_LIFTED), null);
+  assert.equal(holdOfNote(OUTSIDE_LIFTED_BY_MODE), null);
   assert.equal(holdOfNote('Resumed session'), undefined);
+});
+
+test('a mid-turn Full-access lift keeps that turn held for far-reports, while the next turn starts clear', async () => {
+  const f = fake();
+  const fr = f.make();
+  fr.add({ threadId: 'fa05aaaa-0000', runnerName: 'Pixel', starter: 'starter1', by: 'full' });
+  // Turn 1: marked by an email.
+  const t1 = [
+    { seq: 1, role: 'note' as const, text: outsideNote('email', 'claude', 'full'), turn: 't1' },
+    { seq: 2, role: 'user' as const, text: 'Email arrived', origin: 'runner', turn: 't1' },
+    { seq: 3, role: 'assistant' as const, text: 'First reply.', turn: 't1' },
+  ];
+  // Turn 2: writes its reply while held, then Mike lifts via Full access mid-turn.
+  const t2 = [
+    { seq: 4, role: 'user' as const, text: 'Continue', origin: 'runner', turn: 't2' },
+    { seq: 5, role: 'assistant' as const, text: 'Pre-lift reply.', turn: 't2' },
+    { seq: 6, role: 'note' as const, text: OUTSIDE_LIFTED_BY_MODE, turn: 't2' },
+  ];
+  f.set('idle', '2026-11-20T10:01:00Z', [...t1, ...t2]);
+  await f.tick(fr);
+  await f.tick(fr);
+  assert.equal(f.sent.length, 2);
+  assert.equal(f.sent[0]?.outside, 'email', 'turn 1 is held');
+  assert.equal(f.sent[1]?.outside, 'email', 'turn 2 wrote text before mid-turn lift, so it stays held');
+  // Turn 3 starts after the mode-lift, so its report is clear.
+  const t3 = [
+    { seq: 7, role: 'user' as const, text: 'Fresh work', origin: 'runner', turn: 't3' },
+    { seq: 8, role: 'assistant' as const, text: 'Post-lift reply.', turn: 't3' },
+  ];
+  f.set('idle', '2026-11-20T10:02:00Z', [...t1, ...t2, ...t3]);
+  await f.tick(fr);
+  await f.tick(fr);
+  assert.equal(f.sent.length, 3);
+  assert.equal(f.sent[2]?.outside, undefined, 'turn 3 started after the mode-lift');
+
+  // Even when a long held turn has > 100 rows so the newest page starts after
+  // the mid-turn lift note, matching by turn ID keeps that turn's report held.
+  const g = fake();
+  const gr = g.make();
+  gr.add({ threadId: 'fa06aaaa-0000', runnerName: 'Pixel', starter: 'starter1', by: 'full' });
+  const longTurn = [
+    { seq: 1, role: 'note' as const, text: outsideNote('email', 'claude', 'full'), turn: 't1' },
+    { seq: 2, role: 'user' as const, text: 'Email arrived', origin: 'runner', turn: 't1' },
+    { seq: 3, role: 'note' as const, text: OUTSIDE_LIFTED_BY_MODE, turn: 't1' },
+    ...Array.from({ length: 105 }, (_, i) => ({ seq: 4 + i, role: 'tool' as const, text: `step ${i}`, toolKind: 'command', turn: 't1' })),
+    { seq: 110, role: 'assistant' as const, text: 'Long turn reply.', turn: 't1' },
+  ];
+  g.set('idle', '2026-11-20T10:03:00Z', longTurn);
+  await g.tick(gr);
+  await g.tick(gr);
+  assert.equal(g.sent.length, 1);
+  assert.equal(g.sent[0]?.outside, 'email', 'long turn stays held even when newest page starts after lift');
 });
 
 test('a reply that reached the backend after it was passed on follows', async () => {

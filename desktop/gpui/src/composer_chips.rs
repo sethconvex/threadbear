@@ -6,6 +6,7 @@ use crate::composer::Composer;
 use crate::style::{self, size};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Selectable, Sizable as _};
@@ -21,8 +22,10 @@ use std::rc::Rc;
 use threadbear_core::composer::{effort_porridge, effort_title, ContextMeter};
 use threadbear_core::inbox::ThreadSummary;
 use threadbear_core::logins::{
-    is_model_starred, permission_help, permission_title, toggle_starred_model, ChipSettings,
-    PickerRow, PickerSection, RunnerLogins, StarredPickerRow, STARRED_PROVIDER, UNPOOLED_COLUMN,
+    is_model_starred, outside_full_badge, outside_full_help, outside_lift_confirm_copy,
+    outside_permission_chip_help, permission_help, permission_title, toggle_starred_model,
+    ChipSettings, PickerRow, PickerSection, RunnerLogins, StarredPickerRow, STARRED_PROVIDER,
+    UNPOOLED_COLUMN,
 };
 
 /// What a chip row needs to know, read when it's drawn.
@@ -190,11 +193,76 @@ impl Composer {
     }
 
     pub(crate) fn set_permission(&mut self, mode: &'static str, cx: &mut App) {
+        self.set_permission_lifting(mode, None, cx);
+    }
+
+    fn set_permission_lifting(
+        &mut self,
+        mode: &'static str,
+        lift_outside_since: Option<String>,
+        cx: &mut App,
+    ) {
+        let mut params = json!({ "permissionMode": mode });
+        if let Some(since) = lift_outside_since.filter(|s| !s.is_empty()) {
+            params["liftOutsideSince"] = json!(since);
+        }
         self.change_thread(
-            move |t| t.permission_mode = mode.to_owned(),
-            json!({ "permissionMode": mode }),
+            move |t| {
+                t.permission_mode = mode.to_owned();
+                if mode == "full" {
+                    t.outside = None;
+                } else if let Some(outside) = &mut t.outside {
+                    outside.saved_mode = None;
+                }
+            },
+            params,
             cx,
         );
+    }
+
+    /// Picks a permission mode from the composer menu: lifting an outside-content
+    /// hold while a turn is active (`starting`, `running`, `waiting`) asks first
+    /// via a cross-platform dialog and sends `liftOutsideSince` scoped to that
+    /// hold's `since` timestamp only on confirm.
+    fn pick_permission(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if mode == "full" {
+            let data = self.chip_data(cx);
+            if let Some(summary) = data.summary.as_ref() {
+                if let Some(outside) = summary.outside.as_ref() {
+                    if matches!(summary.status.as_str(), "starting" | "running" | "waiting") {
+                        let (title, detail) = outside_lift_confirm_copy(outside);
+                        let since = summary
+                            .outside_at
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| outside.since.clone());
+                        let entity = cx.entity().downgrade();
+                        window.open_alert_dialog(cx, move |alert, _, _| {
+                            let (entity, since) = (entity.clone(), since.clone());
+                            alert
+                                .title(title)
+                                .description(detail)
+                                .button_props(
+                                    DialogButtonProps::default()
+                                        .ok_text("Switch to Full access")
+                                        .show_cancel(true),
+                                )
+                                .on_ok(move |_, _, cx| {
+                                    let since = since.clone();
+                                    entity
+                                        .update(cx, move |this, cx| {
+                                            this.set_permission_lifting("full", Some(since), cx)
+                                        })
+                                        .ok();
+                                    true
+                                })
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+        self.set_permission(mode, cx);
     }
 
     #[cfg(feature = "automation")]
@@ -679,6 +747,7 @@ impl Composer {
         let trigger = ChipTrigger {
             busy: self.chips_busy(cx).1,
             badge: None,
+            amber: false,
             id: "composer-plus-button".into(),
             kind: TriggerKind::Plus,
             title: SharedString::default(),
@@ -799,25 +868,38 @@ impl Composer {
             .map(|t| t.provider.as_str())
             .unwrap_or_default();
         let has_auto = data.logins.has_auto_mode(provider);
+        let outside = (!data.is_new)
+            .then(|| data.summary.as_ref().and_then(|t| t.outside.clone()))
+            .flatten();
+        let held = outside.is_some();
+        let chip_icon = if outside.as_ref().is_some_and(|o| o.source == "email") {
+            crate::icons::symbol("envelope")
+        } else if mode == "full" {
+            crate::icons::symbol("lock.open")
+        } else {
+            Icon::from(icon)
+        };
+        let chip_tip = match outside.as_ref() {
+            Some(o) => outside_permission_chip_help(o),
+            None => help,
+        };
         // Another runner's thread: what it really has (its row's
         // permissionMode), with no menu, as a mode can't be changed from
         // here (relay.ts refuses it): a pick would only fail.
         if let (false, Some(away)) = (data.is_new, data.away.as_ref()) {
             let tip = format!(
-                "{help}. Its access can only be changed in the Threadbear app on {}",
+                "{}. Its access can only be changed in the Threadbear app on {}",
+                chip_tip.trim_end_matches('.'),
                 away.name
             );
             return ChipTrigger {
                 busy: false,
                 badge: None,
+                amber: held,
                 id: "composer-permission-chip".into(),
                 kind: TriggerKind::Label,
                 title: title.into(),
-                icon: Some(if mode == "full" {
-                    crate::icons::symbol("lock.open")
-                } else {
-                    Icon::from(icon)
-                }),
+                icon: Some(chip_icon),
                 tip: tip.into(),
                 selected: false,
             }
@@ -830,15 +912,12 @@ impl Composer {
             .trigger(ChipTrigger {
                 busy: false,
                 badge: None,
+                amber: held,
                 id: "composer-permission-chip".into(),
                 kind: TriggerKind::Chip,
                 title: title.into(),
-                icon: Some(if mode == "full" {
-                    crate::icons::symbol("lock.open")
-                } else {
-                    Icon::from(icon)
-                }),
-                tip: help.into(),
+                icon: Some(chip_icon),
+                tip: chip_tip.into(),
                 selected: false,
             })
             .content(move |_, window, cx| {
@@ -849,22 +928,33 @@ impl Composer {
                     &["full", "ask", "plan"]
                 };
                 v_flex()
-                    .w(gpui_kit::px(320.))
+                    .w(gpui_kit::px(332.))
                     .children(modes.iter().map(|m| {
                         let m = *m;
                         let (popover, composer) = (popover.clone(), composer.clone());
-                        menu_row(
+                        let subtitle = match (m, outside.as_ref()) {
+                            ("full", Some(o)) => outside_full_help(o),
+                            _ => permission_help(m),
+                        };
+                        let badge = match (m, outside.as_ref()) {
+                            ("full", Some(o)) => Some(outside_full_badge(o)),
+                            _ => None,
+                        };
+                        let amber_icon = m == "auto" && outside.is_some();
+                        permission_menu_row(
                             m,
-                            Some(permission_icon(m)),
+                            permission_icon(m),
+                            amber_icon,
                             permission_title(m),
-                            Some(permission_help(m)),
+                            badge,
+                            subtitle,
                             m == mode,
                             window,
                             cx,
                             move |window, cx| {
                                 popover.update(cx, |s, cx| s.dismiss(window, cx));
                                 if let Some(c) = composer.upgrade() {
-                                    c.update(cx, |c, cx| c.set_permission(m, cx));
+                                    c.update(cx, |c, cx| c.pick_permission(m, window, cx));
                                 }
                             },
                         )
@@ -883,6 +973,7 @@ impl Composer {
         let trigger = ChipTrigger {
             busy: self.chips_busy(cx).0,
             badge: settings.account_badge(),
+            amber: false,
             id: "composer-account-chip".into(),
             kind: TriggerKind::Chip,
             title: title.into(),
@@ -921,6 +1012,7 @@ impl Composer {
         let trigger = ChipTrigger {
             busy: self.chips_busy(cx).0,
             badge: settings.model_chip_badge(),
+            amber: false,
             id: "composer-model-chip".into(),
             kind: TriggerKind::Chip,
             title: title.into(),
@@ -1000,6 +1092,7 @@ impl Composer {
             .trigger(ChipTrigger {
                 busy: false,
                 badge: None,
+                amber: false,
                 id: "composer-context-ring".into(),
                 kind: TriggerKind::Ring(meter),
                 title: SharedString::default(),
@@ -1291,6 +1384,9 @@ struct ChipTrigger {
     /// A change it shows hasn't landed: a spinner in place of its icon, and
     /// it takes no clicks (`ComposerChip.busy`, PlusButton's `.busy`).
     busy: bool,
+    /// Amber tint for the permission chip while outside content holds the
+    /// thread back (docs/protocol/outside.md).
+    amber: bool,
 }
 
 impl Selectable for ChipTrigger {
@@ -1360,63 +1456,74 @@ impl RenderOnce for ChipTrigger {
                 .hover(|s| s.bg(style::hover_fill(cx)))
                 .child(context_ring(meter, cx))
                 .into_any_element(),
-            TriggerKind::Chip | TriggerKind::Label => base
-                .min_w_0()
-                .h(px(26.))
-                .px(px(7.))
-                .gap(px(4.))
-                .rounded(px(7.))
-                .when(!busy && menu, |d| {
-                    d.hover(|s| s.bg(style::chip_hover_fill(cx)))
-                })
-                .when(busy, |s| {
-                    s.child(div().flex_none().child(spinner(size::CHIP)))
-                })
-                .when_some(self.icon.filter(|_| !busy), |s, icon| {
-                    s.child(
-                        div().flex_none().flex().child(
-                            icon.with_size(px(size::CHIP - 1.))
-                                .text_color(style::faint_icon(cx)),
-                        ),
-                    )
-                })
-                // Its title is what gives way, ending "…", as a SwiftUI
-                // Text with lineLimit(1) does.
-                .when(!self.title.is_empty(), |s| {
-                    s.child(
-                        div()
-                            .min_w_0()
-                            .text_size(px(size::CHIP))
-                            .text_color(style::quiet_text(cx))
-                            .truncate()
-                            .child(self.title.clone()),
-                    )
-                })
-                .when_some(self.badge.clone(), |s, badge| {
-                    let color = if badge.is_stop() {
-                        cx.theme().danger
-                    } else {
-                        style::needs_you(cx)
-                    };
-                    s.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(size::CHIP))
-                            .text_color(color)
-                            .whitespace_nowrap()
-                            .child(badge_words(&badge)),
-                    )
-                })
-                .when(menu && !self.title.is_empty(), |s| {
-                    s.child(
-                        div().flex_none().flex().child(
-                            Icon::from(IconName::ChevronDown)
-                                .with_size(px(9.))
-                                .text_color(style::faint_icon(cx)),
-                        ),
-                    )
-                })
-                .into_any_element(),
+            TriggerKind::Chip | TriggerKind::Label => {
+                let amber = self.amber.then(|| style::recommended_star(cx));
+                let icon_color = amber.unwrap_or_else(|| style::faint_icon(cx));
+                let text_color = amber.unwrap_or_else(|| style::quiet_text(cx));
+                let caret_color = amber
+                    .map(|c| c.opacity(0.65))
+                    .unwrap_or_else(|| style::faint_icon(cx));
+                base.min_w_0()
+                    .h(px(26.))
+                    .px(px(7.))
+                    .gap(px(4.))
+                    .rounded(px(7.))
+                    .when_some(amber, |d, c| d.bg(c.opacity(0.10)))
+                    .when(!busy && menu, |d| {
+                        let hover = amber
+                            .map(|c| c.opacity(0.17))
+                            .unwrap_or_else(|| style::chip_hover_fill(cx));
+                        d.hover(move |s| s.bg(hover))
+                    })
+                    .when(busy, |s| {
+                        s.child(div().flex_none().child(spinner(size::CHIP)))
+                    })
+                    .when_some(self.icon.filter(|_| !busy), |s, icon| {
+                        s.child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .child(icon.with_size(px(size::CHIP - 1.)).text_color(icon_color)),
+                        )
+                    })
+                    // Its title is what gives way, ending "…", as a SwiftUI
+                    // Text with lineLimit(1) does.
+                    .when(!self.title.is_empty(), |s| {
+                        s.child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(size::CHIP))
+                                .text_color(text_color)
+                                .truncate()
+                                .child(self.title.clone()),
+                        )
+                    })
+                    .when_some(self.badge.clone(), |s, badge| {
+                        let color = if badge.is_stop() {
+                            cx.theme().danger
+                        } else {
+                            style::needs_you(cx)
+                        };
+                        s.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(size::CHIP))
+                                .text_color(color)
+                                .whitespace_nowrap()
+                                .child(badge_words(&badge)),
+                        )
+                    })
+                    .when(menu && !self.title.is_empty(), |s| {
+                        s.child(
+                            div().flex_none().flex().child(
+                                Icon::from(IconName::ChevronDown)
+                                    .with_size(px(9.))
+                                    .text_color(caret_color),
+                            ),
+                        )
+                    })
+                    .into_any_element()
+            }
         }
     }
 }
@@ -1751,6 +1858,73 @@ fn menu_row_with_shortcut(
                     .child(key.to_owned()),
             )
         })
+        .when(checked, |s| s.child(style::menu::tick(cx)))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches menu_row plus an optional amber icon tint and inline badge for outside-held threads"
+)]
+fn permission_menu_row(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    amber_icon: bool,
+    title: &str,
+    badge: Option<&str>,
+    subtitle: &str,
+    checked: bool,
+    window: &mut Window,
+    cx: &mut App,
+    action: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let _ = window;
+    let amber = style::recommended_star(cx);
+    let row = if amber_icon {
+        style::menu::row(id, None, cx).child(
+            Icon::from(icon)
+                .with_size(gpui_kit::component::menu::mac_look::ICON_SIZE)
+                .text_color(amber),
+        )
+    } else {
+        style::menu::row(id, Some(Icon::from(icon)), cx)
+    };
+    row.test_support()
+        .role(Role::MenuItem)
+        .aria_label(title.to_owned())
+        .on_click(move |_, window, cx| action(window, cx))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(gpui_kit::px(6.))
+                        .child(div().truncate().child(title.to_owned()))
+                        .when_some(badge, |s, badge| {
+                            s.child(
+                                div()
+                                    .flex_none()
+                                    .px(gpui_kit::px(6.))
+                                    .py(gpui_kit::px(1.))
+                                    .rounded_full()
+                                    .bg(amber.opacity(0.14))
+                                    .text_size(gpui_kit::px(10.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(amber)
+                                    .whitespace_nowrap()
+                                    .child(badge.to_owned()),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(gpui_kit::px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .line_clamp(2)
+                        .child(subtitle.to_owned()),
+                ),
+        )
         .when(checked, |s| s.child(style::menu::tick(cx)))
 }
 
@@ -3969,11 +4143,20 @@ pub(crate) fn permission_lines(summary: &ThreadSummary, logins: &RunnerLogins) -
     permission_modes(summary, logins)
         .into_iter()
         .map(|m| {
+            let help = match (m, summary.outside.as_ref()) {
+                ("full", Some(o)) => outside_full_help(o),
+                _ => permission_help(m),
+            };
+            let badge = match (m, summary.outside.as_ref()) {
+                ("full", Some(o)) => format!(" [{}]", outside_full_badge(o)),
+                _ => String::new(),
+            };
             format!(
-                "{}{} - {}",
+                "{}{}{} - {}",
                 if m == current { "[x] " } else { "[ ] " },
                 permission_title(m),
-                permission_help(m)
+                badge,
+                help
             )
         })
         .collect()

@@ -475,7 +475,7 @@ export const hibernationPart = {
 
   // A turn finished with nothing needed and nothing left running: kept with
   // its reply, then any thread waiting on it hears.
-  markFinished(this: Runner, st: ThreadState, lastText: string | undefined): void {
+  markFinished(this: Runner, st: ThreadState, lastText: string | undefined, turnOutside?: string): void {
     // A review's findings are the point, so more of them go across.
     const max = st.rec.reviewOf ? LAB_REVIEW_REPLY_CHARS : WAIT_FOR_REPLY_CHARS;
     let reply = lastText?.trim() ?? '';
@@ -487,7 +487,8 @@ export const hibernationPart = {
       }
     }
     if (reply.length > max) reply = reply.slice(0, safeEnd(reply, max)) + '…';
-    st.rec.finished = { at: this.isoNow(), ...(reply ? { reply } : {}) };
+    const outside = st.rec.outside?.source ?? turnOutside;
+    st.rec.finished = { at: this.isoNow(), ...(reply ? { reply } : {}), ...(outside ? { outside } : {}) };
     this.markDirty(st);
     this.reconcileWaits();
   },
@@ -544,7 +545,7 @@ export const hibernationPart = {
       const fin = t.rec.finished;
       // One waiting for something in particular hears from the librarian
       // (waitMet), not from any finish.
-      if (fin && !w.until) w.done = { at: fin.at, how: 'finished', ...(fin.reply ? { reply: fin.reply } : {}), ...outsideOf(t.rec) };
+      if (fin && !w.until) w.done = { at: fin.at, how: 'finished', ...(fin.reply ? { reply: fin.reply } : {}), ...(fin.outside ? { outside: fin.outside } : outsideOf(t.rec)) };
       else if (t.rec.archivedAt) w.done = { at: t.rec.archivedAt, how: 'archived' };
       else continue;
       w.title = t.rec.title;
@@ -587,7 +588,7 @@ export const hibernationPart = {
       // keeps its findings.
       if (fin) {
         const edited = [...reviewEdits(this, t)];
-        w.done = { at: fin.at, how: 'finished', ...(fin.reply ? { reply: fin.reply } : {}), ...(t.rec.reviewVerdict ? { verdict: structuredClone(t.rec.reviewVerdict) } : {}), ...(edited.length ? { edited } : {}), ...outsideOf(t.rec) };
+        w.done = { at: fin.at, how: 'finished', ...(fin.reply ? { reply: fin.reply } : {}), ...(t.rec.reviewVerdict ? { verdict: structuredClone(t.rec.reviewVerdict) } : {}), ...(edited.length ? { edited } : {}), ...(fin.outside ? { outside: fin.outside } : outsideOf(t.rec)) };
       } else if (t.rec.archivedAt) {
         w.done = { at: t.rec.archivedAt, how: 'archived' };
       } else {

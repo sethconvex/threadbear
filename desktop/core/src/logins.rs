@@ -1367,6 +1367,69 @@ pub fn permission_help(mode: &str) -> &'static str {
     }
 }
 
+/// Tooltip for the permission chip while outside content holds the thread back.
+pub fn outside_permission_chip_help(outside: &crate::inbox::OutsideMark) -> &'static str {
+    let email = outside.source == "email";
+    let capped_from_full = outside.saved_mode.as_deref() == Some("full");
+    match (email, capped_from_full) {
+        (true, true) => {
+            "Held on Auto after an email. Pick Full access to lift now, or reply to return."
+        }
+        (true, false) => {
+            "Held after an email. Sends ask first until you reply or pick Full access."
+        }
+        (false, true) => {
+            "Held on Auto by outside content. Pick Full access to lift now, or reply to return."
+        }
+        (false, false) => {
+            "Held by outside content. Sends ask first until you reply or pick Full access."
+        }
+    }
+}
+
+/// Badge shown beside "Full access" in the permission menu while an outside
+/// hold is active.
+pub fn outside_full_badge(outside: &crate::inbox::OutsideMark) -> &'static str {
+    if outside.source == "email" {
+        "Lifts email hold"
+    } else {
+        "Lifts hold"
+    }
+}
+
+/// Subtitle under "Full access" in the permission menu while an outside hold
+/// is active.
+pub fn outside_full_help(outside: &crate::inbox::OutsideMark) -> &'static str {
+    let email = outside.source == "email";
+    let capped_from_full = outside.saved_mode.as_deref() == Some("full");
+    match (email, capped_from_full) {
+        (true, true) => "Held on Auto after an email. Click to lift now, or reply to return.",
+        (true, false) => "Held after an email. Click to lift the hold and switch to Full access.",
+        (false, true) => "Held on Auto by outside content. Click to lift now, or reply to return.",
+        (false, false) => {
+            "Held by outside content. Click to lift the hold and switch to Full access."
+        }
+    }
+}
+
+/// Confirmation prompt shown when lifting an outside hold while a turn is
+/// still running or waiting on a card.
+pub fn outside_lift_confirm_copy(
+    outside: &crate::inbox::OutsideMark,
+) -> (&'static str, &'static str) {
+    if outside.source == "email" {
+        (
+            "Lift the email hold now?",
+            "An email started this turn, and its agent is still working. Switching to Full access lifts the hold for this turn too.",
+        )
+    } else {
+        (
+            "Lift the hold now?",
+            "Outside content started this turn, and its agent is still working. Switching to Full access lifts the hold for this turn too.",
+        )
+    }
+}
+
 /// What tells a login apart when another of its provider has the same
 /// email (two config folders signed in to one account, issue 18): its
 /// note, else its id. None when its email is its own.

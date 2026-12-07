@@ -47,6 +47,11 @@ export function outsideNote(source: string, provider: Provider, mode: Permission
 }
 
 export const OUTSIDE_LIFTED = "You've written here, so its agent is back to your settings.";
+export const OUTSIDE_LIFTED_BY_MODE = 'You switched to Full access, so the hold is lifted.';
+
+export function isModeLiftNote(text: string): boolean {
+  return text === OUTSIDE_LIFTED_BY_MODE;
+}
 
 // What one of the notes above says of the hold, as another runner's
 // thread's notes come through the backend (far-reports.ts; sync.ts keeps
@@ -54,7 +59,7 @@ export const OUTSIDE_LIFTED = "You've written here, so its agent is back to your
 // undefined for any other note. Only the runner writes notes, so an agent
 // can't fake one.
 export function holdOfNote(text: string): string | null | undefined {
-  if (text === OUTSIDE_LIFTED) return null;
+  if (text === OUTSIDE_LIFTED || text === OUTSIDE_LIFTED_BY_MODE) return null;
   if (/^(An email|Something from outside) started this, so until you next write here /.test(text)) return text.startsWith('An email') ? 'email' : 'outside';
   return undefined;
 }
@@ -149,6 +154,7 @@ export const outsidePart = {
     const was = rec.outside;
     rec.outside = { source: was?.source ?? source, since: was?.since || now };
     rec.outsideAt = now;
+    if (st.rt.turn) st.rt.turn.hadOutside = st.rt.turn.hadOutside ?? rec.outside.source;
     this.markDirty(st);
     if (was) return;
     this.emit(st, { type: 'system.note', text: outsideNote(source, rec.provider, rec.permissionMode), outside: true }, turnId);
