@@ -1193,6 +1193,29 @@ impl Widened {
         }
         false
     }
+
+    /// Combines this widening with a follow-up widening on the same split when
+    /// nothing moved the split in between, so `restore` still puts back the
+    /// original pre-widening proportions.
+    pub fn chain(self, next: Self) -> Self {
+        if self.split == next.split
+            && self.child == next.child
+            && self.index == next.index
+            && self.after.len() == next.before.len()
+            && self
+                .after
+                .iter()
+                .zip(&next.before)
+                .all(|(a, b)| (a - b).abs() < WIDEN_SAME)
+        {
+            Self {
+                before: self.before,
+                ..next
+            }
+        } else {
+            next
+        }
+    }
 }
 
 /// A change of less than this many points isn't made: there'd be nothing to

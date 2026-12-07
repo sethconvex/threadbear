@@ -98,9 +98,12 @@ impl FileLinkAction {
 
     /// Automatic made definite for one file: the kinds the pane draws (docs,
     /// pictures, pages, text, data and code) and folders in the pane, the
-    /// rest in its app (`openTranscriptFile`).
+    /// rest in its app (`openTranscriptFile`). An app is a folder that
+    /// launches: an ask's "Open Bearmail" button browsed its insides in the
+    /// pane (7 Dec 2026).
     pub fn resolved(self, path: &str, is_folder: bool) -> FileLinkAction {
         match self {
+            FileLinkAction::Automatic if is_folder && is_app_bundle(path) => FileLinkAction::App,
             FileLinkAction::Automatic if is_folder || highlights::previews_in_pane(path) => {
                 FileLinkAction::Panel
             }
@@ -108,6 +111,13 @@ impl FileLinkAction {
             other => other,
         }
     }
+}
+
+/// A macOS app bundle by its name (`Bearmail.app`, `Bearmail.app/`).
+fn is_app_bundle(path: &str) -> bool {
+    highlights::last_component(path.trim_end_matches('/'))
+        .to_ascii_lowercase()
+        .ends_with(".app")
 }
 
 /// "Show in Finder" on a Mac; the system's file browser elsewhere.
@@ -655,6 +665,20 @@ mod tests {
             FileLinkAction::Automatic.resolved("/w/src", true),
             FileLinkAction::Panel,
             "a folder is browsed in the pane"
+        );
+        assert_eq!(
+            FileLinkAction::Automatic.resolved("/Applications/Bearmail.app", true),
+            FileLinkAction::App,
+            "an app launches"
+        );
+        assert_eq!(
+            FileLinkAction::Automatic.resolved("/Applications/Bearmail.App/", true),
+            FileLinkAction::App
+        );
+        assert_eq!(
+            FileLinkAction::Panel.resolved("/Applications/Bearmail.app", true),
+            FileLinkAction::Panel,
+            "Open in Panel still browses it"
         );
         assert_eq!(
             FileLinkAction::Finder.resolved("/w/notes.md", false),

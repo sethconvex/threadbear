@@ -1110,3 +1110,59 @@ fn restoring_after_closing_a_solo_widened_panel_restores_siblings_ratio() {
     assert!(!c.restore_width(&w));
     assert_eq!(fractions(&c, "root"), dragged);
 }
+
+#[test]
+fn chaining_a_second_widening_preserves_original_restore_widths() {
+    let mut c = drawn(threeColumns(), 1426.);
+    let keep = |p: &str| if p == "threads" { 200. } else { 400. };
+    let first = c
+        .widen_with("highlights", 700., &keep, &|_| true, 1.)
+        .expect("first widen");
+    // Simulate the window growing to a wide monitor and widening further to 50%.
+    c.bounds = Rect::new(0., 0., 2422., 900.);
+    let second = c
+        .widen_with("highlights", 1211., &keep, &|_| true, 1.)
+        .expect("second widen");
+    let combined = first.chain(second);
+    assert!(c.restore_width(&combined));
+    assert!(near(&fractions(&c, "root"), &[0.25, 0.5, 0.25]));
+
+    // If the user dragged a divider in between, chaining keeps the dragged layout on restore.
+    let first = c
+        .widen_with("highlights", 700., &keep, &|_| true, 1.)
+        .expect("first widen");
+    c.layout.set_fractions("root", &[0.20, 0.45, 0.35]);
+    let second = c
+        .widen_with("highlights", 1211., &keep, &|_| true, 1.)
+        .expect("second widen");
+    let combined = first.chain(second);
+    assert!(c.restore_width(&combined));
+    assert!(near(&fractions(&c, "root"), &[0.20, 0.45, 0.35]));
+}
+
+#[test]
+fn widening_to_half_window_works_on_wide_and_ultrawide_docks() {
+    let keep = |p: &str| if p == "threads" { 200. } else { 400. };
+
+    // 2422pt wide desktop dock (2420pt room): 50% target = 1210pt.
+    let mut c = drawn(threeColumns(), 2422.);
+    let w = c
+        .widen_with("highlights", 1210., &keep, &|_| true, 1.)
+        .expect("widened on wide dock");
+    let now = widths(&c, &|_| true);
+    assert!((now["hl"] - 1210.).abs() < 1e-6, "{now:?}");
+    assert!(now["left"] < 605. && now["left"] > 200., "{now:?}");
+    assert!(now["mid"] < 1210. && now["mid"] > 400., "{now:?}");
+    assert!(c.restore_width(&w));
+    assert!(near(&fractions(&c, "root"), &[0.25, 0.5, 0.25]));
+
+    // 3552pt ultrawide dock: 50% would be 1776pt, capped at 1400pt.
+    let mut c = drawn(threeColumns(), 3552.);
+    let w = c
+        .widen_with("highlights", 1400., &keep, &|_| true, 1.)
+        .expect("widened on ultrawide dock");
+    let now = widths(&c, &|_| true);
+    assert!((now["hl"] - 1400.).abs() < 1e-6, "{now:?}");
+    assert!(c.restore_width(&w));
+    assert!(near(&fractions(&c, "root"), &[0.25, 0.5, 0.25]));
+}

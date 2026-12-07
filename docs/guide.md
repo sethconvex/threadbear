@@ -514,7 +514,7 @@ return or relaunch, while dragging one into another split or a window of its
 own keeps it open across threads.
 
 A link to a folder opens a folder panel that works like a Finder
-window. Double-click a folder to go in, or a file to open it in its own tab,
+window (a link to an app, such as `/Applications/Bearmail.app`, launches it instead). Double-click a folder to go in, or a file to open it in its own tab,
 and the back arrow takes you back to where you were. Press the space bar to open the
 picked file in the pane, or use the path along the bottom to go up. ⌘↑ goes up too, and ⌘⇧.
 shows hidden files. The button in the bar, or Show as in the right-click menu, swaps the list for

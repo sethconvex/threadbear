@@ -49,15 +49,22 @@ pub(crate) const EXPERIMENT: &str = "reviewPane";
 /// The panel's id in the dock: one for each thread, showing its review.
 const PANEL_PREFIX: &str = "threadbear.review:";
 
-/// How wide the pane opens for a review, at 100% zoom, and what that leaves
-/// the transcript and the threads list: a page is laid out 1024 wide and
-/// scaled down to it, and the dock's usual quarter of the window made that
-/// too small to judge. Taking room from the threads list too (down to its
-/// own minimum) gives a review real width on a laptop screen without
-/// crushing the thread.
-const PANE_WIDTH: f32 = 700.;
+/// How wide the pane opens for a review, and what that leaves the transcript
+/// and the threads list: half the dock, clamped between `PANE_MIN_WIDTH` and
+/// `PANE_MAX_WIDTH` (at 100% zoom). A page is laid out 1024 wide and scaled
+/// down to it, so a fixed 700 pt floor barely budged on wide monitors; half
+/// the dock gives real room on laptops, desktops and ultrawides alike without
+/// stretching past `PANE_MAX_WIDTH` or crushing the thread.
+const PANE_SHARE: f32 = 0.5;
+const PANE_MIN_WIDTH: f32 = 700.;
+const PANE_MAX_WIDTH: f32 = 1400.;
 const PANE_KEEPS: f32 = 400.;
 const THREADS_KEEPS: f32 = 200.;
+
+fn review_pane_target_width(dock_width: f32, min_width: f32, max_width: f32) -> f32 {
+    let cap = max_width.max(min_width);
+    (dock_width.max(0.) * PANE_SHARE).clamp(min_width, cap)
+}
 
 /// An option's small picture on the strip: at least this wide (they share
 /// the strip's width, and scroll sideways when there are too many), and
@@ -1170,8 +1177,13 @@ impl Threadbear {
             .into_iter()
             .filter(|p| self.panel_available(p, cx))
             .collect();
+        let dock_width = self.dock.read(cx).controller.bounds.width as f32;
         let (width, keep_main, keep_threads) = (
-            style::zoomed(PANE_WIDTH),
+            review_pane_target_width(
+                dock_width,
+                style::zoomed(PANE_MIN_WIDTH),
+                style::zoomed(PANE_MAX_WIDTH),
+            ),
             style::zoomed(PANE_KEEPS),
             style::zoomed(THREADS_KEEPS),
         );
@@ -1186,9 +1198,15 @@ impl Threadbear {
             m.widen_panel_with(panel, width, &keep, &|p: &str| available.contains(p), cx)
         });
         // Nothing changed (wide enough already) leaves an earlier widening's
-        // record be, so that one can still be put back.
+        // record be, so that one can still be put back. A follow-up widen on
+        // the same split chains onto the original pre-widening widths.
         if let Some(widened) = widened {
-            pane.update(cx, |p, _| p.widened = Some(widened));
+            pane.update(cx, |p, _| {
+                p.widened = Some(match p.widened.take() {
+                    Some(prev) => prev.chain(widened),
+                    None => widened,
+                });
+            });
         }
     }
 
@@ -1655,7 +1673,7 @@ impl Composer {
 #[cfg(test)]
 mod tests {
     // Not super::*: gpui_kit's own `test` would come with it.
-    use super::{at_words, clock, panel, panel_thread};
+    use super::{at_words, clock, panel, panel_thread, review_pane_target_width};
     use serde_json::json;
     use threadbear_core::reducer::DesignReview;
 
@@ -1717,5 +1735,20 @@ mod tests {
             "(Looking at \"A. Mail activity panel\" in the review \"Email watcher\", shot 2 of 2, \"Handing one over\", 1:04 into the clip)"
         );
         assert_eq!(clock(5), "0:05");
+    }
+
+    #[test]
+    fn review_pane_target_scales_with_window_between_floor_and_cap() {
+        // Small / unlaid-out windows clamp up to the 700 pt floor.
+        assert_eq!(review_pane_target_width(0., 700., 1400.), 700.);
+        assert_eq!(review_pane_target_width(1200., 700., 1400.), 700.);
+        // Laptop and desktop windows take half the dock.
+        assert_eq!(review_pane_target_width(1464., 700., 1400.), 732.);
+        assert_eq!(review_pane_target_width(2421., 700., 1400.), 1210.5);
+        // Ultrawide docks stop at the 1,400 pt cap.
+        assert_eq!(review_pane_target_width(3552., 700., 1400.), 1400.);
+        // Zoomed bounds scale the floor and cap together.
+        assert_eq!(review_pane_target_width(1464., 875., 1750.), 875.);
+        assert_eq!(review_pane_target_width(3552., 875., 1750.), 1750.);
     }
 }

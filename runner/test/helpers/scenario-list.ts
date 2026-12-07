@@ -72,8 +72,10 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    // Why a turn failed stays on its runner (relay.ts), so the other apps
+    // show only that it failed, as in 'a turn that failed'.
     name: 'a message typed into a turn the agent stopped responding in is saved',
-    shows: ['Run the build.', 'Also check the logs.', 'Your stopped message and pictures are saved for your next message.', 'OpenCode stopped responding'],
+    shows: ['Run the build.', 'Also check the logs.', 'Your stopped message and pictures are saved for your next message.', 'The last turn failed'],
     play: (p) => {
       p.say('Ready.');
       p.endTurn({ needs: 'nothing' });
