@@ -493,10 +493,23 @@ fn decode_now_keeps_one_frame_within_the_books() {
         decode_now(|| Some(b"hello".to_vec()), plan(), Some).err(),
         Some(Missed::Failed)
     );
-    // What it does with the picture is done with its room still taken.
-    let before = books().used();
-    let during = decode_now(|| Some(png(4, 4)), plan(), |_| Some(books().used())).unwrap();
-    assert!(during > before);
+    // What it does with the picture is done with its room still taken, and
+    // given back after. Its own books: other tests share the app's, so its
+    // count can move under this one.
+    static LEDGER: LazyLock<Mutex<Books>> = LazyLock::new(|| Mutex::new(Books::new(24 << 20)));
+    let used = || LEDGER.lock().unwrap().used();
+    let (during, lease) = decode_now_within(
+        &LEDGER,
+        || Some(png(4, 4)),
+        plan(),
+        LIMITS.max_side,
+        |_| 0,
+        |_| Some(used()),
+    )
+    .unwrap();
+    assert!(during > 0);
+    drop(lease);
+    assert_eq!(used(), 0);
     // The plan is made from the picture's own size, and what it asks for
     // is what's kept.
     let picture = decode_now(
