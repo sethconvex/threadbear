@@ -135,6 +135,12 @@ wait $watchdog 2>/dev/null
 trap - TERM HUP INT
 rsync -a -e "${SSH[*]}" "$HOST:$REMOTE/out/" "$dest/" >/dev/null 2>&1
 "${SSH[@]}" "$HOST" "[ ! -f ~/$REMOTE/run.log ] || grep -v '^dev-app: screencapture' ~/$REMOTE/run.log" >> "$dest/run.log" 2>&1
+# Where it was when stopped: the last lines of the step log it wrote last
+# (run.sh keeps each step's in out/), so --check's tail says which step and part.
+if [ -f "$dest/.timed-out" ]; then
+  last=$(ls -t "$dest"/*.log 2>/dev/null | grep -v '/run\.log$' | head -1)
+  [ -n "$last" ] && { echo "the last of ${last##*/}:"; tail -5 "$last"; } >> "$dest/run.log"
+fi
 # Last, so --check's tail of the log ends with it.
 [ -f "$dest/.timed-out" ] && echo "stopped after $((limit / 60)) minutes, nightly.sh's time limit (THREADBEAR_PARITY_LIMIT), so it gave up $HOST's build lock" >> "$dest/run.log"
 # The looks check, here where the Claude logins are, then the page again
