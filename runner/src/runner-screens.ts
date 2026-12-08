@@ -12,7 +12,7 @@
 import { peekRunnerJson } from './config.ts';
 import { experimentOn } from './experiments.ts';
 
-export const SCREENS_EXPERIMENT = 'runnerScreens';
+const SCREENS_EXPERIMENT = 'runnerScreens';
 
 // A web address the app may open, or undefined.
 export function screenUrl(raw: unknown): string | undefined {

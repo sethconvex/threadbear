@@ -303,13 +303,6 @@ export function claudeSettingsWithoutCommands(cwd: string): Record<string, unkno
   return out;
 }
 
-// Whether `file` is one claudeCommands reads for `cwd`.
-export function isClaudeSettingsFile(file: string, cwd: string, home: string = os.homedir()): boolean {
-  const target = path.resolve(file);
-  const dir = path.resolve(cwd);
-  return SETTINGS_FILES.some((rel) => path.join(dir, rel) === target) || mcpFiles(dir, home).includes(target);
-}
-
 function commandParts(value: unknown, grants: boolean): Record<string, unknown> | undefined {
   if (!isObject(value)) return undefined;
   const out: Record<string, unknown> = {};

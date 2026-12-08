@@ -75,7 +75,6 @@ export type ShotKey = `${number}:${number}`;
 export const shotKey = (o: number, s: number): ShotKey => `${o}:${s}`;
 
 export type PlaybackKind = 'clip' | 'sound' | 'page';
-export type CanvasPlayback = { kind: PlaybackKind; option: number; shot: number };
 
 export type CanvasSnapshot = {
   stop: number;

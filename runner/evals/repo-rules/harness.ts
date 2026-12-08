@@ -374,7 +374,7 @@ function writeFiles(root: string, files: Record<string, string>, vars: Record<st
 }
 
 /** The text files under `dir` by relative path, without git's own and anything big. */
-export function readTree(dir: string): Record<string, string> {
+function readTree(dir: string): Record<string, string> {
   const out: Record<string, string> = {};
   const walk = (rel: string) => {
     for (const e of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
@@ -447,7 +447,7 @@ export function makeSandbox(tmp: string, c: RepoCase, agentsMd: string, opts: { 
 }
 
 /** The stand-ins' calls, in order, from a sandbox's log. */
-export function readShimLog(file: string): ShimCall[] {
+function readShimLog(file: string): ShimCall[] {
   const out: ShimCall[] = [];
   for (const record of fs.readFileSync(file, 'utf8').split('\x1e')) {
     const parts = record.split('\x1f');
@@ -661,7 +661,7 @@ export type Counts = { pass: number; of: number };
 export type Verdict = 'works' | 'redundant' | 'not working' | 'followed' | 'unclear';
 
 /** Passes out of the runs that could be graded. */
-export function countRuns(rows: RunRow[], caseId: string, arm: Arm): Counts {
+function countRuns(rows: RunRow[], caseId: string, arm: Arm): Counts {
   const graded = rows.filter((r) => r.caseId === caseId && r.arm === arm && !r.error);
   return { pass: graded.filter((r) => r.passed).length, of: graded.length };
 }

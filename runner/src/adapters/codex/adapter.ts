@@ -26,7 +26,6 @@ import {
   withShortLivedProcess,
   type AppServerOptions,
   type AppServerTimings,
-  type OversizedLine,
 } from './appserver.ts';
 import { runsAsCodeByName } from '../../code-writes.ts';
 import { exposure } from '../../patch-exposure.ts';
@@ -1933,7 +1932,6 @@ function sleep(ms: number): Promise<void> {
 }
 
 // Re-exported for the runner's wiring and the tests.
-export type { OversizedLine };
 
 // Whether a reply to an approval lets something write outside Codex's
 // sandbox: an accept of a command or file change, or more filesystem access.

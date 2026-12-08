@@ -323,7 +323,16 @@ rest, and `tb <command> --help` explains one.
   (`eslint.config.mjs`): fix the cause the message names; old problems are
   exempt in `eslint-suppressions.json`, and a disable comment needs a reason
   after `--`. GitHub runs the same lint, all of it, on pull requests and
-  main (`.github/workflows/lint.yml`). It skips the deploy tests unless something they
+  main (`.github/workflows/lint.yml`). Its "unused exports" step
+  (`scripts/unused-exports.mjs`, whenever code changed, and in that workflow)
+  fails on an export nothing imports any more, in runner/src, runner/evals,
+  relay/, convex/, web/src or features/: delete it, or drop `export` if its
+  own file still uses it. It reads every code file each time (a second or
+  two), as the export that lost its last importer is in a file the landing
+  didn't touch. One only tests import passes, as do Convex functions and the
+  findings from the day it came in (`scripts/unused-exports-allow.txt`); one
+  that must stay is added with `node scripts/unused-exports.mjs --update` and
+  its reason after a `#` on its line. `--list` shows everything it found. It skips the deploy tests unless something they
   cover changed from main (`--all` runs them anyway). Nothing in it touches
   the live runner. In `--quick` (tb land's check) the runner's unit tests
   stop at the first test file that fails, rather than finishing the rest,

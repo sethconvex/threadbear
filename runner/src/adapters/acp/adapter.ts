@@ -574,7 +574,7 @@ export const UNSOLICITED_IDLE_SETTLE_MS = 60_000;
 // left a shell "running" with nothing behind it for 26 hours: thread
 // 06566c70, 4 Dec 2026). Nothing times out while a card or a Threadbear tool
 // waits on Mike, and sub-agents' frames and opencode.db progress count.
-export { ACP_LOCAL_TOOL_STALL_MS, ACP_OPEN_WORK_SILENCE_MS, ACP_STOP_GRACE_MS, ACP_TURN_SILENCE_MS, EXECUTOR_DIAGNOSTIC_GRACE_MS, UNSOLICITED_TOOL_STALL_MS } from './turn-watch.ts';
+export { ACP_LOCAL_TOOL_STALL_MS, ACP_STOP_GRACE_MS, ACP_TURN_SILENCE_MS, EXECUTOR_DIAGNOSTIC_GRACE_MS } from './turn-watch.ts';
 const SHELL_TOOL_NAME = /^(?:execute|bash|shell|terminal|run_command)$/i;
 // How long before its first frame reached the runner a shell's command may
 // have started (a busy runner reads frames late; Codex's review).

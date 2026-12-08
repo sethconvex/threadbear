@@ -269,8 +269,13 @@ shows the same chip under your words in place of that line, and Show
 opens the draft you sent; the website and the phone show it that way
 too. The change is kept on your Mac, in the desktop app.
 
-A reply that needs nothing from you ends with a Done card at the top of
-the message box, with an Archive button to put the thread away. While a
+A reply that needs nothing from you ends with a Done card at the bottom
+of the transcript, with an Archive button to put the thread away. Like a
+Needs you card, it scrolls naturally with the transcript so follow-ups
+and loose ends don't crowd the reply above it; once it scrolls out of
+view, a slim sticky bar appears over the message box with a Jump ↓ button
+and Archive (and any follow-ups you've ticked show as chips over the box
+so nothing goes unseen). While a
 job or sub-agent it started is still going in the background, the card
 says Still running instead, with no Archive, and turns into Done when the
 work is over. When something it talked about is
