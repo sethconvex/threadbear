@@ -379,7 +379,15 @@ meanwhile (the app shows the newer one). The runner follows the table and
 takes the change. `phone:createTask { token, runnerId, projectId, title,
 type?, parentId? }` (API 126) adds one as Mike's (`by: "you"`), at the end of
 its list or its parent's, numbered after the project's highest; a runner
-adding one at the same moment can give the same number. On the iPhone the list is a sheet: tap the project in a
+adding one at the same moment can give the same number. A sign-in may add 30
+every ten minutes and 200 a day, and the deployment takes 60 and 400 in all
+(`TASK_ADD_LIMITS` in `convex/phone.ts`); past one it throws `rateLimited`,
+"Too many tasks added for now. Try again in N minutes" (or hours). A runner
+over its task cap still takes Mike's, but not once its kept counts are at
+twice the cap in rows or bytes (`full`); a runner without counts yet gets
+them made by a job after its first add (`phone:countTasksOf`). A refused add
+writes nothing, and anything refused is refused before the project's tasks
+are read. On the iPhone the list is a sheet: tap the project in a
 thread's title, or a project under Projects in the Inbox's top bar.
 
 Agents get two tools: `list_tasks` (a project's tasks, open ones nested,

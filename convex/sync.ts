@@ -5548,7 +5548,7 @@ export async function keptTaskUsage(ctx: QueryCtx, runnerId: string): Promise<Ta
 // A runner's task counts, counted from its rows the first time. Rows from
 // before the counts (or more than one call may read) count it as full, so
 // nothing more goes in until they're purged.
-async function taskUsage(ctx: MutationCtx, runnerId: string): Promise<TaskUsage> {
+export async function taskUsage(ctx: MutationCtx, runnerId: string): Promise<TaskUsage> {
   const kept = await keptTaskUsage(ctx, runnerId);
   if (kept) return kept;
   const page = await takeBounded(

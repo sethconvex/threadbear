@@ -2035,3 +2035,152 @@ test('Daybreak 241: the owning token updates its own phone, and a re-paired phon
   }
   assert.deepEqual(((await call(s.ctx, devices.targets, {})) as { apnsToken: string }[]).map((t) => t.apnsToken), [tok]);
 });
+
+// Tasks added by hand from a phone or browser (Daybreak 247's follow-up): a
+// stale or stolen sign-in can't add rows without end.
+const { TASK_ADD_LIMITS, TASK_HARD_CAP } = phone as { TASK_ADD_LIMITS: { signIn: { max: number; windowMs: number }[]; everyone: { max: number; windowMs: number }[] }; TASK_HARD_CAP: { rows: number; bytes: number } };
+async function taskSetup() {
+  const s = await setup();
+  await s.ctx.db.insert('projects', { runnerId: MINI, id: 'p1', title: 'P', updatedAt: 'now' } as never);
+  await s.ctx.db.insert('projects', { runnerId: MINI, id: 'p2', title: 'Q', updatedAt: 'now' } as never);
+  return s;
+}
+const addTask = (s: S, token = TOKEN, title = 'Buy milk', extra: Record<string, unknown> = {}) => call(s.ctx, phone.createTask, { token, runnerId: MINI, projectId: 'p1', title, ...extra });
+async function signInAs(s: S, token: string) {
+  const now = Date.now();
+  await s.ctx.db.insert('tokens', { hash: await sha256(token), name: token, kind: 'browser', expiresAt: now + 100 * DAY, createdAt: now });
+}
+const snapshot = (s: S) => JSON.stringify([s.rows('projectTasks'), s.rows('runnerStorage'), s.componentRows('writeLimits'), s.scheduled.length]);
+// The jobs createTask leaves (countTasksOf), run as the scheduler would.
+async function runTaskJobs(s: S) {
+  for (let i = s.scheduled.length - 1; i >= 0; i--) {
+    const job = s.scheduled[i] as { fn: string; args: Record<string, unknown> };
+    if (!job.fn.endsWith('countTasksOf')) continue;
+    s.scheduled.splice(i, 1);
+    await call(s.ctx, phone.countTasksOf, job.args);
+  }
+}
+
+test('247 follow-up: adding tasks by hand works, and one sign-in gets only so many in ten minutes', async () => {
+  const s = await taskSetup();
+  const perTen = TASK_ADD_LIMITS.signIn[0]!.max;
+  for (let i = 0; i < perTen; i++) {
+    const made = await addTask(s, TOKEN, `Task ${i}`);
+    assert.equal(made.title, `Task ${i}`);
+    assert.equal(made.number, i + 1);
+    assert.equal(made.order, i + 1);
+    await runTaskJobs(s);
+  }
+  assert.equal(s.rows('projectTasks').length, perTen);
+  // The runner's counts were made by their own job and kept up since.
+  assert.deepEqual(taskCounts(s), { rows: perTen, bytes: storedTaskBytes(s) });
+  // Past it: refused, saying how long to wait, and nothing written.
+  const before = snapshot(s);
+  await assert.rejects(addTask(s), /Too many tasks added for now\. Try again in 10 minutes\./);
+  assert.equal(await outcome(addTask(s)), 'rateLimited');
+  assert.equal(snapshot(s), before);
+  // Another sign-in has its own.
+  assert.equal(await outcome(addTask(s, OTHER_TOKEN)), 'ok');
+  assert.deepEqual(taskCounts(s), { rows: perTen + 1, bytes: storedTaskBytes(s) });
+  // And ten minutes on, this one adds again.
+  assert.equal(await later(TASK_ADD_LIMITS.signIn[0]!.windowMs + 1000, () => outcome(addTask(s))), 'ok');
+});
+
+test('247 follow-up: tasks have a deployment-wide ceiling every ten minutes and a day, and one sign-in a day of its own', async () => {
+  const s = await taskSetup();
+  const tokens = Array.from({ length: 16 }, (_, i) => `browser-${i}`);
+  for (const t of tokens) await signInAs(s, t);
+  // Ten minutes: sign-ins under their own limits together reach the deployment's.
+  let added = 0;
+  for (const t of tokens.slice(0, 3)) for (let i = 0; i < TASK_ADD_LIMITS.signIn[0]!.max; i++) if ((await outcome(addTask(s, t))) === 'ok') added++;
+  assert.equal(added, TASK_ADD_LIMITS.everyone[0]!.max);
+  assert.equal(await outcome(addTask(s, tokens[10])), 'rateLimited', 'a fresh sign-in too');
+
+  // A day: over many ten-minute windows.
+  const s2 = await taskSetup();
+  for (const t of tokens) await signInAs(s2, t);
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    let mine = 0;
+    for (let w = 0; w < 9; w++) {
+      for (let i = 0; i < TASK_ADD_LIMITS.signIn[0]!.max; i++) if ((await outcome(addTask(s2, tokens[0]))) === 'ok') mine++;
+      now += 11 * 60_000;
+    }
+    assert.equal(mine, TASK_ADD_LIMITS.signIn[1]!.max, 'one sign-in\'s day');
+    await assert.rejects(addTask(s2, tokens[0]), /Try again in \d+ hours\./);
+    let all = mine;
+    for (let w = 0; w < 12; w++) {
+      for (const t of tokens.slice(1, 3)) for (let i = 0; i < TASK_ADD_LIMITS.signIn[0]!.max; i++) if ((await outcome(addTask(s2, t))) === 'ok') all++;
+      now += 11 * 60_000;
+    }
+    assert.equal(all, TASK_ADD_LIMITS.everyone[1]!.max, 'the deployment\'s day');
+    const before = snapshot(s2);
+    assert.equal(await outcome(addTask(s2, tokens[15])), 'rateLimited');
+    assert.equal(snapshot(s2), before);
+  } finally {
+    Date.now = realNow;
+  }
+  assert.equal(s2.rows('projectTasks').length, TASK_ADD_LIMITS.everyone[1]!.max);
+});
+
+test('247 follow-up: a runner far over its task cap takes no more by hand; over it but under twice, Mike\'s still go in', async () => {
+  const s = await taskSetup();
+  await addTask(s);
+  await runTaskJobs(s);
+  const row = s.rows('runnerStorage').find((r) => r.runnerId === MINI)!;
+  await s.ctx.db.patch(row._id, { taskRows: TASK_HARD_CAP.rows / 2 + 10 });
+  assert.equal(await outcome(addTask(s)), 'ok', 'over the runner cap, under twice it');
+  for (const counts of [{ taskRows: TASK_HARD_CAP.rows }, { taskRows: 10, taskBytes: TASK_HARD_CAP.bytes - 10 }]) {
+    await s.ctx.db.patch(row._id, counts);
+    const before = snapshot(s);
+    s.resetReads();
+    assert.equal(await outcome(addTask(s)), 'full');
+    assert.equal(snapshot(s), before);
+    assert.ok(s.reads() < 10, `refused after ${s.reads()} reads`);
+  }
+});
+
+test('247 follow-up: a runner with more tasks than its first count could read is still capped, at another cap\'s worth', async () => {
+  const s = await taskSetup();
+  // Rows from before any counts, more than one count may read, on another project.
+  const old = { projectId: 'p2', type: 'task', title: 'old', state: 'todo', threadIds: [], by: 'agent', rev: 1, createdAt: 'x', updatedAt: 'x' };
+  for (let i = 0; i < TASK_HARD_CAP.rows / 2 + 5; i++) await s.ctx.db.insert('projectTasks', { runnerId: MINI, id: `t_old${String(i).padStart(6, '0')}`, number: i + 1, order: i + 1, ...old } as never);
+  // The first add here doesn't count them itself (its own read of the project is enough): a job does.
+  assert.equal(await outcome(addTask(s)), 'ok');
+  assert.equal(taskCounts(s).rows, undefined);
+  await runTaskJobs(s);
+  const row = s.rows('runnerStorage').find((r) => r.runnerId === MINI)!;
+  assert.equal(row.taskCountFull, true);
+  assert.equal(row.taskRows, TASK_HARD_CAP.rows / 2);
+  // From there, each add counts, so the cap comes another cap's worth on.
+  await s.ctx.db.patch(row._id, { taskRows: TASK_HARD_CAP.rows - 1 });
+  assert.equal(await outcome(addTask(s)), 'ok');
+  assert.equal(await outcome(addTask(s, OTHER_TOKEN)), 'full');
+});
+
+test('247 follow-up: a missing, foreign or empty parent, refused before the project\'s tasks are read', async () => {
+  const s = await taskSetup();
+  // A project with plenty in it, so a refusal after its read would show.
+  const old = { projectId: 'p1', type: 'task', title: 'old', state: 'todo', threadIds: [], by: 'agent', rev: 1, createdAt: 'x', updatedAt: 'x' };
+  for (let i = 0; i < 300; i++) await s.ctx.db.insert('projectTasks', { runnerId: MINI, id: `t_old${String(i).padStart(6, '0')}`, number: i + 1, order: i + 1, ...old } as never);
+  // One with an odd number from before: the next is still a whole one.
+  await s.ctx.db.insert('projectTasks', { runnerId: MINI, id: 't_oddnumber', number: 999.5, order: 400.25, ...old } as never);
+  const top = await addTask(s, TOKEN, 'Top');
+  assert.equal(top.number, 1000);
+  assert.equal(top.order, 401.25);
+  const other = await call(s.ctx, phone.createTask, { token: TOKEN, runnerId: MINI, projectId: 'p2', title: 'Elsewhere' });
+  const before = snapshot(s);
+  s.resetReads();
+  assert.equal(await outcome(addTask(s, TOKEN, 'x', { parentId: 't_missing01' })), 'badArgs');
+  assert.equal(await outcome(addTask(s, TOKEN, 'x', { parentId: other.id })), 'badArgs', 'a task of another project');
+  assert.equal(snapshot(s), before);
+  assert.ok(s.reads() < 20, `refused after ${s.reads()} reads`);
+  const sub = await addTask(s, TOKEN, 'Under it', { parentId: top.id });
+  assert.equal(sub.parentId, top.id);
+  // An empty parent is a top-level task, after the others.
+  const flat = await addTask(s, TOKEN, 'Flat', { parentId: '' });
+  assert.equal(flat.parentId, undefined);
+  assert.equal(flat.order, top.order + 1);
+});

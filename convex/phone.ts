@@ -5,7 +5,7 @@
 // marks done or failed. Nothing here touches a runner directly.
 import { ConvexError, v, type Infer } from 'convex/values';
 import { action, internalMutation, internalQuery, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
-import { internal } from './_generated/api';
+import { components, internal } from './_generated/api';
 import { AUTH_SECRET, P256DH, endpointProblem } from './webPushEndpoint';
 import type { Doc, Id } from './_generated/dataModel';
 import { command as commandMachine, queued } from './machines';
@@ -14,10 +14,10 @@ import { checkPhoneToken, hasLiveKey, pageLimit, readRunnerOrder, readStarredMod
 import { API_VERSION } from './version';
 import { pushOff } from './pushHealth';
 import { imagesFrom, phoneImage, replyImagesFrom, siteUrl } from './share';
-import { commandStorageIds, countTasks, deleteIfUnused, endCommandFiles, eventBodyAnswer, finishedArgs, MAX_FILES_PER_COMMAND, readEventBody, storedTask, takeBounded, TASK_READ_BYTES } from './sync';
+import { commandStorageIds, countTasks, deleteIfUnused, endCommandFiles, eventBodyAnswer, finishedArgs, keptTaskUsage, MAX_FILES_PER_COMMAND, readEventBody, storedTask, takeBounded, TASK_READ_BYTES, taskUsage } from './sync';
 import { webLinksOnly, docBytes, holdReviewNumbers, holdThreadTimes, isReadableTime } from './runnerAccess';
 import { HEADS_MARK } from './projectHeads';
-import { badProjectTask, TASK_NUMBER_MAX, TASK_TITLE_MAX, taskBytes } from '../runner/src/project-task-limits';
+import { badProjectTask, MAX_TASK_BYTES_PER_RUNNER, MAX_TASKS_PER_RUNNER, TASK_DOC_MAX, TASK_NUMBER_MAX, TASK_TITLE_MAX, taskBytes } from '../runner/src/project-task-limits';
 import { notesOf } from './projectNotes';
 import { UPLOAD_CLAIM_MS, newClaim } from './uploads';
 import {
@@ -817,47 +817,119 @@ export const setTaskState = mutation({
   },
 });
 
+// Tasks added by hand from a phone or browser (Daybreak 247's follow-up): a
+// stale or stolen sign-in could otherwise add rows without end, as a runner's
+// cap (MAX_TASKS_PER_RUNNER) never refused Mike's own. Now each add counts,
+// before anything is read or written, per sign-in (30 every ten minutes, 200
+// a day) and deployment-wide (60 every ten minutes, 400 a day), in the same
+// fixed-window counters hosted pages use (the artifactData component's
+// writeLimits, pruned hourly); typing tasks in by hand stays far inside them.
+// And a runner already at twice its cap in rows or bytes takes no more from
+// anyone: over the cap but under that, Mike's still go in, as before. That's
+// from its kept counts (runnerStorage, sync.ts countTasks), which every writer
+// keeps up. A runner without them yet (the main key's never makes them) has
+// them counted by a job of their own after its first add here (countTasksOf),
+// not in this mutation, which reads the project's tasks already. Counts
+// marked full started at the cap, so a runner past it before the counts
+// still takes at most another cap's worth.
+const TASK_MINUTE = 60_000;
+export const TASK_ADD_LIMITS = {
+  signIn: [{ max: 30, windowMs: 10 * TASK_MINUTE }, { max: 200, windowMs: 24 * 60 * TASK_MINUTE }],
+  everyone: [{ max: 60, windowMs: 10 * TASK_MINUTE }, { max: 400, windowMs: 24 * 60 * TASK_MINUTE }],
+} as const;
+export const TASK_HARD_CAP = { rows: 2 * MAX_TASKS_PER_RUNNER, bytes: 2 * MAX_TASK_BYTES_PER_RUNNER };
+const TOO_MANY_TASKS = { kind: 'full', message: 'That runner has far too many tasks stored already: add this one on that Mac instead.' } as const;
+
+function taskAddLimits(tokenId: Id<'tokens'>) {
+  return [
+    ...TASK_ADD_LIMITS.signIn.map((l) => ({ key: `task:signIn:${l.windowMs}:${tokenId}`, max: l.max, windowMs: l.windowMs })),
+    ...TASK_ADD_LIMITS.everyone.map((l) => ({ key: `task:everyone:${l.windowMs}`, max: l.max, windowMs: l.windowMs })),
+  ];
+}
+
+function waitText(ms: number): string {
+  const minutes = Math.max(1, Math.ceil(ms / TASK_MINUTE));
+  const hours = Math.ceil(minutes / 60);
+  return minutes === 1 ? 'a minute' : minutes < 60 ? `${minutes} minutes` : hours === 1 ? 'an hour' : `${hours} hours`;
+}
+
+// A runner's task counts, made once in a job of their own (createTask).
+export const countTasksOf = internalMutation({
+  args: { runnerId: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { runnerId }) => {
+    if (!(await keptTaskUsage(ctx, runnerId))) await taskUsage(ctx, runnerId);
+    return null;
+  },
+});
+
 // Adds a task or question to a project from the website or the phone (API 125),
 // at the end of its list (or its parent's), as Mike's. Written here like
 // setTaskState; the runner follows the table and takes it. A runner adding
 // one at the same moment could give the same #number; each keeps its own id.
+// Limited as TASK_ADD_LIMITS says; a refused one throws, so writes nothing.
 export const createTask = mutation({
   args: { token: v.string(), runnerId: v.string(), projectId: v.string(), title: v.string(), type: v.optional(v.union(v.literal('task'), v.literal('question'))), parentId: v.optional(v.string()) },
   returns: projectTask,
-  handler: async (ctx, { token, runnerId, projectId, title, type, parentId }) => {
-    await checkPhoneToken(ctx, token);
+  handler: async (ctx, { token, runnerId, projectId, title, type, parentId: givenParent }) => {
+    const me = await checkPhoneToken(ctx, token);
+    // An empty parent is none.
+    const parentId = givenParent || undefined;
     const clean = title.replace(/\s+/g, ' ').trim().replace(/\.$/, '');
     if (!clean) throw new ConvexError({ kind: 'badArgs', message: 'A task needs a title.' });
     if (clean.length > TASK_TITLE_MAX) throw new ConvexError({ kind: 'badArgs', message: `Keep the title to ${TASK_TITLE_MAX} characters or fewer.` });
+    const limits = taskAddLimits(me.id);
+    const room = await ctx.runMutation(components.artifactData.lib.checkWrite, { limits });
+    if (!room.ok) throw new ConvexError({ kind: 'rateLimited', message: `Too many tasks added for now. Try again in ${waitText(room.retryAfterMs)}.` });
     const project = await ctx.db.query('projects').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', projectId)).unique();
     if (!project) throw new ConvexError({ kind: 'notFound', message: 'That project is gone.' });
-    const { page: rows } = await takeBounded(
-      ctx.db.query('projectTasks').withIndex('by_runner_project_closedAt', (q) => q.eq('runnerId', runnerId).eq('projectId', projectId)),
-      PROJECT_TASKS_MAX * 8,
-      TASK_READ_BYTES,
-    );
-    if (parentId && !rows.some((t) => t.id === parentId)) throw new ConvexError({ kind: 'badArgs', message: 'That parent task is gone.' });
-    const siblings = rows.filter((t) => (t.parentId ?? null) === (parentId ?? null));
+    // What's refused is found with a row or two, before the project's tasks
+    // are read: a refusal throws, so it counts against no limit.
+    if (parentId) {
+      const parent = await ctx.db.query('projectTasks').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', parentId)).first();
+      if (!parent || parent.projectId !== projectId) throw new ConvexError({ kind: 'badArgs', message: 'That parent task is gone.' });
+    }
+    // Room for the largest task there could be, so nothing is refused once its project's tasks are read.
+    const used = await keptTaskUsage(ctx, runnerId);
+    if (used && (used.rows + 1 > TASK_HARD_CAP.rows || used.bytes + TASK_DOC_MAX > TASK_HARD_CAP.bytes)) throw new ConvexError(TOO_MANY_TASKS);
     const now = new Date().toISOString();
-    const task = {
+    const draft = {
       id: `t_${Math.random().toString(36).slice(2, 12).padEnd(10, '0')}`,
-      number: Math.min(TASK_NUMBER_MAX, Math.max(0, ...rows.map((t) => t.number)) + 1),
+      number: 1,
       projectId,
       type: type ?? ('task' as const),
       title: clean,
       state: 'todo' as const,
       ...(parentId ? { parentId } : {}),
       threadIds: [],
-      order: Math.max(0, ...siblings.map((t) => t.order)) + 1,
+      order: 1,
       by: 'you' as const,
       rev: 1,
       createdAt: now,
       updatedAt: now,
     };
-    const problem = badProjectTask(task);
+    const problem = badProjectTask(draft);
     if (problem) throw new ConvexError({ kind: 'badArgs', message: problem });
+    const { page: rows } = await takeBounded(
+      ctx.db.query('projectTasks').withIndex('by_runner_project_closedAt', (q) => q.eq('runnerId', runnerId).eq('projectId', projectId)),
+      PROJECT_TASKS_MAX * 8,
+      TASK_READ_BYTES,
+    );
+    const siblings = rows.filter((t) => (t.parentId ?? null) === (parentId ?? null));
+    // Numbered and placed after the rest, whatever odd numbers older rows
+    // hold: a whole number in range and a finite order, so the task that
+    // passed as a draft passes now (its size grows by a few digits at most).
+    const highest = (xs: number[]) => xs.reduce((m, x) => (Number.isFinite(x) && x > m ? x : m), 0);
+    const task = {
+      ...draft,
+      number: Math.min(TASK_NUMBER_MAX, Math.floor(highest(rows.map((t) => t.number))) + 1),
+      order: highest(siblings.map((t) => t.order)) + 1,
+    };
+    const late = badProjectTask(task);
+    if (late) throw new ConvexError({ kind: 'badArgs', message: late });
+    if (!used) await ctx.scheduler.runAfter(0, internal.phone.countTasksOf, { runnerId });
+    await ctx.runMutation(components.artifactData.lib.countWrite, { limits });
     await ctx.db.insert('projectTasks', { runnerId, ...task });
-    // Mike's own, so never refused for its runner's cap, but counted in it.
     await countTasks(ctx, runnerId, 1, taskBytes(task));
     return task;
   },
