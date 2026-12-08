@@ -171,6 +171,10 @@ jobs:
         # are kept for a job that was stopped too.
         run: THREADBEAR_NODE="$(command -v node)" ./check.sh --runner --local
 
+      - name: Runner deploy tests (macOS)
+        if: runner.os == 'macOS' && matrix.node == '24'
+        run: THREADBEAR_NODE="$(command -v node)" bash runner/test/deploy/run.sh
+
       - name: Keep check.sh's logs
         if: failure() || cancelled()
         run: |

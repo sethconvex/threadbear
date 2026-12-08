@@ -646,7 +646,7 @@ files_ok=1
 # tests went with app/ and dock/, 2 Dec 2026.)
 linux_ok=0
 if [ "$QUICK" = 1 ] && [ "$ALL" = 0 ] && [ -s "$changed" ] \
-  && ! grep -qE '^ios/|^check\.sh$' "$changed"; then linux_ok=1; fi
+  && ! grep -qE '^ios/|^check\.sh$|^runner/(scripts/[^/]*\.(mjs|sh)$|launch\.mjs$|launcher/|test/deploy/|src/(convex-admin|platform|rpc-auth|safe-git|secure-url|startup-env|system-tools|trusted-fs)\.ts$)' "$changed"; then linux_ok=1; fi
 # --runner is only Node, whatever changed: the runner's self-update sends
 # it from a clone on main, where nothing has, and with Tinker Desk away a
 # Linux host should still take it rather than this Mac (Codex, 9 Nov).
@@ -679,7 +679,8 @@ if [ "$QUICK" = 1 ]; then
   if [ -n "$ONLY" ]; then MAC_WHY="--only names a step that needs one"
   elif [ "$ALL" = 1 ]; then MAC_WHY="--all"
   elif [ ! -s "$changed" ]; then MAC_WHY="nothing changed from main, so it runs everything"
-  else MAC_WHY="it changes ios/ or check.sh"; fi
+  elif grep -qE '^ios/|^check\.sh$' "$changed"; then MAC_WHY="it changes ios/ or check.sh"
+  else MAC_WHY="it changes runner deploy files"; fi
 fi
 
 # The disk a run wants free on its host. On 7 Nov Tinker Desk fell under 1 GiB

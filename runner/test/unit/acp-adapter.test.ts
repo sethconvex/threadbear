@@ -19,7 +19,7 @@ import { remoteCardShowsAll } from '../../src/tools.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
 import { FakeAccounts, makeHarness } from '../helpers/fakes.ts';
 import type { AdapterOutput, QuestionAnswer, QuestionRequest, SessionSink, StartSessionOptions, ToolApprovalAnswer, ToolApprovalRequest } from '../../src/adapters/types.ts';
-import { SessionUsageLimitError } from '../../src/adapters/types.ts';
+import { SessionNetworkError, SessionUsageLimitError } from '../../src/adapters/types.ts';
 import type { Account, PermissionMode } from '../../src/protocol.ts';
 import { nullLogger } from '../../src/log.ts';
 import { ProcessRegistry } from '../../src/proc.ts';
@@ -4475,6 +4475,74 @@ test('ACP_NETWORK_TEXT matches Bun, undici, TLS and WebSocket drops without matc
     'Invalid API key',
   ]) {
     assert.ok(!ACP_NETWORK_TEXT.test(s), s);
+  }
+});
+
+test('ACP process crash with network words in stderr tail stays a plain crash, while structured network turn.failure still exits as SessionNetworkError', async () => {
+  // 1. Plain crash with EPIPE / ECONNREFUSED / fetch failed in stderr tail -> NOT SessionNetworkError.
+  const r1 = rig();
+  const s1 = r1.start();
+  try {
+    await ready(r1, s1);
+    s1.send({ id: 't-crash', text: 'hang', images: [] });
+    await until(() => Boolean((s1 as unknown as { turn?: { dispatched?: boolean } }).turn?.dispatched), 5000);
+    const stderrCrash = new Error('The agent exited (code 1)\nError: write EPIPE\nconnect ECONNREFUSED 127.0.0.1:8080\nfetch failed');
+    (s1 as unknown as { proc: { onExit?: (e?: Error) => void } }).proc.onExit?.(stderrCrash);
+    await r1.exited();
+    const err1 = r1.exitError();
+    assert.ok(err1, 'exit error recorded');
+    assert.ok(!(err1 instanceof SessionNetworkError), 'stderr network words must not turn a crash into SessionNetworkError');
+    assert.match(err1.message, /The agent exited \(code 1\)/);
+  } finally {
+    (s1 as unknown as { proc: { kill: () => void } }).proc.kill();
+  }
+
+  // 2. Structured network failure recorded on the turn before process exit -> SessionNetworkError.
+  const r2 = rig();
+  const s2 = r2.start();
+  try {
+    await ready(r2, s2);
+    s2.send({ id: 't-net', text: 'hang', images: [] });
+    await until(() => Boolean((s2 as unknown as { turn?: { dispatched?: boolean } }).turn?.dispatched), 5000);
+    (s2 as unknown as { turn: { failure?: { message: string } } }).turn.failure = { message: 'getaddrinfo ENOTFOUND api.example.com' };
+    (s2 as unknown as { proc: { onExit?: (e?: Error) => void } }).proc.onExit?.(new Error('The agent exited (code 1)'));
+    await r2.exited();
+    const err2 = r2.exitError();
+    assert.ok(err2 instanceof SessionNetworkError, 'structured network failure before exit keeps SessionNetworkError');
+    assert.match(err2.message, /ENOTFOUND/);
+  } finally {
+    (s2 as unknown as { proc: { kill: () => void } }).proc.kill();
+  }
+
+  // 3. Stderr quota exhaustion on exit still classifies as SessionUsageLimitError.
+  const r3 = rig();
+  const s3 = r3.start();
+  try {
+    await ready(r3, s3);
+    s3.send({ id: 't-quota', text: 'hang', images: [] });
+    await until(() => Boolean((s3 as unknown as { turn?: { dispatched?: boolean } }).turn?.dispatched), 5000);
+    (s3 as unknown as { proc: { onExit?: (e?: Error) => void } }).proc.onExit?.(new Error('The agent exited (code 1)\nQuota exceeded, upgrade your subscription'));
+    await r3.exited();
+    const err3 = r3.exitError();
+    assert.ok(err3 instanceof SessionUsageLimitError, 'stderr quota exhaustion still exits as SessionUsageLimitError');
+  } finally {
+    (s3 as unknown as { proc: { kill: () => void } }).proc.kill();
+  }
+
+  // 4. Generic turn.failure (e.g. "Internal error") plus stderr quota exit still classifies as SessionUsageLimitError.
+  const r4 = rig();
+  const s4 = r4.start();
+  try {
+    await ready(r4, s4);
+    s4.send({ id: 't-quota-generic', text: 'hang', images: [] });
+    await until(() => Boolean((s4 as unknown as { turn?: { dispatched?: boolean } }).turn?.dispatched), 5000);
+    (s4 as unknown as { turn: { failure?: { message: string } } }).turn.failure = { message: 'Internal error' };
+    (s4 as unknown as { proc: { onExit?: (e?: Error) => void } }).proc.onExit?.(new Error('The agent exited (code 1)\nQuota exceeded, upgrade your subscription'));
+    await r4.exited();
+    const err4 = r4.exitError();
+    assert.ok(err4 instanceof SessionUsageLimitError, 'generic turn.failure must not hide stderr quota exhaustion');
+  } finally {
+    (s4 as unknown as { proc: { kill: () => void } }).proc.kill();
   }
 });
 

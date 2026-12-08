@@ -811,8 +811,24 @@ export class AcpSession implements AgentSession {
     this.proc.onExit = (err) => {
       const turn = this.turn;
       if (err && turn && !turn.interrupted) {
-        const fail = turn.quota ? this.failureFor(turn) : this.failureFor(turn, err);
-        if (fail.errorKind === 'usageLimit' || fail.errorKind === 'network' || turn.quota || this.watch.state.kind === 'diagnosing') {
+        // Only classify network errors from structured turn diagnostics
+        // (turn.quota / turn.failure), never raw process stderr tails attached
+        // to `err`: a crash whose last 5 stderr lines mention EPIPE or
+        // ECONNREFUSED is a crash, not an API outage. Still keep usageLimit
+        // detection when a CLI prints a quota error to stderr and exits
+        // (even after a generic turn.failure such as "Internal error").
+        const fail = turn.quota || turn.failure || this.watch.state.kind === 'diagnosing' ? this.failureFor(turn) : undefined;
+        if (fail && (fail.errorKind === 'usageLimit' || fail.errorKind === 'network' || turn.quota)) {
+          this.exited(exitErrorFor(fail, err.message, err));
+          return;
+        }
+        if (outOfUsage({ message: err.message })) {
+          const name = providerName(this.deps.agent.provider);
+          const msg = `${this.opts.account.id} is out of ${name} usage, so ${name} stopped before doing anything (${err.message.replace(/[.\s]+$/, '')}).`;
+          this.exited(new SessionUsageLimitError(msg, { cause: err }));
+          return;
+        }
+        if (fail && this.watch.state.kind === 'diagnosing') {
           this.exited(exitErrorFor(fail, err.message, err));
           return;
         }

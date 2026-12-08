@@ -529,6 +529,135 @@ test('mailWatch: at most four acts a day', async () => {
   assert.equal(c.started[0].careful, true);
 });
 
+test('mailWatch: a throwing apply in a batch still saves earlier emails as seen and continues the batch', async () => {
+  const e1: Email = { ...APPLE, id: 'b1', subject: 'First' };
+  const e2: Email = { ...APPLE, id: 'b2', subject: 'Second (throws)' };
+  const e3: Email = { ...APPLE, id: 'b3', subject: 'Third' };
+  const e4: Email = { ...APPLE, id: 'b4', subject: 'Fourth (wakes then throws)' };
+  const home = tmpDir();
+  const userHome = tmpDir();
+  fs.writeFileSync(path.join(userHome, 'MEMORY.md'), DECISIONS);
+  const woke: string[] = [];
+  const started: string[] = [];
+  const warned: string[] = [];
+  const marked: MailDecision[][] = [];
+  let failSecond = true;
+  const w = new MailWatch({
+    home,
+    userHome,
+    clock: fakeClock(Date.parse('2026-11-20T08:05:00Z')),
+    log: { ...quietLog, warn: (m: string) => void warned.push(m) } as unknown as Logger,
+    timeZone: 'Australia/Perth',
+    looks: () => true,
+    settings: () => ({ command: 'fetch', markCommand: 'mark', decisions: [path.join(userHome, 'MEMORY.md')] }),
+    run: async () => JSON.stringify([e1, e2, e3, e4]),
+    mark: async (_cmd, decisions) => {
+      marked.push(decisions);
+    },
+    generate: async (p): Promise<ModelResult<string>> => {
+      if (p.strong) return { ok: true, value: JSON.stringify({ ok: true, why: 'covered' }), model: 'opus' };
+      return {
+        ok: true,
+        model: 'haiku',
+        value: sortAnswer([
+          { id: 'b1', act: { what: 'First act', decision: 'Resubmit to App Review without asking' } },
+          { id: 'b2', act: { what: 'Second act', decision: 'Resubmit to App Review without asking' } },
+          { id: 'b3', act: { what: 'Third act', decision: 'Resubmit to App Review without asking' } },
+          { id: 'b4', wake: ['403bb720'], act: { what: 'Fourth act', decision: 'Resubmit to App Review without asking' } },
+        ]),
+      };
+    },
+    host: {
+      mailThreads: () => [PARKED],
+      wakeForMail: (id) => (woke.push(id), true),
+      holdMail: () => true,
+      passMail: () => true,
+      send: () => true,
+      start: (r) => {
+        if (r.title.includes('Second') && failSecond) throw new Error('start failed');
+        if (r.title.includes('Fourth')) throw new Error('start failed after wake');
+        started.push(r.title);
+        return `started-${started.length}`;
+      },
+      open: () => false,
+    },
+  });
+
+  await w.look();
+  assert.deepEqual(started, ['Email: First', 'Email: Third']);
+  assert.equal(woke.length, 1);
+  // b1, b3 and b4 (which already woke PARKED) are persisted as seen; b2 threw before any side effect so stays unseen to retry.
+  assert.deepEqual(w.read().seen, ['b1', 'b3', 'b4']);
+  // b4's failed act after waking PARKED is piled for the owner and reported to markCommand.
+  assert.deepEqual(w.read().pile.map((p) => [p.email.id, p.action]), [['b4', 'Fourth act']]);
+  const b4Marked = marked[0]?.find((d) => d.email.id === 'b4');
+  assert.equal(b4Marked?.outcome, 'handled');
+  assert.deepEqual(b4Marked?.actions, ['woke', 'piled']);
+  assert.match(warned.join('\n'), /failed to handle email/);
+  assert.match(warned.join('\n'), /failed to act on email/);
+
+  // Next look retries only b2 and does not re-act on b1, b3 or re-wake b4.
+  failSecond = false;
+  await w.look();
+  assert.deepEqual(started, ['Email: First', 'Email: Third', 'Email: Second (throws)']);
+  assert.equal(woke.length, 1);
+  assert.deepEqual(w.read().seen, ['b1', 'b3', 'b4', 'b2']);
+});
+
+test('mailWatch: a rejected check after handover giveUp stops the batch without waking later emails', async () => {
+  const e1: Email = { ...APPLE, id: 'h1', subject: 'First' };
+  const e2: Email = { ...PETER, id: 'h2', subject: 'Second' };
+  const home = tmpDir();
+  const userHome = tmpDir();
+  fs.writeFileSync(path.join(userHome, 'MEMORY.md'), DECISIONS);
+  let rejectCheck!: (err: Error) => void;
+  let fire!: () => void;
+  const woke: string[] = [];
+  const w = new MailWatch({
+    home,
+    userHome,
+    clock: { now: () => Date.parse('2026-11-20T08:05:00Z'), setTimeout: (fn: () => void) => ((fire = fn), { cancel() {} }) },
+    log: quietLog,
+    timeZone: 'Australia/Perth',
+    looks: () => true,
+    settings: () => ({ command: 'fetch', decisions: [path.join(userHome, 'MEMORY.md')] }),
+    run: async () => JSON.stringify([e1, e2]),
+    generate: (p) =>
+      p.strong
+        ? new Promise((_resolve, reject) => {
+            rejectCheck = reject;
+          })
+        : Promise.resolve({
+            ok: true,
+            model: 'haiku',
+            value: sortAnswer([
+              { id: 'h1', act: { what: 'First act', decision: 'Resubmit to App Review without asking' } },
+              { id: 'h2', wake: ['403bb720'] },
+            ]),
+          }),
+    host: {
+      mailThreads: () => [PARKED],
+      wakeForMail: (id) => (woke.push(id), true),
+      holdMail: () => true,
+      passMail: () => true,
+      send: () => true,
+      start: () => 'started-1',
+      open: () => false,
+    },
+  });
+  const looking = w.look();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  const stopping = w.stopAndWait(180_000);
+  fire();
+  await stopping;
+  const savedAfterGiveUp = w.read();
+  rejectCheck(new Error('model torn down'));
+  await assert.rejects(looking, /model torn down/);
+  assert.deepEqual(woke, [], 'must not wake h2 after handover gave up');
+  assert.deepEqual(w.read(), savedAfterGiveUp, 'must not write after handover gave up');
+});
+
 test('mailWatch: the pieces', () => {
   assert.equal(quoted('Resubmit to  App Review without asking', DECISIONS), true);
   assert.equal(quoted('short', DECISIONS), false);

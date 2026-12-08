@@ -537,14 +537,27 @@ export class MailWatch {
           const batchDecisions: MailDecision[] = [];
           for (const email of batch) {
             const a = answer.get(email.id);
-            const d = a
-              ? await this.apply(email, a, threads, decisions, settings, s, out, hasDigest)
-              : ({ email: decisionEmail(email), outcome: 'ignored', actions: [] } satisfies MailDecision);
+            const before = out.woke + out.passed + out.held + out.acted + out.piled;
+            let d: MailDecision;
+            try {
+              d = a
+                ? await this.apply(email, a, threads, decisions, settings, s, out, hasDigest)
+                : ({ email: decisionEmail(email), outcome: 'ignored', actions: [] } satisfies MailDecision);
+            } catch (e) {
+              this.checking = undefined;
+              if (e instanceof GaveUp || this.gaveUp) throw e;
+              this.d.log.warn('email watch: failed to handle email', { emailId: email.id, error: String((e as Error)?.message ?? e).slice(0, 300) });
+              if (out.woke + out.passed + out.held + out.acted + out.piled > before) {
+                s.seen.push(email.id);
+                this.write(s);
+              }
+              continue;
+            }
             batchDecisions.push(d);
             loggedDecisions.push({ id: d.email.id, outcome: d.outcome, actions: d.actions, ...(d.why ? { why: d.why } : {}) });
             s.seen.push(email.id);
+            this.write(s);
           }
-          this.write(s);
           await this.markDecisions(settings, batchDecisions);
           this.carryOn();
         }
@@ -675,25 +688,33 @@ export class MailWatch {
       this.checking = undefined;
       if (ok) {
         const text = actText(email, a.act);
-        let where: string | undefined;
-        if (t && (!t.provider || t.provider === 'claude') && this.d.host.send(t.id, text, 'An email it can deal with came in', { outside: true })) {
-          where = `"${t.title}"`;
-          addThread(t);
-        } else {
-          const cwd = folderOf(settings, this.d.userHome);
-          const title = cutSafely(`Email: ${email.subject ?? name}`, 80);
-          // A new act thread follows docs/protocol/outside.md: starts on Auto
-          // (`careful: true`, tainted by startedBy), not held back from acting
-          // on the user's standing decision.
-          const id = this.d.host.start({ text, title, cwd, why: `Email from ${email.from ?? 'someone'}`, careful: true });
-          where = `a new thread (${id.slice(0, 8)})`;
-          addThread({ id, title });
+        try {
+          let where: string | undefined;
+          if (t && (!t.provider || t.provider === 'claude') && this.d.host.send(t.id, text, 'An email it can deal with came in', { outside: true })) {
+            where = `"${t.title}"`;
+            addThread(t);
+          } else {
+            const cwd = folderOf(settings, this.d.userHome);
+            const title = cutSafely(`Email: ${email.subject ?? name}`, 80);
+            // A new act thread follows docs/protocol/outside.md: starts on Auto
+            // (`careful: true`, tainted by startedBy), not held back from acting
+            // on the user's standing decision.
+            const id = this.d.host.start({ text, title, cwd, why: `Email from ${email.from ?? 'someone'}`, careful: true });
+            where = `a new thread (${id.slice(0, 8)})`;
+            addThread({ id, title });
+          }
+          acted = true;
+          out.acted++;
+          addAction('acted');
+          s.acts.count++;
+          if (hasDigest) s.done.push({ line: `${a.act.what} (${name}), in ${where}, because: ${a.act.decision}`, at: now });
+        } catch (e) {
+          // If no earlier action ran for this email, rethrow so it stays unseen
+          // and retries next look. If it already woke/passed/held a thread, keep
+          // going so it is marked seen, piled for the owner, and reported to markCommand.
+          if (actions.length === 0) throw e;
+          this.d.log.warn('email watch: failed to act on email', { emailId: email.id, error: String((e as Error)?.message ?? e).slice(0, 300) });
         }
-        acted = true;
-        out.acted++;
-        addAction('acted');
-        s.acts.count++;
-        if (hasDigest) s.done.push({ line: `${a.act.what} (${name}), in ${where}, because: ${a.act.decision}`, at: now });
       }
     }
     if (hasDigest && !acted && a.pile) {

@@ -1337,9 +1337,12 @@ test("a build's own checks are no more than tb land's: the same steps, command a
   assert.match(sh, /^\s*local name="runner unit tests" /m);
   assert.deepEqual(LAND_CHECK_STEPS, ['runner typecheck', 'runner unit tests']);
   // --runner (a build's, on a check host) is --quick with less, so the deploy
-  // tests, which --quick leaves out, aren't something only a build runs.
+  // tests, which run in --quick on macOS and not --runner, aren't something
+  // only a build runs.
   assert.match(sh, /^\s*--runner\) QUICK=1; RUNNER_ONLY=1 ;;$/m);
-  assert.match(sh, /if \[ "\$QUICK" = 0 \]; then\n\s*if needed '[^']*'; then\n\s*step "runner deploy tests" /);
+  assert.match(sh, /if \[ "\$RUNNER_ONLY" = 0 \] && in_part "runner deploy tests"; then[\s\S]*?step "runner deploy tests" /);
+  const remote = fs.readFileSync(new URL('../../../scripts/check-remote.sh', import.meta.url), 'utf8');
+  assert.match(remote, /runner\/\(scripts\/\[\^\/\]\*\\\.\(mjs\|sh\)\$\|launch\\\.mjs\$\|launcher\/\|test\/deploy\/\|src\//);
   // This repo's landings run one of the commands that counts.
   const patch = fs.readFileSync(new URL('../../../.threadbear/patches/checks.ts', import.meta.url), 'utf8');
   const check = /^\s*check: "([^"]+)",$/m.exec(patch)?.[1];
