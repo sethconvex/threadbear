@@ -335,7 +335,7 @@ message box does the same with your picks. To send with some left
 unanswered, press ⌘Return.
 
 When an ask is about pictures the agent put up to compare, its button can
-open that comparison window straight from the card.
+open the review pane straight from the card.
 
 A reply can have buttons partway through it, beside the line they're
 about, so you can set jobs off as you read without typing: one starts a
@@ -379,61 +379,28 @@ sends. Your answer stays while the board is closed, until you reload the
 page.
 
 In the thread, a review's card shows the agent's lead and each option's
-small picture and name. Click one to open the comparison window on that
-option, or the card's button to start at the beginning. A review from a
-thread on another Mac opens on that Mac.
+small picture and name. Click one to open the review pane on that
+option, or the card's button to start at the beginning. Reviews from threads on
+other runners (API 131+) load and answer in the same pane through Convex.
 
-With the **Reviews beside the thread** [experiment](#experiments) on, the
-desktop app on a Mac opens a review in the pane beside the thread instead,
-which goes wide enough for it and back when you close it. You see one option
-at a time: its pictures, pages, clips and sounds one under the other, with the
-agent's notes under each (a note about one picture is under that picture; in
-the comparison window and on the phone it follows the option's note, with the
-picture's name). A page is live, a clip plays where it is, and a
-sound has a play bar; once you've clicked in the pane, Space plays or pauses
-the clip or sound you're on. A note with a small coloured ring points at part of the
-picture, circled there in the same colour; the pen on the pane's bar hides
-those marks, and then one shows only while you point at its note. Along the
-bottom is a small picture of every option: click one to see it, and tick the
-ones you want. Ticks show as chips over the message box, each with × to take
-it back, and your next message (or Return with nothing typed) sends them as
-the review's answer with whatever you wrote or pasted. Another chip names the
-option you're looking at, the picture, and how far into a clip: your next
-message tells the agent, so it knows which one you mean, and × leaves it out.
-The bar's other button opens the comparison window, for putting options side
-by side or marking a picture. A message sent with nothing ticked is an
-ordinary message, as before.
-
-On the desktop, the window is a board you drag around and zoom into. Each
-option's pages form a column under its name, on a faint glow with its big
-letter behind. Ticking an option turns its glow green and rings its pictures.
-The agent can draw circles, underlines, highlights and arrows on any page,
-with handwritten notes beside it: yellow points something out, green shows
-what solves it, and rose shows a cost. The notes switch hides them when
-you want the pictures clean.
-
-Next and Back take a tour through every picture, then show everything.
-The mouse wheel or a pinch zooms at the pointer; drag the background to
-move around. Over a scrollable live HTML option the mouse wheel scrolls that page
-instead, if the page can scroll the way the wheel turns (otherwise it zooms the board); hold ⌘ or Ctrl, or pinch, to zoom there. A clip or sound plays where it sits: press Play or double-click
-it. Sounds show a waveform with a play bar.
-
-HTML options run live on the board once they're near the view, offline and
-sealed off, in the same runtime as live pages. Click one with the move tool
-to try its buttons, tabs and toggles, or pick a marking tool to mark it. On
-a Mac older than macOS 14 they start as static snapshots instead: click
-**Interact** in the card's header to try one, one card at a time, and
-**Stop**, a marking tool or Esc puts its snapshot back.
-The website keeps HTML static because its browser cannot enforce the native
-runtime's WebRTC block.
-
-Your own tools circle, highlight or pin a part of any picture. Each adds
-a numbered chip to the reply, so you can say "[Mark 1] is too tight"; the
-agent gets a cut-out of that part with your answer. You can also paste
-pictures into the reply. Tick as many options as you like, or None of them,
-write what you think, and Send takes it back to the thread. Pasting with
-the keyboard outside the reply box puts the words in it and moves the
-cursor there, so you can dictate just after ticking an option.
+On the desktop, a review opens in the pane beside the thread, which widens to
+fit a page and restores the widths when you send a reply or close it. You see
+one option at a time: its pictures, pages, clips and sounds one under the other,
+with the agent's notes under each. On macOS 14+, HTML pages run live (sealed
+offline), clips play in place and sounds have a play bar; once you've clicked in
+the pane, Space plays or pauses the clip or sound you're on. On Windows and
+Linux, pictures, marks and notes render natively in the pane and clips, sounds
+and pages open in their own apps. A note with a small coloured ring points at
+part of the picture, circled there in the same colour; the pen on the pane's bar
+hides those marks, and then one shows only while you point at its note. Along
+the bottom is a small picture of every option, with a star and Recommended on
+the agent's pick: click one to see it, and tick the ones you want. Ticks show as
+chips over the message box, each with × to take it back, and your next message
+(or Return with nothing typed) sends them as the review's answer with whatever
+you wrote or pasted. Another chip names the option you're looking at, the
+picture, and how far into a clip: your next message tells the agent, so it knows
+which one you mean, and × leaves it out. A message sent with nothing ticked is
+an ordinary message, as before.
 
 Short tables in replies stay aligned with the prose and as wide as their words
 need. Wide tables, wide Mermaid diagrams, and wide or expanded HTML pages grow

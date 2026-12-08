@@ -63,7 +63,7 @@ import {
   type UserMark,
 } from './review-model';
 
-export type CanvasPicture = {
+type CanvasPicture = {
   url: string;
   width?: number;
   height?: number;

@@ -1281,30 +1281,26 @@ output cannot renew image work. Rejected oversized output imports no images.
 | Agent Archive's repo, its server, and the machines you list for it, over ssh | yours | Only with the archive experiment on: every ten minutes a GET of `/api/health` on the archive server the sync is set up with, with nothing sent but the request. With `archive.repo` set: `git ls-remote` and `git fetch` of that repo every ten minutes, `npm ci` from the npm registry when its main moves, and the built sync copied over ssh to each machine in `archive.pushTo`. The runner sends nothing to the archive itself: Agent Archive's own sync does, to the archive it was set up with, and the archive's own command sends your thread search's words when you search. |
 | Sentry | Mike's | Nothing from your copy. Only a copy whose `origin` is Mike's own repo reports errors (`runner/src/sentry.ts`). The installed GPUI app of Mike's repo, on the real data folder, sends its panics, crashes and freezes of 15 seconds or more, each as one POST to Sentry's endpoint with the function names and nothing typed or opened (`desktop/core/src/crash_report.rs`, `desktop/gpui/src/crash_reporting.rs`); it uploads no symbols. The App Store iPhone app sends anonymous crash reports. |
 
-On macOS 14+, the comparison canvas renders the shared HTML board inside a
-sealed `WKWebView` (`desktop/gpui/native/canvas_webkit.m`,
+On macOS 14+, the review pane renders the selected option's stacked shots inside
+a sealed `WKWebView` (`desktop/gpui/native/canvas_webkit.m`,
 `desktop/gpui/src/review_window/html_canvas.rs`,
-`web/src/review-canvas-view.tsx`) using a non-persistent store, a dead proxy
+`web/src/review-pane-host.tsx`) using a non-persistent store, a dead proxy
 (`127.0.0.1:9`), WebRTC disabled, and a WebKit content rule list blocking all
-network loads. The trusted board loads from `tb-canvas:` (serving only the
-embedded board bundle, bundled font, and allowlisted review stills/media with
-HTTP Range support) and accepts bridge messages only from the main frame. Each
-HTML option card renders live and directly interactive inside an opaque
+network loads. The trusted pane loads from `tb-canvas:` (serving only the
+embedded pane bundle and allowlisted review stills/media with HTTP Range
+support) and accepts bridge messages only from the main frame. Each HTML option
+shot renders live and directly interactive inside an opaque
 `<iframe sandbox="allow-scripts">` served from its own `tb-card://<token>`
 origin backed by `LocalPreviewSite` (single-file digest-checked, zero network,
-clipboard/drag/print/file-picker blocked). Mouse-wheel and trackpad-pinch zoom
-work over the entire board, including over non-scrollable HTML cards. Only a
-live HTML card that actually has scrollable content takes plain wheel and
-trackpad scroll (each card's isolated `defaultClientWorld` guard injects
-`overscroll-behavior: contain` and reports a single boolean to `tbCardScroll`;
-the board sends card rects and tokens as `scrollZones`; ⌘/Ctrl+wheel and pinch
-still zoom there, a spin stays with where it started until a 0.4 s pause, and
-leftover notches after leaving a scrollable card are dropped rather than panning
-or zooming the board). Holding Space, middle-dragging, or switching to a mark
-tool routes pointer input back to the board; if an HTML file changes on disk it
-reverts to its snapshot with a dismissible media notice. Videos and sounds play
-inline with native controls. On older macOS, Windows, and Linux, the GPUI
-canvas fallback keeps HTML as a snapshot until Interact.
+clipboard/drag/print/file-picker blocked). Videos and sounds play inline with
+native controls. On Windows, Linux, and older macOS, the review pane renders
+pictures, hand-drawn agent marks, and notes directly in GPUI
+(`desktop/gpui/src/review_window/native_body.rs`) and opens clips, sounds, and
+pages through the open gate. When opening a design review from a thread on
+another runner, this runner downloads its stills, clips, sounds, and single HTML
+files from your Convex deployment into a private local cache folder
+(`cache/remote-reviews/`, `0700`/`0600`) and displays them through the same
+sealed review pane.
 
 An HTML file opened in the side pane (a mockup or report an agent made,
 a page in a project) talks to nothing. The app shows the page in its web runtime, from an

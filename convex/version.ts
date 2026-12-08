@@ -592,6 +592,9 @@
 // 130: usagePools entries carry optional `folderKept: true` when a pool is
 //    tied to specific folders, so phones skip them as defaults and don't
 //    remember them in synced `lastPicker.poolId`.
+// 131: design reviews on another runner from the desktop app: relay:queueCommand
+//    accepts `designReviews` and `respondReview`, and relay:reviewImages reads
+//    the stills, clips, sounds and HTML files that runner uploaded for a review.
 // Note: Pocket and Quick Ask were removed without bumping API_VERSION;
 // `phone:pocket`, `phone:removePocketCard`, and `phone:quickAsk` remain as
 // legacy stubs for older mobile clients.

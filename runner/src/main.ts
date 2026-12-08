@@ -1977,6 +1977,7 @@ async function main(): Promise<void> {
     movingOf: remoteMovingOf,
     // Pictures for another runner's thread: only what media.import put in the inbox.
     readPicture: (file) => readShareImage(file, paths.inbox(cfg.home)),
+    reviewsCacheDir: path.join(cfg.home, 'cache', 'remote-reviews'),
     // Local threads are served directly; never keep a relay watch alive for them.
     subscribed: (threadId) => !runner.has(threadId) && (rpcServer?.isSubscribed(threadId) ?? false),
     publish: (n) => rpcServer?.notifyClients(n),

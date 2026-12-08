@@ -1305,6 +1305,7 @@ impl Threadbear {
                         self.kept.forget(id, cx);
                         // Its panel of its own goes with it (`forget`).
                         self.close_thread_panel(id, cx);
+                        self.close_review_pane(id, cx);
                         self.threads.remove(id);
                         self.failed_on_account.remove(id);
                         self.remote.recent.forget(id);
@@ -1443,10 +1444,8 @@ impl Threadbear {
                 "runner.updates" => self.runner_updates_changed(&params),
                 "connectors.updated" => self.connectors_updated(&params),
                 "thread.event" => {
-                    // An open review window hears its review change whichever
-                    // thread is open here (review_window.rs).
-                    crate::review_window::receive_event(&params, cx);
-                    // And its tab beside its thread (review_window/pane.rs).
+                    // A review tab beside its thread hears its review change
+                    // whichever thread is open here (review_window/pane.rs).
                     crate::review_window::review_pane_event(&params, cx);
                     // Each pane takes its own thread's events only: the open
                     // ones, and those kept loaded, which stay subscribed.
@@ -2686,8 +2685,6 @@ impl Threadbear {
             "scheduleEditor": self.schedule_editor.as_ref().map_or(Value::Null, |e| e.read(cx).dump(cx)),
             // The Settings window while it's open, and what it shows.
             "settingsWindow": self.settings_window.as_ref().map_or(Value::Null, |(_, view)| view.read(cx).dump(cx)),
-            // The review windows open, and where each has got to.
-            "reviewWindows": crate::review_window::dump(cx),
             // The page in the main panel in place of a thread (`showsHomePage`).
             "homePage": match self.home_page() {
                 Some(SidebarMode::Scheduled) => self.scheduled_home_dump(),
@@ -3211,12 +3208,6 @@ impl Render for Threadbear {
                 s.set_placeholder(search_placeholder, window, cx)
             });
         }
-        // Whether a review opens beside its thread (review_window/pane.rs):
-        // said here, as the message box can't ask the app mid-draw.
-        crate::review_window::set_review_pane_on(
-            self.experiment_on(crate::review_window::REVIEW_PANE),
-            cx,
-        );
         let open_menu = self.render_open_menu();
         #[cfg(feature = "frame-stats")]
         let open_menu = open_menu

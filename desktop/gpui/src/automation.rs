@@ -277,10 +277,6 @@ async fn run(
     if cmd["cmd"] == "file-drag" {
         return crate::file_drag::file_drag_command(&weak, window, cmd, cx).await;
     }
-    // A design review's window (review_window.rs), as the Swift command.
-    if cmd["cmd"] == "review" {
-        return crate::review_window::automation(&weak, window, cmd, cx).await;
-    }
     // Send's right-click menu (composer_send.rs), read the same way.
     // The slash palette's right-click menu (slash_resize.rs), the same way.
     if cmd["cmd"] == "palette-menu" {
@@ -303,11 +299,8 @@ async fn run(
     };
     let main = window;
     // `"settings": true`: in the Settings window, as the Swift app's `click`
-    // and `shot --settings` reach it; `"review": id`, in that review's.
-    let window = if let Some(id) = cmd["review"].as_str() {
-        cx.update(|cx| crate::review_window::window_for(id, cx))
-            .ok_or("that review isn't open")?
-    } else if cmd["den"].as_bool() == Some(true) && cmd["cmd"] != "den" {
+    // and `shot --settings` reach it.
+    let window = if cmd["den"].as_bool() == Some(true) && cmd["cmd"] != "den" {
         // `"den": true`: in the About window (a `screenshot` of it).
         cx.update(crate::about_window::handle)
             .ok_or("the About window isn't open")?
