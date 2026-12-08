@@ -113,12 +113,13 @@ export const artifactTablesForViewer = internalQuery({
 });
 
 export const issueArtifactView = internalMutation({
-  args: { token: v.string(), slug: v.string() },
+  args: { token: v.string(), slug: v.string(), source: v.optional(v.string()) },
   returns: v.union(
     v.object({ ok: v.literal(true), ticket: v.string() }),
     v.object({ ok: v.literal(false), status: v.union(v.literal(401), v.literal(404)) }),
+    v.object({ ok: v.literal(false), status: v.literal(429), retryAfterMs: v.number() }),
   ),
-  handler: (ctx, { token, slug }) => issueViewTicket(ctx, token, slug),
+  handler: (ctx, { token, slug, source }) => issueViewTicket(ctx, token, slug, source),
 });
 
 export const consumeArtifactView = internalMutation({
@@ -3987,6 +3988,8 @@ export const dropSenderCommands = internalMutation({
 // wait, words and photos and all, for their two weeks. A day's window so a
 // missed run or two still gets them, a page of tokens at a time so however
 // many ran out together all get swept; a second sweep of one finds nothing.
+// Their hosted pages' tickets and owner tokens go too (artifacts.ts
+// dropSignInViews, Daybreak 247).
 const EXPIRED_SENDER_WINDOW_MS = 24 * 60 * 60_000;
 const EXPIRED_SENDER_TOKENS = 100;
 export const dropExpiredSenders = internalMutation({
@@ -3999,7 +4002,10 @@ export const dropExpiredSenders = internalMutation({
       .query('tokens')
       .withIndex('by_expiresAt', (q) => q.gte('expiresAt', from).lt('expiresAt', until))
       .paginate({ numItems: EXPIRED_SENDER_TOKENS, cursor: args.cursor ?? null, maximumBytesRead: 4 * 1024 * 1024 });
-    for (const t of page.page) await ctx.scheduler.runAfter(0, internal.sync.dropSenderCommands, { tokenId: t._id });
+    for (const t of page.page) {
+      await ctx.scheduler.runAfter(0, internal.sync.dropSenderCommands, { tokenId: t._id });
+      await ctx.scheduler.runAfter(0, internal.artifacts.dropSignInViews, { tokenId: t._id });
+    }
     if (!page.isDone) await ctx.scheduler.runAfter(0, internal.sync.dropExpiredSenders, { from, until, cursor: page.continueCursor });
     if (args.cursor === undefined && until < LEGACY_SWEEP_UNTIL) await ctx.scheduler.runAfter(0, internal.sync.dropLegacyCommands, {});
     return null;

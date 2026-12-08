@@ -7,7 +7,7 @@
 // On macOS 14+ the option's page runs in the sealed WKWebView
 // (`html_canvas.rs`, `web/src/review-pane-host.tsx`) so live HTML pages,
 // clips, sounds and SVG marks render inline. On Windows and Linux (and older
-// macOS), `native_body.rs` renders the same stacked shots, hand-drawn agent
+// macOS), `pane/native_body.rs` renders the same stacked shots, hand-drawn agent
 // marks, hover-linked notes and visible-shot tracking directly in GPUI.
 //
 // What ties it to the thread is in the message box (composer.rs): the ticks
@@ -15,7 +15,7 @@
 // answer (`reviews.respond`), and a chip says which option and shot is on
 // show, which the next message carries a line about, as the Storybook chip
 // does (story_chip.rs).
-use super::native_body::NativeBodyState;
+mod native_body;
 use super::{queued_answer, reviews, riding_out, write_drafts};
 use crate::app::Threadbear;
 use crate::call;
@@ -28,6 +28,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use native_body::NativeBodyState;
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -388,7 +389,7 @@ pub(crate) struct ReviewPane {
     page_failed: bool,
     _events: Option<Task<()>>,
     /// Pure-GPUI body state (Windows, Linux, or macOS fallback).
-    pub(super) native: NativeBodyState,
+    native: NativeBodyState,
     /// The frame the page's place was last drawn in, and where.
     drawn: Rc<Cell<(u64, Bounds<Pixels>)>>,
     /// The page is in sight (`sweep`).

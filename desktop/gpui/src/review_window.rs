@@ -1,7 +1,7 @@
 // Design reviews (`show_options`, docs/protocol/events.md): opened beside the
 // thread in its own right-hand pane (`pane.rs`). On macOS 14+ the option view
 // runs in the sealed WKWebView (`html_canvas.rs`); on Windows, Linux and older
-// macOS it renders directly in GPUI (`native_body.rs`). Threads on other
+// macOS it renders directly in GPUI (`pane/native_body.rs`). Threads on other
 // runners load and answer reviews through Convex (`relay.ts`).
 //
 // Ways in: the review card's button and option tiles (`rows/cards.rs`), a
@@ -11,7 +11,9 @@ use crate::app::Threadbear;
 use crate::call;
 use crate::spinner::Spinner;
 use crate::style::{self, px};
+use crate::tips::Tip as _;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -27,7 +29,6 @@ use threadbear_core::review::{self as rules, DraftCache, SharedDraftCache};
 
 #[cfg(target_os = "macos")]
 mod html_canvas;
-mod native_body;
 mod pane;
 pub(crate) use pane::{
     edit_page_command, is_open as review_pane_is_open, panel_thread as review_panel_thread,
@@ -365,17 +366,22 @@ impl Threadbear {
         for (i, review) in shown.iter().enumerate() {
             let (open, id) = (review.clone(), thread_id.clone());
             let count = (!review.options.is_empty()).then(|| rules::options_count(review));
+            // Named by its title, for screen readers and the specs, which
+            // press the review "Account picker" in the list.
             column = column.child(
-                crate::highlights::tipped(
+                crate::a11y::A11yRole::a11y_role(
                     h_flex()
                         .id(("pending-review", i))
                         .gap(px(18.))
                         .items_center()
                         .rounded(px(5.))
                         .cursor_pointer()
-                        .hover(move |s| s.bg(hover)),
-                    "Open this review",
+                        .hover(move |s| s.bg(hover))
+                        .test_support(),
+                    Role::Button,
                 )
+                .aria_label(review.title.clone())
+                .tip("Open this review")
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     reviews(cx).pending = None;
                     this.open_review(&id, open.clone(), window, cx);

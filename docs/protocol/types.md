@@ -661,7 +661,16 @@ type Schedule = {
   model?: string
   effort?: EffortLevel
   permissionMode?: "full" | "ask" | "auto" // absent: the runner's
-                        // defaults.permissionMode when it runs, else full
+                        // defaults.permissionMode when it runs, else full.
+                        // An Ask or Auto thread changing what one of this
+                        // runner's with none sends, where, when or on what
+                        // (or resuming it) sets it to that default as it is
+                        // then, so a later raise of the default doesn't carry
+                        // that thread's words up; only setting it lifts it.
+                        // One a thread changed before that (8 Dec 2026) runs
+                        // no higher than the default as the runner first
+                        // started with it, until Mike sets its mode
+                        // (schedule-modes-since.json; defaultMode says so)
   starThreads?: boolean // each thread it starts begins starred (Starred,
                         // above the Inbox). New-thread ones only
   defaultMode?: "full" | "ask" | "auto" | "plan" // set by the runner on a

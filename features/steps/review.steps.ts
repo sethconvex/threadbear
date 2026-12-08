@@ -15,7 +15,8 @@ When('I press the picture of {string} on the review\'s card', async function (th
 
 When('I close the {string} review beside the thread', async function (this: ThreadbearWorld, title: string) {
   await this.until('the review beside the thread open', (d) => pane(d) !== null);
-  await this.app.do({ cmd: 'click', tip: `Close ${title}` });
+  // The × on its tab in the dock, named for what it closes.
+  await this.app.do({ cmd: 'click', title: `Close ${title}` });
   await this.until('the review beside the thread closed', (d) => pane(d) === null);
 });
 

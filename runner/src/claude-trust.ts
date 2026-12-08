@@ -977,7 +977,7 @@ function reachedFiles(parts: Record<string, unknown>, dir: string, sources: stri
   const envPath = (name: string | undefined, value: string, rel: string) => {
     if (name === undefined || (IS_WINDOWS ? name.toUpperCase() : name) !== 'PATH') return;
     const home = os.homedir();
-    const dirs = trustedProgramDirs(home, opts.top);
+    const dirs = trustedProgramDirs(home, opts.top, undefined, opts.programs);
     for (const e of value.split(path.delimiter)) {
       const check = inspectPathEntry(e, { home, top: opts.top, strict: true });
       if (!check.ok || !dirs.has(dirKey(check.dir))) {

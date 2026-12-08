@@ -286,7 +286,11 @@ output cannot renew image work. Rejected oversized output imports no images.
   `schedule-ceilings.json`, for each schedule here that sends to a thread,
   the most access that thread may have when a run reaches it (never sent
   to your backend), `schedule-ceilings-since`, when this Mac first
-  kept them, `schedule-activating.json`, a thread's new schedules saved
+  kept them, `schedule-modes-since.json`, the new-thread schedules here
+  that take the default mode and that a thread made or changed before
+  8 Dec 2026, with when this Mac first kept them and the default then (ids
+  and times; their runs go no higher than that until you set one's
+  mode), `schedule-activating.json`, a thread's new schedules saved
   to the backend whose thread hasn't been checked again yet (ids, that
   thread and the mode it had; gone within seconds), and
   `run/error-exits.json`, when the runner last restarted itself after an
@@ -1295,7 +1299,7 @@ origin backed by `LocalPreviewSite` (single-file digest-checked, zero network,
 clipboard/drag/print/file-picker blocked). Videos and sounds play inline with
 native controls. On Windows, Linux, and older macOS, the review pane renders
 pictures, hand-drawn agent marks, and notes directly in GPUI
-(`desktop/gpui/src/review_window/native_body.rs`) and opens clips, sounds, and
+(`desktop/gpui/src/review_window/pane/native_body.rs`) and opens clips, sounds, and
 pages through the open gate. When opening a design review from a thread on
 another runner, this runner downloads its stills, clips, sounds, and single HTML
 files from your Convex deployment into a private local cache folder

@@ -373,7 +373,10 @@ export const appSchema = defineSchema({
     expiresAt: v.number(),
   })
     .index('by_ticketHash', ['ticketHash'])
-    .index('by_expiresAt', ['expiresAt']),
+    .index('by_expiresAt', ['expiresAt'])
+    // A sign-in's tickets, oldest first: at most a few live at once, and
+    // dropped when it's revoked (Daybreak 247).
+    .index('by_tokenId_expiresAt', ['tokenId', 'expiresAt']),
   // Short-lived owner capability tokens scoped strictly to one artifact's
   // /a/<slug>/data endpoint, minted when a signed-in owner loads a page with tables.
   artifactDataTokens: defineTable({
@@ -385,7 +388,10 @@ export const appSchema = defineSchema({
   })
     .index('by_tokenHash', ['tokenHash'])
     .index('by_slug', ['slug'])
-    .index('by_expiresAt', ['expiresAt']),
+    .index('by_expiresAt', ['expiresAt'])
+    // A sign-in's owner tokens, oldest first: a few a page and a few dozen
+    // in all live at once, dropped when it's revoked (Daybreak 247).
+    .index('by_tokenId_expiresAt', ['tokenId', 'expiresAt']),
   // One row per runner (the Mac, Tinker Desk later), written every minute.
   // A phone treats one not seen for 3 minutes as offline.
   runners: defineTable({

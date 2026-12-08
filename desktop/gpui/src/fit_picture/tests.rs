@@ -646,8 +646,8 @@ fn every_picture_path_shares_this_one() {
             include_str!("../review_window/pane.rs"),
         ),
         (
-            "review_window/native_body.rs",
-            include_str!("../review_window/native_body.rs"),
+            "review_window/pane/native_body.rs",
+            include_str!("../review_window/pane/native_body.rs"),
         ),
         (
             "review_window/html_canvas.rs",

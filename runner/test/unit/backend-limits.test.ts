@@ -27,6 +27,7 @@ const phone = load('phone');
 const share = load('share');
 const relay = load('relay');
 const tokens = load('tokens');
+const artifacts = load('artifacts');
 const devices = load('devices');
 
 // `root`: a copy of convex/ to run instead (a stepping-stone test).
@@ -471,9 +472,9 @@ test('revoking a token with a flood of registrations commits at once, and they g
   let runs = 0;
   while (s.scheduled.length && runs < 200) {
     const next = s.scheduled.shift() as { fn: string; args: Record<string, unknown> };
-    assert.match(next.fn, /dropDevices|dropSenderCommands/);
+    assert.match(next.fn, /dropDevices|dropSenderCommands|dropSignInViews/);
     s.resetReads();
-    await call(s.ctx, next.fn.endsWith('dropSenderCommands') ? sync.dropSenderCommands : tokens.dropDevices, next.args);
+    await call(s.ctx, next.fn.endsWith('dropSenderCommands') ? sync.dropSenderCommands : next.fn.endsWith('dropSignInViews') ? artifacts.dropSignInViews : tokens.dropDevices, next.args);
     assert.ok(s.bytesRead() < 2 * 1024 * 1024, `batch read ${s.bytesRead()}`);
     runs++;
   }

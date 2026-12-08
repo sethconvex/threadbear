@@ -3,7 +3,8 @@
 // stacked vertically with the agent's hand-drawn marks overlaid on each picture,
 // pointing-note hover highlighting, markdown notes, media/page open buttons,
 // and visible-shot tracking for the composer's "Looking at …" chip.
-use super::{inline_note, ReviewPane};
+use super::super::inline_note;
+use super::ReviewPane;
 use crate::highlights::palette;
 use crate::style::{self, px, size};
 use gpui_kit::component::{h_flex, v_flex};

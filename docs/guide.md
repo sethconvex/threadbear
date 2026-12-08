@@ -491,7 +491,8 @@ and the back arrow takes you back to where you were. Press the space bar to open
 picked file in the pane, or use the path along the bottom to go up. ⌘↑ goes up too, and ⌘⇧.
 shows hidden files. The button in the bar, or Show as in the right-click menu, swaps the list for
 icons, with thumbnails of pictures, and the list sorts by whichever column
-you click. It works for folders on your other Macs too, though only this
+you click. Right-click the empty space under the list to open the folder in
+Finder or copy its path. It works for folders on your other Macs too, though only this
 Mac's pictures have thumbnails.
 
 On a Mac, Office and iWork documents in the pane show a read-only Quick Look
@@ -1364,7 +1365,7 @@ and it stays folded everywhere. A project's heading folds for that project.
 Click a file and it opens in the panel, with Back to return to the list
 (code and text open there ready to type in). A link opens in your browser,
 unless you change Default in its right-click menu to open pages in the
-panel. A Tandem project opens in Tandem, here and in a reply. Right-click any of them for more,
+panel. A Tandem project opens in Tandem and an app launches, here and in a reply. Right-click any of them for more,
 such as Reveal in Finder, or Remove to take it off the list. You can drag
 files out of Highlights into other apps.
 
