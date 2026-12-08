@@ -1400,7 +1400,10 @@ retries at the next hourly release check. This file contains tag names only.
 **Agent plugins** (`runner/src/agent-plugins.ts`).
 Threadbear stores your added local plugin folders and trust
 digests in `<home>/agent-plugins.json`, keeps per-plugin writable `PLUGIN_DATA`
-folders under `<home>/agent-plugins-data/<id>/`, and records the exact skill
+folders under `<home>/agent-plugins-data/<id>/`, keeps a read-only copy of each
+trusted plugin folder (what its MCP servers start from) under
+`<home>/agent-plugins-snapshots/<digest>/`, removed when it's trusted again or
+removed, and records the exact skill
 symlinks it creates in `<home>/agent-plugins-links.json`. Enabled plugins link
 their `skills/<name>` folders into existing `~/.claude/skills`, `~/.codex/skills`
 and `~/.config/opencode/skills` folders (never overwriting user-owned skills)
