@@ -235,8 +235,10 @@ round_pids() {
   # -ww: whole command lines, as the run's name is far along them and ps
   # cuts them to 80 columns without a terminal. A command line with newlines
   # in it (perf-lock.pl's desk start) runs on over lines that aren't processes.
+  # (Every awk here reads to the end: one that stopped early left printf a
+  # broken pipe to complain of in night.log, each minute.)
   snap="$(ps -ww -A -o pid=,ppid=,pgid=,command= | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/')"
-  tag="$(printf '%s\n' "$snap" | awk -v g="$pid" '$3 == g && /perf-lock\.pl/ && / --desk / { if (match($0, /run-[0-9a-f]+-[0-9]+-[0-9]+\.pid/)) { print substr($0, RSTART, RLENGTH - 4); exit } }')"
+  tag="$(printf '%s\n' "$snap" | awk -v g="$pid" '!found && $3 == g && /perf-lock\.pl/ && / --desk / { if (match($0, /run-[0-9a-f]+-[0-9]+-[0-9]+\.pid/)) { print substr($0, RSTART, RLENGTH - 4); found = 1 } }')"
   printf '%s\n' "$snap" | awk -v g="$pid" -v tag="${tag:-}" '
     { p[$1] = $2; grp[$1] = $3; ids[NR] = $1
       if ($3 == g) keep[$1] = 1
@@ -425,7 +427,7 @@ while [ "$(now)" -lt "$stop" ]; do
       # the volume, which catches what round_pids can't see (dev-app.ts's app
       # supervisor leaves the tree once the app is up).
       round_held="$({ printf '%s\n' "$waits" | still_waiting 120 "" "$read_at" | awk -v pids=",$mine," 'index(pids, "," $1 ",")'
-        printf '%s\n' "$waits" | still_waiting 300 SystemPolicyRemovableVolumes "$read_at"; } | sort -u | describe_waits | head -3 | paste -sd ';' - | sed 's/;/; /g')"
+        printf '%s\n' "$waits" | still_waiting 300 SystemPolicyRemovableVolumes "$read_at"; } | sort -u | describe_waits | awk 'NR <= 3' | paste -sd ';' - | sed 's/;/; /g')"
       if [ -n "$round_held" ]; then
         say "round $n: $kind held: $round_held. Stopping it."
         report_into "$dir.log" "held by a macOS privacy approval, as it was stopped"
