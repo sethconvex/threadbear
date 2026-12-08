@@ -346,8 +346,17 @@ Mutations, each returning a `commandId`. The owning runner takes it
 within a second or two while it's online (state `taken`, then `done` or
 `failed` with a `note`); while it's offline the command waits as
 `pending`, for up to 14 days (then `failed`, `sync:pruneFiles`). At most
-200 commands, or 8 MB of them, wait for one runner; past that the next is
-refused with `{ kind: "tooMany" }` until it takes some. A `runnerId` the
+200 commands, or 8 MB of them, wait for one runner, and at most half of
+either from one sign-in; past that the next is refused with
+`{ kind: "tooMany" }` until it takes some. And each sign-in
+may send 200 every ten minutes and 2,000 a day, every kind counting (a send
+later cancelled included, a markSeen already covered not), and the deployment
+takes 600 and 6,000 in all (`SEND_LIMITS` in `convex/phone.ts`, Daybreak 247's
+follow-up); past one it's `{ kind: "rateLimited" }`, "Too many sent for now.
+Try again in N minutes", and nothing is written. Photo upload URLs also have
+a deployment-wide ceiling (180 an hour, 900 a day) beside each sign-in's, and
+a sign-in registers at most 20 new push addresses a day (100 for the
+deployment; refreshing its own is free). A `runnerId` the
 phone names must be one that has heartbeated (or `"any"`), else
 `{ kind: "notFound" }`:
 

@@ -344,9 +344,13 @@ test('what waits for one runner is capped, in number and in bytes', async () => 
   const s = await setup();
   let refused = 'ok';
   let n = 0;
-  for (; n < 300 && refused === 'ok'; n++) refused = await outcome(call(s.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: MINI }));
+  // From two sign-ins, so neither reaches its own send limit (SEND_LIMITS) first.
+  for (; n < 300 && refused === 'ok'; n++) refused = await outcome(call(s.ctx, phone.create, { token: n % 2 ? TOKEN : OTHER_TOKEN, text: 'x', runnerId: MINI }));
   assert.equal(refused, 'tooMany');
   assert.ok(n <= 201, `stopped after ${n}`);
+  // Full for everyone, not just those two.
+  await signInAs(s, 'third-phone');
+  assert.equal(await outcome(call(s.ctx, phone.create, { token: 'third-phone', text: 'x', runnerId: MINI })), 'tooMany');
   // Another runner isn't held up by Mac mini's.
   assert.equal(await outcome(call(s.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: LAPTOP })), 'ok');
   // Big ones stop sooner, and checking reads no more than the cap.
@@ -424,14 +428,19 @@ const apns = (n: number) => n.toString(16).padStart(64, '0');
 
 test('one phone token keeps at most a few registrations, and only real-looking ones', async () => {
   const s = await setup();
-  for (let i = 0; i < 300; i++) await call(s.ctx, phone.registerDevice, { token: TOKEN, apnsToken: apns(i), environment: 'production' });
+  // New addresses: only so many a day (DEVICE_LIMITS), and only five kept.
+  let registered = 0;
+  for (let i = 0; i < 30; i++) if ((await outcome(call(s.ctx, phone.registerDevice, { token: TOKEN, apnsToken: apns(i), environment: 'production' }))) === 'ok') registered++;
+  assert.equal(registered, phone.DEVICE_LIMITS.signIn[0].max);
   const mine = s.rows('devices').filter((d) => d.tokenId === s.tokenId);
   assert.equal(mine.length, 5);
-  assert.ok(mine.some((d) => d.apnsToken === apns(299)), 'the newest stays');
+  assert.ok(mine.some((d) => d.apnsToken === apns(registered - 1)), 'the newest stays');
+  // Refreshing one it has is free, however often.
+  for (let i = 0; i < 30; i++) assert.equal(await outcome(call(s.ctx, phone.registerDevice, { token: TOKEN, apnsToken: apns(registered - 1), environment: 'production' })), 'ok');
   assert.equal(await outcome(call(s.ctx, phone.registerDevice, { token: TOKEN, apnsToken: 'z'.repeat(100_000), environment: 'sandbox' })), 'invalid');
   assert.equal(await outcome(call(s.ctx, phone.registerDevice, { token: TOKEN, apnsToken: '', environment: 'sandbox' })), 'invalid');
   // Registering the same phone again replaces its row.
-  await call(s.ctx, phone.registerDevice, { token: TOKEN, apnsToken: apns(299), environment: 'production' });
+  await call(s.ctx, phone.registerDevice, { token: TOKEN, apnsToken: apns(registered - 1), environment: 'production' });
   assert.equal(s.rows('devices').filter((d) => d.tokenId === s.tokenId).length, 5);
 });
 
@@ -2183,4 +2192,185 @@ test('247 follow-up: a missing, foreign or empty parent, refused before the proj
   const flat = await addTask(s, TOKEN, 'Flat', { parentId: '' });
   assert.equal(flat.parentId, undefined);
   assert.equal(flat.order, top.order + 1);
+});
+
+// What a phone or browser sends a runner (Daybreak 247's follow-up): every
+// command queue() makes counts against SEND_LIMITS.
+const { SEND_LIMITS, UPLOAD_LIMITS_EVERYONE } = phone as { SEND_LIMITS: { signIn: { max: number; windowMs: number }[]; everyone: { max: number; windowMs: number }[] }; UPLOAD_LIMITS_EVERYONE: { max: number; windowMs: number }[] };
+const sendSnapshot = (s: S) => JSON.stringify([s.rows('commands'), s.rows('commandFiles'), s.history.length, s.componentRows('writeLimits'), s.scheduled.length, s.pendingTimers().length]);
+// Runners of their own, so what waits for one (WAITING_PER_RUNNER) never stops a test first.
+async function moreRunners(s: S, n: number): Promise<string[]> {
+  const ids = Array.from({ length: n }, (_, i) => `runner-${i}`);
+  for (const runnerId of ids) await s.ctx.db.insert('runners', { runnerId, name: runnerId, version: 'v', startedAt: 'x', draining: false, threadCount: 1, lastSeenAt: Date.now() });
+  return ids;
+}
+// The runners took everything waiting, as they do when online.
+async function takeAll(s: S) {
+  for (const c of s.rows('commands')) if (c.state === 'pending') await s.ctx.db.patch(c._id, { state: 'done' });
+}
+
+test('247 follow-up: one sign-in sends only so many in ten minutes, every kind counting, and a refusal writes nothing', async () => {
+  const s = await setup();
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [thread('B', MINI)] });
+  await call(s.ctx, sync.upsertThreads, { key: OWNER, threads: [thread('T', LAPTOP)] });
+  const max = SEND_LIMITS.signIn[0]!.max;
+  // Normal sending works, and different kinds all count.
+  const first = await call(s.ctx, phone.send, { token: TOKEN, threadId: 'B', text: 'hello' });
+  assert.equal(s.rows('commands').find((c) => c._id === first)!.kind, 'send');
+  await call(s.ctx, phone.interrupt, { token: TOKEN, threadId: 'B' });
+  await call(s.ctx, phone.update, { token: TOKEN, threadId: 'T', change: { title: 'Renamed' } });
+  let sent = 3;
+  for (let i = 0; sent < max; i++, sent++) await call(s.ctx, phone.send, { token: TOKEN, threadId: i % 2 ? 'B' : 'T', text: `m${i}` });
+  // A send taken back still counted.
+  assert.equal(await call(s.ctx, phone.cancel, { token: TOKEN, commandId: first }), true);
+  const photo = await phoneUpload(s, 'refused-photo');
+  const before = sendSnapshot(s);
+  await assert.rejects(call(s.ctx, phone.send, { token: TOKEN, threadId: 'B', text: 'one more' }), /Too many sent for now\. Try again in 10 minutes\./);
+  s.resetReads();
+  assert.equal(await outcome(call(s.ctx, phone.send, { token: TOKEN, threadId: 'B', text: 'with a photo', images: [photo] })), 'rateLimited');
+  assert.ok(s.reads() < 5, `refused after ${s.reads()} reads`);
+  assert.equal(await outcome(call(s.ctx, phone.create, { token: TOKEN, text: 'new thread', runnerId: LAPTOP })), 'rateLimited');
+  assert.equal(await outcome(call(s.ctx, phone.update, { token: TOKEN, threadId: 'B', change: { archive: true } })), 'rateLimited');
+  // Not a command, no history, no counter, nothing scheduled.
+  assert.equal(sendSnapshot(s), before);
+  // Another sign-in has its own, and ten minutes on this one sends again.
+  assert.equal(await outcome(call(s.ctx, phone.send, { token: OTHER_TOKEN, threadId: 'B', text: 'from the web' })), 'ok');
+  await takeAll(s);
+  assert.equal(await later(SEND_LIMITS.signIn[0]!.windowMs + 1000, () => outcome(call(s.ctx, phone.send, { token: TOKEN, threadId: 'B', text: 'later' }))), 'ok');
+});
+
+test('247 follow-up: sends have a deployment-wide ceiling, and one sign-in a day of its own', async () => {
+  const s = await setup();
+  const runners = await moreRunners(s, 8);
+  const tokens = ['send-a', 'send-b', 'send-c', 'send-d'];
+  for (const t of tokens) await signInAs(s, t);
+  let n = 0;
+  const create = (token: string) => outcome(call(s.ctx, phone.create, { token, text: 'x', runnerId: runners[n++ % runners.length]! }));
+  let ok = 0;
+  for (const t of tokens.slice(0, 3)) for (let i = 0; i < SEND_LIMITS.signIn[0]!.max; i++) if ((await create(t)) === 'ok') ok++;
+  assert.equal(ok, SEND_LIMITS.everyone[0]!.max);
+  const before = sendSnapshot(s);
+  assert.equal(await create(tokens[3]!), 'rateLimited', 'a fresh sign-in too');
+  assert.equal(sendSnapshot(s), before);
+
+  // A day: one sign-in's 2,000 over many ten-minute windows, the runners taking each window's.
+  const s2 = await setup();
+  const r2 = await moreRunners(s2, 2);
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    let mine = 0;
+    for (let w = 0; w < 11; w++) {
+      for (let i = 0; i < SEND_LIMITS.signIn[0]!.max; i++) if ((await outcome(call(s2.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: r2[i % 2]! }))) === 'ok') mine++;
+      await takeAll(s2);
+      now += 11 * 60_000;
+    }
+    assert.equal(mine, SEND_LIMITS.signIn[1]!.max);
+    await assert.rejects(call(s2.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: r2[0]! }), /Try again in \d+ hours\./);
+    assert.equal(await outcome(call(s2.ctx, phone.create, { token: OTHER_TOKEN, text: 'x', runnerId: r2[0]! })), 'ok');
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('247 follow-up: photo upload URLs have a deployment-wide ceiling as well as each sign-in\'s', async () => {
+  const s = await setup();
+  const tokens = ['up-a', 'up-b', 'up-c', 'up-d'];
+  for (const t of tokens) await signInAs(s, t);
+  let ok = 0;
+  for (const t of tokens) for (let i = 0; i < 60; i++) if ((await outcome(call(s.ctx, phone.imageUploadUrl, { token: t }))) === 'ok') ok++;
+  assert.equal(ok, UPLOAD_LIMITS_EVERYONE[0]!.max);
+  const before = JSON.stringify([s.rows('phoneUploads'), s.componentRows('writeLimits')]);
+  await assert.rejects(call(s.ctx, phone.imageUploadUrl, { token: TOKEN }), /Too many photos for now\. Try again in/);
+  assert.equal(JSON.stringify([s.rows('phoneUploads'), s.componentRows('writeLimits')]), before);
+});
+
+test('247 follow-up: one sign-in fills at most half of what may wait for a runner, so the others still get through', async () => {
+  const s = await setup();
+  let n = 0;
+  for (; n < 150; n++) if ((await outcome(call(s.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: MINI }))) !== 'ok') break;
+  assert.equal(n, 100);
+  assert.equal(await outcome(call(s.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: MINI })), 'tooMany');
+  assert.equal(await outcome(call(s.ctx, phone.create, { token: OTHER_TOKEN, text: 'from the laptop', runnerId: MINI })), 'ok');
+});
+
+test('247 follow-up: the deployment\'s daily ceilings on sends, upload URLs and new push addresses', async () => {
+  // Sends: three sign-ins, each under its own day, together reach the deployment's.
+  const s = await setup();
+  const runners = await moreRunners(s, 8);
+  const tokens = ['day-a', 'day-b', 'day-c', 'day-d'];
+  for (const t of tokens) await signInAs(s, t);
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    let n = 0;
+    let all = 0;
+    for (let w = 0; w < 11; w++) {
+      for (const t of tokens.slice(0, 3)) for (let i = 0; i < SEND_LIMITS.signIn[0]!.max; i++) if ((await outcome(call(s.ctx, phone.create, { token: t, text: 'x', runnerId: runners[n++ % runners.length]! }))) === 'ok') all++;
+      await takeAll(s);
+      now += 11 * 60_000;
+    }
+    assert.equal(all, SEND_LIMITS.everyone[1]!.max);
+    assert.equal(await outcome(call(s.ctx, phone.create, { token: tokens[3]!, text: 'x', runnerId: runners[0]! })), 'rateLimited');
+
+    // Upload URLs: an hour's worth from four sign-ins, five hours running.
+    const s2 = await setup();
+    for (const t of tokens) await signInAs(s2, t);
+    let urls = 0;
+    for (let h = 0; h < 6; h++) {
+      for (const t of tokens) for (let i = 0; i < 50; i++) if ((await outcome(call(s2.ctx, phone.imageUploadUrl, { token: t }))) === 'ok') urls++;
+      now += 61 * 60_000;
+    }
+    assert.ok(urls <= UPLOAD_LIMITS_EVERYONE[1]!.max, `${urls} upload URLs`);
+    assert.equal(urls, UPLOAD_LIMITS_EVERYONE[1]!.max);
+  } finally {
+    Date.now = realNow;
+  }
+
+  // New push addresses: each sign-in's 20 a day, the deployment's 100.
+  const s3 = await setup();
+  const phones = Array.from({ length: 6 }, (_, i) => `push-${i}`);
+  for (const t of phones) await signInAs(s3, t);
+  let registered = 0;
+  for (const [p, t] of phones.entries()) {
+    for (let i = 0; i < 25; i++) if ((await outcome(call(s3.ctx, phone.registerDevice, { token: t, apnsToken: apns(p * 100 + i), environment: 'production' }))) === 'ok') registered++;
+  }
+  assert.equal(registered, phone.DEVICE_LIMITS.everyone[0].max);
+});
+
+test('247 follow-up: what makes no command counts against nothing, and a refused registration changes nothing', async () => {
+  const s = await setup();
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [thread('B', MINI)] });
+  const sentCount = () => s.componentRows('writeLimits').find((r) => r.key === `send:signIn:${SEND_LIMITS.signIn[0]!.windowMs}:${s.tokenId}`)?.count ?? 0;
+  // A markSeen already covered by one waiting returns that one, uncounted.
+  const seen = await call(s.ctx, phone.update, { token: TOKEN, threadId: 'B', change: { markSeen: true } });
+  assert.equal(sentCount(), 1);
+  assert.equal(await call(s.ctx, phone.update, { token: TOKEN, threadId: 'B', change: { markSeen: true } }), seen);
+  assert.equal(sentCount(), 1);
+  // Refused because too much waits for the runner: not counted either.
+  for (let i = 0; i < 99; i++) await call(s.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: MINI });
+  assert.equal(sentCount(), 100);
+  assert.equal(await outcome(call(s.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: MINI })), 'tooMany');
+  assert.equal(sentCount(), 100);
+  // Past the limit, a change is refused before anything of the thread is read.
+  for (let i = 0; i < 100; i++) await call(s.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: LAPTOP });
+  s.resetReads();
+  assert.equal(await outcome(call(s.ctx, phone.update, { token: TOKEN, threadId: 'B', change: { markSeen: true } })), 'rateLimited');
+  assert.ok(s.reads() < 5, `refused after ${s.reads()} reads`);
+
+  // A sign-in out of new push addresses: refused, its rows and counters as they were.
+  const s2 = await setup();
+  for (let i = 0; i < phone.DEVICE_LIMITS.signIn[0].max; i++) await call(s2.ctx, phone.registerDevice, { token: TOKEN, apnsToken: apns(i), environment: 'production' });
+  const before = JSON.stringify([s2.rows('devices'), s2.componentRows('writeLimits')]);
+  await assert.rejects(call(s2.ctx, phone.registerDevice, { token: TOKEN, apnsToken: apns(500), environment: 'production' }), /Too many push registrations for now\. Try again in \d+ hours\./);
+  assert.equal(JSON.stringify([s2.rows('devices'), s2.componentRows('writeLimits')]), before);
+});
+
+test('247 follow-up: a device\'s viewing note holds a thread id, nothing bigger', async () => {
+  const s = await setup();
+  await call(s.ctx, phone.registerDevice, { token: TOKEN, apnsToken: apns(1), environment: 'production' });
+  assert.equal(await outcome(call(s.ctx, phone.setViewing, { token: TOKEN, apnsToken: apns(1), threadId: 'x'.repeat(100_000), open: true })), 'badArgs');
+  assert.equal(await outcome(call(s.ctx, phone.setViewing, { token: TOKEN, apnsToken: apns(1), threadId: 'T', open: true })), 'ok');
 });

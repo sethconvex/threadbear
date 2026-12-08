@@ -840,11 +840,49 @@ export const TASK_ADD_LIMITS = {
 export const TASK_HARD_CAP = { rows: 2 * MAX_TASKS_PER_RUNNER, bytes: 2 * MAX_TASK_BYTES_PER_RUNNER };
 const TOO_MANY_TASKS = { kind: 'full', message: 'That runner has far too many tasks stored already: add this one on that Mac instead.' } as const;
 
-function taskAddLimits(tokenId: Id<'tokens'>) {
+// Commands a phone or browser sends a runner (Daybreak 247's follow-up):
+// every one queue() makes, whatever it asks for (a message, an answer, a
+// button, a new thread, an archive), counts per sign-in (200 every ten
+// minutes, 2,000 a day) and deployment-wide (600 and 6,000), so a stale or
+// stolen sign-in can't fill `commands` (and the machines' history) however
+// fast its runner takes them, or by sending and cancelling while it sleeps.
+// A send later cancelled still counted. A markSeen covered by one already
+// there makes nothing, so it doesn't count. Past a limit queue() throws
+// before it reads or writes anything else.
+export const SEND_LIMITS = {
+  signIn: [{ max: 200, windowMs: 10 * TASK_MINUTE }, { max: 2000, windowMs: 24 * 60 * TASK_MINUTE }],
+  everyone: [{ max: 600, windowMs: 10 * TASK_MINUTE }, { max: 6000, windowMs: 24 * 60 * TASK_MINUTE }],
+} as const;
+// Photo and video upload URLs have their own per-sign-in allowance
+// (PHONE_UPLOADS, counted from phoneUploads); this is the deployment's.
+export const UPLOAD_LIMITS_EVERYONE = [{ max: 180, windowMs: 60 * TASK_MINUTE }, { max: 900, windowMs: 24 * 60 * TASK_MINUTE }] as const;
+// A sign-in's new push registrations (a new address, or one taken over from
+// another pairing); refreshing its own is free. Each pushes out its oldest
+// past MAX_DEVICES_PER_TOKEN, so this bounds the churn, not the rows.
+export const DEVICE_LIMITS = {
+  signIn: [{ max: 20, windowMs: 24 * 60 * TASK_MINUTE }],
+  everyone: [{ max: 100, windowMs: 24 * 60 * TASK_MINUTE }],
+} as const;
+
+type WindowLimit = { readonly max: number; readonly windowMs: number };
+type CountedLimit = { key: string; max: number; windowMs: number };
+function limitKeys(name: string, tokenId: Id<'tokens'> | null, spec: { signIn?: readonly WindowLimit[]; everyone: readonly WindowLimit[] }): CountedLimit[] {
   return [
-    ...TASK_ADD_LIMITS.signIn.map((l) => ({ key: `task:signIn:${l.windowMs}:${tokenId}`, max: l.max, windowMs: l.windowMs })),
-    ...TASK_ADD_LIMITS.everyone.map((l) => ({ key: `task:everyone:${l.windowMs}`, max: l.max, windowMs: l.windowMs })),
+    ...(tokenId ? (spec.signIn ?? []).map((l) => ({ key: `${name}:signIn:${l.windowMs}:${tokenId}`, max: l.max, windowMs: l.windowMs })) : []),
+    ...spec.everyone.map((l) => ({ key: `${name}:everyone:${l.windowMs}`, max: l.max, windowMs: l.windowMs })),
   ];
+}
+const taskAddLimits = (tokenId: Id<'tokens'>) => limitKeys('task', tokenId, TASK_ADD_LIMITS);
+
+// Throws `rateLimited` ("<what> for now. Try again in N minutes.") past any of
+// these limits; reads only their counters. countLimits counts one, once the
+// thing has been done, in the same transaction.
+async function withinLimits(ctx: MutationCtx, limits: CountedLimit[], what: string): Promise<void> {
+  const room = await ctx.runMutation(components.artifactData.lib.checkWrite, { limits });
+  if (!room.ok) throw new ConvexError({ kind: 'rateLimited', message: `${what} for now. Try again in ${waitText(room.retryAfterMs)}.` });
+}
+async function countLimits(ctx: MutationCtx, limits: CountedLimit[]): Promise<void> {
+  await ctx.runMutation(components.artifactData.lib.countWrite, { limits });
 }
 
 function waitText(ms: number): string {
@@ -879,8 +917,7 @@ export const createTask = mutation({
     if (!clean) throw new ConvexError({ kind: 'badArgs', message: 'A task needs a title.' });
     if (clean.length > TASK_TITLE_MAX) throw new ConvexError({ kind: 'badArgs', message: `Keep the title to ${TASK_TITLE_MAX} characters or fewer.` });
     const limits = taskAddLimits(me.id);
-    const room = await ctx.runMutation(components.artifactData.lib.checkWrite, { limits });
-    if (!room.ok) throw new ConvexError({ kind: 'rateLimited', message: `Too many tasks added for now. Try again in ${waitText(room.retryAfterMs)}.` });
+    await withinLimits(ctx, limits, 'Too many tasks added');
     const project = await ctx.db.query('projects').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', projectId)).unique();
     if (!project) throw new ConvexError({ kind: 'notFound', message: 'That project is gone.' });
     // What's refused is found with a row or two, before the project's tasks
@@ -928,7 +965,7 @@ export const createTask = mutation({
     const late = badProjectTask(task);
     if (late) throw new ConvexError({ kind: 'badArgs', message: late });
     if (!used) await ctx.scheduler.runAfter(0, internal.phone.countTasksOf, { runnerId });
-    await ctx.runMutation(components.artifactData.lib.countWrite, { limits });
+    await countLimits(ctx, limits);
     await ctx.db.insert('projectTasks', { runnerId, ...task });
     await countTasks(ctx, runnerId, 1, taskBytes(task));
     return task;
@@ -1044,6 +1081,8 @@ export const send = mutation({
   returns: v.id('commands'),
   handler: async (ctx, { token, threadId, text, answers, images, videos }) => {
     const me = await checkPhoneToken(ctx, token);
+    // Before its photos and videos are looked up (queue() checks again, and counts).
+    await withinLimits(ctx, limitKeys('send', me.id, SEND_LIMITS), 'Too many sent');
     const t = await findThread(ctx, threadId);
     const photoArgs = await commandImages(ctx, me.id, images);
     const videoArgs = await commandVideos(ctx, me.id, videos, images?.length ?? 0);
@@ -1201,6 +1240,8 @@ export const respondReview = mutation({
   returns: v.id('commands'),
   handler: async (ctx, { token, threadId, reviewId, revision, draft: { marks, ...draft } }) => {
     const me = await checkPhoneToken(ctx, token);
+    // Before its cut-outs are looked up (queue() checks again, and counts).
+    await withinLimits(ctx, limitKeys('send', me.id, SEND_LIMITS), 'Too many sent');
     if (!/^[a-zA-Z0-9-]{1,200}$/.test(reviewId) || !Number.isSafeInteger(revision) || revision < 0) throw new ConvexError('Invalid review or revision.');
     if ((draft.pickedIds?.length ?? 0) > 12 || draft.notes.length > 12 || (draft.reply?.length ?? 0) > 8000 ||
         draft.notes.some((n) => n.text.length > 4000 || n.id.length > 200) || (draft.pickedId?.length ?? 0) > 200 ||
@@ -1308,6 +1349,8 @@ export const update = mutation({
     ) {
       throw new ConvexError({ kind: 'badArgs', message: 'nothing to change' });
     }
+    // Before a markSeen looks for one already there (queue() checks again, and counts).
+    await withinLimits(ctx, limitKeys('send', me.id, SEND_LIMITS), 'Too many sent');
     const t = await findThread(ctx, threadId);
     if ('markSeen' in change) {
       const existing = await existingMarkSeen(ctx, t, me.id);
@@ -1390,6 +1433,7 @@ export const create = mutation({
   returns: v.id('commands'),
   handler: async (ctx, { token, text, runnerId, cwd, accountId, poolId, provider, model, effort, images, videos }) => {
     const me = await checkPhoneToken(ctx, token);
+    await withinLimits(ctx, limitKeys('send', me.id, SEND_LIMITS), 'Too many sent');
     const target = runnerId ? await knownRunner(ctx, runnerId) : await mainRunner(ctx);
     const photoArgs = await commandImages(ctx, me.id, images);
     const videoArgs = await commandVideos(ctx, me.id, videos, images?.length ?? 0);
@@ -1434,6 +1478,8 @@ export const imageUploadUrl = mutation({
   returns: v.string(),
   handler: async (ctx, { token }) => {
     const me = await checkPhoneToken(ctx, token);
+    const limits = limitKeys('upload', null, { everyone: UPLOAD_LIMITS_EVERYONE });
+    await withinLimits(ctx, limits, 'Too many photos');
     const now = Date.now();
     const used = await uploadsOf(ctx, me.id, now);
     if (used.hour >= PHONE_UPLOADS.perHour || used.day >= PHONE_UPLOADS.perDay || used.bytes >= PHONE_UPLOADS.bytesPerDay) {
@@ -1445,6 +1491,7 @@ export const imageUploadUrl = mutation({
     crypto.getRandomValues(bytes);
     const ticket = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
     await ctx.db.insert('phoneUploads', { ticketHash: await sha256(ticket), tokenId: me.id, issuedAt: now });
+    await countLimits(ctx, limits);
     return `${site.replace(/\/+$/, '')}/phone/upload?ticket=${ticket}`;
   },
 });
@@ -1653,13 +1700,17 @@ export const registerDevice = mutation({
     // MAX_DEVICES_PER_TOKEN rows: a phone reinstalled gets a new APNs token,
     // and its old row stops mattering. Without a cap one token could fill
     // the table that pushes and revoking read.
-    if (existing?.tokenId !== t.id) {
+    const fresh = existing?.tokenId !== t.id;
+    const limits = limitKeys('device', t.id, DEVICE_LIMITS);
+    if (fresh) await withinLimits(ctx, limits, 'Too many push registrations');
+    if (fresh) {
       const mine = await ctx.db.query('devices').withIndex('by_tokenId', (q) => q.eq('tokenId', t.id)).take(MAX_DEVICES_PER_TOKEN + 20);
       const over = mine.length - MAX_DEVICES_PER_TOKEN + 1;
       if (over > 0) for (const old of mine.slice(0, over)) await ctx.db.delete(old._id);
     }
     if (found) await ctx.db.replace(found._id, row);
     else await ctx.db.insert('devices', row);
+    if (fresh) await countLimits(ctx, limits);
     return null;
   },
 });
@@ -1728,6 +1779,8 @@ export const setViewing = mutation({
   args: { token: v.string(), apnsToken: v.string(), threadId: v.string(), open: v.boolean() },
   returns: v.null(),
   handler: async (ctx, { token, apnsToken, threadId, open }) => {
+    // A thread id, not a place to keep anything: push lookups read every device row.
+    if (threadId.length > 200) throw new ConvexError({ kind: 'badArgs', message: 'That is not a thread id.' });
     const row = await myDevice(ctx, await checkPhoneToken(ctx, token), apnsToken);
     // Not registered for notifications (by this token): nothing to hold back.
     if (!row) return null;
@@ -1860,14 +1913,28 @@ async function knownRunner(ctx: QueryCtx, runnerId: string): Promise<string> {
 // `issuer`: the phone or browser token that asked, kept on the row as
 // issuerTokenId so only that token can take it back (cancel), and so its
 // runner runs it only while that token is still good (commandSender.ts senderGone).
+// Each counts against SEND_LIMITS, checked before anything else here.
 async function queue(ctx: MutationCtx, issuer: Id<'tokens'>, runnerId: string, kind: 'send' | 'respond' | 'update' | 'create' | 'page' | 'share' | 'schedule' | 'picture' | 'press' | 'slashCommands' | 'interrupt' | 'designReviews' | 'respondReview', threadId: string | undefined, args: Record<string, unknown>) {
+  const limits = limitKeys('send', issuer, SEND_LIMITS);
+  await withinLimits(ctx, limits, 'Too many sent');
   let n = 0;
   let bytes = docBytes(args);
+  // And at most half of that from one sign-in, so a stale or stolen one can't
+  // fill the queue against Mike's other devices while the runner sleeps.
+  let mine = 0;
+  let myBytes = bytes;
   for await (const c of ctx.db.query('commands').withIndex('by_runner_state', (q) => q.eq('runnerId', runnerId).eq('state', 'pending'))) {
     bytes += docBytes(c);
-    if (++n >= WAITING_PER_RUNNER || bytes > WAITING_BYTES_PER_RUNNER) throw new ConvexError({ kind: 'tooMany', message: 'Too much is waiting for that runner: it takes it when it next comes online.' });
+    if (c.issuerTokenId === issuer) {
+      mine++;
+      myBytes += docBytes(c);
+    }
+    if (++n >= WAITING_PER_RUNNER || bytes > WAITING_BYTES_PER_RUNNER || mine >= WAITING_PER_RUNNER / 2 || myBytes > WAITING_BYTES_PER_RUNNER / 2) {
+      throw new ConvexError({ kind: 'tooMany', message: 'Too much is waiting for that runner: it takes it when it next comes online.' });
+    }
   }
   const commandId = await queued(ctx, { runnerId, ...(threadId ? { threadId } : {}), kind, args, issuerTokenId: issuer, createdAt: Date.now() });
   for (const storageId of new Set(commandStorageIds(args))) await ctx.db.insert('commandFiles', { storageId, commandId });
+  await countLimits(ctx, limits);
   return commandId;
 }

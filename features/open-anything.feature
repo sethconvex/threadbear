@@ -47,6 +47,17 @@ Feature: Open Anything
     When I press "k" with "cmd"
     Then the Open Anything box is up
 
+  # Experiment runnerScreens: a runner with a screen address (the mock gives
+  # mac-mini one) has its screen in the box, by typing, not under Go to.
+  @nav.openanything
+  Scenario: Typing "screen" finds a runner's screen, and Return opens it in the browser
+    When I press "k" with "cmd"
+    And I type "screen" in the Open Anything box
+    Then the box's pick is "mac-mini's screen"
+    When I press Return in the Open Anything box
+    Then the app opened "https://mac-mini.example.ts.net:6901/"
+    And the Open Anything box is down
+
   @nav.openanything
   Scenario: A panel opens where it's from, with its button lit
     When I press "k" with "cmd"
