@@ -114,7 +114,7 @@ impl FileLinkAction {
 }
 
 /// A macOS app bundle by its name (`Bearmail.app`, `Bearmail.app/`).
-fn is_app_bundle(path: &str) -> bool {
+pub fn is_app_bundle(path: &str) -> bool {
     highlights::last_component(path.trim_end_matches('/'))
         .to_ascii_lowercase()
         .ends_with(".app")
@@ -680,6 +680,12 @@ mod tests {
             FileLinkAction::Panel,
             "Open in Panel still browses it"
         );
+        // A plain click sends an app to itself whatever Default says (the
+        // desktop app's `opens_in_its_app`).
+        assert!(is_app_bundle("/Applications/Bearmail.app"));
+        assert!(is_app_bundle("/Applications/Bearmail.APP/"));
+        assert!(!is_app_bundle("/w/apps"));
+        assert!(!is_app_bundle("/w/Bearmail.app.md"));
         assert_eq!(
             FileLinkAction::Finder.resolved("/w/notes.md", false),
             FileLinkAction::Finder
