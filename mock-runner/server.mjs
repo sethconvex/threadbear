@@ -3150,7 +3150,7 @@ function scriptedTurns() {
 /**
  * MOCK_SCRIPTED_TURNS's `threads`: { <thread id>: { title, preview, ask (its first message's text),
  * review ({ title, note, options: [{ id, title, note, image: { path, width, height } }] }, image
- * paths relative to the file), panels (added to the thread's), asks (its last turn's card) } }, so a
+ * paths relative to the file), cwd (its folder), panels (added to the thread's), asks (its last turn's card) } }, so a
  * clip shows made-up content
  * of its own rather than the demo's.
  */
@@ -3161,6 +3161,8 @@ function applyScriptedThreads() {
     if (!t) continue;
     if (o.title) t.summary.title = o.title;
     if (o.preview) t.summary.preview = o.preview;
+    // A real folder on the filming Mac, so the Files pane has something to list.
+    if (o.cwd) t.summary.cwd = o.cwd;
     if (o.ask) {
       const first = t.events.find((e) => e.type === 'user.message');
       if (first) first.text = o.ask;
