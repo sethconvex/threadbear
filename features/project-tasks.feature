@@ -71,3 +71,27 @@ Feature: A project's own tasks and open questions
     When I open the project "Threadbear"
     Then the project page "Threadbear" is open
     And the project page has no Tasks
+
+  @projects.tasks
+  Scenario: Filtering tasks by list pill narrows the table and switching to Board shows columns
+    When I open the project "Threadbear"
+    And I press the control "Filter to list Backlog"
+    Then the project's Tasks say 2 open
+    And the Tasks group "Waiting" lists "Relay keys"
+    And there's no Tasks group "Needs you"
+    When I press the control "Show tasks from every list"
+    Then the project's Tasks say 5 open
+    When I press the control "Show tasks as columns"
+    Then the project's Tasks view mode is "board"
+    When I press the control "Show tasks as a table"
+    Then the project's Tasks view mode is "list"
+
+  @projects.tasks
+  Scenario: Clicking a task opens the slide-over detail drawer to inspect and add a subtask
+    When I open the project "Threadbear"
+    And I open the task drawer for "Relay keys"
+    Then the selected task in Tasks is "Relay keys"
+    When I add the subtask "Rotate backup key" in the task drawer
+    Then the project's Tasks say 6 open
+    When I press the control "Close task details (Esc)"
+    Then no task is selected in Tasks

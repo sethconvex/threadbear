@@ -322,6 +322,10 @@ type ProjectTask = {
   answer?: string        // a question: what settled it
   options?: { label: string; does?: string }[]   // a question's choices
   due?: string           // ISO date or time
+  list?: string          // lightweight group inside the project ("Backlog", "Milestone 2", "Ideas"), at most 40 chars (API 131)
+  priority?: "urgent" | "high" | "medium" | "low"  // API 131
+  kind?: "feature" | "bug" | "chore"               // task flavor when type is "task" (API 131)
+  links?: { title?: string; url: string }[]        // up to 8 http(s) links (API 131)
   threadIds: string[]    // the first is where it came from, the rest work on it
   order: number          // sorts it among its siblings, lowest first
   by: "you" | "agent" | "librarian"
@@ -355,10 +359,11 @@ Highlights or the project page.
 | Method | Params | Reply |
 | --- | --- | --- |
 | `tasks.list` | `{ projectId? }` | `{ tasks: ProjectTask[], on: boolean }` |
-| `tasks.create` | `{ projectId, title, type?, state?, owner?, parentId?, details?, options?, due?, threadId? }` | `{ task }` |
-| `tasks.update` | `{ taskId, rev?, title?, type?, state?, owner?, parentId?, details?, answer?, options?, due?, addThread?, beforeId? }` | `{ task }` |
+| `tasks.create` | `{ projectId, title, type?, state?, owner?, parentId?, details?, options?, due?, list?, priority?, kind?, links?, threadId? }` | `{ task }` |
+| `tasks.update` | `{ taskId, rev?, title?, type?, state?, owner?, parentId?, details?, answer?, options?, due?, list?, priority?, kind?, links?, addThread?, beforeId? }` | `{ task }` |
 
-`null` clears `owner`, `parentId`, `details`, `answer`, `options` or `due`. A
+`null` clears `owner`, `parentId`, `details`, `answer`, `options`, `due`, `list`, `priority`, `kind` or `links`.
+Against a backend before API 131, the runner keeps `list`, `priority`, `kind` and `links` locally in `tasks.json` and strips them on Convex writes while preserving them across Convex snapshots. A
 `rev` that isn't the task's refuses the write (someone else changed it), and
 the app loads it again. `tasks.updated` carries `{ projectId, tasks }`, the
 project's whole list, after every change. With the experiment off `tasks.list`

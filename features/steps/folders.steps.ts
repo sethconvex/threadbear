@@ -88,6 +88,14 @@ When('I right-click the folder\'s empty space', async function (this: Threadbear
   this.menuTitles = answer.replace(/^(\w+ )?ok /, '').split(' | ');
 });
 
+When('I right-click the visible folder background', async function (this: ThreadbearWorld) {
+  const point = okValue(await this.app.do({ cmd: 'folder', backgroundPoint: true }))
+    .split(/\s+/)
+    .map(Number);
+  assert.ok(point.length === 2 && point.every(Number.isFinite), `folder background point: ${point}`);
+  await this.app.do({ cmd: 'click-at', x: point[0], y: point[1], right: true });
+});
+
 Then('the folder menu offers {string}', function (this: ThreadbearWorld, list: string) {
   const items = this.menuTitles ?? [];
   for (const item of list.split(' | ')) {

@@ -2199,7 +2199,9 @@ async function dispatch(client, method, p) {
           id: r.id, name: r.name, icon: r.icon, online: true, lastSeenAt: iso(), self: r.self,
           ...(r.self
             ? { version: '0.1.0+20261105T064853Z-c4d90ca', release: '20261105T064853Z-c4d90ca', startedAt: iso(-16 * 60_000) }
-            : { version: '0.1.0+20261104T221010Z-51ae514', release: '20261104T221010Z-51ae514', startedAt: iso(-26 * 3_600_000) }),
+            : { version: '0.1.0+20261104T221010Z-51ae514', release: '20261104T221010Z-51ae514', startedAt: iso(-26 * 3_600_000),
+              // Experiment runnerScreens: its screen's address, from runner.json.
+              ...(r.name === 'mac-mini' ? { screenUrl: 'https://mac-mini.example.ts.net:6901/' } : {}) }),
         })).concat(MORE_RUNNERS.map((r) => ({ id: r.id, name: r.name, icon: r.icon, online: true, lastSeenAt: iso(), self: false,
           version: '0.1.0+20261104T221010Z-51ae514', release: '20261104T221010Z-51ae514', startedAt: iso(-3 * 3_600_000) }))),
       };
@@ -4226,13 +4228,13 @@ function demoTasks() {
     threadIds: [], order: n, by: 'agent', rev: 1, createdAt: iso(), updatedAt: iso(), ...extra,
   });
   return [
-    t(1, 'Pick a sidebar layout for tasks', 'todo', { type: 'question', by: 'librarian', options: [{ label: 'A' }, { label: 'B' }] }),
-    t(2, 'Make uploads resume after a crash', 'doing', { threadIds: ['demo_upload_resume'] }),
-    t(3, 'Resume from the last good chunk', 'done', { parentId: 't_demo0002', closedAt: iso() }),
-    t(4, 'Retry with backoff', 'todo', { parentId: 't_demo0002' }),
-    t(5, 'Relay keys', 'waiting', { owner: { kind: 'person', name: 'Wayne' } }),
-    t(6, 'Compare SQLite and plain files', 'todo', { threadIds: ['demo_sqlite_vs_files'] }),
-    t(7, 'Ship the release notes', 'done', { closedAt: iso() }),
+    t(1, 'Pick a sidebar layout for tasks', 'todo', { type: 'question', by: 'librarian', list: 'Milestone 1', priority: 'high', options: [{ label: 'A' }, { label: 'B' }] }),
+    t(2, 'Make uploads resume after a crash', 'doing', { list: 'Milestone 1', priority: 'high', kind: 'feature', details: 'Resume chunked uploads from the last acknowledged byte offset.', links: [{ title: 'Upload spec', url: 'https://example.com/upload-spec' }], threadIds: ['demo_upload_resume'] }),
+    t(3, 'Resume from the last good chunk', 'done', { parentId: 't_demo0002', list: 'Milestone 1', closedAt: iso() }),
+    t(4, 'Retry with backoff', 'todo', { parentId: 't_demo0002', list: 'Milestone 1', kind: 'bug' }),
+    t(5, 'Relay keys', 'waiting', { list: 'Backlog', priority: 'medium', kind: 'chore', owner: { kind: 'person', name: 'Wayne' } }),
+    t(6, 'Compare SQLite and plain files', 'todo', { list: 'Backlog', priority: 'low', threadIds: ['demo_sqlite_vs_files'] }),
+    t(7, 'Ship the release notes', 'done', { list: 'Milestone 1', closedAt: iso() }),
   ];
 }
 function tasksOf(projectId) {
@@ -4253,13 +4255,16 @@ function taskRequest(method, p) {
     needProject(p.projectId);
     const n = Math.max(0, ...tasksOf(p.projectId).map((x) => x.number)) + 1;
     task = { id: 't_' + crypto.randomBytes(5).toString('hex'), number: n, projectId: p.projectId, type: p.type ?? 'task', title: String(p.title ?? '').trim(), state: p.state ?? 'todo', threadIds: [], order: n, by: 'you', rev: 1, createdAt: iso(), updatedAt: iso() };
+    for (const key of ['owner', 'parentId', 'details', 'due', 'list', 'priority', 'kind', 'links']) {
+      if (p[key] !== undefined && p[key] !== null) task[key] = p[key];
+    }
     if (!task.title) throw rpcError(-32602, 'A task needs a title.');
     projectTasks.push(task);
   } else {
     task = projectTasks.find((x) => x.id === p.taskId);
     if (!task) throw rpcError(-32602, `No task ${p.taskId}.`);
     if (p.rev !== undefined && p.rev !== task.rev) throw rpcError(-32000, `Task #${task.number} changed meanwhile. Load it again.`);
-    for (const key of ['title', 'type', 'state', 'details', 'answer']) {
+    for (const key of ['title', 'type', 'state', 'owner', 'parentId', 'details', 'answer', 'due', 'list', 'priority', 'kind', 'links']) {
       if (p[key] === null) delete task[key];
       else if (p[key] !== undefined) task[key] = p[key];
     }

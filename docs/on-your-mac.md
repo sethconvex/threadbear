@@ -830,6 +830,18 @@ output cannot renew image work. Rejected oversized output imports no images.
 - **Memory benchmark** (`features/tools/memory-perf.ts`), only when run
   explicitly: runs macOS's `footprint` on the dev app it started, against
   the mock runner. It never touches the installed app or the real runner.
+- **The repo rules eval** (`runner/scripts/eval-repo-rules.ts`,
+  runner/evals/repo-rules/README.md), only when run explicitly: starts the
+  official `claude` CLI under one of your logins, once for each case and
+  run, to see whether a rule in `AGENTS.md` changes what an agent does.
+  Each run works in a throwaway repo under `$TMPDIR`, removed at the end,
+  with its HOME and PATH inside that folder and, on a Mac, under
+  `sandbox-exec`, so it can't reach the runner, your processes or your
+  home. It reads `~/.claude/CLAUDE.md` and `~/.claude/rule-topics/` to give
+  the agent your global rules, and keeps each run's commands, last message
+  and changed files in `~/Library/Caches/Threadbear/repo-rules-eval`
+  (`THREADBEAR_REPO_RULES_EVAL_DIR` names another folder), which nothing
+  deletes.
 - **Pushing main after landing** (`pushMain` in `runner/src/worktrees.ts`):
   only for repos listed in `pushAfterLanding` in `runner.json`, which
   nothing sets for you. After `tb land` moves main there, it runs `git fetch

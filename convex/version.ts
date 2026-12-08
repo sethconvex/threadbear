@@ -599,4 +599,7 @@
 // for anything new: phone:cancel refuses another token's send, and
 // phone:registerDevice, setNotifications and setViewing another token's phone
 // (registerDevice moves one with its pushKey).
-export const API_VERSION = 130;
+// 131: optional Linear-style task metadata on projectTasks (`list`, `priority`,
+//    `kind`, `links`). Runners strip these fields when writing to backends
+//    before 131 and preserve them locally across snapshots.
+export const API_VERSION = 131;

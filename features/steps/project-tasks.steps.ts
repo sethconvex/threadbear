@@ -8,7 +8,8 @@ import type { ThreadbearWorld } from '../support/world.ts';
 // experiment off, else its open count and each group, a folded one with no
 // rows. Highlights' project brief lists them among its `questions`.
 type TaskGroup = { heading: string; count: number; folded: boolean; rows: string[] };
-type Tasks = { open: number; groups: TaskGroup[] };
+type SelectedTask = { id: string; number: number; title: string; list?: string | null; priority?: string | null; kind?: string | null; state: string };
+type Tasks = { open: number; groups: TaskGroup[]; listFilter?: string | null; viewMode?: string; selected?: SelectedTask | null };
 type WithTasks = Dump & { project?: { title: string; tasks?: Tasks | null } | null };
 
 const tasks = (d: Dump) => (d as WithTasks).project?.tasks;
@@ -47,13 +48,27 @@ Then('the project page has no Tasks', async function (this: ThreadbearWorld) {
   });
 });
 
+// Mac CI's small screen leaves a task row below the fold, where it isn't
+// drawn: scroll the project page down a bit at a time until the row's label
+// shows, giving back the labels seen then.
+async function rowInView(world: ThreadbearWorld, title: string): Promise<Label[]> {
+  await world.until(`"${title}" in Tasks`, (d) => tasks(d)?.groups.some((g) => g.rows.includes(title)));
+  const deadline = Date.now() + 15_000;
+  for (let tries = 0; ; tries++) {
+    const labels = JSON.parse(await world.app.do({ cmd: 'labels' })) as Label[];
+    if (labels.some((l) => l.label === title)) return labels;
+    if (Date.now() > deadline) throw new Error(`Never saw the task "${title}" drawn`);
+    if (tries >= 2) await world.app.do({ cmd: 'project', scrollBy: 150 });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+  }
+}
+
 // The circle is a control of its own, its tip saying what it does; it sits
 // on the same line as its row, whose label is the task's title.
 When('I tick the task {string}', async function (this: ThreadbearWorld, title: string) {
-  await this.until(`"${title}" in Tasks`, (d) => tasks(d)?.groups.some((g) => g.rows.includes(title)));
   const deadline = Date.now() + 15_000;
   for (;;) {
-    const labels = JSON.parse(await this.app.do({ cmd: 'labels' })) as Label[];
+    const labels = await rowInView(this, title);
     const ticks = labels.filter((l) => l.label === 'Mark it done' || l.label === 'Mark it settled');
     const tick = labels
       .filter((l) => l.label === title)
@@ -107,5 +122,28 @@ When('I expand the project brief item {string}', async function (this: Threadbea
 When('I resolve the expanded question with {string}', async function (this: ThreadbearWorld, answer: string) {
   await this.app.do({ cmd: 'click', tip: 'Optional resolution note; press Return to resolve' });
   await this.app.do({ cmd: 'type', here: true, text: answer });
+  await this.app.do({ cmd: 'return' });
+});
+
+Then('the project\'s Tasks view mode is {string}', async function (this: ThreadbearWorld, mode: string) {
+  await this.until(`Tasks view mode "${mode}"`, (d) => tasks(d)?.viewMode === mode);
+});
+
+When('I open the task drawer for {string}', async function (this: ThreadbearWorld, title: string) {
+  await rowInView(this, title);
+  await this.app.do({ cmd: 'click', title });
+});
+
+Then('the selected task in Tasks is {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`selected task "${title}"`, (d) => tasks(d)?.selected?.title === title);
+});
+
+Then('no task is selected in Tasks', async function (this: ThreadbearWorld) {
+  await this.until('no task selected', (d) => Boolean(tasks(d) && !tasks(d)?.selected));
+});
+
+When('I add the subtask {string} in the task drawer', async function (this: ThreadbearWorld, title: string) {
+  await this.app.do({ cmd: 'click', tip: 'Add a subtask: type it and press Return' });
+  await this.app.do({ cmd: 'type', here: true, text: title });
   await this.app.do({ cmd: 'return' });
 });

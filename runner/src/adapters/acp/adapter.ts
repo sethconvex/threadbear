@@ -1029,10 +1029,14 @@ export class AcpSession implements AgentSession {
   // One at a time, and until the agent is where the thread's mode is now:
   // a quick Full then Ask must not end on whichever answer came last.
   private applyMode(): Promise<void> {
-    const run = this.modeChain.then(() => this.settleMode());
+    this.modesSettling++;
+    const run = this.modeChain.then(() => this.settleMode()).finally(() => this.modesSettling--);
     this.modeChain = run.catch(() => undefined);
     return run;
   }
+
+  // Mode switches asked for and not yet settled (applyMode), for fullNow.
+  private modesSettling = 0;
 
   private effectiveMode(): PermissionMode {
     // Cursor's agent mode runs edits without asking, so a Cursor coordinator
@@ -2465,6 +2469,17 @@ export class AcpSession implements AgentSession {
     const ids = this.held.flatMap((m) => (m.id ? [m.id] : []));
     if (this.turn?.id && !this.turn.unsolicited && !this.turn.dispatched) ids.push(this.turn.id);
     return ids;
+  }
+
+  // Its requests read the mode as they're asked. An agent with session
+  // modes that differ by thread mode (Cursor's agent over its read-only ask,
+  // OpenCode's build over plan) holds the old one till it's switched, and a
+  // switch that fails on Full is let go (setAgentMode): Full only once it's
+  // in the mode Full calls for, with no switch still going (Session.fullNow).
+  fullNow(): boolean {
+    if ((this.state !== 'turn' && this.state !== 'ready') || this.effectiveMode() !== 'full' || this.modesSettling > 0) return false;
+    const want = this.deps.agent.modeFor('full');
+    return (['plan', 'ask', 'auto'] as const).every((m) => this.deps.agent.modeFor(m) === want) || want === this.currentMode;
   }
 
   unreadMessage(): boolean {

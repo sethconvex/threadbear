@@ -1492,13 +1492,17 @@ When a project update needs your approval, its details show the current
 project name and ID alongside the proposed changes.
 
 With the Project tasks experiment on, every project keeps its own list of
-tasks and open questions. Its page lists them under Tasks, grouped by where
-they're up to (Needs you, In progress, Waiting, To do, then Done folded
-away), each with its number, a short title, the thread working on it and who
-it's on; subtasks sit under their task. Type in New task and press Return to
-add one, click a task's circle to tick it off (or back on), and click a row to
-open its live Needs you thread or unfold its details inline to resolve with a
-note, start a linked discussion thread, or drop it. Agents add and move them as they work, and open
+tasks and open questions. Its page shows a Linear-style Tasks view with a
+**List** table and **Board** columns, list filter pills (such as Backlog,
+Milestone 1, Ideas) and search. Each row shows its status circle, kind, title,
+number, list, status, live thread run pill, priority and owner, with subtasks
+nested under their parent. Type in New task and press Return to add one (into
+the active list filter if one is selected), click a task's circle to tick it off
+(or back on), click its run pill to jump straight to its thread, or click any
+row to open the slide-over detail drawer on the right to edit its title, list,
+type, status, priority, owner, due date, links, description, resolution note or
+subtasks, or start a linked thread. Use Up/Down to step between tasks and Escape
+to close the drawer. Agents add and move them as they work, and open
 questions about where a project goes next fill in by themselves as you talk
 them through in its threads, then tick themselves off once you've answered.
 They're kept in your Convex deployment, so the phone and the website have

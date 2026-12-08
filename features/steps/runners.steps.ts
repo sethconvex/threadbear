@@ -82,6 +82,11 @@ Then('the app opened the claude.ai page for that token', async function (this: T
   assert.ok(opened.some((u) => u.startsWith('https://claude.com/cai/oauth/authorize?')), `opened: ${opened.join(' | ')}`);
 });
 
+Then('the app opened {string}', async function (this: ThreadbearWorld, url: string) {
+  const opened = JSON.parse(okValue(await this.app.do({ cmd: 'opened' }))) as string[];
+  assert.ok(opened.includes(url), `opened: ${opened.join(' | ')}`);
+});
+
 // Use this Mac's Claude logins: the mock holds the send until let through,
 // so the switch's in-progress state can be looked at.
 Given('the runner holds shared logins', async function (this: ThreadbearWorld) {

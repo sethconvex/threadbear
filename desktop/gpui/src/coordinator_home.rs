@@ -52,14 +52,7 @@ impl Threadbear {
             // The board has moved into the project's tasks (runner
             // coordinator-board-move.ts), so the tab shows those.
             Tab::Tasks if self.project_tasks_on() => {
-                let list = self.render_project_tasks_section(&project.id, window, cx);
-                div()
-                    .id("coordinator-project-tasks")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .p(px(28.))
-                    .child(list)
-                    .into_any_element()
+                self.render_project_tasks_workspace(&project.id, window, cx)
             }
             Tab::Tasks => self.render_coordinator_tasks(coordinator, window, cx),
             Tab::Threads => {

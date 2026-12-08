@@ -2524,6 +2524,7 @@ impl SidePane {
                     .p(px(0.))
                     .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                         // Copy Image, the picture's own right-click (`FilePreviewView.menu`).
+                        cx.stop_propagation();
                         let position = event.position;
                         let (path3, owner) = (path2.clone(), menu_owner.clone());
                         entity

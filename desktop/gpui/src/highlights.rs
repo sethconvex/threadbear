@@ -1298,6 +1298,10 @@ impl SidePane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Any menu opened by hand owns the press that opened it: without this,
+        // a right-click bubbles on to the dock panel's own `.context_menu`
+        // (Hide Title, Open in New Window, Close), stacking two menus.
+        cx.stop_propagation();
         let entity = cx.entity().downgrade();
         let has_submenu = items.iter().any(|item| !item.children.is_empty());
         if crate::popup_host::supported() && !has_submenu {

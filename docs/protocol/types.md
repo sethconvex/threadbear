@@ -712,6 +712,11 @@ type RunnerInfo = {
   release?: string      // the release it runs (release.ts), when it runs one
   startedAt?: string    // when that runner process started
   draining?: boolean    // an old release finishing its threads in a handover
+  screenUrl?: string    // experiment runnerScreens: a web address for its
+                        // screen (a Voxl stream, say) from the answering
+                        // runner's runner.json `screens`, by name or id.
+                        // Only https, or http on loopback; the app opens it
+                        // in the browser and never fetches it itself
 }
 
 // The runner's settings, as the Settings window shows them. Everything here

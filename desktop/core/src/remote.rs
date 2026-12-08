@@ -428,6 +428,9 @@ pub struct RunnerInfo {
     pub started_ms: Option<i64>,
     /// An old release finishing its threads in a handover.
     pub draining: bool,
+    /// Its screen's web address, from the answering runner's runner.json
+    /// (experiment runnerScreens): the Runners panel's screen icon opens it.
+    pub screen_url: Option<String>,
 }
 
 /// `runners.list`'s answer, this runner first and then the rest by name.
@@ -451,6 +454,7 @@ pub fn decode_runners(value: &Value) -> Vec<RunnerInfo> {
                 release: text("release"),
                 started_ms: r["startedAt"].as_str().and_then(parse_ms),
                 draining: r["draining"].as_bool().unwrap_or(false),
+                screen_url: text("screenUrl"),
                 id,
             })
         })
@@ -972,7 +976,7 @@ mod tests {
     fn runners_list_decodes_itself_and_the_others() {
         let list = decode_runners(&json!({ "runners": [
             { "id": "m", "name": "laptop", "icon": "laptopcomputer", "self": true, "version": "0.1.0+20261105T064853Z-c4d90ca", "release": "20261105T064853Z-c4d90ca", "startedAt": "2026-11-11T01:00:00.000Z" },
-            { "id": "b", "name": "mac-mini", "online": false, "lastSeenAt": "2026-11-09T01:00:00.000Z", "draining": true },
+            { "id": "b", "name": "mac-mini", "online": false, "lastSeenAt": "2026-11-09T01:00:00.000Z", "draining": true, "screenUrl": "https://mac-mini.example.ts.net:6901/" },
             { "id": "c", "name": "" },
         ] }));
         assert_eq!(list.len(), 3);
@@ -985,6 +989,11 @@ mod tests {
         assert_eq!(list[0].started_ms, parse_ms("2026-11-11T01:00:00.000Z"));
         assert!(!list[1].online);
         assert!(list[1].draining);
+        assert_eq!(
+            list[1].screen_url.as_deref(),
+            Some("https://mac-mini.example.ts.net:6901/")
+        );
+        assert_eq!(list[0].screen_url, None);
         assert_eq!(list[1].last_seen_ms, parse_ms("2026-11-09T01:00:00.000Z"));
         assert_eq!(list[2].name, "c", "no name is its id");
         assert!(!list[2].online);

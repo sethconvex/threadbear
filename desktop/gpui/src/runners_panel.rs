@@ -702,7 +702,7 @@ impl Threadbear {
         state: State,
         open: bool,
         now: i64,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (fg, secondary, tertiary) = (
             style::label_text(cx),
@@ -728,6 +728,9 @@ impl Threadbear {
             );
         }
         name_line = name_line.child(div().flex_1().min_w(px(6.)));
+        if let Some(url) = r.screen_url.clone() {
+            name_line = name_line.child(self.render_screen_button(r, url, cx));
+        }
         if let Some(build) = rules::build(r) {
             name_line = name_line.child(
                 text_line(build, 10., tertiary)
@@ -765,6 +768,36 @@ impl Threadbear {
             .child(dot(dot_color).mt(px(1.)))
             .child(text_line(rules::state_line(r, now), 11., secondary).truncate());
         v_flex().gap(px(3.)).child(name_line).child(state_line)
+    }
+
+    /// The screen icon (experiment runnerScreens): the runner's screen
+    /// address in the browser. Its own click, not the header's, so it
+    /// doesn't open or close the details too.
+    fn render_screen_button(
+        &self,
+        r: &RunnerInfo,
+        url: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (tertiary, fg) = (style::tertiary_label(cx), style::label_text(cx));
+        tipped(
+            div()
+                .id(SharedString::from(format!("runner-screen-{}", r.id)))
+                .flex_none()
+                .px(px(2.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_color(tertiary)
+                .hover(move |s| s.text_color(fg)),
+            format!("Open {}'s screen in your browser", r.name),
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            crate::open_gate::open_web(&url, cx);
+        }))
+        .child(icons::symbol("display").with_size(px(12.)))
+        .into_any_element()
     }
 
     /// `RunnerDetails`: CPU, memory and disk as bars, then what the machine

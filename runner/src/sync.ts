@@ -178,7 +178,9 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-export const BACKEND_API_VERSION = 130;
+export const BACKEND_API_VERSION = 131;
+// API 131: optional Linear-style metadata (`list`, `priority`, `kind`, `links`) on projectTasks.
+export const PROJECT_TASK_METADATA_API_VERSION = 131;
 // API 130: usagePools entries carry optional `folderKept: true` for pools tied
 // to specific folders, so phones skip them as defaults and don't remember them.
 export const POOL_FOLDER_KEPT_API_VERSION = 130;
@@ -5734,7 +5736,7 @@ export class ConvexSync {
    * runner key, for this runner's own projects. Undefined with sync off,
    * before the backend says its version, or before PROJECT_TASKS_API_VERSION.
    */
-  tasksSource(): { post: Post; subscribe: Subscribe; key: string; runnerId: string } | undefined {
+  tasksSource(): { post: Post; subscribe: Subscribe; key: string; runnerId: string; apiVersion: number } | undefined {
     const subscriber = this.subscriber;
     if (this.off || !this.deps.key || !subscriber || this.deps.box || (this.backendApiVersion ?? 0) < PROJECT_TASKS_API_VERSION) return undefined;
     return {
@@ -5742,6 +5744,7 @@ export class ConvexSync {
       subscribe: (fn, args, onUpdate, onError) => subscriber.subscribe(fn, args, onUpdate, onError),
       key: this.deps.key,
       runnerId: this.runnerId,
+      apiVersion: this.backendApiVersion ?? 0,
     };
   }
 

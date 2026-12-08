@@ -283,6 +283,9 @@ export type RunnerJson = {
   archivedMediaDays?: number;
   // Features still being tried out, each off unless it says (experiments.ts).
   experiments?: Record<string, boolean>;
+  // Runner screens (experiment runnerScreens, runner-screens.ts): a web
+  // address for a runner's screen, by its name or id, for the Runners panel.
+  screens?: Record<string, string>;
   // The gateway, when it isn't the `connectors` MCP server in
   // ~/.claude.json; url "" or enabled: false turns the panel's polling off.
   connectors?: { url?: string; enabled?: boolean };

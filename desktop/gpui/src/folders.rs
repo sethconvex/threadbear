@@ -879,9 +879,10 @@ impl SidePane {
     ) -> AnyElement {
         let (empty_key, click_key) = (key.to_owned(), key.to_owned());
         let from = from.to_owned();
-        let _ = thread;
+        let menu_thread = thread.clone();
         div()
             .id("folder-surface")
+            .test_support()
             .a11y_role(Role::GenericContainer)
             .flex_1()
             .min_h_0()
@@ -897,10 +898,9 @@ impl SidePane {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                    if let Some(thread) = this.thread(cx) {
-                        let items = this.folder_menu_items(&empty_key, None, &thread);
-                        this.open_folder_menu(&from, items, ev.position, window, cx);
-                    }
+                    cx.stop_propagation();
+                    let items = this.folder_menu_items(&empty_key, None, &menu_thread);
+                    this.open_folder_menu(&from, items, ev.position, window, cx);
                 }),
             )
             .child(content)
@@ -2515,6 +2515,20 @@ pub(crate) fn folder_command(
                 pane.run_menu_action(action, thread, window, cx)
             });
         }
+    }
+    if cmd["backgroundPoint"].as_bool() == Some(true) {
+        use gpui_kit::test::TestWindowExt as _;
+        window.render_frame(cx);
+        let bounds = window
+            .find_all("folder-surface")
+            .into_iter()
+            .filter(|e| e.visible())
+            .next_back()
+            .map(|e| e.visible_bounds())
+            .ok_or("no folder background on screen")?;
+        let x = f32::from(bounds.center().x).round() as i32;
+        let y = f32::from((bounds.bottom() - px(16.)).max(bounds.center().y)).round() as i32;
+        return Ok(json!(format!("ok {x} {y}")));
     }
     if let Some(name) = cmd["menu"].as_str() {
         let pane = side.read(cx);

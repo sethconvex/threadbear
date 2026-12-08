@@ -467,6 +467,8 @@ pub(crate) enum MenuAction {
     Detach(bool),
     /// A project's menu, or one of a thread's that acts on projects (projects.rs).
     Project(crate::projects::ProjectAction),
+    /// A project task inspector menu action (project_tasks.rs).
+    ProjectTask(crate::project_tasks::TaskMenuAction),
     /// Runs on: where the new thread starts, its default, and a folder on
     /// the chosen runner (new_thread.rs).
     Runner(Option<String>),
@@ -1569,6 +1571,9 @@ impl Threadbear {
             }
             MenuAction::DeleteSchedule(id) => return self.delete_schedule(id, window, cx),
             MenuAction::Project(action) => return self.run_project_action(action, window, cx),
+            MenuAction::ProjectTask(action) => {
+                return self.run_project_task_menu(action, window, cx)
+            }
             _ => {}
         }
         let Some(id) = thread else { return };
@@ -1668,7 +1673,8 @@ impl Threadbear {
             | MenuAction::RunSchedule(_)
             | MenuAction::PauseSchedule(..)
             | MenuAction::DeleteSchedule(_)
-            | MenuAction::Project(_) => {}
+            | MenuAction::Project(_)
+            | MenuAction::ProjectTask(_) => {}
         }
         cx.notify();
     }
@@ -2057,6 +2063,10 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Any menu opened by hand owns the press that opened it: without this,
+        // a right-click bubbles on to the dock panel's own `.context_menu`
+        // (Hide Title, Open in New Window, Close), stacking two menus.
+        cx.stop_propagation();
         let entity = cx.entity().downgrade();
         let (build_rows, build_thread) = (menu_rows.clone(), thread.clone());
         let view = PopupMenu::build(window, cx, move |menu, window, cx| {

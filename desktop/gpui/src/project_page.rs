@@ -57,11 +57,31 @@ impl Threadbear {
             .child(self.render_folders_section(&project, cx))
             .child(self.render_threads_section(&project, &threads, cx))
             .child(self.render_patches_section(&project, &threads, cx));
-        self.project_page_scroller(&project, column)
+        let scroller = self.project_page_scroller(&project, column);
+        if !self.project_tasks_on() {
+            return scroller;
+        }
+        let drawer = self.render_project_task_drawer(&project.id, window, cx);
+        let key_pid = project.id.clone();
+        h_flex()
+            .id(SharedString::from(format!("project-stage-{}", project.id)))
+            .size_full()
+            .overflow_hidden()
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                this.handle_project_task_key(&key_pid, ev, cx);
+            }))
+            .child(div().flex_1().min_w_0().h_full().child(scroller))
+            .children(drawer)
+            .into_any_element()
     }
 
     /// The page's column in its scroll view, centred.
     fn project_page_scroller(&self, project: &Project, column: Div) -> AnyElement {
+        let col_width = if self.project_tasks_on() {
+            920.
+        } else {
+            PAGE_WIDTH
+        };
         div()
             .id(SharedString::from(format!("project-page-{}", project.id)))
             .size_full()
@@ -71,7 +91,7 @@ impl Threadbear {
                 h_flex().w_full().justify_center().child(
                     v_flex()
                         .w_full()
-                        .max_w(px(PAGE_WIDTH + 64.))
+                        .max_w(px(col_width + 64.))
                         .px(px(32.))
                         .pt(px(28.))
                         .pb(px(48.))

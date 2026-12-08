@@ -11,6 +11,7 @@
 // its own file up once, keeps a live copy of the whole table (and a copy on
 // disk for when the backend can't be reached), and sends only its own,
 // each run taken with a claim first so it's sent once.
+import { withScreens } from './runner-screens.ts';
 import { CheckRefused, type CheckCard } from './patch-trust.ts';
 import { type KeptCheck, CHECK_TIMEOUT_MS, checkLimitMs, checkOutcome, checkRunningElsewhere, checksRunningElsewhere, clearCheckRunning, dropKeptCheck, HELD_EXTRA, HELD_SKIP, heldToldAbout, keepCheck, markCheckRunning, MAX_CHECK_CHARS, MAX_CHECK_TIMEOUT_SECS, noteHeldTold, readKeptCheck, runCheck, type CheckResult } from './schedule-check.ts';
 import { forbiddenText } from './sync.ts';
@@ -68,6 +69,8 @@ export type RunnerInfo = {
   release?: string;
   startedAt?: string;
   draining?: boolean;
+  // Its screen's web address, from this runner's runner.json (runner-screens.ts).
+  screenUrl?: string;
 };
 // This runner, as runners.list has it first.
 type SelfRunner = { id: string; name: string; icon?: string; version?: string; release?: string; startedAt?: string };
@@ -1000,7 +1003,7 @@ export class Scheduler {
   async runners(): Promise<RunnerInfo[]> {
     const { id, name, icon, version, release, startedAt } = this.self;
     const me: RunnerInfo = { id, name, ...(icon ? { icon } : {}), online: true, self: true, ...(version ? { version } : {}), ...(release ? { release } : {}), ...(startedAt ? { startedAt } : {}) };
-    if (!this.backend) return [me];
+    if (!this.backend) return withScreens(this.home, [me]);
     const now = this.clock.now();
     // Only the main key lists every runner (docs/protocol/keys.md, "Runner keys"):
     // on a runner key, this runner is the only one there is.
@@ -1008,7 +1011,7 @@ export class Scheduler {
     try {
       all = await this.backend.runners();
     } catch (e) {
-      if (forbiddenText(e)) return [me];
+      if (forbiddenText(e)) return withScreens(this.home, [me]);
       throw e;
     }
     for (const r of all) this.learn(r);
@@ -1027,7 +1030,7 @@ export class Scheduler {
         ...(r.draining ? { draining: true } : {}),
       }))
       .sort((a, b) => a.name.localeCompare(b.name));
-    return [me, ...others];
+    return withScreens(this.home, [me, ...others]);
   }
 
   // An id or a name from runners.list, as an id.

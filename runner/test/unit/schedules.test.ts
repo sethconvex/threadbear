@@ -18,6 +18,7 @@ import { dropScheduled, scheduleRouter, scheduledSendMethods, sendScheduled } fr
 import { DRAIN_MAX_OLD_MS, DRAIN_SETTLE_MS } from '../../src/runner.ts';
 import { PatchTrust } from '../../src/patch-trust.ts';
 import { CallerGate } from '../../src/rpc-gate.ts';
+import { screenUrl } from '../../src/runner-screens.ts';
 
 const MIN = 60_000;
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -1839,6 +1840,33 @@ test('runners.list gives each runner\'s version, start and whether it\'s updatin
   assert.equal(other!.startedAt, '2026-11-05T01:00:00.000Z');
   assert.equal(other!.draining, true);
   laptop.stop();
+});
+
+test('runners.list gives a runner the screen address runner.json lists for it, only with runnerScreens on', async () => {
+  const h = makeHarness();
+  const b = fakeBackend(h.clock, [LAPTOP, MINI]);
+  const home = path.join(h.home, 'laptop');
+  const laptop = backendScheduler(h, LAPTOP, home);
+  await laptop.attach(b.for('laptop', LAPTOP.id));
+  const screens = { 'MAC-MINI': 'https://mac-mini.example.ts.net:6901/?token=abc', [LAPTOP.id]: 'javascript:alert(1)' };
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ screens }));
+  assert.deepEqual((await laptop.runners()).map((r) => r.screenUrl), [undefined, undefined], 'off: nothing passed on');
+  fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ screens, experiments: { runnerScreens: true } }));
+  const [self, other] = await laptop.runners();
+  assert.equal(other!.screenUrl, 'https://mac-mini.example.ts.net:6901/?token=abc', 'by name, any case');
+  assert.equal(self!.screenUrl, undefined, 'only a web address is passed on');
+  laptop.stop();
+});
+
+test('a runner screen address is https, or http on this Mac only', () => {
+  assert.equal(screenUrl('https://tinker.example.ts.net:6901/'), 'https://tinker.example.ts.net:6901/');
+  assert.equal(screenUrl('http://localhost:6901/?token=1'), 'http://localhost:6901/?token=1');
+  assert.equal(screenUrl('http://127.0.0.1:6901/'), 'http://127.0.0.1:6901/');
+  assert.equal(screenUrl('http://tinker.local:6901/'), undefined);
+  assert.equal(screenUrl('https://user:pw@tinker.example/'), undefined);
+  assert.equal(screenUrl('file:///etc/passwd'), undefined);
+  assert.equal(screenUrl(42), undefined);
 });
 
 test('a schedule made for another runner runs there, with that runner\'s folder', async () => {

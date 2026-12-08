@@ -31,6 +31,16 @@ Feature: The Runners panel
     When I press "Open Render the shed walkthrough" in the Runners panel
     Then the open thread is "Render the shed walkthrough"
 
+  # Experiment runnerScreens: a runner given a screen address in runner.json
+  # (the mock gives mac-mini one) has a screen icon that opens it in the
+  # browser, without opening or closing the runner's details.
+  @runners.panel
+  Scenario: A runner's screen icon opens its screen in the browser
+    When I open the Runners panel
+    And I press "Open mac-mini's screen in your browser" in the Runners panel
+    Then the app opened "https://mac-mini.example.ts.net:6901/"
+    And the Runners panel shows no figures under "mac-mini"
+
   # The Swift app's cards move by a real drag, which its scripts can't make
   # without the real pointer (AGENTS.md, "Tests that need the real screen").
   @runners.panel
