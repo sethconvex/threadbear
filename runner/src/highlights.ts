@@ -545,10 +545,10 @@ function defaultIsFile(p: string): boolean {
 // Which thread each of the user's reviewed PRs belongs to, for
 // github.reviewRequests (docs/protocol/panels.md, "Review requests"): the app
 // marks that thread's inbox row with the review instead of listing the PR by
-// itself. A thread has a PR when its highlights hold it as a `pr` item. With
-// several, the thread that ran `gh pr create` for it (`how: 'created'`) comes
-// before one that only mentioned it, then one that isn't archived, then the
-// one active most recently.
+// itself. A PR belongs to a thread whose highlights hold it as a `pr` item
+// with `how: 'created'` (it ran `gh pr create`). A thread that only mentioned
+// the PR doesn't count: the mark would hide the PR on an unrelated row. With
+// several, one that isn't archived wins, then the one active most recently.
 export type PrThread = { id: string; archived: boolean; lastActivityAt: string; items: Pick<Highlight, 'kind' | 'url' | 'how'>[] };
 
 // "acme/app#72" for a PR page, however the link was written (`/files`, a
@@ -564,19 +564,16 @@ export function prThreads(urls: string[], threads: PrThread[]): Record<string, s
     const key = prKey(url);
     if (key) wanted.set(key, url);
   }
-  const best = new Map<string, { thread: PrThread; created: boolean }>();
+  const best = new Map<string, PrThread>();
   for (const thread of threads)
     for (const item of thread.items) {
-      const key = item.kind === 'pr' ? prKey(item.url) : undefined;
+      const key = item.kind === 'pr' && item.how === 'created' ? prKey(item.url) : undefined;
       if (!key || !wanted.has(key)) continue;
-      const mine = { thread, created: item.how === 'created' };
       const had = best.get(key);
-      const better =
-        !had ||
-        (mine.created !== had.created ? mine.created : thread.archived !== had.thread.archived ? !thread.archived : thread.lastActivityAt > had.thread.lastActivityAt);
-      if (better) best.set(key, mine);
+      const better = !had || (thread.archived !== had.archived ? !thread.archived : thread.lastActivityAt > had.lastActivityAt);
+      if (better) best.set(key, thread);
     }
   const out: Record<string, string> = {};
-  for (const [key, { thread }] of best) out[wanted.get(key)!] = thread.id;
+  for (const [key, thread] of best) out[wanted.get(key)!] = thread.id;
   return out;
 }

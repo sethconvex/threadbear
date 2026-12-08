@@ -307,5 +307,5 @@ test('prThreads gives each PR the thread that made it', async () => {
     // A link that isn't a PR item is never a match.
     thread('other', '2026-12-03T00:00:00Z', [{ kind: 'link', url: d, how: 'mentioned' }]),
   ]);
-  assert.deepEqual(got, { [a]: 'maker', [b]: 'talker', [c]: 'old' });
+  assert.deepEqual(got, { [a]: 'maker' });
 });
