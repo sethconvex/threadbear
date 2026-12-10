@@ -74,8 +74,11 @@ function baseArgs(f) {
   ];
 }
 
-function runArgs(args) {
-  return spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
+function runArgs(args, env = {}) {
+  return spawnSync(process.execPath, [script, ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, ...env },
+  });
 }
 
 function run(f, extra = []) {
@@ -86,8 +89,8 @@ function snapshot(f, extra = []) {
   return run(f, ['--snapshot', ...extra]);
 }
 
-function acquire(f, purpose = 'test') {
-  return runArgs(['--root', f.root, '--acquire-lock', '--owner-pid', String(process.pid), '--purpose', purpose]);
+function acquire(f, purpose = 'test', env = {}) {
+  return runArgs(['--root', f.root, '--acquire-lock', '--owner-pid', String(process.pid), '--purpose', purpose], env);
 }
 
 function release(f, token) {
@@ -192,7 +195,7 @@ test('a held transition guard blocks apply and a reused pid does not strand the 
   assert.equal(result.status, 0, result.stderr);
   completeBuild(f, 'current', new Date('2026-12-03T12:00:00Z'));
   result = run(f, ['--apply']);
-  assert.notEqual(result.status, 0);
+  assert.equal(result.status, 75);
   assert.match(result.stderr, /retention lock is held/);
   assert.ok(exists(f.profile, 'deps', 'threadbear_gpui-3333333333333333.old-a.rcgu.bc'));
 
@@ -209,6 +212,35 @@ test('a held transition guard blocks apply and a reused pid does not strand the 
   assert.equal(guard.status, 0, guard.stderr);
   result = release(f, guard.stdout.trim());
   assert.equal(result.status, 0, result.stderr);
+
+  // Version 2 records the exact process identity. A different identity with
+  // the same pid is stale and must be replaced too.
+  guard = acquire(f, 'identity-owner');
+  assert.equal(guard.status, 0, guard.stderr);
+  const versionTwo = JSON.parse(fs.readFileSync(path.join(f.root, 'hotpatch-retention.lock'), 'utf8'));
+  result = release(f, guard.stdout.trim());
+  assert.equal(result.status, 0, result.stderr);
+  versionTwo.identity = 'a different process with a reused pid';
+  fs.writeFileSync(path.join(f.root, 'hotpatch-retention.lock'), JSON.stringify(versionTwo));
+  guard = acquire(f, 'after-version-two-reuse');
+  assert.equal(guard.status, 0, guard.stderr);
+  result = release(f, guard.stdout.trim());
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('a version 2 lock stays owned when the checking time zone changes', () => {
+  const f = fixture();
+  const guard = acquire(f, 'timezone-build', { TZ: 'America/Los_Angeles' });
+  assert.equal(guard.status, 0, guard.stderr);
+  const token = guard.stdout.trim();
+
+  const result = runArgs(
+    [...baseArgs(f), '--baseline', f.baseline, '--snapshot', '--lock-token', token],
+    { TZ: 'America/New_York' },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const released = release(f, token);
+  assert.equal(released.status, 0, released.stderr);
 });
 
 test('apply refuses the live slot, an unknown slot, and symlinked targets', () => {

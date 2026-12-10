@@ -25,6 +25,8 @@ const options = {
   target: '',
 };
 
+class LockBusyError extends Error {}
+
 function usage() {
   return `usage:
   hotpatch-retention.mjs --root DIR --acquire-lock --owner-pid PID --purpose NAME
@@ -121,7 +123,10 @@ function sameFileVersion(a, b) {
 
 function processIdentity(pid) {
   if (!Number.isInteger(pid) || pid <= 0) fail(`invalid lock owner pid: ${pid}`);
-  const result = spawnSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8' });
+  const result = spawnSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
+    encoding: 'utf8',
+    env: { ...process.env, TZ: 'UTC' },
+  });
   if (result.error) fail(`could not inspect lock owner ${pid}: ${result.error.message}`);
   if (result.status === 1 && !result.stdout.trim()) return null;
   if (result.status !== 0) fail(`could not inspect lock owner ${pid}`);
@@ -224,7 +229,9 @@ function acquireLock(root, ownerPid, purpose) {
       if (error.code === 'ENOENT') continue;
       throw error;
     }
-    if (lockOwnerActive(existing.data)) fail(`retention lock is held by pid ${existing.data.pid}`);
+    if (lockOwnerActive(existing.data)) {
+      throw new LockBusyError(`retention lock is held by pid ${existing.data.pid}`);
+    }
     const current = fs.lstatSync(existing.lock);
     if (!sameInode(existing.stat, current)) fail('retention lock changed while it was checked');
     fs.unlinkSync(existing.lock);
@@ -630,5 +637,5 @@ try {
       fs.appendFileSync(options.log, `${new Date().toISOString()} ${line}\n`);
     } catch {}
   }
-  process.exitCode = 2;
+  process.exitCode = error instanceof LockBusyError ? 75 : 2;
 }
