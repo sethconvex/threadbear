@@ -177,7 +177,9 @@ function lockOwnerActive(data) {
 
   // Old locks did not record process identity. A same-pid process that
   // started after the lock was written is a reused pid, not its owner.
-  const processStarted = Date.parse(identity);
+  // processIdentity forces ps to UTC; lstart has no zone suffix, so state it
+  // explicitly instead of letting Date.parse reinterpret it as local time.
+  const processStarted = Date.parse(`${identity} UTC`);
   const lockStarted = Date.parse(data.startedAt);
   if (Number.isFinite(processStarted) && Number.isFinite(lockStarted)) {
     return processStarted <= lockStarted + 2000;

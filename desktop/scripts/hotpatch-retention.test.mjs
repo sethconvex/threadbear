@@ -243,6 +243,21 @@ test('a version 2 lock stays owned when the checking time zone changes', () => {
   assert.equal(released.status, 0, released.stderr);
 });
 
+test('a live version 1 lock stays owned west of UTC', () => {
+  const f = fixture();
+  const lock = path.join(f.root, 'hotpatch-retention.lock');
+  fs.writeFileSync(lock, JSON.stringify({
+    pid: process.pid,
+    target: f.target,
+    startedAt: new Date().toISOString(),
+  }));
+
+  const result = acquire(f, 'legacy-timezone', { TZ: 'America/Los_Angeles' });
+  assert.equal(result.status, 75, result.stderr);
+  assert.match(result.stderr, /retention lock is held/);
+  fs.unlinkSync(lock);
+});
+
 test('apply refuses the live slot, an unknown slot, and symlinked targets', () => {
   const liveFixture = fixture();
   liveFixture.target = liveFixture.live;
