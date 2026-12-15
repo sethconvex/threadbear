@@ -400,10 +400,12 @@ of either list that isn't an owner or a repo is ignored, the rest kept.
 sidebar's two sections above the Inbox. `requests` are the open PRs GitHub is
 waiting on the signed-in gh account to review. `reviewed` are that account's
 own open PRs that a person has reviewed, which wait on the author to fix or
-merge. Both come from one GraphQL call with two searches (`is:open is:pr
-review-requested:@me archived:false`, the first 50, and `is:open is:pr
-author:@me archived:false -review:none`, the 100 most recently updated). The
-runner keeps the answer a minute, and `github.prAct` clears it, since an
+merge. Both come from one GraphQL call with three searches. `requests` is
+`is:open is:pr review-requested:@me archived:false`, the first 50. `reviewed`
+is `is:open is:pr author:@me archived:false -review:none` and the same with
+`review:none`, the 100 most recently updated of each. The second is there
+because GitHub counts a PR whose reviews are all comments as `review:none`.
+The runner keeps the answer a minute, and `github.prAct` clears it, since an
 approval or a merge takes a PR off a list. Each list is sorted longest
 waiting first.
 

@@ -600,9 +600,14 @@ export type Reviews = { requests: ReviewRequest[]; reviewed: ReviewedPr[] };
 
 // `requestedAt` is when the review was asked for, which `gh search prs`
 // doesn't give, so each requested PR's ReviewRequestedEvents come with it.
-// `-review:none` keeps the author's PRs that have a review; `latestReviews`
-// is each reviewer's last one, and `reviewRequests` the reviewers asked to
-// look again.
+// The author's reviewed PRs take two searches, `mine` and `commented`,
+// because GitHub's `review:none` means "no approval and no request for
+// changes": a PR whose reviews are all comments matches `review:none`, so
+// `-review:none` alone leaves it out. `commented` reads the `review:none`
+// PRs, and `verdict` drops the ones no person has commented on. Each search
+// stops at 100, so they stay separate: the many `review:none` PRs can't push
+// an approved one off the list. `latestReviews` is each reviewer's last
+// review, and `reviewRequests` the reviewers asked to look again.
 const REVIEWS_QUERY = `query {
   viewer { login }
   requested: search(query: "is:open is:pr review-requested:@me archived:false", type: ISSUE, first: 50) {
@@ -615,12 +620,16 @@ const REVIEWS_QUERY = `query {
     } }
   }
   mine: search(query: "is:open is:pr author:@me archived:false -review:none sort:updated-desc", type: ISSUE, first: 100) {
-    nodes { ... on PullRequest {
-      number title url isDraft
-      latestReviews(first: 30) { nodes { state submittedAt author { __typename login } } }
-      reviewRequests(first: 30) { nodes { requestedReviewer { ... on User { login } } } }
-    } }
+    nodes { ...Reviewed }
   }
+  commented: search(query: "is:open is:pr author:@me archived:false review:none sort:updated-desc", type: ISSUE, first: 100) {
+    nodes { ...Reviewed }
+  }
+}
+fragment Reviewed on PullRequest {
+  number title url isDraft
+  latestReviews(first: 30) { nodes { state submittedAt author { __typename login } } }
+  reviewRequests(first: 30) { nodes { requestedReviewer { ... on User { login } } } }
 }`;
 
 // The parts of GitHub's answer to REVIEWS_QUERY that are read. Every field
@@ -637,7 +646,8 @@ type GqlPr = {
   latestReviews?: { nodes?: ({ state?: string; submittedAt?: string; author?: GqlActor } | null)[] };
   reviewRequests?: { nodes?: ({ requestedReviewer?: GqlActor } | null)[] };
 };
-type GqlReviews = { data?: { viewer?: GqlActor; requested?: { nodes?: (GqlPr | null)[] }; mine?: { nodes?: (GqlPr | null)[] } } };
+type GqlSearch = { nodes?: (GqlPr | null)[] };
+type GqlReviews = { data?: { viewer?: GqlActor; requested?: GqlSearch; mine?: GqlSearch; commented?: GqlSearch } };
 
 const lower = (actor: GqlActor | undefined) => String(actor?.login ?? '').toLowerCase();
 
@@ -722,7 +732,7 @@ async function readReviews(gh: Gh): Promise<Reviews> {
     if (pr && at) requests.push({ ...at, author: String(pr.author?.login ?? 'ghost'), draft: Boolean(pr.isDraft), requestedAt: requestedAt(pr, login) });
   }
   const reviewed: ReviewedPr[] = [];
-  for (const pr of data.mine?.nodes ?? []) {
+  for (const pr of [...(data.mine?.nodes ?? []), ...(data.commented?.nodes ?? [])]) {
     const at = pr && place(pr);
     const said = pr && at && verdict(pr, login);
     if (pr && at && said) reviewed.push({ ...at, draft: Boolean(pr.isDraft), ...said });

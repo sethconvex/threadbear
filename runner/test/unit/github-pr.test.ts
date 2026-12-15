@@ -317,11 +317,18 @@ test('reviews lists the PRs waiting on gh\'s account and its own reviewed PRs, l
     pr('acme/app', 92, { latestReviews: { nodes: [review('CHANGES_REQUESTED', 'ian', '2026-11-08T00:00:00Z')] }, reviewRequests: asked('Ian') }),
     // Only a bot and the author's own reply: nobody to act on.
     pr('acme/app', 93, { latestReviews: { nodes: [review('COMMENTED', 'cubic-dev-ai', '2026-11-08T00:00:00Z', 'Bot'), review('COMMENTED', 'seth', '2026-11-09T00:00:00Z')] }, reviewRequests: asked() }),
+  ];
+  // GitHub's `review:none` search: PRs with no approval or request for changes.
+  const commented = [
     // A person's comments alone.
     pr('acme/app', 94, { isDraft: true, latestReviews: { nodes: [review('COMMENTED', 'ann', '2026-11-02T00:00:00Z')] }, reviewRequests: asked() }),
+    // Only a bot's comments.
+    pr('acme/app', 95, { latestReviews: { nodes: [review('COMMENTED', 'cubic-dev-ai', '2026-11-08T00:00:00Z', 'Bot')] }, reviewRequests: asked() }),
+    // No review at all.
+    pr('acme/app', 96, { latestReviews: { nodes: [] }, reviewRequests: asked() }),
   ];
   const calls: string[][] = [];
-  const gh = fakeGh(calls, { 'api graphql': { ok: true, stdout: JSON.stringify({ data: { viewer: { login: 'seth' }, requested: { nodes: requested }, mine: { nodes: mine } } }) } });
+  const gh = fakeGh(calls, { 'api graphql': { ok: true, stdout: JSON.stringify({ data: { viewer: { login: 'seth' }, requested: { nodes: requested }, mine: { nodes: mine }, commented: { nodes: commented } } }) } });
   const got = await reviews(gh, 1000);
   assert.deepEqual(got.requests, [
     { url: 'https://github.com/acme/other/pull/3', owner: 'acme', repo: 'other', number: 3, title: 'PR 3', author: 'ghost', draft: true, requestedAt: '2026-10-04T00:00:00Z' },
@@ -334,7 +341,8 @@ test('reviews lists the PRs waiting on gh\'s account and its own reviewed PRs, l
     { url: 'https://github.com/acme/app/pull/90', owner: 'acme', repo: 'app', number: 90, title: 'PR 90', draft: false, verdict: 'changes', by: ['ian'], reviewedAt: '2026-11-08T00:00:00Z' },
   ]);
   assert.match(calls[0].join(' '), /review-requested:@me/);
-  assert.match(calls[0].join(' '), /author:@me/);
+  assert.match(calls[0].join(' '), /author:@me archived:false -review:none/);
+  assert.match(calls[0].join(' '), /author:@me archived:false review:none/);
   await reviews(gh, 30_000);
   assert.equal(calls.length, 1, 'kept a minute');
   await reviews(gh, 70_000);
