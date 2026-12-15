@@ -78,18 +78,7 @@ fn testOneItemWithThreePathsKeepsThreeDiffs() {
         "the repeated path replaced its diff"
     );
     assert_eq!(model.item("t:p1").map(|r| r.kind()), Some(RowKind::Diff));
-    // The Edited files card lists and counts all three.
-    let Some(RowContent::Changes(card)) = model.row("cf:t1").map(|r| &r.content) else {
-        panic!("no card")
-    };
-    assert_eq!(card.title(), "Edited 3 files");
-    assert_eq!(
-        card.files.iter().map(|f| f.name()).collect::<Vec<_>>(),
-        ["events.json", "events.html", "styles.css"]
-    );
-    assert_eq!(card.files.last().map(|f| f.added), Some(2));
-    assert_eq!(card.added(), 4);
-    assert_eq!(card.removed(), 1);
+    assert!(model.row("cf:t1").is_none());
 }
 
 #[test]
@@ -1028,13 +1017,6 @@ fn testFileRowsAndTheChangesCardUseTheThreadsFolder() {
         ToolPresentation::file_title(tool).map(|t| t.folder),
         Some("scripts".to_owned())
     );
-    let Some(RowContent::Changes(card)) = model.row("cf:t1").map(|r| &r.content) else {
-        panic!("a card")
-    };
-    assert_eq!(
-        card.files.first().map(|f| f.folder()),
-        Some("scripts".to_owned())
-    );
 }
 
 #[test]
@@ -1486,6 +1468,34 @@ fn testReviewReplyLeavesOutWhatHePassedOver() {
 }
 
 #[test]
+fn testReviewReplyWithMarksSaysHowManyHeMarked() {
+    // The runner's lines for each of his marks (reviewReply's markLine) sit
+    // between his reply and any notes; the bubble counts them.
+    let words = "Review: Picker (r1)\n\nPicked A. Auto account.\n\n[Mark 1] make this bigger\n\n[Mark 1] circle on A. Auto account, picture 1 (Menu open), across 36-50% and down 83-92% of it.\n[Mark 2] pin on A. Auto account, picture 2, across 60% and down 42% of it.";
+    let mark = |n: u32, kind: &str| json!({"n": n, "kind": kind, "optionId": "A", "shot": n - 1, "box": [0.36, 0.83, 0.5, 0.92]});
+    let e = event(
+        4,
+        "user.message",
+        json!({"text": words, "images": [], "reviewId": "r1", "reviewResponse": {"pickedIds": ["A"], "notes": {}, "reply": "[Mark 1] make this bigger", "marks": [mark(1, "circle"), mark(2, "pin")]}}),
+    );
+    let model = from_events(vec![e]);
+    let Some(RowContent::User(message)) = model.rows().first().map(|r| &r.content) else {
+        panic!("no bubble")
+    };
+    assert_eq!(
+        message
+            .review
+            .as_ref()
+            .map(|r| r.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>()),
+        Some(vec![
+            "Picked A: Auto account".to_owned(),
+            "[Mark 1] make this bigger".to_owned(),
+            "Marked 2 parts".to_owned()
+        ])
+    );
+}
+
+#[test]
 fn testActionRunEventBecomesAToolRow() {
     let value = json!({"seq": 7, "ts": "2026-10-27T02:00:00Z", "threadId": "th1", "type": "action.run", "actionId": "tools.typecheck", "patch": "tools", "title": "Typecheck", "command": "npx tsc --noEmit", "ok": false, "exitCode": 2, "text": "src/a.ts(1,1): error TS1\n", "truncated": false, "durationMs": 1234});
     let e = Event::decode(&value).expect("an event");
@@ -1708,4 +1718,179 @@ fn testAnUnreadablePayloadIsUnknownWithItsSeq() {
         seq_as_text.payload,
         EventPayload::Error("Something went wrong".to_owned())
     );
+}
+
+#[test]
+fn testApprovalAskReason() {
+    // What made it ask comes from the event's `reason`, trimmed, under the title.
+    let auto = ApprovalRequest::decode(&json!({
+        "approvalId": "ap1", "name": "Bash", "title": "git push --tags",
+        "input": {"command": "git push --tags"}, "options": ["allow", "deny"],
+        "reason": "  Auto mode's safety check couldn't clear this: pushes tags.  "
+    }))
+    .unwrap();
+    assert_eq!(
+        ApprovalText::ask_reason(&auto).as_deref(),
+        Some("Auto mode's safety check couldn't clear this: pushes tags.")
+    );
+    // None said, an empty one, or one that only repeats the title: nothing.
+    let plain = approval_request("Bash", json!({"command": "ls"}));
+    assert_eq!(ApprovalText::ask_reason(&plain), None);
+    let blank = ApprovalRequest::decode(
+        &json!({"approvalId": "a", "name": "Bash", "title": "t", "reason": "  "}),
+    )
+    .unwrap();
+    assert_eq!(blank.reason, None);
+    let same = ApprovalRequest::decode(
+        &json!({"approvalId": "a", "name": "Bash", "title": "Run it", "reason": "Run it"}),
+    )
+    .unwrap();
+    assert_eq!(ApprovalText::ask_reason(&same), None);
+    // A threadbear tool's card says why in its title already (runner_reason).
+    let tb = ApprovalRequest::decode(&json!({"approvalId": "a", "name": "mcp__threadbear__delete_thread", "title": "Delete a thread", "reason": "Threadbear always asks."})).unwrap();
+    assert_eq!(ApprovalText::ask_reason(&tb), None);
+}
+
+#[test]
+fn testApprovalRemoteOnlyNote() {
+    let decode = |v: Value| ApprovalRequest::decode(&v).unwrap();
+    // Named runner notice on a Deny-only Bash card surfaces which Mac can allow it.
+    let named = decode(json!({
+        "approvalId": "ap1",
+        "name": "Bash",
+        "title": "cd /repo && long... It can't be shown in full here, so only the Threadbear app on ws-convex-m5 can allow it.",
+        "input": {"command": "cd /repo && long…"},
+        "options": ["deny"],
+        "reason": "Command name is runtime-determined (placeholder argv[0])"
+    }));
+    assert_eq!(
+        ApprovalText::remote_only_note(&named).as_deref(),
+        Some("It can't be shown in full here, so only the Threadbear app on ws-convex-m5 can allow it.")
+    );
+    // Generic fallback when the runner had no name.
+    let generic = decode(json!({
+        "approvalId": "ap2",
+        "name": "Edit",
+        "title": "Edit foo.rs. It can't be shown in full here, so it can only be allowed in the Mac app connected straight to its runner.",
+        "input": {"file_path": "foo.rs"},
+        "options": ["deny"]
+    }));
+    assert_eq!(
+        ApprovalText::remote_only_note(&generic).as_deref(),
+        Some("It can't be shown in full here, so it can only be allowed in the Mac app connected straight to its runner.")
+    );
+    // Never shown when Allow or Always allow is offered (cannot be spoofed on approvable cards).
+    let approvable = decode(json!({
+        "approvalId": "ap3",
+        "name": "Bash",
+        "title": "echo hi. It can't be shown in full here, so only the Threadbear app on ws-convex-m5 can allow it.",
+        "input": {"command": "echo hi"},
+        "options": ["allow", "deny"]
+    }));
+    assert_eq!(ApprovalText::remote_only_note(&approvable), None);
+    let always = decode(json!({
+        "approvalId": "ap3b",
+        "name": "Bash",
+        "title": "echo hi. It can't be shown in full here, so only the Threadbear app on ws-convex-m5 can allow it.",
+        "input": {"command": "echo hi"},
+        "options": ["allowAlways", "deny"]
+    }));
+    assert_eq!(ApprovalText::remote_only_note(&always), None);
+    // Threadbear's own tools already display request.title via runner_reason.
+    let tb = decode(json!({
+        "approvalId": "ap4",
+        "name": "mcp__threadbear__update_thread",
+        "title": "Switch this thread to Full access. It can't be shown in full here, so only the Threadbear app on ws-convex-m5 can allow it.",
+        "input": {},
+        "options": ["deny"]
+    }));
+    assert_eq!(ApprovalText::remote_only_note(&tb), None);
+    // Deny-only card without the runner's remote-only notice stays clean.
+    let plain_deny = decode(json!({
+        "approvalId": "ap5",
+        "name": "Bash",
+        "title": "ls",
+        "input": {"command": "ls"},
+        "options": ["deny"]
+    }));
+    assert_eq!(ApprovalText::remote_only_note(&plain_deny), None);
+    // Blank or multiline runner names are rejected.
+    let blank_runner = decode(json!({
+        "approvalId": "ap5b",
+        "name": "Bash",
+        "title": "ls. It can't be shown in full here, so only the Threadbear app on    can allow it.",
+        "input": {"command": "ls"},
+        "options": ["deny"]
+    }));
+    assert_eq!(ApprovalText::remote_only_note(&blank_runner), None);
+    let multiline_runner = decode(json!({
+        "approvalId": "ap5c",
+        "name": "Bash",
+        "title": "ls. It can't be shown in full here, so only the Threadbear app on my\nmac can allow it.",
+        "input": {"command": "ls"},
+        "options": ["deny"]
+    }));
+    assert_eq!(ApprovalText::remote_only_note(&multiline_runner), None);
+    // Hidden characters in a runner name are still sanitized by ApprovalText::shown.
+    let hidden = decode(json!({
+        "approvalId": "ap6",
+        "name": "Bash",
+        "title": "ls. It can't be shown in full here, so only the Threadbear app on my\u{2028}mac can allow it.",
+        "input": {"command": "ls"},
+        "options": ["deny"]
+    }));
+    assert!(!ApprovalText::remote_only_note(&hidden)
+        .unwrap()
+        .contains('\u{2028}'));
+}
+
+#[test]
+fn testSchedulesAndOtherThreadsFoldToTheirGist() {
+    let scheduled = |text: &str| UserMessage {
+        origin: Some("schedule".into()),
+        ..UserMessage::new(text)
+    };
+    let check = scheduled(
+        "[Scheduled: \"Email doorbell\", Every 5 minutes]\nThe live runner now runs it. Delete this schedule first.\n\nIts check found this:\n\n```\n\nThe live runner (5ce84b969) now has the doorbell.\nMore output\n```",
+    );
+    assert!(check.folds());
+    assert_eq!(
+        check.gist(),
+        "The live runner (5ce84b969) now has the doorbell."
+    );
+    let inline =
+        scheduled("[Scheduled: \"T\", Every hour]\nBrief.\n\nIts check found this: the news");
+    assert_eq!(inline.gist(), "the news", "a check's words on its own line");
+    let plain =
+        scheduled("[Scheduled: \"T\", Every hour]\n**Check** the `doorbell` is live. Then report.");
+    assert_eq!(plain.gist(), "Check the doorbell is live.");
+
+    let agent = UserMessage::new(
+        "[Sent by the agent in the thread \"Email inbox\" (a5be0d95)]\n\nFrom thread a5be0d95, replying to your note. Thanks!\n\n1. One\n2. Two",
+    );
+    assert!(agent.folds());
+    assert_eq!(agent.gist(), "From thread a5be0d95, replying to your note.");
+    let one_line =
+        UserMessage::new("[Sent by the agent in the thread \"T\" (12345678)]\n\nNo full stop here");
+    assert_eq!(one_line.gist(), "No full stop here");
+    let long = UserMessage::new(&format!(
+        "[Sent by the agent in the thread \"T\" (12345678)]\n\n{}",
+        "word ".repeat(100)
+    ));
+    assert_eq!(
+        long.gist().chars().count(),
+        301,
+        "cut at 300 with an ellipsis"
+    );
+
+    assert!(
+        !UserMessage::new("[Sent by the agent before moving to /tmp]\n\nGo.").folds(),
+        "a move's note stays a card"
+    );
+    let runner = UserMessage {
+        origin: Some("runner".into()),
+        ..UserMessage::new("Woke for mail")
+    };
+    assert!(!runner.folds());
+    assert!(!UserMessage::new("Mike's own words").folds());
 }

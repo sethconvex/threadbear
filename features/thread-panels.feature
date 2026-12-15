@@ -17,7 +17,7 @@ Feature: The panels round the thread
 
   # A scripted Swift app's menu items keep their titles from the last time
   # the menu was opened, so only the GPUI app can say them as they change.
-  @menu.view @swift-pending
+  @menu.view
   Scenario: The View menu's items say what they'll do once the list is folded away
     When I choose "Collapse Threads" from the menu bar
     Then the "View" menu has "Expand Threads" on "⌘/"
@@ -40,6 +40,18 @@ Feature: The panels round the thread
     When the app is quit and opened again
     Then the Threads panel is folded away
 
+  # ⇧⌘B is the GPUI app's own (Wayne, 22 Nov).
+  @menu.view
+  Scenario: ⇧⌘B closes the panels under the list and brings the same ones back
+    When I open the Updates panel
+    Then the "View" menu has "Hide Sidebar Panels" on "⇧⌘B"
+    When I press "b" with "cmd,shift"
+    Then the Updates panel is closed
+    And the Threads panel is showing
+    And the "View" menu has "Show Sidebar Panels" on "⇧⌘B"
+    When I press "b" with "cmd,shift"
+    Then the Updates panel is open
+
   @dock.threadpanel
   Scenario: Open in New Panel puts a thread beside the main one, and the main panel moves on
     When I open the thread "Morning brief"
@@ -53,10 +65,49 @@ Feature: The panels round the thread
   @dock.threadpanel
   Scenario: The row's menu offers Open in New Panel, then Move to Main Panel
     When I right-click the row "Morning brief"
-    Then the row's menu offers "Open in New Panel"
+    Then the row's menu offers "Open in New Panel | Open in New Tab"
     When I open "Morning brief" in a new panel
     And I right-click the row "Morning brief"
     Then the row's menu offers "Move to Main Panel"
+    And the row's menu doesn't offer "Open in New Tab"
+
+  # The GPUI app's own: the same panel, as a tab in the main panel's group
+  # rather than a split beside it.
+  @dock.threadtab
+  Scenario: Open in New Tab puts a thread in a tab beside the main panel's, in front
+    When I open the thread "Rename the Settings tabs"
+    And I open "Morning brief" in a new tab
+    Then "Morning brief" is a tab with the main panel, in front
+    And "Morning brief" is in a panel of its own, showing its transcript
+    And the open thread is "Rename the Settings tabs"
+
+  @dock.threadtab
+  Scenario: Open in New Tab on the open thread moves it to a tab, and the main panel moves on
+    When I open the thread "Morning brief"
+    And I open "Morning brief" in a new tab
+    Then "Morning brief" is a tab with the main panel, in front
+    And "Morning brief" is in a panel of its own, showing its transcript
+    When I open the thread "Rename the Settings tabs"
+    Then the open thread is "Rename the Settings tabs"
+    And "Morning brief" is a tab with the main panel, behind it
+
+  @dock.threadtab @menu.file
+  Scenario: ⌘T moves the open thread to a tab and starts a new thread in front
+    When I open the thread "Morning brief"
+    And I press "t" with "cmd"
+    Then the new-thread page shows in the main panel
+    And "Morning brief" is a tab with the main panel, behind it
+    When I open the thread "Rename the Settings tabs"
+    And I press "t" with "cmd"
+    Then the new-thread page shows in the main panel
+    And "Morning brief" is a tab with the main panel, behind it
+    And "Rename the Settings tabs" is a tab with the main panel, behind it
+
+  @dock.threadtab @menu.file
+  Scenario: ⌘T with no thread open is New Thread
+    When I press "t" with "cmd"
+    Then the new-thread page shows in the main panel
+    And the panels are laid out as "row[threads (no title) 29% | thread 47% | highlights 24%]"
 
   @dock.threadpanel
   Scenario: Picking a thread that's in its own panel leaves the main panel as it is
@@ -65,6 +116,45 @@ Feature: The panels round the thread
     And I pick "Morning brief" in the sidebar
     Then the open thread is "Rename the Settings tabs"
     And "Morning brief" is in a panel of its own, showing its transcript
+
+  # The box in a thread's own panel is that thread's, chips and done card
+  # too: they used to change whichever thread the main panel had open, and
+  # do nothing with none open (23 Nov review). The script reaches a panel's
+  # box by its thread, which only the GPUI app's does.
+  @dock.threadpanel
+  Scenario: A chip in a thread's own panel changes that thread, with nothing open in the main panel
+    When I open "Morning brief" in a new panel
+    And I pick "Ask before edits" from the "permission" menu in the panel of "Morning brief"
+    Then the panel of "Morning brief" says its permission mode is "ask"
+
+  @dock.threadpanel
+  Scenario: A chip in a thread's own panel leaves the main panel's thread alone
+    When I open "Morning brief" in a new panel
+    And I open the thread "Rename the Settings tabs"
+    And I pick "Ask before edits" from the "permission" menu in the panel of "Morning brief"
+    Then the panel of "Morning brief" says its permission mode is "ask"
+    And the composer's permission mode is "full"
+
+  @dock.threadpanel @card.done
+  Scenario: Archive on the done card in a thread's own panel archives that thread
+    When I open "Tidy the imports in the uploader" in a new panel
+    And I open the thread "Rename the Settings tabs"
+    And I press "archive" on the card in the panel of "Tidy the imports in the uploader"
+    Then the "Archived" section lists "Tidy the imports in the uploader"
+    And the runner was told I archived "Tidy the imports in the uploader" as ""
+    And the open thread is "Rename the Settings tabs"
+    And the "Archived" section doesn't list "Rename the Settings tabs"
+
+  # The menu's thread commands act on the thread being typed in.
+  @dock.threadpanel
+  Scenario: ⌘E in a thread's own panel's box archives that thread
+    When I open "Tidy the imports in the uploader" in a new panel
+    And I open the thread "Rename the Settings tabs"
+    And I put the cursor in the box in the panel of "Tidy the imports in the uploader"
+    And I press "e" with "cmd"
+    Then the "Archived" section lists "Tidy the imports in the uploader"
+    And the open thread is "Rename the Settings tabs"
+    And the "Archived" section doesn't list "Rename the Settings tabs"
 
   @dock.threadpanel
   Scenario: Move to Main Panel closes the thread's panel and shows it in the main one
@@ -120,3 +210,10 @@ Feature: The panels round the thread
     When I move the "updates" panel to the "left" edge
     And I open the thread "Rename the Settings tabs"
     Then the dock has the "updates" panel
+
+  @manual @dock.bars
+  Scenario: A tab with a long title keeps its × in a crowded bar
+    When I open a file with a long name in the pane beside Highlights
+    And the pane is too narrow for the whole name
+    Then the file's tab cuts its name short with "…"
+    And hovering the tab shows its × on the tab, where a click closes it

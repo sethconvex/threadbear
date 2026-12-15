@@ -16,15 +16,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const DAY_MS = 24 * 60 * 60_000;
-export const WINDOW_DAYS = 30;
+const WINDOW_DAYS = 30;
 // Convex's Free plan (docs.convex.dev/production/state/limits).
 export const FREE_IO_BYTES = 1_000_000_000;
 export const FREE_STORAGE_BYTES = 500_000_000;
 // Warn early: the limits are the team's, and this sees one runner.
 export const WARN_AT = 0.7;
 // All I/O for each byte a runner writes (1.7 measured), rounded up.
-export const IO_PER_SENT_BYTE = 2;
-export const STORAGE_PER_BODY_BYTE = 1.3;
+const IO_PER_SENT_BYTE = 2;
+const STORAGE_PER_BODY_BYTE = 1.3;
 // How often the counts are written to disk at most.
 const SAVE_MS = 60_000;
 
@@ -97,7 +97,9 @@ export class ConvexUseTally {
     }
   }
 
-  use(): ConvexUse {
+  // fullSync: whether full sync is on now, so the warning only says to turn it
+  // off where it's on.
+  use(fullSync = false): ConvexUse {
     const from = dayKey(this.now() - (WINDOW_DAYS - 1) * DAY_MS);
     let sent = 0;
     let bodies = 0;
@@ -106,7 +108,12 @@ export class ConvexUseTally {
       sent += d.sent;
       bodies += d.bodies;
     }
-    return estimate({ sent, bodies, since: new Date(this.since).toISOString(), days: Math.max(1, (this.now() - this.since) / DAY_MS) });
+    const first = dayKey(this.since);
+    // The first day carries a new Mac's initial upload of existing threads, so
+    // count it once rather than scaling it across every day of the month.
+    const once = first >= from ? this.days[first] : undefined;
+    const start = once ? Date.parse(first) + DAY_MS : this.since;
+    return estimate({ sent, bodies, since: new Date(this.since).toISOString(), days: Math.max(1, (this.now() - start) / DAY_MS), once }, fullSync);
   }
 
   private prune(): boolean {
@@ -124,24 +131,28 @@ export class ConvexUseTally {
 
 // The estimate from 30 days' counts, scaled up to a month while there are
 // fewer days than that, so a busy first week warns before the month is out.
-export function estimate(c: { sent: number; bodies: number; since: string; days: number }): ConvexUse {
+export function estimate(c: { sent: number; bodies: number; since: string; days: number; once?: Day }, fullSync = false): ConvexUse {
+  const once = c.once ?? { sent: 0, bodies: 0 };
   const scale = WINDOW_DAYS / Math.min(WINDOW_DAYS, Math.max(1, c.days));
-  const io = Math.round(c.sent * IO_PER_SENT_BYTE * scale);
+  const io = Math.round((once.sent + Math.max(0, c.sent - once.sent) * scale) * IO_PER_SENT_BYTE);
   // Bodies are kept 30 days, so what's stored is a month's worth however long it's been.
-  const storage = Math.round(c.bodies * STORAGE_PER_BODY_BYTE * scale);
+  const storage = Math.round((once.bodies + Math.max(0, c.bodies - once.bodies) * scale) * STORAGE_PER_BODY_BYTE);
   const out: ConvexUse = { sent: c.sent, bodies: c.bodies, io, storage, since: c.since };
   const ioOver = io >= FREE_IO_BYTES * WARN_AT;
   const storageOver = storage >= FREE_STORAGE_BYTES * WARN_AT;
-  if (ioOver || storageOver) out.warning = warningText(io, storage, ioOver, storageOver);
+  if (ioOver || storageOver) out.warning = warningText(io, storage, ioOver, storageOver, fullSync);
   return out;
 }
 
-export function warningText(io: number, storage: number, ioOver: boolean, storageOver: boolean): string {
+function warningText(io: number, storage: number, ioOver: boolean, storageOver: boolean, fullSync: boolean): string {
   const what = [ioOver ? `about ${mb(io)} of database I/O a month` : '', storageOver ? `about ${mb(storage)} of stored tool output` : ''].filter(Boolean).join(' and ');
   return (
     `Convex: this runner looks to be heading for ${what}, near the Free plan's limits (1 GB of I/O a month, 0.5 GB stored). ` +
     `It's an estimate, and the limits are your team's. On Free, writes can start failing once you're over. ` +
-    `To use less, turn full sync off ("sync": { "full": false } in runner.json); or move to a paid plan in the Convex dashboard. ` +
+    // Off already, the 30 days counted can still hold what it sent while on.
+    (fullSync
+      ? `To use less, turn full sync off ("sync": { "full": false } in runner.json); or move to a paid plan in the Convex dashboard. `
+      : `Full sync is already off, though what it sent before still counts here for 30 days. To be safe, move to a paid plan in the Convex dashboard. `) +
     `On a paid plan already? Hide this with "sync": { "usageWarning": false }.`
   );
 }

@@ -4,7 +4,8 @@
 // search over what each is about. A card opens the project's page; the
 // sidebar's Projects view lists the threads.
 use crate::app::Threadbear;
-use crate::projects::project_icon;
+use crate::projects::{project_icon, ProjectsHomeMode};
+use crate::projects_list::{group_look, COORDINATED, OTHER};
 use crate::spinner::Spinner;
 use crate::style::{self, px};
 use crate::tips::Tip as _;
@@ -16,7 +17,7 @@ use gpui_kit::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use threadbear_core::projects::{self as rules, CardPart, CardStatus, Project, Sections};
+use threadbear_core::projects::{self as rules, CardStatus, Project};
 
 /// Cards are this wide at least and at most (`GridItem(.adaptive(minimum:
 /// 240, maximum: 340))`), this far apart across and down.
@@ -29,8 +30,6 @@ const ROW_GAP: f32 = 24.;
 struct CardView {
     project: Project,
     status: CardStatus,
-    last_activity_ms: i64,
-    parts: Vec<String>,
 }
 
 thread_local! {
@@ -75,12 +74,8 @@ impl Threadbear {
 
     /// The cards the search leaves, in order: (title, id).
     pub(crate) fn shown_project_cards(&self, cx: &App) -> Vec<(String, String)> {
-        let sections = Sections::build(
-            &self.projects.list,
-            self.threads.values().map(|t| &**t),
-            now_ms(),
-        );
-        let cards = rules::cards(&sections, 3, self.project_decisions_on());
+        let (sections, _) = self.project_sections(now_ms());
+        let cards = rules::cards(&sections, 3);
         rules::matching(cards, &self.projects_query(cx).unwrap_or_default())
             .into_iter()
             .map(|c| (c.project.title.clone(), c.project.id.clone()))
@@ -102,35 +97,35 @@ impl Threadbear {
             let handle = search.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
         }
-        let decisions = self.project_decisions_on();
         let query = self.projects_query(cx);
-        let (all, total, summary) = {
-            let sections = Sections::build(
-                &self.projects.list,
-                self.threads.values().map(|t| &**t),
-                now_ms(),
-            );
-            let all = rules::cards(&sections, 3, decisions);
+        let (all, total, summary, coordinated) = {
+            let (sections, coordinated) = self.project_sections(now_ms());
+            let all = rules::cards(&sections, 3);
             let total = all.len();
             let summary = match &query {
                 Some(_) => None,
-                None => Some(rules::summary(total, &rules::overall(&sections, decisions))),
+                None => Some(rules::summary(total, &rules::overall(&sections))),
             };
             let shown: Vec<CardView> = rules::matching(all, query.as_deref().unwrap_or(""))
                 .into_iter()
                 .map(|c| CardView {
                     project: c.project.clone(),
                     status: c.status,
-                    last_activity_ms: c.last_activity_ms,
-                    parts: c.parts.iter().map(|p| p.title.clone()).collect(),
                 })
                 .collect();
-            (shown, total, summary)
+            // A search ranks by where it matched, so the cards stay one grid.
+            let coordinated = if query.is_some() { 0 } else { coordinated };
+            (shown, total, summary, coordinated)
         };
         let summary = summary.unwrap_or_else(|| rules::match_count(all.len(), total));
         let faint = style::faint_text(cx);
         let secondary = style::secondary_text(cx);
         let busy = self.projects.busy.contains("new");
+        let show_watch_tower =
+            self.project_tasks_on() && self.projects.home_mode == ProjectsHomeMode::WatchTower;
+        let mode_toggle = self
+            .project_tasks_on()
+            .then(|| self.render_projects_home_toggle(cx));
         // On the title's baseline, as the Swift row lines them up
         // (`firstTextBaseline`): the summary, the search box and the button
         // sit lower than the title's top by what their text is smaller.
@@ -144,7 +139,11 @@ impl Threadbear {
                     .text_size(px(24.))
                     .line_height(px(29.))
                     .font_semibold()
-                    .child("Projects"),
+                    .child(if show_watch_tower {
+                        "Watch Tower"
+                    } else {
+                        "Projects"
+                    }),
             )
             // In a narrow window the summary is what gives way: one line cut
             // short, rather than the search's width jumping with each key.
@@ -159,6 +158,9 @@ impl Threadbear {
                     .text_color(faint)
                     .child(summary),
             )
+            .when_some(mode_toggle, |el, toggle| {
+                el.child(div().mt(px(5.)).child(toggle))
+            })
             .child(
                 div()
                     .mt(px(4.))
@@ -173,7 +175,9 @@ impl Threadbear {
                 cx,
                 cx.listener(|this, _: &ClickEvent, window, cx| this.new_project(None, window, cx)),
             )));
-        let body: AnyElement = if total == 0 {
+        let body: AnyElement = if show_watch_tower {
+            self.render_watch_tower(query.as_deref(), cx)
+        } else if total == 0 {
             div().text_size(px(style::size::LABEL)).line_height(px(16.)).text_color(secondary).child("No projects yet. The librarian makes them as threads run, or you can make one.").into_any_element()
         } else if all.is_empty() {
             div()
@@ -182,6 +186,21 @@ impl Threadbear {
                 .text_color(secondary)
                 .child("No projects match that.")
                 .into_any_element()
+        } else if coordinated > 0 {
+            let mut all = all;
+            let rest = all.split_off(coordinated.min(all.len()));
+            let mut column = v_flex().w_full().gap(px(12.));
+            for (key, cards) in [(COORDINATED, all), (OTHER, rest)] {
+                if cards.is_empty() {
+                    continue;
+                }
+                column = column.child(group_heading(key, cards.len(), cx)).child(
+                    div()
+                        .pb(px(14.))
+                        .child(self.render_project_cards(cards, cx)),
+                );
+            }
+            column.into_any_element()
         } else {
             self.render_project_cards(all, cx)
         };
@@ -202,6 +221,82 @@ impl Threadbear {
                         .child(header)
                         .child(body),
                 ),
+            )
+            .into_any_element()
+    }
+
+    fn render_projects_home_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mode = self.projects.home_mode;
+        let fg = cx.theme().foreground;
+        let secondary = style::secondary_text(cx);
+        let selected_bg = style::primary_opacity(cx, 0.14);
+        h_flex()
+            .h(px(26.))
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(6.))
+            .bg(style::primary_opacity(cx, 0.055))
+            .border_1()
+            .border_color(style::hairline(cx))
+            .child(
+                crate::highlights::tipped(
+                    div()
+                        .id("projects-home-watchtower")
+                        .role(Role::Button)
+                        .h_full()
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_size(px(style::size::SMALL))
+                        .text_color(if mode == ProjectsHomeMode::WatchTower {
+                            fg
+                        } else {
+                            secondary
+                        })
+                        .when(mode == ProjectsHomeMode::WatchTower, |el| {
+                            el.bg(selected_bg)
+                        })
+                        .child("Watch Tower"),
+                    "Show active runs across all projects",
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if this.projects.home_mode != ProjectsHomeMode::WatchTower {
+                        this.projects.home_mode = ProjectsHomeMode::WatchTower;
+                        this.note_navigation();
+                        cx.notify();
+                    }
+                })),
+            )
+            .child(
+                crate::highlights::tipped(
+                    div()
+                        .id("projects-home-cards")
+                        .role(Role::Button)
+                        .h_full()
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_size(px(style::size::SMALL))
+                        .text_color(if mode == ProjectsHomeMode::Cards {
+                            fg
+                        } else {
+                            secondary
+                        })
+                        .when(mode == ProjectsHomeMode::Cards, |el| el.bg(selected_bg))
+                        .child("Cards"),
+                    "Show the grid of project cards",
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if this.projects.home_mode != ProjectsHomeMode::Cards {
+                        this.projects.home_mode = ProjectsHomeMode::Cards;
+                        this.note_navigation();
+                        cx.notify();
+                    }
+                })),
             )
             .into_any_element()
     }
@@ -299,8 +394,8 @@ impl Threadbear {
     }
 
     /// `ProjectCardView`: its icon on a wide tile with its open threads'
-    /// count in the corner, then its title, what its threads are doing, its
-    /// parts and the first lines of its state. A click opens its page; its
+    /// count in the corner, then its title, what its threads are doing and
+    /// the first lines of its state. A click opens its page; its
     /// menu is the project's.
     fn render_project_card(
         &mut self,
@@ -310,9 +405,10 @@ impl Threadbear {
     ) -> AnyElement {
         let id = card.project.id.clone();
         let secondary = style::secondary_text(cx);
-        let art = self.render_project_art(&card.project, card.status.open, width, cx);
-        let mut words = v_flex()
-            .gap(px(5.))
+        let art = self.render_project_art(&card.project, &card.status, width, cx);
+        let about = rules::first_sentence(&card.project.goals);
+        let words = v_flex()
+            .gap(px(3.))
             .px(px(2.))
             .child(
                 div()
@@ -322,36 +418,16 @@ impl Threadbear {
                     .font_semibold()
                     .child(card.project.title.clone()),
             )
-            .child(project_status_line(&card.status, card.last_activity_ms, cx));
-        // Its parts are inside its card rather than cards of their own; its
-        // page lists them with their state.
-        if !card.parts.is_empty() {
-            words = words.child(
-                h_flex()
-                    .gap(px(4.))
-                    .items_center()
-                    .text_size(px(style::size::SIDEBAR_META + 1.))
-                    .line_height(px(15.))
-                    .text_color(secondary)
-                    .child(
-                        icons::symbol("square.stack")
-                            .with_size(px(11.))
-                            .text_color(secondary),
-                    )
-                    .child(div().min_w_0().truncate().child(card.parts.join(" · "))),
-            );
-        }
-        if !card.project.state.is_empty() {
-            words = words.child(
-                div()
-                    .pt(px(2.))
-                    .text_size(px(style::size::LABEL))
-                    .line_height(px(16.))
-                    .text_color(secondary)
-                    .line_clamp(3)
-                    .child(rules::first_lines(&card.project.state)),
-            );
-        }
+            .when(!about.is_empty(), |s| {
+                s.child(
+                    div()
+                        .truncate()
+                        .text_size(px(style::size::LABEL))
+                        .line_height(px(16.))
+                        .text_color(secondary)
+                        .child(about),
+                )
+            });
         let (open_id, menu_id) = (id.clone(), id.clone());
         crate::highlights::tipped(
             div()
@@ -381,7 +457,7 @@ impl Threadbear {
     fn render_project_art(
         &mut self,
         project: &Project,
-        open: usize,
+        status: &CardStatus,
         width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -428,13 +504,13 @@ impl Threadbear {
                     .shadow(shadow)
                     .child(project_icon(Some(project), "", 56., cx)),
             );
-        if open > 0 {
+        if status.open > 0 {
             tile = tile.child(
                 div()
                     .absolute()
                     .top(px(8.))
                     .right(px(8.))
-                    .child(thread_count_badge(open, &project.id, cx)),
+                    .child(thread_count_badge(status, &project.id, cx)),
             );
         }
         tile.into_any_element()
@@ -451,16 +527,32 @@ impl Threadbear {
         let path = path.to_owned();
         cx.spawn(async move |this, cx| {
             let file = path.clone();
+            let turn = cx.update(crate::fit_picture::decode_now_turn);
+            let _turn = turn.await;
             let made = cx
                 .background_executor()
                 .spawn(async move { blurred_backdrop(&file) })
                 .await;
-            if made.is_some() {
-                this.update(cx, |this, cx| {
-                    this.projects.backdrops.insert(path, made);
-                    cx.notify();
-                })
-                .ok();
+            match made {
+                Ok(made) => {
+                    this.update(cx, |this, cx| {
+                        this.projects.backdrops.insert(path, Some(made));
+                        cx.notify();
+                    })
+                    .ok();
+                }
+                // No room then: made again the next time it's shown after.
+                Err(crate::fit_picture::Missed::Busy) => {
+                    cx.background_executor()
+                        .timer(crate::fit_picture::BUSY_AGAIN)
+                        .await;
+                    this.update(cx, |this, cx| {
+                        this.projects.backdrops.remove(&path);
+                        cx.notify();
+                    })
+                    .ok();
+                }
+                Err(crate::fit_picture::Missed::Failed) => {}
             }
         })
         .detach();
@@ -468,8 +560,7 @@ impl Threadbear {
     }
 
     /// The Projects page's cards in the dump (`projectCards`), while it's
-    /// showing: "Title: 1 needs you · 2 working", or "Title: quiet", with
-    /// its parts after.
+    /// showing: "Title: 1 needs you · 2 working", or "Title: quiet".
     #[cfg(feature = "automation")]
     pub(crate) fn project_cards_dump(&self) -> Option<Vec<String>> {
         if self.open_project().is_some()
@@ -477,66 +568,116 @@ impl Threadbear {
         {
             return None;
         }
-        let sections = Sections::build(
-            &self.projects.list,
-            self.threads.values().map(|t| &**t),
-            now_ms(),
-        );
-        let cards = rules::cards(&sections, 3, self.project_decisions_on());
+        let (sections, _) = self.project_sections(now_ms());
+        let cards = rules::cards(&sections, 3);
         Some(
             cards
                 .iter()
-                .map(|card| {
-                    let parts = if card.parts.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            " (parts: {})",
-                            card.parts
-                                .iter()
-                                .map(|p| p.title.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
-                    };
-                    format!("{}: {}{parts}", card.project.title, card.status.words())
-                })
+                .map(|card| format!("{}: {}", card.project.title, card.status.words()))
                 .collect(),
         )
     }
 }
 
+/// A project icon's decode budget, the runner's (runner/src/icon-budget.ts):
+/// at most 4096 px a side and 64 MB decoded, from a file of at most 10 MB.
+/// The runner only keeps 256 px PNGs now; this holds a copy an older runner
+/// made of a repo's own file (or anything else at the path) to the same, so
+/// a small file whose header says it's huge is refused before any pixels
+/// are allocated (Daybreak, 24 Nov).
+const ICON_MAX_SIDE: u32 = 4096;
+const ICON_MAX_BYTES: usize = 10 * 1024 * 1024;
+
+/// A project icon's bytes, within the budget; None for one over it, or one
+/// that won't read. Only a PNG, which is all the runner keeps: the image
+/// crate builds an ICO's inner PNG decoder (and reads its metadata, a
+/// compressed colour profile included) before the limits apply, so an old
+/// runner's raw `.ico` copy is no backdrop (Codex's review, 24 Nov). Its
+/// size is read from its header; its pixels are decoded only within the
+/// picture budget (`fit_picture::decode_now`, Daybreak 170).
+fn icon_bytes(path: &str) -> Option<Vec<u8>> {
+    let bytes =
+        threadbear_core::open_policy::local_read(std::path::Path::new(path), ICON_MAX_BYTES + 1)
+            .ok()?;
+    if bytes.len() > ICON_MAX_BYTES {
+        return None;
+    }
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let (width, height) = crate::fit_picture::size_of(&bytes)?;
+    (width <= ICON_MAX_SIDE && height <= ICON_MAX_SIDE).then_some(bytes)
+}
+
+/// A project icon's pixels, within both budgets.
+#[cfg(test)]
+fn decode_icon(path: &str) -> Option<image::RgbaImage> {
+    let side = u64::from(ICON_MAX_SIDE);
+    crate::fit_picture::decode_now(
+        || icon_bytes(path),
+        crate::fit_picture::Plan::small(side * side),
+        Some,
+    )
+    .ok()
+}
+
 /// The picture as the Swift tile fills with it (scaled to cover a 2 by 1
 /// tile, so the middle of a square one shows), blurred by about what its
 /// 28 pt is across a 340 pt card. Small: drawing it stretched smooths it more.
-fn blurred_backdrop(path: &str) -> Option<Arc<Image>> {
+fn blurred_backdrop(path: &str) -> Result<Arc<Image>, crate::fit_picture::Missed> {
     use image::imageops::{self, FilterType};
-    let picture = image::open(path).ok()?.to_rgba8();
-    let (w, h) = picture.dimensions();
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let (cw, ch) = if w >= h * 2 {
-        (h * 2, h)
-    } else {
-        (w, (w / 2).max(1))
-    };
-    let band = imageops::crop_imm(&picture, (w - cw) / 2, (h - ch) / 2, cw, ch).to_image();
-    let small = imageops::resize(&band, 96, 48, FilterType::Triangle);
-    let blurred = imageops::blur(&small, 8.);
-    let mut png = Vec::new();
-    blurred
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .ok()?;
-    Some(Arc::new(Image::from_bytes(gpui_kit::ImageFormat::Png, png)))
+    // Held to the icon budget (`icon_bytes`) and decoded within the
+    // picture budget (fit_picture.rs): a project's icon is a repo's picture.
+    let read = || icon_bytes(path);
+    let plan = crate::fit_picture::Plan::small(4 * 1024 * 1024);
+    let png = crate::fit_picture::decode_now(read, plan, |picture| {
+        let (w, h) = picture.dimensions();
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let (cw, ch) = if w >= h * 2 {
+            (h * 2, h)
+        } else {
+            (w, (w / 2).max(1))
+        };
+        let band = imageops::crop_imm(&picture, (w - cw) / 2, (h - ch) / 2, cw, ch).to_image();
+        let small = imageops::resize(&band, 96, 48, FilterType::Triangle);
+        let blurred = imageops::blur(&small, 8.);
+        let mut png = Vec::new();
+        blurred
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .ok()?;
+        Some(png)
+    })?;
+    Ok(Arc::new(Image::from_bytes(gpui_kit::ImageFormat::Png, png)))
 }
 
-/// `ThreadCount`: how many open threads it has, in the tile's corner.
-fn thread_count_badge(count: usize, id: &str, cx: &App) -> AnyElement {
+/// `ThreadCount`: how many open threads it has, in the tile's corner, with
+/// a spinner for its bubble while any is working and the needs-you dot on
+/// its corner while any waits on Mike.
+fn thread_count_badge(status: &CardStatus, id: &str, cx: &App) -> AnyElement {
     let secondary = style::secondary_text(cx);
+    let mark: AnyElement = if status.working > 0 {
+        Spinner::new()
+            .icon(gpui_kit::assets::IconName::LoaderCircle)
+            .color(style::control_accent(cx))
+            .with_size(px(11.))
+            .into_any_element()
+    } else {
+        icons::symbol("bubble.left.and.bubble.right")
+            .with_size(px(11.))
+            .text_color(secondary)
+            .into_any_element()
+    };
+    let tip = match (status.working, status.needs_you) {
+        (_, n) if n > 0 => format!("{}, {n} needing you", rules::open_threads_tip(status.open)),
+        (n, _) if n > 0 => format!("{}, {n} working", rules::open_threads_tip(status.open)),
+        _ => rules::open_threads_tip(status.open),
+    };
     crate::highlights::tipped_as(
         h_flex()
             .id(gpui_kit::SharedString::from(format!("project-count-{id}")))
+            .relative()
             .gap(px(4.))
             .items_center()
             .px(px(7.))
@@ -547,64 +688,57 @@ fn thread_count_badge(count: usize, id: &str, cx: &App) -> AnyElement {
             .line_height(px(14.))
             .font_medium()
             .text_color(secondary),
-        rules::open_threads_tip(count),
+        tip,
         gpui_kit::Role::GenericContainer,
     )
-    .child(
-        icons::symbol("bubble.left.and.bubble.right")
-            .with_size(px(11.))
-            .text_color(secondary),
-    )
-    .child(count.to_string())
+    .child(mark)
+    .child(status.open.to_string())
+    .when(status.needs_you > 0, |s| {
+        s.child(
+            div()
+                .absolute()
+                .top(px(-2.))
+                .right(px(-2.))
+                .size(px(8.))
+                .rounded_full()
+                .bg(style::accent(cx)),
+        )
+    })
     .into_any_element()
 }
 
-/// `StatusLine`: what its threads are doing, most pressing first, in the
-/// sidebar's colours (orange waiting on Mike, the accent and its spinner
-/// working); a quiet project says when it was last active instead.
-fn project_status_line(status: &CardStatus, last_activity_ms: i64, cx: &App) -> AnyElement {
-    let faint = style::faint_text(cx);
-    let line = h_flex()
-        .gap(px(5.))
+/// A group's heading on the Projects page, as the sidebar's sections have
+/// theirs: its symbol, its name, a hairline and how many.
+fn group_heading(key: &str, count: usize, cx: &App) -> AnyElement {
+    let (title, symbol) = group_look(key);
+    let secondary = style::secondary_text(cx);
+    h_flex()
+        .w_full()
+        .gap(px(7.))
         .items_center()
-        .text_size(px(style::size::SIDEBAR_META + 1.))
-        .line_height(px(15.))
-        .font_medium()
-        .whitespace_nowrap()
-        .overflow_hidden();
-    if status.is_quiet() {
-        let when = threadbear_core::sidebar::relative_short(
-            last_activity_ms,
-            &threadbear_core::sidebar::local_now(),
-        );
-        return line
-            .child(div().text_color(faint).child(format!("Last active {when}")))
-            .into_any_element();
-    }
-    let mut line = line;
-    for (n, part) in status.parts().into_iter().enumerate() {
-        if n > 0 {
-            line = line.child(div().text_color(faint).child("·"));
-        }
-        let color = match part {
-            CardPart::NeedsYou(_) | CardPart::Decisions(_) => style::needs_you(cx),
-            CardPart::Working(_) => style::control_accent(cx),
-            CardPart::Failed(_) => style::failed(cx),
-            CardPart::Unread(_) => style::secondary_text(cx),
-        };
-        if matches!(part, CardPart::Working(_)) {
-            line = line.child(
-                div().flex_none().size(px(11.)).child(
-                    Spinner::new()
-                        .icon(gpui_kit::assets::IconName::LoaderCircle)
-                        .color(color)
-                        .with_size(px(11.)),
-                ),
-            );
-        }
-        line = line.child(div().text_color(color).child(part.text()));
-    }
-    line.into_any_element()
+        .child(
+            icons::symbol(symbol)
+                .with_size(px(13.))
+                .text_color(secondary),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(14.))
+                .line_height(px(18.))
+                .font_semibold()
+                .text_color(secondary)
+                .child(title),
+        )
+        .child(div().flex_1().h(px(1.)).mx(px(4.)).bg(cx.theme().border))
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(style::size::SIDEBAR_META))
+                .text_color(style::faint_text(cx))
+                .child(count.to_string()),
+        )
+        .into_any_element()
 }
 
 /// A bordered push button with a symbol before its words (SwiftUI's `Button`
@@ -654,4 +788,64 @@ pub(crate) fn icon_push_button(
         .child(mark)
         .child(label);
     crate::highlights::tipped(button, tip).into_any_element()
+}
+
+#[cfg(test)]
+mod icon_budget_tests {
+    use super::{blurred_backdrop, decode_icon, ICON_MAX_SIDE};
+
+    fn png_file(dir: &std::path::Path, name: &str, width: u32, height: u32) -> String {
+        let path = dir.join(name);
+        image::RgbaImage::new(width, height).save(&path).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// A PNG whose header alone says it's `side` px square, with no pixels.
+    fn png_header(dir: &std::path::Path, side: u32) -> String {
+        fn crc(bytes: &[u8]) -> u32 {
+            let mut c = 0xffff_ffffu32;
+            for &b in bytes {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if c & 1 == 1 {
+                        0xedb8_8320 ^ (c >> 1)
+                    } else {
+                        c >> 1
+                    };
+                }
+            }
+            !c
+        }
+        let mut ihdr = b"IHDR".to_vec();
+        ihdr.extend(side.to_be_bytes());
+        ihdr.extend(side.to_be_bytes());
+        ihdr.extend([8, 6, 0, 0, 0]);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(13u32.to_be_bytes());
+        png.extend(&ihdr);
+        png.extend(crc(&ihdr).to_be_bytes());
+        let path = dir.join(format!("header-{side}.png"));
+        std::fs::write(&path, png).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn an_icon_over_the_budget_is_never_decoded() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = png_file(dir.path(), "ok.png", 256, 256);
+        assert_eq!(decode_icon(&ok).map(|p| p.dimensions()), Some((256, 256)));
+        assert!(blurred_backdrop(&ok).is_ok());
+        // One side past the budget: refused, though it's tiny.
+        let long = png_file(dir.path(), "long.png", ICON_MAX_SIDE + 1, 1);
+        assert!(decode_icon(&long).is_none());
+        assert!(blurred_backdrop(&long).is_err());
+        let edge = png_file(dir.path(), "edge.png", ICON_MAX_SIDE, 1);
+        assert!(decode_icon(&edge).is_some());
+        // A header claiming 60,000 px square: refused before any pixels.
+        assert!(decode_icon(&png_header(dir.path(), 60_000)).is_none());
+        // Anything but a PNG (an older runner's raw .ico or .jpg copy).
+        let jpeg = dir.path().join("icon.jpg");
+        image::RgbImage::new(64, 64).save(&jpeg).unwrap();
+        assert!(decode_icon(&jpeg.to_string_lossy()).is_none());
+    }
 }

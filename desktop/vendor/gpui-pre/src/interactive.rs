@@ -552,6 +552,20 @@ pub enum ScrollSource {
     /// A pan of a finger on a touchscreen, recognized by GPUI, including the
     /// momentum GPUI synthesizes after the finger lifts.
     Touch,
+    /// A mouse's wheel. Some report smooth pixel deltas, as a trackpad does
+    /// ([`ScrollDelta::precise`] is true), but unlike a trackpad they come
+    /// with no gesture phase and no momentum: Mike's Razer through his Mikey
+    /// Mouse smooth-scrolling tool, 23 Nov.
+    /// (Threadbear's addition; macOS only.)
+    Wheel,
+    /// Trackpad or Magic Mouse coasting momentum after the fingers lift
+    /// (`NSEvent.momentumPhase != .none`). `ended` is true on the final
+    /// `Ended` or `Cancelled` momentum packet.
+    /// (Threadbear's addition; macOS only.)
+    Momentum {
+        /// Whether this packet ends or cancels the momentum phase.
+        ended: bool,
+    },
 }
 
 impl Sealed for ScrollEvent {}

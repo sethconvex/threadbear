@@ -3,24 +3,15 @@
 // sent with the same settings.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import path from 'node:path';
 import { makeHarness, tick, tmpDir, type Harness } from '../helpers/fakes.ts';
 import { CallerGate } from '../../src/rpc-gate.ts';
 
-function setup(on = true): Harness & { work: string } {
-  const home = tmpDir();
-  fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ experiments: { warmStart: on } }));
-  const h = makeHarness(home);
+function setup(): Harness & { work: string } {
+  const h = makeHarness(tmpDir());
   const work = tmpDir('tb-warm-work-');
   return { ...h, work };
 }
-
-test('with the experiment off, warming starts nothing', () => {
-  const h = setup(false);
-  assert.deepEqual(h.runner.warm({ cwd: h.work }, 1), {});
-  assert.equal(h.adapter.sessions.length, 0);
-});
 
 test('a new thread sent with the warm id takes the CLI started for it', async () => {
   const h = setup();
@@ -121,4 +112,19 @@ test('a create that fails after taking the spare stops it', () => {
   const spare = h.adapter.last;
   assert.throws(() => h.runner.create({ text: 'hi', cwd: path.join(h.work, 'gone'), warmId }));
   assert.equal(spare.killed, true);
+});
+
+// Daybreak finding 224: a thread another thread starts on a warm CLI keeps
+// its creator's ceiling on its first message, as a cold start does.
+test("a warm-started thread another thread asked for holds its first message to that thread's access", async () => {
+  const h = setup();
+  const { thread: maker } = h.runner.create({ text: 'maker', cwd: h.work, permissionMode: 'auto' });
+  const { warmId } = h.runner.warm({ cwd: h.work, permissionMode: 'auto' }, 1);
+  const spare = h.adapter.last;
+  spare.init();
+  const { thread } = h.runner.create({ text: 'from the maker', cwd: h.work, permissionMode: 'auto', warmId, startedBy: { kind: 'thread', label: 'Agent', threadId: maker.id }, creatorMode: 'auto' });
+  assert.equal(thread.id, warmId);
+  assert.equal(h.store.load(thread.id)!.scheduleStartCeiling, 'auto');
+  const turn = h.runner.threads.get(thread.id)!.rt.turn!;
+  assert.equal(turn.ceilings?.get(turn.turnId), 'auto');
 });

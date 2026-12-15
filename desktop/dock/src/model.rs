@@ -28,6 +28,17 @@ impl DockModel {
         &self.controller.layout
     }
 
+    /// The panel can be seen: in a window of its own, or the selected tab of
+    /// its group.
+    pub fn is_showing(&self, panel: &str) -> bool {
+        self.controller.is_showing(panel)
+    }
+
+    /// A panel is being dragged.
+    pub fn is_dragging(&self) -> bool {
+        self.controller.drag.is_some()
+    }
+
     /// Runs a change to the controller, telling the app if the layout moved.
     pub fn update_controller<R>(
         &mut self,
@@ -101,11 +112,24 @@ impl DockModel {
         available: &dyn Fn(&str) -> bool,
         cx: &mut Context<Self>,
     ) -> Option<Widened> {
+        self.widen_panel_with(panel, width, &|_| keep, available, cx)
+    }
+
+    /// As [`Self::widen_panel`], with each sibling panel's own minimum width
+    /// from `keep`.
+    pub fn widen_panel_with(
+        &mut self,
+        panel: &str,
+        width: f32,
+        keep: &dyn Fn(&str) -> f32,
+        available: &dyn Fn(&str) -> bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Widened> {
         self.update_controller(cx, |c| {
-            c.widen(
+            c.widen_with(
                 panel,
                 width as f64,
-                keep as f64,
+                &|p| keep(p) as f64,
                 available,
                 crate::theme::GAP as f64,
             )

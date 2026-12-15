@@ -77,23 +77,6 @@ pub(crate) fn step(
                 f32::from(size.height) as i32
             )))
         }
-        "runners-front" => {
-            crate::runners_panel::automation(app, &json!({ "show": true }), window, cx)?;
-            #[cfg(target_os = "macos")]
-            if let Some(native) = crate::window_menu::ns_window(window) {
-                native.setLevel(objc2_app_kit::NSFloatingWindowLevel);
-            }
-            cx.activate(true);
-            window.activate_window();
-            window.render_frame(cx);
-            let bounds = window.window_bounds().get_bounds();
-            Ok(json!(format!(
-                "ok {} {} {}",
-                window_number(window),
-                f32::from(bounds.origin.x) as i32,
-                f32::from(bounds.origin.y) as i32
-            )))
-        }
         "point" => point_command(cmd, window, cx),
         other => Err(format!("unknown compatibility command {other}")),
     }
@@ -120,6 +103,18 @@ fn window_number(window: &Window) -> u64 {
     window.window_handle().window_id().as_u64()
 }
 
+/// `point`'s `"button"`: "left" (the default), "middle" or "right".
+pub(crate) fn point_button(cmd: &Value) -> Result<MouseButton, String> {
+    match cmd["button"].as_str() {
+        None | Some("left") => Ok(MouseButton::Left),
+        Some("middle") => Ok(MouseButton::Middle),
+        Some("right") => Ok(MouseButton::Right),
+        Some(other) => Err(format!(
+            "point's button is left, middle or right, not {other:?}"
+        )),
+    }
+}
+
 fn point_command(cmd: &Value, window: &mut Window, cx: &mut App) -> Result<Value, String> {
     window.render_frame(cx);
     let size = window.viewport_size();
@@ -136,6 +131,7 @@ fn point_command(cmd: &Value, window: &mut Window, cx: &mut App) -> Result<Value
         }
         Ok(at)
     };
+    let button = point_button(cmd)?;
     let x = cmd["x"].as_f64().ok_or("point needs x and y")?;
     let y = cmd["y"].as_f64().ok_or("point needs x and y")?;
     let at = point_at(x, y)?;
@@ -162,11 +158,11 @@ fn point_command(cmd: &Value, window: &mut Window, cx: &mut App) -> Result<Value
         window.dispatch_event(event.to_platform_input(), cx);
     } else {
         window.pointer_move(at, None, cx);
-        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_down(at, button, cx);
         if let Some(to) = to {
             for n in 1..=20 {
                 let t = n as f32 / 20.;
-                window.pointer_move(at + (to - at) * t, Some(MouseButton::Left), cx);
+                window.pointer_move(at + (to - at) * t, Some(button), cx);
                 window.render_frame(cx);
             }
         }
@@ -174,7 +170,7 @@ fn point_command(cmd: &Value, window: &mut Window, cx: &mut App) -> Result<Value
             .as_f64()
             .is_some_and(|hold| hold.is_finite() && hold > 0.)
         {
-            window.pointer_up(to.unwrap_or(at), MouseButton::Left, cx);
+            window.pointer_up(to.unwrap_or(at), button, cx);
         }
     }
     window.render_frame(cx);

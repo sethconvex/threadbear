@@ -32,6 +32,8 @@ export type StartSessionOptions = {
   model?: string;
   effort?: EffortLevel; // undefined: the model's own level
   permissionMode: PermissionMode;
+  // Starts with setOutside on (runner/outside.ts).
+  outside?: boolean;
   // Native session id. With resume=false it's pre-assigned to a brand new
   // session; with resume=true the CLI loads that session's transcript.
   // Codex assigns its own ids, so it ignores this when resume=false and
@@ -62,6 +64,9 @@ export type StartSessionOptions = {
   // local settings and gets these instead: the same settings without the
   // parts that run anything.
   untrustedProjectSettings?: Record<string, unknown>;
+  // Threadbear's self-updating main checkout (`release.checkout`), write-denied
+  // to restricted threads (`main-vouch.ts`).
+  followCheckout?: string;
   // Whether an edit of this file (absolute) changes code Threadbear runs
   // by itself: a patch, what a hashed patch covers, Claude settings and
   // what they name (code-writes.ts). Outside Full access such an edit
@@ -73,6 +78,15 @@ export type StartSessionOptions = {
   // the session must be able to stop them applying if the thread leaves
   // Full (askBeforeEveryTool).
   heldGrants?: boolean;
+  // The coordinator's boundary is checked by the adapter before any native
+  // allow rule, including Full access. Helper identity comes from the SDK's
+  // hook envelope, never tool arguments. The host owns pause and run records.
+  coordinator?: {
+    role: 'coordinator' | 'helper';
+    context?: () => string | undefined;
+    checkTool(call: { name: string; input: Record<string, unknown>; agentId?: string; toolUseId?: string }): string | undefined;
+    helperQuestion?(agentId: string, questions: Question[]): void;
+  };
 };
 
 export type TurnResult = {
@@ -113,10 +127,17 @@ export type AdapterOutput =
   | { kind: 'context'; contextTokens: number; contextWindow?: number }
   // A rate-limit reading for the session's account (D's UsageStore keeps
   // it). email and plan come with it when the CLI reports them.
-  | { kind: 'limits'; windows: UsageWindow[]; blocked?: boolean; email?: string; plan?: string; resets?: UsageResets }
-  // The version of the CLI process actually running this session (not the
-  // one that created it).
-  | { kind: 'cliVersion'; version: string }
+  // aside: titles of windows shown but never deciding the login's room or
+  // its block (Gemini's Claude and GPT group: agy-usage.ts). blockedUntil
+  // (ms): when a block no window explains ends, as the CLI said.
+  | { kind: 'limits'; windows: UsageWindow[]; blocked?: boolean; blockedUntil?: number; email?: string; plan?: string; resets?: UsageResets; aside?: string[] }
+  // The CLI got going, and the version of the process actually running this
+  // session (not the one that created it) when it says one: Antigravity
+  // doesn't, and a start that never says it got going counts as failed.
+  | { kind: 'cliVersion'; version?: string }
+  // The model a turn's prompt went to the agent on, as the agent had it
+  // then (an ACP agent's model option), for which quota a limit spends.
+  | { kind: 'promptModel'; model?: string }
   // The CLI started a turn of its own; `note` says why, when it's known.
   | { kind: 'cliTurn'; note?: string }
   // The Stop hook sent a turn back to call end_turn, as its message is the
@@ -168,6 +189,9 @@ export type BackgroundTask = { id: string; type: string; kind: BackgroundKind; d
 
 export type SubagentUpdate = {
   id: string;
+  // The native task's current execution. A resumed task keeps its id but
+  // gets a new runId; late events from an older run must not finish it.
+  runId?: string;
   started?: boolean; // the first report of it
   itemId?: string;
   parentId?: string;
@@ -202,6 +226,15 @@ export type ToolApprovalRequest = {
   // under a composer saying Full is the thing Ian hit (13 Nov). Never on
   // a card every mode shows (delete_thread, a raise, a plan).
   fullAllows?: boolean;
+  // Asked because outside content holds the thread back (the Claude
+  // adapter's outsideAsks). Mike's Allow on it lets the same call's own
+  // card through when only the hold asked that too (runner/outside.ts,
+  // holdPass).
+  outsideHold?: true;
+  // Never Auto's card reviewer: what Allow does isn't shown whole here (a
+  // patch whose diff arrives separately, stdin whose bytes aren't sent) or
+  // hands out access lasting past the one call (Codex's turn permissions).
+  noReview?: true;
 };
 
 // mode: the permission mode to switch to as the call goes ahead (approving
@@ -230,8 +263,11 @@ export interface SessionSink {
   output(o: AdapterOutput): void;
   requestApproval(req: ToolApprovalRequest): Promise<ToolApprovalAnswer>;
   requestQuestion(req: QuestionRequest): Promise<QuestionAnswer>;
-  // The CLI process is gone (input ended, crashed or killed).
-  exited(error?: Error): void;
+  // The CLI process is gone (input ended, crashed or killed). unreceived:
+  // the messages sent to it that it never took (held for its next turn,
+  // or the turn's own before its prompt went), which the runner saves for
+  // the next message as it does after Stop (Runner.onExited).
+  exited(error?: Error, unreceived?: string[]): void;
 }
 
 // id is the runner's turnId; the CLI echoes it so its turns can be told
@@ -248,14 +284,32 @@ export class SessionNotFoundError extends Error {
   }
 }
 
+// A CLI that exits before returning a TurnResult can still report a usage limit.
+export class SessionUsageLimitError extends Error {
+  override name = 'SessionUsageLimitError';
+}
+
+// A CLI that exits before returning a TurnResult (or is stopped after a
+// network- or sleep-caused stall) can still report a lost connection.
+export class SessionNetworkError extends Error {
+  override name = 'SessionNetworkError';
+}
+
 export interface AgentSession {
   // Starts a turn, or, sent while one runs, goes into it (steering): the
   // CLI then lists it in TurnResult.answered or counts it in queuedTurns.
   send(input: UserInput): void;
   interrupt(): Promise<void>;
+  // The Mac woke from sleep (ClockJumpWatch): active turns can treat the
+  // jump as a network disruption rather than a normal silence stall.
+  onClockJump?(gapMs: number): void;
   setModel(model: string | undefined): Promise<void>;
   setEffort(effort: EffortLevel | undefined): Promise<void>;
   setPermissionMode(mode: PermissionMode): Promise<void>;
+  // Outside content holds the thread back (runner/outside.ts): while on,
+  // calls to another server's tools that send or post ask first, whatever
+  // the mode. Claude only: Codex runs MCP tools without asking.
+  setOutside?(on: boolean): void;
   // From now on every tool call goes to the approval card's check, past
   // any allow rule the CLI loaded: a session started in Full with a
   // folder's untrusted permission rules, after the thread left Full, for
@@ -264,10 +318,25 @@ export interface AgentSession {
   // For end_turn's handler: whether a message sent into the running turn is
   // one the CLI hasn't handed to the agent yet, so the call being handled was
   // written without it. Each call counts as a refusal for the messages still
-  // waiting, and a message is refused for twice at most: the refusal is what
-  // it is handed over with. Only on an adapter whose CLI says when it hands
-  // one over.
+  // waiting, and a message is refused for twice at most so a handover that
+  // never arrives cannot hold the turn open. A CLI that can attach the
+  // message hands it over with the refusal; where it cannot (ACP), the runner
+  // keeps the logical turn open and sends the message as the next prompt.
   unreadMessage?(): boolean;
+  // The ids of the messages it has taken but not yet put to its agent in a
+  // turn, which will start at whatever mode it has by then: Codex holds one
+  // that comes while it starts, ACP one that comes during a turn, Claude's
+  // CLI one it queues behind a response it's still writing. The runner
+  // doesn't raise the thread above such a message's ceiling meanwhile
+  // (runner/ceiling.ts).
+  unstarted?(): string[];
+  // Whether Full is in effect for what its agent does now, in the turn it's
+  // running: the CLI took the mode (a Claude CLI once the change is acked,
+  // an ACP agent once it's in its Full session mode). None on a CLI whose
+  // turn keeps what it started with (Codex's sandbox). False while a switch
+  // is still going. For a raise to Full mid-turn ending the carry ceiling
+  // (runner/ceiling.ts, raiseEndsCarry).
+  fullNow?(): boolean;
   // Moves the session to another folder from its next turn, in the same
   // native session. Only on adapters with movesFolders.
   setCwd?(cwd: string): Promise<void>;
@@ -324,18 +393,35 @@ export class RewindRefusedError extends Error {
 export type UseResetOutcome = 'reset' | 'nothingToReset' | 'noCredit' | 'alreadyRedeemed';
 export type UseResetResult = { outcome: UseResetOutcome; limits?: Extract<AdapterOutput, { kind: 'limits' }> };
 
+export const MODEL_LIST_TIMEOUT_MS = 25_000;
+// After a model list that couldn't be read, how long before it's tried
+// again (Runner.rescanAccounts).
+export const MODEL_LIST_RETRY_MS = 5 * 60_000;
+// How old a login's model list gets before it's read again: a lab adds a
+// model on its server (GPT-6.3 Astra) with no CLI update to set off a read.
+export const MODEL_LIST_REFRESH_MS = 60 * 60_000;
+
 export interface AgentAdapter {
   readonly provider: Provider;
   start(opts: StartSessionOptions, sink: SessionSink): AgentSession;
   // What the account's CLI offers as models, without starting a turn.
   // Optional: a provider without a picker leaves it out.
-  models?(account: Account): Promise<ModelChoice[]>;
+  models?(account: Account, signal?: AbortSignal): Promise<ModelChoice[]>;
+  // Which install its turns and model list come from now (an ACP agent's
+  // binary, with the file's identity, as one can update in place): when it
+  // changes, the runner reads the list again.
+  binaryKey?(): string | undefined;
   // Codex: spends one of the login's usage-limit resets (Mike's click on
   // the limit box, never by itself) and reads its limits after.
   useReset?(account: Account): Promise<UseResetResult>;
-  // Codex: reads the login's limits without a turn (limit-recheck.ts), for
-  // a login whose last reading says it's out. null if Codex said nothing.
+  // Reads the login's limits without a turn
+  // (limit-recheck.ts), for a login whose last reading says it's out or
+  // that has none yet, and for polling providers every limitsPollMs. null if the CLI
+  // said nothing.
   readLimits?(account: Account): Promise<Extract<AdapterOutput, { kind: 'limits' }> | null>;
+  // Read even with room when the last reading is this old. Providers
+  // without turn readings are also checked shortly after a turn.
+  readonly limitsPollMs?: number;
   // The slash commands the account's CLI offers in a folder (skills
   // included), without starting a turn, for the composer's picker.
   commands?(account: Account, cwd: string, untrusted?: Record<string, unknown>): Promise<SlashCommand[]>;
@@ -349,6 +435,16 @@ export interface AgentAdapter {
   // Whether the CLI starts a turn of its own when background work ends
   // (default true). Codex doesn't, so the runner skips its wake grace.
   readonly wakesAfterTasks?: boolean;
+  // How long the runner waits for that turn after a job ends before taking
+  // it that none is coming (default WAKE_GRACE_MS in runner.ts). OpenCode
+  // opens its turn only once the model starts answering, which can be well
+  // past Claude's few seconds.
+  readonly wakeGraceMs?: number;
+  // When that grace passes with no turn and a shell the last turn ended
+  // waiting on (no end_turn) still unread, the runner sends the agent a
+  // message to read it and carry on (Runner.nudgeUnreadShells). OpenCode's
+  // wakes have been lost; Claude's haven't, so it isn't nudged.
+  readonly nudgesUnreadShells?: boolean;
   // Archives the native session in the CLI's own app when the thread is
   // archived or deleted here. Best effort.
   archive?(account: Account, nativeSessionId: string): Promise<void>;

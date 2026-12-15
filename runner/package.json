@@ -12,26 +12,36 @@
   },
   "scripts": {
     "start": "node src/main.ts",
-    "test": "node --import=./test/helpers/clean-env.ts --test --test-reporter=spec --test-timeout=300000 --test-force-exit \"test/unit/**/*.test.ts\"",
+    "test": "node ./test/helpers/run-test-files.mjs --import=./test/helpers/clean-env.ts --test-reporter=spec --test-timeout=300000 --test-force-exit \"test/unit/**/*.test.ts\"",
     "test:deploy": "bash test/deploy/run.sh",
     "test:e2e": "node --test --test-reporter=spec --test-concurrency=1 --test-timeout=600000 \"test/e2e/**/*.test.ts\"",
+    "test:oracles": "vitest run --config vitest.oracle.config.ts",
     "typecheck": "tsc --noEmit -p .",
     "context-budget": "UPDATE_CONTEXT_BUDGET=1 node --test test/unit/context-budget.test.ts",
     "experiment-docs": "UPDATE_EXPERIMENT_DOCS=1 node --test test/unit/experiment-docs.test.ts",
     "parity-docs": "UPDATE_PARITY_DOCS=1 node --test --test-name-pattern=docs/parity test/unit/parity.test.ts",
-    "machine-docs": "UPDATE_MACHINE_DOCS=1 node --test test/unit/machine-docs.test.ts"
+    "machine-docs": "UPDATE_MACHINE_DOCS=1 node --test test/unit/machine-docs.test.ts",
+    "eval:recipes": "node scripts/eval-recipes.ts",
+    "eval:memory": "node scripts/eval-memory.ts",
+    "eval:repo-rules": "node scripts/eval-repo-rules.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.310",
     "@sentry/node": "11.11.0",
+    "@sigstore/bundle": "5.0.1",
+    "@sigstore/protobuf-specs": "0.5.2",
+    "@sigstore/verify": "4.1.5",
     "convex": "1.49.0",
     "oxc-parser": "0.152.0",
     "ws": "8.22.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@tanstack/oracles": "^0.0.1",
     "@types/node": "26.6.5",
     "@types/ws": "8.18.2",
-    "typescript": "7.0.2"
+    "fast-check": "^4.11.0",
+    "typescript": "7.0.2",
+    "vitest": "^4.1.12"
   }
 }

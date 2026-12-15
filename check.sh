@@ -3,7 +3,7 @@
 # what failed and the end of the log for each step that failed, and a
 # nonzero exit if any did.
 #
-#   ./check.sh [--quick | --runner | --app] [--all] [--e2e] [--shots DIR] [--local]
+#   ./check.sh [--quick | --runner] [--all] [--fresh] [--e2e] [--local]
 #
 # With a check host set (THREADBEAR_CHECK_HOST, or "checkHost" in the
 # runner's runner.json, an ssh host such as "tinker-desk"; or "checkHosts",
@@ -13,64 +13,71 @@
 # windows stay off this one. If it can't be reached they run
 # here. --e2e always runs here, as it needs this Mac's claude login.
 #   --local       run here even with a check host set (narrow it down too:
-#                 one test file, or swift test --filter)
+#                 one test file, or one cargo test)
 #
 #   (no options)  runner typecheck, unit tests and deploy tests, then the
-#                 desktop app's Rust tests and build (desktop/), and the
-#                 Swift Mac app's swift build and swift test, and BearDock's
-#                 tests, when they changed (below)
-#   --quick       runner typecheck and unit tests (about a minute), plus
-#                 the Swift Mac app's release build when it changed,
+#                 desktop app's Rust tests and build (desktop/)
+#   --quick       runner typecheck and unit tests, macOS runner deploy tests
+#                 when deploy/launcher files changed, plus
 #                 the desktop app's core and client tests when
-#                 desktop/ changed, the public site's build (site/)
+#                 desktop/ changed, the unused exports check
+#                 (scripts/unused-exports.mjs) when any code changed, the
+#                 counts a change raised in eslint-suppressions.json
+#                 (scripts/check-suppressions.mjs) when it changed,
+#                 the public site's build (site/)
 #                 when it or the guide changed, and the GPUI specs'
 #                 pairing check (features/verify-pairing.mjs) when a
 #                 spec, its steps or docs/gpui-port/features.md changed,
 #                 and their steps' typecheck when features/ changed
 #   --runner      only the runner's typecheck and unit tests, nothing else
-#                 that --quick adds (Convex, web, app tools, iPhone kit), on
+#                 that --quick adds (Convex, web, mock runner, lint, unused
+#                 exports, iPhone kit), on
 #                 main too: the runner's self-update runs this (deploy.mjs),
 #                 so a website test can't hold the runner back, and a Linux
 #                 check host can take it
-#   --app         the Swift app's swift build and swift test only, changed
-#                 or not
-#   --all         don't skip the Swift app, dock and deploy tests (below)
+#   --all         don't skip the iPhone kit and deploy tests (below),
+#                 nor anything that passed before (next)
+#   --fresh       don't skip anything that passed before, and nothing more
+#   --no-records  neither read nor write pass records
+#
+# A step, or one of the runner's unit test files, that passed in the last
+# week with exactly the same inputs is skipped, and its ok line says when it
+# passed (scripts/check-cache.mjs). The inputs are what the files it reads
+# hold, so a pass counts in every worktree, after a rebase and after a
+# release comes in; Node, the step's tool (cargo, swift, npm), the lockfiles
+# and this file are in them too. A failed run records the test files that
+# passed, so the next runs just what failed and what changed. The records
+# are this machine's own: ~/Library/Caches/Threadbear/check-passes on a Mac,
+# ~/.cache/threadbear/check-passes elsewhere, ~/.cache/threadbear-check/passes
+# on a check host (THREADBEAR_CHECK_PASSES names another folder, or "off";
+# runner.json's "checkPasses": false turns them off). None are read on
+# GitHub or with --all, nor with --fresh (tb land --full,
+# THREADBEAR_CHECK_FRESH=1), which runs every step it otherwise would and
+# still records what passes.
 #
 # When up to 8 of the runner's unit test files fail, those run again on
 # their own, one at a time, and a pass then counts: the step's line lists
 # the tests that needed it (runner_unit_tests, below, says why).
 #
-# The deploy tests (a few minutes) only run when something they cover
-# changed from main: runner/scripts/, launch.mjs, the launcher or the tests
-# themselves. The Swift Mac app is frozen (scripts/swift-freeze.sh), so its
-# build and tests only run when something it builds from changed (app/ and
-# dock/, and the iPhone kit's files app/ links to: SWIFT_NEEDS, below): not
-# what it shares with the GPUI app (the mock runner, shared/'s art and Pele),
-# whose own checks are the desktop app's. Except that a change to the mock
-# runner, or to the Swift tests that read it, runs just those tests
-# (swift test --filter, swift-freeze.sh --mock-tests), --quick included,
-# so it needs a Mac. BearDock's tests only run when
-# dock/ changed (the app's own build and tests cover how it uses it). The iPhone app's ThreadbearKit
+# The deploy tests (a few minutes, macOS only) run in --quick too whenever
+# something they cover changed from main: runner/scripts/*.{mjs,sh},
+# launch.mjs, the launcher, the tests themselves, or the runner/src modules
+# those scripts import (convex-admin, platform, rpc-auth, safe-git,
+# secure-url, startup-env, system-tools, trusted-fs). They stay out of
+# --runner so self-update checks can still run on a Linux host. The iPhone app's ThreadbearKit
 # tests run with any of the options when ios/ or shared/cases changed
 # (IOS_NEEDS, below), --quick included, so
-# `tb land` runs them (MicTapTests guards a crash the phone hit twice). On
-# main itself, with nothing changed, everything but the Swift app runs.
+# `tb land` runs them (MicTapTests guards a crash the phone hit twice).
+# (The Swift Mac app's build and tests went with app/ and dock/, 2 Dec 2026.)
 #
 # A Swift step that prints nothing for 10 minutes, or runs for an hour, is
 # killed and fails, saying which test was running and where it was stuck.
-#
-# How long the app takes depends on its build cache: under a minute when
-# app/.build is warm, 5 to 10 minutes in a folder that has never built
-# (a new worktree), as SwiftPM's cache only works where it was made. Run
-# it in the background rather than waiting on it.
 #   --e2e         also the runner's end-to-end tests: the real claude CLI on
 #                 claude-haiku-5-5 and the first Claude login that works (TB_E2E_ACCOUNT,
 #                 else runner/src/test-login.ts's pick), then Codex on
 #                 gpt-6-luna at low effort and a Codex install into a temp
 #                 folder, all in temp folders (several minutes, a few cents;
 #                 TB_E2E_SKIP_CODEX=1 leaves the Codex ones out)
-#   --shots DIR   also save the app's design screenshots to DIR
-#                 (app/Tools/screenshots.sh; look at them afterwards)
 #   --only STEPS  just these steps of the run the other options ask for,
 #                 by the names it prints, ";" between them, and for the
 #                 runner's unit tests optionally the files:
@@ -79,6 +86,11 @@
 #                 again. tb land uses it to find which landing of a group
 #                 broke the group's check (THREADBEAR_CHECK_ONLY is the same
 #                 thing, for a check command it can't add options to).
+#   --part linux|mac  just the steps a Linux host can run (LINUX_STEPS in
+#                 scripts/check-remote.sh), or just the rest, which need a
+#                 Mac. check-remote.sh splits a landing's check this way
+#                 across a Linux and a Mac check host, run at the same time;
+#                 the steps of the other part print nothing.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -86,14 +98,30 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Node 24 or newer, else Homebrew's (runner/scripts/find-node.sh).
 . "$ROOT/runner/scripts/find-node.sh"
 NODE="$(threadbear_find_node)" || exit 1
+# Version-manager shims (mise, asdf) are themselves executable, so find-node.sh
+# keeps them. Running a shim under a test that remaps HOME makes mise treat the
+# user's config as an untrusted project file and refuse it. Resolve the real
+# Node binary once up front; under Git Bash convert a Windows drive path.
+if real="$("$NODE" -p 'process.execPath' 2>/dev/null)" && [ -n "$real" ]; then
+  if command -v cygpath >/dev/null 2>&1; then
+    case "$real" in [A-Za-z]:[\\/]*) real="$(cygpath -u "$real")" ;; esac
+  fi
+  if [ -x "$real" ] && [ ! -d "$real" ]; then
+    NODE="$real"
+  fi
+fi
+source_git() {
+  "$NODE" "$ROOT/runner/scripts/deploy-git.mjs" "$ROOT" "$@"
+}
 QUICK=0
 RUNNER_ONLY=0
-APP_ONLY=0
 ALL=0
+FRESH=0
+NO_RECORDS=0
 E2E=0
-SHOTS=""
 LOCAL=0
 ONLY=""
+PART=""
 # tb land runs whatever command the repo's patch names as its check, so it
 # asks for --only through the environment; from here on it's the option, which
 # is what reaches a check host.
@@ -101,30 +129,38 @@ if [ -n "${THREADBEAR_CHECK_ONLY:-}" ]; then
   set -- "$@" --only "$THREADBEAR_CHECK_ONLY"
   unset THREADBEAR_CHECK_ONLY
 fi
-# And --all: tb land's run of what failed on main, where the Swift steps
-# would otherwise skip with nothing changed and blame nobody (17 Nov: four
-# hours of group checks halving instead).
+# And --all: tb land's run of what failed on main, where the steps that
+# follow changes would otherwise skip with nothing changed and blame nobody
+# (17 Nov: four hours of group checks halving instead).
 if [ "${THREADBEAR_CHECK_ALL:-}" = 1 ]; then
   set -- "$@" --all
 fi
 unset THREADBEAR_CHECK_ALL
+# And --fresh: tb land --full, the whole check again with no pass records.
+if [ "${THREADBEAR_CHECK_FRESH:-}" = 1 ]; then
+  set -- "$@" --fresh
+fi
+unset THREADBEAR_CHECK_FRESH
 ARGS=("$@")
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --quick) QUICK=1 ;;
     --runner) QUICK=1; RUNNER_ONLY=1 ;;
-    --app) APP_ONLY=1 ;;
+    --app|--shots)
+      echo "$1 was the Swift Mac app's, which was deleted on 2 Dec 2026 (the desktop app's checks run without it)." >&2
+      exit 2 ;;
     --all) ALL=1 ;;
+    --fresh) FRESH=1 ;;
+    --no-records) NO_RECORDS=1 ;;
     --e2e) E2E=1 ;;
     --local) LOCAL=1 ;;
-    --shots)
-      [ $# -ge 2 ] || { echo "--shots needs a folder" >&2; exit 2; }
-      case "$2" in /*) SHOTS="$2" ;; *) SHOTS="$PWD/$2" ;; esac
-      shift ;;
     --only)
       [ $# -ge 2 ] && [ -n "$2" ] || { echo "--only needs the steps to run" >&2; exit 2; }
       ONLY="$2"
+      shift ;;
+    --part)
+      case "${2:-}" in linux|mac) PART="$2" ;; *) echo "--part takes linux or mac" >&2; exit 2 ;; esac
       shift ;;
     -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -132,10 +168,6 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-if [ "$QUICK" = 1 ] && [ "$APP_ONLY" = 1 ]; then
-  echo "--quick is the runner's checks and --app the app's; pick one (or neither for both)." >&2
-  exit 2
-fi
 # THREADBEAR_CHECK_HOST_ONLY (below, where the host is picked): a run that's
 # for a check host or nowhere. A check command that itself says --local or
 # --e2e would run it here all the same (Codex's review, 17 Nov), in tb
@@ -151,6 +183,23 @@ plain() {
   local LC_ALL=C
   [[ "$1" =~ $2 ]]
 }
+# --part: which steps a Linux host runs is check-remote.sh's list, which
+# also decides which host a run can go to, so the two can't differ. A step
+# the list doesn't name is a Mac's, so a new one runs on a Mac until it's
+# added there.
+LINUX_STEPS=""
+if [ -n "$PART" ]; then
+  LINUX_STEPS="$(sed -n "s/^LINUX_STEPS='\(.*\)'\$/\1/p" "$ROOT/scripts/check-remote.sh" 2>/dev/null | head -1)"
+  [ -n "$LINUX_STEPS" ] || { echo "--part needs LINUX_STEPS from scripts/check-remote.sh, and it isn't there." >&2; exit 2; }
+fi
+# in_part <step>: whether the step is this run's to run or skip (always,
+# without --part). The steps that install packages are in both: they only
+# run when the packages are missing, and either part may need them.
+in_part() {
+  [ -n "$PART" ] || return 0
+  [ "${1% packages}" = "$1" ] || return 0
+  if plain "$1" "$LINUX_STEPS"; then [ "$PART" = linux ]; else [ "$PART" = mac ]; fi
+}
 # Step names and test file paths only: it's passed to a check host's shell
 # and its file names to node.
 ONLY_CHARS='^[A-Za-z0-9 ._/=;()-]*$'
@@ -162,6 +211,14 @@ fi
 # The check host: THREADBEAR_CHECK_HOST (set and empty means none), or
 # runner.json's checkHost. Read before the THREADBEAR_* names go below.
 RUNNER_JSON="${THREADBEAR_HOME:-$HOME/Library/Application Support/Threadbear}/runner.json"
+# Pass records turned off here (THREADBEAR_CHECK_PASSES=off, runner.json's
+# "checkPasses": false) are off on a check host too, which reads neither:
+# --no-records goes with the run (Gemini's review, 22 Nov 2026).
+if [ "$NO_RECORDS" = 0 ] && { [ "${THREADBEAR_CHECK_PASSES:-}" = off ] || { [ -x "$NODE" ] && [ -f "$RUNNER_JSON" ] && [ "$("$NODE" -e '
+    try { console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).checkPasses === false) } catch {}' "$RUNNER_JSON")" = true ]; }; }; then
+  NO_RECORDS=1
+  ARGS+=(--no-records)
+fi
 if [ "$LOCAL" = 0 ] && [ "$E2E" = 0 ]; then
   configured_hosts() {
     [ -x "$NODE" ] && [ -f "$RUNNER_JSON" ] && "$NODE" -e '
@@ -197,12 +254,27 @@ if [ "$LOCAL" = 0 ] && [ "$E2E" = 0 ]; then
     exit 4
   fi
   if [ -n "$CHECK_HOST" ]; then
-    "$ROOT/scripts/check-remote.sh" "$CHECK_HOST" ${ARGS[@]+"${ARGS[@]}"}
+    THREADBEAR_NODE="$NODE" "$ROOT/scripts/check-remote.sh" "$CHECK_HOST" ${ARGS[@]+"${ARGS[@]}"}
     code=$?
     [ "$code" = 255 ] || exit "$code"
     if [ -n "${THREADBEAR_CHECK_HOST_ONLY:-}" ]; then
       echo "No check host could take it, and this run was only for one."
       exit 4
+    fi
+    if [ -n "${THREADBEAR_CHECK_OFFLINE_EXIT:-}" ]; then
+      case "$THREADBEAR_CHECK_OFFLINE_EXIT" in
+        [1-9]|[1-9][0-9]|1[01][0-9]|12[0-3])
+          echo "No check host could be reached ($CHECK_HOST), and this landing check stays off this Mac." >&2
+          exit "$THREADBEAR_CHECK_OFFLINE_EXIT" ;;
+      esac
+    elif [ "${THREADBEAR_CHECK_FIRST:-}" = 1 ] && [ -n "${THREADBEAR_CHECK_BUSY_EXIT:-}" ]; then
+      # Older tb land processes set THREADBEAR_CHECK_FIRST + BUSY_EXIT without
+      # OFFLINE_EXIT: keep their landing checks off this Mac too.
+      case "$THREADBEAR_CHECK_BUSY_EXIT" in
+        [1-9]|[1-9][0-9]|1[01][0-9]|12[0-3])
+          echo "No check host could be reached ($CHECK_HOST), and this landing check stays off this Mac." >&2
+          exit "$THREADBEAR_CHECK_BUSY_EXIT" ;;
+      esac
     fi
     echo "So the checks run on this Mac instead, at low priority."
     # How low is runner.json's jobPriority (runner/src/background.ts), or
@@ -232,16 +304,34 @@ elif [ "$E2E" = 1 ] && [ "$LOCAL" = 0 ]; then
   echo "--e2e runs on this Mac, which has the claude login it needs."
 fi
 
+# Running locally inside a macOS Seatbelt sandbox (Claude's Ask/Auto shell
+# sandbox) breaks steps that nest sandbox-exec (ThreadbearKit,
+# hang_sample_sandbox), ditto --hfsCompression (package_preview) and ps
+# (perf-lock-queue). Fail fast instead of burning tens of minutes on
+# sandbox-only failures; `--only` can still run narrow checks that work there.
+if [ "$(uname -s)" = Darwin ] && [ -z "$ONLY" ] && [ -x /usr/bin/sandbox-exec ] && [ -x /usr/bin/true ]; then
+  SANDBOX_ERR="$(/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>&1)"
+  if [ $? -ne 0 ] && plain "$SANDBOX_ERR" 'sandbox_apply|Operation not permitted'; then
+    echo "check.sh cannot run locally inside a macOS sandbox (Claude's Ask/Auto shell sandbox blocks nested sandbox-exec, ps and ditto)." >&2
+    echo "Run \`tb land\` (which asks on a card to land outside the sandbox), click Land, switch the thread to Full access, or pass --only for targeted checks." >&2
+    exit 1
+  fi
+fi
+
 export PATH="$(dirname "$NODE"):$PATH"
 export THREADBEAR_NODE="$NODE"
 FALLBACK="${THREADBEAR_CHECK_FALLBACK:-}"
+# For the pass records (below), before these go: the data dir a run was
+# given, and the records folder it names, which no test may inherit.
+HOME_GIVEN="${THREADBEAR_HOME:-}"
+PASSES_GIVEN="${THREADBEAR_CHECK_PASSES:-}"
 # Inside a Threadbear thread these name the live runner and the thread.
 # Every test makes its own temp data dir; none may find the real one.
 # THREADBEAR_CHECK_BUSY_EXIT is only for sending this run to a host: the
 # check-remote tests run under it would otherwise exit with it (Codex, 9 Nov).
 unset THREADBEAR_HOME THREADBEAR_DATA_DIR THREADBEAR_PORT THREADBEAR_URL THREADBEAR_LOG \
-  THREADBEAR_THREAD_ID THREADBEAR_THREAD_KEY THREADBEAR_RUNNER_VERSION THREADBEAR_RUNNER_HOME THREADBEAR_CHECK_BUSY_EXIT THREADBEAR_CHECK_FALLBACK \
-  THREADBEAR_CHECK_PREFER THREADBEAR_CHECK_GROUP THREADBEAR_CHECK_ONLY THREADBEAR_CHECK_HOST_ONLY
+  THREADBEAR_THREAD_ID THREADBEAR_THREAD_KEY THREADBEAR_RUNNER_VERSION THREADBEAR_RUNNER_HOME THREADBEAR_CHECK_BUSY_EXIT THREADBEAR_CHECK_OFFLINE_EXIT THREADBEAR_CHECK_FALLBACK \
+  THREADBEAR_CHECK_PREFER THREADBEAR_CHECK_GROUP THREADBEAR_CHECK_ONLY THREADBEAR_CHECK_HOST_ONLY THREADBEAR_CHECK_PASSES
 # And their old names, which the runner and tb would otherwise take for these.
 for v in $(compgen -e | grep '^THREADBARE_' || true); do unset "$v"; done
 # The jobs the tests' runners start get no lower than the check itself
@@ -260,10 +350,7 @@ if [ -n "${THREADBEAR_CHECK_CHANGED_FILE:-}" ]; then
   # no .git (scripts/check-remote.sh).
   CHANGED="$(cat "$THREADBEAR_CHECK_CHANGED_FILE")"
 else
-CHANGED="$( {
-  base="$(git -C "$ROOT" merge-base HEAD main 2>/dev/null)" && git -C "$ROOT" diff --name-only "$base"
-  git -C "$ROOT" ls-files --others --exclude-standard
-} 2>/dev/null | sort -u)"
+CHANGED="$(t="$(mktemp)" && "$NODE" "$ROOT/runner/scripts/deploy-git.mjs" --check-lists "$ROOT" "$t" - 2>/dev/null; cat "$t" 2>/dev/null; rm -f "$t")"
 fi
 
 # needed <regex>: whether a step whose inputs match it should run.
@@ -271,19 +358,10 @@ needed() {
   [ "$ALL" = 1 ] || [ -z "$CHANGED" ] || printf '%s\n' "$CHANGED" | grep -qE "$1|^check\.sh$"
 }
 
-# swift_needed [<regex>]: whether the frozen Swift app's build and tests
-# should run: with --app or --all, or when something it builds from changed
-# (<regex>, else SWIFT_NEEDS). Unlike needed, not on main with nothing
-# changed, nor for a change to this file.
-# grep to /dev/null rather than -q: -q stops reading at the first match, and
+# links_out finds what a folder's links lead to outside it. grep to
+# /dev/null rather than -q below: -q stops reading at the first match, and
 # with pipefail the grep -v before it then fails on the closed pipe (Codex's
 # review, 12 Nov: a few thousand changed files said "nothing changed").
-#
-# What it builds from: app/ and dock/, and the iPhone kit's Swift files and
-# Sentry's package that app/ links to (found from its links, as below). Not
-# what the GPUI app shares with it (the mock runner, shared/'s art and Pele):
-# the Swift app is frozen, and a change to those doesn't build it. The mock
-# runner's own Swift tests still run (swift-freeze.sh --mock-tests).
 ROOT_REAL="$(cd "$ROOT" && pwd -P)"
 # links_out <folder> <into-regex>: the files and folders <folder>'s links
 # lead to outside it, matching <into-regex>, as a regex of paths.
@@ -301,33 +379,29 @@ links_out() {
   done < <(find "$ROOT_REAL/$from" -type l -not -path '*/.build/*' 2>/dev/null)
   printf '%s' "$out"
 }
-SWIFT_NEEDS="^(app|dock)/$(links_out app '^ios/')"
-swift_needed() {
-  [ "$ALL" = 1 ] || [ "$APP_ONLY" = 1 ] \
-    || printf '%s\n' "$CHANGED" | grep -E "${1:-$SWIFT_NEEDS}" >/dev/null
-}
-
 # What the iPhone kit's tests cover: ios/, the shared cases, and anything
 # outside ios/ that ThreadbearKit builds through links (none since 21 Nov
-# 2026, when the Swift files it linked from app/ moved into it; the Mac app
-# links to them now). On 9 Nov a change to one under app/ used a type the
-# kit didn't have, the kit's tests didn't run as nothing under ios/ had
+# 2026, when the Swift files it linked from the Mac app moved into it). On
+# 9 Nov a change to one of those, then in the Mac app, used a type the kit
+# didn't have, the kit's tests didn't run as nothing under ios/ had
 # changed, and the iPhone app stopped building on main.
 IOS_NEEDS="^ios/|^shared/cases/$(links_out ios '.')"
 
 skip() {
+  in_part "$1" || return 0
   printf 'skip  %-20s (%s; --all runs it)\n' "$1" "$2"
 }
 
 # Swift's test modules (XCTest, Testing) come with Xcode, not the Command
 # Line Tools: with only those, swift test can't build a test target, so its
-# steps are skipped and say why (the app's build still runs).
+# steps are skipped and say why.
 # (An if, not a case: patch trust follows check.sh, and it reads no case.)
 XCODE_DIR="${DEVELOPER_DIR:-}"
 if [ -z "$XCODE_DIR" ]; then XCODE_DIR="$(xcode-select -p 2>/dev/null || true)"; fi
 NO_XCODE=""
 if [ -z "$XCODE_DIR" ] || [ "${XCODE_DIR%/CommandLineTools}" != "$XCODE_DIR" ]; then NO_XCODE=1; fi
 swift_test_step() {
+  in_part "$1" || return 0
   if [ -n "$NO_XCODE" ]; then
     printf 'skip  %-20s (needs Xcode; only the Command Line Tools are here)\n' "$1"
   else
@@ -338,6 +412,71 @@ swift_test_step() {
 TMP_ROOT="${TMPDIR:-/tmp}"
 LOGS="$(mktemp -d "${TMP_ROOT%/}/threadbear-check.XXXXXX")"
 FAILED=""
+
+# Pass records (scripts/check-cache.mjs; the comment at the top). Only for a
+# real check's runs: a test's run of this script has a THREADBEAR_HOME or a
+# HOME of its own (clean-env.ts) and names its own folder if it wants one,
+# and a GitHub run must have run everything it says passed.
+PASSES=""
+PASSES_READ=1
+[ "$ALL" = 0 ] || PASSES_READ=0
+[ "$FRESH" = 0 ] || PASSES_READ=0
+if [ -n "${GITHUB_ACTIONS:-}" ] || [ "$PASSES_GIVEN" = off ] || [ ! -f "$ROOT/scripts/check-cache.mjs" ]; then
+  :
+elif [ -n "$PASSES_GIVEN" ]; then
+  PASSES="$PASSES_GIVEN"
+elif [ -z "$HOME_GIVEN" ] || [ "$HOME_GIVEN" = "$HOME/Library/Application Support/Threadbear" ]; then
+  # (A thread's tb land has THREADBEAR_HOME set to the real one.)
+  if [ "$(uname -s)" = Darwin ]; then
+    PASSES="$HOME/Library/Caches/Threadbear/check-passes"
+  else
+    PASSES="${XDG_CACHE_HOME:-$HOME/.cache}/threadbear/check-passes"
+  fi
+fi
+[ "$NO_RECORDS" = 0 ] || PASSES=""
+if [ -n "$PASSES" ]; then
+  # What every file of this checkout holds, once: each key is made from it.
+  if mkdir -p "$PASSES/steps" "$PASSES/tests" && "$NODE" "$ROOT/scripts/check-cache.mjs" tree "$ROOT" "$LOGS/tree" 2>/dev/null; then
+    # When and on which branch, for the line a skip prints. A check host's
+    # copy is always on main, so there it's when alone.
+    PASSES_BY="$(date '+%d %b %H:%M')"
+    if [ -z "${THREADBEAR_CHECK_CHANGED_FILE:-}" ]; then
+      PASSES_BY="$PASSES_BY on $(source_git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "a copy")"
+    fi
+    # Past a week a record no longer counts (check-cache.mjs, RECORD_DAYS).
+    find "$PASSES/steps" "$PASSES/tests" -type f -mtime +7 -delete 2>/dev/null
+  else
+    PASSES=""
+  fi
+fi
+# step_key <name> <command...>: the step's key, or nothing (never skipped).
+# STEP_TREE names another tree to make it from (still_same).
+step_key() {
+  [ -n "$PASSES" ] || return 0
+  "$NODE" "$ROOT/scripts/check-cache.mjs" step "${STEP_TREE:-$LOGS/tree}" "$ROOT" "$@" 2>/dev/null
+}
+# now_tree: what the checkout holds now, in $LOGS/tree.now. A pass is only
+# recorded under the key it ran with when the files are still what that key
+# was made from: a test or step that rewrote one of its inputs
+# (UPDATE_CONTEXT_BUDGET=1) passed on the new files, not the old (Codex's
+# review, 22 Nov 2026).
+now_tree() {
+  "$NODE" "$ROOT/scripts/check-cache.mjs" tree "$ROOT" "$LOGS/tree.now" 2>/dev/null
+}
+# passed_before <name> <key>: says so and succeeds when the key passed in
+# the last week.
+passed_before() {
+  local rec="$PASSES/steps/$2"
+  [ -n "$2" ] && [ "$PASSES_READ" = 1 ] && [ -f "$rec" ] && [ -n "$(find "$rec" -mtime -7 2>/dev/null)" ] || return 1
+  # ok, not skip: it passed, and the runner's updater counts a landing's
+  # passing steps (update.ts, passedLandCheck).
+  printf 'ok    %-20s %4ss  (skipped: passed with the same inputs %s)\n' "$1" 0 "$(head -n 1 "$rec")"
+}
+# record_pass steps|tests <key>
+record_pass() {
+  [ -n "$PASSES" ] && [ -n "$2" ] || return 0
+  printf '%s\n' "$PASSES_BY" >"$PASSES/$1/$2.$$" && mv "$PASSES/$1/$2.$$" "$PASSES/$1/$2"
+}
 
 # only_entry <step>: --only's entry for it ("name" or "name=files"), failing
 # when --only was given and doesn't name it. (Loops, not a case: step names
@@ -358,7 +497,7 @@ only_entry() {
 # ran_asked <step>: notes a step --only named as run, for the line a run
 # with --only ends with. tb land runs what failed on main too before it
 # blames a landing, and exit 0 alone wouldn't tell main passing a step from
-# main skipping it (the Swift steps never run on main with nothing changed).
+# main skipping it (the iPhone kit's tests never run on main with nothing changed).
 ONLY_RAN=""
 ran_asked() {
   if [ -n "$ONLY" ] && only_entry "$1" >/dev/null; then ONLY_RAN="$ONLY_RAN${ONLY_RAN:+;}$1"; fi
@@ -368,6 +507,8 @@ ran_asked() {
 # asked for need them.
 left_out() {
   [ "${1% packages}" = "$1" ] || return 1
+  # The other part's step: its own run says how it went.
+  in_part "$1" || return 0
   only_entry "$1" >/dev/null && return 1
   printf 'skip  %-20s (--only left it out)\n' "$1"
 }
@@ -378,10 +519,16 @@ step() {
   if left_out "$name"; then return; fi
   ran_asked "$name"
   shift 2
+  local key
+  key="$(step_key "$name" "$@")"
+  if passed_before "$name" "$key"; then return; fi
   local log="$LOGS/$(printf '%s' "$name" | tr -c 'a-zA-Z0-9' '-').log"
   local start=$SECONDS
   if (cd "$dir" && "$@") >"$log" 2>&1; then
     printf 'ok    %-20s %4ss\n' "$name" "$((SECONDS - start))"
+    if [ -n "$key" ] && now_tree && [ "$(STEP_TREE="$LOGS/tree.now" step_key "$name" "$@")" = "$key" ]; then
+      record_pass steps "$key"
+    fi
   else
     printf 'FAIL  %-20s %4ss  %s\n' "$name" "$((SECONDS - start))" "$log"
     FAILED="$FAILED$name|$log
@@ -390,8 +537,7 @@ step() {
 }
 
 # The Swift steps run through this, as one frozen test holds the check host
-# and so every thread's landing (scripts/limit-step.mjs says how it tells, and
-# app/Tests/ModalGuard is the quicker catch for a modal). Each test prints when
+# and so every thread's landing (scripts/limit-step.mjs says how it tells). Each test prints when
 # it starts, so 10 minutes of nothing is plenty even on a loaded machine, and a
 # build from cold takes 5 to 10 minutes in all but keeps printing.
 # NSUnbufferedIO is what makes xctest print as it goes when it isn't on a
@@ -410,6 +556,32 @@ LIMITED=("$NODE" "$ROOT/scripts/limit-step.mjs"
 # test that fails on its own as well still fails the step.
 RERUN_MAX_FILES=8
 UNIT_FAILED_FILES=""
+# On GitHub the job's log is all there is to watch, and with the tests'
+# output in a file this step printed nothing until it ended: the Mac jobs
+# were stopped at their 30 minutes 18 runs in a row (22 to 23 Nov 2026)
+# and no log said which file they were on. So there the process that runs
+# the files says each minute which are still going, and the slowest at the
+# end (test/helpers/progress-reporter.mjs), on its stderr, which unit_tests
+# sends to this script's output rather than to the log (the test files' own
+# stderr is piped to that process, so it still goes to the log). Only where
+# the reporter is: a test's stand-in checkout has none, and a reporter node
+# can't load fails the run.
+UNIT_PROGRESS=()
+if [ -n "${GITHUB_ACTIONS:-}" ] && [ -f "$ROOT/runner/test/helpers/progress-reporter.mjs" ]; then
+  UNIT_PROGRESS=(--test-reporter=./test/helpers/progress-reporter.mjs --test-reporter-destination=stderr)
+fi
+# unit_tests <log> <command...>: runs it in runner/ with its output in <log>,
+# and its stderr too unless that's the progress above (through fd 3).
+unit_tests() {
+  local out="$1" code
+  shift
+  : >"$out"
+  if [ "${#UNIT_PROGRESS[@]}" -gt 0 ]; then exec 3>&1; else exec 3>>"$out"; fi
+  (cd "$ROOT/runner" && "$@") >>"$out" 2>&3 3>&-
+  code=$?
+  exec 3>&-
+  return "$code"
+}
 runner_unit_tests() {
   local name="runner unit tests" dir="$ROOT/runner"
   local log="$LOGS/runner-unit-tests.log" list="$LOGS/runner-unit-tests.failed"
@@ -437,13 +609,130 @@ runner_unit_tests() {
       return
     fi
   fi
-  local run=(node --import=./test/helpers/clean-env.ts --test --test-timeout=300000 --test-force-exit --test-reporter=spec)
-  if (cd "$dir" && "${run[@]}" --test-reporter-destination=stdout \
-      --test-reporter=./test/helpers/failed-files-reporter.mjs --test-reporter-destination="$list" \
-      "${targets[@]}") >"$log" 2>&1; then
-    printf 'ok    %-20s %4ss\n' "$name" "$((SECONDS - start))"
-    return
+  # Test files that passed before with what they read now (their imports
+  # and the files they and the scripts they run name, scripts/check-cache.mjs)
+  # are left out, and the ones that run are recorded as they pass.
+  local keys="$LOGS/runner-unit-tests.keys" passed="$LOGS/runner-unit-tests.passed" note="" record=()
+  if [ -n "$PASSES" ]; then
+    local listed=() ran=() verdict key skipped=0
+    if [ "${targets[0]}" = "test/unit/**/*.test.ts" ]; then
+      while IFS= read -r f; do listed+=("$f"); done < <(cd "$dir" && find test/unit -name '*.test.ts' -type f | LC_ALL=C sort)
+    else
+      listed=("${targets[@]}")
+    fi
+    # One line for each file, or none of it counts (and everything runs).
+    if (cd "$dir" && "$NODE" "$ROOT/scripts/check-cache.mjs" tests "$LOGS/tree" "$ROOT" "$PASSES" "${listed[@]}") >"$keys.all" 2>/dev/null \
+      && [ "$(grep -c . "$keys.all")" = "${#listed[@]}" ]; then
+      : >"$keys"
+      while IFS=' ' read -r verdict f key _; do
+        if [ "$verdict" = skip ] && [ "$PASSES_READ" = 1 ]; then
+          skipped=$((skipped + 1))
+        else
+          ran+=("$f")
+          printf '%s %s\n' "$f" "$key" >>"$keys"
+        fi
+      done <"$keys.all"
+      if [ "${#ran[@]}" = 0 ]; then
+        printf 'ok    %-20s %4ss  (skipped: all %s test files passed with what they read now; --fresh runs them)\n' "$name" "$((SECONDS - start))" "$skipped"
+        return
+      fi
+      targets=("${ran[@]}")
+      record=(--test-reporter=./test/helpers/passed-files-reporter.mjs --test-reporter-destination="$passed")
+      if [ "$skipped" -gt 0 ]; then
+        note="  (skipped $skipped test files that passed with what they read now)"
+        # Which ran, when that's few enough to read.
+        [ "${#ran[@]}" -gt 20 ] || note="$note
+        ran: ${ran[*]}"
+      fi
+    else
+      rm -f "$keys"
+    fi
   fi
+  # As node --test runs them, through test/helpers/run-test-files.mjs, which
+  # starts the longest first by the times it keeps beside the pass records:
+  # node starts them in order of name, and the run waited on long files late
+  # in the alphabet (24 Nov 2026). package.json's test script is the same
+  # (update.test.ts holds them together). A test's stand-in checkout without
+  # it runs node --test, as before.
+  local run=(node ./test/helpers/run-test-files.mjs --import=./test/helpers/clean-env.ts --test-timeout=300000 --test-force-exit --test-reporter=spec)
+  local times=()
+  if [ ! -f "$dir/test/helpers/run-test-files.mjs" ]; then
+    run=(node --import=./test/helpers/clean-env.ts --test --test-timeout=300000 --test-force-exit --test-reporter=spec)
+  elif [ -n "$PASSES" ]; then
+    times=(--times="$PASSES/test-times")
+  fi
+  # tb land's check (--quick) stops at the first file that fails rather
+  # than finishing the rest: a 2 s failure was reported after 52 minutes
+  # (1 Dec 2026; Ville Lahdenvuo-Malta's idea). That file runs again alone:
+  # failing again, the step fails there, with the files after it not run;
+  # passing (a test that fails only under load), the files that hadn't
+  # passed yet run on, the same way. After three of those the rest run to
+  # the end, and anything that fails then goes as below. The tests that
+  # failed the first time are kept, for the line saying they needed it.
+  local fast=() stop="$LOGS/runner-unit-tests.stopped.json" flaky="$LOGS/runner-unit-tests.flaky" round=0
+  : >"$flaky"
+  if [ "$QUICK" = 1 ] && [ "${run[1]}" = ./test/helpers/run-test-files.mjs ]; then
+    fast=(--fail-fast="$stop")
+  fi
+  while :; do
+    rm -f "$stop"
+    if unit_tests "$log" "${run[@]}" --test-reporter-destination=stdout \
+        --test-reporter=./test/helpers/failed-files-reporter.mjs --test-reporter-destination="$list" \
+        ${record[@]+"${record[@]}"} ${UNIT_PROGRESS[@]+"${UNIT_PROGRESS[@]}"} ${times[@]+"${times[@]}"} ${fast[@]+"${fast[@]}"} "${targets[@]}"; then
+      record_test_passes "$passed"
+      if [ "$round" = 0 ]; then
+        printf 'ok    %-20s %4ss%s\n' "$name" "$((SECONDS - start))" "$note"
+      else
+        unit_flaky_line "$name" "$start" "$flaky"
+      fi
+      return
+    fi
+    # Each file that passed counts, though the step failed: the next check
+    # runs just the ones that failed (and whatever changed since).
+    record_test_passes "$passed"
+    [ "${#fast[@]}" -gt 0 ] || break
+    local stopped_files=() unfinished=() kind
+    while IFS=' ' read -r kind f; do
+      case "$kind" in
+        failed) stopped_files+=("$f") ;;
+        unfinished) unfinished+=("$f") ;;
+        test) printf '        ✖ %s\n' "$f" >>"$flaky" ;;
+      esac
+    done < <("$NODE" -e 'const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+      for (const k of ["failed", "unfinished"]) for (const f of s[k]) if (/^[^\n]+$/.test(f)) console.log(k, f);
+      for (const t of s.tests) console.log("test", String(t).replace(/\s+/g, " "));' "$stop" 2>/dev/null)
+    # With no report of where it stopped, which files never ran isn't known,
+    # and running just the failed ones again could pass with those left
+    # out (Codex's review): the step fails.
+    if [ "${#stopped_files[@]}" = 0 ]; then
+      printf 'FAIL  %-20s %4ss  %s (failed, and said nothing of where it stopped)\n' "$name" "$((SECONDS - start))" "$log"
+      FAILED="$FAILED$name|$log
+"
+      return
+    fi
+    round=$((round + 1))
+    local round_log="$LOGS/runner-unit-tests.round-$round.log" alone_log="$LOGS/runner-unit-tests-alone-$round.log" alone=()
+    mv "$log" "$round_log"
+    [ "${#record[@]}" = 0 ] || alone=(--test-reporter=./test/helpers/passed-files-reporter.mjs --test-reporter-destination="$passed.alone")
+    # (With the times, so one that passes here no longer goes first.)
+    if ! unit_tests "$alone_log" "${run[@]}" --test-reporter-destination=stdout --test-concurrency=1 \
+        ${alone[@]+"${alone[@]}"} ${UNIT_PROGRESS[@]+"${UNIT_PROGRESS[@]}"} ${times[@]+"${times[@]}"} "${stopped_files[@]}"; then
+      UNIT_FAILED_FILES="${stopped_files[*]}"
+      if ! plain "$UNIT_FAILED_FILES" '^test/unit/[A-Za-z0-9._/-]+( test/unit/[A-Za-z0-9._/-]+)*$'; then UNIT_FAILED_FILES=""; fi
+      printf 'FAIL  %-20s %4ss  %s (stopped at the first file that failed, which failed again alone; %s files not run; the run: %s)\n' \
+        "$name" "$((SECONDS - start))" "$alone_log" "${#unfinished[@]}" "$round_log"
+      FAILED="$FAILED$name|$alone_log
+"
+      return
+    fi
+    record_test_passes "$passed.alone"
+    if [ "${#unfinished[@]}" = 0 ]; then
+      unit_flaky_line "$name" "$start" "$flaky"
+      return
+    fi
+    targets=("${unfinished[@]}")
+    [ "$round" -lt 3 ] || fast=()
+  done
   local files=()
   [ -f "$list" ] && while IFS= read -r f; do [ -n "$f" ] && files+=("$f"); done <"$list"
   # For the --only line a failed run ends with: the files, when they're few
@@ -462,11 +751,17 @@ runner_unit_tests() {
   fi
   if [ "${#files[@]}" -ge 1 ] && [ "${#files[@]}" -le "$RERUN_MAX_FILES" ]; then
     local relog="$LOGS/runner-unit-tests-again.log"
-    if (cd "$dir" && "${run[@]}" --test-concurrency=1 "${files[@]}") >"$relog" 2>&1; then
-      printf 'ok    %-20s %4ss  (passed on a second run of the files that failed:)\n' "$name" "$((SECONDS - start))"
+    # (With the pass reporter too: the files that passed on their own, no
+    # test of theirs skipped, are the ones recorded. Codex's review.)
+    local again=()
+    [ "${#record[@]}" = 0 ] || again=(--test-reporter=./test/helpers/passed-files-reporter.mjs --test-reporter-destination="$passed.again")
+    if unit_tests "$relog" "${run[@]}" --test-reporter-destination=stdout --test-concurrency=1 \
+        ${again[@]+"${again[@]}"} ${UNIT_PROGRESS[@]+"${UNIT_PROGRESS[@]}"} ${times[@]+"${times[@]}"} "${files[@]}"; then
+      record_test_passes "$passed.again"
       # The tests that failed the first time: the spec reporter's ✖ lines,
       # once each (its summary at the end repeats them).
-      sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$log" | grep -E '^[[:space:]]*✖ ' | grep -v '✖ failing tests:' | sed -E 's/^[[:space:]]*/        /' | sort -u | head -n 12
+      sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$log" | grep -E '^[[:space:]]*✖ ' | grep -v '✖ failing tests:' | sed -E 's/^[[:space:]]*/        /' >>"$flaky"
+      unit_flaky_line "$name" "$start" "$flaky"
       return
     fi
     printf 'FAIL  %-20s %4ss  %s (failed again on its own; the whole run: %s)\n' "$name" "$((SECONDS - start))" "$relog" "$log"
@@ -479,17 +774,63 @@ runner_unit_tests() {
 "
 }
 
-if [ "$APP_ONLY" = 0 ]; then
-  if [ ! -d "$ROOT/runner/node_modules" ]; then
-    step "runner packages" "$ROOT/runner" npm ci --no-audit --no-fund
+# unit_flaky_line <name> <start> <file>: the ok line for unit tests that
+# passed only when the files that failed ran again by themselves, with the
+# tests that failed (the file's ✖ lines) once each. tb land reads it, by
+# "passed on a second run", as a flaky step (worktrees.ts, parseCheckTimes).
+unit_flaky_line() {
+  printf 'ok    %-20s %4ss  (passed on a second run of the files that failed:)\n' "$1" "$((SECONDS - $2))"
+  sort -u "$3" | head -n 12
+}
+
+# record_test_passes <file>: records the test files it lists (whole paths, as
+# the reporters write them) as passed, with the keys worked out above.
+# Each only when its key made from the files as they are now is the same
+# (now_tree, above).
+record_test_passes() {
+  local keys="$LOGS/runner-unit-tests.keys" dir="$ROOT/runner" f rel real key files=()
+  [ -n "$PASSES" ] && [ -s "$1" ] && [ -f "$keys" ] || return 0
+  real="$(cd "$dir" && pwd -P)"
+  while IFS= read -r f; do
+    rel="${f#"$dir"/}"
+    files+=("${rel#"$real"/}")
+  done <"$1"
+  now_tree && (cd "$dir" && "$NODE" "$ROOT/scripts/check-cache.mjs" tests "$LOGS/tree.now" "$ROOT" "$LOGS/no-records" "${files[@]}") >"$keys.now" 2>/dev/null || return 0
+  for rel in "${files[@]}"; do
+    key="$(awk -v f="$rel" '$1 == f { print $2; exit }' "$keys")"
+    [ -n "$key" ] && [ "$(awk -v f="$rel" '$2 == f { print $3; exit }' "$keys.now")" = "$key" ] && record_pass tests "$key"
+  done
+}
+
+# A worktree's node_modules may be a link to the main checkout's
+# (worktree-setup.sh). Once this branch's lock differs from the one there
+# (a release bring-in, a package bump), the link runs lint and tests against
+# the old packages: two forks' bring-ins failed lint on an old mikecann-lint
+# (4 Dec). The link goes (not the files it points at), so the steps below
+# install this branch's own.
+for dir in . runner mock-runner features; do
+  link="$ROOT/$dir/node_modules"
+  [ -L "$link" ] || continue
+  target="$(readlink "$link")"
+  case "$target" in /*) ;; *) target="$ROOT/$dir/$target" ;; esac
+  if ! cmp -s "$ROOT/$dir/package-lock.json" "$(dirname "$target")/package-lock.json"; then
+    echo "$dir: package-lock.json differs from the linked checkout's, so its own npm ci"
+    rm "$link"
   fi
-  step "runner typecheck" "$ROOT/runner" npm run typecheck
+done
+if [ ! -d "$ROOT/runner/node_modules" ]; then
+  step "runner packages" "$ROOT/runner" npm ci --no-audit --no-fund
 fi
-if [ "$APP_ONLY" = 0 ] && [ "$RUNNER_ONLY" = 0 ]; then
-  # The app's Node tools (the tour's end-to-end test, the mock runner)
-  # aren't typechecked or run here: at least they have to parse. A quote
-  # slip in tour-e2e.mjs went unnoticed until it was next run (2 Nov).
-  step "app tools parse" "$ROOT" bash -c 'for f in app/Tools/*.mjs mock-runner/*.mjs; do node --check "$f" || exit 1; done'
+# The runner's tests load convex/server and the state machines library from
+# the root's packages (test/helpers/convex-memory.ts), --runner too.
+if [ "$RUNNER_ONLY" = 1 ] && [ ! -d "$ROOT/node_modules" ]; then
+  step "convex packages" "$ROOT" npm ci --no-audit --no-fund
+fi
+step "runner typecheck" "$ROOT/runner" npm run typecheck
+if [ "$RUNNER_ONLY" = 0 ]; then
+  # The mock runner isn't typechecked or run here: at least it has to
+  # parse. A quote slip in a tool went unnoticed until it was next run (2 Nov).
+  step "mock runner parse" "$ROOT" bash -c 'for f in mock-runner/*.mjs; do node --check "$f" || exit 1; done'
   # The Convex functions (convex/), against the generated types in git.
   if [ ! -d "$ROOT/node_modules" ]; then
     step "convex packages" "$ROOT" npm ci --no-audit --no-fund
@@ -497,13 +838,19 @@ if [ "$APP_ONLY" = 0 ] && [ "$RUNNER_ONLY" = 0 ]; then
   step "convex typecheck" "$ROOT" npm run convex:typecheck
   step "web typecheck" "$ROOT" npm run web:typecheck
   step "web tests" "$ROOT" npm run web:test
+  # The mock runner is one big switch on the method: a second case of a name
+  # never runs, and a new `mock.thread` lookup shadowed the one that makes
+  # threads, failing a dozen specs on CI only (3 Dec). eslint.config.mjs
+  # ignores mock-runner/, so this rule alone, without the config.
+  step "mock runner cases" "$ROOT" npm run lint:mock-runner
   # ESLint with mikecann-lint's rules (eslint.config.mjs; old problems are
   # recorded in eslint-suppressions.json). The whole thing takes about 40 s
   # and 3 GB, so a landing lints only the code files it changed, and all of
   # it when the lint setup or packages changed, with --all, or on main.
   # Old problems fixed by hand don't fail it (--pass-on-unpruned-suppressions):
   # `npx eslint . --prune-suppressions` tidies the file whenever.
-  # grep to /dev/null, not -q (see swift_needed).
+  # grep to /dev/null, not -q (see links_out).
+  lint_before="$FAILED"
   if [ "$ALL" = 1 ] || [ -z "$CHANGED" ] \
     || printf '%s\n' "$CHANGED" | grep -E '^(eslint\.config\.mjs|eslint-suppressions\.json|package(-lock)?\.json)$' >/dev/null; then
     # Node's own heap limit (about 2 GB) is under what the whole lint takes,
@@ -520,6 +867,40 @@ if [ "$APP_ONLY" = 0 ] && [ "$RUNNER_ONLY" = 0 ]; then
       skip "lint" "no code changed"
     fi
   fi
+  # One problem over a file's count in eslint-suppressions.json brings back
+  # every old one of that rule in the file, so a single new `any` read as
+  # dozens (Ville, 22 Nov). The log says so.
+  if [ "$FAILED" != "$lint_before" ] && [ -f "$LOGS/lint.log" ]; then
+    printf '\nA file over its count in eslint-suppressions.json shows every old problem of that rule in it, not just the new one.\nFix the one this change added (git diff shows which); the rest were there before. Never hand-edit the file (a count raised by hand fails the "lint suppressions" step): npx eslint <file> --suppress-rule <rule> records one that must stay.\n' >>"$LOGS/lint.log"
+  fi
+  # A count in eslint-suppressions.json this change raised, or an entry it
+  # added, has to be what ESLint finds (scripts/check-suppressions.mjs says
+  # why): one bumped by hand past the real number is slack the next problems
+  # hide in, and the lint above passes it. Only when the file changed from
+  # main, and it lints just the files whose counts rose; nothing rose, no
+  # lint. A check host's copy has no history, so main's copy of the file
+  # comes with it (scripts/check-remote.sh, .check-suppressions-base).
+  # grep to /dev/null, not -q (see links_out).
+  if printf '%s\n' "$CHANGED" | grep -x 'eslint-suppressions\.json' >/dev/null; then
+    SUPPRESSIONS_BASE=()
+    if [ -n "${THREADBEAR_CHECK_CHANGED_FILE:-}" ]; then
+      SUPPRESSIONS_BASE=(--base-file "$(dirname "$THREADBEAR_CHECK_CHANGED_FILE")/.check-suppressions-base")
+    fi
+    step "lint suppressions" "$ROOT" node scripts/check-suppressions.mjs ${SUPPRESSIONS_BASE[@]+"${SUPPRESSIONS_BASE[@]}"}
+  elif in_part "lint suppressions"; then
+    printf 'skip  %-20s (%s)\n' "lint suppressions" "eslint-suppressions.json is as main has it"
+  fi
+  # An export nothing imports any more: dead code, or an old API left for the
+  # next agent to copy (Mike, 8 Dec 2026). scripts/unused-exports.mjs reads
+  # every code file each time, a second or two, as the export that lost its
+  # last importer is in a file the landing didn't touch, which the lint above
+  # never sees. What was there that day passes (unused-exports-allow.txt
+  # beside it); the script's header says what counts as a use.
+  if needed '\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|html)$|(^|/)package\.json$|^scripts/unused-exports-allow\.txt$'; then
+    step "unused exports" "$ROOT" node scripts/unused-exports.mjs
+  else
+    skip "unused exports" "no code changed"
+  fi
   # The public site (site/) makes its docs pages from docs/guide.md (and the
   # experiments list from docs/experiments.md), and its build refuses some
   # guide content: a section with no icon in site/docs-icons.json, a link
@@ -531,13 +912,14 @@ if [ "$APP_ONLY" = 0 ] && [ "$RUNNER_ONLY" = 0 ]; then
   else
     skip "site build" "nothing the site reads changed"
   fi
-  # The GPUI specs (features/) line up with their step files, and every
-  # scenario has a features.md id tag of its own: the Desktop workflow's
-  # first step. On 13 Nov a spec tagged on its Feature line only passed
-  # tb land, then failed that workflow on all three systems and held up
-  # every desktop landing after it. Plain node, no packages, under a second.
+  if needed '^features/|^docs/gpui-port/features\.md$|^desktop/scripts/own-folder\.ts$' \
+    && [ ! -d "$ROOT/features/node_modules" ]; then
+    step "features packages" "$ROOT/features" npm ci --no-audit --no-fund
+  fi
+  # The Desktop workflow checks the GPUI specs' tags and step definitions
+  # before it builds the app. Run the same check before landing changes.
   if needed '^features/|^docs/gpui-port/features\.md$'; then
-    step "feature pairing" "$ROOT/features" node verify-pairing.mjs
+    step "feature pairing" "$ROOT/features" npm run check
   else
     skip "feature pairing" "no spec, step file or features.md changed"
   fi
@@ -545,22 +927,19 @@ if [ "$APP_ONLY" = 0 ] && [ "$RUNNER_ONLY" = 0 ]; then
   # error in one showed up only when the Desktop workflow ran that spec
   # (features/tsconfig.json). A few seconds.
   if needed '^features/|^desktop/scripts/own-folder\.ts$'; then
-    if [ ! -d "$ROOT/features/node_modules" ]; then
-      step "features packages" "$ROOT/features" npm ci --no-audit --no-fund
-    fi
     step "features typecheck" "$ROOT/features" npm run typecheck
   else
     skip "features typecheck" "nothing under features/ changed"
   fi
 fi
-if [ "$APP_ONLY" = 0 ]; then
-  runner_unit_tests
-  if [ "$QUICK" = 0 ]; then
-    if needed '^runner/(scripts/|launch\.mjs$|launcher/|test/deploy/)'; then
-      step "runner deploy tests" "$ROOT/runner" bash test/deploy/run.sh
-    else
-      skip "runner deploy tests" "nothing they cover changed"
-    fi
+runner_unit_tests
+if [ "$RUNNER_ONLY" = 0 ] && in_part "runner deploy tests"; then
+  if [ "$(uname -s)" != Darwin ]; then
+    printf 'skip  %-20s (%s)\n' "runner deploy tests" "macOS only: uses plutil and codesign"
+  elif needed '^runner/(scripts/[^/]*\.(mjs|sh)$|launch\.mjs$|launcher/|test/deploy/|src/(convex-admin|platform|rpc-auth|safe-git|secure-url|startup-env|system-tools|trusted-fs)\.ts$)'; then
+    step "runner deploy tests" "$ROOT/runner" bash test/deploy/run.sh
+  else
+    skip "runner deploy tests" "nothing they cover changed"
   fi
 fi
 # The desktop app's Rust (desktop/, the GPUI port), when something it reads
@@ -599,6 +978,12 @@ cargo_step() {
   # mustn't write down these files as what the shared target was built from.
   if left_out "$name"; then return; fi
   shift
+  # A pass with these inputs: nothing to build, and so nothing to write
+  # down as what the shared target was built from.
+  if [ -n "${CARGO:-}" ] && passed_before "$name" "$(step_key "$name" "${LIMITED[@]}" "$CARGO" "$@")"; then
+    ran_asked "$name"
+    return
+  fi
   if [ -z "$CARGO" ]; then
     if [ -n "${THREADBEAR_CHECK_CHANGED_FILE:-}" ]; then
       # On a check host a skip would let a desktop change land unchecked.
@@ -629,13 +1014,59 @@ cargo_step() {
   step "$name" "$ROOT/desktop" "${LIMITED[@]}" "$CARGO" "$@"
   [ -z "$record" ] || [ "$FAILED" != "$before" ] || mv "$sums" "$record"
 }
+# The cargo for desktop/: the first on the PATH that answers --version, unless
+# it says it's another version than rust-toolchain.toml pins and rustup's is
+# here. Homebrew's cargo ignores the pin, and its newer clippy failed code
+# nobody had changed (Ville, 22 Nov). Only a cargo that names another version
+# is passed over, so a stand-in that names none (the tests' fakes) is still
+# used — but one that errors on --version at all (such as a version-manager
+# shim with no rust configured) is skipped so later PATH entries and rustup's
+# ~/.cargo/bin/cargo still get tried.
+pick_cargo() {
+  local c="" first="" v pin r="" d
+  local -a dirs=()
+  IFS=: read -ra dirs <<< "${PATH:-}"
+  for d in "${dirs[@]}"; do
+    [ -n "$d" ] && [ -x "$d/cargo" ] && [ ! -d "$d/cargo" ] || continue
+    [ -n "$first" ] || first="$d/cargo"
+    if (cd "$ROOT/desktop" 2>/dev/null && "$d/cargo" --version >/dev/null 2>&1); then
+      c="$d/cargo"
+      break
+    fi
+  done
+  if [ -z "$c" ] && [ -x "$HOME/.cargo/bin/cargo" ] && [ ! -d "$HOME/.cargo/bin/cargo" ]; then
+    [ -n "$first" ] || first="$HOME/.cargo/bin/cargo"
+    if (cd "$ROOT/desktop" 2>/dev/null && "$HOME/.cargo/bin/cargo" --version >/dev/null 2>&1); then
+      c="$HOME/.cargo/bin/cargo"
+    fi
+  fi
+  # If executable cargo binaries exist but none answered --version (e.g. a
+  # broken rustup toolchain pin), return the first candidate so callers fail
+  # loudly instead of silently skipping desktop checks as "no cargo here".
+  [ -n "$c" ] || c="$first"
+  [ -n "$c" ] || return 0
+  pin="$(sed -n 's/^channel *= *"\([0-9][0-9.]*\)".*/\1/p' "$ROOT/rust-toolchain.toml" 2>/dev/null)"
+  v="$(cd "$ROOT/desktop" 2>/dev/null && "$c" --version 2>/dev/null | sed -n 's/^cargo \([0-9][0-9.]*\).*/\1/p')"
+  if [ -n "$pin" ] && [ -n "$v" ] && [ "$v" != "$pin" ]; then
+    if [ -x "$HOME/.cargo/bin/rustup" ] && [ -x "$HOME/.cargo/bin/cargo" ]; then
+      r="$HOME/.cargo/bin/cargo"
+    else
+      r="$(command -v rustup || true)"
+      # Homebrew's rustup links into bin/ and keeps its cargo beside the real one.
+      [ -z "$r" ] || r="$(realpath "$r" 2>/dev/null || echo "$r")"
+      if [ -n "$r" ] && [ -x "${r%/*}/cargo" ]; then r="${r%/*}/cargo"; else r=""; fi
+    fi
+    if [ -n "$r" ]; then echo "$r"; return; fi
+    printf 'note  %s is cargo %s, not the %s rust-toolchain.toml pins, and there is no rustup: rustup.rs installs it\n' "$c" "$v" "$pin" >&2
+  fi
+  echo "$c"
+}
 # desktop/'s Rust as cargo fmt writes it (desktop/rustfmt.toml, with the
 # rustfmt of rust-toolchain.toml), --quick included: no build, a few seconds,
 # so it runs wherever this does, this Mac included. The log ends with the fix.
-if [ "$APP_ONLY" = 0 ] && [ "$RUNNER_ONLY" = 0 ]; then
+if [ "$RUNNER_ONLY" = 0 ] && in_part "desktop format"; then
   if needed '^desktop/|^rust-toolchain\.toml$'; then
-    FMT_CARGO="$(command -v cargo || true)"
-    [ -n "$FMT_CARGO" ] || [ ! -x "$HOME/.cargo/bin/cargo" ] || FMT_CARGO="$HOME/.cargo/bin/cargo"
+    FMT_CARGO="$(pick_cargo)"
     if [ -n "$FMT_CARGO" ]; then
       step "desktop format" "$ROOT/desktop" bash -c '"$1" fmt --all -- --check && exit 0
         printf "\ndesktop/ is not formatted as cargo fmt writes it (the diff is above).\nFix: cd desktop && cargo fmt --all, then commit what it changed.\n"
@@ -653,9 +1084,13 @@ if [ "$APP_ONLY" = 0 ] && [ "$RUNNER_ONLY" = 0 ]; then
     skip "desktop format" "nothing in desktop/ changed"
   fi
 fi
-if [ "$APP_ONLY" = 0 ] && [ "$RUNNER_ONLY" = 0 ]; then
+if [ "$RUNNER_ONLY" = 0 ]; then
   if ! needed "$DESKTOP_NEEDS"; then
     skip "desktop core tests" "nothing desktop/ reads changed"
+  elif ! in_part "desktop core tests" && { [ "$PART" != mac ] || [ "$QUICK" = 0 ] || [ "$(uname -s)" != Darwin ] || [ "$FALLBACK" = 1 ] || [ "$E2E" = 1 ]; }; then
+    # The other part's: nothing here builds Rust (but the Mac part's macOS
+    # check of the app, below, on a check host).
+    :
   elif [ "$FALLBACK" = 1 ] || { [ "$E2E" = 1 ] && [ "$LOCAL" = 0 ]; }; then
     # This is the Mac someone's working on (no check host could take the run,
     # or --e2e, which runs here for the claude login), and Rust builds stay
@@ -674,8 +1109,24 @@ if [ "$APP_ONLY" = 0 ] && [ "$RUNNER_ONLY" = 0 ]; then
       printf 'skip  %-20s (%s)\n' "desktop core tests" "$why"
     fi
   else
-    CARGO="$(command -v cargo || true)"
-    [ -n "$CARGO" ] || [ ! -x "$HOME/.cargo/bin/cargo" ] || CARGO="$HOME/.cargo/bin/cargo"
+    CARGO="$(pick_cargo)"
+    # On a Mac with no check host (anyone else's copy), each worktree built
+    # desktop/ from cold in a target of its own: minutes a check and gigabytes
+    # a worktree (Ville, 21 Nov). So these go through the shared targets a
+    # check host's builds use (desktop/scripts/shared-cargo/cargo says how and
+    # why it copies first): one warm target in ~/.cache/threadbear-check, the
+    # checks taking turns. Not on a check host, whose runs set their own.
+    if [ -n "$CARGO" ] && [ -z "${THREADBEAR_CHECK_CHANGED_FILE:-}" ] && [ -z "${THREADBEAR_SHARED_CARGO_BASE:-}" ] \
+      && [ -x "$ROOT/desktop/scripts/shared-cargo/cargo" ]; then
+      export THREADBEAR_SHARED_CARGO_BASE="${XDG_CACHE_HOME:-$HOME/.cache}/threadbear-check/local-builds"
+      export THREADBEAR_SHARED_CARGO_SRC="$ROOT" THREADBEAR_SHARED_CARGO_KEY="${ROOT##*/}"
+      # The wrapper runs this one, not whichever cargo the PATH finds first.
+      export THREADBEAR_SHARED_CARGO_REAL="$CARGO"
+      # After the pinned node, not before it: cargo's folder can hold
+      # another node (Homebrew's, the system's).
+      export PATH="$PATH:${CARGO%/*}"
+      CARGO="$ROOT/desktop/scripts/shared-cargo/cargo"
+    fi
     # The client's tests start the mock runner, which needs its packages.
     if [ -n "$CARGO" ] && [ ! -d "$ROOT/mock-runner/node_modules" ]; then
       step "mock runner packages" "$ROOT/mock-runner" npm ci --no-audit --no-fund
@@ -708,64 +1159,26 @@ if [ "$APP_ONLY" = 0 ] && [ "$RUNNER_ONLY" = 0 ]; then
       # here rather than in self-update. Two forks' updates were stuck on
       # just that (emilsbauga's and TeeLusk's, 14 to 16 Nov).
       cargo_step "desktop app check (as installed)" check --locked -p threadbear-gpui --features frame-stats
+      # Those two run on the Linux host when a landing's check is split
+      # (--part, scripts/check-remote.sh), which builds none of the app's
+      # macOS code: its #[cfg(target_os = "macos")] Rust and the Objective-C
+      # and Swift shims desktop/gpui/build.rs compiles. So the Mac half
+      # checks both of those on macOS too (Codex's reviews), off the Linux
+      # half's critical path: the Mac half is short. Without --part, a run
+      # on a Mac has them in the two above already; --only naming them runs
+      # them, as tb land does to find who broke one.
+      if [ "$(uname -s)" = Darwin ]; then
+        for name in "desktop macos check" "desktop macos check as installed"; do
+          [ "$PART" = mac ] || { [ -n "$ONLY" ] && only_entry "$name" >/dev/null; } || continue
+          if [ "$name" = "desktop macos check" ]; then
+            cargo_step "$name" check --locked -p threadbear-gpui --features automation --all-targets
+          else
+            cargo_step "$name" check --locked -p threadbear-gpui --features frame-stats
+          fi
+        done
+      fi
     fi
     [ "$QUICK" = 1 ] || cargo_step "desktop build" check --locked --workspace --all-targets
-  fi
-fi
-# --quick (what `tb land` runs) builds the Mac app too when app/ or dock/
-# changed: in release, as the installed app's self-update and app/install.sh
-# build it (app/build-app.sh), so debug-only code that slips out of its
-# #if DEBUG fails here. It did twice on main (28 and 29 Oct), and Mike's
-# self-update was stuck on an older build for a day. No tests, so it's a
-# minute or so on a warm build folder. The full check's own debug build and
-# tests cover the rest.
-if [ "$QUICK" = 1 ] && [ "$RUNNER_ONLY" = 0 ]; then
-  if swift_needed; then
-    step "app release build" "$ROOT/app" "${LIMITED[@]}" swift build -c release --product Threadbear --disable-keychain
-  else
-    skip "app release build" "the Swift app is frozen and nothing it builds changed"
-  fi
-fi
-# The Swift tests that read the mock runner the GPUI app shares, by
-# themselves, --quick included, when the mock or they changed: the mock's
-# demo data was renamed on 15 Nov and three MockRunnerTests broke on main,
-# as nothing here ran them (the mock counts as GPUI-shared, so it doesn't
-# build the Swift app). The full check's own app tests cover them when it
-# runs those. Not on main with nothing changed, as swift_needed.
-read -r -d '' SWIFT_MOCK_NEEDS SWIFT_MOCK_FILTER < <("$ROOT/scripts/swift-freeze.sh" --mock-tests 2>/dev/null; printf '\0')
-if [ "$RUNNER_ONLY" = 0 ] && [ -n "$SWIFT_MOCK_NEEDS" ] && [ -n "$SWIFT_MOCK_FILTER" ] \
-  && ! { [ "$QUICK" = 0 ] && swift_needed; } \
-  && { [ "$ALL" = 1 ] || printf '%s\n' "$CHANGED" | grep -E "$SWIFT_MOCK_NEEDS" >/dev/null; }; then
-  # --e2e runs on the Mac someone's working on, for its claude login, and a
-  # test target's first build is minutes of Swift: leave these to the check
-  # that lands it (Codex's review, 15 Nov). With no check host at all
-  # (FALLBACK) they still run here, as the app's release build does, rather
-  # than let a mock change land unchecked.
-  if [ "$E2E" = 1 ] && [ "$FALLBACK" != 1 ]; then
-    skip "app mock tests" "--e2e runs on this Mac; ./check.sh --quick runs them on a check host"
-  else
-  if [ ! -d "$ROOT/mock-runner/node_modules" ]; then
-    step "mock runner packages" "$ROOT/mock-runner" npm ci --no-audit --no-fund
-  fi
-  swift_test_step "app mock tests" "$ROOT/app" env THREADBEAR_REQUIRE_MOCK=1 "${LIMITED[@]}" swift test --disable-keychain --filter "$SWIFT_MOCK_FILTER"
-  fi
-fi
-if [ "$QUICK" = 0 ] && ! swift_needed; then
-  skip "app build and tests" "the Swift app is frozen and nothing it builds changed"
-elif [ "$QUICK" = 0 ]; then
-  # The app's MockRunnerTests run the real WebSocket client (and the
-  # runner restart) against the mock, and skip without its packages: in a
-  # fresh checkout or worktree they used to skip while this said ok.
-  if [ ! -d "$ROOT/mock-runner/node_modules" ]; then
-    step "mock runner packages" "$ROOT/mock-runner" npm ci --no-audit --no-fund
-  fi
-  step "app build" "$ROOT/app" "${LIMITED[@]}" swift build --disable-keychain
-  swift_test_step "app tests" "$ROOT/app" env THREADBEAR_REQUIRE_MOCK=1 "${LIMITED[@]}" swift test --disable-keychain
-  # BearDock, the window's docking panels: its layout tests.
-  if needed '^dock/'; then
-    swift_test_step "dock tests" "$ROOT/dock" "${LIMITED[@]}" swift test --disable-keychain
-  else
-    skip "dock tests" "nothing in dock/ changed"
   fi
 fi
 # The iPhone app's logic and source checks (ios/ThreadbearKit), on the Mac.
@@ -773,6 +1186,8 @@ fi
 # Convex's Swift library (convex-swift) ships for Apple silicon only, so
 # on an Intel Mac the kit can't build at all.
 if [ "$RUNNER_ONLY" = 1 ]; then
+  :
+elif ! in_part "iphone kit tests"; then
   :
 elif [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" != arm64 ]; then
   printf 'skip  %-20s (%s)\n' "iphone kit tests" "Convex's Swift library is Apple silicon only"
@@ -801,13 +1216,11 @@ if [ "$E2E" = 1 ]; then
     step "codex e2e" "$ROOT/runner" "${E2E_RUN[@]}" "${CODEX_E2E[@]}"
   fi
 fi
-[ -z "$SHOTS" ] || step "app screenshots" "$ROOT/app" bash Tools/screenshots.sh "$SHOTS"
 
 if [ -n "$FAILED" ]; then
   printf '%s' "$FAILED" | while IFS='|' read -r name log; do
-    # The failures themselves first: swift test runs the core tests before
-    # the app's, so a failing core test is hundreds of lines above the end
-    # of its log (XCTest's "error:" and "failed (", Swift Testing's ✘, the
+    # The failures themselves first: a failing test can be hundreds of
+    # lines above the end of its log (XCTest's "error:" and "failed (", Swift Testing's ✘, the
     # node test runner's ✖ and "not ok", tsc's "error TS").
     # (swift colours its output even into a file, so that comes off first.)
     failures="$(sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$log" | grep -nE ': error[: ]|^error(\[E[0-9]+\])?:|error TS[0-9]|'"'"' failed \(|^not ok|✖|✘|\.\.\. FAILED$|panicked at' | head -n 20)"
@@ -844,4 +1257,3 @@ EOF_FAILED
 fi
 [ -z "$ONLY" ] || echo "--only ran: \"$ONLY_RAN\""
 rm -rf "$LOGS"
-[ -z "$SHOTS" ] || echo "Screenshots are in $SHOTS."

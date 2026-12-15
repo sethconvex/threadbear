@@ -18,12 +18,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.mikerosoft.threadbear.android.ui.InboxScreen
 import com.mikerosoft.threadbear.android.ui.NewThreadScreen
-import com.mikerosoft.threadbear.android.ui.PocketScreen
 import com.mikerosoft.threadbear.android.ui.RunnerOrderScreen
 import com.mikerosoft.threadbear.android.ui.SettingsScreen
 import com.mikerosoft.threadbear.android.ui.LocalPageForward
@@ -45,9 +45,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        if (savedInstanceState == null) handle(intent)
+        // Not from Recents: that relaunches the task's first intent, a notification
+        // tapped long ago, which would open its thread again.
+        if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) handle(intent)
         setContent {
-            ThreadbearTheme {
+            ThreadbearTheme(accent = model.accentChoice) {
                 val snackbar = remember { SnackbarHostState() }
                 CompositionLocalProvider(LocalModel provides model, LocalSnackbar provides snackbar) {
                     Root(model, openThread)
@@ -101,7 +103,13 @@ private fun Root(model: AppModel, openThread: MutableStateFlow<String?>) {
         val nav = rememberNavController()
         val open by openThread.collectAsStateWithLifecycle()
         LaunchedEffect(open) {
-            open?.let { nav.openThread(it) { launchSingleTop = true }; openThread.value = null }
+            open?.let {
+                // Pushed over whatever's open, unless it's that thread already. Single
+                // top would reuse an open thread's page for this one, its typed reply,
+                // photos and dictation with it, so Send posted them to the wrong thread.
+                if (nav.currentBackStackEntry?.arguments?.getString("id") != it) nav.openThread(it)
+                openThread.value = null
+            }
         }
         // A thread that started soon after it was asked for opens, as the iPhone's
         // sheet used to wait to do, unless you've gone into another meanwhile.
@@ -109,42 +117,32 @@ private fun Root(model: AppModel, openThread: MutableStateFlow<String?>) {
         LaunchedEffect(started) {
             val id = started ?: return@LaunchedEffect
             model.shell.justStarted.value = null
-            if (nav.currentDestination?.route == "inbox") nav.openThread(id)
+            if (nav.currentDestination?.route == "inbox" && java.time.Instant.now() < model.shell.justStartedUntil) nav.openThread(id)
         }
         // Forward to the thread last backed out of, for a swipe left on a thread.
         CompositionLocalProvider(LocalPageForward provides rememberPageForward(nav)) {
         NavHost(nav, startDestination = "inbox") {
-            composable("inbox") {
+            composable("inbox") { entry ->
                 InboxScreen(
-                    open = { nav.openThread(it) },
-                    newThread = { nav.navigate("new") { launchSingleTop = true } },
-                    settings = { nav.navigate("settings") { launchSingleTop = true } },
-                    pocket = { nav.navigate("pocket") { launchSingleTop = true } },
+                    open = { id -> nav.fromTop(entry) { openThread(id) } },
+                    newThread = { nav.fromTop(entry) { navigate("new") { launchSingleTop = true } } },
+                    settings = { nav.fromTop(entry) { navigate("settings") { launchSingleTop = true } } },
                 )
             }
-            composable("new") {
+            composable("new") { entry ->
                 // The thread opens by itself through shell.justStarted (above), once the runner's made it.
-                NewThreadScreen(close = { nav.popBackStack() })
+                NewThreadScreen(close = { nav.fromTop(entry) { popBackStack() } })
             }
-            composable("settings") { SettingsScreen(back = { nav.popBackStack() }, runnerOrder = { nav.navigate("settings/runners") }) }
-            composable("settings/runners") { RunnerOrderScreen(back = { nav.popBackStack() }) }
-            composable("pocket") {
-                // Only once the Pocket's gone, as the iPhone's cover: the thread
-                // or New thread goes on the inbox, not over the Pocket.
-                PocketScreen(
-                    close = { nav.popBackStack() },
-                    openThread = { id -> nav.openThread(id) { popUpTo("inbox") } },
-                    add = {
-                        model.shell.composeText.value = "Add to my pocket: "
-                        nav.navigate("new") { popUpTo("inbox") }
-                    },
-                )
+            composable("settings") { entry ->
+                SettingsScreen(back = { nav.fromTop(entry) { popBackStack() } }, runnerOrder = { nav.fromTop(entry) { navigate("settings/runners") { launchSingleTop = true } } })
             }
+            composable("settings/runners") { entry -> RunnerOrderScreen(back = { nav.fromTop(entry) { popBackStack() } }) }
             composable("thread/{id}") { entry ->
                 val context = androidx.compose.ui.platform.LocalContext.current
                 LaunchedEffect(entry.arguments?.getString("id")) { entry.arguments?.getString("id")?.let { Push.clear(context, it) } }
-                ThreadScreen(threadId = entry.arguments?.getString("id") ?: "", back = { nav.popBackStack() },
-                    open = { nav.openThread(it) })
+                entry.arguments?.getString("id")?.let { ReportViewing(model, it) }
+                ThreadScreen(threadId = entry.arguments?.getString("id") ?: "", back = { nav.fromTop(entry) { popBackStack() } },
+                    open = { id -> nav.fromTop(entry) { openThread(id) } })
             }
         }
         }
@@ -158,6 +156,30 @@ private fun Root(model: AppModel, openThread: MutableStateFlow<String?>) {
             confirmButton = { TextButton(onClick = { model.acceptPair(request) }) { Text("Pair") } },
             dismissButton = { TextButton(onClick = { model.cancelPair() }) { Text("Cancel") } },
         )
+    }
+}
+
+/**
+ * Tells the backend this thread is on screen while its page is the one in
+ * front and the app is resumed, again every 30 seconds, so its pushes skip
+ * this phone (phone:setViewing). Leaving the thread, the app going to the
+ * background or the screen locking stops the page's RESUMED state, which
+ * clears it; a killed app stops counting after 90 seconds by itself.
+ */
+@Composable
+private fun ReportViewing(model: AppModel, threadId: String) {
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(threadId, lifecycle) {
+        lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+            try {
+                while (true) {
+                    model.viewing(threadId, open = true)
+                    kotlinx.coroutines.delay(30_000)
+                }
+            } finally {
+                model.viewing(threadId, open = false)
+            }
+        }
     }
 }
 
@@ -193,8 +215,18 @@ private fun AskForNotifications(model: AppModel) {
 }
 
 /**
+ * Only from the page on top: a second tap while a page slides away (Back
+ * twice, X twice, a row tapped twice) went back past the inbox to a blank
+ * screen, or opened a thread twice. A page covered meanwhile (a
+ * notification's thread over New thread) isn't popped from under it.
+ */
+private fun androidx.navigation.NavController.fromTop(entry: androidx.navigation.NavBackStackEntry, go: androidx.navigation.NavController.() -> Unit) {
+    if (currentBackStackEntry?.id == entry.id) go()
+}
+
+/**
  * Every way into a thread goes through here: an id that isn't a thread id
- * (a "/" from odd backend data, a Pocket card, a link) would make a route
+ * (a "/" from odd backend data or a link) would make a route
  * that matches nothing, and navigate() throws on that.
  */
 private fun androidx.navigation.NavController.openThread(id: String, options: androidx.navigation.NavOptionsBuilder.() -> Unit = {}) {

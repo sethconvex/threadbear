@@ -18,6 +18,15 @@ class ModelsTest {
          "pendingApproval":{"approvalId":"q1","kind":"question","questions":[{"question":"Which?","options":[{"label":"A"},{"label":"B","description":"bee"}]}]}}
     """
 
+    @Test fun badCoordinatorMetadataKeepsTheOrdinaryThread() {
+        for (hint in listOf("null", "12", "{}", "\"\"", "\"  \"")) {
+            val t = PhoneThread.read(obj(row.replace("\"threadId\":", "\"coordinatorProjectId\":$hint,\"threadId\":")))
+            assertNull(t.coordinatorProjectId)
+            assertEquals("t", t.threadId)
+        }
+        assertNull(PhoneThread.read(obj(row)).coordinatorProjectId)
+    }
+
     @Test fun threadRowsDecodeWithTheirCards() {
         val t = PhoneThread.read(obj(row))
         assertEquals(0, t.asks?.first()?.suggestedIndex)
@@ -30,9 +39,45 @@ class ModelsTest {
         assertEquals("bee", q.questions[0].options[1].description)
     }
 
+    @Test fun pickOneFollowUpsAndRecommendedIndex() {
+        val pickOne = PhoneThread.read(obj(row.replace(
+            """"next":["Ship it"]""",
+            """"next":["Option A","Option B"],"nextPick":"one","nextSuggested":1.0""",
+        )))
+        assertEquals("one", pickOne.nextPick)
+        assertTrue(pickOne.nextPickOne)
+        assertEquals(1, pickOne.nextSuggestedIndex)
+
+        val badCases = listOf(
+            """"next":["A","B"],"nextPick":"one","nextSuggested":1e100""",
+            """"next":["A","B"],"nextPick":"one","nextSuggested":2""",
+            """"next":["A","B"],"nextPick":"one","nextSuggested":-1""",
+            """"next":["A","B"],"nextPick":"one","nextSuggested":0.5""",
+            """"next":["A"],"nextPick":"one","nextSuggested":0""",
+            """"next":["A","B"],"nextSuggested":0""",
+            """"next":["A","B"],"nextPick":"any","nextSuggested":0""",
+            """"next":["A","B"],"nextPick":"one","nextSuggested":"0"""",
+        )
+        for (bad in badCases) {
+            val decoded = PhoneThread.read(obj(row.replace(""""next":["Ship it"]""", bad)))
+            assertNull(decoded.nextSuggestedIndex, bad)
+        }
+
+        val singlePickOne = PhoneThread.read(obj(row.replace(
+            """"next":["Ship it"]""",
+            """"next":["Only one"],"nextPick":"one"""",
+        )))
+        assertTrue(!singlePickOne.nextPickOne)
+    }
+
     @Test fun approvalsSecretsAndUnknownKinds() {
         val a = assertIs<PendingApproval.Approval>(PendingApproval.read(obj("""{"approvalId":"a","options":["allow","later","deny"]}""")))
         assertEquals(listOf(ApprovalOption.ALLOW, ApprovalOption.DENY), a.options)
+        assertEquals(null, a.reason)
+        // What made it ask (backend API 113); a blank one is none.
+        val why = assertIs<PendingApproval.Approval>(PendingApproval.read(obj("""{"approvalId":"a","options":["allow"],"reason":"A rule in your settings asks."}""")))
+        assertEquals("A rule in your settings asks.", why.reason)
+        assertEquals(null, assertIs<PendingApproval.Approval>(PendingApproval.read(obj("""{"approvalId":"a","options":["allow"],"reason":"  "}"""))).reason)
         assertEquals("Permission", a.title)
         assertIs<PendingApproval.Other>(PendingApproval.read(obj("""{"approvalId":"s","kind":"secret","label":"Key"}""")))
         val s = assertIs<PendingApproval.Secret>(PendingApproval.read(obj("""{"approvalId":"s","kind":"secret","label":"Key","key":"k"}""")))
@@ -65,6 +110,14 @@ class ModelsTest {
         assertNull(t.snoozedUntil)
         val far = PhoneThread.read(obj(row.replace("1798000000000", "1e300")))
         assertEquals(Instant.ofEpochMilli(8_640_000_000_000_000), far.snoozedUntil)
+    }
+
+    @Test fun aWaitStateIsReadAndOptional() {
+        assertNull(PhoneThread.read(obj(row)).waitState)
+        val withState = { v: String -> PhoneThread.read(obj(row.replace("\"view\":\"inbox\"", "\"view\":\"inbox\",\"waitState\":$v"))).waitState }
+        assertEquals(WaitState.ON_THREADS, withState("\"onThreads\""))
+        assertEquals(WaitState.DONE, withState("\"somethingNew\""))
+        assertNull(withState("3"))
     }
 
     @Test fun identityAndRunners() {
@@ -121,6 +174,29 @@ class ModelsTest {
         val pics = PhoneMessage(3, Role.USER, "look\n\n[2 pictures]", origin = "phone", at = NOW.plusSeconds(2))
         assertEquals(listOf("c2"), WaitingSends.shown(waiting, listOf(old, arrived, pics)).map { it.commandId })
         assertEquals("[Picture 1] here\n\n[1 picture]", WaitingSends.mirrored(WaitingSend("x", CommandState.TAKEN, "[Picture 1] here", 2, 0.0)))
+    }
+
+    /**
+     * R19 (2 Dec), the iPhone's R10 fix: the runner puts each video's saved
+     * path where its marker was (or after the words), so a video send never
+     * matched its copy and showed twice until phone:waiting dropped it.
+     */
+    @Test fun aVideoSendGoesOnceItsMessageArrivesWithThePaths() {
+        val ms = NOW.toEpochMilli().toDouble()
+        fun said(seq: Int, text: String) = PhoneMessage(seq, Role.USER, text, origin = "phone", at = NOW)
+        val placed = listOf(WaitingSend("v", CommandState.TAKEN, "look [Video 1] here", createdAt = ms, videos = 1))
+        assertEquals(emptyList(), WaitingSends.shown(placed, listOf(said(8, "look `/Users/x/.threadbear/media/t1/phone-video-1a2b3c4d.mp4` here"))))
+        val unplaced = listOf(WaitingSend("w", CommandState.TAKEN, "this one", createdAt = ms, videos = 2))
+        assertEquals(emptyList(), WaitingSends.shown(unplaced, listOf(said(9, "this one\n\n`/m/a-1.mp4` `/m/b-2.mov`"))))
+        // Other words, or one video short, aren't it.
+        assertEquals(listOf("w"), WaitingSends.shown(unplaced, listOf(said(10, "that one\n\n`/m/a-1.mp4` `/m/b-2.mov`"))).map { it.id })
+        assertEquals(listOf("w"), WaitingSends.shown(unplaced, listOf(said(11, "this one\n\n`/m/a-1.mp4`"))).map { it.id })
+        // A video file named in the words is his, not one of the videos.
+        val named = listOf(WaitingSend("n", CommandState.TAKEN, "Compare [Video 1] with `/tmp/old.mp4`", createdAt = ms, videos = 1))
+        assertEquals(emptyList(), WaitingSends.shown(named, listOf(said(14, "Compare `/m/new-4.mp4` with `/tmp/old.mp4`"))))
+        val alone = listOf(WaitingSend("x", CommandState.TAKEN, "", createdAt = ms, videos = 1))
+        assertEquals(emptyList(), WaitingSends.shown(alone, listOf(said(12, "`/m/c-3.mp4`"))))
+        assertEquals(listOf("x"), WaitingSends.shown(alone, listOf(said(13, "yes"))).map { it.id })
     }
 
     // Daybreak 141: another runner's project with the same id never stands in for the thread's own.

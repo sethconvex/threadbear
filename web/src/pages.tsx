@@ -2,20 +2,25 @@
 // column, like a thread and the threads list. They only subscribe while they're
 // showing. Most of what they say comes from the queries the phone reads, and
 // most of it is for reading: a schedule can be paused or run from here, and any
-// other change to one, or to a project, happens on the Mac or through an agent.
+// other change to one, or to a project (bar ticking its tasks), happens on the
+// Mac or through an agent.
 import { useEffect, useState, type ReactNode } from 'react';
+import { BudgetedPicture } from './budgeted-picture';
 import { useMutation } from 'convex/react';
 import { api } from '../../convex/_generated/api';
 import { useLiveQuery, usePageAway } from './live';
 import { useInbox } from './inbox';
 import { MessageText } from './messages';
+import { ProjectTasks } from './project-tasks-view';
 import { CommandNote, useCommand } from './command-state';
 import { go, projectPath, threadPath, type RailView, viewPath } from './route';
 import { ago, day, folderName } from './format';
 import { readTheme, setTheme, type Theme } from './theme';
 import { bytesWords, statsFresh, isOnline, matchesSchedule, runnersShown, runnerState, scheduleSections, sinceWords, tightest, untilWords } from './view-logic';
-import { busy, type Row } from './sidebar';
+import { type Row } from './sidebar';
+import { showsWorking } from './sections';
 import * as Icon from './icons';
+import { defaultRunner, effortTitle, efforts, keeps, models as modelsOn, type AccountModels } from './new-thread-choices';
 
 export function useTheme(): [Theme, (t: Theme) => void] {
   const [theme, set] = useState(readTheme);
@@ -145,7 +150,7 @@ function useClock(): number {
 const ThreadRows = ({ rows }: { rows: Row[] }) => (
   <ul className="list">
     {rows.map((t) => (
-      <ListRow key={t.threadId} href={threadPath(t.threadId)} on={false} title={t.title || 'Untitled'} sub={t.projects?.length ? t.projects.map((p) => p.title).join(', ') : folderName(t.cwd)} right={busy(t) ? <span className="spinner" /> : ago(t.lastActivityMs)} />
+      <ListRow key={t.threadId} href={threadPath(t.threadId)} on={false} title={t.title || 'Untitled'} sub={t.projects?.length ? t.projects.map((p) => p.title).join(', ') : folderName(t.cwd)} right={showsWorking(t) ? <span className="spinner" /> : ago(t.lastActivityMs)} />
     ))}
   </ul>
 );
@@ -379,7 +384,7 @@ export function ProjectsList({ token, selected }: { token: string; selected?: { 
                 title={p.title}
                 sub={`${p.threadCount} ${p.threadCount === 1 ? 'thread' : 'threads'}`}
                 right={p.lastActivityAt ? ago(Date.parse(p.lastActivityAt)) : undefined}
-                icon={iconOf(p) ? <img className="row-icon" src={iconOf(p)} alt="" /> : undefined}
+                icon={iconOf(p) ? <BudgetedPicture className="row-icon" src={iconOf(p)} alt="" width={24} height={24} /> : undefined}
               />
             ))}
           </ul>
@@ -407,8 +412,10 @@ export function ProjectPage({ token, runnerId, id }: { token: string; runnerId?:
   // Archived threads too, so the list matches the "22 threads" in the
   // sidebar rather than only the ones still in the inbox.
   const threads = useLiveQuery(api.phone.projectThreads, head ? { token, runnerId: head.runnerId, projectId: id, limit } : 'skip');
+  // A task's threads can be past the first page: the inbox has the live ones.
+  const inbox = useInbox();
   // A new project starts from the first page again.
-  useEffect(() => setLimit(PROJECT_THREADS_FIRST), [id]);
+  useEffect(() => { setLimit(PROJECT_THREADS_FIRST); }, [id]);
   if (!rows) return <div className="pad muted">Loading…</div>;
   if (!head || p === null) return <PageGone view="projects" what="That project has gone." />;
   if (!p) return <div className="pad muted">Loading…</div>;
@@ -429,6 +436,7 @@ export function ProjectPage({ token, runnerId, id }: { token: string; runnerId?:
         <div className="page-col">
           {block('Goals', p.goals)}
           {block('Where it stands', p.state)}
+          <ProjectTasks token={token} runnerId={head.runnerId} projectId={id} threads={[...(threads ?? []), ...(inbox ?? [])]} />
           {live.length ? (
             <section className="block">
               <h2>Live threads</h2>
@@ -512,7 +520,7 @@ export function RunnersList({ token, selected }: { token: string; selected?: str
   const list = (items: typeof shown) => (
     <ul className="list">
       {items.map((r) => {
-        const running = (inbox ?? []).filter((t) => t.runnerId === r.runnerId && busy(t)).length;
+        const running = (inbox ?? []).filter((t) => t.runnerId === r.runnerId && showsWorking(t)).length;
         const s = stats?.find((x) => x.runnerId === r.runnerId);
         const sub =
           s && isOnline(r, now) && statsFresh(s, now) ? (
@@ -558,7 +566,7 @@ export function RunnerPage({ token, id }: { token: string; id: string }) {
   const r = rows.find((x) => x.runnerId === id);
   if (!r) return <PageGone view="runners" what="That runner has gone." />;
   const mine = (inbox ?? []).filter((t) => t.runnerId === id);
-  const running = mine.filter(busy);
+  const running = mine.filter(showsWorking);
   const logins = (accounts ?? []).filter((a) => a.runnerId === id).map((a) => a.title);
   const s = stats?.find((x) => x.runnerId === id);
   const fresh = !!s && isOnline(r, now) && statsFresh(s, now);
@@ -704,6 +712,10 @@ export function NewThread({ token }: { token: string }) {
   const runners = useLiveQuery(api.phone.runners, { token });
   const [text, setText] = useState('');
   const [runnerId, setRunnerId] = useState('');
+  const accounts = useLiveQuery(api.phone.accounts, { token }) as AccountModels[] | undefined;
+  // '' is the runner's own default for both.
+  const [modelId, setModelId] = useState('');
+  const [effort, setEffort] = useState('');
   // The text stays until the runner has made the thread, so a failure keeps it.
   const cmd = useCommand(token);
   // The runner makes the thread, so it has an id once it's taken the command.
@@ -711,12 +723,65 @@ export function NewThread({ token }: { token: string }) {
   useEffect(() => {
     if (made) go(threadPath(made));
   }, [made]);
-  const now = Date.now();
-  const online = runnersShown(runners ?? [], now).filter((r) => isOnline(r, now));
+  // Ticks so a runner that stops heartbeating leaves the list without a click.
+  const clock = useClock();
+  // Start's re-render when the choices it would send have moved under it.
+  const [refreshed, refresh] = useState(0);
+  // What a send would carry at `at`: the picks the runners and logins can
+  // still take, each back to its default when they can't.
+  const choicesAt = (at: number) => {
+    // A draining runner refuses new threads, so it isn't offered.
+    const online = runnersShown(runners ?? [], at).filter((r) => isOnline(r, at) && !r.draining);
+    // A picked runner that's since gone to sleep: back to the main one, as the select shows.
+    const sentRunner = online.some((r) => r.runnerId === runnerId) ? runnerId : '';
+    // The models the runner it lands on has logins for (phone:create's pick when none is named).
+    const fallback = defaultRunner(runners ?? [], (r) => isOnline(r, at))?.runnerId;
+    const modelsFor = (id: string) => modelsOn(accounts ?? [], id || fallback);
+    const models = modelsFor(sentRunner);
+    const model = models.find((m) => m.id === modelId);
+    // A model this runner has no login for, or an effort the model doesn't offer: back to the default.
+    const sentModel = model ? modelId : '';
+    const sentEffort = models.length && keeps(effort, model) ? effort : '';
+    return { online, sentRunner, modelsFor, models, model, sentModel, sentEffort };
+  };
+  const { online, sentRunner, modelsFor, models, model, sentModel, sentEffort } = choicesAt(Math.max(clock, refreshed, Date.now()));
+  // A model no login on any runner offers any more is dropped, not kept to
+  // come back by itself. Never by which runner it would land on: that turns
+  // on heartbeats, and a tab left in the background holds stale ones, which
+  // mustn't wipe a pick. What the runner it lands on can't take, and an
+  // effort the model shown doesn't offer, stay hidden instead (the selects
+  // show what a send carries), and changing runner or model drops them.
+  // Set while rendering, once the logins are in; it only clears, so it
+  // settles in one more render.
+  if (accounts !== undefined && modelId && !modelsOn(accounts).some((m) => m.id === modelId)) setModelId('');
+  // A pick that the new runner or model can't take is dropped, not kept
+  // hidden to come back when Mike switches back.
+  const pickRunner = (id: string) => {
+    const next = modelsFor(id);
+    const m = next.find((x) => x.id === modelId);
+    setRunnerId(id);
+    if (!m) setModelId('');
+    if (!next.length || !keeps(effort, m)) setEffort('');
+  };
+  // Picking a model or effort keeps the runner shown, so a picked runner
+  // that went to sleep doesn't come back under it.
+  const pickModel = (id: string) => {
+    setRunnerId(sentRunner);
+    setModelId(id);
+    if (!keeps(effort, models.find((x) => x.id === id))) setEffort('');
+  };
   const submit = async () => {
     const body = text.trim();
     if (!body) return;
-    await cmd.run(() => create({ token, text: body, ...(runnerId ? { runnerId } : {}) }), undefined);
+    // Worked out again now: the page may have sat untouched while a runner
+    // went quiet. If that changed what the selects show, show it and send
+    // nothing, so a thread never starts on choices Mike didn't see.
+    const sent = choicesAt(Date.now());
+    if (sent.sentRunner !== sentRunner || sent.sentModel !== sentModel || sent.sentEffort !== sentEffort) {
+      refresh(Date.now());
+      return;
+    }
+    await cmd.run(() => create({ token, text: body, ...(sent.sentRunner ? { runnerId: sent.sentRunner } : {}), ...(sent.sentModel ? { model: sent.sentModel } : {}), ...(sent.sentEffort ? { effort: sent.sentEffort } : {}) }), undefined);
   };
   return (
     <div className="page">
@@ -754,8 +819,9 @@ export function NewThread({ token }: { token: string }) {
               }}
             />
             <div className="tools-row">
-              {online.length > 1 ? (
-                <select value={runnerId} disabled={cmd.busy} onChange={(e) => setRunnerId(e.target.value)} aria-label="Runner" title="Which runner it starts on">
+              {/* Shown too while a picked runner is the only one up, so a send never names one unseen. */}
+              {online.length > 1 || sentRunner ? (
+                <select value={sentRunner} disabled={cmd.busy} onChange={(e) => pickRunner(e.target.value)} aria-label="Runner" title="Which runner it starts on">
                   <option value="">Main runner</option>
                   {online.map((r) => (
                     <option key={r.runnerId} value={r.runnerId}>
@@ -763,6 +829,32 @@ export function NewThread({ token }: { token: string }) {
                     </option>
                   ))}
                 </select>
+              ) : null}
+              {models.length ? (
+                <>
+                  <select value={sentModel} disabled={cmd.busy} onChange={(e) => pickModel(e.target.value)} aria-label="Model" title="Which model it uses">
+                    <option value="">Default model</option>
+                    {models.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.title}
+                      </option>
+                    ))}
+                  </select>
+                  {efforts(model).length ? (
+                    <select value={sentEffort} disabled={cmd.busy} onChange={(e) => {
+                        setRunnerId(sentRunner);
+                        setModelId(sentModel);
+                        setEffort(e.target.value);
+                      }} aria-label="Effort" title="How hard it thinks">
+                      <option value="">Default effort</option>
+                      {efforts(model).map((l) => (
+                        <option key={l} value={l}>
+                          {effortTitle(l)}
+                        </option>
+                      ))}
+                    </select>
+                  ) : null}
+                </>
               ) : null}
               <span className="grow" />
               <button className="send" disabled={!text.trim() || cmd.busy} aria-label="Start the thread" title="Start the thread">

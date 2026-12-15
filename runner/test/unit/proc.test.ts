@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { ProcessRegistry, approxStartTime, followUpKillDue, groupAlive, hasExited, groupSpawner, killGroup, ownStartTime, pidExists, processInfo, sameStart, sameStartTime, startOf } from '../../src/proc.ts';
-import { acquireLock } from '../../src/lock.ts';
+import { ProcessRegistry, approxStartTime, descendantStartedSince, etimeSeconds, followUpKillDue, groupAlive, hasExited, groupSpawner, killGroup, ownStartTime, pidExists, processInfo, sameStart, sameStartTime, startOf } from '../../src/proc.ts';
+import { acquireLock, isLockHeld } from '../../src/lock.ts';
 import { nullLogger } from '../../src/log.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { PATIENCE_MS } from '../helpers/patience.ts';
 import { IS_WINDOWS, NO_SIGNALS_ON_WINDOWS, onlyOnWindows, skipOnWindows, withoutPowerShell } from '../helpers/platform.ts';
 import { pathToFileURL } from 'node:url';
@@ -15,11 +15,21 @@ const RUNNER_DIR = path.join(import.meta.dirname, '..', '..');
 
 // A detached process (its own group). With ignoreTerm, SIGTERM does nothing.
 // Windows has no groups and no SIGTERM to ignore (it ends the process
-// outright), so a node child that waits stands in there.
-function group(ignoreTerm = false): ChildProcess {
-  const script = ignoreTerm ? 'trap "" TERM; sleep 60' : 'sleep 60';
-  const c = IS_WINDOWS ? spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }) : spawn('/bin/bash', ['-c', script], { detached: true, stdio: 'ignore' });
+// outright), so a node child that waits stands in there. It resolves once the
+// child says it's ready, so its trap is set: a fixed 200 ms wasn't always
+// enough on a loaded box, and a SIGTERM before the trap ends it at once. Its
+// sleep outlasts any test (they kill it), so a slow run never sees it end
+// by itself (a fork at load ~386 took minutes over these).
+async function group(ignoreTerm = false): Promise<ChildProcess> {
+  // exec, not a fork: a group killed just after "ready" could miss a sleep
+  // bash was still forking, which then ran on by itself.
+  const script = `${ignoreTerm ? 'trap "" TERM; ' : ''}echo ready; exec sleep 3600`;
+  const c = IS_WINDOWS
+    ? spawn(process.execPath, ['-e', "console.log('ready'); setInterval(() => {}, 1000)"], { stdio: ['ignore', 'pipe', 'ignore'] })
+    : spawn('/bin/bash', ['-c', script], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
   c.unref();
+  await new Promise((r) => c.stdout!.once('data', r));
+  c.stdout!.destroy();
   return c;
 }
 
@@ -49,7 +59,8 @@ test("a process's recorded start doesn't depend on the clock, and older records 
     // Same ticks in another boot is another process.
     assert.equal(sameStart({ lstart: ps, started: `other-boot:${info.started!.split(':').pop()}` }, info), false);
   } else {
-    assert.equal(info.started, undefined);
+    const utc = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(process.pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' } }).trim().replace(/\s+/g, ' ');
+    assert.equal(info.started, `utc:${Date.parse(`${utc} UTC`) / 1000}`);
   }
   assert.deepEqual(startOf(info), info.started ? { lstart: ps, started: info.started } : { lstart: ps });
   assert.equal(sameStart(startOf(info), info), true);
@@ -59,11 +70,89 @@ test("a process's recorded start doesn't depend on the clock, and older records 
   assert.equal(sameStart({ lstart: ps }, null), false);
 });
 
+// macOS's lstart is in the Mac's time zone: Perth to Sydney on 6 Dec 2026
+// made every thread's CLI look recycled and every tb call failed. started
+// there is the UTC start, so a record matches whatever zone either side was
+// read in, and a record an older runner wrote with lstart alone still
+// matches at a real UTC offset.
+const SKIP_TZ = IS_WINDOWS || process.platform === 'linux' ? 'started is /proc\'s on Linux, and Windows records its own start time' : false;
+const psIn = (tz: string) => execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(process.pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: tz } }).trim().replace(/\s+/g, ' ');
+const infoIn = (tz: string) => JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', `import { processInfo } from ${JSON.stringify(pathToFileURL(path.join(RUNNER_DIR, 'src', 'proc.ts')).href)}; console.log(JSON.stringify(processInfo(${process.pid})))`], { encoding: 'utf8', env: { ...process.env, TZ: tz } }));
+
+test("a process's recorded start doesn't change with the Mac's time zone", { skip: SKIP_TZ }, () => {
+  const perth = infoIn('Australia/Perth');
+  const sydney = infoIn('Australia/Sydney');
+  assert.equal(perth.lstart, psIn('Australia/Perth'), 'lstart is still local, for older releases');
+  assert.notEqual(perth.lstart, sydney.lstart);
+  assert.match(perth.started, /^utc:\d+$/);
+  assert.equal(perth.started, sydney.started);
+  assert.equal(sameStart(startOf(perth), sydney), true, 'recorded in Perth, read in Sydney');
+  assert.equal(sameStart({ lstart: sydney.lstart, started: 'utc:1' }, sydney), false, 'a utc: record is checked on that alone');
+  // An odd TZ in the runner's environment (not a quarter hour off UTC):
+  // the two readings never agree, so the local one stands alone as before,
+  // never null (which the sweep would take for the group's leader gone).
+  const odd = infoIn('<+0020>-00:20');
+  assert.equal(odd.lstart, psIn('<+0020>-00:20'));
+  assert.equal(odd.started, undefined);
+  assert.equal(sameStart(startOf(perth), odd), false, 'a utc: record read without utc: falls back to lstart, as an older runner would');
+});
+
+test('a record an older runner wrote in local time still matches, at a real UTC offset', { skip: SKIP_TZ }, () => {
+  const info = infoIn('Australia/Sydney');
+  const at = Number(info.started.slice(4));
+  // When the runner noted it, seconds after the spawn.
+  const noted = (seconds = 0) => new Date((at + seconds) * 1000 + 300).toISOString();
+  for (const tz of ['Australia/Perth', 'Australia/Sydney', 'America/Los_Angeles', 'Asia/Kolkata', 'Asia/Kathmandu', 'Pacific/Kiritimati', 'Etc/GMT+12']) {
+    assert.equal(sameStart({ lstart: psIn(tz), startedAt: noted() }, info), true, `a CLI's entry written in ${tz}`);
+  }
+  const shifted = (seconds: number) => {
+    const d = new Date((at + seconds) * 1000);
+    const mon = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][d.getUTCMonth()];
+    return `${d.toUTCString().slice(0, 3)} ${mon} ${d.getUTCDate()} ${d.toISOString().slice(11, 19)} ${d.getUTCFullYear()}`;
+  };
+  const entry = (seconds: number, after = 0) => sameStart({ lstart: shifted(seconds), startedAt: noted(after) }, info);
+  assert.equal(entry(8 * 3600), true, '+8');
+  assert.equal(entry(5 * 3600 + 45 * 60), true, '+5:45');
+  assert.equal(entry(14 * 3600), true, '+14');
+  assert.equal(entry(-12 * 3600), true, '-12');
+  assert.equal(entry(8 * 3600 + 1), false, 'a second out');
+  assert.equal(entry(8 * 3600 + 7 * 60), false, 'not a quarter hour');
+  assert.equal(entry(14 * 3600 + 900), false, 'past +14');
+  assert.equal(entry(-12 * 3600 - 900), false, 'past -12');
+  // A recycled pid: this process started an hour after the entry was noted,
+  // whether its local time differs or (after a DST change) is the same.
+  assert.equal(entry(8 * 3600, -3600), false);
+  assert.equal(sameStart({ lstart: info.lstart, startedAt: noted(-3600) }, info), false, 'the same local time an hour later');
+  assert.equal(sameStart({ lstart: shifted(8 * 3600), started: 'boot:1', startedAt: noted() }, info), false, 'a record with started of its own');
+  // A tool group has no startedAt, and the sweep kills what matches: exact only.
+  assert.equal(sameStart({ lstart: info.lstart }, info), true);
+  assert.equal(sameStart({ lstart: shifted(8 * 3600) }, info), false);
+  // The runner lock opts in to any real offset.
+  assert.equal(sameStart({ lstart: shifted(8 * 3600) }, info, true), true);
+  assert.equal(sameStart({ lstart: shifted(8 * 3600 + 7 * 60) }, info, true), false);
+});
+
+test("an older runner's lock written in another time zone still holds, for a runner only", { skip: SKIP_TZ }, async () => {
+  const run = tmpDir();
+  // A stand-in runner: its command line names main.ts, as a runner's does.
+  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'main.ts'], { stdio: 'ignore' });
+  try {
+    assert.ok(await until(() => Boolean(processInfo(holder.pid!)?.command.includes('main.ts'))), 'the stand-in started');
+    const kiritimati = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(holder.pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'Pacific/Kiritimati' } }).trim().replace(/\s+/g, ' ');
+    fs.writeFileSync(path.join(run, 'runner.pid'), JSON.stringify({ pid: holder.pid, lstart: kiritimati }));
+    assert.equal(isLockHeld(run), true, 'a runner whose lock was written at +14');
+    // The same kind of record on a process that isn't a runner (a recycled pid) needs an exact match.
+    fs.writeFileSync(path.join(run, 'runner.pid'), JSON.stringify({ pid: process.pid, lstart: psIn('Pacific/Kiritimati') }));
+    assert.equal(isLockHeld(run), psIn('Pacific/Kiritimati') === processInfo(process.pid)!.lstart);
+  } finally {
+    holder.kill('SIGKILL');
+  }
+});
+
 test('the startup sweep waits until old groups are gone, and leaves a recycled pid alone', async () => {
   const run = tmpDir();
-  const stubborn = group(true);
-  const other = group();
-  await new Promise((r) => setTimeout(r, 200));
+  const stubborn = await group(true);
+  const other = await group();
   try {
     const entries = [
       { pid: stubborn.pid, command: '/bin/bash', startedAt: new Date().toISOString(), lstart: processInfo(stubborn.pid!)!.lstart, groups: [] },
@@ -90,7 +179,7 @@ test("a CLI that dies hard has its tool commands' process groups stopped too", N
   const spawnCli = groupSpawner(reg, nullLogger, () => {});
   // A stand-in CLI that runs a "tool command" in a group of its own, as
   // Claude Code's Bash tool does.
-  const script = `const c = require('node:child_process').spawn('/bin/sleep', ['60'], { detached: true, stdio: 'ignore' }); console.log(c.pid); setInterval(() => {}, 1000);`;
+  const script = `const c = require('node:child_process').spawn('/bin/sleep', ['3600'], { detached: true, stdio: 'ignore' }); console.log(c.pid); setInterval(() => {}, 1000);`;
   const cli = spawnCli({ command: process.execPath, args: ['-e', script], cwd: run, env: process.env, signal: new AbortController().signal } as any) as unknown as ChildProcess;
   const toolPid = await new Promise<number>((resolve) => cli.stdout!.once('data', (d) => resolve(Number(String(d).trim()))));
   try {
@@ -249,9 +338,8 @@ test('a runner that could not read its start time still leaves one in the lock',
 
 test("a CLI added while PowerShell can't be run is recorded with a start time, and the next runner's sweep still stops it and leaves a reused pid alone", READS_START_TIMES, async () => {
   const run = tmpDir();
-  const cli = group();
-  const bystander = group();
-  await new Promise((r) => setTimeout(r, 200));
+  const cli = await group();
+  const bystander = await group();
   const was = process.env.PATH;
   try {
     // PowerShell can't be run for the duration of the add only.
@@ -283,8 +371,7 @@ test("a CLI added while PowerShell can't be run is recorded with a start time, a
 });
 
 test('the SIGKILL that follows a SIGTERM is skipped on Windows once the process has exited, and sent on a Mac whatever its exit', async () => {
-  const live = group();
-  await new Promise((r) => setTimeout(r, 200));
+  const live = await group();
   try {
     assert.equal(followUpKillDue(live.pid!, false), true, 'a group that is there and not seen to exit is killed');
     // On a Mac the group is what counts: a CLI that exited with a code after SIGTERM can
@@ -297,7 +384,7 @@ test('the SIGKILL that follows a SIGTERM is skipped on Windows once the process 
     killGroup(live.pid!, 'SIGKILL');
   }
   // A killed process is a zombie until node reaps it, and a zombie still counts as a group.
-  assert.ok(await until(() => !groupAlive(live.pid!), 5000), 'the group is gone');
+  assert.ok(await until(() => !groupAlive(live.pid!)), 'the group is gone');
   assert.equal(followUpKillDue(live.pid!, false), false, 'nothing there, nothing to kill');
 });
 
@@ -307,7 +394,7 @@ test('a member of a CLI\'s group that ignores SIGTERM is still killed when the C
   // A stand-in CLI that exits with a code on SIGTERM, with a program in its group that ignores it.
   // The pid is printed only once the program has said its trap is set (echo ready): a SIGTERM
   // that arrives before the trap would end it, which a slow macOS runner showed.
-  const script = `const c = require('node:child_process').spawn('/bin/sh', ['-c', 'trap "" TERM; echo ready; sleep 60'], { stdio: ['ignore', 'pipe', 'ignore'] }); c.stdout.once('data', () => console.log(c.pid)); process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000);`;
+  const script = `const c = require('node:child_process').spawn('/bin/sh', ['-c', 'trap "" TERM; echo ready; exec sleep 3600'], { stdio: ['ignore', 'pipe', 'ignore'] }); c.stdout.once('data', () => console.log(c.pid)); process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000);`;
   const abort = new AbortController();
   const cli = spawnCli({ command: process.execPath, args: ['-e', script], cwd: run, env: process.env, signal: abort.signal } as any) as unknown as ChildProcess;
   const straggler = await new Promise<number>((resolve) => cli.stdout!.once('data', (d) => resolve(Number(String(d).trim()))));
@@ -316,7 +403,8 @@ test('a member of a CLI\'s group that ignores SIGTERM is still killed when the C
     await new Promise((r) => cli.once('exit', r));
     assert.equal(cli.exitCode, 0, 'the CLI went on SIGTERM, with a code');
     assert.equal(groupAlive(cli.pid!), true, 'the straggler holds the group');
-    assert.ok(await until(() => !groupAlive(cli.pid!), 8000), 'the SIGKILL 3 s on reached it');
+    // Waits on the group, not a fixed 8 s: the 3 s timer and the reap both run late under load.
+    assert.ok(await until(() => !groupAlive(cli.pid!)), 'the SIGKILL 3 s on reached it');
   } finally {
     killGroup(cli.pid!, 'SIGKILL');
     try {
@@ -324,5 +412,99 @@ test('a member of a CLI\'s group that ignores SIGTERM is still killed when the C
     } catch {
       // gone
     }
+  }
+});
+
+
+test('writable foreign process files never authorize RPC callers', async () => {
+  const run = tmpDir();
+  const registry = new ProcessRegistry(run, nullLogger);
+  const entry = { pid: process.pid, command: 'main.ts', startedAt: new Date().toISOString(), threadId: 'victim', ...startOf(processInfo(process.pid)!) };
+  for (const e of [entry, { ...entry, lstart: undefined, started: undefined }]) {
+    fs.writeFileSync(path.join(run, 'children-123.json'), JSON.stringify([e]));
+    assert.equal(await registry.threadOfPid(process.pid), undefined);
+  }
+  registry.foreignEntries = async () => [entry];
+  assert.equal(await registry.threadOfPid(process.pid), 'victim', 'live authenticated peer entries still place the CLI');
+  registry.foreignEntries = async () => [{ ...entry, lstart: undefined, started: undefined }];
+  assert.equal(await registry.threadOfPid(process.pid), undefined, 'missing start identity fails closed');
+});
+
+
+test('exited foreign CLI entries cannot shadow a recycled PID but still name their live job', async () => {
+  const registry = new ProcessRegistry(tmpDir(), nullLogger);
+  registry.foreignEntries = async () => [{ pid: process.pid, command: 'node', startedAt: '', lstart: 'old-start', threadId: 'old', job: 'job-old', exited: true }];
+  assert.equal(await registry.threadOfPid(process.pid), undefined);
+  assert.equal(await registry.threadOfJob('job-old'), 'old');
+  registry.foreignEntries = async () => [
+    { pid: process.pid, command: 'node', startedAt: '', lstart: 'old-start', threadId: 'old' },
+    { pid: process.pid, command: 'node', startedAt: '', ...startOf(processInfo(process.pid)!), threadId: 'current' },
+  ];
+  assert.equal(await registry.threadOfPid(process.pid), 'current');
+});
+
+test('a stale or cold foreign PID cache gets one authenticated refresh before deciding', async () => {
+  const registry = new ProcessRegistry(tmpDir(), nullLogger);
+  const current = { pid: process.pid, command: 'node', startedAt: '', ...startOf(processInfo(process.pid)!), threadId: 'current' };
+  for (const cold of [false, true]) {
+    const calls: (boolean | undefined)[] = [];
+    registry.foreignEntries = async (fresh) => {
+      calls.push(fresh);
+      return fresh ? [current] : cold ? [] : [{ ...current, threadId: 'old', lstart: 'old-start', started: undefined }];
+    };
+    assert.equal(await registry.threadOfPid(process.pid), 'current');
+    assert.deepEqual(calls, [false, true]);
+  }
+  registry.foreignEntries = async (fresh) => fresh ? [] : [{ ...current, lstart: 'old-start', started: undefined }];
+  assert.equal(await registry.threadOfPid(process.pid), undefined, 'an exited drain entry no longer rejects a recycled unrelated PID');
+});
+
+test('the process-registry key: one per home, a leftover temporary link is swept, a foreign hard link is refused', async () => {
+  const { readRegistryKey, paths } = await import('../../src/config.ts');
+  const home = tmpDir();
+  const key = readRegistryKey(home);
+  assert.match(key, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(readRegistryKey(home), key, 'a second runner reads the same key');
+  const file = path.join(paths.secrets(home), 'process-registry-key');
+  // A runner stopped between linking its temporary file and removing it.
+  fs.linkSync(file, path.join(paths.secrets(home), 'process-registry-key.123.abc'));
+  assert.equal(readRegistryKey(home), key);
+  assert.equal(fs.statSync(file).nlink, 1);
+  // A hard link anywhere else keeps it readable outside secrets/.
+  const outside = path.join(tmpDir(), 'stolen');
+  fs.linkSync(file, outside);
+  assert.throws(() => readRegistryKey(home), /signing-key file/);
+});
+
+test('etimeSeconds reads ps etime in every width', () => {
+  assert.equal(etimeSeconds('00:07'), 7);
+  assert.equal(etimeSeconds('12:34'), 754);
+  assert.equal(etimeSeconds('01:02:03'), 3723);
+  assert.equal(etimeSeconds('2-01:02:03'), 2 * 86_400 + 3723);
+  assert.equal(etimeSeconds(' 1-00:00:00 '), 86_400);
+  assert.equal(etimeSeconds('nope'), undefined);
+});
+
+test('descendantStartedSince sees a command started since below the agent or in its noted groups, not an older one', { skip: process.platform === 'win32' }, async () => {
+  // A stand-in agent whose only child is a sleep, and a worker in a group of
+  // its own that isn't below it (as a shell's worker left to launchd is).
+  // Their sleeps outlast the test (killed below): at 30 s, a loaded box's
+  // slow ps calls let them end first, and the checks then saw nothing.
+  const agent = spawn('/bin/sh', ['-c', 'sleep 3600 & wait'], { detached: true, stdio: 'ignore' });
+  const worker = spawn('/bin/sleep', ['3600'], { detached: true, stdio: 'ignore' });
+  try {
+    const since = Date.now() - 60_000;
+    const deadline = Date.now() + PATIENCE_MS;
+    while (!(await descendantStartedSince(agent.pid!, since))) {
+      assert.ok(Date.now() < deadline, 'the agent\'s sleep never showed');
+      await new Promise((r) => setImmediate(r));
+    }
+    assert.equal(await descendantStartedSince(agent.pid!, Date.now() + 60_000), false, 'one from before the shell opened');
+    assert.equal(await descendantStartedSince(process.pid + 10_000_000, since), false, 'nothing below a pid that has no children');
+    assert.equal(await descendantStartedSince(process.pid + 10_000_000, since, [worker.pid!]), true, 'a worker in a noted group');
+    assert.equal(await descendantStartedSince(worker.pid!, since), false, 'the agent itself, leading its own group, is not a command');
+  } finally {
+    try { process.kill(-agent.pid!, 'SIGKILL'); } catch { /* gone */ }
+    worker.kill('SIGKILL');
   }
 });

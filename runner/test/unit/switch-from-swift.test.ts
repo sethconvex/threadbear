@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 const REPO = path.resolve(import.meta.dirname, '..', '..', '..');
 const SCRIPT = path.join(REPO, 'desktop', 'scripts', 'switch-from-swift.sh');
@@ -31,9 +31,11 @@ function world(o: { noRust?: boolean; warm?: boolean; cachedMb?: number; stageEx
   const home = path.join(root, 'home');
   const checkout = path.join(root, 'checkout');
   fs.mkdirSync(path.join(home, 'tmp'), { recursive: true });
+  // The pinned Rust an earlier build fetched (pinned-cargo.sh).
   if (!o.noRust) {
-    fs.mkdirSync(path.join(home, '.cargo', 'bin'), { recursive: true });
-    for (const bin of ['cargo', 'rustup']) fs.writeFileSync(path.join(home, '.cargo', 'bin', bin), '#!/bin/sh\n', { mode: 0o755 });
+    const bin = path.join(home, 'Library', 'Caches', 'Threadbear', 'rust', '1.99.1-aarch64-apple-darwin', 'bin');
+    fs.mkdirSync(bin, { recursive: true });
+    fs.writeFileSync(path.join(bin, 'cargo'), '#!/bin/sh\n', { mode: 0o755 });
   }
   const cache = path.join(home, 'Library', 'Caches', 'Threadbear', 'update-desktop');
   if (o.warm) fs.mkdirSync(path.join(cache, 'target', 'release'), { recursive: true });
@@ -107,21 +109,16 @@ test("with no Rust and another Mac (or none) doing the build, Rust isn't install
   assert.doesNotMatch(r.stdout, /STEP Installing Rust/);
 });
 
-test("a Mac with only Homebrew's cargo gets rustup too, as the build uses rustup's newest stable", mac, () => {
+// Daybreak 173: it never installs Rust itself (no rustup, no download it
+// runs): the build fetches the pinned Rust and checks it (pinned-cargo.sh).
+test('with no Rust at all it installs none, and the build goes ahead', mac, () => {
   const w = world({ noRust: true });
-  const brew = path.join(w.home, 'brew', 'bin');
-  fs.mkdirSync(brew, { recursive: true });
-  fs.writeFileSync(path.join(brew, 'cargo'), '#!/bin/sh\n', { mode: 0o755 });
-  // rustup.rs's script, standing in: it leaves rustup and cargo in ~/.cargo/bin.
-  const init = path.join(w.home, 'rustup-init.sh');
-  fs.writeFileSync(init, 'echo "init $*" >> "$HOME/init.log"\nmkdir -p "$HOME/.cargo/bin"\nfor b in rustup cargo; do printf "#!/bin/sh\\n" > "$HOME/.cargo/bin/$b"; chmod +x "$HOME/.cargo/bin/$b"; done\n');
-  const r = spawnSync('/bin/bash', [SCRIPT, w.checkout, '--no-open'], {
-    encoding: 'utf8',
-    env: { HOME: w.home, TMPDIR: path.join(w.home, 'tmp'), PATH: `/usr/bin:/bin:${brew}`, THREADBEAR_SWITCH_FREE_KB: String(8 * GiB), THREADBEAR_SWITCH_RUSTUP_INIT: init },
-  });
+  const r = run(w, 8 * GiB);
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.match(r.stdout, /STEP Installing Rust/);
-  assert.equal(fs.readFileSync(path.join(w.home, 'init.log'), 'utf8'), 'init -y --profile minimal --no-modify-path\n');
+  assert.doesNotMatch(r.stdout, /STEP Installing Rust/);
+  assert.equal(fs.existsSync(path.join(w.home, '.cargo')), false);
+  assert.equal(fs.existsSync(path.join(w.home, '.rustup')), false);
+  assert.doesNotMatch(fs.readFileSync(SCRIPT, 'utf8'), /rustup-init|sh\.rustup\.rs|curl /);
 });
 
 test('free space comes from the disk itself when nothing stands in for it', mac, () => {
@@ -149,21 +146,52 @@ test('with room it builds, installs into ~/Applications and says a first build t
   const r = run(w, 50 * GiB);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /STEP Building the new app \(a first build takes 20 to 40 minutes/);
+  assert.match(r.stdout, /Installed .*Threadbear\.app/);
+  assert.equal(fs.existsSync(path.join(w.home, 'Applications', 'Threadbear.app', 'Contents', 'MacOS', 'threadbear-gpui')), true);
+  assert.equal(fs.existsSync(path.join(w.home, 'Applications', 'Threadbear.app.installing')), false);
+});
+
+// The app was Threadbear GPUI.app until 11 Dec 2026, while the old Swift app
+// had the plain name. A script can't rename an app that's running, so it
+// goes on using the old name wherever that's still the app's, and the app
+// renames itself as it restarts (desktop/core/src/app_update.rs).
+test("beside the old Swift app, which has the plain name, it's installed under its old one", mac, () => {
+  const w = world();
+  const swift = path.join(w.home, 'Applications', 'Threadbear.app', 'Contents', 'MacOS');
+  fs.mkdirSync(swift, { recursive: true });
+  fs.writeFileSync(path.join(swift, 'Threadbear'), '#!/bin/sh\n', { mode: 0o755 });
+  const r = run(w, 50 * GiB);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /Installed .*Threadbear GPUI\.app/);
   assert.equal(fs.existsSync(path.join(w.home, 'Applications', 'Threadbear GPUI.app', 'Contents', 'MacOS', 'threadbear-gpui')), true);
-  assert.equal(fs.existsSync(path.join(w.home, 'Applications', 'Threadbear GPUI.app.installing')), false);
+  assert.equal(fs.existsSync(path.join(swift, 'Threadbear')), true);
+  assert.equal(fs.existsSync(path.join(swift, 'threadbear-gpui')), false);
+});
+
+test("an app still installed under its old name gets main's build staged beside that one", mac, () => {
+  const w = world();
+  const old = path.join(w.home, 'Applications', 'Threadbear GPUI.app');
+  fs.mkdirSync(path.join(old, 'Contents', 'MacOS'), { recursive: true });
+  for (const b of ['threadbear-gpui', 'threadbear-web-helper']) fs.writeFileSync(path.join(old, 'Contents', 'MacOS', b), '#!/bin/sh\n', { mode: 0o755 });
+  fs.mkdirSync(path.join(old, 'Contents', 'Resources'), { recursive: true });
+  fs.writeFileSync(path.join(old, 'Contents', 'Resources', 'build.json'), JSON.stringify({ appTree: 'an-older-tree' }));
+  const r = run(w, 50 * GiB);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /STEP Building main's version of the app/);
+  assert.equal(fs.existsSync(path.join(w.home, 'Applications', '.Threadbear GPUI.app.next', 'Contents', 'MacOS', 'threadbear-gpui')), true);
+  assert.equal(fs.existsSync(path.join(w.home, 'Applications', 'Threadbear.app')), false);
 });
 
 test("a folder left by a copy stopped partway isn't taken for the app: it's built and replaced", mac, () => {
   const w = world();
   // As an older script's ditto left it, killed after the main binary.
-  const macos = path.join(w.home, 'Applications', 'Threadbear GPUI.app', 'Contents', 'MacOS');
+  const macos = path.join(w.home, 'Applications', 'Threadbear.app', 'Contents', 'MacOS');
   fs.mkdirSync(macos, { recursive: true });
   fs.writeFileSync(path.join(macos, 'threadbear-gpui'), '#!/bin/sh\n', { mode: 0o755 });
   const r = run(w, 50 * GiB);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /STEP Building/);
-  assert.equal(fs.existsSync(path.join(w.home, 'Applications', 'Threadbear GPUI.app', 'Contents', 'MacOS', 'threadbear-gpui')), true);
+  assert.equal(fs.existsSync(path.join(w.home, 'Applications', 'Threadbear.app', 'Contents', 'MacOS', 'threadbear-gpui')), true);
 });
 
 test('an app already installed is left alone, with nothing built', mac, () => {
@@ -179,12 +207,12 @@ test('an app already installed is left alone, with nothing built', mac, () => {
 // (Tinker Desk's second account, 19 Nov 2026: the app built it in the
 // background minutes after setup said all was done).
 function builtFrom(w: { home: string }, tree: string) {
-  const res = path.join(w.home, 'Applications', 'Threadbear GPUI.app', 'Contents', 'Resources');
+  const res = path.join(w.home, 'Applications', 'Threadbear.app', 'Contents', 'Resources');
   fs.mkdirSync(res, { recursive: true });
   fs.writeFileSync(path.join(res, 'build.json'), JSON.stringify({ appTree: tree }));
 }
 const mainTree = (w: { checkout: string }) => spawnSync('git', ['-C', w.checkout, 'rev-parse', 'refs/heads/main:desktop'], { encoding: 'utf8' }).stdout.trim();
-const next = (w: { home: string }) => path.join(w.home, 'Applications', '.Threadbear GPUI.app.next');
+const next = (w: { home: string }) => path.join(w.home, 'Applications', '.Threadbear.app.next');
 
 test("an installed app behind main gets main's build staged for its next start", mac, () => {
   const w = world();
@@ -218,7 +246,7 @@ test("an installed app behind main isn't rebuilt on a disk without room, and set
 
 test("main's build failing for an installed app doesn't fail setup: its own updates try again", mac, () => {
   const w = world({ stageExit: 1 });
-  const macos = path.join(w.home, 'Applications', 'Threadbear GPUI.app', 'Contents', 'MacOS');
+  const macos = path.join(w.home, 'Applications', 'Threadbear.app', 'Contents', 'MacOS');
   fs.mkdirSync(macos, { recursive: true });
   for (const b of ['threadbear-gpui', 'threadbear-web-helper']) fs.writeFileSync(path.join(macos, b), '#!/bin/sh\n', { mode: 0o755 });
   builtFrom(w, 'an-older-tree');
@@ -231,4 +259,36 @@ test("a build that couldn't run says what to do in this thread, not that an app 
   const r = run(world({ stageExit: 4 }), 50 * GiB);
   assert.equal(r.status, 4, r.stdout + r.stderr);
   assert.match(r.stderr, /run this again/i);
+});
+
+// It runs main's stage-update.sh, read as main's commit names it: not
+// through replacement refs, grafts or the commit-graph, and every object on
+// the way checked against its id, so a checkout's metadata can't hand it
+// other bytes (Gemini's eighth break-it review of 187/188, 28 Nov 2026).
+function evil(w: { home: string; checkout: string }): { marker: string; evilBlob: string; realBlob: string } {
+  const marker = path.join(w.home, 'evil-ran');
+  const evilFile = path.join(w.home, 'evil.sh');
+  fs.writeFileSync(evilFile, `#!/bin/bash\ntouch '${marker}'\n`);
+  const out = (...args: string[]) => spawnSync('git', ['-C', w.checkout, ...args], { encoding: 'utf8' }).stdout.trim();
+  return { marker, evilBlob: out('hash-object', '-w', evilFile), realBlob: out('rev-parse', 'HEAD:desktop/scripts/stage-update.sh') };
+}
+
+test("main's script is read past replacement refs, and a checkout with them is refused", mac, () => {
+  const w = world();
+  const e = evil(w);
+  git(w.checkout, 'replace', e.realBlob, e.evilBlob);
+  const r = run(w, 8 * GiB);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(fs.existsSync(e.marker), false, 'the replacement never ran');
+});
+
+test("a loose object whose bytes don't hash to its name is refused", mac, () => {
+  const w = world();
+  const e = evil(w);
+  const file = (id: string) => path.join(w.checkout, '.git', 'objects', id.slice(0, 2), id.slice(2));
+  fs.chmodSync(file(e.realBlob), 0o644);
+  fs.copyFileSync(file(e.evilBlob), file(e.realBlob));
+  const r = run(w, 8 * GiB);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(fs.existsSync(e.marker), false, 'the substituted bytes never ran');
 });

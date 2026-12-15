@@ -7,7 +7,8 @@
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
-    reason = "a test: a panic is its failure, with the line"
+    clippy::print_stdout,
+    reason = "a benchmark test: it prints timings and a panic is its failure, with the line"
 )]
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -95,7 +96,7 @@ fn sidebar_cost() {
     println!("  the list, its badge and the arrow keys asked for it 3 to 4 times a frame: {:.2} to {:.2} ms a frame, now 0 unless a thread changed", one * 3., one * 4.);
     time("projects list sections", 200, || {
         Sections::build(&projects, threads.values(), now)
-            .top_level()
+            .sections
             .len()
     });
     // The Projects list's sorts, with each comparison reading both threads'

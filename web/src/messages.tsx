@@ -2,20 +2,24 @@
 // page (App.tsx) and on a shared one (share.tsx).
 
 import Markdown, { defaultUrlTransform } from 'react-markdown';
+import { BudgetedPicture } from './budgeted-picture';
+import { errorText } from './command';
 import remarkGfm from 'remark-gfm';
 import { go } from './route';
 import { escapeDestinations, findStep, readLink } from './thread-links';
-import { pictureNumber, remarkPictureChips } from './picture-chips';
+import { isNotionCard, pictureNumber, remarkPictureChips } from './picture-chips';
 import { hostOf, pictureSrc } from './picture-src';
 import { OutLink } from './link-confirm';
 import * as Icon from './icons';
 import { workedTitle, type TurnMessage } from './turns';
 import { diffFiles, inputLines, keptWords, pictureCount } from './tool-body';
+import { classifyDiffLine, describeToolRun } from './tool-summary';
 import { useConvex, useMutation } from 'convex/react';
 import { useLiveQuery } from './live';
 import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
-import { useState, type ReactNode } from 'react';
+import { useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import { OpenReview } from './review-open';
 import { bareLinks, draftFrom, fenceClosed, draftHTML, draftLabel, draftLines, draftPlainText, editedLabel, type Draft, type Span } from './draft';
 import { planBody, planDecisionLabel, planTitle } from './plan';
 
@@ -43,20 +47,29 @@ type Body = FunctionReturnType<typeof api.phone.eventBody>;
 function HeldPicture({ token, threadId, seq, index }: { token: string; threadId: string; seq: number; index: number }) {
   const request = useMutation(api.phone.requestPicture);
   const [asked, setAsked] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
   const picture = useLiveQuery(api.phone.heldPicture, asked ? { token, threadId, seq, index } : 'skip');
-  if (picture) return <img className="tool-picture" src={picture.url} alt={`Picture ${index + 1} from this tool`} />;
-  if (failed) return <span className="muted">Couldn't ask for that picture.</span>;
+  if (picture) return <OutLink href={picture.url}><BudgetedPicture className="tool-picture" src={picture.url} alt={`Picture ${index + 1} from this tool`} /></OutLink>;
+  const ask = () => {
+    setFailed(null);
+    setAsked(true);
+    request({ token, threadId, seq, index }).catch((e: unknown) => {
+      setAsked(false);
+      setFailed(errorText(e));
+    });
+  };
+  if (failed !== null) {
+    return (
+      <span className="muted">
+        Couldn't ask for that picture: {failed}{' '}
+        <button className="link" title="Asks the runner for this picture again." onClick={ask}>
+          Try again
+        </button>
+      </span>
+    );
+  }
   return (
-    <button
-      className="link"
-      disabled={asked}
-      title="Asks the runner to upload this picture. It's kept here for a day."
-      onClick={() => {
-        setAsked(true);
-        request({ token, threadId, seq, index }).catch(() => setFailed(true));
-      }}
-    >
+    <button className="link" disabled={asked} title="Asks the runner to upload this picture. It's kept here for a day." onClick={ask}>
       {asked ? 'Asking the runner…' : `Show picture ${index + 1}`}
     </button>
   );
@@ -72,9 +85,21 @@ function ToolBody({ token, threadId, seq, body }: { token: string; threadId: str
       {body.reasoning ? <p className="tool-thought">{body.reasoning}</p> : null}
       {input.length ? <pre>{input.join('\n')}</pre> : null}
       {files.map((f) => (
-        <div key={f.path}>
-          <div className="muted">{f.path}</div>
-          <pre>{f.hunks.flatMap((h) => h.lines ?? []).join('\n')}</pre>
+        <div key={f.path} className="tool-diff">
+          <div className="tool-diff-path">{f.path}</div>
+          <pre className="diff-pre">
+            {f.hunks.flatMap((h, hi) =>
+              (h.lines ?? []).map((line, li) => {
+                const kind = classifyDiffLine(line);
+                return (
+                  <span key={`${hi}-${li}`} className={kind === 'context' ? 'diff-line' : `diff-line diff-${kind}`}>
+                    {line}
+                    {'\n'}
+                  </span>
+                );
+              }),
+            )}
+          </pre>
         </div>
       ))}
       {body.text ? <pre className={body.ok === false ? 'failed' : undefined}>{body.text}</pre> : null}
@@ -103,81 +128,114 @@ function ToolLine({ m, source }: { m: PageMessage; source: { token: string; thre
   };
   return (
     <li id={stepId(m.seq)} title={new Date(m.at).toLocaleString()} className="tool-open">
-      <button className="tool-line" aria-expanded={open} title="Show what this tool did" onClick={toggle}>
-        <span className="tool-glyph" aria-hidden="true">
-          {toolGlyph(m.toolKind)}
+      <button type="button" className="tool-line" aria-expanded={open} title="Show what this tool did" onClick={toggle}>
+        <span className="work-icon" aria-hidden="true">
+          <ToolIcon kind={m.toolKind} text={m.text} />
         </span>
-        <span>{m.text}</span>
+        <span className="tool-text">{m.text}</span>
+        <Icon.Chevron className={open ? 'chev open' : 'chev'} />
       </button>
       {open ? failed ? <div className="tool-body muted">Couldn't load that.</div> : body === undefined ? <div className="tool-body muted">Loading…</div> : <ToolBody {...source} seq={m.seq} body={body} /> : null}
     </li>
   );
 }
 
-// A run of tool calls: up to three shown as lines, more folded into "12 tool
-// calls" that opens to the lines. With a `source` (Mike's own page, never a shared
-// one) each line opens to what the tool did, from a runner with full sync on.
-export function ToolRun({ items, open, source }: { items: PageMessage[]; open?: boolean; source?: { token: string; threadId: string } }) {
+// A run of tool calls: up to three shown as lines while live, or folded into a
+// Desktop work summary when finished without a reply (collapsed) or over three
+// calls. With a `source` (Mike's own page, never a shared one) each line opens
+// to what the tool did, from a runner with full sync on.
+export function ToolRun({ items, open, collapsed, source }: { items: PageMessage[]; open?: boolean; collapsed?: boolean; source?: { token: string; threadId: string } }) {
   const lines = (
     <ul className="tools">
       {items.map((m) =>
         source ? (
           <ToolLine key={m.seq} m={m} source={source} />
         ) : (
-          <li key={m.seq} id={stepId(m.seq)} title={new Date(m.at).toLocaleString()}>
-            <span className="tool-glyph" aria-hidden="true">
-              {toolGlyph(m.toolKind)}
+          <li key={m.seq} id={stepId(m.seq)} title={new Date(m.at).toLocaleString()} className="tool-static">
+            <span className="work-icon" aria-hidden="true">
+              <ToolIcon kind={m.toolKind} text={m.text} />
             </span>
-            <span>{m.text}</span>
+            <span className="tool-text">{m.text}</span>
           </li>
         ),
       )}
     </ul>
   );
+  if (collapsed && !open) {
+    return (
+      <Worked label={describeToolRun(items)}>
+        <div className="tool-run">{lines}</div>
+      </Worked>
+    );
+  }
   // Inside an opened "Worked for" fold they're already behind a click.
   if (open || items.length <= 3) return <div className="tool-run">{lines}</div>;
   return (
-    <details className="tool-run">
-      <summary>{items.length} tool calls</summary>
-      {lines}
-    </details>
+    <Worked label={describeToolRun(items)}>
+      <div className="tool-run">{lines}</div>
+    </Worked>
   );
 }
 
-function toolGlyph(kind?: string): string {
+function ToolIcon({ kind, text }: { kind?: string; text?: string }) {
   switch (kind) {
     case 'command':
-      return '›';
+      return <Icon.Terminal />;
     case 'read':
-      return '◦';
+      return <Icon.FileText />;
     case 'edit':
     case 'write':
-      return '✎';
+      return <Icon.PencilLine />;
     case 'search':
+      return <Icon.Search />;
     case 'web':
-      return '⌕';
-    default:
-      return '·';
+      return <Icon.Globe />;
+    case 'image':
+      return <Icon.Photo />;
+    default: {
+      const head = text?.trim().toLowerCase() ?? '';
+      if (head.startsWith('read ')) return <Icon.FileText />;
+      if (head.startsWith('edit ') || head.startsWith('write ')) return <Icon.PencilLine />;
+      if (head.startsWith('search ') || head.startsWith('find ') || head.startsWith('grep ')) return <Icon.Search />;
+      if (head.startsWith('bash ') || head.startsWith('run ') || head.startsWith('ran ')) return <Icon.Terminal />;
+      return <Icon.Wrench />;
+    }
   }
 }
 
-// A finished turn's work, folded into one line as on the Mac: "Worked for
-// 4m 12s". Open, it shows the tool lines and what the agent said on the way.
-export function Worked({ ms, children }: { ms?: number; children: ReactNode }) {
+// A finished turn's work, folded into one line as on the Mac: hammer icon,
+// "Worked for 4m 12s" (or a tool summary), and chevron. Open, it shows the
+// tool lines and what the agent said on the way.
+export function Worked({ ms, label, children }: { ms?: number; label?: string; children: ReactNode }) {
   return (
     <details className="worked">
       <summary>
-        {workedTitle(ms)}
-        <span className="chev">›</span>
+        <span className="work-icon" aria-hidden="true">
+          <Icon.Hammer />
+        </span>
+        <span className="work-label">{label ?? workedTitle(ms)}</span>
+        <Icon.Chevron className="chev" />
       </summary>
       <div className="worked-body">{children}</div>
     </details>
   );
 }
 
+// The Mac's live working row: pawprint icon and "Bear with me" (or live status).
+export function WorkingLine({ text }: { text?: string }) {
+  return (
+    <div className="working">
+      <span className="work-icon paw" aria-hidden="true">
+        <Icon.PawPrint />
+      </span>
+      <span>{text || 'Bear with me…'}</span>
+    </div>
+  );
+}
+
 // A shared thread's picture (share:view): `src` for one written in a
 // message's Markdown, otherwise it goes after its row.
-export type Picture = { seq: number; src?: string; url: string; width?: number; height?: number };
+export type Picture = { seq: number; src?: string; url: string; mediaType?: string; width?: number; height?: number };
 
 // A message's text as Markdown, its links opening in a new tab. A picture
 // written as a path on Mike's Mac shows from `pictures` (src to URL) when
@@ -209,6 +267,7 @@ export function MessageText({
 }) {
   // The exact text Markdown reads, so a block's position can be looked up in it.
   const markdown = escapeDestinations(text);
+  const openReview = useContext(OpenReview);
   return (
     <div className="md" id={seq === undefined ? undefined : stepId(seq)}>
       <Markdown
@@ -233,7 +292,15 @@ export function MessageText({
             const at = node?.position;
             const closed = at?.start.offset !== undefined && at.end.offset !== undefined && fenceClosed(markdown, at.start.offset, at.end.offset);
             const draft = fence && closed && draftFrom(fence.language, fence.code);
-            return draft ? <DraftBox draft={draft} /> : <pre {...p}>{children}</pre>;
+            if (draft) return <DraftBox draft={draft} />;
+            if (fence) {
+              return (
+                <CodeBlock language={fence.language} code={fence.code}>
+                  <pre {...p}>{children}</pre>
+                </CodeBlock>
+              );
+            }
+            return <pre {...p}>{children}</pre>;
           },
           a: ({ node: _, href, children, ...p }) => {
             const picture = href ? pictureNumber(href) : undefined;
@@ -242,7 +309,7 @@ export function MessageText({
               if (url) {
                 return (
                   <OutLink className="pasted" href={url} title={`Picture ${picture}, click to open it`}>
-                    <img src={url} alt={`Picture ${picture}`} loading="lazy" />
+                    <BudgetedPicture src={url} alt={`Picture ${picture}`} />
                   </OutLink>
                 );
               }
@@ -251,6 +318,16 @@ export function MessageText({
                   <Icon.Photo />
                   Picture {picture}
                 </span>
+              );
+            }
+            // A Notion card in Mike's own words: a chip, as the Mac and the
+            // phones draw it (nightly parity run, 23 Nov).
+            if (pictureChips && href && isNotionCard(href)) {
+              return (
+                <OutLink className="card-chip" href={href} title="Open this card in Notion">
+                  <Icon.Card />
+                  {children}
+                </OutLink>
               );
             }
             const link = href ? readLink(href) : undefined;
@@ -289,6 +366,20 @@ export function MessageText({
               }
             }
             if (link.kind === 'button') return button ? button(link.id, children) : <>{children}</>;
+            if (link.kind === 'review' && openReview) {
+              return (
+                <a
+                  href="#"
+                  title="Open the design review"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    openReview(link.id);
+                  }}
+                >
+                  {children}
+                </a>
+              );
+            }
             if (link.kind === 'thread' && threadPath) {
               const path = threadPath(link.id);
               return (
@@ -306,6 +397,13 @@ export function MessageText({
             }
             return <>{children}</>;
           },
+          table: ({ children, ...p }) => (
+            <div className="md-table-slot">
+              <div className="md-table-scroll">
+                <table {...p}>{children}</table>
+              </div>
+            </div>
+          ),
           // Only the thread's own stored pictures are drawn; any other web
           // address is a link, never fetched by the page (picture-src.ts).
           img: ({ src, alt }) => {
@@ -320,7 +418,7 @@ export function MessageText({
             }
             return (
               <OutLink href={picture.url}>
-                <img className="picture" src={picture.url} alt={alt ?? ''} loading="lazy" referrerPolicy="no-referrer" />
+                <BudgetedPicture className="picture" src={picture.url} alt={alt ?? ''} referrerPolicy="no-referrer" />
               </OutLink>
             );
           },
@@ -344,6 +442,48 @@ function fenceOf(node: unknown): { language?: string; code: string } | undefined
   const language = classes.map(String).find((c) => c.startsWith('language-'))?.slice('language-'.length);
   const text = (n: HastNode): string => (n.type === 'text' ? (n.value ?? '') : (n.children ?? []).map(text).join(''));
   return { language, code: text(code) };
+}
+
+// A fenced code block with the Desktop header bar (language + Copy button).
+function CodeBlock({ language, code, children }: { language?: string; code: string; children: ReactNode }) {
+  const [status, setStatus] = useState<'Copied' | "Couldn't copy">();
+  const [copying, setCopying] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  const copy = async () => {
+    if (copying) return;
+    clearTimeout(timer.current);
+    setCopying(true);
+    let said: 'Copied' | "Couldn't copy" = 'Copied';
+    try {
+      await navigator.clipboard.writeText(code);
+    } catch {
+      said = "Couldn't copy";
+    } finally {
+      setCopying(false);
+    }
+    setStatus(said);
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setStatus(undefined), 1500);
+  };
+  return (
+    <div className="code-box">
+      <div className="code-head">
+        <span>{language || 'text'}</span>
+        <button
+          type="button"
+          className={status === 'Copied' ? 'code-copy copied' : status ? 'code-copy failed' : 'code-copy'}
+          disabled={copying}
+          onClick={() => void copy()}
+          title="Copy code"
+        >
+          <Icon.Copy />
+          {status ?? 'Copy'}
+        </button>
+      </div>
+      {children}
+    </div>
+  );
 }
 
 // A draft for Mike to send elsewhere: every line where the agent put it,
@@ -454,16 +594,20 @@ export function PlanCard({ m, rows, pictures, threadPath, button }: { m: PageMes
   );
 }
 
-// Pictures that go after a row: an attachment, or what a tool handed back.
+// Pictures and videos that go after a row: an attachment, or what a tool handed back.
 export function Pictures({ items }: { items: Picture[] }) {
   if (!items.length) return null;
   return (
     <div className="pictures">
-      {items.map((p) => (
-        <OutLink key={p.url} href={p.url}>
-          <img className="picture" src={p.url} alt="" loading="lazy" width={p.width} height={p.height} />
-        </OutLink>
-      ))}
+      {items.map((p) =>
+        p.mediaType?.startsWith('video/') ? (
+          <video key={p.url} className="picture" src={p.url} controls playsInline preload="metadata" width={p.width} height={p.height} />
+        ) : (
+          <OutLink key={p.url} href={p.url}>
+            <BudgetedPicture className="picture" src={p.url} alt="" width={p.width} height={p.height} />
+          </OutLink>
+        ),
+      )}
     </div>
   );
 }

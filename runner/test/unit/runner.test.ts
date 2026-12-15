@@ -2,11 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { FakeAccounts, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
+import { FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
 import { checkSequence, checkSummary } from '../helpers/protocol-check.ts';
 import { makePng } from '../helpers/png.ts';
-import { RpcError } from '../../src/protocol.ts';
-import { askedLine, requestLine, UNTIL_RESTART, WROTE_INSTEAD } from '../../src/runner.ts';
+import { AGENT_MESSAGE_PREFIX, RpcError, type ModelChoice } from '../../src/protocol.ts';
+import { MODEL_LIST_REFRESH_MS, MODEL_LIST_RETRY_MS, MODEL_LIST_TIMEOUT_MS, SessionNotFoundError } from '../../src/adapters/types.ts';
+import { askedLine, onMissingDisk, UNTIL_RESTART, WROTE_INSTEAD } from '../../src/runner.ts';
 import { PATIENCE_MS } from '../helpers/patience.ts';
 
 const MIN = 60_000;
@@ -52,19 +53,21 @@ test('deltas are coalesced, carry the last seq, and inProgress shows the partial
   const { thread } = create(h);
   const s = h.adapter.last;
   s.init();
+  const deltas = () => h.events(thread.id).filter((e) => e.type === 'assistant.text.delta');
   s.delta('m1:0', 'Hel');
+  assert.deepEqual(deltas().map((d) => d.text), ['Hel'], 'the first delta goes at once');
   s.delta('m1:0', 'lo ');
   s.delta('m1:0', 'there');
-  assert.equal(h.events(thread.id).filter((e) => e.type === 'assistant.text.delta').length, 0, 'nothing sent before the flush interval');
+  assert.equal(deltas().length, 1, 'the next ones wait for the flush interval');
   const page = h.runner.events(thread.id);
   assert.deepEqual(page.inProgress, [{ itemId: 'm1:0', type: 'assistant.text', text: 'Hello there' }]);
-  const deltas = h.events(thread.id).filter((e) => e.type === 'assistant.text.delta');
-  assert.equal(deltas.length, 1, 'events() flushed one coalesced delta');
-  assert.equal(deltas[0].text, 'Hello there');
-  assert.equal(deltas[0].seq, 2);
+  assert.equal(deltas().length, 2, 'events() flushed one coalesced delta');
+  assert.equal(deltas()[1].text, 'lo there');
+  assert.equal(deltas()[1].seq, 2);
   s.delta('m1:0', '!');
+  assert.equal(deltas().length, 2, 'events() flushing counts as a send');
   h.clock.advance(40);
-  assert.equal(h.events(thread.id).filter((e) => e.type === 'assistant.text.delta').length, 2);
+  assert.equal(deltas().length, 3);
   s.text('m1:0', 'Hello there!');
   assert.deepEqual(h.runner.events(thread.id).inProgress, []);
   s.result('completed', 0.01);
@@ -83,6 +86,38 @@ test('deltas are coalesced, carry the last seq, and inProgress shows the partial
   assert.equal(t.needsYou, true);
   assert.equal(t.costUsd, 0.01);
   assert.equal(h.runner.markSeen(thread.id, t.lastSeq).thread.needsYou, false);
+});
+
+test('deltas are leading and trailing: at once after a quiet interval, then at most one flush per 33 ms', () => {
+  const h = makeHarness();
+  const { thread } = create(h);
+  const s = h.adapter.last;
+  s.init();
+  const sent = () => h.events(thread.id).filter((e) => e.type === 'assistant.text.delta').map((e) => e.text);
+  s.delta('m1:0', 'a');
+  assert.deepEqual(sent(), ['a'], 'the first word is sent with no wait');
+  h.clock.advance(10);
+  s.delta('m1:0', 'b');
+  h.clock.advance(5);
+  s.delta('m1:0', 'c');
+  h.clock.advance(17);
+  assert.deepEqual(sent(), ['a'], 'inside the interval they wait');
+  h.clock.advance(1);
+  assert.deepEqual(sent(), ['a', 'bc'], '33 ms after the last send, not after the first wait');
+  h.clock.advance(5);
+  s.delta('m1:0', 'd');
+  h.clock.advance(27);
+  assert.deepEqual(sent(), ['a', 'bc']);
+  h.clock.advance(1);
+  assert.deepEqual(sent(), ['a', 'bc', 'd']);
+  // A quiet spell (a tool running): the next item's first delta goes at once.
+  s.text('m1:0', 'abcd');
+  h.clock.advance(500);
+  s.delta('m2:0', 'e');
+  assert.deepEqual(sent(), ['a', 'bc', 'd', 'e']);
+  s.text('m2:0', 'e');
+  s.result();
+  assert.deepEqual(checkSequence(h.events(thread.id)), []);
 });
 
 test('seq replay: events pages and subscribe backlog have no gaps', () => {
@@ -651,11 +686,12 @@ test('a dated snooze or a message clears an until-restart snooze', () => {
 test('an archive says who did it, and Alex\'s verdict goes in the thread', () => {
   const h = makeHarness();
   const { thread } = create(h);
-  // ⌘E or a swipe: Alex, no verdict, no note.
+  // ⌘E or a swipe: Alex, no verdict, and a plain line saying who and when
+  // (place-notes.ts).
   const plain = h.runner.update({ threadId: thread.id, archived: true }).thread;
   assert.equal(plain.archivedBy, 'mike');
   assert.equal(plain.archiveVerdict, undefined);
-  assert.ok(!h.events(thread.id).some((e) => e.type === 'system.note' && /Archived by you/.test(e.text)));
+  assert.match(h.events(thread.id).filter((e) => e.type === 'system.note').at(-1).text, /^Archived by you on /);
   // Back, then the done card's menu: the verdict, and a note saying it.
   h.runner.update({ threadId: thread.id, archived: false });
   assert.equal(h.runner.get(thread.id).archivedBy, undefined, 'only while archived');
@@ -719,6 +755,226 @@ test('changing account or folder starts a new native session with a handoff note
   s2.init();
   s2.result('completed', 0.004);
   assert.equal(h.runner.get(thread.id).costUsd, 0.014);
+});
+
+// Yukihiro Shinoda's fork (29 Nov 2026): a thread whose folder was deleted
+// failed every turn with "Folder not found" until Mike picked another.
+// A thread whose folder is gone, with its CLI released.
+async function folderGone(h: ReturnType<typeof makeHarness>, extra: Record<string, unknown> = {}, adapter = h.adapter) {
+  const cwd = tmpDir();
+  const { thread } = create(h, { cwd, ...extra });
+  const s = adapter.last;
+  s.init();
+  s.text('m1:0', 'The tests pass now.');
+  s.result('completed', 0.01);
+  h.clock.advance(30 * MIN);
+  await tick();
+  assert.equal(h.runner.get(thread.id).live, false);
+  fs.rmSync(cwd, { recursive: true, force: true });
+  return { thread, cwd, s };
+}
+
+const escaped = (p: string) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+test('a thread whose folder was deleted carries on in the default folder, and the agent is told it is a different one', async () => {
+  const h = makeHarness();
+  const { thread, cwd } = await folderGone(h);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  const to = h.cfg.defaults.cwd;
+  assert.equal(h.runner.get(thread.id).cwd, to);
+  const s2 = h.adapter.last;
+  assert.equal(h.adapter.sessions.length, 2);
+  assert.equal(s2.opts.cwd, to);
+  const sent = s2.sent[0].text;
+  assert.match(sent, new RegExp(`Your folder ${escaped(cwd)} isn't there any more, so this thread now runs in ${escaped(to)}`));
+  assert.match(sent, /It's a different folder: nothing that was in .* is here, and it isn't that project or checkout\./);
+  assert.ok(sent.endsWith('Now commit it'));
+  const note = h.events(thread.id).find((e) => e.type === 'system.note' && e.folder === true);
+  assert.equal(note?.text, `Moved to the default folder, ${to}: this thread's folder ${cwd} wasn't there.`);
+  assert.equal(note?.turnId, undefined, 'between turns, so it never folds into the next one');
+  assert.ok(!h.events(thread.id).some((e) => e.type === 'error'));
+  s2.init();
+  s2.result();
+  assert.equal(h.events(thread.id).at(-1).outcome, 'completed');
+  // Told once.
+  h.runner.send(thread.id, 'And push');
+  await tick();
+  assert.ok(!h.adapter.last.sent.at(-1)!.text.includes("isn't there any more"));
+});
+
+test('a Codex thread whose folder was deleted resumes its session in the default folder', async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts(withCodex()) });
+  const { thread, cwd, s } = await folderGone(h, { accountId: 'codex-main' }, h.codex);
+  h.runner.send(thread.id, 'carry on');
+  await tick();
+  const s2 = h.codex.last;
+  assert.equal(s2.opts.resume, true);
+  assert.equal(s2.opts.sessionId, s.opts.sessionId);
+  assert.equal(s2.opts.cwd, h.cfg.defaults.cwd);
+  assert.match(s2.sent[0].text, new RegExp(`^\\[Threadbear\\] Your folder ${escaped(cwd)} isn't there any more`));
+});
+
+test("a thread whose folder was deleted stays put when the default folder is a git checkout, or it was the thread's own worktree", async () => {
+  // The default folder is someone's repo: the agent could take it for its own.
+  const h = makeHarness();
+  fs.mkdirSync(path.join(h.cfg.defaults.cwd, '.git'));
+  const { thread, cwd } = await folderGone(h);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  assert.equal(h.runner.get(thread.id).cwd, cwd);
+  assert.match(h.events(thread.id).findLast((e) => e.type === 'turn.completed')?.error ?? '', /^Folder not found/);
+
+  // A link to a folder inside a checkout is in that checkout.
+  const h3 = makeHarness();
+  const repo = tmpDir();
+  fs.mkdirSync(path.join(repo, '.git'));
+  fs.mkdirSync(path.join(repo, 'src'));
+  h3.cfg.defaults.cwd = path.join(tmpDir(), 'default');
+  fs.symlinkSync(path.join(repo, 'src'), h3.cfg.defaults.cwd);
+  const linked = await folderGone(h3);
+  h3.runner.send(linked.thread.id, 'Now commit it');
+  await tick();
+  assert.equal(h3.runner.get(linked.thread.id).cwd, linked.cwd);
+
+  // Its own worktree: the branch may still hold its work.
+  const h2 = makeHarness();
+  const gone = await folderGone(h2);
+  h2.runner.threads.get(gone.thread.id)!.rec.worktree = { repo: 'app', mainCheckout: tmpDir(), path: gone.cwd, branch: 'thread/x', base: 'abc' };
+  h2.runner.send(gone.thread.id, 'Now commit it');
+  await tick();
+  assert.equal(h2.runner.get(gone.thread.id).cwd, gone.cwd);
+  assert.match(h2.events(gone.thread.id).findLast((e) => e.type === 'turn.completed')?.error ?? '', /^Folder not found/);
+});
+
+test('a command to a thread whose folder was deleted waits for a message to move it', async () => {
+  const h = makeHarness();
+  const { thread, cwd } = await folderGone(h);
+  h.runner.send(thread.id, '/compact');
+  await tick();
+  assert.equal(h.runner.get(thread.id).cwd, cwd);
+  assert.equal(h.adapter.sessions.length, 1, 'no CLI started for it');
+  assert.ok(h.events(thread.id).some((e) => e.type === 'system.note' && e.text === `This thread's folder ${cwd} isn't there, so it moves to the default folder with your next message. Send one first, then /compact again.`));
+});
+
+test('a folder on a disk that is not plugged in is not taken for a deleted one', () => {
+  assert.equal(onMissingDisk('/Volumes/No Such Disk 7f3a/work/app'), true);
+  assert.equal(onMissingDisk('/mnt/nosuchdisk7f3a/app'), true);
+  assert.equal(onMissingDisk('/nosuchtop7f3a/app'), true);
+  assert.equal(onMissingDisk(path.join(tmpDir(), 'gone', 'app')), false);
+  // Codex's review, 1 Dec 2026: the mount point an unplugged disk leaves
+  // behind in the folders Linux mounts a user's disks in.
+  const root = fs.realpathSync(tmpDir());
+  for (const at of ['run/media/mike/workdrive', 'media/mike/workdrive']) {
+    fs.mkdirSync(path.join(root, at), { recursive: true });
+    assert.equal(onMissingDisk(path.join(root, at, 'project'), root), true, at);
+  }
+  // A link to a disk that isn't there, whose target has gone with it.
+  const home = path.join(root, 'home', 'mike');
+  fs.mkdirSync(home, { recursive: true });
+  fs.symlinkSync(path.join(root, 'mnt', 'gonedrive'), path.join(home, 'work'));
+  assert.equal(onMissingDisk(path.join(home, 'work', 'project'), root), true);
+  assert.equal(onMissingDisk(path.join(home, 'work'), root), true);
+  // Or to the mount point it left behind.
+  fs.mkdirSync(path.join(root, 'mnt', 'leftdrive'), { recursive: true });
+  fs.symlinkSync(path.join(root, 'mnt', 'leftdrive'), path.join(home, 'left'));
+  assert.equal(onMissingDisk(path.join(home, 'left', 'project'), root), true);
+  // A folder deleted from one that's there is still deleted.
+  assert.equal(onMissingDisk(path.join(home, 'project'), root), false);
+});
+
+// Codex's review, 1 Dec 2026: a session that couldn't be found is started
+// afresh with the turn's message, which must still say the folder moved.
+test("a fresh session put in for one that couldn't be found is told the folder moved too", async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts(withCodex()) });
+  const { thread, cwd } = await folderGone(h, { accountId: 'codex-main' }, h.codex);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  const s2 = h.codex.last;
+  assert.match(s2.sent[0].text, /isn't there any more/);
+  s2.sink.exited(new SessionNotFoundError('gone'));
+  await tick();
+  const s3 = h.codex.last;
+  assert.notEqual(s3, s2);
+  const sent = s3.sent.at(-1)!.text;
+  assert.match(sent, new RegExp(`Your folder ${escaped(cwd)} isn't there any more`));
+  assert.ok(sent.endsWith('Now commit it'));
+  assert.equal(sent.split("isn't there any more").length, 2, 'once');
+});
+
+// Codex's third review, 1 Dec 2026: a fresh session after Mike picked
+// another folder mustn't be told the old move, which names the wrong one.
+test("a fresh session after picking another folder isn't told the old move", async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts(withCodex()) });
+  const { thread } = await folderGone(h, { accountId: 'codex-main' }, h.codex);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  const s2 = h.codex.last;
+  assert.match(s2.sent[0].text, /isn't there any more/);
+  const picked = tmpDir();
+  h.runner.update({ threadId: thread.id, cwd: picked });
+  s2.sink.exited(new SessionNotFoundError('gone'));
+  await tick();
+  assert.ok(!h.codex.sessions.slice(h.codex.sessions.indexOf(s2) + 1).some((s) => s.sent.some((m) => m.text.includes("isn't there any more"))));
+});
+
+// Codex's third review, 1 Dec 2026: Codex takes a message while it starts
+// and drops it unread on Stop, so the notice it carried goes with the next.
+test("Stop before the CLI read a moved thread's message keeps its notice for the next one", async () => {
+  const h = makeHarness();
+  const { thread } = await folderGone(h);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  const s2 = h.adapter.last;
+  assert.match(s2.sent[0].text, /isn't there any more/);
+  const id = s2.sent[0].id!;
+  h.runner.interrupt(thread.id);
+  s2.result('interrupted', 0, undefined, { unreceived: [id], answered: [id], usage: { inputTokens: 0, outputTokens: 0 } });
+  await tick();
+  h.runner.send(thread.id, 'Try again');
+  await tick();
+  const last = h.adapter.last.sent.at(-1)!.text;
+  assert.equal(last.split("isn't there any more").length, 2, 'told, once');
+  assert.match(last, /Try again/);
+});
+
+// Codex's fourth review, 1 Dec 2026: only the message that carried the
+// notice going unread brings it back, not a later one.
+test("Stop dropping a later message doesn't tell a moved thread's notice twice", async () => {
+  const h = makeHarness();
+  const { thread } = await folderGone(h);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  const s2 = h.adapter.last;
+  s2.init();
+  const first = s2.sent[0].id!;
+  s2.out({ kind: 'messageState', id: first, state: 'started' });
+  s2.text('w', 'Committing.');
+  h.runner.send(thread.id, 'and push');
+  const later = s2.sent.at(-1)!.id!;
+  h.runner.interrupt(thread.id);
+  s2.result('interrupted', 0, undefined, { unreceived: [later], answered: [later], usage: { inputTokens: 50 } });
+  await tick();
+  h.runner.send(thread.id, 'Try again');
+  await tick();
+  assert.ok(!h.adapter.last.sent.at(-1)!.text.includes("isn't there any more"));
+});
+
+// Codex's review, 1 Dec 2026: a notice still waiting for the agent names the
+// folder it was moved to; once Mike picks another it's wrong, so it goes.
+test("picking another folder drops a moved thread's notice that hasn't gone yet", async () => {
+  const h = makeHarness();
+  const { thread } = await folderGone(h);
+  const st = h.runner.threads.get(thread.id)!;
+  assert.ok(h.runner.leaveMissingFolder(st));
+  assert.equal(typeof st.rec.agentNotice, 'string');
+  const picked = tmpDir();
+  h.runner.update({ threadId: thread.id, cwd: picked });
+  assert.equal(st.rec.agentNotice, undefined);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  assert.equal(h.adapter.last.opts.cwd, picked);
+  assert.ok(!h.adapter.last.sent.some((m) => m.text.includes("isn't there any more")));
 });
 
 test('a send while the CLI is shutting down waits for it, then starts the next one', async () => {
@@ -825,6 +1081,117 @@ test('the model list comes from the adapter at startup and reaches clients', asy
   };
   await h.runner.probeModels();
   assert.equal(h.runner.hello().accounts[0].models?.length, 1);
+});
+
+test('model probes run independently, release a hung login at the deadline, and ignore its late answer', async () => {
+  const claude = new FakeAdapter();
+  const opencode = new FakeAdapter('opencode');
+  const late = Promise.withResolvers<ModelChoice[]>();
+  const opus = { id: 'opus', model: 'claude-opus-4-6', title: 'Opus' };
+  const gpt = { id: 'gpt-open', model: 'gpt-open', title: 'GPT in OpenCode' };
+  let signal: AbortSignal | undefined;
+  let claudeCalls = 0;
+  let openCalls = 0;
+  claude.models = async (_account, probeSignal) => {
+    signal = probeSignal;
+    return ++claudeCalls === 1 ? late.promise : [opus];
+  };
+  opencode.models = async () => {
+    openCalls++;
+    return [gpt];
+  };
+  const h = makeHarness(undefined, {}, {
+    adapters: { claude, opencode },
+    accounts: new FakeAccounts([
+      { id: 'claude-main', provider: 'claude', title: 'Claude', configDir: '/tmp/claude' },
+      { id: 'opencode-main', provider: 'opencode', title: 'OpenCode', configDir: '/tmp/open' },
+    ]),
+  });
+  const probe = h.runner.probeModels();
+  await tick();
+  assert.deepEqual(h.runner.hello().accounts.find((a) => a.id === 'opencode-main')?.models, [gpt]);
+  assert.equal(claudeCalls, 1);
+  assert.equal(openCalls, 1);
+  assert.equal(signal?.aborted, false);
+  const firstSignal = signal;
+  h.clock.advance(MODEL_LIST_TIMEOUT_MS);
+  await probe;
+  assert.equal(firstSignal?.aborted, true);
+  assert.equal(h.runner.hello().accounts.find((a) => a.id === 'claude-main')?.models, undefined);
+  await h.runner.probeModels((a) => a.provider === 'claude');
+  assert.equal(claudeCalls, 2);
+  late.resolve([]);
+  await tick();
+  assert.deepEqual(h.runner.hello().accounts.find((a) => a.id === 'claude-main')?.models, [opus]);
+});
+
+test("a model list that couldn't be read is read again a while later, and again when the login's install changes", async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts([{ id: 'claude-main', provider: 'claude', title: 'Claude', configDir: '/tmp/claude' }]) });
+  const opus = { id: 'opus', model: 'claude-opus-4-6', title: 'Opus' };
+  const sonnet = { id: 'sonnet', model: 'claude-sonnet-5-5', title: 'Sonnet' };
+  let calls = 0;
+  let fail = true;
+  let list = [opus];
+  let key = '/a/agy_acp_server.par';
+  Object.assign(h.adapter, { binaryKey: () => key });
+  h.adapter.models = async () => {
+    calls++;
+    if (fail) throw new Error('cold start');
+    return list;
+  };
+  const models = () => h.runner.hello().accounts.find((a) => a.id === 'claude-main')?.models;
+  await h.runner.probeModels();
+  assert.equal(calls, 1);
+  assert.equal(models(), undefined);
+  fail = false;
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(calls, 1, 'not straight away');
+  h.clock.advance(MODEL_LIST_RETRY_MS);
+  h.runner.rescanAccounts();
+  await tick();
+  await tick();
+  assert.equal(calls, 2);
+  assert.deepEqual(models(), [opus]);
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(calls, 2, 'read once it has a list');
+  key = '/home/me/.local/bin/agy';
+  list = [opus, sonnet];
+  h.runner.rescanAccounts();
+  await tick();
+  await tick();
+  assert.equal(calls, 3, 'its install changed');
+  assert.deepEqual(models(), [opus, sonnet]);
+});
+
+test("a login's model list is read again an hour on, so a model the lab adds turns up without a restart", async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts([{ id: 'claude-main', provider: 'claude', title: 'Claude', configDir: '/tmp/claude' }]) });
+  const opus = { id: 'opus', model: 'claude-opus-5-5', title: 'Opus' };
+  const newer = { id: 'fable', model: 'claude-fable-5-2', title: 'Fable' };
+  let calls = 0;
+  let list = [opus];
+  h.adapter.models = async () => {
+    calls++;
+    return list;
+  };
+  const models = () => h.runner.hello().accounts.find((a) => a.id === 'claude-main')?.models;
+  await h.runner.probeModels();
+  assert.deepEqual(models(), [opus]);
+  list = [newer, opus];
+  h.clock.advance(MODEL_LIST_REFRESH_MS - 1);
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(calls, 1, 'not before the hour');
+  h.clock.advance(1);
+  h.runner.rescanAccounts();
+  await tick();
+  await tick();
+  assert.equal(calls, 2);
+  assert.deepEqual(models(), [newer, opus]);
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(calls, 2, 'then not again until the next hour');
 });
 
 test('a CLI that dies mid-turn fails the turn with an error event', () => {
@@ -2528,83 +2895,6 @@ test('asked: a thread from before it learns it from its log on restart', () => {
   assert.equal(h.restart().runner.get(thread.id).asked, 'Fix the tests more detail here');
 });
 
-test('request: the summary carries Alex\'s first message, and keeps it as he sends more', () => {
-  const h = makeHarness();
-  const { thread } = create(h);
-  assert.equal(thread.request, 'Fix the tests more detail here');
-  h.adapter.last.init();
-  h.adapter.last.result();
-  h.runner.send(thread.id, 'And the lint too', [], { origin: 'phone' });
-  const t = h.runner.get(thread.id);
-  assert.equal(t.asked, 'And the lint too');
-  assert.equal(t.request, 'Fix the tests more detail here');
-  assert.deepEqual(checkSummary(t), []);
-});
-
-test('request: a schedule\'s, the runner\'s or another agent\'s message isn\'t it; his first one after is', () => {
-  const h = makeHarness();
-  const { thread } = create(h, { text: 'Nightly check', origin: 'schedule', scheduleId: 'sc1', title: 'Nightly' });
-  assert.equal(thread.request, undefined);
-  h.adapter.last.init();
-  h.adapter.last.result();
-  h.runner.send(thread.id, '[Sent by the agent in the thread abc] hello');
-  assert.equal(h.runner.get(thread.id).request, undefined);
-  h.adapter.last.result();
-  h.runner.send(thread.id, 'Carry on', [], { origin: 'runner' });
-  assert.equal(h.runner.get(thread.id).request, undefined);
-  h.adapter.last.result();
-  h.runner.send(thread.id, 'Why did it fail?');
-  assert.equal(h.runner.get(thread.id).request, 'Why did it fail?');
-});
-
-test('request: one line of at most 200 characters, by the same rules as asked', () => {
-  const long = `Look at\n\nthe ${'x'.repeat(300)}`;
-  const line = requestLine({ text: long })!;
-  assert.equal(line.length, 200);
-  assert.ok(line.startsWith('Look at the x'));
-  assert.ok(!line.includes('\n'));
-  assert.equal(askedLine({ text: long })!.length, 140);
-  assert.equal(requestLine({ text: 'Carry on', origin: 'runner' }), undefined);
-  const review = { id: 'r1', title: 'Grey line', status: 'answered', options: [{ id: 'C', title: 'What you asked', path: '/c.png' }] } as never;
-  assert.equal(requestLine({ text: 'Review: Grey line (r1)\n\nPicked C. What you asked.', reviewId: 'r1', reviewResponse: { pickedId: 'C', notes: {} } }, [review]), 'Picked What you asked');
-});
-
-test('request: a thread from before it learns it from the start of its log on restart', () => {
-  const h = makeHarness();
-  const { thread } = create(h);
-  h.adapter.last.init();
-  h.adapter.last.result();
-  h.runner.send(thread.id, 'And the lint too');
-  h.adapter.last.result();
-  h.runner.flush();
-  const file = path.join(h.home, 'threads', thread.id, 'thread.json');
-  const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
-  delete rec.request;
-  fs.writeFileSync(file, JSON.stringify(rec));
-  const t = h.restart().runner.get(thread.id);
-  assert.equal(t.request, 'Fix the tests more detail here', 'his first, not his last');
-  assert.equal(t.asked, 'And the lint too');
-});
-
-test('request: one whose first message of his is past the first 300 events has none, and his next isn\'t it', () => {
-  const h = makeHarness();
-  const { thread } = create(h, { text: 'Nightly check', origin: 'schedule', scheduleId: 'sc1', title: 'Nightly' });
-  h.adapter.last.init();
-  h.adapter.last.result();
-  for (let i = 0; i < 300; i++) h.runner.note(thread.id, `note ${i}`);
-  h.runner.send(thread.id, 'Why did it fail?');
-  h.adapter.last.result();
-  h.runner.flush();
-  const file = path.join(h.home, 'threads', thread.id, 'thread.json');
-  const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
-  delete rec.request;
-  fs.writeFileSync(file, JSON.stringify(rec));
-  const h2 = h.restart();
-  assert.equal(h2.runner.get(thread.id).request, undefined);
-  h2.runner.send(thread.id, 'Try again');
-  assert.equal(h2.runner.get(thread.id).request, undefined, 'not his first');
-});
-
 // Found by the CLI session table (cli-session.ts): a setting the CLI refused
 // asked for a fresh CLI whenever the refusal landed, so one that came after
 // that CLI had gone and another had started asked the new one, which had
@@ -2662,4 +2952,188 @@ test('a CLI whose end throws at once is still let go', async () => {
   h.runner.send(thread.id, 'back again');
   await tick();
   assert.notEqual(h.adapter.last, first, 'a new CLI took the message');
+});
+
+test('carry-on follow-ups survive non-Mike wakes unless replaced, cleared, switched to needs-you, or Mike replies', async () => {
+  const h = makeHarness();
+  const { thread } = create(h);
+  const s = h.adapter.last;
+  s.init();
+  const endTurn = (sess: typeof s, id: string, input: Record<string, unknown>) => {
+    sess.out({ kind: 'event', event: { type: 'tool.call', itemId: id, name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input } });
+    sess.out({ kind: 'event', event: { type: 'tool.result', itemId: id, ok: true, text: 'Noted.', truncated: false, images: [] } });
+  };
+  const lastDone = (harness: typeof h) => harness.events(thread.id).filter((e) => e.type === 'turn.completed').at(-1)!;
+
+  // Turn 1: agent leaves pick-one carry-ons with a recommendation.
+  endTurn(s, 'e1', { needs: 'nothing', next: ['Option A', 'Option B'], nextPick: 'one', nextSuggested: 1 });
+  s.text('m1', 'Finished the investigation.');
+  s.result('completed');
+  assert.deepEqual(lastDone(h).next, ['Option A', 'Option B']);
+  assert.equal(lastDone(h).nextPick, 'one');
+  assert.equal(lastDone(h).nextSuggested, 1);
+
+  // Persisted on ThreadRecord across a runner restart.
+  h.runner.flush();
+  const h2 = h.restart();
+  assert.deepEqual(h2.runner.get(thread.id).needs, 'nothing');
+
+  // Non-Mike wake (e.g. a review or message from another thread): reminder is injected once per turn.
+  h2.runner.send(thread.id, 'Codex review came back clean.', [], { origin: 'runner' });
+  await tick();
+  const s2 = h2.adapter.last;
+  s2.init();
+  assert.match(s2.sent[0].text, /\[Threadbear note: your previous turn left these carry-on items for the user \(pick one\): 1\. "Option A"; 2\. "Option B" \(recommended\)\./);
+  assert.match(s2.sent[0].text, /Codex review came back clean\./);
+  // A second non-Mike steer in the same turn does not repeat the reminder.
+  h2.runner.send(thread.id, 'Second automated note.', [], { origin: 'runner' });
+  assert.equal(s2.sent[1].text, 'Second automated note.');
+  // Follow-up Done turn omits `next`: prior carry-ons are carried forward automatically.
+  endTurn(s2, 'e2', { needs: 'nothing' });
+  s2.text('m2', 'Noted the clean review.');
+  s2.result('completed', undefined, undefined, { answered: [s2.sent[0].id!, s2.sent[1].id!] });
+  assert.deepEqual(lastDone(h2).next, ['Option A', 'Option B']);
+  assert.equal(lastDone(h2).nextPick, 'one');
+  assert.equal(lastDone(h2).nextSuggested, 1);
+
+  // Non-Mike wake from another thread where the agent replaces `next`.
+  h2.runner.send(thread.id, `${AGENT_MESSAGE_PREFIX}"Helper" (12345678)]\n\nAnother update.`);
+  endTurn(s2, 'e3', { needs: 'nothing', next: ['Fresh step'] });
+  s2.text('m3', 'Updated.');
+  s2.result('completed');
+  assert.deepEqual(lastDone(h2).next, ['Fresh step']);
+  assert.equal(lastDone(h2).nextPick, undefined);
+  assert.equal(lastDone(h2).nextSuggested, undefined);
+
+  // Non-Mike wake where the agent explicitly passes `next: []` to clear.
+  h2.runner.send(thread.id, 'Issue resolved.', [], { origin: 'runner' });
+  endTurn(s2, 'e4', { needs: 'nothing', next: [] });
+  s2.text('m4', 'All clear now.');
+  s2.result('completed');
+  assert.equal(lastDone(h2).next, undefined);
+
+  // Set carry-ons again, then switch to needs: 'you' -> carry-ons are dropped.
+  h2.runner.send(thread.id, 'Do something else');
+  endTurn(s2, 'e5', { needs: 'nothing', next: ['Follow up'] });
+  s2.text('m5', 'Done.');
+  s2.result('completed');
+  assert.deepEqual(lastDone(h2).next, ['Follow up']);
+
+  h2.runner.send(thread.id, 'Review found an issue.', [], { origin: 'runner' });
+  endTurn(s2, 'e6', { needs: 'you', asks: [{ action: 'Approve the fix?' }] });
+  s2.text('m6', 'Need your sign-off.');
+  s2.result('completed');
+  assert.equal(lastDone(h2).next, undefined);
+
+  // Set carry-ons again, then Mike replies -> no reminder injected and carry-ons are cleared.
+  h2.runner.send(thread.id, 'Approved');
+  endTurn(s2, 'e7', { needs: 'nothing', next: ['Check prod'] });
+  s2.text('m7', 'Shipped.');
+  s2.result('completed');
+  assert.deepEqual(lastDone(h2).next, ['Check prod']);
+
+  const beforeMike = s2.sent.length;
+  h2.runner.send(thread.id, 'Thanks!');
+  assert.equal(s2.sent[beforeMike].text, 'Thanks!');
+  endTurn(s2, 'e8', { needs: 'nothing' });
+  s2.text('m8', 'Anytime!');
+  s2.result('completed');
+  assert.equal(lastDone(h2).next, undefined);
+});
+
+test('quiet archived threads defer opening event logs until opened while threadIds and sharedSummaries avoid loading patches', async () => {
+  const root = tmpDir();
+  const project = path.join(root, 'app');
+  fs.mkdirSync(path.join(project, 'convex'), { recursive: true });
+  fs.writeFileSync(path.join(project, '.env.local'), 'CONVEX_DEPLOYMENT=dev:quick-fox-77\n');
+  fs.writeFileSync(path.join(project, 'package.json'), '{}');
+  const h = makeHarness(undefined, {}, { panelsRoot: root });
+  const { thread: active } = create(h, { cwd: project });
+  h.adapter.last.init();
+  h.adapter.last.result();
+  const { thread: archived } = create(h, { cwd: project });
+  h.adapter.last.init();
+  h.adapter.last.result();
+  h.runner.update({ threadId: archived.id, archived: true });
+  h.runner.flush();
+
+  const h2 = h.restart();
+  assert.equal(h2.store.hasLog(active.id), true, 'active thread opens its log on start');
+  assert.equal(h2.store.hasLog(archived.id), false, 'quiet archived thread skips opening its log on start');
+
+  // listedIds(), sharedSummaries() and list(['archived']) do not trigger patch loads on archived threads.
+  assert.ok(h2.runner.listedIds().includes(archived.id));
+  assert.deepEqual(h2.runner.sharedSummaries(), []);
+  assert.ok(h2.runner.list(['archived']).some((t) => t.id === archived.id));
+  assert.equal(h2.runner.threads.get(archived.id)?.rt.patches, undefined, 'listedIds/sharedSummaries/list do not load patches on archived threads');
+
+  // Opening the archived thread via warmPatches (as threads.subscribe does)
+  // loads panels and patches on demand and notifies clients.
+  const updates: string[] = [];
+  const off = h2.runner.onNotification((n) => {
+    if (n.method === 'thread.updated' && n.params.thread.id === archived.id && n.params.thread.panels?.some((p) => p.id === 'convex.dashboard')) {
+      updates.push(n.params.thread.id);
+    }
+  });
+  h2.runner.warmPatches(h2.runner.threads.get(archived.id)!);
+  h2.runner.flush();
+  await h2.runner.patchesIdle();
+  off();
+  assert.ok(updates.includes(archived.id), 'warmPatches pushes panels for an archived thread opened via subscribe');
+  assert.ok(h2.runner.threads.get(archived.id)?.rt.patches?.loaded, 'warmPatches loads folder patches for archived threads');
+
+  // Once opened, invalidating patches (e.g. project or folder change) refreshes them.
+  const openedState = h2.runner.threads.get(archived.id)!;
+  openedState.rt.patches!.at = -Infinity;
+  h2.runner.summary(openedState);
+  await h2.runner.patchesIdle();
+  assert.ok(openedState.rt.patches!.at > 0, 'invalidated patches on an opened archived thread refresh on summary');
+
+  // Opening its event log and calling get() also work normally.
+  const ev = h2.runner.events(archived.id);
+  assert.equal(h2.store.hasLog(archived.id), true);
+  assert.equal(ev.lastSeq, h2.runner.threads.get(archived.id)?.rec.lastSeq);
+  const opened = h2.runner.get(archived.id);
+  assert.ok(opened.panels?.some((p) => p.id === 'convex.dashboard'), 'get() loads panels for archived threads');
+});
+
+test('markSeen on an already-seen thread is a no-op and does not emit thread.updated', () => {
+  const h = makeHarness();
+  const { thread } = create(h);
+  h.adapter.last.init();
+  h.adapter.last.result();
+  h.runner.markSeen(thread.id, h.runner.get(thread.id).lastSeq);
+  h.runner.flush();
+
+  const updates: string[] = [];
+  const off = h.runner.onNotification((n) => {
+    if (n.method === 'thread.updated' && n.params.thread.id === thread.id) updates.push(thread.id);
+  });
+  h.runner.markSeen(thread.id, h.runner.get(thread.id).lastSeq);
+  h.runner.flush();
+  off();
+  assert.deepEqual(updates, []);
+});
+
+
+
+test('opening the picker refreshes Codex in the background and shares recent reads', async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts(withCodex()) });
+  let reads = 0;
+  h.adapter.models = () => { throw new Error('unexpected Claude probe'); };
+  h.codex.models = async () => { reads++; return [{ id: 'new', title: 'New', model: 'new' }]; };
+  h.runner.refreshPickerModels();
+  h.runner.refreshPickerModels();
+  await tick();
+  await tick();
+  assert.equal(reads, 1);
+  assert.equal(h.runner.hello().accounts.find((a) => a.provider === 'codex')?.models?.[0].id, 'new');
+  h.clock.advance(MIN - 1);
+  h.runner.refreshPickerModels();
+  await tick();
+  assert.equal(reads, 1);
+  h.clock.advance(1);
+  h.runner.refreshPickerModels();
+  await tick();
+  assert.equal(reads, 2);
 });

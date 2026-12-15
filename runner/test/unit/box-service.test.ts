@@ -10,6 +10,7 @@ import { BOX_RUNNER, boxBackend, later, LOGIN, OWNER, THREAD } from '../helpers/
 import { fakeFly } from '../helpers/fake-fly.ts';
 
 const sync = load('sync');
+const { SENDER_GONE_NOTE } = load('commandSender') as Record<string, string>;
 const relay = load('relay');
 const phone = load('phone');
 const moves = load('moves');
@@ -42,7 +43,7 @@ async function setup(memoryMb = 2048) {
   let cursor = s.scheduled.length;
   // Bigger than Fly can pause: a virtual runner from before setRunnerService refused that.
   if (memoryMb > 2048) s.rows('runnerServices')[0].box = { cpus: 2, memoryMb };
-  else await call(s.ctx, boxes.setRunnerService, { key: OWNER, serviceId: s.serviceId, name: 'Cloud (Fly)', provider: 'fly', image: 'registry.fly.io/threadbear-box:1', box: { cpus: 2, memoryMb } });
+  else await call(s.ctx, boxes.setRunnerService, { key: OWNER, serviceId: s.serviceId, name: 'Cloud (Fly)', provider: 'fly', image: 'registry.fly.io/threadbear-box@sha256:1111111111111111111111111111111111111111111111111111111111111111', box: { cpus: 2, memoryMb } });
   // Runs the service's scheduled steps as Convex's scheduler would, in order (delays aside), until none are left. Returns their names.
   // once: only what's scheduled so far (a trial's later retry stays pending).
   const run = async (once = false): Promise<string[]> => {
@@ -135,7 +136,7 @@ test('a thread starts on a virtual runner: its runner, its box and its create, t
   // One machine, of the virtual runner's image and size, its boot token, the deployment's address and the name of its machine-id variable in its environment and nothing else.
   assert.equal(s.fly.live().length, 1);
   const m = s.fly.live()[0]!;
-  assert.equal(m.config.image, 'registry.fly.io/threadbear-box:1');
+  assert.equal(m.config.image, 'registry.fly.io/threadbear-box@sha256:1111111111111111111111111111111111111111111111111111111111111111');
   assert.deepEqual(m.config.guest, { cpu_kind: 'shared', cpus: 2, memory_mb: 2048 });
   assert.deepEqual(Object.keys(m.config.env).sort(), ['THREADBEAR_BOX_BOOT', 'THREADBEAR_MACHINE_ID_ENV', 'THREADBEAR_SYNC_URL']);
   assert.equal(m.config.env.THREADBEAR_MACHINE_ID_ENV, 'FLY_MACHINE_ID');
@@ -274,7 +275,7 @@ test("a message while it's saving keeps it up, and a box gone silent that the pr
 test('a virtual runner past maxBoxes refuses a new thread at once, saying so, and writes nothing', async () => {
   const s = await setup();
   // The helper's own box is creating: one of two.
-  await call(s.ctx, boxes.setRunnerService, { key: OWNER, serviceId: s.serviceId, name: 'Cloud (Fly)', provider: 'fly', image: 'registry.fly.io/threadbear-box:1', box: { cpus: 2, memoryMb: 2048 }, limits: { maxBoxes: 2 } });
+  await call(s.ctx, boxes.setRunnerService, { key: OWNER, serviceId: s.serviceId, name: 'Cloud (Fly)', provider: 'fly', image: 'registry.fly.io/threadbear-box@sha256:1111111111111111111111111111111111111111111111111111111111111111', box: { cpus: 2, memoryMb: 2048 }, limits: { maxBoxes: 2 } });
   await s.start('T2');
   const before = { runners: s.rows('runners').length, boxes: s.rows('boxes').length, commands: s.rows('commands').length };
   const err = await s.start('T3').catch((e: { data?: { kind: string; message: string } }) => e);
@@ -443,7 +444,7 @@ test("a box past its day's hours is asked to save even with a turn running and a
   const { runnerId } = await s.start('T2');
   await s.run();
   await s.boot('T2', s.fly.live()[0]!.id);
-  await call(s.ctx, boxes.setRunnerService, { key: OWNER, serviceId: s.serviceId, name: 'Cloud (Fly)', provider: 'fly', image: 'registry.fly.io/threadbear-box:1', box: { cpus: 2, memoryMb: 2048 }, limits: { maxAwakeHoursPerDay: 1, idleSleepMinutes: 600 } });
+  await call(s.ctx, boxes.setRunnerService, { key: OWNER, serviceId: s.serviceId, name: 'Cloud (Fly)', provider: 'fly', image: 'registry.fly.io/threadbear-box@sha256:1111111111111111111111111111111111111111111111111111111111111111', box: { cpus: 2, memoryMb: 2048 }, limits: { maxAwakeHoursPerDay: 1, idleSleepMinutes: 600 } });
   const t = s.rows('threads').find((r) => r.threadId === 'T2')!;
   t.status = 'running';
   await s.send(runnerId, 'T2');
@@ -492,7 +493,7 @@ test('a box asleep, starting or failed counts as reachable: listed with its stat
   const { runnerId } = await s.start('T2');
   // Never heartbeated, creating: listed for the main Mac's runner with its state.
   const listed = async () => (await call(s.ctx, sync.otherRunnersList, { key: OWNER, runnerId: 'main-mac' })).find((r: { runnerId: string }) => r.runnerId === runnerId);
-  assert.deepEqual((await listed()).box, { state: 'creating', service: s.serviceId });
+  assert.deepEqual((await listed()).box, { state: 'creating', service: s.serviceId, login: LOGIN });
   // A machine's runner has no box field.
   await s.ctx.db.insert('runners', { runnerId: 'mini', name: 'mini', version: 'v', startedAt: 'x', draining: false, threadCount: 0, lastSeenAt: Date.now() - 60 * MINUTE });
   assert.equal((await call(s.ctx, sync.otherRunnersList, { key: OWNER, runnerId: 'main-mac' })).find((r: { runnerId: string }) => r.runnerId === 'mini').box, undefined);
@@ -504,7 +505,7 @@ test('a box asleep, starting or failed counts as reachable: listed with its stat
   assert.equal(await outcome(call(s.ctx, moves.startMove, { key: OWNER, threadId: 'T9', to: runnerId })), 'conflict');
   // Archived and gone: not listed as reachable.
   await call(s.ctx, boxes.archiveBox, { key: OWNER, threadId: 'T2' });
-  assert.deepEqual((await listed()).box, { state: 'destroying', service: s.serviceId });
+  assert.deepEqual((await listed()).box, { state: 'destroying', service: s.serviceId, login: LOGIN });
 });
 
 test("the phone never picks a box's runner for a new thread, and can't name one", async () => {
@@ -526,8 +527,8 @@ test("the phone never picks a box's runner for a new thread, and can't name one"
 test('only the owner makes, changes and lists virtual runners, and the values are checked', async () => {
   const s = await setup();
   // Fly can't pause a box over 2 GB, so for now none is made.
-  assert.equal(await outcome(call(s.ctx, boxes.setRunnerService, { key: OWNER, name: 'Huge', provider: 'fly', image: 'img:1', box: { cpus: 4, memoryMb: 8192 } })), 'badArgs');
-  const made = await call(s.ctx, boxes.setRunnerService, { key: OWNER, name: 'Big', provider: 'fly', image: 'img:1', box: { cpus: 4, memoryMb: 2048 }, region: 'syd', limits: { maxBoxes: 3 } });
+  assert.equal(await outcome(call(s.ctx, boxes.setRunnerService, { key: OWNER, name: 'Huge', provider: 'fly', image: 'registry.fly.io/img@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', box: { cpus: 4, memoryMb: 8192 } })), 'badArgs');
+  const made = await call(s.ctx, boxes.setRunnerService, { key: OWNER, name: 'Big', provider: 'fly', image: 'registry.fly.io/img@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', box: { cpus: 4, memoryMb: 2048 }, region: 'syd', limits: { maxBoxes: 3 } });
   const listed = await call(s.ctx, boxes.runnerServices, { key: OWNER });
   const big = listed.find((x: { serviceId: string }) => x.serviceId === made);
   assert.deepEqual(big.limits, { maxBoxes: 3, idleSleepMinutes: 10, maxAwakeHoursPerDay: 8, deleteAfterDays: 14 });
@@ -549,8 +550,8 @@ test('only the owner makes, changes and lists virtual runners, and the values ar
     if (was === undefined) delete process.env.FLY_APP; else process.env.FLY_APP = was;
   }
   await call(s.ctx, boxes.setRunnerService, { key: OWNER, serviceId: made, name: 'Big', provider: 'fly', box: { cpus: 4, memoryMb: 2048 } });
-  assert.equal(await imageOf(made), 'img:1');
-  const bad =(a: Record<string, unknown>) => outcome(call(s.ctx, boxes.setRunnerService, { key: OWNER, name: 'X', provider: 'fly', image: 'img:1', box: { cpus: 1, memoryMb: 1024 }, ...a }));
+  assert.equal(await imageOf(made), 'registry.fly.io/img@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+  const bad =(a: Record<string, unknown>) => outcome(call(s.ctx, boxes.setRunnerService, { key: OWNER, name: 'X', provider: 'fly', image: 'registry.fly.io/img@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', box: { cpus: 1, memoryMb: 1024 }, ...a }));
   assert.equal(await bad({ provider: 'aws' }), 'badArgs');
   assert.equal(await bad({ box: { cpus: 1, memoryMb: 1000 } }), 'badArgs');
   // Under 1024 MB, a box may not have the memory to restore its thread's save (box-save.ts).
@@ -558,6 +559,10 @@ test('only the owner makes, changes and lists virtual runners, and the values ar
   assert.equal(await bad({ box: { cpus: 1, memoryMb: 256 } }), 'badArgs');
   assert.equal(await bad({ box: { cpus: 0, memoryMb: 1024 } }), 'badArgs');
   assert.equal(await bad({ image: 'has space' }), 'badArgs');
+  // Daybreak 171: a tag, which a registry push can move, is never a box's image.
+  for (const image of ['img:1', 'registry.fly.io/tb-boxes:latest', 'registry.fly.io/tb-boxes:0123456789abcdef0123456789abcdef01234567', `registry.fly.io/tb-boxes@sha256:${'a'.repeat(63)}`, `registry.fly.io/tb-boxes:latest@sha256:${'a'.repeat(64)}`]) {
+    assert.equal(await bad({ image }), 'badArgs', image);
+  }
   assert.equal(await bad({ limits: { maxBoxes: 0 } }), 'badArgs');
   assert.equal(await bad({ region: 'SYD!' }), 'badArgs');
   // The box key, and a runner key, can't.
@@ -612,7 +617,7 @@ test('a thread whose login has no cloud token waits for one: no box, its create 
   assert.deepEqual(pending.map((c: { kind: string }) => c.kind), ['create', 'send']);
 });
 
-test("a login whose cloud token was refused starts its next thread waiting; a new token releases it, and an old refusal can't kill the new one", async () => {
+test("a box refusal leaves unrelated starts alone and an old refusal cannot quarantine its replacement", async () => {
   const s = await setup();
   await s.start('T2');
   await s.run();
@@ -620,12 +625,11 @@ test("a login whose cloud token was refused starts its next thread waiting; a ne
   const firstSetAt = got.tokenSetAt;
   assert.equal(typeof firstSetAt, 'number');
   await call(s.ctx, boxes.tokenRefused, { key: got.boxKey, setAt: firstSetAt });
-  assert.equal(s.rows('cloudTokens').find((t) => t.login === LOGIN)!.tokenState.kind, 'dead');
+  assert.equal(s.rows('cloudTokens').find((t) => t.login === LOGIN)!.tokenState.kind, 'valid');
   await startAs(s, 'T3', LOGIN);
-  assert.equal(s.stateOf('T3'), 'needsToken');
-  assert.deepEqual(await s.run(), []);
+  await s.run();
   await setFor(s, LOGIN);
-  assert.deepEqual(await s.run(), ['releaseForToken', 'createBox']);
+  await s.run();
   assert.equal(s.stateOf('T3'), 'starting');
   // T2's box still holds the old token: its refusal again leaves the new one valid.
   await call(s.ctx, boxes.tokenRefused, { key: got.boxKey, setAt: firstSetAt });
@@ -646,9 +650,10 @@ test('a box fetches its login\'s new token only while it\'s valid, on its own ke
   assert.equal(now.setAt, got.tokenSetAt);
   assert.equal(now.token, got.claudeToken);
   await call(s.ctx, boxes.tokenRefused, { key: got.boxKey, setAt: got.tokenSetAt });
-  assert.equal(await fetch(got.boxKey), null, 'dead: nothing to fetch');
+  assert.equal(await fetch(got.boxKey), null, 'quarantined: nothing to fetch');
   const fresh = `sk-ant-oat01-${'N'.repeat(60)}`;
   await setFor(s, LOGIN, fresh);
+  await s.run();
   // A box that has saved holds no work; reading its token doesn't change that.
   s.rowOf('T2').workAttempts = [];
   const after = await fetch(got.boxKey);
@@ -668,7 +673,7 @@ test('a box fetches its login\'s new token only while it\'s valid, on its own ke
   assert.equal(s.rows('cloudTokens').find((t) => t.login === LOGIN)!.tokenState.kind, 'valid');
 });
 
-test("the owner sees each box's virtual runner, and its login when it has no token or a refused one", async () => {
+test("the owner sees each box's virtual runner and login (even when healthy), plus token warning when missing or refused", async () => {
   const s = await setup();
   const waiting = await startAs(s, 'T2', OTHER_LOGIN);
   const up = await s.start('T3');
@@ -677,7 +682,11 @@ test("the owner sees each box's virtual runner, and its login when it has no tok
   const list = async () => (await call(s.ctx, sync.otherRunnersList, { key: OWNER, runnerId: 'mainmac00001' })) as { runnerId: string; box?: Record<string, unknown> }[];
   const boxOf = async (runnerId: string) => (await list()).find((r) => r.runnerId === runnerId)!.box!;
   assert.deepEqual(await boxOf(waiting.runnerId), { state: 'needsToken', service: s.serviceId, token: 'none', login: OTHER_LOGIN });
-  assert.deepEqual(await boxOf(up.runnerId), { state: 'awake', service: s.serviceId });
+  assert.deepEqual(await boxOf(up.runnerId), { state: 'awake', service: s.serviceId, login: LOGIN });
+  // Setting a healthy cloud token for the secondary login clears `token` while keeping `login`.
+  await setFor(s, OTHER_LOGIN);
+  await s.run();
+  assert.deepEqual(await boxOf(waiting.runnerId), { state: 'starting', service: s.serviceId, login: OTHER_LOGIN });
   await call(s.ctx, boxes.tokenRefused, { key: got.boxKey, setAt: got.tokenSetAt });
   assert.deepEqual(await boxOf(up.runnerId), { state: 'awake', service: s.serviceId, token: 'dead', login: LOGIN });
 });
@@ -768,7 +777,7 @@ test('setting a token starts only as many waiting threads as there is room for; 
 });
 
 // Codex's second look at slice 5, 1: a thread waiting for room started on a token refused meanwhile.
-test("a thread waiting for room whose login's token was refused meanwhile goes back to waiting for a token, using no room", async () => {
+test("a thread waiting for room still starts when another box reports a refusal", async () => {
   const s = await setup();
   await setLimits(s, { maxBoxes: 2 });
   for (const id of ['T2', 'T3']) await startAs(s, id, OTHER_LOGIN);
@@ -777,14 +786,14 @@ test("a thread waiting for room whose login's token was refused meanwhile goes b
   assert.deepEqual(['T2', 'T3'].map(s.stateOf), ['starting', 'waitingForRoom']);
   const got = await s.boot('T2', s.fly.live()[0]!.id);
   await call(s.ctx, boxes.tokenRefused, { key: got.boxKey, setAt: got.tokenSetAt });
-  // Room for T3 now, but its token is dead.
+  // A report from T2 does not stop T3 using the login’s token.
   await setLimits(s, { maxBoxes: 3 });
   await call(s.ctx, boxes.wakeWaiting, { serviceId: s.serviceId });
   const ran = await s.run();
-  assert.equal(s.stateOf('T3'), 'needsToken');
-  assert.equal(ran.filter((n) => n === 'createBox').length, 0, 'no machine for a dead token');
+  assert.equal(s.stateOf('T3'), 'starting');
+  assert.equal(ran.filter((n) => n === 'createBox').length, 1);
   const list = (await call(s.ctx, sync.otherRunnersList, { key: OWNER, runnerId: 'mainmac00001' })) as { runnerId: string; box?: Record<string, unknown> }[];
-  assert.equal(list.find((r) => r.runnerId === s.rowOf('T3').runnerId)!.box!.token, 'dead');
+  assert.equal(list.find((r) => r.runnerId === s.rowOf('T3').runnerId)!.box!.token, undefined);
   // A new token starts it.
   await setFor(s, OTHER_LOGIN, `sk-ant-oat01-${'Q'.repeat(60)}`);
   await s.run();
@@ -868,7 +877,7 @@ test('a wake past maxBoxes waits, its message pending, and wakes when another bo
   assert.ok(s.rowOf('T2').wantsWakeAt);
   assert.equal(s.rows('commands').find((c) => c._id === cmd)!.state, 'pending');
   const listed = (await call(s.ctx, sync.otherRunnersList, { key: OWNER, runnerId: 'main-mac' })).find((r: { runnerId: string }) => r.runnerId === runnerId);
-  assert.deepEqual(listed.box, { state: 'asleep', waiting: true, service: s.serviceId });
+  assert.deepEqual(listed.box, { state: 'asleep', waiting: true, service: s.serviceId, login: LOGIN });
   // T3 sleeps: T2 wakes in its place.
   await s.sleepWith('T3', got3.boxKey);
   assert.equal(s.stateOf('T2'), 'awake');
@@ -974,7 +983,7 @@ test("once an archived thread's save is deleted, what's sent to it fails saying 
   assert.equal(c.state, 'failed');
   assert.match(c.note, /can't come back/);
   assert.equal(s.fly.live().length, 0);
-  assert.deepEqual((await call(s.ctx, sync.otherRunnersList, { key: OWNER, runnerId: 'main-mac' })).find((r: { runnerId: string }) => r.runnerId === runnerId).box, { state: 'expired', service: s.serviceId });
+  assert.deepEqual((await call(s.ctx, sync.otherRunnersList, { key: OWNER, runnerId: 'main-mac' })).find((r: { runnerId: string }) => r.runnerId === runnerId).box, { state: 'expired', service: s.serviceId, login: LOGIN });
 });
 
 // 7. The reaper acted on a plan the row had moved on from, and a refused RESUMED stopped the wake.
@@ -1112,6 +1121,56 @@ test("an archived thread isn't woken for marking it seen, only for unarchiving o
   await s.send(runnerId, 'T2');
   await s.run();
   assert.equal(s.stateOf('T2'), 'starting');
+});
+
+test('archiving a thread whose box is already put away settles the archive and moves a stale inbox row to den', async () => {
+  const s = await setup();
+  const { runnerId } = await s.start('T2');
+  await s.run();
+  const got = await s.boot('T2', s.fly.live()[0]!.id);
+  await call(s.ctx, sync.upsertThreads, { key: got.boxKey, threads: [{ ...THREAD_BASICS, threadId: 'T2', runnerId, title: 't', view: 'inbox', needsYou: false }] });
+  // Archive the box directly: its mirror row moves to den too.
+  await call(s.ctx, boxes.archiveBox, { key: OWNER, threadId: 'T2' });
+  assert.equal(s.rows('threads').find((r) => r.threadId === 'T2')?.view, 'den');
+  // Even if a stale mirror row is still inbox while the box is shelved, an
+  // archive command from the phone finishes done and moves it to den without waking the box.
+  Object.assign(s.rowOf('T2'), { boxState: { kind: 'shelved', at: Date.now() }, boxStateTimers: [] });
+  s.rows('threads').find((r) => r.threadId === 'T2')!.view = 'inbox';
+  const cmdId = await call(s.ctx, relay.queueCommand, { key: OWNER, runnerId, threadId: 'T2', kind: 'update', args: { archive: true } });
+  await s.run();
+  assert.equal(s.stateOf('T2'), 'shelved', 'box is not woken');
+  assert.equal(s.rows('commands').find((c) => c._id === cmdId)?.state, 'done');
+  assert.equal(s.rows('threads').find((r) => r.threadId === 'T2')?.view, 'den');
+});
+
+test('sync:threadsOf returns permissionMode from threadIndex so lost-box recovery never drops ask or plan', async () => {
+  const s = await setup();
+  const { runnerId } = await call(s.a, boxes.startThread, { key: OWNER, serviceId: s.serviceId, threadId: 'T-plan', repo: REPO, login: LOGIN, text: 'Plan it', permissionMode: 'ask', plan: true });
+  await s.run();
+  const got = await s.boot('T-plan', s.fly.live()[0]!.id);
+  const rows = (await call(s.ctx, sync.threadsOf, { key: got.boxKey, runnerId })) as { threadId: string; permissionMode?: string }[];
+  assert.equal(rows.find((r) => r.threadId === 'T-plan')?.permissionMode, 'plan');
+});
+
+test('a deleted thread hitting the 10-minute archive save timeout transitions shelve straight into deleteNow via deletedAt', async () => {
+  const s = await setup();
+  await s.start('T-timeout');
+  await s.run();
+  const m = s.fly.live()[0]!;
+  await s.boot('T-timeout', m.id);
+  // Mark thread archived (view: den) and delete while box is awake -> transitions to archiving with deletedAt set.
+  const t = s.rows('threads').find((r) => r.threadId === 'T-timeout')!;
+  await s.ctx.db.patch(t._id, { view: 'den' });
+  await call(s.ctx, boxes.deleteThread, { key: OWNER, threadId: 'T-timeout' });
+  assert.equal(s.stateOf('T-timeout'), 'archiving');
+  assert.ok(s.rowOf('T-timeout').deletedAt !== undefined);
+  // Advance past the 10-minute SAVE_TIMEOUT: boxMachine's shelve effect sees deletedAt and schedules deleteNow.
+  const before = s.scheduled.length;
+  await s.fireTimers(Date.now() + 11 * MINUTE);
+  assert.equal(s.stateOf('T-timeout'), 'shelved');
+  const added = (s.scheduled.slice(before) as { fn: string; args: Record<string, unknown> }[]).map((x) => x.fn);
+  assert.ok(added.some((fn) => fn.endsWith('deleteNow')), `shelve scheduled deleteNow on deleted box, got ${added.join(', ')}`);
+  assert.ok(!added.some((fn) => fn.endsWith('wakeFor')), 'shelve did not schedule wakeFor on deleted box');
 });
 
 // ------------------------------------------------------------ Codex's second review of the fixes (18 Nov 2026)
@@ -1286,7 +1345,7 @@ test("every command waiting for an expired thread fails, the one that asked firs
   const got = await s.boot('T2', s.fly.live()[0]!.id);
   await s.archive('T2', runnerId, got.boxKey);
   // 60 waiting already (queued while it was being deleted, say).
-  for (let i = 0; i < 60; i++) await load('machines').queued(s.ctx, { runnerId, threadId: 'T2', kind: 'update', args: { markSeen: true }, createdAt: Date.now() });
+  for (let i = 0; i < 60; i++) await load('machines').queued(s.ctx, { runnerId, threadId: 'T2', kind: 'update', args: { markSeen: true, from: 'mac' }, createdAt: Date.now() });
   await later(15 * 24 * 60 * MINUTE, () => call(s.ctx, service.pruneSaves, {}));
   s.skip();
   const cmd = await s.send(runnerId, 'T2');
@@ -1328,7 +1387,7 @@ test("a moving box isn't slept, idle or past its hours, and a later move step wa
 test('the reaper and the waiting-wake sweep reach every virtual runner, a page at a time', async () => {
   const s = await setup();
   const ids = [s.serviceId];
-  for (let i = 0; i < 3; i++) ids.push(await call(s.ctx, boxes.setRunnerService, { key: OWNER, name: `V${i}`, provider: 'fly', image: 'img:1', box: { cpus: 1, memoryMb: 1024 } }));
+  for (let i = 0; i < 3; i++) ids.push(await call(s.ctx, boxes.setRunnerService, { key: OWNER, name: `V${i}`, provider: 'fly', image: 'registry.fly.io/img@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', box: { cpus: 1, memoryMb: 1024 } }));
   for (const [i, id] of ids.entries()) s.fly.machines.push({ id: `orphan${i}`, name: `o${i}`, state: 'started', config: { metadata: { tb_box: 'boxes:999', tb_attempt: '1', tb_service: id } } });
   s.skip();
   await call(s.a, service.reapBoxes, { numItems: 1 });
@@ -1459,7 +1518,7 @@ test('a waking command behind fifty that wake nothing still brings an archived b
   await s.run();
   await s.save(got.boxKey, 'final');
   assert.equal(s.stateOf('T2'), 'destroying');
-  for (let i = 0; i < 60; i++) await load('machines').queued(s.ctx, { runnerId, threadId: 'T2', kind: 'update', args: { markSeen: true }, createdAt: Date.now() });
+  for (let i = 0; i < 60; i++) await load('machines').queued(s.ctx, { runnerId, threadId: 'T2', kind: 'update', args: { markSeen: true, from: 'mac' }, createdAt: Date.now() });
   await call(s.ctx, relay.queueCommand, { key: OWNER, runnerId, threadId: 'T2', kind: 'update', args: { unarchive: true } });
   await s.run();
   assert.equal(s.stateOf('T2'), 'starting');
@@ -1589,7 +1648,7 @@ test("a box that stops heartbeating but is still running is kept, marked unreach
   assert.equal(s.stateOf('T2'), 'awake', 'the provider has it running: kept');
   assert.equal(s.rowOf('T2').boxAttempt, 1);
   const listed = (await call(s.ctx, sync.otherRunnersList, { key: OWNER, runnerId: 'main-mac' })).find((r: { runnerId: string }) => r.runnerId === runnerId);
-  assert.deepEqual(listed.box, { state: 'awake', unreachable: true, service: s.serviceId });
+  assert.deepEqual(listed.box, { state: 'awake', unreachable: true, service: s.serviceId, login: LOGIN });
   // It's back: heartbeating clears it.
   assert.equal(await outcome(s.beat(got.boxKey, runnerId)), 'ok');
   assert.equal(s.rowOf('T2').unreachableSince, undefined);
@@ -2807,4 +2866,160 @@ test('a condemned mark is cleared only by its delete or a listing taken after it
   // One asked for after: they're gone, unmarked.
   await later(1000, () => call(s.ctx, service.driftPage, { serviceId: s.serviceId, listed: rows, cursor: null, listedAt: Date.now() }));
   assert.equal(s.rows('boxCondemned').length, 0);
+});
+
+// Daybreak 171: the image a box boots gets its boot token, which trades for
+// the login's Claude token and the thread's key, so it's only ever a digest:
+// a virtual runner that follows main boots what main's workflow promoted,
+// and never the tag anyone who can push to the registry can move.
+const boxImage = load('boxImage');
+const PROMOTED = `registry.fly.io/tb-boxes@sha256:${'b'.repeat(64)}`;
+
+test("a virtual runner that follows main makes no box until main's image is promoted, then boots exactly that digest", async () => {
+  const s = await setup();
+  s.rows('runnerServices')[0].image = 'registry.fly.io/tb-boxes:latest';
+  await s.start('T2');
+  assert.deepEqual(await s.run(), ['createBox']);
+  assert.equal(s.fly.live().length, 0, 'nothing booted from the tag');
+  assert.ok(!s.fly.seen.some((r) => r.method === 'POST' && r.path.endsWith('/machines')), 'Fly was never asked');
+  assert.equal(s.stateOf('T2'), 'failed');
+
+  assert.deepEqual(await call(s.ctx, boxImage.promote, { app: 'tb-boxes', image: PROMOTED, commit: 'c'.repeat(40), issuedAt: 2000 }), { ok: true });
+  await s.start('T3');
+  assert.deepEqual(await s.run(), ['createBox']);
+  assert.equal(s.fly.live().length, 1);
+  assert.equal(s.fly.live()[0]!.config.image, PROMOTED, 'the promoted digest, not :latest');
+
+  // An older promotion (a replayed token) doesn't put another image back.
+  const older = `registry.fly.io/tb-boxes@sha256:${'d'.repeat(64)}`;
+  assert.equal((await call(s.ctx, boxImage.promote, { app: 'tb-boxes', image: older, commit: 'e'.repeat(40), issuedAt: 2000 })).ok, false);
+  assert.equal((await call(s.ctx, boxImage.promote, { app: 'tb-boxes', image: older, commit: 'e'.repeat(40), issuedAt: 1000 })).ok, false);
+  await s.start('T4');
+  await s.run();
+  assert.deepEqual(s.fly.live().map((m) => m.config.image), [PROMOTED, PROMOTED]);
+});
+
+test("a virtual runner left with a tag from before (another app's :latest, a release tag) makes no box", async () => {
+  for (const image of ['registry.fly.io/other-app:latest', 'registry.fly.io/tb-boxes:release-2026-11-20', 'registry.fly.io/tb-boxes:0123456789abcdef0123456789abcdef01234567']) {
+    const s = await setup();
+    await call(s.ctx, boxImage.promote, { app: 'tb-boxes', image: PROMOTED, commit: 'c'.repeat(40), issuedAt: 2000 });
+    s.rows('runnerServices')[0].image = image;
+    await s.start('T2');
+    await s.run();
+    assert.equal(s.fly.live().length, 0, image);
+    assert.equal(s.stateOf('T2'), 'failed', image);
+  }
+});
+
+test('a pinned image goes through the claim to Fly exactly as given', async () => {
+  const s = await setup();
+  const pinned = `registry.fly.io/tb-boxes@sha256:${'f'.repeat(64)}`;
+  await call(s.ctx, boxes.setRunnerService, { key: OWNER, serviceId: s.serviceId, name: 'Cloud (Fly)', provider: 'fly', image: pinned, box: { cpus: 2, memoryMb: 2048 } });
+  // A promotion for main changes nothing for a runner pinned to its own digest.
+  await call(s.ctx, boxImage.promote, { app: 'tb-boxes', image: PROMOTED, commit: 'c'.repeat(40), issuedAt: 2000 });
+  await s.start('T2');
+  await s.run();
+  assert.equal(s.fly.live()[0]!.config.image, pinned);
+});
+
+// Daybreak 242 (Codex's review of the fix): a phone's command reached a box
+// through the backend's own paths too. wakeFor woke an asleep box for a
+// message whose phone was revoked since, and archiveUnstarted archived an
+// unstarted thread, and marked the archive done, for one.
+async function revokedPhone(s: Awaited<ReturnType<typeof setup>>) {
+  const id = await s.ctx.db.insert('tokens', { hash: await sha256('phone-token'), name: 'iphone', kind: 'phone', expiresAt: Date.now() + 1e9, createdAt: Date.now() });
+  return { token: 'phone-token', revoke: () => call(s.ctx, sync.revokeToken, { key: OWNER, id }) };
+}
+
+// The revoke's sweep of its commands, as Convex's scheduler runs it (after its devices' cleanup), now.
+async function sweepRevoked(s: Awaited<ReturnType<typeof setup>>) {
+  for (const j of (s.scheduled as { fn: string; args: Record<string, unknown> }[]).filter((j) => j.fn.endsWith('dropDevices'))) await call(s.ctx, load('tokens').dropDevices, j.args);
+  for (const j of (s.scheduled as { fn: string; args: Record<string, unknown> }[]).filter((j) => j.fn.endsWith('dropSenderCommands'))) await call(s.ctx, sync.dropSenderCommands, j.args);
+}
+
+test("Daybreak 242: a message from a phone revoked before its box woke doesn't wake it", async () => {
+  const s = await setup();
+  const { runnerId } = await s.start('T2');
+  await s.run();
+  const got = await s.boot('T2', s.fly.live()[0]!.id);
+  await s.sleepIdle(11 * MINUTE);
+  await s.save(got.boxKey, 'save1');
+  await s.run();
+  assert.equal(s.stateOf('T2'), 'asleep');
+  const p = await revokedPhone(s);
+  const id = await call(s.ctx, phone.send, { token: p.token, threadId: 'T2', text: 'wake up' });
+  await p.revoke();
+  assert.deepEqual(await s.run(), ['wakeFor']);
+  assert.equal(s.stateOf('T2'), 'asleep');
+  assert.ok(s.rows('commands').find((c) => c._id === id), 'still there for the sweep or a take to fail');
+  // A live sender's message still wakes it.
+  await s.send(runnerId, 'T2');
+  assert.deepEqual(await s.run(), ['wakeFor', 'wakeBox']);
+});
+
+test("Daybreak 242: an archive from a phone revoked before it ran leaves an unstarted thread as it was", async () => {
+  const s = await setup();
+  await startAs(s, 'T2', OTHER_LOGIN);
+  assert.equal(s.stateOf('T2'), 'needsToken');
+  // A mirror row in the phone's inbox, as a stale one is.
+  const runnerId = s.rowOf('T2').runnerId;
+  await s.ctx.db.insert('threads', { ...THREAD_BASICS, threadId: 'T2', runnerId, title: 't', view: 'inbox', needsYou: false });
+  const p = await revokedPhone(s);
+  const id = await call(s.ctx, phone.update, { token: p.token, threadId: 'T2', change: { archive: true } });
+  await p.revoke();
+  await s.run();
+  assert.equal(s.stateOf('T2'), 'needsToken');
+  const row = s.rows('commands').find((c) => c._id === id)!;
+  assert.deepEqual([row.state, row.note], ['failed', SENDER_GONE_NOTE]);
+  assert.equal(s.rows('threadIndex').find((r) => r.threadId === 'T2')!.archivedAt, undefined);
+  assert.equal(s.rows('threads').find((r) => r.threadId === 'T2')!.view, 'inbox');
+  // The main Mac's archive still ends it.
+  const mine = await call(s.ctx, relay.queueCommand, { key: OWNER, runnerId, threadId: 'T2', kind: 'update', args: { archive: true } });
+  await s.run();
+  assert.equal(s.stateOf('T2'), 'expired');
+  assert.equal(s.rows('commands').find((c) => c._id === mine)!.state, 'done');
+});
+
+test("Daybreak 242: once the revoke's sweep has run, a signed-out phone's message neither keeps a box up nor wakes it", async () => {
+  const s = await setup();
+  const { runnerId } = await s.start('T2');
+  await s.run();
+  const got = await s.boot('T2', s.fly.live()[0]!.id);
+  const p = await revokedPhone(s);
+  const id = await call(s.ctx, phone.send, { token: p.token, threadId: 'T2', text: 'stay up' });
+  await p.revoke();
+  await s.run();
+  await sweepRevoked(s);
+  assert.equal(s.rows('commands').find((c) => c._id === id)!.state, 'failed');
+  // Nothing waiting now: idle, so asked to save.
+  assert.equal(await s.sleepIdle(11 * MINUTE), 1);
+  await s.save(got.boxKey, 'save1');
+  assert.equal(s.stateOf('T2'), 'asleep');
+  // Asleep, it isn't woken for it either.
+  assert.deepEqual(await s.run(), ['sleepBox']);
+  assert.equal(s.stateOf('T2'), 'asleep');
+  // A live message still keeps one up.
+  await s.send(runnerId, 'T2');
+  assert.deepEqual(await s.run(), ['wakeFor', 'wakeBox']);
+});
+
+test("Daybreak 242: an archive the revoke's sweep failed first doesn't archive the box when its job runs after", async () => {
+  const s = await setup();
+  await startAs(s, 'T2', OTHER_LOGIN);
+  const runnerId = s.rowOf('T2').runnerId;
+  await s.ctx.db.insert('threads', { ...THREAD_BASICS, threadId: 'T2', runnerId, title: 't', view: 'inbox', needsYou: false });
+  const p = await revokedPhone(s);
+  const id = await call(s.ctx, phone.update, { token: p.token, threadId: 'T2', change: { archive: true } });
+  await p.revoke();
+  // The sweep runs before the archive's job.
+  await sweepRevoked(s);
+  assert.equal(s.rows('commands').find((c) => c._id === id)!.state, 'failed');
+  await s.run();
+  assert.equal(s.stateOf('T2'), 'needsToken');
+  assert.equal(s.rows('threads').find((r) => r.threadId === 'T2')!.view, 'inbox');
+  assert.equal(s.rows('commands').find((c) => c._id === id)!.note, SENDER_GONE_NOTE);
+  // Delivered again long after, its command pruned: still nothing.
+  await s.ctx.db.delete(id);
+  await call(s.ctx, boxes.archiveUnstarted, { threadId: 'T2', commandId: id });
+  assert.equal(s.stateOf('T2'), 'needsToken');
 });

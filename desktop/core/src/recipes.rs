@@ -1,4 +1,4 @@
-// Recipes (the `recipes` experiment, docs/protocol/projects.md "Recipes"): techniques
+// Recipes (docs/protocol/projects.md "Recipes"): techniques
 // someone found worth keeping, which an agent sets up for anyone. This is the
 // model and the rules the Recipes view draws from: decoding the runner's
 // answers, the order of the list, what a card and a sidebar row say, the
@@ -7,9 +7,6 @@
 use crate::inbox::parse_ms;
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use serde_json::Value;
-
-/// The experiment that turns the view on (hello's `experiments`).
-pub const EXPERIMENT: &str = "recipes";
 
 /// How many days the page's strip and the stats cover.
 pub const DAYS: usize = 30;
@@ -73,6 +70,20 @@ pub struct RecipeStats {
     pub last_headline: Option<String>,
 }
 
+/// A recipe's habit: what every thread's agent is told while it's on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecipeHabit {
+    /// As its file has it now.
+    pub text: String,
+    pub bytes: u32,
+    /// Agents are being told it (as it was when it was switched on).
+    pub given: bool,
+    /// The file's wording isn't what was switched on.
+    pub changed: bool,
+    /// What agents are told, when that's not `text`.
+    pub given_text: Option<String>,
+}
+
 /// `RecipeSummary`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Recipe {
@@ -82,12 +93,16 @@ pub struct Recipe {
     pub description: String,
     pub by: Option<String>,
     pub yours: bool,
+    pub feature: Option<String>,
     pub experiment: Option<String>,
     pub when: Option<String>,
     pub color: Option<String>,
     pub header: Option<String>,
     pub state: RecipeState,
     pub setup_thread_id: Option<String>,
+    pub habit: Option<RecipeHabit>,
+    /// Only a habit: Add is its switch, and there's no setup thread.
+    pub instant: bool,
     pub schedules: Vec<RecipeSchedule>,
     pub stats: RecipeStats,
 }
@@ -104,14 +119,89 @@ pub struct RecipeRun {
     pub archived: bool,
 }
 
+/// The end card of an example run: its headline and its answers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExampleCard {
+    pub headline: String,
+    pub options: Vec<String>,
+}
+
+/// `RecipeExample`: a made-up run as its thread would show it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecipeExample {
+    /// The thread's title.
+    pub title: Option<String>,
+    /// What the user said first, for a habit.
+    pub you: Option<String>,
+    /// The agent's reply, in Markdown.
+    pub reply: String,
+    pub card: Option<ExampleCard>,
+}
+
+impl RecipeExample {
+    fn decode(v: &Value) -> Option<RecipeExample> {
+        let reply = text(&v["reply"]).unwrap_or_default();
+        let you = text(&v["you"]);
+        let card = text(&v["card"]["headline"]).map(|headline| ExampleCard {
+            headline,
+            options: v["card"]["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(text)
+                .collect(),
+        });
+        // One with nothing to show is left out.
+        (!reply.is_empty() || you.is_some() || card.is_some()).then(|| RecipeExample {
+            title: text(&v["title"]),
+            you,
+            reply,
+            card,
+        })
+    }
+
+    /// The title its little thread shows: its own, else the recipe's name.
+    pub fn title_or<'a>(&'a self, recipe: &'a Recipe) -> &'a str {
+        self.title.as_deref().unwrap_or(&recipe.name)
+    }
+}
+
+/// One line under "What turning this on sets up" / "What it set up".
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecipeSetupItem {
+    pub kind: String,
+    pub title: String,
+    pub detail: Option<String>,
+}
+
 /// `recipes.get`'s answer: the summary and the page's parts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecipeDetail {
     pub recipe: Recipe,
     pub about: String,
-    pub example: Option<String>,
+    /// What turning it on creates, reads or inserts (`## What it sets up`).
+    pub adds: Vec<RecipeSetupItem>,
+    /// Where its working files live on this Mac (None for habit-only recipes).
+    pub folder: Option<String>,
+    /// Its made-up runs: `examples`, or from a runner before those, `example`
+    /// as one reply.
+    pub examples: Vec<RecipeExample>,
     pub file: String,
     pub runs: Vec<RecipeRun>,
+}
+
+/// "Example 2 of 3", a dot's tip.
+pub fn example_tip(index: usize, count: usize) -> String {
+    format!("Example {} of {count}", index + 1)
+}
+
+/// The example shown after a step of `by` (-1 back, 1 on) from `index`, kept
+/// in range.
+pub fn step_example(index: usize, by: isize, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    (index as isize + by).clamp(0, count as isize - 1) as usize
 }
 
 fn text(v: &Value) -> Option<String> {
@@ -154,12 +244,24 @@ impl Recipe {
             description: text(&v["description"]).unwrap_or_default(),
             by: text(&v["by"]),
             yours: v["source"].as_str() == Some("yours"),
+            feature: text(&v["feature"]),
             experiment: text(&v["experiment"]),
             when: text(&v["when"]),
             color: text(&v["color"]),
             header: text(&v["header"]),
             state: RecipeState::decode(&v["state"]),
             setup_thread_id: text(&v["setupThreadId"]),
+            habit: v["habit"].is_object().then(|| {
+                let h = &v["habit"];
+                RecipeHabit {
+                    text: text(&h["text"]).unwrap_or_default(),
+                    bytes: count(&h["bytes"]),
+                    given: h["given"].as_bool().unwrap_or(false),
+                    changed: h["changed"].as_bool().unwrap_or(false),
+                    given_text: text(&h["givenText"]),
+                }
+            }),
+            instant: v["instant"].as_bool().unwrap_or(false),
             schedules,
             stats: RecipeStats {
                 runs: count(&st["runs"]),
@@ -211,6 +313,35 @@ impl Recipe {
         }
     }
 
+    /// Under its habit on the page: whether agents are being told it, and
+    /// what it costs every thread.
+    pub fn habit_line(&self) -> Option<String> {
+        let h = self.habit.as_ref()?;
+        // What it adds to every thread, in round terms.
+        let size = format!("about {} tokens", h.bytes.div_ceil(4).max(1));
+        Some(match (self.state.switch_on(), h.given, h.changed) {
+            (true, true, true) => "Its wording has changed since you switched it on. Agents are still told the old one.".to_owned(),
+            (true, false, _) => "Agents aren't being told this: its wording isn't what you switched on.".to_owned(),
+            (true, true, false) => format!("Every thread's agent is being told this · {size}"),
+            (false, ..) if self.state == RecipeState::Off => {
+                format!("Off, so no agent is told this · {size}")
+            }
+            (false, ..) => format!("Every thread's agent is told this while it's on · {size}"),
+        })
+    }
+
+    /// Whether the page offers "Use the new wording": it's on, and what's
+    /// given isn't what its file says.
+    pub fn habit_stale(&self) -> bool {
+        self.state.switch_on() && self.habit.as_ref().is_some_and(|h| h.changed || !h.given)
+    }
+
+    /// Whether this recipe has something waiting for the user to action
+    /// (for example, updated habit wording waiting for approval).
+    pub fn needs_attention(&self) -> bool {
+        self.habit_stale()
+    }
+
     /// The next run of its schedules that aren't paused.
     pub fn next_run_ms(&self) -> Option<i64> {
         self.schedules
@@ -239,15 +370,20 @@ impl Recipe {
                     parts.push(format!("next {}", day_time(next, now)));
                 }
                 if parts.is_empty() {
-                    return match (&self.experiment, &self.when) {
+                    return match (self.is_runner_feature(), &self.when) {
                         (_, Some(when)) => when.clone(),
-                        (Some(_), None) => "On".to_owned(),
-                        (None, None) => "On, nothing run yet".to_owned(),
+                        (true, None) => "On".to_owned(),
+                        (false, None) => "On, nothing run yet".to_owned(),
                     };
                 }
                 parts.join(" · ")
             }
         }
+    }
+
+    /// True when this recipe switches a built-in runner feature or experiment rather than schedules.
+    pub fn is_runner_feature(&self) -> bool {
+        self.feature.is_some() || self.experiment.is_some()
     }
 
     /// "By Mike · Every day at 6:30", for the page under its name.
@@ -296,15 +432,146 @@ pub fn on_count(list: &[Recipe]) -> usize {
     list.iter().filter(|r| r.state == RecipeState::On).count()
 }
 
+/// How many recipes have something waiting for the user to action (e.g.
+/// updated habit wording to review), for the left rail's blue star.
+pub fn attention_count(list: &[Recipe]) -> usize {
+    list.iter().filter(|r| r.needs_attention()).count()
+}
+
+/// Compact summary shown beside the collapsed "What it set up" heading.
+pub fn setup_summary(recipe: &Recipe, adds: &[RecipeSetupItem]) -> String {
+    let mut parts: Vec<&'static str> = vec![];
+    let mut push = |label: &'static str| {
+        if !parts.contains(&label) {
+            parts.push(label);
+        }
+    };
+    if !recipe.schedules.is_empty() {
+        push("Schedule");
+    }
+    if recipe.is_runner_feature() {
+        push("Runner feature");
+    }
+    if recipe.habit.is_some() {
+        push("Agent habit");
+    }
+    for item in adds {
+        match item.kind.as_str() {
+            "schedule" => push("Schedule"),
+            "folder" => push("Local folder"),
+            "reads" => push("Reads"),
+            "habit" => push("Agent habit"),
+            "feature" => push("Runner feature"),
+            _ => {}
+        }
+    }
+    parts.join(" · ")
+}
+
 /// The sidebar's rows: the recipes the user has added.
 pub fn added(list: &[Recipe]) -> Vec<&Recipe> {
     list.iter().filter(|r| r.state.added()).collect()
+}
+
+/// Active recipes for the sidebar: on, or being set up.
+pub fn active(list: &[Recipe]) -> Vec<&Recipe> {
+    list.iter()
+        .filter(|r| matches!(r.state, RecipeState::On | RecipeState::SettingUp))
+        .collect()
+}
+
+/// Paused recipes for the sidebar: added, currently switched off.
+pub fn paused(list: &[Recipe]) -> Vec<&Recipe> {
+    list.iter()
+        .filter(|r| r.state == RecipeState::Off)
+        .collect()
+}
+
+/// Fluid gallery columns and safe card width: fills the available width with
+/// as many columns of at least `card_min` as fit, leaving 2 px of slack so
+/// rounding or zoom never pushes the last card in a row onto the next line.
+pub fn gallery_layout(width: f32, card_min: f32, gap: f32) -> (usize, f32) {
+    let usable = (width - 2.0).max(card_min.min(width.max(1.0)));
+    let cols = (((usable + gap) / (card_min + gap)).floor() as usize).max(1);
+    let card_w = ((usable - gap * (cols as f32 - 1.0)) / cols as f32)
+        .floor()
+        .max(1.0);
+    (cols, card_w)
+}
+
+/// Plain-English summary of what turning a recipe on will create or insert,
+/// used when the recipe file doesn't have a `## What it sets up` section.
+pub fn fallback_adds(recipe: &Recipe) -> Vec<RecipeSetupItem> {
+    let mut out = vec![];
+    if let Some(h) = &recipe.habit {
+        let tokens = h.bytes.div_ceil(4).max(1);
+        out.push(RecipeSetupItem {
+            kind: "habit".to_owned(),
+            title: "Adds an agent habit".to_owned(),
+            detail: Some(format!(
+                "Given to every thread while switched on (about {tokens} tokens); never edits CLAUDE.md or AGENTS.md"
+            )),
+        });
+    }
+    if recipe.feature.is_some() {
+        out.push(RecipeSetupItem {
+            kind: "feature".to_owned(),
+            title: "Turns on a runner feature".to_owned(),
+            detail: Some(
+                "Switches this built-in Threadbear feature on and off with this toggle".to_owned(),
+            ),
+        });
+    } else if let Some(exp) = &recipe.experiment {
+        out.push(RecipeSetupItem {
+            kind: "feature".to_owned(),
+            title: "Turns on a runner feature".to_owned(),
+            detail: Some(format!(
+                "Switches the {exp} runner feature on and off with this toggle"
+            )),
+        });
+    }
+    if !recipe.instant && !recipe.is_runner_feature() {
+        let when = recipe
+            .when
+            .as_deref()
+            .map(|w| format!("{w} (an agent sets it up with you in a new thread)"))
+            .unwrap_or_else(|| "An agent sets up its schedule with you in a new thread".to_owned());
+        out.push(RecipeSetupItem {
+            kind: "schedule".to_owned(),
+            title: "Creates a recurring schedule".to_owned(),
+            detail: Some(when),
+        });
+        out.push(RecipeSetupItem {
+            kind: "folder".to_owned(),
+            title: "Creates a local folder".to_owned(),
+            detail: Some(format!(
+                "Keeps TASK.md and notes in ~/ThreadbearThreads/recipes/{}",
+                recipe.id
+            )),
+        });
+    }
+    out.push(RecipeSetupItem {
+        kind: "safety".to_owned(),
+        title: "Safe and reversible".to_owned(),
+        detail: Some(if recipe.instant {
+            "Switch off anytime to stop telling agents this habit at once".to_owned()
+        } else {
+            "Switch off to pause anytime, or remove it to delete its schedules while keeping its files".to_owned()
+        }),
+    });
+    out
 }
 
 /// The switch's guess while `recipes.setOn` is on its way. One still being
 /// set up stays so: the runner only records the choice.
 pub fn guess_on(recipe: &Recipe, on: bool) -> Recipe {
     let mut r = recipe.clone();
+    if let Some(h) = &mut r.habit {
+        // On takes the wording as it is now.
+        h.given = on;
+        h.changed = false;
+        h.given_text = None;
+    }
     r.state = match (r.state, on) {
         (RecipeState::SettingUp, true) => RecipeState::SettingUp,
         (_, true) => RecipeState::On,
@@ -336,10 +603,44 @@ impl RecipeDetail {
             })
             .collect();
         runs.sort_by_key(|a| std::cmp::Reverse(a.at_ms));
+        let adds: Vec<RecipeSetupItem> = v["adds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                Some(RecipeSetupItem {
+                    kind: text(&item["kind"]).unwrap_or_else(|| "info".to_owned()),
+                    title: text(&item["title"])?,
+                    detail: text(&item["detail"]),
+                })
+            })
+            .collect();
         Some(RecipeDetail {
             recipe,
             about: text(&v["about"]).unwrap_or_default(),
-            example: text(&v["example"]),
+            adds,
+            folder: text(&v["folder"]),
+            examples: {
+                let list: Vec<RecipeExample> = v["examples"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(RecipeExample::decode)
+                    .collect();
+                if list.is_empty() {
+                    text(&v["example"])
+                        .map(|reply| RecipeExample {
+                            title: None,
+                            you: None,
+                            reply,
+                            card: None,
+                        })
+                        .into_iter()
+                        .collect()
+                } else {
+                    list
+                }
+            },
             file: text(&v["file"]).unwrap_or_default(),
             runs,
         })
@@ -430,8 +731,8 @@ fn plural(n: u32, one: &str, many: &str) -> String {
 /// "Every day at 6:30" read mid-line: "every day at 6:30". A day's or a
 /// month's name ("Sundays at 19:00") keeps its capital.
 fn lower_first(s: &str) -> String {
-    const COMMON: [&str; 8] = [
-        "Every", "Each", "When", "Daily", "Before", "Once", "Twice", "Weekly",
+    const COMMON: [&str; 9] = [
+        "Every", "Each", "When", "Daily", "Before", "Once", "Twice", "Weekly", "In",
     ];
     let first = s
         .split_whitespace()
@@ -514,6 +815,70 @@ mod tests {
         assert_eq!(r.tag(), "On");
     }
 
+    fn habit(state: &str, given: bool, changed: bool) -> Recipe {
+        let mut v = summary("options", state);
+        v["instant"] = json!(true);
+        v["when"] = json!("In every thread");
+        v["habit"] = json!({ "text": "Show three options.", "bytes": 19, "given": given });
+        if changed {
+            v["habit"]["changed"] = json!(true);
+            v["habit"]["givenText"] = json!("Show two options.");
+        }
+        Recipe::decode(&v).unwrap()
+    }
+
+    #[test]
+    fn a_habit_says_whether_agents_are_told_it_and_what_it_costs() {
+        let add = habit("add", false, false);
+        assert!(add.instant);
+        assert_eq!(add.habit.as_ref().unwrap().text, "Show three options.");
+        assert_eq!(
+            add.habit_line().unwrap(),
+            "Every thread's agent is told this while it's on · about 5 tokens"
+        );
+        assert_eq!(add.stat_line(), "In every thread");
+        let on = habit("on", true, false);
+        assert_eq!(
+            on.habit_line().unwrap(),
+            "Every thread's agent is being told this · about 5 tokens"
+        );
+        assert_eq!(on.status_line(now()), "In every thread");
+        assert!(!on.habit_stale());
+        assert_eq!(
+            habit("off", false, false).habit_line().unwrap(),
+            "Off, so no agent is told this · about 5 tokens"
+        );
+        let changed = habit("on", true, true);
+        assert!(changed.habit_stale());
+        assert_eq!(
+            changed.habit.as_ref().unwrap().given_text.as_deref(),
+            Some("Show two options.")
+        );
+        assert!(changed
+            .habit_line()
+            .unwrap()
+            .starts_with("Its wording has changed"));
+        assert!(habit("on", false, true)
+            .habit_line()
+            .unwrap()
+            .starts_with("Agents aren't"));
+        assert!(Recipe::decode(&summary("x", "on"))
+            .unwrap()
+            .habit_line()
+            .is_none());
+    }
+
+    #[test]
+    fn switching_a_habit_guesses_it_given_and_adds_one_that_needs_no_setup() {
+        let on = guess_on(&habit("add", false, false), true);
+        assert_eq!(on.state, RecipeState::On);
+        assert!(on.habit.as_ref().unwrap().given);
+        let off = guess_on(&habit("on", true, true), false);
+        assert_eq!(off.state, RecipeState::Off);
+        assert!(!off.habit.as_ref().unwrap().given);
+        assert!(!off.habit_stale());
+    }
+
     #[test]
     fn a_summary_without_an_id_is_skipped_and_unknown_states_are_add() {
         assert!(Recipe::decode(&json!({ "name": "x" })).is_none());
@@ -578,7 +943,10 @@ mod tests {
         r.state = RecipeState::On;
         r.when = None;
         assert_eq!(r.status_line(now()), "On, nothing run yet");
-        r.experiment = Some("mailWatch".into());
+        r.feature = Some("mailWatch".into());
+        assert_eq!(r.status_line(now()), "On");
+        r.feature = None;
+        r.experiment = Some("archive".into());
         assert_eq!(r.status_line(now()), "On");
         r.stats.runs = 1;
         assert_eq!(r.stat_line(), "1 run in 30 days");
@@ -650,8 +1018,35 @@ mod tests {
             d.numbers(),
             [(2, "runs"), (1, "needed you"), (1, "you opened")]
         );
-        assert_eq!(d.example.as_deref(), Some("**Today**"));
+        assert_eq!(d.examples.len(), 1, "an older runner's one example");
+        assert_eq!(d.examples[0].reply, "**Today**");
+        assert_eq!(d.examples[0].title_or(&d.recipe), "X");
         assert_eq!(log_time(ms(2026, 11, 20, 6, 30)), "Fri 20 Nov, 6:30");
+    }
+
+    #[test]
+    fn examples_decode_with_their_title_message_and_card() {
+        let v = json!({
+            "id": "x", "name": "X", "state": "add", "example": "ignored",
+            "examples": [
+                { "title": "Daily standup", "reply": "**Yesterday**", "card": { "headline": "Draft ready", "options": ["Posted", "Skip"] } },
+                { "you": "Too cluttered", "reply": "Three ideas" },
+                { "reply": "" }
+            ]
+        });
+        let d = RecipeDetail::decode(&v).unwrap();
+        assert_eq!(d.examples.len(), 2, "an empty one is left out");
+        assert_eq!(d.examples[0].title_or(&d.recipe), "Daily standup");
+        let card = d.examples[0].card.as_ref().unwrap();
+        assert_eq!(card.headline, "Draft ready");
+        assert_eq!(card.options, vec!["Posted", "Skip"]);
+        assert_eq!(d.examples[1].you.as_deref(), Some("Too cluttered"));
+        assert!(d.examples[1].card.is_none());
+        assert_eq!(example_tip(1, 3), "Example 2 of 3");
+        assert_eq!(step_example(0, -1, 3), 0);
+        assert_eq!(step_example(1, 1, 3), 2);
+        assert_eq!(step_example(2, 1, 3), 2);
+        assert_eq!(step_example(0, 1, 0), 0);
     }
 
     #[test]
@@ -672,5 +1067,67 @@ mod tests {
         assert_eq!(day_time(ms(2026, 11, 19, 21, 30), n), "yesterday 21:30");
         assert_eq!(day_time(ms(2026, 11, 22, 19, 0), n), "Sun 19:00");
         assert_eq!(day_time(ms(2026, 12, 4, 9, 0), n), "4 Dec 9:00");
+    }
+
+    #[test]
+    fn sidebar_splits_active_and_paused_and_grid_fills_without_wrapping() {
+        let v = json!([
+            summary("a", "on"),
+            summary("b", "settingUp"),
+            summary("c", "off"),
+            summary("d", "add"),
+        ]);
+        let list = Recipe::decode_list(&v);
+        assert_eq!(
+            active(&list)
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert_eq!(
+            paused(&list)
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c"]
+        );
+        // 1100px wide fits 4 cards cleanly with >= 2px slack so flex-wrap never wraps column 4.
+        let (cols, card_w) = gallery_layout(1100.0, 248.0, 16.0);
+        assert_eq!(cols, 4);
+        assert!(cols as f32 * card_w + (cols - 1) as f32 * 16.0 <= 1098.0);
+        // 820px fits 3 cards cleanly.
+        let (cols3, card_w3) = gallery_layout(820.0, 248.0, 16.0);
+        assert_eq!(cols3, 3);
+        assert!(cols3 as f32 * card_w3 + (cols3 - 1) as f32 * 16.0 <= 818.0);
+    }
+
+    #[test]
+    fn adds_decode_and_fallback_describes_routines_and_habits() {
+        let v = json!({
+            "id": "stay", "name": "Stay", "state": "add", "folder": "/tmp/stay",
+            "adds": [
+                { "kind": "schedule", "title": "Creates a recurring schedule", "detail": "Saturdays at 9:00" },
+                { "kind": "safety", "title": "Safe and reversible", "detail": "Never sends" }
+            ]
+        });
+        let d = RecipeDetail::decode(&v).unwrap();
+        assert_eq!(d.folder.as_deref(), Some("/tmp/stay"));
+        assert_eq!(d.adds.len(), 2);
+        assert_eq!(d.adds[0].kind, "schedule");
+        let h = habit("add", false, false);
+        let h_adds = fallback_adds(&h);
+        assert!(h_adds.iter().any(|x| x.kind == "habit"));
+        assert!(!h_adds.iter().any(|x| x.kind == "schedule"));
+        let r = Recipe::decode(&summary("daily", "add")).unwrap();
+        let r_adds = fallback_adds(&r);
+        assert!(r_adds.iter().any(|x| x.kind == "schedule"));
+        assert!(r_adds.iter().any(|x| x.kind == "folder"));
+        assert_eq!(setup_summary(&r, &r_adds), "Schedule · Local folder");
+        let stale = habit("on", true, true);
+        let ok = habit("on", true, false);
+        assert!(stale.needs_attention());
+        assert!(!ok.needs_attention());
+        assert_eq!(attention_count(&[stale, ok]), 1);
     }
 }

@@ -9,7 +9,7 @@ public enum Plans {
 
     /// Whether a thread's open card is a plan waiting for Go ahead.
     public static func waiting(_ pending: PendingApproval?) -> Bool {
-        if case let .approval(_, name, _, _, _, _) = pending { return name == toolName }
+        if case let .approval(_, name, _, _, _, _, _) = pending { return name == toolName }
         return false
     }
 
@@ -22,19 +22,19 @@ public enum Plans {
     /// come yet: a message now would send that one back, Codex review, 11 Nov).
     public static func canSendBack(_ plan: PhoneMessage, pending: PendingApproval?, in messages: [PhoneMessage]) -> Bool {
         guard latest(in: messages)?.seq == plan.seq else { return false }
-        if waiting(pending), case let .approval(_, _, _, _, _, planSeq?) = pending { return planSeq == plan.seq }
+        if waiting(pending), case let .approval(_, _, _, _, _, planSeq?, _) = pending { return planSeq == plan.seq }
         return true
     }
 
     public static func plan(for pending: PendingApproval?, in messages: [PhoneMessage]) -> PhoneMessage? {
-        guard waiting(pending), case let .approval(_, _, _, _, _, planSeq?) = pending else { return nil }
+        guard waiting(pending), case let .approval(_, _, _, _, _, planSeq?, _) = pending else { return nil }
         return messages.last { $0.plan && $0.seq == planSeq }
     }
 
     /// Whether that card's Go ahead can be given from the phone: the runner
     /// offers only Deny there when the line it shows isn't all of it.
     public static func canGoAhead(_ pending: PendingApproval?) -> Bool {
-        if waiting(pending), case let .approval(_, _, _, options, _, _) = pending { return options.contains(.allow) }
+        if waiting(pending), case let .approval(_, _, _, options, _, _, _) = pending { return options.contains(.allow) }
         return false
     }
 
@@ -60,6 +60,38 @@ public enum Plans {
             lines.removeSubrange(...first)
         }
         return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The card's few lines under the title: up to six, a line each, with
+    /// steps kept as a numbered list and bullets as dots, as the Mac and the
+    /// website draw them; headings lose their marks, tables and rules go,
+    /// and a code block ends it.
+    public static func preview(of body: String) -> String {
+        var out: [String] = []
+        for raw in body.components(separatedBy: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("```") { break }
+            if line.isEmpty || line.hasPrefix("|") || line == "---" { continue }
+            var l = Substring(line)
+            if l.first == "#" {
+                while l.first == "#" { l = l.dropFirst() }
+            } else if let bullet = l.firstMatch(of: /^[-*+]\s+/) {
+                l = "• " + l[bullet.range.upperBound...]
+            }
+            out.append(l.trimmingCharacters(in: .whitespaces))
+            if out.count == 6 { break }
+        }
+        return out.joined(separator: "\n")
+    }
+
+    /// What became of a plan (`planDecision`, backend API 76), as its card
+    /// marks it on the Mac: nil while it waits.
+    public static func decisionLabel(_ decision: String?) -> String? {
+        switch decision {
+        case "go": "Approved"
+        case "revise": "Sent back"
+        default: nil
+        }
     }
 
     /// A file name for sharing: the title in lowercase words, `plan.md` if

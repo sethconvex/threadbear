@@ -4,15 +4,20 @@
 // checkouts are all in use, so low disk has to give room back as well.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { testSkippedOnWindows } from '../helpers/platform.ts';
+import { closedTmpParent } from '../helpers/closed-tmp.ts';
 
 // These run Mike's build-host scripts for a Linux or Mac box with a stand-in
 // df and du on PATH, so there is nothing on Windows to run them against.
 const test = testSkippedOnWindows("desktop/scripts/remote.sh and trim-remote-cache.sh are for a Linux or Mac build host, and the tests fake df and du with bash scripts on PATH");
+// The runs that invoke remote.sh need ps (perf-children.pl finds the guardian
+// with it). A sandboxed shell (macOS Seatbelt) can't run ps at all; skip only
+// those four tests there while running them everywhere ps works.
+const psRuns = process.platform === 'win32' || spawnSync('ps', ['-o', 'pid=', '-p', String(process.pid)]).status === 0;
+const needsPs = { skip: !psRuns && "ps can't run here (a sandboxed shell): the host's guard finds its guardian with ps" };
 
 const SCRIPTS = path.join(import.meta.dirname, '..', '..', '..', 'desktop', 'scripts');
 const TRIM = path.join(SCRIPTS, 'trim-remote-cache.sh');
@@ -25,7 +30,7 @@ const STUCK = 240_000;
 // A df that answers from how many target folders are left, so deleting one
 // really does free room. Each is worth 6 GiB.
 function host(t: TestContext, freeGib: number, folders: Record<string, number>) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-remote-cache-'));
+  const root = fs.mkdtempSync(path.join(closedTmpParent(), '.tb-remote-cache-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const bin = path.join(root, 'bin');
   const base = path.join(root, 'home', '.cache', 'threadbear-check', 'gpui');
@@ -148,7 +153,7 @@ test('a df reporting less than nothing counts as full, and one it can not read b
   assert.equal(h.trim().status, 0);
 });
 
-test('remote.sh stops before copying anything when the host refuses, and marks its target as used', (t) => {
+test('remote.sh stops before copying anything when the host refuses, and marks its target as used', needsPs, (t) => {
   const h = host(t, 2, {});
   const log = path.join(h.root, 'rsync-ran');
   fs.writeFileSync(path.join(h.bin, 'ssh'), FAKE_SSH, { mode: 0o755 });
@@ -161,7 +166,7 @@ test('remote.sh stops before copying anything when the host refuses, and marks i
   assert.ok(Date.now() - fs.statSync(path.join(h.base, own)).mtimeMs < HOUR);
 });
 
-test('a run marks its target in use and its copy as used, and ssh does not wait on the marking', (t) => {
+test('a run marks its target in use and its copy as used, and ssh does not wait on the marking', needsPs, (t) => {
   const h = host(t, 40, {});
   fs.writeFileSync(path.join(h.bin, 'ssh'), FAKE_SSH, { mode: 0o755 });
   fs.writeFileSync(path.join(h.bin, 'npm'), '#!/bin/bash\nexit 0\n', { mode: 0o755 });
@@ -296,7 +301,7 @@ test("a trim waits for another one on the same host, so a run can't start betwee
 
 // 13 Nov: the cloud box filled during a spec run, every scenario failed with
 // ENOSPC, and the run still ended 0.
-test('a run that leaves the host nearly full fails, whatever its command said, and says why', (t) => {
+test('a run that leaves the host nearly full fails, whatever its command said, and says why', needsPs, (t) => {
   const h = host(t, 40, {});
   const full = path.join(h.root, 'full');
   fs.writeFileSync(path.join(h.bin, 'ssh'), FAKE_SSH, { mode: 0o755 });
@@ -440,7 +445,7 @@ test('on a host running builds side by side, one warm shared folder beside a col
   assert.equal(r.status, 0, r.stderr);
 });
 
-test("remote.sh puts the shared cargo first and clears a checkout's target from before", (t) => {
+test("remote.sh puts the shared cargo first and clears a checkout's target from before", needsPs, (t) => {
   const h = host(t, 40, {});
   fs.writeFileSync(path.join(h.bin, 'ssh'), FAKE_SSH, { mode: 0o755 });
   fs.writeFileSync(path.join(h.bin, 'npm'), '#!/bin/bash\nexit 0\n', { mode: 0o755 });

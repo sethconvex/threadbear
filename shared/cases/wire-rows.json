@@ -1,5 +1,5 @@
 {
-  "about": "A sample of each row the backend's phone API returns (convex/phone.ts), and the fields each app's models must keep from it. input.kind says which row (thread, message, page, detail, runner, identity, project, counts, command, waiting, pocket, account, wake, schedule) and input.row is the row as the backend sends it; expect maps a field path (a.0.b for the first of a list, x.count for a list's length) to its value, with times as milliseconds since 1970 and null for one that must be absent. The iPhone (Models.swift and friends, WireRowsTests.swift) and Android (Models.kt and friends, WireRowsTest.kt) decode each with their own models. A field one app doesn't decode is a differs, not a fix: see docs/parity.md for what each app can do.",
+  "about": "A sample of each row the backend's phone API returns (convex/phone.ts), and the fields each app's models must keep from it. input.kind says which row (thread, message, page, detail, runner, identity, project, counts, command, waiting, account, wake, schedule) and input.row is the row as the backend sends it; expect maps a field path (a.0.b for the first of a list, x.count for a list's length) to its value, with times as milliseconds since 1970 and null for one that must be absent. The iPhone (Models.swift and friends, WireRowsTests.swift) and Android (Models.kt and friends, WireRowsTest.kt) decode each with their own models. A field one app doesn't decode is a differs, not a fix: see docs/parity.md for what each app can do.",
   "platforms": [
     "ios",
     "android"
@@ -1154,9 +1154,25 @@
         "answers.count": 1,
         "answers.0.action": "Merge it?",
         "answers.0.answer": "Merge"
+      }
+    },
+    {
+      "name": "message row: why the runner sent its own message (API 98)",
+      "input": {
+        "kind": "message",
+        "row": {
+          "seq": 18,
+          "role": "user",
+          "text": "For everyone: Codex answered.",
+          "origin": "runner",
+          "wakeReason": "Codex answered",
+          "turn": "bbbb2222",
+          "at": "2026-11-20T01:00:00.000Z"
+        }
       },
-      "differs": {
-        "android": "Android's PhoneMessage has no answers (API 89): his answer shows as plain text, not question over pick. Not ported yet."
+      "expect": {
+        "origin": "runner",
+        "wakeReason": "Codex answered"
       }
     },
     {
@@ -1469,32 +1485,6 @@
       }
     },
     {
-      "name": "pocket card (phone:pocket)",
-      "input": {
-        "kind": "pocket",
-        "row": {
-          "id": "dentist",
-          "title": "Dentist",
-          "text": "Tue 3pm, 12 High St",
-          "place": "12 High St",
-          "icon": "tooth",
-          "threadId": "th-1",
-          "source": "Health",
-          "updatedAt": "2026-11-20T01:00:00.000Z"
-        }
-      },
-      "expect": {
-        "id": "dentist",
-        "title": "Dentist",
-        "text": "Tue 3pm, 12 High St",
-        "place": "12 High St",
-        "icon": "tooth",
-        "threadId": "th-1",
-        "source": "Health",
-        "updatedAt": "2026-11-20T01:00:00.000Z"
-      }
-    },
-    {
       "name": "account (phone:accounts)",
       "input": {
         "kind": "account",
@@ -1588,6 +1578,188 @@
       },
       "differs": {
         "android": "Android reads only phone:wakes for its Hibernating section, never phone:schedules, so it has no schedule row."
+      }
+    },
+    {
+      "name": "thread row: shared by link (API 8), for the share sheet",
+      "input": {
+        "kind": "thread",
+        "row": {
+          "threadId": "th-2",
+          "runnerId": "mac",
+          "title": "Shared write-up",
+          "cwd": "/Users/alex/dev/app",
+          "accountId": "claude-main",
+          "provider": "claude",
+          "status": "idle",
+          "needsYou": false,
+          "unread": false,
+          "preview": "Done.",
+          "lastActivityAt": "2026-11-20T01:00:00.000Z",
+          "share": {
+            "access": "link",
+            "slug": "abcDEF-_12"
+          }
+        }
+      },
+      "expect": {
+        "share.access": "link",
+        "share.slug": "abcDEF-_12"
+      },
+      "differs": {
+        "android": "Android's PhoneThread reads share (Models.kt PhoneShare), but its WireRowsTest doesn't list share fields yet."
+      }
+    },
+    {
+      "name": "identity (phone:me) with the website's address, for share links",
+      "input": {
+        "kind": "identity",
+        "row": {
+          "name": "iphone",
+          "expiresAt": "2027-02-18T00:00:00.000Z",
+          "apiVersion": 97,
+          "site": "https://threadbear-site.example.com"
+        }
+      },
+      "expect": {
+        "name": "iphone",
+        "site": "https://threadbear-site.example.com"
+      },
+      "differs": {
+        "android": "Android's PhoneIdentity reads site, but its WireRowsTest doesn't list it yet."
+      }
+    },
+    {
+      "name": "thread row: pool, modelInUse, effort and effortInUse (API 107)",
+      "input": {
+        "kind": "thread",
+        "row": {
+          "threadId": "th-106",
+          "runnerId": "mac",
+          "title": "Model picker",
+          "cwd": "/Users/alex/dev/app",
+          "accountId": "claude-main",
+          "provider": "claude",
+          "poolId": "main",
+          "model": "sonnet",
+          "modelInUse": "claude-sonnet-5-5",
+          "effort": "xhigh",
+          "effortInUse": "high",
+          "status": "idle",
+          "needsYou": false,
+          "unread": false,
+          "preview": "Done.",
+          "lastActivityAt": "2026-11-20T01:00:00.000Z"
+        }
+      },
+      "expect": {
+        "poolId": "main",
+        "model": "sonnet",
+        "modelInUse": "claude-sonnet-5-5",
+        "effort": "xhigh",
+        "effortInUse": "high"
+      }
+    },
+    {
+      "name": "runner row: usagePools and defaults (API 107)",
+      "input": {
+        "kind": "runner",
+        "row": {
+          "runnerId": "mac",
+          "name": "Mac",
+          "version": "1.0.0",
+          "lastSeenAt": "2026-11-20T01:00:00.000Z",
+          "usagePools": [
+            {
+              "id": "main",
+              "title": "Main",
+              "accountIds": [
+                "claude-main",
+                "codex-main"
+              ]
+            }
+          ],
+          "defaults": {
+            "poolId": "main",
+            "accountId": "claude-main",
+            "models": {
+              "claude": "opus"
+            },
+            "efforts": {
+              "claude": "high"
+            }
+          }
+        }
+      },
+      "expect": {
+        "usagePools.count": 1,
+        "usagePools.0.id": "main",
+        "usagePools.0.title": "Main",
+        "usagePools.0.accountIds.count": 2,
+        "usagePools.0.accountIds.0": "claude-main",
+        "defaults.poolId": "main",
+        "defaults.accountId": "claude-main",
+        "defaults.models.claude": "opus",
+        "defaults.efforts.claude": "high"
+      }
+    },
+    {
+      "name": "account row: note, plan, defaults, usage windows and model descriptions (API 107)",
+      "input": {
+        "kind": "account",
+        "row": {
+          "id": "claude-main",
+          "runnerId": "mac",
+          "provider": "claude",
+          "title": "alex@acme.example",
+          "note": "Primary",
+          "email": "alex@acme.example",
+          "plan": "Max",
+          "defaultModel": "opus",
+          "defaultEffort": "high",
+          "signedOut": false,
+          "planEnded": false,
+          "usage": {
+            "windows": [
+              {
+                "kind": "five_hour",
+                "title": "5-hour",
+                "remainingPercent": 82,
+                "resetsAt": "2026-11-20T05:00:00.000Z"
+              }
+            ],
+            "updatedAt": "2026-11-20T01:00:00.000Z",
+            "error": null
+          },
+          "models": [
+            {
+              "id": "opus",
+              "model": "claude-opus-5-5",
+              "title": "Opus 5.5",
+              "description": "Most capable",
+              "effortLevels": [
+                "low",
+                "high"
+              ],
+              "defaultEffort": "high"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "note": "Primary",
+        "email": "alex@acme.example",
+        "plan": "Max",
+        "defaultModel": "opus",
+        "defaultEffort": "high",
+        "signedOut": false,
+        "planEnded": false,
+        "usage.windows.count": 1,
+        "usage.windows.0.kind": "five_hour",
+        "usage.windows.0.remainingPercent": 82,
+        "usage.windows.0.resetsAt": 1795150800000,
+        "models.0.model": "claude-opus-5-5",
+        "models.0.description": "Most capable"
       }
     }
   ]

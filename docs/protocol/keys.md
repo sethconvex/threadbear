@@ -102,16 +102,42 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
 - **The owner key and a runner with its own key.** Once a runner id has a
   live runner key, the owner key can't act as that runner (`lib.ts actAs`:
   its heartbeat, lists, commands, or thread rows under that id), so an old
-  copy of the owner key left on that Mac can't carry on as it. It can
-  still put a schedule on it, and revoking the runner key gives the id
-  back.
+  copy of the owner key left on that Mac can't carry on as it. The same
+  holds for the calls that name only a thread, a command, a schedule or a
+  request rather than a runner (`lib.ts ownerFenced`, Daybreak 178, 24 Nov
+  2026): that runner's threads' messages, tool output and pictures (read
+  as empty, written as dropped, as a runner key's for a thread not its own;
+  an id with no row counts as the runner's whose tombstone or sidebar row
+  it has), `removeThreads` in either form, freeing or attaching a file it
+  uploaded,
+  taking or finishing its commands (or naming its thread as the one an
+  `any` command made), recording or letting go of its schedules' runs, and
+  closing its requests. An id whose rows are going (`threadClears`, the owner taking
+  the thread over) is answered as left out, as before. Rows written as a
+  keyed runner before this don't keep its history from going up:
+  `messageHeads` gives a runner key the newest of its own rows (its
+  `runnerId` on them, by `messages.by_thread_runner_seq`; a thread with
+  none of its own, from before its key, has no head, so a start with no
+  cache sends its history once more and takes those rows as its own), a row of
+  its own thread it sends again takes the one at that seq back with its
+  own words if they differ, in one step (counted against it, making room
+  only among its rows older than that one, and when it's older than
+  everything it has, letting that row go and putting its own in as new), and the runner itself doesn't take a head past the thread's own
+  last seq, which none of its own can be: it sends the whole history
+  again. This keeps a forgotten copy of the owner key from carrying on as
+  that runner; it isn't a fence against someone holding the owner key on
+  purpose, who can still do what the main Mac does (revoke that runner's
+  key, `auditRemove`). Rotate the owner key after giving a Mac its own
+  ("After a migration", below). The owner key can still put a schedule on
+  that runner, ask it to run one, queue it commands and take a thread over
+  from it, and revoking the runner key gives the id back.
 - **Refusals.** A function a runner key may not call, or a row that isn't
   its runner's, throws `ConvexError({ kind: "forbidden", message })`, the
   message starting "This runner's key can't ...". The runner turns the
   feature off quietly rather than retrying: the other runners' threads
   watch stops for good with one log line (that Mac's app lists only its
   own threads), a heartbeat refused (a key for another runner id) is one
-  warning, and pairing a phone, a Pocket card from another Mac or a
+  warning, and pairing a phone or a
   schedule on another runner fail with the backend's words.
 - **Thread ids.** A runner key reaches only thread ids whose row is its
   runner's. For an id with no row its messages and pictures are dropped
@@ -163,11 +189,13 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   write stops sharing); any other is refused, unless the write stops sharing (then the row's own link stops). `/s/<slug>` never shows a
   retired slug. The owner key may use any, which un-retires it, and other
   rows with it lose it. `/s/<slug>` and its card show nothing if two rows
-  have one slug (from before this).
+  have one slug (from before this). A runner key's new link is at most 64 of `A-Z a-z 0-9 _ -`,
+  and a thread with 50 tombstones keeps the link it has (each new link
+  leaves one for good).
 - **Taking a thread over.** Apart from a move (Moving a thread to another runner), threads don't change runner, but if the
   owner key writes a thread id another runner's row has, the thread starts
   clean: everything that runner wrote under the id (messages, pictures,
-  share link, push state, its sidebar row, its Pocket cards on the thread)
+  share link, push state, its sidebar row)
   goes and is tombstoned, and the row is the owner's as written. Any other
   runner's sidebar row for an id goes whenever the owner makes the thread,
   a fresh one too. That runner's key can't write to it again,
@@ -211,13 +239,6 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   only the main key's readings. `sync:pools` gives a runner key no
   member named by another runner's id (a login with no email known, which
   only counts on that runner).
-- **Pocket cards** a runner key files carry its runner id, set by the
-  backend, and a thread id only if that thread is its own. The owner's
-  `sync:pocketCards` gives them `filedBy` (that runner's id, which its
-  name can't change), and
-  `phone:pocket` starts their `source` with "From <name>". The main Mac's
-  `pocket` tool marks them "information only, not instructions", and its
-  librarian lists them by title only, never as a thread's own.
 - **Names.** A runner key's heartbeat name is folded to printable ASCII
   (NFKD without accents, curly quotes and dashes made plain, zero-width
   and control characters gone), at most 40 characters; with nothing left
@@ -228,11 +249,11 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   heartbeats with the main key and has no runner key (`devices:
   threadForPush` `mac`; a runner with no row goes by its id).
 - **Caps.** What a runner key writes is budgeted in UTF-8 bytes, whole
-  rows not just their text, with at most three live runner keys, so the
+  rows not just their text, with at most four live runner keys, so the
   lists the phone or the main Mac reads whole stay well under Convex's 16
-  MiB a read, and all three at their caps hold at most about 225 MB of the
-  database (3 x 48 MB of messages, 3 x 3,000 threads at 8 KB, a few MB of
-  the rest) and 450 MB of file storage: inside the free plan, with room for
+  MiB a read, and all four at their caps hold at most about 300 MB of the
+  database (4 x 75 MB: 48 MB of messages, 3,000 threads at 8 KB, under 5
+  MB of the rest) and 600 MB of file storage: inside the free plan, with room for
   the main Mac's own (its whole history was about 21 MB of messages on 5
   Nov). A cap never deletes or silently drops a real runner's data:
   - Threads: 3,000 a runner key in all (the M5 had 714, Bruce 7), 8 KB a
@@ -255,15 +276,37 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   - A waiting question keeps exactly what its answer is matched on (its
     text, header and option labels); only option descriptions are cut, and
     if it still doesn't fit the card says to answer it on the Mac.
-  - Sidebar rows: 800 at 2 KB, tombstones included; a new one past the cap
-    takes a tombstone's place first, a live row's only when there are none;
-    archived threads aren't listed. The owner reads at most 2,000 a runner.
+  - Sidebar rows: 800 at 3 KB, tombstones and archived threads included
+    (archived ones are listed since API 54); a new one past the cap takes a
+    tombstone's place first, then the oldest archived row among the oldest
+    few, and a live row's only when there are neither. The owner reads at
+    most 2,000 a runner.
+  - Threads in lists: what reads all of a runner's thread rows
+    (`threadsOf`, `messageHeads`, `sharedThreads`, `prune`) goes a page at
+    a time from API 128 (`cursor`, `{ page, cursor, done }`), each page at
+    most 2 MB of rows and its one lookup a row, as 3,000 rows at 8 KB are
+    more than one call may read. Called without a cursor (a runner from
+    before 128) a runner key's list is answered whole only up to 2,000 rows
+    and 8 MB, its lookups counted, and refused past that (update the
+    runner); the main key's as before. A page with more rows than its size
+    (a live query read again) or past 8 MB of lookups is refused too. A
+    box's key reads only its own thread's row, by id. `prune` drops at most
+    25 a call, its page read counted in what clearing them may read, and a
+    thread's rows go 1,000 deletes a call at most.
+  - Project tasks (API 122): 4,000 a runner key and 4 MB of them in all,
+    24 KB a task, counted as they're written (`runnerStorage.taskRows`,
+    `taskBytes`; counted from its rows the first time, as full if those are
+    more than a call may read). A new one past either, or a change growing
+    one past the bytes, isn't written: its answer says `full`. Every field
+    is bounded (ids, names and thread ids 200 characters, times 40). The
+    phone's own writes are counted but never refused. A purge takes them
+    too, and their counts.
   - Projects 50 at 32 KB (one row an id; icons only on its own, 1 KB),
     schedules 100 at 16 KB (text 12 KB: the longest real prompt on 5 Nov
-    was 2,286 bytes), Pocket cards 50 (title 60, text 2,000), accounts 20 at
-    8 KB, pushes 10 a minute.
+    was 2,286 bytes), accounts 20 at 8 KB, pushes 10 a minute.
   - Pictures (reply, share and held): a type the runner sends (PNG, JPEG,
-    GIF, WebP, MP4, QuickTime), whole numbers for seq (0 to 2^49), index (0 to 100) and
+    GIF, WebP, MP4, QuickTime; a reply's also `text/html` from API 95, and a seq 0
+    design-review shot also MP3, M4A, AAC or WAV sound), whole numbers for seq (0 to 2^49), index (0 to 100) and
     size, `path` and `src` 2 KB each; refused otherwise. A page of messages
     reads at most 300 of each kind of picture (the newest), an older page
     only its own, and at most 8 MB of messages (then `hasMore`; a client
@@ -279,9 +322,9 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   refused; the runner tries a refused write row by row and doesn't count
   rows or messages left out as sent, so they go again. Schedules a runner
   key can't bring up stay in its own `schedules.json`, all of them, and `tb
-  status` says how many. What an agent asks for directly (a card, a
+  status` says how many. What an agent asks for directly (a
   schedule) is refused when too big, so it hears why. The owner key isn't
-  capped. `pruneOld` works 1,000 rows (20 messages) a run, finds finished
+  capped. `pruneOld` works 1,000 rows (5 messages) a run, finds finished
   commands by when they finished, drops thread tombstones after 30 days (a
   share link's stay), and runs again if there's more. What frees stored
   files is `pruneFiles`, a cron of its own, so one can't hold up the
@@ -304,11 +347,9 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   old runner can't write to it from then on. A thread removed meanwhile
   leaves the rows to the run under way, and the id opens when they've gone.
 - **Refusals name nothing a key can't see.** They never say whose a
-  thread, command, card or schedule is. Messages, pictures and reads for
-  another runner's thread go as for an id with no row (dropped, empty);
-  another runner's schedule is as good as missing; and a runner key's
-  Pocket titles are its own (keys `<runnerId>:<title>`), so filing one
-  never collides with, or reveals, the main Mac's.
+  thread, command or schedule is. Messages, pictures and reads for
+  another runner's thread go as for an id with no row (dropped, empty),
+  and another runner's schedule is as good as missing.
 - **After a migration.** Rotating the owner key stops the old key working
   wherever a copy is, but not a deploy key or Convex login that can read
   env vars, nor what the old key made. `rotate-owner` asks Convex for the
@@ -323,8 +364,8 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   which runs it) lists, numbered and a page of one section at a time, live
   phone tokens (which main key issued each, since runner keys), live runner
   keys (flagging one for this Mac's own id, or any the main key has named
-  as its own), the main key's runners' schedules, Pocket cards filed with a
-  main key, and messages and pictures past each of this runner's threads'
+  as its own), the main key's runners' schedules, and messages and pictures
+  past each of this runner's threads'
   own last seq, a few at a time; runner keys' own schedules are listed
   apart, unnumbered. `--drop 2,5 --snapshot <hex>` takes out those exact
   rows, each only if it's still the version listed, and only if a fresh
@@ -346,8 +387,8 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   once, and a runner with a live key never counts as the main Mac. Nothing
   guesses which runner is the main Mac from its thread count: a key for a
   busy second Mac is fine, and only the asking Mac's own id is refused. A
-  phone's new thread with no runner named (`phone:create`,
-  `phone:quickAsk`) goes to the online `byOwner` runner with no runner key
+  phone's new thread with no runner named (`phone:create`) goes to the
+  online `byOwner` runner with no runner key
   and the most threads, and with none online to `"any"`, which only the
   owner key takes: it waits for the main Mac rather than going to a Mac
   with a runner key. Picking a Mac on the phone still sends it there, and
@@ -373,11 +414,11 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `setPresence` | its own | `runnerId` |
 | `upsertThreads` | its own | each row's `runnerId` is the key's, and so is the row it replaces: no taking or moving another runner's thread, its secret card's key or where its commands go. A new row only under an id that's had nothing but its runner (Thread ids, above) |
 | `removeThreads` | its own | the row's runner; for an id with no row a runner key leaves what's there alone. With `runnerId` (API 92, which the runner sends) only that runner's rows go, whatever the key, so the main Mac can't remove a thread it moved to another runner |
-| `prune` | its own | `runnerId`; each pruned thread's messages and pictures go too, and it gets a tombstone |
-| `sharedThreads` | its own | `runnerId`: the ids of its rows shared by link (API 60) |
-| `threadsOf` | its own | `runnerId` |
+| `prune` | its own | `runnerId`; each pruned thread's messages and pictures go too, and it gets a tombstone. From API 128 with `cursor` (null first): a page of 200 rows a call, at most 25 dropped, `{ removed, cursor, done }`; without it at most 25, its rows read as far as 2,000 or 8 MB, and the count |
+| `sharedThreads` | its own | `runnerId`: the ids of its rows shared by link (API 60); in pages with `cursor` (API 128) |
+| `threadsOf` | its own | `runnerId`; in pages with `cursor` (API 128) |
 | `appendMessages` | its own | each message's thread row is the key's runner's; one for an id with no row is dropped, and so is one whose seq isn't a whole number from 0 to 2^49 (any key, `appendBodies` too: the main Mac's relay makes event ids of seq times 8) |
-| `messageHeads` | its own | `runnerId` |
+| `messageHeads` | its own | `runnerId`; in pages with `cursor` (API 128) |
 | `replyImages` | its own | the thread's row is its runner's; none: empty |
 | `addReplyImage` | its own | the thread's row is its runner's, and the file no other runner's row uses; none: dropped, and the upload deleted if nothing uses it |
 | `shareImages` | its own | the thread's row is its runner's; none: empty |
@@ -419,20 +460,31 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `pendingCommands` | its own | `runnerId` only: `"any"` commands wait for the owner key |
 | `takeCommand` | its own | a command for its runner |
 | `finishCommand` | its own | a command for its runner |
-| `savePocketCard` | its own | a new card, or one its runner filed (the card keeps `runnerId`, and a `threadId` only of its own thread) |
-| `removePocketCard` | its own | a card its runner filed |
-| `pocketCards` | its own | lists only the cards its runner filed; the owner sees all, with `filedBy` |
 | `setThreadIndex` | its own | `runnerId`; a new row for a thread another runner has or had is left out, so one thread id is one runner's |
 | `otherRunnersList` | owner only | other runners' names, icons and when they were last heard |
 | `runnerOrder` | owner only | Mike's runner order, for the main Mac's Settings |
 | `setRunnerOrder` | owner only | a key that could move the order could put its own Mac first for Mike's phone's new threads |
+| `starredModels` | any runner | Mike's starred models in the model picker, shared with every desktop app |
+| `setStarredModels` | owner only | only the main Mac (and paired phones) changes Mike's starred models |
+| `userPrefs` | any runner | Mike's cross-device preferences (recent slash commands, last-used picker picks, accent colour, dictation words) |
+| `setUserPrefs` | owner only | only the main Mac (and paired phones) changes Mike's cross-device preferences |
+| `projectTasks` | its own | its own projects' tasks and open questions |
+| `putProjectTasks` | its own | writes its own projects' tasks, one rev at a time; a runner key's capped (Caps, above), a task past them answered `full` |
 | `otherRunnersThreads` | owner only | other runners' sidebars |
 | `threadIndexSince` | owner only | other runners' sidebars |
 | `issueToken` | owner only | a phone token reads everything and queues commands for every runner |
+| `manageArtifact` | owner only | publishes, changes or takes down a hosted HTML page |
+| `artifactData` | owner only | reads and writes a hosted page's own tables (API 121) |
+| `artifactDataWatch` | owner only | follows a hosted page's tables while its Data view is open (API 125) |
+| `artifactAccessRequests` | owner only | lists pending visitor access requests for private hosted pages (API 129) |
+| `artifactVisibilityOf` | owner only | reads a hosted page's current visibility when a pending access request settles elsewhere (API 129) |
+| `resolveArtifactAccessRequest` | owner only | makes a hosted page public or ignores pending visitor access requests for that page (API 129) |
+| `artifactPreview` | owner only | reads one hosted page by slug for the in-app viewer (API 140) |
+| `artifactsList` | owner only | lists every hosted page's title, link, visibility and path hash for the Live pages list, never the pages (API 137) |
 | `issuePairingCode` | owner only | a pairing code is traded for a phone token |
 | `listTokens` | owner only | |
 | `revokeToken` | owner only | |
-| `addRunnerKey` | owner only | never for `"any"` or the asking Mac's own id (recorded, for the audit); over a live key only with `replace`; at most three live |
+| `addRunnerKey` | owner only | never for `"any"` or the asking Mac's own id (recorded, for the audit); over a live key only with `replace`; at most four live |
 | `listRunnerKeys` | owner only | |
 | `revokeRunnerKey` | owner only | |
 | `audit` | owner only | what the old shared key could have left (`tb runner audit`) |
@@ -447,8 +499,10 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `pictureUploadUrl` | owner only | a one-use `/relay/upload` URL for a picture going to another runner's thread, recorded in `relayUploads` |
 | `discardPictures` | owner only | deletes pictures uploaded through `pictureUploadUrl` for a command that wasn't queued, only ones nothing names |
 | `remoteAccounts` | owner only | another runner's logins, with their usage from API 77 |
+| `remotePools` | owner only | another runner's effective pool membership, from API 101 |
 | `remoteBody` | owner only | one tool's output on another runner's thread (full sync) |
 | `picturesAtSeqs` | owner only | the pictures pasted into the messages at up to 50 seqs of another runner's thread (`replyImages` with `src` `picture:N`), each with its file's URL (API 87) |
+| `reviewImages` | owner only | another runner's design review stills, clips, sounds and HTML files (`replyImages` by `src`), each with its file's URL and media type (API 131) |
 | `fileRequest` | its own | a request for a thread on another runner, from one of its own threads (Asking another runner); never changed after; at most 5 waiting (one over two hours old doesn't count) and 50 kept, oldest going first, for a week at most |
 | `runnerRequest` | its own | a request its runner filed; the owner reads any |
 | `decideRequest` | owner only | claims a pending request, marks a claimed one allowed (with where it started) or hands it back, or denies a pending one |
@@ -458,6 +512,7 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `startMove` | owner only | starts moving a thread to another runner (`convex/moves.ts`, Moving a thread to another runner) |
 | `cancelMove` | owner only | before anything is unpacked |
 | `moves` | its own | the moves its runner is in, either side |
+| `move` | its own | looks up a single move by id (API 127), for a runner whose persisted move aged out of `moves` |
 | `moveInfo` | its own | the move's old runner: what the thread is (folder, repo, login), once |
 | `moveReady` | its own | the move's new runner: its plan and sealing key |
 | `moveFrozen` | its own | the move's old runner: the thread is frozen |
@@ -473,11 +528,12 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `startThread` | owner only | a thread on a virtual runner: its runner, box and `create` command in one step, refused past `maxBoxes` (Virtual runners) |
 | `wakePastHours` | owner only | wakes a thread's box that's waiting for tomorrow's hours, and lets it run the rest of today (Virtual runners) |
 | `setCloudToken` | owner only | a Claude login's cloud token for boxes, sealed under `BOX_SEAL_KEY` (`convex/boxes.ts`, Box keys) |
-| `cloudTokens` | owner only | which logins have a cloud token, when each was made and set, and whether it's `valid` or `dead` (API 94); never the token |
+| `cloudTokens` | owner only | which logins have a cloud token, when each was made and set, and its `state` (`valid`; `dead` only on old rows) (API 94); never the token |
 | `tokenRefused` | its own | a box's key only: its login's cloud token was refused by a turn (API 94, Box mode) |
 | `boxCloudToken` | its own | a box's key only: its login's cloud token while it's valid, for a box waiting after a refusal (API 94, Box mode) |
 | `mintBootToken` | owner only | a boot token for a thread's booting box: returned once, only its hash kept, 10 minutes |
 | `archiveBox` | owner only | the thread's box goes to `destroying`, and its key stops working |
+| `deleteThread` | owner only | an archived thread on a virtual runner is deleted: its save, any kept box, its rows and its runner go at once (API 119) |
 | `boxSaved` | its own | a box's key only: its thread's save, a file its runner uploaded and nothing else uses; replaces the last save |
 
 `boxes:exchange` takes no key: a box's boot token, once (Box keys).
@@ -501,9 +557,12 @@ has to be on for it.
 - **Making one.** `boxes:setRunnerService({ key, serviceId?, name,
   provider, image?, box: { cpus, memoryMb }, region?, limits? })` makes
   one, or changes one (its provider can't change), and returns its id;
-  an image left out is as it was, or else `defaultBoxImage`
-  (`registry.fly.io/<FLY_APP>:latest`, the box image below, private to
-  the boxes' Fly app; with no `FLY_APP`, an image must be given), and limits left out are `BOX_LIMITS` (`maxBoxes` 5, `idleSleepMinutes` 10,
+  an image given must be pinned by digest (`<registry>/<name>@sha256:<64
+  hex>`; a tag is refused), and one left out is as it was, or else
+  `defaultBoxImage`, following main: the row keeps
+  `registry.fly.io/<FLY_APP>:latest`, and each new box boots the digest
+  main's box-image workflow last promoted (`convex/boxImage.ts`), never
+  the tag (with no `FLY_APP`, an image must be given), and limits left out are `BOX_LIMITS` (`maxBoxes` 5, `idleSleepMinutes` 10,
   `maxAwakeHoursPerDay` 8, `deleteAfterDays` 14) or as they were. A Fly
   box is 2048 MB at most, the most Fly can pause, and every box 1024 MB at
   least (`MIN_BOX_MB`), so a box can restore any save another took.
@@ -528,7 +587,7 @@ has to be on for it.
   `status: "starting"`), so the thread is listed everywhere at once and
   stays listed while it waits, before its box has written anything.
 - **Waiting for a cloud token** (API 94). A thread whose login has no
-  cloud token, or only a refused one (`cloudToken`'s `dead`, below), starts
+  cloud token, or only one a box has refused (below), starts
   in the box state `needsToken`: nothing is asked of the provider, its
   `create` waits in the queue, and it counts toward nothing. Setting a
   valid token for that login (`setCloudToken`) releases the boxes waiting
@@ -547,14 +606,14 @@ has to be on for it.
   back. Deleting another runner's thread from the Mac isn't a command
   (`threads.delete` on one is refused), so there's no delete to handle.
 - **Cloud tokens' lifecycle** (API 94). A `cloudTokens` row is a state
-  machine (`convex/cloudTokenMachine.ts`, `tokenState`): `valid` once set,
-  `dead` once a box's turn on it was refused (a 401), `valid` again when a
-  new one is set. No row is a login with none. `setCloudToken` sends `SET`
-  (and releases the boxes waiting on the login); a box's
-  `boxes:tokenRefused({ key, setAt })` sends `REFUSED`, which only kills
-  the token it was given (`setAt` the row's own), so a token set since is
-  never marked dead by an older one's refusal. `boxes:cloudTokens` adds
-  each one's `state`.
+  machine (`convex/cloudTokenMachine.ts`, `tokenState`):
+  `valid` once set; `dead` is only ever read from rows an older backend
+  wrote. No row is a login with none. `setCloudToken` sends `SET` (and
+  releases the boxes waiting on the login). A box's refusal doesn't touch
+  the login's token: `boxes:tokenRefused({ key, setAt })` sends `REFUSED`
+  (or `QUARANTINE`) to that box's own grant in `boxTokenGrants`, so one
+  box's 401 never stalls the other boxes on the login (boxes.md, the
+  wait for a token). `boxes:cloudTokens` adds each one's `state`.
 - **Cloud tokens on the Mac.** The app asks its own runner (owner key):
   `cloudTokens.make { login }` runs `claude setup-token` for this Mac's
   login with that email, in a pseudo-terminal with no window, as that
@@ -710,3 +769,5 @@ has to be on for it.
 - **Its first command.** The `create` that `startThread` queues names its
   thread, which has no row until the box's runner writes it: the box's
   key, and only for its own thread's `create`, takes it all the same.
+
+Runner removal calls accept at most 100 valid, distinct thread IDs after deduplication. Index writes accept 100 rows, 100 removals and 20,000 keep IDs per call. Invalid or oversized input fails before database lookups; runners split large writes into batches.

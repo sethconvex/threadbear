@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { makeHarness, tick } from '../helpers/fakes.ts';
 import { makePng } from '../helpers/png.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
 import { stills, withCharset } from '../../src/review-media.ts';
 import { PASSED_OVER_TAIL, fitReview, keepPictureMarkers, webLinksOnly } from '../../src/reviews.ts';
+import type { ImageRef, ReviewDraft } from '../../src/protocol.ts';
 
 function fixture() {
   const h = makeHarness();
@@ -51,6 +53,56 @@ test('review validation leaves no partial card or copied assets', () => {
   assert.equal(h.runner.get(thread.id).pendingReviews,undefined);
 });
 
+// A 1-bit grey PNG of side x side: a few KB compressed whatever it declares.
+function sparsePng(side: number) {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(side, 0);
+  ihdr.writeUInt32BE(side, 4);
+  ihdr[8] = 1;
+  ihdr[9] = 0;
+  const chunk = (type: string, data: Buffer) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length);
+    return Buffer.concat([len, Buffer.from(type), data, Buffer.alloc(4)]);
+  };
+  const raw = zlib.deflateSync(Buffer.alloc((Math.ceil(side / 8) + 1) * side));
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', raw), chunk('IEND', Buffer.alloc(0))]);
+}
+
+// Daybreak 236: a compressed PNG declaring more pixels than the desktop
+// decodes is refused when the review is made, not left for WebKit.
+test('review refuses a compressed picture over 64 million pixels', () => {
+  const {h, thread, input} = fixture();
+  const bomb = sparsePng(9000); // 81 million pixels
+  assert.ok(bomb.length < 100 * 1024, `${bomb.length}`);
+  const file = path.join(h.home, 'bomb.png');
+  fs.writeFileSync(file, bomb);
+  const count = h.runner.events(thread.id).events.length;
+  assert.throws(() => h.runner.createReview(thread.id, {...input, options: [{id: 'A', title: 'Bomb', path: file}, input.options[1]]}), /million pixels/);
+  assert.equal(h.runner.events(thread.id).events.length, count);
+  // Right at the limit is still a picture.
+  const edge = path.join(h.home, 'edge.png');
+  const ok = Buffer.from(bomb);
+  ok.writeUInt32BE(8192, 16);
+  ok.writeUInt32BE(8192, 20);
+  fs.writeFileSync(edge, ok);
+  assert.doesNotThrow(() => h.runner.createReview(thread.id, {...input, options: [{id: 'A', title: 'Edge', path: edge}, input.options[1]]}));
+  // Nor does a moved review bring one: its pictures are held to the same limit.
+  const id = '0f9e8d7c-1111-4222-8333-444455556666';
+  const rid = '5a4b3c2d-aaaa-4bbb-8ccc-ddddeeeeffff';
+  const now = path.join(h.home, 'moved', 'media');
+  fs.mkdirSync(path.join(now, 'reviews', rid), {recursive: true});
+  fs.writeFileSync(path.join(now, 'reviews', rid, 'bomb.png'), bomb);
+  fs.writeFileSync(path.join(now, 'reviews', rid, 'edge.png'), ok);
+  // A WebP whose size isn't where it's read from: refused, not let through unmeasured.
+  const unsized = Buffer.concat([Buffer.from('RIFF'), Buffer.from([30, 0, 0, 0]), Buffer.from('WEBPJUNK'), Buffer.alloc(22)]);
+  fs.writeFileSync(path.join(now, 'reviews', rid, 'unsized.webp'), unsized);
+  const theirs = (f: string) => ({path: `/home/someone/.threadbear/threads/${id}/media/reviews/${rid}/${f}`, mediaType: 'image/png'});
+  const moved = fitReview({id: rid, title: 'T', status: 'pending', revision: 1, createdAt: 'c', updatedAt: 'c', draft: {notes: {}},
+    options: [{id: 'bomb', title: 'Bomb', image: theirs('bomb.png')}, {id: 'edge', title: 'Edge', image: theirs('edge.png')}, {id: 'unsized', title: 'Unsized', image: {...theirs('unsized.webp'), mediaType: 'image/webp', width: 10, height: 10}}]}, {threadId: id, now, final: now})!;
+  assert.deepEqual(moved.options.map(o => o.id), ['edge']);
+});
+
 test('review rejects stale writes, unknown IDs and reference picks, supports notes-only and cancel', () => {
   const {h,thread,input}=fixture();
   const {review}=h.runner.createReview(thread.id,input);
@@ -74,6 +126,10 @@ test('response queues after busy turn, includes metadata and duplicate retries n
   const result=h.runner.respondReview(thread.id,review.id,review.revision,draft);
   assert.equal(h.adapter.last.sent.length,1);
   assert.equal(h.store.load(thread.id)?.queue.length,1);
+  // What the app shows meanwhile (Mike, 1 Dec 2026: a second pick showed nowhere for 40 s).
+  assert.match(result.queued!.text,/Picked B/);
+  assert.equal(result.queued!.text,h.store.load(thread.id)!.queue[0].text);
+  assert.equal(result.queued!.afterSeq,h.runner.get(thread.id).lastSeq);
   assert.deepEqual(h.runner.respondReview(thread.id,review.id,review.revision,draft),result);
   assert.throws(()=>h.runner.respondReview(thread.id,review.id,1,{pickedId:'A',notes:{}}),/answered/i);
   h.adapter.last.result(); await tick();
@@ -81,6 +137,7 @@ test('response queues after busy turn, includes metadata and duplicate retries n
   const messages=h.runner.events(thread.id,{limit:1000}).events.filter(e=>e.type==='user.message');
   assert.equal(messages.length,2);
   const reply=messages[1];
+  assert.equal(reply.text,result.queued!.text,"the words the app's queued bubble lands on");
   assert.equal(reply.reviewId,review.id);
   assert.deepEqual(reply.reviewResponse,draft);
   assert.match(reply.text,/Account picker/);
@@ -92,13 +149,25 @@ test('response queues after busy turn, includes metadata and duplicate retries n
   assert.equal(h.runner.get(thread.id).pendingReviews,undefined);
 });
 
+test('an answer that starts a turn at once has no queued bubble to show', () => {
+  const {h,thread,input}=fixture();
+  const {review}=h.runner.createReview(thread.id,input);
+  h.adapter.last.result();
+  const result=h.runner.respondReview(thread.id,review.id,review.revision,{pickedId:'A',notes:{}});
+  assert.equal(result.queued,undefined);
+  assert.equal(h.adapter.last.sent.at(-1)!.text.includes('Picked A'),true);
+});
+
 test('accepted review reply survives restart before a busy turn finishes', async () => {
   const {h,thread,input}=fixture();
   const {review}=h.runner.createReview(thread.id,input);
   const draft={pickedId:'A',notes:{}};
   const sent=h.runner.respondReview(thread.id,review.id,review.revision,draft);
+  assert.ok(sent.queued,'behind the running turn');
   const again=h.restart(); await tick();
-  assert.deepEqual(again.runner.respondReview(thread.id,review.id,0,draft),sent);
+  // It went once the new runner was up, so nothing's left to show as queued.
+  const {queued:_,...rest}=sent;
+  assert.deepEqual(again.runner.respondReview(thread.id,review.id,0,draft),rest);
   assert.equal(again.adapter.last.sent.length,1);
   assert.match(again.adapter.last.sent[0].text,/Picked A/);
   assert.equal(again.runner.events(thread.id,{limit:1000}).events.filter(e=>e.type==='user.message'&&e.reviewId===review.id).length,1);
@@ -225,8 +294,11 @@ test('review reply survives a failed turn.started append after its user.message 
   const log=h.store.log(thread.id);
   const append=log.append.bind(log);
   log.append=(event)=>{if(event.type==='turn.started') throw new Error('disk full');append(event)};
-  h.runner.respondReview(thread.id,review.id,0,{pickedId:'B',notes:{}});
+  const result=h.runner.respondReview(thread.id,review.id,0,{pickedId:'B',notes:{}});
   assert.equal(h.adapter.last.sent.length,1,'no second message reached the CLI');
+  const live=(h.runner as unknown as {threads: Map<string, {rec: {queue: unknown[]}}>}).threads.get(thread.id)!;
+  assert.equal(live.rec.queue.length,1,'still to go');
+  assert.equal(result.queued,undefined,'its row is in the thread already: no bubble as well');
   log.append=append;
   const again=h.restart();await tick();
   assert.equal(again.adapter.last.sent.length,1);
@@ -303,10 +375,13 @@ test('an option keeps its shots and url, and old single-image options are unchan
   const {h,thread,source}=fixture();
   const {review}=h.runner.createReview(thread.id,{title:'Diagrams',options:[
     {id:'A',title:'Board',path:source,url:'http://localhost:5190/a',shots:[{path:source,title:'Mid-drag'},{path:source,title:'Detail'}]},
-    {id:'B',title:'Dossier',shots:[{path:source,title:'Overview'},{path:source}]},
+    {id:'B',title:'Dossier',shots:[{path:source,title:'Overview'},{path:source,note:'How it **sounds** when one lands.'}]},
     {id:'C',title:'Map',path:source},
   ]});
   const [a,b,c]=review.options;
+  // A shot's own note, for one that points at no part of a picture (Mike, 4 Dec).
+  assert.deepEqual(b.shots?.map(s=>s.note),[undefined,'How it **sounds** when one lands.']);
+  assert.deepEqual(a.shots?.map(s=>s.note),[undefined,undefined,undefined]);
   assert.equal(a.shots?.length,3);
   assert.equal(a.shots?.[0].image.path,a.image.path,'image is the first shot, for clients that show one');
   assert.deepEqual(a.shots?.map(s=>s.title),[undefined,'Mid-drag','Detail']);
@@ -412,7 +487,88 @@ test('a shot can be a video or an HTML page: copied with a still, and the page b
   assert.ok(fs.existsSync(b.shots![1].image.path));
   const notes=path.join(h.home,'notes.txt');
   fs.writeFileSync(notes,'plain text');
-  assert.throws(()=>h.runner.createReview(thread.id,{title:'Bad',options:[{id:'X',title:'Text',path:notes}]}),/video \(MP4, MOV\) or HTML page/);
+  assert.throws(()=>h.runner.createReview(thread.id,{title:'Bad',options:[{id:'X',title:'Text',path:notes}]}),/video \(MP4, MOV\), sound \(MP3, M4A, AAC, WAV\) or HTML page/);
+});
+
+// Two MPEG-1 layer III frames at 128 kbps, 44.1 kHz: 417 bytes each.
+function mp3Frames(): Buffer {
+  const frame = Buffer.alloc(417);
+  frame.set([0xff, 0xfb, 0x90, 0x64]);
+  return Buffer.concat([frame, frame]);
+}
+
+// Two ADTS (AAC) frames of 20 bytes, no CRC.
+function adtsFrames(): Buffer {
+  const frame = Buffer.alloc(20);
+  frame.set([0xff, 0xf1, 0x50, 0x80, 20 >> 3, (20 & 7) << 5 | 0x1f, 0xfc]);
+  return Buffer.concat([frame, frame]);
+}
+
+// Mike, 24 Nov: comparing music beds and sounds as options.
+function fakeSounds(): Record<string, Buffer> {
+  const wav = Buffer.alloc(44);
+  wav.write('RIFF', 0, 'ascii');
+  wav.writeUInt32LE(36, 4);
+  wav.write('WAVEfmt ', 8, 'ascii');
+  const m4a = Buffer.alloc(16);
+  m4a.writeUInt32BE(16, 0);
+  m4a.write('ftypM4A ', 4, 'ascii');
+  return {
+    'bed.mp3': Buffer.concat([Buffer.from('ID3\x04\0\0\0\0\0\0', 'latin1'), mp3Frames()]),
+    'frames.mp3': mp3Frames(),
+    'bed.m4a': m4a,
+    'isom.m4a': fakeMp4(),
+    'raw.aac': adtsFrames(),
+    'ding.wav': wav,
+  };
+}
+
+test('a shot can be a sound: sniffed by its bytes, copied with its waveform or a card, and over 100 MB refused', (t) => {
+  t.mock.method(stills,'quickLook',(file:string)=>{ assert.ok(file.endsWith('.mp4'),'a sound’s still is its waveform, not Quick Look’s'); return undefined; });
+  const waves=t.mock.method(stills,'ffmpegWaveform',()=>undefined);
+  const {h,thread}=fixture();
+  const sounds=fakeSounds();
+  for (const [name,bytes] of Object.entries(sounds)) fs.writeFileSync(path.join(h.home,name),bytes);
+  const {review}=h.runner.createReview(thread.id,{title:'Beds',options:Object.keys(sounds).map((name,i)=>({id:String(i),title:name,path:path.join(h.home,name)}))});
+  assert.deepEqual(review.options.map(o=>o.shots?.[0].media?.mediaType),['audio/mpeg','audio/mpeg','audio/mp4','audio/mp4','audio/aac','audio/wav']);
+  assert.deepEqual(review.options.map(o=>path.extname(o.shots![0].media!.path)),['.mp3','.mp3','.m4a','.m4a','.aac','.wav']);
+  for (const [i,o] of review.options.entries()) {
+    assert.deepEqual(fs.readFileSync(o.shots![0].media!.path),Object.values(sounds)[i]);
+    assert.ok(o.image.width&&o.image.height&&fs.existsSync(o.image.path),'the dark card when ffmpeg can’t draw it');
+  }
+  assert.equal(waves.mock.callCount(),6);
+  // An MP4 named .mp4 is still a video, and a waveform ffmpeg draws is the still.
+  t.mock.method(stills,'ffmpegFrame',()=>undefined);
+  const clip=path.join(h.home,'clip.mp4');
+  fs.writeFileSync(clip,fakeMp4());
+  waves.mock.mockImplementation((_file:string,out:string)=>{ const p=path.join(out,'wave.png'); fs.writeFileSync(p,makePng(160,90)); return p; });
+  const two=h.runner.createReview(thread.id,{title:'Mixed',options:[{id:'A',title:'Clip',path:clip},{id:'B',title:'Bed',path:path.join(h.home,'bed.mp3')}]}).review;
+  assert.equal(two.options[0].shots?.[0].media?.mediaType,'video/mp4');
+  assert.deepEqual([two.options[1].image.width,two.options[1].image.height],[160,90]);
+  const big=path.join(h.home,'long.wav');
+  fs.writeFileSync(big,sounds['ding.wav']);
+  fs.truncateSync(big,100*1024*1024+1);
+  assert.throws(()=>h.runner.createReview(thread.id,{title:'Big',options:[{id:'A',title:'Long',path:big}]}),/sound must be at most 100 MB/);
+});
+
+test('a moved review keeps a sound only by its name and bytes', () => {
+  const root=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'tb-moved-sound-'));
+  const id='0f9e8d7c-1111-4222-8333-444455556666';
+  const rid='5a4b3c2d-aaaa-4bbb-8ccc-ddddeeeeffff';
+  const now=path.join(root,'media');
+  const media={threadId:id,now,final:now};
+  fs.mkdirSync(path.join(now,'reviews',rid),{recursive:true});
+  fs.writeFileSync(path.join(now,'reviews',rid,'still.png'),makePng(12,8));
+  const sounds=fakeSounds();
+  for (const name of ['bed.mp3','bed.m4a','ding.wav']) fs.writeFileSync(path.join(now,'reviews',rid,name),sounds[name]);
+  // A sound's bytes under a page's name, and a page's under a sound's.
+  fs.writeFileSync(path.join(now,'reviews',rid,'bed.svg'),sounds['ding.wav']);
+  fs.writeFileSync(path.join(now,'reviews',rid,'page.wav'),'<script>x()</script>');
+  const theirs=(rest:string,mediaType='image/png')=>({path:`/home/someone/.threadbear/threads/${id}/media/reviews/${rid}/${rest}`,mediaType});
+  const fitted=fitReview({id:rid,title:'T',status:'pending',revision:1,createdAt:'c',updatedAt:'c',draft:{notes:{}},
+    options:[{id:'A',title:'A',image:theirs('still.png'),shots:['bed.mp3','bed.m4a','ding.wav','bed.svg','page.wav'].map(f=>({image:theirs('still.png'),media:theirs(f,'audio/mpeg')}))}]},media)!;
+  assert.deepEqual(fitted.options[0]!.shots!.map(s=>s.media?.mediaType),['audio/mpeg','audio/mp4','audio/wav',undefined,undefined]);
+  fs.rmSync(root,{recursive:true,force:true});
 });
 
 // Mike, 7 Nov: a mockup with ✓ and no charset showed "âœ“" in the review
@@ -428,9 +584,9 @@ test('a review page that is UTF-8 without saying so gets a charset in its copy',
 });
 
 // The bubbles leave the "Passed over:" line out by its wording, so theirs must match.
-test('the Mac, phone and GPUI bubbles know the passed-over line', () => {
+test('the phone and GPUI bubbles know the passed-over line', () => {
   const root=path.join(import.meta.dirname,'../../..');
-  for (const file of ['app/Sources/ThreadbearCore/Protocol/DesignReview.swift','ios/ThreadbearKit/Sources/ThreadbearKit/ReviewAnswer.swift','desktop/core/src/reducer/event.rs'])
+  for (const file of ['ios/ThreadbearKit/Sources/ThreadbearKit/ReviewAnswer.swift','desktop/core/src/reducer/event.rs'])
     assert.ok(fs.readFileSync(path.join(root,file),'utf8').includes(JSON.stringify(PASSED_OVER_TAIL)),file);
 });
 
@@ -736,4 +892,163 @@ test('show_options tells the agent not to repeat the options in its reply', asyn
   assert.match(said,/reads each option's note under its pictures in the review window/);
   assert.match(said,/don't list or describe the options again in your reply/);
   assert.match(said,/review:[0-9a-f-]{36}/);
+});
+
+// The review board (docs/protocol/events.md, "Marks: the canvas"):
+// the agent's marks ride on shots, Mike's on the draft.
+type Sent = { text: string; images: ImageRef[]; reviewResponse: ReviewDraft; reviewId?: string; type: string };
+type Queued = Sent & { turnId: string };
+const circle = { kind: 'circle', box: [0.1, 0.2, 0.3, 0.4], note: 'Too tight', ink: 'rose' };
+
+test('canvas: agent marks are kept on their shots, an option\'s on its path shot, with shots kept for them', () => {
+  const {h, thread, source, input} = fixture();
+  const {review} = h.runner.createReview(thread.id, {...input, options: [
+    {id: 'A', title: 'First', path: source, marks: [circle]},
+    {id: 'B', title: 'Second', path: source, shots: [{path: source, title: 'Detail', marks: [{kind: 'arrow', box: [0.5, 0.5, 0.5, 0.5]}]}]},
+    input.options[2],
+  ]} as never);
+  assert.deepEqual(review.options[0].shots, [{image: review.options[0].image, marks: [circle]}], 'one plain shot with marks still lists shots');
+  assert.equal(review.options[1].shots![0].marks, undefined);
+  assert.deepEqual(review.options[1].shots![1].marks, [{kind: 'arrow', box: [0.5, 0.5, 0.5, 0.5]}]);
+  assert.equal(review.options[2].shots, undefined);
+  // They survive a restart.
+  assert.deepEqual(h.restart().runner.getReview(thread.id, review.id).review.options[0].shots![0].marks, [circle]);
+});
+
+test('canvas: agent marks are checked, with limits of 6 a picture and 30 a review', () => {
+  const {h, thread, source, input} = fixture();
+  const make = (marks: unknown, extra: Record<string, unknown> = {}) => h.runner.createReview(thread.id, {...input, options: [{id: 'A', title: 'First', path: source, marks, ...extra}]} as never);
+  assert.throws(() => make([{...circle, box: [0.4, 0, 0.2, 1]}]), /marks\[0\] on A, picture 1: box must be \[x0, y0, x1, y1\].*x0 <= x1/);
+  assert.throws(() => make([{...circle, box: [0, 0, 1.2, 1]}]), /box must be/);
+  assert.throws(() => make([{...circle, box: [0, 0, 1]}]), /box must be/);
+  assert.throws(() => make([{...circle, kind: 'star'}]), /kind must be circle, underline, highlight or arrow/);
+  assert.throws(() => make([{...circle, ink: 'blue'}]), /ink must be yellow, green or rose/);
+  assert.throws(() => make([{...circle, note: 'x'.repeat(81)}]), /note must be text of at most 80 characters/);
+  assert.throws(() => make(Array(7).fill(circle)), /A, picture 1 has 7 marks; at most 6 a picture/);
+  assert.throws(() => make('x'), /marks on A, picture 1 must be a list/);
+  assert.throws(() => h.runner.createReview(thread.id, {...input, options: [{id: 'A', title: 'First', shots: [{path: source}], marks: [circle]}]} as never), /belong to its path picture/);
+  const six = Array(6).fill(circle);
+  const options = ['A', 'B', 'C', 'D', 'E', 'F'].map(id => ({id, title: id, path: source, marks: six}));
+  assert.throws(() => h.runner.createReview(thread.id, {...input, options} as never), /at most 30 marks in all; this has 36/);
+  assert.equal(h.runner.get(thread.id).pendingReviews, undefined, 'no card from a bad one');
+});
+
+test('canvas: show_options offers marks on options and shots without experiment configuration', () => {
+  const {h, thread} = fixture();
+  const t = buildThreadbearTools(h.runner, thread.id).find(x => x.name === 'show_options')! as unknown as { inputSchema: { options: { element: { shape: Record<string, unknown> & { shots: { unwrap: () => { element: { shape: Record<string, unknown> } } } } } } } };
+  assert.ok(t.inputSchema.options.element.shape.marks);
+  assert.ok(t.inputSchema.options.element.shape.shots.unwrap().element.shape.marks);
+});
+
+test('canvas: Mike\'s marks are checked against the review\'s options and shots', () => {
+  const {h, thread, input} = fixture();
+  const {review} = h.runner.createReview(thread.id, input);
+  const mark = {n: 1, kind: 'circle', optionId: 'A', shot: 0, box: [0.36, 0.83, 0.5, 0.92]};
+  const save = (marks: unknown) => h.runner.saveReview(thread.id, review.id, 0, {notes: {}, marks} as never);
+  assert.throws(() => save([{...mark, optionId: 'Z'}]), /marks\[0\]: unknown option: Z/);
+  assert.throws(() => save([{...mark, optionId: 'D'}]), /reference option/);
+  assert.throws(() => save([{...mark, shot: 1}]), /A has no picture 2; shot is 0-based, below 1/);
+  assert.throws(() => save([{...mark, kind: 'arrow'}]), /kind must be circle, highlight or pin/);
+  assert.throws(() => save([{...mark, n: 0}]), /n must be a whole number from 1/);
+  assert.throws(() => save([mark, mark]), /Two marks are numbered 1/);
+  assert.throws(() => save([{...mark, box: [0.5, 0, 0.4, 1]}]), /box must be/);
+  assert.throws(() => save([{...mark, path: Array(401).fill([0.1, 0.1])}]), /at most 400 \[x, y\] points/);
+  assert.throws(() => save(Array.from({length: 21}, (_, i) => ({...mark, n: i + 1}))), /at most 20 marks; this has 21/);
+  assert.throws(() => save([{...mark, image: {path: ''}}]), /image must be a picture with a path/);
+  // A stroke past the edge is kept on the picture.
+  const saved = save([{...mark, n: 2, path: [[-0.1, 0.5], [0.4, 1.2]]}, mark]).review;
+  assert.deepEqual(saved.draft.marks!.map(m => m.n), [1, 2], 'in number order');
+  assert.deepEqual(saved.draft.marks![1].path, [[0, 0.5], [0.4, 1]]);
+});
+
+test('canvas: Mike\'s marks are kept through save and respond, alone are an answer, and go to the agent as lines and cut-outs', async () => {
+  const {h, thread, source, input} = fixture();
+  const {review} = h.runner.createReview(thread.id, {...input, options: [input.options[0], {id: 'B', title: 'Second', path: source, shots: [{path: source, title: 'Detail'}]}, input.options[2]]});
+  const pasted = h.runner.importMedia(source).image;
+  const cut = h.runner.importMedia(path.join(h.home, 'mockup.png')).image;
+  const marks = [
+    {n: 1, kind: 'circle', optionId: 'B', shot: 1, box: [0.361, 0.83, 0.5, 0.92], path: [[0.4, 0.83], [0.5, 0.9]], image: cut},
+    {n: 2, kind: 'pin', optionId: 'A', shot: 0, box: [0.4, 0.2, 0.4, 0.2], path: [[0.4, 0.2]]},
+  ];
+  const saved = h.runner.saveReview(thread.id, review.id, 0, {notes: {}, reply: 'Look [Mark 1] [Picture 1]', images: [pasted], marks} as never).review;
+  const kept = saved.draft.marks![0].image!;
+  assert.match(kept.path, new RegExp(`reviews[\\\\/]${review.id}[\\\\/]reply[\\\\/]`), 'the cut-out is kept as reply pictures are');
+  assert.equal(saved.draft.marks![1].image, undefined);
+  // A cut-out from anywhere but inbox/ or the review is refused.
+  assert.throws(() => h.runner.saveReview(thread.id, review.id, saved.revision, {notes: {}, marks: [{...marks[0], image: {path: source, mediaType: 'image/png'}}]} as never), /media.import/);
+  // A client that doesn't draw marks keeps the saved ones; marks: [] takes them away.
+  const {marks: _marks, ...withoutMarks} = saved.draft;
+  const older = h.runner.saveReview(thread.id, review.id, saved.revision, withoutMarks).review;
+  assert.deepEqual(older.draft.marks, saved.draft.marks);
+  const plain = h.runner.saveReview(thread.id, review.id, older.revision, {notes: {}} as never).review;
+  assert.deepEqual(plain.draft.marks, saved.draft.marks);
+  assert.equal(h.runner.saveReview(thread.id, review.id, plain.revision, {notes: {}, marks: []} as never).review.draft.marks, undefined);
+  // A mark alone is an answer, and a retry naming the inbox copy is the same one.
+  const second = h.runner.createReview(thread.id, input).review;
+  const alone = {notes: {}, marks: [{n: 1, kind: 'highlight', optionId: 'A', shot: 0, box: [0, 0, 1, 0.5], image: cut}]};
+  const sent = h.runner.respondReview(thread.id, second.id, 0, alone as never);
+  assert.deepEqual(h.runner.respondReview(thread.id, second.id, 0, alone as never), sent);
+  assert.throws(() => h.runner.respondReview(thread.id, second.id, 0, {...alone, marks: [{...alone.marks[0], box: [0, 0, 1, 0.6]}]} as never), /answered/);
+  // The full answer.
+  const current = h.runner.getReview(thread.id, review.id).review;
+  const answered = h.runner.respondReview(thread.id, review.id, current.revision, {pickedId: 'A', notes: {B: 'Busy'}, reply: 'Look [Mark 1] [Picture 1]', images: [pasted], marks} as never);
+  assert.deepEqual(answered.review.response!.marks!.map(m => m.n), [1, 2]);
+  for (let i = 0; i < 3; i++) { h.adapter.last.result(); await tick(); }
+  const message = h.runner.events(thread.id, {limit: 1000}).events.find(e => e.type === 'user.message' && e.reviewId === review.id) as unknown as Sent;
+  assert.ok(message, 'the answer went to the agent');
+  assert.equal(message.text.split('\n\n').slice(1, 5).join('\n\n'), [
+    'Picked A. First.',
+    'Look [Mark 1] [Picture 1]',
+    '[Mark 1] circle on B. Second, picture 2 (Detail), across 36-50% and down 83-92% of it.\n[Mark 2] pin on A. First, picture 1, across 40% and down 20% of it.',
+    'Notes on B (Second): Busy',
+  ].join('\n\n'));
+  assert.equal(message.images.length, 2, 'the reply\'s picture, then the cut-out');
+  assert.equal(message.images[1].path, kept.path);
+  assert.deepEqual(message.reviewResponse.marks!.map(m => m.n), [1, 2]);
+  const alonely = h.runner.events(thread.id, {limit: 1000}).events.find(e => e.type === 'user.message' && e.reviewId === second.id) as unknown as Sent;
+  assert.match(alonely.text, /\n\n\[Mark 1\] highlight on A\. First, picture 1, across 0-100% and down 0-50% of it\.$/);
+  assert.equal(alonely.images.length, 1);
+});
+
+test('canvas: a moved review keeps marks that fit and none of its cut-outs; recovery keeps only its own', () => {
+  const {h, thread, source, input} = fixture();
+  const {review} = h.runner.createReview(thread.id, {...input, options: [{id: 'A', title: 'First', path: source, marks: [circle]}, input.options[1], input.options[2]]} as never);
+  const own = {threadId: thread.id, now: h.store.mediaDir(thread.id), final: h.store.mediaDir(thread.id)};
+  const outside = {path: '/etc/hosts', mediaType: 'image/png'};
+  const shots = [{...review.options[0].shots![0], marks: [{...circle, note: 'y'.repeat(200)}, {kind: 'bad', box: [0, 0, 1, 1]}, ...Array(8).fill(circle)]}];
+  const draftMarks = [{n: 1, kind: 'pin', optionId: 'A', shot: 0, box: [0, 0, 0, 0], image: outside}, {n: 2, kind: 'pin', optionId: 'D', shot: 0, box: [0, 0, 0, 0]}, {n: 3, kind: 'pin', optionId: 'A', shot: 5, box: [0, 0, 0, 0]}];
+  const moved = fitReview({...review, options: [{...review.options[0], shots}, ...review.options.slice(1)], draft: {notes: {}, marks: draftMarks}}, own)!;
+  const fitted = moved.options[0].shots![0].marks!;
+  assert.equal(fitted.length, 6);
+  assert.equal(fitted[0].note, 'y'.repeat(80));
+  assert.deepEqual(moved.draft.marks, [{n: 1, kind: 'pin', optionId: 'A', shot: 0, box: [0, 0, 0, 0]}], 'only marks on real pictures, with no cut-out');
+  // Recovered from its own log: a cut-out that isn't the review's own goes, the mark stays.
+  const st = (h.runner as unknown as { threads: Map<string, Parameters<typeof h.runner.ownReplyImages>[0]> }).threads.get(thread.id)!;
+  const ownMarks = h.runner.ownReplyImages(st, {...review, draft: {notes: {}, marks: [draftMarks[0]] as never}});
+  assert.deepEqual(ownMarks.draft.marks, [{n: 1, kind: 'pin', optionId: 'A', shot: 0, box: [0, 0, 0, 0]}]);
+  st.rec.queue.push({turnId: 't-m', text: 'x', images: [outside], reviewId: review.id, reviewResponse: {notes: {}, marks: [draftMarks[0]]}} as never);
+  h.runner.recoverReviews(st);
+  const queued = st.rec.queue.find(q => q.turnId === 't-m') as Queued;
+  assert.deepEqual(queued.images, []);
+  assert.equal(queued.reviewResponse.marks![0].image, undefined);
+});
+
+
+test('HTML imports and moved reviews keep the full 10 MiB offline page limit', (t) => {
+  t.mock.method(stills, 'quickLook', () => undefined);
+  const { h, thread } = fixture();
+  const page = path.join(h.home, 'large.html');
+  const bytes = Buffer.alloc(10 * 1024 * 1024, ' ');
+  bytes.write('<!doctype html><meta charset="utf-8"><button>Try it</button>');
+  fs.writeFileSync(page, bytes);
+  const { review } = h.runner.createReview(thread.id, {title: 'Large offline page', options: [{id: 'A', title: 'Full page', path: page}]});
+  const media = review.options[0]!.shots![0]!.media!;
+  assert.equal(fs.statSync(media.path).size, bytes.length);
+  const root = h.store.mediaDir(thread.id);
+  const moved = fitReview(review, {threadId: thread.id, now: root, final: root})!;
+  assert.equal(moved.options[0]!.shots![0]!.media?.path, media.path);
+  fs.appendFileSync(page, 'x');
+  assert.throws(() => h.runner.createReview(thread.id, {title: 'Too large', options: [{id: 'A', title: 'Oversize', path: page}]}), /at most 10 MB/);
+  fs.appendFileSync(media.path, Buffer.alloc(1025));
+  assert.equal(fitReview(review, {threadId: thread.id, now: root, final: root})!.options[0]!.shots![0]!.media, undefined);
 });

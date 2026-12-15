@@ -11,6 +11,7 @@ pub mod download;
 #[cfg(target_os = "macos")]
 mod mac;
 pub mod panel_rules;
+pub mod pictures;
 pub mod preview_rules;
 
 pub use download::Progress;
@@ -20,7 +21,9 @@ pub use mac::host::{bundle_identifier, initialize_called, retry, start, status, 
 /// A web panel's page: a patch's site or the Convex dashboard (mac/panel.rs),
 /// and the native menu for controls over one.
 #[cfg(target_os = "macos")]
-pub use mac::host::{keyboard_holder, popup_menu, send_click, send_keys, take_keyboard, MenuItem};
+pub use mac::host::{
+    keyboard_holder, popup_menu, send_click, send_keys, send_shortcut, take_keyboard, MenuItem,
+};
 #[cfg(target_os = "macos")]
 pub use mac::offscreen::{picture, png_size, Offscreen, Options, Reply};
 /// A page in a native view, placed from a GPUI layout slot (mac/page.rs).
@@ -67,7 +70,11 @@ pub fn helper_main() -> i32 {
     return mac::helper::run();
     #[cfg(not(target_os = "macos"))]
     {
-        eprintln!("threadbear-web-helper: there's no web runtime for this system yet");
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "threadbear-web-helper: there's no web runtime for this system yet"
+        );
         1
     }
 }
@@ -90,6 +97,7 @@ mod elsewhere {
         pub helper: PathBuf,
         pub profile: PathBuf,
         pub log_file: PathBuf,
+        pub sandboxed: bool,
     }
 
     pub fn status() -> Status {
@@ -173,6 +181,15 @@ mod elsewhere {
     /// As mac/host.rs's: nothing here reads `view`.
     pub unsafe fn send_keys(_view: *mut std::ffi::c_void, _text: &str) {}
     /// # Safety
+    /// As mac/host.rs's: nothing here reads `view`.
+    pub unsafe fn send_shortcut(
+        _view: *mut std::ffi::c_void,
+        _code: u16,
+        _text: &str,
+        _modifiers: u32,
+    ) {
+    }
+    /// # Safety
     ///
     /// As mac/host.rs's: nothing here reads `view`.
     pub unsafe fn send_click(_view: *mut std::ffi::c_void, _x: f32, _y: f32) -> String {
@@ -207,6 +224,7 @@ mod elsewhere {
             rx
         }
         pub fn load(&self, _url: &str) {}
+        pub fn visit(&self, _url: &str) {}
         pub fn reload(&self) {}
         pub fn can_go_back(&self) -> bool {
             false
@@ -216,6 +234,9 @@ mod elsewhere {
         }
         pub fn loads(&self) -> u32 {
             0
+        }
+        pub fn reaches_this_mac(&self) -> bool {
+            false
         }
         pub fn title(&self) -> String {
             String::new()
@@ -230,6 +251,7 @@ mod elsewhere {
         pub unsafe fn move_to(&self, _parent: *mut std::ffi::c_void) {}
         pub fn set_bounds(&self, _x: f32, _y: f32, _width: f32, _height: f32, _parent_height: f32) {
         }
+        pub fn set_zoom_factor(&self, _factor: f64) {}
         pub fn bounds(&self) -> (f32, f32, f32, f32) {
             (0., 0., 0., 0.)
         }

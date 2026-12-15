@@ -10,7 +10,7 @@ import { execFile } from 'node:child_process';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 
 // Not a Mac (a cloud sandbox, later): a cloud.
-export const NOT_A_MAC_ICON = 'cloud';
+const NOT_A_MAC_ICON = 'cloud';
 export const DEFAULT_MAC_ICON = 'desktopcomputer';
 
 export function iconForMachine(machineName: string | undefined): string {
@@ -58,9 +58,15 @@ export async function machineIcon(runDir: string, detect: () => Promise<string> 
   const saved = readJsonSync<{ host?: unknown; icon?: unknown }>(file);
   if (saved && saved.host === host && typeof saved.icon === 'string' && saved.icon) {
     const icon = saved.icon;
-    void detect().then((now) => {
-      if (now !== icon) remember(now);
-    });
+    // Check again once startup has settled, rather than forking system_profiler
+    // in the middle of booting.
+    const refresh = () => {
+      void detect().then((now) => {
+        if (now !== icon) remember(now);
+      });
+    };
+    if (detect === detectMachineIcon) setTimeout(refresh, 10_000).unref();
+    else refresh();
     return icon;
   }
   const icon = await detect();

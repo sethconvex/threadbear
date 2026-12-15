@@ -24,7 +24,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Node 24 or newer, else Homebrew's (runner/scripts/find-node.sh).
 . "$ROOT/runner/scripts/find-node.sh"
 NODE="$(threadbear_find_node)" || exit 1
-NPM="$(dirname "$NODE")/npm"
+NPM="${THREADBEAR_NPM:-$(dirname "$NODE")/npm}"
 [ -x "$NPM" ] || NPM="npm"
 
 # The checkout with main checked out, from git's own list.
@@ -34,74 +34,63 @@ MAIN="$(git -C "$ROOT" worktree list --porcelain | awk '
 ')"
 
 # Brings the main checkout's install in `$1` up to its package-lock.json
-# when git has moved the lock on since (npm writes node_modules/
-# .package-lock.json on every install). Nothing else ever does: on 29 Oct
-# every thread was linking to a runner/node_modules a day behind its lock,
-# without @sentry/node. An install in place, not `npm ci`, as other
-# threads' worktrees link to it and ci empties the folder first; a lock
-# folder keeps two setups from installing at once. Never with anything
-# uncommitted there, as npm runs a package.json's scripts: an agent that may
-# only edit files would have this run them, with nobody asked (Codex's review,
-# 7 Nov). This thread's worktree gets its own install from what's committed.
+# when it's behind (runner/src/main-installs.ts: npm ci of main's commit in
+# the runner's data dir, swapped in; npm never runs in the checkout). tb
+# land and scripts/sync-main.sh do the same after moving main; this covers
+# anything else that moved it (a git pull by hand). A failure here gives
+# this worktree an install of its own instead.
 refresh_main() {
-  local there="$1" lock="$MAIN/.git/threadbear-npm.lock" tries=0
-  [ "$there/package-lock.json" -nt "$there/node_modules/.package-lock.json" ] || return 0
-  until mkdir "$lock" 2>/dev/null; do
-    tries=$((tries + 1))
-    [ "$tries" -lt 300 ] || { echo "$there: waited 5 minutes for another setup's npm install" >&2; return 1; }
-    sleep 1
-  done
-  if [ "$there/package-lock.json" -nt "$there/node_modules/.package-lock.json" ]; then
-    # The whole checkout, not a list of what npm reads (binding.gyp is on it
-    # too), and a git that can't say counts as not clean.
-    local changes
-    if ! changes="$(git -C "$MAIN" status --porcelain)" || [ -n "$changes" ] \
-      || [ -n "$(git -C "$MAIN" status --porcelain --ignored -- .npmrc "$there/.npmrc")" ]; then
-      echo "${there#"$MAIN"/}: the main checkout has uncommitted changes, so no npm install there"
-      rmdir "$lock"
-      return 1
-    fi
-    echo "${there#"$MAIN"/}: the main checkout's node_modules is older than its lock; npm install there"
-    (cd "$there" && "$NPM" install --no-audit --no-fund --loglevel=error) || { rmdir "$lock"; return 1; }
-  fi
-  rmdir "$lock"
+  THREADBEAR_NPM="$NPM" "$NODE" "$ROOT/runner/src/main-installs.ts" "$MAIN" "$1"
 }
+own_install() {
+  echo "$1: npm ci (nothing matching in the main checkout to link to)"
+  (cd "$ROOT/$1" && "$NPM" ci --no-audit --no-fund --loglevel=error)
+}
+real() { (cd "$1" 2>/dev/null && pwd -P); }
 
 for dir in . runner mock-runner; do
   here="$ROOT/$dir"
   there="${MAIN:+$MAIN/$dir}"
-  if [ -e "$here/node_modules" ] || [ -L "$here/node_modules" ]; then
+  # A link to a folder that's gone (main's install removed) goes.
+  if [ -L "$here/node_modules" ] && [ ! -e "$here/node_modules" ]; then rm "$here/node_modules"; fi
+  linked="$( [ -L "$here/node_modules" ] && real "$here/node_modules" || true)"
+  if [ -n "$linked" ] && [ -n "$there" ] && [ "$linked" = "$(real "$there/node_modules")" ]; then
+    # Linked before main moved on: the link is the same, what it points at
+    # may not be. With a lock of its own, it's the thread's to install.
+    echo "$dir: node_modules is already linked to $there/node_modules"
+    if cmp -s "$here/package-lock.json" "$there/package-lock.json" && ! refresh_main "$there"; then
+      rm "$here/node_modules"
+      own_install "$dir"
+    fi
+  elif [ -e "$here/node_modules" ] || [ -L "$here/node_modules" ]; then
     echo "$dir: node_modules is already there"
-  elif [ -n "$there" ] && [ "$MAIN" != "$ROOT" ] && [ -d "$there/node_modules" ] \
+  elif [ -n "$there" ] && [ "$MAIN" != "$ROOT" ] && [ -d "$there/node_modules" ] && [ ! -L "$there/node_modules" ] \
     && cmp -s "$here/package-lock.json" "$there/package-lock.json" && refresh_main "$there"; then
     ln -s "$there/node_modules" "$here/node_modules"
     echo "$dir: node_modules linked to $there/node_modules"
   else
-    echo "$dir: npm ci (nothing matching in the main checkout to link to)"
-    (cd "$here" && "$NPM" ci --no-audit --no-fund --loglevel=error)
+    own_install "$dir"
   fi
 done
 
-# The Swift app's freeze (scripts/swift-freeze.sh) as git's pre-commit hook,
-# so a commit to app/ or dock/ is refused in Mike's copy (and, once the GPUI
-# app is out, warned about in other people's) whichever agent makes it and
-# however it wrote the files. Hooks live in the shared .git, so this one
-# file covers the main checkout and every worktree, each running its own
-# copy of the script. Someone else's pre-commit hook, or a core.hooksPath of
-# their own, is left alone.
+# Until the Swift app went (2 Dec 2026), this put its freeze in as git's
+# pre-commit hook, in the shared .git/hooks. That hook falls back to main's
+# copy of the script and lets the commit through without it, but says so on
+# every commit, so it's taken out here. Only ours, by its marker: someone
+# else's pre-commit hook is left alone.
 hooks="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)/hooks"
-if [ ! -f "$ROOT/scripts/swift-freeze-pre-commit" ]; then
-  :  # a copy without the freeze (a test's bare worktree): nothing to hook in
-elif [ -n "$(git -C "$ROOT" config core.hooksPath || true)" ]; then
-  echo "pre-commit: core.hooksPath is set, so the Swift app's freeze isn't hooked in"
-elif [ -e "$hooks/pre-commit" ] && ! grep -q threadbear-swift-freeze "$hooks/pre-commit"; then
-  echo "pre-commit: there's already a hook, so the Swift app's freeze isn't hooked in"
-else
-  mkdir -p "$hooks"
-  # Copied, not linked, as this worktree may go; rewritten each time, so a
-  # newer stub replaces an older one.
-  cp "$ROOT/scripts/swift-freeze-pre-commit" "$hooks/pre-commit"
-  chmod +x "$hooks/pre-commit"
+if [ -f "$hooks/pre-commit" ] && grep -q threadbear-swift-freeze "$hooks/pre-commit"; then
+  rm -f "$hooks/pre-commit"
+  echo "pre-commit: took out the old Swift app freeze hook"
+fi
+
+# A hand push of main to origin is refused by git's pre-push hook, and an
+# agent's hand move of the local main by its reference-transaction and
+# pre-rebase hooks (each file in scripts/git-hooks says why and what it lets
+# through), which scripts/git-hooks/install.sh puts in the shared
+# .git/hooks: one copy there serves the main checkout and every worktree.
+if [ -f "$ROOT/scripts/git-hooks/install.sh" ]; then
+  bash "$ROOT/scripts/git-hooks/install.sh"
 fi
 
 # docs/experiments.md merges line by line (.gitattributes' merge=lines,

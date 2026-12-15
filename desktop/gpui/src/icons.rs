@@ -32,6 +32,10 @@ const HAND_RAISED_FILLED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" vi
 /// wide as SF's at 12 pt when drawn at 13.
 const LOCK_OPEN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="11" width="13" height="11" rx="2.5"/><path d="M12.5 11V7.5a4.5 4.5 0 0 1 9 0V9.5"/></svg>"#;
 
+/// `envelope`, shown on the permission chip while an email holds the thread
+/// back on Auto (docs/protocol/outside.md).
+const ENVELOPE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-10 6L2 7"/></svg>"#;
+
 /// SF's `checkmark` as the done card draws it at its title's size: a short
 /// stroke and a long one rising well above it. Lucide's check is wide and
 /// low, and beside the Swift card's it read as a different mark.
@@ -44,6 +48,11 @@ const CHECKMARK_TALL: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBo
 const CIRCLE_ALERT_FILLED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><mask id="m"><rect width="24" height="24" fill="white"/><path d="M12 6.8v6.4" stroke="black" stroke-width="2.6" stroke-linecap="round"/><circle cx="12" cy="17.2" r="1.55" fill="black"/></mask><circle cx="12" cy="12" r="10.5" fill="black" mask="url(#m)"/></svg>"#;
 const DIAMOND_X_FILLED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><mask id="m"><rect width="24" height="24" fill="white"/><path d="M8.9 8.9l6.2 6.2M15.1 8.9l-6.2 6.2" stroke="black" stroke-width="2.5" stroke-linecap="round"/></mask><path d="M12 .8L23.2 12 12 23.2.8 12z" fill="black" stroke="black" stroke-width="1.2" stroke-linejoin="round" mask="url(#m)"/></svg>"#;
 const TRIANGLE_ALERT_FILLED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><mask id="m"><rect width="24" height="24" fill="white"/><path d="M12 9.2v5.2" stroke="black" stroke-width="2.5" stroke-linecap="round"/><circle cx="12" cy="18" r="1.45" fill="black"/></mask><path d="M12 2.2L23 21.4H1z" fill="black" stroke="black" stroke-width="1.6" stroke-linejoin="round" mask="url(#m)"/></svg>"#;
+
+/// Task board status marks matching Linear's crisp circles: a ringed dot for a
+/// decision waiting on you, and a partial progress ring for active work.
+const TASK_DECISION: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5" fill="black" stroke="none"/></svg>"#;
+const TASK_PROGRESS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9" stroke-opacity="0.32"/><path d="M12 3a9 9 0 0 1 9 9"/></svg>"#;
 
 /// The done card's tick (`checkmark` at 14 pt): about 12 by 12 at 16.
 pub fn tall_checkmark() -> Icon {
@@ -152,7 +161,8 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "pencil" => IconName::Pencil,
         "rectangle.split.2x1" => IconName::Columns2,
         "square.stack" => IconName::Layers,
-        // The project menu's Make Its Own Project and Merge into, and a task
+        "rectangle.3.group" => IconName::Group,
+        // The project menu's Merge into, and a task
         // card's thread chip (projects.rs, project_page.rs).
         "square.on.square" => IconName::Copy,
         "arrow.triangle.merge" => IconName::Merge,
@@ -163,6 +173,7 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "arrow.turn.down.right" => IconName::CornerDownRight,
         "plus" => IconName::Plus,
         "desktopcomputer" => IconName::Monitor,
+        "display" => IconName::ScreenShare,
         "macmini" => IconName::Server,
         // The symbols a runner can name for itself (`RunnerInfo.icon`).
         "laptopcomputer" => IconName::Laptop,
@@ -207,7 +218,7 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "arrow.down.circle" => IconName::CircleArrowDown,
         "checklist" => IconName::ListChecks,
         "powerplug" => IconName::Plug,
-        // The Runners, Updates and Connectors panels'.
+        // The Updates panel's, and Settings' Runners and Connectors.
         "line.3.horizontal" => IconName::Menu,
         "arrow.up.forward.square" => IconName::SquareArrowOutUpRight,
         "arrow.up.forward" => IconName::ArrowUpRight,
@@ -231,6 +242,7 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "bolt.horizontal" | "bolt.horizontal.circle" => IconName::Zap,
         "lock" => IconName::Lock,
         "lock.open" => return Some(Icon::default().data(LOCK_OPEN)),
+        "envelope" => return Some(Icon::default().data(ENVELOPE)),
         "cpu" => IconName::Cpu,
         // The trust chip over the composer, and the origin badges' marks.
         "lock.shield" | "lock.shield.fill" => IconName::ShieldLock,
@@ -243,6 +255,7 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         // Finish setting up's item still to do.
         "circle" => IconName::Circle,
         "arrow.up.right" => IconName::ArrowUpRight,
+        "arrow.left.and.right" => IconName::ArrowLeftRight,
         "arrow.up.left.and.arrow.down.right" => IconName::Maximize2,
         "key" => IconName::Key,
         "arrow.triangle.2.circlepath" => IconName::RefreshCw,
@@ -305,6 +318,14 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "arrow.up.circle.fill" => IconName::CircleArrowUp,
         // A list panel row's switch when its patch names no icon.
         "power" => IconName::Power,
+        // Coordinator task board status marks and detail sheet navigation.
+        "task.decision" => return Some(Icon::default().data(TASK_DECISION)),
+        "task.progress" => return Some(Icon::default().data(TASK_PROGRESS)),
+        "arrow.left" => IconName::ArrowLeft,
+        // The Live pages page, its panel and its list's filter (live_pages_list.rs).
+        "macwindow" => IconName::AppWindow,
+        "line.3.horizontal.decrease" => IconName::ListFilter,
+        "scope" => IconName::Target,
         _ => return None,
     };
     Some(Icon::new(lucide))

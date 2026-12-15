@@ -10,8 +10,20 @@
 # goes to the first one that's free and can run it, or waits for the first
 # that can, and leaves that line for another that frees up before its turn
 # comes (leave_line, below). A Linux host only takes what needs no Mac: a --quick run that
-# doesn't touch ios/, app/ or dock/ (each brings in Swift), with no --shots.
+# doesn't touch ios/ (it brings in Swift).
 # Mike asked on 6 Nov, when nine threads' checks queued at once.
+#
+# A landing's check (THREADBEAR_CHECK_FIRST) that needs a Mac, with a Linux
+# host and a Mac host both answering, is split in two run at the same time
+# (split_run, below): the steps a Linux host can run (LINUX_STEPS) there, the
+# rest on the Mac, each half a run of this script of its own (--part), and
+# it passes only if both do. On 24 Nov 34 of 39 landing checks went wholly to
+# Tinker Desk, as nearly every group had a desktop/ or iPhone change, and
+# took 13 to 36 minutes there while the cloud box, twice as quick at the
+# runner's unit tests, sat idle. A split check says "Checking on
+# <linux>+<mac>", and that pair as the host list routes each step the same
+# way again, and only there: tb land runs what failed on the host it failed
+# on (worktrees.ts, findBroken).
 #
 # Mike asked on 6 Nov 2026, after three threads' unit suites, a swift test
 # and three debug apps took his M5 to a load of 75 and a test's window came
@@ -22,7 +34,8 @@
 # them) into ~/.cache/threadbear-check/runs/<id> there, runs check.sh on
 # it, and deletes it. What's kept there between runs is only what makes
 # the next run quick: node_modules per lockfile, the Swift build folders,
-# and a mirror of each checkout that sends to it (mirror/<key>), so a run
+# check.sh's pass records (passes/), and a mirror of each checkout that
+# sends to it (mirror/<key>), so a run
 # sends only what changed since that checkout's last, compressed: a whole
 # copy is 17 MB, and on a congested link (6 Nov) that took minutes. Each
 # run's copy is made from the mirror there. Delete ~/.cache/threadbear-check
@@ -52,6 +65,17 @@ BASE_REL=".cache/threadbear-check"
 # on one line and the columns the same on macOS and Linux.
 free_cmd='df -Pk . 2>/dev/null | awk "END { print \$4 }"'
 
+# The copy as a repo of its own, its one commit the files as sent. With no
+# global or system git config: the host's own filters and hooks (git-lfs's,
+# a hook.<name>.command) aren't the copy's to run, though its .gitattributes
+# could pick them (Gemini's review of 187/188, 27 Nov 2026).
+commit_copy() {
+  (cd "$1" && export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 \
+    && git init -q -b main --template= \
+    && git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null add -A \
+    && git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null -c commit.gpgSign=false -c user.name=check -c user.email=check@localhost commit -qm "check copy")
+}
+
 # ---- On the check host: scripts/check-remote.sh --on-host <id> [options]
 if [ "${1:-}" = "--on-host" ]; then
   id="$2"
@@ -70,7 +94,10 @@ if [ "${1:-}" = "--on-host" ]; then
   # An ssh session's PATH has no nvm, so find-node.sh looks there too.
   . "${BASH_SOURCE[0]%/*}/../runner/scripts/find-node.sh"
   NODE="$(threadbear_find_node)" || exit 1
-  export PATH="${NODE%/*}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+  # Then the host's own bin, for a tool its owner installed without sudo
+  # (ImageMagick on a Linux box): after the system's, so it adds and never
+  # replaces.
+  export PATH="${NODE%/*}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:$base/bin"
   # Everything the tests make in a temp folder goes here and is deleted
   # with the run, so nothing piles up in /var/folders.
   export TMPDIR="$base/tmp-$id"
@@ -81,6 +108,13 @@ if [ "${1:-}" = "--on-host" ]; then
     -mmin +720 -exec rm -rf {} + 2>/dev/null
   # A checkout's mirror that hasn't sent a run for a week (a removed worktree).
   find "$base/mirror" -mindepth 1 -maxdepth 1 -type d -mtime +7 -exec rm -rf {} + 2>/dev/null
+  # This run has the host now, so it's no longer waiting to go first
+  # (scripts/host-turn.sh); and markers runs that were killed left.
+  rm -f "$base/first/$id"
+  find "$base/first" -mindepth 1 -maxdepth 1 -mmin +720 -exec rm -f {} + 2>/dev/null
+  # Says to what this run starts that it already has the host: a `heavy` job
+  # in it doesn't wait for a landing's check waiting for this one to end.
+  export THREADBEAR_HOST_TURN=1
   # Folders this run makes are private whatever the host's umask (see probe).
   umask 022
   mkdir -p "$TMPDIR"
@@ -148,15 +182,17 @@ if [ "${1:-}" = "--on-host" ]; then
 
   # A git repo of its own, on main, as some tests run git in the repo
   # (deploy-backend.mjs reads HEAD). Its one commit is the copy as sent.
-  (cd "$src" && git init -q -b main && git add -A && git -c user.name=check -c user.email=check@localhost commit -qm "check copy") \
-    || { echo "Couldn't make the copy a git repo." >&2; exit 1; }
+  commit_copy "$src" || { echo "Couldn't make the copy a git repo." >&2; exit 1; }
 
   # node_modules per package-lock, kept between runs (the newest three of
   # each). npm ci only when the lockfile is new.
-  # --runner (the runner's self-update) needs only the runner's: a broken
-  # lockfile elsewhere mustn't hold the runner back (Codex, 9 Nov).
+  # --runner (the runner's self-update) needs only the runner's and the
+  # root's: a broken lockfile elsewhere mustn't hold the runner back (Codex,
+  # 9 Nov), but the runner's tests load convex/server and the state machines
+  # library from the root's (test/helpers/convex-memory.ts). Without it the
+  # self-update failed on backend-stones.test.ts (26 Nov).
   dep_dirs=". runner mock-runner features"
-  case " $* " in *" --runner "*) dep_dirs="runner" ;; esac
+  case " $* " in *" --runner "*) dep_dirs=". runner" ;; esac
   for dir in $dep_dirs; do
     [ -f "$src/$dir/package-lock.json" ] || continue
     name="$(printf '%s' "$dir" | tr -c 'a-zA-Z0-9' '-')"
@@ -177,21 +213,40 @@ if [ "${1:-}" = "--on-host" ]; then
     ls -td "$base/deps/$name-"* 2>/dev/null | tail -n +4 | xargs rm -rf
   done
   # The Swift build folders, kept between runs.
-  for dir in app dock ios/ThreadbearKit; do
+  for dir in ios/ThreadbearKit; do
     [ -d "$src/$dir" ] || continue
     name="$(printf '%s' "$dir" | tr -c 'a-zA-Z0-9' '-')"
     mkdir -p "$base/build/$name"
     rm -rf "$src/$dir/.build"
     ln -s "$base/build/$name" "$src/$dir/.build"
   done
-  # Cargo for the desktop app's Rust (desktop/): the one desktop/scripts/remote.sh
-  # installed under gpui/ if there is one, else rustup's. Its target folder is
+  # On Tinker Desk gpui/ is a removable volume. Even cargo --version
+  # there can block on macOS asking for access while the screen is locked.
+  # Prefer the Mac's own rustup when it already has this checkout's pin.
+  mac_rustup="${RUSTUP_HOME:-$HOME/.rustup}"
+  case "$mac_rustup" in "$base/gpui"/*) mac_rustup="$HOME/.rustup" ;; esac
+  has_pinned_mac_cargo() {
+    local pin version
+    [ "$(uname -s)" = Darwin ] && [ -x "$HOME/.cargo/bin/cargo" ] || return 1
+    [ -d "$src/desktop" ] && [ -f "$src/rust-toolchain.toml" ] || return 1
+    pin="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' "$src/rust-toolchain.toml")"
+    [ -n "$pin" ] || return 1
+    version="$(cd "$src/desktop" && CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$mac_rustup" RUSTUP_AUTO_INSTALL=0 \
+      THREADBEAR_LIMIT_STEP_SAMPLE=off "$NODE" "$src/scripts/limit-step.mjs" --silence 15 --total 15 -- \
+      "$HOME/.cargo/bin/cargo" --version 2>/dev/null)" || return 1
+    [[ "$version" = "cargo $pin" || "$version" = "cargo $pin "* ]]
+  }
+  # Else use the Cargo desktop/scripts/remote.sh installed under gpui/
+  # if there is one, then rustup's. The target folder is
   # kept between runs too, one for every checkout: this host's lock means only
   # one run uses it at a time, and the copy is always at src/ with the Mac's
   # file times (rsync -a), so cargo rebuilds only the crates whose files
   # changed. It's dropped when the disk runs short, as a GPUI build fills
   # several GiB and the cloud box runs a runner of its own (THREADBEAR-1R).
-  if [ -x "$base/gpui/cargo/bin/cargo" ]; then
+  if has_pinned_mac_cargo; then
+    export CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$mac_rustup"
+    PATH="$CARGO_HOME/bin:$PATH"
+  elif [ -x "$base/gpui/cargo/bin/cargo" ]; then
     export CARGO_HOME="$base/gpui/cargo" RUSTUP_HOME="$base/gpui/rustup"
     PATH="$CARGO_HOME/bin:$PATH"
   elif [ -x "$HOME/.cargo/bin/cargo" ]; then
@@ -276,10 +331,14 @@ if [ "${1:-}" = "--on-host" ]; then
   fi
 
   cd "$src" || exit 1
+  # check.sh's pass records (scripts/check-cache.mjs) are this host's own,
+  # kept here between runs with the rest of what makes the next run quick:
+  # not in ~/Library/Caches/Threadbear, which would look like an install on
+  # the Mac Mike tries clean installs on, and the same on Linux.
   # Under a limit of its own as well: this Mac giving up on it (a dropped
   # connection, its MAX_SECS) doesn't stop it here, and it holds this host's
   # lock while it runs (Codex's review). Its Swift steps have shorter ones.
-  THREADBEAR_CHECK_CHANGED_FILE="$src/.check-changed" THREADBEAR_NODE="$NODE" \
+  THREADBEAR_CHECK_PASSES="$base/passes" THREADBEAR_CHECK_CHANGED_FILE="$src/.check-changed" THREADBEAR_NODE="$NODE" \
     "$NODE" "$src/scripts/limit-step.mjs" --silence 3600 --total "${THREADBEAR_CHECK_HOST_MAX_SECS:-7200}" -- ./check.sh --local "$@"
   code=$?
   # limit-step's 124 is what this Mac takes for a host that dropped out, which
@@ -291,6 +350,20 @@ fi
 # ---- On this Mac
 HOST_LIST="${1:?usage: check-remote.sh <ssh host>[,<ssh host>...] [check.sh options]}"
 shift
+# <linux>+<mac>: a split check's pair (above), from its "Checking on" line.
+HOST_RE='^[A-Za-z0-9][A-Za-z0-9._@-]*$'
+PAIR_L="" PAIR_M=""
+case "$HOST_LIST" in
+  *+*)
+    PAIR_L="${HOST_LIST%%+*}" PAIR_M="${HOST_LIST#*+}"
+    if ! [[ "$PAIR_L" =~ $HOST_RE ]] || ! [[ "$PAIR_M" =~ $HOST_RE ]]; then
+      echo "A host pair is <linux host>+<mac host>, not: $HOST_LIST" >&2
+      exit 2
+    fi
+    HOST_LIST="$PAIR_L,$PAIR_M"
+    # Nothing else is tried: each step goes back where it ran.
+    unset THREADBEAR_CHECK_PREFER ;;
+esac
 read -ra HOSTS <<<"$(printf '%s' "$HOST_LIST" | tr ',' ' ')"
 # THREADBEAR_CHECK_PREFER: hosts to try first, the rest of the list still
 # behind them. tb land sets it for a group's check from what each landing in
@@ -311,6 +384,15 @@ if [ -n "${THREADBEAR_CHECK_PREFER:-}" ]; then
   fi
 fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ -n "${THREADBEAR_NODE:-}" ]; then
+  NODE="$THREADBEAR_NODE"
+elif [ -f "$ROOT/runner/scripts/find-node.sh" ]; then
+  . "$ROOT/runner/scripts/find-node.sh"
+  NODE="$(threadbear_find_node)" || exit 1
+else
+  NODE="$(command -v node || true)"
+fi
+[ -n "$NODE" ] && [ -x "$NODE" ] || { echo "Couldn't find Node for hardened git access." >&2; exit 1; }
 . "$ROOT/scripts/remote-guard-lib.sh"
 alive_stdin 7 || { echo "Couldn't make the pipe that tells a check host this check has gone (alive_stdin)." >&2; exit 1; }
 # A folder only this account can use: it exists (made here if not, mode
@@ -372,6 +454,54 @@ PING_SECS="${THREADBEAR_CHECK_PING_SECS:-30}"
 PING_MISSES="${THREADBEAR_CHECK_PING_MISSES:-4}"
 MAX_SECS="${THREADBEAR_CHECK_MAX_SECS:-10800}"
 DEADLINE=$(( $(date +%s) + MAX_SECS ))
+# Shared across watched() subshells, take_copylock and split_run (including
+# split halves) so laptop sleep shifts survive from one remote command to the
+# next without double-crediting concurrent halves (Codex review, 6 Dec 2026).
+# Stored as "<base_deadline> <credited_end> <total_shift>" inside a private
+# 0700 temp directory and updated under a lock file.
+deadline_dir=""
+deadline_file=""
+if [ -n "${THREADBEAR_CHECK_DEADLINE_FILE:-}" ] && [ -f "$THREADBEAR_CHECK_DEADLINE_FILE" ]; then
+  deadline_file="$THREADBEAR_CHECK_DEADLINE_FILE"
+else
+  deadline_dir="$(mktemp -d 2>/dev/null || true)"
+  if [ -n "$deadline_dir" ]; then
+    deadline_file="$deadline_dir/deadline"
+    printf '%s %s 0\n' "$DEADLINE" "$(date +%s)" >"$deadline_file"
+  fi
+fi
+read_deadline() {
+  local base="" credited="" shift=""
+  [ -n "$deadline_file" ] && [ -f "$deadline_file" ] && read -r base credited shift <"$deadline_file" 2>/dev/null
+  case "$base:$shift" in
+    *[!0123456789:]*|:*|*:) printf '%s' "$DEADLINE" ;;
+    *) printf '%s' $((base + shift)) ;;
+  esac
+}
+credit_sleep() {
+  local prev="$1" now="$2"
+  [ -n "$deadline_file" ] && [ -f "$deadline_file" ] || return 0
+  [ "$now" -gt "$prev" ] 2>/dev/null || return 0
+  local lockf_path="${deadline_file%/*}/lock"
+  local updater='
+    df="$1"; prev="$2"; now="$3"
+    read -r base credited shift <"$df" 2>/dev/null || exit 0
+    case "$base:$credited:$shift" in *[!0123456789:]*) exit 0 ;; esac
+    start="$prev"
+    [ "$credited" -gt "$start" ] && start="$credited"
+    add=$((now - start))
+    [ "$add" -gt 0 ] || exit 0
+    printf "%s %s %s\n" "$base" "$now" "$((shift + add))" >"$df.$$.tmp" 2>/dev/null \
+      && mv -f "$df.$$.tmp" "$df" 2>/dev/null || rm -f "$df.$$.tmp"
+  '
+  if command -v flock >/dev/null 2>&1; then
+    flock "$lockf_path" /bin/sh -c "$updater" sh "$deadline_file" "$prev" "$now" 2>/dev/null || true
+  elif [ -x /usr/bin/lockf ]; then
+    /usr/bin/lockf -k "$lockf_path" /bin/sh -c "$updater" sh "$deadline_file" "$prev" "$now" 2>/dev/null || true
+  else
+    /bin/sh -c "$updater" sh "$deadline_file" "$prev" "$now" 2>/dev/null || true
+  fi
+}
 PING=(ssh -o BatchMode=yes -o ConnectTimeout=20 -o ControlMaster=no -o ControlPath=none)
 
 # kill_tree <pid>: it and everything under it, all found before any is
@@ -424,14 +554,44 @@ watched() {
   pid=$!
   (
     misses=0
+    prev="$(date +%s)"
     while :; do
       for _ in $(seq 1 $((PING_SECS * 5))); do
         kill -0 "$pid" 2>/dev/null || exit 0
-        [ "$(date +%s)" -lt "$DEADLINE" ] || { kill_tree "$pid"; exit 2; }
+        now="$(date +%s)"
+        if [ $((now - prev)) -gt 15 ]; then
+          # Machine slept (e.g. lid closed while traveling): credit only the
+          # non-overlapping sleep gap and reset ping misses for Wi-Fi wake.
+          credit_sleep "$prev" "$now"
+          misses=0
+        fi
+        prev="$now"
+        [ "$now" -lt "$(read_deadline)" ] || { kill_tree "$pid"; exit 2; }
         sleep 0.2
       done
-      if timed $((PING_SECS + 20)) "${PING[@]}" "$host" true </dev/null >/dev/null 2>&1; then misses=0
-      else misses=$((misses + 1)); fi
+      kill -0 "$pid" 2>/dev/null || exit 0
+      ping_start="$(date +%s)"
+      if [ $((ping_start - prev)) -gt 15 ]; then
+        credit_sleep "$prev" "$ping_start"
+        misses=0
+      fi
+      prev="$ping_start"
+      [ "$ping_start" -lt "$(read_deadline)" ] || { kill_tree "$pid"; exit 2; }
+      if timed $((PING_SECS + 20)) "${PING[@]}" "$host" true </dev/null >/dev/null 2>&1; then
+        ping_ok=1
+      else
+        ping_ok=0
+      fi
+      ping_end="$(date +%s)"
+      if [ $((ping_end - ping_start)) -gt $((PING_SECS + 35)) ]; then
+        credit_sleep "$ping_start" "$ping_end"
+        misses=0
+      elif [ "$ping_ok" = 1 ]; then
+        misses=0
+      else
+        misses=$((misses + 1))
+      fi
+      prev="$ping_end"
       [ "$misses" -lt "$PING_MISSES" ] || { kill_tree "$pid"; exit 1; }
     done
   ) &
@@ -460,27 +620,29 @@ BUSY_EXIT="${THREADBEAR_CHECK_BUSY_EXIT:-1}"
 case "$BUSY_EXIT" in [1-9]|[1-9][0-9]|1[01][0-9]|12[0-3]) ;; *) BUSY_EXIT=1 ;; esac
 over_time() {
   echo "This check has been going for $((MAX_SECS / 60)) minutes, waiting in line included, so it was stopped." >&2
-  rm -f "$files" "$changed" "$left_out"
+  rm -f "$files" "$changed" "$suppressions_base" "$left_out"
   if [ "${1:-}" = busy ]; then exit "$BUSY_EXIT"; fi
   exit 1
 }
 
 ARGS=()
-SHOTS=""
 ONLY=""
+PART=""
 QUICK=0
 RUNNER_ONLY=0
 ALL=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --shots)
-      case "$2" in /*) SHOTS="$2" ;; *) SHOTS="$PWD/$2" ;; esac
-      shift ;;
+    --shots|--app)
+      echo "$1 was the Swift Mac app's, which was deleted on 2 Dec 2026." >&2
+      exit 2 ;;
     --quick) QUICK=1; ARGS+=("$1") ;;
     --runner) QUICK=1; RUNNER_ONLY=1; ARGS+=("$1") ;;
     --all) ALL=1; ARGS+=("$1") ;;
     # Its value goes with it, whatever it looks like (check.sh has checked it).
     --only) ONLY="${2:-}"; ARGS+=("$1" "${2:-}"); shift ;;
+    # One half of a split check (split_run): check.sh runs only its steps.
+    --part) PART="${2:-}"; ARGS+=("$1" "${2:-}"); shift ;;
     *) ARGS+=("$1") ;;
   esac
   shift
@@ -490,32 +652,47 @@ done
 # is (the copy's git has just one commit), as check.sh skips steps by it
 # (see `needed` there).
 changed="$(mktemp)"
-{
-  base="$(git -C "$ROOT" merge-base HEAD main 2>/dev/null)" && git -C "$ROOT" diff --name-only "$base"
-  git -C "$ROOT" ls-files --others --exclude-standard
-} 2>/dev/null | sort -u >"$changed"
+# And every file git doesn't ignore, for the copy below: both from one
+# Node start (runner/scripts/deploy-git.mjs --check-lists).
+files_raw="$(mktemp)"
+files_ok=1
+"$NODE" "$ROOT/runner/scripts/deploy-git.mjs" --check-lists "$ROOT" "$changed" "$files_raw" 2>/dev/null || files_ok=0
+# And eslint-suppressions.json as main has it, when this checkout changes
+# it: check.sh's "lint suppressions" step holds the counts that rose against
+# that (scripts/check-suppressions.mjs), and the copy has no history to read
+# it from. Empty, and not sent, only when the file hasn't changed. If it
+# changed and main's copy can't be read here, the check stops now and says
+# why: it used to go on with nothing sent, and the host then took whatever
+# file of that name the copy had, which a branch could commit to supply its
+# own base (Codex's review, 10 Dec 2026; copy_it below takes that file out
+# of the copy too).
+suppressions_base="$(mktemp)"
+if grep -qx 'eslint-suppressions\.json' "$changed" 2>/dev/null && [ -f "$ROOT/scripts/check-suppressions.mjs" ]; then
+  if ! base_said="$("$NODE" "$ROOT/scripts/check-suppressions.mjs" --root "$ROOT" --write-base "$suppressions_base" 2>&1)" || [ ! -s "$suppressions_base" ]; then
+    {
+      echo "Not checked: eslint-suppressions.json changed, and main's copy of it, which its counts are held against, couldn't be read here to go with the check."
+      [ -z "$base_said" ] || printf '%s\n' "$base_said" | sed 's/^/  /'
+    } >&2
+    rm -f "$files_raw" "$changed" "$suppressions_base"
+    # (finish, which clears this at any later exit, isn't set yet.)
+    [ -z "$deadline_dir" ] || rm -rf "$deadline_dir"
+    # Not 255: running the check here instead would fail the same way.
+    exit 1
+  fi
+fi
 
 # Whether a Linux host can run this: only the runner's, Convex's and the
 # website's checks, so --quick, nothing changed under ios/ (ThreadbearKit's
-# tests), app/ or dock/ (the Mac app's release build) or the mock runner
-# (its Swift tests, which check.sh runs whenever it or they change:
-# swift-freeze.sh --mock-tests), and something changed (with nothing,
-# check.sh itself or --all, it runs everything), no shots. What the GPUI
-# app shares with the Swift app (shared/'s art and Pele) is outside app/
-# since 21 Nov 2026 and doesn't build the frozen Swift app, so it can go to
-# Linux.
+# tests), and something changed (with nothing, check.sh itself or --all, it
+# runs everything). (The Swift Mac app's release build and its mock runner
+# tests went with app/ and dock/, 2 Dec 2026.)
 linux_ok=0
-MOCK_TESTS="$("$ROOT/scripts/swift-freeze.sh" --mock-tests 2>/dev/null | head -1)"
-[ -n "$MOCK_TESTS" ] || MOCK_TESTS='^$'
-if [ "$QUICK" = 1 ] && [ "$ALL" = 0 ] && [ -z "$SHOTS" ] && [ -s "$changed" ] \
-  && ! grep -qE '^ios/|^check\.sh$' "$changed" && ! grep -E '^(app|dock)/' "$changed" >/dev/null \
-  && ! grep -E "$MOCK_TESTS" "$changed" >/dev/null; then linux_ok=1; fi
-# (grep to /dev/null, not -q: -q closing the pipe early fails grep -v under
-# pipefail, and a big change would have looked like none.)
+if [ "$QUICK" = 1 ] && [ "$ALL" = 0 ] && [ -s "$changed" ] \
+  && ! grep -qE '^ios/|^check\.sh$|^runner/(scripts/[^/]*\.(mjs|sh)$|launch\.mjs$|launcher/|test/deploy/|src/(convex-admin|platform|rpc-auth|safe-git|secure-url|startup-env|system-tools|trusted-fs)\.ts$)' "$changed"; then linux_ok=1; fi
 # --runner is only Node, whatever changed: the runner's self-update sends
 # it from a clone on main, where nothing has, and with Tinker Desk away a
 # Linux host should still take it rather than this Mac (Codex, 9 Nov).
-if [ "$RUNNER_ONLY" = 1 ] && [ -z "$SHOTS" ]; then linux_ok=1; fi
+if [ "$RUNNER_ONLY" = 1 ]; then linux_ok=1; fi
 # --only names the steps that run, so what changed doesn't decide it: a
 # Linux host can take it when every step named is one it runs in --quick
 # (the Node, site and cargo ones; none of the Swift ones). tb land runs what
@@ -524,8 +701,10 @@ if [ "$RUNNER_ONLY" = 1 ] && [ -z "$SHOTS" ]; then linux_ok=1; fi
 # this a failure on the Linux box could never be looked into there (Codex's
 # review, 17 Nov). With --all too: tb land asks for it on main's run there,
 # and with --only it only forces the steps named (Codex's review, 17 Nov).
-LINUX_STEPS='^(runner typecheck|app tools parse|convex typecheck|web typecheck|web tests|site build|feature pairing|runner unit tests|desktop format|desktop lint|desktop core tests|desktop app check|desktop app check \(as installed\)|[a-z ]+ packages)$'
-if [ -n "$ONLY" ] && [ "$QUICK" = 1 ] && [ -z "$SHOTS" ]; then
+# check.sh --part reads this line too (keep it one line, in single quotes):
+# its Linux half runs exactly these, its Mac half the rest.
+LINUX_STEPS='^(runner typecheck|mock runner parse|convex typecheck|web typecheck|web tests|lint|lint suppressions|unused exports|site build|feature pairing|features typecheck|runner unit tests|desktop format|desktop lint|desktop core tests|desktop app check|desktop app check \(as installed\)|[a-z ]+ packages)$'
+if [ -n "$ONLY" ] && [ "$QUICK" = 1 ]; then
   linux_ok=1
   only_rest="$ONLY;"
   while [ -n "$only_rest" ]; do
@@ -534,14 +713,16 @@ if [ -n "$ONLY" ] && [ "$QUICK" = 1 ] && [ -z "$SHOTS" ]; then
     [[ "${only_name%%=*}" =~ $LINUX_STEPS ]] || linux_ok=0
   done
 fi
+# The Linux half of a split check runs only what a Linux host can.
+if [ "$PART" = linux ] && [ "$QUICK" = 1 ]; then linux_ok=1; fi
 # Why it needs a Mac, for the message when only Linux hosts answered.
 MAC_WHY="it isn't --quick"
 if [ "$QUICK" = 1 ]; then
-  if [ -n "$SHOTS" ]; then MAC_WHY="--shots"
-  elif [ -n "$ONLY" ]; then MAC_WHY="--only names a step that needs one"
+  if [ -n "$ONLY" ]; then MAC_WHY="--only names a step that needs one"
   elif [ "$ALL" = 1 ]; then MAC_WHY="--all"
   elif [ ! -s "$changed" ]; then MAC_WHY="nothing changed from main, so it runs everything"
-  else MAC_WHY="it changes ios/, app/, dock/ or check.sh"; fi
+  elif grep -qE '^ios/|^check\.sh$' "$changed"; then MAC_WHY="it changes ios/ or check.sh"
+  else MAC_WHY="it changes runner deploy files"; fi
 fi
 
 # The disk a run wants free on its host. On 7 Nov Tinker Desk fell under 1 GiB
@@ -565,7 +746,7 @@ DESKTOP_NEEDS="$(sed -n "s/^DESKTOP_NEEDS='\(.*\)'\$/\1/p" "$ROOT/check.sh" 2>/d
 builds_rust=0
 if [ -n "$DESKTOP_NEEDS" ] && [ "$RUNNER_ONLY" = 0 ]; then
   if [ -n "$ONLY" ]; then
-    rust_steps=';desktop (core tests|lint|app check|build)'
+    rust_steps=';desktop (core tests|lint|app check|macos check|build)'
     [[ ";$ONLY" =~ $rust_steps ]] && builds_rust=1
   elif [ "$ALL" = 1 ] || [ ! -s "$changed" ] || grep -E "$DESKTOP_NEEDS|^check\.sh\$" "$changed" >/dev/null; then
     builds_rust=1
@@ -781,7 +962,9 @@ leave_line() {
     # Still there after a claim: it never reached the host, so claim again.
     free_elsewhere || continue
     claimed=1
-    timed "$ASK_SECS" "${SSH[@]}" "$HOST" "mv '$remote_run' '$remote_run.withdrawn'" >/dev/null 2>&1 </dev/null
+    # Its mark as a landing's check waiting there goes too, so nothing on
+    # that host waits for a check that isn't coming (scripts/host-turn.sh).
+    timed "$ASK_SECS" "${SSH[@]}" "$HOST" "mv '$remote_run' '$remote_run.withdrawn'; rm -f '$remote_base/first/$id'" >/dev/null 2>&1 </dev/null
     where="$(where_is_copy)"
     [ "$where" != started ] || return 1
     [ "$where" != withdrawn ] || break
@@ -804,10 +987,14 @@ leave_line() {
 # those as there.
 files="$(mktemp)"
 left_out="$(mktemp)"
-(cd "$ROOT" && git ls-files -co --exclude-standard -z) | tr '\0' '\n' \
-  | grep -vE '^(docs|site)/.*\.(png|gif|jpe?g|mp4|mov|webp)$' | tr '\n' '\0' >"$files"
-(cd "$ROOT" && git ls-files -co --exclude-standard) \
-  | grep -E '^(docs|site)/.*\.(png|gif|jpe?g|mp4|mov|webp)$' >"$left_out"
+if [ "$files_ok" != 1 ]; then
+  rm -f "$files" "$files_raw" "$changed" "$suppressions_base" "$left_out"
+  echo "Couldn't list checkout files safely." >&2
+  exit 1
+fi
+tr '\0' '\n' <"$files_raw" | grep -vE '^(docs|site)/.*\.(png|gif|jpe?g|mp4|mov|webp)$' | tr '\n' '\0' >"$files"
+tr '\0' '\n' <"$files_raw" | grep -E '^(docs|site)/.*\.(png|gif|jpe?g|mp4|mov|webp)$' >"$left_out"
+rm -f "$files_raw"
 BASE_ARGS=(${ARGS[@]+"${ARGS[@]}"})
 SKIP=""
 tries=0
@@ -858,8 +1045,14 @@ take_copylock() {
   else /usr/bin/lockf -k "$1" /bin/sh -c "$hold" sh "$ready" "$$" "$release" & fi
   holder=$!
   # Waiting for another check from this checkout counts towards MAX_SECS too.
+  local cl_prev="$(date +%s)" cl_now
   until [ -e "$ready" ] || ! kill -0 "$holder" 2>/dev/null; do
-    if [ "$(date +%s)" -ge "$DEADLINE" ]; then kill_tree "$holder"; wait "$holder" 2>/dev/null; holder="" release=""; over_time busy; fi
+    cl_now="$(date +%s)"
+    if [ $((cl_now - cl_prev)) -gt 15 ]; then
+      credit_sleep "$cl_prev" "$cl_now"
+    fi
+    cl_prev="$cl_now"
+    if [ "$cl_now" -ge "$(read_deadline)" ]; then kill_tree "$holder"; wait "$holder" 2>/dev/null; holder="" release=""; over_time busy; fi
     sleep 0.2
   done
   # The helper gone with no ready file never had the lock (a lock file it
@@ -879,9 +1072,13 @@ drop_copylock() {
   rm -f "$release"
   holder="" release=""
 }
+# A split check's folder for its halves' output (split_run).
+split_dir=""
 finish() {
   drop_copylock
   [ -z "$sentinels" ] || rm -rf "$sentinels"
+  [ -z "$split_dir" ] || rm -rf "$split_dir"
+  [ -z "$deadline_dir" ] || rm -rf "$deadline_dir"
 }
 trap finish EXIT
 # A signal stops everything this started, the ssh to the check host among
@@ -925,6 +1122,171 @@ rewrite_logs() {
 # tests.
 copied_host="" copy_secs=0 moves=""
 stay_secs="${THREADBEAR_CHECK_STAY_SECS:-60}"
+# A landing's check (THREADBEAR_CHECK_FIRST, from tb land) goes ahead of
+# whatever else is waiting on its host (scripts/host-turn.sh), and never
+# stays in line on a busy host for its copy's sake: every other landing waits
+# while it does. A copy is seconds since each checkout has a mirror there,
+# and a slow one (949 s to Tinker Desk on 23 Nov, behind builds) says more
+# about the host than the link. So it always looks for a free host instead.
+TURN=after
+if [ "${THREADBEAR_CHECK_FIRST:-}" = 1 ]; then
+  TURN=first
+  stay_secs=999999999
+fi
+
+# ---- Split across a Linux host and a Mac (the comment at the top). Each
+# half is this script again with --part, given only the hosts of its kind,
+# so a step can't drift to the other kind of host. Its output is shown as
+# it comes, each line marked with its half, then once more, merged, as one
+# check's: one "Checking on" line naming both hosts, each half's lines from
+# its last run (a half moves on from a host that drops out), and one "To
+# run only what failed again" and one "--only ran" line for both, which is
+# what tb land reads (worktrees.ts, parseCheckTimes, onlyFailed, onlyRan).
+# What a half exits with when no host could take it, told to it and turned
+# back into this run's BUSY_EXIT (or 255) here.
+SPLIT_BUSY=69
+# names_linux_step: whether any step of the run is a Linux host's: every
+# --quick run's runner typecheck, or one --only names.
+names_linux_step() {
+  [ -n "$ONLY" ] || return 0
+  local rest="$ONLY;" name
+  while [ -n "$rest" ]; do
+    name="${rest%%;*}"
+    rest="${rest#*;}"
+    [[ "${name%%=*}" =~ $LINUX_STEPS ]] && return 0
+  done
+  return 1
+}
+# can_split: a --quick run that needs a Mac and has steps a Linux host can
+# take. Not --shots (Desk Runner's), not --runner (all Linux), not a half.
+can_split() {
+  [ -z "$PART" ] && [ "$QUICK" = 1 ] && [ "$RUNNER_ONLY" = 0 ] && [ "$linux_ok" = 0 ] && names_linux_step
+}
+# host_os <host>: what the probe says it runs, or nothing.
+host_os() {
+  local out
+  out="$(timed 30 "${SSH[@]}" "$1" "$probe" 2>/dev/null </dev/null)" || return 0
+  sed -n 2p <<<"$out"
+}
+# half <label> <hosts> <part> <out file> [max secs]: one half, its output
+# kept in <out file> and shown marked, its exit in <out file>.code.
+half() {
+  (
+    env -u THREADBEAR_CHECK_PREFER THREADBEAR_CHECK_BUSY_EXIT="$SPLIT_BUSY" ${deadline_file:+"THREADBEAR_CHECK_DEADLINE_FILE=$deadline_file"} ${5:+"THREADBEAR_CHECK_MAX_SECS=$5"} \
+      /bin/bash "$ROOT/scripts/check-remote.sh" "$2" ${ARGS[@]+"${ARGS[@]}"} --part "$3" </dev/null 2>&1
+    echo "$?" >"$4.code"
+  ) | tee "$4" | LC_ALL=C awk -v p="[$1] " '{ print p $0; fflush() }'
+}
+couldnt_run() { [ "$1" = "$SPLIT_BUSY" ] || [ "$1" = 255 ]; }
+# A half's last run (tb land's lastRun), where it ran, and its copy's time.
+last_run_of() { awk '/^Checking on [^ ]+ \(/ { n = 0; next } { l[++n] = $0 } END { for (i = 1; i <= n; i++) print l[i] }' "$1"; }
+host_of() { sed -n 's/^Checking on \([^ ]*\) (.*/\1/p' "$1" | tail -n 1; }
+copy_of() { grep -E '^Checking on [^ ]+ \(' "$1" | tail -n 1 | sed -n 's/^Checking on [^ ]* (copied in \([0-9]*\)s.*/\1/p'; }
+# split_run <linux hosts> <mac hosts>: runs both halves and exits as the
+# check: failed if either failed, else no host if either couldn't run.
+split_run() {
+  local lh="$1" mh="$2" sd lpid mpid lcode lfirst mcode f a r again="" ran="" said_ran=0 lhost mhost on copy="" c code=0
+  rm -f "$files" "$changed" "$suppressions_base" "$left_out"
+  sd="$(mktemp -d "${TMPDIR:-/tmp}/tb-check-split.XXXXXX")" || { echo "Couldn't make a folder for the split check's output." >&2; exit 1; }
+  split_dir="$sd"
+  echo "Splitting this check: the steps that need no Mac run on $lh, the ones that need a Mac on $mh, at the same time."
+  # Each half gets what's left of this run's MAX_SECS, not a whole one of
+  # its own from when it starts (Codex's review).
+  c=$(( $(read_deadline) - $(date +%s) ))
+  [ "$c" -ge 1 ] || over_time busy
+  half "no Mac" "$lh" linux "$sd/linux" "$c" &
+  lpid=$!
+  half "Mac" "$mh" mac "$sd/mac" "$c" &
+  mpid=$!
+  wait "$lpid"
+  lcode="$(cat "$sd/linux.code" 2>/dev/null)"
+  lfirst="${lcode:-1}"
+  # No Linux host could take its half (gone, out of room): the Mac hosts
+  # can run it too, after their own half, rather than nothing pass. Not for
+  # a pair, where each step goes back only to where it ran.
+  c=$(( $(read_deadline) - $(date +%s) ))
+  if [ -z "$PAIR_L" ] && couldnt_run "$lfirst" && [ "$c" -ge 1 ]; then
+    echo "No host of $lh could take the half that needs no Mac, so it runs on $mh as well."
+    half "no Mac" "$mh" linux "$sd/linux" "$c" &
+    lpid=$!
+  fi
+  wait "$mpid"
+  wait "$lpid"
+  lcode="$(cat "$sd/linux.code" 2>/dev/null)" mcode="$(cat "$sd/mac.code" 2>/dev/null)"
+  lcode="${lcode:-1}" mcode="${mcode:-1}"
+  # A half no host could run says nothing about the check: not where it
+  # ran, nor what failed in it (a disk that filled, every try), which tb
+  # land would otherwise look for in the landings (Gemini's review). Its
+  # own lines, shown marked above, say why.
+  couldnt_run "$lcode" && : >"$sd/linux"
+  couldnt_run "$mcode" && : >"$sd/mac"
+  lhost="$(host_of "$sd/linux")" mhost="$(host_of "$sd/mac")"
+  for f in "$sd/linux" "$sd/mac"; do
+    last_run_of "$f" >"$f.last"
+    a="$(sed -n 's/^To run only what failed again: \(\.\/check\.sh \)\{0,1\}--only "\(.*\)"$/\2/p' "$f.last" | tail -n 1)"
+    [ -z "$a" ] || again+="${again:+;}$a"
+    if grep -q '^--only ran: "' "$f.last"; then
+      said_ran=1
+      r="$(sed -n 's/^--only ran: "\(.*\)"$/\1/p' "$f.last" | tail -n 1)"
+      [ -z "$r" ] || ran+="${ran:+;}$r"
+    fi
+    c="$(copy_of "$f")"
+    if [ -n "$c" ] && { [ -z "$copy" ] || [ "$c" -gt "$copy" ]; }; then copy="$c"; fi
+  done
+  if [ -n "$lhost" ] && [ -n "$mhost" ] && [ "$lhost" != "$mhost" ]; then on="$lhost+$mhost"; else on="${mhost:-$lhost}"; fi
+  echo
+  [ -z "$on" ] || echo "Checking on $on (${copy:+copied in ${copy}s; }split: the steps that need no Mac on ${lhost:-no host}, the ones that need a Mac on ${mhost:-no host})"
+  for f in "$sd/linux" "$sd/mac"; do
+    grep -vE '^(To run only what failed again: |--only ran: ")' "$f.last"
+  done
+  if [ -n "$again" ]; then
+    echo
+    echo "To run only what failed again: ./check.sh --only \"$again\""
+  fi
+  [ "$said_ran" = 0 ] || echo "--only ran: \"$ran\""
+  rm -rf "$sd"
+  split_dir=""
+  # Only some of what --only asked for ran (tb land's runs of what failed,
+  # main's among them): not a pass or a failure of the rest, so no host
+  # could run it, rather than main or a landing being blamed for a step that
+  # never ran (Gemini's review).
+  if [ -n "$ONLY" ] && { couldnt_run "$lcode" || couldnt_run "$mcode"; }; then
+    echo "Half of this run of named steps couldn't run on any host, so it says nothing about them." >&2
+    code="$BUSY_EXIT"
+  elif [ "$lcode" != 0 ] && ! couldnt_run "$lcode"; then code="$lcode"
+  elif [ "$mcode" != 0 ] && ! couldnt_run "$mcode"; then code="$mcode"
+  elif [ "$lcode" = 255 ] && [ "$mcode" = 255 ] && [ "$lfirst" = 255 ]; then
+    # (A Linux host that answered but couldn't take it, 69 the first time, is
+    # still there: not a reason to run it all on this Mac. Codex's review.)
+    echo "None of $lh, $mh can be reached, so this check can't run on any of them now." >&2
+    code=255
+  elif [ "$lcode" != 0 ] || [ "$mcode" != 0 ]; then
+    couldnt_run "$mcode" && echo "No host of $mh could take the half of this check that needs a Mac, so it didn't pass." >&2
+    couldnt_run "$lcode" && echo "No host could take the half of this check that needs no Mac, so it didn't pass." >&2
+    code="$BUSY_EXIT"
+  fi
+  exit "$code"
+}
+if [ -n "$PAIR_L" ] && [ -z "$PART" ]; then
+  if [ "$linux_ok" = 1 ]; then
+    HOSTS=("$PAIR_L")
+  elif can_split; then
+    split_run "$PAIR_L" "$PAIR_M"
+  else
+    HOSTS=("$PAIR_M")
+  fi
+  HOST_LIST="${HOSTS[0]}"
+elif [ "${THREADBEAR_CHECK_FIRST:-}" = 1 ] && [ "${#HOSTS[@]}" -gt 1 ] && can_split; then
+  split_l="" split_m=""
+  for h in "${HOSTS[@]}"; do
+    case "$h" in -*|"") continue ;; esac
+    case "$(host_os "$h")" in
+      Linux) split_l+="${split_l:+,}$h" ;;
+      Darwin) split_m+="${split_m:+,}$h" ;;
+    esac
+  done
+  [ -z "$split_l" ] || [ -z "$split_m" ] || split_run "$split_l" "$split_m"
+fi
 while :; do
   # A disk that's filled up since (the check that won may have done it) is no
   # place to wait: choosing again passes it over and deletes the copy.
@@ -933,7 +1295,7 @@ while :; do
     FREE=0
   elif ! choose && ! back_to_out_host; then
     [ -z "$copied_host" ] || watched "$copied_host" "${SSH[@]}" "$copied_host" "rm -rf '$remote_run'" 2>/dev/null
-    rm -f "$files" "$changed" "$left_out"
+    rm -f "$files" "$changed" "$suppressions_base" "$left_out"
     if [ -n "$LOW" ]; then
       # Not 255: a disk to clear isn't a reason to run it all on this Mac.
       echo "No check host has room for this check: $LOW, and it wants $MIN_FREE_GIB GiB. Free some space there and run it again." >&2
@@ -989,7 +1351,7 @@ while :; do
     # files.
     copylock="$lock_dir/copy-$key-$(printf '%s' "$HOST" | tr -c 'A-Za-z0-9._-' '_').lock"
     if ! { [ -d "$(dirname "$lock_dir")" ] || mkdir -p "$(dirname "$lock_dir")"; } || ! private_dir "$lock_dir" || ! take_copylock "$copylock"; then
-      rm -f "$files" "$changed" "$left_out"
+      rm -f "$files" "$changed" "$suppressions_base" "$left_out"
       # Not 255: running it here instead isn't the answer to a broken lock.
       echo "Couldn't take the lock on this checkout's copy ($copylock; its folder must be this user's own, mode 700)." >&2
       exit 1
@@ -1005,13 +1367,17 @@ while :; do
       || fix_links="bash -c $(printf '%q' "$(cat "$ROOT/scripts/fix-link-kinds.sh")") _ $(printf '%q ' "$mirror" ${links[@]+"${links[@]}"})"
     # By content (-c), not size and time: an edit that keeps both would
     # otherwise leave the mirror's old copy in the run.
+    # A .check-suppressions-base the checkout has of its own is taken out of
+    # the run's copy before ours goes in, so one there is always the one sent
+    # from here and none means none was sent (check.sh's step then fails).
     copy_it() {
       "${SSH[@]}" "$HOST" "umask 022 && mkdir -p '$mirror' '$remote_run' && touch '$mirror' && for d in '$remote_base/mirror' '$mirror' '$remote_run'; do [ -d \"\$d\" ] && [ ! -L \"\$d\" ] && [ -O \"\$d\" ] && chmod go-w \"\$d\" || { echo \"\$d on the check host isn't this account's own\" >&2; exit 1; }; done" \
         && "${SSH[@]}" "$HOST" "$fix_links" \
         && rsync -azc --from0 --files-from="$files" -e "${SSH[*]}" "$ROOT/" "$HOST:$mirror/" \
         && rsync -a -e "${SSH[*]}" "$files" "$HOST:$remote_run.files" \
-        && "${SSH[@]}" "$HOST" "rsync -a --from0 --files-from='$remote_run.files' '$mirror/' '$remote_run/' && rm -f '$remote_run.files'" \
+        && "${SSH[@]}" "$HOST" "rsync -a --from0 --files-from='$remote_run.files' '$mirror/' '$remote_run/' && rm -f '$remote_run.files' && rm -rf '$remote_run/.check-suppressions-base'" \
         && rsync -a -e "${SSH[*]}" "$changed" "$HOST:$remote_run/.check-changed" \
+        && { [ ! -s "$suppressions_base" ] || rsync -a -e "${SSH[*]}" "$suppressions_base" "$HOST:$remote_run/.check-suppressions-base"; } \
         && rsync -a -e "${SSH[*]}" "$left_out" "$HOST:$remote_run/.check-left-out"
     }
     watched "$HOST" copy_it
@@ -1046,20 +1412,11 @@ while :; do
   fi
 
   ARGS=(${BASE_ARGS[@]+"${BASE_ARGS[@]}"})
-  remote_shots=""
-  [ -z "$SHOTS" ] || { remote_shots="$remote_base/shots-$id"; ARGS+=(--shots "$remote_shots"); }
 
   quoted=""
   for a in ${ARGS[@]+"${ARGS[@]}"}; do quoted+=" $(printf '%q' "$a")"; done
   inner="/bin/bash $(printf '%q' "$remote_run/scripts/check-remote.sh") --on-host $id$quoted"
-  # The design screenshots go through Desk Runner, which has Screen Recording
-  # there; over plain ssh they'd be drawn in-process, with the sidebar's
-  # glass a flat fill.
   guard_pid=-
-  if [ -n "$SHOTS" ]; then
-    guard_pid="$BASE_REL/check-$id.pid"
-    inner="\$HOME/.local/bin/desk $(printf '%q' "perl -e 'setpgrp(0, 0); exec @ARGV' /bin/bash $(printf '%q' "$remote_run/scripts/check-remote.sh") --on-host $id --pidfile $guard_pid$quoted")"
-  fi
   # Under hangup-guard.sh, so the check stops there when this does, or when
   # `watched` gives up on the host, rather than running on with the host's
   # lock (13 Nov, remote.sh's run that went on recording on Tinker Desk). Its
@@ -1068,26 +1425,20 @@ while :; do
   # start (Codex's review). One that loses its ssh while waiting for the lock
   # stops as soon as it gets it.
   guarded="$(guarded_cmd "$guard_pid" /bin/bash -c "$inner")"
-  lock="$remote_base/lock"
   # The host's gate (scripts/perf-lock.pl) first, held throughout as the
   # check has the host alone: builds that share the host hold the check lock
   # shared, and macOS grants a shared lock even while this waits for it, so
   # without the gate a stream of overlapping builds would keep a check out.
-  gate="$remote_base/gate"
+  # Then the check lock. scripts/host-turn.sh takes both there, a landing's
+  # check (FIRST) ahead of anything else waiting.
   # A free host is taken without waiting (75 if another check got there
   # first); otherwise this waits for its turn.
   now=0
   [ "$FREE" = 1 ] && [ "$tries" -lt 3 ] && now=1
-  if [ "$HOST_OS" = Linux ]; then
-    # A server that runs its own runner and threads: the check goes in under them.
-    run="nice -n 10 $guarded"
-    if [ "$now" = 1 ]; then remote_cmd="flock -n -E 75 $gate flock -n -E 75 $lock $run"
-    else remote_cmd="flock -n $gate flock -n $lock true 2>/dev/null || echo 'Waiting for another check on $HOST to finish...'; flock $gate flock $lock $run"; fi
-  else
-    run="$guarded"
-    if [ "$now" = 1 ]; then remote_cmd="/usr/bin/lockf -t 0 -k $gate /usr/bin/lockf -t 0 -k $lock $run"
-    else remote_cmd="/usr/bin/lockf -t 0 -k $gate /usr/bin/lockf -t 0 -k $lock true 2>/dev/null || echo 'Waiting for another check on $HOST to finish...'; /usr/bin/lockf -k $gate /usr/bin/lockf -k $lock $run"; fi
-  fi
+  run="$guarded"
+  # A server that runs its own runner and threads: the check goes in under them.
+  [ "$HOST_OS" != Linux ] || run="nice -n 10 $guarded"
+  remote_cmd="/bin/bash '$remote_run/scripts/host-turn.sh' $TURN $([ "$now" = 1 ] && echo now || echo wait) '$remote_base' $id $(single_quoted "$HOST") $(single_quoted "$run")"
 
   # A failed step's log path is on the host: its logs come back here, and the
   # path in the output is changed to match.
@@ -1198,7 +1549,7 @@ while :; do
   fi
   break
 done
-rm -f "$files" "$changed" "$left_out"
+rm -f "$files" "$changed" "$suppressions_base" "$left_out"
 
 # find, not a glob: the host's login shell may be zsh, which complains
 # out loud when a glob matches nothing.
@@ -1209,10 +1560,6 @@ fi
 watched "$HOST" "${SSH[@]}" "$HOST" "rm -rf '$remote_base/kept-$id' '$remote_run'" 2>/dev/null
 [ -n "$(ls -A "$local_logs")" ] || rmdir "$local_logs"
 
-if [ -n "$SHOTS" ]; then
-  mkdir -p "$SHOTS"
-  watched "$HOST" rsync -a -e "${SSH[*]}" "$HOST:$remote_shots/" "$SHOTS/" >/dev/null && watched "$HOST" "${SSH[@]}" "$HOST" "rm -rf '$remote_shots'"
-fi
 # Last, so it's the line read: what a full disk breaks often looks nothing like
 # one (a CodeSign error, 7 Nov).
 if [ "${DISK_OUT:-0}" = 1 ]; then

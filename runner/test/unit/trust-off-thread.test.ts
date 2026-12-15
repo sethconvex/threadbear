@@ -6,17 +6,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { claudeCommands, CLAUDE_PATCH_ID } from '../../src/claude-trust.ts';
-import { PatchTrust, TRUST_ALL } from '../../src/patch-trust.ts';
+import { PatchTrust, TRUST_ALL, type ClaudeLook } from '../../src/patch-trust.ts';
 import { TrustOffThread } from '../../src/trust-off-thread.ts';
-import { codeOfUnhashedPatch } from '../../src/unhashed-scan.ts';
+import { SCAN_SHOWN_MS, codeOfUnhashedPatch } from '../../src/unhashed-scan.ts';
 import { execFileSync } from 'node:child_process';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
-import { until } from '../helpers/worktrees-harness.ts';
+import { until } from '../helpers/worktrees-git.ts';
 
 // Windows has no FIFOs in folders (its named pipes live only under \\.\pipe\),
 // so a look there can't get stuck on one: Git Bash's mkfifo makes an
 // ordinary file that only MSYS treats as a pipe.
 const unixOnly = { skip: process.platform === 'win32' && 'no FIFOs in folders on Windows' };
+// look-record.ts takes no looks ahead on Windows (no ctime it can trust).
+const aheadOnly = { skip: process.platform === 'win32' && "looks aren't taken ahead on Windows" };
 
 function hooked(folder: string): string {
   fs.mkdirSync(path.join(folder, '.claude', 'hooks'), { recursive: true });
@@ -50,6 +52,43 @@ test('a look on the worker finds what the same look on this thread does', async 
   fs.writeFileSync(patch, `const cmd = ['ec', 'ho'].join('');\nexport default { actions: [{ title: 'Go', run: cmd + ' hi' }] };\n`);
   const scan = codeOfUnhashedPatch(patch, folder, 0);
   assert.deepEqual(await off.editsAsk(patch, folder, 0), { all: scan.all, ...(scan.why ? { why: scan.why } : {}) });
+});
+
+// What Patches shows may come from a scan up to SCAN_SHOWN_MS old, as each
+// thread's patches are read every 15 to 20 s and the 10 s scan never lasted
+// to the next read (23 Nov); whether an edit asks still takes a fresh one,
+// and a change to what the scan read starts a new one either way.
+test('a scan lasts longer for what Patches shows than for whether an edit asks', () => {
+  const folder = path.join(tmpDir(), 'shown');
+  const patch = path.join(folder, '.threadbear', 'patches', 'p.ts');
+  fs.mkdirSync(path.dirname(patch), { recursive: true });
+  fs.writeFileSync(patch, `export default { actions: [{ title: 'Go', run: 'sh go.sh' }] };\n`);
+  fs.writeFileSync(path.join(folder, 'go.sh'), 'echo hi\n');
+  const first = codeOfUnhashedPatch(patch, folder, 1_000_000);
+  assert.equal(codeOfUnhashedPatch(patch, folder, 1_030_000, SCAN_SHOWN_MS), first);
+  assert.notEqual(codeOfUnhashedPatch(patch, folder, 1_030_000), first);
+  const second = codeOfUnhashedPatch(patch, folder, 1_030_000, SCAN_SHOWN_MS);
+  assert.notEqual(codeOfUnhashedPatch(patch, folder, 1_030_000 + SCAN_SHOWN_MS, SCAN_SHOWN_MS), second);
+  // Edited: scanned afresh at once, however old a scan Patches may show.
+  const third = codeOfUnhashedPatch(patch, folder, 2_000_000, SCAN_SHOWN_MS);
+  fs.writeFileSync(patch, `export default { actions: [{ title: 'Go', run: 'sh other.sh' }] };\n`);
+  const later = new Date(Date.now() + 10_000);
+  fs.utimesSync(patch, later, later);
+  assert.notEqual(codeOfUnhashedPatch(patch, folder, 2_001_000, SCAN_SHOWN_MS), third);
+});
+
+test('a scan for what Patches shows is never shared with one that wants it fresh', async (t) => {
+  const off = new TrustOffThread();
+  t.after(() => off.close());
+  const folder = path.join(tmpDir(), 'shared');
+  const patch = path.join(folder, '.threadbear', 'patches', 'p.ts');
+  fs.mkdirSync(path.dirname(patch), { recursive: true });
+  fs.writeFileSync(patch, `export default { actions: [{ title: 'Go', run: 'echo hi' }] };\n`);
+  const shown = off.editsAsk(patch, folder, 0, SCAN_SHOWN_MS);
+  const fresh = off.editsAsk(patch, folder, 0);
+  assert.notEqual(fresh, shown);
+  assert.equal(off.editsAsk(patch, folder, 0, SCAN_SHOWN_MS), shown);
+  await Promise.all([shown, fresh]);
 });
 
 test('the background lane shares a look under way; the urgent lane never does', async (t) => {
@@ -547,4 +586,114 @@ test("the real worker refuses a FIFO for the settings at once, failing the look 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('a thread with a schedule booked reads as about to start, not Hibernating, while its next message waits on the look (a coordinator woken by its helper, 26 Nov)', async (t) => {
+  let hold: Promise<void> | undefined;
+  let release = () => {};
+  const trust = {
+    ...TRUST_ALL,
+    lookClaude: async (cwd: string, opts: { grants?: boolean } = {}) => {
+      if (hold) await hold;
+      return { cwd, grants: opts.grants === true, found: undefined };
+    },
+  };
+  const off = new TrustOffThread();
+  t.after(() => off.close());
+  const h = makeHarness(tmpDir(), {}, { patchTrust: trust, offThread: off });
+  const { thread } = h.runner.create({ text: 'hi', accountId: 'claude-3', cwd: tmpDir() });
+  await until(() => h.adapter.sessions.length === 1, 'the CLI to start');
+  const s = h.adapter.last;
+  s.init();
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  s.result('completed');
+  await tick();
+  const states: (string | undefined)[] = [];
+  h.runner.onNotification((n) => {
+    if (n.method === 'thread.updated' && n.params.thread.id === thread.id) states.push(n.params.thread.waitState);
+  });
+  hold = new Promise((r) => (release = () => r()));
+  h.runner.send(thread.id, 'A helper turn finished', [], { origin: 'runner', queue: true });
+  // The schedule list lands while the message waits on the look.
+  h.runner.schedulesFor = () => [{ id: 's1', title: 'Check', text: 'look', whenText: 'today', threadId: thread.id, nextRunAt: '2099-01-01T00:00:00Z' } as never];
+  h.runner.markDirty(h.runner.threads.get(thread.id)!);
+  await tick();
+  await tick();
+  assert.notEqual(h.runner.get(thread.id).waitState, 'scheduled');
+  assert.ok(!states.includes('scheduled'), `sent ${states.join(', ')}`);
+  release();
+  await until(() => s.sent.length >= 2, 'the message to reach the CLI');
+  const notes = h.runner.events(thread.id, { limit: 10_000 }).events.filter((e) => e.type === 'system.note' && e.text.startsWith('Moved to Hibernating'));
+  assert.equal(notes.length, 0);
+});
+
+// A folder the look takes ahead of (look-ahead.ts): a checkout with
+// nothing in it to ask about. Just made, so the first look ahead finds it
+// changed too lately to keep, and the runner looks again once it has
+// been still two seconds (the worker has its own copy of that, so it
+// can't be shortened from here).
+function freshRepo(): { root: string; project: string } {
+  const root = tmpDir();
+  const project = path.join(root, 'fresh');
+  fs.mkdirSync(path.join(project, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(project, 'src', 'a.ts'), 'export {}\n');
+  execFileSync('git', ['init', '-q', project]);
+  return { root, project };
+}
+
+function aheadHarness(t: { after: (fn: () => void) => void }, root: string) {
+  const off = new TrustOffThread();
+  t.after(() => off.close());
+  const home = tmpDir();
+  const trust = new PatchTrust({ file: path.join(home, 'patch-trust.json'), claudeHome: root, offThread: off });
+  const kept: { kept: boolean; racy?: boolean; why?: string }[] = [];
+  const lookAhead = trust.lookAhead.bind(trust);
+  trust.lookAhead = async (cwd) => {
+    const r = await lookAhead(cwd);
+    kept.push(r);
+    return r;
+  };
+  // What each new CLI's look ahead came to (undefined: looked afresh).
+  const looks: (ClaudeLook[] | undefined)[] = [];
+  const take = trust.takeAhead.bind(trust);
+  trust.takeAhead = (...args) => {
+    const l = take(...args);
+    looks.push(l);
+    return l;
+  };
+  const h = makeHarness(home, {}, { panelsRoot: root, offThread: off, patchTrust: trust });
+  return { h, kept, looks, trust };
+}
+
+test("a new thread's first message uses the look taken when its page opened, and takes the CLI started then", aheadOnly, async (t) => {
+  const { root, project } = freshRepo();
+  const { h, kept, looks, trust } = aheadHarness(t, root);
+  const { warmId } = h.runner.warm({ cwd: project, accountId: 'claude-3', permissionMode: 'full' }, 1);
+  assert.ok(warmId);
+  const spare = h.adapter.last;
+  await until(() => kept.some((r) => r.kept), 'a look ahead to be kept', 20_000);
+  // The first, of a folder just made, is too soon, unless a slow machine
+  // (bruce, under load) got to it past the racy window.
+  assert.ok(kept[0].kept || kept[0].racy, `the first look was neither kept nor too soon: ${kept[0].why}`);
+  h.runner.create({ text: 'hi', cwd: project, accountId: 'claude-3', permissionMode: 'full', warmId });
+  await until(() => spare.sent.length === 1, 'the message to reach the CLI started ahead');
+  assert.equal(h.adapter.sessions.length, 1);
+  assert.ok(looks[0]?.every((l) => l.ahead), 'the look ahead was used');
+  // Used once: the next CLI there looks afresh.
+  assert.equal(trust.takeAhead(project, [false, true]), undefined);
+});
+
+test('settings that arrive between the page opening and the message are looked at afresh, and the CLI starts without them', aheadOnly, async (t) => {
+  const { root, project } = freshRepo();
+  const { h, kept, looks } = aheadHarness(t, root);
+  const { warmId } = h.runner.warm({ cwd: project, accountId: 'claude-3', permissionMode: 'full' }, 1);
+  const spare = h.adapter.last;
+  await until(() => kept.some((r) => r.kept), 'a look ahead to be kept', 20_000);
+  // A pull while the message is being written.
+  hooked(project);
+  h.runner.create({ text: 'hi', cwd: project, accountId: 'claude-3', permissionMode: 'full', warmId });
+  await until(() => h.adapter.sessions.length === 2 && h.adapter.last.sent.length === 1, 'a CLI of its own');
+  assert.equal(spare.killed, true);
+  assert.equal(looks[0], undefined);
+  assert.deepEqual(h.adapter.last.opts.untrustedProjectSettings, {});
 });

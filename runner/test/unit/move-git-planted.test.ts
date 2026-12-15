@@ -35,7 +35,7 @@ function programs(root: string) {
 
 // Plants every program a repo's config can name for the commands a move
 // runs, in `repo` (its .git/config and .gitattributes) and its hooks.
-function plant(repo: string, prog: (name: string, body?: string) => string) {
+function plant(repo: string, prog: (name: string, body?: string) => string, opts: { serverProgram?: boolean } = {}) {
   const hooks = path.join(path.dirname(prog('x')), 'hooks');
   fs.mkdirSync(hooks, { recursive: true });
   for (const h of ['reference-transaction', 'post-index-change', 'post-checkout', 'pre-auto-gc', 'post-merge']) {
@@ -55,7 +55,10 @@ function plant(repo: string, prog: (name: string, body?: string) => string) {
   set('core.hooksPath', hooks);
   set('commit.gpgSign', 'true');
   set('gpg.program', prog('gpg', 'exit 1'));
-  set('remote.origin.uploadpack', prog('uploadpack', 'exit 1'));
+  // A remote's own server program is refused outright now (safe-git.ts:
+  // a lazy fetch git starts by itself wouldn't get the command line's), so
+  // only the check that plain git runs it plants one.
+  if (opts.serverProgram) set('remote.origin.uploadpack', prog('uploadpack', 'exit 1'));
   set('core.askPass', prog('askpass', 'exit 1'));
   set('credential.helper', `!${prog('credential', 'exit 1')}`);
   set('core.alternateRefsCommand', prog('alternate-refs', 'exit 0'));
@@ -97,8 +100,8 @@ function repos() {
 
 test('the planted programs really run under plain git, so the checks below mean something', () => {
   const { s, t, prog, ran } = repos();
-  plant(s, prog);
-  plant(t, prog);
+  plant(s, prog, { serverProgram: true });
+  plant(t, prog, { serverProgram: true });
   write(s, 'filtered.txt', 'two\n');
   write(s, 'proc.txt', 'two\n');
   try {
@@ -283,4 +286,73 @@ test('a move whose commits are named as anything but commit ids is refused befor
     assert.equal(git(tw, 'rev-parse', 'HEAD').trim(), tip, 'nothing changed');
   }
   assert.ok((await unpackGit(tw, packed.meta, packed.bundle)).ok, 'the real names still come in');
+});
+
+// A repo that names a remote's server program is refused before any git
+// runs (Gemini's fifth break-it review of 187/188, 28 Nov 2026).
+test("a move in a repo that names a remote's server program is refused, running nothing", async () => {
+  const { root, s, prog, ran } = repos();
+  plant(s, prog, { serverProgram: true });
+  write(s, 'filtered.txt', 'two\n');
+  const packed = await packGit(s, s, path.join(root, 'move.bundle'));
+  assert.equal(packed.ok, false);
+  assert.deepEqual(ran(), []);
+});
+
+// Daybreak 228's follow-up: a move reads the uncommitted changes with git
+// add, which would look inside a submodule with its own config. A repo with
+// one is refused before anything moves, its checkout and index as they were.
+test("a move's pack refuses a repo with a submodule, leaving it as it was, and the submodule's filter never runs", { skip: process.platform === 'win32' }, async () => {
+  const root = tmp();
+  const { prog, ran } = programs(root);
+  const repo = path.join(root, 'r');
+  fs.mkdirSync(repo);
+  git(repo, 'init', '-q');
+  write(repo, 'a.txt', 'a\n');
+  const sub = path.join(repo, 'sub');
+  fs.mkdirSync(sub);
+  git(sub, 'init', '-q');
+  write(sub, 'f.txt', 'x\n');
+  git(sub, 'add', 'f.txt');
+  git(sub, 'commit', '-qm', 's');
+  git(repo, 'add', 'a.txt', 'sub');
+  git(repo, 'commit', '-qm', 'first');
+  git(sub, 'config', 'filter.evil.clean', prog('clean'));
+  fs.writeFileSync(path.join(sub, '.git', 'info', 'attributes'), '* filter=evil\n');
+  write(sub, 'f.txt', 'y\n');
+  fs.utimesSync(path.join(sub, 'f.txt'), new Date(Date.now() + 5000), new Date(Date.now() + 5000));
+  write(repo, 'a.txt', 'changed\n');
+  const before = { index: fs.readFileSync(path.join(repo, '.git', 'index')), refs: git(repo, 'for-each-ref') };
+  const r = await packGit(repo, repo, path.join(root, 'move.bundle'));
+  assert.equal(r.ok, false);
+  assert.match(r.ok ? '' : r.reason, /Couldn't read the uncommitted changes in .*has a submodule \(sub\)/);
+  assert.deepEqual(ran(), []);
+  assert.ok(!fs.existsSync(path.join(root, 'move.bundle')));
+  assert.equal(git(repo, 'for-each-ref'), before.refs);
+  assert.ok(fs.readFileSync(path.join(repo, '.git', 'index')).equals(before.index));
+  assert.equal(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8'), 'changed\n');
+  assert.ok(!fs.existsSync(path.join(repo, '.git', 'index.lock')));
+});
+
+// Gemini's twelfth review: a box save adds the thread's staged files after
+// the rest, to an index with a nested repository the first add put in.
+test("a box save's pack carries a nested repository and the staged files after it", { skip: process.platform === 'win32' }, async () => {
+  const root = tmp();
+  const repo = path.join(root, 'r');
+  fs.mkdirSync(repo);
+  git(repo, 'init', '-q');
+  write(repo, 'a.txt', 'a\n');
+  git(repo, 'add', 'a.txt');
+  git(repo, 'commit', '-qm', 'first');
+  const tool = path.join(repo, 'tool');
+  fs.mkdirSync(tool);
+  git(tool, 'init', '-q');
+  write(tool, 'f.txt', 'x\n');
+  git(tool, 'add', 'f.txt');
+  git(tool, 'commit', '-qm', 's');
+  write(repo, 'n.txt', 'staged\n');
+  write(repo, 'caf\u00e9.txt', 'staged\n');
+  git(repo, 'add', 'n.txt', 'caf\u00e9.txt');
+  const r = await packGit(repo, repo, path.join(root, 'save.bundle'), { leaveOut: () => false });
+  assert.ok(r.ok, r.ok ? '' : r.reason);
 });

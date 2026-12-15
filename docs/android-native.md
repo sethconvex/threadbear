@@ -20,7 +20,7 @@ what the iPhone has.
   pair, no Kotlin daemon), on the Hetzner box or the M5. On a Mac it takes
   the SDK from ~/Library/Android/sdk and its lock through lockf, and goes
   through `scripts/one-build.sh` like any other build there. Installs and
-  screenshots go over `adb connect pixel.tail9ef766.ts.net:5555`. A box
+  screenshots go over `adb connect pixel.<tailnet>.ts.net:5555`. A box
   whose adb key the Pixel hasn't allowed keeps putting "Allow USB
   debugging?" over the app until it's disconnected (`adb disconnect`).
 
@@ -60,28 +60,29 @@ what the iPhone has.
 | SlashCommands.swift (the palette's logic) | `SlashCommands.kt` | 4 |
 | AgentHeader.swift, CardMentions.swift, ReviewAnswer.swift | same names, `.kt` | 4 |
 | PageSwipes.swift, Plans.swift | `PageSwipes.kt`, `Plans.kt` | 4 |
-| PhotoUpload | | 4 |
-| Pocket.swift, PocketIcon.swift | `Pocket.kt` | 5 |
+| PhotoUpload, VideoPrep, VideoUpload | `PhotoUpload.kt`, `VideoPrep.kt` | 4, API 114 |
 | InboxMoves.swift, Tucks.swift | `InboxMoves.kt`, `Tucks.kt` | 5 |
 | ThreadSearch (Inbox.swift) | `Search.kt` | 5 |
 | NotifyMode, AppModel's runner order and offline line | `Settings.kt` | 5 |
 | AppModel's StartingThread (new threads on their way) | `Starting.kt` | 5 |
 | PendingCommand.swift, PendingCommands.swift (a command sent and waited on, and its one watcher; shared/cases/pending-commands.json) | `PendingCommand.kt`, `PendingCommands.kt` | 6 |
+| DesignReviews.swift, ReviewCanvas.swift (the review, its draft and marks, the board's layout, tour, camera and doodles) | `DesignReviews.kt`, `ReviewCanvas.kt` | 8 |
+| The website's ShareControl (web/src/share.tsx): the link from site and slug, what the sheet shows with a tap on its way | `Share.kt` | 7 |
 
 Dictation uses Android's own SpeechRecognizer (on-device where the phone
 has it), not Whisper; there's one recognizer, so no "Dictate with" choice.
 
-Not ported: Quick Ask (Mike, 11 Nov: not needed), Whisper, the bear and pull-peek, the
-Pocket's "here" mark (it needs location and a map search), the rows flying
+Not ported: Whisper, the bear and pull-peek, the rows flying
 between headings (RowFlight), the demo's sample data beyond what tests need.
 
-Behind the iPhone, and written down where a test keeps it true: the backend APIs
-74 (search everywhere, the librarian's keywords), 76 (lab review), 79 (login notes)
-and 86 (design reviews), with 73 (loose ends) and 89 (answers on a message), in
+Behind the iPhone, and written down where a test keeps it true: the backend API
+74 (search everywhere, the librarian's keywords) in
 `shared/cases/wire-rows.json` (its `differs`, which `WireRowsTest.kt` skips), and
-tool output, sharing and design reviews in docs/parity.md's Android column
-(`runner/src/parity.ts`, which checks each against what the kit calls). Port one
-and those tests say to take its note out.
+tool output in docs/parity.md's
+Android columns (`runner/src/parity.ts` and `draw-parity.ts`, which check each
+against the kit's calls and the app's code). Answers on a message (API 89) are
+read but drawn as their plain text, and a live page (API 95) shows as a note to
+open it on the Mac or iPhone. Port one and those tests say to take its note out.
 
 ## Flavours
 
@@ -200,7 +201,8 @@ for them to be built from source in the recipe.
    the working line while it runs, waiting sends with Cancel, the composer
    with Send turning into Stop while a turn runs, then the cards: approval,
    question, secret, asks, done. Replies draw all of MarkdownBlocks:
-   tables, code, nested quotes, ```slack/```email/```draft boxes with Copy,
+   tables, code (coloured by its fence language with the Mac's theme colours,
+   kit CodeColours.kt: a small tokenizer, plain past 20,000 characters), nested quotes, ```slack/```email/```draft boxes with Copy,
    ```mermaid and ```html in a locked-down web view (Pele bundled in
    assets, as on the iPhone: no network, no navigation, a page's own
    scripts never run), and pictures (capped download with one deadline,
@@ -208,15 +210,26 @@ for them to be built from source in the recipe.
    Reply buttons, thread chips and links (anything but a web page asks
    first), work: links opening the turn's working, the slash palette,
    plan cards and the plan sheet, older history in chunks, and
-   swipe left for Forward / right for Back.
+   swipe left for Forward / right for Back. The menu's Share… opens a
+   sheet like the website's Share panel: Share with a link (`phone:share`,
+   backend API 8), the link with Copy and Send (Android's share sheet),
+   and New link. The link is `<site>/s/<slug>`, the site from `phone:me`'s
+   `site`, else a cloud deployment's `.convex.site` twin.
 4. New thread (the bar's pencil): text with photos and dictation, runner,
    model and effort as the iPhone offers; it closes once the backend has it,
    a Starting row stands in, and the thread opens if it starts within a minute.
 5. Settings (the bar's menu): paired server, phone, token expiry, runners
    and their order (drag by the handles), Notify me once push is on, the
    self-hosted note, Unpair with a confirm.
-6. Pocket (the wallet button, with its count): the deck, a card full screen,
-   swipe a card away with Undo, open its thread, "Add to my pocket".
+6. Design reviews (backend API 86; the bar's Reviews button while one is
+   pending, or a `review:` link): the list, then the Mac's comparison board
+   in Compose (`ReviewBoard.kt`): pinch and drag, tap a picture to fly to it
+   and again to look closer, the tour's ‹ n of m ›, the agent's marks with
+   Caveat notes (`res/font`, OFL in `assets/caveat-OFL.txt`), Play/Stop for a
+   video (MediaPlayer on a TextureView over its still) or sound, one at a
+   time. From API 106, when the runner says `canMark`, circle, highlight
+   and pin tools; each mark's cut-out is uploaded fresh for every Send and
+   let go if it fails, as the iPhone's.
 
 The inbox's search is always showing, and after a 300 ms pause asks Convex
 for archived threads past the newest 100 (`phone:search`). Rows swipe left

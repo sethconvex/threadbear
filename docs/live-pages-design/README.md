@@ -61,7 +61,7 @@ fetch the bytes and load them into their sealed views.
 
 | | Still | Running |
 |---|---|---|
-| Mac (GPUI) | a card with Run (no page made until then) | the side pane's sealed page view, placed in the card |
+| Mac (GPUI) | a compact clickable bar in the reply (`live_pages.rs`) | the side pane's sealed page view (`Site::page_only`, `PreviewSite::live`) |
 | iPhone | a card with Run | WKWebView, RichWebSandbox's rules, scripts on |
 | Android | WebView, scripts off, blocking network loads | scripts on |
 | Website | iframe, `sandbox=""` | `sandbox="allow-scripts"`, CSP `default-src 'none'` with inline and data: |
@@ -72,25 +72,28 @@ fetch the bytes and load them into their sealed views.
    page, checked to be markup, stored as plain bytes, with `mediaType` on
    the phone's pictures. No new request, so no parity row; the phones and
    website show a page as the picture they can't load until their slices.
-2. Mac (built): the reply's `![title](page.html)` becomes a card
-   (`desktop/gpui/src/live_pages.rs`). Run shows the page there in the side
-   pane's sealed page view (`web_panels::live_page`, a fresh token origin,
-   served only while its bytes are the ones Run was pressed for), scripts
-   on, with `worker-src blob:` added for a live page only, as three.js
-   decodes models in a worker. The view is native, so it shows only while
-   the whole card is in the transcript; partly scrolled out it hides and
-   Chromium pauses it. One runs at a time; Stop closes its view. Full size
-   (Mike, 20 Nov: "a bit small and can't be resized") moves the running
-   page into the side pane, as wide as he drags it; the card says it's
-   there, and Stop, Run on another or the pane closing stop it.
+2. Mac (built; simplified 9 Dec 2026): Mike found the inline card wasteful
+   ("almost always expand it") and picked Option A (review `9eab16e0`): the
+   reply's `![title](page.html)` draws as a compact 40 pt clickable bar
+   (`desktop/gpui/src/live_pages.rs`) showing an `• Open` accent state while
+   the page is showing in the side pane. Clicking opens or focuses the page
+   directly in the side pane (`files.rs` / `web_panels::local_page`), sealed
+   to that single file (`Site::page_only`, at most 10 MB) with scripts and
+   `worker-src blob:` on once Chromium is sandboxed. Re-clicking checks off
+   the main thread whether the file changed and reloads only when it did.
+   Passed over: preview thumbnail card (B), auto-opening in the side pane (C).
 3. iPhone (built): `ios/Threadbear/LivePageView.swift`. Run fetches the
    bytes and runs them in a WKWebView with RichWebSandbox's dead proxy,
    fresh store and link guard, a rule list of about:, data: and blob: only,
    and a policy ahead of the page that it can only narrow; no alerts. Full
    screen from the card.
 4. Website and Android.
-5. Telling agents: the guide, and a line in what agents read about showing
-   things (within the context budget).
+5. Telling agents (built, 24 Nov): at the check-in the only page shown in
+   five days was one the build thread asked for, so Mike chose to keep
+   trying it with agents told. `LIVE_PAGES_LINE` in threadbear-mcp.ts goes
+   in Claude's server instructions and Codex's and ACP agents' guidance,
+   only with the experiment on (outside the context budget, under 400
+   bytes).
 
 ## What the reviews found (Codex and Gemini, 19 Nov)
 
@@ -142,14 +145,32 @@ Second round (the fixes above, again):
 
 For Mike:
 
-- **The Mac's Chromium runs with its own sandbox off** (`host.rs`,
-  `no_sandbox`), as it can't read the runtime in the data folder with it
-  on. That was there before live pages: the side pane's Run them and the
-  web panels (real websites) run under it too. A live page is
-  agent-written script under it, so a Chromium exploit in one would have
-  Mike's user's access. Turning the sandbox on means bundling the runtime
-  in the app (docs/gpui-port.md, "Choice 1", option B).
-  Mike, 20 Nov: not yet. Asked again at the experiment's check-in.
+- **The Mac's Chromium ran with its own sandbox off** (`host.rs`,
+  `no_sandbox`), as it couldn't read the runtime in the data folder with
+  it on, so a Chromium exploit in an agent's page would have had Mike's
+  user's access. Mike, 20 Nov: not yet. 1 Dec, at the second check-in
+  (six threads had shown pages unprompted in a week): fix it first, then
+  make live pages standard. Built: a Mac app is built on the Mac that runs
+  it, so `make-bundle.sh` puts the installed runtime into each bundle it
+  makes (`put_in_app`, APFS clones, no extra disk or download; Neon agreed
+  over a separate WebKit view or an out-of-process host), and the app runs
+  Chromium sandboxed when its bundle has the build it pins (`InApp`).
+  Every agent page that runs scripts in Chromium (the card, Full size,
+  the review window's pages through `live_pages::prepare`, the side
+  pane's Run them) runs only then; otherwise it says when it will. A
+  copy that follows main builds itself again once the runtime is
+  installed but not in its bundle (`wants_runtime_in_bundle` in
+  app_update.rs), so that's its next update. With the sandbox on, the
+  app's own command line can't turn it off (`command_line_args_disabled`).
+  `desktop/scripts/test-web-sandbox.sh` checks every helper is sandboxed
+  with the runtime in the bundle (`sandbox_check`). Codex and Gemini tried
+  to break it on 1 Dec: the review window's and the side pane's script
+  runs got round the first gate, `--no-sandbox` on the app's command
+  line turned it off, and the copy step took any folder: all fixed.
+  Still open: the browser process is the app itself, unsandboxed, as in
+  Chrome, so an escape from a renderer into it would still be the user's;
+  and a public release's zip (built on CI, no runtime, no self-update)
+  never runs agents' scripts: it says to install from source.
 
 Not fixed, lower:
 

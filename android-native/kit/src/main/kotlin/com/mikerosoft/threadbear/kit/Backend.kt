@@ -1,5 +1,8 @@
 package com.mikerosoft.threadbear.kit
 
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -8,6 +11,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.flow.transformWhile
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -22,7 +26,11 @@ import kotlinx.serialization.json.put
  * live; writes are commands the owning runner picks up, each answering a
  * command id to watch.
  */
-class PhoneBackend(private val transport: ConvexTransport, private val token: String) {
+class PhoneBackend(
+    private val transport: ConvexTransport,
+    private val token: String,
+    private val httpQuery: (suspend (String, Map<String, JsonElement>) -> String)? = null,
+) {
     val connected: StateFlow<Boolean> get() = transport.connected
 
     private fun args(vararg extra: Pair<String, JsonElement>): Map<String, JsonElement> =
@@ -62,6 +70,16 @@ class PhoneBackend(private val transport: ConvexTransport, private val token: St
         PhoneIdentity.read(parseJson(transport.query("phone:me", args())) as? JsonObject ?: throw TransportError.Server("No identity"))
 
     fun runners(): Flow<List<PhoneRunner>> = live("phone:runners", args()) { it.lossyList(PhoneRunner::read) }
+
+    /** One-shot `phone:runners` read for ConnectionWatchdog liveness probes (uncached HTTP when configured). */
+    suspend fun runnersSnapshot(): List<PhoneRunner> = try {
+        val raw = httpQuery?.invoke("phone:runners", args()) ?: transport.query("phone:runners", args())
+        parseJson(raw).lossyList(PhoneRunner::read)
+    } catch (e: TransportError) {
+        throw e
+    } catch (e: Exception) {
+        throw TransportError.Server("Couldn't read the server's answer: ${e.message}")
+    }
 
     fun projects(): Flow<List<PhoneProject>> = live("phone:projects", args()) { it.lossyList(PhoneProject::read) }
 
@@ -146,10 +164,26 @@ class PhoneBackend(private val transport: ConvexTransport, private val token: St
     suspend fun cancel(commandId: String): Boolean =
         (parseJson(transport.mutation("phone:cancel", args("commandId" to JsonPrimitive(commandId)))) as? JsonPrimitive)?.content == "true"
 
-    suspend fun send(threadId: String, text: String, answers: List<AskAnswer> = emptyList(), images: List<String> = emptyList()): String {
+    private fun videoArgs(videos: List<PhoneVideoUpload>): JsonArray = JsonArray(
+        videos.map { video ->
+            buildJsonObject {
+                put("chunks", JsonArray(video.chunks.map(::JsonPrimitive)))
+                video.name?.let { put("name", it) }
+            }
+        },
+    )
+
+    suspend fun send(
+        threadId: String,
+        text: String,
+        answers: List<AskAnswer> = emptyList(),
+        images: List<String> = emptyList(),
+        videos: List<PhoneVideoUpload> = emptyList(),
+    ): String {
         val a = mutableListOf<Pair<String, JsonElement>>("threadId" to JsonPrimitive(threadId), "text" to JsonPrimitive(text))
         // Only when there are some: an older backend refuses the fields.
         if (images.isNotEmpty()) a += "images" to JsonArray(images.map(::JsonPrimitive))
+        if (videos.isNotEmpty()) a += "videos" to videoArgs(videos)
         if (answers.isNotEmpty()) a += "answers" to JsonArray(answers.map {
             buildJsonObject { put("action", it.action); put("answer", it.answer) }
         })
@@ -189,6 +223,17 @@ class PhoneBackend(private val transport: ConvexTransport, private val token: St
     suspend fun update(threadId: String, change: ThreadChange): String =
         command("phone:update", args("threadId" to JsonPrimitive(threadId), "change" to change.json))
 
+    /**
+     * Shares the thread by link, stops sharing it, or gives it a new link
+     * (backend API 8), as the website's Share button. `newLink` goes only
+     * when asked for.
+     */
+    suspend fun share(threadId: String, ask: ShareAsk): String {
+        val a = mutableListOf<Pair<String, JsonElement>>("threadId" to JsonPrimitive(threadId), "access" to JsonPrimitive(ask.access))
+        if (ask is ShareAsk.NewLink) a += "newLink" to JsonPrimitive(true)
+        return command("phone:share", args(*a.toTypedArray()))
+    }
+
     suspend fun create(text: String, runnerId: String? = null, cwd: String? = null): String {
         val a = mutableListOf<Pair<String, JsonElement>>("text" to JsonPrimitive(text))
         runnerId?.let { a += "runnerId" to JsonPrimitive(it) }
@@ -206,6 +251,31 @@ class PhoneBackend(private val transport: ConvexTransport, private val token: St
 
     /** Asks the thread's runner for its slash commands (API 62): the list comes back as the command's result. */
     suspend fun slashCommands(threadId: String): String = command("phone:slashCommands", args("threadId" to JsonPrimitive(threadId)))
+
+    /**
+     * Asks the thread's runner for its pending design reviews, or one of
+     * them (API 86): the answer comes back as the command's result
+     * (CommandStatus.designReviews).
+     */
+    suspend fun designReviews(threadId: String, reviewId: String?): String {
+        val a = mutableListOf<Pair<String, JsonElement>>("threadId" to JsonPrimitive(threadId))
+        reviewId?.let { a += "reviewId" to JsonPrimitive(it) }
+        return command("phone:designReviews", args(*a.toTypedArray()))
+    }
+
+    /** Answers a review at the revision it was read at (API 86; marks from 106). */
+    suspend fun respondReview(threadId: String, review: PhoneDesignReview, draft: DesignReviewDraft): String {
+        // A whole number: Convex's v.number() takes it either way, and the backend checks it's whole.
+        val revision = if (review.revision == Math.rint(review.revision) && Math.abs(review.revision) < 9e15) JsonPrimitive(review.revision.toLong()) else JsonPrimitive(review.revision)
+        return command(
+            "phone:respondReview",
+            args("threadId" to JsonPrimitive(threadId), "reviewId" to JsonPrimitive(review.id), "revision" to revision, "draft" to draft.arguments),
+        )
+    }
+
+    /** A review's stills, videos and sounds as storage addresses, live, as the runner uploads them (API 86, media from 106). */
+    fun reviewImages(threadId: String, sources: List<String>): Flow<List<MessageImage>> =
+        live("phone:reviewImages", args("threadId" to JsonPrimitive(threadId), "sources" to JsonArray(sources.map(::JsonPrimitive)))) { it.lossyList(MessageImage::read) }
 
     /** Before API 2: asks the runner to page older messages into phone:thread. */
     suspend fun loadEarlier(threadId: String, beforeSeq: Int): String =
@@ -234,25 +304,43 @@ class PhoneBackend(private val transport: ConvexTransport, private val token: St
     /** Every runner's logins with the models they offer (backend API 20), for the new thread pickers. */
     fun accounts(): Flow<List<PhoneAccount>> = live("phone:accounts", args()) { it.lossyList(PhoneAccount::read) }
 
-    /** `settings` (backend API 20 for an effort): the model and effort it starts on; `images` (API 18) its photos. */
-    suspend fun create(text: String, runnerId: String?, cwd: String?, images: List<String>, settings: NewThreadSettings): String {
+    /** `settings` (backend API 20 for effort, API 107 for pool/login/provider): the model/effort/pool it starts on; `images` (API 18) its photos; `videos` (API 114) its videos. */
+    suspend fun create(
+        text: String,
+        runnerId: String?,
+        cwd: String?,
+        images: List<String>,
+        settings: NewThreadSettings,
+        videos: List<PhoneVideoUpload> = emptyList(),
+    ): String {
         val a = mutableListOf<Pair<String, JsonElement>>("text" to JsonPrimitive(text))
         settings.model?.let { a += "model" to JsonPrimitive(it) }
         settings.effort?.let { a += "effort" to JsonPrimitive(it) }
-        // Only when there are some: a backend before API 18 refuses the field.
+        settings.accountId?.let { a += "accountId" to JsonPrimitive(it) }
+        settings.poolId?.let {
+            a += "poolId" to JsonPrimitive(it)
+            settings.provider?.let { p -> a += "provider" to JsonPrimitive(p) }
+        }
+        // Only when there are some: a backend before API 18/114 refuses the field.
         if (images.isNotEmpty()) a += "images" to JsonArray(images.map(::JsonPrimitive))
+        if (videos.isNotEmpty()) a += "videos" to videoArgs(videos)
         runnerId?.let { a += "runnerId" to JsonPrimitive(it) }
         cwd?.let { a += "cwd" to JsonPrimitive(it) }
         return command("phone:create", args(*a.toTypedArray()))
     }
 
     /** A photo's bytes into file storage (backend API 18): its storage id, for send or create. */
-    suspend fun uploadPhoto(jpeg: ByteArray, post: PhotoPost = HttpPhotoPost, progress: (Float) -> Unit = {}): String {
+    suspend fun uploadPhoto(jpeg: ByteArray, post: PhotoPost = HttpPhotoPost, progress: (Float) -> Unit = {}): String =
+        uploadBytes(jpeg, "image/jpeg", MediaPost { url, bytes, _, p -> post.post(url, bytes, p) }, progress)
+
+    /** A photo, video, or video chunk into file storage with the given Content-Type (backend API 114). */
+    suspend fun uploadBytes(bytes: ByteArray, contentType: String, post: MediaPost = HttpPhotoPost, progress: (Float) -> Unit = {}): String {
+        val label = if (contentType.startsWith("image/")) "photo" else "video"
         val url = (parseJson(transport.mutation("phone:imageUploadUrl", args())) as? JsonPrimitive)?.takeIf { it.isString }?.content
-            ?: throw TransportError.Server("Couldn't upload the photo.")
-        val body = post.post(url, jpeg, progress)
+            ?: throw TransportError.Server("Couldn't upload the $label.")
+        val body = post.post(url, bytes, contentType, progress)
         val answer = runCatching { parseJson(body) as? JsonObject }.getOrNull()
-        return answer?.str("storageId") ?: throw TransportError.Server("Couldn't upload the photo.")
+        return answer?.str("storageId") ?: throw TransportError.Server("Couldn't upload the $label.")
     }
 
     /** Takes back a photo that was uploaded and then never sent (backend API 25). */
@@ -264,22 +352,130 @@ class PhoneBackend(private val transport: ConvexTransport, private val token: St
     suspend fun search(text: String): List<PhoneThread> =
         parseJson(transport.query("phone:search", args("text" to JsonPrimitive(text)))).lossyList(PhoneThread::read)
 
-    /** The Pocket's cards (backend API 19), live. */
-    fun pocket(): Flow<List<PocketCard>> = live("phone:pocket", args()) { it.lossyList(PocketCard::read) }
-
-    /** Straight to the table, not a command: the Mac may well be asleep. */
-    suspend fun removePocketCard(id: String) {
-        transport.mutation("phone:removePocketCard", args("id" to JsonPrimitive(id)))
-    }
-
     /** When this phone is notified (backend API 3), by its push token. */
     suspend fun setNotifications(pushToken: String, notify: NotifyMode) {
         transport.mutation("phone:setNotifications", args("apnsToken" to JsonPrimitive(pushToken), "notify" to JsonPrimitive(notify.wire)))
     }
 
+    /**
+     * This phone has [threadId] open on screen ([open]), or has left it: no
+     * push for that thread comes to this phone while it's open. Sent again
+     * every half minute while it stays open; the backend stops counting it
+     * after 90 seconds without one. A backend without it refuses the call,
+     * and pushes come as before.
+     */
+    suspend fun setViewing(pushToken: String, threadId: String, open: Boolean) {
+        transport.mutation("phone:setViewing", args("apnsToken" to JsonPrimitive(pushToken), "threadId" to JsonPrimitive(threadId), "open" to JsonPrimitive(open)))
+    }
+
     /** New threads start on the first of these that's online (backend API 56). */
     suspend fun setRunnerOrder(runnerIds: List<String>) {
         transport.mutation("phone:setRunnerOrder", args("runnerIds" to JsonArray(runnerIds.map(::JsonPrimitive))))
+    }
+
+    /** Models starred in the model picker (backend API 116), live. Null until first saved. */
+    fun starredModels(): Flow<StarredModelsSnapshot?> = live("phone:starredModels", args()) { el ->
+        if (el is JsonNull) null
+        else StarredModelsSnapshot.read(el as? JsonObject ?: throw TransportError.Server("Couldn't read starred models"))
+    }
+
+    /** Saves starred model keys ("<provider>:<id>", backend API 116). */
+    suspend fun setStarredModels(models: List<String>, onlyIfUnset: Boolean = false): StarredModelsSnapshot {
+        val pairs = buildList {
+            add("models" to JsonArray(models.map(::JsonPrimitive)))
+            if (onlyIfUnset) add("onlyIfUnset" to JsonPrimitive(true))
+        }
+        val raw = transport.mutation("phone:setStarredModels", args(*pairs.toTypedArray()))
+        return StarredModelsSnapshot.read(
+            parseJson(raw) as? JsonObject ?: throw TransportError.Server("Couldn't read starred models"),
+        )
+    }
+
+    /** Cross-device user preferences (backend API 118), live. Null until any field is saved. */
+    fun userPrefs(): Flow<UserPrefsSnapshot?> = live("phone:userPrefs", args()) { el ->
+        if (el is JsonNull) null
+        else UserPrefsSnapshot.read(el as? JsonObject ?: throw TransportError.Server("Couldn't read user preferences"))
+    }
+
+    /** Patches cross-device user preferences (backend API 118). */
+    suspend fun setUserPrefs(patch: UserPrefsPatch, onlyIfUnset: Boolean = false): UserPrefsSnapshot {
+        val pairs = buildList {
+            add("patch" to patch.toJson())
+            if (onlyIfUnset) add("onlyIfUnset" to JsonPrimitive(true))
+        }
+        val raw = transport.mutation("phone:setUserPrefs", args(*pairs.toTypedArray()))
+        return UserPrefsSnapshot.read(
+            parseJson(raw) as? JsonObject ?: throw TransportError.Server("Couldn't read user preferences"),
+        )
+    }
+
+    companion object {
+        /**
+         * Uncached HTTP `POST <deploymentUrl>/api/query` directly to Convex,
+         * bypassing `MobileConvexClient`'s local subscription cache so liveness
+         * probes always perform a real server round trip.
+         */
+        fun httpQueryFor(
+            deploymentUrl: String,
+            timeoutMs: Int = ConnectionWatchdog.PROBE_TIMEOUT.toMillis().toInt(),
+        ): suspend (String, Map<String, JsonElement>) -> String {
+            val endpoint = deploymentUrl.trimEnd('/') + "/api/query"
+            return { name, args ->
+                withContext(Dispatchers.IO) {
+                    val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = timeoutMs
+                        readTimeout = timeoutMs
+                        useCaches = false
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                    }
+                    try {
+                        val payload = buildJsonObject {
+                            put("path", name)
+                            put("args", JsonObject(args))
+                            put("format", "json")
+                        }.toString().toByteArray(Charsets.UTF_8)
+                        conn.outputStream.use { it.write(payload) }
+                        val code = conn.responseCode
+                        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                        val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                        unwrapHttpQuery(body, code)
+                    } catch (e: TransportError) {
+                        throw e
+                    } catch (e: Exception) {
+                        throw TransportError.Network(e.message ?: "Network error")
+                    } finally {
+                        conn.disconnect()
+                    }
+                }
+            }
+        }
+
+        /**
+         * Parses Convex's `/api/query` JSON envelope (`{"status":"success","value":...}` or `{"status":"error",...}`).
+         * Accepts HTTP 200 and Convex's HTTP 560 function-error status.
+         */
+        internal fun unwrapHttpQuery(body: String, statusCode: Int = 200): String {
+            if (statusCode != 200 && statusCode != 560) {
+                throw TransportError.Network("Server returned HTTP $statusCode")
+            }
+            val o = parseJson(body) as? JsonObject ?: throw TransportError.Server("Couldn't read the server's answer.")
+            return when (o.str("status")) {
+                "success" -> {
+                    val value = o["value"] ?: throw TransportError.Server("Couldn't read the server's answer: missing value")
+                    value.toString()
+                }
+                "error" -> {
+                    val errData = o["errorData"]
+                    if (errData != null && errData !is JsonNull) {
+                        throw TransportError.fromConvexError(errData.toString())
+                    }
+                    throw TransportError.Server(o.str("errorMessage") ?: "Server error")
+                }
+                else -> throw TransportError.Server("Couldn't read the server's answer.")
+            }
+        }
     }
 }
 

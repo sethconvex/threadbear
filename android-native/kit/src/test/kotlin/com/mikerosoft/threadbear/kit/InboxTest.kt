@@ -10,6 +10,24 @@ import kotlin.test.assertTrue
 import kotlinx.serialization.json.JsonObject
 
 class InboxTest {
+    @Test fun quietCoordinatorsSortThroughNormalSections() {
+        val asleep = thread("a", 0).copy(coordinatorProjectId = "p_a", waitState = WaitState.HIBERNATING)
+        val asking = thread("b", 0, needsYou = true).copy(title = "Beta coordinator", coordinatorProjectId = "p_b", waitState = WaitState.CARD)
+        val starred = thread("s", 0).copy(title = "Starred coordinator", coordinatorProjectId = "p_s", waitState = WaitState.HIBERNATING, starredAt = NOW)
+        val gone = thread("c", 0).copy(coordinatorProjectId = "p_c", archivedAt = NOW)
+        val scheduled = thread("d", 0).copy(coordinatorProjectId = "p_d", waitState = WaitState.SCHEDULED)
+        val sections = InboxSections.build(listOf(asking, gone, asleep, starred, scheduled), NOW)
+        assertEquals(listOf("s"), sections.starred.map { it.threadId })
+        assertEquals(listOf("b"), sections.inbox.map { it.threadId })
+        assertEquals(listOf("d"), sections.scheduled.map { it.threadId })
+        assertTrue(sections.running.isEmpty())
+        assertEquals(1, sections.needsYouCount)
+        assertFalse(sections.isEmpty)
+        assertEquals(listOf("b"), ThreadSearch.of("Beta coordinator", sections, emptyList(), emptyList()).inbox.map { it.threadId })
+        assertEquals(listOf("a", "d"), InboxSections.hibernating(sections.scheduled, listOf(asleep), emptyMap()).map { it.threadId })
+        assertEquals(PhoneSection.STARRED, PhoneSection.entries.first())
+    }
+
     @Test fun ordersByUrgencyThenNewest() {
         val s = InboxSections.build(listOf(
             thread("done", 1),
@@ -110,6 +128,102 @@ class InboxTest {
         }
     }
 
+    /**
+     * The runner's wait state drawn into a heading, urgency and badge, the
+     * same cases the runner and every app run (shared/cases/wait-states.json).
+     */
+    @Test fun waitStatesMatchTheSharedCases() {
+        val file = File("../../shared/cases/wait-states.json")
+        val root = parseJson(file.readText()) as JsonObject
+        val now = java.time.Instant.parse(root.str("now")!!)
+        val cases = root.arr("cases")!!
+        assertTrue(cases.size > 20)
+        for (c in cases) {
+            val o = c as JsonObject
+            val name = o.str("name")
+            val t = o.obj("thread")!!
+            val state = WaitState.of(o.str("state"))!!
+            assertEquals(o.str("state"), state.wire, "$name: a state this build doesn't know")
+            val row = thread("x", 1).copy(
+                status = ThreadStatus.of(t.str("status") ?: "idle"),
+                needsYou = t.bool("needsYou") ?: false,
+                unread = t.bool("needsYou") ?: false,
+                needs = t.str("needs"),
+                asks = t.arr("asks")?.map { PhoneAsk("x", ticked = (it as JsonObject).bool("ticked")) },
+                pendingReviews = t.num("pendingReviews"),
+                snoozedUntil = t.str("snoozedUntil")?.let { java.time.Instant.parse(it) },
+                snoozedUntilRestart = t.bool("snoozedUntilRestart"),
+                waitingForRoom = t.obj("waitingForRoom")?.let { PhoneWaitingForRoom(it.str("until")!!) },
+                archivedAt = t.str("archivedAt")?.let { java.time.Instant.parse(it) },
+                starredAt = t.str("starredAt")?.let { java.time.Instant.parse(it) },
+                waitState = state,
+            )
+            val section = state.section(row.starredAt != null)
+            assertEquals(o.str("section"), section.name.lowercase(), name)
+            val urgency = InboxSections.urgency(row)
+            assertEquals(o.num("urgency")!!.toInt(), urgency, name)
+            assertEquals(o.bool("counted"), InboxUrgency.counts(urgency), name)
+            // And the inbox list puts it there: put-away rows come from their own lists.
+            val s = InboxSections.build(listOf(row), now)
+            val under = when {
+                s.starred.isNotEmpty() -> PhoneSection.STARRED
+                s.inbox.isNotEmpty() -> PhoneSection.INBOX
+                s.running.isNotEmpty() -> PhoneSection.RUNNING
+                s.scheduled.isNotEmpty() -> PhoneSection.HIBERNATING
+                else -> null
+            }
+            val expected = section.takeUnless { it == PhoneSection.ARCHIVED || state == WaitState.HIBERNATING && it == PhoneSection.HIBERNATING }
+            assertEquals(expected, under, name)
+            assertEquals(if (o.bool("counted") == true) 1 else 0, s.needsYouCount, name)
+        }
+    }
+
+    @Test fun anUnknownWaitStateIsDrawnAsDone() {
+        assertEquals(WaitState.DONE, WaitState.of("somethingNew"))
+        assertNull(WaitState.of(null))
+        assertEquals(WaitState.ON_THREADS, WaitState.of("onThreads"))
+    }
+
+    @Test fun waitStateOverridesTheOldRule() {
+        // Waiting on other threads arrives in the inbox list with a snooze: under Running, not skipped.
+        val waiting = thread("waiting", 1, snoozed = true).copy(waitState = WaitState.ON_THREADS)
+        // Read, but its asks are open: in the Inbox and counted (Mike, 23 Nov).
+        val asked = thread("asked", 2).copy(needs = "you", waitState = WaitState.NEEDS_YOU)
+        // The runner holds it back while sub-agents work, whatever the old rule says.
+        val job = thread("job", 3, working = "1 sub-agent").copy(needs = "you", waitState = WaitState.JOB)
+        val card = thread("card", 4, status = ThreadStatus.WAITING, approval = true).copy(waitState = WaitState.CARD)
+        val s = InboxSections.build(listOf(waiting, asked, job, card), NOW)
+        assertEquals(listOf("card", "asked"), s.inbox.map { it.threadId })
+        assertEquals(listOf("waiting", "job"), s.running.map { it.threadId })
+        assertEquals(2, s.needsYouCount)
+        assertTrue(asked.waitingOnMike)
+        assertFalse(job.waitingOnMike)
+        assertTrue(job.jobGoing)
+        assertEquals("1 sub-agent", RowStatus.doing(job))
+        assertTrue(RowStatus.wantsMike(asked))
+        assertFalse(RowStatus.wantsMike(job))
+        assertEquals(RowStatus.Kind.NEEDS_YOU, RowStatus.kind(card))
+        assertTrue(InboxSections.needsAnswer(card))
+        assertFalse(InboxSections.isAsleep(waiting, NOW))
+        assertTrue(InboxSections.isAsleep(waiting.copy(waitState = WaitState.HIBERNATING), NOW))
+    }
+
+    @Test fun changesTappedHereGuessTheState() {
+        val unread = thread("u", 1, needsYou = true).copy(waitState = WaitState.NEEDS_YOU)
+        assertEquals(WaitState.DONE, WaitGuess.seen(unread).waitState)
+        val asked = unread.copy(needs = "you")
+        assertEquals(WaitState.NEEDS_YOU, WaitGuess.seen(asked).waitState)
+        val asleep = thread("h", 1, snoozed = true).copy(waitState = WaitState.HIBERNATING)
+        // Woken or unarchived, the state goes and the old rule draws the row:
+        // a guess couldn't tell a running turn or an open card from done.
+        assertNull(WaitGuess.woken(asleep).waitState)
+        assertEquals(WaitState.HIBERNATING, WaitGuess.unarchived(asleep).waitState)
+        assertNull(WaitGuess.unarchived(asked.copy(waitState = WaitState.ARCHIVED)).waitState)
+        val runningAsleep = thread("r", 1, snoozed = true).copy(status = ThreadStatus.RUNNING, waitState = WaitState.HIBERNATING)
+        assertNull(WaitGuess.woken(runningAsleep).waitState)
+        assertNull(WaitGuess.woken(thread("old", 1, snoozed = true)).waitState)
+    }
+
     @Test fun rowStatusText() {
         assertEquals("Needs you", RowStatus.text(thread("a", 1, status = ThreadStatus.WAITING, approval = true), NOW))
         assertEquals("Working", RowStatus.text(thread("b", 1, status = ThreadStatus.RUNNING), NOW))
@@ -148,5 +262,55 @@ class InboxTest {
         val p = Hibernate.presets(NOW, utc)
         assertEquals(listOf("hour", "evening", "tomorrow", "monday"), p.map { it.id })
         assertEquals(java.time.Instant.parse("2026-11-09T09:00:00Z"), p.last().date)
+    }
+
+    @Test fun aCardLeftOpenWhileHibernatingIsNotMarkedRead() {
+        // R19 (2 Dec): with a wait state, only `card` counted as a card, so
+        // opening a hibernating thread whose card was still open marked it
+        // read; the iPhone checks the card and status as well.
+        val asleep = thread("h", 1, needsYou = true).copy(status = ThreadStatus.WAITING, unread = true, waitState = WaitState.HIBERNATING)
+        assertFalse(InboxSections.shouldMarkSeen(asleep))
+        assertFalse(MarkSeenGate().shouldSend(asleep))
+        // Without the card it's read on opening, as before.
+        assertTrue(MarkSeenGate().shouldSend(asleep.copy(status = ThreadStatus.IDLE)))
+    }
+
+    @Test fun markSeenGateDoesNotLoopOnPendingReviewsOrStickyNeedsYou() {
+        val gate = MarkSeenGate()
+        // Already-read thread with a pending design review: needsYou stays true until answered.
+        val readReview = thread("r", 1, needsYou = true).copy(unread = false, pendingReviews = 1.0, waitState = WaitState.REVIEW)
+        assertFalse(InboxSections.shouldMarkSeen(readReview))
+        assertFalse(gate.shouldSend(readReview))
+        assertFalse(gate.shouldSend(readReview))
+
+        // Unread thread with a pending review sends markSeen once, then stops once unread clears.
+        val unreadReview = readReview.copy(unread = true)
+        assertTrue(InboxSections.shouldMarkSeen(unreadReview))
+        assertTrue(gate.shouldSend(unreadReview))
+        assertFalse(gate.shouldSend(unreadReview))
+        assertFalse(gate.shouldSend(readReview))
+
+        // A read pending-review thread that woke quietly still sends markSeen once to clear woke, then stops.
+        val wokeReview = readReview.copy(woke = Woke(NOW))
+        assertTrue(InboxSections.shouldMarkSeen(wokeReview))
+        assertTrue(gate.shouldSend(wokeReview))
+        assertFalse(gate.shouldSend(wokeReview))
+        assertFalse(gate.shouldSend(readReview))
+
+        // Even if needsYou stays true on an already-read thread without reviewWaiting, the gate fires once and never flip-flops.
+        val sticky = thread("s", 1, needsYou = true).copy(unread = false)
+        assertTrue(gate.shouldSend(sticky))
+        assertFalse(gate.shouldSend(sticky))
+        assertFalse(gate.shouldSend(sticky))
+
+        // A new unread reply arriving while needsYou stayed true still sends markSeen once, then stops when unread clears.
+        val stickyReply = sticky.copy(unread = true)
+        assertTrue(gate.shouldSend(stickyReply))
+        assertFalse(gate.shouldSend(stickyReply))
+        assertFalse(gate.shouldSend(sticky))
+
+        // Once cleared, a new unread reply triggers markSeen again.
+        assertFalse(gate.shouldSend(sticky.copy(needsYou = false)))
+        assertTrue(gate.shouldSend(sticky.copy(unread = true)))
     }
 }

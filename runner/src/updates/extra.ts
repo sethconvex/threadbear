@@ -22,7 +22,7 @@ export type ExtraUpdate = { name: string; command: string[]; env?: Record<string
 
 export const FIRST_RUN_MS = 60_000;
 export const DAY_MS = 24 * 60 * 60_000;
-export const RUN_TIMEOUT_MS = 10 * 60_000;
+const RUN_TIMEOUT_MS = 10 * 60_000;
 
 type LastRun = { at: number; ok: boolean; code: number; output?: string };
 type StateFile = Record<string, LastRun>;
@@ -92,10 +92,12 @@ export class ExtraUpdates {
     this.timer = this.d.clock.setTimeout(() => {
       this.timer = undefined;
       if (this.stopped || this.work) return;
-      this.work = this.runDue().finally(() => {
-        this.work = undefined;
-        if (!this.stopped) this.schedule(this.untilNextDue());
-      });
+      this.work = this.runDue()
+        .catch((e: unknown) => this.d.log.warn('cli updates: an extra update pass failed', { error: String(e) }))
+        .finally(() => {
+          this.work = undefined;
+          if (!this.stopped) this.schedule(this.untilNextDue());
+        });
     }, ms);
   }
 

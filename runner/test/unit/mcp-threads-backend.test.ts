@@ -19,6 +19,8 @@ async function setup() {
   delete process.env.RUNNER_KEY_NEXT;
   process.env.CONVEX_SITE_URL = 'https://site.example';
   const b = memoryBackend();
+  // The browser sign-in the connection was allowed with (mcp.ts authorize).
+  const tokenId = await b.ctx.db.insert('tokens', { hash: 'h', name: 'Chrome', kind: 'browser', createdAt: Date.now(), expiresAt: Date.now() + 60_000 });
   await b.ctx.db.insert('runners', { runnerId: LAPTOP, name: 'Laptop', version: 'v', startedAt: 'x', draining: false, threadCount: 3, lastSeenAt: Date.now(), byOwner: true });
   const thread = (threadId: string, title: string, minutes: number, more: Record<string, unknown> = {}) => ({
     ...THREAD_BASICS,
@@ -39,12 +41,12 @@ async function setup() {
   );
   const say = (threadId: string, seq: number, role: string, text: string, more: Record<string, unknown> = {}) =>
     call(b.ctx, sync.appendMessages, { key: OWNER, messages: [{ threadId, seq, role, text, at: new Date(AT + seq * 1000).toISOString(), ...more }] });
-  return { ...b, upsert, thread, say };
+  return { ...b, upsert, thread, say, tokenId };
 }
 
 test('list_threads gives the inbox newest first, only the fields an agent needs, and can search and read the archive', async () => {
   const s = await setup();
-  const inbox = await call(s.ctx, mcpThreads.list, {});
+  const inbox = await call(s.ctx, mcpThreads.list, { tokenId: s.tokenId });
   assert.deepEqual(inbox.threads.map((t: { id: string }) => t.id), ['newer', 'older']);
   assert.deepEqual(inbox.threads[0], {
     id: 'newer',
@@ -59,10 +61,10 @@ test('list_threads gives the inbox newest first, only the fields an agent needs,
   });
   assert.equal(inbox.more, false);
   // One at a time says there are more.
-  const first = await call(s.ctx, mcpThreads.list, { limit: 1 });
+  const first = await call(s.ctx, mcpThreads.list, { tokenId: s.tokenId, limit: 1 });
   assert.deepEqual([first.threads.map((t: { id: string }) => t.id), first.more], [['newer'], true]);
   // A search reads titles, previews and the librarian's keywords, in any case.
-  const find = async (query: string, list?: string) => (await call(s.ctx, mcpThreads.list, { query, ...(list ? { list } : {}) })).threads.map((t: { id: string }) => t.id);
+  const find = async (query: string, list?: string) => (await call(s.ctx, mcpThreads.list, { tokenId: s.tokenId, query, ...(list ? { list } : {}) })).threads.map((t: { id: string }) => t.id);
   assert.deepEqual(await find('BILLING'), ['older']);
   assert.deepEqual(await find('40 rows'), ['older']);
   assert.deepEqual(await find('hotel'), ['newer']);
@@ -75,7 +77,7 @@ test('read_thread gives the thread, its open questions and its newest text messa
   await s.say('newer', 2, 'tool', 'Searched the web', { toolKind: 'search' });
   await s.say('newer', 3, 'assistant', 'Looking at venues.');
   await s.say('newer', 4, 'assistant', 'Lisbon fits. Book the venue?', { summary: true });
-  const all = await call(s.ctx, mcpThreads.read, { threadId: 'newer' });
+  const all = await call(s.ctx, mcpThreads.read, { tokenId: s.tokenId, threadId: 'newer' });
   assert.equal(all.thread.title, 'Plan the offsite');
   assert.deepEqual(all.thread.questions, [{ question: 'Book the venue?', options: ['Book it', 'Wait'] }]);
   assert.deepEqual(
@@ -88,58 +90,73 @@ test('read_thread gives the thread, its open questions and its newest text messa
   );
   assert.equal(all.has_more, false);
   // The newest two, then the page before them.
-  const last = await call(s.ctx, mcpThreads.read, { threadId: 'newer', limit: 2 });
+  const last = await call(s.ctx, mcpThreads.read, { tokenId: s.tokenId, threadId: 'newer', limit: 2 });
   assert.deepEqual([last.messages.map((m: { seq: number }) => m.seq), last.has_more], [[3, 4], true]);
-  const before = await call(s.ctx, mcpThreads.read, { threadId: 'newer', limit: 2, beforeSeq: 3 });
+  const before = await call(s.ctx, mcpThreads.read, { tokenId: s.tokenId, threadId: 'newer', limit: 2, beforeSeq: 3 });
   assert.deepEqual([before.messages.map((m: { seq: number }) => m.seq), before.has_more], [[1], false]);
-  await assert.rejects(call(s.ctx, mcpThreads.read, { threadId: 'gone' }), /No thread with id "gone"/);
+  await assert.rejects(call(s.ctx, mcpThreads.read, { tokenId: s.tokenId, threadId: 'gone' }), /No thread with id "gone"/);
 });
 
 test('read_thread stops at about 60,000 characters of text and says there is more', async () => {
   const s = await setup();
   for (let seq = 1; seq <= 12; seq++) await s.say('older', seq, 'assistant', 'x'.repeat(8000));
-  const page = await call(s.ctx, mcpThreads.read, { threadId: 'older', limit: 12 });
+  const page = await call(s.ctx, mcpThreads.read, { tokenId: s.tokenId, threadId: 'older', limit: 12 });
   assert.deepEqual([page.messages.map((m: { seq: number }) => m.seq), page.has_more], [[6, 7, 8, 9, 10, 11, 12], true]);
 });
 
 test('send_message queues the text for the thread\'s runner, marked as an agent\'s, and its reply can be waited for', async () => {
   const s = await setup();
   await s.say('older', 1, 'assistant', 'Exported 40 rows');
-  const { commandId, afterSeq } = await call(s.ctx, mcpThreads.send, { threadId: 'older', text: '  Run it again for November  ' });
+  const { commandId, afterSeq } = await call(s.ctx, mcpThreads.send, { tokenId: s.tokenId, threadId: 'older', text: '  Run it again for November  ' });
   assert.equal(afterSeq, 1);
   const c = s.rows('commands').find((r) => r._id === commandId)!;
   assert.deepEqual({ runnerId: c.runnerId, threadId: c.threadId, kind: c.kind, args: c.args }, { runnerId: LAPTOP, threadId: 'older', kind: 'send', args: { text: '[Sent by an agent connected to Threadbear over MCP]\n\nRun it again for November' } });
+  // Issued by that sign-in, so the runner runs it only while it is good.
+  assert.equal(c.issuerTokenId, s.tokenId);
   // Waiting on the Mac, which is asleep.
-  assert.deepEqual(await call(s.ctx, mcpThreads.sent, { threadId: 'older', commandId, afterSeq }), { delivery: 'pending', status: 'idle', replied: false, messages: [] });
+  assert.deepEqual(await call(s.ctx, mcpThreads.sent, { tokenId: s.tokenId, threadId: 'older', commandId, afterSeq }), { delivery: 'pending', status: 'idle', replied: false, messages: [] });
   // The runner takes it and starts the turn: delivered, no reply yet.
   await call(s.ctx, sync.takeCommand, { key: OWNER, commandId });
   await call(s.ctx, sync.finishCommand, { key: OWNER, commandId, ok: true });
   await s.upsert(s.thread('older', 'Fix the billing export', 5, { status: 'running' }));
   await s.say('older', 2, 'user', '[Sent by an agent connected to Threadbear over MCP]\n\nRun it again for November');
   await s.say('older', 3, 'assistant', 'Running the export.');
-  const during = await call(s.ctx, mcpThreads.sent, { threadId: 'older', commandId, afterSeq });
+  const during = await call(s.ctx, mcpThreads.sent, { tokenId: s.tokenId, threadId: 'older', commandId, afterSeq });
   assert.deepEqual([during.delivery, during.status, during.replied], ['delivered', 'running', false]);
   // The turn ends: the thread's words since the send, the sent message left out.
   await s.say('older', 4, 'assistant', 'November has 52 rows.', { summary: true });
   await s.upsert(s.thread('older', 'Fix the billing export', 6, { status: 'idle' }));
-  const done = await call(s.ctx, mcpThreads.sent, { threadId: 'older', commandId, afterSeq });
+  const done = await call(s.ctx, mcpThreads.sent, { tokenId: s.tokenId, threadId: 'older', commandId, afterSeq });
   assert.deepEqual([done.delivery, done.status, done.replied], ['delivered', 'idle', true]);
   assert.deepEqual(done.messages.map((m: { seq: number; text: string }) => [m.seq, m.text]), [[3, 'Running the export.'], [4, 'November has 52 rows.']]);
 });
 
 test('send_message refuses a thread that is not there, empty text and text too long to mirror', async () => {
   const s = await setup();
-  await assert.rejects(call(s.ctx, mcpThreads.send, { threadId: 'gone', text: 'hi' }), /No thread with id "gone"/);
-  await assert.rejects(call(s.ctx, mcpThreads.send, { threadId: 'older', text: '   ' }), /text is empty/);
-  await assert.rejects(call(s.ctx, mcpThreads.send, { threadId: 'older', text: 'x'.repeat(20_001) }), /at most 20,000 characters/);
+  await assert.rejects(call(s.ctx, mcpThreads.send, { tokenId: s.tokenId, threadId: 'gone', text: 'hi' }), /No thread with id "gone"/);
+  await assert.rejects(call(s.ctx, mcpThreads.send, { tokenId: s.tokenId, threadId: 'older', text: '   ' }), /text is empty/);
+  await assert.rejects(call(s.ctx, mcpThreads.send, { tokenId: s.tokenId, threadId: 'older', text: 'x'.repeat(20_001) }), /at most 20,000 characters/);
   assert.equal(s.rows('commands').length, 0);
 });
 
 test('a runner that refuses the message is reported as failed, with its reason', async () => {
   const s = await setup();
-  const { commandId, afterSeq } = await call(s.ctx, mcpThreads.send, { threadId: 'older', text: 'hello' });
+  const { commandId, afterSeq } = await call(s.ctx, mcpThreads.send, { tokenId: s.tokenId, threadId: 'older', text: 'hello' });
   await call(s.ctx, sync.takeCommand, { key: OWNER, commandId });
   await call(s.ctx, sync.finishCommand, { key: OWNER, commandId, ok: false, note: 'The thread was deleted.' });
-  const failed = await call(s.ctx, mcpThreads.sent, { threadId: 'older', commandId, afterSeq });
+  const failed = await call(s.ctx, mcpThreads.sent, { tokenId: s.tokenId, threadId: 'older', commandId, afterSeq });
   assert.deepEqual([failed.delivery, failed.note], ['failed', 'The thread was deleted.']);
+});
+
+test('a connection stops working when the browser sign-in that allowed it is revoked or has expired', async () => {
+  const s = await setup();
+  const ended = /sign-in this connection was allowed with has ended/;
+  await s.ctx.db.patch(s.tokenId, { expiresAt: Date.now() - 1 });
+  await assert.rejects(call(s.ctx, mcpThreads.list, { tokenId: s.tokenId }), ended);
+  await s.ctx.db.patch(s.tokenId, { expiresAt: Date.now() + 60_000, revokedAt: Date.now() });
+  await assert.rejects(call(s.ctx, mcpThreads.read, { tokenId: s.tokenId, threadId: 'newer' }), ended);
+  await assert.rejects(call(s.ctx, mcpThreads.send, { tokenId: s.tokenId, threadId: 'older', text: 'hi' }), ended);
+  assert.equal(s.rows('commands').length, 0);
+  // An id that was never a token, as an API key made for some other user id would carry.
+  await assert.rejects(call(s.ctx, mcpThreads.list, { tokenId: 'owner' }), ended);
 });

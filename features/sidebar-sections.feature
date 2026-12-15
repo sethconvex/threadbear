@@ -30,6 +30,39 @@ Feature: Section headings in the sidebar
     Then the Archived section draws 20 of its 33 threads
     When I ask for more of the Archived section
     Then the Archived section draws 33 of its 33 threads
+    When I click the "Archived" heading
+    And I click the "Archived" heading
+    Then the Archived section draws 20 of its 33 threads
+
+  @sidebar.archived.paging
+  Scenario: Opening an old archived thread does not dump hundreds of rows into Archived
+    Given there are 40 more archived threads
+    When I open the thread "Archived thread 35"
+    And the "archived" section is unfolded
+    Then the Archived section draws 20 of its 43 threads
+
+  @sidebar.sections
+  Scenario: Scrolling deep into Archived pins its header, lets you fold back to top, or jump to top
+    Given there are 40 more archived threads
+    And the "archived" section is unfolded
+    And I ask for more of the Archived section
+    When I scroll the sidebar to the bottom
+    Then the sidebar pins the "Archived" sticky header
+    When I click the sticky header scroll-to-top button
+    Then the sidebar is scrolled back to the top
+    And the sidebar has no sticky header
+    And the "Archived" section isn't folded
+    When I scroll the sidebar to the bottom
+    Then the sidebar pins the "Archived" sticky header
+    When I click "Threads" in the activity bar
+    Then the sidebar is scrolled back to the top
+    And the sidebar has no sticky header
+    When I scroll the sidebar to the bottom
+    Then the sidebar pins the "Archived" sticky header
+    When I click the sticky header to fold "Archived"
+    Then the "Archived" section is folded
+    And the sidebar is scrolled back to the top
+    And the sidebar has no sticky header
 
   @sidebar.sort
   Scenario: The Inbox can be sorted oldest first
@@ -44,7 +77,7 @@ Feature: Section headings in the sidebar
   # the bottom while Mike worked down from the top, and his password card
   # timed out unseen (19 Nov).
   # The Swift app is frozen (AGENTS.md, "The GPUI port"), so only the GPUI app has it.
-  @sidebar.sort @swift-pending
+  @sidebar.sort
   Scenario: A thread waiting on a card stays first when the Inbox is sorted oldest first
     Given the Inbox is sorted by what needs me first
     When I sort the Inbox oldest first
@@ -63,6 +96,29 @@ Feature: Section headings in the sidebar
     Then the Inbox is sorted oldest first
     When I open the Inbox's sort menu
     Then the sort menu ticks "Oldest first" and nothing else
+
+  # Mike, 8 Dec: a group button left of the sort one, its own icon, and a
+  # small heading on each menu saying which it is.
+  @sidebar.sort
+  Scenario: The Inbox can be grouped by folder
+    When I open the Inbox's group menu
+    Then the group menu ticks "None" and nothing else
+    When I group the Inbox by folder
+    Then the Inbox has a "misc" group
+    When I open the Inbox's group menu
+    Then the group menu ticks "Folder" and nothing else
+
+  # Mike, 8 Dec: groups start folded, and a shift-click opens or folds them all.
+  @sidebar.sort
+  Scenario: Inbox groups start folded and shift-click opens them all
+    When I group the Inbox by folder
+    Then every Inbox group is folded
+    When I click the "misc" group
+    Then only the "misc" group is open
+    When I shift-click the "photo-sync" group
+    Then every Inbox group is open
+    When I shift-click the "misc" group
+    Then every Inbox group is folded
 
   @sidebar.sections
   Scenario: A quiet thread with a check-in booked waits under Hibernating
@@ -88,3 +144,40 @@ Feature: Section headings in the sidebar
     When "Add dark mode to the dashboard" waits for the app update
     Then the "Running" section lists "Add dark mode to the dashboard"
     And the row "Add dark mode to the dashboard" says "Waiting for the app update" on the right
+
+  # The Swift app is frozen (AGENTS.md, "The GPUI port"), so only the GPUI app has these.
+  @sidebar.sections @coordinators
+  Scenario: Starred appears above Inbox and quiet idle coordinators rest under Hibernating
+    When I hover the row "Morning brief"
+    And I press the row button "Star: keep at the top"
+    Then the "Starred" section lists "Morning brief"
+    And the "Starred" section comes before the "Inbox" section
+    And the "Inbox" section comes before the "Hibernating" section
+
+  @sidebar.sections
+  Scenario: Dragging a section heading folds open sections, reorders them live, and remembers the order
+    When I hover the row "Morning brief"
+    And I press the row button "Star: keep at the top"
+    Then the "Starred" section lists "Morning brief"
+    And the "Inbox" section comes before the "Running" section
+    When I start dragging the "Running" heading to "Starred"
+    Then the "Inbox" section is folded
+    And the "Running" section comes before the "Starred" section
+    When I drop the dragged section heading
+    Then the "Running" section comes before the "Starred" section
+    And the "Inbox" section isn't folded
+    When the app is quit and opened again
+    Then the "Running" section comes before the "Starred" section
+
+  @sidebar.sections
+  Scenario: Pressing Escape while dragging a section heading cancels the reorder
+    When I hover the row "Morning brief"
+    And I press the row button "Star: keep at the top"
+    Then the "Starred" section lists "Morning brief"
+    And the "Starred" section comes before the "Inbox" section
+    When I start dragging the "Running" heading to "Starred"
+    Then the "Running" section comes before the "Starred" section
+    When I cancel the section heading drag
+    Then the "Starred" section comes before the "Inbox" section
+    And the "Inbox" section comes before the "Running" section
+    And the "Inbox" section isn't folded

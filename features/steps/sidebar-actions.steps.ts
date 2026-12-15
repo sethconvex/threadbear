@@ -1,7 +1,7 @@
 import { Given, Then, When } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
 import type { ThreadbearWorld } from '../support/world.ts';
-import { sleep } from '../support/driver.ts';
+import { okValue, sleep } from '../support/driver.ts';
 
 /** A list of titles from a dump's text: "ok [...]" or "ok shown true [...]". */
 function listIn(result: string): string[] {
@@ -41,8 +41,11 @@ Given('the {string} section is folded away', async function (this: ThreadbearWor
   await this.until(`${key} folded`, (d) => d.sidebar.sections.find((s) => s.name.toLowerCase() === key)?.collapsed === true);
 });
 
+// After the grey loading rows: another Mac's threads are in the dump before
+// this runner's first list lands, and under a slow runner the hover's buttons
+// were clicked while only the loading rows were drawn (24 Nov).
 When('I hover the row {string}', async function (this: ThreadbearWorld, title: string) {
-  const t = await this.until(`a thread called "${title}"`, (d) => this.thread(d, title));
+  const t = await this.until(`a thread called "${title}" drawn`, (d) => (d.sidebar.loading ? undefined : this.thread(d, title)));
   await this.app.do({ cmd: 'hover', id: t.id });
 });
 
@@ -87,6 +90,11 @@ Then('the row\'s menu offers {string}', function (this: ThreadbearWorld, list: s
   for (const expected of wanted(list)) assert.ok(shown.includes(expected), `${expected} not in: ${shown.join(' | ')}`);
 });
 
+Then('the row\'s menu doesn\'t offer {string}', function (this: ThreadbearWorld, list: string) {
+  const shown = (this.menuTitles ?? []).map((t) => t.replace(/ >$/, ''));
+  for (const unwanted of wanted(list)) assert.ok(!shown.includes(unwanted), `${unwanted} is in: ${shown.join(' | ')}`);
+});
+
 Given('a runner restart is waiting', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'mock', method: 'restartPending', params: {} });
   // The notice has to reach the app; a menu built before it wouldn't know.
@@ -105,6 +113,24 @@ Then('the menu lists {string}', async function (this: ThreadbearWorld, list: str
 
 When('I choose {string} in the menu', async function (this: ThreadbearWorld, title: string) {
   await this.app.do({ cmd: 'menu-popover', click: title });
+});
+
+When('I choose the inbox button on {string} in the menu', async function (this: ThreadbearWorld, title: string) {
+  await this.app.do({ cmd: 'menu-popover', click: title, trailing: true });
+});
+
+// The sidebar moves the row at once, before the snooze reaches the runner, so
+// asked straight after, a slow runner (stress's `slow`, up to 400 ms late)
+// hadn't had it yet (3 Dec): ask it again till it has, or 15 s.
+Then('the runner was asked to wake {string} when the Inbox empties', async function (this: ThreadbearWorld, title: string) {
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    const out = await this.app.do({ cmd: 'mock', method: 'threadByTitle', params: { title } });
+    const t = (JSON.parse(okValue(out)) as { thread: { wakeOnEmptyInbox?: boolean } }).thread;
+    if (t.wakeOnEmptyInbox === true) return;
+    if (Date.now() > deadline) assert.fail(`the mock runner's summary: ${JSON.stringify(t)}`);
+    await sleep(120);
+  }
 });
 
 When('I ask to wake the thread {string} {string}', async function (this: ThreadbearWorld, title: string, said: string) {
@@ -139,4 +165,24 @@ Then('the row {string} says when its schedule messages it', async function (this
 When('I right-click the row {string} and leave its menu open', async function (this: ThreadbearWorld, title: string) {
   await this.until(`a thread called "${title}"`, (d) => this.thread(d, title));
   await this.app.do({ cmd: 'realMenu', tipPrefix: `${title}\n`, right: true, keep: true });
+});
+
+// A menu's Rename box (header.rs `rename_in_box`), seen as a dialog with the
+// Rename button in it.
+async function renameBoxUp(world: ThreadbearWorld, up: boolean): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    const dialogs = JSON.parse(await world.app.do({ cmd: 'dialogs' })) as string[];
+    if (dialogs.some((d) => d.includes('Rename')) === up) return;
+    if (Date.now() > deadline) assert.fail(`the rename box ${up ? "didn't open" : 'stayed open'}: ${JSON.stringify(dialogs)}`);
+    await sleep(100);
+  }
+}
+
+Then('the rename box is open', async function (this: ThreadbearWorld) {
+  await renameBoxUp(this, true);
+});
+
+Then('the rename box is closed', async function (this: ThreadbearWorld) {
+  await renameBoxUp(this, false);
 });

@@ -100,6 +100,8 @@ impl TranscriptList {
     /// lines, so the words don't move under the pointer. Whether it was
     /// following, for `resume_after_selection`.
     pub fn pause_for_selection(&mut self) -> bool {
+        // And the rest of a wheel's glide stops (ScrollBounce::smooth_wheel).
+        self.list.note_jump();
         let following = self.list.is_following_tail();
         if following {
             // Normal, not GPUI's pause: a pause takes up following again the
@@ -126,16 +128,21 @@ impl TranscriptList {
         self.list.is_following_tail() || self.list.is_scrolled_to_end() == Some(true)
     }
 
+    /// Where the row sits in the window, once measured.
+    pub fn item_bounds(&self, index: usize) -> Option<Bounds<Pixels>> {
+        self.list.bounds_for_item(index)
+    }
+
     /// The row's height once it's been measured, for `dump`.
     #[cfg(feature = "automation")]
     pub fn row_height(&self, index: usize) -> Option<Pixels> {
-        self.list.bounds_for_item(index).map(|b| b.size.height)
+        self.item_bounds(index).map(|b| b.size.height)
     }
 
     /// Where the row sits in the window, once measured, for `dump`.
     #[cfg(feature = "automation")]
     pub fn row_bounds(&self, index: usize) -> Option<Bounds<Pixels>> {
-        self.list.bounds_for_item(index)
+        self.item_bounds(index)
     }
 
     /// Whether the row is in the viewport right now, for `dump`.
@@ -198,11 +205,13 @@ pub fn transcript_list(
                 .min_h_0()
                 .min_w_0()
                 .child(
-                    base::ScrollBounce::new("transcript-bounce", &list_state, rows).on_scroll(
-                        move |_, cx| {
+                    base::ScrollBounce::new("transcript-bounce", &list_state, rows)
+                        // A wheel's notch eases over a few frames rather
+                        // than jumping (Mike's wheel via Mikey Mouse, 27 Nov).
+                        .smooth_wheel(true)
+                        .on_scroll(move |_, cx| {
                             let _ = weak.update(cx, |_, cx| cx.notify());
-                        },
-                    ),
+                        }),
                 ),
         )
         // Rows slide under the fades instead of being cut off, and the scroll
@@ -263,3 +272,7 @@ fn fade(background: Hsla, edge: FadeEdge) -> Div {
         }
     }
 }
+
+#[cfg(all(test, feature = "automation"))]
+#[path = "list_wheel_tests.rs"]
+mod wheel_tests;

@@ -11,7 +11,7 @@
 # install-runner.sh runs --check first and only builds when the sources
 # changed or the app is missing, so the app is rebuilt rarely. Its
 # signature is what macOS ties privacy grants to, so it is signed the way
-# app/build-app.sh signs the Mac app: with the first Apple Development
+# the Swift Mac app's build-app.sh signed it: with the first Apple Development
 # identity (THREADBEAR_SIGN_IDENTITY to pick one), or ad hoc with the
 # designated requirement pinned to the bundle id, so that a rebuild keeps
 # the same identity either way.
@@ -26,11 +26,15 @@ for v in $(compgen -e | grep '^THREADBARE_' || true); do n="THREADBEAR_${v#THREA
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_NAME="Threadbear Runner"
 BUNDLE_ID="com.mikerosoft.threadbear.runner"
-ICON_SOURCE="$HERE/../../app/icons/threadbear.png"
+ICON_SOURCE="$HERE/../../shared/icons/threadbear.png"
+# Icon version 2, the green bear (11 Dec 2026). Bump it when
+# shared/icons/threadbear.png changes: this file's bytes are in the sources
+# hash, so the next update rebuilds the app with the new icon. The icon
+# file itself isn't hashed, as a release and the updater's copy of runner/
+# don't carry shared/.
 
 # Everything that goes into the app: a change to any of these means a
-# rebuild. The icon isn't in it on purpose (a new icon isn't worth
-# resigning the app for; the next source change picks it up).
+# rebuild (the icon through its version above).
 sources_hash() {
   cat "$HERE/main.swift" "$HERE/Info.plist" "$HERE/build-launcher.sh" | shasum -a 256 | cut -d' ' -f1
 }
@@ -66,11 +70,12 @@ STAGE_DIR="$PARENT/.$BASE.staging"
 OLD_DIR="$PARENT/.$BASE.old"
 mkdir -p "$PARENT"
 rm -rf "$STAGE_DIR"
-mkdir -p "$STAGE_DIR/Contents/MacOS" "$STAGE_DIR/Contents/Resources"
+mkdir -p "$STAGE_DIR/Contents/MacOS" "$STAGE_DIR/Contents/Resources" "$STAGE_DIR/Contents/Helpers"
 
 echo "Building $APP_NAME.app..."
 # One file, so swiftc on its own: no package, no .build folder.
 swiftc -O -module-name ThreadbearRunner -o "$STAGE_DIR/Contents/MacOS/$APP_NAME" "$HERE/main.swift"
+swiftc -O -D APP_SWAP_HELPER -module-name ThreadbearLauncherSwap -o "$STAGE_DIR/Contents/Helpers/replace-app" "$HERE/main.swift"
 cp "$HERE/Info.plist" "$STAGE_DIR/Contents/Info.plist"
 
 if [ -f "$ICON_SOURCE" ]; then
@@ -89,9 +94,11 @@ COMMIT="$(git -C "$HERE" rev-parse HEAD 2>/dev/null || true)"
 printf '{\n  "sources": "%s",\n  "commit": "%s",\n  "builtAt": "%s"\n}\n' \
   "$(sources_hash)" "$COMMIT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$STAGE_DIR/Contents/Resources/build.json"
 
+# A revoked certificate is still listed, marked CSSMERR_TP_CERT_REVOKED, and
+# codesign fails with it, so it's passed over.
 SIGN_IDENTITY="${THREADBEAR_SIGN_IDENTITY:-$({
   security find-identity -v -p codesigning 2>/dev/null \
-    | awk '/"Apple Development:/ { print $2; exit }'
+    | awk '/"Apple Development:/ && !/CSSMERR_/ { print $2; exit }'
 } || true)}"
 SIGNING_REQUIREMENTS=()
 if [ -z "$SIGN_IDENTITY" ]; then
@@ -101,6 +108,7 @@ fi
 # swiftc signs the binary ad hoc as it builds; taking that off first keeps
 # codesign from saying "replacing existing signature" on every build.
 codesign --remove-signature "$STAGE_DIR/Contents/MacOS/$APP_NAME" 2>/dev/null || true
+codesign --force --timestamp=none --sign "$SIGN_IDENTITY" "$STAGE_DIR/Contents/Helpers/replace-app"
 codesign --force --timestamp=none --sign "$SIGN_IDENTITY" \
   ${SIGNING_REQUIREMENTS[@]+"${SIGNING_REQUIREMENTS[@]}"} "$STAGE_DIR" >/dev/null
 

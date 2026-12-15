@@ -11,6 +11,12 @@ import { sleep, type Driver, type Dump } from './driver.ts';
 import { ownFolder } from '../../desktop/scripts/own-folder.ts';
 import { runtimeParent } from './web-runtime.ts';
 
+// The specs and tools drive only the GPUI app now: the Swift app TB_APP=swift
+// picked was deleted on 2 Dec 2026.
+if (process.env.TB_APP && process.env.TB_APP !== 'gpui') {
+  throw new Error(`TB_APP=${process.env.TB_APP}: only the GPUI app can be driven now (TB_APP=gpui, or leave it out). The Swift app was deleted on 2 Dec 2026.`);
+}
+
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const exe = process.platform === 'win32' ? 'threadbear-gpui.exe' : 'threadbear-gpui';
 // TB_GPUI_PROFILE=release for a release build (the perf tools).
@@ -173,12 +179,22 @@ export class GpuiDriver implements Driver {
     } else {
       this.appProcess = this.child(binary, [], env);
     }
-    try {
-      await waitForFile(file, 'The app', 30_000);
-    } catch (e) {
-      throw new Error(`${(e as Error).message}. It said:\n${this.log.slice(-4000)}`);
+    // The file can be there before its text is (created, then written): a
+    // loaded machine read it empty once (bruce, 26 Nov), so wait for whole JSON.
+    let port = 0;
+    let token = '';
+    const until = Date.now() + 30_000;
+    for (;;) {
+      try {
+        await waitForFile(file, 'The app', Math.max(0, until - Date.now()));
+        ({ port, token } = JSON.parse(fs.readFileSync(file, 'utf8')) as { port: number; token: string });
+        break;
+      } catch (e) {
+        if (!(e instanceof SyntaxError)) throw new Error(`${(e as Error).message}. It said:\n${this.log.slice(-4000)}`);
+        if (Date.now() > until) throw new Error(`The app's automation file never held whole JSON. It said:\n${this.log.slice(-4000)}`);
+        await sleep(50);
+      }
     }
-    const { port, token } = JSON.parse(fs.readFileSync(file, 'utf8')) as { port: number; token: string };
     this.token = token;
     this.socket?.destroy();
     this.waiting = [];

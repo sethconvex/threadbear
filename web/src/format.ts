@@ -36,17 +36,6 @@ export function ago(ms: number): string {
   return new Date(ms).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
 }
 
-// The preview is the reply's first lines as Markdown; lists show it as
-// plain text.
-export function plain(md: string): string {
-  return md
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/^\s*#{1,6}\s+|^\s*>\s*/gm, '')
-    .replace(/\*\*|__|`/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 // The last part of a folder's path: "acme-web".
 export function folderName(path: string): string {
   return path.replace(/\/+$/, '').split('/').pop() || path;
@@ -66,16 +55,50 @@ export function sentences(md: string): string {
   return lines.map((l, i) => (i < lines.length - 1 && !/[.!?:…]$/.test(l) ? `${l}.` : l)).join(' ');
 }
 
+// A message a schedule sent, as the card the Mac and the phones draw (rows.rs
+// schedule_message_row, ScheduledHeader.swift): a clock and the schedule's
+// name and when on top, or "Sent by a schedule" when it has no header line.
+export function scheduleCard(m: { role: string; origin?: string; text: string }): { label: string; body: string } | undefined {
+  if (m.role !== 'user' || m.origin !== 'schedule') return undefined;
+  const nl = m.text.indexOf('\n');
+  const first = (nl < 0 ? m.text : m.text.slice(0, nl)).trim();
+  const lead = '[Scheduled: "';
+  const split = first.lastIndexOf('", ');
+  if (!first.startsWith(lead) || !first.endsWith(']') || split < lead.length) return { label: 'Sent by a schedule', body: m.text.trim() };
+  const name = first.slice(lead.length, split) || 'Untitled';
+  const when = first.slice(split + 3, -1);
+  return { label: when ? `${name} · ${when}` : name, body: nl < 0 ? '' : m.text.slice(nl + 1).trim() };
+}
+
 // The line a message starts with when a schedule or an agent sent it, not
 // Mike (runner/src/protocol.ts AGENT_MESSAGE_PREFIX and schedules.ts; the
-// apps' AgentHeader): a word for who sent it, and the message without it.
-export function sender(m: { role: string; origin?: string; text: string }): { who: string; body: string } | undefined {
+// apps' AgentHeader): who sent it, the message without the header, and the
+// sending thread's title and id when another thread sent it.
+export type MessageSender = {
+  who: string;
+  body: string;
+  kind: 'schedule' | 'agent' | 'move';
+  threadTitle?: string;
+  threadId?: string;
+};
+
+export function sender(m: { role: string; origin?: string; text: string }): MessageSender | undefined {
   if (m.role !== 'user') return undefined;
   const nl = m.text.indexOf('\n');
   const first = (nl < 0 ? m.text : m.text.slice(0, nl)).trim();
   const body = nl < 0 ? '' : m.text.slice(nl + 1).replace(/^\n+/, '');
-  if (m.origin === 'schedule' && first.startsWith('[Scheduled: ') && first.endsWith(']')) return { who: 'Scheduled', body };
-  if (!m.origin && first.startsWith('[Sent by the agent in the thread "') && first.endsWith(')]')) return { who: 'From another thread', body };
-  if (!m.origin && first.startsWith('[Sent by the agent before moving to ') && first.endsWith(']')) return { who: 'The agent’s note before moving', body };
+  if (m.origin === 'schedule' && first.startsWith('[Scheduled: ') && first.endsWith(']')) return { who: 'Scheduled', body, kind: 'schedule' };
+  const agentLead = '[Sent by the agent in the thread "';
+  if (!m.origin && first.startsWith(agentLead) && first.endsWith(')]')) {
+    const inner = first.slice(agentLead.length, -2);
+    const split = inner.lastIndexOf('" (');
+    if (split >= 0) {
+      const threadTitle = inner.slice(0, split);
+      const threadId = inner.slice(split + 3);
+      return { who: threadTitle || 'From another thread', body, kind: 'agent', threadTitle, threadId };
+    }
+    return { who: 'From another thread', body, kind: 'agent' };
+  }
+  if (!m.origin && first.startsWith('[Sent by the agent before moving to ') && first.endsWith(']')) return { who: 'The agent’s note before moving', body, kind: 'move' };
   return undefined;
 }

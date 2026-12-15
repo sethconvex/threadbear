@@ -1,5 +1,5 @@
 // The Connectors gateway (plugbear, optional; runner.json's gateway): which of its
-// services are signed in, for the app's Connectors panel, and the sign-in
+// services are signed in, for the app's Settings > Connectors, and the sign-in
 // problems an agent runs into, for end_turn to turn into an ask
 // (docs/protocol/panels.md, "Connectors").
 //
@@ -306,7 +306,7 @@ const URL_IN_TEXT = /https?:\/\/[^\s"'<>)\]]+/g;
 // The gateway's MCP server, as install-clients.sh names it (findGateway
 // reads the same entry): its tools are mcp__connectors__<service>__<tool>,
 // and its own are mcp__connectors__connectors__<tool> (status, approvals).
-export const GATEWAY_TOOL_PREFIX = 'mcp__connectors__';
+const GATEWAY_TOOL_PREFIX = 'mcp__connectors__';
 
 // What a tool result says about signing in, from where it came from and
 // whether it failed, never from what it says: what a connector reads (an
@@ -420,7 +420,7 @@ export function notSignIns<T extends AskLike>(asks: T[], problems: SignInProblem
 // The nudge: what needs signing in and where, and what to do about it.
 export function signInNudge(problems: SignInProblem[]): string {
   const lines = problems.map((p) => {
-    const where = p.source === 'claude.ai' ? `on claude.ai, for this thread's login: ${p.url}` : p.url ? `in the Connectors gateway: ${p.url}` : "in the Connectors gateway (Threadbear's Connectors panel has the button)";
+    const where = p.source === 'claude.ai' ? `on claude.ai, for this thread's login: ${p.url}` : p.url ? `in the Connectors gateway: ${p.url}` : "in the Connectors gateway (Threadbear's Settings, under Connectors, has the button)";
     return `- ${p.service} needs signing in again, ${where}`;
   });
   return (

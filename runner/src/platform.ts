@@ -4,7 +4,8 @@
 // from Keith's (platima) Windows port, with the data folder moved out of
 // Roaming.
 
-import fs from 'node:fs';
+import fs from './trusted-fs.ts';
+import { startupEnv } from './startup-env.ts';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -118,7 +119,8 @@ export function realPath(p: string, q: RealProbe = {}): string {
 // safe-git.ts turns those off by name.
 export function noHooksPath(p: Probe = {}): string {
   if ((p.platform ?? process.platform) !== 'win32') return '/dev/null';
-  const env = p.env ?? process.env;
+  // From before any patch ran (startup-env.ts): git is told this path.
+  const env = p.env ?? startupEnv();
   return path.win32.join(env.SystemRoot || env.windir || 'C:\\Windows', 'System32', 'ntdll.dll');
 }
 
@@ -164,4 +166,31 @@ export function runOnNode(file: string, args: string[], execPath: string = proce
 export function codexBeside(execPath: string, platform: NodeJS.Platform = process.platform): string {
   const P = platform === 'win32' ? path.win32 : path.posix;
   return platform === 'win32' ? P.join(P.dirname(execPath), 'node_modules', '@openai', 'codex', 'bin', 'codex.js') : P.join(P.dirname(execPath), 'codex');
+}
+
+export function isExecutableFile(file: string): boolean {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// For config.ts (a claude from npm or Homebrew) and the ACP agents. It lives
+// here, not in adapters/acp/agents.ts, so config.ts doesn't load the adapters
+// (the mock runner imports config.ts and has none of their packages). Relative PATH folders
+// never count: a thread's folder must not supply the runner's CLI.
+// On Windows the PATH is split on ; and a program is name.exe (a .cmd shim
+// can't be started without a shell, so it never counts).
+export function onPath(name: string, pathEnv: string, platform: NodeJS.Platform = process.platform): string | undefined {
+  const win = platform === 'win32';
+  const P = win ? path.win32 : path.posix;
+  for (const entry of pathEnv.split(win ? ';' : ':')) {
+    const dir = win ? entry.trim().replace(/^"(.*)"$/, '$1') : entry;
+    if (!P.isAbsolute(dir)) continue;
+    const file = P.join(dir, exeName(name, platform));
+    if (isExecutableFile(file)) return file;
+  }
+  return undefined;
 }

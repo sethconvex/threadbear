@@ -26,6 +26,11 @@ export const DEV_HELP = `Working on Threadbear itself:
   tb self [--json]                the thread this command runs in (THREADBEAR_THREAD_ID)
   tb updates [check] [--json]     Mike's newest release and what this copy's main is missing
                                   (docs/bringing-in-updates.md); check fetches upstream now
+  tb updates approve <commit>     terminal only: approve a local main commit for self-update
+                                  when main moved while a restricted thread was running
+  tb updates publish [--json]     Mike's runner: tags and signs today's release now, asking for
+                                  Touch ID at once (the newest commit green on every check);
+                                  renews the weekly signing key first if it's due
   tb checkup [--text "note"] [--post | --skip] [--json]
                                   in someone else's copy, after bringing in a release: drafts
                                   the check-up for Mike (docs/bringing-in-updates.md, 7);
@@ -52,7 +57,7 @@ export const DEV_HELP = `Working on Threadbear itself:
                                   (up to 120), writes a .cpuprofile and lists the busiest code
   tb rpc <method> ['{"json": "params"}']`;
 
-export function printProfile(r: ProfileResult): string {
+function printProfile(r: ProfileResult): string {
   const s = r.summary;
   const pct = (ms: number) => (s.ms ? `${Math.round((ms / s.ms) * 100)}%` : '0%');
   const table = (title: string, lines: ProfileLine[]) => [title, ...lines.slice(0, 15).map((l) => `  ${String(l.ms).padStart(6)} ms ${String(l.pct).padStart(5)}%  ${l.name}${l.where ? `  ${l.where}` : ''}`)].join('\n');
@@ -109,9 +114,28 @@ export async function runDev(client: RunnerClient, cmd: string, args: string[], 
       return 0;
     }
     case 'updates': {
-      if (args[0] && args[0] !== 'check') {
-        console.error('Usage: tb updates [check] [--json]');
+      if (args[0] && args[0] !== 'check' && args[0] !== 'publish') {
+        console.error('Usage: tb updates [check|publish] [--json]');
         return 2;
+      }
+      if (args[0] === 'publish') {
+        const p = await client.call<{ tag?: string; upstream: UpstreamStatus }>('upstream.publish').catch(quietlyTooOld);
+        if (!p) {
+          console.error("This runner can't publish a release on request yet; it picks that up on its next update.");
+          return 1;
+        }
+        const wk = p.upstream.weeklyKey;
+        // A renewal that worked is a success too, release or not.
+        const ok = Boolean(p.tag || (!p.upstream.held && wk?.until && !wk.error));
+        if (f.json) return (printJson(p), ok ? 0 : 1);
+        if (wk?.error) process.stdout.write(`The weekly signing key wasn't renewed: ${wk.error}.\n`);
+        else if (wk?.until) process.stdout.write(`The weekly signing key is good until ${new Date(wk.until).toLocaleString()}.\n`);
+        if (p.tag) process.stdout.write(`Tagged and pushed ${p.tag}.\n`);
+        else if (p.upstream.held) process.stdout.write(`No release: ${p.upstream.held.why} (main at ${p.upstream.held.commit.slice(0, 9)}).\n`);
+        else if (p.upstream.published) process.stdout.write(`Nothing new to release: the last one is ${p.upstream.published.tag}.\n`);
+        else if (wk) process.stdout.write('No release due.\n');
+        else process.stdout.write("No release: this runner doesn't publish them (runner.json releases.publish).\n");
+        return ok ? 0 : 1;
       }
       const r = await client.call<{ upstream: UpstreamStatus }>(args[0] === 'check' ? 'upstream.check' : 'upstream.status').catch(quietlyTooOld);
       if (!r) {
@@ -327,8 +351,10 @@ export async function runDev(client: RunnerClient, cmd: string, args: string[], 
 }
 
 // For commands printed to paste into a shell; the default data dir has a space.
+// Never bare with an "=": zsh reads "=ls" as ls's path (shell-quote-property
+// .test.ts), and a first word "a=b" is an assignment, not a command.
 export function shQuote(s: string): string {
-  return /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
+  return /^[\w@%+:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
 // Why tb restart won't restart this runner, if it won't. onIt: the runner
@@ -415,7 +441,7 @@ async function threadById(client: RunnerClient, id: string): Promise<ThreadSumma
 }
 
 // Every event, a page at a time (the runner gives at most 10,000 a call).
-export async function allEvents(client: RunnerClient, threadId: string): Promise<PersistedEvent[]> {
+async function allEvents(client: RunnerClient, threadId: string): Promise<PersistedEvent[]> {
   const out: PersistedEvent[] = [];
   const limit = 10_000;
   for (let after = 0; ; ) {
@@ -534,8 +560,8 @@ function formatSync(y: NonNullable<RunnerStatus['sync']>, now: number): string {
     ? u.warning
       ? `\n${u.warning}`
       : now - Date.parse(u.since) < 86_400_000
-        // Its first day counts as a whole one (convex-use.ts), so a monthly
-        // figure from a few minutes reads far too low: say what's been sent.
+        // On its first day there's no rate yet, only what was sent
+        // (convex-use.ts): say that rather than a monthly figure.
         ? `\nConvex use, from this runner: ${mbText(u.sent)} sent since ${new Date(u.since).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}; a monthly estimate comes after its first day.`
         : `\nConvex use, estimated from this runner: about ${mbText(u.io)} of I/O a month and ${mbText(u.storage)} of stored tool output (Free has 1 GB and 0.5 GB).`
     : '';
@@ -617,7 +643,7 @@ export function formatUpstream(u: UpstreamStatus, now: number): string {
         ...(r.notes ?? []).flatMap((n) => [`  What changed in ${n.tag}:`, ...n.lines.map((l) => `    ${l}`)]),
         ...(r.notes?.length ? ['  Every change:'] : []),
         ...r.subjects.map((x) => `  ${x}`),
-      ].join('\n') + more + `\nIts commit, signed with the pinned key: ${r.commit}. To bring it in, follow docs/bringing-in-updates.md and merge that commit (git merge ${r.commit}), or use Bring them in, in the app's Updates panel.`;
+      ].join('\n') + more + `\nIts commit, signed with the pinned key: ${r.commit}. To bring it in, follow docs/bringing-in-updates.md, which merges that commit with scripts/merge-preview.sh --prepare and scripts/merge-prepared.sh (they read it as itself, never through this checkout's git replacement refs or grafts, as a plain git merge would), or use Bring them in, in the app's Updates panel.`;
     }
     default:
       return `Mike's releases: up to date${r ? ` with ${r.tag}` : ''}${u.reason ? ` (${u.reason})` : ''}${checked}${published}`;
@@ -1044,7 +1070,7 @@ async function checkupCommand(client: RunnerClient, f: Flags): Promise<number> {
   const id = process.env.THREADBEAR_THREAD_ID;
   const self = id ? (await listAll(client)).find((t) => t.id === id) : undefined;
   const logLines = s.logFile && fs.existsSync(s.logFile) ? lastLines(s.logFile, 20_000, ' ERROR ') : [];
-  const c = buildCheckup({ home: s.home, checkout, logLines, patches: self?.patches ?? [], updateFailing: s.update?.state === 'failed', ...(typeof f.text === 'string' ? { note: f.text } : {}), now: Date.now() });
+  const c = await buildCheckup({ home: s.home, checkout, logLines, patches: self?.patches ?? [], updateFailing: s.update?.state === 'failed', ...(typeof f.text === 'string' ? { note: f.text } : {}), now: Date.now() });
   const draft = saveDraft(s.home, c);
   if (f.json) return printJson({ ...c, draft: draft.text, file: draft.file });
   console.log(draft.text);

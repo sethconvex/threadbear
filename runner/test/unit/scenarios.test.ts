@@ -9,11 +9,12 @@
 // A new feature that changes what a thread shows gets a scenario here. The
 // agent building it writes it; it runs in the quick check in a second or two.
 import { test } from 'node:test';
+import type { LabReviewLedger } from '../../src/protocol.ts';
 import assert from 'node:assert/strict';
 import { threeWays, type View } from '../helpers/routes.ts';
 import { SCENARIOS } from '../helpers/scenario-list.ts';
 import { phoneReviewScenario } from '../helpers/phone-review-scenario.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { makePng } from '../helpers/png.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -21,7 +22,7 @@ import path from 'node:path';
 test('phone reads review previews and submits a revision-checked answer through Convex', phoneReviewScenario);
 
 type Route = 'relay' | 'phone';
-type Field = 'needs' | 'asks' | 'next' | 'looseEnds' | 'review' | 'plans' | 'messages' | 'notes' | 'pictures' | 'failed' | 'origins';
+type Field = 'needs' | 'asks' | 'next' | 'nextPick' | 'nextSuggested' | 'looseEnds' | 'review' | 'plans' | 'messages' | 'notes' | 'pictures' | 'failed' | 'origins' | 'waitState' | 'coordinatorProjectId';
 
 // Differences that are meant, each with why. A test below fails once one
 // of these stops being a difference, so the list can't outlive its reason.
@@ -39,10 +40,10 @@ function pick(v: View, field: Field): unknown {
     case 'origins':
       return v.messages.map((m) => m.origin ?? null);
     default:
-      return field === 'needs' || field === 'review' ? (v[field] ?? null) : v[field];
+      return field === 'needs' || field === 'nextPick' || field === 'nextSuggested' || field === 'review' || field === 'waitState' || field === 'coordinatorProjectId' ? (v[field] ?? null) : v[field];
   }
 }
-const FIELDS: Field[] = ['needs', 'asks', 'next', 'looseEnds', 'review', 'plans', 'messages', 'notes', 'pictures', 'failed', 'origins'];
+const FIELDS: Field[] = ['needs', 'asks', 'next', 'nextPick', 'nextSuggested', 'looseEnds', 'review', 'plans', 'messages', 'notes', 'pictures', 'failed', 'origins', 'waitState', 'coordinatorProjectId'];
 const known = (route: Route, field: Field) => KNOWN.find((k) => k.route === route && k.field === field);
 
 for (const s of SCENARIOS) {
@@ -130,4 +131,64 @@ test("another Mac gets a message's pictures, and each file from the backend", as
   }
   // Nothing else on that Mac is read this way.
   await assert.rejects(relay.readFile(runnerId, path.join(dir, 'other.png')), /kept there for now/);
+});
+
+
+test('a scheduled coordinator stays in Hibernating after idle compaction on every route', async () => {
+  const { views, refused } = await threeWays((p) => {
+    p.coordinate('p_pantry');
+    p.looseEnds({ title: 'Daily check', at: '2099-01-01T00:00:00Z' });
+    p.endTurn({ needs: 'nothing' });
+    p.compactWhileIdle();
+  });
+  assert.deepEqual(refused, []);
+  for (const view of Object.values(views)) {
+    assert.equal(view.waitState, 'scheduled');
+    assert.equal(view.needs, 'nothing');
+  }
+});
+
+test('a coordinator and its questions, reads and replies are the same on every route', async () => {
+  for (const read of [false, true]) {
+    const { views, refused } = await threeWays((p) => {
+      p.coordinate('p_threadbear');
+      p.say('The project state is ready.');
+      p.endTurn({ needs: 'you', asks: [{ question: 'Start the first task?', options: [{ label: 'Start it', does: 'Start the first task' }, { label: 'Wait', does: 'Keep it in the queue' }] }] });
+      p.sendFromPhone('Start it.');
+      p.say('The helper finished. Should I land the change?');
+      const decision = { needs: 'you', asks: [{ question: 'Land the change?', taskId: 'landing-decision', options: [{ label: 'Land it', does: 'Merge the change into main' }, { label: 'Not now', does: 'Keep the change on its branch' }], suggested: 0 }] };
+      p.endTurn(decision);
+      p.queuedReminder('A project check is due.', 'project-check');
+      p.say('The check found nothing new.');
+      p.endTurn(decision, undefined, true);
+      if (read) p.read();
+    });
+    assert.deepEqual(refused, []);
+    assert.equal(views.here.asks[0]?.taskId, 'landing-decision');
+    const mirroredAsks = views.here.asks.map(({ taskId: _taskId, ...ask }) => ask);
+    for (const route of ['here', 'relay', 'phone'] as const) {
+      const view = views[route];
+      assert.equal(view.coordinatorProjectId, 'p_threadbear', route);
+      assert.equal(view.unread, !read, route);
+      assert.equal(view.needs, 'you', 'reading does not answer the coordinator');
+      assert.deepEqual(view.asks, route === 'here' ? views.here.asks : mirroredAsks);
+      assert.deepEqual(view.asks[0]?.options, ['Land it', 'Not now']);
+      assert.equal(view.asks[0]?.optionNotes?.[0], 'Merge the change into main', route);
+      assert.deepEqual(view.messages, views.here.messages);
+      assert.ok(view.messages.some((m) => m.role === 'user' && m.text === 'Start it.' && m.origin === 'phone'));
+    }
+  }
+});
+
+// Nightly pictures capture the initial folded review, not its hidden findings.
+test('review parity checks the folded heading while every route keeps finding details', async () => {
+  const scenario = SCENARIOS.find(s => s.name.includes("another lab's review findings"))!;
+  assert.deepEqual(scenario.shows, ['Fixed the refresh bug.', 'Reviewed by Codex: all answered']);
+  const { views } = await threeWays(scenario.play);
+  for (const view of Object.values(views)) {
+    assert.deepEqual((view.review as LabReviewLedger | undefined)?.findings.map(f => ({ claim: f.claim, outcome: f.outcome, note: f.note })), [
+      { claim: 'Drops the session on refresh.', outcome: 'fixed', note: undefined },
+      { claim: 'Logs the token.', outcome: 'disputed', note: 'It logs a hash.' },
+    ]);
+  }
 });

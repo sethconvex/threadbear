@@ -6,7 +6,6 @@ import { StandInBrowserBear } from './browserbear.ts';
 import { sleep, type Driver, type Dump, type Row, type Thread } from './driver.ts';
 import { GpuiDriver } from './gpui.ts';
 import { longThreadFolder } from './long-thread.ts';
-import { SwiftDriver } from './swift.ts';
 import { removeTempFolders, tempFolder } from './temp.ts';
 import { webRuntimeCleanup, webRuntimeSetup } from './web-runtime.ts';
 
@@ -34,12 +33,14 @@ export class ThreadbearWorld extends World {
   shareResult?: string;
   /** The thread whose page flew to its heading (archive-flight.steps.ts). */
   flownFrom?: string;
+  /** The panels' layout (`dock`) just before the last ⌘J, for panel-motion.steps.ts. */
+  dockBefore?: string;
   /** A stand-in BrowserBear, for @browserbear scenarios (support/browserbear.ts). */
   bear?: StandInBrowserBear;
 
   constructor(options: IWorldOptions) {
     super(options);
-    this.app = (process.env.TB_APP ?? 'gpui') === 'swift' ? new SwiftDriver() : new GpuiDriver();
+    this.app = new GpuiDriver();
   }
 
   /** Waits until a dump passes `check` (it's slow to land, as everything is). */
@@ -152,17 +153,13 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   if (long) process.env.TB_MOCK_FIXTURES = longThreadFolder();
   else if (startingFixtures === undefined) delete process.env.TB_MOCK_FIXTURES;
   // A scenario about other machines needs the mock's mac-mini threads, which
-  // both drivers leave out otherwise (TB_MOCK_NO_REMOTE in gpui.ts, swift.ts).
+  // the driver leaves out otherwise (TB_MOCK_NO_REMOTE in gpui.ts).
   if (pickle.tags.some((t) => t.name === '@remote-threads')) process.env.TB_MOCK_REMOTE = '1';
   else delete process.env.TB_MOCK_REMOTE;
   // Virtual runners: the mock's "Cloud (Fly)" and a thread on a box of it in
   // each state (MOCK_VIRTUAL_RUNNERS in its server.mjs).
   if (pickle.tags.some((t) => t.name === '@virtual-runners')) process.env.MOCK_VIRTUAL_RUNNERS = '1';
   else delete process.env.MOCK_VIRTUAL_RUNNERS;
-  // Decisions on the Projects page: the mock's cards of asks in Threadbear,
-  // and the projectDecisions experiment on in its hello.
-  if (pickle.tags.some((t) => t.name === '@project-decisions')) process.env.TB_MOCK_DECISIONS = '1';
-  else delete process.env.TB_MOCK_DECISIONS;
   // Nested threads: the mock's coordinator and the threads it started, with
   // the nestedThreads experiment on, or off with @nested-threads-off.
   const nestedOff = pickle.tags.some((t) => t.name === '@nested-threads-off');
@@ -170,28 +167,56 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   else delete process.env.TB_MOCK_NESTED;
   if (nestedOff) process.env.TB_MOCK_NESTED_OFF = '1';
   else delete process.env.TB_MOCK_NESTED_OFF;
-  // The Feed: the feed experiment on in the hello, and its demo threads.
-  if (pickle.tags.some((t) => t.name === '@feed')) process.env.TB_MOCK_FEED = '1';
-  else delete process.env.TB_MOCK_FEED;
-  // The done card's Archive menu: the inboxGuess experiment on in the hello.
-  if (pickle.tags.some((t) => t.name === '@inbox-guess')) process.env.TB_MOCK_INBOX_GUESS = '1';
-  else delete process.env.TB_MOCK_INBOX_GUESS;
-  // PR links opening as a tab in the pane (the inlinePrs experiment), with
-  // the mock's made-up PR.
-  if (pickle.tags.some((t) => t.name === '@inline-prs')) process.env.TB_MOCK_PRS = '1';
-  else delete process.env.TB_MOCK_PRS;
   // Two PRs waiting on a review, for the sidebar's Review requests.
   if (pickle.tags.some((t) => t.name === '@review-requests')) process.env.TB_MOCK_REVIEWS = '1';
   else delete process.env.TB_MOCK_REVIEWS;
   // Its files read 3 s after the rest of it, as a big PR's are.
   if (pickle.tags.some((t) => t.name === '@slow-pr-files')) process.env.TB_MOCK_PR_FILES_MS = '3000';
   else delete process.env.TB_MOCK_PR_FILES_MS;
-  // The Recipes view: the recipes experiment on, with the mock's recipes.
+  // The mock's PR as a draft, until Ready for review opens it.
+  if (pickle.tags.some((t) => t.name === '@draft-pr')) process.env.TB_MOCK_PR_DRAFT = '1';
+  else delete process.env.TB_MOCK_PR_DRAFT;
+  // The mock's PR among the thread's Highlights, as one it linked to is.
+  if (pickle.tags.some((t) => t.name === '@pr-row')) process.env.TB_MOCK_PR_ROW = '1';
+  else delete process.env.TB_MOCK_PR_ROW;
+  // The new-thread page can read spend before the Usage panel opens. Seed the
+  // demo OpenCode login before the app starts so that first read includes it.
+  if (pickle.tags.some((t) => t.name === '@opencode-spend')) process.env.TB_MOCK_OPENCODE_SPEND = '1';
+  else delete process.env.TB_MOCK_OPENCODE_SPEND;
+  // The Recipes view: seeds the mock's sample recipes and demo runs.
   if (pickle.tags.some((t) => t.name === '@recipes')) process.env.TB_MOCK_RECIPES = '1';
   else delete process.env.TB_MOCK_RECIPES;
-  // Parts of a project: Photo sync as a part of Threadbear.
-  if (pickle.tags.some((t) => t.name === '@project-parts')) process.env.TB_MOCK_PARTS = '1';
-  else delete process.env.TB_MOCK_PARTS;
+  // The Live pages list: the livePagesList experiment on, with the mock's
+  // made-up pages. Off otherwise, as it is for anyone not trying it.
+  if (pickle.tags.some((t) => t.name === '@live-pages')) process.env.TB_MOCK_PAGES_LIST = '1';
+  else delete process.env.TB_MOCK_PAGES_LIST;
+  // The projectTasks experiment, on in the mock unless @project-tasks-off (or
+  // @coordinators without @projects.tasks, since coordinator specs test the
+  // legacy coordinator task board that projectTasks replaces).
+  const hasTasks = pickle.tags.some((t) => t.name === '@projects.tasks');
+  if (pickle.tags.some((t) => t.name === '@project-tasks-off' || (t.name === '@coordinators' && !hasTasks))) {
+    process.env.TB_MOCK_TASKS_OFF = '1';
+  } else {
+    delete process.env.TB_MOCK_TASKS_OFF;
+  }
+  if (pickle.tags.some((t) => t.name === '@coordinators')) process.env.TB_MOCK_COORDINATORS = '1';
+  else delete process.env.TB_MOCK_COORDINATORS;
+  // Example annotations on the demo review.
+  if (pickle.tags.some((t) => t.name === '@review.pane')) process.env.TB_MOCK_REVIEW_NOTES = '1';
+  else delete process.env.TB_MOCK_REVIEW_NOTES;
+  // Agent Archive in the sidebar's search: the archive experiment on, with
+  // the mock's made-up sessions, and its answers slow with @slow-archive.
+  if (pickle.tags.some((t) => t.name === '@archive')) process.env.TB_MOCK_ARCHIVE = '1';
+  else delete process.env.TB_MOCK_ARCHIVE;
+  if (pickle.tags.some((t) => t.name === '@slow-archive')) process.env.TB_MOCK_ARCHIVE_MS = '2500';
+  else delete process.env.TB_MOCK_ARCHIVE_MS;
+  // Describing a thread to the librarian in Open Anything: the askBox
+  // experiment on, with the mock's canned answers, slow with @slow-ask so
+  // the Looking row can be seen and Return pressed on it.
+  if (pickle.tags.some((t) => t.name === '@ask-box')) process.env.TB_MOCK_ASK = '1';
+  else delete process.env.TB_MOCK_ASK;
+  if (pickle.tags.some((t) => t.name === '@slow-ask')) process.env.TB_MOCK_ASK_MS = '2500';
+  else delete process.env.TB_MOCK_ASK_MS;
   // A stand-in BrowserBear, its folder handed to the app. Without the tag the
   // app has none: a scripted app never reaches the real one.
   if (pickle.tags.some((t) => t.name === '@browserbear')) {

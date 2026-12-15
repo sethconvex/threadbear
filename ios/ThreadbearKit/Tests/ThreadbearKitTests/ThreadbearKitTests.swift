@@ -72,7 +72,7 @@ import UniformTypeIdentifiers
           "projects":[{"id":"p1","title":"Threadbear"}]},
          {"threadId":"t2","runnerId":"laptop","title":"B","cwd":"/x","accountId":"a","provider":"codex",
           "status":"somethingNew","needsYou":true,"unread":false,"preview":"","lastActivityAt":1761553399962,
-          "pendingApproval":{"approvalId":"ap","kind":"approval","name":"Bash","title":"Run","options":["allow","deny","later"],"inputSummary":"ls"}}]
+          "pendingApproval":{"approvalId":"ap","kind":"approval","name":"Bash","title":"Run","options":["allow","deny","later"],"inputSummary":"ls","reason":"Ask mode asks before every edit, command and web fetch."}}]
         """
         let rows = try JSONDecoder().decode([PhoneThread].self, from: Data(json.utf8))
         #expect(rows.count == 2)
@@ -83,12 +83,16 @@ import UniformTypeIdentifiers
         #expect(rows[0].placeText == "Threadbear")
         #expect(rows[1].status == .unknown)
         #expect(rows[1].folderName == "x")
-        guard case let .approval(_, _, _, options, summary, _) = rows[1].pendingApproval else {
+        guard case let .approval(_, _, _, options, summary, _, reason) = rows[1].pendingApproval else {
             Issue.record("expected an approval")
             return
         }
         #expect(options == [.allow, .deny])
         #expect(summary == "ls")
+        // What made it ask (backend API 113), and back out the same.
+        #expect(reason == "Ask mode asks before every edit, command and web fetch.")
+        let again = try JSONDecoder().decode(PendingApproval.self, from: JSONEncoder().encode(rows[1].pendingApproval!))
+        #expect(again == rows[1].pendingApproval)
     }
 
     @Test func questionAndMessagesDecode() throws {
@@ -112,6 +116,34 @@ import UniformTypeIdentifiers
     @Test func nullDetailDecodes() throws {
         let detail = try JSONDecoder().decode(ThreadDetail?.self, from: Data("null".utf8))
         #expect(detail == nil)
+    }
+
+    @Test func doneCardPickOneNextAndSuggestedDecode() throws {
+        let valid = """
+        {"threadId":"t1","runnerId":"laptop","title":"A","cwd":"/x","accountId":"claude-3","provider":"claude",
+         "status":"idle","needsYou":false,"unread":false,"preview":"","lastActivityAt":0,"needs":"nothing",
+         "next":["Option A","Option B"],"nextPick":"one","nextSuggested":1.0}
+        """
+        let row = try JSONDecoder().decode(PhoneThread.self, from: Data(valid.utf8))
+        #expect(row.nextPick == "one")
+        #expect(row.nextSuggestedIndex == 1)
+
+        // Huge, negative, fractional, out-of-range, or single-item values never trap and become nil.
+        for bad in [
+            #"{"next":["A","B"],"nextPick":"one","nextSuggested":1e100}"#,
+            #"{"next":["A","B"],"nextPick":"one","nextSuggested":2}"#,
+            #"{"next":["A","B"],"nextPick":"one","nextSuggested":0.5}"#,
+            #"{"next":["A"],"nextPick":"one","nextSuggested":0}"#,
+            #"{"next":["A","B"],"nextSuggested":0}"#,
+        ] {
+            let json = """
+            {"threadId":"t1","runnerId":"laptop","title":"A","cwd":"/x","accountId":"claude-3","provider":"claude",
+             "status":"idle","needsYou":false,"unread":false,"preview":"","lastActivityAt":0,"needs":"nothing",
+             \(bad.dropFirst().dropLast())}
+            """
+            let decoded = try JSONDecoder().decode(PhoneThread.self, from: Data(json.utf8))
+            #expect(decoded.nextSuggestedIndex == nil, "\(bad)")
+        }
     }
 }
 
@@ -352,6 +384,23 @@ import UniformTypeIdentifiers
         offline.waitingForNetwork = PhoneWaitingForNetwork(since: "2026-11-03T03:59:55.000Z")
         #expect(RowStatus.kind(offline) == .waitingForConnection)
         #expect(RowStatus.text(offline, now: now) == "Waiting for connection")
+        var waiting = thread("f", 1, status: .error)
+        waiting.waitingForRoom = PhoneWaitingForRoom(until: ISODate.string(now.addingTimeInterval(3600)), accountId: "claude-4")
+        #expect(RowStatus.kind(waiting) == .waitingForRoom)
+        #expect(RowStatus.text(waiting, now: now).hasPrefix("Waiting · "))
+        #expect(RowStatus.waitingForRoomBanner(waiting, now: now).contains("Carries on "))
+        var waitingSoon = thread("g", 1, status: .idle)
+        waitingSoon.waitingForRoom = PhoneWaitingForRoom(until: ISODate.string(now.addingTimeInterval(-60)))
+        #expect(RowStatus.kind(waitingSoon) == .waitingForRoom)
+        #expect(RowStatus.text(waitingSoon, now: now) == "Waiting · soon")
+        var archivedWaiting = thread("h", 1, status: .error)
+        archivedWaiting.waitingForRoom = PhoneWaitingForRoom(until: ISODate.string(now.addingTimeInterval(3600)))
+        archivedWaiting.archivedAt = now
+        #expect(RowStatus.kind(archivedWaiting, now: now) == .failed)
+        var snoozedWaiting = thread("i", 1, status: .error)
+        snoozedWaiting.waitingForRoom = PhoneWaitingForRoom(until: ISODate.string(now.addingTimeInterval(3600)))
+        snoozedWaiting.snoozedUntil = now.addingTimeInterval(7200)
+        #expect(RowStatus.kind(snoozedWaiting, now: now) == .failed)
         let decoded = try? JSONDecoder().decode(PhoneWaitingForNetwork.self, from: Data(#"{"since":"2026-11-03T03:59:55.000Z"}"#.utf8))
         #expect(decoded?.since == "2026-11-03T03:59:55.000Z")
         #expect(RowStatus.workingLabel(since: now.addingTimeInterval(-53), now: now) == "53s")
@@ -769,4 +818,56 @@ private func properties(of data: Data) -> [CFString: Any] {
     #expect(InboxSections.wakeLine(decoded, now: now) == "Until the runner updates")
     t.snoozedUntil = nil
     #expect(InboxSections.wakeLine(t, now: now) == nil)
+}
+
+@Test func markSeenGateDoesNotLoopOnPendingReviewsOrStickyNeedsYou() {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    var gate = MarkSeenGate()
+    func ask(_ thread: PhoneThread?) -> Bool { gate.shouldSend(for: thread) }
+
+    // Already-read thread with a pending design review keeps needsYou true until answered.
+    var readReview = PhoneThread(threadId: "r", title: "Review", needsYou: true, unread: false, lastActivityAt: now)
+    readReview.pendingReviews = 1
+    readReview.waitState = "review"
+    #expect(!InboxSections.shouldMarkSeen(readReview))
+    #expect(!ask(readReview))
+    #expect(!ask(readReview))
+
+    // Unread thread with a pending review sends markSeen once, then stops once read.
+    var unreadReview = readReview
+    unreadReview.unread = true
+    #expect(InboxSections.shouldMarkSeen(unreadReview))
+    #expect(ask(unreadReview))
+    #expect(!ask(unreadReview))
+    #expect(!ask(readReview))
+
+    // A read pending-review thread that woke quietly still sends markSeen once to clear woke, then stops.
+    var wokeReview = readReview
+    wokeReview.woke = Woke(at: now)
+    #expect(InboxSections.shouldMarkSeen(wokeReview))
+    #expect(ask(wokeReview))
+    #expect(!ask(wokeReview))
+    #expect(!ask(readReview))
+
+    // Approval / card threads wait on an answer, not markSeen.
+    let approval = PhoneThread(threadId: "a", title: "Card", status: .waiting, needsYou: true, unread: true, lastActivityAt: now)
+    #expect(!InboxSections.shouldMarkSeen(approval))
+
+    // Even if needsYou stays true on an already-read thread without reviewWaiting, the gate fires once and never flip-flops.
+    let sticky = PhoneThread(threadId: "s", title: "Sticky", needsYou: true, unread: false, lastActivityAt: now)
+    #expect(ask(sticky))
+    #expect(!ask(sticky))
+    #expect(!ask(sticky))
+
+    // A new unread reply arriving while needsYou stayed true still sends markSeen once, then stops when unread clears.
+    let stickyReply = PhoneThread(threadId: "s", title: "Sticky", needsYou: true, unread: true, lastActivityAt: now)
+    #expect(ask(stickyReply))
+    #expect(!ask(stickyReply))
+    #expect(!ask(sticky))
+
+    // Once cleared, a new unread reply triggers markSeen again.
+    let cleared = PhoneThread(threadId: "s", title: "Sticky", needsYou: false, unread: false, lastActivityAt: now)
+    #expect(!ask(cleared))
+    let newReply = PhoneThread(threadId: "s", title: "Sticky", needsYou: true, unread: true, lastActivityAt: now)
+    #expect(ask(newReply))
 }

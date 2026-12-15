@@ -18,12 +18,15 @@ pub struct Prefs {
     /// The size the slash palette and its columns were dragged to
     /// (slash_resize.rs).
     pub slash_layout: threadbear_core::slash::PaletteLayout,
-    /// The local pages Mike chose Run them for, a digest each, so a page
-    /// rewritten since asks again (`PreviewScriptConsent`).
-    pub preview_scripts: threadbear_core::local_preview::ScriptConsent,
     /// The message box's spelling and substitution switches, from its
     /// right-click menu (composer_spelling.rs).
     pub text_checks: crate::text_services::Checks,
+    /// Failed CLI updates whose banner was dismissed, by `cli_failure_key`,
+    /// so restarting the app doesn't bring the same banner back.
+    pub dismissed_cli_failures: Vec<String>,
+    /// Models starred in the model picker, as `"<provider>:<id>"` keys, in the
+    /// order the user starred them.
+    pub starred_models: Vec<String>,
 }
 
 fn path() -> PathBuf {

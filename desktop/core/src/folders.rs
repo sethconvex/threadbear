@@ -236,6 +236,67 @@ fn trimmed(path: &str) -> &str {
     }
 }
 
+/// Where a path bar's grey trail ends: the deepest folder or file below the
+/// folder showing that was just come up from, so it can be gone back down to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trail {
+    pub path: String,
+    pub is_file: bool,
+}
+
+/// Whether `path` is inside `folder`, at any depth, and not `folder` itself.
+pub fn is_under(path: &str, folder: &str) -> bool {
+    let (path, folder) = (separators(path), separators(folder));
+    let (path, folder) = (trimmed(&path), trimmed(&folder));
+    if path == folder {
+        return false;
+    }
+    let folder = folder.trim_end_matches('/');
+    path.starts_with(&format!("{folder}/"))
+}
+
+/// The trail after going from `from` to `to`: going up keeps where it came
+/// from (or the trail already there when that's deeper along the same
+/// line), going down along the trail keeps it, and anywhere else, or its
+/// end, drops it.
+pub fn next_trail(old: Option<&Trail>, from: &Trail, to: &str) -> Option<Trail> {
+    if is_under(&from.path, to) {
+        return match old {
+            Some(old) if is_under(&old.path, &from.path) => Some(old.clone()),
+            _ => Some(from.clone()),
+        };
+    }
+    old.filter(|old| is_under(&old.path, to)).cloned()
+}
+
+/// The trail's steps below `folder`, each a folder but perhaps the last.
+pub fn trail_crumbs(folder: &str, trail: &Trail) -> Vec<(Crumb, bool)> {
+    if !is_under(&trail.path, folder) {
+        return vec![];
+    }
+    let folder = separators(folder);
+    let folder = trimmed(&folder).trim_end_matches('/').to_owned();
+    let path = separators(&trail.path);
+    let rest = &trimmed(&path)[folder.len() + 1..];
+    let names: Vec<&str> = rest.split('/').filter(|n| !n.is_empty()).collect();
+    let mut at = folder;
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            at = join(&at, name);
+            let is_file = trail.is_file && i + 1 == names.len();
+            (
+                Crumb {
+                    name: (*name).to_owned(),
+                    path: at.clone(),
+                },
+                is_file,
+            )
+        })
+        .collect()
+}
+
 /// The path bar's steps to `path`: from the home folder when it's under there
 /// (the Finder's long run up from the disk says nothing Mike wants to click),
 /// else from the top of the disk (`FolderListing.crumbs`).
@@ -749,6 +810,76 @@ mod tests {
         }
     }
 
+    fn trail(path: &str, is_file: bool) -> Trail {
+        Trail {
+            path: path.into(),
+            is_file,
+        }
+    }
+
+    #[test]
+    fn under_is_inside_and_not_itself() {
+        assert!(is_under("/a/b/c", "/a"));
+        assert!(is_under("/a/b", "/a/"));
+        assert!(!is_under("/a", "/a"));
+        assert!(!is_under("/ab/c", "/a"));
+        assert!(is_under("/a", "/"));
+        assert!(is_under("C:\\dev\\x", "C:/dev"));
+        assert!(is_under("C:/dev", "C:/"));
+    }
+
+    #[test]
+    fn going_up_from_a_file_leaves_a_trail_to_it() {
+        let file = trail("/me/dev/src/main.rs", true);
+        assert_eq!(next_trail(None, &file, "/me/dev"), Some(file.clone()));
+        // Further up, from the folder the trail ran through, it's kept.
+        let src = trail("/me/dev/src", false);
+        assert_eq!(next_trail(Some(&file), &src, "/me"), Some(file));
+    }
+
+    #[test]
+    fn going_down_along_the_trail_keeps_it_until_its_end() {
+        let file = trail("/me/dev/src/main.rs", true);
+        let me = trail("/me", false);
+        assert_eq!(next_trail(Some(&file), &me, "/me/dev"), Some(file.clone()));
+        let dev = trail("/me/dev", false);
+        assert_eq!(
+            next_trail(Some(&file), &dev, "/me/dev/src"),
+            Some(file.clone())
+        );
+        // Reaching the file itself leaves nothing below to show.
+        let src = trail("/me/dev/src", false);
+        assert_eq!(next_trail(Some(&file), &src, "/me/dev/src/main.rs"), None);
+    }
+
+    #[test]
+    fn going_off_the_trail_drops_it_or_starts_another() {
+        let file = trail("/me/dev/src/main.rs", true);
+        let dev = trail("/me/dev", false);
+        assert_eq!(next_trail(Some(&file), &dev, "/me/dev/docs"), None);
+        // Up from somewhere off the old trail: the new place is the trail.
+        let docs = trail("/me/dev/docs", false);
+        assert_eq!(next_trail(Some(&file), &docs, "/me/dev"), Some(docs));
+    }
+
+    #[test]
+    fn a_trail_is_the_steps_below_the_folder() {
+        let file = trail("/me/dev/src/main.rs", true);
+        assert_eq!(
+            trail_crumbs("/me/dev", &file),
+            [
+                (crumb("src", "/me/dev/src"), false),
+                (crumb("main.rs", "/me/dev/src/main.rs"), true)
+            ]
+        );
+        assert_eq!(trail_crumbs("/me/dev/src/main.rs", &file), []);
+        assert_eq!(trail_crumbs("/other", &file), []);
+        assert_eq!(
+            trail_crumbs("/", &trail("/tmp", false)),
+            [(crumb("tmp", "/tmp"), false)]
+        );
+    }
+
     #[test]
     fn crumbs_start_at_home_when_under_it() {
         assert_eq!(
@@ -827,6 +958,27 @@ mod tests {
         assert_eq!(base64_decode("SGVsbG8").unwrap(), b"Hello");
         assert_eq!(base64_decode("").unwrap(), b"");
         assert!(base64_decode("not*valid").is_none());
+    }
+
+    // Daybreak 170, round 11 (Gemini's): a picture's answer was decoded
+    // whole before its size was checked, however much more than it was
+    // asked for the runner sent.
+    #[test]
+    fn an_answer_bigger_than_asked_for_isnt_decoded() {
+        let answer =
+            |data: &str| json!({ "path": "/w/a.png", "size": 9, "modifiedAt": "x", "data": data });
+        // "Hello" is 5 bytes: asked for 5, it's read.
+        let read = FileRead::decode_at_most(&answer("SGVsbG8="), 5).unwrap();
+        assert_eq!(read.data, b"Hello");
+        assert!(!read.truncated);
+        // Asked for 1 byte, 3,000 bytes' worth isn't decoded.
+        let big = "QUFB".repeat(1000);
+        let read = FileRead::decode_at_most(&answer(&big), 1).unwrap();
+        assert!(read.truncated);
+        assert!(read.data.is_empty());
+        assert_eq!(read.path, "/w/a.png");
+        // Line breaks in the base64 are skipped as before.
+        assert_eq!(base64_decode("SGVs\nbG8=").unwrap(), b"Hello");
     }
 
     #[test]
@@ -1082,6 +1234,33 @@ impl FileRead {
     }
 }
 
+impl FileRead {
+    /// As `decode`, but bytes over `most` aren't decoded: an answer whose
+    /// data is longer than `most` bytes' base64 is `truncated`, with none.
+    /// A runner's answer can be bigger than what it was asked for, and a
+    /// picture's bytes were decoded whole before their size was checked
+    /// (Gemini, Daybreak 170 round 11).
+    pub fn decode_at_most(value: &Value, most: u64) -> Option<FileRead> {
+        let text = value
+            .get("data")
+            .and_then(Value::as_str)
+            .map_or(0, str::len) as u64;
+        if text <= most.div_ceil(3).saturating_mul(4).saturating_add(4) {
+            return FileRead::decode(value);
+        }
+        let mut head = serde_json::Map::new();
+        for (key, field) in value.as_object()? {
+            if key != "data" {
+                head.insert(key.clone(), field.clone());
+            }
+        }
+        head.insert("data".into(), Value::String(String::new()));
+        let mut read = FileRead::decode(&Value::Object(head))?;
+        read.truncated = true;
+        Some(read)
+    }
+}
+
 /// Plain base64, as the runner sends a file's bytes; `None` if it isn't.
 /// Written out rather than a crate for the one place that reads it.
 pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
@@ -1095,11 +1274,12 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     }
-    let bytes: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    // Read as it goes, not copied first without its line breaks.
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
     let mut buffer = 0u32;
     let mut bits = 0;
-    for &b in bytes.iter().take_while(|&&b| b != b'=') {
+    let digits = text.bytes().filter(|b| !b.is_ascii_whitespace());
+    for b in digits.take_while(|&b| b != b'=') {
         buffer = (buffer << 6) | value(b)?;
         bits += 6;
         if bits >= 8 {

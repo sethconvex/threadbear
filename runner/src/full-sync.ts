@@ -15,7 +15,7 @@ import { safeEnd } from './safe-cut.ts';
 export const BODY_TEXT_BYTES = 96 * 1024;
 export const BODY_INPUT_BYTES = 48 * 1024;
 export const BODY_DIFFS_BYTES = 64 * 1024;
-export const BODY_REASONING_BYTES = 32 * 1024;
+const BODY_REASONING_BYTES = 32 * 1024;
 const INPUT_STRING_BYTES = 8 * 1024;
 // Reasoning held in memory for a thread until a tool or message takes it.
 const REASONING_HELD_CHARS = 64 * 1024;
@@ -81,17 +81,19 @@ type ThreadState = {
 };
 const SAFE_JOBS = 500;
 
-export function bytes(s: string): number {
+function bytes(s: string): number {
   return Buffer.byteLength(s, 'utf8');
 }
 
-// At most `max` bytes, on a character's edge.
+// At most `max` bytes, on a character's edge. Steps back over continuation
+// bytes rather than dropping a U+FFFD the decoder put for a cut character,
+// which took a real one at the end too (utf8-cut-property.test.ts).
 export function cutUtf8(s: string, max: number): string {
-  if (bytes(s) <= max) return s;
-  let out = Buffer.from(s, 'utf8').subarray(0, max).toString('utf8');
-  // A character cut in half decodes to U+FFFD.
-  if (out.endsWith('�')) out = out.slice(0, -1);
-  return out;
+  const buf = Buffer.from(s, 'utf8');
+  if (buf.length <= max) return s;
+  let end = Math.max(0, Math.floor(max));
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+  return buf.subarray(0, end).toString('utf8');
 }
 
 function shortenStrings(v: unknown): unknown {

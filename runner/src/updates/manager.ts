@@ -1,5 +1,5 @@
 // Keeps the Claude and Codex CLIs up to date ("E. CLI updates" in
-// docs/archive/step4-plan.md). It checks an hour apart, installs by each provider's
+// docs/archive/step4-plan.md). It checks and installs by each provider's
 // policy, never while a runner restart is pending, and reports everything
 // through onChange so no RPC waits on an install.
 //
@@ -15,6 +15,7 @@ import type { Clock, TimerHandle } from '../clock.ts';
 import type { Config } from '../config.ts';
 import type { Logger } from '../log.ts';
 import { paths } from '../config.ts';
+import { AWAITING_CODEX } from '../adapters/codex/appserver.ts';
 import type { CliPolicy, CliStatus, Provider } from '../protocol.ts';
 import type { Provider as AnyProvider } from '../protocol.ts';
 import { PROVIDERS } from '../protocol.ts';
@@ -23,17 +24,18 @@ import { cliName } from '../providers.ts';
 // What this updates. An ACP agent's CLI isn't touched by Threadbear.
 const MANAGED: readonly AnyProvider[] = ['claude', 'codex'];
 import { claudeChannel, claudeInstalledVersion, claudeLatestVersion, runClaudeUpdate } from './claude.ts';
+import { isStableCodexVersion } from './codex-provenance.ts';
 import { CodexCopies, NPM_LATEST, codexPackageVersion, type CodexHold, type CodexResolver, type SurfaceCheck } from './codex.ts';
 import { VERSION_RE, compareVersions, defaultExec, defaultFetchText, type Exec, type FetchText } from './exec.ts';
 import { UpdateHistory, type ProviderState, type UpdatesFile } from './history.ts';
 
-export const FIRST_CHECK_MS = 60_000;
-export const CHECK_JITTER_MS = 5 * 60_000;
-export const LOOKUP_TIMEOUT_MS = 5_000;
-export const RUN_TIMEOUT_MS = 5 * 60_000;
-export const CLAUDE_LOCK_RETRY_MS = 10 * 60_000;
-export const CLAUDE_LOCK_TRIES = 3;
-export const RESTART_RETRY_MS = 60_000;
+const FIRST_CHECK_MS = 60_000;
+const CHECK_JITTER_MS = 5 * 60_000;
+const LOOKUP_TIMEOUT_MS = 5_000;
+const RUN_TIMEOUT_MS = 5 * 60_000;
+const CLAUDE_LOCK_RETRY_MS = 10 * 60_000;
+const CLAUDE_LOCK_TRIES = 3;
+const RESTART_RETRY_MS = 60_000;
 
 export type CliUpdatesHooks = {
   restartPending(): boolean;
@@ -63,7 +65,7 @@ export type CliUpdatesDeps = {
   // native binary in an install, the schema gate, and the version the
   // runner was tested against (installed when the latest fails the gate on
   // a first start).
-  codex: { resolve: CodexResolver; checkSurface: SurfaceCheck; testedVersion: string };
+  codex: { resolve: CodexResolver; checkSurface: SurfaceCheck; testedVersion: string; installArtifacts?: (folder: string, version: string) => Promise<void> };
   // A runner.notice warning (a version that keeps failing to start).
   notice?: (level: 'warning' | 'info', message: string) => void;
   exec?: Exec;
@@ -75,23 +77,41 @@ export type CliUpdatesDeps = {
   acp?: { providers: Provider[]; binary(p: Provider): string | undefined; updateArgs(p: Provider): string[] };
 };
 
-type UpdateOptions = { version?: string; force?: boolean; bootstrap?: boolean };
+type UpdateOptions = { skipCandidate?: boolean; automatic?: boolean; version?: string; force?: boolean; bootstrap?: boolean };
 
 const ACP_UPDATE_TIMEOUT_MS = 5 * 60_000;
 // How long an ACP agent's "nothing newer" stands before Update is offered again.
 export const ACP_CHECK_FRESH_MS = 24 * 60 * 60_000;
 
 // An ACP agent's `--version`: OpenCode prints "1.18.23", Grok
-// "grok 1.0.77 (50ca579fa996) [stable]". The first word that starts with a
-// digit, else the first word.
+// "grok 1.0.77 (50ca579fa996) [stable]". The first word that looks like a
+// version (two numbers and a dot at least), else the whole output when
+// it's one word. Antigravity's prints only build lines ("Built on Fri Oct
+// 30 01:09:22 2026"), and until 24 Nov 2026 its row said "Antigravity 30".
 export function acpVersion(stdout: string): string | undefined {
   const text = stdout.trim();
-  return /(?:^|\s)v?(\d[^\s]{0,59})/.exec(text)?.[1] ?? /^\S{1,60}/.exec(text)?.[0];
+  return /(?:^|\s)v?(\d+\.\d[^\s]{0,57})/.exec(text)?.[1] ?? /^\S{1,60}$/.exec(text)?.[0];
+}
+
+// An install kept in a folder named for its version
+// (~/.delegate/agy-acp/1.4.5/agy_acp_server.par), for an agent whose
+// `--version` doesn't say.
+export function versionFromFolder(binary: string): string | undefined {
+  let real = binary;
+  try {
+    real = fs.realpathSync(binary);
+  } catch {
+    // The path as given.
+  }
+  const dir = path.basename(path.dirname(real));
+  return /^v?(\d+\.\d+(?:\.\d+)*)$/.exec(dir)?.[1];
 }
 
 export class CliUpdates {
   private d: CliUpdatesDeps;
   private cfg: Config;
+  // Codex's copies being read ahead (CodexCopies.prepare), which never fails.
+  private preparing: Promise<void> = Promise.resolve();
   private exec: Exec;
   private fetchText: FetchText;
   private env: NodeJS.ProcessEnv;
@@ -106,12 +126,19 @@ export class CliUpdates {
   private listeners = new Set<(clis: CliStatus[]) => void>();
   private retryOptions: Partial<Record<Provider, UpdateOptions>> = {};
   private stopped = false;
-  // The Claude version before the newest update, for the "go back" hint.
+  // The Claude version before the one installed now, for the "go back" hint:
+  // from Threadbear's update, or seen changing under it.
   private lastClaude?: string;
   // Held Codex versions already put through the gate again since this
   // runner started (recheckHold).
   private regated = new Set<string>();
   private rechecking?: Promise<void>;
+  // A Codex install finished this run without leaving a copy, and whether
+  // connected apps have been told (once a run). It stays a warning through
+  // retries until a copy lands: one connecting mid-retry would otherwise
+  // hear info, and nothing more if that failed too (Gemini's review).
+  private codexGaveUp = false;
+  private toldNoCodex = false;
   // The hold thread's state as last sent, so only a change re-sends the list.
   // The hold's thread and where it was, as status() last read it and as
   // the last clis.updated sent it: a read in between (clis.list) mustn't
@@ -137,7 +164,12 @@ export class CliUpdates {
       tmpDir: paths.run(d.cfg.home),
       env: this.env,
       now: () => d.clock.now(),
+      installArtifacts: d.codex.installArtifacts,
     });
+    // Codex's archives read now, while the runner loads its threads, rather
+    // than when the first Codex process starts. prepare never fails.
+    // With updates off the Updates panel still shows the previous copy.
+    if (this.managedCodex()) this.preparing = this.copies.prepare({ current: !this.configOff('codex') });
     // A previous update that was running when the runner stopped didn't
     // finish; say so rather than show it running forever.
     for (const p of PROVIDERS) {
@@ -151,18 +183,31 @@ export class CliUpdates {
     if (this.managedCodex() && this.copies.cleanPartials().length) this.d.log.info('cli updates: removed an unfinished Codex install');
     this.track('claude', this.refreshInstalled());
     for (const p of this.acpProviders()) this.track(p, this.refreshAcp(p));
+    // No copy of its own yet (a first start): install one now rather than
+    // after the first check, as Codex threads can't start until it's there.
+    // The check a minute on finds it running (startUpdate) or there.
+    if (this.installsFirstCodex() && !this.copies.currentVersion()) this.track('codex', this.runCheck('codex', false));
     this.schedule('check', FIRST_CHECK_MS);
+    this.schedule('checkCodex', FIRST_CHECK_MS);
   }
 
   stop(): void {
     this.stopped = true;
+    this.copies.stopPreparing();
     for (const t of this.timers.values()) t.cancel();
     this.timers.clear();
   }
 
   // Resolves once nothing is checking or installing (for tests and for a
   // clean shutdown).
+  // Resolves once the read-ahead of Codex's copies is done (it never fails),
+  // so the statuses taken first at a start don't wait on it synchronously.
+  prepared(): Promise<void> {
+    return this.preparing;
+  }
+
   async settled(): Promise<void> {
+    await this.preparing;
     while (this.work.size) await Promise.allSettled([...this.work]);
   }
 
@@ -173,7 +218,26 @@ export class CliUpdates {
   codexBinary(): string {
     if (this.cfg.codexPath) return this.cfg.codexPath;
     if (!this.configOff('codex') && this.copies.currentVersion()) return this.copies.currentLink;
+    // With nonessential traffic off Threadbear installs nothing, so the codex
+    // you installed beside the runner's Node is the one (missingCodexNotice).
+    if (this.managedCodex() && this.policy('codex') !== 'off' && !this.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC) return path.join(this.copies.dir, AWAITING_CODEX);
     return this.fallbackCodex();
+  }
+
+  // What to tell the apps when the Codex binary new sessions would start
+  // isn't there, or undefined. While Threadbear's own first copy is on its
+  // way that's only a note (the apps keep info out of the error bar, and a
+  // warning sat there after the copy landed, 14 Nov); a warning once an
+  // install finished without one, or when nothing will put it there.
+  missingCodexNotice(): { level: 'info' | 'warning'; message: string } | undefined {
+    const start = this.codexBinary();
+    if (path.basename(start) !== AWAITING_CODEX && fs.existsSync(this.d.codex.resolve(start).command)) return undefined;
+    if (this.cfg.codexPath) return { level: 'warning', message: `The codex CLI isn't at ${this.cfg.codexPath} (codexPath in runner.json), so Codex threads can't start.` };
+    if (this.policy('codex') === 'off') return { level: 'warning', message: `The codex CLI isn't at ${start}, so Codex threads can't start. Install @openai/codex next to the runner's Node, or set codexPath in runner.json.` };
+    if (this.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC) return { level: 'warning', message: `The codex CLI isn't at ${start}, so Codex threads can't start. With CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC set, Threadbear doesn't install its own copy: install @openai/codex next to the runner's Node, or set codexPath in runner.json.` };
+    if (!this.installsFirstCodex()) return { level: 'warning', message: `The codex CLI isn't at ${start}, so Codex threads can't start until Threadbear has installed its own copy: set Codex's updates to Automatic in Usage and it installs one.` };
+    if (this.codexGaveUp) return { level: 'warning', message: `The codex CLI isn't at ${start}, so Codex threads can't start: installing Threadbear's own copy didn't work (Usage says why). It tries again at the next five-minute check.` };
+    return { level: 'info', message: `The codex CLI isn't at ${start} yet, so Codex threads can't start until Threadbear has installed its own copy (Usage shows how that's going).` };
   }
 
   list(): CliStatus[] {
@@ -195,12 +259,14 @@ export class CliUpdates {
       if (this.acpProviders().includes(p) && !this.configOff(p)) this.track(p, this.updateAcp(p));
       return this.list();
     }
+    if (p === 'codex') this.cancelCodexRetry();
     this.startUpdate(p, o);
     return this.list();
   }
 
   setPolicy(p: Provider, policy: CliPolicy): CliStatus[] {
     if (!MANAGED.includes(p)) return this.list();
+    if (p === 'codex' && policy !== 'auto' && this.retryOptions.codex?.automatic) this.cancelCodexRetry();
     this.ps(p).policy = policy;
     this.save();
     this.changed();
@@ -215,27 +281,33 @@ export class CliUpdates {
 
   // The runner tells this whether a session on `version` got as far as the
   // CLI's init (Claude) or initialize (Codex). Two failures in a row on a
-  // version it just moved to send a warning, once.
+  // version it just moved to send a warning, once. The version can be
+  // unknown (Antigravity's --version gives only its build date): that warns
+  // too, by name.
   sessionStarted(p: Provider, version: string | undefined, ok: boolean): void {
-    if (!version) return;
     const s = this.ps(p);
     if (ok) {
-      if (s.startFailures?.version === version) {
+      // One that got going can say a version the failures couldn't know.
+      if (s.startFailures && (s.startFailures.version === undefined || s.startFailures.version === version)) {
         delete s.startFailures;
         this.save();
       }
       return;
     }
-    const f = s.startFailures?.version === version ? s.startFailures : { version, count: 0 };
+    const f = s.startFailures && s.startFailures.version === version ? s.startFailures : { version, count: 0 };
     f.count++;
     s.startFailures = f;
     if (f.count >= 2 && !f.warned) {
       f.warned = true;
-      const prev = p === 'codex' ? this.copies.state().previous : undefined;
+      // Going back only to a version other than the broken one, and for
+      // Codex only when Threadbear's own copy is what runs.
+      const prev = p === 'codex' && this.codexBinary() === this.copies.currentLink ? this.copies.state().previous : undefined;
+      const back = this.lastClaude && this.lastClaude !== version ? this.lastClaude : '<version>';
+      const name = version ? `${cliName(p)} ${version}` : cliName(p);
       const message =
         p === 'claude'
-          ? `Claude Code ${version} failed to start twice. To go back: claude install ${this.lastClaude ?? '<version>'}`
-          : `Codex ${version} failed to start twice.${prev ? ` Go back to ${prev} in Usage.` : ''}`;
+          ? `${name} failed to start twice. To go back: claude install ${back}`
+          : `${name} failed to start twice.${prev && prev !== version && this.copies.has(prev) ? ` Go back to ${prev} in Usage.` : ''}`;
       this.d.notice?.('warning', message);
       this.history.append({ at: this.iso(), provider: p, action: 'notice', ok: false, version, message });
     }
@@ -286,7 +358,7 @@ export class CliUpdates {
     const binary = this.d.acp?.binary(p);
     if (!binary) return;
     const r = await this.exec(binary, ['--version'], { timeoutMs: LOOKUP_TIMEOUT_MS });
-    const version = r.code === 0 ? acpVersion(r.stdout) : undefined;
+    const version = (r.code === 0 ? acpVersion(r.stdout) : undefined) ?? versionFromFolder(binary);
     if (version && this.installed[p] !== version) {
       this.installed[p] = version;
       this.changed();
@@ -306,7 +378,7 @@ export class CliUpdates {
     const now = this.installed[p];
     if (r.code !== 0) {
       this.history.append({ at: this.iso(), provider: p, action: 'update', ok: false, message: 'failed', output: r.stderr || r.stdout });
-      return this.finish(p, { state: 'failed', message: (r.stderr || r.stdout).trim().split('\n').at(-1)?.slice(0, 200) || `${cliName(p)} didn't update.` });
+      return this.finish(p, { state: 'failed', message: failureLine(r.stderr || r.stdout) || `${cliName(p)} didn't update.` });
     }
     this.history.append({ at: this.iso(), provider: p, action: 'update', ok: true, ...(now ? { version: now } : {}), message: `from ${before ?? 'unknown'}` });
     this.finish(p, { state: now && now !== before ? 'succeeded' : 'unchanged', ...(now ? { targetVersion: now } : {}) });
@@ -369,17 +441,23 @@ export class CliUpdates {
     return !this.cfg.codexPath;
   }
 
+  // Whether a check installs Threadbear's own Codex when there's no copy
+  // yet (runCheck): updates on auto, and version lookups allowed.
+  private installsFirstCodex(): boolean {
+    return this.managedCodex() && this.policy('codex') === 'auto' && !this.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC;
+  }
+
   private fallbackCodex(): string {
     return codexBeside(this.execPath);
   }
 
-  private async refreshInstalled(): Promise<void> {
-    const claude = await claudeInstalledVersion(this.cfg.claudePath, this.exec);
+  private async refreshInstalled(provider?: Provider): Promise<void> {
+    const claude = provider === 'codex' ? this.installed.claude : await claudeInstalledVersion(this.cfg.claudePath, this.exec).catch(() => undefined);
     const bin = this.codexBinary();
     const codex = bin === this.copies.currentLink ? this.copies.currentVersion() : codexPackageVersion(bin);
     const changed = claude !== this.installed.claude || codex !== this.installed.codex;
+    if (claude && this.installed.claude && claude !== this.installed.claude) this.lastClaude = this.installed.claude;
     this.installed = { ...this.installed, claude, codex };
-    if (claude) this.lastClaude ??= claude;
     if (changed) this.changed();
   }
 
@@ -393,9 +471,12 @@ export class CliUpdates {
       this.d.clock.setTimeout(() => {
         this.timers.delete(name);
         if (name === 'check') {
-          for (const p of MANAGED) this.track(p, this.runCheck(p, false));
+          this.track('claude', this.runCheck('claude', false));
           const jitter = Math.floor((this.d.random ?? Math.random)() * CHECK_JITTER_MS);
           this.schedule('check', this.cfg.cliUpdates.checkMinutes * 60_000 + jitter);
+        } else if (name === 'checkCodex') {
+          this.track('codex', this.runCheck('codex', false));
+          this.schedule(name, 5 * 60_000);
         } else if (name.startsWith('retry:')) {
           const [, p, attempt] = name.split(':') as [string, Provider, string];
           const o = this.retryOptions[p] ?? {};
@@ -407,9 +488,8 @@ export class CliUpdates {
   }
 
   private async runCheck(p: Provider, asked: boolean): Promise<void> {
-    await this.refreshInstalled();
-    const policy = this.policy(p);
-    if (policy === 'off' && !asked) return;
+    if (this.policy(p) === 'off' && !asked) return;
+    await this.refreshInstalled(p);
     if (this.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC) return;
     try {
       const latest =
@@ -417,7 +497,8 @@ export class CliUpdates {
           ? await claudeLatestVersion(this.fetchText, claudeChannel(this.cfg.claudeMainDir), LOOKUP_TIMEOUT_MS)
           : (JSON.parse(await this.fetchText(NPM_LATEST, LOOKUP_TIMEOUT_MS)) as { version?: unknown }).version;
       const s = this.ps(p);
-      if (typeof latest === 'string' && VERSION_RE.test(latest)) {
+      // npm supplies a candidate. install() requires independent proof before use.
+      if (typeof latest === 'string' && (p === 'codex' && this.managedCodex() ? isStableCodexVersion(latest) : VERSION_RE.test(latest))) {
         if (latest !== s.latestVersion) this.history.append({ at: this.iso(), provider: p, action: 'check', ok: true, version: latest });
         s.latestVersion = latest;
       }
@@ -433,15 +514,24 @@ export class CliUpdates {
     if (p === 'codex' && this.managedCodex() && this.policy(p) !== 'off') await this.recheckHold();
     if (this.policy(p) !== 'auto') return;
     const latest = this.st[p]?.latestVersion;
+    if (p === 'codex' && !asked && latest) {
+      // A successful fallback overwrites the displayed status, but the
+      // install history remembers which candidate failed across restarts.
+      const last = this.copies.state().installs.findLast((row) => row.version === latest);
+      if (last?.result === 'failed' && this.d.clock.now() - Date.parse(last.at) < 30 * 60_000) {
+        if (!this.copies.currentVersion()) this.startUpdate('codex', { automatic: true, bootstrap: true, skipCandidate: true });
+        return;
+      }
+    }
     if (p === 'codex' && this.managedCodex() && !this.copies.currentVersion()) {
       // First start with updates on: install a copy of our own.
-      this.startUpdate('codex', { bootstrap: true });
+      this.startUpdate('codex', { bootstrap: true, automatic: true });
       return;
     }
     const installed = this.installed[p];
     if (!latest || !installed || compareVersions(installed, latest) >= 0) return;
     if (p === 'codex' && this.copies.state().hold?.version === latest) return;
-    this.startUpdate(p, {});
+    this.startUpdate(p, { automatic: true });
   }
 
   // A protocol hold goes through the gate again once per runner start: the
@@ -524,8 +614,18 @@ export class CliUpdates {
 
   // ---- updating
 
+  private cancelCodexRetry(): void {
+    if (!this.retryOptions.codex) return;
+    delete this.retryOptions.codex;
+    const name = 'retry:codex:1';
+    this.timers.get(name)?.cancel();
+    this.timers.delete(name);
+    this.setUpdate('codex', { state: 'unchanged', finishedAt: this.iso() });
+  }
+
   private startUpdate(p: Provider, o: UpdateOptions, attempt = 1): void {
     if (this.running[p] || this.stopped) return;
+    if (p === 'codex' && o.automatic && this.policy(p) !== 'auto') return;
     const target = o.version ?? this.st[p]?.latestVersion;
     if (this.d.hooks.restartPending()) {
       this.setUpdate(p, { state: 'waiting', targetVersion: target, waitingFor: ['the runner restart'] });
@@ -580,7 +680,11 @@ export class CliUpdates {
       this.finish('codex', { state: 'failed', message: 'codexPath is set by hand, so Threadbear leaves that Codex alone.' });
       return;
     }
-    const target = o.version ?? this.st.codex?.latestVersion ?? (o.bootstrap ? this.d.codex.testedVersion : undefined);
+    // With no copy yet, a plain Update is a first install like a check's:
+    // the newest built-in version when the latest isn't known (lookups off, or
+    // pressed while the first install looks it up) or is held (reviews).
+    if (!o.version && !o.force && !this.copies.currentVersion()) o = { ...o, bootstrap: true };
+    const target = o.version ?? this.st.codex?.latestVersion ?? (o.bootstrap ? this.copies.newestPin() ?? this.d.codex.testedVersion : undefined);
     if (!target) {
       this.finish('codex', { state: 'failed', message: "The latest Codex version isn't known yet." });
       return;
@@ -592,13 +696,21 @@ export class CliUpdates {
       return;
     }
     try {
-      await this.installCodex(target, o);
+      if (o.skipCandidate) await this.installFallback(target, o);
+      else await this.installCodex(target, o);
     } finally {
       this.copies.unlock();
     }
   }
 
+  private async installFallback(target: string, o: UpdateOptions): Promise<void> {
+    const pin = this.copies.newestPin();
+    if (pin && compareVersions(pin, target) < 0) return this.installCodex(pin, o);
+    return this.installCodex(this.d.codex.testedVersion, { ...o, bootstrap: false });
+  }
+
   private async installCodex(target: string, o: UpdateOptions): Promise<void> {
+    if (o.automatic && (this.stopped || this.policy('codex') !== 'auto')) return this.setUpdate('codex', { state: 'unchanged', finishedAt: this.iso() });
     const state = this.copies.state();
     // "Go back": an older version asked for by name. The one left behind
     // is held, or the next check would put it straight back from its kept
@@ -609,37 +721,53 @@ export class CliUpdates {
       this.finish('codex', { state: 'unchanged', targetVersion: target });
       return;
     }
-    // A kept version ("Go back", or a held one being forced) is already
-    // here: no download, and it passed the checks when it was installed.
-    if (this.copies.has(target) && (o.force || state.hold?.version !== target)) {
+    // Several kept versions may have failed the protocol check. Only the
+    // newest hold is displayed, so recheck before reusing any other copy.
+    const kept = this.copies.has(target);
+    if (kept && o.force) {
       this.activateCodex(target, [], wentBackFrom);
       return;
     }
-    if (this.copies.has(target) && state.hold?.version === target) {
+    if (kept && state.hold?.version === target) {
+      // A first start whose latest was held and kept, and whose tested
+      // version didn't install then: that's still the one to try.
+      if (o.bootstrap && target !== this.d.codex.testedVersion && !this.copies.currentVersion()) return this.installFallback(target, o);
       this.finish('codex', { state: 'unchanged', targetVersion: target, message: `Codex ${target} is held back because ${state.hold.reason}.` });
       return;
     }
     this.setUpdate('codex', { state: 'running', targetVersion: target, message: `Installing Codex ${target}` });
-    const r = await this.copies.install(target, { force: o.force });
+    const r = kept ? await this.copies.checkKept(target) : await this.copies.install(target, { force: o.force });
+    if (o.automatic && (this.stopped || this.policy('codex') !== 'auto')) return this.setUpdate('codex', { state: 'unchanged', finishedAt: this.iso() });
     if (r.kind === 'failed') {
       this.copies.cleanPartials();
-      this.copies.recordFailure(target, r.message);
+      if (!unpublished(r.output, target)) this.copies.recordFailure(target, r.message);
       this.history.append({ at: this.iso(), provider: 'codex', action: 'install', ok: false, version: target, message: r.message, output: r.output });
       // On a first start, a latest that won't install still leaves the
       // tested version to try.
-      if (o.bootstrap && target !== this.d.codex.testedVersion && !this.copies.currentVersion()) return this.installCodex(this.d.codex.testedVersion, { bootstrap: false });
+      if (o.bootstrap && target !== this.d.codex.testedVersion && !this.copies.currentVersion()) return this.installFallback(target, o);
+      // npm's "latest" can name a release minutes before its download is
+      // up (0.172.0 on 24 Nov). Not a failure: the next check tries again.
+      if (unpublished(r.output, target)) {
+        this.finish('codex', { state: 'unchanged', targetVersion: target, message: `Codex ${target} isn't ready to download yet; the next check tries again.` });
+        return;
+      }
       this.finish('codex', { state: 'failed', targetVersion: target, message: r.message });
       return;
     }
     this.history.append({ at: this.iso(), provider: 'codex', action: 'install', ok: true, version: target, output: r.output });
     if (r.kind === 'held') {
+      // A fallback that also fails must not replace the newer hold.
+      if (state.hold && compareVersions(state.hold.version, target) > 0) {
+        if (o.bootstrap && target !== this.d.codex.testedVersion) return this.installFallback(target, o);
+        return this.finish('codex', { state: 'unchanged', targetVersion: target, message: `Codex ${target} is incompatible` });
+      }
       const reason = 'the app-server protocol changed';
       this.copies.setHold({ version: target, reason, missing: r.missing, ...(r.added.length ? { added: r.added } : {}) });
       this.regated.add(target);
       this.investigate(target);
       this.history.append({ at: this.iso(), provider: 'codex', action: 'hold', ok: false, version: target, message: reason, missing: r.missing, added: r.added });
       this.d.log.warn('cli updates: Codex held back', { version: target, missing: r.missing });
-      if (o.bootstrap && target !== this.d.codex.testedVersion && !this.copies.currentVersion()) return this.installCodex(this.d.codex.testedVersion, { bootstrap: false });
+      if (o.bootstrap && target !== this.d.codex.testedVersion && !this.copies.currentVersion()) return this.installFallback(target, o);
       this.finish('codex', { state: 'unchanged', targetVersion: target, message: `Codex ${target} is held back because ${reason}.` });
       return;
     }
@@ -690,6 +818,15 @@ export class CliUpdates {
 
   private finish(p: Provider, u: NonNullable<CliStatus['update']>): void {
     this.setUpdate(p, { ...u, finishedAt: this.iso() });
+    if (p !== 'codex' || u.state === 'succeeded' || !this.managedCodex() || this.copies.currentVersion()) return;
+    // Failed or held with no copy at all: the note apps got at hello turns
+    // into a warning, said once to those already connected.
+    this.codexGaveUp = true;
+    const notice = this.missingCodexNotice();
+    if (notice?.level === 'warning' && !this.toldNoCodex) {
+      this.toldNoCodex = true;
+      this.d.notice?.('warning', notice.message);
+    }
   }
 
   private save(): void {
@@ -723,6 +860,21 @@ export class CliUpdates {
   }
 }
 
+// The line of an updater's output that says why it failed, as plain text.
+// Updaters draw in colour and box characters (on Windows, letters such as
+// "x" and "T" stand in for them, set off by two spaces), and often end on a
+// bare "Failed" after the line with the reason.
+function failureLine(output: string): string {
+  const lines = output
+    .replace(/\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g, '')
+    .replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, '')
+    .split('\n')
+    .map((l) => l.replace(/^[^\p{L}\p{N}]+/u, '').replace(/^\S {2,}/, '').trim())
+    .filter(Boolean);
+  const line = lines.findLast((l) => /\s/.test(l)) ?? lines.at(-1) ?? '';
+  return line.slice(0, 200);
+}
+
 function stripUndefined<T extends Record<string, unknown>>(o: T): T {
   return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;
 }
@@ -731,4 +883,10 @@ function stripUndefined<T extends Record<string, unknown>>(o: T): T {
 // replaces or clears it.
 function sameHold(a: CodexHold | undefined, b: CodexHold): boolean {
   return a?.version === b.version && a.reason === b.reason && (a.missing ?? []).join('\n') === (b.missing ?? []).join('\n');
+}
+
+// npm's 404 for the release's own download, as against any other failure.
+function unpublished(output: string, version: string): boolean {
+  if (output === 'Codex provenance unavailable (HTTP 404)' || output === 'Codex archive download failed: HTTP 404') return true;
+  return /\bE404\b/.test(output) && output.includes(`/codex-${version}.tgz`);
 }

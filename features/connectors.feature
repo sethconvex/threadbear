@@ -1,4 +1,4 @@
-Feature: The Connectors panel
+Feature: Settings › Connectors
   As someone whose agents use services through my Connectors gateway
   I want to see which services are signed in, and sign one back in from there
   So an agent never stalls on a service I didn't know had signed out
@@ -8,17 +8,17 @@ Feature: The Connectors panel
 
   @connectors.panel
   Scenario: Each service says whether it's signed in, and a signed-out one has Connect
-    When I open the Connectors panel
-    Then the Connectors panel's heading is "mac-mini"
-    And the Connectors panel lists "Notion: Signed in"
-    And the Connectors panel lists "Sentry: Signed out [Connect]"
-    And the Connectors panel lists "  The sign-in expired."
+    When I open Settings on "connectors"
+    Then Settings › Connectors' heading is "mac-mini"
+    And Settings › Connectors lists "Notion: Signed in"
+    And Settings › Connectors lists "Sentry: Signed out [Connect]"
+    And Settings › Connectors lists "  The sign-in expired."
 
   @connectors.panel
   Scenario: It says when the gateway can't be reached, and catches up once it's back
-    When I open the Connectors panel
+    When I open Settings on "connectors"
     And the gateway can't be reached
-    Then the Connectors panel lists "Can't reach mac-mini: timed out."
+    Then Settings › Connectors lists "Can't reach mac-mini: timed out."
     When every service on the gateway is signed in
-    Then the Connectors panel lists "Sentry: Signed in"
-    And the Connectors panel doesn't list "Can't reach mac-mini: timed out."
+    Then Settings › Connectors lists "Sentry: Signed in"
+    And Settings › Connectors doesn't list "Can't reach mac-mini: timed out."

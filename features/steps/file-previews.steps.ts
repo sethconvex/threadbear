@@ -6,7 +6,7 @@ import { sampleOffice } from '../support/office-document.ts';
 import assert from 'node:assert/strict';
 import type { ThreadbearWorld } from '../support/world.ts';
 import { pane, previewLine } from '../support/pane.ts';
-import { okValue } from '../support/driver.ts';
+import { okValue, sleep } from '../support/driver.ts';
 
 const officeFolders = new WeakMap<ThreadbearWorld, string>();
 When('I open a sample Office document in the pane', async function (this: ThreadbearWorld) {
@@ -107,14 +107,72 @@ Then('the pane shows a video {int} by {int}', async function (this: ThreadbearWo
   await this.until(`a ${width}x${height} video in the pane`, (d) => pane(d)?.previewKind === 'video' && pane(d)?.previewText === `${width}x${height}`);
 });
 
+// The GPUI app says "audio" for a sound file in the pane's player.
+Then('the pane shows a sound player', async function (this: ThreadbearWorld) {
+  await this.until('a sound player in the pane', (d) => pane(d)?.previewKind === 'audio');
+});
+
+When('I press play on the sound in the pane', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'preview', play: true });
+});
+
+Then('the sound in the pane is playing', async function (this: ThreadbearWorld) {
+  await this.until('the sound playing', (d) => (pane(d) as { previewVideo?: { playing?: boolean } } | undefined)?.previewVideo?.playing === true);
+});
+
 // The Swift app says "quickLook" for whatever Quick Look draws, so it's that
 // there; the GPUI app's PDFKit view says "pdf" and its pages.
 Then('the pane shows the PDF', async function (this: ThreadbearWorld) {
   await this.until('a PDF in the pane', (d) => pane(d)?.previewKind === 'quickLook' || (pane(d)?.previewKind === 'pdf' && pane(d)?.previewText === '1 page'));
 });
 
+type FilePanelEntry = { id: string; kind: 'file' | 'folder'; path: string; title?: string | null; showing: boolean; floating: boolean; perThread: boolean };
+const filePanels = (d: unknown): FilePanelEntry[] => ((d as { filePanels?: FilePanelEntry[] }).filePanels ?? []);
+
 When('I put Highlights in a window of its own', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'float', id: 'threadbear.highlights' });
+});
+
+When('I put the open file panel in a window of its own', async function (this: ThreadbearWorld) {
+  const panel = await this.until('a showing file panel', (d) => filePanels(d).find((p) => p.kind === 'file' && p.showing));
+  await this.app.do({ cmd: 'float', id: panel.id });
+});
+
+Then('the file {string} is open as a normal panel beside Highlights', async function (this: ThreadbearWorld, relative: string) {
+  await this.until(`the file panel "${relative}" beside Highlights`, (d) => {
+    const entry = filePanels(d).find((p) => p.kind === 'file' && p.path.replaceAll('\\', '/').endsWith(relative));
+    return Boolean(entry?.showing && entry.perThread && (d.dock ?? '').includes('highlights'));
+  });
+});
+
+Then('both {string} and {string} are open as normal panels', async function (this: ThreadbearWorld, first: string, second: string) {
+  await this.until(`file panels "${first}" and "${second}"`, (d) => {
+    const panels = filePanels(d).filter((p) => p.kind === 'file');
+    return panels.some((p) => p.path.replaceAll('\\', '/').endsWith(first)) && panels.some((p) => p.path.replaceAll('\\', '/').endsWith(second));
+  });
+});
+
+Then('the folder {string} is open as a normal panel beside Highlights', async function (this: ThreadbearWorld, relative: string) {
+  await this.until(`the folder panel "${relative}" beside Highlights`, (d) => {
+    const entry = filePanels(d).find((p) => p.kind === 'folder' && p.path.replaceAll('\\', '/').endsWith(relative));
+    return Boolean(entry?.showing && entry.perThread && (d.dock ?? '').includes('highlights'));
+  });
+});
+
+Then('no file or folder panel is open', async function (this: ThreadbearWorld) {
+  await this.until('no file or folder panels in the dock', (d) => filePanels(d).length === 0);
+});
+
+When('I move the file panel {string} to the bottom of the window', async function (this: ThreadbearWorld, relative: string) {
+  const panel = await this.until(`file panel "${relative}"`, (d) => filePanels(d).find((p) => p.kind === 'file' && p.path.replaceAll('\\', '/').endsWith(relative)));
+  await this.app.do({ cmd: 'dock-move', panel: panel.id, edge: 'bottom' });
+});
+
+Then('the file panel {string} stays open across threads', async function (this: ThreadbearWorld, relative: string) {
+  await this.until(`the moved file panel "${relative}" still showing`, (d) => {
+    const entry = filePanels(d).find((p) => p.kind === 'file' && p.path.replaceAll('\\', '/').endsWith(relative));
+    return Boolean(entry?.showing && !entry.perThread);
+  });
 });
 
 // The GPUI app's list of the system's views it has up, in any window.
@@ -154,11 +212,11 @@ Then('it was copied as a picture', function (this: ThreadbearWorld) {
   assert.match(this.lastAnswer ?? '', /copied (png|public\.png)/);
 });
 
-// A local page in the pane (file.htmlpreview, file.runthem): the bar's words
-// are the dump's `previewNote`, and the page's own title, which the mock's
-// page sets from what its script could fetch, is in `webPanels.pages`.
-Then("the pane's page says {string}", async function (this: ThreadbearWorld, words: string) {
-  await this.until(`the bar over the page to say "${words}"`, (d) => pane(d)?.previewNote === words);
+// A local page in the pane (file.htmlpreview): the page's own title, which
+// the mock's page sets from what its script could fetch, is in
+// `webPanels.pages`.
+Then("the pane's page has no scripts bar", async function (this: ThreadbearWorld) {
+  await this.until('no scripts bar over the page', (d) => pane(d)?.previewKind === 'web' && !pane(d)?.previewNote);
 });
 
 type LocalPage = { key: string; title: string; hidden: boolean; loading: boolean };
@@ -174,9 +232,86 @@ Then('the local page in the pane is titled {string}', { timeout: 120_000 }, asyn
   }
 });
 
-When('I press Run them over the page in the pane', async function (this: ThreadbearWorld) {
-  await this.until('the bar asking to run its scripts', (d) => pane(d)?.previewNote === 'This page has scripts');
-  await this.app.do({ cmd: 'preview', runScripts: true });
+When('the owner runner can publish HTML', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'mock', method: 'artifacts', params: {} });
+});
+
+When('I choose to {word} the preview', async function (this: ThreadbearWorld, artifact: string) {
+  await this.until('the Publish controls', (d) => pane(d)?.artifactReady === true);
+  await this.app.do({ cmd: 'preview', artifact });
+});
+
+Then('the preview has a {word} link', async function (this: ThreadbearWorld, visibility: string) {
+  await this.until(
+    `the preview to show its ${visibility} link`,
+    (d) => pane(d)?.artifactUrl === 'https://example.test/a/mock-artifact' && pane(d)?.artifactVisibility === visibility,
+  );
+});
+
+Then('the preview has no web link', async function (this: ThreadbearWorld) {
+  await this.until('the preview to have no web link', (d) => pane(d)?.artifactReady === true && pane(d)?.artifactUrl === null);
+});
+
+When('a reply with the live page {string} at {string} streams in', async function (this: ThreadbearWorld, title: string, relative: string) {
+  const d = await this.until('the thread and its folder', (x) => x.selection?.id && (x.composer as unknown as { cwd?: string }).cwd && x);
+  const cwd = (d.composer as unknown as { cwd: string }).cwd.replace(/\/$/, '');
+  const text = `Here is the interactive preview.\n\n![${title}](${cwd}/${relative})\n\nClick to open it beside the thread.`;
+  await this.app.do({ cmd: 'mock', method: 'stream', params: { threadId: d.selection!.id, text, hz: 60 } });
+  await this.until('the streamed reply with its live page bar', (x) =>
+    x.transcript.rows.some((r) => r.kind === 'assistant' && r.turn === 'turn_stream' && r.text.includes(relative)),
+  );
+});
+
+const LIVE_OPEN_TIP = 'Open in the side pane (runs sealed: no internet, no other files)';
+const LIVE_SHOWN_TIP = 'Showing in the side pane';
+
+async function waitForTip(world: ThreadbearWorld, tip: string, ms = 15_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  let lastLabels: { label: string }[] = [];
+  for (;;) {
+    lastLabels = JSON.parse(await world.app.do({ cmd: 'labels' })) as { label: string }[];
+    if (lastLabels.some((l) => l.label === tip)) return;
+    if (Date.now() > deadline) {
+      throw new Error(`Never saw label "${tip}" (saw: ${lastLabels.map((l) => l.label).join(', ')})`);
+    }
+    await sleep(120);
+  }
+}
+
+When('I click the live page bar', async function (this: ThreadbearWorld) {
+  await waitForTip(this, LIVE_OPEN_TIP);
+  await this.app.do({ cmd: 'click', tip: LIVE_OPEN_TIP });
+});
+
+Then('the live page bar shows it is open in the side pane', async function (this: ThreadbearWorld) {
+  await waitForTip(this, LIVE_SHOWN_TIP);
+});
+
+Then('the live page bar shows it can be opened in the side pane', async function (this: ThreadbearWorld) {
+  await waitForTip(this, LIVE_OPEN_TIP);
+});
+
+When('a visitor {string} requests access to the private page {string}', async function (this: ThreadbearWorld, requesterName: string, title: string) {
+  await this.app.do({ cmd: 'mock', method: 'accessRequest', params: { requesterName, title } });
+});
+
+Then('the access request banner shows {string} for {string}', async function (this: ThreadbearWorld, requesterName: string, title: string) {
+  await this.until(
+    `the access request banner for ${requesterName} on ${title}`,
+    (d) => (d.artifactAccessRequests ?? []).some((r) => r.requesterName === requesterName && r.title === title),
+  );
+});
+
+When('I make the requested page public', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', tip: 'Switch this page to Anyone with link' });
+});
+
+When('I ignore the access request', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', tip: 'Dismiss this access request and keep the page private' });
+});
+
+Then('there are no access request banners', async function (this: ThreadbearWorld) {
+  await this.until('access request banners to clear', (d) => (d.artifactAccessRequests ?? []).length === 0);
 });
 
 // A note in place of the file (one that only opens in its app, or one waiting

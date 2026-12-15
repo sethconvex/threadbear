@@ -28,13 +28,16 @@ When you open a PR:
 - Run the checks: `./check.sh --quick`, or at least the test file for what you
   changed (`node --test test/unit/<name>.test.ts` in `runner/`). CI on a
   PR from a fork waits until I approve the run, so don't count on it
-  catching things first.
+  catching things first. Once it runs, a PR gets the runner, Convex and
+  website tests (`runner.yml`), the desktop app's build and specs
+  (`desktop.yml`) and the same ESLint check `./check.sh` runs (`lint.yml`),
+  each when it touches what that one covers.
 - Keep the docs true: [docs/guide.md](docs/guide.md) when it changes what
   someone sees or does, [docs/on-your-mac.md](docs/on-your-mac.md) when it adds
   a file, a timer, something it reads or a network call, and
   [docs/forking.md](docs/forking.md) when it adds or moves a feature.
-- Desktop app changes go in `desktop/`, the GPUI app. The Swift app in `app/`
-  and `dock/` is frozen and isn't taking changes.
+- Desktop app changes go in `desktop/`, the GPUI app. The old Swift app
+  (`app/`, `dock/`) was deleted on 2 Dec 2026.
 - Leave out your own planning files, like a `prds/` folder.
 
 A few of the repo's own checks catch most people out:

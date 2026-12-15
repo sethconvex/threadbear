@@ -17,7 +17,15 @@ sealed class MarkdownBlock {
 
     /** `marker` is "•" or "3."; `task` is null, or whether its box is ticked. */
     data class ListItem(val text: String, val marker: String, val depth: Int, val task: Boolean?) : MarkdownBlock()
-    data class Code(val text: String) : MarkdownBlock()
+
+    /**
+     * A fenced block drawn as code. `language` is the first word of the
+     * fence's info string as written ("ts" for ```ts title=x), null for a
+     * bare fence; the header strip shows its `languageName`.
+     */
+    data class Code(val text: String, val language: String? = null) : MarkdownBlock() {
+        val languageName: String? get() = language?.let(::codeLanguageName)
+    }
 
     /**
      * A ```mermaid or ```html block, drawn as the diagram or page it
@@ -48,8 +56,7 @@ sealed class MarkdownBlock {
         companion object {
             /** The fence's info string: its first word, in any case. */
             fun of(info: String): RichKind? {
-                val word = info.split(' ', '\t', '{').firstOrNull { it.isNotEmpty() } ?: return null
-                val lower = word.lowercase()
+                val lower = fenceLanguage(info)?.lowercase() ?: return null
                 return entries.firstOrNull { it.wire == lower }
             }
         }
@@ -58,6 +65,7 @@ sealed class MarkdownBlock {
     companion object {
         /** Past this a fence stays code (Pele refuses more itself). */
         const val MAX_RICH_SOURCE = 50_000
+        const val MAX_RICH_BLOCKS = 4
 
         /**
          * Quotes nest this deep at most; a `>` past it is words. Each level
@@ -87,7 +95,15 @@ sealed class MarkdownBlock {
         const val MAX_PICTURES = 10
 
         fun parse(text: String): List<MarkdownBlock> =
-            capPictures(parse(text, 0, Cells(MAX_TABLE_CELLS)), Cells(MAX_PICTURES))
+            capRich(capPictures(parse(text, 0, Cells(MAX_TABLE_CELLS)), Cells(MAX_PICTURES)), Cells(MAX_RICH_BLOCKS))
+
+        internal fun capRich(blocks: List<MarkdownBlock>, left: Cells): List<MarkdownBlock> = blocks.map { block ->
+            when (block) {
+                is Rich -> if (left.left > 0) block.also { left.left-- } else Code(block.source, block.kind.wire)
+                is Quote -> Quote(capRich(block.blocks, left))
+                else -> block
+            }
+        }
 
         /** The first `left` pictures in reading order, quotes included, stay pictures; the rest become words. */
         internal fun capPictures(blocks: List<MarkdownBlock>, left: Cells): List<MarkdownBlock> = blocks.map { block ->
@@ -103,6 +119,26 @@ sealed class MarkdownBlock {
             MarkdownParser(text.replace("\r\n", "\n").split("\n").toMutableList(), depth, cells).run()
     }
 }
+
+/** A fence's language: the first word of its info string, as written; null when there's none. */
+fun fenceLanguage(info: String): String? = info.split(' ', '\t', '{').firstOrNull { it.isNotEmpty() }
+
+/**
+ * What a code block's header calls its fence word: a friendly name for the
+ * common ones (in any case), otherwise the word as written. The Mac's
+ * header bar uses the same names.
+ */
+fun codeLanguageName(word: String): String = LANGUAGE_NAMES[word.lowercase()] ?: word
+
+private val LANGUAGE_NAMES = mapOf(
+    "ts" to "TypeScript", "typescript" to "TypeScript", "tsx" to "TSX",
+    "js" to "JavaScript", "javascript" to "JavaScript", "jsx" to "JSX",
+    "sql" to "SQL", "bash" to "Bash", "sh" to "Shell", "shell" to "Shell", "zsh" to "Zsh",
+    "json" to "JSON", "yaml" to "YAML", "yml" to "YAML", "toml" to "TOML",
+    "rust" to "Rust", "rs" to "Rust", "swift" to "Swift", "kotlin" to "Kotlin", "kt" to "Kotlin",
+    "python" to "Python", "py" to "Python", "go" to "Go", "html" to "HTML", "css" to "CSS",
+    "md" to "Markdown", "markdown" to "Markdown", "diff" to "Diff",
+)
 
 /** Table cells a reply can still have (MarkdownBlock.MAX_TABLE_CELLS), shared by its quotes. */
 internal class Cells(var left: Int)
@@ -186,6 +222,15 @@ private class MarkdownParser(
     val listIndents = mutableListOf<Int>()
     /** A wrapped line belongs to the list item above it, until a blank line. */
     var lastWasListItem = false
+    /** The words of the list item at [growingAt] while wrapped lines are added to it. */
+    var growing: StringBuilder? = null
+    var growingAt = -1
+
+    fun putBackItem() {
+        val text = growing ?: return
+        growing = null
+        (blocks.getOrNull(growingAt) as? MarkdownBlock.ListItem)?.let { blocks[growingAt] = it.copy(text = text.toString()) }
+    }
 
     fun run(): List<MarkdownBlock> {
         while (i < lines.size) {
@@ -207,7 +252,7 @@ private class MarkdownParser(
                     draft != null -> MarkdownBlock.Draft(draft)
                     closed && body.length <= MarkdownBlock.MAX_RICH_SOURCE && body.isNotBlank() && kind != null ->
                         MarkdownBlock.Rich(kind, body)
-                    else -> MarkdownBlock.Code(body)
+                    else -> MarkdownBlock.Code(body, fenceLanguage(info))
                 }
                 continue
             }
@@ -294,7 +339,15 @@ private class MarkdownParser(
             if (last is MarkdownBlock.ListItem && paragraph.isEmpty() && (lastWasListItem || indent >= 2)) {
                 val joiner = if (lastWasListItem) " " else "\n\n"
                 val (words, images) = wordsAndImages(line)
-                if (words.isNotEmpty()) blocks[blocks.size - 1] = last.copy(text = last.text + joiner + words)
+                if (words.isNotEmpty()) {
+                    // Added to in place and put back once it's done: a new string
+                    // for every wrapped line copied it all each time, quadratic on
+                    // a long item (as MarkdownBlocks.swift, 7 Nov 2026).
+                    val at = blocks.size - 1
+                    val text = growing?.takeIf { growingAt == at } ?: run { putBackItem(); StringBuilder(last.text).also { growing = it; growingAt = at } }
+                    text.append(joiner).append(words)
+                }
+                if (images.isNotEmpty()) putBackItem()
                 blocks += images
                 lastWasListItem = true
                 i++
@@ -305,6 +358,7 @@ private class MarkdownParser(
             i++
         }
         flush()
+        putBackItem()
         return blocks
     }
 

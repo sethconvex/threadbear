@@ -47,6 +47,10 @@ type RunnerUpdates = {
   // This release's CEF pin is over 14 days behind stable, or the daily
   // check has failed for 3 days. Also on runner.status as webRuntimeProblem.
   webRuntimeProblem?: string
+  // Over 14 days behind stable, but no cef-rs bindings exist for anything
+  // newer, so nothing can be done yet (from 24 Nov 2026). A quiet line in the
+  // Updates panel: it doesn't show the Updates icon or go in its tooltip.
+  webRuntimeNote?: string
   behindRunners?: { name: string; problem: string }[]
   // Mike's releases, for a fork (below). Left out while off, except on
   // Mike's own runner once it has tagged one.
@@ -56,6 +60,15 @@ type RunnerUpdates = {
   swiftChanges?: SwiftChanges
 }
 ```
+
+If an automatic build stops after selecting a verified release as `current`,
+the updater finishes recording that activation and asks for the usual idle
+restart. An existing request for the release stays in place. A restart
+requested without a release can pick up the update's target and its limit
+on waiting for background work, so cancelling it can restore the running
+release as `current`.
+The updater keeps checking main while a restart is pending. A manually
+staged release still starts on the next restart requested for that runner.
 
 ### Mike's releases
 
@@ -75,7 +88,38 @@ folder is deleted when the check ends, however it ends, so a tag that
 didn't verify, or a fetch cut short, leaves nothing in the checkout. Every
 git command has a deadline (two minutes, five for one that talks to a
 remote) and is stopped with whatever it started, and the check fails and
-says so. A runner from before 7 Nov 2026 fetched every tag into
+says so. Every git command it runs, and Mike's runner's publishing below,
+is release git (`upstream.ts`, Daybreak 179 and 180, 24 Nov 2026), as the
+checkout's `.git` may have come with an archive or a shared drive, or be
+the one a thread's worktree shares: none of the runner's `GIT_` variables
+but who commits; no system or global config for a fork's check (Mike's
+publishing keeps his, for his signing setup and the push to GitHub); every
+setting in the checkout's own config that would run something switched off
+on the command line just before each command (`safe-git.ts`
+`repoProofConfig`: hooks, fsmonitor, filters, diff drivers, credential
+helpers, ssh and askpass programs, protocols it allows; and signing
+programs, `log.showSignature`, push signing and submodules; the ssh
+command, signing programs and credential helpers are set to the owner's
+own or git's defaults every time, whatever the checkout's config says, and
+a setting whose name isn't UTF-8, which `-c` can't name, stops git); only `https`
+and `ssh` to a remote, with git's own upload-pack and receive-pack named;
+and the remote given as a URL rebuilt from `remote.<name>.url` as
+configured, an https or ssh address of a plain host and path (anything
+else, a folder, `file://`, `ext::`, or more than one address, and upstream
+counts as off; a user and password in it are left out). A checkout whose
+own config rewrites an address (`url.*.insteadOf`, `pushInsteadOf`),
+configures a remote named by a URL (which git looks a URL up as), or sets
+anything under `http.` (a proxy, certificate checks) isn't used
+for network git at all: the check fails, and Mike's runner holds its
+release, saying which setting. Replacement objects, grafts and the
+commit-graph are off (`GIT_NO_REPLACE_OBJECTS`, `GIT_GRAFT_FILE=/dev/null`,
+`core.commitGraph=false`), and a checkout with a `refs/replace/` ref or an
+`info/grafts` file isn't checked at all: the check fails and says so, and
+Mike's runner holds its release with the reason. A release's
+`scripts/release-signers` and `scripts/release-keys-revoked` are read
+object by object from the signed commit (commit, trees, blob), each one's
+bytes hashed and checked against its id, so a forged object fails the
+check rather than counting, and so does one it names that can't be read. A runner from before 7 Nov 2026 fetched every tag into
 `refs/threadbear/upstream-incoming/*`, unchecked; each check deletes
 anything left there. Verified
 means: the tag object is `object`, `type commit`, `tag <the name it came
@@ -109,7 +153,41 @@ the key that announced it is revoked first; then it's added to
 taken out at once and kept in `<home>/upstream-revoked`, which
 `ssh-keygen -Y verify` is given with `-r` on every check and which setup
 honours too, but only if that release was signed with the key itself or
-with one pinned after it. `release.commit` is the commit
+with one pinned after it. A signature may also come from a weekly key
+whose OpenSSH certificate a pinned key made (Mike's, since 25 Nov 2026:
+release-keys.ts, "Releases signed by a weekly key"): each pinned key also
+counts as a `cert-authority` for its principal, for the git namespace, and
+such a signature is checked at the tag's own tagger time
+(`-O verify-time`), which must fall on the UTC day the tag's name says
+and be no more than an hour ahead of the fork's clock, so the
+certificate's week bounds the names it can sign, and a leaked one can't
+name tomorrow's release today (nor one after the fork's UTC day). Only
+that failure (dated ahead of the fork's clock), or a key file that can't
+be read yet, isn't remembered, as it may pass later. Release names must
+have a month 01-12 and a day 01-31. A certificate for
+any key type but ed25519 is refused. The certificate carries, in its
+`threadbear-keys@threadbear` extension, the SHA-256 of the
+`scripts/release-signers` and `scripts/release-keys-revoked` its
+authority vouched for (with a NUL between them), and a release it signs
+counts only if its commit has exactly those: so a weekly key can't change
+which keys count, its release's key changes are its authority's, and each
+one carries the whole list, so a fork that was away takes every change
+from the next. Any release may revoke a key that was never pinned (a
+weekly key), which goes in `<home>/upstream-revoked-weekly` (ed25519 keys
+only) and is checked against the key a certificate certifies, never its
+authority. Revocations are read from every release a check fetched that
+verifies and is on upstream's main (by tag object, so a same-day
+replacement counts), not just the newest, so a newer release signed by a
+revoked key can't hide the one revoking it; when one does revoke
+something, the check looks again before the newest says anything. A
+weekly key's release is taken only while its certificate is good by the
+fork's own clock (as well as at the tag's time); once kept, it stays. So a
+weekly key that leaked is good for its week at most, however the tags
+upstream are arranged. One whose week ended before the fork saw it is
+passed over from then on, so older releases stay in reach. An older
+release read for its revocations never lets a waiting key in. Mike's runner names
+its releases by UTC's day, so a weekly key can sign at any hour.
+`release.commit` is the commit
 the verified tag names, and that is what a bring-in merges. It never
 changes main: bringing a release in is a thread (docs/bringing-in-updates.md).
 
@@ -163,10 +241,18 @@ type UpstreamStatus = {
 `upstream.check` fetches first and then returns the same (`tb updates
 [check]`). `runner.status` carries it as `upstream`.
 
+`upstream.publish` (Mike's runner, `tb updates publish`) tags and signs
+today's release now, without the hour main and the runner must otherwise
+sit still, and with a Touch ID key asks at once rather than waiting to see
+him at the Mac. GitHub's checks still pick the commit: the tip if green,
+else the newest green one since the last release. It returns `{ tag?:
+string, upstream: UpstreamStatus }`: no `tag` when nothing went out, with
+`upstream.held` saying why.
+
 After each check that finds a release main doesn't have, the runner may
 start a thread to bring it in (`runner/src/bring-in.ts`), as Bring Them In
 would: titled "Bring in Mike's release of 6 Nov", in the release's checkout,
-full access, `startedBy` `{ kind: "runner", label: "Threadbear" }`. It does
+on the install's default mode (not always full access), `startedBy` `{ kind: "runner", label: "Threadbear", why }`. It does
 so once `releases.bringIn` days have passed since the last one started (or
 since it first looked), straight away for a release with an important commit
 it hasn't acted on, and never with `"off"`. While the last thread it
@@ -176,15 +262,40 @@ than one. What it last did is in `<home>/runner/bring-in.json`.
 
 Mike's runner makes the tags when runner.json has `"releases": { "publish":
 true, "signingKey": "~/.ssh/<key>" }`: once an hour it looks, and tags
-main's tip as `release/<local date>` (SSH-signed, its message the subjects
+main's tip as `release/<UTC date>` (SSH-signed, its message the subjects
 since the last release) and pushes it to origin, when there's no tag for
 today, main has moved since the last one, main's tip is an hour old, and the
 runner it's running is main's runner/, marked good and up for an hour.
 
+With `"delegate": true` and a Touch ID key, it signs with a weekly key
+instead (`runner/src/release-delegate.ts`), so a release doesn't wait for
+Mike at the Mac: a plain ed25519 key in `<home>/runner/release-delegate`,
+with a certificate from the release key good for 8 days
+(`release-delegate-cert.pub`). With 3 days left, the hourly look asks for
+Touch ID to make a new one when he's at the Mac (at most once an hour;
+`tb updates publish` asks at once), checks a signature made with it
+verifies before putting it in place, and with 36 hours left and still not
+renewed starts a starred thread asking him to (its id in
+`release-delegate.json`, one at a time). The weekly key is used only once
+the last release's `runner/src/release-keys.ts` has the check that takes
+it, with two days or more left (forks take its release only within its
+week), when its key file and the release key
+match its certificate, when it isn't revoked, and when it vouches for the
+release's key files (a key change needs a new one, with a touch), and when
+this Mac's day is UTC's (in Perth, from 8am; before then it waits);
+otherwise the release key signs, as before (and a key that doesn't fit is renewed
+next time). When main hasn't moved but the last release was a weekly key's whose
+week ends within two days, the same commit goes out again under today's
+name, so a fork that missed it still has one it can take. `tb updates
+publish` says until when the weekly key signs, or why renewing it failed.
+Known limit: while main stays red for longer than a weekly key's week,
+nothing new goes out, and a fork that missed the last weekly key's
+release waits for the next green commit's.
+
 ### Your changes to the old app
 
 Someone's fork may have changed the Swift Mac app (`app/`, `dock/`) before
-it froze. The GPUI app is different code, so those changes can only be
+it was deleted on 2 Dec 2026. The GPUI app is different code, so those changes can only be
 rebuilt in `desktop/`, not copied (`runner/src/swift-changes.ts`).
 
 Theirs means a commit on the checkout's `main` that touches `app/` or
@@ -313,13 +424,15 @@ the restart is asked for.
 
 ### App restarts
 
-The GPUI app waits until main's `desktop/` tree has stayed the same for ten
-minutes before requesting an update build. Landings outside that tree do not
+The GPUI app waits until main's `desktop/` tree has stayed the same for
+runner.json's `updateQuietMinutes` (two by default, three on Mike's Mac)
+before requesting an update build. Landings outside that tree do not
 restart the wait. It observes changes during a build too, keeps one build
 at a time, lets a staged version go in before building another, and considers
-only the latest tree afterwards. Automatic remote update builds try both
-host leases without queueing; a busy host or a live
-measurement waiter defers the update until a later look. A build already
+only the latest tree afterwards. Automatic remote update builds go ahead of
+other work waiting on the host (`THREADBEAR_REMOTE_FIRST`): each trusted host
+is tried without queueing, then the first busy one is waited on, the build
+going next. A build already
 running keeps its leases until its work and cleanup finish. Only
 `updateBuildHosts` can supply the binaries, as before.
 
@@ -327,12 +440,11 @@ An agent that changed the Mac app lands it; the app restarts onto the new
 build by itself once Mike leaves it idle, or sooner if he picks Restart to
 Update. The agent wants to know when it has, to check the change in the
 running app. The app's `hello` carries its `build` (`commit`, `short`, and
-`tree`: the Swift app's app/ and dock/ trees as `BuildInfo.appTree`, the
-GPUI app's desktop/ tree from its bundle's build.json; a dev build sends
-none). Only `client: "threadbear-mac"` and `"threadbear-desktop"` count,
-each followed on its own, so one reconnecting on the build it had isn't the
-other restarting. The runner keeps the last build it saw of each and the
-threads waiting, in `app-restart.json` in the data dir, so both outlast its
+`tree`: the GPUI app's desktop/ tree from its bundle's build.json; a dev
+build sends none). Only `client: "threadbear-desktop"` and an old Swift
+app's `"threadbear-mac"` count, each followed on its own, so one
+reconnecting on the build it had isn't the other restarting. The runner
+keeps the last build it saw of each and the threads waiting, in `app-restart.json` in the data dir, so both outlast its
 own restarts.
 
 - While a thread is on the list (and asked under a day ago), its summary
@@ -348,7 +460,10 @@ own restarts.
   checkout (so `HEAD` is a worktree's own, and a thread in another repo
   can name a Threadbear commit). A `commit` found in neither is refused with an error, rather
   than waiting for any new build, and drops the request it had. Asking
-  again replaces its request.
+  again replaces its request. Its `text` is kept with a ceiling, the
+  thread's saved mode as it asked (`runner/src/runner/ceiling.ts`): raised
+  above that by the time the app restarts, the thread gets the note and
+  goes to Needs you, and its agent doesn't get the text.
 - A turn that ends needing nothing (no archive, snooze or waitFor) while
   its thread is on the list hibernates the thread for a day at most
   (`system.note` "Hibernating until the Threadbear app restarts onto the
@@ -361,8 +476,8 @@ own restarts.
   and the asks ended up in the reply's text.
 - When an app says `hello` with a `tree` other than the one a thread
   remembered for that app, that thread gets a `system.note` "Threadbear app
-  restarted: <old short> to <new short>" ("Threadbear GPUI app" for the
-  GPUI app's) and a message with `origin: "runner"`: "The
+  restarted: <old short> to <new short>" (the desktop app's said
+  "Threadbear GPUI app" until 11 Dec 2026) and a message with `origin: "runner"`: "The
   Threadbear app has restarted onto <short> (<commit>), as you asked to
   hear." and its `text`, or "Check your change in the running app.". Then
   it's off the list. The same build again (the app reconnecting to a
@@ -444,6 +559,16 @@ restart wait for busy threads. It hands over instead:
   thread is told when it comes across (Stopped background work). A thread
   in use could stay on the old release for as long as its work runs, so
   once it has been there 12 hours, 30 minutes without a turn is enough.
+  A card (approval, question, secret) holds it only so long: once a kept
+  thread has had nothing else going for 30 minutes
+  (`DRAIN_CARD_WAIT_MS`) with its cards still open, counted from when the
+  draining runner first saw each, they lapse (`approval.resolved` with
+  `expired`, so no app offers them and a late `approvals.respond` is
+  refused as no longer pending), a `system.note` says so, its turn is
+  stopped, and a message from the runner queued behind it goes across with
+  it, so the new runner starts a turn telling the agent to ask again.
+  Before this an unanswered card held an old runner open for good (26 Nov
+  2026: two for 9 and 11 hours).
   The stuck-job check (Stuck background jobs) goes on running on the
   draining runner, for the threads it keeps. Subagents
   hold it until they finish, up to 4 hours: they end by themselves, and
@@ -456,6 +581,15 @@ restart wait for busy threads. It hands over instead:
   primary `drain.handedOver { threadId }`; the primary loads it and carries
   on (the same seqs; a client's subscription keeps going). Once it keeps
   nothing, the draining runner exits.
+- The primary opts into coordinator wait reports with
+  `drain.hello { projectWaitReports: true }`. A draining runner can add
+  `projectWaitPending: true` to the live `thread.event` parameters of a
+  completed turn asking for a thread or workflow wait. The primary passes
+  the usual event to its clients and waits only to report it to coordinators.
+  `drain.projectWait { threadId, turnId, waiting }` settles that report:
+  `waiting: true` means that explicit wait took effect. When the result is
+  missing, the report goes through after a short deadline or when the runner
+  lets the thread go or disconnects. Older peers use the usual event alone.
 - A request for a thread the draining runner has already let go answers
   `-32030` ("moved"), and the primary handles it itself.
 - It lets the idle threads go before it stops listening on the runner's
@@ -486,12 +620,66 @@ restart wait for busy threads. It hands over instead:
   project, and moves across with the thread. Until the draining runner
   knows the primary's port, a change is refused with a "try again in a
   few seconds" error.
+- Project tasks belong to the primary too (it follows Convex and owns
+  `tasks.json`). A kept thread's `list_tasks`, `update_tasks` and
+  `read_project` go there with `drain.tasks { op, args }`: `op` is
+  `list`, `find`, `create` or `update`, with the arguments the tool built,
+  the agent as the maker, and the answer is `{ result }` (`null` for no
+  such task); the primary reads each argument as the tools would and
+  records the agent as the maker. The draining runner's own copy refuses
+  changes. Until the draining runner knows the primary's port, or when the
+  primary is starting or older (`-32601`), reads use the draining runner's
+  last copy; a change says to try again in a few seconds, or to make it
+  next turn. Threads can't call `drain.*` methods, Full access or not.
 - A `resume` for a kept thread is sent when the thread moves across,
   rather than when the new runner starts, and the 15-minute limit counts
-  from then.
-- If a draining runner dies, the primary takes its threads as after a
-  crash (a turn in flight ends as `stopped`) and stops the process groups
-  it left (`run/children-<pid>.json`).
+  from then. One that moves across while the primary is still starting
+  waits until it listens, and counts from when it came. The primary keeps
+  these resumes in `run/deferred-resumes.json` until their threads arrive
+  or are deleted, so another restart before then (a deploy, a crash, a
+  rollback) still sends them. If the thread comes across from disk at a
+  later start (its runner stopped), the limit counts from the later of the
+  restart and the thread's last event before that start. A resume a
+  runner has already dealt with (sent, queued, or noted as not carried on,
+  as a rollback to a release before this file does without updating it)
+  isn't sent again or noted twice, and a rollback's replay of a resume
+  still queued updates it rather than queueing a second (only on the start
+  that rolled back). Once a runner has begun restarting or handing over, it
+  leaves the file to the next one; a thread that comes across once it has
+  stopped taking turns is left to the next one too. A file it can't read
+  is read again before it's next written, and what it held kept.
+- When a restart stops a turn with messages still queued, recovery's
+  `system.note` listing them has `queuedUserInput: true` if any was
+  someone's own (not the runner's or a schedule's). That counts as a
+  message sent after the resume was asked for, so the resume isn't sent,
+  and the thread isn't carried on by itself either.
+- If a connection or setup call to a draining runner fails at startup, the
+  primary retries while that process lives and its drain file is there, for
+  up to 30 seconds across all draining runners (each gets 10 at least, and
+  nothing goes past 60; one attempt takes at most 10). Retries log at info;
+  giving up logs the last failure as an error. If the runner still can't be
+  reached, startup fails with its drain file and process groups untouched: a
+  timeout alone never permits taking its threads. One that removed its drain
+  file meanwhile finished cleanly, and isn't reported. On Windows, where a
+  pid can't be told from any other node's, a failed connection is tried
+  once and the runner taken as gone, as before retries.
+- A thread handed over while startup is still reaching draining runners is
+  kept from start and taken in just after it, never if startup gives up; one
+  handed over to an attempt that failed is left on disk for start to load.
+- If a draining runner dies or closes its socket with threads left, the primary
+  waits for it to exit (`SIGTERM`, then `SIGKILL` if it still lives) before
+  removing its drain file, sweeping `run/children-<pid>.json`, and taking its
+  threads as after a crash (a turn in flight ends as `stopped`). If the process
+  still hasn't exited after the `SIGKILL` wait, the primary keeps its drain file
+  untouched and retries until it exits before adopting its threads. A runner
+  that finished removes its own drain file, so when the file is already gone
+  the threads are taken in the same way but nothing is reported as a crash:
+  it handed them over and only the `drain.handedOver` was lost. On its own
+  side, a draining runner stops primary-only background timers (PR watches, CI
+  timers, snooze timer, recipes, clock-jump watch), keeps live patch polling
+  updating summaries only (never `thread.json`) for threads it still owns, and
+  if its `drain-<pid>.json` disappears while draining, abandons its kept threads
+  and exits without saving `thread.json`.
 - `runner.status` on the primary lists draining runners as `draining: {
   pid, version, release?, since, threads: string[] }[]`.
 - `when: "now"` restarts the primary straight away and tells each draining
@@ -510,7 +698,7 @@ restart wait for busy threads. It hands over instead:
 
 The methods between runners (`drain.hello`, `drain.openCards`,
 `drain.stop`) and
-`drain.handedOver`, `drain.usage` and `drain.projects` are for runners only.
+`drain.handedOver`, `drain.usage`, `drain.projects` and `drain.tasks` are for runners only.
 
 ### Stopped background work
 
@@ -606,6 +794,48 @@ the check wakes it. A
 short wait it will use within its turn (a server starting) goes through
 when the command carries `# short wait`. Codex's shell has no hook to
 refuse a call with, so Codex threads are left to the stuck-job check.
+
+### Waiting on its own shells
+
+A turn that ends with no say at all (no `end_turn`, nothing asked in its
+text) while a shell job it started still runs, on a CLI that wakes when jobs
+end, is waiting on that job mid-work: OpenCode tells the model to end its
+response and be resumed when a command it moved to the background finishes
+(27 Nov 2026, dafafece). `needsYou` stays false (no notification or phone
+push) while one of those shells runs and through the wake grace after; the
+turn the CLI opens to read the result has its say (`awaitedShells` in
+runner.ts). OpenCode's grace is 90 s, not the usual 15 s
+(`AgentAdapter.wakeGraceMs`): its wake turn opens only with the model's first
+words, and an update's handover waits out the grace. If no turn comes, on
+OpenCode (`nudgesUnreadShells`; Claude's wakes haven't been lost) the runner
+sends the agent a message to read the result and carry on, at most three in a
+row until someone else writes. The nudge goes before a helper's run or a
+review's finish is settled, so neither settles on the waiting turn; a draining
+runner's goes across in the queue, and keeps the thread out of Needs you
+meanwhile; a late wake of the CLI's own, anyone else writing, or the thread
+being put away withdraws a nudge still queued (found by its wake reason, so
+across a handover too); a stop during the grace, or with the nudge still queued,
+leaves the shell in `stoppedWork` for the next runner to tell instead of
+settling a held finish; a CLI that falls over in the grace has a fresh one
+nudged.
+If no turn comes on Claude, or the nudged turn has no say either, the thread
+is Mike's as usual. Shells from an earlier turn, or left after an
+`end_turn`, don't count. The incident: 28 Nov 2026, c2df7d18, where OpenCode
+stopped `tb land` at 30 minutes, its wake came after 15 s, the handover let
+the CLI go, and the thread sat in the Inbox with no card.
+
+Likewise, if a background job wakes a thread (`wokeBy`, a completion note, or
+taking back a queued unread-shell nudge) and that wake turn finishes with no
+reply and no `end_turn` — with no other shells, sub-agents, wake grace,
+approvals, queued messages, held `afterJobs` asks, Stop, or denied approval
+card — the runner sends a fixed one-time nudge (`Its background wake ended
+without a reply`, up to 3 per thread until someone other than the runner
+writes, separate from `stoppedWorkWakes`). A queued silent-wake nudge stays
+out of Needs you, is withdrawn if Mike writes, the thread is put away, or a
+new job or card opens before dispatch, and stays in `queue` across handover
+and restart recovery rather than converting to `stoppedWork`. If the nudged
+turn also ends wordless, it does not loop: a `system.note` replaces the
+stale preview so the Inbox shows why the thread is there.
 
 ### A thread's CLI
 
@@ -725,3 +955,18 @@ dialogs, dialogsSince? }`, and `tb status` says so. What's been said is kept in
 `mac-screen.json` in the data dir, so a restart neither says it again nor starts
 the 5 minutes over. macOS has no way for a program to grant this itself, so
 it's a person's click in System Settings.
+
+The runner checks npm for stable Codex releases every five minutes. For versions
+without built-in SHA-256 pins it verifies npm's Sigstore provenance for the launcher
+and native package against the bundled Sigstore root. Each must name OpenAI's
+Codex release workflow at the exact version tag and the right package. Both
+GitHub archives must match the signed SHA-512 digests before extraction. The
+runner saves the signed bundles for offline verification on restart. No npm
+lifecycle scripts run. Version and protocol checks run in an isolated home.
+A failed check leaves the prior version active.
+
+Existing unverified current copies are not executed or reported unchanged. They
+are reinstalled through the authenticated path before new managed sessions start.
+Each install keeps its pinned archives (`archives/<target>.tgz`). Before cached
+activation or schema probing, the archives are checked against the verified digests and every
+installed file against its archive's contents. There is no local signing key.

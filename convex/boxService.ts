@@ -26,7 +26,7 @@ import { v, type Infer } from 'convex/values';
 import { internalAction, internalMutation, internalQuery, type ActionCtx, type MutationCtx, type QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
-import { box as boxMachine, machines } from './machines';
+import { box as boxMachine, boxTokenGrant as grantMachine, machines } from './machines';
 import { newestAttempt } from './boxMachine';
 import { SAVE_MS, WAKE_GRACE_MS } from './boxStates';
 import { activeMove, archive, askToSave, BOOT_PREFIX, BOX_LIMITS, isKeyMachine, mayMintAttempt, newAttempt, overHours, randomHex, usedTodayMs } from './boxes';
@@ -34,6 +34,7 @@ import { sha256 } from './lib';
 import { deleteIfUnused, purgeRunnerRows } from './sync';
 import { FLY_SUSPEND_MAX_MB, flyFromEnv } from './boxProviders/fly';
 import { notFound, transient } from './boxProviders/types';
+import { bootImage } from './boxImage';
 import type { BoxProvider, ListedBox } from './boxProviders/types';
 
 export const RETRY_MS = [300, 1500];
@@ -491,7 +492,7 @@ async function reconcile(op: Op, p: BoxProvider, id: string): Promise<void> {
  */
 export const claimAttempt = internalMutation({
   args: { boxId: v.id('boxes'), bootHash: v.string(), op: v.optional(v.string()) },
-  returns: v.union(v.null(), v.object({ attempt: v.number(), image: v.string(), cpus: v.number(), memoryMb: v.number(), region: v.optional(v.string()) })),
+  returns: v.union(v.null(), v.object({ attempt: v.number(), image: v.string(), cpus: v.number(), memoryMb: v.number(), region: v.optional(v.string()) }), v.object({ attempt: v.number(), refused: v.string() })),
   handler: async (ctx, { boxId, bootHash, op }) => {
     const row = await ctx.db.get(boxId);
     if (!row || (row.boxState.kind !== 'creating' && row.boxState.kind !== 'waking')) return null;
@@ -500,9 +501,13 @@ export const claimAttempt = internalMutation({
     if (row.bootTokenHash && row.bootAttempt === newestAttempt(row) && (row.bootExpiresAt ?? 0) > Date.now()) return null;
     const service = await ctx.db.get(row.serviceId);
     if (!service) return null;
+    // Only an image pinned by digest, worked out now, in the same
+    // transaction as the attempt: never a tag Fly resolves later (boxImage.ts).
+    const boots = await bootImage(ctx, service.image);
     const { attempt } = await newAttempt(ctx, row, bootHash);
+    if ('why' in boots) return { attempt, refused: boots.why };
     await ctx.db.patch(boxId, { size: { attempt, cpus: service.box.cpus, memoryMb: service.box.memoryMb } });
-    return { attempt, image: service.image, cpus: service.box.cpus, memoryMb: service.box.memoryMb, ...(service.region !== undefined ? { region: service.region } : {}) };
+    return { attempt, image: boots.image, cpus: service.box.cpus, memoryMb: service.box.memoryMb, ...(service.region !== undefined ? { region: service.region } : {}) };
   },
 });
 
@@ -640,6 +645,10 @@ async function bringBack(op: Op): Promise<void> {
   const claim = await ctx.runMutation(internal.boxService.claimAttempt, { boxId, bootHash: await sha256(bootToken), op: op.id });
   if (!claim) return;
   const { attempt } = claim;
+  if ('refused' in claim) {
+    await report(ctx, seen.threadId, { type: 'FAILED', error: claim.refused ?? 'no image to boot', attempt }, op.id);
+    return;
+  }
   const made = provider(seen.provider, claim.memoryMb)!;
   const p = fenced(op, made);
   let providerBoxId: string;
@@ -1075,6 +1084,8 @@ export const sleepIdleBoxes = machines.internalMutation({
 });
 
 // A command waiting for, or being run by, the box's runner: a reason to stay up. Its own save isn't.
+// One whose phone was signed out counts too, until the sweeps fail it (sync.ts dropSenderCommands:
+// at once on a revoke, within the hour on an expiry): one read a box keeps a page of boxes cheap.
 async function waitingFor(ctx: MutationCtx, runnerId: string): Promise<boolean> {
   for (const state of ['pending', 'taken'] as const) {
     for await (const c of ctx.db.query('commands').withIndex('by_runner_state', (q) => q.eq('runnerId', runnerId).eq('state', state))) if (c.kind !== 'save') return true;
@@ -1714,7 +1725,8 @@ export const pruneSaves = machines.internalMutation({
       const at = s.kind === 'gone' || s.kind === 'shelved' ? s.at : s.kind === 'asleep' ? s.since : undefined;
       if (at === undefined) continue;
       const days = (await ctx.db.get(row.serviceId))?.limits.deleteAfterDays ?? BOX_LIMITS.deleteAfterDays;
-      if (at > now - days * DAY_MS) continue;
+      // A thread deleted from the app doesn't wait out deleteAfterDays in gone/shelved.
+      if ((s.kind === 'asleep' || row.deletedAt === undefined) && at > now - days * DAY_MS) continue;
       if (s.kind === 'asleep') {
         if (row.providerBoxId === undefined && !row.workAttempts?.length) {
           // No box to retire: its save is all it has. Kept while its thread
@@ -1735,6 +1747,7 @@ export const pruneSaves = machines.internalMutation({
       const save = row.save?.storageId;
       if ((await boxMachine.send(machineCtx, row._id, { type: 'EXPIRE' })).status !== 'done') continue;
       if (save) await deleteIfUnused(ctx, save);
+      if (row.deletedAt !== undefined) await ctx.scheduler.runAfter(0, internal.boxService.purgeDeleted, { boxId: row._id, tries: 0 });
       pruned++;
     }
     if (!page.isDone) await ctx.scheduler.runAfter(0, internal.boxService.pruneSaves, { cursor: page.continueCursor, kind });
@@ -1783,12 +1796,66 @@ export const purgeExpiredBoxes = internalMutation({
   },
 });
 
+// How often, and how many times, a deleted thread's purge looks again while
+// an archive save finishes (SAVE_MS = 10 min) or the provider deletes its kept
+// box; past that, boxMachine transitions (shelve / destroyed / retired) and the
+// 6-hourly crons (pruneSaves / purgeExpiredBoxes) finish it via `deletedAt`.
+const DELETE_AGAIN_MS = 20_000;
+const DELETE_TRIES = 36;
+
+/**
+ * A deleted thread's box (boxes.ts deleteThread): expired now, its save
+ * deleted in the same step as pruneSaves does at deleteAfterDays, then
+ * purged without the second wait (each run carries `deleted` to purgeStep,
+ * and `row.deletedAt` backs it durably across timeouts and crons).
+ */
+export const deleteNow = machines.internalMutation({
+  // `tries`: how often it has waited for a box being put away (one that had failed or was still up is archived first).
+  args: { boxId: v.id('boxes'), tries: v.optional(v.number()) },
+  returns: v.null(),
+  handler: async (machineCtx, { boxId, tries = 0 }) => {
+    const ctx = machineCtx as unknown as MutationCtx;
+    const row = await ctx.db.get('boxes', boxId);
+    if (!row) return null;
+    if (row.boxState.kind === 'archiving' || row.boxState.kind === 'destroying' || row.boxState.kind === 'retiring') {
+      if (tries < DELETE_TRIES) await ctx.scheduler.runAfter(DELETE_AGAIN_MS, internal.boxService.deleteNow, { boxId, tries: tries + 1 });
+      return null;
+    }
+    if (row.boxState.kind === 'gone' || row.boxState.kind === 'shelved') {
+      const save = row.save?.storageId;
+      if ((await boxMachine.send(machineCtx, boxId, { type: 'EXPIRE' })).status !== 'done') return null;
+      if (save) await deleteIfUnused(ctx, save);
+    }
+    await ctx.scheduler.runAfter(0, internal.boxService.purgeDeleted, { boxId, tries: 0 });
+    return null;
+  },
+});
+
+/** The deleted thread's rows, as purgeExpiredBoxes does an expired one's: its kept box first, looked at again until it's gone. */
+export const purgeDeleted = internalMutation({
+  args: { boxId: v.id('boxes'), tries: v.number() },
+  returns: v.null(),
+  handler: async (ctx, { boxId, tries }) => {
+    const row = await ctx.db.get('boxes', boxId);
+    if (!row) return null;
+    const next = await purgeStep(ctx, row, Date.now(), true);
+    if (next === 'purge') {
+      await ctx.scheduler.runAfter(0, internal.boxService.purgeBox, { boxId, deleted: true });
+      return null;
+    }
+    if (next === 'destroy' && tries === 0) await ctx.scheduler.runAfter(0, internal.boxService.destroyBox, { boxId });
+    if (tries < DELETE_TRIES) await ctx.scheduler.runAfter(DELETE_AGAIN_MS, internal.boxService.purgeDeleted, { boxId, tries: tries + 1 });
+    return null;
+  },
+});
+
 // What becomes of an expired box now: nothing yet, its provider box deleted
 // first, or purged.
-async function purgeStep(ctx: MutationCtx, row: Doc<'boxes'>, now: number): Promise<'wait' | 'destroy' | 'purge'> {
+async function purgeStep(ctx: MutationCtx, row: Doc<'boxes'>, now: number, deleted = false): Promise<'wait' | 'destroy' | 'purge'> {
   if (row.boxState.kind !== 'expired' || (row.op && row.op.until > now)) return 'wait';
   const days = (await ctx.db.get('runnerServices', row.serviceId))?.limits.deleteAfterDays ?? BOX_LIMITS.deleteAfterDays;
-  if (row.boxState.at > now - days * DAY_MS) return 'wait';
+  // A thread Mike deleted doesn't wait out its days (boxes.ts deleteThread).
+  if (!deleted && row.deletedAt === undefined && row.boxState.at > now - days * DAY_MS) return 'wait';
   if (row.providerBoxId !== undefined) return 'destroy';
   // Seen running lately (an unadopted machine): the reaper deletes it first.
   if (row.seenRunningAt !== undefined && row.seenRunningAt > now - DAY_MS) return 'wait';
@@ -1808,37 +1875,44 @@ async function purgeStep(ctx: MutationCtx, row: Doc<'boxes'>, now: number): Prom
  * which go as purgeRunner deletes them.
  */
 export const purgeBox = internalMutation({
-  args: { boxId: v.id('boxes') },
+  // `deleted`: its thread was deleted from the app (purgeDeleted), so it doesn't wait out its days.
+  args: { boxId: v.id('boxes'), deleted: v.optional(v.boolean()) },
   returns: v.null(),
-  handler: async (ctx, { boxId }) => {
+  handler: async (ctx, { boxId, deleted }) => {
     const row = await ctx.db.get('boxes', boxId);
-    if (!row || (await purgeStep(ctx, row, Date.now())) !== 'purge') return null;
-    if (await purgeRunnerRows(ctx, row.runnerId)) await ctx.scheduler.runAfter(0, internal.boxService.forgetBox, { boxId });
-    else await ctx.scheduler.runAfter(0, internal.boxService.purgeBox, { boxId });
+    if (!row || (await purgeStep(ctx, row, Date.now(), deleted)) !== 'purge') return null;
+    const again = { boxId, ...(deleted ? { deleted } : {}) };
+    if (await purgeRunnerRows(ctx, row.runnerId)) await ctx.scheduler.runAfter(0, internal.boxService.forgetBox, again);
+    else await ctx.scheduler.runAfter(0, internal.boxService.purgeBox, again);
     return null;
   },
 });
 
 /** The box's own row last, once its runner's rows are gone: PURGE, to purged, and deleted. */
 export const forgetBox = machines.internalMutation({
-  args: { boxId: v.id('boxes') },
+  args: { boxId: v.id('boxes'), deleted: v.optional(v.boolean()) },
   returns: v.null(),
-  handler: async (machineCtx, { boxId }) => {
+  handler: async (machineCtx, { boxId, deleted }) => {
     const ctx = machineCtx as unknown as MutationCtx;
     const row = await ctx.db.get('boxes', boxId);
-    if (!row || (await purgeStep(ctx, row, Date.now())) !== 'purge') return null;
+    if (!row || (await purgeStep(ctx, row, Date.now(), deleted)) !== 'purge') return null;
+    const again = { boxId, ...(deleted ? { deleted } : {}) };
     // Anything of its runner written since (it can't be: no key works for it): back to purgeBox.
     if (await ctx.db.query('runners').withIndex('by_runnerId', (q) => q.eq('runnerId', row.runnerId)).first()) {
-      await ctx.scheduler.runAfter(0, internal.boxService.purgeBox, { boxId });
+      await ctx.scheduler.runAfter(0, internal.boxService.purgeBox, again);
       return null;
     }
     const condemned = await ctx.db.query('boxCondemned').withIndex('by_box_attempt', (q) => q.eq('boxId', boxId)).take(PRUNE_BATCH);
     for (const c of condemned) await ctx.db.delete('boxCondemned', c._id);
     if (condemned.length === PRUNE_BATCH) {
-      await ctx.scheduler.runAfter(0, internal.boxService.forgetBox, { boxId });
+      await ctx.scheduler.runAfter(0, internal.boxService.forgetBox, again);
       return null;
     }
     if ((await boxMachine.send(machineCtx, boxId, { type: 'PURGE' })).status !== 'done') return null;
+    const grant = await ctx.db.query('boxTokenGrants').withIndex('by_box', (q) => q.eq('boxId', boxId)).unique();
+    // A grant is never final (both its states take events): it goes with
+    // its box, forced, or the purge would throw and undo the whole step.
+    if (grant) await grantMachine.purge(machineCtx, grant._id, { force: true });
     await boxMachine.purge(machineCtx, boxId);
     // Its storage count too: a box's runner id is never anyone else's
     // (purgeStep), so nothing goes on from it (purgeRunnerRows keeps it for

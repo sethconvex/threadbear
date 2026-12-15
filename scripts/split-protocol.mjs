@@ -37,7 +37,7 @@ export const FILES = [
   { file: 'connection', title: 'Connection, auth and requests', sections: ['Auth', 'Requests (app to runner)', 'Warm start', 'Models and effort across providers', 'Notifications (runner to app)'] },
   { file: 'types', title: 'Types', sections: ['Types'] },
   { file: 'events', title: 'Events, design reviews and reply buttons', sections: ['Events', 'Design reviews', 'Reviews on the phone', 'Reply buttons'] },
-  { file: 'needs-you', title: 'Needs you: the card a turn ends with', sections: ['Needs you'] },
+  { file: 'needs-you', title: 'Needs you: the card a turn ends with', sections: ['Needs you', 'Wait state'] },
   {
     file: 'updates',
     title: 'Updates and restarts',
@@ -46,8 +46,9 @@ export const FILES = [
   {
     file: 'settings',
     title: 'Agents, settings and pools',
-    sections: ['ACP agents', 'Settings and models', 'Standing instructions', 'Shared memory', 'Explain', 'Hibernate in words', 'Usage history', 'Sandboxed threads (taken out)', 'Pools'],
+    sections: ['ACP agents', 'Settings and models', 'Standing instructions', 'Shared memory', 'Explain', 'Usage history', 'Pools'],
   },
+  { file: 'hibernation', title: 'Hibernating', sections: ['Hibernate in words', 'Or if inbox empties'] },
   {
     file: 'threads',
     title: 'Threads and turns',
@@ -71,13 +72,14 @@ export const FILES = [
     ],
   },
   { file: 'patches', title: 'Patches', sections: ['Patches', 'The Convex panel'] },
-  { file: 'trust', title: "Trusting a folder's patches and hooks", sections: ["Trusting a folder's patches", "Trusting a folder's Claude Code hooks"] },
+  { file: 'trust', title: "Trusting a repo's patches and a folder's hooks", sections: ["Trusting a repo's patches", "Trusting a folder's Claude Code hooks"] },
   { file: 'panels', title: 'Highlights, panels and connectors', sections: ['Highlights', 'Worktrees', 'Showing panels', 'The Browser panel', 'Pull requests', 'Connectors'] },
-  { file: 'projects', title: 'Projects and schedules', sections: ['Projects', 'Project tasks', 'Schedules', 'Recipes'] },
+  { file: 'projects', title: 'Projects and schedules', sections: ['Projects', 'Tasks', 'Notion task boards', 'Schedules', 'Recipes'] },
+  { file: 'coordinators', title: 'Project coordinators', sections: ['Project coordinators'] },
   { file: 'runners', title: "Other runners' threads and sharing", sections: ["Other runners' threads", "Other runners' threads through the backend", 'Asking another runner', 'Sharing'] },
   { file: 'moves', title: 'Moving threads, sync and devices', sections: ['Moving a thread to another runner', 'Sync', 'Devices'] },
   { file: 'keys', title: 'Runner keys and virtual runners', sections: ['Runner keys', 'Virtual runners'] },
-  { file: 'boxes', title: 'Boxes', sections: ['Box keys', 'Box mode'] },
+  { file: 'boxes', title: 'Boxes', sections: ['Box keys', 'Box mode', 'Sandboxed threads (taken out)'] },
   { file: 'tools', title: 'Tools for agents', sections: ['Tools for agents'] },
 ];
 
@@ -91,8 +93,8 @@ const LEVEL = new Map([
   ['Runner protocol (v1)', 1],
   ...[
     'Design reviews', 'Reply buttons', 'Warm start', 'Models and effort across providers', "Mike's releases", 'Your changes to the old app', 'App restarts', 'Handovers',
-    'Stopped background work', 'Stuck background jobs', 'Background wait loops', 'Frozen CLIs', "A dialog on a Mac's screen", "Trusting a folder's patches",
-    "Trusting a folder's Claude Code hooks", 'The Convex panel', 'Worktrees', 'The Browser panel', 'Project tasks', 'Virtual runners', 'Box keys', 'Box mode',
+    'Stopped background work', 'Stuck background jobs', 'Background wait loops', 'Frozen CLIs', "A dialog on a Mac's screen", "Trusting a repo's patches",
+    "Trusting a folder's Claude Code hooks", 'The Convex panel', 'Worktrees', 'The Browser panel', 'Tasks', 'Notion task boards', 'Virtual runners', 'Box keys', 'Box mode',
   ].map((n) => [n, 3]),
   ['Reviews on the phone', 4],
 ]);

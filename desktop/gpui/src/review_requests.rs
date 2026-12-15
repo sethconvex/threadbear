@@ -1,13 +1,12 @@
-// The sidebar's two review sections, above the Inbox (Seth asked, 3 Dec
-// 2026). "Review requests" lists the open pull requests GitHub is waiting on
+// The sidebar's two review sections, above the Inbox. "Review requests" lists the open pull requests GitHub is waiting on
 // the signed-in gh account to review, each with how long it has waited.
 // "Your reviewed PRs" lists that account's own open PRs a person has
 // reviewed, which wait on it to fix or merge, each with the verdict and how
 // long ago it came. The runner's `github.reviewRequests` gives both
 // (docs/protocol/panels.md, "Review requests"); what a row says is
 // threadbear_core::pull_requests' `ReviewRequest` and `ReviewedPr`. A click
-// opens the PR as a link from Highlights does: its tab in the side pane with
-// the inlinePrs experiment, else the browser.
+// opens the PR as a link from Highlights does (`SidePane::follow_link`): its
+// own PR panel, or the browser when PR links are set to open there.
 use crate::app::Threadbear;
 use crate::sidebar::{icon, tipped, Palette, CORNER, LEADING, TILE, TRAILING};
 use crate::style::px;
@@ -16,7 +15,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use serde_json::{json, Value};
+use serde_json::json;
 use threadbear_core::pull_requests::{ReviewRequest, ReviewVerdict, ReviewedPr};
 
 /// The sections' keys among the folded headings (`Threadbear::folded`,
@@ -24,16 +23,17 @@ use threadbear_core::pull_requests::{ReviewRequest, ReviewVerdict, ReviewedPr};
 pub(crate) const REQUESTS_KEY: &str = "reviews";
 pub(crate) const REVIEWED_KEY: &str = "reviewed";
 
-/// How often the lists are read again while the app runs. The runner keeps
-/// its answer a minute, so this is at most one GitHub call every three.
-pub(crate) const POLL_SECS: u32 = 180;
+/// How often the lists are read again while the app runs, from the sidebar's
+/// tick in `SidebarState::new`. The runner keeps its answer a minute, so this
+/// is at most one GitHub call every three.
+pub(crate) const POLL: std::time::Duration = std::time::Duration::from_secs(180);
 
 #[derive(Default)]
 pub(crate) struct ReviewRequests {
-    /// PRs waiting on Mike's review, longest waiting first, as the runner
+    /// PRs waiting on the user's review, longest waiting first, as the runner
     /// sends them.
     pub(crate) list: Vec<ReviewRequest>,
-    /// Mike's own PRs with a review to act on, longest waiting first.
+    /// The user's own PRs with a review to act on, longest waiting first.
     pub(crate) reviewed: Vec<ReviewedPr>,
     /// A `github.reviewRequests` is on its way, so a second isn't sent.
     loading: bool,
@@ -70,7 +70,6 @@ impl Threadbear {
                 this.review_requests.loading = false;
                 if let Ok(v) = answer {
                     let list = ReviewRequest::decode_list(&v["requests"]);
-                    // A runner from before `reviewed` sends none.
                     let reviewed = ReviewedPr::decode_list(&v["reviewed"]);
                     let lists = &mut this.review_requests;
                     if list != lists.list || reviewed != lists.reviewed {
@@ -292,9 +291,9 @@ impl Threadbear {
         .into_any_element()
     }
 
-    /// A row clicked. `SidePane::follow_link` reads this app (the open
-    /// thread, the inlinePrs experiment), which it can't while this click's
-    /// listener is still updating it, so it runs once the listener returns.
+    /// A row clicked. `SidePane::follow_link` reads this app for the open
+    /// thread, which it can't while this click's listener is still updating
+    /// it, so it runs once the listener returns.
     fn open_review_request(&mut self, url: &str, cx: &mut Context<Self>) {
         crate::activity::menu_chosen(Some("Review requests > open".into()), None);
         let (side, url) = (self.side.clone(), url.to_owned());
@@ -302,15 +301,16 @@ impl Threadbear {
     }
 
     /// Both sections for `sidebar_dump`, as drawn: scripts and specs read it.
-    pub(crate) fn review_requests_dump(&self) -> Value {
+    #[cfg(feature = "automation")]
+    pub(crate) fn review_requests_dump(&self) -> serde_json::Value {
         let now = now_ms();
-        let rows: Vec<Value> = self
+        let rows: Vec<serde_json::Value> = self
             .review_requests
             .list
             .iter()
             .map(|r| json!({ "url": r.url, "title": r.title_shown(), "place": r.place(), "waited": r.waited(now), "late": r.late(now), "draft": r.draft }))
             .collect();
-        let reviewed: Vec<Value> = self
+        let reviewed: Vec<serde_json::Value> = self
             .review_requests
             .reviewed
             .iter()

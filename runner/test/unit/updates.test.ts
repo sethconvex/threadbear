@@ -9,12 +9,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { ACP_CHECK_FRESH_MS, CliUpdates, type CliUpdatesHooks } from '../../src/updates/manager.ts';
+import { CODEX_PINS } from '../../src/updates/codex-pins.ts';
 import { UpdateHistory, HISTORY_MAX_LINES, OUTPUT_MAX_BYTES } from '../../src/updates/history.ts';
 import { compareVersions, defaultExec, type Exec } from '../../src/updates/exec.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { CliStatus, Provider } from '../../src/protocol.ts';
-import { testConfig, tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
+import { testConfig } from '../helpers/test-config.ts';
 
 const NATIVE = ['node_modules', '@openai', 'codex-darwin-arm64', 'vendor', 'aarch64-apple-darwin', 'bin', 'codex'];
 const REQUIRED = ['turn/start', 'turn/steer'];
@@ -65,6 +67,7 @@ case "$prefix" in *.partial) ;; *) echo "not a .partial prefix: $prefix" >&2; ex
 native="$prefix/${NATIVE.join('/')}"
 mkdir -p "$prefix/node_modules/@openai/codex/bin" "$(dirname "$native")"
 if [ -f "${root}/fail-$v" ]; then echo "npm ERR! 404 Not Found" >&2; exit 1; fi
+if [ -f "${root}/unpublished-$v" ]; then echo "npm error code E404" >&2; echo "npm error 404 Not Found - GET https://registry.npmjs.org/@openai/codex/-/codex-$v.tgz - Not found" >&2; exit 1; fi
 printf '{"name":"@openai/codex","version":"%s"}\\n' "$v" > "$prefix/node_modules/@openai/codex/package.json"
 echo "// launcher" > "$prefix/node_modules/@openai/codex/bin/codex.js"
 cat > "$native" <<EOS
@@ -99,7 +102,7 @@ const checkSurface = (dir: string) => {
 
 type Hooks = CliUpdatesHooks & { released: [Provider, string][]; pending: boolean; binaries: string[] };
 
-function setup(o: { latest?: Partial<Record<Provider, string>>; env?: NodeJS.ProcessEnv; exec?: Exec; cfg?: Partial<ReturnType<typeof testConfig>> } = {}) {
+function setup(o: { productionPins?: boolean; latest?: Partial<Record<Provider, string>>; env?: NodeJS.ProcessEnv; exec?: Exec; cfg?: Partial<ReturnType<typeof testConfig>> } = {}) {
   const root = tmpDir('tb-updates-');
   const home = path.join(root, 'home');
   fs.mkdirSync(path.join(home, 'run'), { recursive: true });
@@ -130,8 +133,11 @@ function setup(o: { latest?: Partial<Record<Provider, string>>; env?: NodeJS.Pro
   // to do with these temp folders, and at background priority ps can outlast
   // cleanupCodex's 10 s limit, which skips the cleanup a test then checks (2 Nov).
   const exec: Exec = o.exec ?? ((cmd, args, opts) => (cmd === '/bin/ps' ? Promise.resolve({ code: 0, stdout: '', stderr: '' }) : defaultExec(cmd, args, opts)));
-  const make = () =>
-    new CliUpdates({ cfg, log: nullLogger, clock, hooks, env, execPath: npm.execPath, fetchText, exec, random: () => 0, notice: (_l, m) => void notices.push(m), codex: { resolve, checkSurface, testedVersion: '0.164.0' } });
+  const make = (extra: Partial<typeof cfg> = {}) =>
+    new CliUpdates({ cfg: { ...cfg, ...extra }, log: nullLogger, clock, hooks, env, execPath: npm.execPath, fetchText, exec, random: () => 0, notice: (_l, m) => void notices.push(m), codex: { resolve, checkSurface, testedVersion: '0.164.0', installArtifacts: o.productionPins ? undefined : async (folder, version) => {
+      const result = await exec(path.join(root, 'node', 'bin', 'npm'), ['install', '--prefix', folder, '--ignore-scripts', '--registry', 'https://registry.npmjs.org/', `@openai/codex@${version}`], { cwd: root, env: { PATH: '/usr/bin:/bin' } });
+      if (result.code !== 0) throw new Error(`npm install failed: ${result.stdout}${result.stderr}`);
+    } } });
   const u = make();
   const changes: CliStatus[][] = [];
   u.onChange((c) => changes.push(c));
@@ -139,6 +145,7 @@ function setup(o: { latest?: Partial<Record<Provider, string>>; env?: NodeJS.Pro
   return { root, home, cfg, u, make, hooks, clock, claude, npm, fetched, notices, changes, latest, tools };
 }
 
+const latestPin = Object.keys(CODEX_PINS).sort(compareVersions).at(-1);
 const of = (clis: CliStatus[], p: Provider) => clis.find((c) => c.provider === p)!;
 
 test('claude: a check finds it behind; update() returns at once, then succeeds and releases idle sessions', async () => {
@@ -211,7 +218,9 @@ test('nothing installs while a runner restart is pending; it runs once the resta
 
 test('codex: the first start installs the latest into its own copy and activates it', async () => {
   const t = setup();
-  assert.equal(t.u.codexBinary(), path.join(path.dirname(t.npm.execPath), 'codex'), 'the fallback until a copy exists');
+  // No unverified npm codex beside the runner's Node meanwhile (finding 196):
+  // a placeholder that resolveCodexBinary refuses to start.
+  assert.equal(t.u.codexBinary(), path.join(t.tools, '.awaiting-authenticated-install'), 'nothing runs until a verified copy exists');
   t.u.start();
   t.clock.advance(60_000);
   await t.u.settled();
@@ -229,16 +238,21 @@ test('codex: the first start installs the latest into its own copy and activates
   assert.equal(resolve(t.u.codexBinary()).native, true);
 });
 
-test('codex: npm installs from public npm whatever ~/.npmrc says (a stale company token gave E401)', async () => {
-  const npmArgs: string[][] = [];
-  const t = setup({ exec: (cmd, args, opts) => { if (cmd.endsWith('/npm')) npmArgs.push(args); return cmd === '/bin/ps' ? Promise.resolve({ code: 0, stdout: '', stderr: '' }) : defaultExec(cmd, args, opts); } });
-  t.u.start();
-  t.clock.advance(60_000);
+test('codex: stable releases appear beyond the built-in pins, prereleases stay out', async () => {
+  const t = setup({ productionPins: true, latest: { codex: '9.9.9' }, cfg: { cliUpdates: { claude: 'notify', codex: 'notify', checkMinutes: 60, keepCodexVersions: 2 } } });
+  t.u.check('codex');
   await t.u.settled();
-  t.u.stop();
-  assert.equal(npmArgs.length, 1);
-  const i = npmArgs[0].indexOf('--registry');
-  assert.ok(i >= 0 && npmArgs[0][i + 1] === 'https://registry.npmjs.org/', npmArgs[0].join(' '));
+  assert.equal(of(t.u.list(), 'codex').latestVersion, '9.9.9');
+  assert.deepEqual(t.npm.installs(), []);
+  t.latest.codex = '10.0.0-alpha.1';
+  t.u.check('codex');
+  await t.u.settled();
+  assert.equal(of(t.u.list(), 'codex').latestVersion, '9.9.9');
+  t.u.update('codex', { version: '10.0.0-alpha.1', force: true });
+  await t.u.settled();
+  assert.equal(of(t.u.list(), 'codex').update?.state, 'failed');
+  assert.match(of(t.u.list(), 'codex').update?.message ?? '', /stable/);
+  assert.deepEqual(t.npm.installs(), []);
 });
 
 test('codex: a version whose schema lacks a method we use is held; the first start falls back to the tested one; force installs it anyway', async () => {
@@ -458,6 +472,25 @@ test('codex: going back holds the version left behind, so a check doesn\'t put i
   assert.deepEqual(t.npm.installs(), ['0.164.0', '0.165.0', '0.166.0', '0.165.0']);
 });
 
+test('codex: a release npm lists before its download is up waits for the next check, not a failure', async () => {
+  const t = setup();
+  t.u.update('codex', { version: '0.164.0' });
+  await t.u.settled();
+  fs.writeFileSync(path.join(t.root, 'unpublished-0.165.0'), '');
+  t.u.update('codex', { version: '0.165.0' });
+  await t.u.settled();
+  let c = of(t.u.list(), 'codex');
+  assert.equal(c.update?.state, 'unchanged');
+  assert.match(c.update?.message ?? '', /isn't ready to download yet/);
+  assert.equal(c.installedVersion, '0.164.0');
+  // Once it's up, the next try installs it.
+  fs.rmSync(path.join(t.root, 'unpublished-0.165.0'));
+  t.u.update('codex', { version: '0.165.0' });
+  await t.u.settled();
+  c = of(t.u.list(), 'codex');
+  assert.equal(c.installedVersion, '0.165.0');
+});
+
 test('codex: a failed install leaves no .partial folder and changes nothing', async () => {
   const t = setup();
   t.u.update('codex', { version: '0.164.0' });
@@ -471,7 +504,7 @@ test('codex: a failed install leaves no .partial folder and changes nothing', as
   assert.equal(c.installedVersion, '0.164.0');
   assert.deepEqual(fs.readdirSync(t.tools).filter((n) => !n.startsWith('.')).sort(), ['0.164.0', 'current', 'state.json']);
   const failed = new UpdateHistory(t.home).entries().find((e) => e.action === 'install' && !e.ok);
-  assert.match(String(failed?.output), /404 Not Found/);
+  assert.match(String(failed?.message ?? failed?.output), /404 Not Found/);
   // One left by a runner that died mid-install goes at the next start.
   fs.mkdirSync(path.join(t.tools, '0.170.0.partial', 'node_modules'), { recursive: true });
   t.u.start();
@@ -573,7 +606,7 @@ test('no version lookups with CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC; a failed
   assert.equal(of(u.u.list(), 'claude').latestVersion, '2.1.311');
 });
 
-test('checks run a minute after start, then hourly', async () => {
+test('Codex checks every five minutes while Claude stays hourly', async () => {
   const t = setup();
   t.u.setPolicy('claude', 'notify');
   t.u.setPolicy('codex', 'notify');
@@ -584,9 +617,16 @@ test('checks run a minute after start, then hourly', async () => {
   t.clock.advance(1_000);
   await t.u.settled();
   assert.equal(t.fetched.length, 2);
-  t.clock.advance(60 * 60_000);
+  t.clock.advance(5 * 60_000 - 1);
   await t.u.settled();
-  assert.equal(t.fetched.length, 4);
+  assert.equal(t.fetched.length, 2);
+  t.clock.advance(1);
+  await t.u.settled();
+  assert.equal(t.fetched.length, 3);
+  assert.match(t.fetched[2], /codex/);
+  t.clock.advance(55 * 60_000);
+  await t.u.settled();
+  assert.equal(t.fetched.filter((u) => u.includes('claude')).length, 2);
   t.u.stop();
 });
 
@@ -601,6 +641,58 @@ test('two failed starts on a version send one warning', () => {
   t.u.sessionStarted('claude', '2.1.312', true);
   t.u.sessionStarted('claude', '2.1.312', false);
   assert.equal(t.notices.length, 1, 'a success in between resets the count');
+  t.u.sessionStarted('antigravity', '1.4.5', false);
+  t.u.sessionStarted('antigravity', '1.4.5', false);
+  assert.equal(t.notices[1], 'Antigravity 1.4.5 failed to start twice.');
+});
+
+// Antigravity's --version prints only its build date, so it never had one,
+// and its failed starts never warned.
+test('a CLI whose version is unknown still warns, by name, after two failed starts', () => {
+  const t = setup();
+  t.u.sessionStarted('antigravity', undefined, false);
+  // One that got going and said its version there resets the count.
+  t.u.sessionStarted('antigravity', '1.4.5', true);
+  t.u.sessionStarted('antigravity', undefined, false);
+  assert.deepEqual(t.notices, []);
+  t.u.sessionStarted('antigravity', undefined, false);
+  t.u.sessionStarted('antigravity', undefined, false);
+  assert.deepEqual(t.notices, ['Antigravity failed to start twice.']);
+});
+
+test('the Claude hint never names the broken version to go back to', async () => {
+  const t = setup();
+  t.u.setPolicy('claude', 'notify');
+  t.u.check('claude');
+  await t.u.settled();
+  // 2.1.310 was there when the runner started: nothing known to go back to.
+  t.u.sessionStarted('claude', '2.1.310', false);
+  t.u.sessionStarted('claude', '2.1.310', false);
+  assert.equal(t.notices.length, 1);
+  assert.doesNotMatch(t.notices[0], /claude install 2\.1\.310/);
+  // Updated from 2.1.310, it's 2.1.310 to go back to.
+  t.u.update('claude');
+  await t.u.settled();
+  t.u.sessionStarted('claude', '2.1.311', false);
+  t.u.sessionStarted('claude', '2.1.311', false);
+  assert.equal(t.notices[1], 'Claude Code 2.1.311 failed to start twice. To go back: claude install 2.1.310');
+});
+
+test("the Codex hint offers going back only when Threadbear's own copy is the one running", async () => {
+  const t = setup();
+  t.u.update('codex', { version: '0.164.0' });
+  await t.u.settled();
+  t.u.update('codex', { version: '0.165.0' });
+  await t.u.settled();
+  const external = path.join(t.root, 'external-codex');
+  script(path.join(external, 'bin', 'codex'), 'exit 1');
+  fs.writeFileSync(path.join(external, 'package.json'), '{"name":"@openai/codex","version":"0.165.0"}');
+  const own = t.make({ codexPath: path.join(external, 'bin', 'codex') });
+  own.sessionStarted('codex', '0.165.0', false);
+  own.sessionStarted('codex', '0.165.0', false);
+  t.u.sessionStarted('codex', '0.165.0', false);
+  t.u.sessionStarted('codex', '0.165.0', false);
+  assert.deepEqual(t.notices, ['Codex 0.165.0 failed to start twice.', 'Codex 0.165.0 failed to start twice. Go back to 0.164.0 in Usage.']);
 });
 
 test('updates.ndjson keeps the last 500 lines and 10 KB of output each', () => {
@@ -629,13 +721,13 @@ test('compareVersions orders releases and pre-releases', () => {
   assert.deepEqual([...vs].sort(compareVersions), ['0.99.1', '0.164.0', '0.165.0-alpha.2', '0.165.0-alpha.10', '0.165.0', '1.0.0']);
 });
 
-function acpSetup(o: { missing?: boolean; env?: NodeJS.ProcessEnv; version?: () => string; fail?: boolean } = {}) {
+function acpSetup(o: { missing?: boolean; env?: NodeJS.ProcessEnv; version?: () => string; fail?: boolean; failOutput?: string } = {}) {
   const calls: string[][] = [];
   const exec: Exec = async (cmd, args) => {
     if (cmd === '/bin/opencode') {
       calls.push(args);
       if (args[0] === '--version') return { code: 0, stdout: `${(o.version ?? (() => '1.0.0'))()}\n`, stderr: '' };
-      return o.fail ? { code: 1, stdout: '', stderr: 'no network\n' } : { code: 0, stdout: '', stderr: '' };
+      return o.fail ? { code: 1, stdout: '', stderr: o.failOutput ?? 'no network\n' } : { code: 0, stdout: '', stderr: '' };
     }
     return { code: 1, stdout: '', stderr: '' };
   };
@@ -708,6 +800,22 @@ test('a failed update says why', async () => {
   assert.match(String(row.update?.message), /no network/);
 });
 
+test('a failed update that prints in colour says why without the escapes', async () => {
+  const c = acpSetup({ fail: true, failOutput: '\u001b[90m┌\u001b[39m  Upgrade\n\u001b[90m│\u001b[39m\n\u001b[31m■\u001b[39m  npm exited with EACCES\r\n\u001b[90m—\u001b[39m Failed\n' });
+  c.u.update('opencode');
+  await c.u.settled();
+  const message = String(c.u.list().find((r) => r.provider === 'opencode')!.update?.message);
+  assert.equal(message, 'npm exited with EACCES');
+});
+
+test('a failed update with letter box markers says why', async () => {
+  const c = acpSetup({ fail: true, failOutput: '\u001b[90mT\u001b[39m  Upgrade\n\u001b[90m|\u001b[39m\n\u001b[31mx\u001b[39m  Could not detect the installation method.\n\u001b[90m|\u001b[39m\n\u001b[90m—\u001b[39m  Failed\n\n' });
+  c.u.update('opencode');
+  await c.u.settled();
+  const message = String(c.u.list().find((r) => r.provider === 'opencode')!.update?.message);
+  assert.equal(message, 'Could not detect the installation method.');
+});
+
 test('THREADBEAR_CLI_UPDATES=off covers them too', async () => {
   const c = acpSetup({ env: { PATH: '/usr/bin:/bin', THREADBEAR_CLI_UPDATES: 'off' } });
   c.u.update('opencode');
@@ -729,4 +837,272 @@ test('a routine check keeps an ACP agent\'s version', async () => {
   await c.u.settled();
   await (c.u as unknown as { refreshInstalled(): Promise<void> }).refreshInstalled();
   assert.equal(c.u.list().find((r) => r.provider === 'opencode')!.installedVersion, '1.0.0');
+});
+
+test('codex: with no copy of its own yet, the first start installs one at once, not after the first check', async () => {
+  const t = setup();
+  t.u.start();
+  await t.u.settled();
+  assert.deepEqual(t.npm.installs(), ['0.165.0']);
+  assert.equal(t.u.codexBinary(), path.join(t.tools, 'current'));
+  // The first check a minute on finds the copy there, and installs nothing more.
+  t.clock.advance(60_000);
+  await t.u.settled();
+  t.u.stop();
+  assert.deepEqual(t.npm.installs(), ['0.165.0']);
+});
+
+test('codex: the first check landing while the first-start install still runs doesn\'t start a second one', async () => {
+  const t = setup();
+  t.u.start();
+  // The scheduled check fires before the first-start install has even looked up the latest.
+  t.clock.advance(60_000);
+  t.u.check('codex');
+  await t.u.settled();
+  t.u.stop();
+  assert.deepEqual(t.npm.installs(), ['0.165.0']);
+  assert.equal(of(t.u.list(), 'codex').update?.state, 'succeeded');
+});
+
+test('codex: no install at start with a copy already there, with updates on Notify, or with codexPath set', async () => {
+  const t = setup();
+  t.u.update('codex', { version: '0.164.0' });
+  await t.u.settled();
+  const again = t.make();
+  again.start();
+  await again.settled();
+  again.stop();
+  assert.deepEqual(t.npm.installs(), ['0.164.0'], 'the copy there stays until the first check');
+  const n = setup();
+  n.u.setPolicy('codex', 'notify');
+  n.u.start();
+  await n.u.settled();
+  n.u.stop();
+  assert.deepEqual(n.npm.installs(), []);
+  const byHand = setup({ cfg: { codexPath: '/nowhere/codex' } });
+  byHand.u.start();
+  await byHand.u.settled();
+  byHand.u.stop();
+  assert.deepEqual(byHand.npm.installs(), []);
+});
+
+test('codex: a missing CLI is only a quiet note while its own copy is on its way, and a warning once that fails (it sat in the error bar, 14 Nov)', async () => {
+  const t = setup();
+  const waiting = t.u.missingCodexNotice();
+  assert.equal(waiting?.level, 'info');
+  assert.match(waiting!.message, /installed its own copy/);
+  fs.writeFileSync(path.join(t.root, 'fail-0.165.0'), '');
+  fs.writeFileSync(path.join(t.root, 'fail-0.164.0'), '');
+  t.u.start();
+  await t.u.settled();
+  assert.equal(of(t.u.list(), 'codex').update?.state, 'failed');
+  assert.equal(t.u.missingCodexNotice()?.level, 'warning');
+  // Apps already connected hear it too, once.
+  assert.equal(t.notices.filter((m) => /codex CLI isn't at/.test(m)).length, 1);
+  t.u.check('codex');
+  await t.u.settled();
+  assert.equal(t.notices.filter((m) => /codex CLI isn't at/.test(m)).length, 1, 'not again on every retry');
+  fs.rmSync(path.join(t.root, 'fail-0.165.0'));
+  t.u.update('codex', { version: '0.165.0' });
+  await t.u.settled();
+  t.u.stop();
+  assert.equal(t.u.missingCodexNotice(), undefined, 'gone once the copy is there');
+});
+
+test('codex: a missing CLI nothing will install is a warning that says what to do', () => {
+  const byHand = setup({ cfg: { codexPath: '/nowhere/codex' } });
+  assert.deepEqual(byHand.u.missingCodexNotice(), { level: 'warning', message: "The codex CLI isn't at /nowhere/codex (codexPath in runner.json), so Codex threads can't start." });
+  const off = setup({ cfg: { cliUpdates: { claude: 'auto', codex: 'off', checkMinutes: 60, keepCodexVersions: 2 } } });
+  assert.equal(off.u.missingCodexNotice()?.level, 'warning');
+  assert.match(off.u.missingCodexNotice()!.message, /Install @openai\/codex next to the runner's Node/);
+  const envOff = setup({ env: { PATH: '/usr/bin:/bin', THREADBEAR_CLI_UPDATES: 'off' } });
+  assert.match(envOff.u.missingCodexNotice()!.message, /Install @openai\/codex next to the runner's Node/);
+  const notify = setup();
+  notify.u.setPolicy('codex', 'notify');
+  assert.equal(notify.u.missingCodexNotice()?.level, 'warning');
+  assert.match(notify.u.missingCodexNotice()!.message, /Automatic in Usage/);
+  const quiet = setup({ env: { PATH: '/usr/bin:/bin', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' } });
+  assert.equal(quiet.u.missingCodexNotice()?.level, 'warning', 'no lookups, so no first install either');
+  assert.match(quiet.u.missingCodexNotice()!.message, /Install @openai\/codex next to the runner's Node/i);
+});
+
+test('codex: a first install whose latest is held and whose tested version failed tries the tested one again next time (Gemini\'s review)', async () => {
+  const t = setup();
+  fs.writeFileSync(path.join(t.root, 'drop-0.165.0'), '');
+  fs.writeFileSync(path.join(t.root, 'fail-0.164.0'), '');
+  t.u.start();
+  await t.u.settled();
+  assert.deepEqual(t.npm.installs(), ['0.165.0', '0.164.0']);
+  assert.equal(t.u.missingCodexNotice()?.level, 'warning');
+  assert.match(t.u.missingCodexNotice()!.message, /tries again at the next five-minute check/);
+  fs.rmSync(path.join(t.root, 'fail-0.164.0'));
+  t.u.check('codex');
+  await t.u.settled();
+  t.u.stop();
+  assert.equal(t.u.codexBinary(), path.join(t.tools, 'current'));
+  assert.equal(fs.readlinkSync(path.join(t.tools, 'current')), '0.164.0');
+  // A plain Update does the same (Codex's second review).
+  const u = setup();
+  fs.writeFileSync(path.join(u.root, 'drop-0.165.0'), '');
+  fs.writeFileSync(path.join(u.root, 'fail-0.164.0'), '');
+  u.u.start();
+  await u.u.settled();
+  fs.rmSync(path.join(u.root, 'fail-0.164.0'));
+  u.u.update('codex');
+  await u.u.settled();
+  u.u.stop();
+  assert.equal(fs.readlinkSync(path.join(u.tools, 'current')), '0.164.0');
+});
+
+test('codex: Update with no copy yet and no latest known installs the newest pinned version, rather than failing and warning (Gemini\'s review)', async () => {
+  const quiet = setup({ env: { PATH: '/usr/bin:/bin', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' } });
+  quiet.u.update('codex');
+  await quiet.u.settled();
+  assert.equal(of(quiet.u.list(), 'codex').installedVersion, latestPin);
+  // Pressed while the first start's own install is still looking up the latest.
+  const t = setup();
+  t.u.start();
+  t.u.update('codex');
+  await t.u.settled();
+  t.u.stop();
+  assert.equal(of(t.u.list(), 'codex').update?.state, 'succeeded');
+  assert.deepEqual(t.notices, []);
+});
+
+test('codex: once a first install has failed, a retry under way still reads as a warning, so an app connecting then hears it (Gemini\'s review)', async () => {
+  const t = setup();
+  fs.writeFileSync(path.join(t.root, 'fail-0.165.0'), '');
+  fs.writeFileSync(path.join(t.root, 'fail-0.164.0'), '');
+  t.u.start();
+  await t.u.settled();
+  t.hooks.pending = true;
+  t.u.check('codex');
+  await t.u.settled();
+  assert.equal(of(t.u.list(), 'codex').update?.state, 'waiting');
+  assert.equal(t.u.missingCodexNotice()?.level, 'warning');
+  t.u.stop();
+});
+
+test('defaultExec resolves non-zero when execFile throws synchronously', async () => {
+  // NUL in the path makes Node's execFile throw synchronously on every OS.
+  const badArg = await defaultExec('bad\0claude', ['--version'], { timeoutMs: 5000 });
+  assert.notEqual(badArg.code, 0);
+  assert.ok(badArg.error && badArg.error.length > 0);
+  if (process.platform === 'darwin') {
+    // On macOS, a script without a shebang throws ENOEXEC synchronously.
+    const root = tmpDir();
+    const bad = path.join(root, 'claude');
+    fs.writeFileSync(bad, 'echo broken\n', { mode: 0o755 });
+    const r = await defaultExec(bad, ['--version'], { timeoutMs: 5000 });
+    assert.notEqual(r.code, 0);
+    assert.ok(r.error && r.error.length > 0);
+  }
+});
+
+test('codex: a broken claude lookup does not block bootstrapping managed Codex', async () => {
+  const root = tmpDir();
+  const badClaude = path.join(root, 'bin', 'claude');
+  fs.mkdirSync(path.dirname(badClaude), { recursive: true });
+  fs.writeFileSync(badClaude, 'echo broken\n', { mode: 0o755 });
+  const t = setup({
+    cfg: { claudePath: badClaude },
+    exec: (cmd, args, opts) => {
+      if (cmd === badClaude) return Promise.reject(new Error('spawn ENOEXEC'));
+      if (cmd === '/bin/ps') return Promise.resolve({ code: 0, stdout: '', stderr: '' });
+      return defaultExec(cmd, args, opts);
+    },
+  });
+  t.u.start();
+  await t.u.settled();
+  t.u.stop();
+  assert.equal(t.u.codexBinary(), path.join(t.tools, 'current'));
+  assert.equal(fs.readlinkSync(path.join(t.tools, 'current')), '0.165.0');
+  assert.equal(of(t.u.list(), 'codex').installedVersion, '0.165.0');
+  assert.equal(t.u.missingCodexNotice(), undefined);
+});
+
+test('Codex bootstrap tries the newest known good release if a newer one cannot be installed', async () => {
+  const t = setup({ latest: { codex: '9.9.9' } });
+  fs.writeFileSync(path.join(t.root, 'fail-9.9.9'), '');
+  t.u.check('codex');
+  await t.u.settled();
+  assert.equal(of(t.u.list(), 'codex').installedVersion, latestPin);
+  t.u.start();
+  t.clock.advance(60_000);
+  await t.u.settled();
+  t.u.stop();
+  assert.deepEqual(t.npm.installs(), ['9.9.9', latestPin]);
+});
+
+test('automatic Codex retries respect Notify and back off only the failed version', async () => {
+  const t = setup();
+  t.u.update('codex', { version: '0.164.0' });
+  await t.u.settled();
+  t.hooks.pending = true;
+  t.u.check('codex');
+  await t.u.settled();
+  t.u.setPolicy('codex', 'notify');
+  t.hooks.pending = false;
+  t.clock.advance(60_000);
+  await t.u.settled();
+  assert.deepEqual(t.npm.installs(), ['0.164.0']);
+
+  fs.writeFileSync(path.join(t.root, 'fail-0.165.0'), '');
+  t.u.setPolicy('codex', 'auto');
+  await t.u.settled();
+  t.u.start();
+  t.clock.advance(60_000);
+  await t.u.settled();
+  assert.deepEqual(t.npm.installs(), ['0.164.0', '0.165.0']);
+  t.latest.codex = '0.166.0';
+  t.clock.advance(5 * 60_000);
+  await t.u.settled();
+  assert.equal(of(t.u.list(), 'codex').installedVersion, '0.166.0');
+  t.u.stop();
+});
+
+test('a Codex release whose signed bundles are still publishing waits for the next check', async (ctx) => {
+  const t = setup({ productionPins: true });
+  const fetch = ctx.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 404 }));
+  t.u.update('codex', { version: '9.9.9' });
+  await t.u.settled();
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(of(t.u.list(), 'codex').update?.state, 'unchanged');
+  assert.match(of(t.u.list(), 'codex').update?.message ?? '', /next check/);
+});
+
+test('an incompatible bootstrap fallback cannot displace a newer hold', async () => {
+  const t = setup({ latest: { codex: '9.9.9' }, cfg: { cliUpdates: { claude: 'off', codex: 'auto', checkMinutes: 60, keepCodexVersions: 4 } } });
+  for (const version of ['9.9.9', latestPin]) fs.writeFileSync(path.join(t.root, 'drop-' + version), '');
+  t.u.start();
+  await t.u.settled();
+  t.clock.advance(60_000);
+  await t.u.settled();
+  t.u.stop();
+  assert.equal(of(t.u.list(), 'codex').installedVersion, '0.164.0');
+  assert.equal(of(t.u.list(), 'codex').hold?.version, '9.9.9');
+  const again = t.make();
+  again.start();
+  await again.settled();
+  again.update('codex', { version: latestPin });
+  await again.settled();
+  assert.equal(of(again.list(), 'codex').installedVersion, '0.164.0');
+  assert.equal(of(again.list(), 'codex').hold?.version, '9.9.9');
+  again.stop();
+});
+
+test('cancelling a deferred automatic Codex install leaves manual updates alone', async () => {
+  const t = setup();
+  t.hooks.pending = true;
+  t.u.check('codex');
+  await t.u.settled();
+  assert.equal(of(t.u.list(), 'codex').update?.state, 'waiting');
+  t.u.setPolicy('codex', 'notify');
+  t.hooks.pending = false;
+  t.u.update('codex', { version: '0.164.0' });
+  await t.u.settled();
+  t.clock.advance(60_000);
+  await t.u.settled();
+  assert.equal(of(t.u.list(), 'codex').update?.state, 'succeeded');
+  assert.deepEqual(t.notices, []);
 });

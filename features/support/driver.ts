@@ -1,12 +1,14 @@
-// What a spec can do to an app and read back. Both apps take the same JSON
-// commands (app/README.md, "Seeing and driving it from a script") and give the
-// same `dump`, so the steps never ask which app they're driving. Only the
-// handful of things one app can't name the same way are methods here.
+// What a spec can do to the GPUI app and read back: its scripted JSON
+// commands and its `dump` (the `automation` feature, desktop/README.md). The
+// Swift app took the same commands until it was deleted (2 Dec 2026), so some
+// notes below still say "GPUI only".
 export type Row = {
   id: string;
   kind: string;
   text: string;
   expanded?: boolean;
+  /** A schedule's or another thread's message, folded: the words its line shows. */
+  gist?: string;
   seq?: number;
   turn?: string;
   inGroup?: boolean;
@@ -75,10 +77,20 @@ export type Dump = {
     archived: number;
     /** The Inbox's sort: "needsYou", "newest" or "oldest". */
     sort?: string;
+    /** What the Inbox is grouped by: "none", "project", "folder" or "machine" (GPUI only). */
+    group?: string;
+    /** The Inbox's groups, top to bottom, while it's grouped (GPUI only). */
+    groups?: { title: string; count: number; folded: boolean }[];
     /** Before the runner's first list: the grey loading rows are showing. */
     loading?: boolean;
     /** The Threads panel has the keyboard, for its arrows and Esc (GPUI only). */
     keyboard?: boolean;
+    /** The section key currently being dragged to reorder, if any (GPUI only). */
+    dragging?: string | null;
+    /** Title of the open section currently pinned as a sticky header, if any (GPUI only). */
+    stickySection?: string | null;
+    /** Vertical scroll offset of the Threads sidebar list in points (GPUI only). */
+    scrollTop?: number;
   };
   /** The line under the bar when the thread can't go on where it is (LimitBanner). */
   limit?: { text: string; button?: string | null; carryOn?: string | null } | null;
@@ -95,9 +107,25 @@ export type Dump = {
     detail?: { title: string; usage: string; description?: string | null; now?: string | null; also?: string | null; origin: string; path?: string | null; buttons: string[] } | null;
     note?: string | null;
   } | null;
+  /** The # thread picker over the composer while it's open (GPUI only). */
+  threadPicker?: { query: string; threads: { id: string; title: string; folder: string }[]; picked?: string | null } | null;
   /** ⌘K's box while it's up: what's typed, each group's entries as their
    *  lines read ("Inbox | ⌘1"), and the pick's title. */
-  anything?: { query: string; groups: { title: string; items: string[] }[]; picked?: string | null; recent: string[] } | null;
+  anything?: {
+    query: string;
+    /** The words the groups are for: behind `query` while a search is out. */
+    matched?: string;
+    groups: { title: string; items: string[]; note?: string | null }[];
+    /** The threads listed that something else started: the symbol in each
+     *  one's icon (the sidebar's) and what hovering its row says. */
+    startedBy?: { group: string; title: string; symbol: string; tip: string }[];
+    picked?: string | null;
+    /** The pick is one of the threads the librarian found. */
+    pickedFound?: boolean;
+    recent: string[];
+    /** Describing a thread to the librarian (experiment askBox). */
+    librarian?: { on: boolean; state: 'quiet' | 'offer' | 'looking' | 'found' | 'failed'; found: { title: string; detail: string; brief?: string | null; sure: boolean }[] };
+  } | null;
   /** The Move sheet while it's up. */
   moveSheet?: { title: string; subtitle: string; folder: string; login: string; problems: string[]; leftBehind: string[]; clone?: string | null; cloneFrom?: string | null; asking: boolean; canMove: boolean } | null;
   decisions?: string[] | null;
@@ -110,6 +138,8 @@ export type Dump = {
     hasMoreAbove?: boolean;
     /** The spinner in the middle while it's read (the GPUI app's; the Swift dump has only `state`). */
     spinner?: boolean;
+    /** The find bar over the transcript while it's up (GPUI only): its line ("upload: 2 of 5") and the row with the picked match. */
+    threadFind?: { line: string; row: string | null } | null;
     rows: Row[];
   };
   banner?: { style: string; text: string; detail?: string } | null;
@@ -117,12 +147,14 @@ export type Dump = {
   subagent?: string | null;
   /** The error bar's text, when it's up. */
   error?: string | null;
+  /** Pending visitor access requests on private hosted HTML pages (GPUI). */
+  artifactAccessRequests?: { id: string; slug: string; title: string; requesterName?: string | null; requestedAt: number; resolving?: string | null }[];
   /** The window's panels, in one line ("row[threads (no title) 29% | thread 47% | ...]"). */
   dock?: string;
   /** The Threads panel is on screen: in the layout and not folded away with ⌘/. */
   threadsShowing?: boolean;
   /** Threads open in panels of their own: whether each one's tab is showing, and its transcript. */
-  threadPanels?: { id: string; title: string; showing: boolean; transcript?: Dump['transcript'] | null }[];
+  threadPanels?: { id: string; title: string; showing: boolean; transcript?: Dump['transcript'] | null; mode?: string | null; archived?: boolean }[];
   /** The thread the main panel says is open in its own panel. */
   openElsewhere?: string | null;
   /** The keys shown beside the buttons while ⌘ is held ("Threads ⌘1"). */
@@ -133,6 +165,7 @@ export type Dump = {
   zoom?: number;
   /** The thread the Archived note names, while it's up. */
   archivedNote?: string | null;
+  archivedNoteHibernated?: boolean | null;
   /** The last archive or hibernate flight: where the page started (the
    * transcript, in window points from the top left) and aimed, and once it
    * landed, where the heading's box was. */
@@ -150,7 +183,7 @@ export type Dump = {
     slidOff: string | null;
     cardArrived: number | null;
     confetti?: { anchor: string; popped: boolean } | null;
-    /** The answer whose button last filled, as "ask:option" from 0. */
+    /** The answer whose tick last animated, as "ask:option" from 0. */
     answerFilled?: string | null;
     /** How many pictures have dropped into the box. */
     picturesDropped?: number | null;
@@ -166,8 +199,8 @@ export type Dump = {
   /** The panel bar's title line and its buttons' tips. */
   header?: { title?: string; renaming?: boolean; backTip?: string; forwardTip?: string; shared?: boolean };
   /** The activity bar and the right rail, as drawn. */
-  rails?: { activity: RailButton[]; right: RailButton[] };
-  /** What the activity bar's Runners, Updates and Connectors panels say, a line each. */
+  rails?: { activity: RailButton[]; right: RailButton[]; names?: boolean };
+  /** What Settings › Runners, the Updates panel and Settings › Connectors say, a line each. `shown` for the two in Settings: the window is on that section. */
   runners?: PanelLines;
   updates?: PanelLines;
   connectors?: PanelLines;
@@ -191,17 +224,18 @@ export type Dump = {
 };
 
 export type Rect = { x: number; y: number; width: number; height: number };
-export type Flight = { to: 'archive' | 'hibernate'; thread?: string | null; start: Rect; end?: { x: number; y: number } | null; onHeading: boolean; landed: boolean; landedBox?: Rect | null };
+type Flight = { to: 'archive' | 'hibernate'; thread?: string | null; start: Rect; end?: { x: number; y: number } | null; onHeading: boolean; landed: boolean; landedBox?: Rect | null };
 
 /** `dot` is the accent dot (something only you can do), `quietDot` the grey one. */
 /** `nextVersion` (Updates only): what its icon shows of the next version, a turning ring while it's on its way and green once it's ready. */
-export type RailButton = { title: string; badge?: number | null; dot?: boolean; quietDot?: boolean; nextVersion?: 'none' | 'coming' | 'ready'; active: boolean };
+type RailButton = { title: string; tip?: string; badge?: number | null; dot?: boolean; quietDot?: boolean; nextVersion?: 'none' | 'coming' | 'ready'; active: boolean };
 
 /** One of the activity bar's panels: whether it's on show, and what it says. */
-export type PanelLines = { shown: boolean; lines: string[] };
+/** `docked`: in the layout, in front of its tab group or behind another tab (GPUI only). */
+type PanelLines = { shown: boolean; docked?: boolean; lines: string[] };
 
 export interface Driver {
-  readonly name: 'swift' | 'gpui';
+  readonly name: 'gpui';
   start(): Promise<void>;
   /** Runs one command and returns its result line. Throws if it failed. */
   do(cmd: Record<string, unknown>, timeoutSeconds?: number): Promise<string>;
@@ -210,14 +244,13 @@ export interface Driver {
   shot(file: string): Promise<void>;
   /** Quits the app and opens it again, keeping its data and its settings. */
   relaunch(between?: () => void): Promise<void>;
-  /** The app's own log so far (the connection, failed requests, notices),
-   * as `dev-app.sh log` shows the Swift app's. */
+  /** The app's own log so far (the connection, failed requests, notices). */
   appLog(): Promise<string>;
   stop(): Promise<void>;
 }
 
 export const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 
-/** What a command answered, past the "ok" (the Swift app's lines start
- * "<cmd> ok ...", the GPUI app's just "ok ..."). */
+/** What a command answered, past the "ok" (the GPUI app's lines start
+ * "ok ..."; the Swift app's started "<cmd> ok ..."). */
 export const okValue = (out: string) => out.replace(/^(\S+ )?ok ?/, '').trim();

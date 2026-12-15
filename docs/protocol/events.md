@@ -7,7 +7,7 @@ Part of the runner protocol. [docs/protocol.md](../protocol.md) has the rules fo
 ### Design reviews
 
 `show_options` gives the calling thread a durable review of pictures,
-videos and pages. It returns
+videos, sounds and pages. It returns
 promptly, with the review's id and the `review:<id>` link that opens it
 from an ask or a message (see Needs you); the agent may finish its turn
 while Mike reviews the options.
@@ -22,7 +22,7 @@ their own (A2, A3) that couldn't be picked; Mike also picked more than one
 or none, and answered most reviews in the thread in his own words (4 Nov
 2026), hence several picks, `none` and `reply`.
 
-It's only for options that are seen: images, videos, page designs. A
+It's only for options that are seen or heard: images, videos, sounds, page designs. A
 thread put a research shortlist in one as a page of text per option, and
 Mike found comparing words there pointless (20 Nov 2026), so the tool and
 the instructions send options in words to the reply instead.
@@ -41,9 +41,13 @@ a paragraph.
 // images: pictures pasted into the reply, each placed by a [Picture N] in
 // reply, as a message's are (see Reply pictures, below).
 type ReviewDraft = { pickedId?: string, pickedIds?: string[], notes: Record<string, string>, reply?: string, images?: ImageRef[], none?: true }
-// media: a video (video/mp4, video/quicktime) or an HTML page (text/html)
-// the window plays or shows in place of image, which is then its still.
-type ReviewShot = { title?: string, image: ImageRef, media?: ImageRef }
+// media: a video (video/mp4, video/quicktime), a sound (audio/mpeg,
+// audio/mp4, audio/aac, audio/wav) or an HTML page (text/html) the window
+// plays or shows in place of image, which is then its still (a sound's is
+// its waveform). note: what the agent says about this one shot, markdown,
+// shown under it (the option's note is about the option); for a sound, a
+// clip or how something behaves, where there's no one part to mark.
+type ReviewShot = { title?: string, note?: string, image: ImageRef, media?: ImageRef }
 type DesignReview = {
   id: string
   title: string
@@ -55,7 +59,7 @@ type DesignReview = {
     note?: string
     reference?: boolean // can have notes, cannot be picked
     image: ImageRef     // the first shot: a copy owned by the thread, never the source path
-    shots?: ReviewShot[] // every shot in order, image first; only when more than one, the one has a title, or it has media
+    shots?: ReviewShot[] // every shot in order, image first; only when more than one, the one has a title, media or marks (so marks always live on options[i].shots[j].marks, never on the option)
     url?: string        // http(s): where it runs live
   }[]
   status: "pending" | "answered" | "cancelled" | "superseded"
@@ -72,7 +76,7 @@ The following RPCs take full thread/review IDs. Unknown IDs are errors.
 
 | method | params | result |
 |---|---|---|
-| `reviews.create` | `{ threadId, title, note?, options: { id, title, path?, shots?: { path, title? }[], url?, note?, reference? }[] }` | `{ review: DesignReview }` |
+| `reviews.create` | `{ threadId, title, note?, options: { id, title, path?, shots?: { path, title?, note? }[], url?, note?, reference? }[] }` | `{ review: DesignReview }` |
 | `reviews.get` | `{ threadId, reviewId }` | `{ review: DesignReview }`; `reviewId` may be the start of one (8 or more characters) that names only it, among every review the thread has |
 | `reviews.list` | `{ threadId }` | `{ reviews: DesignReview[] }` pending reviews only, oldest first |
 | `reviews.save` | `{ threadId, reviewId, revision, draft: ReviewDraft }` | `{ review: DesignReview }` |
@@ -81,22 +85,39 @@ The following RPCs take full thread/review IDs. Unknown IDs are errors.
 
 Creation validates the whole request and imports supported files before
 publishing the card. A shot's `path` is a picture (PNG, JPEG, GIF, WebP), a
-video (MP4 or QuickTime, by its header) or a page (`.html`/`.htm`). Agents
-had to hand Mike stills of clips that only made sense moving (6 Nov 2026).
-A video or page is copied in as the shot's `media`, and its still, made by
-Quick Look on a Mac or ffmpeg for a video elsewhere (a plain dark card when
-neither can), is its `image`, which thumbnails and older clients show. A
+video (MP4 or QuickTime, by its header), a sound (MP3, M4A, AAC or WAV, by
+its header, or an MP4 named `.m4a`) or a page (`.html`/`.htm`). Agents
+had to hand Mike stills of clips that only made sense moving (6 Nov 2026),
+and Mike wanted to compare music beds and sounds as options (24 Nov 2026).
+A video, sound or page is copied in as the shot's `media`, and its still, made by
+Quick Look on a Mac or ffmpeg for a video elsewhere, and for a sound
+ffmpeg's waveform, light on dark (a plain dark card when
+none can), is its `image`, which thumbnails and older clients show. A
 page comes in a folder of its own with the files it names (`src`, `href`,
 `url()`, a stylesheet's own) from its folder down, at most 100 files and
 50 MB; never anything above its folder, nor other pages it links to. The
-Mac window shows the page the way the side pane does: scripts off, nothing
-loaded from outside, and Open in Browser for a page with scripts. A video
+Mac canvas keeps the page's static snapshot until its header's Interact
+button is pressed. Double-click only looks closer, preserving marks and notes.
+Interact runs that single self-contained HTML file in the sealed live-pages
+runtime: scripts on, no network or sibling files, dialogs, popups, external
+navigation or printing. Buttons, tabs, toggles and local state work offline.
+Only one card runs per comparison window. Stop, a marking tool, a change of
+review, closing the window or leaving valid canvas bounds destroys its view
+and restores the original snapshot. The top tools and Stop stay outside the
+native overlay. Live pages are standard (since 1 Dec 2026), with no experiment to gate them.
+The stage's ordinary page preview keeps scripts off.
+The iPhone opens delivered HTML media full screen in its existing sealed
+live-pages sandbox. The website keeps snapshots: browser iframes cannot
+disable WebRTC as the native runtimes do, so scripts never run there. A video
 loops. On the stage it has controls and plays with sound; side by side
-with the others in the grid it's muted. Paths can be absolute, home-relative or
+with the others in the grid it's muted. A sound shows its waveform on the
+stage with a play bar along its bottom, paused at the start, so stepping
+through music beds doesn't start each; in the grid it's its waveform with a
+music badge, never playing by itself. Paths can be absolute, home-relative or
 relative to the thread's folder. An option's shots are `path` then
 `shots`, or `shots` alone; it needs at least one. Limit: 12 options, 8
-shots each and 40 in all, each image at most 25 MB, video 200 MB and page
-5 MB (videos and pages 500 MB in all), nonempty unique option
+shots each and 40 in all, each image at most 25 MB, video 200 MB, sound
+100 MB and page 10 MB (videos, sounds and pages 500 MB in all), nonempty unique option
 IDs and titles, title/note at most 200/4000 characters, `url` http or https.
 Draft notes are at most 4000 characters per option and the reply 8000;
 unknown option IDs, picks of reference options and `none` with picks are
@@ -135,6 +156,72 @@ picture again keeps one copy, and a retried answer naming the inbox copy
 is the same answer. The saved draft names those copies, and the window
 takes them in place of its own. Pictures alone are an answer. The agent's
 message carries them as its `images`.
+
+#### Marks: the canvas
+
+Mike, 22 Nov 2026: after an audit of how other apps show options with
+several pictures, he asked for the review as a canvas you drag and zoom
+around, with the agent drawing "little helpful arrows pointing out things
+visually", in the doodle style of Convex Explained (handwritten notes, a
+curled pointer, wobbly circles), a switch to hide them, and tools of his own
+to circle, highlight or pin a part, each a chip in the reply he can talk
+about.
+
+The agent's marks ride on shots. In `reviews.create` (and `show_options`) a
+shot may carry `marks`, and an option's own `marks` belong to its `path`
+shot. Coordinates are fractions of the shot's picture (its still, for a
+video or page), 0 to 1 from the top left, so they survive any size it's
+drawn at. Unknown fields are ignored; clients that don't draw marks show
+the pictures as before.
+
+```ts
+// kind: circle goes round box; underline runs along box's bottom edge;
+// highlight is a marker swipe over box; arrow points at box's centre.
+// ink: yellow points something out (the default), green is what solves
+// it, rose is a cost. note: a few handwritten words beside the picture,
+// joined to the mark by a curled pointer.
+type ReviewMarkKind = "circle" | "underline" | "highlight" | "arrow"
+type AgentMark = { kind: ReviewMarkKind, box: [number, number, number, number], note?: string, ink?: "yellow" | "green" | "rose" }
+type ReviewShot = { title?: string, note?: string, image: ImageRef, media?: ImageRef, marks?: AgentMark[] }
+```
+
+Limits: at most 6 marks a shot and 30 a review; `box` is four numbers in
+0..1 with x0 <= x1 and y0 <= y1; a note is at most 80 characters. An
+option's own `marks` need its `path`; with only `shots`, they go on a shot.
+`ink` is stored only when given. `show_options` always offers marks, and
+the runner validates them. A moved or recovered review keeps the marks
+that pass, notes cut to 80 characters.
+
+Mike's marks ride on the draft. Each is numbered from 1 in the order he
+made it, and `reply` places each with a `[Mark N]` marker where he was
+typing, as pictures are placed.
+
+```ts
+// kind: circle and highlight follow his stroke (path, fractions of the
+// picture); pin is a single spot (path holds one point). box bounds the
+// stroke. image: a cut-out of the picture around box, made by the app and
+// imported with media.import, kept as reply pictures are.
+type ReviewUserMark = { n: number, kind: "circle" | "highlight" | "pin", optionId: string, shot: number, box: [number, number, number, number], path?: [number, number][], image?: ImageRef }
+type ReviewDraft = { /* as above */ marks?: ReviewUserMark[] }
+```
+
+`shot` is the 0-based index into the option's shots (its one `image` when
+it has no `shots`). At most 20 marks, each `n` a whole number from 1 used
+once, a path at most 400 points, each point clamped into 0..1 (a stroke can
+run past the edge; `box` itself must be in 0..1). A mark whose option or
+shot doesn't exist, or a reference option's, is invalid; a mark on its own
+is an answer. The runner stores marks in `n` order. Like `images`, a draft
+with no `marks` key keeps the saved ones (a client that doesn't draw them,
+or the phone, which never sees them); `marks: []` takes them away. Draft
+marks are taken whether or not the experiment is on. The agent's message,
+after the reply and before the notes, has one paragraph with a line per mark
+(joined by single newlines): `[Mark 1] circle on A. <title>, picture 2
+(<shot title>), across 36-50% and down 83-92% of it.`; the shot title in
+brackets only when it has one, and a span whose ends round the same reads as
+one number (`across 40% and down 20% of it`, a pin). Each mark's cut-out
+goes with the message's `images`, after the reply's pictures, in mark order.
+Saved drafts keep marks, so a closed window comes back with them drawn. A
+moved review keeps the draft's marks that still fit, without cut-outs.
 
 Every change persists a `review.updated` event with `{ review: DesignReview }`.
 An option's `url` is an http or https page; the Mac app drops any other
@@ -176,7 +263,7 @@ MCP tool definitions, bound to the calling thread. Its schema matches
 `reviews.create` without `threadId`; it returns the review ID and explains
 that the choice/notes will arrive as a later message. The existing URL
 patch panels are independent of these review windows. Reviews take
-pictures, videos and pages, with a live `url` per option opened in the
+pictures, videos, sounds and pages, with a live `url` per option opened in the
 browser; overlays are deferred.
 
 #### Reviews on the phone
@@ -190,7 +277,10 @@ or not (`{ review }`). `phone:command` carries the result, as JSON text
 for the phone to parse (a draft's notes are keyed by option id, which
 Convex can't take as an object key). The runner must
 be online to read or answer a review. Responses use `reviews.respond`,
-including its revision checks and idempotent retry behavior.
+including its revision checks and idempotent retry behavior. An answer is
+the user's writing in that thread (it lifts outside content's hold there),
+so `reviews.respond` is refused to a thread's key at any access, for a
+review on this runner or another.
 
 What the phone gets of a review has no paths in it: each shot's still is
 named by an opaque `src` (`review:<reviewId>:<sha256 of its path>`), and the
@@ -211,10 +301,43 @@ reply-picture limit (10 MB) or in a format the phone
 doesn't take is shrunk to a JPEG first, and one that can't be sent at all
 comes with `preview: false`, so the phone says so rather than waiting.
 
+Backend API 106 adds the comparison board. Each shot can carry the agent's
+`marks` (`[{ kind, box, note?, ink }]`, as on the shot, with `ink` filled
+in as `yellow` when the agent gave none) and `media`, an opaque source
+named like a still's, for a video (`video/mp4`, `video/quicktime`) or
+sound (`audio/mpeg`, `audio/mp4`, `audio/aac`, `audio/wav`) or a single HTML page (`text/html`, shot `kind: "page"`) of at most
+10 MB in the review's own folder. The runner sends `media` only to a
+backend of 106 or later, and uploads those files with the stills, as reply
+pictures at seq 0 (`sync:addReplyImage` takes the sound types only for a
+seq 0 row with a `review:` src); the phone fetches them with
+`phone:reviewImages` (up to 80 sources a call). The
+answer's draft can carry the phone's own `marks`, `[{ n, kind: circle |
+highlight | pin, optionId, shot, box, storageId? }]`, at most 20, each box
+fractions 0..1; `storageId` is the mark's cut-out (a JPEG the phone
+uploaded with `phone:imageUploadUrl`), checked as a send's photos are.
+Convex passes the cut-outs as the command's `images` (`[{ storageId, url
+}]`) and each mark names its own by `image`, an index into them; the
+runner downloads them as it does a send's photos and keeps them with the
+review, so the answer reads as a Mac's does (`[Mark N]` in the reply, a
+line and a cut-out per mark). The phone's marks join the ones saved on the
+Mac, which stay: the review carries `canMark: true` from a runner that
+does this (an older one would drop them, so the phone offers marking only
+with it), `draft.nextMark`, the highest number among the Mac's saved marks
+(0 with none), and `draft.markCount`, how many there are. The phone numbers
+its marks from `nextMark + 1` (numbers need only be unique, so they can go
+past 20) and allows `20 - markCount` more. A mark numbered as a saved one,
+or more than 20 marks in all, fails the command with a note saying so. Only
+a pending review is checked for that: a retry of an answer that already
+went through is the same answer (a quiet success), and any other answer
+to an answered review is refused as answered.
+
 The phone's Reviews sheet opens from the pending-review button or a
 `review:<id>` link. It shows reference and recommended options, each shot's
-still, multiple picks, none, per-option notes and a reply. HTML and video
-originals stay on the Mac; the phone labels their stills. Loading and
+still, multiple picks, none, per-option notes and a reply. A delivered HTML
+file opens full screen with Interact, using the sealed iOS live-pages
+sandbox and Stop to dismiss. HTML, videos and sounds stay on the Mac before
+API 106 or over 10 MB; the phone labels unavailable media's stills (a shot's `kind` is `image`, `video`, `audio` or
+`page`; an unknown one reads as a still). Loading and
 failed submissions keep the user's draft. A stale revision reloads the
 review and requires another deliberate send. Older backends keep the
 Mac-only explanation.
@@ -289,7 +412,11 @@ is refused). Pressing it adds that panel to the pressing thread's
 job, so it's never spent, and the agent hears nothing of it. The panel's
 `badge` and `summary` run in its folder whenever the thread's patches are
 read, as for that folder's own threads, which is what starts a patch's
-server (the YouTube patch's badge starts its page's). Its `id` is
+server (the YouTube patch's badge starts its page's). A press runs that
+one panel's `badge` and `summary` and shows it, without waiting for the
+rest of the thread's patches (on a busy runner that wait once kept the
+panel away for 13 minutes, 23 Nov 2026). A client handed a `panelRequest` for a panel the summary
+doesn't have yet waits for the summary that brings it. Its `id` is
 `<panelId>@<8 hex of its folder's hash>` and it has `from`, its folder,
 so nothing takes the thread for one of that folder's (the YouTube page
 lists the threads that have its panel as ones to ask in). Its url's
@@ -381,12 +508,13 @@ Persisted event types (stored in `events.ndjson`, returned by `threads.events`):
 
 | type | fields |
 |---|---|
-| `user.message` | `text`, `images: ImageRef[]`, `answers?: AskAnswer[]` (the open card's asks it answers, as `threads.send` gave them: for showing, the agent only gets `text`), `origin?: "runner" \| "schedule" \| "phone"` (`runner` when the runner sent the message by itself, such as the resume after a restart; `schedule` when a schedule sent it, with `scheduleId`; `phone` when it came from the phone through the Convex mirror (Sync), and the agent then gets it after a line saying so and whether the user is at the Mac, though `text` keeps what was typed; absent for anything a person or client sent), `wakeReason?: string` (only with `origin: "runner"`: what happened, in a few words, such as "The Threadbear GPUI app restarted onto daabd88f7"; a turn the runner's message started gets the same "14 h later" divider as one background work woke, saying this, or "Threadbear woke it" without one, unless a "Woke up" note already said so), `scheduleId?`, `editOf?: number` (the seq of the message this one replaced, see Editing a message) |
-| `assistant.text` | `itemId`, `text` (complete markdown for that block), `summary?: true` (the turn's summary, written by the runner from `end_turn`; see "Needs you"), `givesWay?: true` (on a summary, with bullet replies off: see "The summary"), `narration?: true` (Claude sent this as a narration block, whose text reaches the runner only as a short summary of what the agent wrote, not its words: see Transient events), `final?: true` (with one reply, the agent's message after `end_turn`, the turn's reply: see "Needs you", One reply). A later `assistant.text` with the same `itemId` replaces the earlier one where it stands |
+| `user.message` | `text`, `images: ImageRef[]`, `answers?: AskAnswer[]` (the open card's asks it answers, as `threads.send` gave them: for showing, the agent only gets `text`), `origin?: "runner" \| "schedule" \| "phone"` (`runner` when the runner sent the message by itself, such as the resume after a restart, or one of its own tools did, such as `tb red-watch`'s news of CI on main (connection.md, `threads.send`); `schedule` when a schedule sent it, with `scheduleId`; `phone` when it came from the phone through the Convex mirror (Sync), and the agent then gets it after a line saying so and whether the user is at the Mac, though `text` keeps what was typed; absent for anything a person or client sent), `notOwner?: true` (sent with a thread's key or by an agent on another runner, not written by Mike: the turn it starts isn't his, and nothing reads it as his latest message; not on a thing he did himself that only isn't his writing, such as approving a plan), `wakeReason?: string` (only with `origin: "runner"`: what happened, in a few words, such as "The Threadbear app restarted onto daabd88f7"; a turn the runner's message started gets the same "14 h later" divider as one background work woke, saying this, or "Threadbear woke it" without one, unless a "Woke up" note already said so), `scheduleId?`, `editOf?: number` (the seq of the message this one replaced, see Editing a message), `sentAs?: string` (the `turnId` `threads.send` returned for a message that waited in the queue and then went into this running turn, as one sent while a cold thread compacts does; `tb send --wait` follows this turn instead) |
+| `assistant.text` | `itemId`, `text` (complete markdown for that block), `summary?: true` (the turn's summary, written by the runner from `end_turn`; see "Needs you"), `givesWay?: true` (on a summary, with bullet replies off: see "The summary"), `narration?: true` (Claude sent this as a narration block, whose text reaches the runner only as a short summary of what the agent wrote, not its words: see Transient events), `final?: true` (with one reply, the agent's message after `end_turn`, the turn's reply: see "Needs you", One reply), `part?: number` (queued CLI part index 1, 2, … after an earlier CLI part rolled over with queued messages left). A later `assistant.text` with the same `itemId` replaces the earlier one where it stands |
 | `reasoning` | `itemId`, `text` (summary) |
 | `tool.call` | `itemId`, `name` (raw tool name), `kind` (`command` \| `read` \| `edit` \| `write` \| `search` \| `web` \| `mcp` \| `task` \| `todo` \| `image` \| `other`; `image` is image generation), `title` (one line, e.g. "npm test" or "Edit src/a.ts"), `input` (object, large strings truncated to 16 KB) |
 | `tool.result` | `itemId` (matches the call), `ok`, `text` (truncated to 64 KB), `truncated`, `blobPath?`, `images: ImageRef[]` |
-| `edit.diff` | `itemId`, `path`, `hunks: {oldStart, oldLines, newStart, newLines, lines: string[]}[]` (lines start with " ", "-" or "+"); sent after `tool.call` for Edit/MultiEdit/Write when the runner can compute it. One event per file: a tool that changes several files (a Codex patch) has one per path. A later `edit.diff` with the same `itemId` and `path` replaces that file's diff; a new path adds one |
+
+| `edit.diff` | `itemId`, `path`, `hunks: {oldStart, oldLines, newStart, newLines, lines: string[]}[]` (lines start with " ", "-" or "+"); sent after `tool.call` for Edit/MultiEdit/Write when the runner can compute it. One event per file: a tool that changes several files (a Codex patch) has one per path. A later `edit.diff` with the same `itemId` and `path` replaces that file's diff; a new path adds one. `moved: true` on one that came with a thread from another runner (its paths are that machine's): shown, never undone here |
 | `approval.requested` | `approvalId`, `itemId?` (absent for a subagent's tools, which have no `tool.call`), `name`, `title`, `input` (a command, and every argument of an MCP tool or a file edit, whole: a call with one longer than 16 KB is refused with no card; other strings cut as in `tool.call`), `options: ("allow" \| "allowAlways" \| "deny")[]`, `reason?` (why it's asking, when Claude's CLI says: Auto's safety check couldn't clear the call, a rule or a hook asks; never the permission mode itself. Clients show it under the title. A call the CLI refuses without a card, such as one Auto's check stops, is a `system.note` saying why, when it gives a reason). A subagent's card (no `itemId`) needs no turn: it can come with no `turnId`, and it outlives the turn it came in ("A subagent's card") |
 | `question.requested` | `approvalId`, `itemId?` (absent for a subagent's), `questions: {question, header?, multiSelect, options: {label, description?}[]}[]` |
 | `secret.requested` | `approvalId`, `itemId?`, `label`, `reason`, `placeholder?`: an agent's `ask_secret` (Secrets). Answered with `secrets.answer`, never `approvals.respond` |
@@ -397,11 +525,21 @@ Persisted event types (stored in `events.ndjson`, returned by `threads.events`):
 | `plan.resolved` | `itemId`, `decision` (`go` \| `revise`): it was approved, or sent back for another go |
 | `turn.started` | `turnId`, `wokeBy?: {kind, description}[]`. A turn the agent starts by itself (a background task finished) has no `user.message` before it. `wokeBy` is on such a turn when background work finishing started it: each task that had finished since the last turn, `kind` as in `BackgroundTask` (`agent` \| `shell` \| `monitor` \| `other`), its `description` possibly empty. Clients mark the time between that turn and the one before it in the transcript (a "6 min later" divider, Mike 3 Nov). A `user.message` after `turn.started` was sent while the turn ran and went into it |
 | `turn.completed` | `turnId`, `outcome` (`completed` \| `interrupted` \| `failed`), `durationMs`, `costUsd?` (Codex turns have none), `usage?` (Claude: `{inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens}`; Codex: `{inputTokens, cachedInputTokens, cacheWriteTokens?, outputTokens, reasoningTokens}`), `error?`, `errorKind?` (`usageLimit` \| `contextWindow` \| `auth` \| `network`, when a failed turn's cause is known, so a client can offer the fix without reading `error`), `needs?` (`you` \| `nothing`), `asks?: Ask[]`, `next?: string[]` (with `nothing`: suggested follow-ups), `needsFrom?` (`tool` \| `text`): what a completed turn said it needs from Mike (Needs you), `review?: LabReviewLedger` (on the turn that answered a review by another lab's findings: see that) |
-| `asks.ticked` | `asksSeq`, `ticked: number[]` (indexes into that turn's `asks`, the whole set now ticked). Outside any turn. The latest one for an `asksSeq` is that card's ticks |
-| `system.note` | `text` (e.g. "Resumed session", "Compacted the conversation", "Patch reseed added: action Reseed dev DB."), `wake?: true` on a background task's notification that went into the running turn, which the agent reads at its next step (see "Once a turn, or once a message"), `login?: true` on a note about the thread's login running out: its move to another one, its wait for room, or that wait being called off (Pools, "Moves in the transcript"), `savedMessage?: true` when an early Stop saved a message for the next send. Login and saved-message notes go up to the backend (Sync, "Messages"), so other Macs, the phone and the website show them |
+| `asks.ticked` | `asksSeq`, `ticked: number[]` (indexes into that turn's `asks`, the whole set now ticked) and optional `resolved: number[]` (asks retired by the coordinator's task board, rule asks settled by an Add or Skip or in Librarian: needs-you.md, "Rule asks", or asks Mike already settled in another thread: needs-you.md, "Asks settled elsewhere"). Outside any turn. The latest event for an `asksSeq` gives that card's ticks. Resolved indexes stay resolved for that card |
+| `system.note` | `text` (e.g. "Resumed session", "Compacted the conversation", "Patch reseed added: action Reseed dev DB."), `wake?: true` on a background task's notification that went into the running turn, which the agent reads at its next step (see "Once a turn, or once a message"), `login?: true` on a note about the thread's login running out: its move to another one, its wait for room, or that wait being called off (Pools, "Moves in the transcript"), `savedMessage?: true` when an early Stop saved a message for the next send, `boxLost?: true` when a replacement cloud box had nothing to restore from its last machine, `outside?: true` on the notes that outside content holds the thread back and that Mike's message lifted it (outside.md, "Outside content"), `folder?: true` on the note that the thread's folder had gone, so it moved to the default folder ("Moved to the default folder, …"), `elsewhere?: true` on the note that an ask was ticked off the card because Mike settled it in another thread (needs-you.md, "Asks settled elsewhere"), `queuedUserInput?: boolean` on the note listing queued messages a restart stopped, `true` when any was someone's own (Updates, "Handovers"). Login, folder, saved-message, box-lost, outside and elsewhere notes, and the lines for a move to or from Hibernating or the archive, go up to the backend (Sync, "Messages"), so other Macs, the phone and the website show them |
 | `error` | `message` |
 | `action.run` | `actionId`, `patch`, `title`, `command`, `ok`, `exitCode?`, `text` (what it printed, truncated to 64 KB), `truncated`, `durationMs`, `trigger?` (`"turn.end"` when a hook ran it, `"worktree.setup"` for a new worktree's `setup`, `"worktree.teardown"` for an archived thread's worktree `teardown` (see Worktrees); absent for a chip or `tb run`). A command that `actions.run` or a hook ran; outside any turn unless one was running, in which case it carries that `turnId` |
 | `thread.rewound` | `fromSeq`, `toSeq`, `files: { undone: string[], failed: { path, reason }[], how: "checkpoint" \| "diffs" \| "none" }`. Mike edited the message at `fromSeq` (see Editing a message): every event from `fromSeq` to `toSeq` (inclusive, always this event's `seq` - 1) is gone from the conversation, and clients hide them. Outside any turn. The edited message comes next, as a `user.message` with `editOf: fromSeq` |
+
+Tool-result images (including base64, data URLs, generated-image fallbacks and
+file-backed results) are capped at 100 MiB before copying or decoding and written
+in bounded chunks through private temporary files. Each CLI turn accepts at most 64 such images or
+256 MiB, including repeated results. A thread's media folder may hold at most
+1,024 flat image files or 1 GiB when accepting these images; this storage check survives
+restarts without following links. Review subfolders have their own allowance. File conversions
+use a private captured input, bounded output dimensions and the same byte quota,
+counting a conversion once. An image refused by these limits is omitted with the normal save-error
+text; other tool output is kept.
 
 Transient events are only sent to subscribers, never persisted, and carry
 `seq` of the last persisted event (they don't consume a number):

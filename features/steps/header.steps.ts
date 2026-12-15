@@ -3,6 +3,7 @@
 import { Then, When } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
 import type { ThreadbearWorld } from '../support/world.ts';
+import { sleep } from '../support/driver.ts';
 
 Then("the panel bar's title says {string}", async function (this: ThreadbearWorld, title: string) {
   await this.until(`the header saying "${title}"`, (d) => d.header?.title === title);
@@ -60,6 +61,16 @@ Then('the share popover says the thread is shared with a link', async function (
   assert.match(out, /link http/, out);
 });
 
+// Looked at for a while: a row that drops the share would put it out
+// some time after the step before it.
+Then('the share button stays lit', async function (this: ThreadbearWorld) {
+  for (let n = 0; n < 15; n += 1) {
+    const d = await this.app.dump();
+    assert.equal(d.header?.shared, true, `the share button went out after ${n * 100} ms`);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+});
+
 // A real click on the bar's share icon, by its tooltip.
 When('I click the share button', async function (this: ThreadbearWorld) {
   await this.until('the share button', (d) => d.selection != null);
@@ -67,6 +78,16 @@ When('I click the share button', async function (this: ThreadbearWorld) {
     try { await this.app.do({ cmd: 'click', title: 'Share this thread on the web' }); break; }
     catch (e) { if (n >= 20) throw e; await new Promise((r) => setTimeout(r, 150)); }
   }
+});
+
+When('I click {string} in the share popover', async function (this: ThreadbearWorld, title: string) {
+  await this.app.do({ cmd: 'click', title });
+  await this.until('the thread shared', (d) => d.header?.shared === true);
+});
+
+// A real click on the bar's ... button, by its tooltip.
+When('I click the ... button', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'More' });
 });
 
 Then('the share popover is open', async function (this: ThreadbearWorld) {
@@ -117,6 +138,13 @@ Then('the Archived note names {string}', async function (this: ThreadbearWorld, 
   });
 });
 
+Then('the Hibernated note names {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`the Hibernated note naming "${title}"`, (d) => {
+    const id = d.archivedNote;
+    return d.archivedNoteHibernated === true && id && (this.thread(d, title)?.id === id || d.selection?.id === id);
+  });
+});
+
 When('I press Undo on the Archived note', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'undo-archive' });
 });
@@ -160,6 +188,30 @@ Then('the limit box carries on by itself', async function (this: ThreadbearWorld
 
 Then("the limit line's button says {string}", async function (this: ThreadbearWorld, title: string) {
   await this.until(`the limit line's button "${title}"`, (d) => d.limit?.button === title);
+});
+
+// A real click on the button, which opens the picker as a person's does.
+When("I click the limit box's Continue now", async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', tipPrefix: 'Pick a login or model to carry on with now' });
+});
+
+Then('its picker lists the {string} logins, {string} among them', async function (this: ThreadbearWorld, pool: string, login: string) {
+  let last = '';
+  for (let tries = 0; tries < 40; tries += 1) {
+    last = await this.app.do({ cmd: 'composer-menu', menu: 'limit' });
+    const menu = JSON.parse(last.slice(last.indexOf('{'))) as { pool?: string; logins?: string[] };
+    if (menu.pool === pool && menu.logins?.includes(login)) return;
+    await sleep(150);
+  }
+  assert.fail(`Continue now's picker isn't on ${pool} with ${login}: ${last}`);
+});
+
+When("I pick {string} from Continue now's picker", async function (this: ThreadbearWorld, login: string) {
+  await this.app.do({ cmd: 'composer-menu', menu: 'limit', click: login });
+});
+
+Then('the limit box has gone', async function (this: ThreadbearWorld) {
+  await this.until('no limit box', (d) => !d.limit);
 });
 
 Then('the model chip is marked {string}', async function (this: ThreadbearWorld, badge: string) {

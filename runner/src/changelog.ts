@@ -19,7 +19,7 @@ export const CHANGELOG_SITES: Record<string, string> = {
   'github.com/mikecann/threadbear': 'https://threadbear.mikecann.app',
 };
 
-export type ChangelogCard = {
+type ChangelogCard = {
   kind: 'added' | 'changed' | 'fixed';
   title: string;
   text: string;
@@ -28,7 +28,7 @@ export type ChangelogCard = {
   clip?: true;
 };
 
-export type ChangelogRelease = {
+type ChangelogRelease = {
   tag: string; // release/2026-11-16
   link: string; // that release on the page
   highlights: ChangelogCard[];
@@ -43,7 +43,7 @@ export type ReleaseChangelog = {
   releases: ChangelogRelease[]; // the ones the page has, newest first
 };
 
-export const CHANGELOG_TIMEOUT_MS = 15_000;
+const CHANGELOG_TIMEOUT_MS = 15_000;
 // The feed is about 20 KB for 20 releases; anything near this isn't it.
 const MAX_FEED_BYTES = 512 * 1024;
 const RELEASE = /^\d{4}-\d{2}-\d{2}$/;
@@ -88,12 +88,36 @@ export function readFeed(site: string, feed: unknown, tags: string[]): ReleaseCh
 }
 
 // GETs the feed, bounded in time and size. Throws on anything but a JSON 200.
-export async function fetchFeed(site: string, timeoutMs = CHANGELOG_TIMEOUT_MS): Promise<unknown> {
-  const res = await fetch(`${site}/changelog.json`, { signal: AbortSignal.timeout(timeoutMs), redirect: 'error', headers: { 'User-Agent': 'threadbear-runner' } });
-  if (!res.ok) throw new Error(`the changelog answered ${res.status}`);
-  const body = await res.text();
-  if (body.length > MAX_FEED_BYTES) throw new Error('the changelog is too big');
-  return JSON.parse(body);
+// The size is counted in bytes as they arrive and the download stopped once
+// it's over, so a feed that never ends isn't held in memory first (finding 227).
+export async function fetchFeed(site: string, timeoutMs = CHANGELOG_TIMEOUT_MS, fetchFn: typeof fetch = fetch): Promise<unknown> {
+  const res = await fetchFn(`${site}/changelog.json`, { signal: AbortSignal.timeout(timeoutMs), redirect: 'error', headers: { 'User-Agent': 'threadbear-runner' } });
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new Error(`the changelog answered ${res.status}`);
+  }
+  const tooBig = () => new Error('the changelog is too big');
+  if (Number(res.headers.get('content-length')) > MAX_FEED_BYTES) {
+    await res.body?.cancel().catch(() => undefined);
+    throw tooBig();
+  }
+  if (!res.body) throw new Error('the changelog had no body');
+  const reader = res.body.getReader();
+  const parts: Uint8Array[] = [];
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > MAX_FEED_BYTES) throw tooBig();
+      parts.push(value);
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  // TextDecoder drops a leading BOM, as res.text() did.
+  return JSON.parse(new TextDecoder().decode(Buffer.concat(parts)));
 }
 
 // The page's cards for `tags`, when `upstreamKey` (repoKey of the upstream

@@ -26,15 +26,70 @@ public struct WorkedTurn: Hashable, Sendable {
 /// "Needs you", "The summary"): Mike's message, one line of work, then the
 /// reply. The phone has a small screen, so this matters more here.
 public enum Turns {
+    /// Whether a runner's message is a code-review delivery (structured,
+    /// unstructured, or a review/panel put away before finishing), matching
+    /// desktop/core's ReviewNote::is_review_message.
+    static func isReviewMessage(_ m: PhoneMessage) -> Bool {
+        guard m.role == .user, m.origin == "runner" else { return false }
+        let text = m.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("A review panel checked the change you just made")
+            || text.hasPrefix("The review of your change (thread ")
+            || text.hasPrefix("The review panel's threads (") {
+            return true
+        }
+        let marker = " reviewed the change you just made"
+        guard let range = text.range(of: marker) else { return false }
+        let who = text[..<range.lowerBound]
+        guard !who.isEmpty, who.count <= 60, !who.contains("\n") else { return false }
+        var rest = text[range.upperBound...]
+        if rest.hasPrefix(" (review round "), let close = rest.firstIndex(of: ")") {
+            rest = rest[rest.index(after: close)...]
+        }
+        return rest.hasPrefix(" (thread ")
+    }
+
+    static func isReviewHibernateNote(_ m: PhoneMessage) -> Bool {
+        m.role == .note && m.text.hasPrefix("Hibernating until \"Review: ")
+    }
+
+    /// Review-hibernation notes followed by a review delivery in the same
+    /// finished stretch fold into `Worked for …` instead of staying at top
+    /// level (while one still waiting stays visible).
+    static func foldedReviewNoteSeqs(_ messages: [PhoneMessage], busy: Bool) -> Set<Int> {
+        var stretches: [[PhoneMessage]] = [[]]
+        for m in messages {
+            if m.role == .user, m.origin != "runner", !(stretches.last?.isEmpty ?? true) { stretches.append([]) }
+            stretches[stretches.count - 1].append(m)
+        }
+        var out: Set<Int> = []
+        for (idx, stretch) in stretches.enumerated() {
+            if busy && idx == stretches.count - 1 { continue }
+            for j in stretch.indices where isReviewHibernateNote(stretch[j]) {
+                for k in (j + 1)..<stretch.count {
+                    if isReviewMessage(stretch[k]) {
+                        out.insert(stretch[j].seq)
+                        break
+                    }
+                    if stretch[k].role == .note { break }
+                }
+            }
+        }
+        return out
+    }
+
     /// A thread's items, with each login's note (role `note`) where it
     /// happened: after what was on show before it and before the first
     /// reply after it. The notes are taken out first, so a turn folds and
     /// picks its reply as if they weren't there, as the Mac keeps them out
     /// of its line of work. `web/src/turns.ts` does the same.
-    public static func fold(_ messages: [PhoneMessage], busy: Bool) -> [ThreadItem] {
-        let notes = messages.filter { $0.role == .note }
-        guard !notes.isEmpty else { return foldTurns(messages, busy: busy) }
-        var out = foldTurns(messages.filter { $0.role != .note }, busy: busy)
+    /// `keepTurn`: a review turn that needs Mike or failed, whose reply stays
+    /// visible rather than folding into `Worked for …`.
+    public static func fold(_ messages: [PhoneMessage], busy: Bool, keepTurn: String? = nil) -> [ThreadItem] {
+        let foldedNotes = foldedReviewNoteSeqs(messages, busy: busy)
+        let notes = messages.filter { $0.role == .note && !foldedNotes.contains($0.seq) }
+        let body = messages.filter { $0.role != .note || foldedNotes.contains($0.seq) }
+        guard !notes.isEmpty else { return foldTurns(body, busy: busy, keepTurn: keepTurn) }
+        var out = foldTurns(body, busy: busy, keepTurn: keepTurn)
         for note in notes {
             let at = out.firstIndex { ($0.placedSeq ?? .min) > note.seq } ?? out.count
             out.insert(.note(note), at: at)
@@ -42,7 +97,7 @@ public enum Turns {
         return out
     }
 
-    static func foldTurns(_ messages: [PhoneMessage], busy: Bool) -> [ThreadItem] {
+    static func foldTurns(_ messages: [PhoneMessage], busy: Bool, keepTurn: String? = nil) -> [ThreadItem] {
         // A turn starts at a message from Mike, the phone, a schedule or
         // another agent; one the runner sent (a restart, a resume) joins the
         // turns before it, as on the Mac.
@@ -63,8 +118,15 @@ public enum Turns {
             }
             // A plan stays out of the fold wherever it is in the turn: it's
             // what Go ahead approves, and a sent-back one is what he asked
-            // to change.
-            let replyOnly = replies(body)
+            // to change. If the next stretch starts with Mike's answers to an
+            // asks card, keep the last turn of this stretch visible too.
+            let nextAnswered = (i + 1 < turns.count) && !(turns[i + 1].first?.answers?.isEmpty ?? true)
+            var keepTurns: Set<String> = keepTurn.map { [$0] } ?? []
+            if nextAnswered, let lastTurn = body.last(where: { $0.turn != nil })?.turn {
+                keepTurns.insert(lastTurn)
+            }
+            let picked = pickReplies(body, keepTurns: keepTurns)
+            let replyOnly = picked.shown
             let reply = replyOnly.isEmpty ? [] : Array(Set(replyOnly).union(body.indices.filter { body[$0].plan }))
             if reply.isEmpty {
                 out += shownWhole(body)
@@ -72,8 +134,8 @@ public enum Turns {
             }
             let folded = body.enumerated().filter { !reply.contains($0.offset) }.map(\.element)
             // Nothing to fold (a quick answer, no tools): just the reply.
-            if !folded.isEmpty, folded.contains(where: { $0.role == .tool }) || folded.contains(where: { $0.role == .assistant }) {
-                let end = body[reply.max()!].at
+            if !folded.isEmpty, folded.contains(where: { $0.role == .tool || $0.role == .assistant || isReviewMessage($0) }) {
+                let end = body[(reply + picked.foldedReviewEnds).max()!].at
                 let start = starter?.at
                 out.append(.worked(WorkedTurn(items: ThreadItem.group(folded), duration: start.map { end.timeIntervalSince($0) })))
             } else {
@@ -105,22 +167,31 @@ public enum Turns {
     }
 
     /// The wait before each turn in a stretch the agent started by itself
-    /// (no message starts it), by the index of its first row: from the row
-    /// before to that one. Rows from before API 26 have no turn, so there
-    /// are none.
+    /// (no message starts it), or the runner's own message did with its
+    /// reason (backend API 98, as the Mac's divider says it), by the index
+    /// of its first row: from the row before to that one. Rows from before
+    /// API 26 have no turn, so there are none.
     static func waits(_ body: [PhoneMessage]) -> [Int: TurnGap] {
         var out: [Int: TurnGap] = [:]
         var i = 1
         while i < body.count {
-            let starts = body[i].turn != nil && body[i].turn != body[i - 1].turn && body[i].role != .user
-            guard starts else { i += 1; continue }
+            let newTurn = body[i].turn != nil && body[i].turn != body[i - 1].turn
+            let why = runnerWake(body[i])
+            guard newTurn, body[i].role != .user || why != nil else { i += 1; continue }
             var end = i + 1
             while end < body.count, body[end].turn == body[i].turn, body[end].role != .user { end += 1 }
             let woke = body[i..<end].lazy.compactMap(\.wokeBy).first ?? []
-            out[i] = TurnGap(seq: body[i].seq, from: body[i - 1].at, to: body[i].at, wokeBy: woke)
+            out[i] = TurnGap(seq: body[i].seq, from: body[i - 1].at, to: body[i].at, wokeBy: woke, runnerWake: why)
             i = end
         }
         return out
+    }
+
+    /// Why the runner sent this message of its own, when it says.
+    static func runnerWake(_ m: PhoneMessage) -> String? {
+        guard m.role == .user, m.origin == "runner" else { return nil }
+        let why = m.wakeReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return why.isEmpty ? nil : why
     }
 
     /// The waits that get a divider, as the Mac picks them (TranscriptReducer,
@@ -135,7 +206,7 @@ public enum Turns {
         for k in body.indices {
             if let gap = gaps[k], shownBefore {
                 if let earlier = waiting?.gap {
-                    waiting = (k, TurnGap(seq: gap.seq, from: earlier.from, to: gap.to, wokeBy: earlier.wokeBy + gap.wokeBy))
+                    waiting = (k, TurnGap(seq: gap.seq, from: earlier.from, to: gap.to, wokeBy: earlier.wokeBy + gap.wokeBy, runnerWake: gap.runnerWake ?? earlier.runnerWake))
                 } else {
                     waiting = (k, gap)
                 }
@@ -149,12 +220,18 @@ public enum Turns {
     }
 
     /// Which of a finished stretch's messages are its replies, as the Mac
-    /// picks them (TranscriptReducer, replies(in:)): each turn has its own, so
+    /// picks them (TranscriptReducer, stretch_folds): each turn has its own, so
     /// one the runner or the CLI started doesn't fold away the answer before
     /// it, unless a summary covers them. A summary from a turn the runner's
     /// message started does, as its end_turn is told to. One from a wake-up
     /// doesn't: nobody told it to, and it's usually "nothing's changed".
-    static func replies(_ body: [PhoneMessage]) -> [Int] {
+    /// Quiet code-review rounds fold into `Worked for …` behind the reply
+    /// they reviewed (Mike, 30 Nov 2026).
+    static func replies(_ body: [PhoneMessage], keepTurn: String? = nil) -> [Int] {
+        pickReplies(body, keepTurns: keepTurn.map { [$0] } ?? []).shown
+    }
+
+    static func pickReplies(_ body: [PhoneMessage], keepTurns: Set<String> = []) -> (shown: [Int], foldedReviewEnds: [Int]) {
         var turns: [Range<Int>] = []
         var start = 0
         for i in body.indices.dropFirst() {
@@ -165,13 +242,34 @@ public enum Turns {
             }
         }
         if !body.isEmpty { turns.append(start..<body.count) }
-        let covers = turns.lastIndex { turn in
-            let wakeUp = turn.lowerBound > 0 && body[turn.lowerBound].role != .user
-            return !wakeUp && body[turn].contains { $0.role == .assistant && $0.summary }
+        func isFoldedReview(_ turn: Range<Int>) -> Bool {
+            guard isReviewMessage(body[turn.lowerBound]) else { return false }
+            let slice = body[turn]
+            if slice.contains(where: \.plan) { return false }
+            if !keepTurns.isEmpty, slice.contains(where: { $0.turn.map(keepTurns.contains) ?? false }) { return false }
+            return true
         }
-        return turns[(covers ?? 0)...].flatMap { turn in
-            replyIndexes(Array(body[turn])).map { $0 + turn.lowerBound }
+        func run(_ subset: [Range<Int>]) -> [Int] {
+            let covers = subset.lastIndex { turn in
+                let wakeUp = turn.lowerBound > 0 && body[turn.lowerBound].role != .user
+                return !wakeUp && body[turn].contains { $0.role == .assistant && $0.summary }
+            }
+            return subset[(covers ?? 0)...].flatMap { turn in
+                replyIndexes(Array(body[turn])).map { $0 + turn.lowerBound }
+            }
         }
+        let kept = turns.filter { !isFoldedReview($0) }
+        let folded = turns.filter(isFoldedReview)
+        if !folded.isEmpty {
+            let shown = run(kept)
+            if !shown.isEmpty {
+                let ends = folded.flatMap { turn in
+                    replyIndexes(Array(body[turn])).map { $0 + turn.lowerBound }
+                }
+                return (shown, ends)
+            }
+        }
+        return (run(turns), [])
     }
 
     /// Which of a finished turn's messages are its reply, as the Mac picks
@@ -189,8 +287,10 @@ public enum Turns {
         if let summary, lastStep < summary {
             let after = (lastStep + 1)..<summary
             let words = after.filter { body[$0].role == .assistant && !body[$0].summary }
+            let tail = ((summary + 1)..<body.count).filter { body[$0].role == .assistant && !body[$0].summary }
             let length = words.reduce(0) { $0 + body[$1].text.count }
-            return length > body[summary].text.count ? words : [summary]
+            let base = length > body[summary].text.count ? words : [summary]
+            return base + tail
         }
         if let last = body.lastIndex(where: { $0.role == .assistant }) { return [last] }
         return []
@@ -204,6 +304,33 @@ public enum Turns {
     public static func lastShown(_ messages: [PhoneMessage]) -> PhoneMessage? {
         // Nor a login's note: it's the runner's line, after the reply.
         messages.last { $0.role != .note && ($0.role != .tool || isStep($0)) }
+    }
+
+    /// When the turn still going started, for "Bear with me · 12s": its
+    /// first row, back past its own messages and Mike's steers (rows of one
+    /// turn share its `turn`), stopping at Mike's message that started it.
+    /// Nil when the last row (past a login's or hibernation's note) is a
+    /// reply (a turn the agent started by itself that has written nothing
+    /// yet) or the time can't be right, so the line counts from when the
+    /// phone saw it. It counted only that way till 9 Dec, so opening a thread
+    /// long into a turn said "14s". Only the live page (phone:messages) will
+    /// do: phone:thread's rows have no `summary` or `turn`.
+    public static func liveStart(_ messages: [PhoneMessage], now: Date = .now) -> Date? {
+        guard var i = messages.lastIndex(where: { $0.role != .note }), !messages[i].summary else { return nil }
+        while i > 0 {
+            let cur = messages[i], prev = messages[i - 1]
+            if let a = cur.turn, let b = prev.turn {
+                if a != b { break }
+            } else if (cur.role == .user && cur.origin != "runner") || prev.summary {
+                break
+            }
+            i -= 1
+        }
+        let start = messages[i].at
+        // Not a week old, as the Mac's juice::turn_start, nor ahead of this
+        // phone's clock (a runner's ahead would hold the count at 0s).
+        guard start <= now, start >= now.addingTimeInterval(-7 * 24 * 3600) else { return nil }
+        return start
     }
 
     /// A step of work: a tool call outside Threadbear's own tools and
@@ -229,8 +356,8 @@ public struct PhoneAsk: Codable, Sendable, Hashable {
     /// draws under each answer. The parity run found the phone drawing bare
     /// chips without them (9 Nov).
     public var optionNotes: [String]?
-    /// Where each option's work is already built (backend API 81), "" for
-    /// one that would start new work: the card marks those Ready, as the Mac does.
+    /// Where each option's work is already built (backend API 141), "" for
+    /// one that would start new work: AsksCard marks those Ready, as the Mac does.
     public var optionBuilt: [String]?
     /// The agent's own pick, an index into options (a Convex number).
     public var suggested: Double?
@@ -280,19 +407,14 @@ public struct PhoneAsk: Codable, Sendable, Hashable {
         return note.isEmpty ? nil : note
     }
 
-    /// Whether any option says what it does: the card then draws rows, as the Mac does.
-    public var hasNotes: Bool { (0..<choices.count).contains { note($0) != nil } }
-
-    /// Where option `choice`'s work is already built, when the agent said:
-    /// only for its options, and only when the list has one for each.
+    /// Where option `choice`'s work is already built, when the agent said
+    /// (end_turn's `built`): only for its options, and only when
+    /// `optionBuilt` has one entry for each. AsksCard marks that row Ready.
     public func built(_ choice: Int) -> String? {
         guard let options, !options.isEmpty, let built = optionBuilt, built.count == options.count, built.indices.contains(choice) else { return nil }
         let place = built[choice].trimmingCharacters(in: .whitespacesAndNewlines)
         return place.isEmpty ? nil : place
     }
-
-    /// Whether the card draws rows: an option says what it does or is built.
-    public var hasRows: Bool { hasNotes || (0..<choices.count).contains { built($0) != nil } }
 
     /// The agent's pick, as a Convex number: one that isn't a whole index
     /// is none (Int(_:) of 1e100 traps).

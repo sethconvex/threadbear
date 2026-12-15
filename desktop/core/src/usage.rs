@@ -11,14 +11,22 @@
 // tests can pin one.
 use crate::inbox::parse_ms;
 use crate::logins::{provider_title, Account, Pool};
-use crate::new_thread::{clock, day_name, login_name, percent, pool_providers, reset_time};
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Timelike};
+use crate::new_thread::{clock, day_name, login_name, percent, pool_providers, reset_day_words};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Timelike, Weekday};
 use serde_json::Value;
 use std::collections::HashMap;
 
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 86_400_000;
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// A reading older than this gets its time shown on the login's row. Matches
+/// the runner's STALE_MS (runner/src/usage.ts): without Token Stats polling,
+/// a reading never gets marked stale even when it's hours old.
+pub const OLD_READING_MS: i64 = 15 * 60_000;
 
 /// `AccountUsageText.chipWarning`: under this much room a window's words go
 /// orange.
@@ -165,6 +173,23 @@ pub struct LimitHistory {
     pub samples: Vec<Sample>,
 }
 
+/// One hour of API spend for one upstream provider and model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpendHour {
+    pub start: i64,
+    pub provider: String,
+    pub model: String,
+    pub cost_usd: f64,
+    pub tokens: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AccountSpend {
+    pub account_id: String,
+    /// Oldest first.
+    pub hours: Vec<SpendHour>,
+}
+
 /// `UsageStats` (docs/protocol/settings.md, "Usage history"): what the runner has
 /// kept about each login's spending, for the panel's numbers and charts.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -173,6 +198,8 @@ pub struct Stats {
     pub ready: bool,
     pub tokens: Vec<AccountTokens>,
     pub limits: Vec<LimitHistory>,
+    /// Optional hourly API spend (e.g. OpenCode's Google and Console spend).
+    pub spend: Vec<AccountSpend>,
 }
 
 impl Stats {
@@ -224,10 +251,27 @@ impl Stats {
                 })
             })
             .collect();
+        let spend = v["spend"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| {
+                let account_id = s["accountId"].as_str()?.to_owned();
+                let mut hours: Vec<SpendHour> = s["hours"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(spend_row)
+                    .collect();
+                hours.sort_by_key(|h| h.start);
+                Some(AccountSpend { account_id, hours })
+            })
+            .collect();
         Stats {
             ready: v["ready"].as_bool().unwrap_or(true),
             tokens,
             limits,
+            spend,
         }
     }
 
@@ -236,6 +280,13 @@ impl Stats {
             .iter()
             .find(|t| t.account_id == account)
             .map_or(&[], |t| &t.hours)
+    }
+
+    pub fn spend_hours(&self, account: &str) -> &[SpendHour] {
+        self.spend
+            .iter()
+            .find(|s| s.account_id == account)
+            .map_or(&[], |s| &s.hours)
     }
 
     /// A window's readings. A model's own week ("Weekly Fable") is told
@@ -274,6 +325,35 @@ fn hour_row(row: &Value) -> Option<Hour> {
         output: count(2)?,
         cache_read: count(3)?,
         cache_write: count(4)?,
+    })
+}
+
+/// `[startMs, provider, model, costUsd, totalTokens]`.
+fn spend_row(row: &Value) -> Option<SpendHour> {
+    let row = row.as_array()?;
+    if row.len() < 5 {
+        return None;
+    }
+    let start = row[0].as_f64()?;
+    if !start.is_finite() || start.abs() > 8.64e15 {
+        return None;
+    }
+    let provider = row[1].as_str()?.to_owned();
+    let model = row[2].as_str()?.to_owned();
+    let cost_usd = row[3].as_f64()?;
+    if !cost_usd.is_finite() || !(0. ..=1e9).contains(&cost_usd) {
+        return None;
+    }
+    let tokens = row[4].as_f64()?;
+    if !tokens.is_finite() || !(0. ..=1e13).contains(&tokens) {
+        return None;
+    }
+    Some(SpendHour {
+        start: start as i64,
+        provider,
+        model,
+        cost_usd,
+        tokens: tokens.round() as i64,
     })
 }
 
@@ -333,24 +413,22 @@ fn same_day<Tz: TimeZone>(a: i64, b: i64, zone: &Tz) -> bool {
     }
 }
 
-/// `AccountUsageText.resetTime`: "now", "3:40 pm", "Thu 1 pm", "12 Nov".
-pub fn reset_words<Tz: TimeZone>(at: i64, now: i64, zone: &Tz) -> String {
-    match (local(at, zone), local(now, zone)) {
-        (Some(at), Some(now)) => reset_time(&at, &now),
-        _ => String::new(),
-    }
-}
+pub use crate::new_thread::reset_words;
 
 /// `AccountUsageText.clock`: "3:40 pm", "1 pm" on the hour.
 pub fn clock_words<Tz: TimeZone>(at: i64, zone: &Tz) -> String {
     local(at, zone).map(|d| clock(&d)).unwrap_or_default()
 }
 
-/// `AccountUsageText.when`: "6:02 am" today, else "Mon 6:02 am".
+/// `AccountUsageText.when`: "6:02 am" today, "Mon 6:02 am" within a week,
+/// else "12 Nov 6:02 am".
 pub fn when<Tz: TimeZone>(at: i64, now: i64, zone: &Tz) -> String {
     match (local(at, zone), local(now, zone)) {
         (Some(d), Some(n)) if d.date_naive() == n.date_naive() => clock(&d),
-        (Some(d), Some(n)) => format!("{} {}", day_name(&d, &n), clock(&d)),
+        (Some(d), Some(n)) if (n.date_naive() - d.date_naive()).num_days().abs() < 7 => {
+            format!("{} {}", day_name(&d, &n), clock(&d))
+        }
+        (Some(d), _) => format!("{} {} {}", d.day(), MONTHS[d.month0() as usize], clock(&d)),
         _ => String::new(),
     }
 }
@@ -488,6 +566,30 @@ pub fn by_day<Tz: TimeZone>(
     merge(bars)
 }
 
+/// One bar per login per slot, for the 30 and 90 days' charts: `slots` are
+/// (start, length), in order and not overlapping.
+pub fn by_slot(stats: &Stats, accounts: &[impl AsRef<str>], slots: &[(i64, i64)]) -> Vec<Bar> {
+    let mut bars = Vec::new();
+    for id in accounts {
+        for hour in stats.hours(id.as_ref()) {
+            let Some((start, _)) = slots
+                .iter()
+                .find(|(s, len)| hour.start >= *s && hour.start < s + len)
+            else {
+                continue;
+            };
+            if hour.total() > 0 {
+                bars.push(Bar {
+                    start: *start,
+                    account_id: id.as_ref().to_owned(),
+                    tokens: hour.total(),
+                });
+            }
+        }
+    }
+    merge(bars)
+}
+
 /// One bar per login per slot, in time order and then by login id, which is
 /// the order the Swift chart stacks them in (the first at the bottom).
 fn merge(bars: Vec<Bar>) -> Vec<Bar> {
@@ -565,10 +667,30 @@ pub struct Pace {
     pub runs_out_at: Option<i64>,
     /// What's left when it resets, if it lasts.
     pub left_at_reset: Option<f64>,
+    /// Set when the week was worked out with quiet weekends
+    /// (`quiet_weekends`): a weekend day's share of a weekday's use. `rate`
+    /// is then a weekday's.
+    pub weekends: Option<f64>,
 }
 
 impl Pace {
     pub fn of(window: &Window, samples: &[Sample], now: i64) -> Option<Pace> {
+        Self::with_weekends(window, samples, now, None, &chrono::Utc)
+    }
+
+    /// `of`, for a login that keeps its weekends quiet (`weekends`, from
+    /// `quiet_weekends`): a week is measured and run on with a weekend hour
+    /// counting for that share of a weekday's, so a Monday-to-Friday pace
+    /// isn't spread over Saturday and Sunday and a quiet weekend doesn't make
+    /// a weekday look slow. Without it, or when nothing measured has enough
+    /// weekday in it, every hour counts alike.
+    pub fn with_weekends<Tz: TimeZone>(
+        window: &Window,
+        samples: &[Sample],
+        now: i64,
+        weekends: Option<f64>,
+        zone: &Tz,
+    ) -> Option<Pace> {
         let reset = window.resets_at.filter(|r| *r > now)?;
         let span = match window.kind.as_str() {
             "five_hour" => 5 * HOUR,
@@ -579,39 +701,56 @@ impl Pace {
         let week = span > DAY;
         let start = reset - span;
         let left = window.remaining;
-        let hours = |ms: i64| ms as f64 / HOUR as f64;
-        let mut per_hour = None;
-        if week {
-            // The readings of the last day, within this window: the oldest
-            // one to now, with at least half a day of them.
-            let since = start.max(now - DAY);
-            if let Some(oldest) = samples.iter().find(|s| s.at >= since && s.at < now) {
-                if now - oldest.at >= 12 * HOUR {
-                    per_hour = Some((oldest.remaining - left).max(0.) / hours(now - oldest.at));
-                }
-            }
-        }
-        let per_hour = match per_hour {
-            Some(p) => p,
-            None => {
-                let elapsed = hours(now - start);
-                // Too early in the window to say anything.
-                if elapsed < if week { 2. } else { 0.25 } {
-                    return None;
-                }
-                (100. - left).max(0.) / elapsed
-            }
+        let elapsed = (now - start) as f64 / HOUR as f64;
+        // What a pace can be measured over, best first, as (from, to, points
+        // gone between). The readings of the last day, within this window:
+        // the oldest one to now, with at least half a day of them.
+        let since = start.max(now - DAY);
+        let last_day = samples
+            .iter()
+            .filter(|_| week)
+            .find(|s| s.at >= since && s.at < now)
+            .filter(|oldest| now - oldest.at >= 12 * HOUR)
+            .map(|oldest| (oldest.at, now, (oldest.remaining - left).max(0.)));
+        // The window so far, once it's far enough in to say anything: under
+        // half a day into the week, a busy first hour run on around the clock
+        // says it runs out in two days.
+        let so_far = (elapsed >= if week { 12. } else { 0.25 }).then_some((
+            start,
+            now,
+            (100. - left).max(0.),
+        ));
+        // Early in the week, use the last stretch of the previous week long
+        // enough to measure a pace (so an early refill doesn't erase it).
+        let week_before = week
+            .then(|| previous_week_measure(samples, start))
+            .flatten();
+        let measures = [last_day, so_far, week_before];
+        // Points gone an hour by the first measure that will do, its hours
+        // counted by `share`. With quiet weekends one needs a few weekday
+        // hours in it: the last day alone may have been Sunday, or the week
+        // begun on Saturday.
+        let measure = |share: Option<f64>| {
+            measures.iter().flatten().find_map(|&(from, to, gone)| {
+                let hours = counted_hours(from, to, share, zone);
+                (share.is_none() || hours >= MIN_WEEKDAY_HOURS).then_some((gone / hours, share))
+            })
         };
+        let (per_hour, share) = measure(weekends.filter(|_| week)).or_else(|| measure(None))?;
         let mut pace = Pace {
             rate: per_hour * if week { 24. } else { 1. },
             runs_out_at: None,
             left_at_reset: None,
+            weekends: share,
         };
-        let to_reset = hours(reset - now);
-        if per_hour > 0. && left / per_hour < to_reset {
-            pace.runs_out_at = Some(now + (left / per_hour * HOUR as f64) as i64);
+        let ahead = per_hour * counted_hours(now, reset, share, zone);
+        if per_hour > 0. && ahead > left {
+            pace.runs_out_at = Some(match share {
+                None => now + (left / per_hour * HOUR as f64) as i64,
+                Some(share) => runs_out(now, reset, left, per_hour, share, zone),
+            });
         } else {
-            pace.left_at_reset = Some((left - per_hour * to_reset).max(0.));
+            pace.left_at_reset = Some((left - ahead).max(0.));
         }
         Some(pace)
     }
@@ -632,6 +771,160 @@ impl Pace {
             }
         )
     }
+}
+
+fn previous_week_measure(samples: &[Sample], current_start: i64) -> Option<(i64, i64, f64)> {
+    let previous_start = current_start - WEEK;
+    let mut prev: Vec<&Sample> = samples
+        .iter()
+        .filter(|s| s.at >= previous_start && s.at < current_start)
+        .collect();
+    prev.sort_by_key(|s| s.at);
+    let mut from = previous_start;
+    let mut initial = 100.;
+    let mut previous = initial;
+    let mut measured = None;
+    for sample in prev {
+        if sample.remaining - previous >= RESET_RISE {
+            // A refill starts a new stretch; keep the earlier measurement
+            // until the new stretch has enough history.
+            from = sample.at;
+            initial = sample.remaining;
+        } else if sample.at - from >= 12 * HOUR {
+            measured = Some((from, sample.at, (initial - sample.remaining).max(0.)));
+        }
+        previous = sample.remaining;
+    }
+    measured
+}
+
+// ---- Quiet weekends ----
+
+/// A weekend day using under this share of a weekday's tokens is quiet.
+pub const QUIET_WEEKEND: f64 = 0.25;
+/// Whole days of token history needed before the weekends are judged.
+const MIN_WEEKEND_DAYS: usize = 3;
+/// The whole days `quiet_weekends` looks back over: the two weeks the panel
+/// always has.
+const WEEKEND_DAYS_BACK: i64 = 13;
+const MIN_WEEKDAYS: usize = 5;
+/// Weekdays that spent anything: a login used on a day or two in two weeks
+/// says nothing about its weekends.
+const MIN_WORKED_DAYS: usize = 3;
+/// A pace measured over fewer weekday hours than this (a stretch that was
+/// mostly weekend) says too little with quiet weekends.
+const MIN_WEEKDAY_HOURS: f64 = 6.;
+
+fn is_weekend<Tz: TimeZone>(at: i64, zone: &Tz) -> bool {
+    local(at, zone).is_some_and(|d| matches!(d.weekday(), Weekday::Sat | Weekday::Sun))
+}
+
+/// From `from` to `to`, cut at each local midnight: each piece's start and
+/// end.
+fn day_pieces<Tz: TimeZone>(from: i64, to: i64, zone: &Tz) -> Vec<(i64, i64)> {
+    let mut pieces = Vec::new();
+    let mut at = from;
+    while at < to {
+        let next = day_start_after(at, 1, zone);
+        // Never stuck, should a zone's odd clock not give a later day.
+        let end = if next > at {
+            next.min(to)
+        } else {
+            (at + DAY).min(to)
+        };
+        pieces.push((at, end));
+        at = end;
+    }
+    pieces
+}
+
+/// What an hour of the day starting at `at` counts for: a weekend's `share`
+/// of a weekday's.
+fn weight<Tz: TimeZone>(at: i64, share: f64, zone: &Tz) -> f64 {
+    if is_weekend(at, zone) {
+        share
+    } else {
+        1.
+    }
+}
+
+/// Hours from `from` to `to`, a weekend hour counting for `share` of one
+/// when there is one.
+fn counted_hours<Tz: TimeZone>(from: i64, to: i64, share: Option<f64>, zone: &Tz) -> f64 {
+    let hours = |ms: i64| ms as f64 / HOUR as f64;
+    match share {
+        None => hours(to - from),
+        Some(share) => day_pieces(from, to, zone)
+            .into_iter()
+            .map(|(a, b)| weight(a, share, zone) * hours(b - a))
+            .sum(),
+    }
+}
+
+/// When `left` points are gone from `from`, at `per_hour` a weekday hour and
+/// `share` of that a weekend one; `until` at the latest.
+fn runs_out<Tz: TimeZone>(
+    from: i64,
+    until: i64,
+    left: f64,
+    per_hour: f64,
+    share: f64,
+    zone: &Tz,
+) -> i64 {
+    let mut need = left;
+    for (a, b) in day_pieces(from, until, zone) {
+        let rate = per_hour * weight(a, share, zone);
+        let gone = rate * (b - a) as f64 / HOUR as f64;
+        if rate > 0. && gone >= need {
+            return a + (need / rate * HOUR as f64) as i64;
+        }
+        need -= gone;
+    }
+    until
+}
+
+/// A weekend day's share of a weekday's tokens, when a login's token history
+/// (`Stats::hours`) is long enough to tell and its weekends are clearly quiet;
+/// None otherwise, and its pace goes on as if every day were alike. Only
+/// whole days count: from the day after its first hour with tokens (the
+/// history may begin part way through it) to yesterday, and no more than the
+/// last `WEEKEND_DAYS_BACK` of them, so the verdict doesn't change when the
+/// chart's 30 or 90 days bring in a longer history.
+pub fn quiet_weekends<Tz: TimeZone>(hours: &[Hour], now: i64, zone: &Tz) -> Option<f64> {
+    let first = hours
+        .iter()
+        .filter(|h| h.total() > 0)
+        .map(|h| h.start)
+        .min()?;
+    let (mut weekdays, mut weekend_days, mut worked_days) = (0, 0, 0);
+    let (mut weekday_tokens, mut weekend_tokens) = (0., 0.);
+    let today = start_of_day(now, zone);
+    for (a, b) in day_pieces(
+        day_start_after(first, 1, zone).max(day_start_after(today, -WEEKEND_DAYS_BACK, zone)),
+        today,
+        zone,
+    ) {
+        let tokens: f64 = hours
+            .iter()
+            .filter(|h| h.start >= a && h.start < b)
+            .map(|h| h.total() as f64)
+            .sum();
+        if is_weekend(a, zone) {
+            weekend_days += 1;
+            weekend_tokens += tokens;
+        } else {
+            weekdays += 1;
+            weekday_tokens += tokens;
+            if tokens > 0. {
+                worked_days += 1;
+            }
+        }
+    }
+    if weekend_days < MIN_WEEKEND_DAYS || weekdays < MIN_WEEKDAYS || worked_days < MIN_WORKED_DAYS {
+        return None;
+    }
+    let share = (weekend_tokens / weekend_days as f64) / (weekday_tokens / weekdays as f64);
+    (share < QUIET_WEEKEND).then_some(share)
 }
 
 /// How much of a weekly window left unused at the reset is worth pointing
@@ -659,8 +952,11 @@ pub struct Verdict {
     pub tone: Tone,
 }
 
-/// `LimitPace.verdict`: used up, runs out early, will go unused, on track, or
-/// when it resets.
+/// `LimitPace.verdict`: used up, runs out early, unused, on track, or when it
+/// resets. Option B of Mike's 11 Dec 2026 review: crisp one-liners for
+/// forecasts ("Runs out 5 days early", "About 99% unused, resets Wed", "On
+/// track, lasts till Sat"); exact clocks stay on "Used up, back …" and on
+/// hover.
 pub fn verdict<Tz: TimeZone>(
     window: &Window,
     pace: Option<&Pace>,
@@ -680,13 +976,15 @@ pub fn verdict<Tz: TimeZone>(
     // Old numbers can't say how fast it's going now.
     if let (Some(pace), false) = (pace, stale) {
         if let Some(runs_out) = pace.runs_out_at {
-            let mut text = format!("Runs out {}", reset_words(runs_out, now, zone));
-            if let Some(resets_at) = window.resets_at {
-                text.push_str(&format!(
-                    ", {} before it resets",
-                    gap((resets_at - runs_out) as f64 / 1000.)
-                ));
-            }
+            let text = match window.resets_at {
+                Some(resets_at) => {
+                    format!(
+                        "Runs out {} early",
+                        gap((resets_at - runs_out) as f64 / 1000.)
+                    )
+                }
+                None => format!("Runs out {}", reset_day_words(runs_out, now, zone)),
+            };
             return Some(Verdict {
                 text,
                 tone: Tone::Short,
@@ -694,17 +992,20 @@ pub fn verdict<Tz: TimeZone>(
         }
         // Only the week: a 5-hour window nearly always has room left over,
         // so saying so would be on every row and mean nothing.
-        if let (true, Some(left), Some(reset)) =
-            (window.kind == "weekly", pace.left_at_reset, &reset)
-        {
+        if let (true, Some(left), Some(resets_at)) = (
+            window.kind == "weekly",
+            pace.left_at_reset,
+            window.resets_at,
+        ) {
+            let day = reset_day_words(resets_at, now, zone);
             if left >= SPARE_WORTH_SAYING {
                 return Some(Verdict {
-                    text: format!("About {} will go unused, resets {reset}", percent(left)),
+                    text: format!("About {} unused, resets {day}", percent(left)),
                     tone: Tone::Spare,
                 });
             }
             return Some(Verdict {
-                text: format!("On track, lasts till {reset}"),
+                text: format!("On track, lasts till {day}"),
                 tone: Tone::Fine,
             });
         }
@@ -1146,17 +1447,47 @@ pub fn pool_symbol(pool: &Pool, accounts: &[Account]) -> String {
     }
 }
 
-/// The Usage icon's tooltip: one line per card with the most room any of its
-/// logins has (what its next thread would get), or when it's back if every
-/// login is at its limit. The panel has the rest (Mike, 28 Oct).
+/// Provider rows, grouped by pool when needed. Backup capacity is always
+/// named separately, including when only some logins of a provider are backups.
 pub fn icon_tooltip<Tz: TimeZone>(groups: &[Group], now: i64, zone: &Tz) -> String {
-    std::iter::once("Usage".to_owned())
-        .chain(groups.iter().filter_map(|g| tooltip_line(g, now, zone)))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut lines = vec!["Usage".to_owned()];
+    for group in groups {
+        let header = group.id == UNPOOLED
+            || group.pool.is_some_and(|p| {
+                group.providers.len() != 1
+                    || provider_title(&group.providers[0].provider) != p.title
+            });
+        if header {
+            lines.push(if group.id == UNPOOLED {
+                group.title.clone()
+            } else {
+                format!("{} pool", group.title)
+            });
+        }
+        for backup in [false, true] {
+            for provider in &group.providers {
+                let accounts: Vec<&Account> = provider
+                    .accounts
+                    .iter()
+                    .copied()
+                    .filter(|a| crate::pools::is_backup(group.pool, a) == backup)
+                    .collect();
+                if !accounts.is_empty() {
+                    lines.push(tooltip_line(
+                        &provider.provider,
+                        &accounts,
+                        backup,
+                        now,
+                        zone,
+                    ));
+                }
+            }
+        }
+    }
+    lines.join("\n")
 }
 
-/// The tooltip with any sign-ins that need Mike under the pools' lines.
+/// The tooltip with any sign-ins that need Mike under the provider lines.
 pub fn icon_tooltip_with_sign_ins<Tz: TimeZone>(
     groups: &[Group],
     accounts: &[Account],
@@ -1164,60 +1495,255 @@ pub fn icon_tooltip_with_sign_ins<Tz: TimeZone>(
     zone: &Tz,
 ) -> String {
     let mut tip = icon_tooltip(groups, now, zone);
-    for line in sign_in_lines(accounts, now, zone) {
+    for line in sign_in_lines(accounts, now, zone)
+        .into_iter()
+        .chain(crate::reset_hint::icon_lines(accounts, now, zone))
+    {
         tip.push('\n');
         tip.push_str(&line);
     }
     tip
 }
 
-fn tooltip_line<Tz: TimeZone>(group: &Group, now: i64, zone: &Tz) -> Option<String> {
-    // A signed-out login's room is no use to anyone.
-    let known: Vec<Usage> = group
-        .accounts()
-        .into_iter()
-        .filter(|a| !a.signed_out)
-        .filter_map(usage)
-        .filter(|u| room(u).is_some() || u.blocked)
+fn available(account: &Account) -> bool {
+    !account.signed_out && !account.plan_ended
+}
+
+fn mean_level(accounts: &[&Account]) -> f64 {
+    let usable: Vec<_> = accounts
+        .iter()
+        .filter(|a| available(a) && a.provider_id() != "opencode")
         .collect();
-    if known.is_empty() {
+    if usable.is_empty() {
+        return 0.;
+    }
+    usable
+        .iter()
+        .map(|a| honey_level(usage(a).as_ref()))
+        .sum::<f64>()
+        / usable.len() as f64
+}
+
+/// Every exhausted window must reset before this login is back. Never
+/// promise a past reset or the first reset when its week is also empty.
+fn next_back(u: &Usage, now: i64) -> Option<i64> {
+    let exhausted: Vec<_> = main_windows(u)
+        .into_iter()
+        .filter(|w| w.remaining < 1.)
+        .collect();
+    if exhausted.is_empty() {
+        // A blocked flag alone cannot identify which window stopped it.
         return None;
     }
-    let best = known
+    exhausted
         .iter()
-        .filter(|u| !u.blocked)
-        .filter_map(room)
-        .fold(None, |m: Option<f64>, r| Some(m.map_or(r, |m| m.max(r))));
-    if let Some(best) = best {
-        return Some(format!("{}: {} left", group.title, percent(best)));
+        .map(|w| w.resets_at.filter(|at| *at > now))
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .max()
+}
+
+fn is_short_block(u: &Usage) -> bool {
+    let windows = main_windows(u);
+    windows
+        .iter()
+        .any(|w| w.kind == "five_hour" && w.remaining < 1.)
+        && windows
+            .iter()
+            .any(|w| w.kind == "weekly" && w.remaining >= 1.)
+}
+
+fn tooltip_line<Tz: TimeZone>(
+    provider: &str,
+    accounts: &[&Account],
+    backup: bool,
+    now: i64,
+    zone: &Tz,
+) -> String {
+    let title = format!(
+        "{}{}",
+        provider_title(provider),
+        if backup { " (backup)" } else { "" }
+    );
+    let usable: Vec<_> = accounts.iter().copied().filter(|a| available(a)).collect();
+    if usable.is_empty() {
+        return format!("{title}: no usable logins");
     }
-    // All at their limit: the soonest any of them comes back.
-    let back = known
+    if provider == "opencode" {
+        return format!("{title}: pay as you go");
+    }
+    let readings: Vec<_> = usable.iter().filter_map(|a| usage(a)).collect();
+    let known = readings
         .iter()
-        .filter_map(|u| tightest(u).and_then(|w| w.resets_at))
-        .filter(|at| *at > now)
+        .filter(|u| room(u).is_some() || u.blocked)
+        .count();
+    if known == 0 {
+        return format!("{title}: usage unknown");
+    }
+    let ready = readings
+        .iter()
+        .filter(|u| !u.blocked && room(u).is_some_and(|r| r >= 1.))
+        .count();
+    let weekly: f64 = readings
+        .iter()
+        .filter_map(|u| {
+            main_windows(u)
+                .into_iter()
+                .find(|w| w.kind == "weekly")
+                .map(|w| w.remaining)
+        })
+        .sum::<f64>()
+        / usable.len() as f64;
+    let short_block = ready == 0 && weekly >= 1. && readings.iter().any(is_short_block);
+    let back = readings
+        .iter()
+        .filter(|u| {
+            if short_block {
+                is_short_block(u)
+            } else {
+                u.blocked || room(u).is_some_and(|r| r < 1.)
+            }
+        })
+        .filter_map(|u| next_back(u, now))
         .min();
-    Some(match back {
-        None => format!("{}: at its limit", group.title),
-        Some(back) => format!(
-            "{}: at its limit, back {}{}",
-            group.title,
-            if same_day(back, now, zone) { "at " } else { "" },
-            reset_words(back, now, zone)
-        ),
-    })
+    let mut text = if short_block {
+        format!(
+            "{title}: 0% now{} ({} this week)",
+            back.map_or_else(String::new, |at| format!(", back {}", when(at, now, zone))),
+            percent(weekly)
+        )
+    } else {
+        format!(
+            "{title}: {} left{}",
+            percent((mean_level(&usable) * 100.).round()),
+            if ready == 0 {
+                back.map_or_else(String::new, |at| format!(", back {}", when(at, now, zone)))
+            } else {
+                String::new()
+            }
+        )
+    };
+    let mut details = Vec::new();
+    if usable.len() > 1 {
+        details.push(format!("{ready} of {} ready", usable.len()));
+    }
+    if ready > 0 {
+        if let Some(at) = back {
+            details.push(format!("next back {}", when(at, now, zone)));
+        }
+    }
+    if known < usable.len() {
+        details.push(format!("{} usage unknown", usable.len() - known));
+    }
+    if ready == 0 && back.is_none() {
+        details.push("reset unknown".to_owned());
+    }
+    if !details.is_empty() {
+        text.push_str(&format!(" ({})", details.join(", ")));
+    }
+    text
 }
 
 // ---- The honey pot (HoneyLevel) ----
 
-/// How full the honey pot is, 0 to 1: the room left on the login the next
-/// new thread would use, the tighter of its 5-hour and weekly windows.
+/// One login's fill level, 0 to 1: the tighter of its 5-hour and weekly
+/// windows. A pool averages its main logins for the selected provider.
 /// Unknown or at its limit is an empty pot; the tooltip and the panel say
 /// the rest.
 pub fn honey_level(usage: Option<&Usage>) -> f64 {
     match usage {
         Some(u) if !u.blocked => room(u).map_or(0., |r| (r / 100.).clamp(0., 1.)),
         _ => 0.,
+    }
+}
+
+/// The pot and its tooltip share the same accounts and pool ordering.
+pub struct HoneyIcon {
+    pub level: f64,
+    /// The selected login, for diagnostics.
+    pub login: Option<String>,
+    /// Allowance identity, so a pool/provider change is never a refill.
+    pub scope: Option<String>,
+    pub tip: String,
+}
+
+pub fn thread_honey<Tz: TimeZone>(
+    pools: &[Pool],
+    accounts: &[Account],
+    pool_id: Option<&str>,
+    account_id: &str,
+    now: i64,
+    zone: &Tz,
+) -> HoneyIcon {
+    let pool = pool_id.and_then(|id| pools.iter().find(|p| p.id == id));
+    let selected = accounts.iter().find(|a| a.id == account_id);
+    let members: Vec<&Account> = if let Some(pool) = pool {
+        crate::pools::logins(pool, accounts)
+    } else if account_id.is_empty() {
+        accounts.iter().collect()
+    } else {
+        selected.into_iter().collect()
+    };
+    let explicitly_backup = selected.is_some_and(|a| crate::pools::is_backup(pool, a));
+    let main: Vec<_> = members
+        .iter()
+        .copied()
+        .filter(|a| {
+            !crate::pools::is_backup(pool, a)
+                && a.provider_id() != "opencode"
+                && (account_id.is_empty()
+                    || selected.is_some_and(|s| a.provider_id() == s.provider_id()))
+        })
+        .collect();
+    let level = if explicitly_backup {
+        0.
+    } else {
+        mean_level(&main)
+    };
+    let mut providers = by_provider(members, true);
+    if let Some(selected) = selected {
+        providers.sort_by_key(|p| p.provider != selected.provider_id());
+    }
+    let scope = Group {
+        id: pool.map_or_else(|| account_id.to_owned(), |p| p.id.clone()),
+        title: pool.map_or_else(|| "Selected login".to_owned(), |p| p.title.clone()),
+        pool,
+        providers,
+    };
+    let mut tip = icon_tooltip_with_sign_ins(std::slice::from_ref(&scope), accounts, now, zone);
+    if scope.providers.is_empty() {
+        tip.push_str("\nUsage not available");
+    }
+    if explicitly_backup || selected.is_some_and(|a| a.provider_id() == "opencode") {
+        tip.insert_str(
+            "Usage".len(),
+            &format!(
+                "\nUsing {}{}",
+                selected.map_or_else(String::new, |a| provider_title(a.provider_id())),
+                if selected.is_some_and(|a| a.provider_id() == "opencode") {
+                    " pay as you go"
+                } else {
+                    " backup"
+                }
+            ),
+        );
+    }
+    HoneyIcon {
+        level,
+        login: selected.map(|a| a.id.clone()),
+        scope: Some(
+            serde_json::json!([
+                pool_id,
+                selected.map(Account::provider_id),
+                explicitly_backup,
+                main.iter()
+                    .filter(|a| available(a))
+                    .map(|a| &a.id)
+                    .collect::<Vec<_>>()
+            ])
+            .to_string(),
+        ),
+        tip,
     }
 }
 
@@ -1259,15 +1785,29 @@ pub struct Tile {
     pub tip: String,
 }
 
-/// Today's tokens, the last hour's and the week's (`SpendSection`). One
-/// short line under each number, the sentence in its tip: two lines of
-/// "Usually 120M by n..." in the docked panel read as clutter (Mike, 2 Nov).
-pub fn tiles<Tz: TimeZone>(stats: &Stats, accounts: &[Account], now: i64, zone: &Tz) -> Vec<Tile> {
+/// Today's tokens, the last hour's and the chart's range's (`SpendSection`):
+/// the week's, or 30 or 90 days' when the chart shows those (Mike's pick, 9
+/// Dec). One short line under each number, the sentence in its tip: two
+/// lines of "Usually 120M by n..." in the docked panel read as clutter (Mike,
+/// 2 Nov).
+pub fn tiles<Tz: TimeZone>(
+    stats: &Stats,
+    accounts: &[Account],
+    range: Range,
+    now: i64,
+    zone: &Tz,
+) -> Vec<Tile> {
     let ids: Vec<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
     let today_sum = today(stats, &ids, now, zone);
     let last = last_hour(stats, &ids, now, zone);
     let usual = usual_by_now(stats, &ids, now, 7, zone);
-    let week = total(stats, &ids, day_start_after(now, -6, zone), now + 1000);
+    let days = range.days();
+    let span = total(
+        stats,
+        &ids,
+        day_start_after(now, -(days - 1), zone),
+        now + 1000,
+    );
     let hours_today = ((now - start_of_day(now, zone)) as f64 / HOUR as f64).max(1.);
     let per_hour = tokens((today_sum.total() as f64 / hours_today) as i64);
     vec![
@@ -1283,35 +1823,78 @@ pub fn tiles<Tz: TimeZone>(stats: &Stats, accounts: &[Account], now: i64, zone: 
             detail: Some(format!("{per_hour}/h today")),
             tip: format!("Tokens in the last 60 minutes, across every login. Today has averaged {per_hour} an hour."),
         },
-        Tile { title: "7 days", value: tokens(week.total()), detail: Some(format!("{} a day", tokens(week.total() / 7))), tip: breakdown(&week) },
+        Tile { title: range.span_title(), value: tokens(span.total()), detail: Some(format!("{} a day", tokens(span.total() / days))), tip: breakdown(&span) },
     ]
 }
 
-/// Which the chart shows: today by the hour, or the last 7 days by the day.
-/// Remembered as the Swift app's `usage.chartRange` is.
+/// Which the chart shows: today by the hour, the last 7 or 30 days by the
+/// day, or the last 13 weeks by the week (90 days, as daily bars there turn
+/// into slivers). Remembered as the Swift app's `usage.chartRange` is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Range {
     #[default]
     Today,
     Week,
+    Month,
+    Quarter,
 }
 
 impl Range {
+    pub const ALL: [Range; 4] = [Range::Today, Range::Week, Range::Month, Range::Quarter];
+
     pub fn name(self) -> &'static str {
         match self {
             Range::Today => "today",
             Range::Week => "week",
+            Range::Month => "month",
+            Range::Quarter => "quarter",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Range> {
-        match name {
-            "today" => Some(Range::Today),
-            "week" => Some(Range::Week),
-            _ => None,
+        Range::ALL.into_iter().find(|r| r.name() == name)
+    }
+
+    /// Its words in the chart's menu.
+    pub fn title(self) -> &'static str {
+        match self {
+            Range::Today => "Today",
+            _ => self.span_title(),
+        }
+    }
+
+    /// The third tile's name: today has its own tile, so the week's there.
+    pub fn span_title(self) -> &'static str {
+        match self {
+            Range::Today | Range::Week => "7 days",
+            Range::Month => "30 days",
+            Range::Quarter => "90 days",
+        }
+    }
+
+    /// The days the third tile adds up.
+    pub fn days(self) -> i64 {
+        match self {
+            Range::Today | Range::Week => 7,
+            Range::Month => 30,
+            Range::Quarter => 90,
+        }
+    }
+
+    /// The days of `usage.stats` the panel asks for: two weeks at least
+    /// (`quiet_weekends`), or enough for the chart's first whole day; 13
+    /// weeks for 90 days.
+    pub fn stats_days(self) -> i64 {
+        match self {
+            Range::Today | Range::Week => 14,
+            Range::Month => 31,
+            Range::Quarter => 92,
         }
     }
 }
+
+/// How many weeks the 90 days' chart has.
+const QUARTER_WEEKS: i64 = 13;
 
 /// The chart over the cards (`TokensChart`): tokens by the hour today or by
 /// the day for the last week, stacked by login.
@@ -1370,8 +1953,18 @@ impl Chart {
         match self.range {
             Range::Today => clock_words(slot, zone),
             Range::Week => day_label(slot, now, zone),
+            Range::Month if same_day(slot, now, zone) => "Today".to_owned(),
+            Range::Month => format!("{} {}", weekday(slot, zone), date_words(slot, zone)),
+            Range::Quarter => format!("Week from {}", date_words(slot, zone)),
         }
     }
+}
+
+/// "24 Nov".
+pub fn date_words<Tz: TimeZone>(at: i64, zone: &Tz) -> String {
+    local(at, zone).map_or_else(String::new, |d| {
+        format!("{} {}", d.day(), MONTHS[d.month0() as usize])
+    })
 }
 
 /// "Mon", "Today".
@@ -1392,18 +1985,14 @@ pub fn chart<Tz: TimeZone>(
 ) -> Chart {
     let ids: Vec<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
     let midnight = start_of_day(now, zone);
-    let (title, bars, start, end) = match range {
-        Range::Today => (
-            "Tokens by hour",
-            today_by_hour(stats, &ids, now, zone),
-            midnight,
-            day_start_after(midnight, 1, zone),
-        ),
-        Range::Week => (
-            "Tokens by day",
-            by_day(stats, &ids, 7, now, zone),
-            day_start_after(midnight, -6, zone),
-            day_start_after(midnight, 1, zone),
+    let end = day_start_after(midnight, 1, zone);
+    let (title, start) = match range {
+        Range::Today => ("Tokens by hour", midnight),
+        Range::Week => ("Tokens by day", day_start_after(midnight, -6, zone)),
+        Range::Month => ("Tokens by day", day_start_after(midnight, -29, zone)),
+        Range::Quarter => (
+            "Tokens by week",
+            day_start_after(midnight, 1 - 7 * QUARTER_WEEKS, zone),
         ),
     };
     let slots: Vec<(i64, i64)> = match range {
@@ -1420,10 +2009,18 @@ pub fn chart<Tz: TimeZone>(
             .into_iter()
             .map(|s| (s, HOUR))
             .collect(),
-        Range::Week => (0..7)
+        Range::Week | Range::Month => (0..range.days())
             .map(|d| day_start_after(start, d, zone))
             .map(|s| (s, day_start_after(s, 1, zone) - s))
             .collect(),
+        Range::Quarter => (0..QUARTER_WEEKS)
+            .map(|w| day_start_after(start, 7 * w, zone))
+            .map(|s| (s, day_start_after(s, 7, zone) - s))
+            .collect(),
+    };
+    let bars = match range {
+        Range::Today => today_by_hour(stats, &ids, now, zone),
+        _ => by_slot(stats, &ids, &slots),
     };
     let ticks = match range {
         // Every 6 hours on the clock, as `.stride(by: .hour, count: 6)`.
@@ -1437,6 +2034,17 @@ pub fn chart<Tz: TimeZone>(
             .iter()
             .map(|(s, _)| (*s, day_label(*s, now, zone)))
             .collect(),
+        // A date every week, or every four, from the first slot: none near
+        // the right edge, where its words wouldn't fit.
+        Range::Month | Range::Quarter => {
+            let every = if range == Range::Month { 7 } else { 4 };
+            slots
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % every == 0 && i + 3 <= slots.len())
+                .map(|(_, (s, _))| (*s, date_words(*s, zone)))
+                .collect()
+        }
     };
     let spending: Vec<String> = ids
         .iter()
@@ -1515,16 +2123,20 @@ impl Meter {
     pub fn new<Tz: TimeZone>(
         window: &Window,
         samples: &[Sample],
+        weekends: Option<f64>,
         stale: bool,
         now: i64,
         zone: &Tz,
     ) -> Meter {
-        let pace = Pace::of(window, samples, now);
+        let pace = Pace::with_weekends(window, samples, now, weekends, zone);
         // The tooltip says how fast it's going even from old numbers, as the
         // Swift meter's does; only the chart and the line under it don't.
         let mut tip = vec![window_line(window, now, zone, None)];
         if let Some(pace) = &pace {
             let mut line = format!("Going at about {}", pace.rate_text(&window.kind));
+            if pace.weekends.is_some() {
+                line.push_str(" on weekdays, with quiet weekends");
+            }
             if let Some(at) = pace.runs_out_at {
                 line.push_str(&format!(", so it runs out {}", reset_words(at, now, zone)));
             } else if let Some(left) = pace.left_at_reset {
@@ -1557,7 +2169,9 @@ impl Meter {
     pub fn week_chart<Tz: TimeZone>(&self, now: i64, zone: &Tz) -> WeekChart {
         let from = now - WEEK;
         let reset = self.resets_at.filter(|r| *r > now);
-        let to = reset.unwrap_or(now);
+        // A week's window resets within about the week: a provider's odd
+        // date years out drew a line and a label for every day to it.
+        let to = reset.map_or(now, |r| r.min(now + 4 * WEEK));
         let runs = runs(&self.samples, self.remaining, reset.map(|r| r - WEEK), now);
         // Each day's name under the middle of its day, where that's on the
         // chart.
@@ -1570,19 +2184,37 @@ impl Meter {
         let pace = self.pace.filter(|_| reset.is_some());
         let ahead = pace
             .map(|p| {
-                vec![
+                let end = p.runs_out_at.map_or(
                     Sample {
-                        at: now,
-                        remaining: self.remaining,
+                        at: to,
+                        remaining: p.left_at_reset.unwrap_or(self.remaining),
                     },
-                    p.runs_out_at.map_or(
-                        Sample {
-                            at: to,
-                            remaining: p.left_at_reset.unwrap_or(self.remaining),
-                        },
-                        |at| Sample { at, remaining: 0. },
-                    ),
-                ]
+                    |at| Sample { at, remaining: 0. },
+                );
+                let mut line = vec![Sample {
+                    at: now,
+                    remaining: self.remaining,
+                }];
+                // With quiet weekends it bends where a weekend starts or
+                // ends: down through the week, flat (or nearly) across it.
+                if let Some(share) = p.weekends {
+                    let per_hour = p.rate / 24.;
+                    let mut left = self.remaining;
+                    let pieces = day_pieces(now, end.at, zone);
+                    for pair in pieces.windows(2) {
+                        let [(a, b), (next, _)] = pair else { continue };
+                        let gone = per_hour * weight(*a, share, zone) * (b - a) as f64;
+                        left = (left - gone / HOUR as f64).max(0.);
+                        if is_weekend(*next, zone) != is_weekend(*a, zone) {
+                            line.push(Sample {
+                                at: *b,
+                                remaining: left,
+                            });
+                        }
+                    }
+                }
+                line.push(end);
+                line
             })
             .unwrap_or_default();
         WeekChart {
@@ -1611,6 +2243,8 @@ pub struct WeekChart {
     pub to: i64,
     pub runs: Vec<Vec<Sample>>,
     /// Now, then where this pace leads: empty without a pace or a reset.
+    /// With quiet weekends, a point between where each weekend starts or
+    /// ends, as the line bends there.
     pub ahead: Vec<Sample>,
     /// The pace runs out before the reset: the dashed line is orange.
     pub short: bool,
@@ -1629,6 +2263,10 @@ pub struct WeekChart {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoginRow {
     pub id: String,
+    /// One of a login's separate quotas (Google's "Claude and GPT" beside its
+    /// Gemini one), shown as a row of its own: None for a login's only row.
+    /// `id` stays the login's, for its actions.
+    pub part: Option<String>,
     /// Its email, or its title.
     pub name: String,
     pub note: Option<String>,
@@ -1659,10 +2297,428 @@ pub struct LoginRow {
     /// The one line under its name: "Used up, back 8 am" in red rather than
     /// "Limit reached" over it (Mike, 17 Nov), else the week's verdict.
     pub headline: Option<Verdict>,
+    /// The tooltip for `headline`: the exact pace and clock times from the
+    /// meter that produced it.
+    pub headline_tip: Option<String>,
     /// The 5-hour window, as a chip at the card's foot.
     pub five_hour: Option<Chip>,
     /// No reading: why, in place of "Nothing known yet".
     pub unknown: Option<Unknown>,
+    /// Pay-as-you-go API spend (e.g. OpenCode), shown in place of the dashed
+    /// `?` ring when the login has no quota windows of its own.
+    pub spend: Option<SpendSummary>,
+    /// A usage reset worth using now (reset_hint.rs): its line and Use a
+    /// reset, shown open or shut, as a sign-in that's ending is.
+    pub reset: Option<ResetLine>,
+}
+
+/// Inline API spend summary for a pay-as-you-go login (Option A of Mike's
+/// 27 Nov 2026 review): badge and one-line summary on the closed row, plus a
+/// 7-day daily dollar bar chart and provider/model breakdown when expanded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpendSummary {
+    /// Short badge text for the 34px circle: "$37", "$0".
+    pub badge: String,
+    /// One line under the login name: "$36.54 today · $50.15 this week".
+    pub line: String,
+    /// Tooltip for the badge and subtitle.
+    pub tip: String,
+    /// Formatted 7-day total: "$50.15".
+    pub week_total: String,
+    /// Seven local days ending today, oldest first, stacked by upstream provider.
+    pub days: Vec<SpendDay>,
+    /// Value-axis ticks for the 7-day bar chart (USD, 0 first).
+    pub value_ticks: Vec<f64>,
+    /// Tooltip for the 7-day spend chart.
+    pub chart_tip: String,
+    /// Top paid provider/model rows in the last 7 days, plus grouped free models.
+    pub breakdown: Vec<SpendBreakdownRow>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpendDay {
+    pub start: i64,
+    pub label: String,
+    pub is_today: bool,
+    pub total_usd: f64,
+    /// Stacked segments by upstream provider key ("google", "opencode", ...).
+    pub providers: Vec<(String, f64)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpendBreakdownRow {
+    /// Display name ("Google", "OpenCode", "Free models").
+    pub provider: String,
+    /// Raw upstream provider key for colour matching ("" for free models).
+    pub provider_key: String,
+    /// Model id when paid ("gemini-4-neon"), None for grouped free/other rows.
+    pub model: Option<String>,
+    /// Right-hand text: "$36.52 today · $36.52 wk", or "8.9M today · $0".
+    pub summary: String,
+    /// Tooltip with exact today and 7-day dollars and tokens.
+    pub tip: String,
+}
+
+/// Format USD for prose and breakdowns ("$0", "$0.42", "$36.54").
+pub fn dollars(usd: f64) -> String {
+    if !usd.is_finite() || usd < 0.005 {
+        "$0".to_owned()
+    } else {
+        format!("${usd:.2}")
+    }
+}
+
+/// Compact USD for the 34px circle badge ("$0", "$.42", "$1", "$37", "$1.2k").
+pub fn dollars_badge(usd: f64) -> String {
+    if !usd.is_finite() || usd < 0.005 {
+        return "$0".to_owned();
+    }
+    if usd < 1. {
+        let cents = (usd * 100.).round() as i64;
+        if cents >= 100 {
+            return "$1".to_owned();
+        }
+        return format!("$.{cents:02}");
+    }
+    if usd < 1000. {
+        return format!("${}", usd.round() as i64);
+    }
+    format!("${:.1}k", usd / 1000.)
+}
+
+/// Format USD for chart value-axis ticks ("$0", "$20", "$0.50").
+pub fn dollars_axis(usd: f64) -> String {
+    if !usd.is_finite() || usd < 0.005 {
+        return "$0".to_owned();
+    }
+    if (usd - usd.round()).abs() < 0.005 {
+        format!("${}", usd.round() as i64)
+    } else {
+        format!("${usd:.2}")
+    }
+}
+
+/// Clean round dollar axis ticks from 0 up to at least `max`.
+pub fn dollar_ticks(max: f64, count: usize) -> Vec<f64> {
+    if !max.is_finite() || max <= 0. || count < 2 {
+        return vec![0.];
+    }
+    let raw = max / (count - 1) as f64;
+    let power = 10f64.powf(raw.log10().floor());
+    let step = [1., 2., 5., 10.]
+        .iter()
+        .map(|m| m * power)
+        .find(|s| *s >= raw)
+        .unwrap_or(10. * power);
+    let top = (max / step).ceil() * step;
+    let mut out = Vec::new();
+    let mut at = 0.;
+    while at <= top + step * 0.25 {
+        out.push((at * 100.).round() / 100.);
+        at += step;
+    }
+    out
+}
+
+/// Friendly name for an upstream provider id from OpenCode's db.
+pub fn upstream_provider_name(provider: &str) -> String {
+    match provider.to_lowercase().as_str() {
+        "" => "Other".to_owned(),
+        "google" | "google-vertex" => "Google".to_owned(),
+        "opencode" | "opencode-go" => "OpenCode".to_owned(),
+        "anthropic" => "Anthropic".to_owned(),
+        "openai" => "OpenAI".to_owned(),
+        "xai" => "xAI".to_owned(),
+        "zai" => "Z.AI".to_owned(),
+        "openrouter" => "OpenRouter".to_owned(),
+        "amazon-bedrock" => "Bedrock".to_owned(),
+        "azure" => "Azure".to_owned(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => "Other".to_owned(),
+            }
+        }
+    }
+}
+
+/// Distinct palette index for an upstream provider key in the spend chart and
+/// breakdown dots.
+pub fn spend_provider_colour(provider_key: &str, dark: bool) -> Option<u32> {
+    if provider_key.is_empty() {
+        return None;
+    }
+    let palette = if dark { DARK } else { LIGHT };
+    let idx = match provider_key.to_lowercase().as_str() {
+        "google" | "google-vertex" => 6, // purple
+        "opencode" | "opencode-go" => 0, // blue
+        "anthropic" => 1,                // orange
+        "openai" => 2,                   // green
+        "xai" => 3,                      // gold
+        other => {
+            let hash = other.bytes().fold(0usize, |h, b| {
+                h.wrapping_mul(31).wrapping_add(usize::from(b))
+            });
+            hash % palette.len()
+        }
+    };
+    Some(palette[idx])
+}
+
+/// Build the inline spend summary for a login over the last 7 local days.
+pub fn spend_summary<Tz: TimeZone>(
+    stats: Option<&Stats>,
+    account_id: &str,
+    now: i64,
+    zone: &Tz,
+) -> Option<SpendSummary> {
+    let entries = stats?.spend_hours(account_id);
+    if entries.is_empty() {
+        return None;
+    }
+    let today_start = start_of_day(now, zone);
+    let week_start = day_start_after(today_start, -6, zone);
+    let cutoff = now + 1000;
+    let relevant: Vec<&SpendHour> = entries
+        .iter()
+        .filter(|e| e.start >= week_start && e.start < cutoff && (e.cost_usd > 0. || e.tokens > 0))
+        .collect();
+    if relevant.is_empty() {
+        return None;
+    }
+    let mut today_usd = 0.;
+    let mut week_usd = 0.;
+    let mut by_provider_week: HashMap<String, f64> = HashMap::new();
+    for e in &relevant {
+        week_usd += e.cost_usd;
+        if e.start >= today_start {
+            today_usd += e.cost_usd;
+        }
+        if e.cost_usd > 0. {
+            *by_provider_week.entry(e.provider.clone()).or_default() += e.cost_usd;
+        }
+    }
+    let days = build_spend_days(&relevant, week_start, today_start, now, zone);
+    let tallest = days.iter().map(|d| d.total_usd).fold(0f64, f64::max);
+    let value_ticks = dollar_ticks(tallest, 3);
+    let breakdown = build_spend_breakdown(&relevant, today_start);
+    let mut prov_list: Vec<(String, f64)> = by_provider_week.into_iter().collect();
+    prov_list.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let prov_note = if prov_list.is_empty() {
+        String::new()
+    } else {
+        let parts: Vec<String> = prov_list
+            .iter()
+            .map(|(p, c)| format!("{} {}", upstream_provider_name(p), dollars(*c)))
+            .collect();
+        format!(" ({})", parts.join(", "))
+    };
+    let tip = format!(
+        "Estimated API spend: {} today, {} in the last 7 days{prov_note}",
+        dollars(today_usd),
+        dollars(week_usd),
+    );
+    let chart_tip = days
+        .iter()
+        .filter(|d| d.total_usd >= 0.005)
+        .map(|d| format!("{} {}", d.label, dollars(d.total_usd)))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let chart_tip = if chart_tip.is_empty() {
+        "No paid API spend in the last 7 days".to_owned()
+    } else {
+        format!("Daily spend, last 7 days: {chart_tip}")
+    };
+    Some(SpendSummary {
+        badge: dollars_badge(today_usd),
+        line: format!(
+            "{} today · {} this week",
+            dollars(today_usd),
+            dollars(week_usd)
+        ),
+        tip,
+        week_total: dollars(week_usd),
+        days,
+        value_ticks,
+        chart_tip,
+        breakdown,
+    })
+}
+
+fn build_spend_days<Tz: TimeZone>(
+    relevant: &[&SpendHour],
+    week_start: i64,
+    today_start: i64,
+    now: i64,
+    zone: &Tz,
+) -> Vec<SpendDay> {
+    (0..7)
+        .map(|d| {
+            let start = day_start_after(week_start, d, zone);
+            let end = day_start_after(start, 1, zone);
+            let mut per_prov: HashMap<String, f64> = HashMap::new();
+            let mut total_usd = 0.;
+            for e in relevant {
+                if e.start >= start && e.start < end && e.cost_usd > 0. {
+                    total_usd += e.cost_usd;
+                    *per_prov.entry(e.provider.clone()).or_default() += e.cost_usd;
+                }
+            }
+            let mut providers: Vec<(String, f64)> = per_prov.into_iter().collect();
+            providers.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            SpendDay {
+                start,
+                label: day_label(start, now, zone),
+                is_today: start == today_start,
+                total_usd,
+                providers,
+            }
+        })
+        .collect()
+}
+
+fn build_spend_breakdown(relevant: &[&SpendHour], today_start: i64) -> Vec<SpendBreakdownRow> {
+    #[derive(Default)]
+    struct Agg {
+        today_usd: f64,
+        week_usd: f64,
+        today_tokens: i64,
+        week_tokens: i64,
+    }
+    let mut paid: HashMap<(String, String), Agg> = HashMap::new();
+    let mut free = Agg::default();
+    for e in relevant {
+        let is_today = e.start >= today_start;
+        if e.cost_usd > 0. {
+            let a = paid
+                .entry((e.provider.clone(), e.model.clone()))
+                .or_default();
+            a.week_usd += e.cost_usd;
+            a.week_tokens = a.week_tokens.saturating_add(e.tokens);
+            if is_today {
+                a.today_usd += e.cost_usd;
+                a.today_tokens = a.today_tokens.saturating_add(e.tokens);
+            }
+        } else if e.tokens > 0 {
+            free.week_tokens = free.week_tokens.saturating_add(e.tokens);
+            if is_today {
+                free.today_tokens = free.today_tokens.saturating_add(e.tokens);
+            }
+        }
+    }
+    let mut items: Vec<((String, String), Agg)> = paid.into_iter().collect();
+    items.sort_by(|a, b| {
+        b.1.week_usd
+            .total_cmp(&a.1.week_usd)
+            .then_with(|| b.1.today_usd.total_cmp(&a.1.today_usd))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    const MAX_PAID: usize = 5;
+    let mut out = Vec::new();
+    let mut overflow = Agg::default();
+    for (idx, ((prov, model), a)) in items.into_iter().enumerate() {
+        if idx < MAX_PAID {
+            let summary = format_breakdown_spend(a.today_usd, a.week_usd);
+            let name = upstream_provider_name(&prov);
+            let label = if model.is_empty() {
+                name.clone()
+            } else {
+                format!("{name} {model}")
+            };
+            let tip = format!(
+                "{label}: {} today ({}), {} in 7 days ({})",
+                dollars(a.today_usd),
+                tokens(a.today_tokens),
+                dollars(a.week_usd),
+                tokens(a.week_tokens),
+            );
+            out.push(SpendBreakdownRow {
+                provider: name,
+                provider_key: prov,
+                model: (!model.is_empty()).then_some(model),
+                summary,
+                tip,
+            });
+        } else {
+            overflow.today_usd += a.today_usd;
+            overflow.week_usd += a.week_usd;
+            overflow.today_tokens = overflow.today_tokens.saturating_add(a.today_tokens);
+            overflow.week_tokens = overflow.week_tokens.saturating_add(a.week_tokens);
+        }
+    }
+    if overflow.week_usd > 0. {
+        out.push(SpendBreakdownRow {
+            provider: "Other paid".to_owned(),
+            provider_key: String::new(),
+            model: None,
+            summary: format_breakdown_spend(overflow.today_usd, overflow.week_usd),
+            tip: format!(
+                "Other paid models: {} today, {} in 7 days",
+                dollars(overflow.today_usd),
+                dollars(overflow.week_usd)
+            ),
+        });
+    }
+    if free.week_tokens > 0 {
+        let summary = if free.today_tokens > 0 {
+            format!("{} today · $0", tokens(free.today_tokens))
+        } else {
+            format!("{} wk · $0", tokens(free.week_tokens))
+        };
+        out.push(SpendBreakdownRow {
+            provider: "Free models".to_owned(),
+            provider_key: String::new(),
+            model: None,
+            summary,
+            tip: format!(
+                "Free models: {} today, {} in 7 days ($0)",
+                tokens(free.today_tokens),
+                tokens(free.week_tokens)
+            ),
+        });
+    }
+    out
+}
+
+/// Compact right-hand text for a paid breakdown row so model names keep room
+/// in narrow docked panels: "$36.52 today" when all of the week's spend was
+/// today, "$13.51 wk" when none was today, else "$36.52 · $50.03 wk".
+fn format_breakdown_spend(today_usd: f64, week_usd: f64) -> String {
+    if today_usd < 0.005 {
+        format!("{} wk", dollars(week_usd))
+    } else if (week_usd - today_usd).abs() < 0.005 {
+        format!("{} today", dollars(today_usd))
+    } else {
+        format!("{} · {} wk", dollars(today_usd), dollars(week_usd))
+    }
+}
+
+/// A login's reset hint on its Usage row: "2 resets left, the next expires
+/// 9 Dec", Use a reset's tip, and whether it's about to expire (orange)
+/// rather than the login being out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResetLine {
+    pub action: crate::reset_hint::ResetAction,
+    pub words: String,
+    pub tip: String,
+    pub expiring: bool,
+}
+
+/// The row's reset line, from the runner's hint.
+pub fn reset_line<Tz: TimeZone>(
+    account: &Account,
+    accounts: &[Account],
+    now: i64,
+    zone: &Tz,
+) -> Option<ResetLine> {
+    let (action, hint) = crate::reset_hint::offer(account, now)?;
+    Some(ResetLine {
+        action,
+        words: crate::reset_hint::row_words(hint, now, zone),
+        tip: crate::reset_hint::use_tip(action, account, accounts, hint, now, zone),
+        expiring: crate::reset_hint::expiring(hint),
+    })
 }
 
 /// A small window's room as a chip: "5-hour 91%", coloured as its meter's
@@ -1681,16 +2737,36 @@ pub struct Unknown {
     pub tip: String,
 }
 
-/// Why there's no reading, by provider. Claude and Codex report theirs on
-/// every turn, so one with none hasn't run a turn here. Grok's CLI shows its
-/// plan's limit only through its background service (`grok usage`), which
-/// Threadbear doesn't run; OpenCode's own models bill a balance.
+/// Why there's no reading, by provider. Claude reports its own on every
+/// turn, so one with none hasn't run a turn here. Codex reports on every turn
+/// too, and the runner also asks a Codex login with no reading a minute after
+/// it starts (limit-recheck.ts), so one with none hasn't been read yet (or the
+/// read failed). The
+/// runner reads a Grok login's plan from Grok a minute after it starts (`_x.ai/billing`,
+/// since 24 Nov 2026), and a Gemini login's from its own `/usage` every 10
+/// minutes and after each of its turns (since 23 Nov 2026), so one with none
+/// hasn't been read yet (or its answer didn't read); OpenCode's own models
+/// bill a balance. A Cursor login is read from Cursor's dashboard every 10
+/// minutes only with a Cursor API key in the runner's secrets folder (since
+/// 29 Nov 2026), so one with none has no key there (or it was refused).
 pub fn unknown_reason(provider: &str, provider_name: &str) -> Unknown {
     let (text, tip) = match provider {
-        "claude" | "codex" | "" => ("No turn has run on it yet".to_owned(), "Its limit shows after its first turn here".to_owned()),
+        "claude" | "" => ("No turn has run on it yet".to_owned(), "Its limit shows after its first turn here".to_owned()),
+        "codex" => (
+            "No reading from Codex yet".to_owned(),
+            "Threadbear asks Codex how much of its plan is left a minute after the runner starts, and each Codex turn reports it".to_owned(),
+        ),
+        "antigravity" => (
+            "No reading from Gemini yet".to_owned(),
+            "Threadbear asks Gemini how much of your Google plan is left every 10 minutes and after each Gemini turn".to_owned(),
+        ),
         "grok" => (
-            "Grok reports its limit only from its background service".to_owned(),
-            "Threadbear reads each login's limit from what its turns report. Grok's turns don't carry it, and its CLI shows it only through Grok's background service".to_owned(),
+            "Not read yet".to_owned(),
+            "Threadbear asks Grok how much of its plan is left a minute after the runner starts, and after Grok turns".to_owned(),
+        ),
+        "cursor" => (
+            "Needs a Cursor API key".to_owned(),
+            "Threadbear reads your Cursor plan every 10 minutes with a Cursor user API key saved as cursor-api-key in its secrets folder. The guide's Usage section says how".to_owned(),
         ),
         "opencode" => ("Pay as you go, no weekly limit".to_owned(), "OpenCode's own models spend a balance rather than a weekly limit, and its turns don't report either".to_owned()),
         _ => (format!("{provider_name} doesn't report its limit"), "Threadbear reads each login's limit from what its turns report".to_owned()),
@@ -1698,24 +2774,31 @@ pub fn unknown_reason(provider: &str, provider_name: &str) -> Unknown {
     Unknown { text, tip }
 }
 
-/// The card's one line: signed out or ended first, then the most pressing
-/// main window's verdict (used up, runs out early), then a block with no
-/// reset to name, then the week's verdict (or the only window's).
-fn headline(status: Option<LoginStatus>, meters: &[Meter]) -> Option<Verdict> {
+/// The card's one line and the meter tooltip behind it: signed out or ended
+/// first, then the most pressing main window's verdict (used up, runs out
+/// early), then a block with no reset to name, then the week's verdict (or the
+/// only window's).
+fn headline(status: Option<LoginStatus>, meters: &[Meter]) -> (Option<Verdict>, Option<String>) {
     match status {
         Some(LoginStatus::PlanEnded) => {
-            return Some(Verdict {
-                text: LoginStatus::PlanEnded.words().to_owned(),
-                tone: Tone::Fine,
-            })
+            return (
+                Some(Verdict {
+                    text: LoginStatus::PlanEnded.words().to_owned(),
+                    tone: Tone::Fine,
+                }),
+                None,
+            );
         }
         Some(LoginStatus::SignedOut) => {
-            return Some(Verdict {
-                text: LoginStatus::SignedOut.words().to_owned(),
-                tone: Tone::Out,
-            })
+            return (
+                Some(Verdict {
+                    text: LoginStatus::SignedOut.words().to_owned(),
+                    tone: Tone::Out,
+                }),
+                None,
+            );
         }
-        Some(LoginStatus::NothingKnown) => return None,
+        Some(LoginStatus::NothingKnown) => return (None, None),
         _ => {}
     }
     let main: Vec<&Meter> = meters
@@ -1723,24 +2806,26 @@ fn headline(status: Option<LoginStatus>, meters: &[Meter]) -> Option<Verdict> {
         .filter(|m| m.kind == "five_hour" || m.kind == "weekly")
         .collect();
     for tone in [Tone::Out, Tone::Short] {
-        if let Some(v) = main
+        if let Some(m) = main
             .iter()
-            .filter_map(|m| m.verdict.as_ref())
-            .find(|v| v.tone == tone)
+            .find(|m| m.verdict.as_ref().is_some_and(|v| v.tone == tone))
         {
-            return Some(v.clone());
+            return (m.verdict.clone(), Some(m.tip.clone()));
         }
     }
     if status == Some(LoginStatus::LimitReached) {
-        return Some(Verdict {
-            text: LoginStatus::LimitReached.words().to_owned(),
-            tone: Tone::Out,
-        });
+        return (
+            Some(Verdict {
+                text: LoginStatus::LimitReached.words().to_owned(),
+                tone: Tone::Out,
+            }),
+            None,
+        );
     }
-    main.iter()
-        .find(|m| m.kind == "weekly")
-        .or(main.first())
-        .and_then(|m| m.verdict.clone())
+    match main.iter().find(|m| m.kind == "weekly").or(main.first()) {
+        Some(m) => (m.verdict.clone(), m.verdict.as_ref().map(|_| m.tip.clone())),
+        None => (None, None),
+    }
 }
 
 fn ring(meters: &[Meter]) -> Option<f64> {
@@ -1810,7 +2895,7 @@ pub const SIGN_IN_WARN_MS: i64 = 3 * DAY;
 pub const YEAR_MS: i64 = 365 * DAY;
 
 /// "Year-long token until 17 Nov 2027" for a login on one, None otherwise:
-/// its Usage row and, for another runner's, the Runners panel.
+/// its Usage row and, for another runner's, Settings > Runners.
 pub fn year_token_words<Tz: TimeZone>(account: &Account, zone: &Tz) -> Option<String> {
     account
         .year_token
@@ -1850,6 +2935,12 @@ pub fn sign_in_needed(accounts: &[Account], now: i64) -> bool {
         .any(|a| (a.signed_out && !a.plan_ended) || sign_in_ends(a, now).is_some())
 }
 
+/// The Usage button's dot: a sign-in that needs Mike, or a usage reset worth
+/// using (reset_hint.rs). Its tooltip says which.
+pub fn usage_dot(accounts: &[Account], now: i64) -> bool {
+    sign_in_needed(accounts, now) || crate::reset_hint::any(accounts, now)
+}
+
 /// "Sign-in ends Tue 6 pm", "Sign-in ends 3:40 pm" today.
 pub fn sign_in_ends_words<Tz: TimeZone>(at: i64, now: i64, zone: &Tz) -> String {
     if at <= now {
@@ -1877,16 +2968,7 @@ pub fn sign_in_lines<Tz: TimeZone>(accounts: &[Account], now: i64, zone: &Tz) ->
         .collect()
 }
 
-/// "claude-1 (mike@example.com)": both, so Mike knows which login and which
-/// account to sign in as. Just the id when the name is the id.
-pub fn sign_in_label(account: &Account) -> String {
-    let name = account.name();
-    if name == account.id || name.is_empty() {
-        account.id.clone()
-    } else {
-        format!("{} ({name})", account.id)
-    }
-}
+pub use crate::logins::sign_in_label;
 
 /// One provider's logins in a card, named only when the card mixes
 /// providers.
@@ -1973,16 +3055,28 @@ pub fn cards_named<Tz: TimeZone>(
                         logins: section
                             .accounts
                             .iter()
-                            .map(|a| {
-                                login_row(
-                                    a,
-                                    &name(&section.provider),
-                                    own.get(&a.id).map(String::as_str),
-                                    stats,
-                                    show_model_weeks,
-                                    now,
-                                    zone,
-                                )
+                            .flat_map(|a| {
+                                let row = |quota: Option<&Quota>| {
+                                    login_row(
+                                        (a, quota),
+                                        &name(&section.provider),
+                                        own.get(&a.id).map(String::as_str),
+                                        stats,
+                                        show_model_weeks,
+                                        now,
+                                        zone,
+                                    )
+                                };
+                                let quotas = quotas(a);
+                                let mut rows: Vec<LoginRow> = if quotas.is_empty() {
+                                    vec![row(None)]
+                                } else {
+                                    quotas.iter().map(|q| row(Some(q))).collect()
+                                };
+                                if let Some(first) = rows.first_mut() {
+                                    first.reset = reset_line(a, accounts, now, zone);
+                                }
+                                rows
                             })
                             .collect(),
                     })
@@ -1992,8 +3086,10 @@ pub fn cards_named<Tz: TimeZone>(
         .collect()
 }
 
+/// `login`: the account, and which of its quotas this row is (None for its
+/// only row).
 fn login_row<Tz: TimeZone>(
-    account: &Account,
+    (account, quota): (&Account, Option<&Quota>),
     provider_name: &str,
     notice: Option<&str>,
     stats: Option<&Stats>,
@@ -2001,7 +3097,12 @@ fn login_row<Tz: TimeZone>(
     now: i64,
     zone: &Tz,
 ) -> LoginRow {
-    let usage = usage(account);
+    let usage = match quota {
+        Some(q) => Some(q.usage.clone()),
+        None => usage(account),
+    };
+    // A quota after the first: the sign-in's own lines stay on the first.
+    let later = quota.is_some_and(|q| !q.first);
     let status = match &usage {
         _ if account.plan_ended => Some(LoginStatus::PlanEnded),
         _ if account.signed_out => Some(LoginStatus::SignedOut),
@@ -2017,21 +3118,39 @@ fn login_row<Tz: TimeZone>(
         } else {
             Vec::new()
         };
+        // Whether this login keeps its weekends quiet, from its tokens.
+        let weekends = stats.and_then(|s| quiet_weekends(s.hours(&account.id), now, zone));
         for window in main_windows(u).into_iter().chain(model_weeks) {
-            let samples = stats.map_or(&[][..], |s| {
-                s.samples(&account.id, &window.kind, Some(&window.title))
-            });
-            meters.push(Meter::new(window, samples, u.stale, now, zone));
+            // A quota's windows keep their readings under the names the
+            // runner sent them by.
+            let (kind, title) = quota
+                .and_then(|q| q.history(window))
+                .unwrap_or((&window.kind, &window.title));
+            let samples = stats.map_or(&[][..], |s| s.samples(&account.id, kind, Some(title)));
+            meters.push(Meter::new(window, samples, weekends, u.stale, now, zone));
         }
-        // When the numbers are old, since when.
-        if let (true, Some(read_at)) = (u.stale, u.read_at) {
+        // When the numbers are old, since when. Check the clock as well as
+        // stale: without Token Stats, the runner doesn't flag old readings
+        // stale, so hours-old numbers would otherwise look live.
+        if let Some(read_at) = u.read_at.filter(|at| u.stale || now - at > OLD_READING_MS) {
             more.push(format!("Numbers from {}", when(read_at, now, zone)));
         }
         more.extend(extra_lines(u, notice, now, zone));
     }
-    let name = account.name();
-    LoginRow {
+    let spend = (status == Some(LoginStatus::NothingKnown))
+        .then(|| spend_summary(stats, &account.id, now, zone))
+        .flatten();
+    let name = match quota {
+        // "Gemini" is the provider's own name, which says nothing a quota's
+        // doesn't; an email tells two Google logins apart.
+        Some(q) if account.name().contains('@') => format!("{} · {}", account.name(), q.name),
+        Some(q) => q.name.clone(),
+        None => account.name(),
+    };
+    let (headline, headline_tip) = headline(status, &meters);
+    let row = LoginRow {
         id: account.id.clone(),
+        part: quota.map(|q| q.name.clone()),
         tip: [
             Some(name.clone()),
             account.plan.clone().filter(|_| !account.plan_ended),
@@ -2058,13 +3177,133 @@ fn login_row<Tz: TimeZone>(
         year_token: year_token_words(account, zone),
         provider: account.provider.clone(),
         ring: ring(&meters),
-        headline: headline(status, &meters),
+        headline,
+        headline_tip,
         five_hour: five_hour_chip(&meters),
-        unknown: (status == Some(LoginStatus::NothingKnown))
+        unknown: (status == Some(LoginStatus::NothingKnown) && spend.is_none())
             .then(|| unknown_reason(&account.provider, provider_name)),
+        spend,
         meters,
         more,
+        reset: None,
+    };
+    if later {
+        LoginRow {
+            today: None,
+            sign_in_ends: None,
+            can_token: false,
+            year_token: None,
+            ..row
+        }
+    } else {
+        row
     }
+}
+
+/// One of a login's separate quotas: Google's plan gives its Gemini models
+/// and its Claude and GPT models a 5-hour and a weekly limit each, and one
+/// running out leaves the other's models running (Mike, 9 Dec 2026: "its
+/// almost like they are entirely separate accounts within one. As unlike
+/// fable they dont contribute to the same quota"). Each gets a row of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Quota {
+    /// "Gemini models", "Claude and GPT models".
+    pub name: String,
+    /// Its windows as a login's own: "5-hour" and "Weekly".
+    pub usage: Usage,
+    /// The kind and title each window came under, for its readings.
+    sent: Vec<(String, String)>,
+    /// The login's first quota, which keeps its sign-in's lines.
+    first: bool,
+}
+
+impl Quota {
+    /// A quota has one window of each kind, so its kind says which.
+    fn history(&self, window: &Window) -> Option<(&String, &String)> {
+        let i = self
+            .usage
+            .windows
+            .iter()
+            .position(|w| w.kind == window.kind)?;
+        self.sent.get(i).map(|(k, t)| (k, t))
+    }
+}
+
+/// A Gemini login's quotas, from the windows the runner sends it
+/// (agy-usage.ts): its main 5-hour and weekly are the Gemini models', and
+/// each other group's come as "Weekly Claude and GPT" and "5-hour Claude and
+/// GPT". Empty for any other login, or a Gemini one with only the one group:
+/// a Claude login's "Weekly Fable" counts against its week, so it's no quota
+/// of its own.
+pub fn quotas(account: &Account) -> Vec<Quota> {
+    if account.provider_id() != "antigravity" {
+        return Vec::new();
+    }
+    let Some(u) = usage(account) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut groups: Vec<Vec<(&Window, &str)>> = Vec::new();
+    for w in &u.windows {
+        let (name, kind) = match (w.kind.as_str(), w.title.as_str()) {
+            ("five_hour" | "weekly", _) => ("Gemini".to_owned(), w.kind.as_str()),
+            ("weekly_model", t) if t.starts_with("Weekly ") => {
+                (t["Weekly ".len()..].to_owned(), "weekly")
+            }
+            ("other", t) if t.starts_with("5-hour ") => {
+                (t["5-hour ".len()..].to_owned(), "five_hour")
+            }
+            _ => continue,
+        };
+        let i = names.iter().position(|n| *n == name).unwrap_or_else(|| {
+            names.push(name);
+            groups.push(Vec::new());
+            names.len() - 1
+        });
+        groups[i].push((w, kind));
+    }
+    if names.len() < 2 {
+        return Vec::new();
+    }
+    names
+        .into_iter()
+        .zip(groups)
+        .enumerate()
+        .map(|(i, (name, windows))| {
+            let blocked = windows.iter().any(|(w, _)| w.remaining < 1.);
+            Quota {
+                name: if name.to_lowercase().ends_with("models") {
+                    name
+                } else {
+                    format!("{name} models")
+                },
+                usage: Usage {
+                    windows: windows
+                        .iter()
+                        .map(|(w, kind)| Window {
+                            kind: (*kind).to_owned(),
+                            title: if *kind == "weekly" {
+                                "Weekly"
+                            } else {
+                                "5-hour"
+                            }
+                            .to_owned(),
+                            ..(*w).clone()
+                        })
+                        .collect(),
+                    blocked,
+                    // The login's notes and money lines stay on its first row.
+                    notice: if i == 0 { u.notice.clone() } else { None },
+                    ..u.clone()
+                },
+                sent: windows
+                    .iter()
+                    .map(|(w, _)| (w.kind.clone(), w.title.clone()))
+                    .collect(),
+                first: i == 0,
+            }
+        })
+        .collect()
 }
 
 /// The line at the foot of the panel: where the numbers came from, and what
@@ -2095,6 +3334,60 @@ pub fn model_week_titles(accounts: &[Account]) -> Vec<String> {
 /// The Settings card's switch: "Show Weekly Fable".
 pub fn model_weeks_switch(titles: &[String]) -> String {
     format!("Show {}", titles.join(", "))
+}
+
+/// The spare week nudge's switch, in Settings and in the panel's menu.
+pub const SPARE_WEEK_SWITCH: &str = "Tell me when a week's about to go unused";
+
+/// The tooltip of the button on the panel's header that opens its menu.
+pub const SETTINGS_MENU_TIP: &str = "Usage settings";
+
+/// One of the panel's own settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelSetting {
+    /// Whether an open row shows a model's own week (the app's own).
+    ModelWeeks,
+    /// The spare week nudge (runner.json `spareWeek`).
+    SpareWeek,
+}
+
+/// A line of the menu on the panel's header: what it says, whether it's
+/// ticked, and the setting a click on it flips.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsLine {
+    pub setting: PanelSetting,
+    pub title: String,
+    pub on: bool,
+}
+
+/// The panel's settings as a menu on its header, the same two switches as
+/// Settings › General › Usage. Mike, 3 Dec 2026: Show Weekly Fable was off,
+/// nothing in the panel said so, and he asked for the meter as if it had
+/// never been built. Each is left out as Settings leaves it out: a model's
+/// week while no login has one, the nudge on a runner from before it. With
+/// neither there's no menu.
+pub fn settings_menu(
+    accounts: &[Account],
+    show_model_weeks: bool,
+    spare_week: Option<bool>,
+) -> Vec<SettingsLine> {
+    let mut lines = Vec::new();
+    let titles = model_week_titles(accounts);
+    if !titles.is_empty() {
+        lines.push(SettingsLine {
+            setting: PanelSetting::ModelWeeks,
+            title: model_weeks_switch(&titles),
+            on: show_model_weeks,
+        });
+    }
+    if let Some(on) = spare_week {
+        lines.push(SettingsLine {
+            setting: PanelSetting::SpareWeek,
+            title: SPARE_WEEK_SWITCH.to_owned(),
+            on,
+        });
+    }
+    lines
 }
 
 /// Whether a login's card offers Find work for it (`accounts.findWork`):
@@ -2204,7 +3497,10 @@ pub fn lines_named<Tz: TimeZone>(
                         }
                     }
                     None if account.plan_ended => line.push_str(": plan ended"),
-                    None => line.push_str(": nothing known"),
+                    None => match spend_summary(stats, &account.id, now, zone) {
+                        Some(s) => line.push_str(&format!(": {}", s.line)),
+                        None => line.push_str(": nothing known"),
+                    },
                 }
                 out.push(line);
             }
@@ -2266,6 +3562,7 @@ mod tests {
                 })
                 .collect(),
             limits: vec![],
+            spend: vec![],
         }
     }
 
@@ -2313,6 +3610,198 @@ mod tests {
             account_ids: logins.iter().map(|l| l.to_string()).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn honey_tracks_provider_pinned_login_and_non_thread_pool() {
+        let mut accounts = vec![
+            login("c1", "claude", None, 20., false, None),
+            login("c2", "claude", Some(60.), 90., false, None),
+            login("x", "codex", None, 95., false, None),
+            login("g", "grok", None, 87., false, None),
+            login("o", "opencode", None, 100., false, None),
+        ];
+        let mut pools = [pool("main", "Main", &["c1", "c2", "x", "g", "o"])];
+        let icon = |accounts: &[Account], pools: &[Pool], pool_id, account| {
+            thread_honey(pools, accounts, pool_id, account, at(13, 0), &zone())
+        };
+        assert_eq!(icon(&accounts, &pools, Some("main"), "c1").level, 0.4);
+        assert_eq!(icon(&accounts, &pools, Some("main"), "x").level, 0.95);
+        assert_eq!(icon(&accounts, &pools, None, "c1").level, 0.2);
+        assert!((icon(&accounts, &pools, Some("main"), "").level - 1.75 / 3.).abs() < 0.0001);
+        for id in ["g", "o"] {
+            let result = icon(&accounts, &pools, Some("main"), id);
+            assert_eq!(result.level, 0.);
+            assert!(result.tip.contains("Using "));
+        }
+        assert!(icon(&accounts, &pools, Some("main"), "o")
+            .tip
+            .contains("OpenCode (backup): pay as you go"));
+        pools[0].backup.insert("g".into(), false);
+        assert_eq!(icon(&accounts, &pools, Some("main"), "g").level, 0.87);
+        pools[0].backup.insert("o".into(), false);
+        assert_eq!(icon(&accounts, &pools, Some("main"), "o").level, 0.);
+        accounts[1].signed_out = true;
+        assert_eq!(icon(&accounts, &pools, Some("main"), "c1").level, 0.2);
+        accounts[1].signed_out = false;
+        accounts[1].usage = None;
+        let unknown = icon(&accounts, &pools, Some("main"), "c1");
+        assert_eq!(unknown.level, 0.1);
+        assert!(unknown.tip.contains("1 usage unknown"));
+        accounts[0].plan_ended = true;
+        assert_eq!(icon(&accounts, &pools, Some("main"), "c1").level, 0.);
+        assert_eq!(icon(&accounts, &[], Some("old-pool"), "c2").level, 0.);
+        assert_eq!(icon(&[], &[], None, "").level, 0.);
+    }
+
+    #[test]
+    fn honey_averages_the_threads_provider_and_excludes_backups() {
+        let accounts = vec![
+            login("c1", "claude", None, 0., true, None),
+            login("c2", "claude", None, 0., true, None),
+            login("c3", "claude", None, 14., false, None),
+            login("g", "grok", None, 87., false, None),
+        ];
+        let pools = [pool("main", "Main", &["c1", "c2", "c3", "g"])];
+        let icon = thread_honey(&pools, &accounts, Some("main"), "c3", at(13, 0), &zone());
+        assert!((icon.level - 0.14 / 3.).abs() < 0.0001);
+        assert!(
+            icon.tip.contains("Claude: 5% left (1 of 3 ready)"),
+            "{}",
+            icon.tip
+        );
+        assert!(icon.tip.contains("Grok (backup): 87% left"), "{}", icon.tip);
+    }
+
+    #[test]
+    fn honey_tooltip_includes_sign_in_and_reset_notices_across_pools() {
+        let accounts = vec![
+            login("c1", "claude", None, 50., false, None),
+            Account {
+                id: "codex-main".into(),
+                provider: "codex".into(),
+                title: "Codex · alex@example.com".into(),
+                email: Some("alex@example.com".into()),
+                reset_hint: Some(crate::logins::ResetHint {
+                    why: "out".into(),
+                    available: 2,
+                    next_expires_at: Some(iso_time(at(13, 0) + 12 * DAY)),
+                }),
+                usage: Some(json!({
+                    "windows": [{"kind": "weekly", "remainingPercent": 0.}],
+                    "blocked": true,
+                })),
+                ..Default::default()
+            },
+        ];
+        let pools = [pool("claude", "Claude", &["c1"])];
+        let icon = thread_honey(&pools, &accounts, Some("claude"), "c1", at(13, 0), &zone());
+        assert!(
+            icon.tip
+                .contains("codex-main (alex@example.com): out of room, 2 resets left"),
+            "tooltip should include resets from accounts outside the current pool: {}",
+            icon.tip
+        );
+    }
+
+    #[test]
+    fn provider_tooltip_tells_a_short_block_from_an_empty_week() {
+        let accounts = [login(
+            "gem",
+            "gemini",
+            Some(0.),
+            24.,
+            true,
+            Some(at(13, 10)),
+        )];
+        let tip = icon_tooltip(&groups(&[], &accounts), at(13, 0), &zone());
+        assert!(
+            tip.contains("Gemini: 0% now, back 1:10 pm (24% this week)"),
+            "{tip}"
+        );
+        let mut accounts = accounts;
+        accounts[0].usage.as_mut().unwrap()["windows"][1]["remainingPercent"] = json!(0);
+        accounts[0].usage.as_mut().unwrap()["windows"][1]["resetsAt"] =
+            json!(iso_time(at(13, 0) + 3 * DAY));
+        let tip = icon_tooltip(&groups(&[], &accounts), at(13, 0), &zone());
+        assert!(tip.contains("0% left, back"), "{tip}");
+        assert!(!tip.contains("this week"), "{tip}");
+    }
+
+    #[test]
+    fn next_back_waits_for_all_exhausted_windows_and_ignores_past_resets() {
+        let now = at(13, 0);
+        let u = Usage {
+            windows: vec![
+                window("five_hour", "5-hour", 0., Some(now + HOUR)),
+                weekly(0., now + 3 * DAY),
+            ],
+            blocked: true,
+            ..Default::default()
+        };
+        assert_eq!(next_back(&u, now), Some(now + 3 * DAY));
+        let mut unknown = u;
+        unknown.windows[1].resets_at = None;
+        assert_eq!(next_back(&unknown, now), None);
+        unknown.windows[1].resets_at = Some(now - HOUR);
+        assert_eq!(next_back(&unknown, now), None);
+        unknown.windows.iter_mut().for_each(|w| w.remaining = 50.);
+        assert_eq!(
+            next_back(&unknown, now),
+            None,
+            "a positive window reset is not a known unblock time"
+        );
+    }
+
+    #[test]
+    fn partly_ready_tooltip_keeps_next_back_and_separates_backups_within_a_provider() {
+        let accounts = [
+            login("a", "claude", None, 14., false, None),
+            login("b", "claude", Some(0.), 40., true, Some(at(14, 0))),
+            login("backup", "claude", None, 90., false, None),
+        ];
+        let mut pool = pool("main", "Main", &["a", "b", "backup"]);
+        pool.backup.insert("backup".into(), true);
+        let icon = thread_honey(&[pool], &accounts, Some("main"), "a", at(13, 0), &zone());
+        assert_eq!(icon.level, 0.07);
+        assert!(
+            icon.tip
+                .contains("Claude: 7% left (1 of 2 ready, next back 2 pm)"),
+            "{}",
+            icon.tip
+        );
+        assert!(
+            icon.tip.contains("Claude (backup): 90% left"),
+            "{}",
+            icon.tip
+        );
+    }
+
+    #[test]
+    fn short_blocks_require_a_usable_week_on_the_same_login() {
+        let now = at(13, 0);
+        let mut exhausted = login("out", "antigravity", Some(0.), 0.4, true, Some(at(14, 0)));
+        exhausted.usage.as_mut().unwrap()["windows"][1]["resetsAt"] =
+            json!(iso_time(now + 3 * DAY));
+        let tip = icon_tooltip(&groups(&[], &[exhausted]), now, &zone());
+        assert!(!tip.contains("0% now"), "{tip}");
+        assert!(tip.contains("0% left, back"), "{tip}");
+        let mut weekly_out = login("out", "claude", Some(0.), 0., true, Some(now + 20 * 60_000));
+        weekly_out.usage.as_mut().unwrap()["windows"][1]["resetsAt"] =
+            json!(iso_time(now + 30 * 60_000));
+        for five in [Some(0.), None] {
+            let peer = login("peer", "claude", five, 40., true, None);
+            let tip = icon_tooltip(&groups(&[], &[weekly_out.clone(), peer]), now, &zone());
+            if five.is_some() {
+                assert!(tip.contains("0% now"), "{tip}");
+                assert!(!tip.contains("back "), "{tip}");
+            } else {
+                assert!(!tip.contains("0% now"), "{tip}");
+            }
+        }
+        let peer = login("peer", "claude", Some(0.), 40., true, Some(at(14, 0)));
+        let tip = icon_tooltip(&groups(&[], &[weekly_out, peer]), now, &zone());
+        assert!(tip.contains("0% now, back 2 pm (20% this week)"), "{tip}");
     }
 
     // ---- Ported from the Swift app's UsageStatsTests ----
@@ -2512,6 +4001,264 @@ mod tests {
         assert!((Pace::of(&w, &recent, now).unwrap().rate - 15.).abs() < 0.01);
     }
 
+    /// Tokens from 9 am to 5 pm on each October day from `first` to the 28th
+    /// that `works` picks. The 17th, 24th and 31st are Saturdays.
+    fn history(first: u32, works: impl Fn(u32) -> bool) -> Vec<Hour> {
+        (first..=28)
+            .filter(|d| works(*d))
+            .flat_map(|d| (9..17).map(move |h| hour_of(at_on(d, h, 0), 1_000_000)))
+            .collect()
+    }
+
+    fn weekday_of(day: u32) -> bool {
+        !is_weekend(at_on(day, 12, 0), &zone())
+    }
+
+    #[test]
+    fn monday_to_friday_history_has_quiet_weekends() {
+        let z = zone();
+        let now = at(12, 0);
+        assert_eq!(quiet_weekends(&history(16, weekday_of), now, &z), Some(0.));
+        // An hour one Saturday is still a quiet weekend.
+        let mut light = history(16, weekday_of);
+        light.push(hour_of(at_on(24, 10, 0), 1_000_000));
+        let share = quiet_weekends(&light, now, &z).unwrap();
+        assert!(share > 0. && share < QUIET_WEEKEND, "{share}");
+        // Today's tokens, a day still going, don't count.
+        let mut today = history(16, weekday_of);
+        today.push(hour_of(at(10, 0), 1_000_000));
+        assert_eq!(quiet_weekends(&today, now, &z), Some(0.));
+    }
+
+    #[test]
+    fn busy_weekends_or_too_little_history_keep_the_plain_pace() {
+        let z = zone();
+        let now = at(12, 0);
+        // Every day alike.
+        assert_eq!(quiet_weekends(&history(16, |_| true), now, &z), None);
+        // Weekends at half a weekday's tokens.
+        let mut half = history(16, weekday_of);
+        half.extend(
+            [17, 18, 24, 25]
+                .into_iter()
+                .flat_map(|d| (9..13).map(move |h| hour_of(at_on(d, h, 0), 1_000_000))),
+        );
+        assert_eq!(quiet_weekends(&half, now, &z), None);
+        // Five whole days, with two weekend days in them: too few to judge.
+        assert_eq!(quiet_weekends(&history(23, weekday_of), now, &z), None);
+        // A login used on two days in two weeks says nothing about weekends.
+        assert_eq!(
+            quiet_weekends(&history(16, |d| d == 16 || d == 27), now, &z),
+            None
+        );
+        assert_eq!(quiet_weekends(&[], now, &z), None);
+    }
+
+    #[test]
+    fn quiet_weekends_look_back_two_weeks_however_much_history_there_is() {
+        let z = zone();
+        let now = at(12, 0);
+        // Busy weekends at the start of October, quiet ones since: the 30
+        // and 90 days' history mustn't change the verdict.
+        let mut long = history(1, weekday_of);
+        long.extend(
+            [3, 4, 10, 11]
+                .into_iter()
+                .flat_map(|d| (9..17).map(move |h| hour_of(at_on(d, h, 0), 1_000_000))),
+        );
+        assert_eq!(quiet_weekends(&long, now, &z), Some(0.));
+    }
+
+    #[test]
+    fn quiet_weekends_dont_count_against_the_week() {
+        // Friday noon, four weekdays in with 40% left: 15% a day. Run on
+        // around the clock it runs out early Sunday; with quiet weekends
+        // only Friday afternoon and Monday morning are left to use, 15%.
+        let z = zone();
+        let now = at_on(30, 12, 0);
+        let w = weekly(40., at_on(26, 12, 0) + 7 * DAY);
+        let plain = Pace::of(&w, &[], now).unwrap();
+        assert!(plain.runs_out_at.is_some());
+        let pace = Pace::with_weekends(&w, &[], now, Some(0.), &z).unwrap();
+        assert!((pace.rate - 15.).abs() < 0.01, "{}", pace.rate);
+        assert_eq!(pace.runs_out_at, None);
+        assert!((pace.left_at_reset.unwrap() - 25.).abs() < 0.01);
+        assert_eq!(pace.weekends, Some(0.));
+        let meter = Meter::new(&w, &[], Some(0.), false, now, &z);
+        assert!(
+            meter
+                .tip
+                .contains("Going at about 15% a day on weekdays, with quiet weekends"),
+            "{}",
+            meter.tip
+        );
+        // A weekend hour at a fifth of a weekday's: Friday afternoon and
+        // Monday morning are 24 hours, and the weekend's 48 count for 9.6.
+        let fifth = Pace::with_weekends(&w, &[], now, Some(0.2), &z).unwrap();
+        assert!((fifth.rate - 15.).abs() < 0.01);
+        let ahead = 15. / 24. * (24. + 9.6);
+        assert!((fifth.left_at_reset.unwrap() - (40. - ahead)).abs() < 0.01);
+        // No quiet weekends: as before.
+        assert_eq!(Pace::with_weekends(&w, &[], now, None, &z), Some(plain));
+        // The 5-hour window goes by the hour, weekend or not.
+        let five = window("five_hour", "5-hour", 50., Some(now + 2 * HOUR));
+        assert_eq!(
+            Pace::with_weekends(&five, &[], now, Some(0.), &z),
+            Pace::of(&five, &[], now)
+        );
+    }
+
+    #[test]
+    fn a_week_that_runs_short_runs_out_on_a_working_day() {
+        // Friday noon, three weekdays in with 25% left: 25% a day. Run on
+        // around the clock it's out Saturday noon; with quiet weekends
+        // Friday afternoon takes half of it and the rest lasts to Monday
+        // noon.
+        let z = zone();
+        let now = at_on(30, 12, 0);
+        let w = weekly(25., at_on(27, 12, 0) + 7 * DAY);
+        let plain = Pace::of(&w, &[], now).unwrap();
+        assert!((plain.runs_out_at.unwrap() - at_on(31, 12, 0)).abs() < 1000);
+        let pace = Pace::with_weekends(&w, &[], now, Some(0.), &z).unwrap();
+        assert!((pace.rate - 25.).abs() < 0.01);
+        assert!((pace.runs_out_at.unwrap() - (at_on(26, 12, 0) + 7 * DAY)).abs() < 1000);
+        assert_eq!(pace.left_at_reset, None);
+    }
+
+    #[test]
+    fn a_quiet_weekend_doesnt_make_the_week_look_slow() {
+        // Sunday evening: nothing gone since Saturday, so the last day's pace
+        // is nothing and says it all goes unused. With quiet weekends that
+        // day says nothing; the week's three weekdays used 50%, and Monday
+        // and Tuesday will use about 33% more.
+        let z = zone();
+        let now = at_on(1, 20, 0) + 31 * DAY; // 1 November, a Sunday
+        let w = weekly(50., at_on(28, 0, 0) + 7 * DAY);
+        let samples = [Sample {
+            at: now - 23 * HOUR,
+            remaining: 50.,
+        }];
+        let plain = Pace::of(&w, &samples, now).unwrap();
+        assert!((plain.left_at_reset.unwrap() - 50.).abs() < 0.01);
+        let pace = Pace::with_weekends(&w, &samples, now, Some(0.), &z).unwrap();
+        assert!((pace.rate - 50. / 3.).abs() < 0.01, "{}", pace.rate);
+        assert!((pace.left_at_reset.unwrap() - 50. / 3.).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_week_begun_at_the_weekend_goes_by_the_week_before() {
+        // A week that reset Saturday noon, on Sunday evening: a day and a
+        // half of quiet weekend says nothing, so the week before, 70% over
+        // its five weekdays, says 14% a weekday.
+        let z = zone();
+        let now = at_on(1, 20, 0) + 31 * DAY;
+        let start = at_on(31, 12, 0);
+        let w = weekly(98., start + 7 * DAY);
+        let samples = [Sample {
+            at: start - 60_000,
+            remaining: 30.,
+        }];
+        let pace = Pace::with_weekends(&w, &samples, now, Some(0.), &z).unwrap();
+        assert!((pace.rate - 14.).abs() < 0.01, "{}", pace.rate);
+        // Plain, the week's own day and a half goes on.
+        let plain = Pace::of(&w, &samples, now).unwrap();
+        assert!((plain.rate - 2. / 32. * 24.).abs() < 0.01, "{}", plain.rate);
+    }
+
+    #[test]
+    fn the_week_charts_line_stays_flat_over_a_quiet_weekend() {
+        // Friday noon, 40% left at 15% a weekday: 32.5% by Saturday, flat
+        // through the weekend, 25% at Monday noon's reset.
+        let z = zone();
+        let now = at_on(30, 12, 0);
+        let w = weekly(40., at_on(26, 12, 0) + 7 * DAY);
+        let chart = Meter::new(&w, &[], Some(0.), false, now, &z).week_chart(now, &z);
+        let line: Vec<(i64, i64)> = chart
+            .ahead
+            .iter()
+            .map(|s| (s.at, (s.remaining * 10.).round() as i64))
+            .collect();
+        assert_eq!(
+            line,
+            vec![
+                (now, 400),
+                (at_on(31, 0, 0), 325),
+                (at_on(2, 0, 0) + 31 * DAY, 325),
+                (at_on(26, 12, 0) + 7 * DAY, 250),
+            ]
+        );
+        // Running out: the line bends at the weekend and ends at nothing.
+        let short = weekly(25., at_on(27, 12, 0) + 7 * DAY);
+        let chart = Meter::new(&short, &[], Some(0.), false, now, &z).week_chart(now, &z);
+        let end = chart.ahead.last().unwrap();
+        assert_eq!(chart.ahead.len(), 4);
+        assert!((end.at - (at_on(26, 12, 0) + 7 * DAY)).abs() < 1000 && end.remaining == 0.);
+        // Every day alike: a straight line, now to the reset.
+        let plain = Meter::new(&w, &[], None, false, now, &z).week_chart(now, &z);
+        assert_eq!(plain.ahead.len(), 2);
+    }
+
+    #[test]
+    fn a_week_just_reset_goes_by_the_week_before() {
+        // Two hours after the reset with 5% gone: run on around the clock
+        // that's 60% a day, out on day two. The week before used 70% in its
+        // seven days: 10% a day.
+        let now = at(12, 0);
+        let start = now - 2 * HOUR;
+        let w = weekly(95., start + 7 * DAY);
+        let samples = [
+            Sample {
+                at: start - 3 * DAY,
+                remaining: 60.,
+            },
+            Sample {
+                at: start - 60_000,
+                remaining: 30.,
+            },
+            Sample {
+                at: start + HOUR,
+                remaining: 97.,
+            },
+        ];
+        let pace = Pace::of(&w, &samples, now).unwrap();
+        assert!((pace.rate - 10.).abs() < 0.01);
+        assert!(pace.runs_out_at.is_none());
+        // No week before: too early to say.
+        assert!(Pace::of(&w, &[], now).is_none());
+        // Half a day in, the week's own readings take over again: 97% to
+        // 95% over 12 hours.
+        let later = start + 13 * HOUR;
+        assert!((Pace::of(&w, &samples, later).unwrap().rate - 4.).abs() < 0.01);
+    }
+
+    #[test]
+    fn an_early_refill_does_not_erase_previous_week_pace() {
+        let now = at(12, 0);
+        let start = now - 9 * HOUR;
+        let window = weekly(65., start + WEEK);
+        let samples = [
+            Sample {
+                at: start - DAY,
+                remaining: 43.,
+            },
+            Sample {
+                at: start - 20 * HOUR,
+                remaining: 100.,
+            },
+            Sample {
+                at: start - HOUR,
+                remaining: 62.,
+            },
+            Sample {
+                at: start - 30 * 60_000,
+                remaining: 100.,
+            },
+        ];
+        let pace = Pace::of(&window, &samples, now).unwrap();
+        assert!((pace.rate - 48.).abs() < 0.01);
+        assert_eq!(pace.runs_out_at, Some(now + 32 * HOUR + 30 * 60_000));
+    }
+
     #[test]
     fn fables_own_week_goes_like_a_week_but_never_says_going_spare() {
         let z = zone();
@@ -2591,8 +4338,19 @@ mod tests {
         let v = verdict(&w, Pace::of(&w, &[], now).as_ref(), false, now, &zone()).unwrap();
         assert_eq!(
             (v.tone, v.text.as_str()),
-            (Tone::Short, "Runs out Sat 12 am, 2 days before it resets")
+            (Tone::Short, "Runs out 2 days early")
         );
+
+        // Without a reset timestamp, fall back to the run-out day without minutes.
+        let no_reset = window("weekly", "Weekly", 30., None);
+        let pace = Pace {
+            rate: 20.,
+            runs_out_at: Some(now + 36 * HOUR),
+            left_at_reset: None,
+            weekends: None,
+        };
+        let v = verdict(&no_reset, Some(&pace), false, now, &zone()).unwrap();
+        assert_eq!((v.tone, v.text.as_str()), (Tone::Short, "Runs out Sat"));
     }
 
     #[test]
@@ -2602,7 +4360,7 @@ mod tests {
         let v = verdict(&w, Pace::of(&w, &[], now).as_ref(), false, now, &zone()).unwrap();
         assert_eq!(
             (v.tone, v.text.as_str()),
-            (Tone::Spare, "About 30% will go unused, resets Tue 12 pm")
+            (Tone::Spare, "About 30% unused, resets Tue")
         );
     }
 
@@ -2614,7 +4372,7 @@ mod tests {
         let v = verdict(&w, Pace::of(&w, &[], now).as_ref(), false, now, &zone()).unwrap();
         assert_eq!(
             (v.tone, v.text.as_str()),
-            (Tone::Fine, "On track, lasts till Sat 12 pm")
+            (Tone::Fine, "On track, lasts till Sat")
         );
     }
 
@@ -2810,7 +4568,7 @@ mod tests {
     }
 
     #[test]
-    fn the_usage_tooltip_says_each_pools_best_room() {
+    fn the_usage_tooltip_averages_each_providers_logins() {
         let accounts = [
             login("c1", "claude", Some(94.), 93., false, None),
             login("c2", "claude", Some(100.), 16., false, None),
@@ -2822,7 +4580,7 @@ mod tests {
         ];
         assert_eq!(
             icon_tooltip(&groups(&pools, &accounts), at_on(28, 10, 0), &zone()),
-            "Usage\nClaude: 93% left\nCodex: 79% left"
+            "Usage\nClaude: 55% left (2 of 2 ready)\nCodex: 79% left"
         );
     }
 
@@ -2835,7 +4593,7 @@ mod tests {
         let pools = [pool("claude", "Claude", &["c1", "c2"])];
         assert_eq!(
             icon_tooltip(&groups(&pools, &accounts), at_on(28, 10, 0), &zone()),
-            "Usage\nClaude: at its limit, back at 12:56 pm"
+            "Usage\nClaude: 0% now, back 12:56 pm (45% this week) (0 of 2 ready)"
         );
     }
 
@@ -3114,10 +4872,10 @@ mod tests {
     }
 
     #[test]
-    fn the_icons_tooltip_has_each_pools_best_room() {
+    fn the_icons_tooltip_groups_provider_averages_by_pool() {
         let l = logins();
         let tip = icon_tooltip(&groups(&l.pools, &l.accounts), at(13, 0), &zone());
-        assert_eq!(tip, "Usage\nClaude: 78% left\nPersonal: 78% left\nWeekends: at its limit, back at 3:40 pm\nNot in a pool: 95% left");
+        assert_eq!(tip, "Usage\nClaude: 39% left (1 of 2 ready, next back 3:40 pm)\nPersonal pool\nCodex: 64% left\nClaude: 78% left\nWeekends pool\nClaude: 0% now, back 3:40 pm (31% this week)\nNot in a pool\nClaude: 48% left (1 of 2 ready, 1 usage unknown)");
         assert_eq!(pool_symbol(&l.pools[0], &l.accounts), "sparkle");
         assert_eq!(pool_symbol(&l.pools[1], &l.accounts), "hammer");
     }
@@ -3179,8 +4937,8 @@ mod tests {
         );
         assert_eq!(
             main.more,
-            vec!["$48.85 extra usage spent"],
-            "the shared part of the notice goes to the foot"
+            vec!["Numbers from 11:15 am", "$48.85 extra usage spent"],
+            "a reading this old is dated; the shared part of the notice goes to the foot"
         );
         assert!(!main.dot, "no colours before the stats");
         let blocked = &c[0].sections[0].logins[1];
@@ -3275,6 +5033,67 @@ mod tests {
         assert!(!codex.can_token);
     }
 
+    /// Google's plan: the Gemini models' and the Claude and GPT models'
+    /// limits are separate, so each gets a row of its own (Mike, 9 Dec 2026).
+    #[test]
+    fn a_gemini_logins_quotas_get_rows_of_their_own() {
+        let now = at(13, 0);
+        let gemini = Account {
+            id: "antigravity-main".into(),
+            provider: "antigravity".into(),
+            title: "Gemini".into(),
+            usage: Some(json!({ "windows": [
+                { "kind": "five_hour", "title": "5-hour", "remainingPercent": 91 },
+                { "kind": "weekly", "title": "Weekly", "remainingPercent": 9 },
+                { "kind": "weekly_model", "title": "Weekly Claude and GPT", "remainingPercent": 100 },
+                { "kind": "other", "title": "5-hour Claude and GPT", "remainingPercent": 0 },
+            ] })),
+            ..Default::default()
+        };
+        let accounts = [gemini];
+        let rows = cards(&[], &accounts, None, true, now, &zone())
+            .remove(0)
+            .sections
+            .remove(0)
+            .logins;
+        let seen: Vec<_> = rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.part.as_deref(), r.ring, r.status))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("Gemini models", Some("Gemini models"), Some(9.), None),
+                (
+                    "Claude and GPT models",
+                    Some("Claude and GPT models"),
+                    Some(100.),
+                    Some(LoginStatus::LimitReached)
+                ),
+            ]
+        );
+        assert!(rows.iter().all(|r| r.id == "antigravity-main"));
+        assert_eq!(
+            rows[1].five_hour.as_ref().map(|c| c.text.as_str()),
+            Some("5-hour 0%")
+        );
+        assert!(
+            rows[1].more.is_empty(),
+            "the other quota's windows aren't extra lines: {:?}",
+            rows[1].more
+        );
+
+        // A Claude login's Weekly Fable counts against its week: one row.
+        let mut claude = login("claude-1", "claude", Some(80.), 70., false, None);
+        claude.usage = Some(json!({ "windows": [
+            { "kind": "weekly", "title": "Weekly", "remainingPercent": 70 },
+            { "kind": "weekly_model", "title": "Weekly Fable", "remainingPercent": 40 },
+        ] }));
+        assert!(quotas(&claude).is_empty());
+        let row = row_for(claude, now);
+        assert_eq!(row.part, None);
+    }
+
     fn row_for(account: Account, now: i64) -> LoginRow {
         let accounts = [account];
         cards(&[], &accounts, None, true, now, &zone())
@@ -3293,7 +5112,7 @@ mod tests {
             now,
         );
         row.headline = Some(Verdict {
-            text: "About 46% will go unused, resets Mon 11:07 am".into(),
+            text: "About 46% unused, resets Mon".into(),
             tone: Tone::Spare,
         });
         assert!(can_find_work(&row));
@@ -3324,7 +5143,7 @@ mod tests {
         );
         assert!(fine.unknown.is_none());
         // At its limit on the 5-hour: one red line saying when it's back, not
-        // "Limit reached" over "Used up".
+        // "Limit reached" over "Used up", with the 5-hour window's tooltip.
         let out = row_for(login("c2", "claude", Some(0.), 50., true, Some(back)), now);
         assert_eq!(
             out.headline,
@@ -3333,6 +5152,15 @@ mod tests {
                 tone: Tone::Out
             })
         );
+        assert_eq!(
+            out.headline_tip.as_deref(),
+            Some(out.meters[0].tip.as_str()),
+            "headline tip comes from the 5-hour meter that produced the verdict"
+        );
+        assert!(out
+            .headline_tip
+            .as_deref()
+            .is_some_and(|t| t.starts_with("0% left, resets 3:40 pm")));
         assert_eq!(out.ring, Some(50.), "the ring stays the week's");
         assert_eq!(out.five_hour.as_ref().map(|c| c.tone), Some(Tone::Out));
         // Blocked with nothing saying when it's back.
@@ -3344,6 +5172,7 @@ mod tests {
                 tone: Tone::Out
             })
         );
+        assert_eq!(blocked.headline_tip, None);
         // A week used up rings red at 0.
         let mut week_out = login("c4", "codex", None, 0., true, None);
         week_out.usage = Some(
@@ -3372,11 +5201,17 @@ mod tests {
         assert_eq!(grok.headline, None);
         assert_eq!(
             grok.unknown.as_ref().map(|u| u.text.as_str()),
-            Some("Grok reports its limit only from its background service")
+            Some("Not read yet")
         );
         assert_eq!(
             row_for(bare("oc", "opencode"), now).unknown.map(|u| u.text),
             Some("Pay as you go, no weekly limit".into())
+        );
+        assert_eq!(
+            row_for(bare("cursor-main", "cursor"), now)
+                .unknown
+                .map(|u| u.text),
+            Some("Needs a Cursor API key".into())
         );
         assert_eq!(
             row_for(bare("c9", "claude"), now).unknown.map(|u| u.text),
@@ -3384,7 +5219,7 @@ mod tests {
         );
         assert_eq!(
             row_for(bare("x9", "codex"), now).unknown.map(|u| u.text),
-            Some("No turn has run on it yet".into())
+            Some("No reading from Codex yet".into())
         );
         // A login that's signed out or ended says that instead.
         let mut gone = bare("c8", "claude");
@@ -3405,6 +5240,42 @@ mod tests {
             c[0].sections[0].logins[0].more,
             vec!["Numbers from 11:55 am"]
         );
+    }
+
+    #[test]
+    fn an_old_reading_says_since_when_even_when_not_stale() {
+        let mut l = logins();
+        l.accounts[0].usage = Some(
+            json!({ "source": "live", "readAt": iso_time(at(11, 55)), "windows": [{ "kind": "weekly", "title": "Weekly", "remainingPercent": 40 }] }),
+        );
+        let c = cards(&l.pools, &l.accounts, None, true, at(13, 0), &zone());
+        assert_eq!(
+            c[0].sections[0].logins[0].more,
+            vec!["Numbers from 11:55 am"]
+        );
+    }
+
+    #[test]
+    fn a_fresh_reading_does_not_say_since_when() {
+        let mut l = logins();
+        l.accounts[0].usage = Some(
+            json!({ "source": "live", "readAt": iso_time(at(12, 55)), "windows": [{ "kind": "weekly", "title": "Weekly", "remainingPercent": 40 }] }),
+        );
+        let c = cards(&l.pools, &l.accounts, None, true, at(13, 0), &zone());
+        assert!(
+            !c[0].sections[0].logins[0]
+                .more
+                .iter()
+                .any(|line| line.starts_with("Numbers from")),
+            "a reading 5 minutes old gets no such line: {:?}",
+            c[0].sections[0].logins[0].more
+        );
+    }
+
+    #[test]
+    fn when_shows_day_and_month_once_a_week_apart() {
+        let now = at(13, 0);
+        assert_eq!(when(now - 8 * DAY, now, &zone()), "21 Oct 1 pm");
     }
 
     #[test]
@@ -3439,6 +5310,29 @@ mod tests {
     }
 
     #[test]
+    fn the_panels_menu_has_the_same_two_switches_as_settings() {
+        let l = logins();
+        let lines = settings_menu(&l.accounts, false, Some(true));
+        assert_eq!(
+            lines
+                .iter()
+                .map(|l| (l.setting, l.title.as_str(), l.on))
+                .collect::<Vec<_>>(),
+            vec![
+                (PanelSetting::ModelWeeks, "Show Weekly Fable", false),
+                (PanelSetting::SpareWeek, SPARE_WEEK_SWITCH, true),
+            ]
+        );
+        // No login with a model's own week, and a runner from before the
+        // nudge: nothing to set, so no menu.
+        assert!(settings_menu(&l.accounts[2..], true, None).is_empty());
+        let nudge_only = settings_menu(&l.accounts[2..], true, Some(false));
+        assert_eq!(nudge_only.len(), 1);
+        assert_eq!(nudge_only[0].setting, PanelSetting::SpareWeek);
+        assert!(!nudge_only[0].on);
+    }
+
+    #[test]
     fn the_tiles_say_today_the_last_hour_and_the_week() {
         let z = zone();
         let l = logins();
@@ -3451,7 +5345,7 @@ mod tests {
                 hour_of(at(14, 0), 500_000),
             ],
         )]);
-        let t = tiles(&s, &l.accounts, now, &z);
+        let t = tiles(&s, &l.accounts, Range::Today, now, &z);
         assert_eq!(
             t.iter()
                 .map(|t| (t.title, t.value.as_str()))
@@ -3461,6 +5355,14 @@ mod tests {
         assert_eq!(t[0].detail, None, "no usual day without a week of stats");
         assert_eq!(t[1].detail.as_deref(), Some("172k/h today"));
         assert_eq!(t[2].detail.as_deref(), Some("1.4M a day"));
+        // The third follows the chart's range; today's has its own tile.
+        let titles = |r| tiles(&s, &l.accounts, r, now, &z)[2].title;
+        assert_eq!(titles(Range::Week), "7 days");
+        assert_eq!(titles(Range::Month), "30 days");
+        assert_eq!(titles(Range::Quarter), "90 days");
+        let month = tiles(&s, &l.accounts, Range::Month, now, &z);
+        assert_eq!(month[2].value, "9.5M");
+        assert_eq!(month[2].detail.as_deref(), Some("317k a day"));
         assert_eq!(
             t[1].tip,
             "Tokens in the last 60 minutes, across every login. Today has averaged 172k an hour."
@@ -3519,6 +5421,58 @@ mod tests {
         assert_eq!(value_ticks(40_000_000, 3), vec![0, 20_000_000, 40_000_000]);
         assert_eq!(value_ticks(0, 3), vec![0]);
         assert_eq!(Range::from_name("week"), Some(Range::Week));
+        let month = chart(&s, &l.accounts, Range::Month, now, &z);
+        assert_eq!(month.title, "Tokens by day");
+        assert_eq!(month.slots.len(), 30);
+        assert_eq!(
+            month.slots[0].0,
+            at_on(30, 0, 0) - 30 * DAY,
+            "the 30th of September"
+        );
+        assert_eq!(
+            month
+                .ticks
+                .iter()
+                .map(|(_, w)| w.as_str())
+                .collect::<Vec<_>>(),
+            vec!["30 Sep", "7 Oct", "14 Oct", "21 Oct"],
+            "a date a week, none at the right edge"
+        );
+        assert_eq!(month.slot_words(at_on(26, 0, 0), now, &z), "Mon 26 Oct");
+        assert_eq!(month.slot_words(at(0, 0), now, &z), "Today");
+        let quarter = chart(&s, &l.accounts, Range::Quarter, now, &z);
+        assert_eq!(quarter.title, "Tokens by week");
+        assert_eq!(quarter.slots.len(), 13);
+        assert_eq!(quarter.end, at_on(30, 0, 0), "to the end of today");
+        assert_eq!(
+            quarter
+                .ticks
+                .iter()
+                .map(|(_, w)| w.as_str())
+                .collect::<Vec<_>>(),
+            vec!["31 Jul", "28 Aug", "25 Sep"]
+        );
+        let last = quarter.slots[12].0;
+        assert_eq!(last, at_on(23, 0, 0));
+        assert_eq!(
+            quarter
+                .bars_at(last)
+                .iter()
+                .map(|b| b.tokens)
+                .collect::<Vec<_>>(),
+            vec![10, 72_000_000],
+            "both logins' days in this week, claude-2 then claude-main"
+        );
+        assert_eq!(quarter.slot_words(last, now, &z), "Week from 23 Oct");
+        for r in Range::ALL {
+            assert_eq!(Range::from_name(r.name()), Some(r));
+        }
+        assert_eq!(
+            Range::Today.stats_days(),
+            14,
+            "two weeks for quiet weekends"
+        );
+        assert!(Range::Quarter.stats_days() * DAY >= now - quarter.start);
     }
 
     #[test]
@@ -3537,10 +5491,10 @@ mod tests {
                 remaining: 30.,
             },
         ];
-        let meter = Meter::new(&w, &last_week, false, now, &z);
+        let meter = Meter::new(&w, &last_week, None, false, now, &z);
         assert_eq!(
             meter.verdict.as_ref().map(|v| v.text.as_str()),
-            Some("Runs out Sun 12 pm, 1 day before it resets")
+            Some("Runs out 1 day early")
         );
         assert_eq!(
             meter.tip,
@@ -3559,8 +5513,21 @@ mod tests {
         assert_eq!(c.noons.first().map(|(_, d)| d.as_str()), Some("Fri"));
         assert_eq!(c.noons.len(), 10);
         // Old numbers draw no pace.
-        let stale = Meter::new(&w, &last_week, true, now, &z).week_chart(now, &z);
+        let stale = Meter::new(&w, &last_week, None, true, now, &z).week_chart(now, &z);
         assert!(stale.ahead.is_empty() && stale.runs_out.is_none());
+    }
+
+    /// A reset years out (a provider's odd date) drew a day line and a label
+    /// for every day to it, on every frame: the chart stops four weeks ahead.
+    #[test]
+    fn the_week_chart_stops_a_few_weeks_ahead() {
+        let z = zone();
+        let now = at(12, 0);
+        let w = weekly(50., now + 26_000 * DAY);
+        let c = Meter::new(&w, &[], None, false, now, &z).week_chart(now, &z);
+        assert!(c.to <= now + 4 * WEEK);
+        assert!(c.midnights.len() <= 40, "{}", c.midnights.len());
+        assert!(c.noons.len() <= 40, "{}", c.noons.len());
     }
 
     #[test]
@@ -3709,5 +5676,100 @@ mod tests {
         assert_eq!(row.tip, "a@example.com", "not still called Max");
         assert_eq!(LoginStatus::PlanEnded.words(), "Plan ended");
         assert!(!LoginStatus::PlanEnded.is_stop());
+    }
+
+    #[test]
+    fn opencode_spend_shows_inline_badge_line_and_breakdown() {
+        let z = zone();
+        let now = at(15, 0); // Thu 29 Oct 2026 3 pm
+        let raw = json!({
+            "ready": true,
+            "tokens": [{
+                "accountId": "opencode-main",
+                "hours": [[at(10, 0), 4_000_000, 1_000_000, 67_000_000, 0]]
+            }],
+            "limits": [],
+            "spend": [{
+                "accountId": "opencode-main",
+                "hours": [
+                    [at_on(26, 11, 0), "opencode", "grok-4.7", 13.51, 18_000_000],
+                    [at(10, 0), "google", "gemini-4-neon", 36.52, 72_000_000],
+                    [at(11, 0), "opencode", "seaglass-alpha-free", 0.0, 8_900_000],
+                    [at_on(20, 10, 0), "google", "gemini-4-carbon", 99.0, 50_000_000],
+                    ["bad", "row"]
+                ]
+            }]
+        });
+        let decoded = Stats::decode(&raw);
+        assert_eq!(decoded.spend_hours("opencode-main").len(), 4);
+        assert_eq!(dollars(0.001), "$0");
+        assert_eq!(dollars(36.52), "$36.52");
+        assert_eq!(dollars_badge(0.0), "$0");
+        assert_eq!(dollars_badge(0.42), "$.42");
+        assert_eq!(dollars_badge(36.52), "$37");
+        assert_eq!(dollars_badge(1250.0), "$1.2k");
+        assert_eq!(dollars_axis(20.0), "$20");
+        assert_eq!(dollars_axis(0.5), "$0.50");
+        assert_eq!(dollar_ticks(36.52, 3), vec![0.0, 20.0, 40.0]);
+
+        let opencode = Account {
+            id: "opencode-main".into(),
+            provider: "opencode".into(),
+            title: "OpenCode".into(),
+            ..Default::default()
+        };
+        let cards_with = cards(
+            &[],
+            std::slice::from_ref(&opencode),
+            Some(&decoded),
+            true,
+            now,
+            &z,
+        );
+        let row = &cards_with[0].sections[0].logins[0];
+        assert_eq!(
+            row.unknown, None,
+            "spend replaces the pay-as-you-go fallback"
+        );
+        assert_eq!(row.ring, None);
+        assert_eq!(
+            row.today.as_ref().map(|(w, _)| w.as_str()),
+            Some("72M today")
+        );
+        let spend = row.spend.as_ref().expect("spend summary");
+        assert_eq!(spend.badge, "$37");
+        assert_eq!(spend.line, "$36.52 today · $50.03 this week");
+        assert_eq!(spend.week_total, "$50.03");
+        assert_eq!(spend.days.len(), 7);
+        assert!(spend.days[6].is_today);
+        assert!((spend.days[6].total_usd - 36.52).abs() < 1e-6);
+        assert!((spend.days[3].total_usd - 13.51).abs() < 1e-6);
+        assert_eq!(spend.breakdown.len(), 3);
+        assert_eq!(spend.breakdown[0].provider, "Google");
+        assert_eq!(spend.breakdown[0].model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(spend.breakdown[0].summary, "$36.52 today");
+        assert_eq!(spend.breakdown[1].provider, "OpenCode");
+        assert_eq!(spend.breakdown[1].model.as_deref(), Some("grok-4.7"));
+        assert_eq!(spend.breakdown[1].summary, "$13.51 wk");
+        assert_eq!(spend.breakdown[2].provider, "Free models");
+        assert_eq!(spend.breakdown[2].summary, "8.9M today · $0");
+
+        let text = lines(
+            &[],
+            std::slice::from_ref(&opencode),
+            Some(&decoded),
+            now,
+            &z,
+        );
+        assert!(text.contains(&"OpenCode: $36.52 today · $50.03 this week".to_string()));
+
+        // Without spend, OpenCode keeps its fallback reason.
+        let cards_without = cards(&[], &[opencode], None, true, now, &z);
+        let empty = &cards_without[0].sections[0].logins[0];
+        assert!(empty.spend.is_none());
+        assert_eq!(
+            empty.unknown.as_ref().map(|u| u.text.as_str()),
+            Some("Pay as you go, no weekly limit")
+        );
     }
 }

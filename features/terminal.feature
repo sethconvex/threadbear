@@ -16,7 +16,7 @@ Feature: The Terminal
 
   # GPUI's scripted command clicks the actual grid cell; the frozen Swift
   # driver has no matching command (its view already follows links).
-  @terminal.panel @windows-pending @swift-pending
+  @terminal.panel @windows-pending
   Scenario: A printed Terminal link opens through the app's gate
     Given the thread "Rename the Settings tabs" works in a folder of its own
     When I open the thread "Rename the Settings tabs"
@@ -26,7 +26,7 @@ Feature: The Terminal
     When I follow the Terminal link "https://example.com/terminal"
     Then "https://example.com/terminal" was opened through the app
 
-  @terminal.panel @windows-pending @swift-pending
+  @terminal.panel @windows-pending
   Scenario: A labelled Terminal hyperlink follows its address
     Given the thread "Rename the Settings tabs" works in a folder of its own
     When I open the thread "Rename the Settings tabs"
@@ -36,7 +36,7 @@ Feature: The Terminal
     When I follow the Terminal link "Open the page"
     Then "https://example.com/labelled" was opened through the app
 
-  @terminal.panel @windows-pending @swift-pending
+  @terminal.panel @windows-pending
   Scenario: A Terminal hyperlink cannot run a program without asking
     Given the thread "Rename the Settings tabs" works in a folder of its own
     When I open the thread "Rename the Settings tabs"
@@ -64,6 +64,22 @@ Feature: The Terminal
     And I press ⌘J
     Then the Terminal is put away
     And the thread's shell is still running
+
+  # #112: putting it away left the keyboard on the hidden shell, where ⌘J
+  # never reached the app, so a third press did nothing.
+  @terminal.panel @windows-pending
+  Scenario: ⌘J a third time brings back the same shell
+    Given the thread "Rename the Settings tabs" works in a folder of its own
+    When I open the thread "Rename the Settings tabs"
+    And I press ⌘J
+    And I type "TB_KEPT=still-here" and press Return in the Terminal
+    And I press ⌘J
+    Then the Terminal is put away
+    When I press ⌘J
+    Then the Terminal is showing a shell in the thread's folder
+    And the Terminal has the keyboard
+    When I type "echo kept-$TB_KEPT" and press Return in the Terminal
+    Then the Terminal shows the line "kept-still-here"
 
   @terminal.panel @windows-pending
   Scenario: What a program prints shows in the Terminal
@@ -235,6 +251,19 @@ Feature: The Terminal
     When I press Return in the Terminal
     Then the Terminal shows the line "from-the-reply"
 
+  # Claude Code's bash mode: a message that starts with ! is a command I
+  # typed myself, so it runs at once and never goes to the agent.
+  @terminal.putcommand @windows-pending
+  Scenario: A message that starts with ! runs in the Terminal, not the agent
+    Given the thread "Rename the Settings tabs" works in a folder of its own
+    When I open the thread "Rename the Settings tabs"
+    And I type "!echo from-the-box" in the composer
+    And I press Return
+    Then the Terminal shows the line "from-the-box"
+    And the Terminal has the keyboard
+    And the composer is empty
+    And the transcript doesn't show my message "!echo from-the-box"
+
   # Not typed in place of the first: clearing that would mean sending keys
   # (^U) a shell can have bound to anything, Return included.
   @terminal.putcommand @windows-pending
@@ -291,3 +320,14 @@ Feature: The Terminal
     Given the agent's last reply in "Export last quarter's invoices as CSV" holds a bash block "make report"
     When I open the thread "Export last quarter's invoices as CSV"
     Then the reply only offers to copy "make report"
+
+  @terminal.panel @windows-pending
+  Scenario: Output from a terminal program cannot replace the clipboard
+    Given the thread "Rename the Settings tabs" works in a folder of its own
+    When I open the thread "Rename the Settings tabs"
+    And I press ⌘J
+    And I type "echo keep-my-clipboard" and press Return in the Terminal
+    Then the Terminal shows the line "keep-my-clipboard"
+    When I select everything in the Terminal and copy it
+    And I type "printf '\033]52;c;cmVwbGFjZWQ=\007'" and press Return in the Terminal
+    Then the clipboard holds "keep-my-clipboard" among other lines

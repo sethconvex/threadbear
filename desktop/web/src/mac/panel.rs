@@ -31,7 +31,9 @@ use super::host::{
     tb_view_has_keyboard, tb_view_input_count, tb_view_note_input, tb_view_picture_size,
     tb_view_remove, tb_view_set_frame, tb_view_set_hidden, tb_view_set_parent, tb_view_watch_input,
 };
-use crate::panel_rules::{browse, popup, site, Browse, Event, Kind, LeaveGate, Popup};
+use crate::panel_rules::{
+    browse, grants, popup, site, Browse, Event, Kind, LeaveGate, Popup, LOOPBACK_NETWORK,
+};
 use cef::*;
 use futures::channel::{mpsc, oneshot};
 use serde_json::{json, Value as Json};
@@ -56,8 +58,13 @@ pub(crate) struct Shared {
     /// counts for the gate.
     view: AtomicUsize,
     convex: bool,
+    /// The Convex dashboard of a local deployment: it may reach this Mac's
+    /// own address (panel_rules::grants).
+    local_convex: bool,
     can_go_back: AtomicBool,
     loading: AtomicBool,
+    /// Canvas scale survives HostZoomMap resetting at a new origin's commit.
+    zoom_level: Mutex<Option<f64>>,
     /// Main-frame loads started, so a dump can tell a page kept between
     /// visits from one loaded again.
     loads: AtomicU32,
@@ -79,6 +86,15 @@ impl Shared {
     fn send(&self, event: Event) {
         if let Some(tx) = self.events.lock().ok().and_then(|e| e.clone()) {
             let _ = tx.unbounded_send(event);
+        }
+    }
+
+    fn apply_zoom(&self, browser: Option<&Browser>) {
+        let level = self.zoom_level.lock().ok().and_then(|z| *z);
+        if let (Some(level), Some(host)) = (level, browser.and_then(|b| b.host())) {
+            if (host.zoom_level() - level).abs() > 1e-6 {
+                host.set_zoom_level(level);
+            }
         }
     }
 
@@ -121,6 +137,13 @@ impl Shared {
     }
 }
 
+unsafe extern "C" fn page_focused(context: *mut c_void) {
+    // SAFETY: native registration borrows Arc::as_ptr while PanelPage owns its
+    // Shared. Drop unregisters before removing the view or releasing that Arc.
+    let shared = unsafe { &*context.cast::<Shared>() };
+    shared.send(Event::Focused);
+}
+
 thread_local! {
     /// The Convex dashboards' context: kept in memory, gone with the app.
     static CONVEX_CONTEXT: RefCell<Option<RequestContext>> = const { RefCell::new(None) };
@@ -136,6 +159,28 @@ fn convex_context() -> Option<RequestContext> {
         c.borrow().clone()
     })
 }
+
+thread_local! {
+    /// The local deployments' dashboards' context, kept apart from the cloud
+    /// ones': Chromium remembers a permission for a site in its context, and
+    /// only these pages may reach this Mac's own address.
+    static LOCAL_CONVEX_CONTEXT: RefCell<Option<RequestContext>> = const { RefCell::new(None) };
+}
+
+fn local_convex_context() -> Option<RequestContext> {
+    LOCAL_CONVEX_CONTEXT.with(|c| {
+        if c.borrow().is_none() {
+            *c.borrow_mut() =
+                request_context_create_context(Some(&RequestContextSettings::default()), None);
+        }
+        c.borrow().clone()
+    })
+}
+
+const _: () = assert!(
+    LOOPBACK_NETWORK
+        == sys::cef_permission_request_types_t::CEF_PERMISSION_TYPE_LOOPBACK_NETWORK as u32
+);
 
 pub struct PanelPage {
     browser: Browser,
@@ -179,8 +224,10 @@ impl PanelPage {
             gate: Mutex::new(LeaveGate::default()),
             view: AtomicUsize::new(0),
             convex: matches!(kind, Kind::Convex { .. }),
+            local_convex: matches!(kind, Kind::Convex { local: true, .. }),
             can_go_back: AtomicBool::new(false),
             loading: AtomicBool::new(true),
+            zoom_level: Mutex::new(None),
             loads: AtomicU32::new(0),
             title: Mutex::new(String::new()),
             address: Mutex::new(String::new()),
@@ -205,8 +252,8 @@ impl PanelPage {
             },
         );
         let (settings, mut client) = match &kind {
-            // A local page: the sealed rules, its scripts off unless Mike
-            // chose Run them (mac/preview.rs, preview_rules.rs).
+            // A local page: the sealed rules, with scripts on when enabled by
+            // the caller (mac/preview.rs, preview_rules.rs).
             Kind::Preview(preview) => {
                 let scripts = if preview.scripts {
                     State::ENABLED
@@ -224,7 +271,10 @@ impl PanelPage {
                 };
                 let client = PreviewClient::new(
                     super::preview::PreviewRequests::new(preview.clone()),
-                    super::preview::PreviewLife::new(shared.clone()),
+                    super::preview::PreviewLife::new({
+                        let shared = shared.clone();
+                        std::sync::Arc::new(move |why: &str| shared.fail_calls(why))
+                    }),
                     PanelLoads::new(shared.clone()),
                     PanelDisplay::new(shared.clone()),
                     super::sealed::NoMenu::new(),
@@ -248,6 +298,7 @@ impl PanelPage {
                     PanelDisplay::new(shared.clone()),
                     PanelMenu::new(),
                     super::sealed::NoDownloads::new(),
+                    PanelPermissions::new(shared.clone()),
                 );
                 (settings, client)
             }
@@ -262,11 +313,17 @@ impl PanelPage {
         };
         let mut context = match &kind {
             Kind::Patch => request_context_get_global_context(),
+            Kind::Convex { local: true, .. } => local_convex_context(),
             Kind::Convex { .. } => convex_context(),
             Kind::Preview(_) => super::sealed::context(),
         };
         if context.is_none() && matches!(kind, Kind::Preview(_)) {
             return Err("the sealed pages' context isn't there".into());
+        }
+        // Never Chromium's shared context, which is kept on disk: the page
+        // gets a deploy key, and a local one's leave to reach this Mac.
+        if context.is_none() && matches!(kind, Kind::Convex { .. }) {
+            return Err("the Convex dashboards' context isn't there".into());
         }
         if matches!(&kind, Kind::Preview(p) if p.scripts) && !super::sealed::all_rules() {
             return Err("the web runtime couldn't keep a page with scripts off the network here, so it isn't run".into());
@@ -288,6 +345,17 @@ impl PanelPage {
         // shim ignores null), alive in `parent`, and open runs on the main
         // thread. The shim's map holds it weakly.
         unsafe { tb_view_watch_input(view) };
+        if matches!(&kind, Kind::Preview(_)) {
+            // SAFETY: this page's Shared allocation is stable and retained
+            // until Drop unregisters, and both calls run on the main thread.
+            unsafe {
+                super::host::tb_view_watch_focus(
+                    view,
+                    page_focused,
+                    Arc::as_ptr(&shared).cast_mut().cast(),
+                )
+            };
+        }
         let mut observer = Answers::new(shared.clone());
         let registration = host.add_dev_tools_message_observer(Some(&mut observer));
         // Out of sight until the app puts it somewhere.
@@ -328,7 +396,10 @@ impl PanelPage {
             }
             return Ok((page, rx));
         }
-        if let Kind::Convex { credentials_script } = kind {
+        if let Kind::Convex {
+            credentials_script, ..
+        } = kind
+        {
             // In every frame from the start, as a WKUserScript at document
             // start; the script itself only answers on the dashboard's origin
             // and only the page's own request.
@@ -395,6 +466,18 @@ impl PanelPage {
         }
     }
 
+    /// Goes to `url`, another of the panel's own site's pages, as a link in
+    /// the page would: Reload still goes back to the panel's own page, and
+    /// Back to where it was. Another site's address is ignored.
+    pub fn visit(&self, url: &str) {
+        if site(url).is_none_or(|s| s != self.shared.home()) {
+            return;
+        }
+        if let Some(frame) = self.browser.main_frame() {
+            frame.load_url(Some(&CefString::from(url)));
+        }
+    }
+
     /// Reload: back to the panel's own page, as the Swift bar's Reload does,
     /// wherever its links have taken it since.
     pub fn reload(&self) {
@@ -412,6 +495,12 @@ impl PanelPage {
 
     pub fn loads(&self) -> u32 {
         self.shared.loads.load(Ordering::Acquire)
+    }
+
+    /// Whether the page may talk to this Mac's own address: only a local
+    /// deployment's Convex dashboard (panel_rules::grants).
+    pub fn reaches_this_mac(&self) -> bool {
+        self.shared.local_convex
     }
 
     pub fn title(&self) -> String {
@@ -483,6 +572,17 @@ impl PanelPage {
         if let Some(host) = self.browser.host() {
             host.was_resized();
         }
+    }
+
+    /// Scale CSS content with its canvas card instead of changing its layout viewport.
+    pub fn set_zoom_factor(&self, factor: f64) {
+        let Some(level) = crate::preview_rules::zoom_level(factor) else {
+            return;
+        };
+        if let Ok(mut desired) = self.shared.zoom_level.lock() {
+            *desired = Some(level);
+        }
+        self.shared.apply_zoom(Some(&self.browser));
     }
 
     pub fn bounds(&self) -> (f32, f32, f32, f32) {
@@ -608,6 +708,9 @@ impl PanelPage {
 
 impl Drop for PanelPage {
     fn drop(&mut self) {
+        // SAFETY: the native view and Shared are still alive here; remove
+        // their borrowed callback before either can be destroyed.
+        unsafe { super::host::tb_view_unwatch_focus(self.view) };
         if let Ok(mut events) = self.shared.events.lock() {
             events.take();
         }
@@ -635,9 +738,13 @@ wrap_client! {
         display: DisplayHandler,
         menu: ContextMenuHandler,
         downloads: DownloadHandler,
+        permissions: PermissionHandler,
     }
 
     impl Client {
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(self.permissions.clone())
+        }
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(self.requests.clone())
         }
@@ -728,6 +835,37 @@ wrap_request_handler! {
     }
 }
 
+wrap_permission_handler! {
+    struct PanelPermissions {
+        shared: Arc<Shared>,
+    }
+
+    impl PermissionHandler {
+        // What a page asks Chromium's leave for. One thing is granted, a
+        // local deployment's Convex dashboard reaching this Mac's own
+        // address (panel_rules::grants); the rest is left unanswered, which
+        // in a view like this one (Alloy) Chromium takes as no.
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            _prompt_id: u64,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> c_int {
+            let origin = requesting_origin.map(|o| o.to_string()).unwrap_or_default();
+            let (true, Some(callback)) = (
+                grants(self.shared.local_convex, &origin, &self.shared.home(), requested_permissions),
+                callback,
+            ) else {
+                return 0;
+            };
+            callback.cont(PermissionRequestResult::ACCEPT);
+            1
+        }
+    }
+}
+
 wrap_life_span_handler! {
     struct PanelLife {
         shared: Arc<Shared>,
@@ -786,14 +924,16 @@ wrap_load_handler! {
     }
 
     impl LoadHandler {
-        fn on_loading_state_change(&self, _browser: Option<&mut Browser>, is_loading: c_int, can_go_back: c_int, _can_go_forward: c_int) {
+        fn on_loading_state_change(&self, browser: Option<&mut Browser>, is_loading: c_int, can_go_back: c_int, _can_go_forward: c_int) {
+            if is_loading == 0 { self.shared.apply_zoom(browser.as_deref()); }
             self.shared.loading.store(is_loading == 1, Ordering::Release);
             self.shared.can_go_back.store(can_go_back == 1, Ordering::Release);
             self.shared.send(Event::Changed);
         }
 
-        fn on_load_start(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition_type: TransitionType) {
+        fn on_load_start(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition_type: TransitionType) {
             if frame.is_some_and(|f| f.is_main() == 1) {
+                self.shared.apply_zoom(browser.as_deref());
                 self.shared.loads.fetch_add(1, Ordering::AcqRel);
             }
         }

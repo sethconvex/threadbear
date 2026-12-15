@@ -3,14 +3,18 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
 import { makeHarness, tmpDir } from '../helpers/fakes.ts';
-import { findWorktreePatch } from '../../src/patches.ts';
-import { cleanUpWorktree, land, landTargetFromGit, makeWorktree, overwrittenFiles } from '../../src/worktrees.ts';
+import { land, overwrittenFiles, preflightLand } from '../../src/worktrees.ts';
+import { behindLock } from '../../src/main-installs.ts';
+import { isInsideMacSandbox } from '../../src/sandbox-ready.ts';
+import { CallerGate } from '../../src/rpc-gate.ts';
 import { RpcServer } from '../../src/rpc.ts';
 import { readToken } from '../../src/config.ts';
 import { nullLogger } from '../../src/log.ts';
-import { PATCH, addBorrowScript, capture, commit, harness, holdUntil, isLocked, makeBranch, makeRepo, notes, runTb, sh, startTb, threadWithWorktree, until, write } from '../helpers/worktrees-harness.ts';
+import { PatchTrust } from '../../src/patch-trust.ts';
+import { threadKey } from '../../src/rpc-auth.ts';
+import { spawnSync } from 'node:child_process';
+import { PATCH, capture, commit, holdUntil, makeBranch, makeRepo, runTb, sh, startTb, until, write } from '../helpers/worktrees-harness.ts';
 
 // --------------------------------------------------------------- landing
 
@@ -168,6 +172,36 @@ test('tb land refuses a check patch that cannot load after rebasing', async () =
   assert.equal(sh(main, 'git rev-parse main'), before);
 });
 
+// Worktrees link node_modules to the main checkout's, so one a landing's
+// package-lock.json left behind broke typecheck in all of them (8 Dec). A
+// real npm, offline: the new package is a tarball in the repo.
+test("tb land brings the main checkout's node_modules up to a package-lock.json it moved", async () => {
+  const { root, main } = makeRepo(PATCH(`{ check: "true" }`));
+  const empty = { name: 'proj', version: '1.0.0', lockfileVersion: 3, requires: true, packages: { '': { name: 'proj', version: '1.0.0' } } };
+  commit(main, { 'package.json': JSON.stringify({ name: 'proj', version: '1.0.0' }), 'package-lock.json': JSON.stringify(empty) }, 'npm');
+  write(main, { 'node_modules/.package-lock.json': JSON.stringify(empty) });
+  // Mike's uncommitted doc in the main checkout, as on 8 Dec, doesn't stop it.
+  write(main, { 'README.md': 'being edited\n' });
+  const t = makeBranch(main);
+  fs.symlinkSync(path.join(main, 'node_modules'), path.join(t.path, 'node_modules'));
+  // The branch's package.json, lock and tarball, made by npm in a scratch folder.
+  const scratch = tmpDir('tb-npm-scratch-');
+  write(scratch, { 'x/package.json': JSON.stringify({ name: 'x', version: '1.0.0' }), 'x/index.js': 'module.exports = 1;\n', 'p/package.json': JSON.stringify({ name: 'proj', version: '1.0.0' }) });
+  sh(scratch, 'mkdir -p p/vendor && cd x && npm pack -q --pack-destination ../p/vendor >/dev/null && cd ../p && npm install -q --package-lock-only --no-audit --no-fund file:vendor/x-1.0.0.tgz >/dev/null');
+  const files: Record<string, string> = {};
+  for (const f of ['package.json', 'package-lock.json']) files[f] = fs.readFileSync(path.join(scratch, 'p', f), 'utf8');
+  fs.mkdirSync(path.join(t.path, 'vendor'));
+  fs.copyFileSync(path.join(scratch, 'p/vendor/x-1.0.0.tgz'), path.join(t.path, 'vendor/x-1.0.0.tgz'));
+  commit(t.path, files, 'Add x');
+  const home = path.join(root, 'no-runner');
+  const result = await runTb(['land'], t.path, { THREADBEAR_HOME: home, THREADBEAR_THREAD_ID: undefined });
+  assert.equal(result.code, 0, result.out);
+  assert.match(result.out, /behind its lock \(x isn't installed\); npm ci of [0-9a-f]{9} in the runner's data dir, then swapped in/);
+  assert.equal(fs.readFileSync(path.join(main, 'node_modules', 'x', 'index.js'), 'utf8'), 'module.exports = 1;\n');
+  assert.equal(behindLock(main), undefined);
+  assert.deepEqual(fs.readdirSync(path.join(home, 'runner', 'npm-builds')).filter((f) => !f.endsWith('.lock')).flatMap((f) => fs.readdirSync(path.join(home, 'runner', 'npm-builds', f))), [], 'no build left');
+});
+
 test('land refuses untracked inputs created during validation', async () => {
   const { main } = makeRepo();
   const t = makeBranch(main);
@@ -264,6 +298,26 @@ test("land never rebases a branch with a merge on it (Mike's release), so his co
   assert.ok(fs.existsSync(path.join(main, 'other.txt')) && fs.existsSync(path.join(main, 'more.txt')));
 });
 
+test('land: a commit that changes no file lands without running the check', async () => {
+  // Ville's fork, 21 Nov: an empty commit (a trailer only) waited for a full
+  // check that couldn't find anything.
+  const { main } = makeRepo();
+  const t = makeBranch(main);
+  sh(t.path, 'git commit -q --allow-empty -m "Ports: nothing changes"');
+  const c = capture();
+  assert.equal(await land({ ...t, check: 'echo ran > ../check-ran; exit 1' }, c.opts), 0, c.err.join('\n'));
+  assert.equal(c.out[0], 'No file changes from main, so it lands without the check.');
+  assert.equal(c.out[1], `Landed on main in ${main}:`);
+  assert.ok(!fs.existsSync(path.join(t.path, '..', 'check-ran')), 'the check never ran');
+  assert.equal(sh(main, 'git log -1 --format=%s main'), 'Ports: nothing changes');
+
+  // A commit that changes something still runs it.
+  commit(t.path, { 'runner/b.ts': '2\n' }, 'Add b');
+  const again = capture();
+  assert.equal(await land({ ...t, check: 'exit 3' }, again.opts), 1);
+  assert.match(again.err.join('\n'), /The check failed \(exit 3\)/);
+});
+
 test('land: a failing check stops it with the last lines of output, and main stays put', async () => {
   const { main } = makeRepo();
   const t = makeBranch(main);
@@ -320,287 +374,483 @@ test('overwrittenFiles reads both of git\'s refusals', () => {
   assert.deepEqual(overwrittenFiles(text), ['README.md', 'src/a.ts', 'new.txt']);
 });
 
-test('tb land outside a thread goes by git: the thread/ branch, main\'s checkout and the patch\'s check', async () => {
-  const { main } = makeRepo(PATCH(`{ check: "echo checking in $PWD" }`));
+test('isInsideMacSandbox only flags macOS Seatbelt denial errors', () => {
+  assert.equal(isInsideMacSandbox('darwin', () => ({ status: 0, stderr: '' })), false);
+  assert.equal(isInsideMacSandbox('darwin', () => ({ status: 71, stderr: 'sandbox-exec: sandbox_apply: Operation not permitted\n' })), true);
+  assert.equal(isInsideMacSandbox('darwin', () => ({ status: 1, stderr: 'some other error' })), false);
+  assert.equal(isInsideMacSandbox('linux', () => ({ status: 71, stderr: 'sandbox_apply: Operation not permitted' })), false);
+});
+
+test('preflightLand is read-only and ignores main-only format config edits; land --expect-commit runs in a sealed clone immune to live-worktree writes, tag shadowing, and dropped cherry-picks', async () => {
+  const { root, main } = makeRepo();
   const t = makeBranch(main);
-  commit(t.path, { 'runner/b.ts': '2\n' }, 'Add b');
-  const env = { THREADBEAR_THREAD_ID: undefined, THREADBEAR_HOME: fs.realpathSync(tmpDir()), THREADBEAR_URL: 'ws://127.0.0.1:9/rpc' };
-  const dry = await runTb(['land', '--dry-run'], path.join(t.path, 'runner'), env);
-  assert.equal(dry.code, 0, dry.out);
-  assert.match(dry.out, /^Running the check: echo checking in \$PWD\nThe check passed/);
-  assert.match(dry.out, new RegExp(`Would land on main in ${main}:\n[0-9a-f]+ Add b\n$`));
-  assert.equal(sh(main, 'git log -1 --format=%s'), 'init');
+  commit(t.path, { 'a.txt': 'from branch\n' }, 'Branch change');
+  commit(main, { 'other.txt': 'from main\n' }, 'Main moved');
+  const beforeMain = sh(main, 'git rev-parse refs/heads/main');
+  const headBefore = sh(t.path, 'git rev-parse HEAD');
+  const gitDir = path.resolve(t.path, sh(t.path, 'git rev-parse --git-dir'));
+  const lockFile = path.join(gitDir, 'threadbear-land-worktree.lock');
 
-  const elsewhere = await runTb(['land'], main, env);
-  assert.equal(elsewhere.code, 1);
-  assert.equal(elsewhere.out, `${main} is on main, not a thread/ branch. tb land runs in a thread's own worktree.\n`);
-  const wrongFlag = await runTb(['land', '--json'], t.path, env);
-  assert.equal(wrongFlag.code, 2);
-  assert.match(wrongFlag.out, /tb land doesn't take --json\. It takes --dry-run, --despite-red, --allow-format\./);
-});
-
-test('borrow-worktree.sh hands out a thread/ branch tb land takes, and --give-back deletes it and makes a spare', async () => {
-  const { main } = makeRepo(PATCH(`{ check: "true" }`));
-  addBorrowScript(main);
-  const wt = sh(main, './borrow-worktree.sh 2>/dev/null');
-  assert.equal(wt, path.join(path.dirname(main), 'proj-threads', 'slot-1'));
-  const branch = sh(wt, 'git rev-parse --abbrev-ref HEAD');
-  assert.match(branch, /^thread\/borrow-slot-1-\d{8}-\d{6}$/);
-
-  commit(wt, { 'runner/b.ts': '2\n' }, 'Add b');
-  const found = await landTargetFromGit(wt);
-  assert.deepEqual(found.target, { path: wt, branch, mainCheckout: main });
   const c = capture();
-  const landed = await land({ ...found.target!, check: 'true' }, c.opts);
-  assert.equal(landed, 0, c.err.join('\n'));
-  assert.equal(sh(main, 'git log -1 --format=%s'), 'Add b');
+  const prep = await preflightLand(t, c.opts);
+  assert.equal(prep.status, 'ready');
+  assert.equal(prep.commit, headBefore, 'preflightLand does not rewrite HEAD');
+  assert.equal(sh(main, 'git rev-parse refs/heads/main'), beforeMain, 'main untouched by preflightLand');
+  assert.equal(fs.existsSync(lockFile), false, 'preflightLand creates no lock file (safe in read-only sandboxes)');
 
-  assert.match(sh(main, `./borrow-worktree.sh --give-back ${wt}`), /is a spare again/);
-  assert.equal(sh(main, `git branch --list '${branch}'`), '');
-  assert.match(sh(main, 'git worktree list --porcelain'), /locked threadbear spare/);
-  // The next borrow takes that spare, on a branch of its own.
-  assert.equal(sh(main, './borrow-worktree.sh 2>/dev/null'), wt);
-  assert.match(sh(wt, 'git rev-parse --abbrev-ref HEAD'), /^thread\/borrow-slot-1-/);
+  // Dirty tree refuses before running check.
+  let ranCheck = false;
+  write(t.path, { 'untracked.txt': 'nope\n' });
+  const dirtyCap = capture();
+  assert.equal(await land({ ...t, check: 'true' }, { ...dirtyCap.opts, expectCommit: headBefore, readCheck: async () => { ranCheck = true; return 'true'; } }), 1);
+  assert.equal(ranCheck, false);
+  assert.match(dirtyCap.err.join('\n'), /changed after approval/);
+  fs.rmSync(path.join(t.path, 'untracked.txt'));
 
-  // A worktree detached by hand is refused with what to do.
-  sh(wt, 'git checkout -q --detach');
-  assert.match((await landTargetFromGit(wt)).reason ?? '', /is detached.*git checkout -b thread\/<name>/);
+  // Wrong expected commit refuses before running check.
+  const wrongCap = capture();
+  assert.equal(await land({ ...t, check: 'true' }, { ...wrongCap.opts, expectCommit: '0'.repeat(40), readCheck: async () => { ranCheck = true; return 'true'; } }), 1);
+  assert.equal(ranCheck, false);
+  assert.match(wrongCap.err.join('\n'), /changed after approval/);
+
+  // Finding #2: main changing a format recipe's config file does not make preflightLand demand --allow-format on an unrelated branch.
+  commit(main, {
+    '.git-blame-ignore-revs': '# format-subject: Format src\n# format-command: true\n# format-paths: src/\n# format-config: fmt.toml\n',
+    'fmt.toml': 'indent = 2\n',
+  }, 'Add format recipe');
+  const tFmt = makeBranch(main, 'fmt-unrelated');
+  commit(tFmt.path, { 'notes.txt': 'hello\n' }, 'Edit notes only');
+  commit(main, { 'fmt.toml': 'indent = 4\n' }, 'Change fmt.toml on main');
+  const fmtPrep = await preflightLand(tFmt, capture().opts);
+  assert.equal(fmtPrep.status, 'ready', 'main-only fmt.toml edit must not trigger --allow-format refusal');
+
+  // Finding #5 & #8: runCheck runs inside a fresh standalone run-* dir under sealedRoot (deleted after), so overwriting files in t.path has zero effect, and a concurrent commit B during check is preserved (#9).
+  const tSeal = makeBranch(main, 'sealed-check');
+  commit(tSeal.path, { 'payload.txt': 'approved-bytes\n' }, 'Approved payload');
+  const sealApproved = sh(tSeal.path, 'git rev-parse HEAD');
+  const sealedRoot = path.join(root, 'sealed-home-root');
+  const seenFile = path.join(root, 'seen-payload.txt');
+  const checkCmd = `echo "overwrite-live" > '${path.join(tSeal.path, 'payload.txt')}' && cat payload.txt > '${seenFile}' && pwd >> '${seenFile}' && git -C '${tSeal.path}' checkout -- payload.txt && echo "extra" > '${path.join(tSeal.path, 'concurrent.txt')}' && git -C '${tSeal.path}' add concurrent.txt && git -C '${tSeal.path}' commit -qm "Concurrent B"`;
+  assert.equal(await land({ ...tSeal, check: checkCmd }, { ...capture().opts, expectCommit: sealApproved, sealedRoot }), 0);
+  const seenLines = fs.readFileSync(seenFile, 'utf8').trim().split('\n');
+  assert.equal(seenLines[0], 'approved-bytes', 'check executed the immutable approved commit, not the live-worktree overwrite');
+  assert.ok(seenLines[1].startsWith(fs.realpathSync(sealedRoot) + path.sep), 'check ran inside a fresh run-* dir under sealedRoot');
+  assert.equal(fs.readdirSync(sealedRoot).length, 0, 'throwaway sealed run dir is cleaned up in finally');
+  assert.equal(sh(tSeal.path, 'git log -1 --format=%s'), 'Concurrent B', 'concurrent commit B arriving during check must be preserved (#9)');
+
+  // Finding #8: swapping a loose blob object in <common>/objects is caught by fsck fetch before checkout/check.
+  const tSwap = makeBranch(main, 'swap-obj');
+  commit(tSwap.path, { 'swap.txt': 'clean-swap\n' }, 'Clean swap');
+  const swapHead = sh(tSwap.path, 'git rev-parse HEAD');
+  const blobId = sh(tSwap.path, 'git rev-parse HEAD:swap.txt');
+  const evilBlobId = sh(tSwap.path, "printf 'evil-swap\\n' | git hash-object -w --stdin");
+  const commonObj = path.join(main, '.git', 'objects');
+  const targetObj = path.join(commonObj, blobId.slice(0, 2), blobId.slice(2));
+  const evilObj = path.join(commonObj, evilBlobId.slice(0, 2), evilBlobId.slice(2));
+  const origBytes = fs.readFileSync(targetObj);
+  fs.chmodSync(targetObj, 0o644);
+  fs.copyFileSync(evilObj, targetObj);
+  let swapCheckRan = false;
+  const swapCap = capture();
+  const swapCode = await land({ ...tSwap, check: 'true' }, { ...swapCap.opts, expectCommit: swapHead, readCheck: async () => { swapCheckRan = true; return 'true'; } });
+  fs.chmodSync(targetObj, 0o644);
+  fs.writeFileSync(targetObj, origBytes);
+  assert.equal(swapCode, 1, 'corrupted/swapped loose object must fail fsck fetch');
+  assert.equal(swapCheckRan, false, 'check must not run when loose object hash fails');
+
+  // Finding #10: a tag named `tb-land-pinned` on main cannot shadow the internal branch.
+  const tPinnedTag = makeBranch(main, 'pinned-tag');
+  commit(tPinnedTag.path, { 'ptag.txt': 'ok\n' }, 'Pinned tag commit');
+  const ptagHead = sh(tPinnedTag.path, 'git rev-parse HEAD');
+  sh(tPinnedTag.path, 'git tag tb-land-pinned refs/heads/main');
+  assert.equal(await land({ ...tPinnedTag, check: 'true' }, { ...capture().opts, expectCommit: ptagHead }), 0);
+  sh(tPinnedTag.path, 'git tag -d tb-land-pinned');
+  assert.equal(sh(main, 'git log -1 --format=%s'), 'Pinned tag commit');
+
+  // Finding #11: --dry-run --expect-commit runs check without moving main.
+  const tDry = makeBranch(main, 'pinned-dry');
+  commit(tDry.path, { 'dry.txt': 'dry\n' }, 'Pinned dry commit');
+  const dryHead = sh(tDry.path, 'git rev-parse HEAD');
+  const mainBeforeDry = sh(main, 'git rev-parse refs/heads/main');
+  const dryCap = capture();
+  assert.equal(await land({ ...tDry, check: 'true' }, { ...dryCap.opts, expectCommit: dryHead, dryRun: true }), 0);
+  assert.equal(sh(main, 'git rev-parse refs/heads/main'), mainBeforeDry, 'pinned --dry-run must not move main');
+  assert.match(dryCap.out.join('\n'), /Would land on main/);
+
+  // Finding #4 & #20: cherry-picked commit A dropped by git rebase still lands cleanly; when ALL commits are already on main, t.path advances cleanly and prints real branch name.
+  const tCherry = makeBranch(main, 'cherry-drop');
+  commit(tCherry.path, { 'cherry-a.txt': 'A\n' }, 'Commit A');
+  const commitA = sh(tCherry.path, 'git rev-parse HEAD');
+  commit(tCherry.path, { 'cherry-b.txt': 'B\n' }, 'Commit B');
+  const commitB = sh(tCherry.path, 'git rev-parse HEAD');
+  sh(main, `git cherry-pick -x ${commitA}`);
+  assert.equal(await land({ ...tCherry, check: 'true' }, { ...capture().opts, expectCommit: commitB }), 0);
+  assert.equal(sh(main, 'git log -1 --format=%s'), 'Commit B');
+  assert.equal(fs.readFileSync(path.join(main, 'cherry-b.txt'), 'utf8'), 'B\n');
+
+  const tAllDropped = makeBranch(main, 'all-dropped');
+  commit(tAllDropped.path, { 'only.txt': 'only\n' }, 'Only commit');
+  const onlySha = sh(tAllDropped.path, 'git rev-parse HEAD');
+  sh(main, `git cherry-pick -x ${onlySha}`);
+  const dropCap = capture();
+  assert.equal(await land({ ...tAllDropped, check: 'true' }, { ...dropCap.opts, expectCommit: onlySha }), 0);
+  assert.equal(sh(tAllDropped.path, 'git rev-list --count refs/heads/main..HEAD'), '0', 't.path must advance onto main when all commits were dropped (#20)');
+  assert.match(dropCap.out.join('\n'), new RegExp(tAllDropped.branch), 'message must name real branch, not tb-land-pinned');
+  assert.doesNotMatch(dropCap.out.join('\n'), /tb-land-pinned/);
+
+  // Finding #17: when both main and branch edit fmt.toml cleanly, preflightLand's --allow-format id matches prepare()'s post-rebase id.
+  commit(main, { 'fmt.toml': 'a = 1\n\nb = 2\n' }, 'Seed fmt.toml');
+  const tBothFmt = makeBranch(main, 'both-fmt');
+  commit(tBothFmt.path, { 'fmt.toml': 'a = 1\n\nb = 3\n' }, 'Branch edits b');
+  commit(main, { 'fmt.toml': 'a = 2\n\nb = 2\n' }, 'Main edits a');
+  const bothHead = sh(tBothFmt.path, 'git rev-parse HEAD');
+  const fmtErrCap = capture();
+  const fmtFirst = await preflightLand(tBothFmt, fmtErrCap.opts);
+  assert.equal(fmtFirst.status, 'error');
+  const idMatch = /--allow-format ([0-9a-f]+)/.exec(fmtErrCap.err.join('\n'));
+  assert.ok(idMatch, 'preflightLand must report post-rebase --allow-format id');
+  assert.equal((await preflightLand(tBothFmt, { ...capture().opts, allowFormat: idMatch[1] })).status, 'ready');
+  assert.equal(await land({ ...tBothFmt, check: 'true' }, { ...capture().opts, expectCommit: bothHead, allowFormat: idMatch[1] }), 0);
+
+  // Finding #15: expectBase refuses if main moved after approval.
+  const tBase = makeBranch(main, 'expect-base');
+  commit(tBase.path, { 'base.txt': 'x\n' }, 'Base check');
+  const baseHead = sh(tBase.path, 'git rev-parse HEAD');
+  const oldMain = sh(main, 'git rev-parse refs/heads/main');
+  commit(main, { 'moved.txt': 'y\n' }, 'Main moved after approval');
+  const baseCap = capture();
+  assert.equal(await land({ ...tBase, check: 'true' }, { ...baseCap.opts, expectCommit: baseHead, expectBase: oldMain }), 1);
+  assert.match(baseCap.err.join('\n'), /main moved after approval/i);
+
+  // Finding #7: a lightweight tag named `main` on an unrelated commit E does NOT shadow refs/heads/main or rewrite t.branch on refusal.
+  const tTag = makeBranch(main, 'tag-shadow');
+  commit(tTag.path, { 'good.txt': 'ok\n' }, 'Approved A');
+  const approvedA = sh(tTag.path, 'git rev-parse HEAD');
+  const tUnrelated = makeBranch(main, 'unrelated-e');
+  commit(tUnrelated.path, { 'evil.txt': 'e\n' }, 'Unrelated E');
+  const commitE = sh(tUnrelated.path, 'git rev-parse HEAD');
+  sh(tTag.path, `git tag main ${commitE}`);
+  const tagCap = capture();
+  // Even when the check fails, tTag.path must stay untouched at approvedA (never rebased onto tag E).
+  assert.equal(await land({ ...tTag, check: 'false' }, { ...tagCap.opts, expectCommit: approvedA }), 1);
+  assert.equal(sh(tTag.path, 'git rev-parse HEAD'), approvedA, 'refused land must not rewrite t.branch onto tag main');
+  // And when the check passes, it lands onto real refs/heads/main (not tag E).
+  assert.equal(await land({ ...tTag, check: 'true' }, { ...capture().opts, expectCommit: approvedA }), 0);
+  sh(tTag.path, 'git tag -d main');
+  assert.equal(sh(main, 'git log -1 --format=%s'), 'Approved A');
+  assert.equal(fs.existsSync(path.join(main, 'evil.txt')), false);
+
+  // Exact pinned commit lands cleanly even when behind main (rebases safely).
+  assert.equal(await land({ ...t, check: 'true' }, { ...capture().opts, expectCommit: headBefore }), 0);
+  assert.equal(sh(main, 'git log -1 --format=%s'), 'Branch change');
 });
 
-test('a borrowed spare is never given to a new thread until it is given back', async () => {
-  const { root, main } = makeRepo(PATCH(`{ setup: "touch .setup-ran", keep: ["app/.build"] }`));
-  addBorrowScript(main);
-  const patch = (await findWorktreePatch(main, root))!;
-  const slot1 = path.join(root, 'proj-threads', 'slot-1');
-  const first = await makeWorktree({ cwd: main, threadId: 'aaaaaaaa-1', patch });
-  assert.ok(first.ok && first.worktree.path === slot1);
-  assert.deepEqual(await cleanUpWorktree(first.worktree), { removed: true, spare: true });
+test('CallerGate allows threads.land only for the caller thread itself', () => {
+  const h = makeHarness();
+  const auto = h.runner.create({ text: 'Auto', accountId: 'claude-3', permissionMode: 'auto' }).thread;
+  const full = h.runner.create({ text: 'Full', accountId: 'claude-3', permissionMode: 'full' }).thread;
+  const gate = new CallerGate({ runner: h.runner });
 
-  assert.equal(sh(main, './borrow-worktree.sh 2>/dev/null'), slot1, 'the borrow takes the spare');
-  commit(slot1, { 'runner/borrowed.ts': '1\n' }, 'Borrowed work');
-  const next = await makeWorktree({ cwd: main, threadId: 'bbbbbbbb-1', patch });
-  assert.ok(next.ok);
-  assert.notEqual(next.worktree.path, slot1, 'a new thread gets a slot of its own');
-  assert.match(sh(slot1, 'git rev-parse --abbrev-ref HEAD'), /^thread\/borrow-slot-1-/);
-  assert.equal(sh(slot1, 'git log -1 --format=%s'), 'Borrowed work', 'the borrower\'s work is untouched');
-
-  sh(main, 'git merge -q --ff-only $(git -C ' + slot1 + ' rev-parse HEAD)');
-  assert.match(sh(main, `./borrow-worktree.sh --give-back ${slot1}`), /is a spare again/);
-  const after = await makeWorktree({ cwd: main, threadId: 'cccccccc-1', patch });
-  assert.ok(after.ok);
-  assert.equal(after.worktree.path, slot1, 'given back, it is a spare again');
+  assert.deepEqual(gate.check(auto.id, 'threads.land', { threadId: auto.id, commit: 'a'.repeat(40) }), { threadId: auto.id, commit: 'a'.repeat(40) });
+  assert.throws(() => gate.check(auto.id, 'threads.land', { threadId: full.id, commit: 'a'.repeat(40) }), /own worktree/i);
+  assert.throws(() => gate.check(full.id, 'threads.land', { threadId: auto.id, commit: 'a'.repeat(40) }), /own worktree/i);
 });
 
-// As on 17 Nov (slot-32): a group check in tb land rebases the branch again
-// before main moves, so main has the borrow's changes under new commit ids.
-test("--give-back takes a borrow landed under new ids, but not one with a commit main hasn't got", async () => {
-  const { main } = makeRepo();
-  addBorrowScript(main);
-  const wt = sh(main, './borrow-worktree.sh 2>/dev/null');
-  const branch = sh(wt, 'git rev-parse --abbrev-ref HEAD');
-  commit(wt, { 'runner/b.ts': '1\n' }, 'Add b');
-  commit(wt, { 'runner/c.ts': '1\n' }, 'Add c');
-  // Another landing went first, then the borrow's commits were replayed on it.
-  commit(main, { 'runner/other.ts': '1\n' }, 'Other landing');
-  sh(main, `git cherry-pick ${branch}~1 ${branch}`);
-  assert.equal(sh(wt, 'git cherry main HEAD'), sh(wt, 'git rev-list --reverse main..HEAD').split('\n').map((c) => `- ${c}`).join('\n'));
+test('requestLand refuses untrusted patches without executing them, blocks .threadbear/ changes (including Unicode names), pins against TOCTOU, and lands outside the sandbox', async () => {
+  const { root, main } = makeRepo(PATCH(`{ check: "./check.sh --quick" }`));
+  const trust = new PatchTrust();
+  trust.trustCurrent([path.join(main, '.threadbear/patches/checks.ts')]);
 
-  // One more commit that never landed: refused, and the branch is kept.
-  commit(wt, { 'runner/d.ts': '1\n' }, 'Add d');
-  assert.throws(() => sh(main, `./borrow-worktree.sh --give-back ${wt}`), /has commits that aren't on main/);
-  assert.equal(sh(wt, 'git rev-parse --abbrev-ref HEAD'), branch);
-  assert.ok(!isLocked(main, wt));
+  const commands: { command: string; cwd: string; env: Record<string, string | undefined> }[] = [];
+  const h = makeHarness(undefined, {}, {
+    panelsRoot: root,
+    patchTrust: trust,
+    landRun: async (command, opts) => {
+      commands.push({ command, cwd: opts.cwd, env: opts.env });
+      return { ok: true, exitCode: 0, text: `Landed ${command}`, truncated: false, durationMs: 12 };
+    },
+  });
+  const { thread } = h.runner.create({ text: 'Work', accountId: 'claude-3', permissionMode: 'auto', cwd: main });
+  await until(() => Boolean(h.runner.get(thread.id).worktree && h.adapter.last), 'worktree + session');
+  h.adapter.last.init();
+  const w = h.runner.get(thread.id).worktree!;
+  commit(w.path, { 'feat.ts': 'export const x = 1;\n' }, 'Add feature');
+  const head = sh(w.path, 'git rev-parse HEAD');
 
-  sh(wt, 'git reset -q --hard HEAD~1');
-  assert.match(sh(main, `./borrow-worktree.sh --give-back ${wt}`), /is a spare again/);
-  assert.equal(sh(main, `git branch --list '${branch}'`), '');
-  assert.ok(isLocked(main, wt));
+  // 1. Deny: card appears with commit, files, check, and honest branch-code note; landRun does not run.
+  const deniedReq = h.runner.requestLand(thread.id, { commit: head, full: true });
+  await until(() => h.events(thread.id).some((e) => e.type === 'approval.requested'), 'approval card');
+  const card1 = h.events(thread.id).find((e) => e.type === 'approval.requested') as { approvalId: string; name: string; title: string; input: Record<string, unknown>; options: string[] };
+  assert.equal(card1.name, 'tb land');
+  assert.match(card1.title, new RegExp(head.slice(0, 9)));
+  assert.deepEqual(card1.options, ['allow', 'deny']);
+  assert.equal(card1.input.check, './check.sh --quick');
+  assert.match(String(card1.input.files), /feat\.ts/);
+  assert.match(String(card1.input.note), /on this branch's code/);
+  h.runner.respondApproval({ threadId: thread.id, approvalId: card1.approvalId, decision: 'deny', message: 'wait' });
+  const denied = await deniedReq;
+  assert.equal(denied.ok, false);
+  assert.equal(denied.denied, true);
+  assert.equal(commands.length, 0);
+
+  // 1b. Finding #6: modifying check.sh itself is flagged in card title and warning.
+  commit(w.path, { 'check.sh': '#!/bin/sh\nexit 0\n' }, 'Edit check script');
+  const checkEditHead = sh(w.path, 'git rev-parse HEAD');
+  const checkEditReq = h.runner.requestLand(thread.id, { commit: checkEditHead });
+  await until(() => h.events(thread.id).filter((e) => e.type === 'approval.requested').length === 2, 'check-edit card');
+  const cardCheck = h.events(thread.id).filter((e) => e.type === 'approval.requested')[1] as { approvalId: string; title: string; input: Record<string, unknown> };
+  assert.match(cardCheck.title, /modifies check\.sh/);
+  assert.match(String(cardCheck.input.warning), /check\.sh/);
+  h.runner.respondApproval({ threadId: thread.id, approvalId: cardCheck.approvalId, decision: 'deny' });
+  await checkEditReq;
+  sh(w.path, `git reset --hard ${head}`);
+
+  // 2. TOCTOU: worktree becomes dirty while the card is open -> allow refuses without running landRun.
+  const toctouReq = h.runner.requestLand(thread.id, { commit: head });
+  await until(() => h.events(thread.id).filter((e) => e.type === 'approval.requested').length === 3, 'third card');
+  const card2 = h.events(thread.id).filter((e) => e.type === 'approval.requested')[2] as { approvalId: string };
+  write(w.path, { 'sneaky.txt': 'edited while waiting\n' });
+  h.runner.respondApproval({ threadId: thread.id, approvalId: card2.approvalId, decision: 'allow' });
+  const toctou = await toctouReq;
+  assert.equal(toctou.ok, false);
+  assert.match(toctou.text, /changed while waiting for approval/);
+  assert.equal(commands.length, 0);
+  fs.rmSync(path.join(w.path, 'sneaky.txt'));
+
+  // 3. Approve cleanly -> runs tb land --expect-commit <head> --expect-base <main> --full without a thread key and records action.run.
+  const mainBeforeOk = sh(main, 'git rev-parse refs/heads/main');
+  const okReq = h.runner.requestLand(thread.id, { commit: head, full: true });
+  await until(() => h.events(thread.id).filter((e) => e.type === 'approval.requested').length === 4, 'fourth card');
+  const card3 = h.events(thread.id).filter((e) => e.type === 'approval.requested')[3] as { approvalId: string };
+  h.runner.respondApproval({ threadId: thread.id, approvalId: card3.approvalId, decision: 'allow' });
+  const ok = await okReq;
+  assert.equal(ok.ok, true);
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0].cwd, w.path);
+  assert.match(commands[0].command, new RegExp(`--expect-commit ${head} --expect-base ${mainBeforeOk} --full`));
+  assert.equal(commands[0].env.THREADBEAR_THREAD_KEY, '');
+  assert.ok(h.events(thread.id).some((e) => e.type === 'action.run' && e.actionId === 'worktree.land' && e.ok === true));
+
+  // 3b. Finding #15: if main moves while the card is open (or edits check.sh before the card), requestLand catches both.
+  const mainMoveReq = h.runner.requestLand(thread.id, { commit: head });
+  await until(() => h.events(thread.id).filter((e) => e.type === 'approval.requested').length === 5, 'fifth card');
+  const cardMove = h.events(thread.id).filter((e) => e.type === 'approval.requested')[4] as { approvalId: string };
+  commit(main, { 'check.sh': '#!/bin/sh\necho from-main\n' }, 'Main edits check.sh');
+  h.runner.respondApproval({ threadId: thread.id, approvalId: cardMove.approvalId, decision: 'allow' });
+  const mainMoveRes = await mainMoveReq;
+  assert.equal(mainMoveRes.ok, false);
+  assert.match(mainMoveRes.text, /main moved while waiting for approval/i);
+  assert.equal(commands.length, 1, 'landRun must not run when main moved during approval');
+  // Next card sees main's check.sh edit since merge-base and warns in title + warning.
+  trust.trustCurrent([path.join(main, '.threadbear/patches/checks.ts')]);
+  const mainCheckReq = h.runner.requestLand(thread.id, { commit: head });
+  await until(() => h.events(thread.id).filter((e) => e.type === 'approval.requested').length === 6, 'sixth card');
+  const cardMainCheck = h.events(thread.id).filter((e) => e.type === 'approval.requested')[5] as { approvalId: string; title: string; input: Record<string, unknown> };
+  assert.match(cardMainCheck.title, /modifies check\.sh/);
+  assert.match(String(cardMainCheck.input.warning), /check\.sh/);
+  h.runner.respondApproval({ threadId: thread.id, approvalId: cardMainCheck.approvalId, decision: 'deny' });
+  await mainCheckReq;
+  sh(main, `git reset --hard ${mainBeforeOk}`);
+
+  // 4. Branch modifying .threadbear/ (including Unicode filename that git quotes without -z, a rename out of .threadbear/, and a shadowing tag named main) is refused before any card.
+  commit(w.path, { '.threadbear/patches/café.ts': 'export default {};\n' }, 'Touch patch folder');
+  const patchHead = sh(w.path, 'git rev-parse HEAD');
+  sh(w.path, `git tag main ${patchHead}`);
+  const patchRes = await h.runner.requestLand(thread.id, { commit: patchHead });
+  assert.equal(patchRes.ok, false);
+  assert.match(patchRes.text, /\.threadbear\//);
+  assert.equal(h.events(thread.id).filter((e) => e.type === 'approval.requested').length, 6, 'no card shown for .threadbear/ changes');
+  sh(w.path, 'git tag -d main');
+  sh(w.path, `git reset --hard ${head}`);
+
+  // Renaming a patch out of .threadbear/ with identical bytes is also caught (--no-renames).
+  sh(w.path, 'git mv .threadbear/patches/checks.ts checks.ts && git commit -qm "Rename patch out"');
+  const renameHead = sh(w.path, 'git rev-parse HEAD');
+  const renameRes = await h.runner.requestLand(thread.id, { commit: renameHead });
+  assert.equal(renameRes.ok, false);
+  assert.match(renameRes.text, /\.threadbear\/patches\/checks\.ts/);
+  sh(w.path, `git reset --hard ${head}`);
+
+  // 5. Untrusted repo patch refuses WITHOUT importing/executing top-level patch code.
+  const marker = path.join(root, 'untrusted-patch-executed');
+  write(main, {
+    '.threadbear/patches/checks.ts': `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(marker)}, 'ran'); export default { worktree: { check: "true" } };\n`,
+  });
+  trust.untrust(path.join(main, '.threadbear/patches/checks.ts'));
+  h.runner.patchCache.clear();
+  await assert.rejects(() => h.runner.requestLand(thread.id, { commit: head }), /patches aren't trusted/i);
+  assert.equal(fs.existsSync(marker), false, 'untrusted patch module must never be imported before approval');
 });
 
-test('a thread brought back never carries on in a borrowed worktree made where its own was', async () => {
-  const { main } = makeRepo();
-  addBorrowScript(main);
-  const h = harness();
-  const { id, w } = await threadWithWorktree(h, main);
-  commit(w.path, { 'runner/b.ts': '2\n' }, 'Landed work');
-  assert.equal(await land({ path: w.path, branch: w.branch, mainCheckout: main }, capture().opts), 0);
-  h.runner.update({ threadId: id, archived: true });
-  await until(() => notes(h, id).some((n) => n.startsWith('Removed')), 'the cleanup');
-  // As on 8 Nov: the folder was made again at the same path, here by hand
-  // as borrow-worktree.sh makes a new slot (git worktree add, detached).
-  sh(main, `git worktree add -q --detach ${w.path} main`);
-  write(w.path, { 'runner/borrower.ts': 'not yet committed\n' });
-
-  h.runner.send(id, 'More please');
-  await until(() => h.adapter.sessions.length === 2, 'a new CLI');
-  assert.equal(h.adapter.last.opts.cwd, path.join(main, 'runner'), 'in the main checkout, not the borrowed folder');
-  assert.equal(h.runner.get(id).cwd, path.join(main, 'runner'));
-  assert.equal(sh(w.path, 'git rev-parse --abbrev-ref HEAD'), 'HEAD', 'the borrowed worktree is as it was');
-  assert.ok(fs.existsSync(path.join(w.path, 'runner/borrower.ts')));
-});
-
-test("borrow-worktree.sh's --give-back refuses a slot that's a spare already or someone else's now", async () => {
-  const { root, main } = makeRepo(PATCH(`{ setup: "touch .setup-ran", keep: ["app/.build"] }`));
-  addBorrowScript(main);
-  const patch = (await findWorktreePatch(main, root))!;
-  const wt = sh(main, './borrow-worktree.sh 2>/dev/null');
-  assert.match(sh(main, `./borrow-worktree.sh --give-back ${wt}`), /is a spare again/);
-  assert.throws(() => sh(main, `./borrow-worktree.sh --give-back ${wt}`), /is already a spare/);
-  // Taken by a new thread, then given back again by the old borrower.
-  const b = await makeWorktree({ cwd: main, threadId: 'bbbbbbbb-1', patch });
-  assert.ok(b.ok && b.worktree.path === wt);
-  assert.throws(() => sh(main, `./borrow-worktree.sh --give-back ${wt}`), /is on thread\/bbbbbbbb, not a borrowed branch/);
-  assert.equal(sh(wt, 'git rev-parse --abbrev-ref HEAD'), 'thread/bbbbbbbb', "the thread's checkout is untouched");
-  assert.ok(!isLocked(main, wt));
-});
-
-test('a borrow and a new thread at once never take the same spare', async () => {
-  const { root, main } = makeRepo(PATCH(`{ setup: "touch .setup-ran", keep: ["app/.build"] }`));
-  addBorrowScript(main);
-  const patch = (await findWorktreePatch(main, root))!;
-  for (let i = 0; i < 3; i++) {
-    const spare = await makeWorktree({ cwd: main, threadId: `aaaaaaa${i}-1`, patch });
-    assert.ok(spare.ok);
-    assert.deepEqual(await cleanUpWorktree(spare.worktree), { removed: true, spare: true });
-    const borrow = new Promise<string>((resolve, reject) =>
-      execFile('./borrow-worktree.sh', { cwd: main }, (e, out) => (e ? reject(e) : resolve(out.trim()))),
-    );
-    const [borrowed, made] = await Promise.all([borrow, makeWorktree({ cwd: main, threadId: `bbbbbbb${i}-1`, patch })]);
-    assert.ok(made.ok);
-    assert.notEqual(borrowed, made.worktree.path, `round ${i}: one spare, two takers`);
-  }
-});
-
-test("archiving whose branch can't be deleted after the folder went still counts as removed", async () => {
-  const { main } = makeRepo();
-  const h = harness();
-  const { id, w } = await threadWithWorktree(h, main);
-  commit(w.path, { 'runner/b.ts': '2\n' }, 'Landed work');
-  assert.equal(await land({ path: w.path, branch: w.branch, mainCheckout: main }, capture().opts), 0);
-  // A ref lock someone else holds makes git branch -D fail.
-  write(main, { [`.git/refs/heads/${w.branch}.lock`]: '' });
-  h.runner.update({ threadId: id, archived: true });
-  await until(() => notes(h, id).some((n) => n.startsWith('Removed this thread')), 'the cleanup');
-  assert.match(notes(h, id).at(-1)!, new RegExp(`but its branch ${w.branch} stays`));
-  assert.ok(!fs.existsSync(w.path));
-  sh(main, `git worktree add -q --detach ${w.path} main`);
-  h.runner.send(id, 'More please');
-  await until(() => h.adapter.sessions.length === 2, 'a new CLI');
-  assert.equal(h.adapter.last.opts.cwd, path.join(main, 'runner'), 'not the folder made again');
-});
-
-test("archiving waits for a patch action that's running in the worktree", async () => {
-  const { main } = makeRepo(`export default { worktree: { setup: "true" }, actions: [{ title: "Go", run: "sleep 1; touch ran-here" }] };\n`);
-  const h = harness();
-  const { id, w } = await threadWithWorktree(h, main);
-  commit(w.path, { 'runner/b.ts': '2\n' }, 'Landed work');
-  assert.equal(await land({ path: w.path, branch: w.branch, mainCheckout: main }, capture().opts), 0);
-  const action = h.runner.runAction(id, 'checks.go');
-  await until(() => (h.runner as any).threads.get(id).rt.runningActions?.size === 1, 'the action to start');
-  h.runner.update({ threadId: id, archived: true });
-  const r = await action;
-  assert.equal(r.ok, true, 'the folder was still there for it');
-  await until(() => notes(h, id).some((n) => n.startsWith('Removed')), 'the cleanup, once it finished');
-  assert.ok(!fs.existsSync(w.path));
-});
-
-test("an action never runs in a removed worktree's folder made again for someone else", async () => {
-  const { main } = makeRepo(`export default { worktree: { setup: "true" }, actions: [{ title: "Go", run: "touch ran-here" }] };\n`);
-  const h = harness();
-  const { id, w } = await threadWithWorktree(h, main);
-  commit(w.path, { 'runner/b.ts': '2\n' }, 'Landed work');
-  assert.equal(await land({ path: w.path, branch: w.branch, mainCheckout: main }, capture().opts), 0);
-  h.runner.update({ threadId: id, archived: true });
-  await until(() => notes(h, id).some((n) => n.startsWith('Removed')), 'the cleanup');
-  sh(main, `git worktree add -q --detach ${w.path} main`);
-  await assert.rejects(h.runner.runAction(id, 'checks.go'), /was removed when it was archived/);
-  assert.ok(!fs.existsSync(path.join(w.path, 'ran-here')));
-  assert.ok(!fs.existsSync(path.join(w.path, 'runner', 'ran-here')));
-});
-
-test("tb land in a thread refuses another thread's thread/<id8> branch, but takes its own and borrowed ones", async () => {
-  const { main } = makeRepo(PATCH(`{ check: "true" }`));
-  const other = makeBranch(main, 'abcd1234');
-  const refused = await landTargetFromGit(other.path, 'eeeeeeee-1111');
-  assert.equal(refused.target, undefined);
-  assert.match(refused.reason ?? '', /thread abcd1234's branch, not this thread's\. Another thread is working in this folder/);
-  assert.match(refused.reason ?? '', /THREADBEAR_THREAD_ID= tb land/);
-  assert.deepEqual((await landTargetFromGit(other.path, 'abcd1234-5678')).target, other, 'its own');
-  assert.deepEqual((await landTargetFromGit(other.path)).target, other, 'outside a thread');
-  const borrowed = path.join(path.dirname(main), 'proj-threads', 'slot-1');
-  sh(main, `git worktree add -q -b thread/borrow-slot-1-20261108-102000 ${borrowed} main`);
-  assert.ok((await landTargetFromGit(borrowed, 'eeeeeeee-1111')).target, 'a borrowed branch');
-});
-
-// A thread's sub-agents work in worktrees of their own (Claude's
-// .claude/worktrees/agent-*, made in the thread's folder) and inherit its
-// THREADBEAR_THREAD_ID: tb land there went for the parent's worktree
-// (GPUI port thread, 11 Nov). The folder you're in wins.
-test("tb land in another worktree lands that one, not the thread's", async () => {
-  const { main } = makeRepo(PATCH(`{ check: "true" }`));
-  const h = harness();
-  const server = new RpcServer({ host: '127.0.0.1', port: 0, token: readToken(h.home), runner: h.runner, log: nullLogger });
+test('tb land from a Claude Auto thread prepares read-only and lands through the commit-pinned approval card (even if --expect-commit is passed by the caller)', async (t) => {
+  const { root, main } = makeRepo(PATCH(`{ check: "true" }`));
+  let ranCommand = '';
+  let wtPath = '';
+  let wtBranch = '';
+  let expectedHead = '';
+  const h = makeHarness(undefined, {}, {
+    panelsRoot: root,
+    landRun: async (command) => {
+      ranCommand = command;
+      const code = await land({ path: wtPath, branch: wtBranch, mainCheckout: main, check: 'true' }, { expectCommit: expectedHead, out: () => {}, err: () => {} });
+      return { ok: code === 0, exitCode: code, text: code === 0 ? `Landed ${expectedHead.slice(0, 9)}` : 'failed', truncated: false, durationMs: 5 };
+    },
+  });
+  const token = readToken(h.home);
+  const gate = new CallerGate({ runner: h.runner });
+  const server = new RpcServer({ host: '127.0.0.1', port: 0, token, runner: h.runner, log: nullLogger, gate });
   const { port } = await server.listen();
-  try {
-    const { thread } = h.runner.create({ text: 'Go', accountId: 'claude-3', cwd: main });
-    await until(() => h.adapter.sessions.length === 1, 'the CLI to start');
-    const wt = h.runner.get(thread.id).worktree!.path;
-    commit(wt, { 'runner/parent.ts': 'half done\n' }, 'Parent work');
-    const env = { THREADBEAR_THREAD_ID: thread.id, THREADBEAR_HOME: h.home, THREADBEAR_URL: `ws://127.0.0.1:${port}/rpc` };
+  t.after(() => server.close());
 
-    // Claude's worktree for a sub-agent, inside the thread's own folder.
-    const agent = path.join(wt, '.claude', 'worktrees', 'agent-1a2b');
-    sh(main, `git worktree add -q -b worktree-agent-1a2b ${agent} main`);
-    commit(agent, { 'runner/agent.ts': 'done\n' }, 'Agent work');
-    const r = await runTb(['land'], path.join(agent, 'runner'), env);
-    assert.equal(r.code, 0, r.out);
-    assert.match(r.out, /Agent work/);
-    assert.equal(sh(main, 'git log -1 --format=%s'), 'Agent work');
-    assert.ok(!fs.existsSync(path.join(main, 'runner', 'parent.ts')), "the parent's branch stays where it was");
+  const { thread } = h.runner.create({ text: 'Bring in', accountId: 'claude-3', permissionMode: 'auto', cwd: main });
+  await until(() => Boolean(h.runner.get(thread.id).worktree && h.adapter.last), 'auto worktree + session');
+  h.adapter.last.init();
+  const w = h.runner.get(thread.id).worktree!;
+  wtPath = w.path;
+  wtBranch = w.branch;
+  commit(wtPath, { 'auto.txt': 'hello\n' }, 'Auto commit');
+  expectedHead = sh(wtPath, 'git rev-parse HEAD');
 
-    // Git unable to see the agent's checkout doesn't make it the parent's.
-    const blind = await runTb(['land'], path.join(agent, 'runner'), { ...env, GIT_CEILING_DIRECTORIES: agent });
-    assert.equal(blind.code, 1, blind.out);
-    assert.match(blind.out, /Git couldn't read the checkout at .*agent-1a2b, so nothing landed/);
-
-    // A worktree on a branch tb land doesn't take says so, and that it
-    // didn't land the thread's either.
-    const other = path.join(path.dirname(main), 'elsewhere');
-    sh(main, `git worktree add -q -b feature ${other} main`);
-    const refused = await runTb(['land'], other, env);
-    assert.equal(refused.code, 1, refused.out);
-    assert.match(refused.out, /is on feature, not a thread\/ branch/);
-    assert.match(refused.out, new RegExp(`didn't land this thread's worktree, ${wt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
-
-    // Claude's branch name only counts in Claude's worktree folder.
-    sh(main, `git worktree add -q -b worktree-agent-3c4d ${path.join(path.dirname(main), 'agent-3c4d')} main`);
-    assert.match((await landTargetFromGit(path.join(path.dirname(main), 'agent-3c4d'))).reason ?? '', /not a thread\/ branch/);
-
-    // From the main checkout it's still the thread's own.
-    sh(main, `git worktree remove --force ${agent}`);
-    const own = await runTb(['land', '--dry-run'], main, env);
-    assert.equal(own.code, 0, own.out);
-    assert.match(own.out, /Parent work/);
-  } finally {
-    await server.close();
-  }
+  // Even if an Auto thread tries to pass --expect-commit directly, it still goes through the approval card.
+  const child = startTb(['land', '--expect-commit', expectedHead], wtPath, {
+    THREADBEAR_HOME: h.home,
+    THREADBEAR_PORT: String(port),
+    THREADBEAR_THREAD_ID: thread.id,
+    THREADBEAR_THREAD_KEY: threadKey(token, thread.id),
+  });
+  await until(() => h.events(thread.id).some((e) => e.type === 'approval.requested'), 'approval card from tb land');
+  const card = h.events(thread.id).find((e) => e.type === 'approval.requested') as { approvalId: string; title: string };
+  assert.match(card.title, new RegExp(expectedHead.slice(0, 9)));
+  h.runner.respondApproval({ threadId: thread.id, approvalId: card.approvalId, decision: 'allow' });
+  const done = await child.done;
+  assert.equal(done.code, 0, done.out);
+  assert.match(ranCommand, new RegExp(`--expect-commit ${expectedHead}`));
+  assert.equal(sh(main, 'git rev-parse main'), expectedHead);
 });
 
-test('tb land inside a thread asks the runner where its worktree is, wherever it runs', async () => {
-  const { main } = makeRepo(PATCH(`{ check: "test -f runner/b.ts" }`));
-  const h = harness();
-  const server = new RpcServer({ host: '127.0.0.1', port: 0, token: readToken(h.home), runner: h.runner, log: nullLogger });
+test('nested worktree patch under a subfolder is enforced even when the thread subfolder was deleted on the branch (#1, #14)', async (t) => {
+  const { root, main } = makeRepo();
+  commit(main, { 'pkg/.threadbear/patches/checks.ts': PATCH(`{ check: "false" }`), 'pkg/sub/a.txt': 'hello\n' }, 'Add nested patch');
+  const trust = new PatchTrust();
+  trust.trustCurrent([path.join(main, 'pkg/.threadbear/patches/checks.ts')]);
+
+  const seenCheckFrom: (string | undefined)[] = [];
+  const h = makeHarness(undefined, {}, {
+    panelsRoot: root,
+    patchTrust: trust,
+    landRun: async (_command, opts) => {
+      seenCheckFrom.push(opts.env.THREADBEAR_LAND_CHECK_FROM);
+      const r = await runTb(['land', '--expect-commit', expectedHead, '--expect-base', mainBefore], opts.cwd, {
+        THREADBEAR_HOME: h.home,
+        THREADBEAR_PORT: String(port),
+        THREADBEAR_THREAD_ID: thread.id,
+        THREADBEAR_THREAD_KEY: '',
+        ...(opts.env.THREADBEAR_LAND_CHECK_FROM ? { THREADBEAR_LAND_CHECK_FROM: opts.env.THREADBEAR_LAND_CHECK_FROM } : {}),
+      });
+      return { ok: r.code === 0, exitCode: r.code ?? undefined, text: r.out, truncated: false, durationMs: 5 };
+    },
+  });
+  const token = readToken(h.home);
+  const gate = new CallerGate({ runner: h.runner });
+  const server = new RpcServer({ host: '127.0.0.1', port: 0, token, runner: h.runner, log: nullLogger, gate });
   const { port } = await server.listen();
-  try {
-    const { thread } = h.runner.create({ text: 'Go', accountId: 'claude-3', cwd: main });
-    await until(() => h.adapter.sessions.length === 1, 'the CLI to start');
-    const wt = h.runner.get(thread.id).worktree!.path;
-    commit(wt, { 'runner/b.ts': '2\n' }, 'Thread work');
-    const r = await runTb(['land'], fs.realpathSync(tmpDir()), { THREADBEAR_THREAD_ID: thread.id, THREADBEAR_HOME: h.home, THREADBEAR_URL: `ws://127.0.0.1:${port}/rpc` });
-    assert.equal(r.code, 0, r.out);
-    assert.match(r.out, new RegExp(`Landed on main in ${main}:\n[0-9a-f]+ Thread work\n$`));
-    assert.equal(sh(main, 'git log -1 --format=%s'), 'Thread work');
-  } finally {
-    await server.close();
-  }
+  t.after(() => server.close());
+
+  const { thread } = h.runner.create({ text: 'Nested', accountId: 'claude-3', permissionMode: 'auto', cwd: path.join(main, 'pkg', 'sub') });
+  await until(() => Boolean(h.runner.get(thread.id).worktree && h.adapter.last), 'nested worktree + session');
+  h.adapter.last.init();
+  const w = h.runner.get(thread.id).worktree!;
+  // Delete pkg/sub/a.txt so empty pkg/sub disappears from w.path (Finding #14).
+  sh(w.path, 'git rm -q pkg/sub/a.txt && git commit -qm "Remove sub"');
+  assert.equal(fs.existsSync(path.join(w.path, 'pkg', 'sub')), false);
+  const expectedHead = sh(w.path, 'git rev-parse HEAD');
+  const mainBefore = sh(main, 'git rev-parse refs/heads/main');
+
+  const req = h.runner.requestLand(thread.id, { commit: expectedHead });
+  await until(() => h.events(thread.id).some((e) => e.type === 'approval.requested'), 'nested card');
+  const card = h.events(thread.id).find((e) => e.type === 'approval.requested') as { approvalId: string; input: Record<string, unknown> };
+  assert.equal(card.input.check, 'false', 'card must show nested pkg patch check');
+  h.runner.respondApproval({ threadId: thread.id, approvalId: card.approvalId, decision: 'allow' });
+  const res = await req;
+  assert.equal(res.ok, false, 'nested failing check must run and fail the landing even after pkg/sub is deleted');
+  assert.deepEqual(seenCheckFrom, ['pkg']);
+  assert.equal(sh(main, 'git rev-parse refs/heads/main'), mainBefore, 'main must stay untouched when nested check fails');
+});
+
+test('pinned landing handles core.autocrlf=true without losing unrelated main edits (#21), reveals merged --allow-format id (#22), and works on SHA-256 repos (#23)', async () => {
+  // Finding #21: core.autocrlf=true in mainCheckout + unrelated tracked edit in mainCheckout.
+  const { root, main } = makeRepo(PATCH(`{ check: "true" }`));
+  commit(main, {
+    'notes.txt': 'original notes\n',
+    '.git-blame-ignore-revs': '# format-subject: Format src\n# format-command: true\n# format-paths: src/\n# format-config: fmt.toml\n',
+    'fmt.toml': 'a = 1\n\nb = 2\n',
+  }, 'Seed notes and format config');
+  sh(main, 'git config core.autocrlf true');
+  const tCrlf = makeBranch(main, 'crlf-branch');
+  commit(tCrlf.path, { 'crlf.txt': 'line1\nline2\n' }, 'Add text file');
+  const crlfHead = sh(tCrlf.path, 'git rev-parse HEAD');
+  write(main, { 'notes.txt': 'unsaved user edits on main\n' });
+  assert.equal(await land({ ...tCrlf, check: 'true' }, { ...capture().opts, expectCommit: crlfHead }), 0);
+  assert.equal(fs.readFileSync(path.join(main, 'notes.txt'), 'utf8'), 'unsaved user edits on main\n', 'unrelated tracked edit in main must be preserved');
+  assert.equal(sh(main, 'git log -1 --format=%s'), 'Add text file');
+  sh(main, 'git checkout -- notes.txt');
+  sh(main, 'git config --unset core.autocrlf');
+
+  // Finding #22: requestLand reports the merged --allow-format id when called with a branch-only/stale id.
+  const trust = new PatchTrust();
+  trust.trustCurrent([path.join(main, '.threadbear/patches/checks.ts')]);
+  const h = makeHarness(undefined, {}, {
+    panelsRoot: root,
+    patchTrust: trust,
+    landRun: async () => ({ ok: true, exitCode: 0, text: 'ok', truncated: false, durationMs: 5 }),
+  });
+  const { thread } = h.runner.create({ text: 'Fmt', accountId: 'claude-3', permissionMode: 'auto', cwd: main });
+  await until(() => Boolean(h.runner.get(thread.id).worktree && h.adapter.last), 'fmt worktree + session');
+  h.adapter.last.init();
+  const w = h.runner.get(thread.id).worktree!;
+  commit(w.path, { 'fmt.toml': 'a = 1\n\nb = 3\n' }, 'Branch edits b');
+  commit(main, { 'fmt.toml': 'a = 2\n\nb = 2\n' }, 'Main edits a');
+  const fmtHead = sh(w.path, 'git rev-parse HEAD');
+  const badFmt = await h.runner.requestLand(thread.id, { commit: fmtHead, allowFormat: 'deadbeef0000' });
+  assert.equal(badFmt.ok, false);
+  const revealed = /tb land --allow-format ([0-9a-f]+)/.exec(badFmt.text);
+  assert.ok(revealed, `requestLand must reveal merged --allow-format id, got: ${badFmt.text}`);
+  const goodFmtReq = h.runner.requestLand(thread.id, { commit: fmtHead, allowFormat: revealed[1] });
+  await until(() => h.events(thread.id).some((e) => e.type === 'approval.requested'), 'format card');
+  const fmtCard = h.events(thread.id).find((e) => e.type === 'approval.requested') as { approvalId: string; input: Record<string, unknown> };
+  assert.match(String(fmtCard.input.formatChanges), /fmt\.toml/);
+  h.runner.respondApproval({ threadId: thread.id, approvalId: fmtCard.approvalId, decision: 'deny' });
+  await goodFmtReq;
+
+  // Finding #23: SHA-256 repository (64-char commit SHAs) lands cleanly through sealed pinned clone.
+  const sha256Root = tmpDir();
+  const sha256Main = path.join(sha256Root, 'repo256');
+  fs.mkdirSync(sha256Main, { recursive: true });
+  sh(sha256Main, 'git init -q --object-format=sha256 -b main');
+  sh(sha256Main, 'git config user.name test && git config user.email test@test');
+  commit(sha256Main, { 'README.md': 'sha256\n' }, 'Init sha256');
+  const t256 = makeBranch(sha256Main, 'sha256-feat');
+  commit(t256.path, { 'feat.txt': 'ok\n' }, 'Sha256 commit');
+  const head256 = sh(t256.path, 'git rev-parse HEAD');
+  assert.equal(head256.length, 64, 'expected 64-char SHA-256 commit id');
+  assert.equal(await land({ ...t256, check: 'true' }, { ...capture().opts, expectCommit: head256 }), 0);
+  assert.equal(sh(sha256Main, 'git rev-parse refs/heads/main'), head256);
+});
+
+test('tb land fails fast inside a macOS Seatbelt sandbox without running checks', { skip: process.platform !== 'darwin' || !fs.existsSync('/usr/bin/sandbox-exec') || isInsideMacSandbox() }, () => {
+  const { root, main } = makeRepo(PATCH(`{ check: "touch '${tmpDir()}/should-not-run'" }`));
+  const wt = makeBranch(main);
+  commit(wt.path, { 'x.txt': '1\n' }, 'Commit');
+  const tb = path.join(import.meta.dirname, '..', '..', 'bin', 'tb');
+  const r = spawnSync('/usr/bin/sandbox-exec', [
+    '-p', '(version 1)(deny default)(allow process* file-read* file-write* sysctl-read mach-lookup)',
+    process.execPath, tb, 'land',
+  ], {
+    cwd: wt.path,
+    env: { ...process.env, THREADBEAR_HOME: path.join(root, 'no-runner'), THREADBEAR_THREAD_ID: undefined, THREADBEAR_THREAD_KEY: undefined },
+    encoding: 'utf8',
+    timeout: 20_000,
+  });
+  assert.equal(r.status, 1, `stdout=${r.stdout}\nstderr=${r.stderr}`);
+  assert.match(r.stderr, /macOS sandbox/i);
 });

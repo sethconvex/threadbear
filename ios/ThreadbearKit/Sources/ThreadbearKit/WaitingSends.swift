@@ -11,14 +11,17 @@ public struct WaitingSend: Codable, Sendable, Hashable, Identifiable {
     public var state: CommandState
     public var text: String
     public var photos: Int
+    /// Videos queued with this send (backend API 114), absent when none.
+    public var videos: Int?
     /// Milliseconds since 1970, as Convex has it.
     public var createdAt: Double
 
-    public init(commandId: String, state: CommandState, text: String, photos: Int = 0, createdAt: Double) {
+    public init(commandId: String, state: CommandState, text: String, photos: Int = 0, videos: Int? = nil, createdAt: Double) {
         self.commandId = commandId
         self.state = state
         self.text = text
         self.photos = photos
+        self.videos = videos
         self.createdAt = createdAt
     }
 
@@ -42,18 +45,42 @@ public enum WaitingSends {
             // A few seconds' slack for the runner's clock against Convex's.
             let sentAt = Date(timeIntervalSince1970: send.createdAt / 1000).addingTimeInterval(-5)
             let words = mirrored(send)
-            guard let i = arrived.firstIndex(where: { $0.at >= sentAt && $0.text == words }) else { return true }
+            guard let i = arrived.firstIndex(where: { $0.at >= sentAt && landed(send, words: words, as: $0.text) }) else { return true }
             arrived.remove(at: i)
             return false
         }
     }
 
+    /// Whether `text` is the transcript's copy of `send`. Its videos are the
+    /// runner's: each `[Video N]` (or the "[1 video]" line) becomes the saved
+    /// file's backticked path there (media.ts placeVideoPaths), so a video
+    /// send is matched on its words around them and one path a video.
+    static func landed(_ send: WaitingSend, words: String, as text: String) -> Bool {
+        let videos = send.videos ?? 0
+        guard videos > 0 else { return text == words }
+        // Paths his own words already had (a file named in the message) aren't videos.
+        func paths(_ s: String) -> Int { s.matches(of: /`[^`\n]*\.(?:mp4|mov)`/).count }
+        return paths(text) == paths(words) + videos && wordsAround(text) == wordsAround(words)
+    }
+
+    private static func wordsAround(_ text: String) -> String {
+        text.replacing(/`[^`\n]*\.(?:mp4|mov)`/, with: " ")
+            .replacing(/\[Video \d{1,3}\]|\[\d+ videos?\]/, with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+    }
+
     /// The send's words as the transcript will have them: photos its
-    /// [Picture N] markers don't place become a line (sync.ts toMessageDoc).
+    /// [Picture N] markers don't place (and videos its [Video N] markers don't
+    /// place) become a line (sync.ts toMessageDoc).
     public static func mirrored(_ send: WaitingSend) -> String {
-        let count = InlinePictures.unplaced(send.text, count: send.photos)
-        guard count > 0 else { return send.text }
-        let note = count == 1 ? "[1 picture]" : "[\(count) pictures]"
+        var notes: [String] = []
+        let photoCount = InlinePictures.unplaced(send.text, count: send.photos)
+        if photoCount > 0 { notes.append(photoCount == 1 ? "[1 picture]" : "[\(photoCount) pictures]") }
+        let videoCount = InlinePictures.unplacedVideos(send.text, count: send.videos ?? 0)
+        if videoCount > 0 { notes.append(videoCount == 1 ? "[1 video]" : "[\(videoCount) videos]") }
+        guard !notes.isEmpty else { return send.text }
+        let note = notes.joined(separator: " ")
         return send.text.isEmpty ? note : "\(send.text)\n\n\(note)"
     }
 

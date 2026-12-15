@@ -18,7 +18,7 @@ import type { CliRequest, CliResponse } from '../../src/models/claude-pool.ts';
 import { ledgerPath } from '../../src/models/ledger.ts';
 import { SettingsService, modelMethods, settingsMethods } from '../../src/settings.ts';
 import { EXPERIMENTS } from '../../src/experiments.ts';
-import { cleanTitle } from '../../src/runner.ts';
+import { askedLine, cleanTitle, titleFrom } from '../../src/runner.ts';
 import type { Notification } from '../../src/runner.ts';
 import { RpcServer } from '../../src/rpc.ts';
 import { ErrorCode, RpcError } from '../../src/protocol.ts';
@@ -153,7 +153,7 @@ function settingsSetup() {
 
 test('settings: get shows the pool and private folders, and nothing of a key or spend', () => {
   const s = settingsSetup();
-  assert.deepEqual(s.svc.get().models, { pool: 'claude', privateFolders: [] });
+  assert.deepEqual(s.svc.get().models, { pool: 'claude', privateFolders: [], providers: null });
   assert.equal(s.methods['settings.setKey'], undefined, 'there is no key to set');
 });
 
@@ -191,22 +191,23 @@ test('settings: update saves to runner.json, applies at once, and a bad field ch
 test('settings: experiments lists each with its switch, and update saves only known ids', () => {
   const s = settingsSetup();
   const file = path.join(s.home, 'runner.json');
-  fs.writeFileSync(file, JSON.stringify({ experiments: { warmStart: true } }));
+  fs.writeFileSync(file, JSON.stringify({ experiments: { nestedThreads: true } }));
   const listed = s.svc.get().experiments;
   assert.ok(listed.length > 0);
   // Every experiment file shows, so a new one needs nothing in the app.
   assert.deepEqual(listed.map((x) => x.id), EXPERIMENTS.map((x) => x.id));
-  assert.equal(listed.find((x) => x.id === 'warmStart')?.on, true);
-  assert.equal(listed.find((x) => x.id === 'inboxGuess')?.on, false);
+  const other = EXPERIMENTS.find((x) => x.id !== 'nestedThreads')!.id;
+  assert.equal(listed.find((x) => x.id === 'nestedThreads')?.on, true);
+  assert.equal(listed.find((x) => x.id === other)?.on, false);
   assert.ok(listed.every((x) => x.name && x.does), 'each has a name and what it does');
-  const r = s.methods['settings.update']({ experiments: { inboxGuess: true } }) as { settings: any };
-  assert.equal(r.settings.experiments.find((x: any) => x.id === 'inboxGuess').on, true);
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, { warmStart: true, inboxGuess: true }, 'the others are kept');
+  const r = s.methods['settings.update']({ experiments: { [other]: true } }) as { settings: any };
+  assert.equal(r.settings.experiments.find((x: any) => x.id === other).on, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, { nestedThreads: true, [other]: true }, 'the others are kept');
   assert.equal(s.published.at(-1)?.method, 'settings.updated');
-  for (const bad of [{ experiments: { nope: true } }, { experiments: { inboxGuess: 'yes' } }, { experiments: [] }, { experiments: null }]) {
+  for (const bad of [{ experiments: { nope: true } }, { experiments: { [other]: 'yes' } }, { experiments: [] }, { experiments: null }]) {
     assert.throws(() => s.methods['settings.update'](bad), (e: RpcError) => e.code === ErrorCode.badParams, JSON.stringify(bad));
   }
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, { warmStart: true, inboxGuess: true }, 'a refused update changed nothing');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, { nestedThreads: true, [other]: true }, 'a refused update changed nothing');
 });
 
 test('settings: keeping the Mac awake is on until turned off, and only a Mac shows it', () => {
@@ -244,6 +245,42 @@ test("settings: spareWeek is on until turned off, and saved as runner.json's spa
   assert.throws(() => s.methods['settings.update']({ spareWeek: 'no' }), (e: RpcError) => e.code === ErrorCode.badParams);
 });
 
+test("settings: prAutoFix is on until turned off, and saved as runner.json's prAutoFix", () => {
+  const s = settingsSetup();
+  assert.equal(s.svc.get().prAutoFix, true);
+  const r = s.methods['settings.update']({ prAutoFix: false }) as { settings: { prAutoFix: boolean } };
+  assert.equal(r.settings.prAutoFix, false);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(s.home, 'runner.json'), 'utf8')).prAutoFix, false);
+  assert.throws(() => s.methods['settings.update']({ prAutoFix: 'no' }), (e: RpcError) => e.code === ErrorCode.badParams);
+});
+
+test('settings: the repos PRs are fixed in by themselves are two lists of owners, repos or *', () => {
+  const s = settingsSetup();
+  assert.deepEqual([s.svc.get().prAutoFixAlso, s.svc.get().prAutoFixNever], [[], []]);
+  const r = s.methods['settings.update']({ prAutoFixAlso: [' acme ', 'acme', '', 'me/tools', '*'], prAutoFixNever: ['acme/secret'] }) as { settings: { prAutoFixAlso: string[]; prAutoFixNever: string[] } };
+  assert.deepEqual(r.settings.prAutoFixAlso, ['acme', 'me/tools', '*']);
+  assert.deepEqual(r.settings.prAutoFixNever, ['acme/secret']);
+  const saved = JSON.parse(fs.readFileSync(path.join(s.home, 'runner.json'), 'utf8'));
+  assert.deepEqual([saved.prAutoFixAlso, saved.prAutoFixNever], [['acme', 'me/tools', '*'], ['acme/secret']]);
+  for (const bad of [{ prAutoFixAlso: 'acme' }, { prAutoFixAlso: ['a/b/c'] }, { prAutoFixNever: ['-x'] }, { prAutoFixNever: [3] }, { prAutoFixAlso: ['https://github.com/acme'] }]) {
+    assert.throws(() => s.methods['settings.update'](bad), (e: RpcError) => e.code === ErrorCode.badParams, JSON.stringify(bad));
+  }
+  assert.deepEqual((s.methods['settings.update']({ prAutoFixNever: ['acme/*'] }) as { settings: { prAutoFixNever: string[] } }).settings.prAutoFixNever, ['acme/*']);
+  // A hand-edited list that isn't one counts as empty, not as everywhere,
+  // and a typo in one keeps the entries beside it.
+  fs.writeFileSync(path.join(s.home, 'runner.json'), JSON.stringify({ prAutoFixAlso: 'everything', prAutoFixNever: ['acme/secret', 'other/**', 7, ' work '] }));
+  assert.deepEqual([s.svc.get().prAutoFixAlso, s.svc.get().prAutoFixNever], [[], ['acme/secret', 'work']]);
+});
+
+test("settings: quietInbox is off until turned on, and saved as runner.json's quietInbox", () => {
+  const s = settingsSetup();
+  assert.equal(s.svc.get().quietInbox, false);
+  const r = s.methods['settings.update']({ quietInbox: true }) as { settings: { quietInbox: boolean } };
+  assert.equal(r.settings.quietInbox, true);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(s.home, 'runner.json'), 'utf8')).quietInbox, true);
+  assert.throws(() => s.methods['settings.update']({ quietInbox: 'yes' }), (e: RpcError) => e.code === ErrorCode.badParams);
+});
+
 test("settings: bringIn is every 5 days until changed, and keeps the rest of runner.json's releases", () => {
   const s = settingsSetup();
   assert.equal(s.svc.get().bringIn, 5);
@@ -270,7 +307,7 @@ test('models.run: refuses bad params and says why a call was not sent', async ()
   await assert.rejects(async () => s.methods['models.run']({ job: 'dance', text: 'x' }), (e: RpcError) => e.code === ErrorCode.badParams);
   const r = await s.methods['models.run']({ job: 'generate', text: 'x' });
   assert.deepEqual((r as any).reason, 'no-pool');
-  assert.equal(s.models.unavailable(), 'Needs a Claude pool to run on');
+  assert.equal(s.models.unavailable(), 'Needs a pool to run on');
 });
 
 // --------------------------------------------------------------- titles
@@ -395,9 +432,165 @@ test('titles: cleanTitle tidies what a model says', () => {
   assert.equal(cleanTitle('\n**Debug flaky CI**\nextra'), 'Debug flaky CI');
   assert.equal(cleanTitle('Fix the upload test — a short thread about CI'), 'Fix the upload test');
   assert.equal(cleanTitle('Fix README typo "directons"'), 'Fix README typo "directons"', 'quotes inside stay');
+  // Label prefixes copied from TITLE_PROMPT's examples.
+  assert.equal(cleanTitle('Thread title: Threadbear PR 140 email from Michael Lip'), 'Threadbear PR 140 email from Michael Lip');
+  assert.equal(cleanTitle('Thread title: Title bar drag moves panel instead'), 'Title bar drag moves panel instead');
+  assert.equal(cleanTitle("Slack thread title: Gautam's new security scans review"), "Gautam's new security scans review");
+  assert.equal(cleanTitle('Threadbear title: TikTok bookmark to thread'), 'TikTok bookmark to thread');
+  assert.equal(cleanTitle('Screenshot title: Cmd+Shift+4 not saving screenshots'), 'Cmd+Shift+4 not saving screenshots');
+  assert.equal(cleanTitle('Suggested thread title: "Fix the build."'), 'Fix the build');
+  assert.equal(cleanTitle('**Thread title:** Fix the build'), 'Fix the build');
+  assert.equal(cleanTitle('**Thread title**: Fix the build'), 'Fix the build');
+  assert.equal(cleanTitle('**"Thread title: Fix the build"**'), 'Fix the build');
+  assert.equal(cleanTitle('**Thread title: Fix the build**'), 'Fix the build');
+  assert.equal(cleanTitle('"Thread title: Fix the build."'), 'Fix the build');
+  assert.equal(cleanTitle('Thread title:'), '');
   // Rambling or cut off by the token limit: no title, so the first line stays.
   assert.equal(cleanTitle('x'.repeat(80)), '');
   assert.equal(cleanTitle('Adding Cmd plus and Cmd minus zoom shortcuts to the whole Threadbear window'), '');
+});
+
+test('titles: cleanTitle rejects prompt-echo and meta-responses without dropping real titles', () => {
+  // Exact 6d241620 prompt echo and variants.
+  for (const bad of [
+    'Reply with the title only, for the first message',
+    'Title: "Reply with the title only, for the first message."',
+    'Reply with the title only',
+    'Respond with only the title',
+    'Return the title only',
+    'Only output the title',
+    'Just return the title',
+    'The title only',
+    'Title only',
+    '2 to 6 words saying what the thread is about',
+    'What this thread is about',
+    'You name threads in Threadbear',
+    'Never mention titles or threads',
+    'Here is the title',
+    "Here's the title: Fix the build",
+    'Sure, here is a suggested title:',
+    'Title for the first message',
+    'A short title for this thread',
+    'Thread title',
+    'No title',
+    'No title needed',
+    'Untitled',
+    'Untitled thread',
+    'N/A',
+    "I can't generate a title",
+    'Cannot name this thread',
+    'Please provide a message',
+    'No message provided',
+  ]) {
+    assert.equal(cleanTitle(bad), '', `expected reject: ${bad}`);
+  }
+
+  // Legitimate titles mentioning threads, titles, replies, or first messages stay.
+  for (const good of [
+    'Fix garbled thread titles from inline chips',
+    'Thread title UI: rename and project icons',
+    'Fix thread title: wrap long lines',
+    'Panel title hover tooltip for detach',
+    'Title lab weekly',
+    'Review: Threadbear Title: Why changes take all day',
+    'Idea: suggest folder and effort from the first message',
+    'Add timestamp for the first message',
+    'Compact sidebar: show title only',
+    'Reply to Auth v2 video comment',
+    'Reply with a title when saving drafts',
+    'Limit summaries to 2 to 6 words',
+    'Return the title when header is missing',
+    'Fix empty message crash',
+  ]) {
+    assert.equal(cleanTitle(good), good, `expected keep: ${good}`);
+  }
+});
+
+test('titles: prompt-echo from model keeps the clean titleFrom fallback', async () => {
+  let reply = 'Reply with the title only, for the first message';
+  const models = { generate: async () => ({ ok: true as const, value: reply, model: HAIKU }) };
+  const h = makeHarness(undefined, {}, { models });
+  const text = 'Hey, for the Earshot app, it seems to quite frequently freeze';
+  const id = h.runner.create({ text, accountId: 'claude-3' }).thread.id;
+  await tick();
+  assert.equal(h.runner.get(id).title, titleFrom(text));
+
+  // Still on the fallback, so a later retitle retries and strips any label prefix.
+  reply = 'Thread title: Earshot app UI freezes';
+  const res = await h.runner.retitle({});
+  assert.equal(res.threads.length, 1);
+  assert.equal(res.threads[0]?.to, 'Earshot app UI freezes');
+  assert.equal(h.runner.get(id).title, 'Earshot app UI freezes');
+});
+
+test('titles: titleFrom and askedLine strip leading media markers and unwrap thread/Notion mentions', () => {
+  assert.equal(titleFrom('[Picture 1] hey, why is this thread title like this?'), 'hey, why is this thread title like this?');
+  assert.equal(titleFrom('[Picture 1]\n[Picture 2]\nhey, why is this thread title like this?'), 'hey, why is this thread title like this?');
+  assert.equal(
+    titleFrom("[Picture 1] [\\[Picture 1\\] Why is this thread in my inbox if it's waiting o](thread:ceb26534-4a3e-451f-9e99-df55a96a37d0) In this thread, all this stuff"),
+    "Why is this thread in my inbox if it's waiting o In this thr",
+  );
+  assert.equal(titleFrom('[Picture 1] [Fix \\[the\\] button](https://www.notion.so/abc123) looks off'), 'Fix [the] button looks off');
+  assert.equal(titleFrom('[Morning brief](thread:abc-1) can we change the layout?'), 'Morning brief can we change the layout?');
+  assert.equal(titleFrom(`${'[Picture 1] '.repeat(30)}[Morning brief](thread:abc-1) please`), 'Morning brief please');
+  assert.equal(titleFrom('Compare [Picture 1] and [Picture 2] please'), 'Compare Picture 1 and Picture 2 please');
+  assert.equal(titleFrom('[Picture 1]'), 'Image');
+  assert.equal(titleFrom('[Picture 1] [Picture 2]'), 'Image');
+  assert.equal(titleFrom('[Video 1]'), 'Video');
+  assert.equal(titleFrom('[Video 1] check out this scroll bug'), 'check out this scroll bug');
+  // Non-markers and non-Threadbear links stay verbatim.
+  assert.equal(titleFrom('[Picture 0] [picture 1] [Picture 1000]'), '[Picture 0] [picture 1] [Picture 1000]');
+  assert.equal(titleFrom('![a picture](https://www.notion.so/t3) ![b](thread:abc)'), '![a picture](https://www.notion.so/t3) ![b](thread:abc)');
+  assert.equal(titleFrom('[a](https://notion.so.evil.com/t3) [b](threads:abc)'), '[a](https://notion.so.evil.com/t3) [b](threads:abc)');
+
+  assert.equal(askedLine({ text: '[Picture 1] hey, why is this thread title like this?' }), 'hey, why is this thread title like this?');
+  assert.equal(
+    askedLine({ text: '[Picture 1] [\\[Picture 1\\] Why is this thread](thread:ceb26534) In this thread' }),
+    'Why is this thread In this thread',
+  );
+  assert.equal(askedLine({ text: '[Picture 1] [Picture 2]' }), undefined);
+});
+
+test('titles: retitle still catches threads whose fallback title stripped inline chips', async () => {
+  let keyed = false;
+  const models = {
+    generate: async (p: { prompt: string }) => {
+      if (!keyed) return { ok: false as const, reason: 'no-pool' as const, message: 'No pool' };
+      const msg = p.prompt.replace(/^Message:\n/, '');
+      if (msg.includes('upload failures')) return { ok: true as const, value: 'Fix upload failures', model: HAIKU };
+      if (msg === '[Picture 1]') return { ok: true as const, value: 'Screenshot question', model: HAIKU };
+      if (msg === '[Video 1]') return { ok: true as const, value: 'Screen recording clip', model: HAIKU };
+      return { ok: true as const, value: msg.includes('inbox') ? 'Fold review rounds' : 'Fix thread titles', model: HAIKU };
+    },
+  };
+  const h = makeHarness(undefined, {}, { models });
+  const pic = h.runner.create({ text: '[Picture 1] hey, why is this thread title like this?', accountId: 'claude-3' }).thread.id;
+  const ref = h.runner.create({
+    text: "[Picture 1] [\\[Picture 1\\] Why is this thread in my inbox if it's waiting o](thread:ceb26534) In this thread",
+    accountId: 'claude-3',
+  }).thread.id;
+  const imgOnly = h.runner.create({ text: '[Picture 1]', accountId: 'claude-3' }).thread.id;
+  const vidOnly = h.runner.create({ text: '[Video 1]', accountId: 'claude-3' }).thread.id;
+  const prefixTitle = h.runner.create({ text: '[Picture 1] Fix upload failures on CI', accountId: 'claude-3' }).thread.id;
+  await tick();
+  assert.equal(h.runner.get(pic).title, 'hey, why is this thread title like this?');
+  assert.equal(h.runner.get(ref).title, "Why is this thread in my inbox if it's waiting o In this thr");
+  assert.equal(h.runner.get(imgOnly).title, 'Image');
+  assert.equal(h.runner.get(vidOnly).title, 'Video');
+  assert.equal(h.runner.get(prefixTitle).title, 'Fix upload failures on CI');
+
+  keyed = true;
+  const res = await h.runner.retitle({});
+  assert.deepEqual(res.threads.map((t) => t.threadId).sort(), [pic, ref, imgOnly, vidOnly, prefixTitle].sort());
+  assert.equal(h.runner.get(pic).title, 'Fix thread titles');
+  assert.equal(h.runner.get(ref).title, 'Fold review rounds');
+  assert.equal(h.runner.get(imgOnly).title, 'Screenshot question');
+  assert.equal(h.runner.get(vidOnly).title, 'Screen recording clip');
+  assert.equal(h.runner.get(prefixTitle).title, 'Fix upload failures');
+  // Once retitled by the model (including a shorter prefix of the cleaned line),
+  // a second sweep leaves all of them alone.
+  const again = await h.runner.retitle({});
+  assert.deepEqual(again.threads, []);
 });
 
 // ------------------------------------------------------------------ tb

@@ -71,6 +71,70 @@ test('a thread another thread started archives itself when it finishes with noth
   assert.equal(h.runner.get(parent).archivedAt, undefined);
 });
 
+test('a thread Alex asked for as its own stays, even though another thread started it', async () => {
+  const h = setup();
+  const parent = mine(h);
+  // create_thread's nested: false. The reply is the thing he asked to read,
+  // and no thread holds it (26 Nov 2026, the perpetual spinach lookup).
+  const own = h.runner.create({
+    text: 'Where can I get perpetual spinach?',
+    accountId: 'claude-main',
+    startedBy: { kind: 'thread', label: 'Agent', threadId: parent },
+    detached: true,
+  }).thread.id;
+  finish(h, own);
+  const control = helper(h, parent);
+  finish(h, control);
+  await until(() => Boolean(h.runner.get(control).archivedAt), 'the nested helper archived');
+  await settle();
+  assert.equal(h.runner.get(own).archivedAt, undefined, 'a detached thread stays');
+});
+
+// 13 Dec 2026: one the main Mac started here for a thread of its own stayed
+// in the inbox here for good. Its starter isn't on this runner, so it's its
+// own row (detached), but each reply it ends a turn with is passed back to
+// that thread (far-reports.ts, `passedBack`), as a nested helper's result is.
+test("a thread another Mac started here, whose replies go back to its starter there, archives itself when it finishes", async () => {
+  const h = setup();
+  const far = h.runner.create({
+    text: '[Started by thread abc123 on Laptop. Each reply you end a turn with goes back to that thread, so put your report in your reply.]\n\nRotate keys',
+    accountId: 'claude-main',
+    fromThread: true,
+    startedBy: { kind: 'thread', label: 'Agent', threadId: 'abc123', passedBack: true },
+    detached: true,
+  }).thread.id;
+  finish(h, far);
+  await until(() => Boolean(h.runner.get(far).archivedAt), 'the far helper archived');
+  assert.equal(h.runner.get(far).archivedBy, 'threadbear');
+  // Written in here, it's the user's and stays.
+  const touched = h.runner.create({
+    text: 'Rotate more keys',
+    accountId: 'claude-main',
+    fromThread: true,
+    startedBy: { kind: 'thread', label: 'Agent', threadId: 'abc123', passedBack: true },
+    detached: true,
+  }).thread.id;
+  finish(h, touched, { needs: 'you' });
+  h.runner.send(touched, 'and the old ones too', []);
+  finish(h, touched);
+  await settle();
+  assert.equal(h.runner.get(touched).archivedAt, undefined, 'one the user wrote in stays');
+  // Moved to the runner its starter is on, nothing passes its replies back
+  // any more (far-reports.ts stops), and it's detached, so its result
+  // reaches its starter only if the user reads it: it stays (reviews).
+  const starter = mine(h);
+  const moved = h.runner.create({
+    text: 'Check the logs',
+    accountId: 'claude-main',
+    fromThread: true,
+    startedBy: { kind: 'thread', label: 'Agent', threadId: starter, passedBack: true },
+    detached: true,
+  }).thread.id;
+  finish(h, moved);
+  await settle();
+  assert.equal(h.runner.get(moved).archivedAt, undefined, 'one whose starter is here stays');
+});
+
 test('only for threads another thread started', async () => {
   const h = setup();
   // Alex's own, a tool's and a schedule's stay: they're often what he wants to read.
@@ -227,4 +291,28 @@ test('works beside the done card\'s own check, which still fills the card', asyn
   const child = helper(h, own);
   finish(h, child);
   await until(() => Boolean(h.runner.get(child).archivedAt), 'the helper archived');
+});
+
+test("a quiet archive that fails is logged and the thread stays, rather than an uncaught error that restarts the runner", async () => {
+  const h = setup();
+  const parent = mine(h);
+  const child = helper(h, parent);
+  const uncaught: unknown[] = [];
+  const onUncaught = (e: unknown) => uncaught.push(e);
+  process.on('unhandledRejection', onUncaught);
+  const update = h.runner.update.bind(h.runner);
+  h.runner.update = ((p: Parameters<typeof update>[0]) => {
+    if (p.archived) throw new Error('disk full');
+    return update(p);
+  }) as typeof h.runner.update;
+  try {
+    finish(h, child);
+    await until(() => h.runner.get(child).status === 'idle', 'the helper finished');
+    await settle();
+    await settle();
+    assert.deepEqual(uncaught.map(String), []);
+    assert.equal(h.runner.get(child).archivedAt, undefined);
+  } finally {
+    process.off('unhandledRejection', onUncaught);
+  }
 });

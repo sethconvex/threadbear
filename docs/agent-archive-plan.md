@@ -8,6 +8,11 @@ the sync stays a background service of its own, Tinker Desk is out (it has
 no runner), the experiment's check-in asks about the next stage, the two
 repos stay apart until stage 4, and stage 2 comes straight after stage 1.
 
+**11 Dec 2026:** stages 4 and 5 below are superseded. Mike picked keeping
+every thread in Convex as compressed files (docs/convex-archive-plan.md),
+with Agent Archive staying an add-on of its own, published by itself.
+Stages 1 to 3 stand as built.
+
 Mike wants Agent Archive (`~/dev/me/agent-archive`, private) done through
 Threadbear, so there's one daemon, one search and one place agents ask,
 instead of two systems that each read the same CLI folders on the same
@@ -42,10 +47,10 @@ nothing to do with this.
      v                        v                         v
   +---------------------------------------------------------------+
   |  archive host (Bruce): SQLite + FTS5, LanceDB, files; 27 GB   |
-  |  daemon RPC   search   reader   Quick Ask                     |
+  |  daemon RPC   search   reader                                 |
   +---------------------------------------------------------------+
-     ^                  ^                         ^
-  agents' archive    the reader (browser,      phone Ask
+     ^                  ^
+  agents' archive    the reader (browser,
   tools (MCP)        later a Threadbear panel)
 ```
 
@@ -60,7 +65,7 @@ nothing to do with this.
   The cloud runner has no daemon, so its threads aren't archived. (Tinker
   Desk runs no Threadbear and isn't part of this.)
 - **The host** (`server/`, 26k lines): one Node process on Bruce since
-  24 Oct, at `https://bruce.tail9ef766.ts.net:9443` (tailnet only). 27 GB
+  24 Oct, at `https://bruce.<tailnet>.ts.net:9443` (tailnet only). 27 GB
   on 20 Nov: `archive.db` 6 GB, files 12 GB, vectors 8.6 GB (LanceDB and
   `vectors.db`). Hybrid search, the indexer (embeddings through Mike's
   OpenRouter key), the reader, Quick Ask. Its own LaunchAgent and deployer.
@@ -74,8 +79,7 @@ nothing to do with this.
 - **The Convex backend** (`convex/`): the old host, kept until stage 15 of
   `docs/bruce-migration.md` there. Its cloud project was deleted 29 Oct.
 - **On Threadbear's side**: `runner/src/redaction.ts` is a copy of the
-  archive's `shared/redaction.ts`; Ask on the phone talks to the host
-  (docs/ask-server.md); and `archivedMediaDays` (housekeeping.ts) only
+  archive's `shared/redaction.ts`, and `archivedMediaDays` (housekeeping.ts) only
   clears archived threads' pictures on Mike's runners, "as Agent Archive
   keeps its own copy", with strangers' kept "until archiving to their own
   storage is worked out". This plan is that.
@@ -87,8 +91,7 @@ nothing to do with this.
 | Sync | a daemon LaunchAgent on the M5 and Bruce, updated by hand on the M5 | the same service on every runner's machine (cloud too), kept on main and watched by Threadbear |
 | Host | Bruce, its own LaunchAgent and deployer | Bruce, started by Bruce's runner, updated with Threadbear's releases |
 | Agents' tools | the agent-archive MCP server, global config | the same seven tools, same names, from the runner's release |
-| Reader | `bruce.tail9ef766.ts.net:9443` | the same, plus an Archive panel in Threadbear and links both ways |
-| Quick Ask | the host's `/api/quick/ask` | unchanged |
+| Reader | `bruce.<tailnet>.ts.net:9443` | the same, plus an Archive panel in Threadbear and links both ways |
 | The 27 GB | on Bruce | stays on Bruce. Nothing is copied |
 | Code | the agent-archive repo | Threadbear's repo, once Mike makes it public (stage 4) |
 
@@ -126,7 +129,7 @@ habits keep working. It's also a plain stdio command, so terminal Claude
 and Codex sessions can keep using it.
 
 **One host to keep.** Two host implementations means every change to
-search, the reader or Quick Ask made twice. The Node server is the
+search or the reader made twice. The Node server is the
 supported host. The contract is written down so anyone can point a runner
 at something else, and the Convex host goes with bruce-migration's stage 15
 unless Mike wants it kept.
@@ -194,29 +197,51 @@ each other.
   folders from the file (`claudeRoots`, `codexRoots`).
 - The archive's tools and reader say "Threadbear thread: <title>" with a
   `threadbear://thread/<id>` link, and search can filter by project.
+- The app's thread search searches the archive too (built 23 Nov). Mike
+  was shown three ways to bring the archive into the app (review
+  4ead0306): earlier work in a panel beside each thread, the search box
+  searching the archive, and an Ask panel. He picked the search box: "I
+  don't think it makes sense to have a separate panel", and asking is a
+  thread's job, as "the agent should always have access to it". Hits
+  come after the app's own threads; one opens its Threadbear thread, or
+  else read-only in the thread's place, with New thread from this. The
+  runner runs the archive's own `search --json` and `read --json`
+  (agent-archive #96) with its read-only key, so it still holds no
+  credential (docs/protocol/threads.md, "Searching Agent Archive").
+- Every thread gets the archive's MCP server while the experiment's on
+  (built 23 Nov): the cloud box's Threadbear login had no `agent-archive`
+  in its config, so threads there couldn't search it.
 - Threadbear can then use the archive: "Threads already on it" (the
   `sameWork` experiment) could look past open threads, and the thread
   digests idea (6eecd8a8) that concluded "ask Bruce" has somewhere to ask.
 - `archivedMediaDays` can wait for the host to have a thread before
   clearing its pictures, instead of trusting that it does.
 
-### 3. Threadbear looks after the host
+### 3. Threadbear looks after the host (built 24 Nov)
 
 The archive server on Bruce stays a LaunchAgent of its own, for the same
-reason as the sync (runner restarts must never stop it), but Threadbear
-installs, updates and watches it instead of the server's own deployer.
+reason as the sync (runner restarts must never stop it), and its own
+deployer keeps doing the builds until stage 4. Threadbear watches it and
+starts it again when it has stopped. Mike chose this step on 24 Nov
+(thread 1ac3962f), without the Archive panel he'd passed over.
 
-- A runner setting, `archive.host`: the URL its machine's sync sends to,
-  or `"here"` when this machine is the host (Bruce). The sync's config
-  takes its URL from it.
-- The server keeps its data folder (`~/Library/Application Support/Agent
-  Archive Server/data`), its `server.json`, its backups and its Tailscale
-  address. Bruce has 8 GB and already swaps, so this adds no process: the
-  same server, started by something else.
-- Until stage 4 the server's deployer keeps doing the builds, and the
-  runner watches its health (`/api/health`) for `tb status`.
-- A Threadbear panel, Archive, opens the host's reader for this thread's
-  project. It's a URL panel, so no reader is rebuilt.
+- **Watching, on every runner.** Each tick, after the sync's status, the
+  runner asks `/api/health` at the sync's own `archiveUrl` (so no new
+  setting: the sync already knows its host). `tb status` adds a sentence:
+  healthy on its release, or what's wrong (a failed deploy, a deployer that
+  can't reach the repo, a failed backup or one over two days old, a failed
+  restore test, under 10 GB of disk), or "isn't answering, for ..." with
+  the error. Going down and coming back are logged once each.
+- **Starting it again, on Bruce.** On the machine with the server's folder,
+  a server that hasn't answered two checks running (one could be a deploy
+  swapping releases) and that `launchctl print` shows without a pid is
+  started with `launchctl kickstart`, never `-k`, so a running server is
+  never stopped; at most once an hour. A running server that doesn't
+  answer, or a service that isn't loaded (taken out on purpose), is only
+  reported. Its LaunchAgent has `KeepAlive`, so this is for when launchd
+  has given up on it.
+- The server keeps its data folder, `server.json`, backups and Tailscale
+  address. Bruce has 8 GB and already swaps, so this adds no process.
 
 ### 4. The code moves into Threadbear
 
@@ -251,10 +276,6 @@ Once the code is public, a stranger's runner can run the archive too.
   first backfill.
 - A switch for sessions run outside Threadbear (on by default, as it's
   their own Mac) and the archive's own exclude rules for folders.
-- Ask on the phone points at their host as it does at any Ask server
-  (docs/ask-server.md): Tailscale or their own address. Later, Ask could
-  go through Convex to the host's runner (small: a question in, an answer
-  out), so a phone without Tailscale works; not in this plan.
 - `archivedMediaDays` can then be offered to everyone with the archive on.
 
 ## Moving Mike's archive
@@ -271,8 +292,8 @@ tokens stay what they are, and their checkpoints carry on. In order:
 3. The cloud box enrolled; its first runs backfill whatever its CLI
    folders still hold (older history on them is gone where the CLIs
    cleaned it up).
-4. Stage 3 on Bruce: the runner takes the server's updates over from its
-   deployer, Quick Ask and the reader checked from the phone and the M5.
+4. Stage 3 on Bruce: the runner watches the server and starts it again when
+   it stops (its deployer keeps the updates until stage 4), and the reader checked from the M5.
 
 Each step goes back by turning the experiment off (the services carry on
 as they are), or for a bad build, the archive's own rollback to its

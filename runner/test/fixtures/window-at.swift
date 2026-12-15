@@ -3,7 +3,7 @@ import AppKit
 let screen = CGRect(x: 0, y: 0, width: 1920, height: 1080)
 let point = CGPoint(x: 150, y: 142)
 let dockPID: Int32 = 10, sourcePID: Int32 = 20, otherPID: Int32 = 30
-let notificationPID: Int32 = 40, betterDisplayPID: Int32 = 50
+let notificationPID: Int32 = 40, betterDisplayPID: Int32 = 50, windowServerPID: Int32 = 60
 func window(_ pid: Int32, _ owner: String, _ name: String = "", layer: Int = 0, frame: CGRect = screen, alpha: Double = 1) -> [String: Any] {
     [kCGWindowOwnerPID as String: pid, kCGWindowOwnerName as String: owner,
      kCGWindowName as String: name, kCGWindowLayer as String: layer,
@@ -16,7 +16,7 @@ let other = window(otherPID, "Other")
 
 func expect(_ label: String, _ windows: [[String: Any]], _ expected: Int32?, ax: Int32? = sourcePID, query: Bool = false, displays: [CGRect] = [screen], identity: Int32? = dockPID, at: CGPoint = point) {
     var queried = false
-    let result = windowAt(windows, point: at, displays: displays, dockPID: identity, notificationPIDs: [notificationPID], betterDisplayPIDs: [betterDisplayPID]) {
+    let result = windowAt(windows, point: at, displays: displays, dockPID: identity, notificationPIDs: [notificationPID], betterDisplayPIDs: [betterDisplayPID], windowServerPIDs: [windowServerPID]) {
         queried = true
         return ax
     }
@@ -59,7 +59,19 @@ expect("BetterDisplay overlay with AX unavailable fails closed", [dimmer, source
 expect("BetterDisplay overlay AX disagreement fails closed", [dimmer, source], betterDisplayPID, ax: otherPID, query: true)
 expect("another app cannot pass as BetterDisplay's overlay", [window(otherPID, "BetterDisplay", "BetterDisplay Overlay for Display 15", layer: 2147483629), source], otherPID)
 expect("BetterDisplay's other windows stay blocking", [window(betterDisplayPID, "BetterDisplay", "Settings"), source], betterDisplayPID)
-expect("partial BetterDisplay overlay stays blocking", [window(betterDisplayPID, "BetterDisplay", "BetterDisplay Overlay for Display 15", layer: 2147483629, frame: CGRect(x: 0, y: 0, width: 400, height: 400)), source], betterDisplayPID)
+// One left at a display's old size (1 Dec): passes only with AX proof, well inside it.
+let stale = window(betterDisplayPID, "BetterDisplay", "BetterDisplay Overlay for Display 15", layer: 2147483629, frame: CGRect(x: 0, y: 80, width: 1600, height: 1000))
+expect("BetterDisplay overlay at a display's old size, proved", [stale, source], sourcePID, query: true)
+expect("BetterDisplay overlay at an old size with AX disagreeing fails closed", [stale, source], betterDisplayPID, ax: otherPID, query: true)
+expect("BetterDisplay overlay at an old size, near its edge, stays blocking", [stale, source], betterDisplayPID, at: CGPoint(x: 1590, y: 500))
+expect("BetterDisplay overlay past a display's edge stays blocking", [window(betterDisplayPID, "BetterDisplay", "BetterDisplay Overlay for Display 15", layer: 2147483629, frame: CGRect(x: 1000, y: 0, width: 1600, height: 1000)), source], betterDisplayPID, at: CGPoint(x: 1200, y: 500))
 expect("BetterDisplay overlay reveal edge stays blocked", [dimmer, source], betterDisplayPID, at: CGPoint(x: 500, y: 1079))
 expect("empty screen", [], nil)
+let cursorLevel = Int(CGWindowLevelForKey(.cursorWindow))
+let pointer = CGRect(x: 145, y: 137, width: 28, height: 40)
+expect("the pointer over the app doesn't cover it", [window(windowServerPID, "Window Server", "Cursor", layer: cursorLevel, frame: pointer), source], sourcePID)
+expect("another app's Cursor window stays blocking", [window(otherPID, "Window Server", "Cursor", layer: cursorLevel, frame: pointer), source], otherPID)
+expect("a big Cursor window stays blocking", [window(windowServerPID, "Window Server", "Cursor", layer: cursorLevel), source], windowServerPID)
+expect("a Cursor window at another level stays blocking", [window(windowServerPID, "Window Server", "Cursor", layer: 25, frame: pointer), source], windowServerPID)
+expect("other window server windows stay blocking", [window(windowServerPID, "Window Server", "Shield", layer: cursorLevel, frame: pointer), source], windowServerPID)
 print("screen guard checks passed")

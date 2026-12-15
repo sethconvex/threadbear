@@ -69,3 +69,7 @@ Then('the thread\'s folder is {string}', async function (this: ThreadbearWorld, 
 Then('the row {string} says it\'s in {string}', async function (this: ThreadbearWorld, title: string, place: string) {
   await this.until(`"${title}" in ${place}`, (d) => this.thread(d, title)?.place === place);
 });
+
+When('I open the pool menu under the new thread box', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', tip: 'Choose a pool for this thread' });
+});

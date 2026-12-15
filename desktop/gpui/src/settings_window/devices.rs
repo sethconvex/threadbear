@@ -29,7 +29,7 @@ use threadbear_core::devices::{self as rules, DeviceList, Qr};
 /// and the view's own `pairing` and `opening`).
 #[derive(Default)]
 pub(crate) struct DevicesDraft {
-    list: DeviceList,
+    pub(super) list: DeviceList,
     /// The runner has answered `devices.list` since the window opened.
     loaded: bool,
     /// A runner from before devices (-32601).
@@ -209,9 +209,13 @@ impl SettingsWindow {
         let before = self.devices.list.devices.clone();
         self.devices.list.devices.retain(|d| d.id != id);
         cx.notify();
-        let client = self.client.clone();
+        let going = crate::call_action(
+            self.client.clone(),
+            "devices.revoke",
+            json!({ "deviceId": id }),
+        );
         cx.spawn(async move |this, cx| {
-            let res = call(client, "devices.revoke", json!({ "deviceId": id })).await;
+            let res = going.await;
             this.update(cx, |this, cx| {
                 this.devices.revoking.remove(&id);
                 match res {

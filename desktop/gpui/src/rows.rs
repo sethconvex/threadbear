@@ -2,20 +2,24 @@
 // themselves come from the reducer in threadbear-core; this is the look, in the
 // order RowContent lists them. The work lines are in work.rs, diffs in diff.rs,
 // cards in cards.rs and pictures in images.rs.
-mod cards;
+pub(crate) mod cards;
 pub(crate) mod diff;
+mod diff_highlight;
 mod export;
+mod folded_message;
 mod images;
 mod lab_review;
 pub(crate) mod list;
 pub(crate) mod markdown;
+mod parts;
+mod review_note;
 pub(crate) use markdown::reading_style;
 pub(crate) mod metrics;
 mod phone;
 mod work;
 
 use self::metrics::*;
-use crate::style::{self, size, MAX_CONTENT_WIDTH, SIDE_INSET};
+use crate::style::{self, size, MAX_CONTENT_WIDTH, MAX_WIDE_WIDTH, SIDE_INSET};
 use crate::thread::ThreadPane;
 use crate::tips::Tip as _;
 use gpui_kit::base::{SelectableText, TextView};
@@ -246,9 +250,23 @@ impl ThreadPane {
             RowContent::Plan(entries) => self.plan_row(ix, entries, cx),
             RowContent::PlanCard(card) => self.plan_card(ix, &row, card, window, cx),
             RowContent::Footer(done) => self.footer_row(done, cx),
-            // The open card is drawn in the composer (ComposerCard), joined to the
-            // box it's answered in. Height nothing here, as the Swift row is.
-            RowContent::Asks(asks) if asks.is_open => div().into_any_element(),
+            // Open Needs you / Decision and Done cards live right here at the
+            // bottom of the transcript and scroll naturally with it (the
+            // composer shows a slim sticky bar once the card scrolls out of
+            // view). While a reply is pending, the open card hides immediately
+            // (and comes back if the send fails).
+            RowContent::Asks(asks) if asks.is_open => {
+                let is_current_open = self
+                    .feed
+                    .model()
+                    .open_card()
+                    .is_some_and(|open| open.id == row.id);
+                if !is_current_open {
+                    div().into_any_element()
+                } else {
+                    self.open_asks_row(&row, asks, window, cx)
+                }
+            }
             RowContent::Asks(asks) => self.asks_row(ix, asks, cx),
             RowContent::Note(note) if row.in_group => self.grouped_note_row(ix, &row, note, cx),
             RowContent::Note(note) => self.note_row(&row, note, cx),
@@ -257,7 +275,6 @@ impl ThreadPane {
             RowContent::Working(status) => self.working_row(status.started_at, window, cx),
             RowContent::Background(status) => self.background_row(status, cx),
             RowContent::Gap(gap) => self.gap_row(&row, gap, cx),
-            RowContent::Changes(changes) => self.changes_card(ix, &row, changes, cx),
             RowContent::LabReview(review) => self.lab_review_row(ix, &row, review, cx),
         };
         // A step a work link went to: an accent rail and tint for a moment
@@ -300,6 +317,8 @@ impl ThreadPane {
                 crate::selection_bar::pressed(self.summary.id.clone(), &row),
             )
             .children(glow)
+            // The row with the find bar's picked match (thread/find.rs).
+            .children(self.find_rail(&row.id, cx))
             .child(body)
             .context_menu(move |menu, window, cx| {
                 // An open tool or thinking row says Collapse, as a group does.
@@ -321,8 +340,18 @@ impl ThreadPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.message_folds(row, message) && !self.row_open(row) {
+            return self.folded_message_row(ix, row, message, cx);
+        }
         if message.is_from_schedule() {
             return self.schedule_message_row(ix, row, message, cx);
+        }
+        if let Some(note) = message
+            .review_note
+            .as_deref()
+            .filter(|_| message.is_from_runner())
+        {
+            return self.review_note_row(ix, row, note, message.review_ledger.as_deref(), cx);
         }
         if message.shows_as_note() {
             return self.runner_note_row(message, cx);
@@ -384,7 +413,7 @@ impl ThreadPane {
                         mark_box()
                             .id(("queued", ix))
                             .tip("Waiting for the current turn to finish")
-                            .child(work::icon("clock", 14., quiet)),
+                            .child(parts::icon("clock", 14., quiet)),
                     )
                 }
                 _ => {}
@@ -491,7 +520,7 @@ impl ThreadPane {
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.edit_message(&row_id, window, cx)
                     }))
-                    .child(work::icon("pencil", 12., quiet)),
+                    .child(parts::icon("pencil", 12., quiet)),
                 );
                 col = col.group(group);
             }
@@ -695,6 +724,32 @@ impl ThreadPane {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (card_bg, border) = (style::card_background(cx), style::card_border(cx));
+        // Opened from its folded line: the top line folds it again.
+        let title = match &row.content {
+            RowContent::User(message) if self.message_folds(row, message) => {
+                let (hover, faint_icon) = (style::hover_fill(cx), style::faint_icon(cx));
+                h_flex()
+                    .id(("fold-message", ix))
+                    .role(Role::Button)
+                    .aria_label("Fold to one line")
+                    .mx(px(-4.))
+                    .px(px(4.))
+                    .rounded(px(4.))
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .child(div().min_w_0().child(title))
+                    .child(div().flex_none().ml(px(3.)).child(parts::icon(
+                        "chevron.down",
+                        11.,
+                        faint_icon,
+                    )))
+                    .on_click(self.toggle_listener(row, cx))
+                    .tip("Fold to one line")
+                    .into_any_element()
+            }
+            _ => title,
+        };
         // Its pictures as a reply's: another Mac's thread draws none from
         // this Mac, and only picture files are drawn (`markdown::pictures`).
         let body = markdown::pictures(body.trim(), self.summary.runner_id.is_none()).into_owned();
@@ -709,7 +764,8 @@ impl ThreadPane {
                 .linked_text(&doc, &format!("agent-{ix}"), cx)
                 .selectable(true)
                 .style(text_style)
-                .shared_code_block_highlighter(plain_code_blocks());
+                .shared_code_block_highlighter(code_blocks(cx));
+            let text = crate::shell_blocks::with_header(text, &body, &self.summary.id);
             crate::reply_links::link_aware(text, ix, row, &self.summary.id, cx)
         });
         let card = v_flex()
@@ -801,7 +857,7 @@ impl ThreadPane {
             // A PR's state before a link to it (pr_view.rs).
             .plugin(crate::pr_view::PrMarks)
             // A closed ```mermaid or ```html fence as what it shows (rich_boxes.rs).
-            .plugin(crate::rich_boxes::RichBoxes)
+            .plugin(crate::rich_boxes::RichBoxes::default())
             // A live page's card (live_pages.rs).
             .plugin(crate::live_pages::Cards)
     }
@@ -821,7 +877,7 @@ impl ThreadPane {
         // After `prepare`, which links paths in backticks: a dead one of those
         // goes back to plain code too.
         // A page shown in the reply as a live page's card (live_pages.rs), first.
-        let text = if local && crate::live_pages::on(cx) {
+        let text = if local {
             markdown::live_pages(&item.text)
         } else {
             std::borrow::Cow::Borrowed(item.text.as_str())
@@ -837,13 +893,19 @@ impl ThreadPane {
         let source = self.with_link_marks(source, cx);
         let doc = self.markdown_state(&item.item_id, &source, cx);
         let text_style = self.reading_style(cx);
+        let text_style = if row.in_group {
+            text_style
+        } else {
+            text_style.with_reading_width(px(MAX_CONTENT_WIDTH))
+        };
         let text = self
             .linked_text(&doc, &row.id, cx)
             .selectable(true)
             .style(text_style)
-            .shared_code_block_highlighter(plain_code_blocks());
-        // A ```bash block's play and copy icons (shell_blocks.rs).
-        let text = crate::shell_blocks::with_icons(text, &source, &self.summary.id);
+            .shared_code_block_highlighter(code_blocks(cx));
+        // Each code block's header bar: language, copy, and play on a ```bash
+        // block (shell_blocks.rs).
+        let text = crate::shell_blocks::with_header(text, &source, &self.summary.id);
         // TextKit leaves out the space over a text's first paragraph, so a
         // reply that opens with a heading starts without the heading's 6.
         let top = if markdown::starts_with_heading(&source) {
@@ -853,16 +915,19 @@ impl ThreadPane {
         };
         // Its links' own menus and cards (reply_links.rs).
         let text = crate::reply_links::link_aware(text, ix, row, &self.summary.id, cx);
-        row_wrap(
-            row,
-            div()
-                .pt(px(top))
-                .pb(px(10.))
-                .text_size(px(size::BODY))
-                .line_height(px(size::BODY_LINE))
-                .text_color(style::label_text(cx))
-                .child(text),
-        )
+        let body = div()
+            .w_full()
+            .pt(px(top))
+            .pb(px(10.))
+            .text_size(px(size::BODY))
+            .line_height(px(size::BODY_LINE))
+            .text_color(style::label_text(cx))
+            .child(text);
+        if row.in_group {
+            row_wrap(row, body)
+        } else {
+            wide_row_wrap(body)
+        }
     }
 
     /// The plan an agent is working through (`planText`): a title and its
@@ -956,7 +1021,12 @@ impl ThreadPane {
             .text_color(quiet)
             .text_center()
             .child(note.to_owned());
-        row_wrap(row, content)
+        // A line naming something that acts by itself (the quiet inbox)
+        // says what it is on hover.
+        match row.content.note_tip() {
+            Some(tip) => row_wrap(row, content.id(SharedString::from(row.id.clone())).tip(tip)),
+            None => row_wrap(row, content),
+        }
     }
 
     /// A failed turn's message in its pink box, and what to do about it when
@@ -1026,6 +1096,75 @@ impl ThreadPane {
         }
     }
 
+    /// The open card (Needs you / Decision or Done) at the bottom of the
+    /// transcript: scrolls naturally with the thread instead of pinning over
+    /// the composer (the composer shows a slim sticky jump bar once this row
+    /// scrolls out of view).
+    fn open_asks_row(
+        &mut self,
+        row: &Row,
+        asks: &threadbear_core::reducer::AsksCard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if asks.is_done() && crate::composer_card::done_card_empty_for(&self.summary, asks) {
+            return div().into_any_element();
+        }
+        let origin = if self.summary.is_remote() {
+            crate::open_gate::Origin::OtherMac
+        } else {
+            crate::open_gate::Origin::ThisMac
+        };
+        let cwd = self.summary.cwd.clone();
+        let is_coordinator = self.summary.is_coordinator();
+        let is_archived = self.summary.is_archived();
+        let mut link_cards = HashMap::new();
+        if !asks.is_done() {
+            // Pre-build any hovered link peek card while we hold `&self`, so the
+            // composer never reads back into this pane while it is being updated.
+            let home = crate::files::home_dir();
+            for (a, ask) in asks.asks.iter().enumerate() {
+                for (n, link) in ask.links.iter().enumerate() {
+                    let Some(target) = link.target(&home) else {
+                        continue;
+                    };
+                    if !crate::reply_links::has_card(&target) {
+                        continue;
+                    }
+                    let key = format!("ask-link:{}:{a}:{n}", self.summary.id);
+                    if crate::chips::card_shown(&key, crate::chips::SLOWER) {
+                        if let Some(card) = self.ask_link_card(&link.title, &target, cx) {
+                            link_cards.insert((link.title.clone(), target), card);
+                        }
+                    }
+                }
+            }
+        }
+        let body = self.composer.update(cx, |composer, cx| {
+            composer.render_transcript_open_card(
+                asks,
+                origin,
+                cwd,
+                is_coordinator,
+                is_archived,
+                link_cards,
+                window,
+                cx,
+            )
+        });
+        let accent = if !asks.is_done() {
+            Some(style::needs_you(cx))
+        } else if !asks.still_running()
+            && !crate::composer_card::done_heading_dropped_for(&self.summary)
+            && !self.summary.waiting_on_work()
+        {
+            Some(style::tick_green(cx))
+        } else {
+            None
+        };
+        cards::card_row(row, cards::card_frame(body, accent, cx))
+    }
+
     /// A closed card left in the transcript (`asksText` once `isOpen` is
     /// false): quiet, as nothing waits on it now. A done card is one grey
     /// "✓ Done" line with Archive at its right (`doneText`); a card of asks
@@ -1053,7 +1192,18 @@ impl ThreadPane {
         };
         let mut body = v_flex().w_full();
         if asks.is_done() {
-            let app = self.app.clone();
+            // This transcript's thread, which in a panel of its own isn't
+            // the main panel's.
+            let (app, id) = (self.app.clone(), self.summary.id.clone());
+            let archive_words =
+                crate::composer_card::done_archive_words(self.summary.is_archived());
+            let archive_tip = match app.upgrade().and_then(|a| {
+                a.read(cx)
+                    .shortcut_display(threadbear_core::shortcuts::ShortcutCommand::Archive)
+            }) {
+                Some(key) => format!("{} ({key})", archive_words.1),
+                None => archive_words.1.to_owned(),
+            };
             body = body.child(
                 h_flex()
                     .w_full()
@@ -1073,15 +1223,15 @@ impl ThreadPane {
                     .child(
                         card_button(
                             ("past-done-archive", ix),
-                            "Archive",
+                            archive_words.0,
                             ButtonLook::Plain,
-                            "Archive this thread",
+                            archive_tip,
                             cx,
                         )
-                        .on_click(move |ev, window, cx| {
+                        .on_click(move |_ev, window, cx| {
                             if let Some(app) = app.upgrade() {
-                                let at = ev.position();
-                                app.update(cx, |app, cx| app.archive_from_card(at, window, cx));
+                                let id = id.clone();
+                                app.update(cx, |app, cx| app.toggle_archive_of(id, window, cx));
                             }
                         }),
                     ),
@@ -1227,6 +1377,24 @@ pub(crate) fn row_wrap(row: &Row, inner: impl IntoElement) -> AnyElement {
         .into_any_element()
 }
 
+/// Wider container for top-level replies so wide tables and wide Mermaid
+/// diagrams can break out symmetrically past `MAX_CONTENT_WIDTH`, while prose
+/// stays centred inside `reading_width`.
+fn wide_row_wrap(inner: impl IntoElement) -> AnyElement {
+    h_flex()
+        .w_full()
+        .px(px(SIDE_INSET))
+        .justify_center()
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .max_w(px(MAX_WIDE_WIDTH))
+                .child(inner),
+        )
+        .into_any_element()
+}
+
 /// What a message that answered asks or a review draws (`userWords`): each
 /// question with its answer, then what he wrote under them. None for any
 /// other message, and for text that doesn't start with its answers, which is
@@ -1283,7 +1451,7 @@ fn answers_body(ix: usize, words: &AnsweredWords, cx: &App) -> Div {
                     div()
                         .id(("review-answer", ix))
                         .tip("Review")
-                        .child(work::icon("rectangle.on.rectangle", size::SMALL, question)),
+                        .child(parts::icon("rectangle.on.rectangle", size::SMALL, question)),
                 )
             })
             // A long question wraps inside the bubble: as a bare row child its
@@ -1391,27 +1559,25 @@ fn footer_text(done: &TurnCompletion) -> String {
 pub(crate) const LIGHT_TIME: std::time::Duration = std::time::Duration::from_millis(3300);
 
 /// What a code block's highlighter is.
-type CodeHighlighter = std::sync::Arc<
-    dyn Fn(
-            &gpui_kit::base::text::CodeBlock,
-        ) -> Vec<(std::ops::Range<usize>, gpui_kit::HighlightStyle)>
-        + Send
-        + Sync,
->;
+type CodeHighlighter = std::sync::Arc<gpui_kit::component::text::SharedCodeBlockHighlighter>;
 
-/// The transcript's code blocks stay plain, as the Swift app's do; the kit's
-/// highlighter is for the file preview (files.rs).
+/// The transcript's code blocks, coloured by their fence's language with the
+/// theme's syntax colours, as the file preview colours a file (Mike, 24 Nov:
+/// "code snippets like this aren't syntax highlighted"). A fence with no
+/// language, or one syntect doesn't know, stays plain.
 ///
-/// The same one every frame, never a new closure: the kit compares
-/// highlighters by pointer, and a new one tells it the text is reflowing, so
-/// it keeps the selection it had through it and doesn't take a new one. With
-/// a new closure every render, a Shift-click's selection (or any made while
-/// the pane redrew) was neither drawn nor copied (12 Nov; the bar over words
-/// with nothing highlighted in Mike's recording).
-pub(crate) fn plain_code_blocks() -> CodeHighlighter {
-    static PLAIN: std::sync::LazyLock<CodeHighlighter> =
-        std::sync::LazyLock::new(|| std::sync::Arc::new(|_| Vec::new()));
-    PLAIN.clone()
+/// The same one every frame for a theme, never a new closure: the kit
+/// compares highlighters by pointer, and a new one tells it the text is
+/// reflowing, so it keeps the selection it had through it and doesn't take a
+/// new one. With a new closure every render, a Shift-click's selection (or
+/// any made while the pane redrew) was neither drawn nor copied (12 Nov; the
+/// bar over words with nothing highlighted in Mike's recording).
+///
+/// Coloured off the main thread (code_colours.rs): done during layout, a
+/// long block's colours made a 60 ms frame each time it scrolled into view.
+pub(crate) fn code_blocks(cx: &gpui_kit::App) -> CodeHighlighter {
+    use gpui_kit::component::ActiveTheme as _;
+    crate::code_colours::highlighter(&cx.theme().highlight_theme, cx)
 }
 
 impl crate::thread::ThreadPane {
@@ -1442,16 +1608,30 @@ impl crate::thread::ThreadPane {
 
 #[cfg(test)]
 mod highlighter_tests {
+    use gpui_kit::component::highlighter::HighlightTheme;
+    use gpui_kit::component::text::shared_code_block_highlighter;
+
     /// The kit takes a different highlighter for a reflow, which keeps the old
     /// selection over a new one: a Shift-click in a reply showed and copied
     /// nothing whenever the pane redrew (proven with the kit's own logs and
     /// the real pointer, features/tools/real-select.ts, 12 Nov).
     #[test]
     fn the_transcript_hands_over_the_same_highlighter_every_time() {
+        let theme = HighlightTheme::default_dark();
         assert!(std::sync::Arc::ptr_eq(
-            &super::plain_code_blocks(),
-            &super::plain_code_blocks()
+            &shared_code_block_highlighter(&theme),
+            &shared_code_block_highlighter(&theme)
         ));
+    }
+
+    /// A ```ts fence in a reply is coloured; one with no language isn't.
+    #[test]
+    fn a_fence_with_a_language_is_coloured() {
+        use gpui_kit::base::text::CodeBlock;
+        let highlight = shared_code_block_highlighter(&HighlightTheme::default_dark());
+        let code = "const added = labels.filter((l) => !old.includes(l));";
+        assert!(!highlight(&CodeBlock::from_code(code, Some("ts"))).is_empty());
+        assert!(highlight(&CodeBlock::from_code(code, None::<&str>)).is_empty());
     }
 }
 
@@ -1475,7 +1655,7 @@ mod across_tests {
     }
 
     impl Render for Thread {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             div()
                 .size_full()
                 .child(div().w(px(320.)).child(SelectableText::new(
@@ -1490,7 +1670,7 @@ mod across_tests {
                             "",
                         )
                         .selectable(true)
-                        .shared_code_block_highlighter(super::plain_code_blocks()),
+                        .shared_code_block_highlighter(super::code_blocks(cx)),
                     ),
                 )
         }

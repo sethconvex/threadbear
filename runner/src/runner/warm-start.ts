@@ -1,4 +1,4 @@
-// Warm start (experiment warmStart): the CLI for a new thread starts while
+// Warm start: the CLI for a new thread starts while
 // Mike is still writing its first message, so the message goes to a CLI
 // that's ready rather than one that still has to boot.
 //
@@ -16,19 +16,21 @@
 // it's stopped when that connection closes (the app quitting leaves nothing
 // behind), when the runner stops, and after SPARE_MS unused.
 import type { Runner, ThreadState } from '../runner.ts';
-import { newRuntime } from '../runner.ts';
+import { newRuntime } from './runtime.ts';
+import { RACY_MS } from '../look-record.ts';
 import type { RunnerPart } from './part.ts';
 import type { AdapterOutput, AgentSession, QuestionAnswer, QuestionRequest, SessionSink, StartSessionOptions, ToolApprovalAnswer, ToolApprovalRequest } from '../adapters/types.ts';
 import type { EffortLevel, PermissionMode, Provider } from '../protocol.ts';
-import { experimentOn } from '../experiments.ts';
 
-export const WARM_START = 'warmStart';
 // Unused this long, a spare is stopped: a page left open over lunch
 // shouldn't hold a CLI.
-export const SPARE_MS = 10 * 60_000;
+const SPARE_MS = 10 * 60_000;
+// A folder that changed too lately for its look to be kept is looked at
+// again this many times while its spare waits.
+const AHEAD_TRIES = 3;
 // A claimed spare its thread never started (the first turn failed before
 // startSession, or was stopped): stopped after this.
-export const CLAIMED_MS = 60_000;
+const CLAIMED_MS = 60_000;
 
 export type WarmParams = {
   cwd?: string;
@@ -44,7 +46,7 @@ export type WarmParams = {
 
 // Holds what the CLI says before the thread exists, and hands it all on
 // once the thread takes the session.
-export class RelaySink implements SessionSink {
+class RelaySink implements SessionSink {
   private target?: SessionSink;
   private held: AdapterOutput[] = [];
   private waiting: (() => void)[] = [];
@@ -94,17 +96,17 @@ export type Spare = {
 
 // What a session was started with, minus what can't be compared (the
 // callbacks) and with the login by id: two equal keys start the same CLI.
-export function spareKey(opts: StartSessionOptions): string {
+function spareKey(opts: StartSessionOptions): string {
   return JSON.stringify({ ...opts, account: opts.account.id }, (_k, v: unknown) => (typeof v === 'function' ? undefined : v));
 }
 
 export const warmStartPart = {
   // threads.warm: starts (or keeps) the spare for a new thread with these
-  // settings, and says its id. Nothing when the experiment is off, or the
-  // thread wouldn't start straight away in the folder as it is (a worktree
-  // first, a project's brief, another provider).
+  // settings, and says its id. Nothing when the thread wouldn't start
+  // straight away in the folder as it is (a worktree first, a project's
+  // brief, another provider).
   warm(this: Runner, params: WarmParams, conn?: number): { warmId?: string } {
-    if (!experimentOn(this.cfg.home, WARM_START) || params.projectIds?.length) {
+    if (params.projectIds?.length) {
       this.dropSpare();
       return {};
     }
@@ -123,6 +125,7 @@ export const warmStartPart = {
       if (made && spare && spare.key === spareKey(made.opts)) {
         spare.conn = conn;
         spare.timer.refresh();
+        this.lookAhead(spare.id, made.rec.cwd);
         return { warmId: spare.id };
       }
       if (made && spare) made = build();
@@ -145,7 +148,28 @@ export const warmStartPart = {
     timer.unref?.();
     this.spare = { id: rec.id, sessionId: rec.nativeSessionId!, key: spareKey(opts), session, relay, conn, timer };
     this.log.info('started a CLI ahead of a new thread', { warmId: rec.id, cwd: rec.cwd, accountId: account.id });
+    this.lookAhead(rec.id, rec.cwd);
     return { warmId: rec.id };
+  },
+
+  // The folder's Claude Code settings looked at now, for the thread's first
+  // message to use while nothing the look read changes (look-ahead.ts): it
+  // then needn't wait on the look. On the worker's background lane, as
+  // nothing waits on it. A folder that changed too lately to be sure of is
+  // looked at again once it has been still a while, while the spare waits.
+  lookAhead(this: Runner, warmId: string, cwd: string, tries = 0): void {
+    if (!this.offThread || !this.patchTrust.lookAhead) return;
+    this.patchTrust.lookAhead(cwd).then(
+      (r) => {
+        this.log.debug('looked at the folder ahead of a new thread', { warmId, kept: r.kept, ...(r.why ? { why: r.why } : {}) });
+        if (!r.racy || tries >= AHEAD_TRIES) return;
+        const again = setTimeout(() => {
+          if (this.spare?.id === warmId) this.lookAhead(warmId, cwd, tries + 1);
+        }, RACY_MS + 200);
+        again.unref?.();
+      },
+      (e: unknown) => this.log.debug('could not look at the folder ahead of a new thread', { warmId, error: e instanceof Error ? e.message : String(e) }),
+    );
   },
 
   // Stops the spare, if there is one (for that connection, when one is named).

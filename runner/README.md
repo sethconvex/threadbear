@@ -207,6 +207,11 @@ has the details.
   alone (`launch.mjs` gives a broken release two starts), so when
   `launch.mjs` then goes back to the last good one, the thread is carried on
   once more there.
+- A resume for a thread still finishing on the old runner waits in
+  `run/deferred-resumes.json` until the thread comes across, through any
+  further restarts. Its 15 minutes count from when it comes, or, if it's
+  loaded from disk at a later start, from its last activity on the old
+  runner if that's after the restart.
 - Snoozed and archived threads keep their queued messages through a
   restart and send them when they come back, even when the snooze ended
   while the runner was down.
@@ -350,6 +355,7 @@ What the runner gives the CLIs it starts is under Tools for agents below.
   run/runner.pid                the lock: pid and start time of the runner that
                                 owns this data dir
   run/resumes.json              when each thread was last resumed after a restart
+  run/deferred-resumes.json     resumes waiting for threads still on a draining runner
   run/error-exits.json          restarts after uncaught errors lately, for the loop guard
   trash/<threadId>-<time>/      deleted threads, kept until removed by hand
   threads/<threadId>/
@@ -465,8 +471,8 @@ name the same thread:
   thread.
 - **The environment.** `THREADBEAR_THREAD_ID`, `THREADBEAR_HOME`,
   `THREADBEAR_RUNNER_HOME` and `THREADBEAR_RUNNER_VERSION` (what each is
-  for is in `docs/protocol/tools.md`), with the runner's own `bin/` at the front
-  of `PATH`, so `tb self`, `tb restart` and the deploy script know which
+  for is in `docs/protocol/tools.md`), with the runner's `tb` at the front
+  of `PATH` (the current release's, docs/protocol/tools.md), so `tb self`, `tb restart` and the deploy script know which
   thread and runner they're in.
 
 Neither the tools nor `tb` will delete, interrupt, snooze or archive the
@@ -550,8 +556,9 @@ through the deploy script (Releases and deploys, above).
   typed, plus a system note.
 - **Delete.** Stops the thread's CLI, moves its folder to `trash/` and
   sends `thread.deleted`; whatever the old CLI still reports is dropped.
-- **Deltas** are coalesced to at most about 30 a second per thread, carry the
-  seq of the last persisted event, and are never persisted.
+- **Deltas** are coalesced to at most about 30 a second per thread (the
+  first after a quiet 33 ms goes at once, the rest wait for the interval's
+  end), carry the seq of the last persisted event, and are never persisted.
   `threads.events` and `threads.subscribe` return `inProgress` with the text
   streamed so far; a client takes the subscribe reply's as the base for the
   deltas that follow, since deltas sent before it subscribed never reach it.

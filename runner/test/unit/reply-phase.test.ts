@@ -6,10 +6,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { REPLY_FIELDS, dropsStream, moveReply, replyFields, replyOf, replyTurn, type ReplyEvent, type ReplyFields } from '../../src/reply-phase.ts';
+import { REPLY_FIELDS, dropsStream, moveReply, replyFields, replyOf, replyTurn, turnNeeds, type ReplyEvent, type ReplyFields } from '../../src/reply-phase.ts';
 import {
   ALREADY_ENDED, ARCHIVE_ADDED, BULLETS_ONLY, ENDED, NARRATION_ONLY, SNOOZE_ADDED, endTurnAccepted, endTurnAddedArchive, endTurnAddedSnooze,
-  endTurnAsksForMessage, endTurnIsOneReply, endTurnMessageStands, endTurnOwesReply, endTurnRefusedRepeat, endTurnRefusedUnread, endTurnTaken,
+  endTurnAsksForMessage, endTurnIsOneReply, endTurnMessageStands, endTurnOwesReply, endTurnRefusedRepeat, endTurnRefusedUnread, endTurnRefusedUnreadNextPrompt, endTurnTaken,
   endTurnWantsReply, needsFromTool, oneReplyAccepted, oneReplyAlreadyWritten, replyWithoutRepeat, splitReplySection, summaryFromTool, summaryMarkdown,
   unreadMessageRefusal, type Needs,
 } from '../../src/needs.ts';
@@ -36,9 +36,17 @@ function byHand(t: T, e: ReplyEvent): Outcome {
     case 'result': {
       const ev = { ok: e.ok, text: e.text, itemId: e.itemId };
       let restateReply: string | undefined;
-      if (ev.itemId === t.endTurnCall) {
+      const nextPromptRefusal = !ev.ok && endTurnRefusedUnreadNextPrompt(ev);
+      if (ev.itemId === t.endTurnCall || nextPromptRefusal) {
+        if (nextPromptRefusal && !t.ended && !t.tookEndTurn) {
+          t.endTurn = t.endTurnBefore;
+          t.yielding = true;
+          return o;
+        }
+        if (ev.itemId !== t.endTurnCall) return o;
         if (endTurnRefusedRepeat(ev) || endTurnRefusedUnread(ev) || (!ev.ok && (t.ended || t.tookEndTurn))) t.endTurn = t.endTurnBefore;
         else if (endTurnTaken(ev)) {
+          t.yielding = false;
           t.tookEndTurn = true;
           restateReply = t.cardReopened && endTurnMessageStands(ev) && t.finalTexts?.size ? [...t.finalTexts.values()].join('\n\n') : undefined;
           t.cardReopened = false;
@@ -92,7 +100,7 @@ function byHand(t: T, e: ReplyEvent): Outcome {
         t.narrationItem = undefined;
       } else if (ev.type === 'assistant.text' && t.ended && t.owedReply !== undefined && text().trim().length > t.owedReply) {
         t.owedReply = undefined;
-      } else if (t.ended) {
+      } else if (t.yielding || t.ended) {
         return { dropped: true };
       }
       if (ev.type === 'assistant.text' && !t.summarized) {
@@ -102,15 +110,18 @@ function byHand(t: T, e: ReplyEvent): Outcome {
       if (ev.type === 'assistant.text') o.ev = ev;
       return o;
     }
-    case 'message':
-      t.ended = false;
-      t.owedReply = undefined;
-      t.cardReopened = false;
-      t.replyRewrite = false;
-      if (t.endTurn) t.endTurn = { ...t.endTurn, archive: false, snooze: undefined, waitFor: undefined };
-      // Fixed with reply-phase.ts: the call before loses them too (below).
-      if (t.endTurnBefore) t.endTurnBefore = { ...t.endTurnBefore, archive: false, snooze: undefined, waitFor: undefined };
+    case 'message': {
+      // Fixed with reply-phase.ts: a new message resets the reply phase to a
+      // fresh working state, keeping only endTurnBy (the least access across
+      // calls), so the answer cannot inherit an earlier end_turn's needs/card.
+      // A steered message arriving while an ACP prompt is yielding keeps yielding.
+      const by = t.endTurnBy;
+      const keepYielding = Boolean(e.steered && t.yielding);
+      for (const k of REPLY_FIELDS) delete t[k];
+      if (by !== undefined) t.endTurnBy = by;
+      if (keepYielding) t.yielding = true;
       return o;
+    }
     case 'wakeRead':
       if (!(t.ended || t.tookEndTurn)) return o;
       t.ended = false;
@@ -120,12 +131,15 @@ function byHand(t: T, e: ReplyEvent): Outcome {
       t.narrationItem = undefined;
       return o;
     case 'nudge':
-      t.endTurnNudged = true;
-      if (e.reopen && t.ended) {
+      if (e.reopen) {
+        if (!t.ended) return o;
+        t.endTurnNudged = true;
         t.cardReopened = true;
         t.replyAfter = false;
         t.replyRewrite = e.rewrite;
+        return o;
       }
+      t.endTurnNudged = true;
       return o;
   }
 }
@@ -173,6 +187,7 @@ const RESULTS: Record<string, { ok: boolean; text: string }> = {
   codexNoted: { ok: true, text: 'Noted. Now write your final answer.' },
   repeat: { ok: false, text: ALREADY_ENDED },
   unread: { ok: false, text: unreadMessageRefusal() },
+  unreadNextPrompt: { ok: false, text: unreadMessageRefusal('nextPrompt') },
   refused: { ok: false, text: 'Not ended: those arguments do not fit end_turn.' },
   archiveAdded: { ok: true, text: ARCHIVE_ADDED },
   snoozeAdded: { ok: true, text: SNOOZE_ADDED },
@@ -199,6 +214,7 @@ function events(latest: string | undefined): Record<string, ReplyEvent> {
   for (const [n, x] of Object.entries(TEXTS)) out[`text.${n}`] = { kind: 'text', itemId: `x-${n}`, ...x };
   out.reasoning = { kind: 'reasoning', itemId: 'r1' };
   out.message = { kind: 'message' };
+  out.messageSteered = { kind: 'message', steered: true };
   out.wakeRead = { kind: 'wakeRead' };
   out.nudge = { kind: 'nudge', reopen: false, rewrite: false };
   out.nudgeReopen = { kind: 'nudge', reopen: true, rewrite: false };
@@ -221,6 +237,9 @@ const STATES: Record<string, () => T> = {
   workingRefusedCall: () => walk('call.archive', 'result.refused'),
   workingNudged: () => walk('text.plain', 'nudge'),
   workingAfterMessage: () => walk('call.snooze', 'result.refused', 'message'),
+  workingAfterBulletsMessage: () => walk('call.bullets', 'result.bulletsDone', 'message'),
+  workingAfterReplyMessage: () => walk('call.oneReply', 'result.replyNext', 'text.plain', 'message'),
+  yielding: () => walk('text.plain', 'call.oneReply', 'result.unreadNextPrompt'),
   ended: () => walk('text.plain', 'call.bullets', 'result.bulletsDone'),
   endedOwed: () => walk('call.bullets', 'result.bulletsOwed'),
   endedOwedAny: () => walk('text.narration', 'call.bullets', 'result.bulletsNarration'),
@@ -233,8 +252,6 @@ const STATES: Record<string, () => T> = {
   reopened: () => walk('call.oneReply', 'result.replyNext', 'text.plain', 'nudgeReopen'),
   reopenedRewrite: () => walk('call.oneReply', 'result.replyNext', 'text.long', 'nudgeRewrite'),
   reopenedOwed: () => walk('call.bullets', 'result.bulletsOwed', 'nudgeReopen'),
-  openMessage: () => walk('call.bullets', 'result.bulletsDone', 'message'),
-  openReply: () => walk('call.oneReply', 'result.replyNext', 'text.plain', 'message'),
   openWake: () => walk('call.oneReply', 'result.replyNext', 'text.plain', 'wakeRead'),
   openReopened: () => walk('call.oneReply', 'result.replyNext', 'text.plain', 'nudgeReopen', 'wakeRead'),
   codexNoted: () => walk('call.bullets', 'result.codexNoted'),
@@ -242,11 +259,13 @@ const STATES: Record<string, () => T> = {
 };
 
 const PHASES: Record<string, string> = {
-  fresh: 'working', working: 'working', workingNarration: 'working', workingRefusedCall: 'working', workingNudged: 'working', workingAfterMessage: 'working',
+  fresh: 'working', working: 'working', workingNarration: 'working', workingRefusedCall: 'working', workingNudged: 'working',
+  workingAfterMessage: 'working', workingAfterBulletsMessage: 'working', workingAfterReplyMessage: 'working',
+  yielding: 'yielding',
   ended: 'ended', endedOwed: 'ended', endedOwedAny: 'ended', endedStands: 'ended', endedHeadline: 'ended', endedArchived: 'ended',
   replying: 'replying', replyingWrote: 'replying', replyingAsks: 'replying',
   reopened: 'reopened', reopenedRewrite: 'reopened', reopenedOwed: 'reopened',
-  openMessage: 'open', openReply: 'open', openWake: 'open', openReopened: 'open', codexNoted: 'open', codexNotedAfterEnd: 'ended',
+  openWake: 'open', openReopened: 'open', codexNoted: 'open', codexNotedAfterEnd: 'ended',
 };
 
 test('each phase reads as its kind', () => {
@@ -293,18 +312,18 @@ test('random turns move as the writes by hand did, and never reach an odd phase'
       assert.notEqual(phase, 'odd', trail.join(' > '));
       seen.add(phase);
       // The delta stream drops as the old check did.
-      assert.equal(dropsStream(got), Boolean(want.ended && !want.replyAfter), trail.join(' > '));
+      assert.equal(dropsStream(got), Boolean((want.ended && !want.replyAfter) || want.yielding), trail.join(' > '));
       steps++;
     }
   }
   assert.ok(steps > 15_000);
-  assert.deepEqual([...seen].sort(), ['ended', 'open', 'reopened', 'replying', 'working']);
+  assert.deepEqual([...seen].sort(), ['ended', 'open', 'reopened', 'replying', 'working', 'yielding']);
 });
 
 // Every combination of the flags that make up the phase, read and written
 // back: the ones no move writes are kept as found, and refuse every event.
 test('every shape of the phase fields reads as a phase and writes back as it was', () => {
-  const flags = ['tookEndTurn', 'ended', 'replyAfter', 'cardReopened', 'replyRewrite'] as const;
+  const flags = ['tookEndTurn', 'ended', 'replyAfter', 'cardReopened', 'replyRewrite', 'yielding'] as const;
   let odd = 0;
   for (let mask = 0; mask < 1 << (flags.length + 2); mask++) {
     const t: T = { endTurn: { needs: 'nothing' }, lastText: 'hi' };
@@ -324,7 +343,7 @@ test('every shape of the phase fields reads as a phase and writes back as it was
       assert.deepEqual(copy, t, 'a refused move leaves the turn');
     }
   }
-  assert.ok(odd > 0 && odd < 128);
+  assert.ok(odd > 0 && odd < 256);
 });
 
 test('an unchanged field keeps its object', () => {
@@ -336,6 +355,21 @@ test('an unchanged field keeps its object', () => {
   assert.equal(t.endTurn, input);
 });
 
+test('a rejected end_turn missing an answer description cannot become the fallback card', () => {
+  const t: T = {};
+  for (const option of ['Deploy', { label: 'Deploy' }, { label: 'Deploy', does: ' ' }]) {
+    const input = { asks: [{ question: 'Ready?', options: [option] }] };
+    viaModule(t, { kind: 'call', itemId: 'first', input, by: { mode: 'full' } });
+    viaModule(t, { kind: 'call', itemId: 'bad', input, by: { mode: 'full' } });
+    viaModule(t, { kind: 'result', itemId: 'first', ok: false, text: 'Invalid arguments' });
+    viaModule(t, { kind: 'result', itemId: 'bad', ok: false, text: 'Invalid arguments' });
+    assert.equal(turnNeeds(t), undefined);
+  }
+  viaModule(t, { kind: 'call', itemId: 'ok', input: CALLS.asks, by: { mode: 'full' } });
+  viaModule(t, { kind: 'result', itemId: 'ok', ...RESULTS.replyNextYou });
+  assert.equal(turnNeeds(t)?.asks?.[0]?.action, 'Deploy it?');
+});
+
 test('a second end_turn that adds archive or snooze keeps the card taken', () => {
   const t = walk('call.asks', 'result.replyNextYou', 'text.plain');
   replyTurn(t as unknown as Turn, { kind: 'call', itemId: 'c2', input: { needs: 'nothing', archive: true }, by: { mode: 'full' } });
@@ -344,33 +378,91 @@ test('a second end_turn that adds archive or snooze keeps the card taken', () =>
   assert.equal(replyOf(t).kind, 'replying');
 });
 
-// Found by the table: Mike writes while the agent's second end_turn is being
-// written, and that call is refused for it (UNREAD_MESSAGE), which put back
-// the first call's arguments, archive and all. A turn that then ended with no
-// other end_turn archived the thread he had just written to.
-test('a message cancels the archive of a call refused for it, not just the latest', () => {
+// A new message resets the reply phase to working so an answer that finishes
+// without another end_turn can't inherit the earlier end_turn's needs/archive,
+// nor let an in-flight pre-message call's result restore them. Only endTurnBy
+// stays (least access across the turn's end_turn calls).
+test('a message clears the earlier end_turn and ignores an in-flight pre-message result, keeping only endTurnBy', () => {
   const t = walk('call.archive', 'result.bulletsDone');
-  replyTurn(t as unknown as Turn, { kind: 'call', itemId: 'c2', input: { needs: 'nothing', next: ['More'] }, by: { mode: 'full' } });
+  replyTurn(t as unknown as Turn, { kind: 'call', itemId: 'c2', input: { needs: 'nothing', next: ['More'] }, by: { mode: 'ask' } });
   replyTurn(t as unknown as Turn, { kind: 'message' });
+  assert.equal(replyOf(t).kind, 'working');
+  assert.equal(t.endTurn, undefined);
+  assert.deepEqual(t.endTurnBy, { mode: 'ask' }, 'least access stays across the turn');
   replyTurn(t as unknown as Turn, { kind: 'result', itemId: 'c2', ...RESULTS.unread });
-  assert.equal(t.endTurn?.archive, false);
-  for (const [n, input] of [['snooze', CALLS.snooze], ['archive', CALLS.archive]] as const) {
+  assert.equal(t.endTurn, undefined);
+  for (const [n] of [['snooze', CALLS.snooze], ['archive', CALLS.archive]] as const) {
     const u = walk(`call.${n}`, 'result.bulletsDone', 'call.next');
     replyTurn(u as unknown as Turn, { kind: 'message' });
     replyTurn(u as unknown as Turn, { kind: 'result', itemId: 'c-next', ...RESULTS.repeat });
-    assert.deepEqual(u.endTurn, { ...input, archive: false, snooze: undefined, waitFor: undefined });
+    assert.equal(u.endTurn, undefined);
   }
+  // An in-flight pre-message call whose accepted result lands after the message
+  // must not end the turn or drop words written for the new message.
+  const v = walk('call.oneReply');
+  replyTurn(v as unknown as Turn, { kind: 'message' });
+  replyTurn(v as unknown as Turn, { kind: 'result', itemId: 'c-oneReply', ...RESULTS.bulletsDone });
+  assert.equal(replyOf(v).kind, 'working');
+  assert.equal(v.endTurn, undefined);
+  const w = replyTurn(v as unknown as Turn, { kind: 'text', itemId: 'x1', text: 'Answering the new message.' });
+  assert.ok(w.ok && w.out.route === 'kept');
+  // A stale reopen/rewrite nudge arriving after a message reset must not mark
+  // the fresh working turn as nudged (which would make end_turn keep a dead reply).
+  const n = walk('call.oneReply', 'result.replyNext', 'message');
+  replyTurn(n as unknown as Turn, { kind: 'nudge', reopen: true, rewrite: true });
+  assert.equal(n.endTurnNudged, undefined);
+  assert.equal(n.cardReopened, undefined);
+  assert.equal(n.replyRewrite, undefined);
 });
 
 // From Gemini's review: the repeat was taken as adding archive, and Mike's
-// message landed before its result, which put archive back on.
+// message landed before its result, which must not put archive back on.
 test('a message before a repeat\'s ARCHIVE_ADDED result keeps the archive off', () => {
   const t = walk('call.next', 'result.bulletsDone', 'call.archive');
   replyTurn(t as unknown as Turn, { kind: 'message' });
   replyTurn(t as unknown as Turn, { kind: 'result', itemId: 'c-archive', ...RESULTS.archiveAdded });
-  assert.equal(t.endTurn?.archive, false);
+  assert.equal(t.endTurn, undefined);
   const u = walk('call.next', 'result.bulletsDone', 'call.archive', 'result.archiveAdded');
   assert.equal(u.endTurn?.archive, true);
+});
+
+test('an ACP nextPrompt unread refusal enters yielding, drops yield text across extra steers, and resets on rollover', () => {
+  const t: T = {};
+  replyTurn(t as unknown as Turn, { kind: 'call', itemId: 'e1', input: { headline: 'Half done', needs: 'nothing' }, by: { mode: 'full' } });
+  replyTurn(t as unknown as Turn, { kind: 'result', itemId: 'e1', ok: false, text: unreadMessageRefusal('nextPrompt') });
+  assert.equal(replyOf(t).kind, 'yielding');
+  assert.equal(dropsStream(t), true);
+  assert.equal(t.endTurn, undefined);
+  // Closing yield text and thinking are dropped and don't touch lastText.
+  const yText = replyTurn(t as unknown as Turn, { kind: 'text', itemId: 'y1', text: 'Yielding to read the incoming message.' });
+  assert.ok(yText.ok && yText.out.route === 'dropped');
+  assert.equal(t.lastText, undefined);
+  const yThink = replyTurn(t as unknown as Turn, { kind: 'reasoning', itemId: 'r1' });
+  assert.ok(yThink.ok && yThink.out.route === 'dropped');
+  // Another steered message arriving while the prompt is still yielding keeps yielding.
+  replyTurn(t as unknown as Turn, { kind: 'message', steered: true });
+  assert.equal(replyOf(t).kind, 'yielding');
+  assert.equal(dropsStream(t), true);
+  const yText2 = replyTurn(t as unknown as Turn, { kind: 'text', itemId: 'y2', text: 'Still yielding.' });
+  assert.ok(yText2.ok && yText2.out.route === 'dropped');
+  // Rolling over to the queued prompt (non-steered message) resets back to working.
+  replyTurn(t as unknown as Turn, { kind: 'message' });
+  assert.equal(replyOf(t).kind, 'working');
+  assert.equal(dropsStream(t), false);
+  const real = replyTurn(t as unknown as Turn, { kind: 'text', itemId: 'm1', text: 'Reading the follow-up now.' });
+  assert.ok(real.ok && real.out.route === 'kept');
+  // A steer arriving while an ACP end_turn is in flight still enters yielding on its nextPrompt refusal.
+  const race: T = {};
+  replyTurn(race as unknown as Turn, { kind: 'call', itemId: 'e2', input: { headline: 'Done', needs: 'nothing' }, by: { mode: 'full' } });
+  replyTurn(race as unknown as Turn, { kind: 'message', steered: true });
+  replyTurn(race as unknown as Turn, { kind: 'result', itemId: 'e2', ok: false, text: unreadMessageRefusal('nextPrompt') });
+  assert.equal(replyOf(race).kind, 'yielding');
+  // A later accepted end_turn leaves yielding and accepts the reply normally.
+  replyTurn(race as unknown as Turn, { kind: 'call', itemId: 'e3', input: { headline: 'All done', needs: 'nothing' }, by: { mode: 'full' } });
+  replyTurn(race as unknown as Turn, { kind: 'result', itemId: 'e3', ok: true, text: oneReplyAccepted(false) });
+  assert.equal(replyOf(race).kind, 'replying');
+  const reply = replyTurn(race as unknown as Turn, { kind: 'text', itemId: 'm2', text: 'Here is the real reply.' });
+  assert.ok(reply.ok && reply.out.route === 'reply');
 });
 
 test('moveReply is pure', () => {

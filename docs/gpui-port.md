@@ -1,11 +1,12 @@
 # Porting the desktop app to GPUI
 
-Status: approved by Mike on 9 Nov 2026. Stage 0 is done and stage 1 (the daily
-driver) is nearly there; progress is in [PARITY.md](gpui-port/PARITY.md).
+Status: approved by Mike on 9 Nov 2026. The GPUI app is the only desktop app:
+the Swift Mac app was deleted on 2 Dec 2026 ("Deleting the Swift app", below).
+What's left is in [PARITY.md](gpui-port/PARITY.md).
 
 The goal is one Rust desktop app, drawn with [GPUI](https://gpui.rs) and
-[gpui-kit](https://gpui-kit.com), for Mac, Windows and Linux. It replaces the
-Swift Mac app in `app/` once it does everything that app does. The iPhone app
+[gpui-kit](https://gpui-kit.com), for Mac, Windows and Linux. It replaced the
+Swift Mac app that was in `app/`. The iPhone app
 stays Swift. The runner and its protocol don't change for this, apart from
 the Windows work in [Windows runner](#windows-runner).
 
@@ -65,7 +66,7 @@ draw it ourselves with no OS code, **web** needs the embedded web engine,
 | Sidebar and inbox | build | Sections, hover buttons, row menus, hibernate presets. The rules are ported from `ThreadbearCore` with shared fixtures. | L |
 | Cards (done, needs you, approvals, questions) | build | Same text engine as the transcript, with real fields placed inside the flow. | L |
 | The window and its panels (BearDock) | build + shim | [Its own crate](#beardock). | L |
-| Highlights | kit + build | Native list, folds, Notion board. | M |
+| Highlights | kit + build | Native list, folds. | M |
 | Options review window | build + shim | Pan and zoom, video and HTML shots use the shared players. | L |
 | File previews and Quick Look | build + web | [In-app viewer](#quick-look). | L |
 | Web panels, patches panels, Convex | web | [Web view choice](#choice-1-the-web-view). | L |
@@ -166,8 +167,8 @@ Everything else (springs, glides, bears, spinners, honey pot) is GPUI's
 Banners when a thread needs you: GPUI's `show_system_notification` works on
 all three. The Dock badge needs a small shim per system (Dock tile on the Mac,
 taskbar overlay on Windows, launcher count where a Linux desktop has one). The
-ding is a sound crate. While the Swift app is still around, only one app may
-post, or you'd get two of everything. The phone's own notifications come from
+ding is a sound crate. While the Swift app was still around, only one app
+could post, or you'd get two of everything. The phone's own notifications come from
 the runner and aren't affected, but it does decide "at the Mac" from a client
 named exactly `threadbear-mac` (`runner/src/rpc.ts`), so that widens.
 
@@ -243,8 +244,11 @@ drops leaving keyboard mode before hover hit tests, so dropping after typing
 still works, and with an `img` playing a GIF whether or not its window is the
 key one (upstream froze it on its first frame in a window behind another app's),
 woken at the GIF's own pace rather than drawn at every display frame
-(`desktop/gpui/tests/gif_frames.rs`). GPUI exposes no input-mode setter for an
-app shim. The published
+(`desktop/gpui/tests/gif_frames.rs`). Its pictures are decoded within `image_budget`'s limits (`src/image_budget.rs`, Daybreak 170): `Image::to_image_data` and the `img` path loader decode through it, and its SVGs are drawn at up to 4 million pixels with their `<image>`s left out, never gzipped, and only when their layers nest at most 8 deep, so a picture drawn any way is held to what the app's own budget (`desktop/gpui/src/fit_picture.rs`) allows one picture. GPUI exposes no input-mode setter for an
+app shim. `desktop/vendor/gpui-pre-windows` tells GPUI where the pointer
+went, then sends `MouseExited`, when it leaves a window: upstream only cleared
+the window's hovered flag, so hover buttons and tooltips stayed up after the
+pointer left onto the desktop. The published
 crates are separate commits from our changes; retain those patches on an
 update, or remove a patch once upstream includes it.
 
@@ -268,10 +272,10 @@ A parity list on its own goes stale. So every line in `features.md` that a
 person would notice gets a behaviour spec, and the list ticks itself from
 whether the spec passes.
 
-**Specs are written against the Swift app first.** It's the definition of
-right. Each spec runs against the mock runner, through the app's scripted
-commands, on both apps: the Swift one through `dev-app.sh`, the GPUI one
-through its own debug socket. Then GPUI has to pass the same file.
+**Specs were written against the Swift app first**, while it was the
+definition of right, and ran on both apps through their scripted commands.
+Since the deletion they drive only the GPUI app, through its debug socket
+(`desktop/scripts/dev-app.sh`), against the mock runner.
 
 **The log** (`docs/gpui-port/LOG.md`) keeps Ghostex's shape, one entry a
 slice: what changed, files, what's left, plus a `Verification:` line that has
@@ -358,8 +362,8 @@ Decided: **A, the daily driver first.**
 ## Rollout
 
 1. **An experiment, on only for Mike** (AGENTS.md, "Experiments"). The app
-   installs beside the Swift one, as `~/Applications/Threadbear GPUI.app` with
-   its own bundle id, and connects to the same runner. Nobody else builds or
+   installs beside the Swift one, as `~/Applications/Threadbear GPUI.app` (it
+   took the plain name, `Threadbear.app`, on 11 Dec 2026) with its own bundle id, and connects to the same runner. Nobody else builds or
    gets it. `hello.experiments` tells it what's on.
 2. **Mike's daily app on the Mac.** It uses the same data folder and runner.
    Settings in UserDefaults (dock layout, zoom, appearance) get imported once.
@@ -367,18 +371,16 @@ Decided: **A, the daily driver first.**
    at the Mac.
 3. **Freeze the Swift app** (since 12 Nov 2026). No more code in `app/` or
    `dock/`: everything goes in the GPUI app, with a spec, so the list stops
-   moving. `scripts/swift-freeze.sh` refuses it in Mike's copy, as a Claude
-   Code hook on edits (`.claude/settings.json`) and git's pre-commit hook
-   (`worktree-setup.sh` puts it in).
+   moving. `scripts/swift-freeze.sh` refused it in Mike's copy, as a Claude
+   Code hook on edits and git's pre-commit hook, until the deletion.
    **Releasing the GPUI app to other people starts the overlap**, with both
    apps installed: that release turns on `WARN_FORKS` in the script, so their
    agents get a warning (not a refusal) on Swift edits and commits, pointing
    them at `desktop/`.
-4. **Cutover** once every Mac row in the parity table passes and Mike's used it
-   for two weeks without going back. One last Swift build moves other people
-   across: installs Rust if needed, builds the GPUI app, and swaps itself.
-   `app/` and `dock/` then go ("Deleting the Swift app", below). What the
-   GPUI and iPhone apps used from `app/` moved out on 21 Nov 2026.
+4. **Cutover**, done. What the GPUI and iPhone apps used from `app/` moved
+   out on 21 Nov 2026; the last Swift builds offered forks the move from 25
+   Nov; `app/` and `dock/` went on 2 Dec 2026 ("Deleting the Swift app",
+   below).
 5. **Windows and Linux get it as releases** once their parity rows pass.
 
 The website and the iPhone app aren't touched. Later, Ghostex's GPUI-in-the-
@@ -387,62 +389,30 @@ itself doesn't draw everything that way yet.
 
 ## Deleting the Swift app
 
-Not before 26 Nov 2026 (two weeks of daily use from 12 Nov), and only when
-Mike says go. Nothing outside `app/` and `dock/` uses them but what
-`runner/test/unit/swift-app-paths.test.ts` allows, so the deletion is one
-change.
+Done on 2 Dec 2026, on Mike's go of 25 Nov. The last Swift builds, from 25
+Nov, offered the move at every launch and said the app stops being updated
+that day, so forks had a week with it. A fork that brings in the deletion
+while still on the Swift app keeps its installed app, which stops updating;
+`./threadbear setup` then installs the GPUI app, and `swift_import.rs`
+brings its settings and drafts over.
 
-**What has to be true first**
+`git rm -r app dock` took with it check.sh's Swift steps (`--app` and
+`--shots` now only say so), check-remote.sh's app/ and dock/ rule, the Mac
+jobs in `.github/workflows/xcode-26.yml`, `scripts/swift-freeze.sh` and its
+hooks, `scripts/perf-swift*`, the tests of those, `features/support/swift.ts`
+and the `@swift-pending` tags, PARITY.md's Swift column, `docs/screenshots/`,
+the `mac` platform in shared/cases and `app` in `app-restarts.ts`. The
+top-level `threadbear` script's restart, mock, perf, stop, kill and install
+now point at `./threadbear setup` and `desktop/scripts/dev-app.sh`.
 
-- The Mac rows that don't pass yet in [PARITY.md](gpui-port/PARITY.md):
-  `dock.titlebar`, `dock.frame`, `sidebar.hibernate.pick`,
-  `terminal.panel`, `terminal.putcommand`, `projects.decisions` (pending)
-  and `composer.contextring` (partly). Each passes, or Mike drops it.
-- People on forks are moved across. Today the Swift app offers it
-  (`app/Sources/Threadbear/NewApp.swift`: a window once and a sidebar card,
-  whose button starts a thread in the checkout that runs
-  `desktop/scripts/switch-from-swift.sh`), and a fork only sees that after
-  bringing in a release with it and its Swift app rebuilding itself. A
-  last Swift build that moves people needs: the offer made unmissable (no
-  Not now; the date the Swift app stops, `NewAppCopy.retirementDate`), the
-  release that deletes `app/` held back until forks have had that one, and
-  `swift_import.rs` still bringing their settings over. A fork that brings
-  in the deletion while still on the Swift app keeps its installed app,
-  which stops updating; `./threadbear setup` then installs the GPUI app.
+What's left:
 
-**What `git rm -r app dock` takes with it**, and what goes in the same
-change:
-
-- check.sh's Swift steps (the release build, `app mock tests`, `app build`
-  and tests, dock tests, `--app`, `--shots`, `swift_needed` and
-  `SWIFT_NEEDS`, about 70 lines), and `scripts/check-remote.sh`'s app/ and
-  dock/ rule.
-- The two Mac jobs in `.github/workflows/xcode-26.yml` (it keeps the iPhone
-  build; its path filter and cache key lose `app/` and `dock/`).
-- `scripts/swift-freeze.sh`, `swift-freeze-pre-commit`, the hook in
-  `.claude/settings.json` and `worktree-setup.sh`, and their test;
-  `scripts/perf-swift*` and its test; `runner/test/unit/dev-app-reap.test.ts`.
-- `@swift-pending` tags and `features/support/swift.ts` in features/, and
-  the Swift column of PARITY.md (`features/parity.mjs`).
-- `docs/screenshots/` (only app/README.md uses it), the `mac` platform in
-  shared/cases, `shared/art/gpui-app.png`, `app` in
-  `runner/src/app-restarts.ts`'s `APP_DIRS`, and the Swift halves of the
-  docs (docs/forking.md's app rows, docs/on-your-mac.md's app/ paths).
-- Later, once nobody can still be moving across: `desktop/gpui/src/swift_import.rs`.
-- Not `runner/src/swift-changes.ts`: forks' own Swift commits still need
+- `desktop/gpui/src/swift_import.rs`, until nobody can still be moving
+  across. Then it goes too.
+- `runner/src/swift-changes.ts` stays: forks' own Swift commits still need
   porting after the folder's gone from Mike's copy.
-
-**Still pointing into app/ until then** (the test's `ALLOWED`, each with
-why): check.sh, xcode-26.yml, swift-freeze.sh and its test, the check tests
-of the Swift steps, `eslint.config.mjs`'s ignore, the top-level `threadbear`
-(hands `restart`, `mock`, `perf` and `stop` to `app/threadbear`), the runner
-launcher's icon (`runner/launcher/build-launcher.sh`, repointed with the
-next launcher change, as a change there rebuilds and re-signs it), the
-Swift specs' driver and motion clips, the site's clips (filmed in the Swift
-app), the fork view's and design review's source checks, the shared cases'
-`mac`, and `tb export`'s fallback for a fork from before the move. The
-guard can't see a few that name `app` without a path after it:
-`app-restarts.ts`, `scripts/perf-swift.pl`, check-remote.sh.
+- Comments saying a file was ported from `app/Sources/...` are history and
+  stay.
 
 ## Windows runner
 
@@ -524,23 +494,23 @@ for real browsing. I'd skip it: two engines means two sandboxes to prove.
 
 ### Keeping Chromium current
 
-Checked on 13 Nov 2026 against [Spotify's CEF index](https://cef-builds.spotifycdn.com/index.json),
+Checked on 7 Dec 2026 against [Spotify's CEF index](https://cef-builds.spotifycdn.com/index.json),
 [cef-rs releases](https://crates.io/crates/cef) and
 [Chrome's security releases](https://chromereleases.googleblog.com/search/label/Stable%20updates):
-the former CEF 156.0.15 used Chromium 156.0.8078.80 (31 Oct).
-CEF stable is 156.0.28, Chromium 156.0.8078.88 (11 Nov).
-The newest published Rust bindings are cef/cef-dll-sys 156.4.0+156.0.26,
-so Threadbear uses that exact CEF build (7 Nov), with the same Chromium
-156.0.8078.88. Compatibility with CEF 156.0.28 has not been proved.
-Chrome desktop is already 157.0.8103.78/.79 (11 Nov), with further security
-fixes. Updating CEF to the newest supported build doesn't close that upstream
-gap; no published cef-rs bindings for Chrome 157 were available at this check.
+CEF stable is 158.0.7, Chromium 158.0.8127.108, and the newest published Rust
+bindings, cef/cef-dll-sys 158.1.0+158.0.7, bind it, so Threadbear uses that
+exact CEF build (3 Dec), up from 158.0.6 (Chromium 158.0.8127.89).
 
 The installed Mac runner checks the CDN index once a day while a web runtime
 is installed, starting a minute after launch. CEF-only patches count too;
 they can fix the embedding even when the Chromium version is unchanged.
 It warns in Updates (including its icon's tooltip) and `tb status` after a newer stable CEF has been available for 14 days, or after
-three days of failed checks. Beta builds don't count. A later patch doesn't
+three days of failed checks. The same check reads cef-rs's releases from
+crates.io's index (`index.crates.io/3/c/cef`): when a published `cef` crate
+binds a CEF newer than the pin, the warning asks for an update to it;
+when none does, no agent can move the pin, so it's only a quiet line in the
+Updates panel saying it's waiting on cef-rs (`webRuntimeNote`): the icon,
+its tooltip and `tb status` stay clear. Beta builds don't count. A later patch doesn't
 reset the age of a pin that's already behind. Its small cache survives a
 restart and network failures. The warning describes this runner release's
 pin, so an older app can still need its pending app update. Dev runners and
@@ -561,11 +531,23 @@ On Tinker Desk run the core tests and build the automation app, then run
 `desktop/scripts/remote.sh tinker-desk --desk -- <command>` for the windowed
 specs; Rust builds stay on check hosts. Update this checked-date note.
 
+Mike's copy does this by itself: a daily schedule in his Threadbear starts
+a thread in this repo when `runner/scripts/web-runtime-bump-due.mjs`, its
+check, prints. That reads the live runner's saved check (above), so it
+fires once per new version cef-rs binds, with no network of its own, and
+the thread follows these steps and lands with `tb land`. The Updates
+warning only shows if that hasn't landed two weeks after stable moved.
+
+Once the installed app runs a release with a new pin on a Mac that had the
+runtime (another build's folder with its `installed.json`), it downloads
+the new build by itself rather than ask again (`had_other_build`), and the
+app update after that takes it into the bundle (`wants_runtime_in_bundle`).
+
 ### How A is built (11 Nov)
 
 - **Where it comes from.** Threadbear has no place of its own to publish the
   runtime yet, so the app downloads CEF's official minimal build from
-  Spotify's CDN (cef-builds.spotifycdn.com), pinned to 156.0.26, the build
+  Spotify's CDN (cef-builds.spotifycdn.com), pinned to 158.0.7, the build
   the `cef` crate's bindings were made from. It's held to the size and the
   SHA-1 Spotify publishes for it and a SHA-256 worked out from that same
   file, all before anything is unpacked (`desktop/core/src/web_runtime.rs`).
@@ -578,18 +560,21 @@ specs; Rust builds stay on check hosts. Update this checked-date note.
   itself, from the bindings' own declarations, with a check the compiler
   makes that each one matches (`desktop/web/scripts/gen-loader.mjs`). The
   app builds as before, with no extra tools.
-- **Chromium's sandbox stays off, Mike's decision (13 Nov).** Downloading
-  CEF on first use keeps the app small. On a Mac the sandbox lets a helper
-  read only inside the bundle macOS started the app from; helpers couldn't
-  read the framework in the data folder. Enabling it would require the
-  framework inside the app bundle, option B. Ghostex also sets `no_sandbox:
-  1` on every platform (`apps/desktop/src/cef/shell/lifecycle.rs` in
-  [Ghostex](https://github.com/maddada/Ghostex)); its Linux build deliberately
-  omits chrome-sandbox. A page that exploits a Chromium bug can run code as
-  the user, so keeping the runtime current matters. Sealed pages still
-  forbid agent scripts, network and navigation, and panels start from the
-  sites a trusted patch or Convex names. These rules don't contain a
-  Chromium exploit.
+- **Chromium's sandbox: on once the runtime is in the app's bundle (1 Dec).**
+  Downloading CEF on first use keeps the app small, but on a Mac the
+  sandbox lets a helper read only inside the bundle macOS started the app
+  from, so with the framework in the data folder it had to be off (13 Nov,
+  as Ghostex has it everywhere). Live pages run agents' scripts, so Mike
+  asked for it on before making them standard: the Mac app is built on the
+  Mac that runs it, so `make-bundle.sh` clones the installed runtime into
+  `Contents/Frameworks` of each bundle it makes and signs it in, and the app
+  starts Chromium with `no_sandbox: 0` from there (`InApp` in
+  `desktop/core/src/web_runtime.rs`). Without it there (a cargo build, a
+  bundle made before the runtime was installed, CI's public zip) it runs
+  the data folder's copy unsandboxed, and live pages don't run.
+  `desktop/scripts/test-web-sandbox.sh` checks both ways on Tinker Desk; run
+  it after a CEF bump. The browser process is still the app's own,
+  unsandboxed, so keeping the runtime current still matters.
 - **Pages beside a thread.** A web panel's page is a native view over its
   panel's layout slot (`desktop/gpui/src/web_panels.rs`). The side pane is
   a cached view, redrawn only when it changes, so a page panel is drawn by
@@ -597,8 +582,7 @@ specs; Rust builds stay on check hosts. Update this checked-date note.
   frame after everything's laid out: where their panels were drawn that
   frame, hidden everywhere else, and while a dialog, a sheet or one of the
   app's menus could be over them. GPUI's tooltips and menus can't draw
-  over a page, so the Convex panel's deployment menu is a native one, as
-  the Swift app's is; a tooltip from the panel's bar that falls over its
+  over a page, so the Convex panel's deployment menu is a native one; a tooltip from the panel's bar that falls over its
   page is hidden behind it, which Ghostex's small borderless windows (the
   spike) would fix. ⌘C, ⌘V, ⌘X, ⌘A and ⌘Z go to a page that has the
   keyboard (GPUI's view answers key equivalents for the whole window). GPUI's own view never asks AppKit for the

@@ -134,7 +134,14 @@ the relay's `/clear` (20 Nov 2026). The relay sends Apple a background
 push (`apns-push-type: background`, priority 5) of `{ aps: {
 "content-available": 1 }, clear: threadId }`, or Firebase a data-only
 `{ clear: threadId }` at normal priority. The app takes down that thread's
-notifications. It's checked, rate limited and counted like a send. Apps
+notifications. It's checked, rate limited and counted like a send,
+including giving back its bad-token charge unless the token was to blame
+(Daybreak, 22 Nov: before that, 20 clears that went through stopped every
+push for the rest of the hour). A clear goes only for an alert a phone
+really got, and at most once for it (one held while Mike's at the Mac
+counts once it goes out), and a phone a clear finds gone is dropped, as
+after a send, so a runner flipping a thread back and forth can't use the
+allowance up with silent clears. Apps
 from before it ignore it, as there's no alert and no `threadId`, and a
 relay from before it answers 404, which the backend takes as "can't clear"
 and stops there. iOS may hold background pushes back, so the iPhone app
@@ -178,17 +185,22 @@ sized well above real use:
   expire.
 - Every call-back is charged to the relay's own budget before it starts
   (Codex Security, 21 Nov 2026), never to a deployment's registrations or
-  the day's new installs. Deployments without an install at least a week
-  old here get at most 15 at once and 600 an hour, relay-wide.
-  Established ones get 10 at once and 1,200 an hour of their own, which
-  made-up names can't use, and past that hour's 1,200 each still gets its
-  first 5, so draining them by naming some backends can't stop one nobody
-  named. Any one deployment gets one at a time, and none for 30 seconds
-  after it says no. Someone who knows a deployment's name can still hold
-  up its registering again (not its sends) by sending a no for it every 30
-  seconds, for as long as they keep it up (to the end of that hour if they
-  drain the 1,200 as well); made-up names can hold up new installs for the
-  hour.
+  the day's new installs, and whatever it answers, nothing is kept about
+  it (12 Dec 2026: until then any no held a deployment off for 30
+  seconds, which someone sending a no for a backend's name could keep up
+  for as long as they liked, and the budget went by the hour, so made-up
+  names using it up held new backends off until the hour turned).
+  Deployments without an install at least a week old here get at most 30
+  call-backs at once and 30 a minute, relay-wide; established ones 20 at
+  once and 60 a minute of their own, which made-up names can't use. Any
+  one deployment gets two at once, so a call-back someone else started to
+  it never stands in the way of its own. What's left: anyone sending
+  `/register` a request every couple of seconds keeps that lane's
+  registrations (never its sends) waiting while they keep it up and for at
+  most a minute after. Telling a first-time backend from a made-up name,
+  or an established one from someone naming it, before calling it back
+  would take something the caller holds (a key from its last
+  registration), which backends don't send yet.
 - Installs under a week old share 600 sends an hour, and all installs
   together get 6,000. Past either, each install still gets the first 10
   sends of its hour, so no pile of installs can stop a real backend's
@@ -253,3 +265,7 @@ hosts (self-hosted, a custom domain) can't use this relay: run your own
 - Deploy: `npm ci` then `npx convex deploy` in `relay/`, signed in to the
   Convex CLI as Mike (it isn't part of the runner's backend deploy, which
   is for each person's own deployment).
+
+Public JSON bodies are capped while streaming, before decoding or parsing: 16,000 bytes for the relay routes and 1,024 bytes for a deployment’s `/relay/verify`. Oversized requests are cancelled and receive 413, regardless of `Content-Length`.
+
+Relay registration, send, clear and deployment-verification calls refuse redirects and validate the final response URL. A deadline covers headers and body consumption, with a bounded 8 KiB JSON response and typed fields. A stalled, oversized or malformed answer fails the operation and cancels its stream. Registration keeps its existing registration deadline; sends and clears use five seconds.

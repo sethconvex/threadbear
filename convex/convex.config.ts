@@ -1,6 +1,7 @@
 import { defineApp } from 'convex/server';
 import staticHosting from '@convex-dev/static-hosting/convex.config.js';
 import stateMachines from '@convex-dev/state-machines/convex.config.js';
+import artifactData from './components/artifactData/convex.config';
 import mcp from '@convex-dev/mcp/convex.config.js';
 
 // The website (web/) is served from the deployment's own .convex.site URL,
@@ -13,6 +14,8 @@ app.use(staticHosting);
 // The state machines' history (machines.ts): a fact per step, read by the
 // Machines page (convex/viewer.ts).
 app.use(stateMachines);
+// Isolated server-side tables for hosted HTML artifacts (API 121).
+app.use(artifactData);
 // The MCP server's connections, OAuth clients and tokens (mcp.ts).
 app.use(mcp);
 export default app;

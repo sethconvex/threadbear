@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { TokenTally, HOUR_MS } from '../../src/token-tally.ts';
 import type { TallyAccount } from '../../src/token-tally.ts';
 import { UsageHistory, MAX_GAP_MS } from '../../src/usage-history.ts';
@@ -14,7 +15,7 @@ import type { AccountUsage } from '../../src/protocol.ts';
 import { RpcError } from '../../src/protocol.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 const NOW = Date.parse('2026-10-29T10:30:00.000Z');
 const H = (iso: string) => Date.parse(iso);
@@ -160,18 +161,18 @@ test('tally: Codex counts each total less the last, with cached input as cache r
 test('tally: old files are skipped on the first read, old hours are dropped, rows filter by time', async () => {
   const s = setup();
   const old = path.join(s.claudeDir, 'projects', 'proj', 'old.jsonl');
-  fs.writeFileSync(old, assistant('o1', '2026-10-01T10:00:00Z', { input: 99 }) + '\n');
-  const oldTime = new Date('2026-10-01T10:00:00Z');
+  fs.writeFileSync(old, assistant('o1', '2026-07-01T10:00:00Z', { input: 99 }) + '\n');
+  const oldTime = new Date('2026-07-01T10:00:00Z');
   fs.utimesSync(old, oldTime, oldTime);
   const f = path.join(s.claudeDir, 'projects', 'proj', 'a.jsonl');
-  fs.writeFileSync(f, assistant('a1', '2026-10-13T10:00:00Z', { input: 7 }) + '\n' + assistant('a2', '2026-10-29T08:00:00Z', { input: 3 }) + '\n');
+  fs.writeFileSync(f, assistant('a1', '2026-07-20T10:00:00Z', { input: 7 }) + '\n' + assistant('a2', '2026-10-29T08:00:00Z', { input: 3 }) + '\n');
   const t = s.make();
   await t.pass();
-  // 10-13 is more than 15 days before 10-29: its hour isn't kept.
+  // 07-20 is more than 92 days before 10-29: its hour isn't kept.
   assert.deepEqual(hoursOf(t, 'claude-a'), [[H('2026-10-29T08:00:00Z'), 3, 0, 0, 0]]);
-  s.clock.advance(16 * 24 * HOUR_MS);
+  s.clock.advance(93 * 24 * HOUR_MS);
   await t.pass();
-  assert.deepEqual(t.rows(0), [], 'everything is older than 15 days now');
+  assert.deepEqual(t.rows(0), [], 'everything is older than 92 days now');
   await t.flushed();
   const t2 = s.make();
   await t2.pass();
@@ -199,14 +200,14 @@ test('tally: two logins on the same folder count it once; a stopped tally writes
   assert.equal(fs.existsSync(path.join(s2.data, 'token-tally.json')), false);
 });
 
-function usage(fiveHour: number, weekly: number): AccountUsage {
+function usage(fiveHour: number, weekly: number, at = NOW): AccountUsage {
   return {
     windows: [
       { kind: 'five_hour', title: '5-hour', remainingPercent: fiveHour },
       { kind: 'weekly', title: 'Weekly', remainingPercent: weekly },
       { kind: 'weekly_model', title: 'Weekly Fable', remainingPercent: 50 },
     ],
-    readAt: new Date(NOW).toISOString(),
+    readAt: new Date(at).toISOString(),
     source: 'tokenStats',
   };
 }
@@ -215,15 +216,15 @@ test('history: keeps a sample on a move of half a point, a reset, or every 30 mi
   const home = tmpDir();
   const clock = new FakeClock(NOW);
   const h = new UsageHistory({ dataDir: home, clock, log: nullLogger });
-  h.observe('a', usage(80, 50));
+  h.observe('a', usage(80, 50, clock.now()));
   clock.advance(60_000);
-  h.observe('a', usage(79.8, 50)); // too small for either
+  h.observe('a', usage(79.8, 50, clock.now())); // too small for either
   clock.advance(60_000);
-  h.observe('a', usage(79.4, 49)); // both moved
+  h.observe('a', usage(79.4, 49, clock.now())); // both moved
   clock.advance(60_000);
-  h.observe('a', usage(100, 49)); // a reset
+  h.observe('a', usage(100, 49, clock.now())); // a reset
   clock.advance(MAX_GAP_MS);
-  h.observe('a', usage(100, 49)); // flat, but 30 minutes on
+  h.observe('a', usage(100, 49, clock.now())); // flat, but 30 minutes on with a fresh readAt
   h.observe('a', undefined);
   const rows = h.rows(0);
   assert.deepEqual(
@@ -243,7 +244,7 @@ test('history: keeps a sample on a move of half a point, a reset, or every 30 mi
   assert.deepEqual(again.rows(0), rows);
   // Older than 8 days goes.
   clock.advance(9 * 24 * HOUR_MS);
-  again.observe('a', usage(90, 40));
+  again.observe('a', usage(90, 40, clock.now()));
   assert.deepEqual(again.rows(0).map((r) => r.samples.length), [1, 1, 1]);
 });
 
@@ -262,6 +263,35 @@ test('history: UsageStore feeds it, and a draining runner writes nothing', () =>
   clock.advance(60_000);
   assert.equal(fs.existsSync(path.join(home, 'usage-history.json')), false);
   assert.deepEqual(history.rows(0)[0].samples.map((s) => s[1]), [70, 60], 'still kept in memory');
+});
+
+test('tally: a token-tally.json kept for 15 days is read again from scratch, so 90 days fill in', async () => {
+  const s = setup();
+  const f = path.join(s.claudeDir, 'projects', 'proj', 'long.jsonl');
+  fs.writeFileSync(f, assistant('l1', '2026-09-20T10:00:00Z', { input: 5 }) + '\n' + assistant('l2', '2026-10-29T08:00:00Z', { input: 3 }) + '\n');
+  const st = fs.statSync(f);
+  // What a runner from before 9 Dec 2026 left: the file read to its end,
+  // the September line left out as older than 15 days, and no keepDays.
+  fs.writeFileSync(path.join(s.data, 'token-tally.json'), JSON.stringify({
+    version: 1,
+    ready: true,
+    hours: { 'claude-a': [[H('2026-10-29T08:00:00Z'), 3, 0, 0, 0]] },
+    files: { [fs.realpathSync(f)]: { account: 'claude-a', size: st.size, mtimeMs: st.mtimeMs, offset: st.size } },
+  }));
+  const t = s.make();
+  assert.equal(t.isReady(), false, 'not ready until the longer read is done');
+  await t.pass();
+  assert.equal(t.isReady(), true);
+  assert.deepEqual(hoursOf(t, 'claude-a'), [
+    [H('2026-09-20T10:00:00Z'), 5, 0, 0, 0],
+    [H('2026-10-29T08:00:00Z'), 3, 0, 0, 0],
+  ]);
+  await t.flushed();
+  // Kept with keepDays now, so the next start doesn't read it all again or count it twice.
+  const t2 = s.make();
+  assert.equal(t2.isReady(), true);
+  await t2.pass();
+  assert.deepEqual(hoursOf(t2, 'claude-a'), hoursOf(t, 'claude-a'));
 });
 
 test('usage.stats: the shape, days filtering both, and bad days', async () => {
@@ -286,7 +316,376 @@ test('usage.stats: the shape, days filtering both, and bad days', async () => {
   ]);
   const one = m({ days: 1 }) as { tokens: { hours: unknown[] }[] };
   assert.equal(one.tokens[0].hours.length, 1);
-  for (const days of [0, 15, 2.5, '3']) {
+  for (const days of [0, 93, 2.5, '3']) {
     assert.throws(() => m({ days }), (e: unknown) => e instanceof RpcError && e.code === -32602);
   }
+});
+
+function createOpencodeV2Db(file: string): DatabaseSync {
+  const db = new DatabaseSync(file);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE session_message (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      type TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      time_created INTEGER NOT NULL,
+      time_updated INTEGER NOT NULL,
+      data TEXT NOT NULL
+    );
+    CREATE INDEX session_message_time_created_idx ON session_message (time_created);
+  `);
+  return db;
+}
+
+function insertV2(
+  db: DatabaseSync,
+  o: {
+    id: string;
+    type?: string;
+    at: string;
+    provider?: string;
+    model?: string;
+    cost?: number;
+    tokens?: { input?: number; output?: number; reasoning?: number; read?: number; write?: number };
+    done?: boolean;
+  },
+): void {
+  const ts = Date.parse(o.at);
+  const data: Record<string, unknown> = {
+    time: o.done === false ? { created: ts } : { created: ts, completed: ts + 1000 },
+    ...(o.provider || o.model ? { model: { providerID: o.provider ?? '', id: o.model ?? '' } } : {}),
+    ...(o.cost !== undefined ? { cost: o.cost } : {}),
+    ...(o.tokens
+      ? {
+          tokens: {
+            input: o.tokens.input ?? 0,
+            output: o.tokens.output ?? 0,
+            reasoning: o.tokens.reasoning ?? 0,
+            cache: { read: o.tokens.read ?? 0, write: o.tokens.write ?? 0 },
+          },
+        }
+      : {}),
+    ...(o.done === false ? {} : { finish: 'stop' }),
+  };
+  db.prepare('INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+    o.id,
+    'ses_1',
+    o.type ?? 'assistant',
+    1,
+    ts,
+    ts,
+    JSON.stringify(data),
+  );
+}
+
+test('tally: OpenCode v2 db counts tokens and spend, catches streaming completion, survives restart and prunes', async () => {
+  const home = tmpDir();
+  const dbFile = path.join(home, 'opencode.db');
+  const dataDir = path.join(home, 'data');
+  fs.mkdirSync(dataDir);
+  const db = createOpencodeV2Db(dbFile);
+  insertV2(db, { id: 'u1', type: 'user', at: '2026-10-29T09:00:00Z', cost: 99 });
+  insertV2(db, { id: 'a1', at: '2026-10-29T09:10:00Z', provider: 'google', model: 'gemini-4-neon', cost: 1.25, tokens: { input: 100, output: 20, reasoning: 30, read: 500, write: 10 } });
+  insertV2(db, { id: 'a2', at: '2026-10-29T09:20:00Z', provider: 'opencode', model: 'seaglass-alpha-free', cost: 0, tokens: { input: 40, output: 10 } });
+  // Streaming message with no cost or tokens yet.
+  insertV2(db, { id: 'a3', at: '2026-10-29T10:05:00Z', provider: 'google', model: 'gemini-4-neon', done: false });
+  // Message older than 92 days is ignored.
+  insertV2(db, { id: 'old', at: '2026-07-10T10:00:00Z', provider: 'google', model: 'gemini-4-neon', cost: 50, tokens: { input: 999 } });
+  db.close();
+
+  const accounts: TallyAccount[] = [{ id: 'opencode-main', provider: 'opencode', configDir: path.join(home, 'cfg') }];
+  const clock = new FakeClock(NOW);
+  const make = () => new TokenTally({ dataDir, clock, log: nullLogger, accounts: () => accounts, opencodeDb: dbFile });
+
+  const t1 = make();
+  await t1.pass();
+  assert.deepEqual(hoursOf(t1, 'opencode-main'), [[H('2026-10-29T09:00:00Z'), 140, 60, 500, 10]]);
+  assert.deepEqual(t1.spendRows(0), [
+    {
+      accountId: 'opencode-main',
+      hours: [
+        [H('2026-10-29T09:00:00Z'), 'google', 'gemini-4-neon', 1.25, 660],
+        [H('2026-10-29T09:00:00Z'), 'opencode', 'seaglass-alpha-free', 0, 50],
+      ],
+    },
+  ]);
+
+  // Streaming message finishes and a new message lands in the WAL.
+  const db2 = new DatabaseSync(dbFile);
+  const a3Ts = Date.parse('2026-10-29T10:05:00Z');
+  db2
+    .prepare('UPDATE session_message SET time_updated = ?, data = ? WHERE id = ?')
+    .run(
+      a3Ts + 5000,
+      JSON.stringify({
+        time: { created: a3Ts, completed: a3Ts + 5000 },
+        model: { providerID: 'google', id: 'gemini-4-neon' },
+        cost: 2.5,
+        tokens: { input: 200, output: 50, reasoning: 10, cache: { read: 1000, write: 0 } },
+        finish: 'stop',
+      }),
+      'a3',
+    );
+  insertV2(db2, { id: 'a4', at: '2026-10-29T10:15:00Z', provider: 'opencode', model: 'grok-4.7', cost: 0.75, tokens: { input: 10, output: 5 } });
+  db2.close();
+
+  await t1.pass();
+  await t1.flushed();
+  assert.deepEqual(hoursOf(t1, 'opencode-main'), [
+    [H('2026-10-29T09:00:00Z'), 140, 60, 500, 10],
+    [H('2026-10-29T10:00:00Z'), 210, 65, 1000, 0],
+  ]);
+
+  // Survives a restart without double-counting, and usage.stats filters spend by days.
+  const t2 = make();
+  await t2.pass();
+  assert.deepEqual(t2.spendRows(0), [
+    {
+      accountId: 'opencode-main',
+      hours: [
+        [H('2026-10-29T09:00:00Z'), 'google', 'gemini-4-neon', 1.25, 660],
+        [H('2026-10-29T09:00:00Z'), 'opencode', 'seaglass-alpha-free', 0, 50],
+        [H('2026-10-29T10:00:00Z'), 'google', 'gemini-4-neon', 2.5, 1260],
+        [H('2026-10-29T10:00:00Z'), 'opencode', 'grok-4.7', 0.75, 15],
+      ],
+    },
+  ]);
+
+  const history = new UsageHistory({ dataDir, clock, log: nullLogger });
+  const stats = usageStatsMethods({ tally: t2, history, clock })['usage.stats']({ days: 1 }) as { spend?: unknown };
+  assert.deepEqual(stats.spend, t2.spendRows(NOW - 24 * HOUR_MS));
+
+  // Prunes after 92 days.
+  clock.advance(93 * 24 * HOUR_MS);
+  await t2.pass();
+  assert.deepEqual(t2.spendRows(0), []);
+});
+
+test('tally: OpenCode v1 message table fallback and missing db do not throw', async () => {
+  const home = tmpDir();
+  const dataDir = path.join(home, 'data');
+  fs.mkdirSync(dataDir);
+  const accounts: TallyAccount[] = [{ id: 'opencode-main', provider: 'opencode', configDir: path.join(home, 'cfg') }];
+  const clock = new FakeClock(NOW);
+
+  // Missing db is a quiet no-op.
+  const missing = new TokenTally({ dataDir, clock, log: nullLogger, accounts: () => accounts, opencodeDb: path.join(home, 'nope.db') });
+  await missing.pass();
+  assert.deepEqual(missing.spendRows(0), []);
+
+  // Legacy v1 message table.
+  const dbFile = path.join(home, 'v1.db');
+  const db = new DatabaseSync(dbFile);
+  db.exec(`
+    CREATE TABLE message (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      time_created INTEGER NOT NULL,
+      time_updated INTEGER NOT NULL,
+      data TEXT NOT NULL
+    );
+  `);
+  const ts = Date.parse('2026-10-29T10:00:00Z');
+  db.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?)').run(
+    'm1',
+    's1',
+    ts,
+    ts,
+    JSON.stringify({ role: 'assistant', providerID: 'google', modelID: 'gemini-4-neon', cost: 0.42, tokens: { input: 10, output: 5, reasoning: 2, cache: { read: 20, write: 0 } }, time: { completed: ts + 100 } }),
+  );
+  db.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?)').run('m2', 's1', ts + 1, ts + 1, JSON.stringify({ role: 'user', cost: 99 }));
+  db.close();
+
+  const v1 = new TokenTally({ dataDir, clock, log: nullLogger, accounts: () => accounts, opencodeDb: dbFile });
+  await v1.pass();
+  assert.deepEqual(hoursOf(v1, 'opencode-main'), [[H('2026-10-29T10:00:00Z'), 10, 7, 20, 0]]);
+  assert.deepEqual(v1.spendRows(0), [{ accountId: 'opencode-main', hours: [[H('2026-10-29T10:00:00Z'), 'google', 'gemini-4-neon', 0.42, 37]] }]);
+});
+
+test('usage.refresh runs token tally and limit refresh in parallel, caps wait, and validates force', async () => {
+  const home = tmpDir();
+  const dataDir = path.join(home, 'data');
+  fs.mkdirSync(dataDir);
+  const clock = new FakeClock(NOW);
+  const tally = new TokenTally({ dataDir, clock, log: nullLogger, accounts: () => [] });
+  const history = new UsageHistory({ dataDir, clock, log: nullLogger });
+  const calls: string[] = [];
+  const methods = usageStatsMethods({
+    tally,
+    history,
+    clock,
+    refreshWaitMs: 500,
+    refreshTokens: async () => { calls.push('tokens'); },
+    refreshLimits: async (opts) => { calls.push(`limits:${opts?.force ? 'force' : 'soft'}`); },
+  });
+  await assert.rejects(() => Promise.resolve(methods['usage.refresh']({ force: 'yes' })), /force must be a boolean/);
+  const res = await methods['usage.refresh']({ days: 7, force: true }) as { generatedAt: string };
+  assert.equal(typeof res.generatedAt, 'string');
+  assert.deepEqual(calls, ['tokens', 'limits:force']);
+
+  // Caps wait at refreshWaitMs when a refresh hangs.
+  const slow = usageStatsMethods({
+    tally,
+    history,
+    clock,
+    refreshWaitMs: 500,
+    refreshLimits: () => new Promise(() => {}),
+  });
+  const pending = Promise.resolve(slow['usage.refresh']({}));
+  clock.advance(500);
+  const timedOut = await pending as { generatedAt: string };
+  assert.equal(typeof timedOut.generatedAt, 'string');
+});
+
+test('UsageHistory: does not stamp synthetic flat-line points for stale or unpolled readings', () => {
+  const home = tmpDir();
+  const clock = new FakeClock(NOW);
+  const history = new UsageHistory({ dataDir: home, clock, log: nullLogger });
+  const initialReadAt = new Date(NOW).toISOString();
+  history.observe('codex-main', {
+    windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 80 }],
+    readAt: initialReadAt,
+    source: 'live',
+  });
+  // An hour later, another account changed so observe() runs with codex-main's old readAt.
+  clock.advance(60 * 60_000);
+  history.observe('codex-main', {
+    windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 80 }],
+    readAt: initialReadAt,
+    source: 'live',
+  });
+  // Stale reading with a fresh readAt is also not stamped as a flat line.
+  history.observe('codex-main', {
+    windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 80 }],
+    readAt: new Date(clock.now()).toISOString(),
+    source: 'tokenStats',
+    stale: true,
+  });
+  assert.equal(history.rows(0)[0]?.samples.length, 1, 'no synthetic flat points stamped');
+
+  // Fresh reading at the same percent DOES stamp a flat-line point.
+  history.observe('codex-main', {
+    windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 80 }],
+    readAt: new Date(clock.now()).toISOString(),
+    source: 'live',
+  });
+  assert.equal(history.rows(0)[0]?.samples.length, 2, 'fresh flat-line sample kept');
+});
+
+// A protobuf message: [field, whole number | nested message] pairs.
+function pb(fields: [number, number | Buffer][]): Buffer {
+  const varint = (n: number): number[] => {
+    const out: number[] = [];
+    while (n >= 128) {
+      out.push((n % 128) + 128);
+      n = Math.floor(n / 128);
+    }
+    out.push(n);
+    return out;
+  };
+  const parts: Buffer[] = [];
+  for (const [field, value] of fields) {
+    if (typeof value === 'number') parts.push(Buffer.from([...varint(field * 8), ...varint(value)]));
+    else parts.push(Buffer.from([...varint(field * 8 + 2), ...varint(value.length)]), value);
+  }
+  return Buffer.concat(parts);
+}
+
+// An Antigravity gen_metadata row, as token-tally-acp.ts reads it.
+function agyRow(at: string, u: { input: number; thinking: number; answer: number; read: number; output?: number } | null): Buffer {
+  const when = pb([[4, pb([[1, Math.floor(H(at) / 1000)], [2, 5]])], [10, pb([[1, 1372], [4, 256000]])]]);
+  const call: [number, number | Buffer][] = [[2, pb([[2, 4], [3, Buffer.from('a prompt, never read')]])], [3, 326], [9, when]];
+  if (u) call.push([17, pb([[2, pb([[2, u.input], [3, u.output ?? u.thinking + u.answer], [5, u.read], [9, u.thinking], [10, u.answer]])], [5, 3]])]);
+  return pb([[3, pb([[1, 326]])], [1, pb(call)], [10, 1]]);
+}
+
+test('tally: Grok counts each ended turn once from usage.json, with cached input as cache reads', async () => {
+  const home = tmpDir();
+  const dataDir = path.join(home, 'data');
+  fs.mkdirSync(dataDir);
+  const session = path.join(home, '.grok', 'sessions', '%2Ftmp%2Fwork', 's1');
+  fs.mkdirSync(session, { recursive: true });
+  // A session where no turn has ended has no usage.json.
+  fs.mkdirSync(path.join(home, '.grok', 'sessions', '%2Ftmp%2Fwork', 's2'));
+  const turn = (n: number, at: string, input: number, output: number, read: number) => ({ turnNumber: n, endedAt: at, inputTokens: input, outputTokens: output, cachedReadTokens: read, cacheCreationTokens: 0, reasoningTokens: 1, totalTokens: input + output });
+  const file = path.join(session, 'usage.json');
+  fs.writeFileSync(file, JSON.stringify({ sessionId: 's1', turns: [turn(1, '2026-10-29T09:10:00.5+00:00', 1000, 50, 900)] }));
+  const accounts: TallyAccount[] = [{ id: 'grok-main', provider: 'grok', configDir: path.join(home, '.grok') }];
+  const clock = new FakeClock(NOW);
+  const make = () => new TokenTally({ dataDir, clock, log: nullLogger, accounts: () => accounts });
+  const t = make();
+  await t.pass();
+  assert.deepEqual(hoursOf(t, 'grok-main'), [[H('2026-10-29T09:00:00Z'), 100, 50, 900, 0]]);
+  await t.pass();
+  assert.deepEqual(hoursOf(t, 'grok-main'), [[H('2026-10-29T09:00:00Z'), 100, 50, 900, 0]], 'an unchanged file is not counted again');
+  // Half written: nothing is counted or lost, and the next look reads it.
+  fs.writeFileSync(file, '{"turns": [');
+  await t.pass();
+  fs.writeFileSync(file, JSON.stringify({ sessionId: 's1', turns: [turn(1, '2026-10-29T09:10:00Z', 1000, 50, 900), turn(2, '2026-10-29T10:05:00Z', 300, 20, 0)] }));
+  await t.pass();
+  await t.flushed();
+  const want = [
+    [H('2026-10-29T09:00:00Z'), 100, 50, 900, 0],
+    [H('2026-10-29T10:00:00Z'), 300, 20, 0, 0],
+  ];
+  assert.deepEqual(hoursOf(t, 'grok-main'), want);
+  const t2 = make();
+  await t2.pass();
+  assert.deepEqual(hoursOf(t2, 'grok-main'), want, 'a restart counts nothing twice');
+});
+
+test('tally: Antigravity counts each model call once, waits for a call still running, skips what does not add up', async () => {
+  const home = tmpDir();
+  const dataDir = path.join(home, 'data');
+  fs.mkdirSync(dataDir);
+  const acp = path.join(home, '.gemini', 'antigravity-acp');
+  const cli = path.join(home, '.gemini', 'antigravity-cli', 'conversations');
+  fs.mkdirSync(path.join(acp, 'conversations'), { recursive: true });
+  fs.mkdirSync(cli, { recursive: true });
+  const open = (file: string): DatabaseSync => {
+    const db = new DatabaseSync(file);
+    db.exec('PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS gen_metadata (idx integer, data blob, size integer NOT NULL DEFAULT 0, PRIMARY KEY (idx));');
+    return db;
+  };
+  const put = (db: DatabaseSync, idx: number, row: Buffer) => db.prepare('INSERT OR REPLACE INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(idx, row, row.length);
+  const a = path.join(acp, 'conversations', 'a.db');
+  const db = open(a);
+  put(db, 0, agyRow('2026-10-29T09:10:00Z', { input: 100, thinking: 30, answer: 20, read: 900 }));
+  // Output that isn't thinking plus answer: not the layout this knows.
+  put(db, 1, agyRow('2026-10-29T09:20:00Z', { input: 7, thinking: 1, answer: 1, read: 0, output: 99 }));
+  // The last call has no counts yet.
+  put(db, 2, agyRow('2026-10-29T09:30:00Z', null));
+  // `agy`'s own conversations count too; a file that isn't one is left alone.
+  const b = open(path.join(cli, 'b.db'));
+  put(b, 0, agyRow('2026-10-29T10:10:00Z', { input: 5, thinking: 0, answer: 2, read: 0 }));
+  b.close();
+  fs.writeFileSync(path.join(cli, 'junk.db'), 'not sqlite');
+  const accounts: TallyAccount[] = [{ id: 'antigravity-main', provider: 'antigravity', configDir: acp }];
+  const clock = new FakeClock(NOW);
+  const make = () => new TokenTally({ dataDir, clock, log: nullLogger, accounts: () => accounts });
+  const t = make();
+  await t.pass();
+  const first = [
+    [H('2026-10-29T09:00:00Z'), 100, 50, 900, 0],
+    [H('2026-10-29T10:00:00Z'), 5, 2, 0, 0],
+  ];
+  assert.deepEqual(hoursOf(t, 'antigravity-main'), first);
+  // b.db was closed with nothing in a write-ahead log: reading it left no file beside it.
+  assert.deepEqual(fs.readdirSync(cli).sort(), ['b.db', 'junk.db']);
+  // The running call ends, and another follows it.
+  put(db, 2, agyRow('2026-10-29T09:30:00Z', { input: 10, thinking: 2, answer: 3, read: 40 }));
+  put(db, 3, agyRow('2026-10-29T10:20:00Z', { input: 1, thinking: 0, answer: 1, read: 0 }));
+  await t.pass();
+  await t.flushed();
+  const want = [
+    [H('2026-10-29T09:00:00Z'), 110, 55, 940, 0],
+    [H('2026-10-29T10:00:00Z'), 6, 3, 0, 0],
+  ];
+  assert.deepEqual(hoursOf(t, 'antigravity-main'), want);
+  db.close();
+  const t2 = make();
+  await t2.pass();
+  assert.deepEqual(hoursOf(t2, 'antigravity-main'), want, 'a restart counts nothing twice');
 });

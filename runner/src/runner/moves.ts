@@ -13,16 +13,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Runner, ThreadState, TurnHold } from '../runner.ts';
-import { CARRY_ON_TOKEN } from '../runner.ts';
+import { CARRY_ON_TOKEN } from './carry-on.ts';
 import type { ImageRef } from '../protocol.ts';
 import { normaliseRecord, type ThreadRecord } from '../store.ts';
 import type { RunnerPart } from './part.ts';
 import { providerName } from '../providers.ts';
 import { paths } from '../config.ts';
-import { isDirectory } from '../fsutil.ts';
-import { readTree, writeTree, type PackEntry } from '../move-pack.ts';
+import { atomicWriteFileSync, isDirectory } from '../fsutil.ts';
+import { parseMoveJSON, readTree, writeTreeAsync, type PackEntry } from '../move-pack.ts';
 import { changedFiles, cloneRepo, cloneableUrl, originUrl, packGit, repoKey, repoTop, unpackGit, withoutCredentials, type GitMeta } from '../move-git.ts';
-import { moveInfoFrom, movedSchedules, type MoveInfo, type MovePlan, type MovePreview, type MoveRow, type MovedSchedule, type ThreadMoving } from '../moves.ts';
+import { moveInfoFrom, movedSchedules, movingFreezes, type MoveInfo, type MovePlan, type MovePreview, type MoveRow, type MovedSchedule, type ThreadMoving } from '../moves.ts';
 import { projectDirName, sessionTranscriptPath } from '../transcripts.ts';
 import { findWorktreePatch } from '../patches.ts';
 import { isPatchFile, mainCheckoutOf as mainCheckoutFromGit, patchHash } from '../patch-trust.ts';
@@ -34,10 +34,14 @@ import { fitReview, keepPictureMarkers, type MovedMedia } from '../reviews.ts';
 import { cleanUpWorktree, makeWorktree, MAIN, parseCheckouts, realpath, type WorktreeRecord } from '../worktrees.ts';
 import { runningSession } from '../cli-session.ts';
 import { writeSlot } from '../slot.ts';
+import { heldMode } from './outside.ts';
 
 // What T placed for a move, so adopting after a restart and throwing it
 // away after a failure both know (<home>/moves/<moveId>/placed.json).
-type Placed = { cwd: string; worktree?: WorktreeRecord; patchFile?: string; patchName?: string; transcript: string[]; leftBehind: string[]; fromName: string; schedules?: unknown[]; gitTips?: string[] };
+// whole: placeMove got to the end, so all that's left is the claim
+// (movePlaced); expect: the preview binding of the row it placed, so a later
+// row can only resume the same move as it was checked.
+type Placed = { whole?: true; expect?: string; cwd: string; worktree?: WorktreeRecord; patchFile?: string; patchName?: string; transcript: string[]; leftBehind: string[]; fromName: string; schedules?: unknown[]; gitTips?: string[] };
 
 // A moved thread's old folder is kept this long on S, in case.
 const KEPT_MS = 7 * 24 * 60 * 60_000;
@@ -176,11 +180,21 @@ function samePlan(a: MovePlan, b: MovePlan): boolean {
 // there. They're asked or made again on this machine. True if it changed.
 function dropMovedPowers(rec: Record<string, any>): boolean {
   let changed = false;
-  for (const key of ['interruptedMessages', 'messageRecoveries']) {
+  // agentNotice: a move's notice still waiting for the agent names the old
+  // runner's folders, which aren't this one's (Codex's review, 1 Dec 2026).
+  for (const key of ['interruptedMessages', 'interruptedCeilings', 'messageRecoveries', 'agentNotice']) {
     if (rec[key] !== undefined) {
       delete rec[key];
       changed = true;
     }
+  }
+  // Its replies passed back to its starter (startedBy.passedBack, quiet
+  // inbox): moved, nothing may pass them back any more (the main Mac's
+  // far-reports.ts stops for one moved onto it), so it stays out once
+  // finished, as any detached thread does (reviews, 13 Dec 2026).
+  if (rec.startedBy && typeof rec.startedBy === 'object' && 'passedBack' in rec.startedBy) {
+    delete rec.startedBy.passedBack;
+    changed = true;
   }
   if (rec.allowRules !== undefined) {
     delete rec.allowRules;
@@ -234,19 +248,25 @@ function fitMovedReviews(rec: Record<string, any>, media: MovedMedia): boolean {
 // seqs gapless. Only for a log nothing has opened yet (staging). Lines that
 // aren't events stay as they are.
 const LEFT_OUT_REVIEW = 'A review that came with the move was left out: none of its pictures came with it.';
-type LoggedEvent = { type?: unknown; seq?: unknown; ts?: unknown; review?: unknown };
+type LoggedEvent = { type?: unknown; seq?: unknown; ts?: unknown; review?: unknown; moved?: unknown };
 // A log line's event, or null for one that isn't JSON. Too long to read is thrown.
 function parsedLine(raw: Buffer): LoggedEvent | null {
   if (!raw.length) return null;
-  const text = raw.toString('utf8');
   try {
-    return JSON.parse(text) as LoggedEvent | null;
-  } catch {
-    return null;
+    return parseMoveJSON(raw) as LoggedEvent | null;
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
   }
 }
 
-function fitMovedLog(file: string, media: MovedMedia): void {
+function fittedReview(ev: Record<string, unknown>, media: MovedMedia): Record<string, unknown> {
+  const review = fitReview(ev.review, media);
+  return review ? { ...ev, review } : { seq: ev.seq, ts: ev.ts, type: 'system.note', text: LEFT_OUT_REVIEW };
+}
+
+async function fitMovedLog(file: string, media: MovedMedia, shouldStop?: () => boolean): Promise<void> {
+  if (shouldStop?.()) throw new Error('The runner is handing over to a new one.');
   let buf: Buffer;
   try {
     buf = fs.readFileSync(file);
@@ -259,11 +279,17 @@ function fitMovedLog(file: string, media: MovedMedia): void {
   // can unpack to (Gemini's second review). A line too long to read throws,
   // and the move fails, rather than going unfitted. Only changed lines are
   // kept as pieces, the rest copied as runs of the log, so a log of a
-  // hundred million empty lines costs no more (Codex's third review).
+  // blank lines allocate no objects; an overall line cap bounds CPU work.
   const out: Buffer[] = [];
   let copied = 0;
   let changed = false;
+  let lines = 0;
   for (let start = 0; start < buf.length; ) {
+    if (++lines > 100_000) throw new Error('The moved log has too many lines.');
+    if (lines % 32 === 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (shouldStop?.()) throw new Error('The runner is handing over to a new one.');
+    }
     let end = buf.indexOf(0x0a, start);
     if (end < 0) end = buf.length;
     if (end > start) {
@@ -271,9 +297,10 @@ function fitMovedLog(file: string, media: MovedMedia): void {
       // reads the same to every later reader (Codex's and Gemini's reviews).
       const raw = buf.subarray(start, end);
       const ev = parsedLine(raw);
-      if (ev && typeof ev === 'object' && ev.type === 'review.updated') {
-        const review = fitReview(ev.review, media);
-        const next = review ? { ...ev, review } : { seq: ev.seq, ts: ev.ts, type: 'system.note', text: LEFT_OUT_REVIEW };
+      // A diff's paths are the other machine's, and the log is its word: an
+      // edit of an earlier message mustn't write them here (R15).
+      const next = ev && typeof ev === 'object' && ev.type === 'review.updated' ? fittedReview(ev, media) : ev && typeof ev === 'object' && ev.type === 'edit.diff' && ev.moved !== true ? { ...ev, moved: true } : undefined;
+      if (next) {
         const line = Buffer.from(JSON.stringify(next), 'utf8');
         if (!line.equals(raw)) {
           changed = true;
@@ -285,6 +312,7 @@ function fitMovedLog(file: string, media: MovedMedia): void {
     start = end + 1;
   }
   if (!changed) return;
+  if (shouldStop?.()) throw new Error('The runner is handing over to a new one.');
   // Into place whole: it may be the live log (Codex's second review).
   const tmp = `${file}.fitting-${process.pid}`;
   out.push(buf.subarray(copied));
@@ -303,7 +331,9 @@ function dropMovedReplyImages(rec: Record<string, any>): boolean {
   rec.queue = rec.queue.map((q: any) => {
     if (!q || typeof q !== 'object' || q.reviewId === undefined) return q;
     const hasResponseImages = q.reviewResponse && typeof q.reviewResponse === 'object' && 'images' in q.reviewResponse;
-    if (Array.isArray(q.images) && q.images.length === 0 && !hasResponseImages) return q;
+    // A mark's cut-out is one of the reply's pictures too.
+    const markImages = q.reviewResponse && typeof q.reviewResponse === 'object' && Array.isArray(q.reviewResponse.marks) && q.reviewResponse.marks.some((m: unknown) => Boolean(m && typeof m === 'object' && 'image' in m));
+    if (Array.isArray(q.images) && q.images.length === 0 && !hasResponseImages && !markImages) return q;
     changed = true;
     // The words say where they were (keepPictureMarkers).
     const gone = (list: unknown) => (Array.isArray(list) ? list : []).map(() => false);
@@ -311,6 +341,14 @@ function dropMovedReplyImages(rec: Record<string, any>): boolean {
     if (hasResponseImages) {
       const { images, ...rest } = q.reviewResponse;
       next.reviewResponse = typeof rest.reply === 'string' ? { ...rest, reply: keepPictureMarkers(rest.reply, gone(images)) } : rest;
+    }
+    if (markImages) {
+      const response = next.reviewResponse ?? q.reviewResponse;
+      next.reviewResponse = { ...response, marks: response.marks.map((m: unknown) => {
+        if (!m || typeof m !== 'object') return m;
+        const { image: _, ...rest } = m as Record<string, unknown>;
+        return rest;
+      }) };
     }
     return next;
   });
@@ -380,6 +418,68 @@ function capMovedMode(rec: Record<string, any>): { was?: string; changed: boolea
   return { ...(was ? { was } : {}), changed };
 }
 
+// What its queue, held reports and waits may still reach (runner/ceiling.ts)
+// is that runner's word too: at most Ask here, as its mode is, so raising
+// the thread later shows them to Mike rather than its agent. True if any
+// changed.
+export function capMovedCeilings(rec: Record<string, unknown>): boolean {
+  let changed = false;
+  const items = (k: string): Record<string, unknown>[] => (Array.isArray(rec[k]) ? (rec[k] as unknown[]) : []).filter((x): x is Record<string, unknown> => typeof x === 'object' && x !== null);
+  for (const q of items('queue')) {
+    if (q.ceiling !== 'ask') {
+      q.ceiling = 'ask';
+      changed = true;
+    }
+    // Nor is it Mike's own here, which would lift outside content's hold
+    // (runner/outside.ts; Codex's fourth review).
+    if (q.byOwner !== undefined) {
+      delete q.byOwner;
+      changed = true;
+    }
+  }
+  // Who a held report is from is that runner's word too: a thread here it
+  // names doesn't vouch for it (mayPassOn), so it goes by Ask alone.
+  for (const h of items('heldReports')) {
+    if (h.ceiling !== 'ask' || (typeof h.from === 'string' && !h.from.startsWith('moved:'))) {
+      h.ceiling = 'ask';
+      if (typeof h.from === 'string' && !h.from.startsWith('moved:')) h.from = `moved:${h.from}`;
+      changed = true;
+    }
+  }
+  // A wait's reply is filled in here, when the thread it waits on finishes:
+  // one that came with the record is that runner's words.
+  for (const field of ['waitingOn', 'pendingReview'] as const) {
+    for (const w of items(field)) {
+      if (w.by !== undefined && (w.by as { mode?: unknown } | null)?.mode !== 'ask') {
+        w.by = { mode: 'ask' };
+        changed = true;
+      }
+      if (w.done !== undefined) {
+        delete w.done;
+        changed = true;
+      }
+    }
+  }
+  // Its runner's carry-ons (a login or the network back, a restart) go on
+  // with what that runner sent it: Ask (Gemini's sixth review of Daybreak
+  // finding 224).
+  if (rec.carryCeiling !== 'ask') {
+    rec.carryCeiling = 'ask';
+    changed = true;
+  }
+  // An agent's snooze in words wakes it with them later (runner/ceiling.ts).
+  const ww = rec.wakeWhen as { said?: unknown; by?: unknown } | undefined;
+  const wc = rec.wakeCeiling as { said?: unknown; ceiling?: unknown } | undefined;
+  if (ww && typeof ww === 'object' && typeof ww.said === 'string' && (wc?.said !== ww.said || wc?.ceiling !== 'ask')) {
+    rec.wakeCeiling = { said: ww.said, ceiling: 'ask' };
+    changed = true;
+  } else if (wc !== undefined && !(ww && typeof ww === 'object')) {
+    delete rec.wakeCeiling;
+    changed = true;
+  }
+  return changed;
+}
+
 const MODE_WORDS: Record<string, string> = { full: 'Full access', auto: 'Auto' };
 function cappedNote(was: string, from: string): string {
   return `It had ${MODE_WORDS[was] ?? was} on ${from}, so it asks before tools run here: give it more access again if you want.`;
@@ -394,10 +494,15 @@ function sanitizeMoved(rec: Record<string, any>, atMostAsk: boolean, from: strin
   // Lists and objects the runner walks at every start in the shape it
   // expects, press notes well formed and bounded (store.ts normaliseRecord).
   let changed = normaliseRecord(rec);
+  if ('moving' in rec) {
+    delete rec.moving;
+    changed = true;
+  }
   changed = dropMovedPowers(rec) || changed;
   changed = fitMovedReviews(rec, media) || changed;
   changed = dropMovedReplyImages(rec) || changed;
   if (atMostAsk) {
+    changed = capMovedCeilings(rec) || changed;
     const capped = capMovedMode(rec);
     if (capped.was && !notes.some((n) => n.includes('so it asks before tools run here'))) notes.push(cappedNote(capped.was, from));
     changed ||= capped.changed;
@@ -713,14 +818,40 @@ export const movesPart = {
   },
 
   // ThreadSummary.moving, and while it's set no turn starts: messages wait
-  // in the queue, which moves with the thread. Cleared, the queue goes on.
+  // in the queue, which moves with the thread. Cleared, or failed or
+  // cancelled (its note still showing), the queue goes on. Persisted while
+  // frozen so a restart mid-move cannot unfreeze S and start split-brain turns
+  // (Moves F3).
   setMoving(this: Runner, threadId: string, moving: ThreadMoving | undefined): void {
     const st = this.threads.get(threadId);
     if (!st) return;
     const was = st.rt.moving;
     st.rt.moving = moving;
+    const savedBefore = JSON.stringify(st.rec.moving);
+    if (movingFreezes(moving)) st.rec.moving = { ...moving! };
+    else delete st.rec.moving;
+    const savedChanged = JSON.stringify(st.rec.moving) !== savedBefore;
+    if (savedChanged) {
+      try {
+        this.store.save(st.rec);
+      } catch (e) {
+        this.log.warn("couldn't save a moving thread's freeze state", { threadId, error: String(e) });
+      }
+    }
     if (JSON.stringify(was) !== JSON.stringify(moving)) this.markDirty(st);
-    if (!moving && was) this.kickQueue(st);
+    if (movingFreezes(was) && !movingFreezes(moving)) this.kickQueue(st);
+  },
+
+  movingThreads(this: Runner): { threadId: string; moving: ThreadMoving }[] {
+    const out: { threadId: string; moving: ThreadMoving }[] = [];
+    for (const [threadId, st] of this.threads) {
+      if (movingFreezes(st.rt.moving)) out.push({ threadId, moving: st.rt.moving! });
+    }
+    return out;
+  },
+
+  hasThreadOnDisk(this: Runner, threadId: string): boolean {
+    return this.threads.has(threadId) || fs.existsSync(paths.thread(this.cfg.home, threadId));
   },
 
   // Nothing would be cut short by packing it now. Background shells are
@@ -734,6 +865,7 @@ export const movesPart = {
   },
 
   async describeForMove(this: Runner, threadId: string, schedules: number): Promise<MoveInfo | undefined> {
+    if (this.coordinators?.forThread(threadId) || this.coordinators?.helperOwner(threadId)) throw new Error('Project coordinators stay on their owning runner in this experiment.');
     const st = this.threads.get(threadId);
     if (!st) return undefined;
     const { rec } = st;
@@ -756,7 +888,10 @@ export const movesPart = {
       ...(account?.email ? { email: account.email } : {}),
       ...(rec.model ? { model: rec.model } : {}),
       ...(rec.effort ? { effort: rec.effort } : {}),
-      permissionMode: rec.permissionMode,
+      // What its agent has now: one an email holds back goes as Auto, so
+      // the other runner, which doesn't know why, never gives it more
+      // (runner/outside.ts).
+      permissionMode: heldMode(rec),
       ...(origin ? { origin } : {}),
       ...(top ? { repoTop: own ? rec.worktree!.mainCheckout : ((await mainCheckoutOf(top)) ?? top), subdir: rel.split(path.sep).join('/') } : {}),
       worktree: own,
@@ -785,6 +920,7 @@ export const movesPart = {
   // Releases the CLI and gathers what goes: the thread's folder, its
   // Claude transcript, and its worktree's git work.
   async packForMove(this: Runner, threadId: string, row: MoveRow): Promise<{ entries: PackEntry[]; leftBehind: string[] }> {
+    if (this.coordinators?.forThread(threadId) || this.coordinators?.helperOwner(threadId)) throw new Error('Project coordinators stay on their owning runner in this experiment.');
     const st = this.threads.get(threadId);
     if (!st) throw new Error("The thread isn't here any more.");
     const { rec, rt } = st;
@@ -798,7 +934,11 @@ export const movesPart = {
     }
     if (rt.closing) await rt.closing;
     this.store.save(rec);
-    const entries = readTree(paths.thread(this.cfg.home, rec.id), 'thread', ['panels']);
+    const entries = readTree(paths.thread(this.cfg.home, rec.id), 'thread', ['panels']).map((e) => {
+      if (e.path !== 'thread/thread.json') return e;
+      const { moving: _m, ...cleanRec } = rec;
+      return { ...e, data: Buffer.from(JSON.stringify(cleanRec, null, 2)) };
+    });
     const account = this.accounts.list().find((a) => a.id === rec.accountId);
     if (rec.provider === 'claude' && rec.sessionUsed && rec.nativeSessionId && account) {
       const file = sessionTranscriptPath(account.configDir, rec.cwd, rec.nativeSessionId);
@@ -968,21 +1108,28 @@ export const movesPart = {
     if ('problem' in plan) throw new Error(plan.problem);
     if (!row.plan || !samePlan(plan, row.plan)) throw new Error(`Where the thread would go on ${this.moveRunnerName(row.to)} changed since the move was planned, so it stays where it is. Move it again.`);
     const stage = stageOf(this.cfg.home, row.moveId);
-    fs.rmSync(stage, { recursive: true, force: true });
+    // An earlier placing of this move that didn't finish (the runner
+    // stopped partway; one that did only asks for its claim again,
+    // movePlaced) is undone first, as far as it can be: its placed.json is
+    // the only record of its transcript and worktree, which emptying the
+    // staging folder alone left behind (Codex's review, 23 Nov 2026).
+    await this.discardMove(row);
     fs.mkdirSync(stage, { recursive: true, mode: 0o700 });
     const placed: Placed = { cwd: plan.cwd, transcript: [], leftBehind: [...plan.leftBehind], fromName: this.moveRunnerName(row.from) };
-    const save = () => fs.writeFileSync(path.join(stage, 'placed.json'), JSON.stringify(placed));
+    // Whole or not at all: a write cut short would lose the only record of
+    // what to undo (Codex's review, 23 Nov 2026).
+    const save = () => atomicWriteFileSync(path.join(stage, 'placed.json'), JSON.stringify(placed));
     try {
-      writeTree(entries, 'thread', path.join(stage, 'thread'));
+      await writeTreeAsync(entries, 'thread', path.join(stage, 'thread'));
       const recFile = path.join(stage, 'thread', 'thread.json');
-      const rec = JSON.parse(fs.readFileSync(recFile, 'utf8'));
+      const rec = parseMoveJSON(fs.readFileSync(recFile)) as ThreadRecord;
       if (rec.id !== row.threadId) throw new Error("The moved thread's record is for another thread.");
-      fitMovedLog(path.join(stage, 'thread', 'events.ndjson'), { threadId: row.threadId, now: path.join(stage, 'thread', 'media'), final: this.store.mediaDir(row.threadId) });
+      await fitMovedLog(path.join(stage, 'thread', 'events.ndjson'), { threadId: row.threadId, now: path.join(stage, 'thread', 'media'), final: this.store.mediaDir(row.threadId) });
       // From an older runner, a thread it ran in the sandbox experiment.
       if (rec.confined) throw new Error("A thread that ran in a sandbox can't move here: Threadbear no longer has one to run it in.");
       const manifest = entries.find((e) => e.path === 'move.json');
       if (manifest) {
-        const m = JSON.parse(manifest.data.toString('utf8')) as { leftBehind?: string[]; fromName?: unknown };
+        const m = parseMoveJSON(manifest.data, 512 * 1024) as { leftBehind?: string[]; fromName?: unknown };
         placed.leftBehind.push(...(m.leftBehind ?? []));
         // A runner on its own key doesn't hear the other runners' names, so
         // the old one says its own (the note read "Moved from 7928812d92c1").
@@ -992,7 +1139,7 @@ export const movesPart = {
       // that runs or approves anything comes from the other runner.
       const schedules = entries.find((e) => e.path === 'schedules.json');
       if (schedules) {
-        const { schedules: kept, dropped } = movedSchedules(JSON.parse(schedules.data.toString('utf8')), row.threadId);
+        const { schedules: kept, dropped } = movedSchedules(parseMoveJSON(schedules.data, 512 * 1024), row.threadId);
         placed.schedules = kept;
         if (dropped) placed.leftBehind.push(`${dropped === 1 ? "A schedule's shell check was" : `${dropped} schedules' shell checks were`} left off here: set ${dropped === 1 ? 'it' : 'them'} again if still wanted, with a card on this machine.`);
       }
@@ -1010,8 +1157,9 @@ export const movesPart = {
         // and previewed, never a repo around it whose patch was found by
         // looking upward (security review, 17 Nov 2026).
         if (!(await patchMakesIn(patch.folder, plan.worktree.repo))) throw new Error(`${plan.worktree.repo} on ${this.moveRunnerName(row.to)} has no worktree patch of its own, so the thread's worktree has nowhere to go.`);
-        const made = await makeWorktree({ cwd: plan.worktree.repo, threadId: row.threadId, patch });
+        const made = await makeWorktree({ cwd: plan.worktree.repo, threadId: row.threadId, patch, inUse: this.foldersInUse(row.threadId) });
         if (!made.ok) throw new Error(`Couldn't make the thread's worktree: ${made.reason}`);
+        this.madeFresh(made);
         placed.worktree = { ...made.worktree, movedIn: true };
         placed.patchFile = made.patchFile;
         placed.patchName = patch.patch;
@@ -1019,7 +1167,7 @@ export const movesPart = {
         save();
         const metaEntry = entries.find((e) => e.path === 'git/meta.json');
         if (metaEntry) {
-          const meta = JSON.parse(metaEntry.data.toString('utf8')) as GitMeta;
+          const meta = parseMoveJSON(metaEntry.data, 64 * 1024) as GitMeta;
           const bundle = entries.find((e) => e.path === 'git/move.bundle');
           const bundleFile = path.join(stage, 'move.bundle');
           if (bundle) fs.writeFileSync(bundleFile, bundle.data);
@@ -1065,7 +1213,7 @@ export const movesPart = {
         const mine = entries.filter((e) => e.path.startsWith('transcript/'));
         placed.transcript = mine.map((e) => path.join(dir, ...e.path.slice('transcript/'.length).split('/')));
         save();
-        writeTree(mine, 'transcript', dir);
+        await writeTreeAsync(mine, 'transcript', dir);
       } else if (rec.sessionUsed) {
         // No transcript to carry on from: a fresh session with the handoff
         // note, as a move to another provider is (runner.ts carryTranscript
@@ -1075,12 +1223,14 @@ export const movesPart = {
       if (account.provider !== rec.provider) {
         rec.provider = account.provider;
         delete rec.model;
+        delete rec.explicitModel;
         delete rec.effort;
       }
       // Nothing that runs or approves anything comes (dropMovedPowers),
       // and on the main Mac no more than Ask (capMovedMode).
       sanitizeMoved(rec, Boolean(this.movedInAtMostAsk?.()), placed.fromName, placed.leftBehind, { threadId: row.threadId, now: path.join(stage, 'thread', 'media'), final: this.store.mediaDir(row.threadId) });
       rec.cwd = placed.cwd;
+      rec.cwdAt = this.isoNow();
       rec.accountId = account.id;
       delete rec.poolId;
       delete rec.worktreePending;
@@ -1089,6 +1239,8 @@ export const movesPart = {
       rec.pendingApprovals = [];
       writeSlot(rec, { kind: 'arrived', ...(placed.worktree ? { worktree: placed.worktree } : {}) }, Date.now());
       fs.writeFileSync(recFile, JSON.stringify(rec, null, 2));
+      placed.whole = true;
+      if (row.expect) placed.expect = row.expect;
       save();
     } catch (e) {
       await this.discardMove(row);
@@ -1096,9 +1248,32 @@ export const movesPart = {
     }
   },
 
+  // T: whether this move's thread is placed here whole already, by this
+  // runner before it restarted, with only the claim left to ask for again
+  // (moves.ts). Placing it again would empty its staging folder, and a
+  // worktree that came with git work (which cleanUpWorktree won't remove)
+  // would then block the new one (Grok's review, 23 Nov 2026).
+  // Only for the row it was placed from: the same preview binding (which
+  // names the thread, both runners and the plan), and the staged record the
+  // same thread, so a row the backend changed since can't claim what's
+  // staged (Codex's review, 23 Nov 2026). Otherwise it's placed afresh,
+  // with every check.
+  movePlaced(this: Runner, row: MoveRow): boolean {
+    try {
+      const stage = stageOf(this.cfg.home, row.moveId);
+      const placed = JSON.parse(fs.readFileSync(path.join(stage, 'placed.json'), 'utf8')) as Placed;
+      if (placed.whole !== true || !placed.expect || placed.expect !== row.expect || this.threads.has(row.threadId)) return false;
+      const rec = JSON.parse(fs.readFileSync(path.join(stage, 'thread', 'thread.json'), 'utf8')) as { id?: unknown };
+      return rec.id === row.threadId;
+    } catch {
+      return false;
+    }
+  },
+
   // T, after the switch: the staging folder joins the live threads. Safe to
   // call again (after a restart, say): once it's here there's nothing left.
   async adoptMoved(this: Runner, row: MoveRow): Promise<{ adopted: boolean; schedules?: MovedSchedule[] }> {
+    if (this.draining || this.stopping) throw new Error('The runner is handing over to a new one.');
     // As placeMove: a move an older runner placed (and this one resumes at
     // adopting) never had its id checked, and it names the live folder.
     if (!isThreadIdShape(row.threadId)) throw new Error("The moved thread's id isn't a thread id.");
@@ -1114,7 +1289,7 @@ export const movesPart = {
     // left it (the live folder, or loaded at start).
     const clean = (recFile: string) => {
       try {
-        const rec = JSON.parse(fs.readFileSync(recFile, 'utf8'));
+        const rec = parseMoveJSON(fs.readFileSync(recFile)) as ThreadRecord;
         const media = { threadId: row.threadId, now: path.join(path.dirname(recFile), 'media'), final: this.store.mediaDir(row.threadId) };
         let changed = sanitizeMoved(rec, atMostAsk, placed.fromName, placed.leftBehind, media);
         // Before adopting starts its queue (Codex's review, 17 Nov).
@@ -1136,10 +1311,13 @@ export const movesPart = {
       this.patchTrust.unvouch?.(placed.worktree.path);
       if (!placed.leftBehind.includes(UNVOUCHED_NOTE)) placed.leftBehind.push(UNVOUCHED_NOTE);
     }
+    if (this.draining || this.stopping) throw new Error('The runner is handing over to a new one.');
+    const stoppingMove = () => Boolean(this.draining || this.stopping);
     if (!fs.existsSync(dest)) {
       clean(path.join(stage, 'thread', 'thread.json'));
       // Again for one a runner from before placed (placeMove does it).
-      fitMovedLog(path.join(stage, 'thread', 'events.ndjson'), { threadId: row.threadId, now: path.join(stage, 'thread', 'media'), final: this.store.mediaDir(row.threadId) });
+      await fitMovedLog(path.join(stage, 'thread', 'events.ndjson'), { threadId: row.threadId, now: path.join(stage, 'thread', 'media'), final: this.store.mediaDir(row.threadId) }, stoppingMove);
+      if (stoppingMove()) throw new Error('The runner is handing over to a new one.');
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.renameSync(path.join(stage, 'thread'), dest);
     } else {
@@ -1147,7 +1325,8 @@ export const movesPart = {
       // A runner from before placed it and put it live, then stopped: its
       // log too, and the copy of the log this runner may have opened at
       // start is read again (Codex's and Gemini's reviews).
-      fitMovedLog(path.join(dest, 'events.ndjson'), { threadId: row.threadId, now: this.store.mediaDir(row.threadId), final: this.store.mediaDir(row.threadId) });
+      await fitMovedLog(path.join(dest, 'events.ndjson'), { threadId: row.threadId, now: this.store.mediaDir(row.threadId), final: this.store.mediaDir(row.threadId) }, stoppingMove);
+      if (stoppingMove()) throw new Error('The runner is handing over to a new one.');
       this.store.forget(row.threadId);
     }
     this.adopt(row.threadId);
@@ -1161,17 +1340,20 @@ export const movesPart = {
     const lines = [`Moved from ${placed.fromName} to ${this.moveRunnerName(row.to)}, in ${placed.cwd}.`, ...placed.leftBehind];
     this.emit(st, { type: 'system.note', text: lines.join(' ') });
     this.markDirty(st);
+    // Through the same filter again: a placed.json from before it had one.
+    const schedules = movedSchedules(placed.schedules ?? [], row.threadId).schedules;
+    const result = { adopted: true, ...(schedules.length ? { schedules } : {}) };
     fs.rmSync(stage, { recursive: true, force: true });
     if (placed.worktree && placed.patchFile && placed.patchName) {
       const patch = await findWorktreePatch(placed.worktree.mainCheckout, this.panelsRoot, this.patchCache, undefined, this.patchTrust).catch(() => undefined);
+      if (this.draining || this.stopping || st.rt.deleted) return result;
       const changed = patch?.setup ? await setupChangedByMove(placed.worktree, placed.patchFile) : undefined;
+      if (this.draining || this.stopping || st.rt.deleted) return result;
       if (changed) this.emit(st, { type: 'system.note', text: `Didn't run the worktree's setup (${patch!.setup}): ${changed}. Look at it, then run it yourself if it's right.` });
       else if (patch) await this.setUpWorktree(st, { worktree: placed.worktree, patchFile: placed.patchFile }, patch);
     }
     this.log.info('took a moved thread in', { threadId: row.threadId, from: row.from });
-    // Through the same filter again: a placed.json from before it had one.
-    const schedules = movedSchedules(placed.schedules ?? [], row.threadId).schedules;
-    return { adopted: true, ...(schedules.length ? { schedules } : {}) };
+    return result;
   },
 
   // T: the move failed or was cancelled before the switch.
@@ -1230,12 +1412,14 @@ export const movesPart = {
     return this.runnerNames?.(runnerId) ?? runnerId;
   },
 
-  // Box mode: no turn starts in the thread while `reason` holds it
-  // (Runtime.holds); messages wait in its queue.
+  // No turn starts in the thread while `reason` holds it; messages wait
+  // in its queue. A handover's hold belongs only to the old runner.
   holdTurns(this: Runner, threadId: string, reason: TurnHold): void {
     const st = this.threads.get(threadId);
     if (!st) return;
     (st.rt.holds ??= new Set()).add(reason);
+    // A queued message no longer starts by itself (Runner.queueStarts).
+    if (st.rec.queue.length) this.markDirty(st);
   },
 
   // The hold lifted; what waited in the queue goes on.
@@ -1243,7 +1427,7 @@ export const movesPart = {
     const st = this.threads.get(threadId);
     if (!st?.rt.holds?.delete(reason)) return;
     if (!st.rt.holds.size) st.rt.holds = undefined;
-    this.kickQueue(st);
+    if (!this.kickQueue(st) && st.rec.queue.length) this.markDirty(st);
   },
 
   // Box mode's save (src/box-save.ts). Every save the backend asks for is a

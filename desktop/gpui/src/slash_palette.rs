@@ -230,9 +230,10 @@ impl Composer {
         cx: &mut Context<Self>,
     ) -> bool {
         let text = self.input.read(cx).value().to_string();
-        // Partway through a message, a closed palette leaves the keys alone.
+        // Partway through a message, a closed palette leaves the keys alone,
+        // to the # thread picker if that's open (thread_palette.rs).
         let Some(view) = self.palette_open(&text, cx) else {
-            return false;
+            return self.thread_picker_key(key, window, cx);
         };
         let matches = slash::matches(&view.all, &view.query, self.palette.category, &view.recent);
         // Return with nothing to pick sends what's typed, as words.
@@ -268,10 +269,25 @@ impl Composer {
         cx: &mut Context<Self>,
     ) {
         if let Some(app) = self.app.upgrade() {
-            app.update(cx, |app, _| {
-                app.new_thread.prefs.recent_slash =
-                    slash::used(&command.name, &app.new_thread.prefs.recent_slash);
+            app.update(cx, |app, cx| {
+                use threadbear_core::user_prefs::UserPrefsPatch;
+                let before = app.new_thread.prefs.recent_slash.clone();
+                let next = slash::used(&command.name, &before);
+                app.new_thread.prefs.recent_slash = next.clone();
                 prefs::save(&app.new_thread.prefs);
+                if next != before {
+                    app.save_user_prefs(
+                        UserPrefsPatch {
+                            recent_slash: Some(next),
+                            ..Default::default()
+                        },
+                        UserPrefsPatch {
+                            recent_slash: Some(before),
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                }
             });
         }
         self.palette = PaletteState::default();
@@ -624,6 +640,7 @@ impl Composer {
             style::accent(cx).opacity(0.75),
             style::primary_opacity(cx, 0.05),
         );
+        let on_accent = style::on_accent_text(cx);
         let picked = command.clone();
         div()
             .id(SharedString::from(format!("slash-row-{name}")))
@@ -636,7 +653,7 @@ impl Composer {
             .cursor_pointer()
             .text_size(px(size::LABEL + 1.))
             .truncate()
-            .when(on, |s| s.bg(accent).text_color(gpui_kit::white()))
+            .when(on, |s| s.bg(accent).text_color(on_accent))
             .when(!on, |s| s.text_color(fg).hover(move |s| s.bg(hover)))
             .tip(tip)
             // Picked on the first click, at once; a second click on the
@@ -822,8 +839,9 @@ impl Composer {
             let thread = data.summary.filter(|_| self.thread_id.is_some());
             match (self.app.upgrade(), thread) {
                 (Some(app), Some(thread)) => {
-                    let side = app.read(cx).side.clone();
-                    side.update(cx, |side, cx| side.preview_path(&path, None, &thread, cx));
+                    app.update(cx, |app, cx| {
+                        app.open_preview_panel(&path, None, None, false, None, &thread, cx)
+                    });
                 }
                 _ => crate::open_gate::open_file(&path, crate::open_gate::Origin::ThisMac, cx),
             }

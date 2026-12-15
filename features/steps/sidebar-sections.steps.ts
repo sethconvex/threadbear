@@ -60,5 +60,92 @@ When('I open the Inbox\'s sort menu', async function (this: ThreadbearWorld) {
 Then('the sort menu ticks {string} and nothing else', function (this: ThreadbearWorld, title: string) {
   const sortMenu = this.menuTitles ?? [];
   assert.deepEqual(sortMenu.filter((line) => line.startsWith('[x] ')), [`[x] ${title}`], `the menu read: ${sortMenu.join(' | ')}`);
-  assert.equal(sortMenu.length, 3, `the menu read: ${sortMenu.join(' | ')}`);
+  assert.deepEqual(sortMenu.slice(0, 1), ['Sort by'], `the menu read: ${sortMenu.join(' | ')}`);
+  assert.equal(sortMenu.length, 4, `the menu read: ${sortMenu.join(' | ')}`);
+});
+
+When('I group the Inbox by folder', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'inbox-group', group: 'folder' });
+});
+
+Then('the Inbox has a {string} group', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`a ${title} group`, (d) => d.sidebar.group === 'folder' && (d.sidebar.groups ?? []).some((g) => g.title === title));
+});
+
+Then('every Inbox group is folded', async function (this: ThreadbearWorld) {
+  await this.until('every group folded', (d) => (d.sidebar.groups ?? []).length > 0 && (d.sidebar.groups ?? []).every((g) => g.folded));
+});
+
+Then('every Inbox group is open', async function (this: ThreadbearWorld) {
+  await this.until('every group open', (d) => (d.sidebar.groups ?? []).length > 0 && (d.sidebar.groups ?? []).every((g) => !g.folded));
+});
+
+Then('only the {string} group is open', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`only ${title} open`, (d) => (d.sidebar.groups ?? []).every((g) => g.folded === (g.title !== title)));
+});
+
+When('I click the {string} group', async function (this: ThreadbearWorld, title: string) {
+  await this.app.do({ cmd: 'inbox-group', toggle: title });
+});
+
+When('I shift-click the {string} group', async function (this: ThreadbearWorld, title: string) {
+  await this.app.do({ cmd: 'inbox-group', toggle: title, all: true });
+});
+
+When('I open the Inbox\'s group menu', async function (this: ThreadbearWorld) {
+  const said = await this.app.do({ cmd: 'realMenu', tipPrefix: 'Group', ticks: true });
+  const at = said.indexOf('[');
+  assert.ok(at >= 0, `no menu in: ${said}`);
+  this.menuTitles = (JSON.parse(said.slice(at)) as string[]).filter((line) => line !== '---');
+});
+
+Then('the group menu ticks {string} and nothing else', function (this: ThreadbearWorld, title: string) {
+  const menu = this.menuTitles ?? [];
+  assert.deepEqual(menu.slice(0, 1), ['Group by'], `the menu read: ${menu.join(' | ')}`);
+  assert.deepEqual(menu.filter((line) => line.startsWith('[x] ')), [`[x] ${title}`], `the menu read: ${menu.join(' | ')}`);
+});
+
+Then('the {string} section comes before the {string} section', async function (this: ThreadbearWorld, first: string, second: string) {
+  await this.until(`${first} before ${second}`, (d) => {
+    const names = d.sidebar.sections.map((s) => s.name);
+    const a = names.indexOf(first);
+    const b = names.indexOf(second);
+    return a >= 0 && b >= 0 && a < b;
+  });
+});
+
+When('I start dragging the {string} heading to {string}', async function (this: ThreadbearWorld, from: string, to: string) {
+  await this.app.do({ cmd: 'section-drag', from, to, drop: false });
+});
+
+When('I drop the dragged section heading', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'section-drag', finish: true });
+});
+
+When('I cancel the section heading drag', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'section-drag', cancel: true });
+});
+
+When('I scroll the sidebar to the bottom', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'sidebar-scroll', to: 'bottom' });
+});
+
+Then('the sidebar pins the {string} sticky header', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`sticky header ${title}`, (d) => d.sidebar.stickySection === title);
+});
+
+Then('the sidebar has no sticky header', async function (this: ThreadbearWorld) {
+  await this.until('no sticky header', (d) => !d.sidebar.stickySection);
+});
+
+Then('the sidebar is scrolled back to the top', async function (this: ThreadbearWorld) {
+  await this.until('sidebar at top', (d) => (d.sidebar.scrollTop ?? 0) <= 1);
+});
+
+When('I click the sticky header to fold {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.app.do({ cmd: 'click', tip: `Fold ${title} and return to top` });
+});
+
+When('I click the sticky header scroll-to-top button', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', tip: 'Scroll to top' });
 });

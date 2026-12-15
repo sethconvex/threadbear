@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { applyLive, loadPatchSet, type CommandOutcome } from '../../src/patches.ts';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -42,6 +42,11 @@ test("a fork's own patches show nothing of Mike's", async () => {
     return { ok: r.status === 0, exitCode: r.status ?? undefined, text: `${r.stdout ?? ''}${r.stderr ?? ''}`, truncated: false, durationMs: 0 };
   };
   const set = await applyLive(base, { cwd: copy, threadId: 'fork-view', run });
+  // Something of Mike's that fails here (the app-store panel's badge running
+  // Poddle's script) stays quiet: two forks' check-ups said "Patch
+  // `app-store` won't load: node ~/dev/me/poddle/scripts/asc-status.mjs
+  // failed" (discussions/85, 21 Nov).
+  assert.deepEqual(set.patches.filter((p) => p.liveError).map((p) => `${p.id}: ${p.liveError}`), []);
 
   const shown = JSON.stringify([set.actions, set.panels]);
   for (const mark of MIKES) assert.doesNotMatch(shown, mark);
@@ -83,10 +88,12 @@ function sourceFiles(dir: string, ext: string[]): string[] {
 }
 
 test('strings shown or sent in a fork only name Mike where he is meant', () => {
-  const files = [...sourceFiles(path.join(REPO, 'runner/src'), ['.ts']), ...sourceFiles(path.join(REPO, 'app/Sources'), ['.swift'])].filter((f) => !/\/Automation[^/]*\.swift$/.test(f.replace(/\\/g, '/')));
+  const files = sourceFiles(path.join(REPO, 'runner/src'), ['.ts']);
   const found: string[] = [];
   for (const file of files) {
-    fs.readFileSync(file, 'utf8').split('\n').forEach((line, i) => {
+    // By line, whatever a Windows checkout ends them with: a stray \r stops
+    // `.*$` reaching a comment's end, so it counted as code (25 Nov 2026).
+    fs.readFileSync(file, 'utf8').split(/\r?\n/).forEach((line, i) => {
       // Drop a comment: a whole-line one, or one after code (" // ").
       const code = /^\s*(\/\/|\*|\/\*)/.test(line) ? '' : line.replace(/\s\/\/\s.*$/, '');
       // Only text inside quotes or backticks.
@@ -112,7 +119,6 @@ const MIKES_OWN = /\b(bruce|tinker-desk|Tinker Desk|the Pixel)\b|HEAD:cloud\/|[\
 test("text that runs in a fork names none of Mike's machines or addresses", () => {
   const files = [
     ...sourceFiles(path.join(REPO, 'runner/src'), ['.ts', '.md']),
-    ...sourceFiles(path.join(REPO, 'app/Sources'), ['.swift']),
     ...['gpui', 'core', 'client', 'dock', 'web'].flatMap((d) => sourceFiles(path.join(REPO, 'desktop', d, 'src'), ['.rs'])),
     // The native Android app (added 10 Nov) ships to other people's phones
     // too, so the 11 Nov fork-leak review added it here.
@@ -120,10 +126,10 @@ test("text that runs in a fork names none of Mike's machines or addresses", () =
     ...['ios/Threadbear', 'ios/ThreadbearKit/Sources', 'ios/NotificationService'].flatMap((d) => sourceFiles(path.join(REPO, d), ['.swift'])),
     ...sourceFiles(path.join(REPO, 'web/src'), ['.ts', '.tsx']),
     ...sourceFiles(path.join(REPO, 'convex'), ['.ts']).filter((f) => !f.includes('/_generated/')),
-  ].filter((f) => !/\/Automation[^/]*\.swift$/.test(f) && !/\.test\.tsx?$/.test(f));
+  ].filter((f) => !/\.test\.tsx?$/.test(f));
   const found: string[] = [];
   for (const file of files) {
-    const lines = fs.readFileSync(file, 'utf8').split('\n');
+    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
     const end = file.endsWith('.rs') ? lines.findIndex((l) => /^\s*#\[cfg\(test\)\]/.test(l)) : -1;
     lines.slice(0, end < 0 ? undefined : end).forEach((line, i) => {
       // A comment says why, for whoever reads the code; Markdown has none.
@@ -132,4 +138,22 @@ test("text that runs in a fork names none of Mike's machines or addresses", () =
     });
   }
   assert.deepEqual(found, []);
+});
+
+// The repo is public and forked, so a real address of Mike's in it is in
+// every copy for good. 21 Nov 2026: two docs named his real tailnet (the
+// `tail…` part of bruce's and the Pixel's MagicDNS names). Write
+// `<tailnet>` or `example` instead; secrets are GitHub push protection's job.
+test('the repo names no real tailnet', () => {
+  const FAKE = new Set(['example', 'tail1', 'tail1234', 'x']);
+  const r = spawnSync('git', ['grep', '-hoIE', '[A-Za-z0-9-]+\\.ts\\.net'], { cwd: REPO, encoding: 'utf8' });
+  assert.ok(r.status === 0 || r.status === 1, r.stderr);
+  const real = new Set(
+    r.stdout
+      .split('\n')
+      .filter(Boolean)
+      .map((name) => name.replace(/\.ts\.net$/, ''))
+      .filter((tailnet) => !FAKE.has(tailnet)),
+  );
+  assert.deepEqual([...real], [], 'a real tailnet name is in the repo: write <tailnet> or example.ts.net');
 });

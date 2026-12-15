@@ -1,13 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ClaudeNormalizer, wroteFromResult, type NormalizerContext } from '../../src/adapters/claude/normalize.ts';
+import { fileContext } from '../../src/adapters/context.ts';
 import type { AdapterOutput } from '../../src/adapters/types.ts';
 import { saveBase64Image } from '../../src/media.ts';
 import { checkEvent } from '../helpers/protocol-check.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 const FIX = path.join(import.meta.dirname, '..', 'fixtures');
 
@@ -307,6 +309,10 @@ test('TodoWrite and Task tools become plan.updated', () => {
     parent_tool_use_id: null,
   });
   assert.deepEqual(events(outs)[1], { type: 'plan.updated', entries: [{ text: 'Read code', status: 'completed' }, { text: 'Fix bug', status: 'in_progress' }] });
+  // The model's input as written, before the CLI checks it (R15): a null
+  // or string entry reads as an empty one, not a throw that ends the CLI.
+  outs = n.handle({ type: 'assistant', message: { id: 'm1b', content: [{ type: 'tool_use', id: 'td2', name: 'TodoWrite', input: { todos: [null, 'x', { content: 'Fix bug', status: 'pending' }] } }] }, parent_tool_use_id: null });
+  assert.deepEqual(events(outs).find((e) => e.type === 'plan.updated')?.entries.at(-1), { text: 'Fix bug', status: 'pending' });
 
   n.handle({ type: 'assistant', message: { id: 'm2', content: [{ type: 'tool_use', id: 'tc', name: 'TaskCreate', input: { subject: 'Write tests', description: 'd' } }] }, parent_tool_use_id: null });
   outs = n.handle({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tc', content: 'Task #1 created' }] }, tool_use_result: { task: { id: '1', subject: 'Write tests' } }, parent_tool_use_id: null });
@@ -527,12 +533,47 @@ test('output the CLI saved to a file is copied into the thread and pointed at', 
   let r = events(outs)[0];
   assert.deepEqual([r.text, r.truncated, r.blobPath], [preview, true, '/blobs/tu1.txt']);
   assert.equal(c.copied.tu1, '/acct/projects/x/tool-results/b1.txt');
-  // Without the structured field, the path in the preview is used.
+  // Without the structured field, a path in the text is only what the tool
+  // printed (an agent can print one naming the runner's secrets, R15): the
+  // preview stays as the result and nothing is copied.
   n.handle({ type: 'assistant', message: { id: 'm2', content: [{ type: 'tool_use', id: 'tu2', name: 'Bash', input: { command: 'cat big' } }] }, parent_tool_use_id: null });
-  outs = n.handle({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu2', content: preview }] }, parent_tool_use_id: null });
+  outs = n.handle({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu2', content: preview }] }, tool_use_result: { stdout: preview, stderr: '' }, parent_tool_use_id: null });
   r = events(outs)[0];
-  assert.equal(r.blobPath, '/blobs/tu2.txt');
-  assert.equal(c.copied.tu2, '/acct/projects/x/tool-results/b1.txt');
+  assert.deepEqual([r.text, r.truncated, r.blobPath], [preview, false, undefined]);
+  assert.equal(c.copied.tu2, undefined);
+});
+
+test("copyBlob copies only the CLI's own saved output from the login's projects folder", () => {
+  const root = tmpDir('tb-copyblob-');
+  const config = path.join(root, 'claude-1');
+  const saved = path.join(config, 'projects', '-x', 'sess', 'tool-results');
+  const secrets = path.join(root, 'home', 'secrets');
+  fs.mkdirSync(saved, { recursive: true });
+  fs.mkdirSync(secrets, { recursive: true });
+  fs.writeFileSync(path.join(saved, 'b1.txt'), 'full output');
+  fs.writeFileSync(path.join(secrets, 'runner-token'), 'tbk_secret');
+  const blobs = path.join(root, 'blobs');
+  const c = fileContext(root, path.join(root, 'media'), blobs, undefined, config);
+  // The CLI's own file is copied.
+  const copy = c.copyBlob('tu1', path.join(saved, 'b1.txt'));
+  assert.equal(copy && fs.readFileSync(copy, 'utf8'), 'full output');
+  // Anything else isn't: a file outside projects/, one not in a
+  // tool-results folder, a link or a hard link from there to a secret.
+  assert.equal(c.copyBlob('tu2', path.join(secrets, 'runner-token')), null);
+  fs.writeFileSync(path.join(config, 'projects', '-x', 'sess', 'loose.txt'), 'x');
+  assert.equal(c.copyBlob('tu3', path.join(config, 'projects', '-x', 'sess', 'loose.txt')), null);
+  fs.symlinkSync(path.join(secrets, 'runner-token'), path.join(saved, 'link.txt'));
+  assert.equal(c.copyBlob('tu4', path.join(saved, 'link.txt')), null);
+  fs.linkSync(path.join(secrets, 'runner-token'), path.join(saved, 'hard.txt'));
+  assert.equal(c.copyBlob('tu5', path.join(saved, 'hard.txt')), null);
+  // A fifo would block the runner: refused, not opened blocking.
+  if (process.platform !== 'win32') {
+    execFileSync('mkfifo', [path.join(saved, 'pipe.txt')]);
+    assert.equal(c.copyBlob('tu6', path.join(saved, 'pipe.txt')), null);
+  }
+  // Without the login's folder nothing is copied.
+  assert.equal(fileContext(root, path.join(root, 'media'), blobs).copyBlob('tu7', path.join(saved, 'b1.txt')), null);
+  assert.deepEqual(fs.readdirSync(blobs), ['tu1.txt']);
 });
 
 test('sub-agents: started, progress and finish become subagent updates (recorded run)', () => {
@@ -542,6 +583,7 @@ test('sub-agents: started, progress and finish become subagent updates (recorded
   const first = ups.filter((u) => u.id === 'ab1373fe8b7475ff5');
   assert.deepEqual(first[0], {
     id: 'ab1373fe8b7475ff5',
+    runId: '0mvq9jtf0-7c8d0b07',
     started: true,
     status: 'running',
     background: true,
@@ -577,6 +619,20 @@ test('sub-agents: failed and killed, nested, and one a resumed CLI reports', () 
   assert.deepEqual(ups(sys('task_notification', { task_id: 'old', status: 'stopped', summary: '' })), [{ id: 'old', status: 'stopped' }]);
 });
 
+test('sub-agents: resumed task generations survive normalization and late old completions are ignored', () => {
+  const n = new ClaudeNormalizer(ctx());
+  const ups = (msg: Record<string, unknown>) => n.handle(msg).filter((o): o is Extract<AdapterOutput, { kind: 'subagent' }> => o.kind === 'subagent').map((o) => o.update);
+  const started = (runId: string, toolUseId: string) => sys('task_started', { task_id: 'worker', run_id: runId, task_type: 'local_agent', subagent_type: 'coordinator-worker', tool_use_id: toolUseId, description: 'Read marker' });
+  assert.equal(ups(started('run-001', 'first'))[0].runId, 'run-001');
+  const resumed = ups(started('run-002', 'resume'))[0];
+  assert.equal(resumed.runId, 'run-002');
+  assert.equal(resumed.itemId, 'resume');
+  assert.deepEqual(n.handle(sys('task_notification', { task_id: 'worker', run_id: 'run-001', status: 'completed', summary: 'Old result' })), [], 'a late result also creates no stale wake note');
+  assert.deepEqual(ups(sys('task_updated', { task_id: 'worker', run_id: 'run-001', patch: { status: 'completed' } })), []);
+  assert.deepEqual(ups(sys('task_updated', { task_id: 'worker', run_id: 'run-002', patch: { status: 'running' } })), [{ id: 'worker', runId: 'run-002', status: 'running' }]);
+  assert.deepEqual(ups(sys('task_notification', { task_id: 'worker', run_id: 'run-002', status: 'completed', summary: 'New result' })), [{ id: 'worker', runId: 'run-002', status: 'completed', summary: 'New result' }]);
+});
+
 test("sub-agents: the model comes from its own replies, and a change of model is reported", () => {
   const n = new ClaudeNormalizer(ctx());
   const ups = (m: Record<string, unknown>) => n.handle(m).filter((o) => o.kind === 'subagent').map((o) => (o as any).update);
@@ -599,6 +655,17 @@ test('init reports the session and the version of the CLI running it', () => {
   ]);
   // An older CLI without the field just reports the session.
   assert.ok(!n.handle({ type: 'system', subtype: 'init', session_id: 's1', model: 'x' }).some((o) => o.kind === 'cliVersion'));
+});
+
+test('a result before any init still marks the CLI as started once', () => {
+  const n = new ClaudeNormalizer(ctx());
+  const out = n.handle({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'Error: could not verify worktree /w for resume', duration_ms: 4 });
+  assert.deepEqual(out.map((o) => o.kind), ['result', 'cliVersion']);
+  assert.deepEqual(out[1], { kind: 'cliVersion' });
+  assert.ok(!n.handle({ type: 'result', subtype: 'success', is_error: false, duration_ms: 3 }).some((o) => o.kind === 'cliVersion'));
+  const m = new ClaudeNormalizer(ctx());
+  m.handle({ type: 'system', subtype: 'init', session_id: 's1', model: 'x', claude_code_version: '2.1.339' });
+  assert.ok(!m.handle({ type: 'result', subtype: 'success', is_error: false, duration_ms: 3 }).some((o) => o.kind === 'cliVersion'));
 });
 
 // Opus 5.5 (with summarised thinking) at times sends its reply as a

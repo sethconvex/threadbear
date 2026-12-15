@@ -5,6 +5,7 @@ import type { SpawnOptions, SpawnedProcess } from '@anthropic-ai/claude-agent-sd
 import type { Logger } from './log.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import { IS_WINDOWS } from './platform.ts';
+import { unwrapped } from './background.ts';
 import { parseProcesses, powershellPath, win32Helper } from './win32-helper.ts';
 import crypto from 'node:crypto';
 
@@ -18,7 +19,9 @@ type Group = { pgid: number; lstart: string } & Started;
 // (JobControl), by name.
 // exited: the CLI has gone, and the entry is kept only until its job has
 // been ended (a failure is tried again at the next start).
-type Entry = { pid: number; command: string; startedAt: string; lstart?: string; started?: string; groups?: Group[]; threadId?: string; job?: string; exited?: boolean };
+// alsoJobs: a job a first try took the CLI into before failing (still the
+// thread's, for the RPC's look).
+export type Entry = { pid: number; command: string; startedAt: string; lstart?: string; started?: string; groups?: Group[]; threadId?: string; job?: string; alsoJobs?: string[]; exited?: boolean };
 
 // Windows' stand-in for a CLI's process group: a Job Object, made by the
 // runner's helper (win32-helper.ps1) as the CLI starts. Ending it ends
@@ -26,8 +29,11 @@ type Entry = { pid: number; command: string; startedAt: string; lstart?: string;
 // taskkill /T can't find once a parent has gone. Tests pass a stand-in.
 // What a CLI starts before it's in its job (Node can't start a process
 // suspended, so the job comes a few milliseconds after the CLI, longer
-// while the helper is busy) isn't in it, and outlives it as before: a gap
-// in clean-up, not a boundary anything relies on (Codex's review).
+// while the helper is busy) is swept in with it by the helper, by parent;
+// one whose parent has already gone isn't found. The RPC's look at who's
+// calling relies on the job too (peer.ts, Daybreak finding 177), so a
+// thread's CLI the helper couldn't put in a job (tried twice) is stopped
+// (killUnjobbed) rather than left running outside it.
 // assign answers the start time (a FILETIME) of the process it put in the
 // job, so the runner can tell it was the CLI (Codex's review, 18 Nov:
 // asked asynchronously, the pid could have been reused by then). forget
@@ -45,7 +51,7 @@ type Entry = { pid: number; command: string; startedAt: string; lstart?: string;
 const NOT_AFTER_SLACK_MS = 20;
 const NOT_AFTER_MARGIN_MS = 5;
 // Holds the thread, event loop included, until Date.now() reaches ms.
-export function sleepUntil(ms: number): void {
+function sleepUntil(ms: number): void {
   const wait = ms - Date.now();
   if (wait > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
 }
@@ -79,6 +85,12 @@ export class ProcessRegistry {
   private entries = new Map<number, Entry>();
   private scanTimer?: NodeJS.Timeout;
   private scanning = false;
+  // Authorization entries come only from a live, challenge-authenticated peer.
+  foreignEntries?: (fresh?: boolean) => Promise<Entry[]>;
+
+  authorizationEntries(): Entry[] {
+    return structuredClone([...this.entries.values(), ...this.lingering]);
+  }
 
   // `name` is children.json for the runner that owns the data dir. A
   // draining runner (docs/protocol/updates.md, "Handovers") moves its list to
@@ -201,14 +213,41 @@ export class ProcessRegistry {
       },
       (e) => {
         this.assigning.delete(entry);
-        this.log.warn('could not put a CLI in a job of its own; taskkill /T still stops it', { pid: entry.pid, error: String(e) });
         // Refused (a name someone else made, a process that isn't the CLI):
         // never ended.
         this.dropJob(entry);
+        // A thread's CLI outside a job is one whose processes the RPC can't
+        // place once their parents have gone (Git Bash's do at each exec).
+        // Tried once more, under a new name (the helper may have been
+        // restarted mid-question); then stopped, so the thread's turn fails
+        // rather than run unplaceable.
+        const live = entry.threadId && !entry.exited && this.entries.get(entry.pid) === entry;
+        if (live && this.jobs && !this.retriedJobs.has(entry)) {
+          this.retriedJobs.add(entry);
+          // The first may have taken the CLI before failing (its handle in
+          // the CLI keeps it): still this thread's (Codex's and Gemini's
+          // reviews).
+          (entry.alsoJobs ??= []).push(job);
+          const again = newJobName();
+          entry.job = again;
+          this.save();
+          this.log.warn("could not put a thread's CLI in a job of its own; trying again", { pid: entry.pid, threadId: entry.threadId, error: String(e) });
+          this.settleJob(entry, again, this.jobs.assign(entry.pid, again, notAfter), notAfter);
+          return;
+        }
+        if (live) {
+          this.log.warn("could not put a thread's CLI in a job of its own; stopping it", { pid: entry.pid, threadId: entry.threadId, error: String(e) });
+          this.killUnjobbed(entry.pid);
+        } else {
+          this.log.warn('could not put a CLI in a job of its own; taskkill /T still stops it', { pid: entry.pid, error: String(e) });
+        }
       },
     );
     this.settling.set(entry, settled);
-    void settled.finally(() => this.settling.delete(entry));
+    // Only its own: a retry's has taken its place by then (Gemini's review).
+    void settled.finally(() => {
+      if (this.settling.get(entry) === settled) this.settling.delete(entry);
+    });
   }
 
   private dropJob(entry: Entry): void {
@@ -258,6 +297,21 @@ export class ProcessRegistry {
     return undefined;
   }
 
+  // The thread whose CLI's Windows job this is (Local\threadbear-job-<hex>):
+  // this runner's own CLIs (one that has exited stays until its job is
+  // ended), or a draining runner's, from its list beside this one.
+  // Everything a CLI starts is in its job and can't leave it, so this places
+  // a process whatever its parents (Daybreak finding 177).
+  async threadOfJob(name: string): Promise<string | undefined> {
+    for (const e of [...this.entries.values(), ...this.lingering]) if (e.threadId && (e.job === name || e.alsoJobs?.includes(name))) return e.threadId;
+    for (const fresh of [false, true]) {
+      for (const e of await this.foreignEntries?.(fresh) ?? []) {
+        if (e.threadId && (e.lstart || e.started) && (e.job === name || e.alsoJobs?.includes(name))) return e.threadId;
+      }
+    }
+    return undefined;
+  }
+
   // The thread a live CLI was started for: this runner's own (gone from the
   // map when it exits), or one a draining runner still has (its list is kept
   // beside this one, where a recycled pid wouldn't have the same start time).
@@ -280,21 +334,22 @@ export class ProcessRegistry {
       }
       return own.threadId;
     }
-    let names: string[];
-    try {
-      names = fs.readdirSync(path.dirname(this.file)).filter((n) => /^children-\d+\.json$/.test(n));
-    } catch {
-      return undefined;
+    let stale = false;
+    for (const fresh of [false, true]) {
+      stale = false;
+      for (const e of await this.foreignEntries?.(fresh) ?? []) {
+        if (e.pid !== pid || e.exited || !e.threadId || !(e.lstart || e.started)) continue;
+        if (created) {
+          if ((await this.confirmStart(e, created)) !== false) return e.threadId;
+        } else {
+          const info = processInfo(pid);
+          if (info && sameStart(e, info)) return e.threadId;
+        }
+        stale = true;
+      }
     }
-    for (const n of names) {
-      const entries = readJsonSync<Entry[]>(path.join(path.dirname(this.file), n));
-      const e = Array.isArray(entries) ? entries.find((x) => x?.pid === pid) : undefined;
-      if (!e?.threadId) continue;
-      if (created) {
-        if ((await this.confirmStart(e, created)) !== false) return e.threadId;
-        throw new StaleProcess(pid);
-      } else if (!(e.lstart || e.started) || sameStart(e, processInfo(pid))) return e.threadId;
-    }
+    // A stale cache is refreshed once before closing a recycled PID.
+    if (stale) throw new StaleProcess(pid);
     return undefined;
   }
 
@@ -332,6 +387,11 @@ export class ProcessRegistry {
     if (!startedAt({ lstart: now }, created) || !sameStartTime(e.lstart, now)) return false;
     this.confirmed.set(key, now);
     return now;
+  }
+
+  // Every group noted for the CLI's tool commands, running or not.
+  groupsOf(pid: number): number[] {
+    return (this.entries.get(pid)?.groups ?? []).map((g) => g.pgid);
   }
 
   // Groups the CLI's tool commands ran in that are still running.
@@ -396,6 +456,10 @@ export class ProcessRegistry {
   // The jobs (Windows) of CLIs that are gone. A job's name is the runner's,
   // random, so ending one can only reach what's in it, never a reused pid.
   jobs?: JobControl = IS_WINDOWS ? helperJobs : undefined;
+  private retriedJobs = new WeakSet<Entry>();
+  // How a thread's CLI that couldn't be put in its job is stopped (tests
+  // pass a stand-in).
+  killUnjobbed: (pid: number) => void = (pid) => void killTreeWindows(pid);
 
   // CLIs being put in their jobs, and exited ones whose jobs haven't been
   // ended yet.
@@ -403,10 +467,21 @@ export class ProcessRegistry {
   private settling = new Map<Entry, Promise<unknown>>();
   private lingering = new Set<Entry>();
 
-  // True once the job has ended (or had nothing left in it).
-  private endJob(name: string, pid?: number): Promise<boolean> {
+  // 'ended' once the job has ended, with everything in it. 'missing' when
+  // no job has that name any more: its name went with the last handle to
+  // it, which only the helper held, so a helper that has stopped since (a
+  // question timed out, the runner crashed) leaves its processes running
+  // in a job no one can reach. Those are left to the pid-based clean-up,
+  // which checks each is still the process it was; there's nothing to end
+  // later either (review, 23 Nov 2026: taken as ended, they survived).
+  // false when it couldn't be ended now, to try again at the next start.
+  private endJob(name: string, pid?: number): Promise<'ended' | 'missing' | false> {
     return (this.jobs ?? helperJobs).end(name).then(
-      () => true,
+      (r) => {
+        if (r !== 'missing') return 'ended' as const;
+        this.log.warn("a CLI's job had gone (its helper stopped); what it held is stopped by pid where it can be", { pid });
+        return 'missing' as const;
+      },
       (e) => {
         this.log.warn("could not end a CLI's job; it's tried again at the next start", { pid, error: String(e) });
         return false;
@@ -438,8 +513,8 @@ export class ProcessRegistry {
     for (const e of previous) {
       if (!e || typeof e.pid !== 'number' || e.exited) continue;
       // Its job has ended, and with it the CLI: its pid may be anyone's now.
-      if (IS_WINDOWS && e.job && ended[jobbed.indexOf(e)]) continue;
-      if (sameGroup({ pgid: e.pid, lstart: e.lstart ?? '', started: e.started }, e.lstart || e.started ? undefined : path.basename(e.command ?? ''))) targets.push(e.pid);
+      if (e.job && ended[jobbed.indexOf(e)] === 'ended') continue;
+      if (sameGroup({ pgid: e.pid, lstart: e.lstart ?? '', started: e.started, startedAt: e.startedAt }, e.lstart || e.started ? undefined : path.basename(e.command ?? ''))) targets.push(e.pid);
       for (const g of e.groups ?? []) if (sameGroup(g)) targets.push(g.pgid);
     }
     for (const pgid of targets) {
@@ -447,7 +522,9 @@ export class ProcessRegistry {
       killGroup(pgid, 'SIGTERM');
     }
     await waitGone(targets, graceMs);
-    const stubborn = targets.filter((p) => groupAlive(p));
+    // On Windows the first round was already taskkill /F, so a second could
+    // only reach a process that took a pid freed since (FORCE_AGAIN).
+    const stubborn = FORCE_AGAIN ? targets.filter((p) => groupAlive(p)) : [];
     for (const pgid of stubborn) killGroup(pgid, 'SIGKILL');
     await waitGone(stubborn, 2000);
     this.entries.clear();
@@ -478,16 +555,23 @@ export class ProcessRegistry {
     }));
     // A CLI whose job has ended is gone, and its pid may be someone else's
     // by now (Codex's review): only the others get taskkill.
-    const done = new Set(jobbed.filter((_, i) => ended[i]).map((e) => e.pid));
-    const pids = this.pids().filter((p) => !(IS_WINDOWS && done.has(p)));
+    const done = new Set(jobbed.filter((_, i) => ended[i] === 'ended').map((e) => e.pid));
+    const pids = this.pids().filter((p) => !done.has(p));
     const groups = pids.flatMap((pid) => [pid, ...this.toolGroups(pid)]);
     for (const pgid of groups) killGroup(pgid, 'SIGTERM');
     await waitGone(groups, graceMs);
-    for (const pgid of groups) if (groupAlive(pgid)) killGroup(pgid, 'SIGKILL');
+    if (FORCE_AGAIN) for (const pgid of groups) if (groupAlive(pgid)) killGroup(pgid, 'SIGKILL');
     this.entries.clear();
     this.save();
   }
 }
+
+// Whether stragglers get a second, forced round after the grace. Not on
+// Windows: killGroup is taskkill /T /F there, forced already, and nothing
+// holds a pid as a process group does on a Mac, so a pid still alive after
+// it may be another process's by now (Codex's review, 23 Nov 2026: a CLI
+// whose job had gone now reaches this).
+const FORCE_AGAIN = !IS_WINDOWS;
 
 async function waitGone(pgids: number[], ms: number): Promise<void> {
   const deadline = Date.now() + ms;
@@ -527,12 +611,19 @@ export function groupAlive(pgid: number): boolean {
   }
 }
 
+// Windows' own taskkill, never one found on PATH (Gemini's review of
+// finding 177: a thread's CLI that couldn't be put in a job is stopped with
+// it, and a folder ahead of System32 on PATH could hold another).
+function taskkillPath(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows', 'System32', 'taskkill.exe');
+}
+
 // Windows ends a process and everything it started in one go. There's no
 // gentler signal for a console program: SIGTERM is a hard kill there too.
 // Only a pid the runner started and still has recorded reaches this.
 function killTreeWindows(pid: number): boolean {
   try {
-    execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    execFileSync(taskkillPath(), ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
     return true;
   } catch {
     return false;
@@ -540,7 +631,7 @@ function killTreeWindows(pid: number): boolean {
 }
 
 // True if the group is alive and still the one that was recorded.
-function sameGroup(g: Group, commandHint?: string): boolean {
+function sameGroup(g: Group & { startedAt?: string }, commandHint?: string): boolean {
   if (!g || typeof g.pgid !== 'number' || g.pgid <= 1 || !groupAlive(g.pgid)) return false;
   const leader = processInfo(g.pgid);
   // A pid is reused on Windows, and nothing holds it as a group does on a
@@ -554,6 +645,7 @@ function sameGroup(g: Group, commandHint?: string): boolean {
 }
 
 const C_LOCALE = { ...process.env, LC_ALL: 'C' };
+const UTC_C_LOCALE = { ...C_LOCALE, TZ: 'UTC0' };
 
 // A process's identity is its pid and when it started, kept in records
 // (run/runner.pid, children*.json) that outlive the runner. lstart is ps's
@@ -566,6 +658,10 @@ const C_LOCALE = { ...process.env, LC_ALL: 'C' };
 // boot id stops a record from before a reboot matching a new process.
 // Records keep lstart as well, as older releases (a rollback, a handover's
 // other runner) read only that.
+// On macOS lstart is in the Mac's time zone, so it changes when the zone does
+// (Perth to Sydney on 6 Dec 2026 made every thread's CLI look recycled, and
+// every tb call failed). There started is "utc:" and the start in seconds
+// since 1970, read with TZ=UTC0, which doesn't.
 export type Started = { started?: string };
 export type ProcessInfo = { pgid: number; lstart: string; command: string } & Started;
 
@@ -579,21 +675,57 @@ export function processInfo(pid: number): ProcessInfo | null {
       // exited just after ps, or /proc couldn't say), so keep the other
       // rather than answer "gone": sameGroup takes a gone leader as its
       // group being the recorded one, which a stale record mustn't get.
+      // On macOS the UTC reading comes first and the local one must be the
+      // same process (group, command, and start moved by a real UTC
+      // offset), or the pid may have changed hands between them: read
+      // again. If they never agree (a process renaming itself, an odd TZ
+      // in the runner's environment) the local reading stands alone, as
+      // before utc: was added; never null, which sameGroup takes for gone.
       const before = linuxStart(pid);
-      const out = execFileSync('/bin/ps', ['-o', 'pgid=,lstart=,command=', '-p', String(pid)], { encoding: 'utf8', env: C_LOCALE }).trim();
+      const utc = process.platform === 'linux' ? undefined : psRow(pid, UTC_C_LOCALE);
+      const info = psRow(pid, C_LOCALE);
       const after = linuxStart(pid);
-      if (before && after && before !== after && tries < 3) continue;
-      // lstart is five fields in the C locale: "Mon Oct 26 15:04:05 2026".
-      const m = /^(\d+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d+)\s+(.*)$/.exec(out);
-      if (!m) return null;
-      const info = { pgid: Number(m[1]), lstart: m[2].replace(/\s+/g, ' '), command: m[3] };
+      const agree = utc !== undefined && sameRow(utc, info);
+      if (((before && after && before !== after) || (utc !== undefined && !agree)) && tries < 3) continue;
+      if (!info) return null;
       if (before && after && before !== after) return null; // a pid recycled three times over
-      const started = before ?? after;
+      const started = before ?? after ?? (agree ? `utc:${lstartSeconds(utc!.lstart)}` : undefined);
       return started ? { ...info, started } : info;
     }
   } catch {
     return null;
   }
+}
+
+// One ps reading; throws if the process is gone.
+function psRow(pid: number, env: NodeJS.ProcessEnv): ProcessInfo | null {
+  const out = execFileSync('/bin/ps', ['-o', 'pgid=,lstart=,command=', '-p', String(pid)], { encoding: 'utf8', env }).trim();
+  // lstart is five fields in the C locale: "Mon Oct 26 15:04:05 2026".
+  const m = /^(\d+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d+)\s+(.*)$/.exec(out);
+  return m ? { pgid: Number(m[1]), lstart: m[2].replace(/\s+/g, ' '), command: m[3] } : null;
+}
+
+// The same process read in UTC and in local time.
+function sameRow(utc: ProcessInfo | null, local: ProcessInfo | null): boolean {
+  if (!utc || !local || utc.pgid !== local.pgid || utc.command !== local.command) return false;
+  const at = lstartSeconds(utc.lstart);
+  const there = lstartSeconds(local.lstart);
+  return at !== undefined && there !== undefined && isUtcOffset(there - at);
+}
+
+// lstart ("Sun Dec 6 07:30:11 2026", whitespace already squeezed) as seconds
+// since 1970, taking its wall-clock time as UTC.
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function lstartSeconds(s: string): number | undefined {
+  const m = /^[A-Z][a-z]{2} ([A-Z][a-z]{2}) (\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/.exec(s);
+  const month = m ? MONTHS.indexOf(m[1]) : -1;
+  if (!m || month < 0) return undefined;
+  return Date.UTC(Number(m[6]), month, Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5])) / 1000;
+}
+
+// Every UTC offset in use is a whole number of quarter hours from -12:00 to +14:00.
+function isUtcOffset(seconds: number): boolean {
+  return seconds % 900 === 0 && seconds >= -12 * 3600 && seconds <= 14 * 3600;
 }
 
 // The start time (as a 100 ns count since 1601, which is exact and has no
@@ -695,10 +827,26 @@ export function startOf(info: ProcessInfo): { lstart: string } & Started {
 // checked on that alone; one an older runner wrote has only lstart. If /proc
 // couldn't say either side of ps (it shouldn't, for our own processes), a
 // record with started falls back to lstart, which is how it always was.
-export function sameStart(recorded: { lstart?: string } & Started, info: ProcessInfo | null | undefined): boolean {
+// A record from before utc: (lstart alone) was written in whatever zone the
+// Mac was in then. With startedAt (a CLI's, noted just after the spawn) it
+// matches when the process's UTC start is within five minutes of that and its
+// lstart is that start moved by a real UTC offset, to the second: a moved
+// zone still matches, a recycled pid doesn't, even one with the same local
+// time after a DST change. Without startedAt (a tool group, which the sweep
+// kills) it must match exactly, as before. anyZone (the runner lock, where a
+// live runner taken for gone means two on one data dir) also lets it match
+// at any real UTC offset, about a hundred seconds in 26 hours where it was one.
+export function sameStart(recorded: { lstart?: string; startedAt?: string } & Started, info: ProcessInfo | null | undefined, anyZone = false): boolean {
   if (!info) return false;
   if (recorded.started && info.started) return recorded.started === info.started;
-  return Boolean(recorded.lstart) && sameStartTime(recorded.lstart!, info.lstart);
+  if (!recorded.lstart) return false;
+  const utc = recorded.started ? null : /^utc:(\d+)$/.exec(info.started ?? '');
+  const then = lstartSeconds(recorded.lstart);
+  const noted = recorded.startedAt ? Date.parse(recorded.startedAt) / 1000 : NaN;
+  if (!utc || then === undefined || (Number.isNaN(noted) && !anyZone)) return sameStartTime(recorded.lstart, info.lstart);
+  const at = Number(utc[1]);
+  if (!isUtcOffset(then - at)) return false;
+  return Number.isNaN(noted) || Math.abs(noted - at) <= 300;
 }
 
 let bootId: string | undefined;
@@ -731,6 +879,55 @@ export function psTable(): Promise<{ pid: number; ppid: number; pgid: number }[]
   });
 }
 
+// ps's etime ([[dd-]hh:]mm:ss) in seconds, or undefined.
+export function etimeSeconds(etime: string): number | undefined {
+  const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(etime.trim());
+  if (!m) return undefined;
+  return Number(m[1] ?? 0) * 86_400 + Number(m[2] ?? 0) * 3600 + Number(m[3]) * 60 + Number(m[4]);
+}
+
+// Whether a process that started at or after `since` (ms, two seconds' slack
+// for ps's whole seconds) is still running below `pid`, or in one of
+// its own group or `groups` (the tool command groups ProcessRegistry.scan
+// noted for it), which keep a worker whose shell has exited and left it to
+// launchd. A recycled group id can only make it wait longer: how an
+// agent's shell tool that has gone silent is told from one still running a
+// command (the ACP stall watchdog). Zombies don't count. undefined where it
+// can't be told (Windows, ps failing), which callers take as "maybe".
+export function descendantStartedSince(pid: number, since: number, groups: number[] = [], now = Date.now()): Promise<boolean | undefined> {
+  if (IS_WINDOWS) return Promise.resolve(undefined);
+  return new Promise((resolve) => {
+    execFile('/bin/ps', ['-axo', 'pid=,ppid=,pgid=,etime=,stat='], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 30_000 }, (err, stdout) => {
+      if (err) return resolve(undefined);
+      type Row = { pid: number; pgid: number; fresh: boolean };
+      const kids = new Map<number, Row[]>();
+      // The agent's own group too: a non-detached shell's worker stays in it.
+      const inGroups = new Set([pid, ...groups].filter((g) => g > 1));
+      for (const line of stdout.split('\n')) {
+        const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)/.exec(line);
+        const secs = m ? etimeSeconds(m[4]!) : undefined;
+        // Not the runner, and not the agent itself (it leads its own group).
+        if (!m || secs === undefined || Number(m[1]) === process.pid || Number(m[1]) === pid) continue;
+        const row = { pid: Number(m[1]), pgid: Number(m[3]), fresh: !m[5]!.startsWith('Z') && now - secs * 1000 >= since - 2000 };
+        if (row.fresh && inGroups.has(row.pgid)) return resolve(true);
+        const list = kids.get(Number(m[2])) ?? [];
+        list.push(row);
+        kids.set(Number(m[2]), list);
+      }
+      const seen = new Set<number>();
+      const stack = [...(kids.get(pid) ?? [])];
+      while (stack.length) {
+        const p = stack.pop()!;
+        if (seen.has(p.pid)) continue;
+        seen.add(p.pid);
+        if (p.fresh) return resolve(true);
+        stack.push(...(kids.get(p.pid) ?? []));
+      }
+      resolve(false);
+    });
+  });
+}
+
 // spawnClaudeCodeProcess implementation for the SDK. threadId goes in the
 // spawn and exit log lines, so `tb logs --thread` shows a CLI crashing.
 export function groupSpawner(
@@ -750,7 +947,8 @@ export function groupSpawner(
       windowsHide: true,
     });
     const pid = child.pid;
-    if (pid) registry.add(pid, opts.command, threadId);
+    // The agent's own name, not taskpolicy's or nice's, as they exec it.
+    if (pid) registry.add(pid, unwrapped(opts.command, opts.args), threadId);
     log.info('spawned CLI', { threadId, pid, cwd: opts.cwd });
     let buf = '';
     child.stderr?.setEncoding('utf8');

@@ -11,24 +11,22 @@ struct AskNotesTests {
         let ask = try JSONDecoder().decode(PhoneAsk.self, from: Data(json.utf8))
         #expect(ask.note(0) == "One thread that moves")
         #expect(ask.note(1) == "The old one is archived")
-        #expect(ask.hasNotes)
     }
 
     @Test func notesThatDontLineUpOrAreBlankAreNone() {
-        #expect(!PhoneAsk(action: "x", options: ["A", "B"], optionNotes: ["only one"]).hasNotes)
+        #expect(PhoneAsk(action: "x", options: ["A", "B"], optionNotes: ["only one"]).note(0) == nil)
         #expect(PhoneAsk(action: "x", options: ["A", "B"], optionNotes: ["", " "]).note(0) == nil)
-        #expect(!PhoneAsk(action: "x", reply: "done", optionNotes: ["a"]).hasNotes, "a reply-only ask has no options to note")
-        #expect(!PhoneAsk(action: "x", options: ["A"]).hasNotes)
+        #expect(PhoneAsk(action: "x", reply: "done", optionNotes: ["a"]).note(0) == nil, "a reply-only ask has no options to note")
+        #expect(PhoneAsk(action: "x", options: ["A"]).note(0) == nil)
     }
 
-    /// Where each answer is already built (backend API 81): rows, marked Ready.
-    @Test func builtAnswersAreReadyAndDrawRows() throws {
+    /// `optionBuilt` (backend API 141) says where each answer is already
+    /// built; `built` gives the place only when the list has one per option.
+    @Test func builtAnswersAreReady() throws {
         let json = #"{"action":"Which layout?","options":["Grid","Cards"],"optionBuilt":["/tmp/slot-3",""],"suggested":0}"#
         let ask = try JSONDecoder().decode(PhoneAsk.self, from: Data(json.utf8))
         #expect(ask.built(0) == "/tmp/slot-3")
         #expect(ask.built(1) == nil)
-        #expect(!ask.hasNotes)
-        #expect(ask.hasRows)
-        #expect(!PhoneAsk(action: "x", options: ["A", "B"], optionBuilt: ["only one"]).hasRows)
+        #expect(PhoneAsk(action: "x", options: ["A", "B"], optionBuilt: ["only one"]).built(0) == nil)
     }
 }

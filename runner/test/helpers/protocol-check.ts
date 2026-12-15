@@ -2,12 +2,13 @@
 // tests and the real end-to-end suite, so both hold the runner to the same
 // contract the app is built against.
 import path from 'node:path';
+import { WAIT_STATES } from '../../src/wait-state.ts';
 
 type Obj = Record<string, any>;
 
 const TOOL_KINDS = ['command', 'read', 'edit', 'write', 'search', 'web', 'mcp', 'task', 'todo', 'image', 'other'];
 const STATUSES = ['idle', 'starting', 'running', 'waiting', 'error', 'stopped'];
-const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
 const PROVIDERS = ['claude', 'codex'];
 const ERROR_KINDS = ['usageLimit', 'contextWindow', 'auth'];
 const WINDOW_KINDS = ['five_hour', 'weekly', 'weekly_model', 'daily', 'monthly', 'allowance', 'other'];
@@ -180,10 +181,11 @@ export function checkSummary(t: Obj): string[] {
   if (t.preview.length > 140 || t.preview.includes('\n')) problems.push('preview too long or multi-line');
   if (t.keywords !== undefined && (!isStr(t.keywords) || !t.keywords || t.keywords.length > 200 || t.keywords !== t.keywords.toLowerCase() || /\s{2}|\n/.test(t.keywords))) problems.push('keywords');
   if (t.asked !== undefined && (!isStr(t.asked) || !t.asked || t.asked.length > 140 || t.asked.includes('\n'))) problems.push('asked');
-  if (t.request !== undefined && (!isStr(t.request) || !t.request || t.request.length > 200 || t.request.includes('\n'))) problems.push('request');
   if (t.title.length > 200) problems.push('title');
   for (const k of ['model', 'modelInUse', 'snoozedUntil', 'archivedAt', 'nativeSessionId']) if (t[k] !== undefined && !isStr(t[k])) problems.push(k);
+  if (t.waitState !== undefined && !(typeof t.waitState === 'string' && t.waitState in WAIT_STATES)) problems.push('waitState');
   if (t.archivedBy !== undefined && (!['mike', 'agent', 'threadbear'].includes(t.archivedBy as string) || t.archivedAt === undefined)) problems.push('archivedBy');
+  if (t.quietlyArchived !== undefined && (!isIso(t.quietlyArchived?.at) || !isStr(t.quietlyArchived?.why) || t.archivedAt === undefined || Object.keys(t.quietlyArchived).some((k) => !['at', 'why'].includes(k)))) problems.push('quietlyArchived');
   if (t.archiveVerdict !== undefined && (!['worked', 'didntWork', 'notNeeded', 'didntNeedToSee', 'gladISaw', 'notSure'].includes(t.archiveVerdict as string) || t.archivedAt === undefined)) problems.push('archiveVerdict');
   if (t.poolId !== undefined && (!isStr(t.poolId) || !t.poolId)) problems.push('poolId');
   if (t.carryOnAtReset !== undefined && t.carryOnAtReset !== false) problems.push('carryOnAtReset');
@@ -320,10 +322,10 @@ export function checkSummary(t: Obj): string[] {
   }
   const allowed = new Set([
     'id', 'title', 'cwd', 'accountId', 'provider', 'model', 'permissionMode', 'status', 'live', 'needsYou', 'createdAt', 'updatedAt',
-    'lastActivityAt', 'snoozedUntil', 'snoozedUntilRestart', 'snoozedUntilRelease', 'archivedAt', 'archivedBy', 'archiveVerdict', 'starredAt', 'preview', 'lastSeq', 'lastSeenSeq', 'nativeSessionId', 'contextTokens', 'costUsd',
-    'poolId', 'waitingForRoom', 'carryOnAtReset', 'waitingForNetwork', 'wakeWhen', 'waitingOn', 'awaitingAppRestart',
+    'lastActivityAt', 'snoozedUntil', 'snoozedUntilRestart', 'snoozedUntilRelease', 'waitState', 'archivedAt', 'archivedBy', 'archiveVerdict', 'quietlyArchived', 'starredAt', 'preview', 'lastSeq', 'lastSeenSeq', 'nativeSessionId', 'contextTokens', 'costUsd',
+    'poolId', 'waitingForRoom', 'carryOnAtReset', 'waitingForNetwork', 'wakeWhen', 'waitingOn', 'awaitingAppRestart', 'awaitingRuns',
     'effort', 'modelInUse', 'effortInUse', 'contextWindow', 'panels', 'actions', 'hooks', 'patches', 'background', 'subagents', 'projects', 'worktree',
-    'needs', 'asks', 'asksSeq', 'highlightsAt', 'panelRequest', 'share', 'startedBy', 'asked', 'request', 'keywords', 'looseEnds',
+    'needs', 'asks', 'asksSeq', 'highlightsAt', 'panelRequest', 'share', 'startedBy', 'asked', 'keywords', 'looseEnds',
   ]);
   for (const k of Object.keys(t)) if (!allowed.has(k)) problems.push(`unexpected field ${k}`);
   return problems;
@@ -362,7 +364,8 @@ function checkUsage(u: Obj): string[] {
     }
   }
   if (!isIso(u.readAt)) problems.push('usage.readAt');
-  if (u.source !== 'tokenStats' && u.source !== 'live') problems.push('usage.source');
+  if (u.source !== 'tokenStats' && u.source !== 'live' && u.source !== 'shared') problems.push('usage.source');
+  if (u.spendLimitUntil !== undefined && !isIso(u.spendLimitUntil)) problems.push('usage.spendLimitUntil');
   for (const k of ['stale', 'blocked']) if (u[k] !== undefined && typeof u[k] !== 'boolean') problems.push(`usage.${k}`);
   if (u.notice !== undefined && !isStr(u.notice)) problems.push('usage.notice');
   return problems;
@@ -415,7 +418,7 @@ export function checkPanel(p: Obj): string[] {
   if (p.kind === 'url' && !isStr(p.url)) problems.push('url (required for kind url)');
   for (const k of ['url', 'note', 'projectId', 'icon', 'iconFile', 'summary']) if (p[k] !== undefined && !isStr(p[k])) problems.push(k);
   if (p.badge !== undefined && !(Number.isInteger(p.badge) && p.badge > 0)) problems.push('badge');
-  if (p.convex !== undefined && !(isStr(p.convex?.deployment) && isStr(p.convex?.deploymentUrl) && Object.keys(p.convex).length === 2)) problems.push('convex');
+  if (p.convex !== undefined && !(isStr(p.convex?.deployment) && isStr(p.convex?.deploymentUrl) && Object.keys(p.convex).every((k) => ['deployment', 'deploymentUrl', 'team', 'project'].includes(k) && isStr(p.convex[k])))) problems.push('convex');
   const allowed = new Set(['id', 'title', 'kind', 'url', 'icon', 'iconFile', 'patch', 'projectId', 'note', 'badge', 'summary', 'convex', 'from']);
   for (const k of Object.keys(p)) if (!allowed.has(k)) problems.push(`unexpected field ${k}`);
   return problems;

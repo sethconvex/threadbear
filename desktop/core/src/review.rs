@@ -88,13 +88,16 @@ impl ReviewDraft {
         {
             return false;
         }
-        if self.images.len() > crate::reducer::REVIEW_REPLY_IMAGES_MAX {
+        if self.images.len() > crate::reducer::REVIEW_REPLY_IMAGES_MAX
+            || self.marks.len() > crate::reducer::REVIEW_MARKS_MAX
+        {
             return false;
         }
         !self.picked_ids.is_empty()
             || self.none
             || self.has_reply()
             || !self.images.is_empty()
+            || !self.marks.is_empty()
             || self.has_notes()
     }
 
@@ -102,9 +105,26 @@ impl ReviewDraft {
     /// copies of the ones pasted (runner/reviews.ts keepReplyImages), so the
     /// draft it saved names them there.
     pub fn same_but_picture_copies(&self, other: &ReviewDraft) -> bool {
+        let cut_outs = |d: &ReviewDraft| {
+            d.marks
+                .iter()
+                .map(|m| m.image.is_some())
+                .collect::<Vec<_>>()
+        };
         self.images.len() == other.images.len()
+            && cut_outs(self) == cut_outs(other)
             && ReviewDraft {
                 images: other.images.clone(),
+                marks: self
+                    .marks
+                    .iter()
+                    .zip(&other.marks)
+                    .map(|(mine, theirs)| crate::reducer::UserMark {
+                        image: theirs.image.clone(),
+                        ..mine.clone()
+                    })
+                    .chain(self.marks.iter().skip(other.marks.len()).cloned())
+                    .collect(),
                 ..self.clone()
             } == *other
     }
@@ -144,6 +164,12 @@ impl ReviewDraft {
         if self.none {
             out.insert("none".into(), json!(true));
         }
+        // Always, empty too, as with pictures: a runner keeps the saved marks
+        // for a draft without the key, so taking the last one away says [].
+        out.insert(
+            "marks".into(),
+            Value::Array(self.marks.iter().map(mark_json).collect()),
+        );
         Value::Object(out)
     }
 
@@ -163,8 +189,27 @@ impl ReviewDraft {
             reply: (!reply.is_empty()).then(|| reply.to_owned()),
             images: self.images.clone(),
             none: self.none,
+            marks: self.marks.clone(),
         }
     }
+}
+
+/// One of Mike's marks as `reviews.save` takes it.
+pub fn mark_json(mark: &crate::reducer::UserMark) -> Value {
+    let mut out = json!({
+        "n": mark.n,
+        "kind": mark.kind.name(),
+        "optionId": mark.option_id,
+        "shot": mark.shot,
+        "box": mark.bbox,
+    });
+    if !mark.path.is_empty() {
+        out["path"] = json!(mark.path);
+    }
+    if let Some(image) = &mark.image {
+        out["image"] = crate::inline_chips::image_json(image);
+    }
+    out
 }
 
 // ---------------------------------------------------------------- options and shots
@@ -188,8 +233,10 @@ impl ReviewOption {
         if self.shots.is_empty() {
             vec![ReviewShot {
                 title: None,
+                note: None,
                 image: self.image.clone(),
                 media: None,
+                marks: Vec::new(),
             }]
         } else {
             self.shots.clone()
@@ -198,6 +245,30 @@ impl ReviewOption {
 
     pub fn shot_count(&self) -> usize {
         self.shots.len().max(1)
+    }
+
+    /// Its note with each shot's own after it, named by the shot, for where
+    /// an option's words are all in one place (the comparison board). A
+    /// review beside the thread puts each under its shot instead.
+    pub fn words(&self) -> Option<String> {
+        let mut parts: Vec<String> = self
+            .note
+            .iter()
+            .filter(|n| !n.trim().is_empty())
+            .cloned()
+            .collect();
+        let count = self.shots.len();
+        for (i, shot) in self.shots.iter().enumerate() {
+            let Some(note) = shot.note.as_deref().filter(|n| !n.trim().is_empty()) else {
+                continue;
+            };
+            let name = shot
+                .title
+                .clone()
+                .unwrap_or_else(|| format!("{} of {count}", i + 1));
+            parts.push(format!("**{name}:** {note}"));
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 
     /// One of its shots, or its first when there's no such one.
@@ -216,6 +287,15 @@ impl ReviewShot {
         self.media
             .as_ref()
             .filter(|m| m.media_type.starts_with("video/"))
+            .map(|m| m.path.as_str())
+    }
+
+    /// The sound to play, when the shot is one (MP3, M4A, AAC or WAV): its
+    /// image is then its waveform.
+    pub fn audio(&self) -> Option<&str> {
+        self.media
+            .as_ref()
+            .filter(|m| m.media_type.starts_with("audio/"))
             .map(|m| m.path.as_str())
     }
 
@@ -281,6 +361,53 @@ pub fn status_text(review: &DesignReview) -> &'static str {
 /// The header's button for reviews still waiting (`PendingReviewsButton`).
 pub fn pending_button_title(count: u64) -> String {
     format!("Review design options ({count})")
+}
+
+/// Singular and plural noun for a review's options, based on what kind of media
+/// every shot holds: `"sound"`/`"sounds"`, `"video"`/`"videos"`, `"page"`/`"pages"`,
+/// `"image"`/`"images"`, or `"option"`/`"options"` when mixed or empty.
+pub fn options_noun(review: &DesignReview) -> (&'static str, &'static str) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Image,
+        Video,
+        Audio,
+        Page,
+    }
+    let mut seen: Option<Kind> = None;
+    for opt in &review.options {
+        for shot in opt.all_shots() {
+            let kind = if shot.audio().is_some() {
+                Kind::Audio
+            } else if shot.video().is_some() {
+                Kind::Video
+            } else if shot.page().is_some() {
+                Kind::Page
+            } else {
+                Kind::Image
+            };
+            match seen {
+                None => seen = Some(kind),
+                Some(prev) if prev == kind => {}
+                Some(_) => return ("option", "options"),
+            }
+        }
+    }
+    match seen {
+        Some(Kind::Audio) => ("sound", "sounds"),
+        Some(Kind::Video) => ("video", "videos"),
+        Some(Kind::Page) => ("page", "pages"),
+        Some(Kind::Image) => ("image", "images"),
+        None => ("option", "options"),
+    }
+}
+
+/// Count + media-aware noun for a review's options: `"8 sounds"`, `"1 video"`,
+/// `"4 images"`, `"3 options"`.
+pub fn options_count(review: &DesignReview) -> String {
+    let n = review.options.len();
+    let (singular, plural) = options_noun(review);
+    format!("{n} {}", if n == 1 { singular } else { plural })
 }
 
 /// The review a `review:` link names (an id or the start of one), from what
@@ -712,6 +839,48 @@ impl ReviewSession {
         self.edit(next)
     }
 
+    /// The reply box's words and pictures, and which of Mike's marks still
+    /// have their chip in it: a mark whose chip was deleted goes.
+    pub fn set_reply_with_marks(
+        &mut self,
+        text: &str,
+        images: Vec<ImageRef>,
+        marks_kept: &[u32],
+    ) -> bool {
+        if !self.editable() {
+            return false;
+        }
+        let mut next = self.draft.clone();
+        next.reply = (!text.is_empty()).then(|| text.to_owned());
+        next.images = images;
+        next.marks.retain(|m| marks_kept.contains(&m.n));
+        self.edit(next)
+    }
+
+    /// One of Mike's marks, drawn on the canvas.
+    pub fn add_mark(&mut self, mark: crate::reducer::UserMark) -> bool {
+        if !self.editable() || self.draft.marks.len() >= crate::reducer::REVIEW_MARKS_MAX {
+            return false;
+        }
+        let mut next = self.draft.clone();
+        next.marks.push(mark);
+        self.edit(next)
+    }
+
+    /// A mark's cut-out, once the runner has it.
+    pub fn set_mark_image(&mut self, n: u32, image: ImageRef) -> bool {
+        if !self.editable() || !self.draft.marks.iter().any(|m| m.n == n) {
+            return false;
+        }
+        let mut next = self.draft.clone();
+        for m in &mut next.marks {
+            if m.n == n {
+                m.image = Some(image.clone());
+            }
+        }
+        self.edit(next)
+    }
+
     pub fn set_note(&mut self, text: &str, id: &str) -> bool {
         if !self.editable() {
             return false;
@@ -916,7 +1085,21 @@ impl ReviewSession {
         self.conflict = false;
         self.error = None;
         self.dirty = true;
+        self.cache_draft(false);
         true
+    }
+
+    /// Replace the local draft with the latest copy from the runner.
+    pub fn use_latest(&mut self) {
+        self.draft = self
+            .review
+            .response
+            .clone()
+            .unwrap_or_else(|| self.review.draft.clone());
+        self.dirty = false;
+        self.conflict = false;
+        self.error = None;
+        self.clear_cache();
     }
 
     // The latest copy.
@@ -929,6 +1112,13 @@ impl ReviewSession {
         }
         let advanced = latest.revision > self.review.revision;
         self.review = latest;
+        // Fewer options than the one on the stage (the runner drops one whose
+        // picture is gone): back to all of them rather than a blank stage.
+        if self.focused >= self.review.options.len() {
+            self.focused = 0;
+            self.shot = 0;
+            self.show_all();
+        }
         if !self.dirty {
             // The runner keeps the draft trimmed, so our own save comes back
             // without the space Voice Type leaves after the words. Taking that
@@ -1122,7 +1312,16 @@ impl ReviewSession {
             }
             return;
         }
-        let shots = self.review.options[self.focused].shot_count();
+        // A newer copy can have fewer options than the one it was on.
+        let Some(shots) = self
+            .review
+            .options
+            .get(self.focused)
+            .map(ReviewOption::shot_count)
+        else {
+            self.show_all();
+            return;
+        };
         if direction > 0 {
             if self.shot + 1 < shots {
                 self.enlarge(self.focused, self.shot + 1);
@@ -1258,26 +1457,19 @@ impl GalleryLayout {
     }
 }
 
-/// Where a review's window opens (`ReviewWindowController.frame`): 90% of
-/// the screen, centred, so a border of the desktop shows round it; no bigger
-/// than `REVIEW_WINDOW_MOST` on a huge display, where 90% would be a wall of
-/// image. Beside the thread as a tab the images were too small to compare
-/// (Mike, 30 Oct).
-pub const REVIEW_WINDOW_MOST: (f64, f64) = (2400., 1500.);
+/// Where a review's window opens: all of the screen's room (inside the menu
+/// bar and Dock), as an ordinary window you can still move, resize and dock,
+/// not a full-screen Space. It used to be 90% with the desktop showing round
+/// it, capped on huge displays; Mike wanted the most room to compare in
+/// (25 Nov). Beside the thread as a tab the images were too small (30 Oct).
 pub const REVIEW_WINDOW_LEAST: (f64, f64) = (780., 650.);
 
 pub fn window_frame(visible: Rect) -> Rect {
-    let width = (visible.width * 0.9).min(REVIEW_WINDOW_MOST.0);
-    let height = (visible.height * 0.9).min(REVIEW_WINDOW_MOST.1);
-    let (mid_x, mid_y) = (
-        visible.x + visible.width / 2.,
-        visible.y + visible.height / 2.,
-    );
     Rect {
-        x: (mid_x - width / 2.).round(),
-        y: (mid_y - height / 2.).round(),
-        width: width.round(),
-        height: height.round(),
+        x: visible.x.round(),
+        y: visible.y.round(),
+        width: visible.width.round(),
+        height: visible.height.round(),
     }
 }
 
@@ -2060,9 +2252,40 @@ mod tests {
     fn shot(title: Option<&str>, name: &str) -> ReviewShot {
         ReviewShot {
             title: title.map(str::to_owned),
+            note: None,
             image: image(name),
             media: None,
+            marks: Vec::new(),
         }
+    }
+
+    // A shot's own note (Mike, 4 Dec 2026: notes that point at nothing, as
+    // for a sound): the pane shows it under the shot, and where an option's
+    // words are in one place it follows the option's, named by its shot.
+    #[test]
+    fn an_options_words_carry_each_shots_note() {
+        let mut a = option("A");
+        a.note = None;
+        assert_eq!(a.words(), None);
+        a.note = Some("Keeps the menu.".into());
+        assert_eq!(a.words().as_deref(), Some("Keeps the menu."));
+        a.shots = vec![
+            shot(None, "A1"),
+            shot(Some("Its sound"), "A2"),
+            shot(None, "A3"),
+        ];
+        a.shots[1].note = Some("A double knock.".into());
+        a.shots[2].note = Some("  ".into());
+        assert_eq!(
+            a.words().as_deref(),
+            Some("Keeps the menu.\n\n**Its sound:** A double knock.")
+        );
+        a.note = None;
+        a.shots[2].note = Some("Quieter.".into());
+        assert_eq!(
+            a.words().as_deref(),
+            Some("**Its sound:** A double knock.\n\n**3 of 3:** Quieter.")
+        );
     }
 
     fn design(options: Vec<ReviewOption>) -> DesignReview {
@@ -2129,6 +2352,32 @@ mod tests {
         review.revision += 1;
         review.draft = draft.normalized();
         review
+    }
+
+    /// A newer copy with fewer options (the runner drops one whose picture
+    /// is gone) leaves the stage on an option that isn't there: the arrows
+    /// indexed past the end.
+    #[test]
+    fn the_arrows_survive_a_copy_with_fewer_options() {
+        let mut s = session(rail());
+        s.enlarge(3, 1);
+        let mut fewer = rail();
+        fewer.options.truncate(1);
+        fewer.revision = 2;
+        s.receive(fewer);
+        assert_eq!(s.visible_indices(), vec![0], "all of them: the one");
+        s.browse(1);
+        s.enlarge(0, 0);
+        s.receive({
+            let mut none = rail();
+            none.options.truncate(1);
+            none.revision = 3;
+            none
+        });
+        s.browse(-1);
+        s.browse(0);
+        s.jump(1);
+        assert_eq!(s.focused_option().map(|o| o.id.as_str()), Some("A"));
     }
 
     // The draft.
@@ -2199,7 +2448,7 @@ mod tests {
         .to_json();
         assert_eq!(
             none,
-            json!({ "notes": {}, "pickedIds": [], "images": [], "none": true })
+            json!({ "notes": {}, "pickedIds": [], "images": [], "none": true, "marks": [] })
         );
     }
 
@@ -2246,16 +2495,32 @@ mod tests {
     fn a_shot_can_be_a_video_or_a_page_with_its_still() {
         let video = ReviewShot {
             title: None,
+            note: None,
             image: image("a"),
             media: Some(ImageRef::new("/a.mp4", "video/mp4")),
+            marks: Vec::new(),
         };
         let page = ReviewShot {
             title: None,
+            note: None,
             image: image("p"),
             media: Some(ImageRef::new("/p/index.html", "text/html")),
+            marks: Vec::new(),
+        };
+        let sound = ReviewShot {
+            title: None,
+            note: None,
+            image: image("s"),
+            media: Some(ImageRef::new("/bed.m4a", "audio/mp4")),
+            marks: Vec::new(),
         };
         assert_eq!((video.video(), video.page()), (Some("/a.mp4"), None));
         assert_eq!((page.video(), page.page()), (None, Some("/p/index.html")));
+        assert_eq!(
+            (sound.audio(), sound.video(), sound.page()),
+            (Some("/bed.m4a"), None, None)
+        );
+        assert_eq!((video.audio(), page.audio()), (None, None));
         assert_eq!(
             page.image.path, "/nonexistent/p.png",
             "the still stays the image, for thumbnails"
@@ -2867,29 +3132,21 @@ mod tests {
     }
 
     #[test]
-    fn the_window_opens_on_ninety_percent_of_the_screen_centred_and_capped() {
-        let laptop = window_frame(Rect {
+    fn the_window_opens_filling_the_screens_room() {
+        let laptop = Rect {
             x: 0.,
-            y: 0.,
+            y: 25.,
             width: 1512.,
-            height: 944.,
-        });
-        assert_eq!((laptop.width, laptop.height), (1361., 850.));
-        assert!(
-            (laptop.x + laptop.width / 2. - 756.).abs() <= 1.
-                && (laptop.y + laptop.height / 2. - 472.).abs() <= 1.
-        );
-        let huge = window_frame(Rect {
+            height: 919.,
+        };
+        assert_eq!(window_frame(laptop), laptop);
+        let huge = Rect {
             x: -1000.,
             y: 200.,
             width: 5120.,
             height: 2160.,
-        });
-        assert_eq!((huge.width, huge.height), REVIEW_WINDOW_MOST);
-        assert!(
-            (huge.x + huge.width / 2. - 1560.).abs() <= 1.
-                && (huge.y + huge.height / 2. - 1280.).abs() <= 1.
-        );
+        };
+        assert_eq!(window_frame(huge), huge, "no cap on a big display");
     }
 
     // The shot zoomed in, after ReviewWindowTests' stage tests. A phone's
@@ -3587,5 +3844,71 @@ mod tests {
             (short.title, short.note),
             ("é".repeat(200), Some("ü".repeat(4000)))
         );
+    }
+
+    #[test]
+    fn options_count_matches_media_kind() {
+        let make = |medias: &[Option<(&str, &str)>]| {
+            let options: Vec<_> = medias
+                .iter()
+                .enumerate()
+                .map(|(i, media)| {
+                    let mut shot = serde_json::json!({
+                        "image": { "path": "/tmp/still.png" },
+                    });
+                    if let Some((mime, path)) = media {
+                        shot["media"] = serde_json::json!({ "path": path, "mediaType": mime });
+                    }
+                    serde_json::json!({
+                        "id": format!("O{i}"),
+                        "title": format!("Option {i}"),
+                        "image": { "path": "/tmp/still.png" },
+                        "shots": [shot],
+                    })
+                })
+                .collect();
+            let raw = serde_json::json!({
+                "id": "r",
+                "title": "Test",
+                "status": "pending",
+                "revision": 1,
+                "options": options,
+            });
+            DesignReview::decode(&raw).expect("decoded review")
+        };
+        assert_eq!(
+            options_count(&make(&[
+                Some(("audio/mpeg", "/tmp/a.mp3")),
+                Some(("audio/wav", "/tmp/b.wav")),
+            ])),
+            "2 sounds"
+        );
+        assert_eq!(
+            options_count(&make(&[Some(("audio/mpeg", "/tmp/a.mp3"))])),
+            "1 sound"
+        );
+        assert_eq!(
+            options_count(&make(&[
+                Some(("video/mp4", "/tmp/a.mp4")),
+                Some(("video/quicktime", "/tmp/b.mov")),
+            ])),
+            "2 videos"
+        );
+        assert_eq!(
+            options_count(&make(&[
+                Some(("text/html", "/tmp/a.html")),
+                Some(("text/html", "/tmp/b.html")),
+            ])),
+            "2 pages"
+        );
+        assert_eq!(options_count(&make(&[None, None, None, None])), "4 images");
+        assert_eq!(
+            options_count(&make(&[
+                Some(("text/html", "/tmp/a.html")),
+                Some(("video/mp4", "/tmp/b.mp4")),
+            ])),
+            "2 options"
+        );
+        assert_eq!(options_count(&make(&[])), "0 options");
     }
 }

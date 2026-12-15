@@ -233,9 +233,13 @@ impl Threadbear {
             return;
         }
         cx.notify();
-        let client = self.client.clone();
+        let going = crate::call_action(
+            self.client.clone(),
+            "schedules.run",
+            json!({ "scheduleId": id }),
+        );
         cx.spawn(async move |this, cx| {
-            let res = call(client, "schedules.run", json!({ "scheduleId": id })).await;
+            let res = going.await;
             this.update(cx, |this, cx| {
                 this.scheduled.busy.remove(&key);
                 match res {
@@ -266,14 +270,13 @@ impl Threadbear {
         self.replace_schedule(guess.clone(), false);
         self.scheduled.busy.insert(key.clone());
         cx.notify();
-        let client = self.client.clone();
+        let going = crate::call_action(
+            self.client.clone(),
+            "schedules.update",
+            json!({ "scheduleId": id, "paused": paused }),
+        );
         cx.spawn(async move |this, cx| {
-            let res = call(
-                client,
-                "schedules.update",
-                json!({ "scheduleId": id, "paused": paused }),
-            )
-            .await;
+            let res = going.await;
             this.update(cx, |this, cx| {
                 this.scheduled.busy.remove(&key);
                 match res {
@@ -343,9 +346,13 @@ impl Threadbear {
         };
         let schedule = self.scheduled.list.remove(index);
         cx.notify();
-        let client = self.client.clone();
+        let going = crate::call_action(
+            self.client.clone(),
+            "schedules.delete",
+            json!({ "scheduleId": id }),
+        );
         cx.spawn(async move |this, cx| {
-            let res = call(client, "schedules.delete", json!({ "scheduleId": id })).await;
+            let res = going.await;
             this.update(cx, |this, cx| {
                 match res {
                     Ok(_) => this.scheduled.list.retain(|s| s.id != id),
@@ -1039,6 +1046,23 @@ pub(crate) fn editor_automation(
         return editor.update(cx, |e, cx| {
             e.pick_model_titled(title, cmd["under"].as_str(), cx)
         });
+    }
+    // The open editor's "Star each new thread", and its Save.
+    if cmd.get("starThreads").is_some() || cmd["save"].as_bool() == Some(true) {
+        let editor = app
+            .read(cx)
+            .schedule_editor
+            .clone()
+            .ok_or("no schedule editor")?;
+        editor.update(cx, |e, cx| {
+            if let Some(on) = cmd["starThreads"].as_bool() {
+                e.set_star_threads(on, cx);
+            }
+            if cmd["save"].as_bool() == Some(true) {
+                e.save_now(window, cx);
+            }
+        });
+        return Ok(json!("ok"));
     }
     match cmd["id"].as_str() {
         Some(id) => {

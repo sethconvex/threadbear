@@ -138,7 +138,7 @@ pub(crate) struct TourState {
     pub(crate) intros_off: bool,
     /// What the intros watch, as of the last frame: the sidebar's view and
     /// the panels under the threads.
-    watched: Option<(SidebarMode, bool, bool, bool)>,
+    watched: Option<(SidebarMode, bool, bool)>,
     pools_seen: usize,
     /// The first-run check has been made this launch.
     checked_new: bool,
@@ -187,7 +187,6 @@ impl Threadbear {
             Target::SetupPanel => Some(shell::SETUP),
             Target::Panel("usage") => Some(shell::USAGE),
             Target::Panel("updates") => Some(shell::UPDATES),
-            Target::Panel("connectors") => Some(shell::CONNECTORS),
             _ => None,
         };
         let Some(panel) = panel else {
@@ -280,7 +279,7 @@ impl Threadbear {
                             .collect();
                         this.tour.samples = samples.iter().map(|t| t.id.clone()).collect();
                         for t in samples {
-                            this.threads.insert(t.id.clone(), std::sync::Arc::new(t));
+                            this.store_reply_summary(t);
                         }
                         // The step on show may want one open or hovered.
                         if this.tour.tour.is_on() && this.tour.tour.intro.is_none() {
@@ -288,7 +287,11 @@ impl Threadbear {
                         }
                     }
                     // A runner from before `threads.samples`: on without them.
-                    Err(e) => eprintln!("threads.samples failed: {}", e.message),
+                    Err(e) => {
+                        use std::io::Write as _;
+                        let _ =
+                            writeln!(std::io::stderr(), "threads.samples failed: {}", e.message);
+                    }
                 }
                 cx.notify();
             })
@@ -365,7 +368,12 @@ impl Threadbear {
             )
             .await
             {
-                eprintln!("removing the tour's samples failed: {}", e.message);
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "removing the tour's samples failed: {}",
+                    e.message
+                );
             }
         })
         .detach();
@@ -554,7 +562,6 @@ impl Threadbear {
             self.mode,
             dock.is_showing(shell::USAGE),
             dock.is_showing(shell::UPDATES),
-            dock.is_showing(shell::CONNECTORS),
         );
         let was = self.tour.watched.replace(now);
         if let Some(was) = was {
@@ -564,14 +571,11 @@ impl Threadbear {
                     SidebarMode::Scheduled => due.push(Intro::Scheduled),
                     SidebarMode::Projects => due.push(Intro::Projects),
                     SidebarMode::Librarian => due.push(Intro::Librarian),
-                    SidebarMode::Inbox | SidebarMode::Recipes | SidebarMode::Feed => {}
+                    SidebarMode::Recipes => due.push(Intro::Recipes),
+                    SidebarMode::Inbox | SidebarMode::LivePages => {}
                 }
             }
-            for (on, w, intro) in [
-                (now.1, was.1, Intro::Usage),
-                (now.2, was.2, Intro::Updates),
-                (now.3, was.3, Intro::Connectors),
-            ] {
+            for (on, w, intro) in [(now.1, was.1, Intro::Usage), (now.2, was.2, Intro::Updates)] {
                 if on && !w {
                     due.push(intro);
                 }
@@ -1151,7 +1155,7 @@ pub(crate) fn prominent_button(
         .text_size(px(13.))
         .whitespace_nowrap()
         .bg(accent)
-        .text_color(gpui_kit::white())
+        .text_color(style::on_accent_text(cx))
         .when(enabled, |b| {
             b.cursor_pointer()
                 .active(move |s| s.bg(accent.opacity(0.85)))

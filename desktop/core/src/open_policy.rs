@@ -47,20 +47,84 @@ pub enum LinkKind {
 
 /// The longest link looked at (`LinkPolicy.web`'s limit).
 const MAX_LINK: usize = 8_192;
+/// The longest link that asks: its question shows all of it, and has to fit
+/// on the screen, in an alert that doesn't scroll (Daybreak 167; Gemini's
+/// review). A real `mailto:` or app link is a few hundred at most.
+pub const MAX_ASK_LINK: usize = 1_024;
+
+/// Whether `text` has a character that hides or reorders what's around it:
+/// a control (a line break, a tab), a bidi override or isolate, a zero-width
+/// or other format character (Unicode's Cf), a line or paragraph separator.
+/// A link with one, asked about, could show one thing and open another
+/// (Daybreak 167, 22 Nov 2026). Android and the iPhone ask Unicode for the
+/// same categories.
+pub fn hides_text(text: &str) -> bool {
+    text.chars().any(hides)
+}
+
+/// One character `hides_text` looks for.
+fn hides(c: char) -> bool {
+    c.is_control()
+        || matches!(c as u32,
+            0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x890..=0x891 | 0x8E2 | 0x180E
+            | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F
+            | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
+}
+
+/// A character that shows as nothing in a file's name, though it isn't one
+/// `hides_text` looks for: the rest of Unicode's default ignorables (the
+/// blank fillers, the combining grapheme joiner, Khmer's silent vowels,
+/// variation selectors, the unassigned ones a later Unicode may use),
+/// Braille's empty pattern and the object replacement character, which
+/// AppKit draws as nothing. A run of them reads as a gap that could push a
+/// name's real ending out of sight, or sits unseen in a name that then reads
+/// as another's (Codex's and Gemini's reviews of the Daybreak 235 fix).
+/// Spaces aren't among them: they show as what they are, and the Mac's own
+/// screenshots have a narrow no-break one (U+202F) before "PM".
+fn blank(c: char) -> bool {
+    let v = c as u32;
+    crate::reducer::card_text::is_default_ignorable(v) || v == 0x2800 || v == 0xFFFC
+}
+
+/// Whether a file's name or path has a character `visible` would spell out.
+pub fn hides_in_name(text: &str) -> bool {
+    text.chars().any(|c| hides(c) || blank(c))
+}
+
+/// `text` for a question or a note, with every character that hides or
+/// reorders text (`hides_text`, a blank filler) spelled out as `[U+202E]`,
+/// so a file's name, its folder or its app reads as the characters it has,
+/// in the order it has them: a right-to-left override in
+/// `report\u{202E}fdp.command` would show it as `reportdnammoc.pdf`, and a
+/// line break could start a line of its own (Daybreak 235, 7 Dec 2026).
+pub fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if hides(c) || blank(c) {
+            out.push_str(&format!("[U+{:04X}]", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
 
 /// What `url` is. A link with no scheme is a path, relative or not; the
 /// caller resolves a relative one against the thread's folder.
 pub fn link_kind(url: &str) -> LinkKind {
+    // Checked as given, before the spaces round it are trimmed: a tab or
+    // line break at either end is refused, not cleaned (Codex's review).
+    if url.encode_utf16().count() > MAX_LINK || hides_text(url) {
+        return LinkKind::Refuse;
+    }
     let url = url.trim();
-    if url.is_empty() || url.len() > MAX_LINK || url.chars().any(char::is_control) {
+    if url.is_empty() {
         return LinkKind::Refuse;
     }
     match scheme(url) {
         // A link to a place in the page itself (`#usage`) names no file.
-        None => match url_path(url) {
-            path if path.is_empty() => LinkKind::Refuse,
-            path => LinkKind::File(path),
-        },
+        None => file_kind(url_path(url)),
         Some(s) if s == "http" || s == "https" => {
             if crate::reducer::event::is_web_address(url) {
                 LinkKind::Web(url.to_owned())
@@ -91,20 +155,34 @@ pub fn link_kind(url: &str) -> LinkKind {
             } else {
                 path
             };
-            if path.is_empty() {
-                LinkKind::Refuse
-            } else {
-                LinkKind::File(path)
-            }
+            file_kind(path)
         }
         // A Windows path's drive letter reads as a one-letter scheme.
-        Some(s) if s.len() == 1 && url[2..].starts_with(['/', '\\']) => {
-            LinkKind::File(url.to_owned())
-        }
+        Some(s) if s.len() == 1 && url[2..].starts_with(['/', '\\']) => file_kind(url.to_owned()),
         // A drive-relative path is still a file, never an app's scheme.
         // Its missing root (or an embedded device name) is refused below.
-        Some(s) if cfg!(windows) && s.len() == 1 => LinkKind::File(url.to_owned()),
+        Some(s) if cfg!(windows) && s.len() == 1 => file_kind(url.to_owned()),
+        // Counted as the phones and the website count it (UTF-16).
+        // One that asks is printable ASCII only: a space, a blank filler
+        // (U+2800, U+3164) or a run of wide letters could push the rest of
+        // it out of sight in the question (Gemini's reviews). A real link
+        // percent-encodes anything else.
+        Some(_) if url.len() > MAX_ASK_LINK || !url.bytes().all(|b| (b'!'..=b'~').contains(&b)) => {
+            LinkKind::Refuse
+        }
         Some(_) => LinkKind::Ask(url.to_owned()),
+    }
+}
+
+/// A link's file, looked at again once decoded: `%0A`, `%09` or
+/// `%E2%80%AE` is printable ASCII in the link and a line break, a tab or a
+/// right-to-left override in the name, and a byte that isn't UTF-8 decodes
+/// to U+FFFD, which another file's name could have (Daybreak 235).
+fn file_kind(path: String) -> LinkKind {
+    if path.is_empty() || hides_in_name(&path) || path.contains('\u{FFFD}') {
+        LinkKind::Refuse
+    } else {
+        LinkKind::File(path)
     }
 }
 
@@ -496,14 +574,196 @@ pub fn local_open(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Open the checked file object for a text edit, without another path lookup.
-pub fn local_open_for_write(path: &Path) -> std::io::Result<std::fs::File> {
+/// `read_from` is where `path` led when the text was read (`local_real`), and
+/// `read_id` the file read (`file_id`): a path that leads anywhere else now (a
+/// link swapped in for the file, or for a folder on the way, by an agent that
+/// can only write in the folder) is refused rather than written through, and
+/// so is one never read. A file put back whole at the same place (an
+/// editor's save, `git checkout`) is still the same place, unless it's a
+/// hard link to a file somewhere else too.
+pub fn local_open_for_write(
+    path: &Path,
+    read_from: Option<&Path>,
+    read_id: Option<(u64, u64)>,
+) -> std::io::Result<std::fs::File> {
     #[cfg(windows)]
     {
+        let _ = (read_from, read_id);
         crate::local_path::LocalPath::for_read(path)?.writable()
     }
     #[cfg(not(windows))]
     {
-        std::fs::OpenOptions::new().write(true).open(path)
+        use std::os::unix::fs::MetadataExt;
+        let Some(read_from) = read_from else {
+            return Err(std::io::Error::other(
+                "it couldn't be read, so it isn't written",
+            ));
+        };
+        let real = std::fs::canonicalize(path)?;
+        if read_from != real {
+            return Err(moved_on());
+        }
+        let file = open_real(&real, true)?;
+        let opened = file.metadata()?;
+        if !opened.is_file() {
+            return Err(std::io::Error::other("Not a file"));
+        }
+        if read_id.is_some_and(|id| id != (opened.dev(), opened.ino())) && opened.nlink() > 1 {
+            return Err(moved_on());
+        }
+        // A file now: writes wait again, so a network or FUSE volume can't
+        // say "would block" after the truncate and leave it empty.
+        use std::os::fd::AsRawFd as _;
+        let fd = file.as_raw_fd();
+        // SAFETY: `file` owns `fd`, open for both calls; F_GETFL and F_SETFL
+        // only read and set its status flags.
+        let set = unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) >= 0
+        };
+        if !set {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(file)
+    }
+}
+
+#[cfg(not(windows))]
+fn moved_on() -> std::io::Error {
+    std::io::Error::other("it leads to another file now")
+}
+
+/// `real`, a path with no links in it (`local_real`), opened to write, or to
+/// read: each folder from the root down and the file itself opened without
+/// following a link, so one swapped in anywhere since the look refuses the
+/// open rather than leading somewhere else. Nothing that waits (a pipe).
+#[cfg(not(windows))]
+fn open_real(real: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut names = Vec::new();
+    for part in real.components() {
+        match part {
+            std::path::Component::RootDir => {}
+            std::path::Component::Normal(name) => {
+                names.push(std::ffi::CString::new(name.as_bytes()).map_err(std::io::Error::other)?)
+            }
+            _ => return Err(moved_on()),
+        }
+    }
+    let Some((name, folders)) = names.split_last().filter(|_| real.has_root()) else {
+        return Err(moved_on());
+    };
+    // Folders only searched, not listed: one he can pass through but not
+    // read (0711) still leads to his file.
+    #[cfg(target_os = "macos")]
+    let search = libc::O_SEARCH;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let search = libc::O_PATH | libc::O_DIRECTORY;
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+    let search = libc::O_RDONLY | libc::O_DIRECTORY;
+    // A link where a folder or the file was: ELOOP, or ENOTDIR for a
+    // folder's, said as what it means.
+    let failed = || {
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ELOOP | libc::ENOTDIR) => moved_on(),
+            _ => error,
+        }
+    };
+    // SAFETY: a NUL-terminated literal, alive for the whole call.
+    let root = unsafe { libc::open(c"/".as_ptr(), search | libc::O_CLOEXEC) };
+    if root < 0 {
+        return Err(failed());
+    }
+    // SAFETY: open just returned this fd (checked non-negative above) and
+    // nothing else holds it.
+    let mut dir = unsafe { OwnedFd::from_raw_fd(root) };
+    for folder in folders {
+        // SAFETY: `dir` is an open fd owned here for the whole call, and
+        // `folder` is a NUL-terminated CString that outlives it.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                folder.as_ptr(),
+                search | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(failed());
+        }
+        // SAFETY: openat just returned this fd (checked non-negative above)
+        // and nothing else holds it.
+        dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+    // SAFETY: `dir` is an open fd owned here for the whole call, and `name`
+    // is a NUL-terminated CString that outlives it.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            if write {
+                libc::O_WRONLY
+            } else {
+                libc::O_RDONLY
+            } | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(failed());
+    }
+    // SAFETY: openat just returned this fd (checked non-negative above) and
+    // nothing else holds it, so the File can own it.
+    Ok(std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// The file an open handle is, (device, inode), for `local_open_for_write`
+/// to know it again. None where a save isn't checked that way (Windows).
+pub fn file_id(file: &std::fs::File) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        let _ = file;
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().ok().map(|m| (m.dev(), m.ino()))
+    }
+}
+
+/// `local_open`, of the place `local_real` gave for `path` rather than a new
+/// look up: what's read is the file a save is checked against, so a link
+/// flipped in and out while it loads can't show one file and save to another.
+pub fn local_open_at(path: &Path, real: Option<&Path>) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        let _ = real;
+        local_open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        match real {
+            Some(real) => open_real(real, false),
+            None => local_open(path),
+        }
+    }
+}
+
+/// Where `path` leads, links and all, for `local_open_for_write` to check a
+/// save against. None where that isn't how a save is checked (Windows holds
+/// the path's folders instead).
+pub fn local_real(path: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let _ = path;
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::canonicalize(path).ok()
     }
 }
 
@@ -793,11 +1053,14 @@ fn runs(
     app: Option<OpeningApp>,
 ) -> (Option<String>, Option<TrustedOpener>) {
     let name = file.to_string_lossy();
+    // What's said here is shown in the question, so every name in it is
+    // `visible` (Daybreak 235).
+    let app_name = app.as_ref().map(|a| visible(&a.name)).unwrap_or_default();
     if runs_code(&name) {
         return (
             Some(format!(
                 "It's a .{} file, which runs when it's opened.",
-                extension(file)
+                visible(&extension(file))
             )),
             None,
         );
@@ -822,7 +1085,7 @@ fn runs(
         }
         if app.bundle_id.as_deref().is_some_and(is_code_runner) {
             return (
-                Some(format!("It opens in {}, which runs it.", app.name)),
+                Some(format!("It opens in {app_name}, which runs it.")),
                 None,
             );
         }
@@ -840,8 +1103,7 @@ fn runs(
         {
             return (
                 Some(format!(
-                    "It opens in {}, which opens what's inside it.",
-                    app.name
+                    "It opens in {app_name}, which opens what's inside it."
                 )),
                 None,
             );
@@ -849,7 +1111,7 @@ fn runs(
         // And one pointed at an app that runs scripts or installs what it's given.
         if RUNS_WHAT_ITS_GIVEN.contains(&id.as_str()) {
             return (
-                Some(format!("It opens in {}, which may run it.", app.name)),
+                Some(format!("It opens in {app_name}, which may run it.")),
                 None,
             );
         }
@@ -861,9 +1123,9 @@ fn runs(
             let folder = app
                 .path
                 .parent()
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|p| visible(&p.to_string_lossy()))
                 .unwrap_or_default();
-            return (Some(format!("It opens in {}, an app in {folder}, not one installed where apps go, so opening it would run that app.", app.name)), None);
+            return (Some(format!("It opens in {app_name}, an app in {folder}, not one installed where apps go, so opening it would run that app.")), None);
         }
     }
     // A plain folder goes to the file browser.
@@ -881,7 +1143,7 @@ fn runs(
     }
     let trustable = app.as_ref().and_then(|a| TrustedOpener::new(file, a));
     let opener = app
-        .map(|a| format!(" It opens in {},", a.name))
+        .map(|_| format!(" It opens in {app_name},"))
         .unwrap_or_default();
     (Some(format!("Threadbear can't tell what this kind of file does when it's opened.{opener} which may run what's in it.")), trustable)
 }
@@ -1129,7 +1391,10 @@ pub fn decide_file_trusting(
     app_for: &dyn Fn(&Path) -> Option<OpeningApp>,
     trusted: &[TrustedOpener],
 ) -> FileVerdict {
-    let name = crate::highlights::last_component(path).to_owned();
+    // Every name shown, in a question or a refusal, is `visible`: one a
+    // thread or a project gave could hold a line break or a right-to-left
+    // override that makes it read as something else (Daybreak 235).
+    let name = visible(crate::highlights::last_component(path));
     if origin == Origin::OtherMac {
         return FileVerdict::Refuse(format!("{} is on another Mac, so Threadbear doesn't open it here. It shows in the pane instead.", if name.is_empty() { "That file" } else { &name }));
     }
@@ -1156,7 +1421,7 @@ pub fn decide_file_trusting(
         let real = look
             .resolved
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+            .map(|n| visible(&n.to_string_lossy()))
             .unwrap_or_default();
         return FileVerdict::Refuse(format!("Threadbear can't open {real} on Windows yet: its path is too long, or it's on a network drive."));
     }
@@ -1179,8 +1444,9 @@ pub fn decide_file_trusting(
             let real = look
                 .resolved
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
+                .map(|n| visible(&n.to_string_lossy()))
                 .unwrap_or_default();
+            let resolved = visible(&look.resolved.to_string_lossy());
             let link = if look.linked {
                 format!("\n\n{name} is a link to {real}.")
             } else {
@@ -1190,15 +1456,18 @@ pub fn decide_file_trusting(
                 // The app first, as that's what's being trusted, and a way
                 // not to be asked again for this kind (Mike, 19 Nov: asked
                 // every time for his own Tandem's projects).
-                (Some(kind), Some(app)) => Question {
-                    title: format!("Open in {}?", app.name),
-                    detail: format!("{real} came from a thread. Threadbear doesn't know .{ext} files, and {app} may run what's in them.{link}\n\n{}", look.resolved.to_string_lossy(), ext = kind.extension, app = app.name),
-                    yes: "Open".to_owned(),
-                    always: Some(format!("Always open .{} in {}", kind.extension, app.name)),
-                },
+                (Some(kind), Some(app)) => {
+                    let (app, ext) = (visible(&app.name), visible(&kind.extension));
+                    Question {
+                        title: format!("Open in {app}?"),
+                        detail: format!("{real} came from a thread. Threadbear doesn't know .{ext} files, and {app} may run what's in them.{link}\n\n{resolved}"),
+                        yes: "Open".to_owned(),
+                        always: Some(format!("Always open .{ext} in {app}")),
+                    }
+                }
                 _ => Question {
                     title: format!("Open {real}?"),
-                    detail: format!("{why} It's from a thread, so Threadbear asks before running it.{link}\n\n{}", look.resolved.to_string_lossy()),
+                    detail: format!("{why} It's from a thread, so Threadbear asks before running it.{link}\n\n{resolved}"),
                     yes: "Open".to_owned(),
                     always: None,
                 },
@@ -1211,6 +1480,75 @@ pub fn decide_file_trusting(
             }
         }
     }
+}
+
+/// The longest path a link may open, counted as it's shown: the question
+/// names the real file's whole path, in an alert that doesn't scroll
+/// (`MAX_ASK_LINK`). A Mac's own limit is 1,024 bytes, so none there is cut.
+pub const MAX_LINK_PATH: usize = 1_024;
+
+/// `decide_file` for a file a link names: a reply's link or the path in its
+/// inline code, a page's, a pin's or a patch's link, a path in Terminal.
+/// Both the path as given (decoded already) and the real file it resolves
+/// to, every symlink followed, must have nothing that hides or reorders text
+/// (`hides_in_name`) and fit in `MAX_LINK_PATH`, or it isn't opened: decoding
+/// a `file:` URL, an inline-code path or a Terminal path could otherwise hand
+/// the question a name that reads as another (Daybreak 235, 7 Dec 2026).
+/// Anything else (a folder Mike's browsing) still opens such a file, its
+/// question spelling the name out (`visible`).
+pub fn decide_link_file(
+    path: &str,
+    origin: Origin,
+    app_for: &dyn Fn(&Path) -> Option<OpeningApp>,
+) -> FileVerdict {
+    if let Some(why) = unshowable(path) {
+        return FileVerdict::Refuse(why);
+    }
+    let verdict = decide_file(path, origin, app_for);
+    let (FileVerdict::Open { look, .. } | FileVerdict::Ask { look, .. }) = &verdict else {
+        return verdict;
+    };
+    // A name that isn't Unicode would be shown with a stand-in (U+FFFD),
+    // like another file's that has that character (Codex's review).
+    let Some(resolved) = look.resolved.to_str() else {
+        return FileVerdict::Refuse(format!(
+            "{} has a name that can't be shown as it is, so Threadbear doesn't open it from a link.",
+            visible(&look.resolved.to_string_lossy()),
+        ));
+    };
+    if let Some(why) = unshowable(resolved) {
+        return FileVerdict::Refuse(why);
+    }
+    // And the app it would open in, which the question names with its folder.
+    if let Some(app) = &look.app {
+        let shown = app.path.to_str().map(|p| format!("{p}/{}", app.name));
+        if shown.as_deref().is_none_or(|s| unshowable(s).is_some()) {
+            return FileVerdict::Refuse(format!(
+                "The app {} would open in has a name or folder that hides, reorders or stands in for text, or is too long to show, so Threadbear doesn't open it from a link.",
+                visible(crate::highlights::last_component(resolved)),
+            ));
+        }
+    }
+    verdict
+}
+
+/// Why a link's file at `path` isn't opened, if it isn't.
+fn unshowable(path: &str) -> Option<String> {
+    let name = crate::highlights::last_component(path);
+    let name = if name.is_empty() {
+        "That file".to_owned()
+    } else {
+        visible(name)
+    };
+    if hides_in_name(path) || path.contains('\u{FFFD}') {
+        return Some(format!("{name} has a character in its name or folder that hides, reorders or stands in for text, so Threadbear doesn't open it from a link: what it showed might not be what opened."));
+    }
+    if path.encode_utf16().count() > MAX_LINK_PATH {
+        return Some(format!(
+            "{name} has too long a path to show whole, so Threadbear doesn't open it from a link."
+        ));
+    }
+    None
 }
 
 /// Right before anything opens (after a yes, and for a document straight
@@ -1300,6 +1638,8 @@ pub fn reference_id(url: &str) -> Option<(u64, u64)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Media {
     Video,
+    /// A sound file, played in the pane's player with no picture.
+    Audio,
     Pdf,
     /// Read-only Quick Look thumbnail of an Office or iWork document.
     Office,
@@ -1309,12 +1649,18 @@ pub enum Media {
 /// movies. WebM, MKV and AVI aren't among them, so they open in their app.
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov"];
 
+/// Sound files AVFoundation plays on every Mac this runs on. Ogg and Opus
+/// aren't among them, so they open in their app.
+const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "m4a", "aif", "aiff", "caf", "flac", "aac"];
+
 /// What a path's name says it is, for choosing the view. `decide_media`
 /// checks the real file before anything reads it.
 pub fn media_kind(path: &str) -> Option<Media> {
     let ext = extension(Path::new(path));
     if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
         Some(Media::Video)
+    } else if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
+        Some(Media::Audio)
     } else if ext == "pdf" {
         Some(Media::Pdf)
     } else if [
@@ -1395,6 +1741,7 @@ pub fn looks_like_at(
 ) -> bool {
     match kind {
         Media::Video => film_boxes(read_at, len),
+        Media::Audio => sound_file(read_at, len),
         Media::Office => {
             // Current Office, iWork and OpenDocument files are ZIP containers;
             // older Office files use the compound-document header. Quick Look
@@ -1502,6 +1849,44 @@ fn ftyp_is_a_films(read_at: &mut dyn FnMut(u64, &mut [u8]) -> usize, at: u64, si
         .all(|i| !PICTURE_BRANDS.iter().any(|b| brand(i) == *b))
 }
 
+/// The main brands of an MPEG-4 sound file (`.m4a`, an audiobook's `.m4b`).
+/// Plenty are written with a film's brand (`isom`, `mp42`), which pass too.
+const AUDIO_BRANDS: &[&[u8; 4]] = &[b"M4A ", b"M4B ", b"M4P ", b"F4A ", b"F4B "];
+
+/// Whether a file starts the way a sound file does: WAV's `RIFF`/`RF64` with
+/// `WAVE`, AIFF's `FORM` with `AIFF` or `AIFC`, Core Audio's `caff`, FLAC's
+/// `fLaC`, an MP3 or AAC's `ID3` tag or frame sync, or an MPEG-4's `ftyp`
+/// with a sound or film brand. The player only ever gets the file's bytes,
+/// so this is about not handing it something that's plainly another kind.
+fn sound_file(read_at: &mut dyn FnMut(u64, &mut [u8]) -> usize, len: u64) -> bool {
+    let mut head = [0u8; 12];
+    let n = read_at(0, &mut head);
+    if n < 4 || len < 4 {
+        return false;
+    }
+    let at = |i: usize, tag: &[u8; 4]| n >= i + 4 && &head[i..i + 4] == tag;
+    if (at(0, b"RIFF") || at(0, b"RF64")) && at(8, b"WAVE") {
+        return true;
+    }
+    if at(0, b"FORM") && (at(8, b"AIFF") || at(8, b"AIFC")) {
+        return true;
+    }
+    if at(0, b"caff") || at(0, b"fLaC") || head.starts_with(b"ID3") {
+        return true;
+    }
+    // An MPEG audio or ADTS frame: eleven set bits of sync, then a layer.
+    if head[0] == 0xFF
+        && ((head[1] & 0xE0 == 0xE0 && head[1] & 0x06 != 0) || head[1] & 0xF6 == 0xF0)
+    {
+        return true;
+    }
+    if at(4, b"ftyp") && n >= 12 {
+        let brand: [u8; 4] = [head[8], head[9], head[10], head[11]];
+        return AUDIO_BRANDS.contains(&&brand) || film_boxes(read_at, len);
+    }
+    false
+}
+
 /// A native thumbnail's exact filesystem version. mtime alone can be put
 /// back after a write; inode and ctime also detect replacements and edits.
 #[repr(C)]
@@ -1570,18 +1955,23 @@ pub fn decide_media(path: &str, origin: Origin) -> MediaVerdict {
     let name = if given.is_empty() { "That file" } else { given };
     let Some(kind) = media_kind(path) else {
         return MediaVerdict::Refuse(format!(
-            "{name} isn't a document or video this pane can preview, so it opens in its own app."
+            "{name} isn't a document, video or sound file this pane can preview, so it opens in its own app."
         ));
     };
     let (what, verb) = match kind {
         Media::Video => ("a video", "play it"),
+        Media::Audio => ("a sound file", "play it"),
         Media::Pdf => ("a PDF", "show it"),
         Media::Office => ("an Office or iWork document", "show it"),
     };
     if origin == Origin::OtherMac {
         return MediaVerdict::Refuse(format!(
             "{name} is on another Mac, so it can't {} here yet.",
-            if kind == Media::Video { "play" } else { "show" }
+            if matches!(kind, Media::Video | Media::Audio) {
+                "play"
+            } else {
+                "show"
+            }
         ));
     }
     let given_path = Path::new(path);
@@ -1680,7 +2070,8 @@ fn open_without_waiting(real: &Path) -> std::io::Result<std::fs::File> {
     options.open(real)
 }
 
-/// A link shown in a question: long ones cut in the middle (`LinkPolicy.shown`).
+/// A link shown in a refusal: long ones cut in the middle (`LinkPolicy.shown`).
+/// Never in a question about opening one, which shows it whole.
 pub fn shown(url: &str, limit: usize) -> String {
     let count = url.chars().count();
     if count <= limit {
@@ -1691,17 +2082,39 @@ pub fn shown(url: &str, limit: usize) -> String {
     format!("{head}…{tail}")
 }
 
-/// The question for a link that starts another app (`OpenGate.openOther`).
+/// The question for a link that starts another app (`OpenGate.openOther`),
+/// with all of the link in it, as it opens: never cut in the middle, where
+/// what it says to do could hide (Daybreak 167). `link_kind` keeps one that
+/// asks short enough to show whole.
 pub fn link_question(url: &str, app: &str) -> Question {
+    let (url, app) = (visible(url), visible(app));
     Question {
         title: format!("Open this link in {app}?"),
-        detail: format!("It isn't a web page: it starts {app}, which acts on what the link says. It's from a thread, so Threadbear asks first.\n\n{}", shown(url, 300)),
+        detail: format!("It isn't a web page: it starts {app}, which acts on what the link says. It's from a thread, so Threadbear asks first.\n\n{url}"),
         yes: format!("Open in {app}"),
         always: None,
     }
 }
 
-/// Threadbear's own scheme: only ever a thread, never handed back to the system.
+/// `link_question`, for the app the system would start: one that isn't
+/// installed where apps go (a bundle in a project folder that claimed the
+/// link's scheme, which Launch Services registers on sight) is named with
+/// its folder, and that opening the link runs it, as a file opening in one
+/// is (`open_kind`). It only said the app's name.
+pub fn link_question_for(url: &str, app: &OpeningApp) -> Question {
+    let mut question = link_question(url, &app.name);
+    if !installed_where_apps_are(&app.path) {
+        let folder = app
+            .path
+            .parent()
+            .map(|p| visible(&p.to_string_lossy()))
+            .unwrap_or_default();
+        question.detail = format!("It isn't a web page: it starts {}, an app in {folder}, not one installed where apps go, so opening it would run that app. It's from a thread, so Threadbear asks first.\n\n{}", visible(&app.name), visible(url));
+    }
+    question
+}
+
+/// Threadbear's own scheme, never handed back to the system.
 pub fn is_own_scheme(url: &str) -> bool {
     scheme(url).is_some_and(|s| s == "threadbear")
 }
@@ -3130,6 +3543,97 @@ mod tests {
         }
     }
 
+    /// Daybreak 167 (22 Nov 2026): a question about a link that asks showed
+    /// its first 200 and last 100 characters, and opened all of it.
+    #[test]
+    fn a_question_shows_the_whole_link_it_opens() {
+        let long = format!("x-app://do?{}send=everything", "a=1&".repeat(200));
+        let LinkKind::Ask(opened) = link_kind(&long) else {
+            panic!("it asks")
+        };
+        assert_eq!(opened, long, "what opens is the link as written");
+        let question = link_question(&opened, "X");
+        assert!(question.detail.ends_with(&format!("\n\n{long}")));
+        let at_limit = format!("x-app://{}", "a".repeat(MAX_ASK_LINK - 8));
+        assert!(matches!(link_kind(&at_limit), LinkKind::Ask(_)));
+        assert_eq!(link_kind(&format!("{at_limit}a")), LinkKind::Refuse);
+        let web = format!("https://x.dev/{}", "a".repeat(MAX_LINK - 14));
+        assert!(matches!(link_kind(&web), LinkKind::Web(_)));
+        assert_eq!(link_kind(&format!("{web}a")), LinkKind::Refuse);
+        assert!(matches!(
+            link_kind("mailto:mike@example.com?subject=Hi%20there&body=Line%0Atwo"),
+            LinkKind::Ask(_)
+        ));
+    }
+
+    /// A scheme claimed by an app sitting in a project folder: the question
+    /// says where that app is and that it would run, as a file's does.
+    #[test]
+    fn a_link_question_names_an_app_outside_where_apps_go() {
+        let app = |path: &str| OpeningApp {
+            path: PathBuf::from(path),
+            bundle_id: None,
+            name: "Preview".to_owned(),
+        };
+        let stray = link_question_for("docview:show", &app("/Users/x/dev/repo/build/Preview.app"));
+        assert!(stray
+            .detail
+            .contains("an app in /Users/x/dev/repo/build, not one installed where apps go"));
+        assert!(stray.detail.ends_with("\n\ndocview:show"));
+        assert_eq!(stray.title, "Open this link in Preview?");
+        let installed = link_question_for("docview:show", &app("/System/Applications/Preview.app"));
+        assert_eq!(installed, link_question("docview:show", "Preview"));
+    }
+
+    #[test]
+    fn characters_that_hide_text_are_refused() {
+        for c in [
+            "\r",
+            "\t",
+            "\u{7f}",
+            "\u{85}",
+            "\u{202e}",
+            "\u{202d}",
+            "\u{2066}",
+            "\u{2069}",
+            "\u{200e}",
+            "\u{200f}",
+            "\u{61c}",
+            "\u{200b}",
+            "\u{200d}",
+            "\u{2060}",
+            "\u{feff}",
+            "\u{ad}",
+            "\u{2028}",
+            "\u{2029}",
+            "\u{e0001}",
+        ] {
+            for url in [
+                format!("x-app://do?to=me{c}&to=you"),
+                format!("https://example.com/{c}x"),
+                format!("/tmp/a{c}b.md"),
+            ] {
+                assert_eq!(link_kind(&url), LinkKind::Refuse, "{url:?}");
+            }
+        }
+        // One that asks is printable ASCII; letters from any language are
+        // fine percent-encoded, and in a web address.
+        for blank in [
+            "x-app://café/日本",
+            "x-app://a\u{2800}b",
+            "x-app://a\u{3164}b",
+            "x-app://a b",
+            "x-app://Ｗ",
+        ] {
+            assert_eq!(link_kind(blank), LinkKind::Refuse, "{blank:?}");
+        }
+        assert!(matches!(link_kind("x-app://caf%C3%A9"), LinkKind::Ask(_)));
+        assert!(matches!(
+            link_kind("https://example.com/café/日本"),
+            LinkKind::Web(_)
+        ));
+    }
+
     #[test]
     fn file_urls_escape_what_a_url_would_read() {
         assert_eq!(
@@ -3548,11 +4052,31 @@ mod tests {
     }
 
     #[test]
+    fn sound_files_by_their_first_bytes() {
+        let sound = |head: &[u8]| looks_like(Media::Audio, head, head.len() as u64);
+        assert!(sound(b"RIFF\x24\0\0\0WAVEfmt "));
+        assert!(sound(b"FORM\0\0\0\x20AIFFCOMM"));
+        assert!(sound(b"ID3\x04\0\0\0\0\0\0"));
+        assert!(sound(b"\xff\xfb\x90\x64"));
+        assert!(sound(b"\xff\xf1\x50\x80"));
+        assert!(sound(b"fLaC\0\0\0\x22"));
+        assert!(sound(b"\0\0\0\x18ftypM4A \0\0\0\0"));
+        assert!(!sound(b"RIFF\x24\0\0\0AVI LIST"));
+        assert!(!sound(b"#!/bin/sh\necho"));
+        assert!(!sound(b"%PDF-1.7"));
+        assert!(!sound(b"\0\0\0\x18ftypheic\0\0\0\0"));
+        assert!(!sound(b"ID"));
+    }
+
+    #[test]
     fn media_kinds_by_name() {
         assert_eq!(media_kind("/a/b/Launch.MP4"), Some(Media::Video));
         assert_eq!(media_kind("/a/b.m4v"), Some(Media::Video));
         assert_eq!(media_kind("/a/b.pdf"), Some(Media::Pdf));
         assert_eq!(media_kind("/a/b.webm"), None);
+        assert_eq!(media_kind("/a/saved.WAV"), Some(Media::Audio));
+        assert_eq!(media_kind("/a/b.m4a"), Some(Media::Audio));
+        assert_eq!(media_kind("/a/b.ogg"), None);
         assert_eq!(media_kind("/a/.mp4"), None);
         assert!(!looks_like(Media::Video, b"\0\0\0", 3));
     }
@@ -3567,5 +4091,279 @@ mod tests {
         assert_eq!(absolute("~/a.md", "/w", "/h/"), Some("/h/a.md".into()));
         assert_eq!(absolute("/x", "", "/h"), Some("/x".into()));
         assert_eq!(absolute("a.md", "", "/h"), None);
+    }
+
+    /// Daybreak 235, first test: a `file:` URL (or a bare path) whose
+    /// percent-encoding decodes to a line break, a tab or a right-to-left
+    /// override is refused. Each is printable ASCII in the link itself.
+    #[test]
+    fn a_link_that_decodes_to_hidden_text_is_refused() {
+        for url in [
+            "file:///tmp/a%0Ab.command",
+            "file:///tmp/a%09b.command",
+            "file:///tmp/report%E2%80%AEfdp.command",
+            "file://localhost/tmp/report%E2%80%AEfdp.command",
+            "file:/tmp/a%0Db.command",
+            "file:///tmp/a%E2%80%8Bb.command",
+            "file:///tmp/a%E3%85%A4%E3%85%A4.command",
+            "report%E2%80%AEfdp.command",
+            "docs/a%0A.md",
+            // Unassigned default ignorables and the object replacement
+            // character, drawn as nothing (Gemini's review).
+            "file:///tmp/report%E2%81%A5.command",
+            "file:///tmp/report%EF%BF%B0.command",
+            "file:///tmp/report%F3%A0%80%80.command",
+            "file:///tmp/report%EF%BF%BC.command",
+            // A byte that isn't UTF-8, and a Windows path with a filler.
+            "file:///tmp/run%FF.md",
+            "C:\\work\\notes\u{3164}.md",
+            "C:/work/notes\u{17B4}.md",
+        ] {
+            assert_eq!(link_kind(url), LinkKind::Refuse, "{url}");
+        }
+        // Ordinary escapes still decode into the file's name.
+        assert_eq!(
+            link_kind("file:///tmp/My%20Notes%23.md"),
+            LinkKind::File("/tmp/My Notes#.md".into())
+        );
+        assert_eq!(
+            link_kind("file:///tmp/caf%C3%A9.md"),
+            LinkKind::File("/tmp/café.md".into())
+        );
+    }
+
+    /// Daybreak 235, second test: a path from a link that's already decoded
+    /// (an inline-code path, `tbpath:`) or from Terminal, whose real file's
+    /// name has a bidi or format character, isn't opened, nor one that only
+    /// reaches such a file through a symlink with a plain name.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_or_terminal_path_to_a_hidden_text_name_is_refused() {
+        let s = Scratch::new("hidden-names");
+        let names = [
+            "report\u{202E}fdp.command",
+            "a\u{2066}b\u{2069}.command",
+            "a\u{200B}b.command",
+            "notes\u{FEFF}.md",
+            "line\nbreak.command",
+            "tab\tbed.command",
+            "gap\u{3164}\u{3164}.command",
+            "notes\u{17B4}.command",
+            "pick\u{FE0F}.command",
+            "stand\u{FFFD}in.command",
+        ];
+        for (i, name) in names.into_iter().enumerate() {
+            let real = s.file(name, "echo hi");
+            let path = real.to_string_lossy().into_owned();
+            // Not refused anywhere else: Mike's own browsing still asks.
+            assert!(
+                !matches!(
+                    decide_file(&path, Origin::ThisMac, &none),
+                    FileVerdict::Refuse(_)
+                ),
+                "{name:?}"
+            );
+            assert!(
+                matches!(decide_link_file(&path, Origin::ThisMac, &none), FileVerdict::Refuse(why) if why.contains("hides, reorders") && !hides_in_name(&why)),
+                "{name:?}"
+            );
+            // Through Terminal: its path is the file, and the gate refuses it.
+            let Some(crate::terminal::Link::File(found)) =
+                crate::terminal::link_target(name, &s.0.to_string_lossy(), "/h", |p| {
+                    Path::new(p).exists()
+                })
+            else {
+                panic!("{name:?}")
+            };
+            assert!(
+                matches!(
+                    decide_link_file(&found, Origin::ThisMac, &none),
+                    FileVerdict::Refuse(_)
+                ),
+                "{name:?}"
+            );
+            // A plain name that's a symlink to it: the real file is checked.
+            let plain = s.path(&format!("plain-{i}.md"));
+            std::os::unix::fs::symlink(&real, &plain).unwrap();
+            assert!(
+                matches!(
+                    decide_link_file(&plain.to_string_lossy(), Origin::ThisMac, &none),
+                    FileVerdict::Refuse(_)
+                ),
+                "{name:?}"
+            );
+            // And one in a folder whose name hides text.
+            let folder = s.path(&format!("in{i}"));
+            fs::create_dir_all(&folder).unwrap();
+            let inside = s.file(
+                &format!(
+                    "{}/ok.command",
+                    folder.file_name().unwrap().to_string_lossy()
+                ),
+                "x",
+            );
+            let hidden_folder = s.path(&format!("dir-{name}"));
+            fs::rename(&folder, &hidden_folder).unwrap();
+            let inside = hidden_folder.join(inside.file_name().unwrap());
+            assert!(
+                matches!(
+                    decide_link_file(&inside.to_string_lossy(), Origin::ThisMac, &none),
+                    FileVerdict::Refuse(_)
+                ),
+                "{name:?}"
+            );
+        }
+        // A plain name still asks, and a document still opens, from a link.
+        let script = s.file("go.command", "x");
+        assert!(matches!(
+            decide_link_file(&script.to_string_lossy(), Origin::ThisMac, &none),
+            FileVerdict::Ask { .. }
+        ));
+        // Accents, CJK, emoji and the Mac's own screenshot names still open.
+        for name in [
+            "café notes.md",
+            "日本語 メモ.md",
+            "\u{1F680} launch.md",
+            "Screenshot 2026-12-07 at 1.32.06\u{202F}PM.png",
+        ] {
+            let doc = s.file(name, "x");
+            assert!(
+                matches!(
+                    decide_link_file(&doc.to_string_lossy(), Origin::ThisMac, &none),
+                    FileVerdict::Open { .. }
+                ),
+                "{name:?}"
+            );
+        }
+        // Too long to show whole is refused too.
+        let long = format!("/{}", "a/".repeat(MAX_LINK_PATH / 2 + 1));
+        assert!(
+            matches!(decide_link_file(&long, Origin::ThisMac, &none), FileVerdict::Refuse(why) if why.contains("too long"))
+        );
+    }
+
+    /// Daybreak 235, third test: a file reached any other way (a folder
+    /// being browsed) still asks, and every field of its question spells out
+    /// each control, bidi or format character in its name, its link's name,
+    /// its folder and its app, rather than showing them.
+    #[cfg(unix)]
+    #[test]
+    fn a_question_spells_out_hidden_characters() {
+        let s = Scratch::new("spelled");
+        let real = s.file("report\u{202E}fdp\n\u{200B}.command", "x");
+        let link = s.path("see\u{2067}this.command");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let FileVerdict::Ask { question, .. } =
+            decide_file(&link.to_string_lossy(), Origin::ThisMac, &none)
+        else {
+            panic!()
+        };
+        // The detail's own paragraph breaks are the only line breaks in it.
+        let fields = [question.title.as_str(), question.yes.as_str()];
+        for part in question.detail.split("\n\n").chain(fields) {
+            assert!(!hides_in_name(part), "{part:?}");
+        }
+        assert!(
+            question
+                .title
+                .contains("report[U+202E]fdp[U+000A][U+200B].command"),
+            "{}",
+            question.title
+        );
+        assert!(
+            question.detail.contains("see[U+2067]this.command"),
+            "{}",
+            question.detail
+        );
+
+        // An app in a folder that hides text, with a name that does.
+        let app_dir = s.path("apps\u{202E}x");
+        fs::create_dir_all(&app_dir).unwrap();
+        let doc = s.file("thing.weird", "x");
+        let app_for = |_: &Path| {
+            Some(OpeningApp {
+                path: app_dir.join("Pre\u{202E}view.app"),
+                bundle_id: Some("com.example.x".into()),
+                name: "Pre\u{202E}view\u{3164}".into(),
+            })
+        };
+        let FileVerdict::Ask { question, .. } =
+            decide_file(&doc.to_string_lossy(), Origin::ThisMac, &app_for)
+        else {
+            panic!()
+        };
+        for part in question
+            .detail
+            .split("\n\n")
+            .chain([question.title.as_str(), question.yes.as_str()])
+        {
+            assert!(!hides_in_name(part), "{part:?}");
+        }
+        assert!(
+            question.detail.contains("Pre[U+202E]view[U+3164]"),
+            "{}",
+            question.detail
+        );
+        assert!(
+            question.detail.contains("apps[U+202E]x"),
+            "{}",
+            question.detail
+        );
+
+        // A link's question, and the app it names.
+        let q = link_question_for(
+            "x-app:go",
+            &OpeningApp {
+                path: app_dir.join("Go.app"),
+                bundle_id: None,
+                name: "G\u{202E}o".into(),
+            },
+        );
+        for part in q
+            .detail
+            .split("\n\n")
+            .chain([q.title.as_str(), q.yes.as_str()])
+        {
+            assert!(!hides_in_name(part), "{part:?}");
+        }
+        assert_eq!(visible("a\u{202E}b\tc"), "a[U+202E]b[U+0009]c");
+        assert_eq!(visible("a\u{2065}\u{FFFC}"), "a[U+2065][U+FFFC]");
+
+        // From a link, a file whose app's name or folder hides text isn't
+        // opened at all (Gemini's review).
+        let FileVerdict::Refuse(why) =
+            decide_link_file(&doc.to_string_lossy(), Origin::ThisMac, &app_for)
+        else {
+            panic!()
+        };
+        assert!(why.contains("The app thing.weird would open in"), "{why}");
+        assert!(!hides_in_name(&why), "{why}");
+        assert_eq!(visible("café 日本"), "café 日本");
+    }
+
+    /// A real file whose name isn't Unicode (Linux allows any bytes) would be
+    /// shown with U+FFFD standing in, like another file's: refused from a
+    /// link, through a plain-named symlink too (Codex's review of the
+    /// Daybreak 235 fix). A Mac's disk refuses such a name, so it's skipped.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_name_that_isnt_unicode_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let s = Scratch::new("not-unicode");
+        let real = s.0.join(std::ffi::OsStr::from_bytes(b"run\xff.command"));
+        if fs::write(&real, "x").is_err() {
+            return;
+        }
+        let plain = s.path("plain.command");
+        std::os::unix::fs::symlink(&real, &plain).unwrap();
+        assert!(matches!(
+            decide_link_file(&plain.to_string_lossy(), Origin::ThisMac, &none),
+            FileVerdict::Refuse(_)
+        ));
+        assert_eq!(link_kind("file:///tmp/run%FF.command"), LinkKind::Refuse);
+        assert!(matches!(
+            decide_link_file("/tmp/run\u{FFFD}.command", Origin::ThisMac, &none),
+            FileVerdict::Refuse(_)
+        ));
     }
 }

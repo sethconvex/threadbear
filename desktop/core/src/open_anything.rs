@@ -5,11 +5,13 @@
 // here, with no window; the box itself is gpui/src/open_anything.rs.
 //
 // Nothing typed: what was opened lately (through the box or otherwise), then
-// the pages. Typing: the matches, grouped Panels, Threads, Projects, App.
+// the pages. Typing: the matches, grouped Panels, Live pages, Threads,
+// Projects, App.
 // Threads match as the sidebar's search does (inbox::matches: title, last
 // reply, the librarian's search words), archived and hibernating ones too.
 use crate::highlights::Panel;
 use crate::inbox::{self, fold, ThreadSummary};
+use crate::live_pages::LivePage;
 use crate::projects::{is_inside, Project};
 use chrono::{DateTime, TimeZone};
 use std::collections::HashSet;
@@ -20,6 +22,7 @@ pub const RECENT_SHOWN: usize = 4;
 /// At most this many of each group while typing, so one group can't push
 /// the rest out of sight.
 const PANELS_SHOWN: usize = 6;
+const LIVE_PAGES_SHOWN: usize = 5;
 const THREADS_SHOWN: usize = 8;
 const PROJECTS_SHOWN: usize = 4;
 const APP_SHOWN: usize = 6;
@@ -34,12 +37,17 @@ pub enum Page {
     Scheduled,
     Projects,
     Librarian,
+    Recipes,
+    /// The Live pages page (experiment livePagesList), while the runner
+    /// keeps the list.
+    LivePages,
     /// Settings, on one of its sections (its name, "keyboard") or as it was.
     Settings(Option<String>),
     Usage,
     Updates,
-    Connectors,
-    Runners,
+    /// A runner's screen (experiment runnerScreens), by the runner's id:
+    /// opens its address in the browser.
+    Screen(String),
 }
 
 impl Page {
@@ -49,12 +57,13 @@ impl Page {
             Page::Scheduled => "scheduled".into(),
             Page::Projects => "projects".into(),
             Page::Librarian => "librarian".into(),
+            Page::Recipes => "recipes".into(),
+            Page::LivePages => "livepages".into(),
             Page::Settings(None) => "settings".into(),
             Page::Settings(Some(tab)) => format!("settings.{tab}"),
             Page::Usage => "usage".into(),
             Page::Updates => "updates".into(),
-            Page::Connectors => "connectors".into(),
-            Page::Runners => "runners".into(),
+            Page::Screen(id) => format!("screen.{id}"),
         }
     }
 
@@ -64,11 +73,12 @@ impl Page {
             Page::Scheduled => "clock",
             Page::Projects => "square.stack.3d.up",
             Page::Librarian => "books.vertical",
+            Page::Recipes => "book",
+            Page::LivePages => "macwindow",
             Page::Settings(_) => "gearshape",
             Page::Usage => "gauge.with.dots.needle.33percent",
             Page::Updates => "arrow.down.circle",
-            Page::Connectors => "powerplug",
-            Page::Runners => "server.rack",
+            Page::Screen(_) => "display",
         }
     }
 }
@@ -87,23 +97,37 @@ pub enum Target {
         project: Option<String>,
     },
     Page(Page),
+    /// A page on the Live pages list, by its id there: Return shows it on
+    /// the Live pages page, ⌘Return beside the thread.
+    LivePage(String),
+    /// The librarian's own row (ask_box.rs): asks which thread the words
+    /// describe rather than opening anything.
+    Ask,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Panel,
+    /// An HTML page on the Live pages list (live_pages.rs).
+    LivePage,
     Thread,
     Project,
     App,
+    /// "Ask the librarian" and "Looking…" (ask_box.rs). The threads it finds
+    /// are `Thread`s.
+    Ask,
 }
 
 impl Kind {
-    fn group(self) -> &'static str {
+    /// The heading its entries go under.
+    pub const fn group(self) -> &'static str {
         match self {
             Kind::Panel => "Panels",
+            Kind::LivePage => crate::live_pages::TITLE,
             Kind::Thread => "Threads",
             Kind::Project => "Projects",
             Kind::App => "App",
+            Kind::Ask => "Librarian",
         }
     }
 
@@ -113,7 +137,8 @@ impl Kind {
             Kind::Panel => Some("panel"),
             Kind::Thread => Some("thread"),
             Kind::Project => Some("project"),
-            Kind::App => None,
+            // Never under Recent: found by typing only.
+            Kind::LivePage | Kind::App | Kind::Ask => None,
         }
     }
 }
@@ -136,12 +161,24 @@ pub struct Item {
     /// (`name_fit`). The pick goes to the best of these, so "usage" picks
     /// Usage over a thread that only mentions the word, as a launcher does.
     pub named: u8,
+    /// A line under the title: the librarian's words on where a thread it
+    /// found is up to (ask_box.rs). None for everything else.
+    pub brief: Option<String>,
+    /// A thread the librarian found but wouldn't bet on, drawn dimmer.
+    pub maybe: bool,
+    /// Who started a thread Mike didn't (a schedule, another thread, a
+    /// tool), as the sidebar says it: its symbol takes the icon's place and
+    /// its words end the row's tip. None for his own and everything else.
+    pub byline: Option<crate::sidebar::Byline>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
     pub title: &'static str,
     pub items: Vec<Item>,
+    /// A line under the entries that can't be picked: the librarian finding
+    /// nothing, or why it couldn't answer (ask_box.rs).
+    pub note: Option<String>,
 }
 
 /// One of the app's pages, as the app offers it now: only the ones it has
@@ -157,6 +194,8 @@ pub struct PageEntry {
 /// Everything the box can open, built from what the app holds.
 pub struct Catalog {
     panels: Vec<(Item, ThreadSummary)>,
+    /// The Live pages list's pages, each with when it was last opened.
+    live_pages: Vec<(Item, i64)>,
     threads: Vec<(Item, ThreadSummary)>,
     projects: Vec<Item>,
     pages: Vec<(Item, bool)>,
@@ -172,6 +211,10 @@ pub fn project_key(id: &str) -> String {
 
 pub fn page_key(page: &Page) -> String {
     format!("page:{}", page.name())
+}
+
+pub fn live_page_key(id: &str) -> String {
+    format!("livepage:{id}")
 }
 
 /// A panel's place, one entry per place however many threads have it there:
@@ -269,6 +312,9 @@ impl Catalog {
                         project,
                     },
                     named: 0,
+                    brief: None,
+                    maybe: false,
+                    byline: None,
                 };
                 panels.push((item, (*thread).clone()));
             }
@@ -290,6 +336,9 @@ impl Catalog {
                     symbol: "text.alignleft",
                     target: Target::Thread(t.id.clone()),
                     named: 0,
+                    brief: None,
+                    maybe: false,
+                    byline: crate::sidebar::byline(t),
                 };
                 (item, (*t).clone())
             })
@@ -322,6 +371,9 @@ impl Catalog {
                     symbol: "square.stack.3d.up",
                     target: Target::Project(p.id.clone()),
                     named: 0,
+                    brief: None,
+                    maybe: false,
+                    byline: None,
                 }
             })
             .collect();
@@ -329,9 +381,13 @@ impl Catalog {
             .iter()
             .find(|p| p.page == Page::Settings(None))
             .and_then(|p| p.shortcut.clone());
+        // A runner's screen is found by typing, not listed under Go to.
         let mut page_items: Vec<(Item, bool)> = pages
             .into_iter()
-            .map(|p| (page_item(&p.page, p.title, p.shortcut), true))
+            .map(|p| {
+                let go_to = !matches!(p.page, Page::Screen(_));
+                (page_item(&p.page, p.title, p.shortcut), go_to)
+            })
             .collect();
         // Settings' sections too, under App only: "Settings › Keyboard".
         for (name, title) in settings_tabs {
@@ -343,10 +399,36 @@ impl Catalog {
         }
         Catalog {
             panels,
+            live_pages: Vec::new(),
             threads,
             projects,
             pages: page_items,
         }
+    }
+
+    /// With the Live pages list's pages (live_pages.rs), found by their
+    /// titles once something's typed. `pages` newest first, as the list is.
+    pub fn with_live_pages(mut self, pages: &[LivePage]) -> Catalog {
+        self.live_pages = pages
+            .iter()
+            .map(|p| {
+                let item = Item {
+                    key: live_page_key(&p.id),
+                    kind: Kind::LivePage,
+                    title: p.title.clone(),
+                    detail: p.detail(),
+                    byline: None,
+                    badge: None,
+                    symbol: p.symbol(),
+                    target: Target::LivePage(p.id.clone()),
+                    named: 0,
+                    brief: None,
+                    maybe: false,
+                };
+                (item, p.at)
+            })
+            .collect();
+        self
     }
 
     /// The groups for what's typed; Recent and Go to with nothing.
@@ -364,6 +446,7 @@ impl Catalog {
                 out.push(Group {
                     title: "Recent",
                     items: recent_items,
+                    note: None,
                 });
             }
             out.push(Group {
@@ -374,6 +457,7 @@ impl Catalog {
                     .filter(|(_, go_to)| *go_to)
                     .map(|(i, _)| i.clone())
                     .collect(),
+                note: None,
             });
             return out;
         }
@@ -391,6 +475,14 @@ impl Catalog {
                 })
                 .collect(),
             PANELS_SHOWN,
+        );
+        // By its title alone, as the Live pages page's own search has it.
+        let live_pages = ranked(
+            self.live_pages
+                .iter()
+                .filter_map(|(i, at)| best(&q, &[&i.title]).map(|s| (s, *at, i.clone())))
+                .collect(),
+            LIVE_PAGES_SHOWN,
         );
         let threads = ranked(
             self.threads
@@ -426,6 +518,7 @@ impl Catalog {
         );
         [
             (Kind::Panel, panels),
+            (Kind::LivePage, live_pages),
             (Kind::Thread, threads),
             (Kind::Project, projects),
             (Kind::App, app),
@@ -441,11 +534,13 @@ impl Catalog {
                     ..i
                 })
                 .collect(),
+            note: None,
         })
         .collect()
     }
 
-    /// An entry by its key, wherever it is.
+    /// An entry by its key, wherever it is. Not a live page: those are
+    /// found by typing, and never listed under Recent.
     pub fn find(&self, key: &str) -> Option<Item> {
         self.panels
             .iter()
@@ -471,11 +566,17 @@ fn page_item(page: &Page, title: String, shortcut: Option<String>) -> Item {
         key: page_key(page),
         kind: Kind::App,
         title,
-        detail: shortcut.unwrap_or_default(),
+        detail: shortcut.unwrap_or_else(|| match page {
+            Page::Screen(_) => "opens in your browser".to_owned(),
+            _ => String::new(),
+        }),
         badge: None,
         symbol: page.symbol(),
         target: Target::Page(page.clone()),
         named: 0,
+        brief: None,
+        maybe: false,
+        byline: None,
     }
 }
 
@@ -526,11 +627,23 @@ fn recent_look(mut item: Item) -> Item {
 }
 
 const RECENT_MARK: &str = "recent|";
+/// Before the key of a thread the librarian found (ask_box.rs): the same
+/// thread can be under Threads as well.
+pub(crate) const FOUND_MARK: &str = "found|";
 
 impl Item {
-    /// The key Recent keeps: the same for an entry under Recent and elsewhere.
+    /// The key Recent keeps: the same for an entry under Recent, one the
+    /// librarian found, and elsewhere.
     pub fn kept_key(&self) -> &str {
-        self.key.strip_prefix(RECENT_MARK).unwrap_or(&self.key)
+        self.key
+            .strip_prefix(RECENT_MARK)
+            .or_else(|| self.key.strip_prefix(FOUND_MARK))
+            .unwrap_or(&self.key)
+    }
+
+    /// One of the threads the librarian found for a description.
+    pub fn found(&self) -> bool {
+        self.key.starts_with(FOUND_MARK)
     }
 }
 
@@ -788,6 +901,49 @@ mod tests {
     }
 
     #[test]
+    fn live_pages_are_found_by_title_after_panels_and_before_threads() {
+        let live = crate::live_pages::LivePage::decode_list(&serde_json::json!([
+            { "id": "bbq", "title": "Christmas BBQ RSVP", "path": "/p/bbq.html", "url": "https://x/a/1", "visibility": "public",
+              "threads": [], "projects": [{ "id": "p_home", "title": "Home" }], "opens": 3, "at": 200 },
+            { "id": "old", "title": "BBQ shopping list", "path": "/p/list.html", "threads": [], "projects": [], "opens": 1, "at": 100 },
+            { "id": "other", "title": "Garden lights 3D", "path": "/p/bbq-garden.html", "threads": [], "projects": [], "opens": 1, "at": 300 },
+        ]));
+        let invites = with_panel(
+            thread("t", "Christmas BBQ invites", "/w/home", 60),
+            "bbq.board",
+            "BBQ board",
+            "bbq",
+            "/w/home",
+            None,
+        );
+        let c = Catalog::new([&invites], &[], pages(), &tabs(), &Utc::now()).with_live_pages(&live);
+        let groups = c.groups("bbq", &[]);
+        assert_eq!(
+            groups.iter().map(|g| g.title).collect::<Vec<_>>(),
+            ["Panels", "Live pages", "Threads"]
+        );
+        // By title only (not the path of "Garden lights 3D"); the name that
+        // starts with it first, then the rest.
+        assert_eq!(
+            titles(&groups[1]),
+            ["BBQ shopping list", "Christmas BBQ RSVP"]
+        );
+        let rsvp = &groups[1].items[1];
+        assert_eq!(rsvp.detail, "Home · Shared");
+        assert_eq!(rsvp.symbol, "globe");
+        assert_eq!(rsvp.target, Target::LivePage("bbq".into()));
+        assert_eq!(groups[1].items[0].detail, "Not on the web");
+        // Nothing typed: none of them, under Recent or anywhere else.
+        let empty = c.groups("", &[live_page_key("bbq"), thread_key("t")]);
+        assert_eq!(
+            empty.iter().map(|g| g.title).collect::<Vec<_>>(),
+            ["Recent", "Go to"]
+        );
+        assert_eq!(titles(&empty[0]), ["Christmas BBQ invites"]);
+        assert!(flat(&empty).iter().all(|i| i.kind != Kind::LivePage));
+    }
+
+    #[test]
     fn threads_match_as_the_sidebar_search_does_archived_and_hibernating_too() {
         let mut t = thread("w", "Wisdom tooth", "/w/misc", 10);
         t.keywords = Some("dentist appointment".into());
@@ -820,6 +976,28 @@ mod tests {
             titles(&c.groups("phone", &[])[0]),
             ["Settings › Phone & browser"]
         );
+    }
+
+    #[test]
+    fn a_runners_screen_is_found_by_typing_and_not_listed_under_go_to() {
+        let mut with_screen = pages();
+        with_screen.push(PageEntry {
+            page: Page::Screen("r-bruce".into()),
+            title: "bruce's screen".into(),
+            shortcut: None,
+        });
+        let c = Catalog::new([], &[], with_screen, &tabs(), &Utc::now());
+        let go_to = c.groups("", &[]);
+        assert!(!titles(go_to.last().unwrap()).contains(&"bruce's screen"));
+        let groups = c.groups("screen", &[]);
+        assert_eq!(groups[0].title, "App");
+        assert_eq!(groups[0].items[0].title, "bruce's screen");
+        assert_eq!(groups[0].items[0].detail, "opens in your browser");
+        assert_eq!(
+            groups[0].items[0].target,
+            Target::Page(Page::Screen("r-bruce".into()))
+        );
+        assert_eq!(titles(&c.groups("bruce", &[])[0]), ["bruce's screen"]);
     }
 
     #[test]
@@ -878,6 +1056,49 @@ mod tests {
             },
             "not in a project: its thread"
         );
+    }
+
+    /// Mike's ask: about 6 in 10 of his threads were started by something
+    /// else, and the box gave no sign of which.
+    #[test]
+    fn a_thread_something_else_started_says_who_wherever_its_listed() {
+        let mine = thread("m", "Footage upload plan", "/w/misc", 1);
+        let mut daily = thread("d", "New footage from Liz", "/w/misc", 2);
+        daily.schedule = Some(json!({ "id": "s1", "title": "Footage check" }));
+        daily.started_by =
+            Some(json!({ "kind": "schedule", "label": "Schedule", "why": "no new footage" }));
+        let mut sentry = thread("s", "Footage export crashed", "/w/misc", 3);
+        sentry.started_by = Some(json!({ "kind": "tool", "label": "Sentry", "icon": "ladybug" }));
+        let c = Catalog::new([&mine, &daily, &sentry], &[], vec![], &[], &Utc::now());
+        let found = c.groups("footage", &[]);
+        let by = |title: &str| {
+            let item = found[0].items.iter().find(|i| i.title == title).unwrap();
+            item.byline
+                .as_ref()
+                .map(|b| (b.symbol.clone(), b.tip.clone()))
+        };
+        assert_eq!(by("Footage upload plan"), None);
+        assert_eq!(
+            by("New footage from Liz"),
+            Some((
+                "clock".into(),
+                "Started by Schedule (no new footage)".into()
+            ))
+        );
+        assert_eq!(
+            by("Footage export crashed"),
+            Some(("ladybug".into(), "Started by Sentry".into()))
+        );
+        // Under Recent too, where the line says it's a thread.
+        let recent = c.groups("", &[thread_key("d")]);
+        let row = &recent[0].items[0];
+        assert_eq!(row.byline.as_ref().unwrap().symbol, "clock");
+        assert!(row.detail.starts_with("thread"), "{}", row.detail);
+        // Who started it isn't searched: "schedule" would find hundreds.
+        assert!(c
+            .groups("schedule", &[])
+            .iter()
+            .all(|g| g.title != "Threads"));
     }
 
     #[test]

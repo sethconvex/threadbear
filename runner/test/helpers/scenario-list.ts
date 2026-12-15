@@ -8,13 +8,29 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Play } from './routes.ts';
 import { makePng } from './png.ts';
-import { tmpDir } from './fakes.ts';
+import { tmpDir } from './tmp.ts';
 
 // shows: words each surface must show for it, which the parity run checks
 // on the website and the Mac app as well as taking their pictures.
 export type Scenario = { name: string; play: (p: Play) => void; shows: string[] };
 
 export const SCENARIOS: Scenario[] = [
+  {
+    // Each folds to one line until tapped: the schedule's name or the
+    // sending thread, then what the check found or the first sentence.
+    name: "a schedule's check and another thread's note fold to a line",
+    shows: ['Email doorbell', 'The live runner now has the doorbell.', 'Email inbox', 'Nothing here blocks you.'],
+    play: (p) => {
+      p.say('Watching the doorbell.');
+      p.endTurn({ needs: 'nothing' });
+      p.fromSchedule('[Scheduled: "Email doorbell", Every 5 minutes]\n\nCheck the doorbell is live. Then tell the inbox thread.\n\nIts check found this:\n\n```\nThe live runner now has the doorbell.\n```', 'doorbell');
+      p.say('The doorbell is live, and the inbox thread knows.');
+      p.endTurn({ needs: 'nothing' });
+      p.send('[Sent by the agent in the thread "Email inbox" (a5be0d95)]\n\nNothing here blocks you. Two things from this side, as input:\n\n1. One field on the turn.\n2. A sandbox for outside events.');
+      p.say('Noted, nothing to change.');
+      p.endTurn({ needs: 'nothing' });
+    },
+  },
   {
     name: 'a phone message goes before an old pile of reminders',
     shows: ['Park the work now.', 'The work is parked.', 'Latest check-in'],
@@ -56,6 +72,46 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    // Why a turn failed stays on its runner (relay.ts), so the other apps
+    // show only that it failed, as in 'a turn that failed'.
+    name: 'a message typed into a turn the agent stopped responding in is saved',
+    shows: ['Run the build.', 'Also check the logs.', 'Your stopped message and pictures are saved for your next message.', 'The last turn failed'],
+    play: (p) => {
+      p.say('Ready.');
+      p.endTurn({ needs: 'nothing' });
+      p.send('Run the build.');
+      p.send('Also check the logs.');
+      p.stalled('OpenCode stopped responding (20 minutes with no update), so the session was stopped. Send a message to continue.');
+    },
+  },
+  {
+    name: 'a coordinator turn stopped by a runner update',
+    shows: ['Use the canvas.', 'I saved your choice.'],
+    play: async (p) => {
+      p.coordinate('p_canvas');
+      p.endTurn({ needs: 'nothing' });
+      p.send('Use the canvas.');
+      p.say('I saved your choice.');
+      await p.stopForHandover();
+    },
+  },
+  {
+    name: 'a coordinator asks a new question while a prior decision is still open',
+    shows: ['Which venue should I book?', 'What time works?', 'Town hall', 'Ten'],
+    play: (p) => {
+      p.coordinate('p_event');
+      const venue = { question: 'Which venue should I book?', options: [{ label: 'Town hall' }, { label: 'Not now' }] };
+      p.say('I can book the town hall.');
+      p.endTurn({ needs: 'you', asks: [venue] });
+      p.send('What about the time?');
+      p.say('Ten is available.');
+      p.endTurn({ needs: 'you', asks: [
+        { question: 'What time works?', options: [{ label: 'Ten' }, { label: 'Not now' }] },
+        venue,
+      ] });
+    },
+  },
+  {
     name: 'a message sent from the phone app',
     shows: ['The photo can wait until tomorrow.'],
     play: (p) => {
@@ -89,6 +145,17 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    // Its folder was deleted, and it carried on in the default folder by
+    // itself: every surface says so (Yukihiro Shinoda's fork, 29 Nov 2026).
+    name: 'a thread whose folder was deleted',
+    shows: ['Ready.', 'Moved to the default folder'],
+    play: (p) => {
+      p.say('Ready.');
+      p.endTurn({ needs: 'nothing' });
+      p.folderDeleted();
+    },
+  },
+  {
     name: 'a decision card, with what each answer does and a pick',
     shows: ['Same thread or new?', 'One thread that moves', 'The old one is archived'],
     play: (p) => {
@@ -97,15 +164,24 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
-    // Answers whose work the agent already built are marked Ready, the
-    // others not (end_turn's { label, built }).
+    name: 'a rule the agent proposed, as an Add or Skip ask the runner wrote after its own',
+    shows: ['I proposed it as a rule.', 'Land it now?', 'Add this rule to your global rules: "- Always run the linter before landing."', 'Skip'],
+    play: (p) => {
+      p.proposeRule('- Always run the linter before landing.');
+      p.say('I proposed it as a rule.');
+      p.endTurn({ needs: 'you', asks: [{ question: 'Land it now?', options: [{ label: 'Land' }, { label: 'Wait' }] }] });
+    },
+  },
+  {
+    // needsFromTool turns end_turn's { label, does, built } into the ask's
+    // optionBuilt, which each route's card marks Ready for the built answers.
     name: 'a decision card where two answers are already built',
     shows: ['Which layout should I land?', 'Ready', 'Needs new artwork'],
     play: (p) => {
       p.say('Built two of them.');
       p.endTurn({ needs: 'you', asks: [{ question: 'Which layout should I land?', options: [
         { label: 'Grid', does: 'Icons in rows of four', built: '/tmp/walkies-grid' },
-        { label: 'List', built: 'https://example.com/list-preview' },
+        { label: 'List', does: 'One app a line', built: 'https://example.com/list-preview' },
         { label: 'Cards', does: 'Needs new artwork' },
       ], suggested: 0 }] });
     },
@@ -140,6 +216,14 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    name: 'a done card with pick-one follow-ups and a recommendation',
+    shows: ['Ready for the next move.', 'Ship the quick fix now', 'Refactor the store first'],
+    play: (p) => {
+      p.say('Ready for the next move.');
+      p.endTurn({ needs: 'nothing', next: ['Ship the quick fix now', 'Refactor the store first'], nextPick: 'one', nextSuggested: 0 });
+    },
+  },
+  {
     // The done card's loose ends (experiment looseEnds): a check-in it
     // booked, under "Coming back" with its time (API 73 for the phone).
     name: 'a done card with a check-in booked',
@@ -154,7 +238,9 @@ export const SCENARIOS: Scenario[] = [
     // Review by another lab (runner/lab-review.ts): the turn that answered
     // the reviewer's findings carries the ledger to its done card.
     name: "a done card with another lab's review findings and what was done about each",
-    shows: ['Fixed the refresh bug.', 'Drops the session on refresh.', 'Logs the token.'],
+    // All surfaces initially fold the findings behind this heading. The route
+    // scenario test checks that the full ledger survives for expansion.
+    shows: ['Fixed the refresh bug.', 'Reviewed by Codex: all answered'],
     play: (p) => {
       p.reviewed({
         reviewer: 'Codex (codex-1)', independent: true, rounds: 1, threadId: 'review-1', passed: false,
@@ -188,6 +274,37 @@ export const SCENARIOS: Scenario[] = [
       p.endTurn({ needs: 'you' });
       p.approvePlan();
       p.say('Building it.');
+      p.endTurn({ needs: 'nothing' });
+    },
+  },
+  {
+    name: 'a thread the quiet inbox archived, brought back with Should have shown me',
+    // The notes saying it was archived and brought back are the Mac's own,
+    // like every archive note: only a login's notes go to the mirror
+    // (sync.ts toMessageDoc), so the phone, the website and another Mac
+    // show the reply alone (parity run, 23 Nov 2026).
+    shows: ['Renamed the setting.'],
+    play: (p) => {
+      p.say('Renamed the setting.');
+      p.endTurn({ needs: 'nothing' });
+      p.quietlyArchived('A receipt for what was asked.');
+      p.shouldHaveShown();
+    },
+  },
+  {
+    // Careful mode (runner/outside.ts): the notes that an email holds the
+    // thread back and that Alex's message lifted it show everywhere, as they
+    // say why its agent asked before sending.
+    name: 'an email passed to a thread holds it back until Alex writes',
+    shows: ['An email started this', 'I drafted a reply to Peter.', "You've written here"],
+    play: (p) => {
+      p.say('Asked Peter which voting rules he wants.');
+      p.endTurn({ needs: 'nothing' });
+      p.emailPassed('---- Email ----\nFrom: Peter <pb@example.com>\nSubject: Calendar voting\n\nEveryone picks their top three.');
+      p.say('I drafted a reply to Peter.');
+      p.endTurn({ needs: 'nothing' });
+      p.send('Send it');
+      p.say('Sent.');
       p.endTurn({ needs: 'nothing' });
     },
   },

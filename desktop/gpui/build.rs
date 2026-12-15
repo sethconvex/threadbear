@@ -4,11 +4,15 @@
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
-    reason = "a build script: a panic stops the build with its message, which is what's wanted"
+    clippy::print_stdout,
+    reason = "a build script: Cargo reads directives from stdout, and a panic stops the build with its message"
 )]
 fn main() {
     println!("cargo:rerun-if-changed=native/media_views.m");
+    println!("cargo:rerun-if-changed=native/canvas_webkit.m");
+    println!("cargo:rerun-if-changed=assets/review-pane.html");
     println!("cargo:rerun-if-changed=native/menu_icons.m");
+    println!("cargo:rerun-if-changed=native/popup_window.m");
     println!("cargo:rerun-if-changed=native/file_icons.m");
     println!("cargo:rerun-if-changed=native/composer_media.m");
     println!("cargo:rerun-if-changed=native/translation.swift");
@@ -34,9 +38,18 @@ fn main() {
             .flag("-Wno-deprecated-declarations")
             .compile("threadbear_media_views");
         cc::Build::new()
+            .file("native/canvas_webkit.m")
+            .flag("-fobjc-arc")
+            .flag("-Wno-deprecated-declarations")
+            .compile("threadbear_canvas_webkit");
+        cc::Build::new()
             .file("native/menu_icons.m")
             .flag("-fobjc-arc")
             .compile("threadbear_menu_icons");
+        cc::Build::new()
+            .file("native/popup_window.m")
+            .flag("-fobjc-arc")
+            .compile("threadbear_popup_window");
         cc::Build::new()
             .file("native/file_icons.m")
             .flag("-fobjc-arc")
@@ -134,6 +147,9 @@ fn main() {
             "CoreGraphics",
             "QuickLookThumbnailing",
             "UniformTypeIdentifiers",
+            "WebKit",
+            "Network",
+            "IOKit",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

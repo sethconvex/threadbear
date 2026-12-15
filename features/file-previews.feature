@@ -22,7 +22,7 @@ Feature: Files opened in the side pane
   # through the runner, so nothing waits there and the picture just opens:
   # its failure picture on CI showed it open. Gone for 10 seconds, so a
   # slow machine still clicks before the runner's back.
-  @file.host @swift-pending
+  @file.host
   Scenario: A file clicked while the runner restarts opens once it's back
     When I open the thread "Rebuild the three landing pages"
     And the runner restarts and is gone for 10 seconds
@@ -32,7 +32,7 @@ Feature: Files opened in the side pane
     And the pane shows a picture
 
   # The Swift app is frozen (AGENTS.md, "The GPUI port"), so this is GPUI's only.
-  @file.restore @swift-pending
+  @file.restore
   Scenario: A file open in the pane is open again after a relaunch, until Back closes it
     When I open the thread "Rebuild the three landing pages"
     And I click the highlight "copy-review.md"
@@ -116,15 +116,44 @@ Feature: Files opened in the side pane
     Then the pane is showing the file "screens/hero-walkthrough.mp4"
     And the pane shows a video 1600 by 1058
 
+  # A sound file plays in the same player, its controls a bar across the
+  # middle of the pane (Mike, 24 Nov: "You should be able to play these
+  # inside of Threadbear"). On Windows and Linux it opens in its own app.
+  @file.video @windows-pending @linux-pending
+  Scenario: A sound file plays in the pane
+    When I open the thread "Rebuild the three landing pages"
+    And I open "recordings/standup-note.wav" in the thread's folder in the pane
+    Then the pane is showing the file "recordings/standup-note.wav"
+    And the pane shows a sound player
+    When I press play on the sound in the pane
+    Then the sound in the pane is playing
+
   # A panel in a window of its own can't place the player yet, so the video
   # stops and goes with the pane, and says it shows in the main window
   # (Codex's review, 12 Nov: it stayed up, unplaced, for good).
-  @file.video @swift-pending @windows-pending @linux-pending
+  @file.host
+  Scenario: Files and folders open as normal panels beside Highlights and follow their thread unless moved
+    When I open the thread "Rebuild the three landing pages"
+    And I click the highlight "copy-review.md"
+    Then the file "docs/copy-review.md" is open as a normal panel beside Highlights
+    When I open "src/hero.ts" in the thread's folder in the pane
+    Then both "docs/copy-review.md" and "src/hero.ts" are open as normal panels
+    When I open "docs" in the thread's folder in the pane
+    Then the folder "docs" is open as a normal panel beside Highlights
+    When I open the thread "Draft the release notes for 0.4"
+    Then no file or folder panel is open
+    When I open the thread "Rebuild the three landing pages"
+    Then both "docs/copy-review.md" and "src/hero.ts" are open as normal panels
+    When I move the file panel "src/hero.ts" to the bottom of the window
+    And I open the thread "Draft the release notes for 0.4"
+    Then the file panel "src/hero.ts" stays open across threads
+
+  @file.video @windows-pending @linux-pending
   Scenario: A video stops when its pane goes into a window of its own
     When I open the thread "Rebuild the three landing pages"
     And I open "screens/hero-walkthrough.mp4" in the thread's folder in the pane
     Then the pane shows a video 1600 by 1058
-    When I put Highlights in a window of its own
+    When I put the open file panel in a window of its own
     Then no video or PDF view is up
 
   # Quick Look draws a PDF in the Swift app; PDFKit's view does in the GPUI
@@ -138,7 +167,7 @@ Feature: Files opened in the side pane
   # Read-only Quick Look thumbnails on the Mac. Other systems still offer
   # the document's own app, through the open gate. Swift's frozen dump only
   # names its full Quick Look view; it cannot confirm a rendered thumbnail.
-  @file.quicklook @swift-pending @windows-pending @linux-pending
+  @file.quicklook @windows-pending @linux-pending
   Scenario: An Office document previews without launching another app
     When I open the thread "Rebuild the three landing pages"
     And I open a sample Office document in the pane
@@ -149,7 +178,7 @@ Feature: Files opened in the side pane
   # thread does, never straight to the system: PDFKit's own handling would
   # open a file link to a program without asking (Codex's review, 12 Nov).
   # The Swift app's Quick Look view hands its links to the system itself.
-  @file.quicklook @swift-pending @windows-pending @linux-pending
+  @file.quicklook @windows-pending @linux-pending
   Scenario: A link in a PDF in the pane opens through the app
     When I open the thread "Rebuild the three landing pages"
     And I open "docs/launch-brief.pdf" in the thread's folder in the pane
@@ -165,22 +194,49 @@ Feature: Files opened in the side pane
     Then it was copied as a picture
 
   # A local page shows in the pane, sealed: only itself and the assets it
-  # names, no network, its scripts off until Run them for those bytes. The
-  # GPUI app draws it with the web runtime; the dump's bar words, the page's
-  # title and Run them are its own, so these wait on the Swift app's dump.
-  @file.htmlpreview @web-runtime @swift-pending
-  Scenario: A local page shows in the pane with its scripts off, and says it has some
+  # names, no network, with its scripts running straight away when Chromium is
+  # sandboxed (no Run them bar).
+  @file.htmlpreview @web-runtime
+  Scenario: A local page runs its scripts straight away in the pane, sealed to what it names
     Given the web runtime is installed
     When I open the thread "Rebuild the three landing pages"
     And I open "mockups/drawn.html" in the thread's folder in the pane
     Then the pane shows a "web" page with the words "mockups/drawn.html"
-    And the pane's page says "This page has scripts"
-    And the local page in the pane is titled "Drawn mockup"
+    And the pane's page has no scripts bar
+    And the local page in the pane is titled "named 200, unnamed 404, dotfile 404, away blocked, frame guarded yes, webrtc none"
 
-  @file.runthem @web-runtime @swift-pending
-  Scenario: Run them runs the page's scripts, which still read only what it names
+  @file.publish @web-runtime
+  Scenario: Auto-upload an HTML preview, change visibility, open on web, and remove it
     Given the web runtime is installed
+    And the owner runner can publish HTML
     When I open the thread "Rebuild the three landing pages"
     And I open "mockups/drawn.html" in the thread's folder in the pane
-    And I press Run them over the page in the pane
-    Then the local page in the pane is titled "named 200, unnamed 404, dotfile 404, away blocked, frame guarded yes, webrtc none"
+    Then the preview has a private link
+    When I choose to public the preview
+    Then the preview has a public link
+    When I choose to private the preview
+    Then the preview has a private link
+    When I choose to unpublish the preview
+    Then the preview has no web link
+
+  @file.host
+  Scenario: A live page in a reply draws as a compact bar that opens in the side pane
+    When I open the thread "Rebuild the three landing pages"
+    And a reply with the live page "Drawn mockup" at "mockups/drawn.html" streams in
+    When I click the live page bar
+    Then the pane shows a "web" page with the words "mockups/drawn.html"
+    And the live page bar shows it is open in the side pane
+    When I press Back in the pane
+    Then the pane shows Highlights
+    And the live page bar shows it can be opened in the side pane
+
+  @file.host
+  Scenario: A visitor access request appears in a banner and can be approved or ignored
+    When a visitor "Mike" requests access to the private page "SF Trip Plan"
+    Then the access request banner shows "Mike" for "SF Trip Plan"
+    When I ignore the access request
+    Then there are no access request banners
+    When a visitor "Sam" requests access to the private page "SF Trip Plan"
+    Then the access request banner shows "Sam" for "SF Trip Plan"
+    When I make the requested page public
+    Then there are no access request banners

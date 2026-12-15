@@ -24,14 +24,15 @@
 // at the bottom), which a fork also runs to bring in a release with a format
 // commit in it (docs/bringing-in-updates.md). Only node's own modules, so a
 // fork that doesn't have this file yet can run the release's copy of it.
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { untrustedGit, untrustedGitEnv, verifiedGitBlob, verifyGitObjects, movesMainByHand, NOT_ON_MAIN } from './safe-git.ts';
 
-export const FORMAT_LIST = '.git-blame-ignore-revs';
+const FORMAT_LIST = '.git-blame-ignore-revs';
 
 export type FormatEntry = {
   subject: string;
@@ -98,25 +99,45 @@ export function parseFormatList(text: string): FormatEntry[] {
 
 type Run = { ok: boolean; code: number; stdout: string; stderr: string };
 
-const GIT_SAFE = ['-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false'];
 
 function cleanEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  // Ones that point git at some other repo or index (set inside a git hook).
-  // And config handed down from a `git -c` or a hook, which would beat GIT_SAFE.
-  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_PREFIX', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT']) delete env[k];
-  for (const k of Object.keys(env)) if (/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(k)) delete env[k];
-  return { ...env, GIT_TERMINAL_PROMPT: '0', ...extra };
+  const env = untrustedGitEnv();
+  // Replacement objects and grafts off, after the caller's: an id is that
+  // object, so a release's signed commit merges as itself, never what a
+  // refs/replace/ entry or info/grafts in this checkout puts in its place
+  // (Daybreak 180, 24 Nov 2026). --merge refuses a checkout with either.
+  return { ...env, GIT_TERMINAL_PROMPT: '0', ...extra, GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null' };
 }
 
-export function git(cwd: string, args: string[], extra: NodeJS.ProcessEnv = {}): Promise<Run> {
-  return new Promise((resolve) => {
-    execFile('git', [...GIT_SAFE, '-C', cwd, ...args], { env: cleanEnv(extra), maxBuffer: 64 * 1024 * 1024, timeout: 10 * 60_000, killSignal: 'SIGKILL' }, (err, stdout, stderr) => {
-      const e = err as { code?: unknown; signal?: unknown } | null;
-      const code = !e ? 0 : typeof e.code === 'number' ? e.code : e.signal ? -1 : 1;
-      resolve({ ok: !err, code, stdout: String(stdout), stderr: String(stderr) });
-    });
-  });
+// Why a release can't be merged here as its id names it, or undefined: the
+// checkout has replacement refs or grafts (scripts/merge-preview.sh says
+// the same).
+async function substitutes(cwd: string): Promise<string | undefined> {
+  const listed = await git(cwd, ['for-each-ref', '--count=1', '--format=%(refname)', 'refs/replace/']);
+  const found = await git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  // A look that fails can't say there are none (git older than 2.31 has no
+  // --path-format).
+  if (!listed.ok || !found.ok) return `Couldn't tell whether this checkout has git replacement refs or grafts (${(listed.ok ? found : listed).stderr.trim().split('\n')[0]}), so the release isn't merged.`;
+  const replaced = listed.stdout.trim();
+  if (replaced) return `This checkout has git replacement refs (${replaced}), which could have git merge other objects in place of the release's: remove them (git replace -d) first.`;
+  const common = found.stdout.trim();
+  if (common && fs.existsSync(path.join(common, 'info', 'grafts'))) return `This checkout has git grafts (${path.join(common, 'info', 'grafts')}), which could have git merge other history in place of the release's: remove that file first.`;
+  return undefined;
+}
+
+// Bringing in a release (--merge): the commit-graph off too, a file in the
+// checkout's objects git reads a commit's tree and parents from in place of
+// the commit (Codex's review of Daybreak 180). Not for tb land's replays,
+// which carry the owner's own commits.
+
+
+export async function git(cwd: string, args: string[], extra: NodeJS.ProcessEnv = {}): Promise<Run> {
+  if (args[0] === 'show' && args.length === 2 && args[1].includes(':')) {
+    const bytes = await verifiedGitBlob(cwd, args[1]);
+    return bytes ? { ok: true, code: 0, stdout: bytes.toString('utf8'), stderr: '' } : { ok: false, code: 1, stdout: '', stderr: 'The requested verified blob is absent.' };
+  }
+  const env = Object.fromEntries(Object.entries(extra).filter((v): v is [string, string] => v[1] !== undefined));
+  return untrustedGit(cwd, args, { env, timeoutMs: 10 * 60_000 });
 }
 
 async function out(cwd: string, args: string[], extra?: NodeJS.ProcessEnv): Promise<string> {
@@ -220,8 +241,6 @@ export async function touchesFormatted(cwd: string, range: string, formats: Form
 }
 
 // --------------------------------------------------------------- formatting a tree
-
-export type FormatNote = { commit?: string; what: string };
 
 function runCommand(command: string, cwd: string, timeoutMs: number): Promise<{ ok: boolean; text: string }> {
   return new Promise((resolve) => {
@@ -384,7 +403,7 @@ export class TreeFormatter {
         const target = path.join(work, c);
         // Not under a link the tree has for a folder on the way, either.
         if (!realFoldersTo(work, c)) return { tree, failed: `${c} is under a link in this tree, so it wasn't formatted` };
-        fs.rmSync(target, { force: true, recursive: true });
+        removeEntry(target, true);
         const blob = await gitBuffer(this.cwd, `${f.commit}:${c}`);
         if (blob) {
           fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -393,7 +412,7 @@ export class TreeFormatter {
       }
       const ran = await runCommand(f.entry.command, work, this.limitMs);
       // Config files go back to the tree's own, so only formatting is read.
-      for (const c of f.entry.config) fs.rmSync(path.join(work, c), { force: true });
+      for (const c of f.entry.config) removeEntry(path.join(work, c), false);
       const back = f.entry.config.filter((c) => inTree.has(c));
       if (back.length) await stdinGit(this.cwd, [attr, 'checkout-index', '-f', '-u', '-z', '--stdin', `--prefix=${work}/`], back.join('\0'), env);
       if (f.entry.adds) {
@@ -402,9 +421,10 @@ export class TreeFormatter {
         const known = new Set((await out(this.cwd, ['ls-files', '-z', '--', ...f.entry.paths], env)).split('\0').filter(Boolean));
         const there = f.entry.paths.filter((p) => fs.existsSync(path.join(work, p)) || [...known].some((k) => k === p || k.startsWith(`${p}/`)));
         // --force: what it made counts even where a .gitignore in the tree says otherwise.
-        if (there.length) await out(this.cwd, [attr, `--work-tree=${work}`, 'add', '-A', '--force', '--', ...there], env);
+        // Literal, so untrustedGit can tell they don't reach a submodule.
+        if (there.length) await out(this.cwd, [attr, `--work-tree=${work}`, 'add', '-A', '--force', '--', ...there.map((p) => `:(literal)${p}`)], env);
       } else {
-        await out(this.cwd, [attr, `--work-tree=${work}`, 'add', '-u', '--', ...f.entry.paths], env);
+        await out(this.cwd, [attr, `--work-tree=${work}`, 'add', '-u', '--', ...f.entry.paths.map((p) => `:(literal)${p}`)], env);
       }
       const made = await out(this.cwd, ['write-tree'], env);
       const failed = ran.ok ? undefined : `${f.entry.command} failed: ${lastLines(ran.text, 6)}`;
@@ -415,21 +435,14 @@ export class TreeFormatter {
   }
 }
 
-function stdinGit(cwd: string, args: string[], input: string, extra: NodeJS.ProcessEnv): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    const child = execFile('git', [...GIT_SAFE, '-C', cwd, ...args], { env: cleanEnv(extra), maxBuffer: 16 * 1024 * 1024, timeout: 10 * 60_000, killSignal: 'SIGKILL' }, (err, _o, stderr) =>
-      err ? reject(new Error(`git ${args.join(' ')}: ${String(stderr).trim()}`)) : resolve(),
-    );
-    child.stdin?.end(input);
-  });
+async function stdinGit(cwd: string, args: string[], input: string, extra: NodeJS.ProcessEnv): Promise<void> {
+  const env = Object.fromEntries(Object.entries(extra).filter((v): v is [string, string] => v[1] !== undefined));
+  const r = await untrustedGit(cwd, args, { env, input, timeoutMs: 10 * 60_000 });
+  if (!r.ok) throw new Error(`git ${args.join(' ')}: ${r.stderr.trim()}`);
 }
 
-function gitBuffer(cwd: string, object: string): Promise<Buffer | undefined> {
-  return new Promise((resolve) => {
-    execFile('git', [...GIT_SAFE, '-C', cwd, 'cat-file', 'blob', object], { env: cleanEnv(), encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, timeout: 60_000, killSignal: 'SIGKILL' }, (err, stdout) =>
-      resolve(err ? undefined : stdout),
-    );
-  });
+async function gitBuffer(cwd: string, object: string): Promise<Buffer | undefined> {
+  return verifiedGitBlob(cwd, object);
 }
 
 // Whether every folder on the way to `rel` under `root` is a real folder
@@ -447,6 +460,36 @@ function realFoldersTo(root: string, rel: string): boolean {
     }
   }
   return true;
+}
+
+// Whatever is at a path gone, a link itself rather than through it, as
+// fs.rmSync with force would (recursive only where asked). On Node 24.11
+// fs.rmSync returns without error and leaves a link whose target is missing,
+// so writing the config there failed with EEXIST and a fork's runner couldn't
+// update (Crispaul Obana, 21 Nov).
+function removeEntry(file: string, recursive: boolean): void {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(file);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return;
+    throw e;
+  }
+  if (!st.isSymbolicLink()) return fs.rmSync(file, { force: true, recursive });
+  try {
+    fs.unlinkSync(file);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return;
+    // A link to a folder on Windows refuses unlink and goes with rmdir.
+    if (process.platform !== 'win32' || code !== 'EPERM') throw e;
+    try {
+      fs.rmdirSync(file);
+    } catch (e2) {
+      if ((e2 as NodeJS.ErrnoException).code !== 'ENOENT') throw e2;
+    }
+  }
 }
 
 function rmQuietly(dir: string): void {
@@ -655,7 +698,7 @@ export async function formatChanges(cwd: string, base: string, tip: string): Pro
 
 // --------------------------------------------------------------- a branch with one
 
-export type Untrusted = { commit: string; subject: string; command: string; why: 'unlisted' | 'config' };
+type Untrusted = { commit: string; subject: string; command: string; why: 'unlisted' | 'config' };
 
 export type Remade =
   | { ok: true; tip: string; remade: string[]; notes: string[] }
@@ -784,7 +827,7 @@ const IDENT = { GIT_AUTHOR_NAME: 'format', GIT_AUTHOR_EMAIL: 'format@localhost',
 // base (whose parent is the real base), so an ordinary `git rebase --onto
 // <onto> <first>` puts them on `onto` with conflicts a person can sort out
 // as usual. Returns the formatted base and tip.
-export async function formattedChain(cwd: string, base: string, tip: string, formatter: TreeFormatter): Promise<{ first: string; tip: string; notes: string[]; copies: Map<string, string> }> {
+async function formattedChain(cwd: string, base: string, tip: string, formatter: TreeFormatter): Promise<{ first: string; tip: string; notes: string[]; copies: Map<string, string> }> {
   const notes: string[] = [];
   const baseTree = (await formatter.format(await out(cwd, ['rev-parse', `${base}^{tree}`]))).tree;
   const first = await out(cwd, ['commit-tree', baseTree, '-p', base, '-m', `Formatted copy of ${short(base)} (replay-over-format.sh)`]);
@@ -825,6 +868,8 @@ export type Merged = { ok: true; notes: string[] } | { ok: false; conflict: stri
 // in place for a person when `leave` is set, and undone otherwise.
 export async function mergeAcross(cwd: string, target: string, opts: { message?: string; leave?: boolean; final?: boolean } = {}): Promise<Merged> {
   const notes: string[] = [];
+  try { await verifyGitObjects(cwd, ['HEAD', target], true); }
+  catch (error) { return { ok: false, error: String(error), notes }; }
   const head = await out(cwd, ['rev-parse', 'HEAD']);
   const cross = await crossings(cwd, head, target);
   // Back to where it started; says so when it couldn't be.
@@ -836,8 +881,13 @@ export async function mergeAcross(cwd: string, target: string, opts: { message?:
   // Only a conflict is left for a person (opts.leave); anything else goes back.
   const failWith = async (error: string): Promise<Merged> => ({ ok: false, error: error + (await undo()), notes });
   const merge = async (what: string, message: string, step: string): Promise<Merged | undefined> => {
+    try { await verifyGitObjects(cwd, ['HEAD', what], true); }
+    catch (error) { return failWith(String(error)); }
     const m = await git(cwd, ['merge', '--no-ff', '-m', message, what]);
-    if (m.ok) return undefined;
+    if (m.ok) {
+      try { await verifyGitObjects(cwd); return undefined; }
+      catch (error) { return failWith(String(error)); }
+    }
     const conflict = (await out(cwd, ['diff', '--name-only', '--diff-filter=U']).catch(() => '')).split('\n').filter(Boolean);
     if (conflict.length) {
       if (!opts.leave) {
@@ -858,6 +908,7 @@ export async function mergeAcross(cwd: string, target: string, opts: { message?:
   async function crossAll(): Promise<Merged> {
   for (const f of cross) {
     const parent = await out(cwd, ['rev-parse', `${f.commit}^`]);
+    await verifyGitObjects(cwd, [parent, f.commit]);
     // Only formatting, or its tree can't stand in for it.
     const changed = (await git(cwd, ['diff', '--name-only', '-z', parent, f.commit])).stdout.split('\0').filter(Boolean);
     const outside = changed.filter((p) => !f.entry.paths.some((s) => p === s || p.startsWith(`${s}/`)));
@@ -915,6 +966,18 @@ async function cli(argv: string[]): Promise<number> {
     say('Not in a git checkout.');
     return 2;
   }
+  // Both ways end by moving the branch checked out. In an agent's shell
+  // that isn't main (safe-git.ts, movesMainByHand); tb land's own use of
+  // this file is the functions below, not this command.
+  if (movesMainByHand()) {
+    const flag = async (key: string) => (await git(top, ['config', '--type=bool', '--get', key])).stdout.trim() === 'true';
+    const on = (await git(top, ['symbolic-ref', '-q', 'HEAD'])).stdout.trim();
+    // Capitals count where the disk doesn't tell them apart, as for the hooks.
+    if ((on === 'refs/heads/main' || (/^refs\/heads\/main$/i.test(on) && (await flag('core.ignorecase')))) && !(await flag('threadbear.pushMainByHand'))) {
+      say(NOT_ON_MAIN);
+      return 1;
+    }
+  }
   const status = await out(top, ['status', '--porcelain', '--untracked-files=no']);
   if (status) {
     say(`There are uncommitted changes in ${top}; commit or stash them first.`);
@@ -928,6 +991,12 @@ async function cli(argv: string[]): Promise<number> {
     }
     const mi = argv.indexOf('-m');
     const message = mi > 0 ? argv[mi + 1] : undefined;
+
+    const substituted = await substitutes(top);
+    if (substituted) {
+      say(substituted);
+      return 1;
+    }
     const r = await mergeAcross(top, target, { message, leave: true });
     for (const n of r.notes) say(n);
     if (r.ok) {

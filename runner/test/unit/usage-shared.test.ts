@@ -10,7 +10,7 @@ import { UsageStore } from '../../src/usage.ts';
 import { loginOk } from '../../src/pools.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 const T0 = Date.parse('2026-11-05T05:00:00.000Z');
 const iso = (mins: number) => new Date(T0 + mins * 60_000).toISOString();
@@ -18,8 +18,8 @@ const iso = (mins: number) => new Date(T0 + mins * 60_000).toISOString();
 function store() {
   const dir = tmpDir();
   const clock = new FakeClock(T0);
-  const usage = new UsageStore({ limitsFile: path.join(dir, 'none', 'limits.json'), dataDir: dir, clock, log: nullLogger });
-  return { usage, clock };
+  const restart = (sharedScope = 'home') => new UsageStore({ limitsFile: path.join(dir, 'none', 'limits.json'), dataDir: dir, clock, log: nullLogger, sharedScope });
+  return { usage: restart(), clock, restart };
 }
 const GMAIL = { id: 'claude-main', provider: 'claude' as const, configDir: '/tmp/x', email: 'alex@example.net' };
 const weekly = (u: AccountUsage | undefined) => u?.windows.find((w) => w.kind === 'weekly')?.remainingPercent;
@@ -70,6 +70,133 @@ test('a login another machine found at its limit counts as blocked here until it
   assert.equal(usage.usageFor(GMAIL)?.blocked, true);
   clock.advance(121 * 60_000);
   assert.notEqual(usage.usageFor(GMAIL)?.blocked, true, 'its reset has passed');
+});
+
+test('a shared Claude spend limit holds until the original retry time, even with newer readings of the week', () => {
+  const laptop = store().usage;
+  laptop.record(GMAIL.id, { windows: reading(0, 80).windows, blocked: true, spendLimit: true, blockedUntil: Date.parse(iso(240)) });
+  const fromLaptop = laptop.usageFor(GMAIL)!;
+  assert.equal(fromLaptop.spendLimitUntil, iso(240));
+  const { usage, clock } = store();
+  usage.start();
+  try {
+    clock.advance(45 * 60_000);
+    usage.record(GMAIL.id, { windows: reading(45, 60).windows, blocked: false });
+    const row = { provider: 'claude' as const, email: 'Alex@Example.net', byOwnerKey: true, usage: fromLaptop };
+    usage.setShared([row, { ...row, usage: reading(40, 70) }]);
+    assert.equal(weekly(usage.usageFor(GMAIL)), 60);
+    assert.equal(usage.usageFor(GMAIL)?.blocked, true);
+    assert.equal(usage.usageFor(GMAIL)?.spendLimitUntil, iso(240));
+    assert.equal(usage.usageFor({ ...GMAIL, id: 'other', email: 'other@example.net' }), undefined);
+    let changes = 0;
+    usage.onChange(() => changes++);
+    laptop.record(GMAIL.id, { windows: [], blocked: true, spendLimit: true, blockedUntil: Date.parse(iso(250)) });
+    usage.setShared([{ ...row, usage: laptop.usageFor(GMAIL)! }]);
+    assert.equal(changes, 1, 'extending only the deadline reaches clients');
+    clock.advance(205 * 60_000 - 1);
+    assert.equal(usage.usageFor(GMAIL)?.blocked, true);
+    clock.advance(1);
+    assert.equal(changes, 2, 'the timer wakes clients without another sync');
+    assert.equal(usage.usageFor(GMAIL)?.blocked, undefined);
+    assert.equal(usage.usageFor(GMAIL)?.spendLimitUntil, undefined);
+  } finally {
+    usage.stop();
+  }
+});
+
+test('a short shared spend limit expires even with an empty model window and a recent reading', () => {
+  const { usage, clock } = store();
+  const row = { provider: 'claude' as const, email: GMAIL.email, usage: reading(0, 80, {
+    blocked: true, spendLimitUntil: iso(10), windows: [{ kind: 'weekly_model', title: 'Opus', remainingPercent: 0, resetsAt: iso(300) }],
+  }) };
+  usage.setShared([row]);
+  assert.equal(usage.usageFor(GMAIL), undefined, 'unmarked readings do not count');
+  usage.setShared([{ ...row, byOwnerKey: true }]);
+  assert.equal(usage.usageFor(GMAIL)?.blocked, true);
+  clock.advance(10 * 60_000);
+  assert.equal(usage.usageFor(GMAIL)?.blocked, undefined);
+  assert.equal(usage.usageFor(GMAIL)?.windows[0].remainingPercent, 0);
+});
+
+test('a shared spend deadline stands on its own when the plan readings have gone stale', () => {
+  const { usage, clock } = store();
+  const row = { provider: 'claude' as const, email: GMAIL.email, byOwnerKey: true,
+    usage: reading(5, 50, { blocked: true, stale: true, spendLimitUntil: iso(130) }) };
+  clock.advance(60 * 60_000);
+  usage.setShared([row]);
+  const account = usage.usageFor(GMAIL);
+  assert.deepEqual(account?.windows, []);
+  assert.equal(account?.readAt, iso(5));
+  assert.equal(account?.spendLimitUntil, iso(130));
+  usage.setShared([]);
+  assert.equal(usage.usageFor(GMAIL), undefined);
+  assert.equal(usage.sharedSpendRetryAt(GMAIL.id), undefined);
+});
+
+test('a shared spend limit survives a restart before sync, until its original end or removal', () => {
+  const { usage, clock, restart } = store();
+  const until = iso(8 * 24 * 60);
+  usage.setShared([{ provider: 'claude', email: GMAIL.email, byOwnerKey: true,
+    usage: reading(0, 80, { blocked: true, spendLimitUntil: until }) }]);
+  assert.equal(usage.usageFor(GMAIL)?.spendLimitUntil, until);
+  clock.advance(45 * 60_000);
+  assert.equal(restart('elsewhere').usageFor(GMAIL), undefined);
+  const again = restart();
+  assert.equal(again.usageFor(GMAIL)?.spendLimitUntil, until);
+  assert.equal(again.sharedSpendRetryAt(GMAIL.id), Date.parse(until));
+  again.setShared([]);
+  assert.equal(restart().usageFor(GMAIL), undefined);
+});
+
+for (const stale of [true, false]) test(`an older runner echoing the same reading cannot extend a short spend limit (stale: ${stale})`, () => {
+  const { usage, clock } = store();
+  const row = { provider: 'claude' as const, email: GMAIL.email, byOwnerKey: true };
+  usage.setShared([
+    { ...row, usage: reading(0, 80, { blocked: true, source: 'shared', notice: 'Individual spend limit reached' }) },
+    { ...row, usage: reading(0, 80, { blocked: true, stale, spendLimitUntil: iso(10) }) },
+  ]);
+  clock.advance(10 * 60_000);
+  assert.equal(usage.usageFor(GMAIL)?.blocked, undefined);
+});
+
+for (const source of ['live', 'tokenStats'] as const) test(`the original unblocked ${source} reading beats a legacy spend-limit copy with the same timestamp`, () => {
+  const { usage, clock } = store();
+  clock.advance(11 * 60_000);
+  const row = { provider: 'claude' as const, email: GMAIL.email, byOwnerKey: true };
+  usage.setShared([
+    { ...row, usage: reading(0, 80, { blocked: true, source: 'shared', notice: 'Individual spend limit reached' }) },
+    { ...row, usage: reading(0, 80, { source }) },
+  ]);
+  assert.equal(usage.usageFor(GMAIL)?.blocked, undefined);
+});
+
+test('a later independent refusal on an older runner keeps its own estimate', () => {
+  const { usage, clock } = store();
+  const row = { provider: 'claude' as const, email: GMAIL.email, byOwnerKey: true };
+  usage.setShared([
+    { ...row, usage: reading(0, 80, { blocked: true, spendLimitUntil: iso(30) }) },
+    { ...row, usage: reading(25, 75, { blocked: true, source: 'live', notice: 'Individual spend limit reached' }) },
+  ]);
+  clock.advance(31 * 60_000);
+  assert.equal(usage.usageFor(GMAIL)?.blocked, true);
+  clock.advance(24 * 60_000);
+  assert.equal(usage.usageFor(GMAIL)?.blocked, undefined);
+});
+
+// Read blocked elsewhere with no window at its limit (a refusal that named
+// no reset), and that runner away since (asleep, say): its row said blocked
+// for good, and so did this runner. It lapses here as a turn's own would.
+test('a block another machine read with no window to end it lapses here 30 minutes after that reading', () => {
+  const { usage, clock } = store();
+  usage.usageFor(GMAIL);
+  const out: AccountUsage = { windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 40, resetsAt: iso(3 * 24 * 60) }], readAt: iso(5), source: 'live', blocked: true };
+  clock.advance(10 * 60_000);
+  usage.setShared([{ runnerId: 'laptop', provider: 'claude', email: 'alex@example.net', usage: out, byOwnerKey: true }]);
+  assert.equal(usage.usageFor(GMAIL)?.blocked, true);
+  clock.advance(24 * 60_000);
+  assert.equal(usage.usageFor(GMAIL)?.blocked, true, 'within 30 minutes of its reading');
+  clock.advance(2 * 60_000);
+  assert.notEqual(usage.usageFor(GMAIL)?.blocked, true, '30 minutes after it was read');
 });
 
 test('a login with no email known takes nothing from elsewhere', () => {

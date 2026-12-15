@@ -11,6 +11,7 @@
 // spec presses what a person would press.
 use crate::app::Threadbear;
 use crate::{call, RT};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::*;
 use serde_json::{json, Value};
@@ -251,32 +252,6 @@ async fn run(
     if cmd["cmd"] == "convex" {
         return crate::web_panels::convex_command(app, cmd, cx).await;
     }
-    // `text` typed as a person's keys are, through AppKit, to whoever has the
-    // window's keyboard (`keyboard` in the dump): a page's view takes them
-    // from GPUI's. Out here, not in an update, as AppKit hands them straight
-    // to GPUI, which updates the window itself.
-    if cmd["cmd"] == "native-keys" {
-        // A frame first, as a person's keys come after the screen has caught
-        // up with their last one: a scripted window behind others draws only
-        // when asked, and it's a frame that places the pages.
-        cx.update_window(window, |_, window, cx| window.render_frame(cx))
-            .map_err(|e| e.to_string())?;
-        return crate::web_panels::send_keys(window, text(cmd, "text"), cx).map(|()| json!("ok"));
-    }
-    // A click at (`x`, `y`) in the window as AppKit hands a person's one on,
-    // so a page's view under it gets it as it would a real click: DevTools'
-    // clicks (`webPanel` `click`) skip AppKit's hit-testing and first-click
-    // rules, where the missed clicks in a panel were (16 Nov).
-    if cmd["cmd"] == "native-click" {
-        cx.update_window(window, |_, window, cx| window.render_frame(cx))
-            .map_err(|e| e.to_string())?;
-        let (x, y) = (
-            cmd["x"].as_f64().ok_or("native-click needs x")?,
-            cmd["y"].as_f64().ok_or("native-click needs y")?,
-        );
-        return crate::web_panels::send_click(window, x as f32, y as f32, cx)
-            .map(|said| json!(said));
-    }
     // The activity log (activity.rs), as the Swift app's `activity`: a press
     // or a key, then what today's file has, a moment later.
     if cmd["cmd"] == "activity" {
@@ -289,8 +264,17 @@ async fn run(
     if cmd["cmd"] == "swipe" {
         return crate::row_swipe::swipe_command(&weak, window, cmd, cx).await;
     }
+    // A smooth scroll at a point, as a trackpad's: `dy` points over `steps`
+    // a sixtieth of a second apart, for a clip that has to scroll down a
+    // page (`point`'s scrollY jumps there in one go).
+    if cmd["cmd"] == "wheel" {
+        return wheel_command(window, cmd, cx).await;
+    }
     if cmd["cmd"] == "row-drag" {
         return crate::row_swipe::row_drag_command(&weak, window, cmd, cx).await;
+    }
+    if cmd["cmd"] == "section-drag" {
+        return crate::section_drag::section_drag_command(&weak, window, cmd, cx).await;
     }
     if cmd["cmd"] == "page-swipe" {
         return crate::swipe_nav::page_swipe_command(&weak, window, cmd, cx).await;
@@ -298,10 +282,6 @@ async fn run(
     // A picture or file dragged with the mouse (file_drag.rs).
     if cmd["cmd"] == "file-drag" {
         return crate::file_drag::file_drag_command(&weak, window, cmd, cx).await;
-    }
-    // A design review's window (review_window.rs), as the Swift command.
-    if cmd["cmd"] == "review" {
-        return crate::review_window::automation(&weak, window, cmd, cx).await;
     }
     // Send's right-click menu (composer_send.rs), read the same way.
     // The slash palette's right-click menu (slash_resize.rs), the same way.
@@ -325,11 +305,8 @@ async fn run(
     };
     let main = window;
     // `"settings": true`: in the Settings window, as the Swift app's `click`
-    // and `shot --settings` reach it; `"review": id`, in that review's.
-    let window = if let Some(id) = cmd["review"].as_str() {
-        cx.update(|cx| crate::review_window::window_for(id, cx))
-            .ok_or("that review isn't open")?
-    } else if cmd["den"].as_bool() == Some(true) && cmd["cmd"] != "den" {
+    // and `shot --settings` reach it.
+    let window = if cmd["den"].as_bool() == Some(true) && cmd["cmd"] != "den" {
         // `"den": true`: in the About window (a `screenshot` of it).
         cx.update(crate::about_window::handle)
             .ok_or("the About window isn't open")?
@@ -349,6 +326,41 @@ async fn run(
     } else {
         window
     };
+    // `text` typed as a person's keys are, through AppKit, to whoever has the
+    // window's keyboard (`keyboard` in the dump): a page's view takes them
+    // from GPUI's. Out here, not in an update, as AppKit hands them straight
+    // to GPUI, which updates the window itself.
+    if cmd["cmd"] == "native-shortcut" {
+        let code = cmd["code"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or("native-shortcut needs a key code")?;
+        let modifiers = cmd["modifiers"].as_u64().unwrap_or(0) as u32;
+        return crate::web_panels::send_shortcut(window, code, text(cmd, "text"), modifiers, cx)
+            .map(|()| json!("ok"));
+    }
+    if cmd["cmd"] == "native-keys" {
+        // A frame first, as a person's keys come after the screen has caught
+        // up with their last one: a scripted window behind others draws only
+        // when asked, and it's a frame that places the pages.
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .map_err(|e| e.to_string())?;
+        return crate::web_panels::send_keys(window, text(cmd, "text"), cx).map(|()| json!("ok"));
+    }
+    // A click at (`x`, `y`) in the window as AppKit hands a person's one on,
+    // so a page's view under it gets it as it would a real click: DevTools'
+    // clicks (`webPanel` `click`) skip AppKit's hit-testing and first-click
+    // rules, where the missed clicks in a panel were (16 Nov).
+    if cmd["cmd"] == "native-click" {
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .map_err(|e| e.to_string())?;
+        let (x, y) = (
+            cmd["x"].as_f64().ok_or("native-click needs x")?,
+            cmd["y"].as_f64().ok_or("native-click needs y")?,
+        );
+        return crate::web_panels::send_click(window, x as f32, y as f32, cx)
+            .map(|said| json!(said));
+    }
     if cmd["cmd"] == "screenshot" {
         let path = std::path::PathBuf::from(text(cmd, "path"));
         // A covered window draws only when asked, so a move started by the
@@ -460,7 +472,9 @@ async fn run(
                 crate::thread::scripted_input(|| {
                     let x = cmd["toX"].as_f64().or(cmd["x"].as_f64()).unwrap_or(0.);
                     let y = cmd["toY"].as_f64().or(cmd["y"].as_f64()).unwrap_or(0.);
-                    window.pointer_up(point(px(x as f32), px(y as f32)), MouseButton::Left, cx);
+                    let button =
+                        crate::automation_compat::point_button(cmd).unwrap_or(MouseButton::Left);
+                    window.pointer_up(point(px(x as f32), px(y as f32)), button, cx);
                     window.render_frame(cx);
                 })
             })
@@ -562,8 +576,9 @@ fn step(
     cx: &mut App,
 ) -> Result<Value, String> {
     match text(cmd, "cmd") {
-        "point" | "window" | "room" | "account-ids" | "streaming" | "debug-info"
-        | "runners-front" => crate::automation_compat::step(app, cmd, window, cx),
+        "point" | "window" | "room" | "account-ids" | "streaming" | "debug-info" => {
+            crate::automation_compat::step(app, cmd, window, cx)
+        }
         "size" => shell_step(app, cmd, window, cx),
         // Whether anything's on its way across the window (the panels
         // gliding, an archive flight), which the spec driver asks before
@@ -617,10 +632,17 @@ fn step(
                 }
                 menus.push(items);
             }
+            menus.extend(crate::popup_host::open_menu_items(cx));
             Ok(json!(format!(
                 "ok {}",
                 serde_json::to_string(&menus).unwrap_or_default()
             )))
+        }
+        // Each dialog up in this window, by what's in it (`dialogs_up`), for
+        // one opened from a menu rather than by a click that reports it.
+        "dialogs" => {
+            window.render_frame(cx);
+            Ok(json!(dialogs_up(window)))
         }
         "status" => Ok(json!("ok")),
         // Finish setting up (setup_panel.rs), as the Swift command.
@@ -632,6 +654,10 @@ fn step(
             if let Some(lines) = crate::about_window::dump(cx) {
                 return Ok(json!(format!("ok {}", lines.join(" | "))));
             }
+            // `"peek": true` only checks whether About is open without opening it.
+            if cmd["peek"].as_bool() == Some(true) {
+                return Ok(json!("ok closed"));
+            }
             app.update(cx, |t, cx| t.run_menu_item("About Threadbear", window, cx))?;
             Ok(json!("ok opening"))
         }
@@ -639,13 +665,7 @@ fn step(
         // `"close": true` closes it.
         "settings" => {
             if cmd["close"].as_bool() == Some(true) {
-                let open = app.update(cx, |t, _| t.settings_window.take());
-                if let Some((handle, _)) = open {
-                    crate::thread::set_looking(handle.window_id().as_u64(), false);
-                    handle
-                        .update(cx, |_, window, _| window.remove_window())
-                        .ok();
-                }
+                app.update(cx, |t, cx| t.close_settings(cx));
                 return Ok(json!("ok closed"));
             }
             let tab = match cmd["tab"].as_str() {
@@ -687,8 +707,9 @@ fn step(
         "shortcuts" => crate::settings_window::keyboard_automation(app, cmd, cx),
         // The sidebar's commands (sidebar.rs). Guarded ones only take the forms
         // that name a section, a row or a tip; the others fall through below.
-        "hover" | "sort" | "archive-more" | "star" | "unstar" | "unarchive" | "realMenu"
-        | "menu-popover" | "group" => crate::sidebar::automation(app, cmd, window, cx),
+        "hover" | "sort" | "archive-more" | "should-have-shown" | "star" | "unstar"
+        | "unarchive" | "realMenu" | "menu-popover" | "group" | "inbox-group"
+        | "sidebar-scroll" => crate::sidebar::automation(app, cmd, window, cx),
         "new" | "options" => crate::new_thread::automation(app, cmd, window, cx),
         // A threadbear:// link handed over as macOS hands one (deep_links.rs).
         "open-url" => crate::deep_links::automation(app, cmd, window.window_handle(), cx),
@@ -713,6 +734,17 @@ fn step(
             }
             Ok(json!(offers))
         }
+        // The Auto-fix menu of the PR tab on show: what it offers, and with
+        // `click`, one of its items chosen (pr_view.rs).
+        "pr-auto-fix" => {
+            let side = app.read(cx).side.clone();
+            let click = cmd["click"].as_str().map(str::to_owned);
+            let said = side.update(cx, |side, cx| {
+                side.auto_fix_command(click.as_deref(), window, cx)
+            })?;
+            window.render_frame(cx);
+            Ok(json!(said))
+        }
         // The keys beside the buttons as if ⌘ were held (key_hints.rs).
         "hints" => {
             let on = cmd["on"].as_bool().unwrap_or(true);
@@ -720,15 +752,40 @@ fn step(
             Ok(json!(format!("ok {}", crate::key_hints::showing())))
         }
         // The activity bar's panels, as the Swift app's commands of these names.
-        "runners" => crate::runners_panel::automation(app, cmd, window, cx),
+        "runners" => crate::runners_panel::automation(app, cmd, cx),
         "updates" => crate::updates_panel::automation(app, cmd, window, cx),
         "connectors" => crate::connectors_panel::automation(app, cmd, cx),
         "usage" => crate::usage::automation(app, cmd, cx),
         "move" => crate::move_sheet::automation(app, cmd, window, cx),
         "anything" => crate::open_anything::automation(app, cmd, window, cx),
+        "live-pages" => crate::live_pages_list::automation(app, cmd, window, cx),
         "terminal" => crate::terminal::automation(app, cmd, window, cx),
         // As the Swift app's: the window in front and key, for pictures on a
         // desktop of what only draws there (its Terminal's text).
+        // The find bar over the open thread (thread/find.rs): `find` types
+        // the words, `next`, `previous` and `done` press ›, ‹ and Done.
+        "threadFind" => {
+            let pane = app.read(cx).pane.clone().ok_or("no thread open")?;
+            pane.update(cx, |p, cx| {
+                if let Some(query) = cmd["find"].as_str() {
+                    p.find_typed(query, window, cx);
+                }
+                if cmd["next"].as_bool() == Some(true) {
+                    p.find_again(false, window, cx);
+                }
+                if cmd["previous"].as_bool() == Some(true) {
+                    p.find_again(true, window, cx);
+                }
+                if cmd["done"].as_bool() == Some(true) {
+                    p.close_find(window, cx);
+                }
+            });
+            let line = pane.read(cx).find_dump().map_or_else(
+                || "no find bar".to_owned(),
+                |d| d["line"].as_str().unwrap_or_default().to_owned(),
+            );
+            Ok(json!(format!("ok {line}")))
+        }
         "front" => {
             cx.activate(true);
             window.activate_window();
@@ -740,17 +797,11 @@ fn step(
         "expand" | "collapse" if cmd.get("scheduleSection").is_some() => {
             crate::scheduled::automation(app, cmd, cx)
         }
-        // Projects (projects.rs): a project's page, its parent, the Projects
-        // page's search, and the sidebar's folded project rows.
-        "project" | "projectParent" => crate::projects::automation(app, cmd, window, cx),
-        "decision" => crate::project_decisions::automation(app, cmd, window, cx),
-        "feed" => crate::inbox_feed::automation(app, cmd, window, cx),
-        "projectTab" => crate::project_decisions::tab_automation(app, cmd, cx),
+        // Projects (projects.rs): a project's page, its parent and the
+        // Projects page's search.
+        "project" => crate::projects::automation(app, cmd, window, cx),
         "search" if cmd["projects"].as_bool() == Some(true) => {
             crate::projects::automation(app, cmd, window, cx)
-        }
-        "expand" | "collapse" if cmd.get("projectRow").is_some() => {
-            crate::projects_list::fold_automation(app, cmd, cx)
         }
         "schedule" | "close-schedule" => crate::scheduled::editor_automation(app, cmd, window, cx),
         "archive" | "snooze" if cmd.get("id").is_some() || cmd.get("said").is_some() => {
@@ -880,6 +931,40 @@ fn step(
         | "open-archived" | "error" | "mouse-button" | "copy-thread-id" | "menus" | "menu-item"
         | "app-menu" | "data-dir" | "share" | "signin" | "edit-message" | "message-words"
         | "refusal" | "appearance" | "resize" => shell_step(app, cmd, window, cx),
+        // Appearance's Custom accent and Custom background from scripts.
+        "accent-hex" => {
+            if let Some(colour) = threadbear_core::accent::parse_hex(text(cmd, "hex")) {
+                app.update(cx, |t, cx| t.set_custom_accent(colour, window, cx));
+            }
+            Ok(json!("ok"))
+        }
+        "background-hex" => {
+            let dark = cmd["dark"]
+                .as_bool()
+                .unwrap_or_else(|| cx.theme().is_dark());
+            let raw = text(cmd, "hex").trim();
+            if raw.eq_ignore_ascii_case("system") {
+                app.update(cx, |t, cx| {
+                    t.set_background(dark, None, false, window, cx);
+                });
+            } else if let Some(colour) = threadbear_core::accent::parse_hex(raw) {
+                let settings_view = app
+                    .read(cx)
+                    .settings_window
+                    .as_ref()
+                    .map(|(_, v)| v.clone());
+                if let Some(view) = settings_view {
+                    view.update(cx, |this, cx| {
+                        this.apply_custom_background(dark, colour, window, cx);
+                    });
+                } else {
+                    app.update(cx, |t, cx| {
+                        t.set_background(dark, Some(colour), true, window, cx);
+                    });
+                }
+            }
+            Ok(json!("ok"))
+        }
         "search" => {
             let words = text(cmd, "text").to_string();
             let search = app.read(cx).search.clone();
@@ -896,6 +981,7 @@ fn step(
         "type" | "send" => {
             type_in_composer(
                 app,
+                cmd,
                 text(cmd, "text"),
                 cmd["replace"].as_bool().unwrap_or(false),
                 window,
@@ -939,7 +1025,11 @@ fn step(
             Ok(json!("ok"))
         }
         "escape" => {
-            window.press("escape", cx);
+            if crate::popup_host::is_open() {
+                crate::popup_host::close(cx);
+            } else {
+                window.press("escape", cx);
+            }
             Ok(json!("ok"))
         }
         // The Swift app's `paste-image` and `drop`: a file through the same
@@ -1063,6 +1153,18 @@ fn step(
             if text(cmd, "menu") == "runner" {
                 return crate::new_thread::runner_menu_command(app, cmd, cx);
             }
+            // The limit box's Continue now picker: its pool and logins, or
+            // a pick from them (composer_chips.rs, limit_menu_command).
+            if text(cmd, "menu") == "limit" {
+                let Some(composer) = app.read(cx).composer(cx) else {
+                    return Err("no thread open".into());
+                };
+                return crate::composer_chips::limit_menu_command(
+                    &composer,
+                    cmd["click"].as_str(),
+                    cx,
+                );
+            }
             // The machine chip under an open thread's box: its menu's lines,
             // or a pick from it (sidebar.rs, machine_menu_rows).
             if text(cmd, "menu") == "machine" {
@@ -1081,9 +1183,8 @@ fn step(
                 }
                 return Ok(json!(app.read(cx).machine_menu_lines(&id)));
             }
-            let Some(composer) = app.read(cx).composer(cx) else {
-                return Err("no thread open".into());
-            };
+            // `thread`: the box of that thread's own panel, not the main one's.
+            let composer = app.read(cx).composer_for_command(cmd, cx)?;
             let data = composer.read(cx).chip_data(cx);
             match text(cmd, "menu") {
                 "permission" => {
@@ -1202,9 +1303,7 @@ fn step(
                 .map(|s| json!(s))
         }
         "ask" => {
-            let Some(composer) = app.read(cx).composer(cx) else {
-                return Err("no thread open".into());
-            };
+            let composer = app.read(cx).composer_for_command(cmd, cx)?;
             composer
                 .update(cx, |c, cx| c.card_action(text(cmd, "action"), window, cx))
                 .map(|_| json!("ok"))
@@ -1286,6 +1385,12 @@ fn step(
             Ok(json!("ok"))
         }
         "hangs" => crate::hang_watch::automation(),
+        // Each folder watch from now on takes `seconds` to start, as when
+        // the Mac's file events service is busy (file_watch.rs).
+        "slow-folder-watch" => {
+            crate::file_watch::slow_starts(cmd["seconds"].as_f64().unwrap_or(6.).clamp(0., 60.));
+            Ok(json!("ok"))
+        }
         // A panic on a thread of its own, so the app carries on, for what the
         // panic hook keeps (crash_reporting.rs); `crashes` says what it kept.
         "panic" => {
@@ -1322,23 +1427,7 @@ fn step(
             cx,
         )),
         "menu-key" => {
-            let mut key = String::new();
-            for m in cmd["modifiers"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                key.push_str(match m {
-                    // ⌘ on the Mac, Control elsewhere.
-                    "cmd" => "secondary-",
-                    "ctrl" => "ctrl-",
-                    "opt" => "alt-",
-                    "shift" => "shift-",
-                    _ => "",
-                });
-            }
-            key.push_str(text(cmd, "key"));
+            let key = menu_key_chord(cmd)?;
             window.press(&key, cx);
             Ok(json!("ok"))
         }
@@ -1353,10 +1442,11 @@ fn step(
                 return Err(format!("no button called {title:?}"));
             };
             let at = target.visible_bounds().center();
+            let before = dialogs_up(window);
             window.pointer_move(at, None, cx);
             window.pointer_down(at, MouseButton::Left, cx);
             window.pointer_up(at, MouseButton::Left, cx);
-            Ok(json!("click ok"))
+            Ok(json!(clicked("click ok", &before, window, cx)))
         }
         // A click at a point in the window, in points from its top left,
         // through its hit testing as a real one goes, without moving the
@@ -1381,46 +1471,92 @@ fn step(
             } else {
                 MouseButton::Left
             };
+            let count = cmd["count"].as_u64().unwrap_or(1).clamp(1, 3) as usize;
+            // A menu floating over the window (filming's popup panel) takes
+            // the click where it covers the point, as it would a person's.
+            #[cfg(target_os = "macos")]
+            if button == MouseButton::Left && count == 1 {
+                if let Some(said) = crate::popup_host::click_at_main(window, at, cx) {
+                    return Ok(json!(said));
+                }
+            }
+            let before = dialogs_up(window);
+            click_at(window, at, button, count, cx);
+            Ok(json!(clicked("click-at ok", &before, window, cx)))
+        }
+        // The pointer moves to (x, y) with no click, as a person's would
+        // (hovers and tooltips follow it): for clips, so a click's tooltip
+        // goes when the pointer moves on.
+        "pointer-move" => {
+            let (Some(x), Some(y)) = (cmd["x"].as_f64(), cmd["y"].as_f64()) else {
+                return Err("needs x and y".into());
+            };
+            window.render_frame(cx);
+            window.pointer_move(point(px(x as f32), px(y as f32)), None, cx);
+            window.refresh();
+            Ok(json!("pointer-move ok"))
+        }
+        // A trackpad pinch at a point, in `steps` steps of `delta` each
+        // (0.1 is 10% closer): the pictures that zoom (zoom_picture.rs).
+        "pinch-at" => {
+            let (Some(x), Some(y)) = (cmd["x"].as_f64(), cmd["y"].as_f64()) else {
+                return Err("needs x and y".into());
+            };
+            let delta = cmd["delta"].as_f64().unwrap_or(0.1) as f32;
+            let at = point(px(x as f32), px(y as f32));
             window.pointer_move(at, None, cx);
-            // Each press carries its count, as a real double-click's second does.
-            for click_count in 1..=cmd["count"].as_u64().unwrap_or(1).clamp(1, 3) as usize {
+            for _ in 0..cmd["steps"].as_u64().unwrap_or(1).clamp(1, 100) {
                 let modifiers = window.modifiers();
                 window.dispatch_event(
-                    MouseDownEvent {
-                        button,
+                    PinchEvent {
                         position: at,
+                        delta,
                         modifiers,
-                        click_count,
-                        first_mouse: false,
-                    }
-                    .to_platform_input(),
-                    cx,
-                );
-                window.render_frame(cx);
-                window.dispatch_event(
-                    MouseUpEvent {
-                        button,
-                        position: at,
-                        modifiers,
-                        click_count,
+                        phase: TouchPhase::Moved,
                     }
                     .to_platform_input(),
                     cx,
                 );
                 window.render_frame(cx);
             }
-            Ok(json!("click-at ok"))
+            Ok(json!("pinch-at ok"))
+        }
+        // A two-finger scroll at a point, `command` with ⌘ held: `dx` and
+        // `dy` in points, as a trackpad's.
+        "scroll-at" => {
+            let (Some(x), Some(y)) = (cmd["x"].as_f64(), cmd["y"].as_f64()) else {
+                return Err("needs x and y".into());
+            };
+            let at = point(px(x as f32), px(y as f32));
+            let (dx, dy) = (
+                cmd["dx"].as_f64().unwrap_or(0.) as f32,
+                cmd["dy"].as_f64().unwrap_or(0.) as f32,
+            );
+            let modifiers = Modifiers {
+                platform: cmd["command"].as_bool() == Some(true),
+                ..Modifiers::default()
+            };
+            window.pointer_move(at, None, cx);
+            window.dispatch_event(
+                ScrollEvent {
+                    position: at,
+                    delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
+                    modifiers,
+                    ..ScrollEvent::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+            Ok(json!("scroll-at ok"))
         }
         "expand" | "collapse" => {
             let open = text(cmd, "cmd") == "expand";
             let row = text(cmd, "row").to_string();
-            let file = (!cmd["file"].is_null()).then(|| cmd["file"].clone());
             let all = cmd["all"].as_bool().unwrap_or(false);
-            if file.is_some() || all {
+            if all {
                 app.update(cx, |t, cx| {
-                    t.update_pane(cx, |p, cx| {
-                        p.expand_detail(&row, file.as_ref(), all, open, cx)
-                    })
+                    t.update_pane(cx, |p, cx| p.expand_detail(&row, all, open, cx))
                 })??;
             } else {
                 app.update(cx, |t, cx| t.set_row_open(&row, open, cx))?;
@@ -1448,17 +1584,24 @@ fn step(
         }
         "link" => {
             let (row, url) = (text(cmd, "row").to_string(), text(cmd, "url").to_string());
+            // `command`: ⌘ held (Control elsewhere).
+            let command = cmd["command"].as_bool().unwrap_or(false);
             // The pane alone, not through the app's update: a file link asks
             // whether the side pane is its thread's, which reads the app,
             // and GPUI aborts on that read while the app's being updated (a
             // `~/` file link killed the dev app, 17 Nov). A real click
             // reaches the pane the same way.
             let pane = app.read(cx).pane.clone().ok_or("no thread open")?;
-            pane.update(cx, |p, cx| p.follow_link_command(&row, &url, window, cx))?;
+            pane.update(cx, |p, cx| {
+                p.follow_link_command(&row, &url, command, window, cx)
+            })?;
             Ok(json!("ok"))
         }
         "archive" => {
-            app.update(cx, |t, cx| t.toggle_archive(window, cx));
+            // As ⌘E does: the thread being typed in, else the main panel's.
+            app.update(cx, |t, cx| {
+                t.run_command(crate::shell::Command::Archive, window, cx)
+            });
             Ok(json!("ok"))
         }
         "snooze" => {
@@ -1713,7 +1856,7 @@ fn shell_step(
                     }
                     t.show_pane(id, cx);
                 } else if let Some(show) = cmd["show"].as_bool() {
-                    let shown = t.dock.read(cx).controller.is_showing(shell::HIGHLIGHTS);
+                    let shown = t.dock.read(cx).is_showing(shell::HIGHLIGHTS);
                     if show != shown {
                         t.click_rail(shell::HIGHLIGHTS, cx);
                     }
@@ -1734,7 +1877,6 @@ fn shell_step(
                 .read(cx)
                 .dock
                 .read(cx)
-                .controller
                 .is_showing(cmd["id"].as_str().unwrap_or(shell::HIGHLIGHTS));
             Ok(json!(if showing { "ok showing" } else { "ok hidden" }))
         }
@@ -1757,7 +1899,14 @@ fn shell_step(
                 "projects" => shell::SidebarMode::Projects,
                 "librarian" => shell::SidebarMode::Librarian,
                 "recipes" => shell::SidebarMode::Recipes,
-                "feed" => shell::SidebarMode::Feed,
+                // Through its command, as its rail button and ⌘6 go: nothing
+                // while the runner keeps no list.
+                "livepages" => {
+                    app.update(cx, |t, cx| {
+                        t.run_command(shell::Command::ShowLivePages, window, cx)
+                    });
+                    return Ok(json!("ok"));
+                }
                 "archive" => {
                     app.update(cx, |t, cx| {
                         t.run_command(shell::Command::ShowArchived, window, cx)
@@ -2020,9 +2169,11 @@ fn shell_step(
                     .read(cx)
                     .open_thread()
                     .and_then(|t| app.read(cx).refusal_target(t, cx));
-                if let Some((account, _)) = target {
+                if let Some(target) = target {
                     let thread = app.read(cx).selected.clone().unwrap_or_default();
-                    app.update(cx, |t, cx| t.continue_refusal(thread, account, cx));
+                    app.update(cx, |t, cx| {
+                        t.continue_refusal(thread, target.account_id, target.model_id, cx)
+                    });
                 }
             }
             Ok(json!(app.read(cx).refusal_status(cx)))
@@ -2061,6 +2212,7 @@ fn shell_step(
 
 fn type_in_composer(
     app: &Entity<Threadbear>,
+    cmd: &Value,
     words: &str,
     replace: bool,
     window: &mut Window,
@@ -2068,12 +2220,11 @@ fn type_in_composer(
 ) -> Result<(), String> {
     // On the new-thread page the box is made at its first render; a script
     // may type before that frame has been drawn.
-    if app.read(cx).pane.is_none() {
+    if app.read(cx).pane.is_none() && cmd["thread"].is_null() {
         app.update(cx, |t, cx| t.ensure_new_composer(window, cx));
     }
-    let Some(composer) = app.read(cx).composer(cx) else {
-        return Err("no thread open".into());
-    };
+    // `thread`: the box in that thread's own panel.
+    let composer = app.read(cx).composer_for_command(cmd, cx)?;
     let input = composer.read(cx).input.clone();
     if replace {
         input.update(cx, |s, cx| s.set_value("", window, cx));
@@ -2084,6 +2235,199 @@ fn type_in_composer(
     window.render_frame(cx);
     window.input(words, cx);
     Ok(())
+}
+
+/// Each dialog drawn in the window (an alert, a sheet, a popover), by the
+/// labels of what's in it, its buttons in order. Not its title: a dialog's
+/// text is plain GPUI text, which gpui-kit's observation doesn't record.
+fn dialogs_up(window: &Window) -> Vec<String> {
+    let elements = window.elements();
+    elements
+        .iter()
+        .filter(|e| e.visible() && matches!(e.role(), Some(Role::AlertDialog | Role::Dialog)))
+        .map(|dialog| {
+            let inside = dialog.path();
+            let mut parts: Vec<&str> = dialog.label().into_iter().collect();
+            parts.extend(
+                elements
+                    .iter()
+                    .filter(|e| {
+                        e.visible() && e.path().len() > inside.len() && e.path().starts_with(inside)
+                    })
+                    .filter_map(|e| e.label()),
+            );
+            parts.join(", ")
+        })
+        .collect()
+}
+
+/// A click's reply, naming any dialog it brought up: a click can ask
+/// rather than do (a busy row's Archive confirms first), and a bare "ok"
+/// read as done. 24 Nov: three `click-at`s on waiting rows' Archive buttons
+/// each left "Archive and stop the turn?" up and archived nothing, and the
+/// film script took it for click-at missing the button.
+fn clicked(ok: &str, before: &[String], window: &mut Window, cx: &mut App) -> String {
+    // One frame mounts a dialog's layer, the next paints it.
+    window.render_frame(cx);
+    window.render_frame(cx);
+    let new: Vec<String> = dialogs_up(window)
+        .into_iter()
+        .filter(|d| !before.contains(d))
+        .collect();
+    if new.is_empty() {
+        return ok.to_owned();
+    }
+    let with: Vec<String> = new
+        .iter()
+        .map(|d| {
+            if d.is_empty() {
+                "a dialog".to_owned()
+            } else {
+                format!("a dialog with {d}")
+            }
+        })
+        .collect();
+    format!("{ok}, and it brought up {}", with.join("; "))
+}
+
+/// `click-at`'s presses: the pointer moved there, then each press with its
+/// count, as a real double-click's second carries 2.
+/// `wheel`: {"cmd":"wheel","x":..,"y":..,"dy":-600,"steps":30}, negative
+/// `dy` to go down the page.
+async fn wheel_command(
+    window: AnyWindowHandle,
+    cmd: &Value,
+    cx: &mut AsyncApp,
+) -> Result<Value, String> {
+    let (Some(x), Some(y)) = (cmd["x"].as_f64(), cmd["y"].as_f64()) else {
+        return Err("needs x and y".into());
+    };
+    let dy = cmd["dy"].as_f64().ok_or("needs dy")?;
+    let steps = cmd["steps"].as_u64().unwrap_or(30).clamp(1, 600);
+    let at = point(px(x as f32), px(y as f32));
+    for n in 0..steps {
+        // Eased in and out, so it starts and stops as a finger's would.
+        let (a, b) = (n as f64 / steps as f64, (n + 1) as f64 / steps as f64);
+        let ease = |t: f64| 0.5 - 0.5 * (std::f64::consts::PI * t).cos();
+        let step = dy * (ease(b) - ease(a));
+        cx.update_window(window, |_, window, cx| {
+            crate::thread::scripted_input(|| {
+                if n == 0 {
+                    window.pointer_move(at, None, cx);
+                }
+                let event = ScrollEvent {
+                    position: at,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(step as f32))),
+                    modifiers: Modifiers::default(),
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::Pointer,
+                };
+                window.dispatch_event(event.to_platform_input(), cx);
+                window.render_frame(cx);
+            });
+        })
+        .map_err(|e| e.to_string())?;
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(16))
+            .await;
+    }
+    Ok(json!(format!("wheel ok {dy}")))
+}
+
+fn click_at(
+    window: &mut Window,
+    at: Point<Pixels>,
+    button: MouseButton,
+    count: usize,
+    cx: &mut App,
+) {
+    window.pointer_move(at, None, cx);
+    for click_count in 1..=count {
+        let modifiers = window.modifiers();
+        window.dispatch_event(
+            MouseDownEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+        window.dispatch_event(
+            MouseUpEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    }
+}
+
+/// `menu-key`'s chord in GPUI's words. The free models write the other
+/// names for a modifier too: on 3 Dec one sent "alt", which this dropped
+/// without a word, so ⌥⌘↓ went in as ⌘↓. An unknown one is now refused.
+fn menu_key_chord(cmd: &Value) -> Result<String, String> {
+    let mut key = String::new();
+    for m in cmd["modifiers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        key.push_str(match m {
+            // ⌘ on the Mac, Control elsewhere.
+            "cmd" | "command" => "secondary-",
+            "ctrl" | "control" => "ctrl-",
+            "opt" | "option" | "alt" => "alt-",
+            "shift" => "shift-",
+            _ => {
+                return Err(format!(
+                    "unknown modifier {m:?}: use cmd, opt, ctrl or shift"
+                ))
+            }
+        });
+    }
+    // GPUI calls Return "enter"; the free models write "return".
+    key.push_str(match text(cmd, "key") {
+        "return" => "enter",
+        k => k,
+    });
+    Ok(key)
+}
+
+#[cfg(test)]
+mod menu_key_tests {
+    use super::menu_key_chord;
+    use serde_json::json;
+
+    #[test]
+    fn takes_every_name_for_a_modifier() {
+        let chord = |mods: &[&str], key: &str| {
+            menu_key_chord(&json!({ "cmd": "menu-key", "key": key, "modifiers": mods }))
+        };
+        assert_eq!(
+            chord(&["alt", "cmd"], "down").unwrap(),
+            "alt-secondary-down"
+        );
+        assert_eq!(
+            chord(&["opt", "cmd"], "down").unwrap(),
+            "alt-secondary-down"
+        );
+        assert_eq!(
+            chord(&["option", "command"], "up").unwrap(),
+            "alt-secondary-up"
+        );
+        assert_eq!(chord(&["control", "shift"], "a").unwrap(), "ctrl-shift-a");
+        assert_eq!(chord(&[], "return").unwrap(), "enter");
+        assert!(chord(&["hyper"], "a").unwrap_err().contains("hyper"));
+    }
 }
 
 /// label-point against a Highlights card scrolled half out of its pane, with
@@ -2235,5 +2579,254 @@ mod label_point_tests {
             assert_eq!(sliver(100., 150.), Some(125));
         })
         .expect("the test window");
+    }
+}
+
+/// `click-at` on a heading that opens its row, then on an empty spot: the
+/// heading's tooltip has to go, as it does for a real pointer moving away.
+/// And when the click moves the heading out from under the pointer (the
+/// transcript following its tail as the row opens), its tooltip doesn't come
+/// up over what's there now (23 Nov: the lab review's "Show every finding"
+/// stayed up over the findings in a filmed take).
+#[cfg(test)]
+mod click_at_tests {
+    use super::click_at;
+    use gpui_kit::prelude::*;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        div, px, size, AnyView, AnyWindowHandle, App, Bounds, MouseButton, Point, TestAppContext,
+        Window, WindowBounds, WindowOptions,
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    /// The tooltip, counting its draws: a draw only happens while it shows.
+    struct Tip(Rc<Cell<u32>>);
+
+    impl Render for Tip {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.set(self.0.get() + 1);
+            div().w(px(120.)).h(px(20.)).child("Show every finding")
+        }
+    }
+
+    /// A heading the width of the window that opens its row. With `moves`,
+    /// opening it pushes it down 60 points, as rows above it scroll.
+    struct Ledger {
+        open: bool,
+        moves: bool,
+        drawn: Rc<Cell<u32>>,
+    }
+
+    impl Render for Ledger {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let drawn = self.drawn.clone();
+            // GPUI's own tooltip, where the bug was, not the app's `.tip`
+            // (tips_source.rs looks for this written in place).
+            let tip = move |_: &mut Window, cx: &mut App| -> AnyView {
+                cx.new(|_| Tip(drawn.clone())).into()
+            };
+            let mut column = div().size_full().flex().flex_col();
+            if self.open && self.moves {
+                column = column.child(div().id("above").w_full().h(px(60.)));
+            }
+            column = column.child(
+                div()
+                    .id("heading")
+                    .w_full()
+                    .h(px(20.))
+                    .tooltip(tip)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open = !this.open;
+                        cx.notify();
+                    })),
+            );
+            if self.open {
+                column = column.child(div().id("findings").w_full().h(px(60.)));
+            }
+            column
+        }
+    }
+
+    fn ledger(moves: bool, cx: &mut TestAppContext) -> (AnyWindowHandle, Rc<Cell<u32>>) {
+        cx.update(gpui_kit::init);
+        let drawn = Rc::new(Cell::new(0));
+        let d = drawn.clone();
+        let window = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(400.), px(300.)),
+                })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |_, cx| {
+                cx.new(|_| Ledger {
+                    open: false,
+                    moves,
+                    drawn: d,
+                })
+            })
+            .expect("a test window")
+            .0
+        });
+        (window, drawn)
+    }
+
+    fn click(window: AnyWindowHandle, x: f32, y: f32, cx: &mut TestAppContext) {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            click_at(
+                window,
+                gpui_kit::point(px(x), px(y)),
+                MouseButton::Left,
+                1,
+                cx,
+            );
+        })
+        .expect("the test window");
+    }
+
+    /// Whether the tooltip is still up, once its wait is over. The window
+    /// lays a tooltip out before it checks the pointer is still over its
+    /// element, so a frame that drops it renders it too: it's up if the next
+    /// frame renders it again.
+    fn shows(window: AnyWindowHandle, drawn: &Cell<u32>, cx: &mut TestAppContext) -> bool {
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        let frame = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .expect("the test window")
+        };
+        frame(cx);
+        let before = drawn.get();
+        frame(cx);
+        drawn.get() > before
+    }
+
+    #[gpui_kit::test]
+    fn moving_on_ends_the_last_spots_tooltip(cx: &mut TestAppContext) {
+        let (window, drawn) = ledger(false, cx);
+        click(window, 50., 10., cx);
+        assert!(
+            shows(window, &drawn, cx),
+            "the test needs the tooltip up after the click, as the pointer stays on the heading"
+        );
+        click(window, 300., 250., cx);
+        assert!(
+            !shows(window, &drawn, cx),
+            "the heading's tooltip stayed up after a click elsewhere"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_heading_the_click_moved_away_shows_no_tooltip(cx: &mut TestAppContext) {
+        let (window, drawn) = ledger(true, cx);
+        click(window, 50., 10., cx);
+        assert!(
+            !shows(window, &drawn, cx),
+            "the heading moved out from under the pointer, but its tooltip came up there"
+        );
+        // Along where the heading was, to the right of where its tooltip
+        // would be.
+        click(window, 300., 10., cx);
+        assert!(
+            !shows(window, &drawn, cx),
+            "a tooltip is up after a click on what's under the pointer now"
+        );
+    }
+}
+
+/// A click that brings up a dialog says so, with its buttons: the busy
+/// confirm a waiting row's Archive asks first read as a click that missed
+/// (24 Nov). One that doesn't, or a dialog already up, adds nothing.
+#[cfg(test)]
+mod clicked_tests {
+    use super::{click_at, clicked, dialogs_up};
+    use gpui_kit::component::dialog::DialogButtonProps;
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::prelude::*;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        div, px, size, AnyWindowHandle, Bounds, MouseButton, Point, TestAppContext, Window,
+        WindowBounds, WindowOptions,
+    };
+
+    /// An Archive button that asks first, as a busy row's does, and a spot
+    /// that does nothing.
+    struct Row;
+
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(
+                    div()
+                        .id("archive")
+                        .w(px(40.))
+                        .h(px(20.))
+                        .on_click(|_, window, cx| {
+                            window.open_alert_dialog(cx, |alert, _, _| {
+                                alert
+                                    .title("Archive and stop the turn?")
+                                    .description("This thread is waiting for you.")
+                                    .button_props(
+                                        DialogButtonProps::default()
+                                            .ok_text("Archive")
+                                            .show_cancel(true),
+                                    )
+                            })
+                        }),
+                )
+        }
+    }
+
+    fn press(window: AnyWindowHandle, x: f32, y: f32, cx: &mut TestAppContext) -> String {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let before = dialogs_up(window);
+            click_at(
+                window,
+                gpui_kit::point(px(x), px(y)),
+                MouseButton::Left,
+                1,
+                cx,
+            );
+            clicked("click-at ok", &before, window, cx)
+        })
+        .expect("the test window")
+    }
+
+    #[gpui_kit::test]
+    fn a_click_that_brings_up_a_dialog_says_what_it_asks(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let window = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(600.), px(400.)),
+                })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Row))
+                .expect("a test window")
+                .0
+        });
+        assert_eq!(
+            press(window, 300., 300., cx),
+            "click-at ok",
+            "a click on nothing brought up nothing"
+        );
+        let reply = press(window, 20., 10., cx);
+        assert_eq!(
+            reply, "click-at ok, and it brought up a dialog with Cancel, Archive",
+            "the reply didn't name the confirm"
+        );
+        // Under the dialog now: the same dialog still up isn't news.
+        assert_eq!(press(window, 590., 390., cx), "click-at ok");
     }
 }

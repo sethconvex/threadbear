@@ -1,7 +1,6 @@
 // One row in the transcript: a port of Transcript/TranscriptRow.swift.
 use super::diff::DiffBuilder;
 use super::event::*;
-use super::groups::{BackgroundStatus, ChangedFiles, WorkGroup, WorkingStatus};
 use super::text;
 use super::turn_gap::TurnGap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,7 +67,6 @@ pub enum RowKind {
     Group,
     Working,
     Background,
-    Changes,
     Gap,
     PlanCard,
     /// Another lab's review of the turn's change: a quiet line in the
@@ -98,7 +96,6 @@ impl RowKind {
             RowKind::Group => "group",
             RowKind::Working => "working",
             RowKind::Background => "background",
-            RowKind::Changes => "changes",
             RowKind::Gap => "gap",
             RowKind::PlanCard => "planCard",
             RowKind::LabReview => "labReview",
@@ -124,6 +121,8 @@ pub struct TextItem {
     pub is_narration: bool,
     /// One reply's reply: the turn's reply, whatever else the turn wrote.
     pub is_final: bool,
+    /// Queued CLI part index (0 for the initial part, 1+ after a queued rollover).
+    pub part: u32,
 }
 
 impl TextItem {
@@ -166,6 +165,12 @@ pub struct UserMessage {
     pub editable: bool,
     /// Sent from this app and not shown by the runner yet.
     pub pending: Option<Pending>,
+    /// The runner's message saying another lab's review came back, read
+    /// into its findings (review_note.rs): drawn as a checklist.
+    pub review_note: Option<Box<super::review_note::ReviewNote>>,
+    /// What the agent did about those findings: the ledger of the turn that
+    /// answered them, set by the reducer once it's done (build_rows).
+    pub review_ledger: Option<Box<super::event::LabReview>>,
 }
 
 impl UserMessage {
@@ -229,6 +234,34 @@ impl UserMessage {
         } else {
             None
         }
+    }
+
+    /// A message from a schedule or another thread's agent: drawn as one
+    /// line until it's clicked open, as more of them came in (email doorbell
+    /// checks, threads briefing each other) and each ran a card tall (Mike,
+    /// 3 Dec 2026). A move's note and the runner's own notes don't fold.
+    pub fn folds(&self) -> bool {
+        self.is_from_schedule() || self.agent_header().is_some_and(|h| h.moved_to.is_none())
+    }
+
+    /// The folded line's words: what a schedule's check found when it found
+    /// something (the brief is the same every run), or else the message's
+    /// first sentence, without its Markdown.
+    pub fn gist(&self) -> String {
+        let body = match (self.scheduled_header(), self.agent_header()) {
+            (Some(h), _) => h.body,
+            (None, Some(h)) => h.body,
+            (None, None) => self.text.clone(),
+        };
+        const FOUND: &str = "Its check found this:";
+        if let Some(at) = body.rfind(FOUND) {
+            let found = crate::thread_find::markdown_words(&body[at + FOUND.len()..]);
+            if let Some(line) = found.lines().map(str::trim).find(|l| !l.is_empty()) {
+                return clip(line);
+            }
+            return first_sentence(&body[..at]);
+        }
+        first_sentence(&body)
     }
 
     /// Sent by another thread's agent, or by this thread's own agent as the
@@ -315,6 +348,30 @@ impl ScheduledHeader {
     }
 }
 
+/// A folded message's first sentence: its first line of words, up to the
+/// first full stop, question or exclamation mark followed by a space.
+fn first_sentence(markdown: &str) -> String {
+    let words = crate::thread_find::markdown_words(markdown);
+    let Some(line) = words.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return String::new();
+    };
+    let end = [". ", "? ", "! "]
+        .iter()
+        .filter_map(|stop| line.find(stop))
+        .min()
+        .map_or(line.len(), |at| at + 1);
+    clip(&line[..end])
+}
+
+/// At most 300 characters: the line truncates long before that, and a
+/// whole paragraph needn't be laid out to be cut.
+fn clip(line: &str) -> String {
+    match line.char_indices().nth(300) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line.to_owned(),
+    }
+}
+
 // `text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)`.
 fn split_first_line(s: &str) -> (&str, Option<&str>) {
     let mut parts = text::split_lf(s).into_iter();
@@ -380,7 +437,20 @@ impl ToolItem {
     }
 
     pub fn failed(&self) -> bool {
-        self.result.as_ref().map(|r| !r.ok).unwrap_or(false)
+        self.result.as_ref().map(|r| !r.ok).unwrap_or(false) && !self.sent_back()
+    }
+
+    /// An end_turn the runner sent back with one of its once-a-turn notes
+    /// ("Not ended: read this card as the user will."). The runner returns an
+    /// error so the agent knows the turn didn't end, not because end_turn broke.
+    pub fn sent_back(&self) -> bool {
+        let Some(result) = self.result.as_ref().filter(|r| !r.ok) else {
+            return false;
+        };
+        let name = self.name();
+        name.starts_with("mcp__threadbear")
+            && name.ends_with("__end_turn")
+            && result.text.trim_start().starts_with("Not ended")
     }
 
     /// The diffs to show: the runner's `edit.diff`s if it sent any,
@@ -583,7 +653,6 @@ pub enum RowContent {
     Group(WorkGroup),
     Working(WorkingStatus),
     Background(BackgroundStatus),
-    Changes(ChangedFiles),
     /// "6 min later · Mine the repo finished" before a turn background work
     /// woke.
     Gap(TurnGap),
@@ -628,7 +697,6 @@ impl RowContent {
             RowContent::Group(_) => RowKind::Group,
             RowContent::Working(_) => RowKind::Working,
             RowContent::Background(_) => RowKind::Background,
-            RowContent::Changes(_) => RowKind::Changes,
             RowContent::Gap(_) => RowKind::Gap,
             RowContent::LabReview(_) => RowKind::LabReview,
         }
@@ -675,7 +743,109 @@ impl RowContent {
     pub fn is_saved_message_note(&self) -> bool {
         matches!(self, RowContent::Note(text) if text.starts_with("Your stopped message"))
     }
+
+    /// The note a thread leaves when it's archived, brought back,
+    /// hibernated, woken or moved under Hibernating for a schedule, saying
+    /// who did it and why (runner/src/place-notes.ts, and the quiet inbox's,
+    /// end_turn's and a wait's own lines). They come after the turn, so they
+    /// folded into its line of work and never showed: on 25 Nov 2026 a
+    /// thread the quiet inbox archived and an agent brought back showed
+    /// neither move. Like a login note, they never fold. The runner words
+    /// them; these are the starts it uses.
+    pub fn is_place_note(&self) -> bool {
+        const STARTS: &[&str] = &[
+            "Archived",
+            "Brought back",
+            "Back in the archive",
+            "Back in the inbox",
+            "Hibernated ",
+            "Hibernating until",
+            "Not hibernated",
+            "Woken ",
+            "Moved to Hibernating",
+        ];
+        matches!(self, RowContent::Note(text) if STARTS.iter().any(|s| text.starts_with(s)))
+    }
+
+    /// The note a replacement cloud box leaves when its last machine stopped
+    /// before saving (`boxLost`, runner/src/runner/new-threads.ts): never folds
+    /// into a turn's work, so the warning stays visible in the transcript.
+    pub fn is_box_lost_note(&self) -> bool {
+        matches!(self, RowContent::Note(text) if text.starts_with("This thread's earlier messages are gone"))
+    }
+
+    /// The notes that an email holds the thread back until Mike writes, and
+    /// that his message lifted it (`outside`, runner/src/runner/outside.ts):
+    /// they say why its agent asks before sending, so they never fold.
+    pub fn is_outside_note(&self) -> bool {
+        const STARTS: &[&str] = &[
+            "An email started this, so",
+            "Something from outside started this, so",
+            "You've written here, so its agent is back",
+            "You switched to Full access, so ",
+        ];
+        matches!(self, RowContent::Note(text) if STARTS.iter().any(|s| text.starts_with(s)))
+    }
+
+    /// A note that never folds into a turn's work: Mike came to the thread
+    /// to read it.
+    pub fn is_standalone_note(&self) -> bool {
+        self.is_wake_note()
+            || self.is_login_note()
+            || self.is_saved_message_note()
+            || self.is_place_note()
+            || self.is_box_lost_note()
+            || self.is_outside_note()
+    }
+
+    /// The "Hibernating until \"Review: ...\"" note left while waiting on
+    /// another lab's review (hibernation.ts `waitOnReview`, lab-review.ts).
+    /// Stays visible while still hibernating, then folds into `Worked for …`
+    /// once the review wakes the thread.
+    pub fn is_review_hibernate_note(&self) -> bool {
+        matches!(self, RowContent::Note(text) if text.starts_with("Hibernating until \"Review: "))
+    }
+
+    /// The "Woke up...: <who> reviewed the change." / "the review panel
+    /// reviewed the change." note emitted when a code review comes back
+    /// (hibernation.ts `deliverReview`, `deliverPanel`). Folds into
+    /// `Worked for …` when the review round it woke folds too.
+    pub fn is_review_wake_note(&self) -> bool {
+        matches!(
+            self,
+            RowContent::Note(text)
+                if text.starts_with("Woke up") && text.ends_with(" reviewed the change.")
+        )
+    }
+
+    /// What hovering a note explains, when it names something Mike may not
+    /// know: the quiet inbox, which archives threads by itself. Also its
+    /// lines from before 25 Nov 2026, which didn't name it ("Archived
+    /// quietly: ...", "Brought back by you: you should have been shown
+    /// this.").
+    pub fn note_tip(&self) -> Option<&'static str> {
+        match self {
+            RowContent::Note(text)
+                if text.contains("Quiet inbox")
+                    || text.starts_with("Archived quietly:")
+                    || text.ends_with("you should have been shown this.") =>
+            {
+                Some(QUIET_INBOX_TIP)
+            }
+            _ => None,
+        }
+    }
 }
+
+/// What Quiet inbox is (Settings > Notifications > Quiet inbox, `quietInbox` in
+/// runner.json), for hovering the line it leaves in a thread it archived or
+/// that came back. Broken into lines by hand: the tooltip doesn't wrap, and
+/// one line ran off the window (Gemini's review, 25 Nov 2026).
+pub const QUIET_INBOX_TIP: &str = "When one of your own threads finishes with nothing for you,\n\
+Quiet inbox asks a model whether you needed to read the reply,\n\
+and if not, archives the thread straight away (Settings > Notifications > Quiet inbox).\n\
+If it hid one you wanted, right-click the thread and pick\n\
+Should Have Shown Me.";
 
 /// What Mike has put in an ask's own box (its Something else): his words
 /// and any pictures he pasted or dropped there.
@@ -697,13 +867,20 @@ impl AskNote {
 pub struct AsksCard {
     /// The seq of the turn.completed the asks came with.
     pub seq: i64,
+    /// The first turn that asked for this decision, also the draft's key.
+    pub source_seq: i64,
     pub asks: Vec<Ask>,
     pub ticked: BTreeSet<i64>,
+    pub resolved: BTreeSet<i64>,
     pub is_open: bool,
     /// The option picked on each ask (ask index to option index).
     pub picks: BTreeMap<i64, i64>,
     /// The done card's follow-ups (end_turn's `next`).
     pub next: Vec<String>,
+    /// "one" when follow-ups are mutually exclusive directions; None means multi-pick.
+    pub next_pick: Option<String>,
+    /// Index into `next` of the agent's recommendation when `next_pick` is "one".
+    pub next_suggested: Option<usize>,
     pub picked_next: BTreeSet<i64>,
     /// The follow-ups whose "?" is on, by index.
     pub explain_next: BTreeSet<i64>,
@@ -712,22 +889,54 @@ pub struct AsksCard {
     /// The done card's loose ends, as the runner checked them: None when
     /// it didn't, empty when nothing's left.
     pub loose_ends: Option<Vec<LooseEnd>>,
+    /// The thread's background work while a done card is up (sub-agents,
+    /// shell jobs, a result about to be read): the card holds Done and
+    /// Archive until it's all over, as the agent's "nothing needed" came
+    /// while a land or a build was still going (Ville, 12 Nov).
+    pub running: Vec<BackgroundTask>,
 }
 
 impl AsksCard {
     pub fn new(seq: i64, asks: Vec<Ask>) -> AsksCard {
         AsksCard {
             seq,
+            source_seq: seq,
             asks,
             ticked: BTreeSet::new(),
+            resolved: BTreeSet::new(),
             is_open: true,
             picks: BTreeMap::new(),
             next: Vec::new(),
+            next_pick: None,
+            next_suggested: None,
             picked_next: BTreeSet::new(),
             explain_next: BTreeSet::new(),
             notes: BTreeMap::new(),
             loose_ends: None,
+            running: Vec::new(),
         }
+    }
+
+    /// An open done card with background work still going: it says Still
+    /// running, with no Archive, and turns into Done once that's over.
+    pub fn still_running(&self) -> bool {
+        self.is_done() && self.is_open && !self.running.is_empty()
+    }
+
+    pub fn next_pick_one(&self) -> bool {
+        self.next_pick.as_deref() == Some("one") && self.next.len() > 1
+    }
+
+    pub fn can_answer(&self, index: usize) -> bool {
+        index < self.asks.len() && !self.resolved.contains(&(index as i64))
+    }
+
+    pub fn active_picks(&self, picks: &BTreeMap<i64, i64>) -> BTreeMap<i64, i64> {
+        picks
+            .iter()
+            .filter(|(index, _)| !self.resolved.contains(index))
+            .map(|(&index, &choice)| (index, choice))
+            .collect()
     }
 
     pub fn ticked_count(&self) -> usize {
@@ -742,4 +951,40 @@ impl AsksCard {
     pub fn is_done(&self) -> bool {
         self.asks.is_empty()
     }
+}
+
+// The rows the model derives rather than reads from events. Their data lives
+// here with the other rows; groups.rs works them out (deslop-please's
+// module-cycle).
+
+/// A run of work inside one turn folded into one line (`WorkGroup`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkGroup {
+    /// Row ids of the folded items, oldest first.
+    pub member_ids: Vec<String>,
+    /// "Read 3 files, searched twice, ran 4 commands".
+    pub summary: String,
+    /// Tool calls in the group that failed.
+    pub failed_count: usize,
+    pub is_expanded: bool,
+    /// The last group of a turn that's still running.
+    pub is_live: bool,
+    /// While live, what's happening now ("Running npm test"), if anything is.
+    pub current_action: Option<String>,
+}
+
+/// The view counts the seconds itself, so the row doesn't change as they
+/// pass.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkingStatus {
+    pub turn_id: String,
+    /// When the turn started (seconds since 1970), if the loaded events say.
+    pub started_at: Option<f64>,
+}
+
+/// The line at the end of a thread whose turn is over but whose CLI still
+/// has sub-agents or jobs running in the background (`BackgroundStatus`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BackgroundStatus {
+    pub tasks: Vec<BackgroundTask>,
 }

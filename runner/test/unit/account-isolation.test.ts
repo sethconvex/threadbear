@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { loadConfig } from '../../src/config.ts';
 import { discoverAccounts } from '../../src/accounts.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 test('account discovery keeps the HOME and PATH passed to loadConfig', () => {
   const home = tmpDir();
@@ -102,6 +102,57 @@ test('unit-test guard permits its update clone, filters release PATHs, and keeps
   assert.doesNotMatch(result.stderr, /AssertionError/);
 });
 
+test('unit tests skip the check host’s Cargo bin before scanning PATH, and leave local PATHs alone', () => {
+  const home = fs.realpathSync(tmpDir());
+  const cache = path.join(home, '.cache/threadbear-check/gpui/cargo');
+  for (const [remote, cargo] of [[true, cache], [false, cache], [true, path.join(home, '.cargo')]] as const) {
+    const bin = path.join(cargo, 'bin');
+    fs.mkdirSync(bin, { recursive: true });
+    const PATH = [bin, '/usr/bin'].join(path.delimiter);
+    const skip = remote && cargo === cache;
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import fs from 'node:fs';
+      const bin = ${JSON.stringify(bin)};
+      const read = fs.readdirSync;
+      const resolve = fs.realpathSync.native;
+      let scanned = false;
+      let resolved = false;
+      fs.readdirSync = (dir, ...args) => {
+        if (dir === bin) scanned = true;
+        return read(dir, ...args);
+      };
+      fs.realpathSync.native = (dir, ...args) => {
+        if (dir === bin) resolved = true;
+        return resolve(dir, ...args);
+      };
+      await import(${JSON.stringify(preload)});
+      assert.equal(scanned, ${!skip});
+      assert.equal(resolved, ${!skip});
+      assert.equal(process.env.PATH, ${JSON.stringify(skip ? '/usr/bin' : PATH)});
+    `], { encoding: 'utf8', env: { ...process.env, HOME: home, PATH, CARGO_HOME: cargo, THREADBEAR_CHECK_SHARED_TARGET: remote ? '1' : undefined } });
+    assert.equal(result.status, 0, result.stderr);
+  }
+});
+
+test('unit-test guard drops PATH folders containing a symlink into a real account folder', () => {
+  const home = tmpDir();
+  const localBin = path.join(home, '.local/bin');
+  const codexBin = path.join(home, '.codex/packages/bin');
+  fs.mkdirSync(localBin, { recursive: true });
+  fs.mkdirSync(codexBin, { recursive: true });
+  fs.symlinkSync(path.join(codexBin, 'codex'), path.join(localBin, 'codex'));
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import os from 'node:os';
+    const user = os.userInfo();
+    os.userInfo = () => ({ ...user, homedir: ${JSON.stringify(home)} });
+    await import(${JSON.stringify(path.join(import.meta.dirname, '../helpers/private-home.ts'))});
+    assert.equal(process.env.PATH, '/usr/bin');
+  `], { encoding: 'utf8', env: { ...process.env, HOME: home, PATH: `${localBin}${path.delimiter}/usr/bin` } });
+  assert.equal(result.status, 0, result.stderr);
+});
+
 test('unit-test preload works without a passwd entry or an existing HOME', () => {
   const incoming = path.join(tmpDir(), 'nonexistent');
   const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
@@ -150,6 +201,34 @@ test('unit-test workers preserve guarded caller homes across preloads', () => {
       assert.match(output, /Unit tests accessed real account folders/);
       assert.ok(output.includes(probe), output);
     }
+  }
+});
+
+// Hetzner Cloud's self-update, 23 Nov: the process lookup's readlink of
+// /proc/<pid>/fd/1 failed the file, as the updater's output goes to a log in
+// the real data folder. readlink and lstat read the link, not where it points.
+test('unit-test guard lets readlink and lstat see a link to a real account, not read through it', () => {
+  // A guarded home whose login file really exists, as the link's target must.
+  const home = tmpDir();
+  fs.mkdirSync(path.join(home, '.codex'));
+  fs.writeFileSync(path.join(home, '.codex', 'probe'), '');
+  const target = JSON.stringify(path.join(home, '.codex', 'probe'));
+  const run = (operation: string) => child(`
+    import fs from 'node:fs';
+    const link = process.env.HOME + '/to-login';
+    fs.symlinkSync(${target}, link);
+    const dir = process.env.HOME + '/to-codex';
+    fs.symlinkSync(${JSON.stringify(path.join(home, '.codex'))}, dir);
+    try { ${operation}; } catch {}
+  `, { HOME: home });
+  for (const operation of [`fs.readlinkSync(link)`, `fs.lstatSync(link)`, `fs.lstatSync(dir)`, `await fs.promises.readlink(link)`, `await fs.promises.lstat(link)`]) {
+    const result = run(operation);
+    assert.equal(result.status, 0, operation + ': ' + result.stderr);
+  }
+  for (const operation of [`fs.readFileSync(link)`, `fs.statSync(link)`, `await fs.promises.readlink(${target})`, `fs.lstatSync(${target})`, `fs.lstatSync(dir + '/')`, `fs.lstatSync(dir + '/.')`, `fs.lstatSync(dir + '/x/..')`]) {
+    const result = run(operation);
+    assert.equal(result.status, 1, operation + ': ' + result.stderr);
+    assert.match(result.stderr, /Unit tests accessed real account folders/);
   }
 });
 

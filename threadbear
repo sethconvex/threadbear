@@ -9,16 +9,20 @@
 #                                  one, where only that is installed), or
 #                                  runs setup when neither is
 #
-# Until 21 Nov 2026 this was a link to the frozen Swift app's launcher
-# (app/threadbear), whose other commands (restart, mock, perf, stop) are for
-# that app only; they're still handed to it while it's here.
+# Until 21 Nov 2026 this was a link to the Swift app's launcher
+# (app/threadbear). Its other commands (restart, mock, perf, stop, kill,
+# install) were for that app only, and went with it on 2 Dec 2026.
 set -euo pipefail
 
 # THREADBARE_* was the old name for these variables: each stands in for its new name.
 for v in $(compgen -e | grep '^THREADBARE_' || true); do n="THREADBEAR_${v#THREADBARE_}"; [ -n "${!n+x}" ] || export "$n=${!v}"; done
 # Through a link (~/.local/bin/threadbear, say), still find this clone.
 ROOT="$(python3 -c 'import os,sys; print(os.path.dirname(os.path.realpath(sys.argv[1])))' "${BASH_SOURCE[0]}")"
+# The desktop app: Threadbear.app, or Threadbear GPUI.app, its name until 11
+# Dec 2026, where it hasn't renamed itself yet. The old Swift app had the plain
+# name, so where both are, the desktop one is still the GPUI one.
 APP="$HOME/Applications/Threadbear GPUI.app"
+[[ -d "$APP" ]] || APP="$HOME/Applications/Threadbear.app"
 SWIFT_APP="${THREADBEAR_APP_DIR:-$HOME/Applications/Threadbear.app}"
 
 setup() {
@@ -44,10 +48,7 @@ case "${1:-start}" in
     setup
     ;;
   restart|mock|perf|stop|kill|install)
-    if [[ -f "$ROOT/app/threadbear" ]]; then
-      exec bash "$ROOT/app/threadbear" "$@"
-    fi
-    echo "threadbear $1 was for the old Swift app, which this clone no longer has." >&2
+    echo "threadbear $1 was the old Swift app's, which has gone. ./threadbear setup installs or updates the desktop app; desktop/scripts/dev-app.sh runs a dev copy of it (against the mock runner too)." >&2
     exit 2
     ;;
   *)

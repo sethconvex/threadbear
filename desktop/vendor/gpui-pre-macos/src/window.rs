@@ -1,6 +1,6 @@
 use crate::{
-    BoolExt, MacDisplay, MetalFrames, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
-    TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
+    BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
+    TISGetInputSourceProperty, Ticks, WindowFrameSource, events::platform_input_from_native,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
     ns_string, renderer,
 };
@@ -13,8 +13,9 @@ use gpui::{
     Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    SharedString, Size, SystemWindowTab, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowKind, WindowParams, WindowVisibility, point, px, size,
+    ScrollDelta, ScrollEvent, ScrollSource, SharedString, Size, SystemWindowTab,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind,
+    WindowParams, WindowVisibility, point, px, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
@@ -25,7 +26,6 @@ use core_foundation_sys::number::{CFBooleanGetValue, CFBooleanRef};
 use core_graphics::display::CGDirectDisplayID;
 use ctor::ctor;
 use futures::channel::oneshot;
-use gpui_apple::display_link::MetalFrameSource;
 use gpui_util::ResultExt;
 use objc2::{
     AnyThread, MainThreadMarker, Message, class, msg_send,
@@ -638,15 +638,6 @@ unsafe fn apply_simple_fullscreen_plan(
     }
 }
 
-/// What paces a window's frames. The choice depends only on the OS version,
-/// so it is made once per window.
-enum FrameSource {
-    /// macOS 14+: a `CAMetalDisplayLink` that hands out each frame's drawable.
-    Metal(Rc<MetalFrames>),
-    /// Earlier systems: the shared `CVDisplayLink` registry, joined on first start.
-    DisplayLink(Option<WindowFrameSource>),
-}
-
 struct MacWindowState {
     handle: AnyWindowHandle,
     foreground_executor: ForegroundExecutor,
@@ -657,7 +648,23 @@ struct MacWindowState {
     background_appearance: WindowBackgroundAppearance,
     cursor_style: CursorStyle,
     cursor_visible: Arc<AtomicBool>,
-    frame_source: FrameSource,
+    /// What paces the window's frames: the shared `CVDisplayLink` registry,
+    /// joined on first start, on every macOS (display_link.rs says why not
+    /// the `CAMetalDisplayLink` upstream uses on 14 and later).
+    frame_source: Option<WindowFrameSource>,
+    /// The window's ticks, paused while it has nothing to draw, shared with
+    /// GPUI's frame waker (`MacWindow`'s third field).
+    ticks: Rc<Ticks>,
+    /// Whether GPUI drew (or presented again) since the tick began (`step`),
+    /// which keeps the ticks coming.
+    drew: bool,
+    /// When a key was last pressed in the window (`typed`), for
+    /// `frames_queue`.
+    typed_at: Option<std::time::Instant>,
+    /// When a smooth-scrolling mouse wheel last scrolled the window, and
+    /// whether up (`handle_view_event`), to tell a new wheel scroll from its
+    /// coast.
+    wheeled_at: Option<(std::time::Instant, bool)>,
     renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
@@ -824,9 +831,7 @@ impl MacWindowState {
         }
     }
 
-    /// `window_state` is the handle this state lives in; a Metal link holds it
-    /// weakly to deliver frames.
-    fn start_display_link(&mut self, window_state: &Rc<Mutex<MacWindowState>>) {
+    fn start_display_link(&mut self) {
         self.stop_display_link();
         if !self
             .native_window()
@@ -835,52 +840,23 @@ impl MacWindowState {
         {
             return;
         }
-        match &mut self.frame_source {
-            FrameSource::Metal(metal_frames) => {
-                let Some(layer) = self.renderer.layer() else {
-                    return;
-                };
-                let main_thread =
-                    crate::main_thread_marker().expect("macOS windows require the main thread");
-                let window_state = Rc::downgrade(window_state);
-                let source = MetalFrameSource::new(layer, main_thread, move |update| {
-                    if let Some(window_state) = window_state.upgrade() {
-                        metal_frame(&window_state, update);
-                    }
-                });
-                if let Some(source) = source {
-                    metal_frames.replace(Some(source));
-                    self.renderer.set_display_link_attached(true);
-                }
-            }
-            FrameSource::DisplayLink(frame_source) => {
-                let screen: *mut AnyObject = unsafe { msg_send![self.native_window, screen] };
-                let Some(display_id) = display_id_for_screen(screen) else {
-                    // AppKit can temporarily report no screen while displays are being reconfigured.
-                    return;
-                };
-                let data = self.native_view.as_ptr() as *mut c_void;
-                frame_source
-                    .get_or_insert_with(|| WindowFrameSource::new(data, step))
-                    .start(display_id)
-                    .log_err();
-            }
-        }
+        let screen: *mut AnyObject = unsafe { msg_send![self.native_window, screen] };
+        let Some(display_id) = display_id_for_screen(screen) else {
+            // AppKit can temporarily report no screen while displays are being reconfigured.
+            return;
+        };
+        let data = self.native_view.as_ptr() as *mut c_void;
+        self.frame_source
+            .get_or_insert_with(|| WindowFrameSource::new(data, step))
+            .start(display_id, &self.ticks)
+            .log_err();
     }
 
     fn stop_display_link(&mut self) {
-        match &mut self.frame_source {
-            FrameSource::Metal(metal_frames) => {
-                if metal_frames.is_attached() {
-                    // Detach the link rather than pause it, so that a synchronous
-                    // draw can use the layer's `nextDrawable`.
-                    metal_frames.replace(None);
-                    self.renderer.set_display_link_attached(false);
-                }
-            }
-            FrameSource::DisplayLink(Some(frame_source)) => frame_source.stop(),
-            FrameSource::DisplayLink(None) => {}
+        if let Some(frame_source) = &mut self.frame_source {
+            frame_source.stop();
         }
+        self.ticks.detach();
     }
 
     fn is_maximized(&self) -> bool {
@@ -901,6 +877,29 @@ impl MacWindowState {
         self.native_window()
             .styleMask()
             .contains(NSWindowStyleMask::FullScreen)
+    }
+
+    /// Threadbear: whether this window's frames queue for the display's
+    /// refresh (`MetalRenderer::set_display_sync`), as they always did,
+    /// except for a second after a key: then each replaces any frame not yet
+    /// shown. Queued, a frame that missed its refresh while a reply streamed
+    /// in left each one after it a refresh behind, a typed letter too
+    /// (docs/gpui-port/perf-typing.md). Not always: queued frames are what
+    /// keep a scroll or an animation smooth when one frame is late, where
+    /// replacing shows one picture twice and then skips one. And never in
+    /// full screen, native or simple, where the layer can go to the display
+    /// directly and unqueued frames could tear. A scroll ends that second
+    /// early (`handle_view_event`): scrolling straight after a key (opening
+    /// a thread from the palette, then scrolling up it) otherwise showed
+    /// pictures twice and skipped others, 2 to 3 gaps over 33 ms in each of
+    /// ADEMark's A11 scrolls on a Mac mini M4 against none before. Return,
+    /// Escape and Command shortcuts don't start it (`ends_typing`).
+    fn frames_queue(&self) -> bool {
+        self.is_fullscreen()
+            || self.simple_fullscreen_state.is_some()
+            || self
+                .typed_at
+                .is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(1))
     }
 
     fn toggle_simple_fullscreen(&mut self) -> Option<SimpleFullscreenPlan> {
@@ -976,9 +975,9 @@ impl MacWindowState {
 pub(crate) struct MacWindow(
     Rc<Mutex<MacWindowState>>,
     MainThreadMarker,
-    /// The Metal link's frame waker, kept outside the lock so waking never
-    /// waits on it. `None` when a `CVDisplayLink` paces frames.
-    Option<Rc<MetalFrames>>,
+    /// The window's ticks for GPUI's frame waker, kept outside the lock so
+    /// waking never waits on it.
+    Rc<Ticks>,
 );
 
 impl MacWindow {
@@ -1108,7 +1107,7 @@ impl MacWindow {
             let native_view: *mut AnyObject = msg_send![native_view, initWithFrame: content_bounds];
             assert!(!native_view.is_null());
 
-            let metal_frames = MetalFrameSource::is_available().then(Rc::<MetalFrames>::default);
+            let ticks = Rc::<Ticks>::default();
             let state = Rc::new(Mutex::new(MacWindowState {
                 handle,
                 foreground_executor,
@@ -1119,10 +1118,11 @@ impl MacWindow {
                 background_appearance: WindowBackgroundAppearance::Opaque,
                 cursor_style: CursorStyle::Arrow,
                 cursor_visible,
-                frame_source: match &metal_frames {
-                    Some(metal_frames) => FrameSource::Metal(metal_frames.clone()),
-                    None => FrameSource::DisplayLink(None),
-                },
+                frame_source: None,
+                ticks: ticks.clone(),
+                drew: false,
+                typed_at: None,
+                wheeled_at: None,
                 renderer,
                 request_frame_callback: None,
                 event_callback: None,
@@ -1166,7 +1166,7 @@ impl MacWindow {
                 accesskit_adapter: None,
                 sheet_parent: None,
             }));
-            let mut window = Self(state, marker, metal_frames);
+            let mut window = Self(state, marker, ticks);
 
             (*native_window)
                 .class()
@@ -1412,10 +1412,8 @@ impl Drop for MacWindow {
         this.renderer.destroy();
         let window = this.native_window;
         let sheet_parent = this.sheet_parent.take();
-        match &mut this.frame_source {
-            FrameSource::Metal(metal_frames) => metal_frames.replace(None),
-            FrameSource::DisplayLink(frame_source) => drop(frame_source.take()),
-        }
+        drop(this.frame_source.take());
+        this.ticks.detach();
         unsafe {
             let _: () = msg_send![this.native_window, setDelegate: ptr::null_mut::<AnyObject>()];
         }
@@ -2145,22 +2143,25 @@ impl PlatformWindow for MacWindow {
 
     fn draw(&self, scene: &gpui::Scene) {
         let mut this = self.0.lock();
+        this.drew = true;
+        // Threadbear: while typing, each frame replaces any not yet on screen
+        // rather than queueing behind it (`frames_queue`).
+        let queue = this.frames_queue();
+        this.renderer.set_display_sync(queue);
         this.renderer.draw(scene);
     }
 
     // GPUI calls this without waking the frame waker when a window only needs
-    // a present, so a paused Metal link must resume here too.
+    // a present, so paused ticks must resume here too.
     fn schedule_frame(&self) {
-        if let Some(metal_frames) = &self.2 {
-            metal_frames.wake();
-        }
+        self.2.wake();
     }
 
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
-        let metal_frames = Rc::downgrade(self.2.as_ref()?);
+        let frames = Rc::downgrade(&self.2);
         Some(Rc::new(move || {
-            if let Some(metal_frames) = metal_frames.upgrade() {
-                metal_frames.wake();
+            if let Some(frames) = frames.upgrade() {
+                frames.wake();
             }
         }))
     }
@@ -2624,7 +2625,14 @@ extern "C" fn handle_key_equivalent(
     if another_view_has_the_keyboard(this) && !is_app_shortcut_key(native_event) {
         return Bool::NO;
     }
-    handle_key_event(this, native_event, true)
+    let window_state = unsafe { get_window_state(this) };
+    let wakes = window_state.lock().ticks.wakes();
+    let handled = handle_key_event(this, native_event, true);
+    // Backspace, the arrows and Return come this way, handled here.
+    if handled.as_bool() {
+        draw_after_key(&window_state, wakes);
+    }
+    handled
 }
 
 // Threadbear patch. AppKit offers every key down to the whole window as a key
@@ -2670,7 +2678,93 @@ fn is_app_shortcut_key(native_event: *mut AnyObject) -> bool {
 }
 
 extern "C" fn handle_key_down(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
+    let window_state = unsafe { get_window_state(this) };
+    let wakes = window_state.lock().ticks.wakes();
     handle_key_event(this, native_event, false);
+    draw_after_key(&window_state, wakes);
+}
+
+/// Threadbear: a key pressed, for `frames_queue`, once per key (after the
+/// key equivalent's copy of a key down is dropped) and knowing whether an
+/// input method is composing. Not a held key's repeats: holding an arrow or
+/// Page Down scrolls, which queued frames keep smooth. A key that isn't typing
+/// (`ends_typing`) ends the second instead. A key for a native view with the
+/// keyboard (a web panel's page) only ever ends it: the app's shortcuts reach
+/// this window then, but typing there doesn't draw here.
+fn typed(
+    window_state: &Mutex<MacWindowState>,
+    key_down: &KeyDownEvent,
+    composing: bool,
+    another_view: bool,
+) {
+    let mut lock = window_state.lock();
+    if ends_typing(&key_down.keystroke, composing) {
+        lock.typed_at = None;
+    } else if !key_down.is_held && !another_view {
+        lock.typed_at = Some(std::time::Instant::now());
+    }
+}
+
+/// Keys that aren't typing, so frames queue again from their own frame on:
+/// Page Up and Page Down only scroll; Return (not Shift- or Option-Return, a
+/// new line) sends or opens, Escape closes, F1 to F35 and Command shortcuts
+/// run a command (opening Open Anything, going to another thread), all but
+/// Command's text edits (Delete, the arrows, Select All, Copy, Cut, Paste,
+/// Undo, with Shift selecting and Redo, and ⌥⇧⌘V Paste and Match Style).
+/// Otherwise with Option or Control too, Command is a shortcut (⌥⌘↓ goes to
+/// the next thread). While an input method composes, every key but a Command
+/// one is its, to choose, drop or convert a word, so they stay typing. What follows the others
+/// is a thread opening or a reply going out, often then scrolled, not more
+/// letters. Opening a thread from Open Anything and scrolling up it a fifth
+/// of a second later otherwise began the scroll inside the second after
+/// Return, and the layer going back to queueing at the scroll's first frame
+/// put that frame on the glass 34 to 66 ms after it was drawn, against 6 to
+/// 8 ms not queueing: a gap over 33 ms at most scrolls' start
+/// (docs/gpui-port/perf-typing.md).
+fn ends_typing(keystroke: &Keystroke, composing: bool) -> bool {
+    let key = keystroke.key.as_str();
+    let modifiers = &keystroke.modifiers;
+    if modifiers.platform {
+        if modifiers.control {
+            return true;
+        }
+        let edit = if modifiers.alt {
+            // Paste and Match Style.
+            modifiers.shift && key == "v"
+        } else if modifiers.shift {
+            // Selecting to a line's or the text's ends, and Redo.
+            matches!(key, "left" | "right" | "up" | "down" | "z")
+        } else {
+            matches!(
+                key,
+                "backspace" | "delete" | "left" | "right" | "up" | "down" | "a" | "c" | "x" | "v" | "z"
+            )
+        };
+        return !edit;
+    }
+    // An input method composing takes the keys first: Return, Escape, the
+    // function keys and the page keys choose, drop or convert a word.
+    if composing {
+        return false;
+    }
+    match key {
+        "pageup" | "pagedown" | "escape" => true,
+        "enter" => !modifiers.shift && !modifiers.alt,
+        _ => key
+            .strip_prefix('f')
+            .and_then(|n| n.parse::<u8>().ok())
+            .is_some_and(|n| (1..=35).contains(&n)),
+    }
+}
+
+/// Threadbear: whether a scroll packet moves anything and isn't momentum,
+/// for `handle_view_event`'s typing second.
+fn scroll_moves(scroll: &ScrollEvent) -> bool {
+    let moved = match scroll.delta {
+        ScrollDelta::Pixels(delta) => delta.x != px(0.) || delta.y != px(0.),
+        ScrollDelta::Lines(delta) => delta.x != 0. || delta.y != 0.,
+    };
+    moved && !matches!(scroll.source, ScrollSource::Momentum { .. })
 }
 
 extern "C" fn handle_key_up(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
@@ -2785,6 +2879,12 @@ extern "C" fn handle_key_event(
                 with_input_handler(this, |input_handler| input_handler.marked_text_range())
                     .flatten()
                     .is_some();
+            typed(
+                &window_state,
+                &key_down_event,
+                is_composing,
+                another_view_has_the_keyboard(this),
+            );
 
             // If we're composing, send the key to the input handler first;
             // otherwise we only send to the input handler if we don't have a matching binding.
@@ -2926,6 +3026,34 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
                 | PlatformInput::Pinch(_)
         ) {
             lock.cursor_visible.store(true, Ordering::Relaxed);
+        }
+        // Threadbear: a press (a scrollbar's drag starts with one) or a
+        // scroll isn't typing, so frames queue again (`frames_queue`), which
+        // keeps the scroll smooth. Not a fling's momentum still coasting when
+        // a key is typed, nor a trackpad packet that moves nothing (fingers
+        // resting, then lifted): those would take the key's second away. A
+        // smooth-scrolling wheel's coast comes as phase-less wheel packets,
+        // so a smooth wheel only counts when it starts again after 100 ms
+        // without one or turns the other way; a notched wheel always counts.
+        match &event {
+            PlatformInput::MouseDown(_) => lock.typed_at = None,
+            PlatformInput::Scroll(scroll) if scroll_moves(scroll) => {
+                if let (ScrollSource::Wheel, ScrollDelta::Pixels(delta)) =
+                    (scroll.source, scroll.delta)
+                {
+                    let now = std::time::Instant::now();
+                    let up = delta.y > px(0.) || (delta.y == px(0.) && delta.x > px(0.));
+                    if lock.wheeled_at.is_none_or(|(at, was_up)| {
+                        now - at > std::time::Duration::from_millis(100) || was_up != up
+                    }) {
+                        lock.typed_at = None;
+                    }
+                    lock.wheeled_at = Some((now, up));
+                } else {
+                    lock.typed_at = None;
+                }
+            }
+            _ => {}
         }
 
         match &mut event {
@@ -3106,7 +3234,7 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
         .contains(NSWindowOcclusionState::Visible)
     {
         lock.move_traffic_light();
-        lock.start_display_link(&window_state);
+        lock.start_display_link();
     } else {
         lock.stop_display_link();
     }
@@ -3235,7 +3363,7 @@ fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>) {
 extern "C" fn window_did_change_screen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
-    lock.start_display_link(&window_state);
+    lock.start_display_link();
     drop(lock);
     update_window_scale_factor(&window_state);
     report_display_change(&window_state);
@@ -3323,7 +3451,7 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
                 let mut lock = window_state.lock();
                 lock.request_frame_callback = Some(callback);
                 lock.renderer.set_presents_with_transaction(false);
-                lock.start_display_link(&window_state);
+                lock.start_display_link();
             }
         } else {
             lock.activated_least_once = true;
@@ -3449,7 +3577,7 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
         let mut lock = window_state.lock();
         lock.request_frame_callback = Some(callback);
         lock.renderer.set_presents_with_transaction(false);
-        lock.start_display_link(&window_state);
+        lock.start_display_link();
     }
 }
 
@@ -3459,51 +3587,54 @@ extern "C" fn step(view: *mut c_void) {
     let mut lock = window_state.lock();
 
     if let Some(mut callback) = lock.request_frame_callback.take() {
-        let signal = match &lock.frame_source {
-            FrameSource::DisplayLink(Some(frame_source)) => frame_source.take_signal(),
-            _ => None,
-        };
+        let signal = lock
+            .frame_source
+            .as_ref()
+            .and_then(|frame_source| frame_source.take_signal());
         let (signal_at, signal_source) = signal.map_or(
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        let ticks = lock.ticks.clone();
+        lock.drew = false;
         drop(lock);
+        ticks.begin_frame();
         callback(RequestFrameOptions {
             signal_at,
             signal_source,
             ..Default::default()
         });
-        window_state.lock().request_frame_callback = Some(callback);
+        let mut lock = window_state.lock();
+        lock.request_frame_callback = Some(callback);
+        let drew = mem::take(&mut lock.drew);
+        drop(lock);
+        // Nothing drawn and nothing asked for: no more ticks till GPUI wakes
+        // the window (`Ticks`), so an idle window wakes nothing.
+        ticks.end_frame(drew);
     }
 }
 
-fn metal_frame(
-    window_state: &Rc<Mutex<MacWindowState>>,
-    update: &objc2_quartz_core::CAMetalDisplayLinkUpdate,
-) {
-    let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
+/// A key's frame drawn now, rather than at the next tick, when it changed
+/// something in a window that isn't drawing at every tick
+/// (`Ticks::take_input_frame`, `wakes` being `Ticks::wakes` before the key):
+/// a letter typed just after a tick waited most of a refresh to start drawing
+/// (docs/gpui-port/perf-typing.md). Not while a draw is under way (its
+/// callback taken), which has the key's change or wakes the next tick for it.
+fn draw_after_key(window_state: &Rc<Mutex<MacWindowState>>, wakes: u64) {
     let mut lock = window_state.lock();
-    let FrameSource::Metal(metal_frames) = &lock.frame_source else {
+    if lock.request_frame_callback.is_none() || !lock.ticks.take_input_frame(wakes) {
         return;
-    };
-    let metal_frames = metal_frames.clone();
+    }
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
-    lock.renderer.set_frame_drawable(Some(update.drawable()));
     drop(lock);
-    metal_frames.begin_frame();
     callback(RequestFrameOptions {
-        signal_at,
+        signal_at: None,
         signal_source: FrameRequestSource::NativeCallback,
         ..Default::default()
     });
-    let mut lock = window_state.lock();
-    lock.request_frame_callback = Some(callback);
-    // A frame with nothing to draw leaves its drawable unused; releasing it
-    // lets the link hand it out again.
-    let used_drawable = lock.renderer.set_frame_drawable(None).is_none();
-    metal_frames.end_frame(used_drawable);
+    window_state.lock().request_frame_callback = Some(callback);
 }
 
 extern "C" fn valid_attributes_for_marked_text(_: &AnyObject, _: Sel) -> *mut AnyObject {
@@ -4145,6 +4276,103 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(key: &str, set: impl FnOnce(&mut Modifiers)) -> Keystroke {
+        let mut modifiers = Modifiers::default();
+        set(&mut modifiers);
+        Keystroke {
+            modifiers,
+            key: key.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn keys_that_leave_the_text_end_the_typing_second() {
+        for (keystroke, composing) in [
+            (key("enter", |_| {}), false),
+            (key("escape", |_| {}), false),
+            (key("pageup", |_| {}), false),
+            (key("pagedown", |m| m.shift = true), false),
+            (key("f5", |_| {}), false),
+            (key("f35", |_| {}), false),
+            (key("k", |m| m.platform = true), false),
+            (key("]", |m| m.platform = true), false),
+            (key("enter", |m| m.platform = true), false),
+            (
+                key("down", |m| {
+                    m.platform = true;
+                    m.alt = true;
+                }),
+                false,
+            ),
+            (
+                key("c", |m| {
+                    m.platform = true;
+                    m.shift = true;
+                }),
+                false,
+            ),
+            (key("left", |m| {
+                m.platform = true;
+                m.control = true;
+            }), false),
+            (key("k", |m| m.platform = true), true),
+            (
+                key("v", |m| {
+                    m.platform = true;
+                    m.shift = true;
+                }),
+                false,
+            ),
+        ] {
+            assert!(ends_typing(&keystroke, composing), "{keystroke:?} ends it");
+        }
+    }
+
+    #[test]
+    fn typing_and_text_edits_keep_the_typing_second() {
+        for (keystroke, composing) in [
+            (key("a", |_| {}), false),
+            (key("f", |_| {}), false),
+            (key("f0", |_| {}), false),
+            (key("f36", |_| {}), false),
+            (key("backspace", |_| {}), false),
+            (key("left", |_| {}), false),
+            (key("space", |_| {}), false),
+            (key("enter", |m| m.shift = true), false),
+            (key("enter", |m| m.alt = true), false),
+            (key("enter", |_| {}), true),
+            (key("escape", |_| {}), true),
+            (key("v", |m| m.platform = true), false),
+            (key("z", |m| {
+                m.platform = true;
+                m.shift = true;
+            }), false),
+            (key("backspace", |m| m.platform = true), false),
+            (key("left", |m| m.platform = true), false),
+            (key("w", |m| m.alt = true), false),
+            (
+                key("left", |m| {
+                    m.platform = true;
+                    m.shift = true;
+                }),
+                false,
+            ),
+            (
+                key("v", |m| {
+                    m.platform = true;
+                    m.alt = true;
+                    m.shift = true;
+                }),
+                false,
+            ),
+            (key("f7", |_| {}), true),
+            (key("pagedown", |_| {}), true),
+        ] {
+            assert!(!ends_typing(&keystroke, composing), "{keystroke:?} keeps it");
+        }
+    }
 
     #[test]
     fn display_id_for_screen_handles_missing_metadata() {

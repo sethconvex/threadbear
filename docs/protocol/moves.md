@@ -28,7 +28,7 @@ ended in the last day) and acts on the state:
 | `ready` | S waits for the thread's turn and sub-agents to end, then freezes it: `moves:moveFrozen` | `packing` |
 | `packing` | S packs, seals, uploads: `moves:movePacked { moveId, chunks, sha256, bytes }` | `unpacking` |
 | `unpacking` | T downloads (`moves:moveChunks`, T only, the chunks' URLs), checks, opens and unpacks into staging, then `moves:moveClaim` | `claimed` |
-| `claimed` | T adopts the thread and mirrors it: `moves:moveDone`. The move ends once the thread's mirrored rows have all gone to T too (`moves:rehomeRows`, a page at a time); until then it stays `claimed`, so the thread can't start another move | `done` |
+| `claimed` | T adopts the thread and mirrors it: `moves:moveDone`. The move ends once the thread's mirrored rows have all gone to T too (`moves:rehomeRows`, a page at a time); until then it stays `claimed`, so the thread can't start another move. T takes them as its own writes are taken (Daybreak 181, 24 Nov 2026): a runner key's runner or a box (`lib.ts hasAllowance`; a box's key isn't a `runnerKeys` row, but it's charged like one) within its message and tool-output allowances, as if it had written each row when it was written: when T is full a row makes room only among T's own threads' rows older than it (a few a run), and goes itself, rather than come over, when T has none, the page running again while it gets somewhere (one that can't make any room waits for the sweep, `expireMoves`), and a picture's file only if it has room to store it, charged at its size even if it had no record (the owner's), else the backend's copy goes (T's runner sends its own again when it has room). S's rows and the thread's rows nobody was charged for all go to T. Pages are small enough to read (50 messages, 8 tool outputs, 200 pictures). A row of a thread now T's that S's own room-making meets goes to T if T has room, goes as T's own oldest would if it's older than anything T has, and otherwise waits for the rehome. T's runner sending the thread's history again before the rehome reaches a row takes it within its allowance the same way. The owner takes no allowance, as before | `done` |
 | `done` | S puts its copy away (`<home>/moved/<id>`, kept 7 days), unless a later move has brought the thread back | |
 
 Any state before `claimed` can go to `failed` (`moves:moveFailed { moveId,
@@ -46,7 +46,11 @@ being updated" (a deploy's stepping stone, for a minute) is asked again,
 only that call, rather than failing the move: 20 seconds later, then
 longer each time, up to 5 minutes, for about 20 minutes in all. T's adopt
 and `moveDone` at `claimed`, where there's nothing to fail, are tried again
-the same way whatever went wrong. Older runners failed the move, or left
+the same way whatever went wrong. So is T's `moveClaim` once it has
+placed the thread (never the placing): a claim whose reply was lost may
+have gone through, and a `claimed` move can't fail; `moveClaim` answers a
+claimed move as done, and one that never goes through ends at the thirty
+minutes. Older runners failed the move, or left
 it `claimed` until T restarted, so while the stepping stone is up
 `moveDone` and `moveFailed` still go through as they did before the
 machine.
@@ -136,7 +140,7 @@ these strings, written from it. Its one state runners don't see is
   returns, and
   `threads.move` with that `previewId` (once only, for the same thread,
   runner and picks) starts the move with it as `expect`. Without one (the
-  Swift app, an older `tb`, `move_thread`) `threads.move` looks itself and
+  old Swift app, an older `tb`, `move_thread`) `threads.move` looks itself and
   binds to that, refusing a move with a problem, or one that would clone
   (a clone is shown first, in the Move sheet). T works the digest out
   again from the description on the row and its own plan, at `asking`
@@ -161,19 +165,28 @@ these strings, written from it. Its one state runners don't see is
   folder or login changed since the look asks again and shows that
   first.
 - **Freezing.** From S's first step (`asking`) until the move ends S starts
-  no new turn on the thread: messages (the app's, the phone's, agents',
-  schedules') go in its queue, which moves with it. A running turn goes on;
+  no new turn on the thread. Until it packs, messages (the app's, the
+  phone's, agents', schedules') go in its queue, which moves with it. From
+  `packing` on, S reads the thread for the bundle, so `threads.send`
+  refuses a message with `busy` ("…has been packed already…"; a phone's
+  command finishes failed with that note) rather than queue it where the
+  bundle has gone without it; `threads.respondReview` refuses the same
+  way, `threads.editMessage` refuses from the move's start (an edit
+  rewinds the thread, which mustn't happen as it's packed), and the
+  scheduler refuses a new schedule. Messages the runner makes itself (an email, a child
+  thread's report, a wake) still join the queue and stay with S's copy. Its sender sends it again once the move is over, to whichever
+  runner then has the thread. A running turn goes on;
   holding the queue is what lets it end, so `ready` can freeze. `ready`
   waits for that with no timeout (a long turn can take hours); Mike can
   Cancel. At `moveFrozen` the CLI is released, so background shells stop.
   `ThreadSummary.moving` says so (below).
-- **The bundle.** A tar, gzipped, of: `thread.json`, `events.ndjson`,
+- **The bundle.** A gzipped archive of its own format (not tar; `runner/src/move-pack.ts`): the magic `TBMOVE1\n`, a 4-byte big-endian header length, a JSON header `[{ path, size, mode? }]`, then the files' bytes in that order. Unpacking refuses anything but plain files at plain relative paths. It holds: `thread.json`, `events.ndjson`,
   `blobs/` and `media/` from the thread's folder; the Claude session's
   transcript and its `<sessionId>/` folder; the thread's schedules (from
   `schedules.list`); and `git.bundle` with `git.json`. Sealed to `key` as
   secrets are (X25519, HKDF-SHA256 with info `threadbear move v1
   <moveId>`, AES-256-GCM), then cut into 9 MB chunks, uploaded as any
-  runner file. Over 100 MB sealed, S fails the move saying what's big.
+  runner file. Over 100 MB sealed, S fails the move saying what's big. The destination also counts actual downloaded bytes, independently of source metadata. It receives and authenticates one move at a time through private disk staging, then streams gzip with limits of 128 MB expanded, 64 MB per file, 4,096 files and 8,192 folders. Git limits charge incoming changes against the destination’s independently read current commit, so existing large repositories still move. Full traversal remains bounded, including empty directories. Disk space and file slots are checked before writing; staging is removed on failure.
   A runner key's chunk (`moveChunkUrl`, then `/runner/upload`) is stored
   only while the move is `packing` and the key is S's, is charged to S's
   stored bytes like a picture (with 120 MB of room on top of its 150 MB,
@@ -181,7 +194,9 @@ these strings, written from it. Its one state runners don't see is
   move's 24 tickets bound that), and is named with the move
   (`storageOwners.moveId`): when the move ends, however it ends, every
   upload made for it goes, listed in `movePacked` or not, and S gets its
-  bytes back. The main Mac's own chunks are Convex uploads with no such
+  bytes back. `movePacked` from a runner key lists only uploads made for
+  that move (any other file of S's, a picture or a box's save, would go
+  with them). The main Mac's own chunks are Convex uploads with no such
   record, so when its `movePacked` (or a chunk) fails because the move
   ended meanwhile, its runner names them in `moves:moveDropChunks {
   moveId, chunks }` (owner only, once the move has ended), which deletes
@@ -216,7 +231,7 @@ these strings, written from it. Its one state runners don't see is
   new folder it picks (T's plan above).
 - **The switch.** `moves:moveClaim` is the one mutation where the thread
   changes hands. It sets the thread row's `runnerId` to T (clearing any
-  card on it), hands T its Pocket cards on the thread and its share link,
+  card on it), hands T its share link,
   deletes S's sidebar row (`threadIndex`) for it, and moves its mirrored
   rows (messages, tool bodies, pictures, and the stored files they name) to
   T in runs of their own, so the thread's history stays on the phone and
@@ -366,9 +381,9 @@ the mirror back as state. The Mac app doesn't use it.
   `working?` (the first unfinished background task's description),
   `pendingApproval?` (below), `earliestSeq?` (Messages, below), `share?` (see Sharing; API 8),
   `asks?` and `asksSeq?` (the open card, below; API 14), `next?` (below; API 14),
-  `links?: { title, url, icon? }[]` (API 28: the thread's url actions,
+  `links?: { title, url, icon? }[]` (API 28: active threads' url actions,
   past their `when`, with only an SF Symbol `icon`, so the phone shows
-  them and opens them itself) and `view` (`inbox`, `hibernating` or `den`,
+  them and opens them itself; omitted on archived threads) and `view` (`inbox`, `hibernating` or `den`,
   worked out the way the app's lists are). Nothing else from
   `ThreadSummary`: no `lastSeq`, context, panels, other actions, hooks or
   sub-agents, and never a tool result, diff or image (full sync, below, keeps those
@@ -380,8 +395,10 @@ the mirror back as state. The Mac app doesn't use it.
   that changes first. A `thread.deleted` removes the row and its messages.
   What's been written is remembered between starts as hashes
   (`sync-sent.json` in the data folder), so a start writes only what changed
-  (comparing 20 seconds in, once patch links have loaded);
-  every 3 days, with no such file, or when `sync:heartbeat` answers
+  (comparing 20 seconds in, once active threads' patch links have loaded;
+  archived threads store their field shape with the hash and project onto it
+  on upgrade so releases adding a thread field never rewrite the den);
+  every 14 days, with no such file, or when `sync:heartbeat` answers
   `firstSeen`, it writes everything and prunes (keeping the threads still
   finishing on the release that handed over). A start from the file
   removes, once it has settled, the rows the file has for threads that
@@ -410,7 +427,9 @@ the mirror back as state. The Mac app doesn't use it.
 - **Messages.** Each persisted `user.message` and `assistant.text` goes
   up as a `messages` row (`threadId, seq, role, text, origin?, at`), text
   cut at 8,000 characters with a note; never a delta, with one row per tool
-  call (`role: "tool"`, one line), and one per `system.note` with `login` or `savedMessage`
+  call (`role: "tool"`, one line), and one per `system.note` with `login`, `folder`, `savedMessage`, `boxLost`, `outside` or `elsewhere`,
+  or that is a move to or from Hibernating or the archive (`isPlaceNote` in
+  runner/src/place-notes.ts, the Mac's `is_place_note` list)
   (`role: "note"`, since backend API 78: a thread on another runner changed
   login and nothing on the Mac said so, 13 Nov 2026). `relay:remoteTail` and
   `relay:remoteMessages` give note rows to a runner that asks with
@@ -418,7 +437,7 @@ the mirror back as state. The Mac app doesn't use it.
   which plays them as `system.note` again. `phone:messages` gives them to an
   app that asks the same way (API 79: the iPhone app and the website draw
   them as the Mac does; one built before can't read the role). `phone:thread`,
-  the phone's search and the shared page leave them out: a note names logins. A note a
+  the phone's search and the shared page leave them out: a note names logins or folders. A note a
   backend from before 78 couldn't take waits on the runner and goes up once
   it can. No other note goes up. The mirror keeps every one, and each
   thread's whole history goes up once per deployment. A start sends what's
@@ -428,9 +447,12 @@ the mirror back as state. The Mac app doesn't use it.
   `loadEarlier`, with `beforeSeq`) marks up to 50 text messages before that
   seq as paged (`pagedAt`), so `phone:thread` shows them for a day.
 - **Approvals.** An `approval.requested` puts `{ approvalId, kind:
-  "approval", name, title, options, inputSummary? }` on the thread's row
+  "approval", name, title, options, inputSummary?, reason? }` on the thread's row
   (`inputSummary` is one line: the command, the path, or the first string
-  in the input, at most 200 characters, never the whole input). A card that
+  in the input, at most 200 characters, never the whole input; `reason`,
+  from backend API 113, is the event's `reason`, scrubbed as that line is,
+  which the phones, the website and another Mac's relay show under the
+  title as the Mac does). A card that
   line can't show all of (a command over 160 characters or on more than one
   line, a command, path or address with anything but printable ASCII in
   it, as anything else can draw differently from how a shell reads it
@@ -478,7 +500,9 @@ the mirror back as state. The Mac app doesn't use it.
   and permission mode; `Account` as `id, provider, title, note?, email?,
   plan?, defaultModel?, usage?`, never `configDir`; from backend API 90
   also `loginEndsAt?`, `signedOut?` and `yearToken?` (`{ madeAt? }`), for
-  the Runners panel's logins; from backend API 20
+  Settings > Runners' logins; from backend API 104 also `resetHint?` and
+  `usage.resets` (with its `readAt`), so another runner, the phone and the
+  website see a Codex login's resets and the hint to use one; from backend API 20
   also `models?` (each `id, title, effortLevels?, defaultEffort?`) and
   `defaultEffort?`, for the phone's new thread pickers). The same at start,
   and the accounts again once a heartbeat first says the backend is at 20.
@@ -535,7 +559,7 @@ the mirror back as state. The Mac app doesn't use it.
   it through the same methods the app's RPCs use (one about a thread a
   draining runner still has goes to that runner, as the app's would),
   then finishes it with
-  the outcome and, for a `create` or `quickAsk`, the new thread's id
+  the outcome and, for a `create`, the new thread's id
   (from API 85 a finish changes only a taken command, so a repeated or
   late one can't change how it ended, and a command taken 3 hours ago with
   no finish shows as `failed`, "Its runner never said how it went.", which
@@ -561,26 +585,7 @@ the mirror back as state. The Mac app doesn't use it.
   of `{ snooze: { until?, untilRestart? } }`, `{ wake }`, `{ archive, verdict? }` (`verdict` from API 42),
   `{ unarchive }`, `{ markSeen }`, `{ title }` or `{ star: boolean }` (API 27); `respond` is
   `approvals.respond`'s decision, message and answers; `page` is
-  `{ beforeSeq }` (above). `quickAsk` (backend API 10) is
-  `{ question, answer, sources: { title, url }[], askedAt }`: a quick
-  ask the phone already answered out loud (from Agent Archive's
-  `/api/quick/ask`, straight over Tailscale), kept as a thread so Mike
-  can carry on in it. The runner makes a thread as a `create` with no
-  `cwd` would (the default folder, never a worktree, the login and model
-  a new thread gets) but runs no turn: it writes the question as a
-  `user.message` with `origin: "phone"`, `turn.started`, the answer as an
-  `assistant.text` (the sources after it as markdown links), a
-  `system.note` "Answered by Ask from Agent Archive" and a
-  `turn.completed` (`completed`, `needs: "nothing"`), all under one
-  `turnId`, and marks it seen, since Mike has heard it. The title comes
-  from the question, then a model title with the answer as the reply.
-  A spoken follow-up wants a quick reply, so the thread is set to Haiku when
-  the runner has a Claude login, else GPT-6-Luna at low effort with a Codex
-  login, else the account's default.
-  The first message sent to it starts a fresh session with a handoff
-  note saying the thread began as a quick ask that a fast model answered
-  (see `threads.update` for the note). Like `create`, it finishes with
-  the new thread's id. `interrupt` (API 44)
+  `{ beforeSeq }` (above). `interrupt` (API 44)
   stops the thread's turn, and `call` (API 44) runs one allow-listed method
   and finishes with its answer as `result`; both come only from the main
   Mac's runner (Other runners' threads through the backend). A failed command
@@ -669,6 +674,15 @@ kind and an expiry, so each can be listed and revoked on its own. The
 Settings window's Phone & browser tab issues them through the runner,
 so nobody needs the Convex CLI (`ios/scripts/pair-qr.swift` and
 `web/scripts/sign-in.swift` still work from a terminal).
+The website address is `sync.site` in runner.json when set, including a
+custom HTTP Actions domain; otherwise it is `sync.url` with `.convex.cloud`
+changed to `.convex.site`. The terminal browser sign-in uses the same rule.
+The phone's pairing address stays the Convex API URL (`sync.url`).
+Website addresses must be HTTPS, or HTTP on loopback, without userinfo,
+query, fragment, embedded whitespace, commas or semicolons. Hostnames and
+default ports are normalized and trailing slashes removed. An invalid
+configured site prevents browser sign-in before any code is issued; sync
+continues using its API address. A blank site uses the cloud twin.
 
 ```ts
 type Device = {

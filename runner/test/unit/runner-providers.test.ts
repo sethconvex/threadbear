@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { CODEX_ACCOUNT, FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
+import { CODEX_ACCOUNT, CODEX_MODELS, FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
 import { checkSummary } from '../helpers/protocol-check.ts';
 import { SessionNotFoundError } from '../../src/adapters/types.ts';
 import { writeRunnerJson } from '../../src/config.ts';
@@ -96,6 +96,26 @@ test('ultra is dropped from a Claude thread, and an effort the model lacks from 
   assert.deepEqual(notes(h, l.id), ["GPT-6-Luna doesn't offer Ultra effort, so this thread uses the model's own level."]);
   // The account's default model decides when the thread names none.
   assert.equal(h.runner.create({ text: 'x', accountId: 'codex-main', effort: 'ultra' }).thread.effort, 'ultra');
+});
+
+test('Persistent mode stays only on a model whose list offers it', () => {
+  const astra = { id: 'gpt-6.3-astra', model: 'gpt-6.3-astra', title: 'GPT-6.3-Astra', effortLevels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'], defaultEffort: 'medium' } as const;
+  const h = codexHarness({}, {}, withCodex([...CODEX_MODELS, { ...astra, effortLevels: [...astra.effortLevels] }]));
+  const a = h.runner.create({ text: 'x', accountId: 'codex-main', model: 'gpt-6.3-astra', effort: 'persistent' }).thread;
+  assert.equal(a.effort, 'persistent');
+  assert.deepEqual(notes(h, a.id), []);
+  // Sol lists ultra but not persistent.
+  const s = h.runner.create({ text: 'x', accountId: 'codex-main', model: 'gpt-6.1-sol', effort: 'persistent' }).thread;
+  assert.equal(s.effort, undefined);
+  assert.deepEqual(notes(h, s.id), ["GPT-6.1-Sol doesn't offer Persistent mode, so this thread uses the model's own level."]);
+  // Never on Claude, whose models list no levels here.
+  const c = h.runner.create({ text: 'x', accountId: 'claude-3', effort: 'persistent' }).thread;
+  assert.equal(c.effort, undefined);
+  assert.equal(h.adapter.last.opts.effort, undefined);
+  // Moving a persistent thread to a model without it drops it, with a note.
+  h.runner.update({ threadId: a.id, model: 'gpt-6-luna' });
+  assert.equal(h.runner.get(a.id).effort, undefined);
+  assert.ok(notes(h, a.id).some((n) => n.startsWith("GPT-6-Luna doesn't offer Persistent mode")), notes(h, a.id).join('\n'));
 });
 
 test('a Codex account with no Codex adapter is refused, not run on Claude', () => {
@@ -741,6 +761,24 @@ test('sessions tell CliUpdates whether they got going, on the version new sessio
     ['codex', '0.165.0', true],
     ['codex', '0.165.0', true],
   ]);
+});
+
+// Antigravity says no version at startup: it got going all the same, and a
+// failure later on isn't a failed start.
+test('a CLI that starts without saying its version still counts as started', async () => {
+  const h = codexHarness();
+  const f = fakeClis([codexStatus('0.165.0')]);
+  const told: [string, string | undefined, boolean][] = [];
+  f.clis.sessionStarted = (p, v, ok) => void told.push([p, v, ok]);
+  h.runner.attachClis(f.clis);
+  const { thread } = h.runner.create({ text: 'x', accountId: 'codex-main' });
+  const s = h.codex.last;
+  s.init('019a-noversion', 'gpt-6.1-sol');
+  s.out({ kind: 'cliVersion' });
+  s.sink.exited(new Error('codex crashed'));
+  await tick();
+  assert.deepEqual(told, [['codex', '0.165.0', true]]);
+  assert.ok(!notes(h, thread.id).some((n) => /from this turn on/.test(n)));
 });
 
 // ------------------------------------------------------- review fixes

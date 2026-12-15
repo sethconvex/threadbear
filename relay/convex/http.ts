@@ -8,7 +8,12 @@
 //
 //   POST /send  Authorization: Bearer <installId>.<installKey>
 //     { deviceToken, environment: "sandbox" | "production", threadId,
-//       encrypted?: base64 AES-GCM sealed box, or title?/body? }
+//       encrypted?: base64 AES-GCM sealed box }
+//     Without `encrypted` the phone shows the stand-in "A thread needs
+//     you". There's no way to send it words of the caller's in the clear
+//     (title/body were taken until 12 Dec 2026, though no backend ever sent
+//     them: any install that knew a phone's token could put text of its
+//     choosing on it under Threadbear's name; Codex Security finding 250).
 //     ->  { ok, status, reason?, gone? }  (gone: drop this device token)
 //     An Android phone sends platform: "android" and its Firebase token as
 //     deviceToken, with no environment, and only `encrypted` (fcm.ts).
@@ -27,21 +32,13 @@ import { checkRegistration, convexSite, deploymentVouches } from './verify';
 import { FCM_TOKEN, androidSealedOk, fcmGone } from './fcmMessage';
 import { reasonKey } from './reasons';
 import { storedVersion } from './versions';
+import { cappedJson } from '../../convex/httpJson';
 
 const http = httpRouter();
 
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
 
-async function body(req: Request): Promise<Record<string, unknown> | null> {
-  try {
-    const text = await req.text();
-    if (text.length > 16_000) return null;
-    const v = text ? JSON.parse(text) : {};
-    return v && typeof v === 'object' ? (v as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
-}
+const body = (req: Request) => cappedJson(req, 16_000);
 
 const str = (v: unknown, max: number) => (typeof v === 'string' && v.length > 0 && v.length <= max ? v : undefined);
 
@@ -50,6 +47,7 @@ http.route({
   method: 'POST',
   handler: httpAction(async (ctx, req) => {
     const b = await body(req);
+    if (b === 'tooBig') return json({ error: 'request body too large' }, 413);
     if (!b) return json({ error: 'bad request' }, 400);
     // Anything but a plain version word is stored as "unknown" (versions.ts).
     const version = b.version === undefined ? undefined : storedVersion(b.version);
@@ -71,7 +69,7 @@ http.route({
     const checked = await checkRegistration({
       mayRegister: () => ctx.runQuery(internal.relay.mayRegister, { deployment: site }),
       startCheck: () => ctx.runMutation(internal.relay.startCheck, { deployment: site }),
-      endCheck: (check, vouched) => ctx.runMutation(internal.relay.endCheck, { check, vouched }),
+      endCheck: (check) => ctx.runMutation(internal.relay.endCheck, { check }),
       vouches: () => deploymentVouches(site, nonce),
     }).catch(() => 'limited' as const);
     if (checked === 'full') return json({ error: 'too many new installs today' }, 429);
@@ -92,6 +90,7 @@ http.route({
     const auth = req.headers.get('authorization')?.match(/^Bearer (i_[0-9a-f]+)\.(k_[0-9a-f]+)$/);
     if (!auth) return json({ error: 'unauthorized' }, 401);
     const b = await body(req);
+    if (b === 'tooBig') return json({ error: 'request body too large' }, 413);
     // An Android phone (platform "android") has a Firebase token, not an Apple
     // one, and no sandbox or production.
     const android = b?.platform === 'android';
@@ -117,7 +116,7 @@ http.route({
           deviceToken,
           environment: environment!,
           threadId,
-          ...(encrypted ? { encrypted } : { ...(str(b.title, 200) ? { title: str(b.title, 200) } : {}), ...(str(b.body, 1000) ? { body: str(b.body, 1000) } : {}) }),
+          ...(encrypted ? { encrypted } : {}),
         })
     ).catch(() => ({ status: 0, reason: 'send threw' }) as { status: number; reason?: string });
     const ok = r.status === 200;
@@ -140,6 +139,7 @@ http.route({
     const auth = req.headers.get('authorization')?.match(/^Bearer (i_[0-9a-f]+)\.(k_[0-9a-f]+)$/);
     if (!auth) return json({ error: 'unauthorized' }, 401);
     const b = await body(req);
+    if (b === 'tooBig') return json({ error: 'request body too large' }, 413);
     const android = b?.platform === 'android';
     const deviceToken = str(b?.deviceToken, android ? 4096 : 200);
     const environment = b?.environment === 'production' ? 'production' : b?.environment === 'sandbox' ? 'sandbox' : undefined;
@@ -155,7 +155,10 @@ http.route({
     );
     const ok = r.status === 200;
     if (!ok) console.warn(`[clear] failed: ${reasonKey(r.status, r.reason)}`);
-    await ctx.runMutation(internal.relay.counted, { ok, status: r.status, ...(r.reason ? { reason: r.reason } : {}) });
+    // Its install and hour too, as /send's: without them a clear that went
+    // through kept admit's bad-token charge, so 20 clears stopped every push
+    // for the hour (Daybreak 169).
+    await ctx.runMutation(internal.relay.counted, { ok, status: r.status, installId: auth[1]!, hour: admitted.hour, ...(r.reason ? { reason: r.reason } : {}) });
     const gone = android ? fcmGone(r.status, r.reason) : r.status === 410 || r.reason === 'BadDeviceToken' || r.reason === 'Unregistered';
     return json({ ok, status: r.status, ...(r.reason ? { reason: r.reason } : {}), ...(gone ? { gone: true } : {}) });
   }),

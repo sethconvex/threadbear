@@ -300,6 +300,7 @@ impl LooseEnd {
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Ask {
     pub action: String,
+    pub task_id: Option<String>,
     pub where_: Option<String>,
     pub reply: Option<String>,
     pub why: Option<String>,
@@ -307,7 +308,8 @@ pub struct Ask {
     /// One note per option, or none: a list that doesn't line up is dropped.
     pub option_notes: Vec<String>,
     /// Where each option's work is already built (a folder, branch or
-    /// link), "" for one that would start new work, or none at all.
+    /// link), "" for one that would start new work, or none at all: a list
+    /// that doesn't line up with `options` is dropped, as `option_notes` is.
     pub option_built: Vec<String>,
     pub suggested: Option<usize>,
     pub links: Vec<AskLink>,
@@ -322,18 +324,13 @@ impl Ask {
         }
     }
 
-    /// Where option `n`'s work is already built, when the agent said.
+    /// Where option `n`'s work is already built, when the agent said
+    /// (end_turn's `built`); the composer's card marks that answer Ready.
     pub fn built(&self, n: usize) -> Option<&str> {
         self.option_built
             .get(n)
             .map(|b| b.trim())
             .filter(|b| !b.is_empty())
-    }
-
-    /// Whether the card draws this ask's answers as rows (a line under each
-    /// label) rather than buttons: a note or a built place needs the room.
-    pub fn answers_as_rows(&self) -> bool {
-        !self.option_notes.is_empty() || !self.option_built.is_empty()
     }
 
     pub fn decode(v: &Value) -> Option<Ask> {
@@ -360,6 +357,7 @@ impl Ask {
             .map(|i| i as usize);
         Some(Ask {
             action,
+            task_id: string(c, "taskId"),
             where_: string(c, "where"),
             reply: string(c, "reply"),
             why: string(c, "why"),
@@ -439,6 +437,9 @@ pub struct ReviewDraft {
     /// window went in as its file path).
     pub images: Vec<ImageRef>,
     pub none: bool,
+    /// Mike's own marks on the pictures,
+    /// each placed in `reply` by a `[Mark N]`.
+    pub marks: Vec<UserMark>,
 }
 
 impl ReviewDraft {
@@ -488,6 +489,16 @@ impl ReviewDraft {
             reply: string(c, "reply").map(|r| review_text(r, REVIEW_REPLY_MAX)),
             images,
             none: boolean(c, "none").unwrap_or(false),
+            marks: c
+                .get("marks")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .take(REVIEW_MARKS_MAX)
+                        .filter_map(UserMark::decode)
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 }
@@ -495,8 +506,163 @@ impl ReviewDraft {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReviewShot {
     pub title: Option<String>,
+    /// What the agent says about this one shot, markdown, where the option's
+    /// note is about the option.
+    pub note: Option<String>,
     pub image: ImageRef,
     pub media: Option<ImageRef>,
+    /// The agent's notes and arrows on the picture (docs/protocol/events.md "Marks: the canvas").
+    pub marks: Vec<AgentMark>,
+}
+
+/// A box on a picture: fractions of its width and height from the top left,
+/// x0, y0, x1, y1, so it holds at any size the picture is drawn.
+pub type MarkBox = [f64; 4];
+
+fn mark_box(v: Option<&Value>) -> Option<MarkBox> {
+    let list = v?.as_array()?;
+    if list.len() != 4 {
+        return None;
+    }
+    let mut out = [0.; 4];
+    for (i, n) in list.iter().enumerate() {
+        out[i] = n.as_f64().filter(|n| n.is_finite())?.clamp(0., 1.);
+    }
+    (out[0] <= out[2] && out[1] <= out[3]).then_some(out)
+}
+
+/// What the agent's mark draws: round the box, along its bottom, over it as
+/// a marker swipe, or an arrow to its centre.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkKind {
+    Circle,
+    Underline,
+    Highlight,
+    Arrow,
+}
+
+/// Colours with jobs: yellow points something out, green is what solves it,
+/// rose is a cost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MarkInk {
+    #[default]
+    Yellow,
+    Green,
+    Rose,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentMark {
+    pub kind: MarkKind,
+    pub bbox: MarkBox,
+    pub note: Option<String>,
+    pub ink: MarkInk,
+}
+
+/// What the runner takes (runner/src/reviews.ts): 6 a shot, a note of 80.
+pub const REVIEW_SHOT_MARKS_MAX: usize = 6;
+pub const REVIEW_MARK_NOTE_MAX: usize = 80;
+/// Mike's marks on a draft, and the points in one stroke.
+pub const REVIEW_MARKS_MAX: usize = 20;
+pub const REVIEW_MARK_POINTS_MAX: usize = 400;
+
+impl AgentMark {
+    fn decode(v: &Value) -> Option<AgentMark> {
+        let c = v.as_object()?;
+        let kind = match c.get("kind")?.as_str()? {
+            "circle" => MarkKind::Circle,
+            "underline" => MarkKind::Underline,
+            "highlight" => MarkKind::Highlight,
+            "arrow" => MarkKind::Arrow,
+            _ => return None,
+        };
+        let ink = match c.get("ink").and_then(Value::as_str) {
+            Some("green") => MarkInk::Green,
+            Some("rose") => MarkInk::Rose,
+            _ => MarkInk::Yellow,
+        };
+        Some(AgentMark {
+            kind,
+            bbox: mark_box(c.get("box"))?,
+            note: string(c, "note")
+                .map(|n| review_text(n.trim().to_owned(), REVIEW_MARK_NOTE_MAX))
+                .filter(|n| !n.is_empty()),
+            ink,
+        })
+    }
+}
+
+/// How Mike marked a part: a loop round it, a marker swipe, or a pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserMarkKind {
+    Circle,
+    Highlight,
+    Pin,
+}
+
+impl UserMarkKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            UserMarkKind::Circle => "circle",
+            UserMarkKind::Highlight => "highlight",
+            UserMarkKind::Pin => "pin",
+        }
+    }
+}
+
+/// One of Mike's marks: on which option's which shot, the box round it, the
+/// stroke he drew (fractions of the picture), and a cut-out of the picture
+/// there that goes to the agent with his words.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserMark {
+    pub n: u32,
+    pub kind: UserMarkKind,
+    pub option_id: String,
+    pub shot: usize,
+    pub bbox: MarkBox,
+    pub path: Vec<[f64; 2]>,
+    pub image: Option<ImageRef>,
+}
+
+impl UserMark {
+    fn decode(v: &Value) -> Option<UserMark> {
+        let c = v.as_object()?;
+        let kind = match c.get("kind")?.as_str()? {
+            "circle" => UserMarkKind::Circle,
+            "highlight" => UserMarkKind::Highlight,
+            "pin" => UserMarkKind::Pin,
+            _ => return None,
+        };
+        let path = c
+            .get("path")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .take(REVIEW_MARK_POINTS_MAX)
+                    .filter_map(|p| {
+                        let p = p.as_array()?;
+                        let x = p.first()?.as_f64().filter(|n| n.is_finite())?;
+                        let y = p.get(1)?.as_f64().filter(|n| n.is_finite())?;
+                        Some([x.clamp(0., 1.), y.clamp(0., 1.)])
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(UserMark {
+            n: u32::try_from(c.get("n")?.as_u64()?)
+                .ok()
+                .filter(|n| *n > 0)?,
+            kind,
+            option_id: c.get("optionId")?.as_str()?.to_owned(),
+            shot: usize::try_from(c.get("shot")?.as_u64()?).ok()?,
+            bbox: mark_box(c.get("box"))?,
+            path,
+            image: match c.get("image") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(ImageRef::decode(v)?),
+            },
+        })
+    }
 }
 
 impl ReviewShot {
@@ -505,6 +671,12 @@ impl ReviewShot {
         let title = string_strict(c, "title")
             .ok()?
             .map(|t| review_text(t, REVIEW_TITLE_MAX));
+        // Lenient, as a field older apps never read: a wrong one is left out.
+        let note = c
+            .get("note")
+            .and_then(Value::as_str)
+            .filter(|n| !n.trim().is_empty())
+            .map(|n| review_text(n.to_owned(), REVIEW_SHOT_NOTE_MAX));
         let image = ImageRef::decode(c.get("image")?)?;
         let media = match c.get("media") {
             None | Some(Value::Null) => None,
@@ -512,8 +684,19 @@ impl ReviewShot {
         };
         Some(ReviewShot {
             title,
+            note,
             image,
             media,
+            marks: c
+                .get("marks")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(AgentMark::decode)
+                        .take(REVIEW_SHOT_MARKS_MAX)
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 }
@@ -537,6 +720,7 @@ pub struct ReviewOption {
 /// units, which are never fewer than characters, so nothing it took is cut.
 pub const REVIEW_TITLE_MAX: usize = 200;
 pub const REVIEW_NOTE_MAX: usize = 4000;
+pub const REVIEW_SHOT_NOTE_MAX: usize = 1000;
 pub const REVIEW_OPTIONS_MAX: usize = 12;
 /// An option's shots (maxReviewShots) and a draft's reply (reviewDraft).
 pub const REVIEW_SHOTS_MAX: usize = 8;
@@ -752,6 +936,31 @@ impl ReviewAnswer {
                 label,
                 text: reply.to_owned(),
             });
+        }
+        // A line for each of his marks ("[Mark 1] circle on A. ..."), told
+        // to the agent; his bubble says how many.
+        if !response.marks.is_empty() {
+            rest = rest.strip_prefix("\n\n")?;
+            let end = rest.find("\n\n").unwrap_or(rest.len());
+            let block: Vec<&str> = rest[..end].split('\n').collect();
+            if block.len() != response.marks.len() || !block.iter().all(|l| l.starts_with("[Mark "))
+            {
+                return None;
+            }
+            let count = response.marks.len();
+            lines.push(ReviewAnswerLine {
+                label: if lines.is_empty() {
+                    title.clone()
+                } else {
+                    String::new()
+                },
+                text: if count == 1 {
+                    "Marked a part".to_owned()
+                } else {
+                    format!("Marked {count} parts")
+                },
+            });
+            rest = &rest[end..];
         }
         // "Notes on <id> (<option title>): <note>", in the review's option
         // order, which the draft doesn't keep, so whichever comes next.
@@ -1090,6 +1299,9 @@ pub struct ApprovalRequest {
     pub title: String,
     pub input: Value,
     pub options: Vec<ApprovalOption>,
+    /// What made it ask, in a sentence, when the CLI said (Auto's safety
+    /// check, a rule, a hook): `approval.requested`'s `reason`.
+    pub reason: Option<String>,
 }
 
 impl ApprovalRequest {
@@ -1105,6 +1317,7 @@ impl ApprovalRequest {
                 ApprovalOption::AllowAlways,
                 ApprovalOption::Deny,
             ],
+            reason: None,
         }
     }
 
@@ -1139,6 +1352,9 @@ impl ApprovalRequest {
             } else {
                 known
             },
+            reason: string(c, "reason")
+                .map(|r| r.trim().to_owned())
+                .filter(|r| !r.is_empty()),
         }
     }
 }
@@ -1315,6 +1531,7 @@ impl ApprovalQueue {
                 name: name.unwrap_or_else(|| "Tool".to_owned()),
                 input: any(call, "input").unwrap_or_else(|| json!({})),
                 options: vec![ApprovalOption::Allow, ApprovalOption::Deny],
+                reason: None,
             })
         });
         ApprovalQueue {
@@ -1459,8 +1676,14 @@ pub struct TurnCompletion {
     /// or None when it said neither.
     pub needs: Option<String>,
     pub asks: Vec<Ask>,
+    /// A coordinator repeated the same decision while doing background work.
+    pub carried_asks: Option<(i64, Vec<i64>)>,
     /// With needs "nothing": follow-ups the agent suggested.
     pub next: Vec<String>,
+    /// "one" when follow-ups are mutually exclusive directions; None means multi-pick.
+    pub next_pick: Option<String>,
+    /// Recommended follow-up index into `next` when `next_pick` is "one".
+    pub next_suggested: Option<usize>,
     /// On the turn that answered another lab's findings: the ledger
     /// (`review`, docs/protocol/needs-you.md "Review by another lab").
     pub review: Option<LabReview>,
@@ -1480,6 +1703,14 @@ impl TurnCompletion {
                     .unwrap_or_else(|| compact_text(other)),
             ),
         };
+        let next = lossy_strings(c, "next");
+        let next_pick = string(c, "nextPick").filter(|p| p == "one" && next.len() > 1);
+        let next_suggested = next_pick.as_ref().and_then(|_| {
+            c.get("nextSuggested")
+                .and_then(int_value)
+                .filter(|i| (0..next.len() as i64).contains(i))
+                .map(|i| i as usize)
+        });
         TurnCompletion {
             turn_id: string(c, "turnId").unwrap_or_default(),
             outcome: c
@@ -1494,7 +1725,24 @@ impl TurnCompletion {
             error_kind: string(c, "errorKind").and_then(|k| TurnErrorKind::from_raw(&k)),
             needs: string(c, "needs"),
             asks: lossy(c, "asks", Ask::decode),
-            next: lossy_strings(c, "next"),
+            carried_asks: c
+                .get("carriedAsks")
+                .and_then(Value::as_object)
+                .and_then(|carried| {
+                    let seq = carried
+                        .get("seq")
+                        .and_then(int_value)
+                        .filter(|seq| *seq > 0)?;
+                    let ticks = carried
+                        .get("ticked")
+                        .and_then(Value::as_array)
+                        .map(|ticks| ticks.iter().filter_map(int_value).collect())
+                        .unwrap_or_default();
+                    Some((seq, ticks))
+                }),
+            next,
+            next_pick,
+            next_suggested,
             review: c.get("review").and_then(LabReview::decode),
         }
     }
@@ -1633,21 +1881,23 @@ impl LabReview {
         Some(if twin { by.to_owned() } else { name.to_owned() })
     }
 
-    /// Whether the row folds: it has answered findings to tuck away. Folded,
-    /// it's its heading and any finding still open; the agent's reply says
-    /// what it fixed, so a panel's answered findings (eight of them a screen
-    /// tall, 20 Nov 2026) fold away as the line of work does.
+    /// Whether the row folds: it has findings to tuck away. Folded, it's
+    /// the heading alone, which counts any still open; the agent's reply says
+    /// what it fixed and the card asks what's left for Mike. Open findings
+    /// used to stay listed under it, and a turn that answered none of nine
+    /// left a screen of "No answer" rows over the reply (Mike, 28 Nov 2026:
+    /// "remove this noisy block from chat").
     pub fn folds(&self) -> bool {
-        self.findings.iter().any(|f| !f.is_open())
+        !self.findings.is_empty()
     }
 
-    /// The findings the row draws: every one once Mike opens it; folded, only
-    /// those still open, as they may need him.
+    /// The findings the row draws: every one once Mike opens it, none folded.
     pub fn shown_findings(&self, open: bool) -> Vec<&ReviewFinding> {
-        self.findings
-            .iter()
-            .filter(|f| open || f.is_open())
-            .collect()
+        if open {
+            self.findings.iter().collect()
+        } else {
+            vec![]
+        }
     }
 
     /// The one line over the findings: who, how many rounds, how it came out
@@ -1891,6 +2141,7 @@ pub enum EventPayload {
         narration: bool,
         gives_way: bool,
         final_reply: bool,
+        part: u32,
     },
     Reasoning {
         item_id: String,
@@ -1933,6 +2184,7 @@ pub enum EventPayload {
     AsksTicked {
         asks_seq: i64,
         ticked: Vec<i64>,
+        resolved: Vec<i64>,
     },
     /// Mike edited the message at `from_seq`: every event from there to
     /// `to_seq` is gone from the conversation.
@@ -2049,6 +2301,7 @@ struct TextFields {
     narration: bool,
     gives_way: bool,
     final_reply: bool,
+    part: u32,
 }
 
 impl TextFields {
@@ -2068,6 +2321,9 @@ impl TextFields {
             narration: boolean(c, "narration").unwrap_or(false),
             gives_way: boolean(c, "givesWay").unwrap_or(false),
             final_reply: boolean(c, "final").unwrap_or(false),
+            part: lenient_int(c, "part")
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0),
         }
     }
 }
@@ -2099,6 +2355,7 @@ fn decode_payload(type_: &str, c: &Object) -> Result<EventPayload, ()> {
                 narration: f.narration,
                 gives_way: f.gives_way,
                 final_reply: f.final_reply,
+                part: f.part,
             }
         }
         "reasoning" => {
@@ -2189,7 +2446,16 @@ fn decode_payload(type_: &str, c: &Object) -> Result<EventPayload, ()> {
                     .ok_or(())?,
                 Some(_) => return Err(()),
             };
-            EventPayload::AsksTicked { asks_seq, ticked }
+            let resolved = c
+                .get("resolved")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().filter_map(int_value).collect())
+                .unwrap_or_default();
+            EventPayload::AsksTicked {
+                asks_seq,
+                ticked,
+                resolved,
+            }
         }
         "assistant.text.delta" => {
             let f = TextFields::decode(c);
@@ -2353,5 +2619,18 @@ mod tests {
         let ask = Ask::decode(&json!({ "action": "Backfill prod?", "options": ["Yes", "No"], "run": { "command": "npm run migrate", "buttonId": "b7k2abcd" } })).unwrap();
         assert_eq!(ask.action, "Backfill prod?");
         assert_eq!(ask.options, vec!["Yes".to_owned(), "No".to_owned()]);
+    }
+
+    // `Ask::decode` keeps `optionBuilt` only when it has one entry per
+    // option, and `Ask::built` gives a place only for an answer that has one.
+    #[test]
+    fn an_ask_says_which_answers_are_already_built() {
+        let ask = Ask::decode(&json!({ "action": "Which layout?", "options": ["Grid", "Cards"], "optionBuilt": ["/tmp/grid", ""] })).unwrap();
+        assert_eq!(
+            (ask.built(0), ask.built(1), ask.built(2)),
+            (Some("/tmp/grid"), None, None)
+        );
+        let uneven = Ask::decode(&json!({ "action": "Which layout?", "options": ["Grid", "Cards"], "optionBuilt": ["/tmp/grid"] })).unwrap();
+        assert_eq!(uneven.built(0), None);
     }
 }

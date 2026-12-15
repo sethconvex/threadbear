@@ -8,12 +8,19 @@
  * @module
  */
 
+import type * as artifactAccessRequestMachine from "../artifactAccessRequestMachine.js";
+import type * as artifactAccessRequestStates from "../artifactAccessRequestStates.js";
+import type * as artifactPage from "../artifactPage.js";
+import type * as artifacts from "../artifacts.js";
 import type * as boxHooks from "../boxHooks.js";
+import type * as boxImage from "../boxImage.js";
 import type * as boxMachine from "../boxMachine.js";
 import type * as boxProviders_fly from "../boxProviders/fly.js";
 import type * as boxProviders_types from "../boxProviders/types.js";
 import type * as boxService from "../boxService.js";
 import type * as boxStates from "../boxStates.js";
+import type * as boxTokenGrantMachine from "../boxTokenGrantMachine.js";
+import type * as boxTokenGrantStates from "../boxTokenGrantStates.js";
 import type * as boxes from "../boxes.js";
 import type * as clearMachine from "../clearMachine.js";
 import type * as clearStates from "../clearStates.js";
@@ -24,6 +31,7 @@ import type * as commandStates from "../commandStates.js";
 import type * as crons from "../crons.js";
 import type * as devices from "../devices.js";
 import type * as http from "../http.js";
+import type * as httpJson from "../httpJson.js";
 import type * as lib from "../lib.js";
 import type * as machines from "../machines.js";
 import type * as mcp from "../mcp.js";
@@ -35,6 +43,7 @@ import type * as moveMachine from "../moveMachine.js";
 import type * as moveStates from "../moveStates.js";
 import type * as moves from "../moves.js";
 import type * as phone from "../phone.js";
+import type * as poolBackups from "../poolBackups.js";
 import type * as projectHeads from "../projectHeads.js";
 import type * as projectNotes from "../projectNotes.js";
 import type * as push from "../push.js";
@@ -46,6 +55,10 @@ import type * as redaction from "../redaction.js";
 import type * as relay from "../relay.js";
 import type * as relayInstallMachine from "../relayInstallMachine.js";
 import type * as relayInstallStates from "../relayInstallStates.js";
+import type * as relayResponse from "../relayResponse.js";
+import type * as requestMachine from "../requestMachine.js";
+import type * as requestStates from "../requestStates.js";
+import type * as reviewResult from "../reviewResult.js";
 import type * as requestMachine from "../requestMachine.js";
 import type * as requestStates from "../requestStates.js";
 import type * as runnerAccess from "../runnerAccess.js";
@@ -69,12 +82,19 @@ import type {
 } from "convex/server";
 
 declare const fullApi: ApiFromModules<{
+  artifactAccessRequestMachine: typeof artifactAccessRequestMachine;
+  artifactAccessRequestStates: typeof artifactAccessRequestStates;
+  artifactPage: typeof artifactPage;
+  artifacts: typeof artifacts;
   boxHooks: typeof boxHooks;
+  boxImage: typeof boxImage;
   boxMachine: typeof boxMachine;
   "boxProviders/fly": typeof boxProviders_fly;
   "boxProviders/types": typeof boxProviders_types;
   boxService: typeof boxService;
   boxStates: typeof boxStates;
+  boxTokenGrantMachine: typeof boxTokenGrantMachine;
+  boxTokenGrantStates: typeof boxTokenGrantStates;
   boxes: typeof boxes;
   clearMachine: typeof clearMachine;
   clearStates: typeof clearStates;
@@ -85,6 +105,7 @@ declare const fullApi: ApiFromModules<{
   crons: typeof crons;
   devices: typeof devices;
   http: typeof http;
+  httpJson: typeof httpJson;
   lib: typeof lib;
   machines: typeof machines;
   mcp: typeof mcp;
@@ -96,6 +117,7 @@ declare const fullApi: ApiFromModules<{
   moveStates: typeof moveStates;
   moves: typeof moves;
   phone: typeof phone;
+  poolBackups: typeof poolBackups;
   projectHeads: typeof projectHeads;
   projectNotes: typeof projectNotes;
   push: typeof push;
@@ -107,6 +129,10 @@ declare const fullApi: ApiFromModules<{
   relay: typeof relay;
   relayInstallMachine: typeof relayInstallMachine;
   relayInstallStates: typeof relayInstallStates;
+  relayResponse: typeof relayResponse;
+  requestMachine: typeof requestMachine;
+  requestStates: typeof requestStates;
+  reviewResult: typeof reviewResult;
   requestMachine: typeof requestMachine;
   requestStates: typeof requestStates;
   runnerAccess: typeof runnerAccess;
@@ -153,5 +179,6 @@ export declare const internal: FilterApi<
 export declare const components: {
   staticHosting: import("@convex-dev/static-hosting/_generated/component.js").ComponentApi<"staticHosting">;
   stateMachines: import("@convex-dev/state-machines/_generated/component.js").ComponentApi<"stateMachines">;
+  artifactData: import("../components/artifactData/_generated/component.js").ComponentApi<"artifactData">;
   mcp: import("@convex-dev/mcp/_generated/component.js").ComponentApi<"mcp">;
 };

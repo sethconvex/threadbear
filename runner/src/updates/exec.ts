@@ -2,9 +2,10 @@
 // stub npm, codex and claude binaries and canned version lookups, and never
 // touch the network or a real install.
 import { execFile } from 'node:child_process';
+import { Readable } from 'node:stream';
 
-export type ExecResult = { code: number; stdout: string; stderr: string; error?: string };
-export type ExecOptions = { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number };
+type ExecResult = { code: number; stdout: string; stderr: string; error?: string };
+type ExecOptions = { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; input?: readonly Uint8Array[] };
 export type Exec = (command: string, args: string[], opts?: ExecOptions) => Promise<ExecResult>;
 // The body of a GET, or a thrown error (timeout, status other than 200).
 export type FetchText = (url: string, timeoutMs: number) => Promise<string>;
@@ -13,17 +14,31 @@ export type FetchText = (url: string, timeoutMs: number) => Promise<string>;
 // as a result with a code other than 0.
 export const defaultExec: Exec = (command, args, opts = {}) =>
   new Promise((resolve) => {
-    execFile(
-      command,
-      args,
-      { cwd: opts.cwd, env: opts.env, timeout: opts.timeoutMs ?? 60_000, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8', killSignal: 'SIGKILL' },
-      (err, stdout, stderr) => {
-        if (!err) return resolve({ code: 0, stdout, stderr });
-        const e = err as NodeJS.ErrnoException & { code?: number | string; killed?: boolean };
-        const code = typeof e.code === 'number' ? e.code : -1;
-        resolve({ code, stdout: stdout ?? '', stderr: stderr ?? '', error: e.killed ? 'timed out' : e.message });
-      },
-    );
+    let child: ReturnType<typeof execFile>;
+    try {
+      child = execFile(
+        command,
+        args,
+        { cwd: opts.cwd, env: opts.env, timeout: opts.timeoutMs ?? 60_000, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8', killSignal: 'SIGKILL' },
+        (err, stdout, stderr) => {
+          if (!err) return resolve({ code: 0, stdout, stderr });
+          const e = err as NodeJS.ErrnoException & { code?: number | string; killed?: boolean };
+          const code = typeof e.code === 'number' ? e.code : -1;
+          resolve({ code, stdout: stdout ?? '', stderr: stderr ?? '', error: e.killed ? 'timed out' : e.message });
+        },
+      );
+    } catch (err) {
+      // execFile can throw synchronously (for example ENOEXEC on a broken stub).
+      const error = err instanceof Error ? err.message : String(err);
+      resolve({ code: -1, stdout: '', stderr: '', error });
+      return;
+    }
+    if (opts.input && child.stdin) {
+      const source = Readable.from(opts.input);
+      child.stdin.on('error', () => source.destroy());
+      source.on('error', () => child.stdin?.destroy());
+      source.pipe(child.stdin);
+    }
   });
 
 export const defaultFetchText: FetchText = async (url, timeoutMs) => {

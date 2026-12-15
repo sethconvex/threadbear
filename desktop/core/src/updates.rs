@@ -51,6 +51,9 @@ pub struct RunnerUpdates {
     /// This machine can't follow GitHub's main properly. None while it's fine.
     pub follow_problem: Option<String>,
     pub web_runtime_problem: Option<String>,
+    /// Behind, but waiting on cef-rs, so nothing to do: a line in the panel
+    /// only, never the icon or its tooltip (protocol `webRuntimeNote`).
+    pub web_runtime_note: Option<String>,
     /// The other runners saying that of themselves (the main Mac's runner).
     pub behind_runners: Vec<BehindRunner>,
     /// A fork's own changes to the old Swift app not yet rebuilt in this one
@@ -266,6 +269,7 @@ impl RunnerUpdates {
             upstream: Upstream::decode(&v["upstream"]),
             follow_problem: text(v, "followProblem"),
             web_runtime_problem: text(v, "webRuntimeProblem"),
+            web_runtime_note: text(v, "webRuntimeNote"),
             behind_runners: v["behindRunners"]
                 .as_array()
                 .into_iter()
@@ -431,7 +435,12 @@ pub struct AppSide {
     pub building: bool,
     /// Main changed recently; let nearby desktop changes settle first.
     pub settling: bool,
+    /// How long that wait is (runner.json's `updateQuietMinutes`).
+    pub quiet_minutes: u32,
     pub failed: bool,
+    /// The failed build's own words for why (`app_update::failure_reason`),
+    /// said in the panel so nobody has to open the log to know.
+    pub failed_reason: Option<String>,
     /// The GPUI app's build found no Mac to build on, and tries again at its
     /// next look (the Swift app builds where it is, so never).
     pub waiting: bool,
@@ -603,11 +612,16 @@ pub fn icon_tooltip(app: &AppSide, runner: Option<&RunnerUpdates>, clis: &[CliSt
 /// waits on his Reinstall now, or whose reinstall failed,
 /// a release of his to bring in (they only come in when he says), a
 /// machine that isn't following GitHub's main, or an installed GPUI app that
-/// can't follow main until it's installed again. Anything else sorts itself
-/// out, a failed build included, so it gets the grey dot (27 Oct, Mike: "the
-/// blue dot usually indicates there's something for me to action").
+/// can't follow main until it's installed again or whose last build failed.
+/// Anything else sorts itself out, so it gets the grey dot (27 Oct, Mike:
+/// "the blue dot usually indicates there's something for me to action").
+/// The app's failed build doesn't: it isn't tried again until main moves,
+/// and on 20 Nov 2026 Ville's app failed every build for a day on a missing
+/// cargo with nothing to say so but a grey dot ("just an update that never
+/// arrives and leaves me wondering"). Not while another build is on its way.
 pub fn needs_you(app: &AppSide, runner: Option<&RunnerUpdates>) -> bool {
-    app.not_following.is_some()
+    (app.failed && !app.is_pending())
+        || app.not_following.is_some()
         || runner.is_some_and(launcher_needs_you)
         || from_mike(runner)
         || not_following(runner)
@@ -1062,6 +1076,19 @@ pub fn tooltip(app: &AppSide, runner: Option<&RunnerUpdates>) -> String {
     .to_owned()
 }
 
+/// "two quiet minutes", "a quiet minute", "15 quiet minutes".
+fn quiet_wait(minutes: u32) -> String {
+    const WORDS: [&str; 11] = [
+        "no", "a", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    ];
+    match minutes {
+        0 => "main to settle".to_owned(),
+        1 => "a quiet minute".to_owned(),
+        n if n <= 10 => format!("{} quiet minutes", WORDS[n as usize]),
+        n => format!("{n} quiet minutes"),
+    }
+}
+
 pub fn app_line(a: &AppSide) -> String {
     if let Some(staged) = &a.staged {
         use crate::app_update::RestartWait;
@@ -1099,11 +1126,16 @@ pub fn app_line(a: &AppSide) -> String {
         return "The app has a new version on main, waiting for a Mac to build it on.".to_owned();
     }
     if a.settling {
-        return "The app has a new version on main, waiting for ten quiet minutes before building."
-            .to_owned();
+        return format!(
+            "The app has a new version on main, waiting for {} before building.",
+            quiet_wait(a.quiet_minutes)
+        );
     }
     if a.failed {
-        return "The app's last build from main failed. The log says why.".to_owned();
+        return match &a.failed_reason {
+            Some(why) => format!("The app's last build from main failed: {why}"),
+            None => "The app's last build from main failed. The log says why.".to_owned(),
+        };
     }
     if let Some(why) = &a.not_following {
         return format!("The app isn't following main: {why}.");
@@ -1227,6 +1259,7 @@ pub fn runner_lines(u: Option<&RunnerUpdates>) -> Vec<String> {
         .collect();
     out.extend(follow_lines(u));
     out.extend(u.web_runtime_problem.clone());
+    out.extend(u.web_runtime_note.clone());
     if out.is_empty() {
         out.push("The runner is up to date.".to_owned());
     }
@@ -1399,10 +1432,22 @@ pub fn hold_thread(cli: &CliStatus) -> Option<&str> {
 }
 
 /// Who keeps it up to date, when that isn't the usual: a path set by hand is
-/// never updated.
+/// never updated, and an agent with no updater of its own (Antigravity)
+/// can't be updated from here at all.
 pub fn managed_line(cli: &CliStatus) -> Option<&'static str> {
-    (cli.managed_by == "none")
-        .then_some("Set by hand in runner.json, so Threadbear leaves it alone")
+    if cli.managed_by == "none" {
+        return Some("Set by hand in runner.json, so Threadbear leaves it alone");
+    }
+    (!has_policy(cli) && !cli.can_update_now)
+        .then_some("Has no updater, so install new versions yourself")
+}
+
+/// Whether its row offers "Updates: Automatic / Notify / Off". Only Claude
+/// and Codex: the runner keeps that setting for nothing else, so on an ACP
+/// agent the menu took a choice and changed nothing (Antigravity, 23 Nov
+/// 2026).
+pub fn has_policy(cli: &CliStatus) -> bool {
+    matches!(cli.provider.as_str(), "claude" | "codex")
 }
 
 /// The update button's title, or None when there's nothing to install.
@@ -1536,11 +1581,41 @@ pub fn dump_line(cli: &CliStatus) -> String {
     line
 }
 
+/// Whether this copy follows Mike's releases, and the release's checkout on
+/// a fork, from `updates` as hello or a `runner.updates` carries it. Read
+/// from both: a runner sends no `upstream` until its first check has
+/// started, which can be after hello.
+pub fn upstream_following(updates: &Value) -> (bool, Option<String>) {
+    let upstream = &updates["upstream"];
+    (
+        upstream["state"].as_str().is_some_and(|s| s != "off"),
+        upstream["checkout"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::{FixedOffset, Local};
     use serde_json::json;
+
+    #[test]
+    fn upstream_following_reads_a_later_update_as_well_as_hello() {
+        assert_eq!(upstream_following(&json!({})), (false, None));
+        assert_eq!(
+            upstream_following(&json!({ "upstream": { "state": "off" } })),
+            (false, None)
+        );
+        assert_eq!(
+            upstream_following(
+                &json!({ "upstream": { "state": "available", "checkout": "/x/threadbear" } })
+            ),
+            (true, Some("/x/threadbear".to_owned()))
+        );
+    }
 
     #[test]
     fn swift_changes_from_a_fork() {
@@ -1593,6 +1668,18 @@ mod tests {
         assert!(shown(&app, Some(&u)));
         assert!(icon_tooltip(&app, Some(&u), &[]).contains("CEF needs updating"));
         assert!(!needs_you(&app, Some(&u)));
+    }
+
+    #[test]
+    fn a_web_runtime_waiting_on_cef_rs_is_only_a_panel_line() {
+        let u = RunnerUpdates::decode(
+            &json!({ "state": "idle", "webRuntimeNote": "Waiting on cef-rs" }),
+        )
+        .unwrap();
+        let app = AppSide::default();
+        assert_eq!(runner_lines(Some(&u)), vec!["Waiting on cef-rs"]);
+        assert!(!shown(&app, Some(&u)));
+        assert!(!icon_tooltip(&app, Some(&u), &[]).contains("Waiting on cef-rs"));
     }
 
     #[test]
@@ -1717,6 +1804,72 @@ mod tests {
         };
         assert_eq!(status_line(&checked), "OpenCode 1.19.5, up to date");
         assert_eq!(update_title(&checked), None);
+    }
+
+    #[test]
+    fn only_claude_and_codex_offer_an_update_setting() {
+        let claude = CliStatus {
+            provider: "claude".into(),
+            policy: "auto".into(),
+            ..Default::default()
+        };
+        assert!(has_policy(&claude));
+        assert_eq!(managed_line(&claude), None);
+        // OpenCode updates when asked, so its Update button is the control.
+        let opencode = CliStatus {
+            provider: "opencode".into(),
+            policy: "off".into(),
+            can_update_now: true,
+            ..Default::default()
+        };
+        assert!(!has_policy(&opencode));
+        assert_eq!(managed_line(&opencode), None);
+        // Antigravity has no updater: no menu, and a line saying why.
+        let antigravity = CliStatus {
+            provider: "antigravity".into(),
+            policy: "off".into(),
+            ..Default::default()
+        };
+        assert!(!has_policy(&antigravity));
+        assert_eq!(
+            managed_line(&antigravity),
+            Some("Has no updater, so install new versions yourself")
+        );
+    }
+
+    // A failed app build isn't tried again until main moves, so it wants
+    // whoever runs the app, and says why (20 Nov 2026).
+    #[test]
+    fn a_failed_app_build_wants_you_and_says_why() {
+        let failed = AppSide {
+            failed: true,
+            failed_reason: Some("cargo: command not found".into()),
+            ..Default::default()
+        };
+        assert!(needs_you(&failed, None));
+        assert_eq!(
+            app_line(&failed),
+            "The app's last build from main failed: cargo: command not found"
+        );
+        // The popover stays a line; the panel says why.
+        assert_eq!(popover_line(&failed), "The app's last build failed.");
+        let building_again = AppSide {
+            building: true,
+            ..failed
+        };
+        assert!(
+            !needs_you(&building_again, None),
+            "not while the next build runs"
+        );
+        assert_eq!(app_line(&building_again), "Building the app from main.");
+        let unexplained = AppSide {
+            failed: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            app_line(&unexplained),
+            "The app's last build from main failed. The log says why."
+        );
     }
 
     #[test]
@@ -2077,6 +2230,7 @@ mod tests {
     fn an_app_waiting_for_main_to_settle_is_pending() {
         let app = AppSide {
             settling: true,
+            quiet_minutes: 10,
             ..Default::default()
         };
         assert!(app.is_pending() && shown(&app, None) && !needs_you(&app, None));
@@ -2084,6 +2238,29 @@ mod tests {
             app_line(&app),
             "The app has a new version on main, waiting for ten quiet minutes before building."
         );
+        let two = AppSide {
+            quiet_minutes: 2,
+            ..app.clone()
+        };
+        assert_eq!(
+            app_line(&two),
+            "The app has a new version on main, waiting for two quiet minutes before building."
+        );
+        assert!(app_line(&AppSide {
+            quiet_minutes: 1,
+            ..app.clone()
+        })
+        .contains("for a quiet minute before"));
+        assert!(app_line(&AppSide {
+            quiet_minutes: 30,
+            ..app.clone()
+        })
+        .contains("for 30 quiet minutes before"));
+        assert!(app_line(&AppSide {
+            quiet_minutes: 0,
+            ..app
+        })
+        .contains("waiting for main to settle before"));
     }
 
     // Mike, 13 Nov: a countdown that starts again when he does something,

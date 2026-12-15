@@ -32,7 +32,7 @@ type Flags = { ssh?: string; out?: string; id?: string; json?: boolean; finish?:
 // characters or escape sequences (which could rewrite the terminal), no
 // zero-width or direction marks, one line, cut short. Never put in a
 // command for Mike to run: rows are referred to by number instead.
-export function clean(s: unknown, max = 160): string {
+function clean(s: unknown, max = 160): string {
   const one = String(s ?? '')
     .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
     .replace(/\u001b[@-_]/g, '')
@@ -135,7 +135,7 @@ export async function listDeployKeys(url: string, token: string | undefined, fet
 // (secrets/made-deploy-keys: setup's and the Convex panel's): the only ones
 // rotate-owner takes as this Mac's without Mike looking. A name alone,
 // hostname and all, says nothing about where copies of a key are.
-export function madeDeployKeys(home: string): Set<string> {
+function madeDeployKeys(home: string): Set<string> {
   try {
     return new Set(fs.readFileSync(path.join(home, 'secrets', 'made-deploy-keys'), 'utf8').split('\n').map((l) => l.trim()).filter(Boolean));
   } catch {
@@ -308,7 +308,7 @@ export async function runnerKeysCommand(cfg: Pick<Config, 'home' | 'sync'>, args
       if (!f.purge) return 0;
       // A batch a call (convex/sync.ts purgeRunner) until there's nothing left.
       for (let i = 0; i < 10_000; i++) if (((await call('mutation', 'sync:purgeRunner', { runnerId: id })) as { done?: boolean })?.done) break;
-      print(`Took out everything runner ${id} wrote: its threads with their messages and pictures, sidebar rows, Pocket cards, schedules, projects and accounts.`);
+      print(`Took out everything runner ${id} wrote: its threads with their messages and pictures, sidebar rows, schedules, projects and accounts.`);
       return 0;
     }
     // Another Mac can't reach a backend on this Mac's 127.0.0.1, whatever key it has.
@@ -569,7 +569,7 @@ async function rotateOwner(home: string, key: string, f: Flags, call: (kind: 'qu
 // How recently a runner must have heartbeated for rotate-owner to count it
 // as still running on the main key. One not seen for longer is a Mac
 // that's gone (or a lost one, which rotating should cut off anyway).
-export const ON_MAIN_KEY_SEEN_MS = 30 * 24 * 60 * 60 * 1000;
+const ON_MAIN_KEY_SEEN_MS = 30 * 24 * 60 * 60 * 1000;
 const REVOKE_SLACK_MS = 2 * 60 * 1000; // two heartbeats
 
 // Runners other than this Mac's that rotating the main key would cut off:
@@ -656,7 +656,6 @@ async function auditSnapshot(call: (kind: 'query' | 'mutation', fn: string, a: R
   for (const t of await pages('tokens')) add(t, `phone or browser token "${clean(t.name, 60)}" ${clean(t.tokenKind ?? '', 10)}, made ${clean(t.createdAt, 30)}, expires ${clean(t.expiresAt, 30)}, ${t.ownerKeyPrint ? (t.ownerKeyPrint === ownerKeyPrint ? 'issued with the current main key' : 'issued with an earlier main key') : 'from before tokens said which key made them (any holder of the old shared key could have)'}`);
   for (const k of await pages('runnerKeys', ownRunnerId ? { ownRunnerId } : {})) add(k, `runner key for ${clean(k.runnerId, 64)} "${clean(k.name, 60)}", made ${clean(k.createdAt, 30)}${k.mainMac ? ": THIS MAC'S OWN RUNNER ID, so its holder can act as this Mac" : ''}`);
   for (const sc of await pages('schedules')) add(sc, `schedule on runner ${clean(sc.runnerId, 64)}, "${clean(sc.title, 60)}": "${clean(sc.text, 120)}"${sc.cwd ? `, in ${clean(sc.cwd, 80)}` : ''}${sc.permissionMode ? `, access ${clean(sc.permissionMode, 10)}` : ''}${sc.createdBy ? `, by ${clean(sc.createdBy, 30)}` : ''}`);
-  for (const c of await pages('cards')) add(c, `Pocket card filed with a main key, "${clean(c.title, 60)}"${c.threadId ? ` on thread ${clean(c.threadId, 40)}` : ''}, ${clean(c.updatedAt, 30)}`);
   for (let i = 0; i < Math.max(1, h.length); i += AUDIT_HEADS) {
     const chunk = h.slice(i, i + AUDIT_HEADS);
     if (!chunk.length) break;

@@ -10,20 +10,20 @@
 // sent anywhere but boxes:setCloudToken. It's known to the scrubber
 // (year-token.ts rememberToken) from the moment it's read.
 import crypto from 'node:crypto';
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { untrustedGit } from './safe-git.ts';
 import path from 'node:path';
 import type { Account } from './protocol.ts';
 import { ErrorCode, RpcError, remoteCreateMode } from './protocol.ts';
 import type { Logger } from './log.ts';
-import { cloneableUrl, originUrl, repoTop, withoutCredentials } from './move-git.ts';
+import { cloneableUrl, originUrl, withoutCredentials } from './move-git.ts';
 import { realpath } from './worktrees.ts';
 import { readYearToken, rememberToken } from './year-token.ts';
 
-export const VIRTUAL_RUNNERS_API = 94;
 // Making one waits on Mike in the browser; past this the CLI is stopped.
-export const MAKE_TOKEN_MS = 10 * 60_000;
+const MAKE_TOKEN_MS = 10 * 60_000;
 const TOKEN = /^sk-ant-oat01-[A-Za-z0-9_-]{40,300}$/;
-export const HELPER = path.join(import.meta.dirname, 'cloud-token-helper.py');
+const HELPER = path.join(import.meta.dirname, 'cloud-token-helper.py');
 
 export type Repo = { origin: string; subfolder: string; baseBranch: string };
 
@@ -50,9 +50,8 @@ export type VirtualRunnerDeps = {
 const bad = (message: string) => new RpcError(ErrorCode.badParams, message);
 
 function git(cwd: string, args: string[]): Promise<string | undefined> {
-  return new Promise((resolve) => {
-    execFile('git', ['-C', cwd, ...args], { timeout: 10_000 }, (err, stdout) => resolve(err ? undefined : stdout.trim() || undefined));
-  });
+  // Through safe-git.ts: a thread's repo's .git runs nothing.
+  return untrustedGit(cwd, args, { timeoutMs: 10_000 }).then((r) => (r.ok ? r.stdout.trim() || undefined : undefined));
 }
 
 // GitHub's names: an owner and a repo, letters, digits, `.`, `_` and `-`.
@@ -85,8 +84,13 @@ export function boxOrigin(url: string): string | undefined {
  * origin, else origin's default branch, else main.
  */
 export async function repoOf(cwd: string): Promise<Repo> {
-  const top = await repoTop(cwd);
-  if (!top) throw bad(`${cwd} isn't in a git repo, so a box can't clone it. Pick a repo's folder.`);
+  const r = await untrustedGit(cwd, ['rev-parse', '--show-toplevel'], { timeoutMs: 10_000 });
+  const top = r.ok ? r.stdout.trim() : '';
+  if (!top) {
+    const reason = r.stderr.split('\n').map((l) => l.replace(/^(fatal|error): /, '').trim()).find(Boolean) ?? 'git failed';
+    if (r.ok || /not a git repository/i.test(reason)) throw bad(`${cwd} isn't in a git repo, so a box can't clone it. Pick a repo's folder.`);
+    throw bad(`A box can't start from ${cwd}: ${reason}`);
+  }
   const raw = await originUrl(top);
   const origin = raw ? withoutCredentials(raw) : '';
   if (!origin) throw bad(`${path.basename(top)} has no origin a box can clone from. Push it somewhere first.`);

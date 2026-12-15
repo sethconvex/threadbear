@@ -4,10 +4,11 @@
 // is the Runner; runner.ts puts them on its prototype.
 import type { Runner } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
-import { fitReview, keepPictureMarkers, reviewInput, reviewDraft, reviewReply, sameDraft, type ReviewInput } from '../reviews.ts';
+import { fitReview, keepPictureMarkers, reviewImages, reviewInput, reviewDraft, reviewReply, sameDraft, type ReviewInput } from '../reviews.ts';
 import type { ImageRef } from '../protocol.ts';
-import type { DesignReview, ReviewDraft } from '../protocol.ts';
+import type { DesignReview, ReviewDraft, ReviewUserMark } from '../protocol.ts';
 import { ErrorCode, RpcError } from '../protocol.ts';
+import { movingPacked, PACKED_REFUSAL } from '../moves.ts';
 import type { QueuedSend } from '../store.ts';
 import { parkRecord } from '../place.ts';
 import { copyImageInto, extForMediaType, imageRefFor, readImageInfo } from '../media.ts';
@@ -17,7 +18,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type { SendOptions, ThreadState } from '../runner.ts';
-import { fromMike } from '../runner.ts';
+import { fromMike } from './messages.ts';
 
 export const reviewsPart = {
   createReview(this: Runner, threadId: string, raw: ReviewInput): { review: DesignReview } {
@@ -29,12 +30,13 @@ export const reviewsPart = {
     const now = this.isoNow();
     try {
       const options = input.options.map(({shots: sources, ...option}) => {
-        const shots = sources.map(s => ({...(s.title ? {title: s.title} : {}),
-          ...(s.kind === 'video' || s.kind === 'page' ? copyReviewMedia(dir, s.path, s.kind) : {image: copyImageInto(dir, s.path)})}));
+        const shots = sources.map(s => ({...(s.title ? {title: s.title} : {}), ...(s.note ? {note: s.note} : {}),
+          ...(s.kind && s.kind !== 'image' ? copyReviewMedia(dir, s.path, s.kind) : {image: copyImageInto(dir, s.path)}),
+          ...(s.marks?.length ? {marks: s.marks} : {})}));
         // image stays the first shot for clients that show one per option
-        // (a video's or page's still); shots only when there's more to say
-        // than that one picture.
-        return {...option, image: shots[0].image, ...(shots.length > 1 || shots[0].title || 'media' in shots[0] ? {shots} : {})};
+        // (a video's, sound's or page's still); shots only when there's more to say
+        // than that one picture, marks included, so marks always live on a shot.
+        return {...option, image: shots[0].image, ...(shots.length > 1 || shots[0].title || shots[0].note || 'media' in shots[0] || 'marks' in shots[0] ? {shots} : {})};
       });
       const review: DesignReview = { id, title: input.title, ...(input.note ? {note: input.note} : {}), ...(input.recommended ? {recommended: input.recommended} : {}), options,
         status: 'pending', revision: 0, createdAt: now, updatedAt: now, draft: {notes: {}} };
@@ -78,7 +80,13 @@ export const reviewsPart = {
     return {review: structuredClone(next)};
   },
 
-  respondReview(this: Runner, threadId: string, reviewId: string, revision: number, raw: ReviewDraft): { review: DesignReview; turnId?: string } {
+  // `queued`: it waits behind the running turn (or anything else holding the
+  // queue), so its user.message comes when its own turn starts. The Mac app
+  // shows it meanwhile as a typed message that queued is shown, a bubble at
+  // the end marked queued that lands when that row comes (outbox.rs). Until
+  // 1 Dec 2026 nothing showed it: the card said Picked and the thread said
+  // nothing for 40 s, a second pick made during the turn the first started.
+  respondReview(this: Runner, threadId: string, reviewId: string, revision: number, raw: ReviewDraft): { review: DesignReview; turnId?: string; queued?: { text: string; images: ImageRef[]; afterSeq: number } } {
     const st = this.mustGet(threadId);
     const review = this.mustReview(st, reviewId);
     // Its pictures kept by their contents, so a retry that names the same
@@ -87,20 +95,50 @@ export const reviewsPart = {
     // A dropped WebSocket response must not send Mike's answer twice.
     if (review.status === 'answered' && sameDraft(review.response, draft)) {
       this.kickQueue(st);
-      return {review: structuredClone(review), turnId: review.replyTurnId};
+      return this.reviewAnswered(st, review, review.replyTurnId);
     }
     this.checkAccepting();
+    // Its reply goes in the queue the move's pack has already read.
+    if (movingPacked(st.rt.moving)) throw new RpcError(ErrorCode.busy, PACKED_REFUSAL);
     this.checkReviewRevision(review, revision);
     const turnId = crypto.randomUUID();
     const next: DesignReview = {...review, draft, response: draft, status: 'answered', revision: review.revision + 1, updatedAt: this.isoNow(), replyTurnId: turnId};
-    const message: QueuedSend = {turnId, text: reviewReply(review, draft), images: draft.images ?? [], reviewId, reviewResponse: draft};
+    // His pick is his writing here: it lifts outside content's hold, and a
+    // Codex thread's agent gets it (runner/outside.ts; Gemini's review).
+    const message: QueuedSend = {turnId, text: reviewReply(review, draft), images: reviewImages(draft), reviewId, reviewResponse: draft, byOwner: true};
     // The answer and outbox live in one atomic thread.json write. Publish
     // the card only after it succeeds, then start the queued reply.
     this.persistReview(st, next, [...st.rec.queue, message], true);
     this.cli(st, { kind: 'stay' });
     this.markDirty(st);
     this.kickQueue(st);
-    return {review: structuredClone(next), turnId};
+    return this.reviewAnswered(st, next, turnId);
+  },
+
+  reviewAnswered(this: Runner, st: ThreadState, review: DesignReview, turnId: string | undefined): { review: DesignReview; turnId?: string; queued?: { text: string; images: ImageRef[]; afterSeq: number } } {
+    // Only behind a turn: one held a moment on an idle thread (its folder's
+    // settings looked at first) isn't waiting for a turn to finish.
+    let waiting = turnId && st.rt.turn ? st.rec.queue.find(q => q.turnId === turnId && q.reviewId === review.id) : undefined;
+    // Its row already written (a start whose turn.started failed, which
+    // goes again reusing it): the thread shows it, so no bubble.
+    if (waiting) {
+      const log = this.store.log(st.rec.id);
+      if (log.read(1, log.lastSeq).some(e => e.type === 'user.message' && e.reviewId === review.id && e.turnId === turnId)) waiting = undefined;
+    }
+    return {
+      review: structuredClone(review), turnId,
+      ...(waiting ? {queued: {text: waiting.text, images: structuredClone(waiting.images), afterSeq: st.rec.lastSeq}} : {}),
+    };
+  },
+
+  // A coordinator decision accepted a message already on its way to the
+  // agent. Save the review's answer without sending a second message.
+  recordReviewReply(this: Runner, threadId: string, reviewId: string, reply: ReviewDraft): void {
+    const st = this.mustGet(threadId);
+    const review = this.mustReview(st, reviewId);
+    if (review.status !== 'pending') return;
+    const draft = reviewDraft(review, reply, true);
+    this.persistReview(st, { ...review, draft, response: draft, status: 'answered', revision: review.revision + 1, updatedAt: this.isoNow() });
   },
 
   cancelReview(this: Runner, threadId: string, reviewId: string, revision: number): {review: DesignReview} {
@@ -122,7 +160,7 @@ export const reviewsPart = {
   supersedeReviews(this: Runner, st: ThreadState, text: string, opts: SendOptions): void {
     if (!fromMike(text, opts)) return;
     for (const review of st.rec.reviews ?? []) {
-      if (review.status !== 'pending') continue;
+      if (review.status !== 'pending' || this.coordinators?.keepsDesignReview(st.rec.id, review.id)) continue;
       this.persistReview(st, {...review, status: 'superseded', revision: review.revision + 1, updatedAt: this.isoNow()});
     }
   },
@@ -132,8 +170,9 @@ export const reviewsPart = {
   // restart. Only what media.import put in inbox/, or ones already kept here:
   // a draft's path is never a way to read some other file. Named by their
   // contents, so saving the same picture twice keeps one copy.
+  // Each mark's cut-out (marks[].image) is kept the same way.
   keepReplyImages(this: Runner, st: ThreadState, review: DesignReview, draft: ReviewDraft): ReviewDraft {
-    if (!draft.images?.length) return draft;
+    if (!draft.images?.length && !draft.marks?.some(m => m.image)) return draft;
     const dir = path.join(this.store.mediaDir(st.rec.id), 'reviews', review.id, 'reply');
     const real = (p: string) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
     const under = (file: string, folder: string) => file.startsWith(folder + path.sep);
@@ -142,7 +181,7 @@ export const reviewsPart = {
     fs.mkdirSync(dir, {recursive: true});
     const inbox = real(paths.inbox(this.cfg.home));
     const kept = real(dir);
-    const images = draft.images.map((img): ImageRef => {
+    const keep = (img: ImageRef): ImageRef => {
       const name = path.basename(img.path);
       let file: string;
       try {
@@ -165,8 +204,10 @@ export const reviewsPart = {
         fs.renameSync(temp, target);
       }
       return imageRefFor(target, info.mediaType);
-    });
-    return {...draft, images};
+    };
+    return {...draft,
+      ...(draft.images?.length ? {images: draft.images.map(keep)} : {}),
+      ...(draft.marks?.length ? {marks: draft.marks.map(m => (m.image ? {...m, image: keep(m.image)} : m))} : {})};
   },
 
   // Whether a reply picture is one keepReplyImages made for this review:
@@ -186,9 +227,10 @@ export const reviewsPart = {
   },
 
   // The review with only its own reply pictures (ownReplyImage).
+  // A mark whose cut-out isn't one of them stays, without it.
   ownReplyImages(this: Runner, st: ThreadState, review: DesignReview): DesignReview {
-    const fit = (draft: ReviewDraft | undefined): ReviewDraft | undefined => {
-      if (!draft?.images) return draft;
+    const fitImages = (draft: ReviewDraft): ReviewDraft => {
+      if (!draft.images) return draft;
       const all: unknown[] = Array.isArray(draft.images) ? draft.images : [];
       const keep = all.map(img => this.ownReplyImage(st, review.id, img as ImageRef));
       if (Array.isArray(draft.images) && keep.every(Boolean)) return draft;
@@ -198,9 +240,28 @@ export const reviewsPart = {
       const reply = typeof rest.reply === 'string' ? {reply: keepPictureMarkers(rest.reply, keep)} : {};
       return images.length ? {...rest, ...reply, images} : {...rest, ...reply};
     };
+    const fit = (draft: ReviewDraft | undefined): ReviewDraft | undefined => {
+      if (!draft) return draft;
+      const next = fitImages(draft);
+      const marks = this.ownMarkImages(st, review.id, next.marks);
+      return marks === next.marks ? next : {...next, marks};
+    };
     const draft = fit(review.draft)!;
     const response = fit(review.response);
     return draft === review.draft && response === review.response ? review : {...review, draft, ...(response ? {response} : {})};
+  },
+
+  // Marks with only cut-outs that are this review's own (ownReplyImage); the
+  // same list when nothing changed.
+  ownMarkImages(this: Runner, st: ThreadState, reviewId: string, marks: unknown): ReviewUserMark[] | undefined {
+    if (!Array.isArray(marks)) return marks as ReviewUserMark[] | undefined;
+    const bad = (m: unknown) => Boolean(m && typeof m === 'object' && 'image' in m && !this.ownReplyImage(st, reviewId, (m as ReviewUserMark).image as ImageRef));
+    if (!marks.some(bad)) return marks as ReviewUserMark[];
+    return marks.map(m => {
+      if (!bad(m)) return m as ReviewUserMark;
+      const {image: _, ...rest} = m as ReviewUserMark;
+      return rest;
+    });
   },
 
   mustReview(this: Runner, st: ThreadState, id: string): DesignReview {
@@ -258,6 +319,10 @@ export const reviewsPart = {
         const [kept, keptMask] = own(reviewResponse.images);
         reviewResponse = {...reviewResponse, images: kept, ...(typeof reviewResponse.reply === 'string' ? {reply: keepPictureMarkers(reviewResponse.reply, keptMask)} : {})};
       }
+      if (reviewResponse && typeof reviewResponse === 'object' && 'marks' in reviewResponse) {
+        const marks = this.ownMarkImages(st, q.reviewId, reviewResponse.marks);
+        if (marks !== reviewResponse.marks) reviewResponse = {...reviewResponse, marks};
+      }
       return {...q, text, images, ...(reviewResponse ? {reviewResponse} : {})};
     });
     const log = this.store.log(st.rec.id);
@@ -286,7 +351,7 @@ export const reviewsPart = {
     st.rec.queue = st.rec.queue.filter(q => !q.reviewId || !sent.has(q.reviewId));
     for (const [id, review] of reviews) {
       if (review.status === 'answered' && review.replyTurnId && review.response && !sent.has(id) && !st.rec.queue.some(q => q.reviewId === id)) {
-        st.rec.queue.push({turnId: review.replyTurnId, text: reviewReply(review, review.response), images: review.response.images ?? [], reviewId: id, reviewResponse: review.response});
+        st.rec.queue.push({turnId: review.replyTurnId, text: reviewReply(review, review.response), images: reviewImages(review.response), reviewId: id, reviewResponse: review.response});
       }
       if (latest.get(id)?.revision !== review.revision) this.emit(st, {type: 'review.updated', review});
     }
@@ -298,8 +363,12 @@ export type ReviewsPart = RunnerPart<typeof reviewsPart>;
 
 // A client from before reply pictures (the frozen Swift app) sends a draft
 // without `images`: the pictures already saved stay, rather than going with
-// their [Picture N] still in the words. `images: []` takes them away.
+// their [Picture N] still in the words. `images: []` takes them away. The
+// same for marks, from a client that doesn't draw them (the phone, or
+// an older desktop app).
 function withSavedImages(review: DesignReview, raw: ReviewDraft): ReviewDraft {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || 'images' in raw || !review.draft.images?.length) return raw;
-  return {...raw, images: review.draft.images};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const images = !('images' in raw) && review.draft.images?.length ? {images: review.draft.images} : {};
+  const marks = !('marks' in raw) && review.draft.marks?.length ? {marks: review.draft.marks} : {};
+  return 'images' in images || 'marks' in marks ? {...raw, ...images, ...marks} : raw;
 }

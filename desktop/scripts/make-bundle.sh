@@ -1,5 +1,5 @@
 #!/bin/bash
-# Puts the GPUI app's two binaries into a signed .app bundle, with the
+# Puts the desktop app's two binaries into a signed .app bundle, with the
 # build.json that its crash reports and its self-update go by (the Swift
 # app's build-app.sh writes the same file). install-app.sh uses it, so an
 # install by hand and an update come out the same.
@@ -51,6 +51,10 @@ cp "$bins/threadbear-gpui" "$bundle/Contents/MacOS/threadbear-gpui"
 # signature takes it in as signed code.
 cp "$bins/threadbear-web-helper" "$bundle/Contents/MacOS/threadbear-web-helper"
 codesign --force --sign - "$bundle/Contents/MacOS/threadbear-web-helper" 2>/dev/null
+bundle_version="${THREADBEAR_BUNDLE_VERSION:-0.1}"
+bundle_build="${THREADBEAR_BUNDLE_BUILD:-1}"
+[[ "$bundle_version" =~ ^[0-9A-Za-z._-]+$ ]] || { echo "Invalid THREADBEAR_BUNDLE_VERSION: $bundle_version" >&2; exit 2; }
+[[ "$bundle_build" =~ ^[0-9A-Za-z._-]+$ ]] || { echo "Invalid THREADBEAR_BUNDLE_BUILD: $bundle_build" >&2; exit 2; }
 cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -58,11 +62,11 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <dict>
     <key>CFBundleExecutable</key><string>threadbear-gpui</string>
     <key>CFBundleIdentifier</key><string>$bundle_id</string>
-    <key>CFBundleName</key><string>Threadbear GPUI</string>
-    <key>CFBundleDisplayName</key><string>Threadbear GPUI</string>
+    <key>CFBundleName</key><string>Threadbear</string>
+    <key>CFBundleDisplayName</key><string>Threadbear</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>$bundle_version</string>
+    <key>CFBundleVersion</key><string>$bundle_build</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <!-- threadbear://thread/<id> opens a thread (desktop/gpui/src/deep_links.rs),
@@ -78,10 +82,10 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-# The Swift app's bear, green, half machine, with GPUI across its front, so
-# the two apps can be told apart in the Dock and the app switcher while both
-# are installed (Mike picked it, 12 Nov). Drawn from shared/icons/threadbear.png.
-icon="$root/desktop/gpui/icons/threadbear-gpui.png"
+# The bear, green and half machine (Mike picked it, 12 Nov): the one icon every app, the site and the runner use (shared/icons).
+# Since 23 Nov it has no lettering and no tile or border of its own: the
+# picture fills the whole square and macOS rounds the corners.
+icon="$root/shared/icons/threadbear.png"
 iconset="$(mktemp -d "${TMPDIR:-/tmp}/threadbear-icon-XXXX")/threadbear.iconset"
 mkdir -p "$iconset"
 for size in 16 32 128 256 512; do
@@ -96,13 +100,26 @@ rm -rf "$(dirname "$iconset")"
 # What this bundle was built from: the commit, desktop/'s tree at it (only a
 # change under desktop/ changes what runs, so the updater compares that), the
 # checkout whose main to follow, and that checkout's origin.
-commit="$(git -C "$root" rev-parse HEAD 2>/dev/null || true)"
-short="$(git -C "$root" rev-parse --short HEAD 2>/dev/null || true)"
-tree="$(git -C "$root" rev-parse HEAD:desktop 2>/dev/null || true)"
-origin="$(git -C "$checkout" remote get-url origin 2>/dev/null || true)"
+# Public GitHub release archives (THREADBEAR_PUBLIC_RELEASE=1) clear checkout
+# and origin so a downloaded copy never tries to rebuild from CI's checkout
+# path and never reports crashes to Mike's Sentry (BuildInfo::is_mikes_repo).
+# Read with git that runs nothing a checkout's config names and reads
+# objects as their ids name them (no replacement objects, grafts or
+# commit-graph: Gemini's eighth break-it review of 187/188).
+lgit() { GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=none git -c core.commitGraph=false -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"; }
+commit="$(lgit -C "$root" rev-parse HEAD 2>/dev/null || true)"
+short="$(lgit -C "$root" rev-parse --short HEAD 2>/dev/null || true)"
+tree="$(lgit -C "$root" rev-parse HEAD:desktop 2>/dev/null || true)"
+if [ "${THREADBEAR_PUBLIC_RELEASE:-}" = "1" ]; then
+  build_checkout=""
+  origin=""
+else
+  build_checkout="$checkout"
+  origin="$(lgit -C "$checkout" remote get-url origin 2>/dev/null || true)"
+fi
 # builtOn: the host the binaries came from ("" for this Mac), when the caller
 # says (stage-update.sh does), so the log can tell which Mac made what runs.
-/usr/bin/python3 -I - "$bundle/Contents/Resources/build.json" "$commit" "$short" "$tree" "$checkout" "$origin" "${THREADBEAR_BUILT_ON-}" "${THREADBEAR_BUILT_ON+set}" <<'PY'
+/usr/bin/python3 -I - "$bundle/Contents/Resources/build.json" "$commit" "$short" "$tree" "$build_checkout" "$origin" "${THREADBEAR_BUILT_ON-}" "${THREADBEAR_BUILT_ON+set}" <<'PY'
 import datetime, json, sys
 path, commit, short, tree, checkout, origin, built_on, said = sys.argv[1:]
 info = {
@@ -123,14 +140,42 @@ chmod +x "$bundle/Contents/Resources/stage-update.sh"
 
 # Signed with the first Apple Development identity, as the Swift app is, so
 # the app keeps the same identity from one build to the next and macOS's
-# privacy permissions stick. Ad hoc otherwise, with the designated
-# requirement pinned to the bundle id, as an ad hoc one is the binary's hash
-# and changes on every build.
-identity="${THREADBEAR_SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development:/ { print $2; exit }' || true)}"
+# privacy permissions stick. Public release archives (unless given an explicit
+# THREADBEAR_SIGN_IDENTITY) and machines without a dev cert sign ad hoc with
+# the designated requirement pinned to the bundle id, as a plain ad hoc one is
+# the binary's hash and changes on every build. A revoked certificate is still
+# listed, marked CSSMERR_TP_CERT_REVOKED, and codesign fails with it, so it's
+# passed over.
+if [ -n "${THREADBEAR_SIGN_IDENTITY:-}" ]; then
+  identity="$THREADBEAR_SIGN_IDENTITY"
+elif [ "${THREADBEAR_PUBLIC_RELEASE:-}" = "1" ]; then
+  identity=""
+else
+  identity="$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development:/ && !/CSSMERR_/ { print $2; exit }' || true)"
+fi
 requirements=()
 if [ -z "$identity" ]; then
   identity="-"
   requirements=(--requirements "=designated => identifier \"$bundle_id\"")
 fi
-codesign --force --timestamp=none --sign "$identity" ${requirements[@]+"${requirements[@]}"} "$bundle" >/dev/null 2>&1
+# The web runtime, if this Mac has it installed: into the bundle, where
+# Chromium's sandbox can reach it, so the app runs it sandboxed and runs
+# agents' live pages (desktop/core/src/web_runtime.rs, put_in_app). Clones on
+# APFS, so no extra disk. The app binary does it, as it knows the build it
+# pins. Its parts are signed first, inside out, so the bundle's own signature
+# takes them in. A public release (CI) has no runtime, and gets none.
+if [ "${THREADBEAR_PUBLIC_RELEASE:-}" != "1" ] && [ "$(uname -s)" = Darwin ]; then
+  THREADBEAR_MAKING_BUNDLE=1 "$bundle/Contents/MacOS/threadbear-gpui" --put-web-runtime-in "$bundle"
+  frameworks="$bundle/Contents/Frameworks"
+  if [ -d "$frameworks" ]; then
+    find "$frameworks" -name '*.dylib' -type f -print0 | while IFS= read -r -d '' lib; do
+      codesign --force --timestamp=none --sign "$identity" "$lib" >/dev/null
+    done
+    for part in "$frameworks"/*.framework "$frameworks"/*.app; do
+      [ -e "$part" ] || continue
+      codesign --force --timestamp=none --sign "$identity" "$part" >/dev/null
+    done
+  fi
+fi
+codesign --force --timestamp=none --sign "$identity" ${requirements[@]+"${requirements[@]}"} "$bundle" >/dev/null
 echo "Made $bundle ($short, signed: $identity)"

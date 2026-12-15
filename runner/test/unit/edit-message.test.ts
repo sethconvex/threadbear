@@ -103,6 +103,18 @@ test('editing during a turn stops it first; messages queued behind it go, ones s
   assert.deepEqual(after, ['Edited', 'sent during the edit']);
 });
 
+test('deleting a thread while an edit waits for its turn to end lets the edit go, saying the thread is gone', async () => {
+  const h = makeHarness();
+  const { thread, s, seq } = await twoTurns(h);
+  h.runner.send(thread.id, 'And another thing');
+  const editing = h.runner.editMessage(thread.id, seq, 'Edited');
+  await tick();
+  assert.equal(s.interrupts, 1, 'waiting for the stopped turn to end');
+  h.runner.delete(thread.id);
+  const answer = await Promise.race([editing.then(() => 'done', (e: Error) => e.message), new Promise((r) => setTimeout(() => r('still waiting'), 2000))]);
+  assert.match(String(answer), /not found/i);
+});
+
 test('only Alex\'s own messages that started a turn can be edited', async () => {
   const h = makeHarness();
   const { thread, s, seq } = await twoTurns(h);
@@ -257,4 +269,34 @@ test('a handover that begins while an edit cuts the session back keeps the threa
   assert.ok(log(h, thread.id).some((e) => e.type === 'thread.rewound'));
   assert.equal(fs.readFileSync(file, 'utf8'), 'first\n');
   assert.ok(r.turnId);
+});
+
+test('going back to an earlier message while a finish is held for the wake grace does not finish on the answer it replaces', async () => {
+  const h = makeHarness();
+  h.adapter.rewind = async (req) => {
+    h.adapter.rewound.push(req);
+    return { resumeAt: 'entry-1' };
+  };
+  const { thread } = h.runner.create({ text: 'Make a plan', accountId: 'claude-3' });
+  const s = h.adapter.last;
+  s.init();
+  s.text('a1', 'Here is the plan.');
+  s.result();
+  const { turnId } = h.runner.send(thread.id, 'Measure it');
+  // A job that ends mid-turn holds the finish (completeTurn's finishPending).
+  s.out({ kind: 'tasks', tasks: [{ id: 'b1', type: 'local_bash', kind: 'shell', description: 'measure' }] });
+  s.out({ kind: 'tasks', tasks: [] });
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  s.text('a2', 'Saved 4.1 MB.');
+  s.result();
+  const seq = log(h, thread.id).find((e) => e.type === 'user.message' && e.turnId === turnId)!.seq;
+  let finishes = 0;
+  const markFinished = h.runner.markFinished.bind(h.runner);
+  h.runner.markFinished = (st, text) => {
+    finishes++;
+    markFinished(st, text);
+  };
+  await h.runner.editMessage(thread.id, seq, 'Measure it twice');
+  h.clock.advance(20_000);
+  assert.equal(finishes, 0);
 });

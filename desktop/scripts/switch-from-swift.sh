@@ -11,13 +11,9 @@
 # --no-open stops after installing it, leaving links and the app alone (for
 # trying this on a test Mac without taking over its links or its screen).
 #
-# 1. Rust, if there's no rustup: rustup's own installer, minimal profile,
-#    without touching the shell's startup files (docs/on-your-mac.md). Even
-#    beside Homebrew's rust, as the build uses rustup's newest stable, the
-#    Rust GitHub builds and tests with (stage-update.sh): an older one fails
-#    partway through it.
-# 2. The app, built from what's committed on the checkout's main, by
-#    stage-update.sh: the same build the installed app's updates use, so its
+# 1. The app, built from what's committed on the checkout's main, by
+#    stage-update.sh: the same build the installed app's updates use, with
+#    the Rust main pins, which it fetches itself (pinned-cargo.sh), so its
 #    clone and target folder are already warm for the first update. Built on
 #    an update build host if runner.json names one, else here.
 #    An app already installed from an older main gets main's build staged
@@ -25,9 +21,11 @@
 #    starts), so setup run again after a pull leaves it current rather than
 #    the app building it in the background minutes later (Tinker Desk's
 #    second account, 19 Nov 2026).
-# 3. Moved into ~/Applications/Threadbear GPUI.app, and threadbear:// links
-#    pointed at it (thread-links.sh).
-# 4. Opened. It brings over the Swift app's settings, drafts and files by
+# 2. Moved into ~/Applications/Threadbear.app, and threadbear:// links
+#    pointed at it (thread-links.sh). Beside the old Swift app, which has
+#    that name, it goes in as Threadbear GPUI.app, its name until 11 Dec
+#    2026, and takes the plain one itself once the Swift app has quit.
+# 3. Opened. It brings over the Swift app's settings, drafts and files by
 #    itself the first time it starts (desktop/gpui/src/swift_import.rs).
 #
 # Lines starting "STEP " say where it's got to. The thread runs this from
@@ -51,12 +49,52 @@ OPEN=1
 [ "$(uname -s)" = Darwin ] || { echo "Only for a Mac." >&2; exit 2; }
 
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.cargo/bin:$PATH"
-TARGET="$HOME/Applications/Threadbear GPUI.app"
+# Where the app is installed: ~/Applications/Threadbear.app. Under its old
+# name, Threadbear GPUI.app, while it's still there or the old Swift app has
+# the plain one: the app renames itself as it restarts (app_update.rs,
+# take_plain_name), which a script can't do under an app that's running.
+app_place() {
+  local plain="$HOME/Applications/Threadbear.app" old="$HOME/Applications/Threadbear GPUI.app"
+  if [ -d "$old" ] || { [ -e "$plain" ] && [ ! -e "$plain/Contents/MacOS/threadbear-gpui" ]; }; then
+    echo "$old"
+  else
+    echo "$plain"
+  fi
+}
+TARGET="$(app_place)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/threadbear-switch-XXXX")"
 trap 'rm -rf "$work"' EXIT
 
+# git in the checkout that runs nothing its config names and reads objects
+# as their ids name them: no replacement objects, grafts or commit-graph.
+cgit() { GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=none git -c core.commitGraph=false -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$CHECKOUT" "$@"; }
+# An object's bytes into $3, only if they hash to its id $2: a loose object
+# or pack from the checkout is just a file, whatever its name says.
+verified_object() {
+  cgit cat-file "$1" "$2" >"$3" 2>/dev/null || return 1
+  [[ "$(cgit hash-object --no-filters -t "$1" "$3" 2>/dev/null)" == "$2" ]]
+}
+# main's copy of desktop/scripts/$1, read as main's commit names it, each
+# object on the way checked: a checkout with replacement refs or grafts is
+# refused, as the runner's deploy is (runner/scripts/deploy-git.mjs; Gemini's
+# eighth break-it review of 187/188, 28 Nov 2026). No Node here: the Swift
+# app's thread runs this script from main, without the rest of the repo.
 from_main() {
-  git -C "$CHECKOUT" show "refs/heads/main:desktop/scripts/$1" > "$work/$1" || { echo "main has no desktop/scripts/$1." >&2; exit 1; }
+  local common commit tree id mode type name comp
+  common="$(cgit rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || { echo "Couldn't read the checkout's git folder." >&2; exit 1; }
+  if [[ -n "$(cgit for-each-ref --count=1 --format='%(refname)' refs/replace/ 2>/dev/null)" || -e "$common/info/grafts" ]]; then
+    echo "The checkout has git replacement refs or grafts; remove them before installing the app." >&2; exit 1
+  fi
+  commit="$(cgit rev-parse --verify -q 'refs/heads/main^{commit}')" || { echo "The checkout has no main branch." >&2; exit 1; }
+  verified_object commit "$commit" "$work/.object" || { echo "main's commit doesn't match its id." >&2; exit 1; }
+  tree="$(sed -n '1s/^tree //p' "$work/.object")"
+  for comp in desktop scripts "$1"; do
+    verified_object tree "$tree" "$work/.object" || { echo "A tree on the way to desktop/scripts/$1 doesn't match its id." >&2; exit 1; }
+    IFS=$' \t' read -r mode type id name < <(cgit ls-tree "$tree" -- "$comp") || true
+    [[ "$name" == "$comp" && "$type" == "$([[ "$comp" == "$1" ]] && echo blob || echo tree)" ]] || { echo "main has no desktop/scripts/$1." >&2; exit 1; }
+    tree="$id"
+  done
+  verified_object blob "$id" "$work/$1" || { echo "main's desktop/scripts/$1 doesn't match its id." >&2; exit 1; }
   chmod +x "$work/$1"
 }
 
@@ -102,7 +140,8 @@ room_for_it() {
   if [[ -n "$elsewhere" ]]; then
     need_kb=$gib
   else
-    command -v rustup >/dev/null || need_kb=$gib
+    # The pinned Rust (pinned-cargo.sh), unless an earlier build fetched it.
+    compgen -G "$HOME/Library/Caches/Threadbear/rust/*/bin/cargo" >/dev/null || need_kb=$gib
     local cached=0 build=$((4 * gib))
     [[ -d "$cache" ]] && cached="$(du -sk "$cache" 2>/dev/null | awk '{ print $1 }')" || true
     [[ "$cached" =~ ^[0-9]+$ ]] || cached=0
@@ -150,7 +189,7 @@ behind_main() {
   built="$(/usr/bin/python3 -I -c 'import json,sys
 try: print(json.load(open(sys.argv[1])).get("appTree") or "")
 except Exception: print("")' "$TARGET/Contents/Resources/build.json" 2>/dev/null)" || built=""
-  main="$(git -C "$CHECKOUT" rev-parse -q --verify 'refs/heads/main:desktop' 2>/dev/null)" || main=""
+  main="$(cgit rev-parse -q --verify 'refs/heads/main:desktop' 2>/dev/null)" || main=""
   [[ -n "$built" && -n "$main" && "$built" != "$main" ]] && echo "$main"
   return 0
 }
@@ -165,7 +204,7 @@ if installed; then
     code=0
     if ( room_for_it ); then
       from_main stage-update.sh
-      "$work/stage-update.sh" "$CHECKOUT" --next "$HOME/Applications/.Threadbear GPUI.app.next" || code=$?
+      "$work/stage-update.sh" "$CHECKOUT" --next "$(dirname "$TARGET")/.$(basename "$TARGET").next" || code=$?
     else
       code=6
     fi
@@ -178,25 +217,9 @@ if installed; then
 else
   elsewhere="$(builds_elsewhere)"
   room_for_it
-  # Rust only for a build here: another Mac builds it, or none does (exit 5).
-  if [[ -z "$elsewhere" ]] && ! command -v rustup >/dev/null; then
-    echo "STEP Installing Rust"
-    # rustup.rs's own script, over https only, as its site says to run it.
-    # --no-modify-path: the build finds it in ~/.cargo/bin by itself, and a
-    # terminal's cargo stays whatever it was. THREADBEAR_SWITCH_RUSTUP_INIT
-    # stands in for the download in the tests (switch-from-swift.test.ts).
-    if [[ -n "${THREADBEAR_SWITCH_RUSTUP_INIT:-}" ]]; then
-      cp "$THREADBEAR_SWITCH_RUSTUP_INIT" "$work/rustup-init.sh"
-    else
-      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o "$work/rustup-init.sh"
-    fi
-    sh "$work/rustup-init.sh" -y --profile minimal --no-modify-path
-    command -v rustup >/dev/null || { echo "Rust installed, but rustup isn't in ~/.cargo/bin." >&2; exit 1; }
-  fi
-
   echo "STEP Building the new app (a first build takes 20 to 40 minutes, its later updates far less)"
   from_main stage-update.sh
-  "$work/stage-update.sh" "$CHECKOUT" --next "$work/Threadbear GPUI.app" || build_failed "$?"
+  "$work/stage-update.sh" "$CHECKOUT" --next "$work/Threadbear.app" || build_failed "$?"
 
   mkdir -p "$HOME/Applications"
   # Not over one that turned up while it built (installed from a terminal).
@@ -204,7 +227,7 @@ else
   # looks installed.
   if ! installed; then
     rm -rf "$TARGET.installing"
-    ditto "$work/Threadbear GPUI.app" "$TARGET.installing"
+    ditto "$work/Threadbear.app" "$TARGET.installing"
     rm -rf "$TARGET"
     mv "$TARGET.installing" "$TARGET"
   fi

@@ -5,7 +5,7 @@ import { internalMutation, internalQuery, type MutationCtx } from './_generated/
 import type { Id } from './_generated/dataModel';
 import { relayInstall } from './machines';
 import { RELAY_FRESH_MS, RELAY_REGISTER_TIMEOUT_MS, RELAY_VERIFY_SPARE_MS } from './relayInstallStates';
-import { hasLiveToken } from './pushTargets';
+import { hasLiveToken, viewingThread } from './pushTargets';
 import { runnerName } from './sync';
 import { internal } from './_generated/api';
 import { hasLiveKey, PRESENCE_FRESH_MS, presentAt } from './lib';
@@ -14,15 +14,18 @@ import { nextHealth } from './pushHealth';
 // Only phones whose token is still good (pushTargets.ts): revoking deletes
 // a phone's row (tokens.ts), but an expired token's phone, or an old row
 // with no tokenId (from before 5 Nov 2026), is skipped here.
+// `about`: the thread a push is for. A phone that has it open on screen is
+// left out (pushTargets.ts viewingThread).
 export const targets = internalQuery({
-  args: {},
+  args: { about: v.optional(v.string()) },
   returns: v.array(v.object({ apnsToken: v.string(), environment: v.union(v.literal('sandbox'), v.literal('production')), notify: v.union(v.literal('away'), v.literal('always'), v.literal('off')), pushKey: v.optional(v.string()), platform: v.optional(v.union(v.literal('android'), v.literal('webpush'))), webPush: v.optional(v.object({ p256dh: v.string(), auth: v.string() })) })),
-  handler: async (ctx) => {
+  handler: async (ctx, { about }) => {
     const now = Date.now();
     const tokens = await ctx.db.query('tokens').collect();
     const out = [];
     for await (const d of ctx.db.query('devices')) {
       if (!hasLiveToken(d, tokens, now)) continue;
+      if (about !== undefined && viewingThread(d, about, now)) continue;
       out.push({ apnsToken: d.apnsToken, environment: d.environment, notify: d.notify ?? ('away' as const), ...(d.pushKey ? { pushKey: d.pushKey } : {}), ...(d.platform ? { platform: d.platform } : {}), ...(d.webPush ? { webPush: d.webPush } : {}) });
     }
     return out;
@@ -220,6 +223,30 @@ export const holdPush = internalMutation({
   },
 });
 
+// push:notify delivered an alert for the thread to at least one phone: one
+// clear may take it down (sync:upsertThreads wantsClear, Daybreak 169). If
+// the thread stopped needing Mike while it was on its way, that clear goes
+// now, as no later flip would send it.
+export const alerted = internalMutation({
+  args: { threadId: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { threadId }) => {
+    const t = await ctx.db
+      .query('threads')
+      .withIndex('by_threadId', (q) => q.eq('threadId', threadId))
+      .unique();
+    if (!t) return null;
+    if (t.needsYou) await ctx.db.patch(t._id, { alertedAt: Date.now() });
+    else {
+      // This clear takes down every alert out for it, so none is left for a
+      // later flip to clear again (Gemini's review).
+      if (t.alertedAt !== undefined) await ctx.db.patch(t._id, { alertedAt: undefined });
+      await ctx.scheduler.runAfter(0, internal.push.clear, { threadId });
+    }
+    return null;
+  },
+});
+
 // Apple said the token is gone (the app was removed, or it's stale).
 export const drop = internalMutation({
   args: { apnsToken: v.string() },
@@ -254,6 +281,29 @@ export const threadForPush = internalQuery({
     // with no row (never heartbeated) goes by its id (runnerName).
     const mac = runner?.byOwner && !(await hasLiveKey(ctx, t.runnerId)) ? undefined : await runnerName(ctx, t.runnerId);
     return { title: t.title, status: t.status, preview: t.preview, needsYou: t.needsYou, atMac, ...(mac ? { mac } : {}), ...(t.pendingApproval ? { pendingApproval: t.pendingApproval } : {}) };
+  },
+});
+
+export const accessRequestForPush = internalQuery({
+  args: { slug: v.string() },
+  returns: v.union(v.null(), v.object({ title: v.string(), pushId: v.string(), atMac: v.boolean() })),
+  handler: async (ctx, { slug }) => {
+    const artifact = await ctx.db.query('artifacts').withIndex('by_slug', (q) => q.eq('slug', slug)).unique();
+    if (!artifact || (artifact.visibility ?? 'public') !== 'private') return null;
+    const pending = await ctx.db
+      .query('artifactAccessRequests')
+      .withIndex('by_slug_state', (q) => q.eq('slug', slug).eq('requestState.kind', 'pending'))
+      .first();
+    if (!pending) return null;
+    const now = Date.now();
+    let atMac = false;
+    for await (const runner of ctx.db.query('runners')) {
+      if (runner.byOwner && !(await hasLiveKey(ctx, runner.runnerId)) && runner.atMac && now - runner.lastSeenAt < PRESENCE_FRESH_MS) {
+        atMac = true;
+        break;
+      }
+    }
+    return { title: artifact.title, pushId: pending.pushId, atMac };
   },
 });
 

@@ -4,10 +4,11 @@
 // borrow one to check in, so main wasn't pushed.
 import { test as nodeTest } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { BORROW_FILE, readBorrower, sweepBorrows, type SweepOptions } from '../../src/borrows.ts';
-import { addBorrowScript, commit, isLocked, makeRepo, sh, write } from '../helpers/worktrees-harness.ts';
+import { addBorrowScript, commit, isLocked, makeRepo, sh, write } from '../helpers/worktrees-git.ts';
 
 const DAY = 24 * 3_600_000;
 // borrow-worktree.sh is bash, and on Windows the sweep can't list processes'
@@ -38,6 +39,32 @@ test('borrow-worktree.sh records who borrowed, and --give-back clears it', () =>
   const a = admin(wt);
   assert.match(sh(main, `./borrow-worktree.sh --give-back ${wt}`), /is a spare again/);
   assert.ok(!fs.existsSync(path.join(a, BORROW_FILE)));
+});
+
+// On 23 Nov `./borrow-worktree.sh --help` borrowed a slot: it read no
+// argument but --give-back.
+test('borrow-worktree.sh --help prints its usage and borrows nothing; any other argument is refused, borrowing nothing', () => {
+  const { root, main } = makeRepo();
+  addBorrowScript(main);
+  const worktrees = () => sh(main, 'git worktree list --porcelain | grep -c ^worktree');
+  const before = worktrees();
+  for (const flag of ['--help', '-h']) {
+    const r = spawnSync('bash', ['./borrow-worktree.sh', flag], { cwd: main, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^ {2}\.\/borrow-worktree\.sh {14}prints the worktree's path/);
+    assert.match(r.stdout, /--give-back DIR\n/);
+    assert.doesNotMatch(r.stdout, /^#/m);
+  }
+  for (const args of [['--hepl'], ['-x'], ['help'], [''], ['--give-back', 'a', 'b']]) {
+    const r = spawnSync('bash', ['./borrow-worktree.sh', ...args], { cwd: main, encoding: 'utf8' });
+    assert.equal(r.status, 2, `${args.join(' ')}: ${r.stdout}`);
+    assert.match(r.stderr, /^borrow-worktree\.sh: /);
+    assert.match(r.stderr, /--give-back DIR/, 'with the usage');
+    assert.equal(r.stdout, '');
+  }
+  assert.equal(worktrees(), before);
+  assert.ok(!fs.existsSync(path.join(root, 'proj-threads')));
+  assert.equal(sh(main, 'git branch --list "thread/borrow-*"'), '');
 });
 
 test('borrow-worktree.sh has no cap on slots: it takes the first free one past any number', () => {
@@ -313,4 +340,123 @@ test('a spare being set up after its claim is not taken back; one claimed and le
   const after = await sweepBorrows(main, opts({ now: later + DAY + 60_000 }));
   assert.deepEqual(after.reclaimed.map((r) => r.to), ['spare']);
   assert.ok(isLocked(main, wt));
+});
+
+// 23 Nov 2026: the Canvas thread borrowed slot-32, moved itself there, and
+// stayed after giving it back; the next borrow lent slot-32 to another
+// thread, and the Canvas thread committed on that borrower's branch.
+test('borrow-worktree.sh never lends a slot an open thread works in, nor makes one at a path its record names', () => {
+  const { root, main } = makeRepo();
+  addBorrowScript(main);
+  const home = path.join(root, 'runner-home');
+  const record = (id: string, cwd: string, extra: Record<string, unknown> = {}) => write(home, { [`threads/${id}/thread.json`]: JSON.stringify({ id, cwd, ...extra }, null, 1) });
+  const env = `THREADBEAR_RUNNER_HOME='${home}'`;
+  const wt = borrow(main, `${env} THREADBEAR_THREAD_ID=canvas-1`);
+  record('canvas-1', path.join(wt, 'desktop'));
+  assert.match(sh(main, `./borrow-worktree.sh --give-back ${wt}`), /is a spare again/);
+  const next = borrow(main, `${env} THREADBEAR_THREAD_ID=other-1`);
+  assert.notEqual(next, wt, 'not the slot the open thread is in');
+  assert.ok(isLocked(main, wt), 'left a spare');
+  // A slot number whose folder went, still an open thread's folder.
+  const gone = path.join(root, 'proj-threads', 'slot-9');
+  record('gone-1', gone);
+  for (let n = 3; n <= 8; n++) fs.mkdirSync(path.join(root, 'proj-threads', `slot-${n}`), { recursive: true });
+  assert.equal(borrow(main, `${env} THREADBEAR_THREAD_ID=other-2`), path.join(root, 'proj-threads', 'slot-10'));
+  // Archived, the thread works nowhere: the slot goes to the next borrow.
+  record('canvas-1', path.join(wt, 'desktop'), { archivedAt: new Date().toISOString() });
+  assert.equal(borrow(main, `${env} THREADBEAR_THREAD_ID=other-3`), wt);
+});
+
+test("borrow-worktree.sh counts a thread whose folder is a link into the slot, and takes no spare when a record can't be read", () => {
+  const { root, main } = makeRepo();
+  addBorrowScript(main);
+  const home = path.join(root, 'runner-home');
+  const env = `THREADBEAR_RUNNER_HOME='${home}'`;
+  const wt = borrow(main, `${env} THREADBEAR_THREAD_ID=canvas-1`);
+  const link = path.join(root, 'canvas-link');
+  fs.symlinkSync(wt, link);
+  write(home, { 'threads/canvas-1/thread.json': JSON.stringify({ id: 'canvas-1', cwd: link }) });
+  assert.match(sh(main, `./borrow-worktree.sh --give-back ${wt}`), /is a spare again/);
+  assert.notEqual(borrow(main, `${env} THREADBEAR_THREAD_ID=other-1`), wt);
+  write(home, { 'threads/canvas-1/thread.json': JSON.stringify({ id: 'canvas-1', cwd: link, archivedAt: 'x' }), 'threads/broken-1/thread.json': '{"id": "broken' });
+  assert.notEqual(borrow(main, `${env} THREADBEAR_THREAD_ID=other-2`), wt, 'a record it can\'t read might be a thread in the spare');
+  assert.ok(isLocked(main, wt));
+  fs.rmSync(path.join(home, 'threads', 'broken-1'), { recursive: true });
+  assert.equal(borrow(main, `${env} THREADBEAR_THREAD_ID=other-3`), wt);
+});
+
+test('when worktree remove fails after branch -D past MAX_SPARES, sweepBorrows restores both BORROW_FILE and the borrow branch', async () => {
+  const { main } = makeRepo();
+  addBorrowScript(main);
+  // Borrow wt FIRST, then fill all MAX_SPARES (6) slots so wt hits `worktree remove`.
+  const wt = borrow(main, 'THREADBEAR_THREAD_ID=t-fail');
+  const extras: string[] = [];
+  for (let i = 0; i < 6; i++) extras.push(borrow(main, `THREADBEAR_THREAD_ID=fill-${i}`));
+  for (const e of extras) assert.match(sh(main, `./borrow-worktree.sh --give-back ${e}`), /is a spare again/);
+
+  const branch = branchOf(wt);
+  const a = admin(wt);
+  const beforeRecord = fs.readFileSync(path.join(a, BORROW_FILE), 'utf8');
+
+  // Drop an untracked file right before `worktree remove` (without --force) so
+  // removal fails after BORROW_FILE and the branch were deleted.
+  const r = await sweepBorrows(main, opts({ thread: () => 'archived' }), {
+    beforeFinalize: () => write(wt, { 'late-untracked.txt': 'appeared mid-finalize\n' }),
+  });
+  assert.deepEqual(r.reclaimed, []);
+  assert.ok(r.skipped.some((s) => s.path === wt && s.why === "git couldn't lock or remove it"));
+  assert.equal(fs.readFileSync(path.join(a, BORROW_FILE), 'utf8'), beforeRecord, 'BORROW_FILE restored atomically');
+  assert.equal(branchOf(wt), branch, 'deleted borrow branch restored and checked out');
+});
+
+test('when another sweeper locks the slot right before finalize, abortReclaim fails closed without rewriting BORROW_FILE or switching branch', async () => {
+  const { main } = makeRepo();
+  addBorrowScript(main);
+  const wt = borrow(main, 'THREADBEAR_THREAD_ID=t-race');
+  const a = admin(wt);
+
+  const r = await sweepBorrows(main, opts({ thread: () => 'archived' }), {
+    beforeFinalize: () => {
+      sh(main, `git worktree lock --reason 'threadbear spare' '${wt}'`);
+    },
+  });
+  assert.deepEqual(r.reclaimed, []);
+  assert.ok(isLocked(main, wt), 'stays locked as spare');
+  assert.equal(fs.existsSync(path.join(a, BORROW_FILE)), false, 'must not write stale BORROW_FILE into locked spare');
+  assert.equal(branchOf(wt), 'HEAD', 'stays detached as a locked spare');
+});
+
+test('a borrowing thread reopened after branch -D gets its borrow branch restored instead of staying detached', async () => {
+  const { main } = makeRepo();
+  addBorrowScript(main);
+  const wt = borrow(main, 'THREADBEAR_THREAD_ID=t-reopen');
+  const branch = branchOf(wt);
+  let state: 'archived' | 'open' = 'archived';
+
+  const r = await sweepBorrows(main, opts({ thread: () => state }), {
+    beforeFinalCheck: () => { state = 'open'; },
+  });
+  assert.deepEqual(r.reclaimed, []);
+  assert.equal(branchOf(wt), branch, 'reopened thread gets its borrow branch back');
+});
+
+test('a borrowing thread that reopens and writes an edit right before detach keeps its branch checked out and alive', async () => {
+  const { main } = makeRepo();
+  addBorrowScript(main);
+  const wt = borrow(main, 'THREADBEAR_THREAD_ID=t-reopen-edit');
+  const branch = branchOf(wt);
+  let calls = 0;
+
+  const r = await sweepBorrows(main, opts({
+    thread: () => {
+      calls++;
+      if (calls === 2) write(wt, { 'reopened-edit.txt': 'first edit after reopen\n' });
+      return calls <= 2 ? 'archived' : 'open';
+    },
+  }));
+  assert.deepEqual(r.reclaimed, []);
+  assert.ok(r.skipped.some((s) => s.path === wt && s.why === 'it has changes or untracked files'));
+  assert.equal(branchOf(wt), branch, 'branch restored instead of detached HEAD');
+  assert.ok(sh(main, `git rev-parse --verify refs/heads/${branch}`), 'branch ref not deleted by orphan-branch pass');
+  assert.equal(fs.readFileSync(path.join(wt, 'reopened-edit.txt'), 'utf8'), 'first edit after reopen\n');
 });

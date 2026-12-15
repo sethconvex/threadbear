@@ -133,7 +133,7 @@ pub struct RemoteThreads {
     pub runners: Vec<RemoteRunner>,
     pub threads: Vec<ThreadSummary>,
     /// Mike's runner order (backend API 58), every runner's id: what the
-    /// phone and the Runners panel list them in. None from a backend without one.
+    /// phone and Settings > Runners list them in. None from a backend without one.
     pub order: Option<Vec<String>>,
     /// The virtual runners (API 94, the virtualRunners experiment): Runs
     /// on's entries after the machines. Empty from an older runner.
@@ -212,10 +212,36 @@ fn summary(row: &Value) -> Option<ThreadSummary> {
         title: text("title"),
         cwd: text("cwd"),
         account_id: text("accountId"),
+        pool_id: row["poolId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         provider,
         model: row["model"]
             .as_str()
             .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        model_in_use: row["modelInUse"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 200)
+            .map(str::to_owned),
+        effort: row["effort"]
+            .as_str()
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"
+                )
+            })
+            .map(str::to_owned),
+        effort_in_use: row["effortInUse"]
+            .as_str()
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"
+                )
+            })
             .map(str::to_owned),
         status,
         needs_you: row["needsYou"].as_bool().unwrap_or(false),
@@ -226,6 +252,10 @@ fn summary(row: &Value) -> Option<ThreadSummary> {
         archived_at: row["archivedAt"]
             .as_str()
             .filter(|s| parse_ms(s).is_some())
+            .map(str::to_owned),
+        coordinator_project_id: row["coordinatorProjectId"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
             .map(str::to_owned),
         starred_at: row["starredAt"]
             .as_str()
@@ -257,6 +287,15 @@ fn summary(row: &Value) -> Option<ThreadSummary> {
         // of a thread it's watching (relay.ts `overlay`): the sidebar's own
         // rows don't carry them, and this summary replaces the last one.
         loose_ends: row.get("looseEnds").filter(|v| v.is_object()).cloned(),
+        // Pending design reviews waiting on this thread, overlaid while watched (relay.ts).
+        pending_reviews: row["pendingReviews"]
+            .as_u64()
+            .filter(|&n| n > 0 && n <= 100),
+        // What it's waiting on, as its runner worked it out (API 99).
+        wait_state: row["waitState"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 32)
+            .map(str::to_owned),
         ..Default::default()
     })
 }
@@ -396,13 +435,84 @@ pub struct RunnerInfo {
     pub online: bool,
     pub is_self: bool,
     pub last_seen_ms: Option<i64>,
-    /// What its last heartbeat said, for the Runners panel (runners.rs).
+    /// What its last heartbeat said, for Settings > Runners (runners.rs).
     /// None from a runner before they were passed on (5 Nov).
     pub version: Option<String>,
     pub release: Option<String>,
     pub started_ms: Option<i64>,
     /// An old release finishing its threads in a handover.
     pub draining: bool,
+    /// Its screen's web address, from the answering runner's runner.json
+    /// (experiment runnerScreens): Settings > Runners' screen icon opens it.
+    pub screen_url: Option<String>,
+    /// Its shared screen as its runner last said (experiment runnerScreens):
+    /// only from a runner with the experiment on, about a Mac that can have
+    /// one. None for an unknown state, as if it said nothing.
+    pub screen: Option<RunnerScreen>,
+}
+
+/// Where a runner's shared screen has got to (`RunnerInfo.screen`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenState {
+    Off,
+    Starting,
+    NeedsPermission,
+    On,
+    Failed,
+}
+
+/// `RunnerInfo.screen` (docs/protocol/types.md).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunnerScreen {
+    pub state: ScreenState,
+    /// What macOS hasn't allowed yet: "screen", "input" (others dropped).
+    pub needs: Vec<String>,
+    /// Why it failed, one short sentence.
+    pub message: Option<String>,
+    /// Its tailnet name, once known.
+    pub host: Option<String>,
+}
+
+impl RunnerScreen {
+    pub fn decode(value: &Value) -> Option<RunnerScreen> {
+        let state = match value["state"].as_str()? {
+            "off" => ScreenState::Off,
+            "starting" => ScreenState::Starting,
+            "needs-permission" => ScreenState::NeedsPermission,
+            "on" => ScreenState::On,
+            "failed" => ScreenState::Failed,
+            _ => return None,
+        };
+        let text = |key: &str| {
+            value[key]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        Some(RunnerScreen {
+            state,
+            needs: value["needs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|n| matches!(*n, "screen" | "input"))
+                .map(str::to_owned)
+                .collect(),
+            message: text("message"),
+            host: text("host"),
+        })
+    }
+
+    /// It's up: the screen icon can open it.
+    pub fn is_on(&self) -> bool {
+        self.state == ScreenState::On
+    }
+
+    /// macOS hasn't let it take clicks and keys yet.
+    pub fn view_only(&self) -> bool {
+        self.is_on() && self.needs.iter().any(|n| n == "input")
+    }
 }
 
 /// `runners.list`'s answer, this runner first and then the rest by name.
@@ -426,6 +536,8 @@ pub fn decode_runners(value: &Value) -> Vec<RunnerInfo> {
                 release: text("release"),
                 started_ms: r["startedAt"].as_str().and_then(parse_ms),
                 draining: r["draining"].as_bool().unwrap_or(false),
+                screen_url: text("screenUrl"),
+                screen: RunnerScreen::decode(&r["screen"]),
                 id,
             })
         })
@@ -578,6 +690,88 @@ pub fn token_card(b: &RunnerBox, logins: &crate::logins::RunnerLogins) -> Option
     })
 }
 
+/// How long a newly-created remote thread waits for its runner's index row
+/// before its pending placeholder expires (prevents ghost rows if creation
+/// vanished on the remote runner).
+pub const CREATED_PENDING_MS: i64 = 120_000;
+
+/// How long a moved-away thread waits for its destination runner to list it
+/// (matches the runner's `REMOTE_MOVING_MS` = 35 min).
+pub const MOVED_PENDING_MS: i64 = 35 * 60_000;
+
+/// Why a remote thread is held in `PendingRemote` even before its destination's
+/// index lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingRemoteKind {
+    /// Newly created on another runner (`threads.create`).
+    Created { expires_at: i64 },
+    /// Source runner let go during a move; waiting on the destination runner.
+    MovedAway { expires_at: i64 },
+}
+
+impl PendingRemoteKind {
+    fn expires_at(&self) -> i64 {
+        match self {
+            PendingRemoteKind::Created { expires_at }
+            | PendingRemoteKind::MovedAway { expires_at } => *expires_at,
+        }
+    }
+}
+
+/// Explicit bounded table of remote threads awaiting their destination's first
+/// authoritative row (replaces the unbounded `made: HashSet<String>`).
+#[derive(Clone, Debug, Default)]
+pub struct PendingRemote {
+    entries: std::collections::HashMap<String, PendingRemoteKind>,
+}
+
+impl PendingRemote {
+    pub fn note_created(&mut self, id: String, now_ms: i64) {
+        self.entries.insert(
+            id,
+            PendingRemoteKind::Created {
+                expires_at: now_ms + CREATED_PENDING_MS,
+            },
+        );
+    }
+
+    pub fn note_moved_away(&mut self, id: String, now_ms: i64) {
+        self.entries.insert(
+            id,
+            PendingRemoteKind::MovedAway {
+                expires_at: now_ms + MOVED_PENDING_MS,
+            },
+        );
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    pub fn remove(&mut self, id: &str) -> bool {
+        self.entries.remove(id).is_some()
+    }
+
+    pub fn retain_unconfirmed(&mut self, confirmed: &std::collections::HashSet<String>) {
+        self.entries.retain(|id, _| !confirmed.contains(id));
+    }
+
+    /// Drops expired placeholders and returns their thread IDs so callers don't
+    /// re-insert a stuck moved-away thread for another TTL window.
+    pub fn expire(&mut self, now_ms: i64) -> std::collections::HashSet<String> {
+        let mut expired = std::collections::HashSet::new();
+        self.entries.retain(|id, kind| {
+            if now_ms < kind.expires_at() {
+                true
+            } else {
+                expired.insert(id.clone());
+                false
+            }
+        });
+        expired
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,6 +828,48 @@ mod tests {
 
     // The relay puts a watched thread's done-card loose ends on its row
     // (relay.ts `overlay`): they reach the done card, for the seq it's on.
+    #[test]
+    fn remote_coordinator_metadata_needs_no_local_registry() {
+        let rows = decode_remote_threads(&json!({"threads":[
+            {"runnerId":"r", "threadId":"t1", "coordinatorProjectId":"p_remote"},
+            {"runnerId":"r", "threadId":"t2", "coordinatorProjectId":5},
+            {"runnerId":"r", "threadId":"t3", "coordinatorProjectId":"  "}
+        ]}));
+        assert_eq!(rows.threads.len(), 3);
+        assert_eq!(
+            rows.threads[0].coordinator_project_id.as_deref(),
+            Some("p_remote")
+        );
+        assert!(rows.threads[0].is_coordinator());
+        assert!(!rows.threads[1].is_coordinator());
+        assert!(!rows.threads[2].is_coordinator());
+    }
+
+    #[test]
+    fn a_rows_effort_and_model_in_use_reach_the_summary() {
+        let oversized = "x".repeat(201);
+        let list = decode_remote_threads(&json!({
+            "runners": [{ "id": "r", "name": "Hetzner Cloud" }],
+            "threads": [
+                { "runnerId": "r", "threadId": "t1", "status": "idle", "createdAt": "2026-11-09T01:00:00.000Z",
+                  "modelInUse": "gpt-6.2-sol", "effort": "high", "effortInUse": "low" },
+                { "runnerId": "r", "threadId": "t2", "status": "idle", "createdAt": "2026-11-09T01:00:00.000Z",
+                  "modelInUse": "", "effort": "", "effortInUse": "" },
+                { "runnerId": "r", "threadId": "t3", "status": "idle", "createdAt": "2026-11-09T01:00:00.000Z",
+                  "modelInUse": oversized, "effort": "turbo", "effortInUse": "bogus" },
+            ],
+        }));
+        assert_eq!(list.threads[0].model_in_use.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(list.threads[0].effort.as_deref(), Some("high"));
+        assert_eq!(list.threads[0].effort_in_use.as_deref(), Some("low"));
+        assert_eq!(list.threads[1].model_in_use, None);
+        assert_eq!(list.threads[1].effort, None);
+        assert_eq!(list.threads[1].effort_in_use, None);
+        assert_eq!(list.threads[2].model_in_use, None);
+        assert_eq!(list.threads[2].effort, None);
+        assert_eq!(list.threads[2].effort_in_use, None);
+    }
+
     #[test]
     fn a_rows_loose_ends_reach_the_summary() {
         let list = decode_remote_threads(&json!({
@@ -770,6 +1006,27 @@ mod tests {
     }
 
     #[test]
+    fn pending_remote_expires_created_and_moved_entries_by_ttl() {
+        let mut pending = PendingRemote::default();
+        pending.note_created("t-new".into(), 1_000);
+        pending.note_moved_away("t-moved".into(), 1_000);
+        assert!(pending.contains("t-new"));
+        assert!(pending.contains("t-moved"));
+
+        let exp1 = pending.expire(1_000 + CREATED_PENDING_MS);
+        assert!(exp1.contains("t-new"), "returns expired id");
+        assert!(!pending.contains("t-new"), "created placeholder expired");
+        assert!(
+            pending.contains("t-moved"),
+            "moved placeholder still waits for destination"
+        );
+
+        let exp2 = pending.expire(1_000 + MOVED_PENDING_MS);
+        assert!(exp2.contains("t-moved"), "returns expired moved id");
+        assert!(!pending.contains("t-moved"), "moved placeholder expired");
+    }
+
+    #[test]
     fn a_preview_with_nothing_to_say_can_just_go() {
         let answer = json!({ "cwd": "/Users/alex/x", "accountId": "claude-main", "accounts": [{ "id": "claude-main", "title": "Claude", "email": "a@b" }], "leftBehind": [], "problems": [], "sourceChecked": true, "previewId": "p1" });
         assert!(MovePreview::decode(&answer).can_go_as_is());
@@ -802,10 +1059,12 @@ mod tests {
     fn runners_list_decodes_itself_and_the_others() {
         let list = decode_runners(&json!({ "runners": [
             { "id": "m", "name": "laptop", "icon": "laptopcomputer", "self": true, "version": "0.1.0+20261105T064853Z-c4d90ca", "release": "20261105T064853Z-c4d90ca", "startedAt": "2026-11-11T01:00:00.000Z" },
-            { "id": "b", "name": "mac-mini", "online": false, "lastSeenAt": "2026-11-09T01:00:00.000Z", "draining": true },
-            { "id": "c", "name": "" },
+            { "id": "b", "name": "mac-mini", "online": false, "lastSeenAt": "2026-11-09T01:00:00.000Z", "draining": true, "screenUrl": "https://mac-mini.example.ts.net:6901/" },
+            { "id": "c", "name": "", "screen": { "state": "on", "needs": ["input", "keys"], "host": "c.example.ts.net", "extra": 1 } },
+            { "id": "d", "screen": { "state": "sleeping" } },
+            { "id": "e", "screen": { "state": "failed", "message": "Tailscale isn't running on this Mac" } },
         ] }));
-        assert_eq!(list.len(), 3);
+        assert_eq!(list.len(), 5);
         assert!(list[0].is_self);
         assert!(
             list[0].online,
@@ -815,9 +1074,28 @@ mod tests {
         assert_eq!(list[0].started_ms, parse_ms("2026-11-11T01:00:00.000Z"));
         assert!(!list[1].online);
         assert!(list[1].draining);
+        assert_eq!(
+            list[1].screen_url.as_deref(),
+            Some("https://mac-mini.example.ts.net:6901/")
+        );
+        assert_eq!(list[0].screen_url, None);
         assert_eq!(list[1].last_seen_ms, parse_ms("2026-11-09T01:00:00.000Z"));
         assert_eq!(list[2].name, "c", "no name is its id");
         assert!(!list[2].online);
+        assert_eq!(list[0].screen, None, "no screen said, none");
+        let screen = list[2].screen.as_ref().expect("c's screen");
+        assert_eq!(screen.state, ScreenState::On);
+        assert_eq!(screen.needs, ["input"], "unknown needs are dropped");
+        assert_eq!(screen.host.as_deref(), Some("c.example.ts.net"));
+        assert!(screen.view_only());
+        assert_eq!(list[3].screen, None, "an unknown state is no screen");
+        let failed = list[4].screen.as_ref().expect("e's screen");
+        assert_eq!(failed.state, ScreenState::Failed);
+        assert_eq!(
+            failed.message.as_deref(),
+            Some("Tailscale isn't running on this Mac")
+        );
+        assert!(!failed.is_on());
     }
 
     #[test]

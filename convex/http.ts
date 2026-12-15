@@ -14,9 +14,310 @@ import { MAX_RUNNER_UPLOAD_BYTES } from './sync';
 import { PHONE_UPLOADS } from './phone';
 import { takeUpload } from './uploads';
 import { safeDecode, withCard } from './shareCard';
+import { promoteRoute } from './boxImage';
+import { cappedJson } from './httpJson';
+import { READ_SAMPLE } from './artifacts';
+import { validateRowData } from '../runner/src/artifact-tables';
+import {
+  ARTIFACT_AUTH_PATH,
+  ARTIFACT_PATH,
+  ARTIFACT_SLUG,
+  artifactAccessRequestSlug,
+  artifactAccessStatusSlug,
+  artifactDataSlug,
+  artifactPage,
+  artifactSlug,
+  artifactTicketCookie,
+  clearArtifactTicketCookie,
+  DATA_BRIDGE_LIMITS,
+  privateArtifactGate,
+  readArtifactTicket,
+} from './artifactPage';
 import { mcp } from './mcp';
 
 const http = httpRouter();
+
+function isSecureRequest(request: Request, url: URL): boolean {
+  return url.protocol === 'https:' || request.headers.get('x-forwarded-proto') === 'https';
+}
+
+http.route({
+  path: ARTIFACT_AUTH_PATH,
+  method: 'POST',
+  handler: httpAction(async (ctx, request) => {
+    const auth = request.headers.get('authorization') ?? '';
+    const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+    const token = match?.[1]?.trim();
+    const deny = (status: number) =>
+      new Response(null, { status, headers: { 'Cache-Control': 'no-store' } });
+    if (!token) return deny(401);
+    const body = await cappedJson(request, 1024);
+    if (body === 'tooBig') return deny(413);
+    const slug = typeof body?.slug === 'string' && ARTIFACT_SLUG.test(body.slug) ? body.slug : null;
+    if (!slug) return deny(400);
+    const issued = await ctx.runMutation(internal.sync.issueArtifactView, { token, slug, source: requestSource(request) });
+    if (!issued.ok && issued.status === 429) {
+      return new Response(null, { status: 429, headers: { 'Cache-Control': 'no-store', 'Retry-After': String(Math.max(1, Math.ceil(issued.retryAfterMs / 1000))) } });
+    }
+    if (!issued.ok) return deny(issued.status);
+    const url = new URL(request.url);
+    return new Response(null, {
+      status: 204,
+      headers: {
+        'Cache-Control': 'no-store',
+        'Set-Cookie': artifactTicketCookie(slug, issued.ticket, isSecureRequest(request, url)),
+      },
+    });
+  }),
+});
+
+http.route({
+  pathPrefix: ARTIFACT_PATH,
+  method: 'GET',
+  handler: httpAction(async (ctx, request) => {
+    const url = new URL(request.url);
+    const statusSlug = artifactAccessStatusSlug(url.pathname);
+    if (statusSlug) {
+      const status = await ctx.runQuery(internal.sync.artifactAccessStatus, { slug: statusSlug });
+      if (!status.exists) {
+        return new Response(JSON.stringify({ ok: false }), {
+          status: 404,
+          headers: { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, public: status.isPublic }), {
+        status: 200,
+        headers: { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
+      });
+    }
+    const slug = artifactSlug(url.pathname);
+    if (!slug) return artifactPage(null);
+    const artifact = await ctx.runQuery(internal.sync.hostedArtifact, { slug });
+    if (!artifact) return artifactPage(null);
+
+    const ticket = readArtifactTicket(request.headers.get('cookie'));
+    const clearHeader = ticket
+      ? { 'Set-Cookie': clearArtifactTicketCookie(slug, isSecureRequest(request, url)) }
+      : undefined;
+
+    // A private page always needs the owner's ticket. A public page with
+    // tables offers owner access at ?owner=1, which goes through the same gate.
+    const wantsOwner = artifact.visibility === 'private' || (artifact.hasTables === true && url.searchParams.get('owner') === '1');
+    let dataToken: string | undefined;
+    if (wantsOwner) {
+      const checked = ticket
+        ? await ctx.runMutation(internal.sync.consumeArtifactViewWithData, { ticket, slug, mintDataToken: artifact.hasTables === true })
+        : { allowed: false };
+      if (!checked.allowed) {
+        return privateArtifactGate(slug, clearHeader, artifact.visibility === 'public' ? { publicFallbackUrl: ARTIFACT_PATH + slug } : undefined);
+      }
+      dataToken = checked.dataToken;
+    }
+
+    const body = artifact.storageId
+      ? await ctx.storage.get(artifact.storageId)
+      : artifact.html ?? null;
+    if (!artifact.hasTables) return artifactPage(body, clearHeader, artifact.title);
+    const tables = await ctx.runQuery(internal.sync.artifactTablesForViewer, { slug });
+    const origin = `${isSecureRequest(request, url) ? 'https' : 'http'}://${url.host}`;
+    const owner = dataToken !== undefined;
+    return artifactPage(body, clearHeader, artifact.title, {
+      endpoint: `${origin}${ARTIFACT_PATH}${slug}/data`,
+      mode: owner ? 'owner' : 'public',
+      tables: owner ? tables : tables.filter((t) => t.access !== 'owner'),
+      ...(owner ? { ownerToken: dataToken } : { ownerSignInUrl: `${ARTIFACT_PATH}${slug}?owner=1` }),
+    });
+  }),
+});
+
+// A hosted page's tables (API 121). The page's top frame is a sandboxed,
+// opaque origin, so this answers CORS for any origin but never reads cookies:
+// owner calls carry the slug-scoped bearer token the GET above minted.
+const ARTIFACT_DATA_CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+  'Access-Control-Max-Age': '600',
+  'Cache-Control': 'no-store',
+} as const;
+const ARTIFACT_DATA_MAX_BODY = DATA_BRIDGE_LIMITS.maxBytes;
+
+function artifactDataJson(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...ARTIFACT_DATA_CORS, 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
+  });
+}
+
+// Row data is checked here as well as in the component: Convex refuses some
+// keys ($-prefixed, non-ASCII, too many) at the function boundary, which
+// would otherwise come back as a 500 rather than the page's mistake.
+const rowDataOk = (value: unknown) => validateRowData(value).ok;
+
+export function parseArtifactDataRequest(body: Record<string, unknown>) {
+  const str = (v: unknown) => (typeof v === 'string' && v.length <= 128 ? v : null);
+  const table = str(body.table);
+  switch (body.op) {
+    case 'tables':
+      return { op: 'tables' as const };
+    case 'list': {
+      if (!table) return null;
+      const limit = body.limit;
+      const order = body.order;
+      if (limit !== undefined && (typeof limit !== 'number' || !Number.isInteger(limit))) return null;
+      if (order !== undefined && order !== 'asc' && order !== 'desc') return null;
+      const cursor = body.cursor;
+      if (cursor !== undefined && cursor !== null && (typeof cursor !== 'string' || cursor.length === 0 || cursor.length > 4096)) return null;
+      return { op: 'list' as const, table, ...(limit !== undefined ? { limit } : {}), ...(order !== undefined ? { order: order as 'asc' | 'desc' } : {}), ...(typeof cursor === 'string' ? { cursor } : {}) };
+    }
+    case 'add': {
+      if (!table || !rowDataOk(body.data)) return null;
+      const id = body.id === undefined ? undefined : str(body.id);
+      if (id === null) return null;
+      return { op: 'add' as const, table, data: body.data, ...(id !== undefined ? { id } : {}) };
+    }
+    case 'update': {
+      const id = str(body.id);
+      if (!table || !id || !rowDataOk(body.patch)) return null;
+      return { op: 'update' as const, table, id, patch: body.patch };
+    }
+    case 'remove': {
+      const id = str(body.id);
+      if (!table || !id) return null;
+      const tableId = body.tableId === undefined ? undefined : str(body.tableId);
+      if (tableId === null) return null;
+      const createdAt = typeof body.createdAt === 'number' && Number.isFinite(body.createdAt) ? body.createdAt : undefined;
+      return { op: 'remove' as const, table, id, ...(tableId !== undefined ? { tableId } : {}), ...(createdAt !== undefined ? { createdAt } : {}) };
+    }
+    default:
+      return null;
+  }
+}
+
+http.route({
+  pathPrefix: ARTIFACT_PATH,
+  method: 'OPTIONS',
+  handler: httpAction(async (_ctx, request) => {
+    const slug = artifactDataSlug(new URL(request.url).pathname);
+    return new Response(null, { status: slug ? 204 : 404, headers: ARTIFACT_DATA_CORS });
+  }),
+});
+
+// Where a request came from, for limiting visitors' writes (artifacts.ts
+// VISITOR_WRITE_LIMITS): the X-Forwarded-For address. Convex's cloud edge sets
+// that header to the caller's address itself, replacing whatever the client
+// sent, so a visitor can't make up new sources there (a self-hosted backend
+// may pass a client's header through; the page's own limits hold either way).
+// An IPv6 caller counts by its /56, as one connection can pick any address in
+// its allocation; an IPv4 one by its address.
+export function requestSource(request: Request): string {
+  const first = (request.headers.get('x-forwarded-for') ?? '').split(',').map((part) => part.trim()).find((part) => part !== '') ?? '';
+  return sourcePrefix(first).slice(0, 64);
+}
+
+function sourcePrefix(address: string): string {
+  let ip = address.replace(/^\[|\](?::\d+)?$/g, '').replace(/%.*$/, '').toLowerCase();
+  if (!ip.includes(':')) return ip;
+  // A dotted IPv4 tail (::ffff:198.51.100.2) as the two groups it stands for.
+  const dotted = /^(.*:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (dotted) {
+    const b = dotted.slice(2).map(Number);
+    if (b.some((n) => n > 255)) return ip;
+    ip = `${dotted[1]}${((b[0]! << 8) | b[1]!).toString(16)}:${((b[2]! << 8) | b[3]!).toString(16)}`;
+  }
+  const halves = ip.split('::');
+  if (halves.length > 2) return ip;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 2 ? missing < 1 : missing !== 0) return ip;
+  const groups = [...head, ...Array<string>(halves.length === 2 ? missing : 0).fill('0'), ...tail];
+  if (!groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return ip;
+  const words = groups.map((g) => parseInt(g, 16));
+  if (words.slice(0, 5).every((w) => w === 0) && words[5] === 0xffff) return [words[6]! >> 8, words[6]! & 0xff, words[7]! >> 8, words[7]! & 0xff].join('.');
+  return `${words.slice(0, 3).map((w) => w.toString(16)).join(':')}:${(words[3]! & 0xff00).toString(16)}::/56`;
+}
+
+http.route({
+  pathPrefix: ARTIFACT_PATH,
+  method: 'POST',
+  handler: httpAction(async (ctx, request) => {
+    const reqUrl = new URL(request.url);
+    const pathname = reqUrl.pathname;
+    const accessSlug = artifactAccessRequestSlug(pathname);
+    if (accessSlug) {
+      const accessHeaders = { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' };
+      const contentType = (request.headers.get('content-type') ?? '').split(';')[0]?.trim().toLowerCase();
+      if (contentType !== 'application/json') {
+        return new Response(JSON.stringify({ ok: false, error: 'Unsupported media type.' }), { status: 415, headers: accessHeaders });
+      }
+      const fetchSite = (request.headers.get('sec-fetch-site') ?? '').trim().toLowerCase();
+      if (fetchSite && fetchSite !== 'same-origin') {
+        return new Response(JSON.stringify({ ok: false, error: 'Cross-site requests are not allowed.' }), { status: 403, headers: accessHeaders });
+      }
+      const origin = request.headers.get('origin');
+      if (origin !== null) {
+        let originHost: string | null = null;
+        try { originHost = new URL(origin).host; } catch {}
+        if (!originHost || originHost !== reqUrl.host) {
+          return new Response(JSON.stringify({ ok: false, error: 'Cross-origin requests are not allowed.' }), { status: 403, headers: accessHeaders });
+        }
+      }
+      const body = await cappedJson(request, 512);
+      if (body === 'tooBig') {
+        return new Response(JSON.stringify({ ok: false, error: 'Request is too large.' }), { status: 413, headers: accessHeaders });
+      }
+      if (body === null) {
+        return new Response(JSON.stringify({ ok: false, error: 'Invalid JSON request.' }), { status: 400, headers: accessHeaders });
+      }
+      const name = typeof body.name === 'string' ? body.name : undefined;
+      const res = await ctx.runMutation(internal.sync.requestArtifactAccess, {
+        slug: accessSlug,
+        ...(name !== undefined ? { name } : {}),
+        source: requestSource(request),
+      });
+      if (!res.ok) {
+        return new Response(JSON.stringify({ ok: false, error: res.error }), { status: res.status, headers: accessHeaders });
+      }
+      return new Response(JSON.stringify({ ok: true, status: res.state }), { status: 200, headers: accessHeaders });
+    }
+    const slug = artifactDataSlug(pathname);
+    if (!slug) return artifactDataJson(404, { ok: false, error: 'Not found.' });
+    const auth = request.headers.get('authorization');
+    let token: string | undefined;
+    if (auth !== null) {
+      const match = /^Bearer\s+(\S+)$/i.exec(auth.trim());
+      if (!match) return artifactDataJson(401, { ok: false, error: 'Owner session expired. Reload the page to sign in again.' });
+      token = match[1];
+    }
+    const body = await cappedJson(request, ARTIFACT_DATA_MAX_BODY);
+    if (body === 'tooBig') return artifactDataJson(413, { ok: false, error: 'Request is too large.' });
+    // The page's own mistake in its row data, said plainly.
+    const rowCheck = body?.op === 'add' ? validateRowData(body.data) : body?.op === 'update' ? validateRowData(body.patch) : null;
+    if (rowCheck && !rowCheck.ok) return artifactDataJson(400, { ok: false, error: rowCheck.error });
+    const req = body ? parseArtifactDataRequest(body) : null;
+    if (!req) return artifactDataJson(400, { ok: false, error: 'Invalid request.' });
+    const args = { slug, req, source: requestSource(request), ...(token !== undefined ? { token } : {}) };
+    try {
+      let res;
+      if (req.op === 'tables' || req.op === 'list') {
+        res = await ctx.runQuery(internal.sync.artifactDataHttpRead, args);
+        // Reads are counted one in READ_SAMPLE (artifacts.ts), so most cost no write.
+        if (res.counted && Math.random() * READ_SAMPLE < 1) {
+          // A count lost to a busy moment only undercounts; the read stands.
+          try {
+            await ctx.runMutation(internal.sync.countArtifactRead, { slug, source: args.source, counted: res.counted });
+          } catch {}
+        }
+      } else {
+        res = await ctx.runMutation(internal.sync.artifactDataHttp, args);
+      }
+      return artifactDataJson(res.status, res.ok ? { ok: true, result: res.result } : { ok: false, error: res.error });
+    } catch {
+      return artifactDataJson(500, { ok: false, error: 'Something went wrong. Try again.' });
+    }
+  }),
+});
 
 // No other site may put these pages in a frame. Framed out of sight, a
 // thread's link and then the Open button of the website's own "Open this in
@@ -91,6 +392,7 @@ http.route({
         'Content-Security-Policy': "default-src 'none'; sandbox",
         // The page and link previews load it from other origins.
         'Cross-Origin-Resource-Policy': 'cross-origin',
+        'Access-Control-Allow-Origin': '*',
       },
     });
   }),
@@ -104,12 +406,17 @@ http.route({
   path: '/relay/verify',
   method: 'POST',
   handler: httpAction(async (ctx, request) => {
-    const b = (await request.json().catch(() => null)) as { nonce?: unknown } | null;
+    const b = await cappedJson(request, 1024);
+    if (b === 'tooBig') return new Response('request body too large', { status: 413 });
     const nonce = typeof b?.nonce === 'string' && /^[0-9a-f]{48}$/.test(b.nonce) ? b.nonce : null;
     const ok = nonce ? await ctx.runMutation(internal.devices.takeRelayCheck, { nonce }) : false;
     return new Response(JSON.stringify({ ok }), { status: ok ? 200 : 404, headers: { 'Content-Type': 'application/json' } });
   }),
 });
+
+// The box-image workflow promoting the image a new box boots, with a GitHub
+// Actions OIDC token (boxImage.ts says what it checks).
+http.route({ path: '/box-image/promote', method: 'POST', handler: promoteRoute });
 
 // The three upload routes below take their one-use ticket the same way
 // (uploads.ts takeUpload): claimed before the body is read, the body read

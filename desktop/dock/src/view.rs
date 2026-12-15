@@ -1,15 +1,18 @@
 // The dock's window: the tree of splits and groups, their bars and tabs, and
 // the press rules that turn a mouse down on a bar, tab or body into a panel
 // drag. Ported from dock/Sources/BearDock/DockView.swift (its comments say why
-// each rule is how it is); DragOverlay.swift is in overlay.rs, the torn-out
-// windows in windows.rs.
+// each rule is how it is); DragOverlay.swift is in view/overlay.rs, the
+// torn-out windows in windows.rs.
+mod overlay;
+
 use crate::content::{DockOptions, SharedContent};
 use crate::model::DockModel;
-use crate::overlay::{self, LandingRun, SpringRun, Tween};
+use crate::motion::{LandingRun, SpringRun, Tween};
 use crate::platform;
 use crate::theme::{DockTheme, GAP};
 use crate::windows::FloatingWindows;
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::prelude::*;
@@ -49,6 +52,14 @@ pub(crate) const BODY_PRESS: PressKind = PressKind {
     from_press: false,
     needs_hold: true,
 };
+
+/// The widest a tab gets beside others, as a browser's: past it the title is
+/// cut short, so the × stays on the tab.
+const MAX_TAB_WIDTH: f32 = 200.;
+
+/// The narrowest a crowded bar squeezes a tab to: its icon, a letter or two
+/// and its ×. Only past that does the strip scroll.
+const MIN_TAB_WIDTH: f32 = 72.;
 
 /// Waiting for the hold or the first 5 points of movement; then which of the
 /// three it became. Swift's HoldDrag.Mode.
@@ -237,6 +248,18 @@ impl DockView {
         keep: f32,
         cx: &mut Context<Self>,
     ) -> Option<dl::Widened> {
+        self.widen_panel_with(panel, width, &|_| keep, cx)
+    }
+
+    /// As [`Self::widen_panel`], with each sibling panel's own minimum width
+    /// from `keep`.
+    pub fn widen_panel_with(
+        &mut self,
+        panel: &str,
+        width: f32,
+        keep: &dyn Fn(&str) -> f32,
+        cx: &mut Context<Self>,
+    ) -> Option<dl::Widened> {
         let content = self.content.clone();
         let available: HashSet<PanelId> = self
             .model
@@ -247,7 +270,7 @@ impl DockView {
             .filter(|p| content.available(p, cx))
             .collect();
         self.model.update(cx, |m, cx| {
-            m.widen_panel(panel, width, keep, &|p: &str| available.contains(p), cx)
+            m.widen_panel_with(panel, width, keep, &|p: &str| available.contains(p), cx)
         })
     }
 
@@ -1151,6 +1174,7 @@ impl DockView {
         } else {
             // Tabs that don't fit scroll, rather than running off the bar's
             // trailing edge where no one could reach them (Ville, 11 Nov 2026).
+            let fresh = !self.tab_scrolls.contains_key(&group.id);
             let (handle, shown) = self
                 .tab_scrolls
                 .entry(group.id.clone())
@@ -1160,8 +1184,16 @@ impl DockView {
                 if let Some(i) = group.panels.iter().position(|p| *p == group.selected) {
                     handle.scroll_to_item(i);
                 }
-                self.tab_scrolls
-                    .insert(group.id.clone(), (handle.clone(), group.selected.clone()));
+                // A new strip's handle doesn't know it scrolls sideways until
+                // it's been drawn once, and spends the request on nothing:
+                // ask again on the next frame, or a tab opened into a narrow
+                // pane could stay with its × out of view (10 Dec 2026).
+                if fresh {
+                    cx.on_next_frame(window, |_, _, cx| cx.notify());
+                } else {
+                    self.tab_scrolls
+                        .insert(group.id.clone(), (handle.clone(), group.selected.clone()));
+                }
             }
             let mut strip = h_flex()
                 .id(ElementId::Name(format!("dock-tabs-{}", group.id).into()))
@@ -1172,15 +1204,22 @@ impl DockView {
                 .gap(px(2.))
                 .overflow_x_scroll()
                 .track_scroll(&handle);
+            // Each tab is capped so a long title is cut short inside it: left
+            // at its full length, a file's tab ran past the bar's end and its
+            // × with it, closable only from the right-click menu (5 Dec 2026).
+            // And a bar too narrow for them all squeezes them, cutting their
+            // titles shorter, before the strip scrolls: held at full width, a
+            // review's tab beside Highlights in a 900-point window ran under
+            // the review's buttons, × and all (10 Dec 2026).
             for panel in &group.panels {
-                strip = strip.child(div().flex_none().child(self.tab(
-                    panel,
-                    *panel == group.selected,
-                    false,
-                    theme,
-                    window,
-                    cx,
-                )));
+                strip = strip.child(
+                    div()
+                        .flex()
+                        .flex_shrink_1()
+                        .min_w(px(MIN_TAB_WIDTH))
+                        .max_w(px(MAX_TAB_WIDTH))
+                        .child(self.tab(panel, *panel == group.selected, false, theme, window, cx)),
+                );
             }
             bar = bar.child(strip);
         }
@@ -1224,6 +1263,11 @@ impl DockView {
                     .id(ElementId::Name(
                         format!("dock-header-close-{}", group.id).into(),
                     ))
+                    // Named for screen readers and the app's scripts, as the
+                    // tooltip's words (a spec presses "Close <title>").
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(format!("Close {title}"))
                     .flex_none()
                     .size(px(24.))
                     .flex()
@@ -1300,6 +1344,9 @@ impl DockView {
             // its end: a web panel's Reload went under the right-hand rail
             // in a narrow pane with two tabs (11 Nov).
             .when(!single, |d| d.min_w(px(0.)).flex_shrink_1())
+            // Fills the floor its slot in the strip keeps (MIN_TAB_WIDTH), so
+            // a short title's tab has no dead gap after it.
+            .when(!single, |d| d.flex_grow_1())
             .when(selected && !single, |d| d.bg(theme.tab_selected))
             .when(!(selected && !single), |d| {
                 d.hover(|s| s.bg(theme.tab_hover))
@@ -1326,6 +1373,8 @@ impl DockView {
                     theme.secondary
                 })
                 .min_w(px(0.))
+                // Takes a short tab's spare room, keeping its × at the end.
+                .when(!single, |d| d.flex_grow_1())
                 .truncate()
                 .child(title),
         );
@@ -1343,6 +1392,9 @@ impl DockView {
                     .rounded(px(4.))
                     .invisible_unless_hover(close_group, selected && !single)
                     .hover(|s| s.bg(theme.tab_selected))
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(format!("Close {title_for_tip}"))
                     .child(
                         svg()
                             .path(Lucide::Close.path())

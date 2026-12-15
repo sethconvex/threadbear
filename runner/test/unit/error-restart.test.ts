@@ -6,10 +6,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { readToken } from '../../src/config.ts';
 import { RunnerClient } from '../../src/client.ts';
-import { patiently } from '../helpers/patience.ts';
+import { PATIENCE_MS, patiently } from '../helpers/patience.ts';
 import { ERROR_EXIT_CODE, ERROR_EXITS, errorExitsPath, readErrorExits, writeErrorExits } from '../../src/error-exits.ts';
 
 const RUNNER_DIR = path.join(import.meta.dirname, '..', '..');
@@ -90,14 +90,28 @@ test('after ERROR_EXITS restarts in the window the next error is only logged, an
     const port = await r.listening;
     await patiently(() => Boolean(readErrorExits(home).tripped));
     assert.ok(readErrorExits(home).tripped, logOf(home));
+    // run/error-exits.json is saved before the warning is logged, so the log
+    // can lag the file by a moment.
+    await patiently(() => /stopped restarting for uncaught errors/.test(logOf(home)));
     assert.match(logOf(home), /stopped restarting for uncaught errors/);
     // Still serving: a client connecting now hears the warning after hello.
     const notices: { level: string; message: string }[] = [];
-    client = await RunnerClient.connect(`ws://127.0.0.1:${port}/rpc`, readToken(home));
-    client.onNotification((method, params) => {
-      if (method === 'runner.notice') notices.push(params);
-    });
-    await client.call('hello', { client: 'test', version: '1' });
+    // On a busy Mac the runner can fail to tell who connected and close with
+    // 4503, which means try again (Crispaul Obana, 30 Nov 2026).
+    const end = Date.now() + PATIENCE_MS;
+    for (;;) {
+      try {
+        client = await RunnerClient.connect(`ws://127.0.0.1:${port}/rpc`, readToken(home));
+        client.onNotification((method, params) => {
+          if (method === 'runner.notice') notices.push(params);
+        });
+        await client.call('hello', { client: 'test', version: '1' });
+        break;
+      } catch (e) {
+        client?.close();
+        if (!/\(4503\)/.test(String(e)) || Date.now() > end) throw e;
+      }
+    }
     await patiently(() => notices.some((n) => /stopped restarting for them/.test(n.message)));
     const warned = notices.find((n) => /stopped restarting for them/.test(n.message));
     assert.equal(warned?.level, 'warning', JSON.stringify(notices));
@@ -158,7 +172,11 @@ test('a runner nothing supervises (a test, one started by hand) logs the error a
   const r = startRunner(home, { THREADBEAR_TEST_THROW: 'rejection', THREADBEAR_TEST_THROW_MS: '100' }, false);
   try {
     await r.listening;
-    await patiently(() => /ERROR unhandled rejection/.test(logOf(home)));
+    // For the line after the error, not the error: the log is written a line
+    // at a time, and looking just after the error's line came, the next one
+    // wasn't always there yet (24 Nov, a full run on the cloud box).
+    await patiently(() => /nothing would start this runner again/.test(logOf(home)));
+    assert.match(logOf(home), /ERROR unhandled rejection/);
     assert.match(logOf(home), /nothing would start this runner again, so it carries on/);
     assert.equal(r.proc.exitCode, null);
     assert.deepEqual(readErrorExits(home), { exits: [] });

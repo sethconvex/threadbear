@@ -59,8 +59,8 @@ export function callerFrom(key: string, ownerKeys: string | undefined | (string 
 
 /**
  * A box key reaches its one thread only. `threadId` is the thread the row
- * belongs to; a check that doesn't say (a schedule, a Pocket card) is
- * refused to a box. Any other caller passes.
+ * belongs to; a check that doesn't say (a schedule) is refused to a box.
+ * Any other caller passes.
  */
 export function ownThreadOnly(c: Caller, threadId: string | undefined): boolean {
   return c.owner || !c.box || (threadId !== undefined && threadId === c.box.threadId);
@@ -160,26 +160,23 @@ export function mayFinish(c: Caller, cmd: { runnerId: string; threadId?: string 
   return mayTake(c, cmd);
 }
 
-/**
- * Pocket cards are one deck for the phone, but a runner key sees and
- * changes only the cards its own runner filed: the deck holds what Mike
- * takes out with him (addresses, booking codes). A card with no runnerId
- * was filed with the owner key, or before runner keys.
- */
-export function ownsCard(c: Caller, card: { runnerId?: string }): boolean {
-  // A box files no cards (BOX_CALLS), so it owns none.
-  return c.owner || (!c.box && card.runnerId === c.runnerId);
-}
-
 // Every runner-facing function (sync.ts and relay.ts) and who may call it. A unit test
 // checks this names exactly the functions sync.ts exports, so a new one
 // can't go in without being sorted, and docs/protocol.md's table follows it.
 //   owner:  the owner key only.
-//   own:    any key, for its own runnerId and its own threads, schedules,
-//           commands and cards (the owner for anyone's).
+//   own:    any key, for its own runnerId and its own threads, schedules
+//           and commands (the owner for anyone's).
 //   shared: any key; nothing in it is another runner's to protect.
 export type Access = 'owner' | 'own' | 'shared';
 export const ACCESS: Record<string, Access> = {
+  manageArtifact: 'owner',
+  artifactData: 'owner',
+  artifactDataWatch: 'owner',
+  artifactAccessRequests: 'owner',
+  artifactVisibilityOf: 'owner',
+  artifactsList: 'owner',
+  artifactPreview: 'owner',
+  resolveArtifactAccessRequest: 'owner',
   upsertThreads: 'own',
   setPresence: 'own',
   removeThreads: 'own',
@@ -250,9 +247,6 @@ export const ACCESS: Record<string, Access> = {
   offerMemory: 'own',
   memoryOffers: 'owner',
   takeMemoryOffers: 'owner',
-  savePocketCard: 'own',
-  removePocketCard: 'own',
-  pocketCards: 'own',
   pendingCommands: 'own',
   takeCommand: 'own',
   finishCommand: 'own',
@@ -262,6 +256,17 @@ export const ACCESS: Record<string, Access> = {
   // itself first for his new threads from the phone.
   runnerOrder: 'owner',
   setRunnerOrder: 'owner',
+  // Starred models in the model picker (API 116): every runner can read them
+  // for its desktop app; only the main Mac's key (and paired phones) writes.
+  starredModels: 'shared',
+  setStarredModels: 'owner',
+  // Cross-device user preferences (API 118): every runner can read them for
+  // its desktop app; only the main Mac's key (and paired phones) writes.
+  userPrefs: 'shared',
+  setUserPrefs: 'owner',
+  // Project tasks (API 122): each runner its own projects' tasks.
+  projectTasks: 'own',
+  putProjectTasks: 'own',
   threadIndexSince: 'owner',
   otherRunnersThreads: 'owner',
   addRunnerKey: 'owner',
@@ -284,11 +289,14 @@ export const ACCESS: Record<string, Access> = {
   pictureUploadUrl: 'owner',
   discardPictures: 'owner',
   remoteAccounts: 'owner',
+  remotePools: 'owner',
   // Full sync (API 52): a runner writes its own threads' tool output, and only
   // the main Mac's runner reads another runner's.
   remoteBody: 'owner',
   // The pictures pasted into another runner's messages, with their URLs (API 87).
   picturesAtSeqs: 'owner',
+  // Another runner's design review stills, clips, sounds and HTML files (API 131).
+  reviewImages: 'owner',
   // Asking another runner (relay.ts): a runner key files and reads back its
   // own requests; only the main Mac's runner reads any and answers them.
   fileRequest: 'own',
@@ -302,6 +310,7 @@ export const ACCESS: Record<string, Access> = {
   startMove: 'owner',
   cancelMove: 'owner',
   moves: 'own',
+  move: 'own',
   moveInfo: 'own',
   moveReady: 'own',
   moveFrozen: 'own',
@@ -328,6 +337,8 @@ export const ACCESS: Record<string, Access> = {
   boxCloudToken: 'own',
   mintBootToken: 'owner',
   archiveBox: 'owner',
+  // Deleting an archived thread on a virtual runner, from the Mac app.
+  deleteThread: 'owner',
   boxSaved: 'own',
 };
 
@@ -530,7 +541,7 @@ const OTHER_HORIZON_MS = 31 * DAY;
 const SKEW_MS = HOUR;
 
 type UsageWindowDoc = { kind: string; title: string; remainingPercent: number; resetsAt?: string; detail?: string };
-export type UsageDoc = { windows: UsageWindowDoc[]; readAt: string; source: string; stale?: boolean; blocked?: boolean; notice?: string };
+export type UsageDoc = { windows: UsageWindowDoc[]; readAt: string; source: string; stale?: boolean; blocked?: boolean; spendLimitUntil?: string; notice?: string };
 
 /**
  * A runner key's usage reading as it may stand: read no later than now
@@ -579,7 +590,7 @@ export function impossibleUsage(u: UsageDoc, now: number): boolean {
  * runner needs to run its one thread, and nothing more. Each is also 'own'
  * or 'shared' in ACCESS, and each checks the thread as the function's own
  * rule says (ownThreadOnly). Not here, so refused: everything owner-only,
- * schedules, Pocket, projects, logins and their readings (the service sets
+ * schedules, projects, logins and their readings (the service sets
  * a box's login), pools, shared memory (Mike's own notes, and a box runs
  * code nobody has read), presence, prune and machine figures. A new thread
  * from a box goes through fileRequest, which asks Mike with a card.
@@ -609,6 +620,7 @@ export const BOX_CALLS: ReadonlySet<string> = new Set([
   'runnerRequest',
   'closeRequest',
   'moves',
+  'move',
   'moveInfo',
   'moveReady',
   'moveFrozen',
@@ -629,7 +641,7 @@ export const BOX_CALLS: ReadonlySet<string> = new Set([
  * save (lib.ts keyUsed). runner-access.test.ts checks this against the
  * functions themselves.
  */
-export const BOX_READS: ReadonlySet<string> = new Set(['threadsOf', 'sharedThreads', 'messageHeads', 'replyImages', 'shareImages', 'pendingCommands', 'runnerRequest', 'moves', 'moveChunks']);
+export const BOX_READS: ReadonlySet<string> = new Set(['threadsOf', 'sharedThreads', 'messageHeads', 'replyImages', 'shareImages', 'pendingCommands', 'runnerRequest', 'moves', 'move', 'moveChunks']);
 
 /** The gate at the top of every function. One not in ACCESS is owner-only; a box key has BOX_CALLS alone. */
 export function mayCall(c: Caller, fn: string): boolean {
@@ -641,7 +653,7 @@ export function mayCall(c: Caller, fn: string): boolean {
 // What a runner key gets back from something that isn't its own. The kind
 // is what the runner looks for (runner/src/sync.ts forbiddenText) to turn
 // the feature off quietly rather than retrying. Never names another
-// runner's id, thread or card: a refusal mustn't tell a key what it can't see.
+// runner's id or thread: a refusal mustn't tell a key what it can't see.
 export const FORBIDDEN = 'forbidden';
 export function forbiddenMessage(what: string): string {
   return `This runner's key can't ${what}.`;

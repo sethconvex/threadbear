@@ -56,11 +56,13 @@ export class ClaudeNormalizer {
   private authFailed = false; // this turn's login was refused (signed out, or its session ran out)
   private afterCompact = false;
   private agentTasks = new Set<string>(); // task ids that are sub-agents
+  private agentRuns = new Map<string, string>(); // newest native run_id for each task
   // The Agent call's tool_use_id -> its task id, and the model last reported
   // for each: a sub-agent's own messages name their tool_use_id, not the task.
   private agentByToolUse = new Map<string, string>();
   private agentModels = new Map<string, string>();
   private model?: string; // the session's model, from init
+  private answered = false; // it sent an init or a result: the CLI got going
   private contextNow?: number; // tokens in the context at the last model call
 
   constructor(ctx: NormalizerContext) {
@@ -85,6 +87,7 @@ export class ClaudeNormalizer {
         this.lifecycle = true;
         if (typeof msg.command_uuid === 'string' && ['queued', 'started', 'cancelled'].includes(msg.state)) out.push({ kind: 'messageState', id: msg.command_uuid, state: msg.state });
         if (msg.state === 'started') {
+          if (this.turn === 'none') this.ctx.beginTurn?.();
           this.turn = 'user';
           if (typeof msg.command_uuid === 'string') this.command = msg.command_uuid;
           this.flushNote(out);
@@ -129,6 +132,7 @@ export class ClaudeNormalizer {
   // answering a message the runner sent is a turn the CLI started itself.
   private turnStarting(out: AdapterOutput[]): void {
     if (this.turn !== 'none') return;
+    this.ctx.beginTurn?.();
     const own = this.lifecycle || this.unanswered === 0;
     this.turn = own ? 'own' : 'user';
     if (own) {
@@ -145,8 +149,13 @@ export class ClaudeNormalizer {
   }
 
   private system(msg: AnyMsg, out: AdapterOutput[]): void {
-    if (typeof msg.subtype === 'string' && msg.subtype.startsWith('task_')) this.subagentTask(msg, out);
+    if (typeof msg.subtype === 'string' && msg.subtype.startsWith('task_')) {
+      const before = typeof msg.task_id === 'string' ? this.agentRuns.get(msg.task_id) : undefined;
+      if (before && typeof msg.run_id === 'string' && msg.run_id < before) return;
+      this.subagentTask(msg, out);
+    }
     if (msg.subtype === 'init' && typeof msg.session_id === 'string') {
+      this.answered = true;
       out.push({ kind: 'session', nativeSessionId: msg.session_id, model: msg.model });
       if (typeof msg.model === 'string') this.model = msg.model;
       // The version of the CLI running this session, so CLI updates know
@@ -191,11 +200,13 @@ export class ClaudeNormalizer {
   private subagentTask(msg: AnyMsg, out: AdapterOutput[]): void {
     const id = typeof msg.task_id === 'string' ? msg.task_id : '';
     if (!id) return;
+    const runId = typeof msg.run_id === 'string' ? msg.run_id : undefined;
     if (msg.subtype === 'task_started') {
       if (msg.task_type !== 'local_agent' && msg.task_type !== 'remote_agent' && !msg.subagent_type) return;
       if (msg.ambient || msg.skip_transcript) return;
       this.agentTasks.add(id);
-      const update: SubagentUpdate = { id, started: true, status: 'running', background: msg.is_backgrounded === true };
+      if (runId) this.agentRuns.set(id, runId);
+      const update: SubagentUpdate = { id, ...(runId ? { runId } : {}), started: true, status: 'running', background: msg.is_backgrounded === true };
       if (typeof msg.tool_use_id === 'string') {
         update.itemId = msg.tool_use_id;
         this.agentByToolUse.set(msg.tool_use_id, id);
@@ -212,17 +223,18 @@ export class ClaudeNormalizer {
       if (msg.subtype !== 'task_progress' || typeof msg.subagent_type !== 'string') return;
       this.agentTasks.add(id);
     }
+    if (runId) this.agentRuns.set(id, runId);
     if (msg.subtype === 'task_progress') {
       // description here is the CLI's running line ("Running npm test");
       // summary, when the CLI makes one, says it better.
-      const update: SubagentUpdate = { id };
+      const update: SubagentUpdate = { id, ...(runId ? { runId } : {}) };
       const activity = typeof msg.summary === 'string' && msg.summary.trim() ? msg.summary : msg.description;
       if (typeof activity === 'string' && activity.trim()) update.activity = oneLineNote(activity);
       if (typeof msg.usage?.tool_uses === 'number') update.toolUses = msg.usage.tool_uses;
       out.push({ kind: 'subagent', update });
     } else if (msg.subtype === 'task_updated') {
       const p = (msg.patch ?? {}) as AnyMsg;
-      const update: SubagentUpdate = { id };
+      const update: SubagentUpdate = { id, ...(runId ? { runId } : {}) };
       const status = subagentStatus(p.status);
       if (status) update.status = status;
       if (p.is_backgrounded === true) update.background = true;
@@ -230,7 +242,7 @@ export class ClaudeNormalizer {
       if (status === 'failed' && typeof p.error === 'string' && p.error) update.summary = oneLineNote(p.error);
       if (update.status || update.background || update.description) out.push({ kind: 'subagent', update });
     } else if (msg.subtype === 'task_notification') {
-      const update: SubagentUpdate = { id, status: subagentStatus(msg.status) ?? 'completed' };
+      const update: SubagentUpdate = { id, ...(runId ? { runId } : {}), status: subagentStatus(msg.status) ?? 'completed' };
       if (typeof msg.summary === 'string' && msg.summary.trim()) update.summary = oneLineNote(msg.summary);
       if (typeof msg.usage?.tool_uses === 'number') update.toolUses = msg.usage.tool_uses;
       out.push({ kind: 'subagent', update });
@@ -442,10 +454,11 @@ export class ClaudeNormalizer {
 
   // Big output (Bash over about 30 KB) is saved by the CLI to a file in the
   // account's folder, and the result only holds a preview. Keep a copy of
-  // the full output in the thread and point at it.
+  // the full output in the thread and point at it. Only the CLI's own field
+  // says where: the path in a preview's text is whatever the tool printed
+  // (an agent can print one naming any file), so it's never followed.
   private persistedOutput(id: string, text: string, tur: AnyMsg | undefined): { text: string; truncated: boolean; blobPath?: string } | null {
-    let src = typeof tur?.persistedOutputPath === 'string' ? (tur.persistedOutputPath as string) : '';
-    if (!src && text.startsWith('<persisted-output>')) src = /Full output saved to: (.+)/.exec(text)?.[1]?.trim() ?? '';
+    const src = typeof tur?.persistedOutputPath === 'string' ? (tur.persistedOutputPath as string) : '';
     if (!src) return null;
     const blobPath = this.ctx.copyBlob(id, src);
     const r = truncateText(text, id, this.ctx);
@@ -482,11 +495,12 @@ export class ClaudeNormalizer {
 
   // The account's room left, which the CLI reports with every model call.
   // It goes to the UsageStore; status "rejected" means the login is at its
-  // limit, and a turn that then fails failed on it.
+  // limit, and a turn that then fails failed on it, unless it is carrying on
+  // with extra usage (onExtraUsage).
   private rateLimit(msg: AnyMsg, out: AdapterOutput[]): void {
     const reading = rateLimitReading(msg.rate_limit_info);
     if (!reading) return;
-    if (reading.blocked) this.limitRejected = true;
+    if (msg.rate_limit_info.status === 'rejected' && !onExtraUsage(msg.rate_limit_info)) this.limitRejected = true;
     out.push({ kind: 'limits', ...reading });
   }
 
@@ -544,6 +558,10 @@ export class ClaudeNormalizer {
     const window = contextWindowOf(msg.modelUsage, this.model);
     if (window !== undefined && this.contextNow !== undefined) out.push({ kind: 'context', contextTokens: this.contextNow, contextWindow: window });
     out.push({ kind: 'result', result });
+    // A result with no init before it (for example a resume the CLI refused)
+    // still means the CLI launched: do not count it as a failed start.
+    if (!this.answered) out.push({ kind: 'cliVersion' });
+    this.answered = true;
   }
 }
 
@@ -552,7 +570,7 @@ export class ClaudeNormalizer {
 // A login the CLI couldn't use, when the made-up assistant message saying
 // so didn't come first: "Failed to authenticate: OAuth session expired and
 // could not be refreshed", "Invalid API key · Please run /login".
-export const AUTH_TEXT = /failed to authenticate|oauth (session|token) (has )?expired|authentication_error|invalid api key|please run \/login|not logged in/i;
+export const AUTH_TEXT = /failed to authenticate|oauth (session|token) (has )?expired|authentication_error|invalid api key|please run \/login|not logged in|disabled claude subscription access|can't use your claude subscription|payment is past due/i;
 
 // What a failed turn says when the API couldn't be reached at all, after
 // the CLI's own retries: its connection-error messages ("API Error: Can't
@@ -562,7 +580,7 @@ export const AUTH_TEXT = /failed to authenticate|oauth (session|token) (has )?ex
 // (a 500, overloaded) isn't one: those are real answers, not a lost line.
 export const NETWORK_TEXT = /^API Error: (Can't reach the API server|No internet route|Connection dropped|Connection refused|Unable to connect to API|Connection error|Request timed out)/i;
 
-export const USAGE_LIMIT_TEXT = /hit your (usage )?limit|usage limit reached|rate_limit_error/i;
+export const USAGE_LIMIT_TEXT = /hit your (?:usage |individual spend |5[- ]hour |weekly |fable |opus |sonnet |haiku |mythos )?limit|usage limit reached|rate_limit_error/i;
 
 // Claude's single-window rateLimitType names, as protocol windows.
 const RATE_LIMIT_WINDOWS: Record<string, { kind: UsageWindow['kind']; title: string }> = {
@@ -586,11 +604,76 @@ function usageWindow(type: string, utilization: unknown, resetsAt: unknown): Usa
   return w;
 }
 
+// get_usage sends percentages, unlike a turn's fractions. Some releases
+// expose precise figures only on the server rows, others only the named
+// windows. Merge by title so a partial list cannot hide the plan's week.
+export function parseClaudeUsage(reply: AnyMsg | null, email?: string): Extract<AdapterOutput, { kind: 'limits' }> | null {
+  const limits = reply?.rate_limits;
+  if (reply?.rate_limits_available !== true || !limits) return null;
+  const byTitle = new Map<string, UsageWindow>();
+  function addWindow(shape: Pick<UsageWindow, 'title' | 'kind'>, row: AnyMsg | null | undefined) {
+    if (!row) return;
+    const used = [row.percent_precise, row.utilization_precise, row.percent, row.utilization].find(Number.isFinite);
+    if (used === undefined) return;
+    const window: UsageWindow = { ...shape, remainingPercent: Math.max(0, Math.min(100, Math.round((100 - used) * 100) / 100)) };
+    if (typeof row.resets_at === 'string' && Number.isFinite(Date.parse(row.resets_at))) window.resetsAt = new Date(row.resets_at).toISOString();
+    byTitle.set(shape.title, window);
+  }
+  function addModel(name: unknown, row: AnyMsg) {
+    if (typeof name === 'string' && name.trim()) addWindow({ kind: 'weekly_model', title: 'Weekly ' + name.trim() }, row);
+  }
+  for (const [field, shape] of Object.entries(RATE_LIMIT_WINDOWS)) addWindow(shape, limits[field]);
+  if (Array.isArray(limits.model_scoped)) {
+    for (const row of limits.model_scoped) addModel(row?.display_name, row);
+  }
+  if (Array.isArray(limits.limits)) {
+    for (const row of limits.limits) {
+      if (row?.kind === 'session') addWindow(RATE_LIMIT_WINDOWS.five_hour!, row);
+      if (row?.kind === 'weekly_all') addWindow(RATE_LIMIT_WINDOWS.seven_day!, row);
+      if (row?.kind === 'weekly_scoped') addModel(row.scope?.model?.display_name ?? row.scope?.surface?.display_name, row);
+    }
+  }
+  const windows = [...byTitle.values()];
+  const planWindows = windows.filter((w) => w.kind !== 'weekly_model');
+  if (!planWindows.length) return null;
+  const blocked = planWindows.some((w) => w.remainingPercent < 1) && !canUseExtraUsage(limits.extra_usage);
+  const aside = windows.filter((w) => w.kind === 'weekly_model').map((w) => w.title);
+  const result: Extract<AdapterOutput, { kind: 'limits' }> = { kind: 'limits', windows, blocked };
+  if (aside.length) result.aside = aside;
+  if (email?.includes('@')) result.email = email;
+  const plan = reply.subscription_type;
+  if (typeof plan === 'string' && plan.trim()) result.plan = plan.charAt(0).toUpperCase() + plan.slice(1);
+  return result;
+}
+
+function canUseExtraUsage(extra: AnyMsg | null | undefined): boolean {
+  if (extra?.is_enabled !== true || extra.spend_limit_reached || extra.user_disabled || extra.credits_can_pay === 'no') return false;
+  if (extra.utilization >= 100) return false;
+  const { monthly_limit: limit, used_credits: spent } = extra;
+  return !(Number.isFinite(limit) && limit >= 0 && Number.isFinite(spent) && spent >= limit);
+}
+
+// Past the plan's limit but carrying on with billed extra usage: the CLI
+// still marks the plan window "rejected", with isUsingOverage true (or
+// overageStatus "allowed" / "allowed_warning" on older CLIs that omit
+// isUsingOverage). While extra usage is active and not itself rejected,
+// turns continue and the login is not blocked.
+export function onExtraUsage(info: AnyMsg | undefined): boolean {
+  if (!info || typeof info !== 'object') return false;
+  if (info.overageStatus === 'rejected') return false;
+  if (typeof info.isUsingOverage === 'boolean') return info.isUsingOverage;
+  // Without isUsingOverage, don't let an account-level overageStatus hide a
+  // model-specific rejection (e.g. Fable's weekly window).
+  const rejected = typeof info.rateLimitType === 'string' ? RATE_LIMIT_WINDOWS[info.rateLimitType] : undefined;
+  if (rejected?.kind === 'weekly_model') return false;
+  return info.status === 'rejected' && (info.overageStatus === 'allowed' || info.overageStatus === 'allowed_warning');
+}
+
 // A rate_limit_event's rate_limit_info as a reading. The CLI sends
 // unifiedWindows (five_hour, seven_day and, for logins that have it,
 // seven_day_overage_included) though sdk.d.ts doesn't list
 // it; without it, the documented single rateLimitType and utilization.
-export function rateLimitReading(info: AnyMsg | undefined): { windows: UsageWindow[]; blocked: boolean } | undefined {
+export function rateLimitReading(info: AnyMsg | undefined): { windows: UsageWindow[]; blocked?: boolean; blockedUntil?: number } | undefined {
   if (!info || typeof info !== 'object') return undefined;
   const windows: UsageWindow[] = [];
   const unified = info.unifiedWindows;
@@ -604,8 +687,25 @@ export function rateLimitReading(info: AnyMsg | undefined): { windows: UsageWind
     const win = usageWindow(info.rateLimitType, info.utilization, info.resetsAt);
     if (win) windows.push(win);
   }
-  const blocked = info.status === 'rejected';
+  const blocked = info.status === 'rejected' && !onExtraUsage(info);
+  const rejected = typeof info.rateLimitType === 'string' ? RATE_LIMIT_WINDOWS[info.rateLimitType] : undefined;
+  if (blocked && rejected?.kind === 'weekly_model') {
+    const at = windows.findIndex((w) => w.title === rejected.title);
+    const window = { ...usageWindow(info.rateLimitType, 1, info.resetsAt), ...windows[at], ...rejected, remainingPercent: 0 };
+    // Preserve the rejection for this turn via limitRejected, but don't
+    // publish it as blocking every model on the login.
+    if (at === -1) windows.push(window);
+    else windows[at] = window;
+    return { windows };
+  }
   if (!windows.length && typeof info.status !== 'string') return undefined;
+  // Rejected with no window at its limit to say when it ends (a
+  // rateLimitType not listed above, like "overage", or no utilization):
+  // the event's own reset does, so it ends even when the CLI
+  // cannot read the plan (UsageStore.record).
+  const resetsAt = info.resetsAt ?? (info.rateLimitType === 'overage' ? info.overageResetsAt : undefined);
+  const unexplained = blocked && !windows.some((w) => w.remainingPercent < 1 && w.resetsAt);
+  if (unexplained && typeof resetsAt === 'number' && Number.isFinite(resetsAt) && resetsAt > 0) return { windows, blocked, blockedUntil: resetsAt * 1000 };
   return { windows, blocked };
 }
 

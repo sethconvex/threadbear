@@ -4,12 +4,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { runnerKeysCommand, remoteCommand, REMOTE_ADMIN_CHECK, convexScratchDir, sshTrouble } from '../../src/runner-keys.ts';
 import { spawnSync } from 'node:child_process';
 import { convexPoster } from '../../src/sync.ts';
 
-const URL_ = 'https://opulent-moose-249.ap-southeast-2.convex.cloud';
+const URL_ = 'https://demo-bear-123.ap-southeast-2.convex.cloud';
 
 const OWN_ID = 'laptop000001';
 
@@ -32,7 +32,6 @@ function setup(remoteJson: unknown = { sync: { url: URL_, runnerId: 'cb921b2447e
     runnerKeys: [{ kind: 'key', id: 'runnerKeys:1', version: 'v1', runnerId: 'cb921b2447ea', name: 'mac-mini', createdAt: '2026-11-05T00:00:00Z', mainMac: false }],
     schedules: [{ kind: 'schedule', id: 'schedules:1', version: 'u', scheduleId: 'S', runnerId: OWN_ID, title: 'Nightly', text: 'rm -rf ~', cwd: '/', permissionMode: 'full', createdAt: 'c' }],
     runnerSchedules: [],
-    cards: [{ kind: 'card', id: 'pocketCards:1', version: 'u', title: 'Deploy', threadId: 'T', updatedAt: 'u' }],
     messages: [{ kind: 'message', id: 'messages:9', version: '9', threadId: 'T', seq: 5, text: 'planted' }],
     replyImages: [{ kind: 'picture', id: 'replyImages:3', version: '3', table: 'replyImages', threadId: 'T', seq: 6, path: 'p.png' }],
     shareImages: [],
@@ -272,8 +271,8 @@ test('tb runner add warns when the other Mac also has a deploy key or a Convex l
   assert.match(out, /convex logout/);
   // Revoke on Convex's side first, by name, then rotate: deleting a file revokes nothing.
   assert.match(out, /[Rr]evoke/);
-  assert.match(out, /deployment token delete threadbear-panel-mac-mini-abc123 --deployment opulent-moose-249/);
-  assert.match(out, /https:\/\/dashboard\.convex\.dev\/d\/opulent-moose-249\/settings/);
+  assert.match(out, /deployment token delete threadbear-panel-mac-mini-abc123 --deployment demo-bear-123/);
+  assert.match(out, /https:\/\/dashboard\.convex\.dev\/d\/demo-bear-123\/settings/);
   assert.match(out, /rotate-owner/);
   // Where a CLI login likely came from, and that rotating isn't always needed.
   assert.match(out, /earlier npx convex login/);
@@ -302,7 +301,7 @@ test("tb runner check on a Mac with a runner key says if a deploy key is still t
   // The Convex panel's cached deploy keys count too.
   fs.rmSync(path.join(s.cfg.home, 'secrets', 'convex-deploy.env'));
   fs.mkdirSync(path.join(s.cfg.home, 'secrets', 'convex-panels'));
-  fs.writeFileSync(path.join(s.cfg.home, 'secrets', 'convex-panels', 'opulent-moose-249.json'), JSON.stringify({ name: 'threadbear-panel-mac-mini-ff00aa', adminKey: 'prod:secret' }));
+  fs.writeFileSync(path.join(s.cfg.home, 'secrets', 'convex-panels', 'demo-bear-123.json'), JSON.stringify({ name: 'threadbear-panel-mac-mini-ff00aa', adminKey: 'prod:secret' }));
   s.printed.length = 0;
   assert.equal(await runnerKeysCommand(s.cfg, ['check'], {}, s.deps), 1);
   assert.match(s.printed.join('\n'), /threadbear-panel-mac-mini-ff00aa/);
@@ -396,7 +395,7 @@ test('tb runner audit numbers what the old shared key could have left, and --dro
   // Asked with this Mac's own runner id, so a key made for it is flagged.
   assert.equal(s.calls.find((c) => c.fn === 'sync:audit' && c.args.section === 'runnerKeys')!.args.ownRunnerId, OWN_ID);
   // Rows by number, against the same snapshot: the exact rows and the versions shown.
-  assert.equal(await runnerKeysCommand(s.cfg, ['audit'], { remove: ['1,3,6'], snapshot: snap }, s.deps), 0);
+  assert.equal(await runnerKeysCommand(s.cfg, ['audit'], { remove: ['1,3,5'], snapshot: snap }, s.deps), 0);
   const removed = s.calls.find((c) => c.fn === 'sync:auditRemove')!.args.rows;
   assert.deepEqual(removed, [{ kind: 'token', id: 'tokens:1', version: 'v1' }, { kind: 'schedule', id: 'schedules:1', version: 'u' }, { kind: 'message', id: 'messages:9', version: '9' }]);
   // A runner key's own schedules changing doesn't change the snapshot.
@@ -442,7 +441,7 @@ test("rotate-owner won't run while Convex lists a deploy key this Mac didn't mak
   const out = s.printed.join('\n');
   assert.match(out, /threadbear-runner-mac-mini/);
   assert.match(out, /threadbear-runner,/);
-  assert.match(out, /dashboard\.convex\.dev\/d\/opulent-moose-249\/settings/);
+  assert.match(out, /dashboard\.convex\.dev\/d\/demo-bear-123\/settings/);
   assert.match(out, /CLI login/);
   assert.doesNotMatch(out, /\u001b/);
   assert.doesNotMatch(out, /token delete x; curl/);

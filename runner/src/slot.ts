@@ -78,14 +78,14 @@
 // movedIn, unvouched).
 import fs from 'node:fs';
 import path from 'node:path';
-import { BORROW_FILE, BORROW_PREFIX, parseBorrower, type Borrower } from './borrows.ts';
+import { BORROW_FILE, BORROW_PREFIX, parseBorrower, type Borrower } from './borrow-marks.ts';
 import { listCheckouts, readPlainFile, realpath, SPARE, type Checkout, type WorktreeRecord } from './worktrees.ts';
 
 export const SLOT_FIELDS = ['removedAt', 'cleanupOwed', 'spare', 'tornDownAt'] as const;
 export type SlotField = (typeof SLOT_FIELDS)[number];
 type Raw = Partial<Record<SlotField, unknown>>;
 
-export type SlotMarks = {
+type SlotMarks = {
   tornDownAt?: string;
   stray?: Raw;
 };

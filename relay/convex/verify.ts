@@ -1,3 +1,5 @@
+import { relayResponse } from '../../convex/relayResponse.ts';
+
 // How /register (http.ts) tells a real Threadbear backend from someone
 // scripting it. Plain TypeScript with no Convex imports, so the runner's
 // unit tests can check it.
@@ -31,9 +33,9 @@ export function convexSite(raw: string | undefined): string | null {
   return `https://${u.hostname}`;
 }
 
-export const VERIFY_TIMEOUT_MS = 5_000;
+const VERIFY_TIMEOUT_MS = 5_000;
 // A yes is `{"ok":true}`; anything much longer isn't one.
-const MAX_ANSWER_BYTES = 1_024;
+
 
 // Whether the deployment says the nonce is its own: a 200 with
 // `{ ok: true }` from its /relay/verify. A timeout, an error or any other
@@ -49,61 +51,21 @@ const MAX_ANSWER_BYTES = 1_024;
 // ignores that option. Any other relay fetch whose address comes from a
 // caller must do the same.
 export async function deploymentVouches(site: string, nonce: string, fetcher: typeof fetch = fetch): Promise<boolean> {
-  const url = `${site}/relay/verify`;
-  const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), VERIFY_TIMEOUT_MS);
-  try {
-    const res = await fetcher(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ nonce }), redirect: 'error', signal: abort.signal });
-    if (res.redirected || res.url !== url || res.status !== 200) {
-      await res.body?.cancel().catch(() => {});
-      return false;
-    }
-    const text = await boundedText(res, MAX_ANSWER_BYTES);
-    if (text === null) return false;
-    const b = JSON.parse(text) as { ok?: unknown } | null;
-    return b?.ok === true;
-  } catch {
-    return false;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-// The body as text, or null past `max` bytes (stops reading there).
-async function boundedText(res: Response, max: number): Promise<string | null> {
-  if (!res.body) return '';
-  const reader = res.body.getReader();
-  const parts: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > max) {
-      await reader.cancel().catch(() => {});
-      return null;
-    }
-    parts.push(value);
-  }
-  const all = new Uint8Array(size);
-  let at = 0;
-  for (const p of parts) {
-    all.set(p, at);
-    at += p.byteLength;
-  }
-  return new TextDecoder().decode(all);
+  const response = await relayResponse(`${site}/relay/verify`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ nonce }) }, fetcher, VERIFY_TIMEOUT_MS, 1024);
+  return response.valid && response.status === 200 && response.body.ok === true;
 }
 
 // What /register (http.ts) does before it registers: the read-only check
 // that a registration could succeed, then a call-back charged to the
 // relay's budget first (relay.ts startCheck, which says why) and released
-// once answered (endCheck, which also holds off a deployment that said no).
-// Nothing is called back that wasn't charged. 'full': the deployment's or
-// the day's registrations are used up; 'limited': the call-back budget is.
+// once answered (endCheck). Nothing is called back that wasn't charged,
+// and whatever the answer, nothing is kept about it. 'full': the
+// deployment's or the day's registrations are used up; 'limited': the
+// call-back budget is.
 export type CheckDeps<Check> = {
   mayRegister: () => Promise<boolean>;
   startCheck: () => Promise<{ check: Check } | 'limited'>;
-  endCheck: (check: Check, vouched: boolean) => Promise<unknown>;
+  endCheck: (check: Check) => Promise<unknown>;
   vouches: () => Promise<boolean>;
 };
 export async function checkRegistration<Check>(deps: CheckDeps<Check>): Promise<'full' | 'limited' | 'no' | 'yes'> {
@@ -115,7 +77,7 @@ export async function checkRegistration<Check>(deps: CheckDeps<Check>): Promise<
     vouched = await deps.vouches();
   } finally {
     // If this fails, the check stops counting after CHECK_LEASE_MS anyway.
-    await deps.endCheck(started.check, vouched).catch(() => {});
+    await deps.endCheck(started.check).catch(() => {});
   }
   return vouched ? 'yes' : 'no';
 }

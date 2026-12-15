@@ -122,8 +122,11 @@ export function step(name, cmd, args, opts, io = {}) {
 // step itself going wrong: a connection that timed out, was reset or refused,
 // or a host name that didn't resolve. On 9 Nov 2026 a fork's website upload
 // lost its connection to Convex's storage once (UND_ERR_CONNECT_TIMEOUT) and
-// failed the whole backend deploy (teodorboev's fork).
-const NETWORK_DROP = /fetch failed|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|socket hang up/;
+// failed the whole backend deploy (teodorboev's fork). "Could not reach
+// component": the static-hosting CLI swallows the underlying `convex run`
+// network error behind that message, so a transient drop there says only
+// that. A real misconfiguration still fails all tries.
+const NETWORK_DROP = /fetch failed|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|socket hang up|Could not reach component/;
 export function networkDropped(text) {
   return NETWORK_DROP.test(text);
 }
@@ -182,7 +185,7 @@ export function remoteChecks(hosts, root, opts, io = {}) {
   // The deploy's own Node, which check.sh would otherwise take as the pinned
   // nvm path (an install with --node elsewhere has none there), here and as
   // what it uses on a fallback run.
-  const env = { ...opts.env, THREADBEAR_CHECK_HOST: hosts.join(','), THREADBEAR_NODE: node, THREADBEAR_CHECK_BUSY_EXIT: String(UNAVAILABLE_EXIT) };
+  const env = { ...opts.env, THREADBEAR_CHECK_HOST: hosts.join(','), THREADBEAR_NODE: node, THREADBEAR_CHECK_BUSY_EXIT: String(UNAVAILABLE_EXIT), THREADBEAR_CHECK_TRUST_RELEASE: 'off' };
   // Each try is classified the same way, the second included (Codex, 9 Nov).
   const run = (name) => {
     try {
@@ -250,8 +253,28 @@ function readOr(file) {
 }
 
 // node --test's summary names each failure as "test at <file>:<line>:<col>".
+// Tests registered via a helper (like testSkippedOnWindows in
+// test/helpers/platform.ts) name the helper there and the real .test.ts file
+// in their stack trace instead. If any failure block cannot be mapped to a
+// .test.ts file, return [] so unitTests() reruns the whole suite rather than
+// silently dropping a failure.
 export function failedTestFiles(output) {
-  return [...new Set([...output.matchAll(/^test at (\S+?\.test\.ts):\d+:\d+$/gm)].map((m) => m[1]))];
+  const blocks = [...output.matchAll(/^test at (\S+):\d+:\d+$/gm)];
+  if (!blocks.length) return [];
+  const files = new Set();
+  for (let i = 0; i < blocks.length; i++) {
+    const loc = blocks[i][1].replace(/\\/g, '/');
+    if (loc.endsWith('.test.ts')) {
+      files.add(loc);
+      continue;
+    }
+    const start = blocks[i].index + blocks[i][0].length;
+    const end = i + 1 < blocks.length ? blocks[i + 1].index : output.length;
+    const frame = /(?:^|[\s(/\\])(test[/\\][^\s:)]+?\.test\.ts):\d+:\d+/.exec(output.slice(start, end));
+    if (!frame) return [];
+    files.add(frame[1].replace(/\\/g, '/'));
+  }
+  return [...files];
 }
 
 // Whether the smoke test gives up on a release that hasn't said it's

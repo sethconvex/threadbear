@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use threadbear_client::config::RunnerConfig;
 use threadbear_core::completion_sound::{self, Ding};
-use threadbear_core::inbox::InboxOrder;
+use threadbear_core::inbox::{InboxGroup, InboxOrder};
 use threadbear_core::zoom;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -44,16 +44,39 @@ pub struct Saved {
     /// `InboxSection`'s raw value. None means nothing saved yet (Hibernating
     /// and Archived start folded, as `storedCollapsedSections` makes them).
     pub collapsed_sections: Option<Vec<String>>,
+    /// `sectionOrder`: the Threads sidebar's section keys in Mike's chosen
+    /// order. None is the default (Starred above Coordinators, then Inbox,
+    /// Running, Hibernating and Archived).
+    pub section_order: Option<Vec<String>>,
     /// `collapsedScheduleSections`: the Scheduled list's headings folded
     /// away, by `ScheduleSection`'s raw value. None means nothing saved yet
     /// (Done starts folded, as `storedCollapsedScheduleSections` makes it).
     pub collapsed_schedule_sections: Option<Vec<String>>,
     /// `inboxOrder`: `InboxOrder`'s raw value.
     pub inbox_order: Option<String>,
+    /// `inboxGroup`: `InboxGroup`'s name. None groups nothing.
+    pub inbox_group: Option<String>,
+    /// `expandedInboxGroups`: the Inbox's groups opened up, by group
+    /// ("project:<id>", "folder:<path>", "machine:<runner>"); the rest
+    /// start folded.
+    pub expanded_inbox_groups: Option<Vec<String>>,
     /// `appearance`: "system", "light" or "dark" (`AppAppearance`).
     pub appearance: Option<String>,
     /// Appearance's accent, `style::Accent`'s name. None is the system's.
     pub accent: Option<String>,
+    /// `accentCustom`: remembered custom accent hex ("#rrggbb"), kept apart
+    /// from `accent` so switching to a preset and back brings it again.
+    pub accent_custom: Option<String>,
+    /// `backgroundDark`: custom dark window background ("#rrggbb"). None uses
+    /// the system dark window background.
+    pub background_dark: Option<String>,
+    /// `backgroundLight`: custom light window background ("#rrggbb"). None uses
+    /// the system light window background.
+    pub background_light: Option<String>,
+    /// `backgroundDarkCustom`: remembered custom dark background hex.
+    pub background_dark_custom: Option<String>,
+    /// `backgroundLightCustom`: remembered custom light background hex.
+    pub background_light_custom: Option<String>,
     /// Appearance's Spacing: Some(true) is Compact. None is Roomy.
     pub compact: Option<bool>,
     /// Appearance's Font, `style::Font`'s name. None is the system's.
@@ -91,11 +114,6 @@ pub struct Saved {
     /// week ("Weekly Fable"). None is on.
     #[serde(rename = "usage.showModelWeeks")]
     pub usage_show_model_weeks: Option<bool>,
-    /// `projectsList.openRows`: the sidebar's folded project rows that are
-    /// open (the projectDecisions experiment), by project id, "-" for Not in
-    /// a project.
-    #[serde(rename = "projectsList.openRows")]
-    pub projects_open_rows: Option<Vec<String>>,
     /// `threadsCollapsed`: ⌘/ folded the Threads panel away (thread_panels.rs).
     /// None is no.
     pub threads_collapsed: Option<bool>,
@@ -103,6 +121,9 @@ pub struct Saved {
     /// as the box's keys ("thread:<id>", "panel:<place>|<id>"). The GPUI
     /// app's own; the Swift app hasn't got the box.
     pub open_anything_recent: Option<Vec<String>>,
+    /// `livePagesHideOneOffs`: the Live pages list's filter, hiding pages
+    /// opened only once (live_pages_list.rs). None is off: every page shows.
+    pub live_pages_hide_one_offs: Option<bool>,
     /// `tourSeen`: the first-run tour was done or skipped, so it doesn't come
     /// up by itself again (tour.rs). Brought across from the Swift app's.
     pub tour_seen: Option<bool>,
@@ -122,6 +143,13 @@ pub struct Saved {
     /// 13 Nov). A panel with its title hidden moves from its background
     /// either way. The GPUI app's own.
     pub panel_background_drag: Option<bool>,
+    /// `sendLaterArrow`: Settings > Appearance > Message box's Show the Send
+    /// later arrow. None is shown; right-clicking Send offers the same menu
+    /// either way (Mike, 5 Dec).
+    pub send_later_arrow: Option<bool>,
+    /// `newThreadStats`: the new-thread page's collapsible bottom Floating
+    /// Active Horizon settings (open, view, metric, breakdown, range, period).
+    pub new_thread_stats: Option<threadbear_core::new_thread_stats::NewThreadStatsPrefs>,
     /// Fields this build doesn't know (a newer build's), kept as they are,
     /// so going back a version and forward again loses nothing.
     #[serde(flatten)]
@@ -280,6 +308,28 @@ impl Settings {
         self.saved.inbox_order = Some(order.name().to_string());
     }
 
+    pub fn inbox_group(&self) -> InboxGroup {
+        self.saved
+            .inbox_group
+            .as_deref()
+            .and_then(InboxGroup::from_name)
+            .unwrap_or_default()
+    }
+
+    pub fn set_inbox_group(&mut self, group: InboxGroup) {
+        self.saved.inbox_group = (group != InboxGroup::None).then(|| group.name().to_string());
+    }
+
+    pub fn section_order(&self) -> Vec<&'static str> {
+        threadbear_core::section_drag::normalize_section_order(self.saved.section_order.as_deref())
+    }
+
+    pub fn set_section_order(&mut self, order: &[&'static str]) {
+        self.saved.section_order =
+            (!threadbear_core::section_drag::is_default_section_order(order))
+                .then(|| order.iter().map(|k| (*k).to_string()).collect());
+    }
+
     pub fn ding_on(&self) -> bool {
         self.saved.completion_sound.unwrap_or(false)
     }
@@ -297,6 +347,10 @@ impl Settings {
 
     pub fn panel_background_drag(&self) -> bool {
         self.saved.panel_background_drag.unwrap_or(false)
+    }
+
+    pub fn shows_send_later_arrow(&self) -> bool {
+        self.saved.send_later_arrow.unwrap_or(true)
     }
 
     pub fn asks_before_quitting(&self) -> bool {
@@ -321,6 +375,7 @@ mod tests {
         assert_eq!(s.saved, Saved::default(), "no file yet");
         s.set_zoom_percent(125);
         s.set_inbox_order(InboxOrder::Newest);
+        s.set_section_order(&["starred", "running", "inbox", "hibernating", "archived"]);
         s.saved.collapsed_sections = Some(vec!["inbox".into()]);
         s.saved.window_frame = Some(WindowFrame {
             x: 10.,
@@ -332,6 +387,10 @@ mod tests {
         let read = Settings::load_from(path);
         assert_eq!(read.zoom_percent(), 125);
         assert_eq!(read.inbox_order(), InboxOrder::Newest);
+        assert_eq!(
+            read.section_order(),
+            vec!["starred", "running", "inbox", "hibernating", "archived",]
+        );
         assert_eq!(
             read.saved.collapsed_sections,
             Some(vec!["inbox".to_string()])
@@ -414,5 +473,41 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(written["somethingNewer"], serde_json::json!({ "on": true }));
         assert_eq!(written["textZoomPercent"], 110);
+    }
+
+    #[test]
+    fn custom_accent_and_background_keys_round_trip() {
+        let path = temp_file("custom-colours");
+        let mut s = Settings::load_from(path.clone());
+        s.saved.accent = Some("custom".into());
+        s.saved.accent_custom = Some("#e8006a".into());
+        s.saved.background_dark = Some("#000000".into());
+        s.saved.background_light = Some("#faf6ee".into());
+        s.saved.background_dark_custom = Some("#140c18".into());
+        s.saved.background_light_custom = Some("#f4f0ff".into());
+        s.save();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for key in [
+            "\"accentCustom\": \"#e8006a\"",
+            "\"backgroundDark\": \"#000000\"",
+            "\"backgroundLight\": \"#faf6ee\"",
+            "\"backgroundDarkCustom\": \"#140c18\"",
+            "\"backgroundLightCustom\": \"#f4f0ff\"",
+        ] {
+            assert!(text.contains(key), "{key} in {text}");
+        }
+        let read = Settings::load_from(path);
+        assert_eq!(read.saved.accent.as_deref(), Some("custom"));
+        assert_eq!(read.saved.accent_custom.as_deref(), Some("#e8006a"));
+        assert_eq!(read.saved.background_dark.as_deref(), Some("#000000"));
+        assert_eq!(read.saved.background_light.as_deref(), Some("#faf6ee"));
+        assert_eq!(
+            read.saved.background_dark_custom.as_deref(),
+            Some("#140c18")
+        );
+        assert_eq!(
+            read.saved.background_light_custom.as_deref(),
+            Some("#f4f0ff")
+        );
     }
 }

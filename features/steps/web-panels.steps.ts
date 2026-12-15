@@ -12,7 +12,7 @@ import { okValue, sleep, type Dump } from '../support/driver.ts';
 import { pane } from '../support/pane.ts';
 import { sites } from '../support/web-runtime.ts';
 
-type PageInfo = { key: string; url?: string; title?: string; address?: string; loading?: boolean; loads?: number; canGoBack?: boolean; hidden?: boolean; muted?: boolean; slot?: [number, number, number, number]; frame?: [number, number, number, number]; picture?: [number, number] | null };
+type PageInfo = { key: string; url?: string; title?: string; address?: string; loading?: boolean; loads?: number; reachesThisMac?: boolean; canGoBack?: boolean; hidden?: boolean; muted?: boolean; slot?: [number, number, number, number]; frame?: [number, number, number, number]; picture?: [number, number] | null };
 type ConvexInfo = { project?: string | null; label?: string; deployment?: string; choices?: string[]; note?: string | null; failure?: string | null; code?: string | null; signInFailure?: string | null };
 type WebPane = { url?: string; shows: string; note?: string; buttons: string[]; page?: PageInfo; convex?: ConvexInfo };
 
@@ -44,6 +44,19 @@ Given('the thread has the Convex panel', async function (this: ThreadbearWorld) 
 
 Given('the thread has the Convex panel, with a deploy key', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'mock', method: 'convexPanel', params: { threadId: await threadId(this), key: 'ok' } });
+});
+
+Given('the thread has the Convex panel for a local deployment, with a deploy key', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'mock', method: 'convexPanel', params: { threadId: await threadId(this), key: 'ok', local: true } });
+});
+
+// Chromium asks before a public page talks to 127.0.0.1, where a local
+// deployment runs, and only that deployment's dashboard is told yes. The
+// stand-in dashboard is itself on this Mac, so what's checked is which page
+// would be told yes (panel_rules::grants has the rule's own tests).
+Then("the panel's page {word} reach this Mac", async function (this: ThreadbearWorld, may: string) {
+  assert.ok(may === 'may' || may === "can't", may);
+  await this.until(`a page that ${may} reach this Mac`, (d) => web(d)?.shows === 'page' && web(d)?.page?.reachesThisMac === (may === 'may'));
 });
 
 Given('the thread has the Convex panel, signed out of Convex', async function (this: ThreadbearWorld) {
@@ -137,8 +150,75 @@ async function waitOpened(world: ThreadbearWorld, url: string) {
   }
 }
 
+// Through the pins' own script in the page (panel_pins.js), at the middle
+// of the element, once the pins are up.
+When("I pin the note {string} on the panel page's {string}", async function (this: ThreadbearWorld, note: string, selector: string) {
+  const js = `(() => { const p = window.__tbPins; if (!p || !p.active()) return 'not up'; const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return p.pin(r.left + r.width / 2, r.top + r.height / 2, ${JSON.stringify(note)}) ? 'pinned' : 'missed'; })()`;
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    const out = await this.app.do({ cmd: 'webPanel', do: 'eval', js });
+    if (out.includes('pinned')) return;
+    if (Date.now() > deadline) assert.fail(`couldn't pin: ${out}`);
+    await sleep(150);
+  }
+});
+
+Then('the message box has a picture and {string} and {string}', async function (this: ThreadbearWorld, first: string, second: string) {
+  await this.until('the notes in the box', (d) => (d.composer.images ?? 0) >= 1 && d.composer.text.includes(first) && d.composer.text.includes(second), 15_000);
+});
+
+// Storybook moves between stories in the page, by history, and names the
+// story in its title (story_chip.rs reads both).
+When("the panel's page goes to the Storybook story {string} called {string}", async function (this: ThreadbearWorld, id: string, name: string) {
+  await pageScript(this, `(history.pushState(null, '', '/?path=/story/${id}'), document.title = ${JSON.stringify(`${name} \u22C5 Storybook`)})`);
+});
+
+Then('the box shows the story chip {string}', async function (this: ThreadbearWorld, name: string) {
+  await this.until(`the story chip "${name}"`, (d) => (d.composer as { story?: string }).story === name, 15_000);
+});
+
+Then('the box shows no story chip', async function (this: ThreadbearWorld) {
+  await this.until('no story chip', (d) => (d.composer as { story?: string }).story === undefined, 15_000);
+});
+
+Then('my last message says {string} and {string}', async function (this: ThreadbearWorld, first: string, second: string) {
+  // The dump gives a message's text on one line.
+  const flat = (text: string) => text.replace(/\s+/g, ' ').trim();
+  let seen = '';
+  try {
+    await this.until('my message', (d) => {
+      seen = flat([...d.transcript.rows].reverse().find((r) => r.kind === 'user')?.text ?? '');
+      return seen.startsWith(flat(first)) && seen.includes(second);
+    }, 15_000);
+  } catch (error) {
+    assert.fail(`${(error as Error).message.split('\n')[0]}; my last message was ${JSON.stringify(seen)}`);
+  }
+});
+
 Then('the link to the other site opened in the browser', async function (this: ThreadbearWorld) {
   await waitOpened(this, `${sites().other}/video`);
+});
+
+/** A page of the panel's own site, as `/second`. */
+const ownPage = (page: string) => `${sites().home}${page.replace(/^\//, '')}`;
+
+// Followed as a click on it in a reply would be (the `link` command).
+async function followReplyLink(world: ThreadbearWorld, url: string, command: boolean) {
+  const row = await world.until('a reply from the agent', (d) => [...d.transcript.rows].reverse().find((r) => r.kind === 'assistant'));
+  const out = await world.app.do({ cmd: 'link', row: row.id, url, command });
+  assert.ok(!out.startsWith('error'), out);
+}
+
+When("I click a link in the agent's reply to the panel's page {string}", async function (this: ThreadbearWorld, page: string) {
+  await followReplyLink(this, ownPage(page), false);
+});
+
+When("I ⌘-click a link in the agent's reply to the panel's page {string}", async function (this: ThreadbearWorld, page: string) {
+  await followReplyLink(this, ownPage(page), true);
+});
+
+Then("the panel's page {string} opened in the browser", async function (this: ThreadbearWorld, page: string) {
+  await waitOpened(this, ownPage(page));
 });
 
 Then("the page server's page opened in the browser", async function (this: ThreadbearWorld) {

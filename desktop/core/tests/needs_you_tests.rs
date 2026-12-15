@@ -50,6 +50,78 @@ fn ticks(values: &[i64]) -> BTreeSet<i64> {
     values.iter().copied().collect()
 }
 
+#[test]
+fn testCoordinatorKeepsItsOpenCardOnABackgroundWake() {
+    let asks = json!([{"action": "Which room?", "taskId": "room", "options": ["Blue", "Red"]}]);
+    let carried = event_turn(
+        6,
+        "turn.completed",
+        json!({"turnId": "wake", "outcome": "completed", "needs": "you", "asks": asks,
+            "carriedAsks": {"seq": 3, "ticked": [0]}}),
+        Some("wake"),
+    );
+    let mut model = from_events(vec![needs_you(3, "first", asks)]);
+    model.set_ask_picks(3, picks(&[(0, 1)]));
+    model.apply(vec![
+        event_turn(
+            4,
+            "user.message",
+            json!({"text": "A check is due", "origin": "schedule"}),
+            Some("wake"),
+        ),
+        carried.clone(),
+    ]);
+    assert!(card(&model, "ak:6").is_none());
+    let open = card(&model, "ak:3").unwrap();
+    assert!(open.is_open);
+    assert_eq!(open.seq, 6);
+    assert_eq!(open.source_seq, 3);
+    assert_eq!(open.picks, picks(&[(0, 1)]));
+    assert_eq!(open.ticked, ticks(&[0]));
+    model.apply(vec![event(
+        7,
+        "asks.ticked",
+        json!({"asksSeq": 6, "ticked": []}),
+    )]);
+    assert!(card(&model, "ak:3").unwrap().ticked.is_empty());
+    model.apply(vec![needs_you(
+        8,
+        "changed",
+        json!([{"action": "Which floor?"}]),
+    )]);
+    assert!(card(&model, "ak:3").is_none());
+    assert!(card(&model, "ak:8").unwrap().is_open);
+    let page = from_events(vec![carried]);
+    let Some(RowContent::Asks(open)) = page.open_card().map(|row| &row.content) else {
+        panic!("a carried card on a later page")
+    };
+    assert_eq!(open.source_seq, 3);
+    assert_eq!(open.seq, 6);
+    assert_eq!(open.ticked, ticks(&[0]));
+}
+
+#[test]
+fn testCarryDoesNotReopenAResolvedCard() {
+    let asks = json!([{"action": "Which room?", "taskId": "room", "options": ["Blue", "Red"]}]);
+    let model = from_events(vec![
+        needs_you(3, "first", asks.clone()),
+        event(
+            4,
+            "asks.ticked",
+            json!({"asksSeq": 3, "ticked": [0], "resolved": [0]}),
+        ),
+        event_turn(
+            6,
+            "turn.completed",
+            json!({"turnId": "later", "outcome": "completed", "needs": "you", "asks": asks,
+            "carriedAsks": {"seq": 3}}),
+            Some("later"),
+        ),
+    ]);
+    assert!(card(&model, "ak:3").is_none());
+    assert_eq!(card(&model, "ak:6").unwrap().source_seq, 6);
+}
+
 /// A turn that needs Mike gets its card under its footer, open until the
 /// next turn closes it, and keeps the picks the app gives it, through a
 /// rebuild too.
@@ -338,6 +410,28 @@ fn testLooseEndsGoOnTheirOwnDoneCard() {
     );
 }
 
+/// The thread's background work rides on its done cards, the one that
+/// arrives while it runs included, and goes when it's over.
+#[test]
+fn testDoneCardsCarryTheBackgroundWork() {
+    let job = vec![BackgroundTask::new(BackgroundKind::Shell, "tb land", false)];
+    let mut model = from_events(vec![needs_nothing(1, "t1", json!([]))]);
+    assert_eq!(card(&model, "ak:1").map(|c| c.still_running()), Some(false));
+    assert!(!model.set_background(job.clone()).is_empty());
+    assert_eq!(
+        card(&model, "ak:1").map(|c| c.running.clone()),
+        Some(job.clone())
+    );
+    assert_eq!(card(&model, "ak:1").map(|c| c.still_running()), Some(true));
+    model.set_background(vec![]);
+    assert_eq!(card(&model, "ak:1").map(|c| c.still_running()), Some(false));
+    let mut later = TranscriptModel::new(None);
+    later.set_background(job.clone());
+    later.load(vec![needs_nothing(1, "t1", json!([]))], &[]);
+    assert_eq!(card(&later, "ak:1").map(|c| c.running.clone()), Some(job));
+    assert_eq!(card(&later, "ak:1").map(|c| c.still_running()), Some(true));
+}
+
 /// The check arrives on the thread's summary (`threads.list`,
 /// `thread.updated`), which the GPUI app's summary used to drop on the floor:
 /// the Swift app's done card said "Still open" and the GPUI one didn't (12
@@ -481,6 +575,48 @@ fn testAsksTickedOnTheRunnerComeTicked() {
         panic!("a card")
     };
     assert_eq!(open.ticked, ticks(&[0]));
+}
+
+#[test]
+fn task_board_resolution_keeps_other_asks_open_and_dismisses_the_last() {
+    let mut model = from_events(vec![needs_you(
+        3,
+        "t1",
+        json!([{"action": "Pick a day", "options": ["Friday", "Monday"]},
+               {"action": "Pick a room", "options": ["Blue", "Red"]}]),
+    )]);
+    model.apply(vec![event_turn(
+        4,
+        "asks.ticked",
+        json!({"asksSeq": 3, "ticked": [0], "resolved": [0]}),
+        None,
+    )]);
+    let Some(RowContent::Asks(open)) = model.open_card().map(|row| &row.content) else {
+        panic!("the other decision stays open");
+    };
+    assert!(!open.can_answer(0));
+    assert!(open.can_answer(1));
+    let picks = [(0, 1), (1, 0)].into_iter().collect();
+    assert_eq!(open.active_picks(&picks), [(1, 0)].into_iter().collect());
+
+    model.apply(vec![event_turn(
+        5,
+        "asks.ticked",
+        json!({"asksSeq": 3, "ticked": [1]}),
+        None,
+    )]);
+    let Some(RowContent::Asks(open)) = model.open_card().map(|row| &row.content) else {
+        panic!("a checklist tick must not retire a decision");
+    };
+    assert!(!open.can_answer(0));
+    assert!(open.can_answer(1));
+    model.apply(vec![event_turn(
+        6,
+        "asks.ticked",
+        json!({"asksSeq": 3, "ticked": [0, 1], "resolved": [0, 1]}),
+        None,
+    )]);
+    assert!(model.open_card().is_none());
 }
 
 /// Sent is answered: the card doesn't wait for the runner to show the
@@ -653,6 +789,168 @@ fn a_reviewed_turns_ledger_is_a_row_over_the_reply() {
     );
 }
 
+/// The runner's message bringing a review back is a live checklist of its
+/// findings while the agent works through them (review_note.rs), then folds
+/// into `Worked for …` once the turn finishes so only the quiet `Reviewed by…`
+/// row stays over the reply (Mike, 28 Nov 2026). Expanding `Worked for …`
+/// shows the checklist indented inside the group with the turn's ledger
+/// attached.
+#[test]
+fn a_review_note_folds_into_work_when_done_and_takes_the_ledger_when_expanded() {
+    let note = "Codex reviewed the change you just made (thread 3f88a92e). Its findings, numbered:\n\n#1 [medium] disk_watch.sh:33: Empty timestamps stop snapshots. Case: A full disk.\n#2 [high] Scan misses logs.\n\nIts reply, with the detail:\n\nDetail.\n\nCheck each finding against the code: fix what holds up.";
+    let note_round2 = "Codex reviewed the change you just made (thread 9a11bc02). Its findings, numbered:\n\n#3 [low] Drop unused temp file.\n\nIts reply, with the detail:\n\nRound 2 detail.\n\nCheck each finding against the code: fix what holds up.";
+    let review = json!({"reviewer": "Codex (codex-1)", "threadId": "3f88a92e-0000", "findings": [
+        {"id": 1, "round": 1, "severity": "medium", "claim": "Empty timestamps stop snapshots.", "outcome": "fixed"},
+        {"id": 2, "round": 1, "severity": "high", "claim": "Scan misses logs.", "outcome": "disputed", "note": "Swap is watched elsewhere."}
+    ]});
+    let mut answered =
+        json!({"turnId": "t2", "outcome": "completed", "durationMs": 1000, "needs": "nothing"});
+    answered["review"] = review;
+    let events = |done: Option<&Value>| {
+        let mut events = vec![
+            event(
+                1,
+                "user.message",
+                json!({"text": "Fix the disk watch", "images": []}),
+            ),
+            text(2, "m1", "Done."),
+            needs_nothing(3, "t1", json!([])),
+            event_turn(4, "turn.started", json!({"turnId": "t2"}), Some("t2")),
+            event_turn(
+                5,
+                "user.message",
+                json!({"text": note, "images": [], "origin": "runner", "wakeReason": "Codex reviewed the change"}),
+                Some("t2"),
+            ),
+            event_turn(
+                6,
+                "assistant.text",
+                json!({"itemId": "m2", "text": "Fixed #1, #2 doesn't hold up."}),
+                Some("t2"),
+            ),
+        ];
+        if let Some(done) = done {
+            events.push(event_turn(7, "turn.completed", done.clone(), Some("t2")));
+        }
+        events
+    };
+    let notes_of = |model: &TranscriptModel| -> Vec<(bool, UserMessage)> {
+        model
+            .rows()
+            .iter()
+            .filter_map(|r| match &r.content {
+                RowContent::User(m) if m.review_note.is_some() => Some((r.in_group, m.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // While the agent is working through the findings, the checklist stays live.
+    let running = from_events(events(None));
+    let live = notes_of(&running);
+    assert_eq!(live.len(), 1, "{:?}", ids(&running));
+    assert!(!live[0].0, "live review note is at top level");
+    let parsed = live[0].1.review_note.as_deref().unwrap();
+    assert_eq!(parsed.findings.len(), 2);
+    assert_eq!(parsed.heading(), "Codex · 2 findings");
+    assert!(live[0].1.review_ledger.is_none(), "nothing answered yet");
+
+    // Once the turn finishes, the checklist folds into `Worked for …` and the
+    // quiet `Reviewed by…` row stays over the reply.
+    let mut done = from_events(events(Some(&answered)));
+    assert!(
+        notes_of(&done).is_empty(),
+        "finished review checklist folds into work: {:?}",
+        ids(&done)
+    );
+    assert!(
+        done.row("lr:t2").is_some(),
+        "the quiet Reviewed by… row stays in the transcript: {:?}",
+        ids(&done)
+    );
+    let group_id = done
+        .rows()
+        .iter()
+        .find_map(|r| matches!(r.content, RowContent::Group(_)).then(|| r.id.clone()))
+        .expect("a Worked for … group");
+
+    // Expanding `Worked for …` reveals the checklist indented inside the group
+    // with the turn's ledger attached.
+    done.set_expanded(&group_id, true);
+    let expanded = notes_of(&done);
+    assert_eq!(expanded.len(), 1, "{:?}", ids(&done));
+    assert!(expanded[0].0, "folded review note keeps in_group = true");
+    let ledger = expanded[0]
+        .1
+        .review_ledger
+        .as_deref()
+        .expect("the ledger came to the expanded note");
+    assert_eq!(ledger.findings[1].outcome.as_deref(), Some("disputed"));
+
+    // Multi-round: while round 2 is running, round 1 is folded into work and
+    // round 2 stays live; once round 2 finishes, both fold into work.
+    let mut round2_events = events(Some(&answered));
+    round2_events.push(event_turn(
+        8,
+        "turn.started",
+        json!({"turnId": "t3"}),
+        Some("t3"),
+    ));
+    round2_events.push(event_turn(
+        9,
+        "user.message",
+        json!({"text": note_round2, "images": [], "origin": "runner", "wakeReason": "Codex reviewed the change"}),
+        Some("t3"),
+    ));
+    let mid_round2 = from_events(round2_events.clone());
+    let live_round2 = notes_of(&mid_round2);
+    assert_eq!(live_round2.len(), 1, "{:?}", ids(&mid_round2));
+    assert!(!live_round2[0].0);
+    assert_eq!(
+        live_round2[0].1.review_note.as_deref().unwrap().findings[0].id,
+        3
+    );
+
+    let mut round2_done =
+        json!({"turnId": "t3", "outcome": "completed", "durationMs": 500, "needs": "nothing"});
+    round2_done["review"] = json!({
+        "reviewer": "Codex (codex-1)",
+        "rounds": 2,
+        "threadId": "9a11bc02-0000",
+        "passed": true,
+        "findings": [
+            {"id": 1, "round": 1, "severity": "medium", "claim": "Empty timestamps stop snapshots.", "outcome": "fixed"},
+            {"id": 2, "round": 1, "severity": "high", "claim": "Scan misses logs.", "outcome": "disputed", "note": "Swap is watched elsewhere."},
+            {"id": 3, "round": 2, "severity": "low", "claim": "Drop unused temp file.", "outcome": "fixed"}
+        ]
+    });
+    round2_events.push(event_turn(
+        10,
+        "assistant.text",
+        json!({"itemId": "m3", "text": "Dropped the temp file."}),
+        Some("t3"),
+    ));
+    round2_events.push(event_turn(11, "turn.completed", round2_done, Some("t3")));
+
+    let mut all_done = from_events(round2_events);
+    assert!(
+        notes_of(&all_done).is_empty(),
+        "both rounds fold into work once done: {:?}",
+        ids(&all_done)
+    );
+    assert!(all_done.row("lr:t3").is_some(), "{:?}", ids(&all_done));
+    let group_id = all_done
+        .rows()
+        .iter()
+        .find_map(|r| matches!(r.content, RowContent::Group(_)).then(|| r.id.clone()))
+        .expect("a Worked for … group");
+    all_done.set_expanded(&group_id, true);
+    let expanded_all = notes_of(&all_done);
+    assert_eq!(expanded_all.len(), 2, "{:?}", ids(&all_done));
+    assert!(expanded_all.iter().all(|(in_group, _)| *in_group));
+    assert!(expanded_all.iter().all(|(_, m)| m.review_ledger.is_some()));
+}
+
 #[test]
 fn a_panels_ledger_names_everyone_and_who_found_each_finding() {
     let review = LabReview::decode(&json!({
@@ -753,7 +1051,7 @@ fn a_review_row_folds_its_answered_findings_away() {
         ["Finding 1", "Finding 2", "Finding 3"]
     );
 
-    // Some still open: those stay under the heading while it's folded.
+    // Some still open: folded, still the heading alone, which counts them.
     let mixed = panel(vec![
         finding(1, Some("fixed")),
         finding(2, Some("left")),
@@ -762,9 +1060,9 @@ fn a_review_row_folds_its_answered_findings_away() {
     ]);
     assert_eq!(mixed.heading(), "Reviewed by Codex and Grok: 2 open");
     assert!(mixed.folds());
-    assert_eq!(
-        claims(mixed.shown_findings(false)),
-        ["Finding 2", "Finding 3"]
+    assert!(
+        mixed.shown_findings(false).is_empty(),
+        "open findings fold away too (28 Nov)"
     );
     assert_eq!(
         claims(mixed.shown_findings(true)),
@@ -772,12 +1070,646 @@ fn a_review_row_folds_its_answered_findings_away() {
         "open, in the ledger's order"
     );
 
-    // Every one open, or none at all: nothing to fold, so no disclosure.
+    // Every one unanswered: it still folds to the heading (a turn that
+    // answered none of nine listed them all over the reply, 28 Nov).
     let open = panel(vec![finding(1, Some("left")), finding(2, None)]);
-    assert!(!open.folds());
+    assert_eq!(open.heading(), "Reviewed by Codex and Grok: 2 open");
+    assert!(open.folds());
+    assert!(open.shown_findings(false).is_empty());
     assert_eq!(
-        claims(open.shown_findings(false)),
+        claims(open.shown_findings(true)),
         ["Finding 1", "Finding 2"]
     );
+    // None at all: nothing to fold, so no disclosure.
     assert!(!panel(vec![]).folds());
+}
+
+#[test]
+fn testDoneCardPickOneFollowUpsAndRecommendation() {
+    let pick_one_event = event_turn(
+        2,
+        "turn.completed",
+        json!({
+            "turnId": "t1",
+            "outcome": "completed",
+            "durationMs": 1000,
+            "needs": "nothing",
+            "next": ["Try option A", "Try option B"],
+            "nextPick": "one",
+            "nextSuggested": 1
+        }),
+        Some("t1"),
+    );
+    let model = from_events(vec![
+        event_turn(1, "turn.started", json!({"turnId": "t1"}), Some("t1")),
+        pick_one_event,
+    ]);
+    let c = card(&model, "ak:2").expect("done card");
+    assert!(c.is_done());
+    assert!(c.next_pick_one());
+    assert_eq!(c.next_pick.as_deref(), Some("one"));
+    assert_eq!(c.next_suggested, Some(1));
+    assert_eq!(
+        RowDebug::text(model.row("ak:2").unwrap()),
+        "open, nothing needed, next (pick one): Try option A; Try option B *"
+    );
+
+    // A single item does not enter pick-one mode even if nextPick is "one".
+    let single = from_events(vec![
+        event_turn(1, "turn.started", json!({"turnId": "t1"}), Some("t1")),
+        event_turn(
+            2,
+            "turn.completed",
+            json!({
+                "turnId": "t1",
+                "outcome": "completed",
+                "durationMs": 1000,
+                "needs": "nothing",
+                "next": ["Only one"],
+                "nextPick": "one",
+                "nextSuggested": 0
+            }),
+            Some("t1"),
+        ),
+    ]);
+    let c_single = card(&single, "ak:2").expect("done card");
+    assert!(!c_single.next_pick_one());
+    assert_eq!(
+        RowDebug::text(single.row("ak:2").unwrap()),
+        "open, nothing needed, next: Only one"
+    );
+}
+
+/// Option A (Mike, 30 Nov 2026): quiet code-review rounds fold their
+/// hibernation/wake lines, checklists, tools, and fix replies into
+/// `Worked for …`, leaving only `Reviewed by …` and the initial reply at top
+/// level. Expanding `Worked for …` reveals every round's full detail.
+#[test]
+fn review_rounds_fold_notes_and_fix_replies_into_work() {
+    let note_r1 = "Codex reviewed the change you just made (thread 8fe27872). Its findings, numbered:\n\n#1 [high] adapter.ts:961: Nested sub-agent untracked.\n\nIts reply, with the detail:\n\nDetail 1.\n\nCheck each finding against the code: fix what holds up.";
+    let note_r2 = "Codex reviewed the change you just made (review round 2) (thread 652e2cb4). Its findings, numbered:\n\n#2 [medium] adapter.ts:2508: Wrong sibling.\n\nIts reply, with the detail:\n\nDetail 2.\n\nCheck each finding against the code: fix what holds up.";
+    let mut done_r1 =
+        json!({"turnId": "t2", "outcome": "completed", "durationMs": 2000, "needs": "nothing"});
+    done_r1["review"] = json!({
+        "reviewer": "Codex (codex-1)", "rounds": 1, "threadId": "8fe27872",
+        "findings": [{"id": 1, "round": 1, "severity": "high", "claim": "Nested sub-agent untracked.", "outcome": "fixed"}]
+    });
+    let mut done_r2 =
+        json!({"turnId": "t3", "outcome": "completed", "durationMs": 3000, "needs": "nothing"});
+    done_r2["review"] = json!({
+        "reviewer": "Codex (codex-1)", "rounds": 2, "threadId": "652e2cb4", "passed": true,
+        "findings": [
+            {"id": 1, "round": 1, "severity": "high", "claim": "Nested sub-agent untracked.", "outcome": "fixed"},
+            {"id": 2, "round": 2, "severity": "medium", "claim": "Wrong sibling.", "outcome": "fixed"}
+        ]
+    });
+
+    let all = vec![
+        event_turn(
+            1,
+            "user.message",
+            json!({"text": "Track sub-agents", "images": []}),
+            Some("t1"),
+        ),
+        call_titled(2, "c1", "Edit adapter.ts").with_turn("t1"),
+        result(3, "c1").with_turn("t1"),
+        event_turn(
+            4,
+            "assistant.text",
+            json!({"itemId": "m1", "text": "Sub-agents are tracked.", "final": true}),
+            Some("t1"),
+        ),
+        needs_nothing(5, "t1", json!([])),
+        event_no_turn(
+            6,
+            "system.note",
+            json!({"text": "Another lab is reviewing this change before it's done: Codex (codex-1), in thread 8fe27872."}),
+        ),
+        event_no_turn(
+            7,
+            "system.note",
+            json!({"text": "Hibernating until \"Review: Track sub-agents\" finishes, or Tuesday 1 December, 12:42 pm at the latest."}),
+        ),
+        event_no_turn(
+            8,
+            "system.note",
+            json!({"text": "Woke up after 6 minutes: Codex reviewed the change."}),
+        ),
+        event_turn(
+            9,
+            "user.message",
+            json!({"text": note_r1, "images": [], "origin": "runner"}),
+            Some("t2"),
+        ),
+        event_turn(10, "turn.started", json!({"turnId": "t2"}), Some("t2")),
+        call_titled(11, "c2", "Fix nested sub-agent").with_turn("t2"),
+        result(12, "c2").with_turn("t2"),
+        event_turn(
+            13,
+            "assistant.text",
+            json!({"itemId": "m2", "text": "Fixed #1 from Codex.", "final": true}),
+            Some("t2"),
+        ),
+        event_turn(14, "turn.completed", done_r1, Some("t2")),
+        event_no_turn(
+            15,
+            "system.note",
+            json!({"text": "Another lab is reviewing this change before it's done: Codex (codex-1), in thread 652e2cb4."}),
+        ),
+        event_no_turn(
+            16,
+            "system.note",
+            json!({"text": "Hibernating until \"Review: Track sub-agents\" finishes, or Tuesday 1 December, 1:01 pm at the latest."}),
+        ),
+        event_no_turn(
+            17,
+            "system.note",
+            json!({"text": "Woke up after 3 minutes: Codex reviewed the change."}),
+        ),
+        event_turn(
+            18,
+            "user.message",
+            json!({"text": note_r2, "images": [], "origin": "runner"}),
+            Some("t3"),
+        ),
+        event_turn(19, "turn.started", json!({"turnId": "t3"}), Some("t3")),
+        call_titled(20, "c3", "Fix sibling fallback").with_turn("t3"),
+        result(21, "c3").with_turn("t3"),
+        event_turn(
+            22,
+            "assistant.text",
+            json!({"itemId": "m3", "text": "Fixed #2 from round 2.", "final": true}),
+            Some("t3"),
+        ),
+        event_turn(23, "turn.completed", done_r2, Some("t3")),
+    ];
+
+    // While hibernating waiting for round 1 (through seq 7), the hibernation
+    // note stays visible so Mike can see why the thread is asleep.
+    let hibernating = from_events(all[..7].to_vec());
+    assert!(
+        hibernating
+            .rows()
+            .iter()
+            .any(|r| r.id == "n:7" && !r.in_group),
+        "hibernation note stays visible while waiting on review: {:?}",
+        ids(&hibernating)
+    );
+
+    // While round 1 is running (through seq 11), the hibernation note folded
+    // away, while the wake note and live checklist stay visible.
+    let mid_r1 = from_events(all[..11].to_vec());
+    assert!(
+        !mid_r1.rows().iter().any(|r| r.id == "n:7" && !r.in_group),
+        "hibernation note folds once woken: {:?}",
+        ids(&mid_r1)
+    );
+    assert!(
+        mid_r1.rows().iter().any(|r| r.id == "n:8" && !r.in_group),
+        "wake note stays visible while review turn runs: {:?}",
+        ids(&mid_r1)
+    );
+    assert!(
+        mid_r1.rows().iter().any(|r| r.id == "u:9" && !r.in_group),
+        "live review checklist stays visible while running: {:?}",
+        ids(&mid_r1)
+    );
+
+    // Replay event-by-event and assert incremental apply matches fresh rebuild
+    // at every step.
+    let mut live = from_events(all[..5].to_vec());
+    let mut table = ids(&live);
+    for ev in &all[5..] {
+        let change = live.apply(vec![ev.clone()]);
+        replay(&change, &mut table, &live);
+        assert_eq!(
+            ids(&live),
+            ids(&from_events(live.events().to_vec())),
+            "incremental parity after seq {}",
+            ev.seq
+        );
+    }
+
+    // Once both review rounds finish quietly, only Mike's message, Worked for,
+    // Reviewed by, the initial reply, the merged footer, and Done card show.
+    assert_eq!(
+        ids(&live),
+        ["u:1", "g:t:c1", "lr:t3", "a:m1", "f:t3", "ak:23"]
+    );
+    let Some(RowContent::Group(group)) = live.row("g:t:c1").map(|r| &r.content) else {
+        panic!("expected Worked for group")
+    };
+    assert_eq!(group.summary, "Worked for 6s", "all three turns summed");
+
+    // work: link pointing at a tool inside a folded review turn opens g:t:c1.
+    assert_eq!(
+        live.work_step("Fix sibling fallback", "t3"),
+        Some(("t:c3".to_owned(), Some("g:t:c1".to_owned())))
+    );
+
+    // Expanding Worked for reveals all hibernation/wake notes, checklists
+    // (with ledger outcomes), tools, and fix replies indented inside the group.
+    live.set_expanded("g:t:c1", true);
+    let expanded_ids = ids(&live);
+    for expected in ["n:7", "n:8", "u:9", "a:m2", "n:16", "n:17", "u:18", "a:m3"] {
+        let row = live
+            .row(expected)
+            .unwrap_or_else(|| panic!("{expected} missing in {expanded_ids:?}"));
+        assert!(row.in_group, "{expected} should be indented in group");
+    }
+}
+
+/// Review rounds stay visible when a round asks Mike something, hits an error,
+/// or Mike steers into it; and a stretch with no earlier reply never hides its
+/// only reply.
+#[test]
+fn review_round_that_asks_mike_or_errors_stays_visible() {
+    let note_r1 = "Codex reviewed the change you just made (thread 1111aaaa). Its findings, numbered:\n\n#1 [medium] a.ts:1: Minor bug.\n\nIts reply, with the detail:\n\nDetail.\n\nCheck each finding against the code: fix what holds up.";
+    let note_r2 = "Codex reviewed the change you just made (review round 2) (thread 2222bbbb). Its findings, numbered:\n\n#2 [high] a.ts:2: Needs decision.\n\nIts reply, with the detail:\n\nDetail.\n\nCheck each finding against the code: fix what holds up.";
+
+    // Round 1 finishes quietly (folds); round 2 leaves a finding for Mike with
+    // needs: "you" (stays visible with its wake note, review row, reply, card).
+    let mut done_r1 =
+        json!({"turnId": "t2", "outcome": "completed", "durationMs": 1000, "needs": "nothing"});
+    done_r1["review"] = json!({
+        "reviewer": "Codex", "rounds": 1, "threadId": "1111aaaa",
+        "findings": [{"id": 1, "round": 1, "severity": "medium", "claim": "Minor bug.", "outcome": "fixed"}]
+    });
+    let mut done_r2 = json!({
+        "turnId": "t3", "outcome": "completed", "durationMs": 1000, "needs": "you",
+        "asks": [{"action": "Approve changing the API?", "options": ["Yes", "No"]}]
+    });
+    done_r2["review"] = json!({
+        "reviewer": "Codex", "rounds": 2, "threadId": "2222bbbb",
+        "findings": [
+            {"id": 1, "round": 1, "severity": "medium", "claim": "Minor bug.", "outcome": "fixed"},
+            {"id": 2, "round": 2, "severity": "high", "claim": "Needs decision.", "outcome": "left", "note": "Breaking API change"}
+        ]
+    });
+    let asks_model = from_events(vec![
+        event_turn(
+            1,
+            "user.message",
+            json!({"text": "Ship it", "images": []}),
+            Some("t1"),
+        ),
+        call_titled(2, "c1", "Edit a.ts").with_turn("t1"),
+        result(3, "c1").with_turn("t1"),
+        event_turn(
+            4,
+            "assistant.text",
+            json!({"itemId": "m1", "text": "Shipped.", "final": true}),
+            Some("t1"),
+        ),
+        needs_nothing(5, "t1", json!([])),
+        event_no_turn(
+            6,
+            "system.note",
+            json!({"text": "Hibernating until \"Review: Ship it\" finishes, or tomorrow at the latest."}),
+        ),
+        event_no_turn(
+            7,
+            "system.note",
+            json!({"text": "Woke up after 2 minutes: Codex reviewed the change."}),
+        ),
+        event_turn(
+            8,
+            "user.message",
+            json!({"text": note_r1, "images": [], "origin": "runner"}),
+            Some("t2"),
+        ),
+        event_turn(
+            9,
+            "assistant.text",
+            json!({"itemId": "m2", "text": "Fixed #1.", "final": true}),
+            Some("t2"),
+        ),
+        event_turn(10, "turn.completed", done_r1, Some("t2")),
+        event_no_turn(
+            11,
+            "system.note",
+            json!({"text": "Hibernating until \"Review: Ship it\" finishes, or tomorrow at the latest."}),
+        ),
+        event_no_turn(
+            12,
+            "system.note",
+            json!({"text": "Woke up after 3 minutes: Codex reviewed the change."}),
+        ),
+        event_turn(
+            13,
+            "user.message",
+            json!({"text": note_r2, "images": [], "origin": "runner"}),
+            Some("t3"),
+        ),
+        event_turn(
+            14,
+            "assistant.text",
+            json!({"itemId": "m3", "text": "Need your call on #2.", "final": true}),
+            Some("t3"),
+        ),
+        event_turn(15, "turn.completed", done_r2, Some("t3")),
+    ]);
+    assert_eq!(
+        ids(&asks_model),
+        ["u:1", "g:t:c1", "a:m1", "n:12", "lr:t3", "a:m3", "f:t3", "ak:15"]
+    );
+
+    // Review round that hits an error stays visible.
+    let err_model = from_events(vec![
+        event_turn(
+            1,
+            "user.message",
+            json!({"text": "Ship it", "images": []}),
+            Some("t1"),
+        ),
+        event_turn(
+            2,
+            "assistant.text",
+            json!({"itemId": "m1", "text": "Shipped.", "final": true}),
+            Some("t1"),
+        ),
+        needs_nothing(3, "t1", json!([])),
+        event_no_turn(
+            4,
+            "system.note",
+            json!({"text": "Hibernating until \"Review: Ship it\" finishes, or tomorrow at the latest."}),
+        ),
+        event_no_turn(
+            5,
+            "system.note",
+            json!({"text": "Woke up after 2 minutes: Codex reviewed the change."}),
+        ),
+        event_turn(
+            6,
+            "user.message",
+            json!({"text": note_r1, "images": [], "origin": "runner"}),
+            Some("t2"),
+        ),
+        event_turn(
+            7,
+            "assistant.text",
+            json!({"itemId": "m2", "text": "Tried fixing #1."}),
+            Some("t2"),
+        ),
+        event_turn(
+            8,
+            "error",
+            json!({"message": "CLI exited unexpectedly"}),
+            Some("t2"),
+        ),
+        event_turn(
+            9,
+            "turn.completed",
+            json!({"turnId": "t2", "outcome": "failed", "durationMs": 500}),
+            Some("t2"),
+        ),
+    ]);
+    let err_ids = ids(&err_model);
+    assert!(
+        err_ids.iter().any(|id| id == "n:5"),
+        "wake stays: {err_ids:?}"
+    );
+    assert!(
+        err_ids.iter().any(|id| id == "a:m2"),
+        "reply stays: {err_ids:?}"
+    );
+    assert!(
+        err_ids.iter().any(|id| id == "e:8"),
+        "error stays: {err_ids:?}"
+    );
+}
+
+#[test]
+fn review_round_edge_cases_keep_context() {
+    let note_r1 = "Codex reviewed the change you just made (thread 1111aaaa). Its findings, numbered:\n\n#1 [medium] a.ts:1: Minor bug.\n\nIts reply, with the detail:\n\nDetail.\n\nCheck each finding against the code: fix what holds up.";
+
+    // Steering a user message into a review round keeps its reply visible.
+    let steered = from_events(vec![
+        event_turn(
+            1,
+            "user.message",
+            json!({"text": "Ship it", "images": []}),
+            Some("t1"),
+        ),
+        event_turn(
+            2,
+            "assistant.text",
+            json!({"itemId": "m1", "text": "Shipped.", "final": true}),
+            Some("t1"),
+        ),
+        needs_nothing(3, "t1", json!([])),
+        event_turn(
+            4,
+            "user.message",
+            json!({"text": note_r1, "images": [], "origin": "runner"}),
+            Some("t2"),
+        ),
+        event_turn(
+            5,
+            "user.message",
+            json!({"text": "Also rename foo", "images": []}),
+            Some("t2"),
+        ),
+        event_turn(
+            6,
+            "assistant.text",
+            json!({"itemId": "m2", "text": "Fixed #1 and renamed foo.", "final": true}),
+            Some("t2"),
+        ),
+        needs_nothing(7, "t2", json!([])),
+    ]);
+    assert!(
+        ids(&steered).iter().any(|id| id == "a:m2"),
+        "steered review round stays visible: {:?}",
+        ids(&steered)
+    );
+
+    // A page starting at a review round (no earlier reply in stretch) keeps
+    // the review round's reply rather than hiding every reply.
+    let partial = from_events(vec![
+        event_turn(
+            1,
+            "user.message",
+            json!({"text": note_r1, "images": [], "origin": "runner"}),
+            Some("t2"),
+        ),
+        event_turn(
+            2,
+            "assistant.text",
+            json!({"itemId": "m2", "text": "Fixed #1.", "final": true}),
+            Some("t2"),
+        ),
+        needs_nothing(3, "t2", json!([])),
+    ]);
+    assert!(
+        ids(&partial).iter().any(|id| id == "a:m2"),
+        "only reply in stretch never hides: {:?}",
+        ids(&partial)
+    );
+
+    // A hibernation note followed by Mike waking the thread manually (not a
+    // review wake) stays visible.
+    let manual_wake = from_events(vec![
+        event_turn(
+            1,
+            "user.message",
+            json!({"text": "Ship it", "images": []}),
+            Some("t1"),
+        ),
+        event_turn(
+            2,
+            "assistant.text",
+            json!({"itemId": "m1", "text": "Shipped.", "final": true}),
+            Some("t1"),
+        ),
+        needs_nothing(3, "t1", json!([])),
+        event_no_turn(
+            4,
+            "system.note",
+            json!({"text": "Hibernating until \"Review: Ship it\" finishes, or tomorrow at the latest."}),
+        ),
+        event_no_turn(
+            5,
+            "system.note",
+            json!({"text": "Woken by you on Tue 1 Dec, 1:00 pm."}),
+        ),
+    ]);
+    assert!(
+        manual_wake
+            .rows()
+            .iter()
+            .any(|r| r.id == "n:4" && !r.in_group),
+        "hibernation stays visible when manually woken: {:?}",
+        ids(&manual_wake)
+    );
+}
+
+#[test]
+fn review_round_fallback_and_handled_limit_fold_cleanly() {
+    let note_r1 = "Codex reviewed the change you just made (thread 1111aaaa). Its findings, numbered:\n\n#1 [medium] a.ts:1: Minor bug.\n\nIts reply, with the detail:\n\nDetail.\n\nCheck each finding against the code: fix what holds up.";
+
+    // Partial page with a review round that replied followed by a tool-only
+    // review round restores the earlier review round's reply rather than
+    // leaving no reply at all.
+    let partial_tool_tail = from_events(vec![
+        event_turn(
+            1,
+            "user.message",
+            json!({"text": note_r1, "images": [], "origin": "runner"}),
+            Some("t2"),
+        ),
+        event_turn(
+            2,
+            "assistant.text",
+            json!({"itemId": "m2", "text": "Fixed #1.", "final": true}),
+            Some("t2"),
+        ),
+        needs_nothing(3, "t2", json!([])),
+        event_turn(
+            4,
+            "user.message",
+            json!({"text": note_r1, "images": [], "origin": "runner"}),
+            Some("t3"),
+        ),
+        call_titled(5, "c3", "git status").with_turn("t3"),
+        result(6, "c3").with_turn("t3"),
+        needs_nothing(7, "t3", json!([])),
+    ]);
+    assert!(
+        ids(&partial_tool_tail).iter().any(|id| id == "a:m2"),
+        "walks back past tool-only review round to keep a reply: {:?}",
+        ids(&partial_tool_tail)
+    );
+
+    // A review round that hit a usage limit handled by a login move still
+    // folds its wake/reply into work once the carry-on turn completes.
+    let mut done_carry =
+        json!({"turnId": "t3", "outcome": "completed", "durationMs": 1000, "needs": "nothing"});
+    done_carry["review"] = json!({
+        "reviewer": "Codex", "rounds": 1, "threadId": "1111aaaa", "passed": true,
+        "findings": [{"id": 1, "round": 1, "severity": "medium", "claim": "Minor bug.", "outcome": "fixed"}]
+    });
+    let handled_limit = from_events(vec![
+        event_turn(
+            1,
+            "user.message",
+            json!({"text": "Ship it", "images": []}),
+            Some("t1"),
+        ),
+        event_turn(
+            2,
+            "assistant.text",
+            json!({"itemId": "m1", "text": "Shipped.", "final": true}),
+            Some("t1"),
+        ),
+        needs_nothing(3, "t1", json!([])),
+        event_no_turn(
+            4,
+            "system.note",
+            json!({"text": "Woke up after 2 minutes: Codex reviewed the change."}),
+        ),
+        event_turn(
+            5,
+            "user.message",
+            json!({"text": note_r1, "images": [], "origin": "runner"}),
+            Some("t2"),
+        ),
+        event_turn(
+            6,
+            "assistant.text",
+            json!({"itemId": "m2", "text": "Checking #1..."}),
+            Some("t2"),
+        ),
+        event_turn(
+            7,
+            "error",
+            json!({"message": "You've hit your 5-hour limit"}),
+            Some("t2"),
+        ),
+        event_turn(
+            8,
+            "turn.completed",
+            json!({"turnId": "t2", "outcome": "failed", "errorKind": "usageLimit", "durationMs": 500}),
+            Some("t2"),
+        ),
+        event_no_turn(
+            9,
+            "system.note",
+            json!({"text": "Moved to alex@example.org: mike@example.net hit its 5-hour limit, back at 6:10 pm."}),
+        ),
+        event_turn(
+            10,
+            "user.message",
+            json!({"text": "Carry on from where you left off.", "images": [], "origin": "runner"}),
+            Some("t3"),
+        ),
+        event_turn(
+            11,
+            "assistant.text",
+            json!({"itemId": "m3", "text": "Fixed #1.", "final": true}),
+            Some("t3"),
+        ),
+        event_turn(12, "turn.completed", done_carry, Some("t3")),
+    ]);
+    let limit_ids = ids(&handled_limit);
+    assert!(
+        !limit_ids.iter().any(|id| id == "n:4"),
+        "review wake folds: {limit_ids:?}"
+    );
+    assert!(
+        !limit_ids.iter().any(|id| id == "a:m2"),
+        "handled-limit review reply folds: {limit_ids:?}"
+    );
+    assert!(
+        !limit_ids.iter().any(|id| id == "a:m3"),
+        "carry-on review reply folds: {limit_ids:?}"
+    );
+    assert!(
+        limit_ids.iter().any(|id| id == "n:9"),
+        "login move note stays visible: {limit_ids:?}"
+    );
+    assert!(
+        limit_ids.iter().any(|id| id == "a:m1"),
+        "initial reply stays visible: {limit_ids:?}"
+    );
 }

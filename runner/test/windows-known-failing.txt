@@ -4,17 +4,31 @@
 # it passes there; the list only shrinks, except for a new test of something
 # that only runs on a Mac or Linux (tb land's, added 18 Nov: its test
 # harness makes repos through /bin/sh, as do format-replay's and
-# format-tool's, 20 Nov, and format-trust's, 21 Nov),
+# format-tool's, 20 Nov, and format-trust's, 21 Nov, and land-machine's,
+# 6 Dec),
 # and box mode's (box-mode, box-save, added 19 Nov: a box is a Linux machine,
-# and their tests make its repos through /bin/sh).
+# and their tests make its repos through /bin/sh), and check.sh's pass
+# records' (check-cache, 22 Nov: it runs check.sh, which is bash, as
+# check-only does), and Grok's out-of-balance turns' (grok-out-of-usage,
+# 24 Nov: it starts the pretend ACP agent, a .mjs run by its #! line, as
+# acp-grok does), OpenCode's background shells' (acp-background,
+# 27 Nov: it starts the pretend ACP agent, a .mjs run by its #! line, as
+# acp-grok does), OpenCode 2 background sub-agents' (acp-subagents,
+# 30 Nov: it starts the pretend ACP agent, a .mjs run by its #! line, as
+# acp-grok does), and nightly parity reports' (parity-report, 30 Nov: it
+# tests nightly.sh, which runs /usr/bin/python3 and only runs on a Mac, as
+# parity does).
 account-isolation.test.ts
 acp-adapter.test.ts
+acp-background.test.ts
 acp-grok.test.ts
+acp-subagents.test.ts
 agent-write-trust.test.ts
 background.test.ts
 box-mode.test.ts
 box-save.test.ts
-check-mock-swift-tests.test.ts
+check-cache-run.test.ts
+check-cache.test.ts
 check-only.test.ts
 check-remote-line.test.ts
 check-remote-room-failures.test.ts
@@ -28,14 +42,20 @@ format-tool.test.ts
 format-trust.test.ts
 gpui-dev-app.test.ts
 gpui-driver-evidence.test.ts
+grok-out-of-usage.test.ts
 hangup-guard.test.ts
 highlights.test.ts
 home-patch-edits.test.ts
 instructions.test.ts
+land-alone-hosts.test.ts
 land-alone.test.ts
+land-culprit-fixes.test.ts
 land-culprit.test.ts
 land-gate.test.ts
+land-machine.test.ts
 land-push.test.ts
+land-queue-carry.test.ts
+land-queue-recovery.test.ts
 land-queue.test.ts
 land-times.test.ts
 launch-staged-app.test.ts
@@ -49,13 +69,17 @@ move-preview.test.ts
 move-runner.test.ts
 move-schedules.test.ts
 parity.test.ts
+parity-report.test.ts
 patch-hash-binding.test.ts
 patch-trust-later.test.ts
 patch-trust.test.ts
 patches.test.ts
 perf-build.test.ts
+perf-lock-groups.test.ts
+perf-lock-probe.test.ts
+perf-lock-queue.test.ts
+perf-lock-reap.test.ts
 perf-lock.test.ts
-perf-swift.test.ts
 projects.test.ts
 reinstall.test.ts
 release.test.ts
@@ -77,7 +101,6 @@ site-build-check.test.ts
 slash-commands.test.ts
 stage-update-hosts.test.ts
 stuck-jobs.test.ts
-swift-freeze.test.ts
 sync-main.test.ts
 tb-dev.test.ts
 thread-keys.test.ts
@@ -86,6 +109,7 @@ update.test.ts
 updates.test.ts
 upstream-refs.test.ts
 web-runtime-update.test.ts
+worktrees-borrows.test.ts
 worktrees-cleanup.test.ts
 worktrees-landing.test.ts
 worktrees-new.test.ts

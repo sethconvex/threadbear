@@ -3,8 +3,8 @@
 // runner's request for a thread (ApprovalRowCell, QuestionRowCell,
 // SecretRowCell, PlanCardCell and ReviewRowCell in Cells.swift).
 use super::metrics::*;
+use super::parts::{self, icon};
 use super::row_wrap;
-use super::work::{self, icon};
 use crate::style::{self, size};
 use crate::thread::ThreadPane;
 use gpui_kit::base::TestSupportExt as _;
@@ -43,8 +43,9 @@ pub(crate) fn pill(
         style::label_text(cx),
         style::tertiary_label(cx),
     );
+    let on_accent = style::on_accent_text(cx);
     let (bg, border, fg): (Hsla, Hsla, Hsla) = match (prominent, enabled) {
-        (true, true) => (accent, gpui_kit::transparent_black(), gpui_kit::white()),
+        (true, true) => (accent, gpui_kit::transparent_black(), on_accent),
         (true, false) => (inline_bg, gpui_kit::transparent_black(), tertiary),
         (false, true) => (card_bg, card_border, label),
         (false, false) => (card_bg, card_border, tertiary),
@@ -80,7 +81,7 @@ pub(crate) fn pill(
                 div()
                     .text_size(px(size::SMALL))
                     .text_color(if prominent && enabled {
-                        gpui_kit::white().opacity(0.7)
+                        on_accent.opacity(0.75)
                     } else {
                         tertiary
                     })
@@ -92,7 +93,7 @@ pub(crate) fn pill(
 /// A card's frame: the faint fill, the hairline border, and for one waiting on
 /// Mike an accent bar down its left edge, drawn over the border and following
 /// the corners (`FillView.accent`).
-fn card_frame(content: impl IntoElement, accent: Option<Hsla>, cx: &App) -> Div {
+pub(super) fn card_frame(content: impl IntoElement, accent: Option<Hsla>, cx: &App) -> Div {
     let left = CARD_PAD + if accent.is_some() { ACCENT_BAR } else { 0. };
     div()
         .relative()
@@ -120,7 +121,7 @@ fn card_frame(content: impl IntoElement, accent: Option<Hsla>, cx: &App) -> Div 
 }
 
 /// The vertical room a card leaves (`rowTop + 2` above, `rowBottom + 2` below).
-fn card_row(row: &Row, card: impl IntoElement) -> AnyElement {
+pub(super) fn card_row(row: &Row, card: impl IntoElement) -> AnyElement {
     row_wrap(
         row,
         div()
@@ -137,7 +138,7 @@ fn mono(
     color: Hsla,
     cx: &App,
 ) -> Stateful<Div> {
-    work::mono_text(id, words, color, cx)
+    parts::mono_text(id, words, color, cx)
 }
 
 /// `approvalTitleText`: "Write release.sh?", its folder dimmed after it, and
@@ -164,6 +165,7 @@ fn approval_title(item: &ApprovalItem, cx: &App) -> Div {
         .map(str::trim)
         .filter(|r| !r.is_empty());
     let runner_reason = ApprovalText::runner_reason(&item.request);
+    let ask_reason = ApprovalText::ask_reason(&item.request);
     v_flex()
         .child(
             title.child(
@@ -189,6 +191,15 @@ fn approval_title(item: &ApprovalItem, cx: &App) -> Div {
                     .text_size(px(size::DETAIL))
                     .line_height(px(19.))
                     .text_color(label)
+                    .child(why),
+            )
+        })
+        .when_some(ask_reason, |d, why| {
+            d.child(
+                div()
+                    .text_size(px(size::DETAIL))
+                    .line_height(px(19.))
+                    .text_color(quiet)
                     .child(why),
             )
         })
@@ -231,7 +242,7 @@ pub(crate) fn approval_payload(
             col = col.child(
                 div()
                     .mt(px(4.))
-                    .child(work::fields_text(ix * 100 + n, &extra, cx)),
+                    .child(parts::fields_text(ix * 100 + n, &extra, cx)),
             );
         }
         return col.into_any_element();
@@ -278,7 +289,7 @@ pub(crate) fn approval_payload(
                 ));
                 let extra = ApprovalText::fields_beyond_diff(input);
                 if !extra.is_empty() {
-                    col = col.child(div().mt(px(4.)).child(work::fields_text(
+                    col = col.child(div().mt(px(4.)).child(parts::fields_text(
                         ix * 100 + n,
                         &extra,
                         cx,
@@ -299,7 +310,7 @@ pub(crate) fn approval_payload(
     if fields.is_empty() {
         return mono(("title", ix * 100 + n), request.title.clone(), label, cx).into_any_element();
     }
-    work::fields_text(ix * 100 + n, &fields, cx).into_any_element()
+    parts::fields_text(ix * 100 + n, &fields, cx).into_any_element()
 }
 
 /// The folder, access and model it would start with, then the whole brief:
@@ -595,6 +606,9 @@ impl ThreadPane {
         } else {
             approval_payload(ix, 0, &item.request, item.root.as_deref(), cx)
         };
+        let remote_note = (!start)
+            .then(|| ApprovalText::remote_only_note(&item.request))
+            .flatten();
         let content = v_flex()
             .child(title)
             .child(
@@ -605,6 +619,16 @@ impl ThreadPane {
                     .bg(style::code_background(cx))
                     .child(payload),
             )
+            .when_some(remote_note, |d, note| {
+                d.child(
+                    div()
+                        .mt(px(8.))
+                        .text_size(px(size::DETAIL))
+                        .line_height(px(18.))
+                        .text_color(style::quiet_text(cx))
+                        .child(note),
+                )
+            })
             .child(self.approval_buttons(ix, item, busy, cx));
         card_row(
             row,
@@ -1516,9 +1540,9 @@ impl ThreadPane {
             None => params["decline"] = Value::Bool(true),
         }
         let id = approval_id.to_owned();
-        let client = self.client_handle();
+        let going = crate::call_action(self.client_handle(), "secrets.answer", params);
         cx.spawn(async move |this, cx| {
-            let result = crate::call(client, "secrets.answer", params).await;
+            let result = going.await;
             this.update(cx, |this, cx| {
                 // It went; the card closes when approval.resolved comes.
                 this.rows.secret_states.insert(
@@ -1593,13 +1617,9 @@ impl ThreadPane {
         // The plan (its start, until it's opened), or once approved its
         // checklist with the plan under it when opened.
         let plan_markdown = if expanded { body_text } else { preview };
-        let doc = (!plan_markdown.is_empty() && (plan.entries.is_empty() || expanded)).then(|| {
-            self.markdown_state(
-                &format!("plan-{}", plan.item_id),
-                &markdown_source(&plan_markdown, &self.summary.id),
-                cx,
-            )
-        });
+        let plan_source = markdown_source(&plan_markdown, &self.summary.id);
+        let doc = (!plan_markdown.is_empty() && (plan.entries.is_empty() || expanded))
+            .then(|| self.markdown_state(&format!("plan-{}", plan.item_id), &plan_source, cx));
         let text_style = self.reading_style(cx);
         let mut content = v_flex().child(heading);
         let mut body = v_flex().mt(px(8.));
@@ -1612,12 +1632,14 @@ impl ThreadPane {
                     .when(!plan.entries.is_empty(), |d| d.mt(px(23.)))
                     .text_size(px(size::BODY))
                     .line_height(px(size::BODY_LINE))
-                    .child(
+                    .child(crate::shell_blocks::with_header(
                         self.linked_text(&doc, &row.id, cx)
                             .selectable(true)
                             .style(text_style)
-                            .shared_code_block_highlighter(super::plain_code_blocks()),
-                    ),
+                            .shared_code_block_highlighter(super::code_blocks(cx)),
+                        &plan_source,
+                        &self.summary.id,
+                    )),
             );
         }
         content = content.child(body);
@@ -1735,16 +1757,18 @@ impl ThreadPane {
         } else {
             "Review closed".to_owned()
         };
-        let detail = format!("{} images · {state}", review.options.len());
+        let count = threadbear_core::review::options_count(review);
+        let (_, plural) = threadbear_core::review::options_noun(review);
+        let detail = format!("{count} · {state}");
         let open_title = if review.is_pending() {
-            format!("Compare {} images", review.options.len())
+            format!("Compare {count}")
         } else {
             "Open review".to_owned()
         };
         let open_tip = if review.is_pending() {
-            "Open the images side by side to pick and reply"
+            format!("Open the {plural} beside the thread to pick and reply")
         } else {
-            "Open the review to look at the images and what was sent"
+            format!("Open the review to look at the {plural} and what was sent")
         };
         let opened = review.clone();
         let head = v_flex().child(
@@ -1857,6 +1881,7 @@ impl ThreadPane {
                         ("review-lead", ix),
                         &note,
                         label,
+                        threadbear_core::open_policy::Origin::ThisMac,
                         &self.summary.cwd,
                         cx,
                     ))

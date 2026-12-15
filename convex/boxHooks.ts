@@ -16,12 +16,15 @@ import { internal } from './_generated/api';
 export const WAKES_FROM: readonly string[] = ['asleep', 'failed', 'saving', 'archiving', 'gone', 'shelved', 'expired'];
 // A thread whose box never started: no box, no runner to take its commands.
 export const UNSTARTED: readonly string[] = ['needsToken', 'waitingForRoom'];
+// Already put away (archived, shelved, destroying, gone or expired): no runner
+// wakes for an archive command, so one is settled in the backend.
+export const PUT_AWAY: readonly string[] = ['archiving', 'shelved', 'destroying', 'gone', 'expired'];
 // Archived: woken only for what needs it running (wakesArchived).
 const ARCHIVED: readonly string[] = ['gone', 'shelved', 'archiving'];
 
 // Long enough for the box's runner to finish the command that archived its
 // thread before its key stops working.
-export const ARCHIVE_GRACE_MS = 60_000;
+const ARCHIVE_GRACE_MS = 60_000;
 
 /**
  * A command was queued for `runnerId` (machines.ts queued, both insert
@@ -37,11 +40,23 @@ export async function wakeIfAsleep(ctx: MutationCtx, runnerId: string, kind: str
     .withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId))
     .first();
   if (!row) return;
+  // Deleted from the app (boxes.ts deleteThread): never wake it again; fail
+  // anything queued for it right away.
+  if (row.deletedAt !== undefined) {
+    await ctx.scheduler.runAfter(0, internal.boxes.failExpired, { runnerId, ...(commandId ? { commandId } : {}) });
+    return;
+  }
   // Never started (waiting for its login's cloud token, or for room): nothing
   // to wake, but archiving it ends the wait (boxMachine.ts ARCHIVE), and that
   // archive is done there and then, as no runner will ever take it.
   if (UNSTARTED.includes(row.boxState.kind)) {
     if (endsWait(kind, args)) await ctx.scheduler.runAfter(0, internal.boxes.archiveUnstarted, { threadId: row.threadId, ...(commandId ? { commandId } : {}) });
+    return;
+  }
+  // Already put away: archiving from the phone or another device won't wake
+  // the box, so settle the command here and move any stale mirror row to den.
+  if (PUT_AWAY.includes(row.boxState.kind) && endsWait(kind, args)) {
+    await ctx.scheduler.runAfter(0, internal.boxes.archiveUnstarted, { threadId: row.threadId, ...(commandId ? { commandId } : {}) });
     return;
   }
   if (!WAKES_FROM.includes(row.boxState.kind)) return;
@@ -59,6 +74,9 @@ export async function wakeIfAsleep(ctx: MutationCtx, runnerId: string, kind: str
 export async function wakeIfPending(ctx: MutationCtx, runnerId: string, as: 'asleep' | 'gone' | 'shelved'): Promise<void> {
   // Found by what each would wake (wakeLevelOf), however many are waiting.
   const need = as === 'asleep' ? 1 : 2;
+  // One whose phone was signed out may wake it once before the sweeps fail
+  // it (sync.ts dropSenderCommands): it then idles to sleep, and its runner
+  // never takes that command (commandSender.ts).
   const waking = await ctx.db.query('commands').withIndex('by_runner_wake', (q) => q.eq('runnerId', runnerId).eq('state', 'pending').gte('wakeLevel', need)).first();
   if (waking) await ctx.scheduler.runAfter(0, internal.boxes.wakeFor, { runnerId });
 }
@@ -74,7 +92,7 @@ function endsWait(kind: string, args: unknown): boolean {
   return kind === 'update' && (args as { archive?: unknown } | null)?.archive === true;
 }
 
-export function wakesArchived(kind: string, args: unknown): boolean {
+function wakesArchived(kind: string, args: unknown): boolean {
   if (kind === 'update') return (args as { unarchive?: unknown } | null)?.unarchive === true;
   return ['send', 'respond', 'press', 'move'].includes(kind);
 }
@@ -89,5 +107,5 @@ export async function archiveSoon(ctx: MutationCtx, threadId: string): Promise<v
     .query('boxes')
     .withIndex('by_threadId', (q) => q.eq('threadId', threadId))
     .first();
-  if (row && !['archiving', 'shelved', 'destroying', 'gone', 'expired'].includes(row.boxState.kind)) await ctx.scheduler.runAfter(ARCHIVE_GRACE_MS, internal.boxes.archiveIfStill, { threadId });
+  if (row && !PUT_AWAY.includes(row.boxState.kind)) await ctx.scheduler.runAfter(ARCHIVE_GRACE_MS, internal.boxes.archiveIfStill, { threadId });
 }

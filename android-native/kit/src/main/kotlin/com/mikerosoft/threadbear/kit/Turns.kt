@@ -80,12 +80,16 @@ data class WorkedTurn(val items: List<ThreadItem>, val durationSeconds: Double?)
         }
 }
 
-/** The wait before a turn the agent started by itself (TurnGap.swift). */
-data class TurnGap(val seq: Int, val from: Instant, val to: Instant, val wokeBy: List<WokeTask> = emptyList()) {
+/**
+ * The wait before a turn the agent started by itself (TurnGap.swift).
+ * [runnerWake]: why the runner sent the message that started it (its
+ * `wakeReason`, backend API 98), said over what finished, as the Mac does.
+ */
+data class TurnGap(val seq: Int, val from: Instant, val to: Instant, val wokeBy: List<WokeTask> = emptyList(), val runnerWake: String? = null) {
     val label: String
         get() {
             val time = later(maxOf(0.0, (to.toEpochMilli() - from.toEpochMilli()) / 1000.0))
-            val cause = cause(wokeBy) ?: return time
+            val cause = runnerWake?.trim()?.ifEmpty { null } ?: cause(wokeBy) ?: return time
             return "$time · $cause"
         }
 
@@ -121,17 +125,66 @@ data class TurnGap(val seq: Int, val from: Instant, val to: Instant, val wokeBy:
 
 /** A thread as the Mac shows it once its turns are over (Turns.swift). */
 object Turns {
+    internal fun isReviewMessage(m: PhoneMessage): Boolean {
+        if (m.role != Role.USER || m.origin != "runner") return false
+        val text = m.text.trim()
+        if (
+            text.startsWith("A review panel checked the change you just made") ||
+            text.startsWith("The review of your change (thread ") ||
+            text.startsWith("The review panel's threads (")
+        ) return true
+        val marker = " reviewed the change you just made"
+        val at = text.indexOf(marker)
+        if (at <= 0 || at > 60 || text.substring(0, at).contains('\n')) return false
+        var rest = text.substring(at + marker.length)
+        if (rest.startsWith(" (review round ")) {
+            val close = rest.indexOf(')')
+            if (close > 0) rest = rest.substring(close + 1)
+        }
+        return rest.startsWith(" (thread ")
+    }
+
+    internal fun isReviewHibernateNote(m: PhoneMessage): Boolean =
+        m.role == Role.NOTE && m.text.startsWith("Hibernating until \"Review: ")
+
+    internal fun foldedReviewNoteSeqs(messages: List<PhoneMessage>, busy: Boolean): Set<Int> {
+        val stretches = mutableListOf(mutableListOf<PhoneMessage>())
+        for (m in messages) {
+            if (m.role == Role.USER && m.origin != "runner" && stretches.last().isNotEmpty()) stretches += mutableListOf<PhoneMessage>()
+            stretches.last() += m
+        }
+        val out = HashSet<Int>()
+        for ((idx, stretch) in stretches.withIndex()) {
+            if (busy && idx == stretches.lastIndex) continue
+            for (j in stretch.indices) {
+                if (!isReviewHibernateNote(stretch[j])) continue
+                for (k in (j + 1) until stretch.size) {
+                    if (isReviewMessage(stretch[k])) {
+                        out += stretch[j].seq
+                        break
+                    }
+                    if (stretch[k].role == Role.NOTE) break
+                }
+            }
+        }
+        return out
+    }
+
     /**
      * A thread's items, with each note (role note) where it happened: after
      * what was on show before it and before the first reply after it. The
      * notes are taken out first, so a turn folds and picks its reply as if
      * they weren't there, as the Mac keeps them out of its line of work.
      * Turns.swift and web/src/turns.ts do the same.
+     * [keepTurn]: a review turn that needs Mike or failed, whose reply stays
+     * visible rather than folding into `Worked for …`.
      */
-    fun fold(messages: List<PhoneMessage>, busy: Boolean): List<ThreadItem> {
-        val notes = messages.filter { it.role == Role.NOTE }
-        if (notes.isEmpty()) return foldTurns(messages, busy)
-        val out = foldTurns(messages.filter { it.role != Role.NOTE }, busy).toMutableList()
+    fun fold(messages: List<PhoneMessage>, busy: Boolean, keepTurn: String? = null): List<ThreadItem> {
+        val foldedNotes = foldedReviewNoteSeqs(messages, busy)
+        val notes = messages.filter { it.role == Role.NOTE && it.seq !in foldedNotes }
+        val body = messages.filter { it.role != Role.NOTE || it.seq in foldedNotes }
+        if (notes.isEmpty()) return foldTurns(body, busy, keepTurn)
+        val out = foldTurns(body, busy, keepTurn).toMutableList()
         for (note in notes) {
             val at = out.indexOfFirst { (it.placedSeq ?: Int.MIN_VALUE) > note.seq }.takeIf { it >= 0 } ?: out.size
             out.add(at, ThreadItem.Note(note))
@@ -139,7 +192,7 @@ object Turns {
         return out
     }
 
-    internal fun foldTurns(messages: List<PhoneMessage>, busy: Boolean): List<ThreadItem> {
+    internal fun foldTurns(messages: List<PhoneMessage>, busy: Boolean, keepTurn: String? = null): List<ThreadItem> {
         val turns = mutableListOf(mutableListOf<PhoneMessage>())
         for (m in messages) {
             if (m.role == Role.USER && m.origin != "runner" && turns.last().isNotEmpty()) turns += mutableListOf<PhoneMessage>()
@@ -154,14 +207,19 @@ object Turns {
             if (busy && i == turns.size - 1) { out += shownWhole(body); continue }
             // A plan stays out of the fold wherever it is in the turn: it's
             // what Go ahead approves, and a sent-back one is what he asked
-            // to change.
-            val replyOnly = replies(body)
+            // to change. If the next stretch starts with Mike's answers to an
+            // asks card, keep the last turn of this stretch visible too.
+            val nextAnswered = (i + 1 < turns.size) && !turns[i + 1].firstOrNull()?.answers.isNullOrEmpty()
+            val keepTurns = HashSet<String>()
+            if (keepTurn != null) keepTurns += keepTurn
+            if (nextAnswered) body.lastOrNull { it.turn != null }?.turn?.let { keepTurns += it }
+            val (replyOnly, foldedReviewEnds) = pickReplies(body, keepTurns)
             val reply = if (replyOnly.isEmpty()) emptyList() else (replyOnly.toSet() + body.indices.filter { body[it].plan }).toList()
             if (reply.isEmpty()) { out += shownWhole(body); continue }
             val replySet = reply.toSet()
             val folded = body.filterIndexed { k, _ -> k !in replySet }
-            if (folded.isNotEmpty() && folded.any { it.role == Role.TOOL || it.role == Role.ASSISTANT }) {
-                val end = body[reply.max()].at
+            if (folded.isNotEmpty() && folded.any { it.role == Role.TOOL || it.role == Role.ASSISTANT || isReviewMessage(it) }) {
+                val end = body[(reply + foldedReviewEnds).max()].at
                 val duration = starter?.let { (end.toEpochMilli() - it.at.toEpochMilli()) / 1000.0 }
                 out += ThreadItem.Worked(WorkedTurn(ThreadItem.group(folded), duration))
             } else {
@@ -194,16 +252,23 @@ object Turns {
         val out = HashMap<Int, TurnGap>()
         var i = 1
         while (i < body.size) {
-            val starts = body[i].turn != null && body[i].turn != body[i - 1].turn && body[i].role != Role.USER
-            if (!starts) { i++; continue }
+            // A turn the agent started by itself, or the runner's own
+            // message did with its reason (API 98).
+            val newTurn = body[i].turn != null && body[i].turn != body[i - 1].turn
+            val why = runnerWake(body[i])
+            if (!newTurn || (body[i].role == Role.USER && why == null)) { i++; continue }
             var end = i + 1
             while (end < body.size && body[end].turn == body[i].turn && body[end].role != Role.USER) end++
             val woke = body.subList(i, end).firstNotNullOfOrNull { it.wokeBy } ?: emptyList()
-            out[i] = TurnGap(body[i].seq, body[i - 1].at, body[i].at, woke)
+            out[i] = TurnGap(body[i].seq, body[i - 1].at, body[i].at, woke, why)
             i = end
         }
         return out
     }
+
+    /** Why the runner sent this message of its own, when it says. */
+    internal fun runnerWake(m: PhoneMessage): String? =
+        if (m.role == Role.USER && m.origin == "runner") m.wakeReason?.trim()?.ifEmpty { null } else null
 
     internal fun dividers(body: List<PhoneMessage>, shown: Set<Int>): Map<Int, TurnGap> {
         val gaps = waits(body)
@@ -214,7 +279,7 @@ object Turns {
             val gap = gaps[k]
             if (gap != null && shownBefore) {
                 val earlier = waiting?.second
-                waiting = if (earlier != null) k to TurnGap(gap.seq, earlier.from, gap.to, earlier.wokeBy + gap.wokeBy) else k to gap
+                waiting = if (earlier != null) k to TurnGap(gap.seq, earlier.from, gap.to, earlier.wokeBy + gap.wokeBy, gap.runnerWake ?: earlier.runnerWake) else k to gap
             }
             if (k !in shown || body[k].role == Role.USER) continue
             waiting?.let { out[it.first] = it.second }
@@ -224,7 +289,10 @@ object Turns {
         return out
     }
 
-    internal fun replies(body: List<PhoneMessage>): List<Int> {
+    internal fun replies(body: List<PhoneMessage>, keepTurn: String? = null): List<Int> =
+        pickReplies(body, if (keepTurn != null) setOf(keepTurn) else emptySet()).first
+
+    internal fun pickReplies(body: List<PhoneMessage>, keepTurns: Set<String> = emptySet()): Pair<List<Int>, List<Int>> {
         val turns = mutableListOf<IntRange>()
         var start = 0
         for (i in 1 until body.size) {
@@ -235,13 +303,33 @@ object Turns {
             }
         }
         if (body.isNotEmpty()) turns += start until body.size
-        val covers = turns.indexOfLast { turn ->
-            val wakeUp = turn.first > 0 && body[turn.first].role != Role.USER
-            !wakeUp && turn.any { body[it].role == Role.ASSISTANT && body[it].summary }
+        fun isFoldedReview(turn: IntRange): Boolean {
+            if (!isReviewMessage(body[turn.first])) return false
+            if (turn.any { body[it].plan }) return false
+            if (keepTurns.isNotEmpty() && turn.any { body[it].turn in keepTurns }) return false
+            return true
         }
-        return turns.drop(if (covers < 0) 0 else covers).flatMap { turn ->
-            replyIndexes(body.subList(turn.first, turn.last + 1)).map { it + turn.first }
+        fun run(subset: List<IntRange>): List<Int> {
+            val covers = subset.indexOfLast { turn ->
+                val wakeUp = turn.first > 0 && body[turn.first].role != Role.USER
+                !wakeUp && turn.any { body[it].role == Role.ASSISTANT && body[it].summary }
+            }
+            return subset.drop(if (covers < 0) 0 else covers).flatMap { turn ->
+                replyIndexes(body.subList(turn.first, turn.last + 1)).map { it + turn.first }
+            }
         }
+        val kept = turns.filter { !isFoldedReview(it) }
+        val folded = turns.filter(::isFoldedReview)
+        if (folded.isNotEmpty()) {
+            val shown = run(kept)
+            if (shown.isNotEmpty()) {
+                val ends = folded.flatMap { turn ->
+                    replyIndexes(body.subList(turn.first, turn.last + 1)).map { it + turn.first }
+                }
+                return shown to ends
+            }
+        }
+        return run(turns) to emptyList()
     }
 
     internal fun replyIndexes(body: List<PhoneMessage>): List<Int> {
@@ -249,8 +337,10 @@ object Turns {
         val lastStep = body.indexOfLast(::isStep)
         if (summary >= 0 && lastStep < summary) {
             val words = ((lastStep + 1) until summary).filter { body[it].role == Role.ASSISTANT && !body[it].summary }
+            val tail = ((summary + 1) until body.size).filter { body[it].role == Role.ASSISTANT && !body[it].summary }
             val length = words.sumOf { body[it].text.length }
-            return if (length > body[summary].text.length) words else listOf(summary)
+            val base = if (length > body[summary].text.length) words else listOf(summary)
+            return base + tail
         }
         val last = body.indexOfLast { it.role == Role.ASSISTANT }
         return if (last >= 0) listOf(last) else emptyList()
@@ -261,6 +351,37 @@ object Turns {
      * rows, nor a note (the done card and the reply's buttons go by the
      * reply before it).
      */
+    /**
+     * When the turn still going started, for "Bear with me · 12s": its first
+     * row, back past its own messages and Mike's steers (rows of one turn
+     * share its `turn`), stopping at Mike's message that started it. Null
+     * when the last row (past a note) is a reply (a turn the agent started by
+     * itself that has written nothing yet) or the time can't be right, so the
+     * line counts from when the phone saw it (Turns.swift, liveStart). Only
+     * the live history will do: phone:thread's rows have no `summary` or `turn`.
+     */
+    fun liveStart(messages: List<PhoneMessage>, now: Instant = Instant.now()): Instant? {
+        var i = messages.indexOfLast { it.role != Role.NOTE }
+        if (i < 0 || messages[i].summary) return null
+        while (i > 0) {
+            val cur = messages[i]
+            val prev = messages[i - 1]
+            val a = cur.turn
+            val b = prev.turn
+            if (a != null && b != null) {
+                if (a != b) break
+            } else if ((cur.role == Role.USER && cur.origin != "runner") || prev.summary) {
+                break
+            }
+            i--
+        }
+        val start = messages[i].at
+        // Not a week old, as the Mac's juice::turn_start, nor ahead of this
+        // phone's clock (a runner's ahead would hold the count at 0s).
+        if (start.isAfter(now) || start.isBefore(now.minusSeconds(7 * 24 * 3600))) return null
+        return start
+    }
+
     fun lastShown(messages: List<PhoneMessage>): PhoneMessage? = messages.lastOrNull { it.role != Role.NOTE && (it.role != Role.TOOL || isStep(it)) }
 
     internal fun isStep(m: PhoneMessage): Boolean = when (m.role) {

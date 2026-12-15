@@ -33,8 +33,9 @@ Its runner ran it and it worked.
   note right of failed
 It didn't happen or didn't work: its
 runner said so, the phone took it back,
-nobody took it in time, or its thread
-moved or went.
+nobody took it in time, its thread moved
+or went, or the phone or browser that
+asked was signed out.
   end note
   state "lapsed" as lapsed
   lapsed : doneAt, lapsedAt
@@ -47,6 +48,7 @@ late answer still settles it.
   pending --> taken : TAKE(attempt?) (runner) / take
   pending --> failed : CANCEL (phone) / cancel
   pending --> failed : THREAD_ELSEWHERE (runner) / elsewhere
+  pending --> failed : SENDER_GONE (runner) / senderGone
   pending --> failed : EXPIRED after 14 days / expire
   pending --> failed : EXPIRE (server) / expire
   taken --> taken : TAKE(attempt?) (runner) [sameAttempt]
@@ -70,6 +72,7 @@ From `pending`:
 - `TAKE(attempt?) (runner)` → `taken`. Its runner takes it, once: any other take is refused.
 - `CANCEL (phone)` → `failed`. The phone takes the message back before its runner has it.
 - `THREAD_ELSEWHERE (runner)` → `failed`. Its thread moved to another runner or was deleted before it was taken, so this runner never runs it.
+- `SENDER_GONE (runner)` → `failed`. The phone or browser that asked was signed out, or its sign-in ran out, before its runner took it: nothing it asked for runs after that.
 - `EXPIRED after 14 days` → `failed`. Nobody took it in two weeks.
 - `EXPIRE (server)` → `failed`. The sweep finds it waiting past two weeks (rows from before timers).
 
@@ -216,7 +219,7 @@ From `packing`:
 From `unpacking`:
 
 - The clock sends `TOO_SLOW` at giveUpAt. Thirty minutes have passed since S froze the thread.
-- `CLAIM (runner)` [1. stillOnSource] → `claimed`. The switch: from here the thread, its Pocket cards and its share link are T's, commands for it go to T, and its rows start going over.
+- `CLAIM (runner)` [1. stillOnSource] → `claimed`. The switch: from here the thread and its share link are T's, commands for it go to T, and its rows start going over.
 - `CLAIM (runner)` [else] → `failed`. The thread isn't on S any more (deleted, or moved some other way), so there's nothing to take.
 - `FAIL(note) (runner)` → `failed`. S or T says it can't go on: S unfreezes the thread.
 - `TOO_SLOW at giveUpAt` → `failed`. The move is given up, so the thread isn't left frozen on S for good.
@@ -723,7 +726,7 @@ From `failed`:
 
 ## cloudToken
 
-A Claude login's token for the boxes of virtual runners: set by Mike, dead once a box's turn on it is refused, and set again to bring the threads waiting on it back.
+A Claude login's token for the boxes of virtual runners: set by the owner, with box-specific refusal handled by each box token grant.
 
 ```mermaid
 stateDiagram-v2
@@ -737,15 +740,13 @@ it.
   state "dead" as dead
   dead : at
   note right of dead
-Claude refused it. New threads on the
-login wait for a new token, and the card
-in their thread asks Mike for one.
+An older backend marked the login token
+dead. An owner SET restores it; box
+reports can no longer enter this state.
   end note
   [*] --> valid : SET (owner) / set
   valid --> valid : SET (owner) / set
-  valid --> dead : REFUSED(setAt) (boxRunner) [sameToken] / refused
   dead --> valid : SET (owner) / set
-  dead --> dead : REFUSED(setAt) (boxRunner)
 ```
 
 How a row is born:
@@ -755,12 +756,10 @@ How a row is born:
 From `valid`:
 
 - `SET (owner)` stays put. Mike sets a new token for the login: boxes starting from now get it, and any waiting on the login start.
-- `REFUSED(setAt) (boxRunner)` [sameToken] → `dead`. A box says Claude refused this token (revoked, or past its year): threads on the login show the token card until a new one is set.
 
 From `dead`:
 
 - `SET (owner)` → `valid`. Mike sets a new token: the boxes waiting on the login start, and boxes waiting after a refusal fetch it and carry on.
-- `REFUSED(setAt) (boxRunner)` stays put. Another box says the same: it stays dead.
 
 ## relayInstall
 
@@ -820,3 +819,102 @@ From `registered`:
 From `unregistered`:
 
 - `REGISTER(attempt) (backend)` → `registering`. A send registers again.
+
+## boxTokenGrant
+
+The token version a box may receive: issued at boot, quarantined on its own refusal, and released only by an owner-set replacement.
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  state "issued" as issued
+  issued : setAt
+  note right of issued
+This box may fetch only this token
+version.
+  end note
+  state "refused" as refused
+  refused : setAt, afterSetAt, reportedAt
+  note right of refused
+The reporting box cannot fetch a
+replacement until the owner approves
+one.
+  end note
+  [*] --> issued : ISSUE(setAt) (backend) / issue
+  [*] --> refused : QUARANTINE(setAt, afterSetAt) (backend) / refuse
+  issued --> issued : ISSUE(setAt) (backend) / issue
+  issued --> refused : QUARANTINE(setAt, afterSetAt) (backend) / refuse
+  issued --> refused : REFUSED(setAt, afterSetAt) (grantHolder) [sameToken] / refuse
+  refused --> refused : REFUSED(setAt, afterSetAt) (grantHolder)
+  refused --> refused : QUARANTINE(setAt, afterSetAt) (backend) / refuse
+  refused --> issued : ISSUE(setAt) (backend) / issue
+```
+
+How a row is born:
+
+- `ISSUE(setAt) (backend)` → `issued`. The boot exchange issues its token version to this box key.
+- `QUARANTINE(setAt, afterSetAt) (backend)` → `refused`. A legacy box has no recorded grant: its report waits for an owner-set replacement.
+
+From `issued`:
+
+- `ISSUE(setAt) (backend)` stays put. A new boot key receives its own token version.
+- `QUARANTINE(setAt, afterSetAt) (backend)` → `refused`. A legacy key replaces an older grant and waits for owner approval.
+- `REFUSED(setAt, afterSetAt) (grantHolder)` [sameToken] → `refused`. The box reports refusal: only this grant is quarantined.
+
+From `refused`:
+
+- `REFUSED(setAt, afterSetAt) (grantHolder)` stays put. A repeated report changes no grant or login state.
+- `QUARANTINE(setAt, afterSetAt) (backend)` stays put. A legacy key replaces an older quarantined grant.
+- `ISSUE(setAt) (backend)` → `issued`. The owner sets a new token after this report, or a new boot exchange issues one.
+
+## artifactAccessRequest
+
+A visitor request to view a private hosted HTML page, waiting for the owner to make the page public or ignore it.
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  state "pending" as pending
+  pending : requestedAt, expiresAt
+  note right of pending
+Waiting for the owner to make the page
+public or ignore the request.
+  end note
+  state "approved" as approved
+  approved : resolvedAt
+  note right of approved
+The page was made public.
+  end note
+  state "ignored" as ignored
+  ignored : resolvedAt
+  note right of ignored
+The owner dismissed the request without
+changing visibility.
+  end note
+  state "expired" as expired
+  expired : resolvedAt
+  note right of expired
+The request expired or the page was
+unpublished.
+  end note
+  [*] --> pending : REQUEST (backend) / startPending
+  pending --> approved : APPROVE (backend) / approve
+  pending --> ignored : IGNORE (backend) / ignore
+  pending --> expired : EXPIRE (backend) / expire
+  pending --> expired : TIMED_OUT at expiresAt / expire
+  approved --> [*]
+  ignored --> [*]
+  expired --> [*]
+```
+
+How a row is born:
+
+- `REQUEST (backend)` → `pending`. A visitor on a private page asks the owner for access.
+
+From `pending`:
+
+- The clock sends `TIMED_OUT` at expiresAt. 24 hours passed without owner action, so the request expires.
+- `APPROVE (backend)` → `approved`. The owner made the page Anyone with link.
+- `IGNORE (backend)` → `ignored`. The owner ignored the request.
+- `EXPIRE (backend)` → `expired`. The page was removed before the owner answered.
+- `TIMED_OUT at expiresAt` → `expired`. 24 hours passed without owner action.

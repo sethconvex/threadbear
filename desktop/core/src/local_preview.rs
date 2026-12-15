@@ -21,13 +21,12 @@
 //
 // The page can still name a file beside it and show it, so the page's view lets
 // nothing out (no network, no navigating away, no windows, no downloads), and
-// its scripts are off unless Mike chose Run them for those exact bytes
-// (`ScriptConsent`, and `Site::page_digest`).
-use serde::{Deserialize, Serialize};
+// its scripts run automatically whenever Chromium's sandbox is on, pinned to
+// the scanned bytes (`Site::page_digest`).
 use sha2::{Digest as _, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// What a page can pull in besides itself: passive files only. A sibling page
 /// or script named by the page would let it read whatever that names in turn.
@@ -60,13 +59,25 @@ pub const MAX_REFERENCE_SOURCE_BYTES: usize = 3 * MAX_REFERENCE_BYTES + 64;
 pub const MAX_ALLOWED_BYTES: usize = 2 * 1024 * 1024;
 /// How much of a page `has_scripts` reads.
 pub const SCRIPT_SCAN_BYTES: usize = 4 * 1024 * 1024;
+/// What one preview (one opening of a page) is served in all, as the browser
+/// asked: every request counts, a refused one too. A page of 2,000
+/// `big.png?1`, `?2`... each a fresh request to Chromium (the answers are
+/// `no-store`) read and sent a 64 MB picture 2,000 times, about 128 GiB
+/// (Daybreak 168, 22 Nov 2026). Real pages ask for a few hundred files at
+/// most, and a video a handful of times; opening the page again starts a
+/// fresh preview with a fresh budget.
+pub const MAX_REQUESTS: usize = 20_000;
+pub const MAX_SERVED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// How many spellings of one file's address (`pic.png`, `pic.png?v=2`) one
+/// preview answers. A cache-busting `?v=` is one; more are refused.
+pub const MAX_VARIANTS_PER_FILE: usize = 8;
+/// The files one preview keeps read, so a file asked for again (another
+/// spelling, a video seeked) isn't read again while it's unchanged.
+pub const MAX_CACHED_BYTES: usize = 256 * 1024 * 1024;
 
-/// The words over a page with scripts that aren't running (`LocalPagePreview`).
+/// The words over a page with scripts that can't run in an unsandboxed build.
 pub mod words {
     pub const HAS_SCRIPTS: &str = "This page has scripts";
-    pub const RUN_THEM: &str = "Run them";
-    pub const RUN_THEM_TIP: &str = "Reload this page with its scripts on";
-    pub const EXPLANATION: &str = "Pages open here with their scripts off, as a script could read the files the page names. Run them turns them on for this version of the page, still with no network and nothing read but what it names. If the file changes, you'll be asked again.";
 }
 
 fn extension(name: &str) -> String {
@@ -77,17 +88,64 @@ fn extension(name: &str) -> String {
     }
 }
 
+/// Whether a file name is a picture's (its type is `image/...`): one a
+/// preview hands the browser only once the app has made it fit
+/// (desktop/web's pictures.rs, Daybreak 238).
+pub fn is_picture_name(name: &str) -> bool {
+    mime_type(&extension(name)).starts_with("image/")
+}
+
 /// Whether a file name is one a preview shows as a page.
 pub fn is_page(name: &str) -> bool {
     let last = name.rsplit('/').next().unwrap_or(name);
     !last.starts_with('.') && PAGE_EXTENSIONS.contains(&extension(last).as_str())
 }
 
-/// A file served: its bytes and its MIME type.
+/// A file served: its bytes (shared with the site's cache, never copied per
+/// request) and its MIME type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Served {
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
     pub mime: String,
+}
+
+/// What one preview has been served so far (`MAX_REQUESTS`...).
+#[derive(Default)]
+struct Budget {
+    requests: usize,
+    bytes: u64,
+    /// Per file (its device and inode, so `BIG.png` and `big.png` on a
+    /// disk that ignores case are one file), the addresses it's been asked
+    /// for by (SHA-256 of each, so a megabyte-long query isn't kept).
+    variants: HashMap<(u64, u64), HashSet<[u8; 32]>>,
+}
+
+/// What's known about one version of a file (`Site::facts`).
+#[derive(Default)]
+struct Facts {
+    utf8: Option<bool>,
+    digest: Option<String>,
+    /// The folders it's been read for names from (one per spelling of its
+    /// folder, on a disk that ignores case).
+    scanned: HashSet<String>,
+}
+
+/// A file read once, with what it was when read: it's used again only while
+/// the open file still has the same identity, size and times.
+struct Cached {
+    stamp: Stamp,
+    data: Arc<[u8]>,
+    /// When it was last used (the cache's tick), for making room.
+    used: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
 }
 
 /// Whether a local page may show in the app (the open gate's rule for it, as
@@ -129,19 +187,31 @@ pub struct Site {
     pub root: PathBuf,
     /// The page's file name in `root`.
     pub page: String,
-    /// The page's bytes Mike allowed to run scripts (SHA-256, hex): the page
-    /// is served only while its bytes still match, so a page rewritten after
-    /// the click gets nothing.
+    /// The page's scanned bytes (SHA-256, hex): when scripts are on, the page
+    /// is served only while its bytes still match, so a rewrite mid-load gets
+    /// nothing.
     pub page_digest: Option<String>,
     /// The page alone, nothing beside it (a live page in the transcript,
     /// whose scripts run: one file, as the phone gets it).
     pub page_only: bool,
     /// What it may read, and their names' bytes together (`MAX_ALLOWED_BYTES`).
     allowed: Mutex<(HashSet<String>, usize)>,
+    /// What this preview has been served (`MAX_REQUESTS`...).
+    budget: Mutex<Budget>,
+    /// Files read, by device and inode, their bytes together, and a tick
+    /// counting uses.
+    cache: Mutex<(HashMap<(u64, u64), Cached>, usize, u64)>,
+    /// What's been worked out about each version of a file served: so a
+    /// page or stylesheet asked for again isn't hashed, checked for UTF-8
+    /// or read for names again (Gemini's review: the same stylesheet asked
+    /// for 20,000 times was read for names 20,000 times).
+    facts: Mutex<HashMap<Stamp, Facts>>,
     /// The folder, held open for the site's life: every read starts here, so
     /// the folder being moved or swapped for a link later changes nothing.
     #[cfg(unix)]
-    root_fd: std::os::fd::OwnedFd,
+    root_fd: Option<std::os::fd::OwnedFd>,
+    /// A hosted copy has its bytes in memory and no folder to read.
+    html: Option<Arc<[u8]>>,
 }
 
 impl Site {
@@ -179,7 +249,11 @@ impl Site {
                 page,
                 page_digest,
                 page_only: false,
-                root_fd,
+                budget: Mutex::default(),
+                facts: Mutex::default(),
+                cache: Mutex::default(),
+                root_fd: Some(root_fd),
+                html: None,
             })
         }
         #[cfg(not(unix))]
@@ -187,6 +261,27 @@ impl Site {
             let _ = (root, page, page_digest);
             None
         }
+    }
+
+    /// A single hosted page. It has no access to files on this machine.
+    pub fn from_html(html: String) -> Option<Site> {
+        if html.is_empty() || html.len() as u64 > MAX_PUBLISH_BYTES {
+            return None;
+        }
+        let page = "index.html".to_owned();
+        Some(Site {
+            root: PathBuf::new(),
+            allowed: Mutex::new((HashSet::from([page.clone()]), page.len())),
+            page,
+            page_digest: Some(digest(html.as_bytes())),
+            page_only: true,
+            budget: Mutex::default(),
+            facts: Mutex::default(),
+            cache: Mutex::default(),
+            #[cfg(unix)]
+            root_fd: None,
+            html: Some(html.into_bytes().into()),
+        })
     }
 
     /// A live page's site: its own bytes, while they're `page_digest`, and
@@ -208,8 +303,47 @@ impl Site {
     }
 
     /// The bytes and type for `path` (from the folder, decoded, as the page
-    /// asked for it), or None when it isn't one the page may read.
+    /// asked for it), or None when it isn't one the page may read. For tests
+    /// and callers with no address of their own: `serve_asked` is what a
+    /// browser's request goes through.
     pub fn serve(&self, path: &str) -> Option<Served> {
+        self.serve_asked(path, path)
+    }
+
+    /// Charges the page's budget for what's answered without reading its
+    /// folder (a picture the app made of one written into the page):
+    /// `requests` more and `bytes` more served. False, and nothing charged,
+    /// when that's over it.
+    pub fn charge(&self, requests: usize, bytes: u64) -> bool {
+        let Ok(mut budget) = self.budget.lock() else {
+            return false;
+        };
+        let (Some(asked), Some(served)) = (
+            budget.requests.checked_add(requests),
+            budget.bytes.checked_add(bytes),
+        ) else {
+            return false;
+        };
+        if asked > MAX_REQUESTS || served > MAX_SERVED_BYTES {
+            return false;
+        }
+        (budget.requests, budget.bytes) = (asked, served);
+        true
+    }
+
+    /// `serve` for a request the browser made for `asked` (its address on
+    /// the view's origin, query and all, as Chromium sent it), whose path
+    /// decodes to `path`. Held to the preview's budget: `MAX_REQUESTS` and
+    /// `MAX_SERVED_BYTES` in all, and `MAX_VARIANTS_PER_FILE` spellings of
+    /// one file. Over it, None, as for a file the page may not read.
+    pub fn serve_asked(&self, asked: &str, path: &str) -> Option<Served> {
+        {
+            let mut budget = self.budget.lock().ok()?;
+            if budget.requests >= MAX_REQUESTS {
+                return None;
+            }
+            budget.requests += 1;
+        }
         let path = path.strip_prefix('/').unwrap_or(path);
         let parts = safe_parts(path)?;
         let relative = parts.join("/");
@@ -221,21 +355,77 @@ impl Site {
         {
             return None;
         }
-        let data = self.read(&parts)?;
-        if is_page {
-            if let Some(wanted) = &self.page_digest {
-                if &digest(&data) != wanted {
-                    return None;
+        // Once the file is open and known, before a byte of it is read: its
+        // spellings counted by what file it is, however the path was
+        // written, and its size charged up front, so a refusal reads nothing
+        // (Codex's review: case spellings on a disk that ignores case each
+        // read the whole file, and over-budget reads cost nothing).
+        let spelling: [u8; 32] = Sha256::digest(asked.as_bytes()).into();
+        let admit = |stamp: &Stamp| -> bool {
+            let Ok(mut budget) = self.budget.lock() else {
+                return false;
+            };
+            let bytes = budget.bytes.saturating_add(stamp.len);
+            if bytes > MAX_SERVED_BYTES {
+                return false;
+            }
+            let seen = budget.variants.entry((stamp.dev, stamp.ino)).or_default();
+            if !seen.contains(&spelling) {
+                if seen.len() >= MAX_VARIANTS_PER_FILE {
+                    return false;
+                }
+                seen.insert(spelling);
+            }
+            budget.bytes = bytes;
+            true
+        };
+        let (data, stamp) = if let Some(html) = &self.html {
+            // The site's one immutable file still counts against its normal budget.
+            let stamp = Stamp {
+                dev: 0,
+                ino: 0,
+                len: html.len() as u64,
+                mtime: (0, 0),
+                ctime: (0, 0),
+            };
+            if !is_page || !admit(&stamp) {
+                return None;
+            }
+            (html.clone(), stamp)
+        } else {
+            self.read(&parts, admit)?
+        };
+        let dir = relative.rsplit_once('/').map_or("", |(d, _)| d);
+        let scanned = SCANNED_EXTENSIONS.contains(&ext.as_str());
+        let (utf8, needs_scan) = if is_page || scanned {
+            let mut facts = self.facts.lock().ok()?;
+            let known = facts.entry(stamp).or_default();
+            if is_page {
+                if let Some(wanted) = &self.page_digest {
+                    let got = known.digest.get_or_insert_with(|| digest(&data));
+                    if got != wanted {
+                        return None;
+                    }
                 }
             }
-        }
-        let scanned = SCANNED_EXTENSIONS.contains(&ext.as_str());
-        let utf8 = scanned && std::str::from_utf8(&data).is_ok();
-        if scanned && !self.page_only {
+            let utf8 = scanned
+                && *known
+                    .utf8
+                    .get_or_insert_with(|| std::str::from_utf8(&data).is_ok());
+            // Read for names once per version and folder: the same file by
+            // another spelling of its folder (`SUB/style.css` on a disk that
+            // ignores case) names its assets from there (Gemini's review).
+            // Marked as read only once its names are in (below), so a request
+            // at the same moment reads it again rather than going ahead of
+            // them (Gemini's review).
+            (utf8, scanned && !known.scanned.contains(dir))
+        } else {
+            (false, false)
+        };
+        if needs_scan && !self.page_only {
             let head = &data[..data.len().min(SCAN_BYTES)];
             // A character cut in two at the end reads as U+FFFD, which names nothing.
             let text = String::from_utf8_lossy(head);
-            let dir = relative.rsplit_once('/').map_or("", |(d, _)| d);
             let refs = if ext == "css" {
                 css_references(&text, MAX_REFERENCES_PER_FILE)
             } else {
@@ -255,6 +445,13 @@ impl Site {
                     allowed.insert(found);
                 }
             }
+            if let Ok(mut facts) = self.facts.lock() {
+                facts
+                    .entry(stamp)
+                    .or_default()
+                    .scanned
+                    .insert(dir.to_owned());
+            }
         }
         let mut mime = mime_type(&ext).to_owned();
         // With no charset a UTF-8 page's ✓ shows as "âœ“".
@@ -264,16 +461,24 @@ impl Site {
         Some(Served { data, mime })
     }
 
-    /// The file at `parts` under the open folder: each folder on the way and
-    /// the file itself opened with O_NOFOLLOW, so a symlink anywhere refuses
-    /// it, then checked and read on that one open file.
+    /// The file at `parts` under the open folder: each folder on the way
+    /// and the file itself opened with O_NOFOLLOW, so a symlink anywhere
+    /// refuses it, then checked, put to `admit`, and read on that one open
+    /// file. Every request opens and checks it again; only the read is
+    /// skipped, when the open file is the same one, unchanged, as last read.
+    /// Exactly `stamp.len` bytes or nothing: a file that changes size
+    /// mid-read is refused this time.
     #[cfg(unix)]
-    fn read(&self, parts: &[String]) -> Option<Vec<u8>> {
+    fn read(
+        &self,
+        parts: &[String],
+        admit: impl FnOnce(&Stamp) -> bool,
+    ) -> Option<(Arc<[u8]>, Stamp)> {
         use std::io::Read as _;
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
         let (name, folders) = parts.split_last()?;
         let mut held: Vec<OwnedFd> = vec![];
-        let mut dir = self.root_fd.as_raw_fd();
+        let mut dir = self.root_fd.as_ref()?.as_raw_fd();
         for part in folders {
             let c = std::ffi::CString::new(part.as_bytes()).ok()?;
             // SAFETY: `dir` is either root_fd or an fd in `held`, both open for
@@ -318,17 +523,81 @@ impl Site {
         if !meta.file_type().is_file() || meta.nlink() != 1 || meta.len() > MAX_BYTES {
             return None;
         }
-        let mut out = Vec::with_capacity(meta.len() as usize);
-        // It may have grown after the check: one byte past the limit says so.
-        file.take(MAX_BYTES + 1).read_to_end(&mut out).ok()?;
-        if out.len() as u64 > MAX_BYTES {
+        let stamp = Stamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+        };
+        if !admit(&stamp) {
             return None;
         }
-        Some(out)
+        let key = (stamp.dev, stamp.ino);
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.2 += 1;
+            let tick = cache.2;
+            if let Some(hit) = cache.0.get_mut(&key).filter(|c| c.stamp == stamp) {
+                hit.used = tick;
+                return Some((hit.data.clone(), stamp));
+            }
+        }
+        let mut out = Vec::with_capacity(meta.len() as usize);
+        // It may have grown after the check: one byte past what was charged says so.
+        (&file).take(stamp.len + 1).read_to_end(&mut out).ok()?;
+        if out.len() as u64 != stamp.len {
+            return None;
+        }
+        let data: Arc<[u8]> = out.into();
+        // Kept only if it was still the same file after the read (a write
+        // during it moves its times), the least recently used going first
+        // to make room (clearing it all made five big pictures asked for in
+        // turn miss every time: Gemini's review).
+        let after = file.metadata().ok()?;
+        let unchanged = after.len() == stamp.len
+            && (after.mtime(), after.mtime_nsec()) == stamp.mtime
+            && (after.ctime(), after.ctime_nsec()) == stamp.ctime;
+        // Written to while it was read: what came may be half of each, so
+        // it's refused this time, never served or remembered under the
+        // stamp it had before (Gemini's review).
+        if !unchanged {
+            return None;
+        }
+        if let Ok(mut cache) = self.cache.lock() {
+            let (files, bytes, tick) = &mut *cache;
+            if let Some(old) = files.remove(&key) {
+                *bytes -= old.data.len();
+            }
+            if data.len() <= MAX_CACHED_BYTES {
+                while *bytes + data.len() > MAX_CACHED_BYTES {
+                    let Some(oldest) = files.iter().min_by_key(|(_, c)| c.used).map(|(k, _)| *k)
+                    else {
+                        break;
+                    };
+                    if let Some(gone) = files.remove(&oldest) {
+                        *bytes -= gone.data.len();
+                    }
+                }
+                *bytes += data.len();
+                files.insert(
+                    key,
+                    Cached {
+                        stamp,
+                        data: data.clone(),
+                        used: *tick,
+                    },
+                );
+            }
+        }
+        Some((data, stamp))
     }
 
     #[cfg(not(unix))]
-    fn read(&self, _parts: &[String]) -> Option<Vec<u8>> {
+    fn read(
+        &self,
+        _parts: &[String],
+        _admit: impl FnOnce(&Stamp) -> bool,
+    ) -> Option<(Arc<[u8]>, Stamp)> {
         None
     }
 }
@@ -703,41 +972,61 @@ fn css_urls(text: &str, limit: usize) -> Vec<String> {
     out
 }
 
-/// Whether a page has scripts of its own, which the preview runs only once
-/// Mike says so for those exact bytes: the pane asks rather than showing a
-/// page that draws itself as blank boxes. A `<script`, an `on...=` handler in
-/// a tag or a `javascript:` link anywhere counts, even in a comment: asking
-/// wrongly costs a bar, missing one looks broken.
+/// Whether a page has scripts of its own: a `<script` tag, an `on...=` handler
+/// in a tag or a `javascript:` URL in a tag, ignoring HTML comments. Static
+/// pages without scripts stay plain so their text can still be copied and
+/// `data:`/`blob:` frames keep working.
 pub fn has_scripts(html: &[u8]) -> bool {
     let text = &html[..html.len().min(SCRIPT_SCAN_BYTES)];
-    if find_all_ci(text, b"<script").next().is_some()
-        || find_all_ci(text, b"javascript:").next().is_some()
-    {
-        return true;
-    }
-    // A handler: a space, `on`, letters, spaces, `=`, where the last `<`
-    // before it comes after the last `>`.
-    let (mut last_open, mut last_close): (Option<usize>, Option<usize>) = (None, None);
+    let mut in_tag = false;
     let mut i = 0;
     while i < text.len() {
         let b = text[i];
-        if b == b'<' {
-            last_open = Some(i);
-        } else if b == b'>' {
-            last_close = Some(i);
-        } else if is_space(b) && starts_ci(text, i + 1, b"on") {
-            let mut j = i + 3;
-            let letters = j;
-            while j < text.len() && text[j].is_ascii_alphabetic() {
-                j += 1;
+        if !in_tag && text[i..].starts_with(b"<!--") {
+            if text[i..].starts_with(b"<!-->") {
+                i += 5;
+                continue;
             }
-            if j > letters {
-                while j < text.len() && is_space(text[j]) {
+            if text[i..].starts_with(b"<!--->") {
+                i += 6;
+                continue;
+            }
+            let Some(rel) = text[i + 4..].windows(3).position(|w| w == b"-->") else {
+                break;
+            };
+            i = i + 4 + rel + 3;
+            continue;
+        }
+        if b == b'<' {
+            if starts_ci(text, i, b"<script")
+                && text
+                    .get(i + 7)
+                    .is_none_or(|&c| is_space(c) || c == b'/' || c == b'>')
+            {
+                return true;
+            }
+            if text.get(i + 1).is_some_and(u8::is_ascii_alphabetic) {
+                in_tag = true;
+            }
+        } else if b == b'>' {
+            in_tag = false;
+        } else if in_tag {
+            if (b == b'j' || b == b'J') && starts_ci(text, i, b"javascript:") {
+                return true;
+            }
+            if is_space(b) && starts_ci(text, i + 1, b"on") {
+                let mut j = i + 3;
+                let letters = j;
+                while j < text.len() && text[j].is_ascii_alphabetic() {
                     j += 1;
                 }
-                let in_tag = last_open.is_some_and(|o| last_close.is_none_or(|c| o > c));
-                if text.get(j) == Some(&b'=') && in_tag {
-                    return true;
+                if j > letters {
+                    while j < text.len() && is_space(text[j]) {
+                        j += 1;
+                    }
+                    if text.get(j) == Some(&b'=') {
+                        return true;
+                    }
                 }
             }
         }
@@ -746,7 +1035,7 @@ pub fn has_scripts(html: &[u8]) -> bool {
     false
 }
 
-/// SHA-256 of a page's bytes, hex: what a consent to run scripts is for.
+/// SHA-256 of a page's bytes, hex: pins what a preview or hosted upload serves.
 pub fn digest(data: &[u8]) -> String {
     Sha256::digest(data)
         .iter()
@@ -758,6 +1047,38 @@ pub fn digest(data: &[u8]) -> String {
 /// digest of what was read. None for anything but a regular file up to
 /// `MAX_BYTES`, opened without blocking so a FIFO named `.html` can't hang.
 pub fn scan(path: &Path) -> Option<(bool, String)> {
+    let data = read_page(path, MAX_BYTES)?;
+    Some((has_scripts(&data), digest(&data)))
+}
+
+/// The largest HTML file that can be uploaded as a hosted artifact (10 MiB).
+pub const MAX_PUBLISH_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Publish exactly the bytes the preview read, within the hosted size limit.
+pub fn read_for_publish(path: &Path, preview_digest: &str) -> Result<String, String> {
+    let data = read_page(path, MAX_PUBLISH_BYTES).ok_or_else(|| {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.is_file() && meta.len() > MAX_PUBLISH_BYTES {
+                let mb = meta.len() as f64 / (1024.0 * 1024.0);
+                return format!(
+                    "This file is {mb:.1} MB. Web links support HTML files up to 10 MB."
+                );
+            }
+        }
+        "Choose an HTML file up to 10 MB.".to_owned()
+    })?;
+    if digest(&data) != preview_digest {
+        return Err("The file changed. Reopen its preview to publish it.".to_owned());
+    }
+    let html = String::from_utf8(data)
+        .map_err(|_| "Save this file as UTF-8 before publishing it.".to_owned())?;
+    if html.trim().is_empty() {
+        return Err("This HTML file is empty.".to_owned());
+    }
+    Ok(html)
+}
+
+fn read_page(path: &Path, limit: u64) -> Option<Vec<u8>> {
     use std::io::Read as _;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -770,37 +1091,15 @@ pub fn scan(path: &Path) -> Option<(bool, String)> {
     }
     let file = options.open(path).ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_BYTES {
+    if !meta.is_file() || meta.len() > limit {
         return None;
     }
     let mut data = vec![];
-    file.take(MAX_BYTES + 1).read_to_end(&mut data).ok()?;
-    if data.len() as u64 > MAX_BYTES {
+    file.take(limit + 1).read_to_end(&mut data).ok()?;
+    if data.len() as u64 > limit {
         return None;
     }
-    Some((has_scripts(&data), digest(&data)))
-}
-
-/// Which local pages Mike has let run their scripts: one digest per file, so a
-/// page an agent rewrites has to be allowed again (`PreviewScriptConsent`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ScriptConsent(pub Vec<(String, String)>);
-
-impl ScriptConsent {
-    /// Plenty for the pages someone looks at; the oldest go first.
-    pub const LIMIT: usize = 200;
-
-    pub fn allows(&self, path: &str, digest: &str) -> bool {
-        self.0.iter().any(|(p, d)| p == path && d == digest)
-    }
-
-    pub fn allow(&mut self, path: &str, digest: &str) {
-        self.0.retain(|(p, _)| p != path);
-        self.0.push((path.to_owned(), digest.to_owned()));
-        let over = self.0.len().saturating_sub(Self::LIMIT);
-        self.0.drain(..over);
-    }
+    Some(data)
 }
 
 #[cfg(test)]

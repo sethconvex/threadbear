@@ -3,7 +3,7 @@
 // `projects.updated`), whose page is open, and what Mike can do to a project
 // by hand. Each change shows at once and goes back, with the runner's reason,
 // if the runner refuses (`updateProject`); what can't be guessed (a new
-// project, an icon, reading the Notion board) spins where it was asked for and
+// project, an icon) spins where it was asked for and
 // takes no second click until it lands.
 //
 // Also the parts every project view shares: a project's icon
@@ -23,9 +23,50 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use threadbear_core::inbox::{Project as Membership, ThreadSummary};
+use threadbear_core::inbox::ThreadSummary;
 use threadbear_core::projects::{self as rules, Project, TextField, Update};
+
+/// Which sub-view of an open project is active in the main panel.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ProjectSubView {
+    /// Top-level project click: Coordinator chat when coordinated, else Brief.
+    #[default]
+    Home,
+    Threads,
+    PullRequests,
+    /// Full-width Linear Tasks workspace, optionally filtered to a List.
+    Tasks(Option<String>),
+    /// Project Brief (Goals, State, Notes, Folders, Patches) even when coordinated.
+    Brief,
+}
+
+impl ProjectSubView {
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Threads => "threads",
+            Self::PullRequests => "pullRequests",
+            Self::Tasks(_) => "tasks",
+            Self::Brief => "brief",
+        }
+    }
+}
+
+/// Which mode Projects Home shows in the main panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ProjectsHomeMode {
+    #[default]
+    WatchTower,
+    Cards,
+}
+
+/// Board vs List inside Watch Tower.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WatchTowerView {
+    #[default]
+    Board,
+    List,
+}
 
 /// The projects' state in the app (`Threadbear::projects`).
 #[derive(Default)]
@@ -36,20 +77,38 @@ pub(crate) struct ProjectsState {
     /// The project whose page is in the main panel in place of the thread
     /// (`openProjectId`). Picking a thread or another page closes it.
     pub(crate) open: Option<String>,
+    /// Which view of the open project is showing.
+    pub(crate) subview: ProjectSubView,
+    /// Watch Tower vs Project Cards on Projects Home.
+    pub(crate) home_mode: ProjectsHomeMode,
+    /// Board vs List inside Watch Tower.
+    pub(crate) watch_tower_view: WatchTowerView,
+    /// Cached `github.repoPrs` results by project id.
+    pub(crate) prs: HashMap<String, crate::project_prs::ProjectPrsLoad>,
+    /// Projects showing All PRs (including merged/closed) instead of Open only.
+    pub(crate) prs_all: HashSet<String>,
+    pub(crate) prs_scroll: ScrollHandle,
+    pub(crate) prs_generation: u64,
+    pub(crate) threads_scroll: ScrollHandle,
+    /// How many archived threads are shown on a project's Threads view (0 = folded).
+    pub(crate) threads_archived_shown: HashMap<String, usize>,
     /// The Projects page's search box, made the first time the page draws
     /// (it needs the window), and kept so backing out of a project finds the
     /// same results (`projectSearchQuery`).
     pub(crate) search: Option<(Entity<InputState>, Subscription)>,
     /// Work on its way with nothing to show till it lands (`BusyKey`): "new",
-    /// "icon:<id>", "tasks:<id>", "librarian:<thread>".
+    /// "icon:<id>", "librarian:<thread>".
     pub(crate) busy: HashSet<String>,
     /// The sidebar's Archived projects, unfolded.
     pub(crate) archived_open: bool,
+    /// Projects whose threads are expanded in the sidebar. Projects start
+    /// collapsed so the list stays compact; clicking a project's count or
+    /// chevron unfolds its threads.
+    pub(crate) expanded: HashSet<String>,
+    /// The sidebar's Coordinated and Other projects groups, folded away.
+    pub(crate) folded_groups: HashSet<&'static str>,
     /// How many archived threads each project shows in the sidebar.
     pub(crate) archived_shown: HashMap<String, usize>,
-    /// The folded rows that are open (the projectDecisions experiment), by
-    /// project id or `rules::UNFILED_ID`, kept between launches.
-    pub(crate) open_rows: HashSet<String>,
     /// What's under the pointer in the project views (a heading, a card, a
     /// page's row), for their hover looks.
     pub(crate) hovered: Option<String>,
@@ -62,12 +121,6 @@ pub(crate) struct ProjectsState {
     pub(crate) list_far: std::rc::Rc<crate::far_rows::FarRows>,
     pub(crate) home_scroll: ScrollHandle,
     pub(crate) page_scroll: ScrollHandle,
-    /// Answers sent from a project's page that their threads haven't taken
-    /// yet, by thread (`decisionSends`).
-    pub(crate) decision_sends: HashMap<String, crate::project_decisions::DecisionSend>,
-    /// Each decision's card on a project's page, by thread: what's picked on
-    /// it (project_decisions.rs).
-    pub(crate) decision_cards: HashMap<String, Entity<crate::project_decisions::DecisionCard>>,
     /// `pane_thread`'s answer on a project's page, by project, until the app
     /// next changes (the observer in app.rs clears it): the dock and the rail
     /// ask several times a frame, and finding it reads each of the project's
@@ -76,14 +129,6 @@ pub(crate) struct ProjectsState {
     /// Each picture icon's blurred copy for its card's backdrop, by path;
     /// None while it's being made or when it can't be (projects_page.rs).
     pub(crate) backdrops: HashMap<String, Option<std::sync::Arc<Image>>>,
-    /// The tab last picked on each project's page, kept while the app runs,
-    /// and the one each opened on this visit (`projectTabsPicked`,
-    /// `projectTabsOpenedOn`; project_page.rs).
-    pub(crate) tabs_picked: HashMap<String, rules::ProjectTab>,
-    pub(crate) tabs_opened_on: HashMap<String, rules::ProjectTab>,
-    /// The page the last visit was to, so a new visit (opened from the list,
-    /// Back, a link) works out again which tab it opens on.
-    pub(crate) tab_visit: Option<String>,
 }
 
 /// The title field on a project's page, for that project.
@@ -98,16 +143,9 @@ pub(crate) struct Editing {
     pub(crate) project: String,
     pub(crate) field: TextField,
     pub(crate) input: Entity<TextareaState>,
+    pub(crate) baseline: String,
+    pub(crate) saving: bool,
     _events: Subscription,
-}
-
-impl ProjectsState {
-    pub(crate) fn new(open_rows: Option<&[String]>) -> Self {
-        ProjectsState {
-            open_rows: open_rows.unwrap_or_default().iter().cloned().collect(),
-            ..Default::default()
-        }
-    }
 }
 
 /// What a project menu's line does (`MenuAction::Project`).
@@ -115,9 +153,6 @@ impl ProjectsState {
 pub(crate) enum ProjectAction {
     Open(String),
     Archive(String, bool),
-    Notion(String),
-    /// Make it a part of the second, or its own project again with "".
-    Parent(String, String),
     Merge(String, String),
     CopyId(String),
     Delete(String),
@@ -143,6 +178,9 @@ impl Threadbear {
                 self.projects.open = None;
             }
         }
+        self.projects
+            .expanded
+            .retain(|id| id == rules::UNFILED_ID || self.projects.list.iter().any(|p| &p.id == id));
     }
 
     pub(crate) fn project(&self, id: &str) -> Option<&Project> {
@@ -166,6 +204,12 @@ impl Threadbear {
         let Some(project) = self.open_project() else {
             return self.open_thread().cloned();
         };
+        if let Some(coordinator) = self.coordinator_for_project(&project.id) {
+            return self
+                .threads
+                .get(&coordinator.thread_id)
+                .map(|t| (**t).clone());
+        }
         if let Some((id, made)) = self.projects.pane_cache.borrow().as_ref() {
             if *id == project.id {
                 return made.clone();
@@ -208,15 +252,6 @@ impl Threadbear {
         made
     }
 
-    /// The projectDecisions experiment is on for this Mac's runner (its hello
-    /// lists it): the Projects page gathers each project's open cards of asks.
-    pub(crate) fn project_decisions_on(&self) -> bool {
-        self.remote
-            .experiments
-            .iter()
-            .any(|e| e == "projectDecisions")
-    }
-
     fn replace_project(&mut self, project: Project) {
         match self.projects.list.iter_mut().find(|p| p.id == project.id) {
             Some(slot) => *slot = project,
@@ -224,17 +259,91 @@ impl Threadbear {
         }
     }
 
-    /// The project's page in the main panel (`openProjectPage`). The sidebar
-    /// stays where it is.
+    /// The project's page in the main panel (`openProjectPage`). With the
+    /// workspace sidebar on (`projectTasks`), opening a project also expands
+    /// its sub-tree (and collapses the previously open project so long lists
+    /// stay tidy).
     pub(crate) fn open_project_page(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.project(id).is_none() {
             return;
         }
-        if self.projects.open.as_deref() != Some(id) {
+        let prev = self.projects.open.clone();
+        if prev.as_deref() != Some(id) {
             self.projects.editing = None;
+            self.refresh_task_board(id, cx);
+            if self.project_tasks_on() {
+                if let Some(old_id) = prev {
+                    self.projects.expanded.remove(&old_id);
+                }
+            }
+        }
+        if self.project_tasks_on() {
+            self.projects.expanded.insert(id.to_owned());
         }
         self.projects.open = Some(id.to_owned());
+        self.projects.subview = ProjectSubView::Home;
+        self.coordinators.tab = crate::coordinators::Tab::Conversation;
         self.shows_home = false;
+        self.note_navigation();
+        cx.notify();
+    }
+
+    /// Opens a specific sub-view of a project from the Projects sidebar tree.
+    pub(crate) fn open_project_subview(
+        &mut self,
+        id: &str,
+        subview: ProjectSubView,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project(id).is_none() {
+            return;
+        }
+        let prev = self.projects.open.clone();
+        if prev.as_deref() != Some(id) {
+            self.projects.editing = None;
+            self.refresh_task_board(id, cx);
+            if self.project_tasks_on() {
+                if let Some(old_id) = prev {
+                    self.projects.expanded.remove(&old_id);
+                }
+            }
+        }
+        if self.project_tasks_on() {
+            self.projects.expanded.insert(id.to_owned());
+        }
+        match &subview {
+            ProjectSubView::Tasks(Some(list)) => {
+                self.tasks.list_filter.insert(id.to_owned(), list.clone());
+                self.coordinators.tab = crate::coordinators::Tab::Tasks;
+            }
+            ProjectSubView::Tasks(None) => {
+                self.tasks.list_filter.remove(id);
+                self.coordinators.tab = crate::coordinators::Tab::Tasks;
+            }
+            ProjectSubView::PullRequests => {
+                self.load_project_prs(id, false, cx);
+            }
+            ProjectSubView::Threads => {
+                self.coordinators.tab = crate::coordinators::Tab::Threads;
+            }
+            ProjectSubView::Home => {
+                self.coordinators.tab = crate::coordinators::Tab::Conversation;
+            }
+            ProjectSubView::Brief => {}
+        }
+        self.projects.open = Some(id.to_owned());
+        self.projects.subview = subview;
+        self.shows_home = false;
+        self.note_navigation();
+        cx.notify();
+    }
+
+    /// Returns to Watch Tower at the top of Projects Home.
+    pub(crate) fn open_watch_tower(&mut self, cx: &mut Context<Self>) {
+        self.projects.open = None;
+        self.projects.home_mode = ProjectsHomeMode::WatchTower;
+        self.mode = crate::shell::SidebarMode::Projects;
+        self.shows_home = true;
         self.note_navigation();
         cx.notify();
     }
@@ -252,9 +361,10 @@ impl Threadbear {
             self.replace_project(guess);
         }
         cx.notify();
-        let (client, params, id) = (self.client.clone(), update.params(id), id.to_owned());
+        let id = id.to_owned();
+        let going = crate::call_action(self.client.clone(), "projects.update", update.params(&id));
         cx.spawn(async move |this, cx| {
-            let res = call(client, "projects.update", params).await;
+            let res = going.await;
             this.update(cx, |this, cx| {
                 match res {
                     Ok(v) => {
@@ -311,9 +421,14 @@ impl Threadbear {
             self.projects.open = None;
         }
         cx.notify();
-        let (client, id) = (self.client.clone(), id.to_owned());
+        let id = id.to_owned();
+        let going = crate::call_action(
+            self.client.clone(),
+            "projects.delete",
+            json!({ "projectId": id }),
+        );
         cx.spawn(async move |this, cx| {
-            let res = call(client, "projects.delete", json!({ "projectId": id })).await;
+            let res = going.await;
             this.update(cx, |this, cx| {
                 if let Err(e) = res {
                     if this.project(&id).is_none() {
@@ -514,9 +629,9 @@ impl Threadbear {
             }
         }
         cx.notify();
-        let client = self.client.clone();
+        let going = crate::call_action(self.client.clone(), "projects.create", params);
         cx.spawn(async move |this, cx| {
-            let res = call(client, "projects.create", params).await;
+            let res = going.await;
             this.update(cx, |this, cx| {
                 this.projects.busy.remove("new");
                 match res {
@@ -650,9 +765,9 @@ impl Threadbear {
         if let Some(path) = path {
             params["path"] = json!(path);
         }
-        let client = self.client.clone();
+        let going = crate::call_action(self.client.clone(), "projects.setIcon", params);
         cx.spawn(async move |this, cx| {
-            let res = call(client, "projects.setIcon", params).await;
+            let res = going.await;
             this.update(cx, |this, cx| {
                 this.projects.busy.remove(&key);
                 match res {
@@ -670,81 +785,6 @@ impl Threadbear {
         .detach();
     }
 
-    /// Reads the project's Notion board again (`refreshProjectTasks`). Quiet
-    /// when it fails on its own: the board shows Notion's error itself.
-    /// `force` is the refresh button, which spins, and says if the runner
-    /// couldn't be asked.
-    pub(crate) fn refresh_project_tasks(&mut self, id: &str, force: bool, cx: &mut Context<Self>) {
-        let key = format!("tasks:{id}");
-        if self.project(id).is_none_or(|p| p.notion.is_none()) || self.projects.busy.contains(&key)
-        {
-            return;
-        }
-        if force {
-            self.projects.busy.insert(key.clone());
-            cx.notify();
-        }
-        let client = self.client.clone();
-        let params = json!({ "projectId": id, "force": force });
-        cx.spawn(async move |this, cx| {
-            let res = call(client, "projects.refreshTasks", params).await;
-            this.update(cx, |this, cx| {
-                this.projects.busy.remove(&key);
-                match res {
-                    Ok(v) => {
-                        if let Some(project) = Project::decode(&v["project"]) {
-                            this.replace_project(project);
-                        }
-                    }
-                    Err(e) if force => this.show_error(e.message, cx),
-                    Err(_) => {}
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Asks for the Notion page with the project's task board
-    /// (`linkProjectNotion`); left empty, it comes off.
-    pub(crate) fn link_project_notion(
-        &mut self,
-        id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(project) = self.project(id).cloned() else {
-            return;
-        };
-        let field = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("https://www.notion.so/…")
-                .default_value(project.notion.clone().unwrap_or_default())
-        });
-        let (entity, typed, id) = (cx.entity().downgrade(), field.clone(), id.to_owned());
-        let title = format!("Notion page for {}", project.title);
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let (entity, field, id, was) = (entity.clone(), typed.clone(), id.clone(), project.notion.clone().unwrap_or_default());
-            dialog
-                .title(title.clone())
-                .width(px(420.))
-                .description("Paste the link to a Notion page with a Tasks database on it, or to the database itself. Leave it empty to take it off.")
-                .child(Input::new(&typed))
-                .button_props(DialogButtonProps::default().ok_text("Save").show_cancel(true))
-                .on_ok(move |_, _, cx| {
-                    let url = field.read(cx).value().trim().to_owned();
-                    if url != was {
-                        entity.update(cx, |this, cx| this.update_project(&id, Update { notion: Some(url), ..Default::default() }, cx)).ok();
-                    }
-                    true
-                })
-        });
-        let handle = field.read(cx).focus_handle(cx);
-        window.focus(&handle, cx);
-        crate::web_panels::keyboard_to_app(window);
-    }
-
     // ---- A thread's projects ----
 
     /// What Mike does by hand (`setProjects`): an added project is pinned (so
@@ -758,43 +798,107 @@ impl Threadbear {
         remove: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        let before = self.threads.get(thread).and_then(|t| t.projects.clone());
+        let before = self.threads.get(thread).cloned();
         let titles: HashMap<String, String> = self
             .projects
             .list
             .iter()
             .map(|p| (p.id.clone(), p.title.clone()))
             .collect();
-        let guess = rules::changing(before.as_deref().unwrap_or(&[]), &add, &remove, |id| {
-            titles.get(id).cloned()
-        });
+        let guess = rules::changing(
+            before
+                .as_ref()
+                .and_then(|t| t.projects.as_deref())
+                .unwrap_or(&[]),
+            &add,
+            &remove,
+            |id| titles.get(id).cloned(),
+        );
         if let Some(t) = self.threads.get_mut(thread).map(std::sync::Arc::make_mut) {
             t.projects = (!guess.is_empty()).then(|| guess.clone());
         }
+        let token = match (&before, self.threads.get(thread)) {
+            (Some(b), Some(a)) => self.pending_updates.begin(b, a, false),
+            _ => None,
+        };
+        // Its settling is timed by the sidebar's tick.
+        self.sidebar.wake_tick();
+        if token.is_some() {
+            self.notify_panes_summary(thread, cx);
+        }
         cx.notify();
-        let client = self.client.clone();
         let thread = thread.to_owned();
         let params = json!({ "threadId": thread, "add": add, "remove": remove });
+        let going = crate::call_action(self.client.clone(), "threads.setProjects", params);
         cx.spawn(async move |this, cx| {
-            let res = call(client, "threads.setProjects", params).await;
+            let res = going.await;
             this.update(cx, |this, cx| {
                 match res {
                     Ok(v) => {
-                        if let Ok(mut t) =
-                            serde_json::from_value::<ThreadSummary>(v["thread"].clone())
-                        {
-                            t.runner_id = this
-                                .threads
-                                .get(&t.id)
-                                .and_then(|old| old.runner_id.clone());
-                            this.threads.insert(t.id.clone(), std::sync::Arc::new(t));
+                        let reply = v
+                            .get("thread")
+                            .and_then(|t| serde_json::from_value::<ThreadSummary>(t.clone()).ok());
+                        match token {
+                            Some(tok) => {
+                                let current = this.threads.get(&thread).cloned();
+                                let outcome = this.pending_updates.confirm(
+                                    &thread,
+                                    tok,
+                                    current.as_deref(),
+                                    reply.as_ref(),
+                                    crate::now_ms(),
+                                );
+                                if outcome.was_current && !outcome.applied.is_empty() {
+                                    if let Some(t) =
+                                        this.threads.get_mut(&thread).map(std::sync::Arc::make_mut)
+                                    {
+                                        threadbear_core::pending_updates::apply_fields(
+                                            t,
+                                            &outcome.applied,
+                                        );
+                                    }
+                                    this.notify_panes_summary(&thread, cx);
+                                }
+                            }
+                            None => {
+                                if let Some(reply) = reply {
+                                    if let Some(current) = this.threads.get(&thread).cloned() {
+                                        if let Some(val) =
+                                            this.pending_updates.confirm_untracked_projects(
+                                                &current,
+                                                &reply,
+                                                crate::now_ms(),
+                                            )
+                                        {
+                                            if let Some(t) = this
+                                                .threads
+                                                .get_mut(&thread)
+                                                .map(std::sync::Arc::make_mut)
+                                            {
+                                                threadbear_core::pending_updates::apply_fields(
+                                                    t,
+                                                    &[val],
+                                                );
+                                            }
+                                            this.notify_panes_summary(&thread, cx);
+                                        }
+                                    }
+                                }
+                            }
                         }
+                        // A confirmed change settles on the sidebar's tick.
+                        this.sidebar.wake_tick();
                     }
                     Err(e) => {
-                        if let Some(t) = this.threads.get_mut(&thread).map(std::sync::Arc::make_mut)
-                        {
-                            if same_memberships(t.projects.as_deref().unwrap_or(&[]), &guess) {
-                                t.projects = before;
+                        if let Some(tok) = token {
+                            let rollback = this.pending_updates.fail(&thread, tok, crate::now_ms());
+                            if !rollback.is_empty() {
+                                if let Some(t) =
+                                    this.threads.get_mut(&thread).map(std::sync::Arc::make_mut)
+                                {
+                                    threadbear_core::pending_updates::apply_fields(t, &rollback);
+                                }
+                                this.notify_panes_summary(&thread, cx);
                             }
                         }
                         this.show_error(e.message, cx);
@@ -822,10 +926,10 @@ impl Threadbear {
         }
         window.push_notification("Asking the librarian to look…", cx);
         cx.notify();
-        let client = self.client.clone();
         let params = json!({ "threadId": thread });
+        let going = crate::call_action(self.client.clone(), "librarian.run", params);
         cx.spawn(async move |this, cx| {
-            let res = call(client, "librarian.run", params).await;
+            let res = going.await;
             this.update(cx, |this, cx| {
                 this.projects.busy.remove(&key);
                 match res {
@@ -917,7 +1021,7 @@ impl Threadbear {
         MenuRow::submenu("Projects", "square.stack", rows)
     }
 
-    /// `ProjectMenu`: archive, the Notion page, parts, merge and delete. On a
+    /// `ProjectMenu`: archive, merge and delete. On a
     /// card, a sidebar heading and the bar's ... over its page.
     pub(crate) fn project_menu_rows(&self, project: &Project) -> Vec<MenuRow> {
         let id = project.id.clone();
@@ -944,39 +1048,6 @@ impl Threadbear {
                 act(ProjectAction::Archive(id.clone(), true)),
             )
         });
-        rows.push(MenuRow::item(
-            if project.notion.is_none() {
-                "Add Notion Page…"
-            } else {
-                "Notion Page…"
-            },
-            "checklist",
-            act(ProjectAction::Notion(id.clone())),
-        ));
-        // Parts, one level: only a project with no parts of its own can be
-        // one, and only of a project that isn't a part itself.
-        if project.parent_id.is_some() {
-            rows.push(MenuRow::item(
-                "Make Its Own Project",
-                "square.on.square",
-                act(ProjectAction::Parent(id.clone(), String::new())),
-            ));
-        } else {
-            let parents = rules::possible_parents(&self.projects.list, project);
-            if !parents.is_empty() {
-                let children = parents
-                    .into_iter()
-                    .map(|p| {
-                        MenuRow::item(
-                            p.title.clone(),
-                            "folder",
-                            act(ProjectAction::Parent(id.clone(), p.id.clone())),
-                        )
-                    })
-                    .collect();
-                rows.push(MenuRow::submenu("Make a Part of", "square.stack", children));
-            }
-        }
         let others: Vec<&Project> = self
             .projects
             .list
@@ -1047,15 +1118,6 @@ impl Threadbear {
                 &id,
                 Update {
                     archived: Some(archived),
-                    ..Default::default()
-                },
-                cx,
-            ),
-            ProjectAction::Notion(id) => self.link_project_notion(&id, window, cx),
-            ProjectAction::Parent(id, parent) => self.update_project(
-                &id,
-                Update {
-                    parent_id: Some(parent),
                     ..Default::default()
                 },
                 cx,
@@ -1207,7 +1269,7 @@ impl Threadbear {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(rows.0, rows.1)
-                .default_value(text)
+                .default_value(text.clone())
         });
         // Changes not yet saved (they're saved with Save, not as typed): an
         // update's restart waits for them.
@@ -1227,6 +1289,8 @@ impl Threadbear {
             project: id.to_owned(),
             field,
             input,
+            baseline: text,
+            saving: false,
             _events: events,
         });
         cx.notify();
@@ -1239,20 +1303,141 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(editing) = self.projects.editing.take() else {
+        let Some(editing) = self.projects.editing.as_ref() else {
             return;
         };
-        let _ = window;
-        if save {
-            let draft = editing.input.read(cx).value().to_string();
-            if self
-                .project(&editing.project)
-                .is_some_and(|p| editing.field.text(p) != draft)
-            {
-                self.update_project(&editing.project, editing.field.update(draft), cx);
-            }
+        if editing.saving {
+            return;
         }
+        let draft = editing.input.read(cx).value().to_string();
+        if !save || draft == editing.baseline {
+            self.projects.editing = None;
+            cx.notify();
+            return;
+        }
+        // The current version is shown under the draft. Only its explicit
+        // review action may advance the comparison used by the next save.
+        if self
+            .project(&editing.project)
+            .is_some_and(|p| editing.field.text(p) != editing.baseline)
+        {
+            cx.notify();
+            return;
+        }
+        let (project, field, baseline, input) = (
+            editing.project.clone(),
+            editing.field,
+            editing.baseline.clone(),
+            editing.input.clone(),
+        );
+        let mut params = field.update(draft.clone()).params(&project);
+        params["ifUnchanged"] = json!({field.title().to_lowercase():baseline});
+        if let Some(editing) = self.projects.editing.as_mut() {
+            editing.saving = true;
+        }
+        let client = self.client.clone();
+        let going = crate::call_action(client.clone(), "projects.update", params);
         cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = going.await;
+            // The update notification can race the failed save. Read the
+            // current version so the editor can show exactly what changed.
+            let current = if result.is_err() {
+                call(client, "projects.get", json!({"projectId":project}))
+                    .await
+                    .ok()
+                    .and_then(|v| Project::decode(&v["project"]))
+            } else {
+                None
+            };
+            this.update_in(cx, |this, _, cx| {
+                if let Some(project) = current {
+                    this.replace_project(project);
+                }
+                let still_editing = this
+                    .projects
+                    .editing
+                    .as_ref()
+                    .is_some_and(|e| e.input == input);
+                match result {
+                    Ok(value) => {
+                        if let Some(project) = Project::decode(&value["project"]) {
+                            this.replace_project(project);
+                            this.clear_project_edit_error();
+                            if still_editing {
+                                if input.read(cx).value().as_ref() == draft.as_str() {
+                                    this.projects.editing = None;
+                                } else if let Some(editing) = this.projects.editing.as_mut() {
+                                    editing.baseline = draft;
+                                    editing.saving = false;
+                                }
+                            }
+                        } else {
+                            if let Some(editing) = this.projects.editing.as_mut().filter(|e| e.input == input) {
+                                editing.saving = false;
+                            }
+                            this.show_error("The runner did not confirm the project update. Your text is still in the editor.".to_owned(), cx);
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(editing) = this.projects.editing.as_mut().filter(|e| e.input == input) {
+                            editing.saving = false;
+                        }
+                        this.show_error(
+                            format!("{} Your text is still in the editor.", error.message),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn review_project_text(
+        &mut self,
+        project: &str,
+        field: TextField,
+        reviewed: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .project(project)
+            .is_some_and(|p| field.text(p) == reviewed)
+        {
+            self.show_error(
+                "The saved text changed again. Review its newest version before saving.".to_owned(),
+                cx,
+            );
+            return;
+        }
+        let Some(editing) = self
+            .projects
+            .editing
+            .as_mut()
+            .filter(|e| e.project == project && e.field == field && !e.saving)
+        else {
+            return;
+        };
+        editing.baseline = reviewed;
+        editing
+            .input
+            .update(cx, |input, cx| input.focus(window, cx));
+        crate::web_panels::keyboard_to_app(window);
+        self.clear_project_edit_error();
+        cx.notify();
+    }
+
+    fn clear_project_edit_error(&mut self) {
+        if self.error_message.as_deref().is_some_and(|text| {
+            text.ends_with("Your text is still in the editor.")
+                || text == "The saved text changed again. Review its newest version before saving."
+        }) {
+            self.error_message = None;
+        }
     }
 
     // ---- For the specs ----
@@ -1264,33 +1449,56 @@ impl Threadbear {
             return Value::Null;
         };
         let threads = rules::threads_in(&project.id, self.threads.values().map(|t| &**t));
-        let sections = rules::Sections::build(
-            &self.projects.list,
-            self.threads.values().map(|t| &**t),
-            now_ms(),
-        );
         json!({
             "id": project.id,
             "title": project.title,
-            "parent": project.parent_id.as_deref().and_then(|p| self.project(p)).map(|p| p.title.clone()),
-            "parts": sections.parts_of(&project.id).iter().map(|s| s.project.title.clone()).collect::<Vec<_>>(),
-            // The tab showing, while the page is in tabs (projectDecisions).
-            "tab": self.project_decisions_on().then(|| self.project_tab(&project.id).name()),
+            "subview": self.projects.subview.name(),
             "folders": project.folders,
             "threads": threads.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
             "patches": rules::patches_across(project, &threads).iter().map(|(p, _)| p.id.clone()).collect::<Vec<_>>(),
             "archived": project.archived,
+            "tasks": self.project_tasks_dump(&project.id),
+            "prs": match self.projects.prs.get(&project.id) {
+                Some(crate::project_prs::ProjectPrsLoad::Ready { prs, .. }) => json!(prs.iter().map(|p| p.title.clone()).collect::<Vec<_>>()),
+                _ => Value::Null,
+            },
         })
     }
 }
 
-/// Two thread memberships say the same thing (the guess is still what's
-/// there, so a refusal can put back what was).
-fn same_memberships(a: &[Membership], b: &[Membership]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(x, y)| x.id == y.id && x.pinned == y.pinned && x.by == y.by)
+/// A project's icon with the ring that marks its coordinator's own thread,
+/// `gap` out from its edge; grey while the coordinator's paused. Drawn over
+/// the icon's own box, so rows keep their height.
+pub(crate) fn coordinator_ringed(
+    icon: AnyElement,
+    size: f32,
+    gap: f32,
+    paused: bool,
+    cx: &App,
+) -> AnyElement {
+    let width = (size * 0.07).clamp(1.5, 2.5);
+    let out = gap + width;
+    let color = if paused {
+        style::faint_text(cx)
+    } else {
+        style::coordinator_ring(cx)
+    };
+    div()
+        .relative()
+        .flex_none()
+        .size(px(size))
+        .child(icon)
+        .child(
+            div()
+                .absolute()
+                .top(px(-out))
+                .left(px(-out))
+                .size(px(size + 2. * out))
+                .rounded(px(size * 0.24 + out))
+                .border(px(width))
+                .border_color(color),
+        )
+        .into_any_element()
 }
 
 /// `ProjectIconView`: the project's picture, else its symbol, else the title's
@@ -1328,7 +1536,7 @@ pub(crate) fn project_icon(
         // The letter stands in if the file can't be read (a project on
         // another Mac's disk, or a picture this app can't draw).
         let fallback = letter_tile;
-        return img(PathBuf::from(path))
+        return img(crate::fit_picture::icon_source(&path, Some(size)))
             .size(px(size))
             .flex_none()
             .rounded(px(size * 0.22))
@@ -1358,8 +1566,8 @@ pub(crate) fn project_icon(
 
 /// The projects' scripted commands, the Swift app's names and shapes
 /// (app/README.md): `project` opens (or with `close` shuts) a project's page,
-/// by `id` or `title`, `newThread` being its New Thread; `projectParent`
-/// makes one a part of another; `search` with `projects` types in the
+/// by `id` or `title`, `newThread` being its New Thread; `search` with
+/// `projects` types in the
 /// Projects page's search and says the cards it leaves.
 #[cfg(feature = "automation")]
 pub(crate) fn automation(
@@ -1387,6 +1595,18 @@ pub(crate) fn automation(
     };
     match cmd["cmd"].as_str().unwrap_or("") {
         "project" => {
+            // `scrollBy`: the open page scrolled down that many points, as a
+            // wheel would, for a spec to reach what's below a small screen's fold.
+            if let Some(by) = cmd["scrollBy"].as_f64() {
+                app.update(cx, |t, cx| {
+                    let scroll = &t.projects.page_scroll;
+                    let mut offset = scroll.offset();
+                    offset.y -= px(by as f32);
+                    scroll.set_offset(offset);
+                    cx.notify();
+                });
+                return Ok(json!("ok"));
+            }
             if cmd["close"].as_bool() == Some(true) {
                 app.update(cx, |t, cx| {
                     t.projects.open = None;
@@ -1421,34 +1641,6 @@ pub(crate) fn automation(
             }
             let _ = window;
             Ok(json!("ok"))
-        }
-        "projectParent" => {
-            let key = cmd["title"]
-                .as_str()
-                .ok_or("give a project's title or id as title")?;
-            let id = find(cx, key).ok_or("give a project's title or id as title")?;
-            let wanted = cmd["parent"].as_str().unwrap_or("");
-            let parent = if wanted.is_empty() {
-                String::new()
-            } else {
-                find(cx, wanted).ok_or_else(|| format!("no project {wanted}"))?
-            };
-            app.update(cx, |t, cx| {
-                t.update_project(
-                    &id,
-                    Update {
-                        parent_id: Some(parent),
-                        ..Default::default()
-                    },
-                    cx,
-                )
-            });
-            let now = app
-                .read(cx)
-                .project(&id)
-                .and_then(|p| p.parent_id.clone())
-                .unwrap_or_else(|| "its own".into());
-            Ok(json!(format!("ok {now}")))
         }
         "search" => {
             let words = cmd["text"].as_str().unwrap_or("").to_owned();

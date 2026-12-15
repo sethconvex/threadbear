@@ -1,19 +1,18 @@
 // The sidebar's Projects view, a port of the Swift app's ProjectsList: a
-// heading per project, newest activity first, with its open threads under it
-// (a thread in two projects is under both) and its archived ones folded away a
-// few at a time, its parts nested under it; then the threads in no project,
-// and the archived projects folded away at the foot. A heading opens the
-// project's page. With the projectDecisions experiment each project is one
-// row instead, folded until its chevron opens it, saying how many decisions
-// wait in it (`ProjectFoldRow`).
+// compact row per project, newest activity first, with its parts nested under
+// it; each project's threads start collapsed and expand from its count/chevron
+// (open threads first, then archived ones folded away a few at a time); then
+// the threads in no project, and the archived projects folded away at the foot.
+// Clicking a project row opens its page.
 //
 // A thread's row is the inbox's own (sidebar.rs), leaving out the project
 // whose heading it's under, as the Swift row's `heading` does.
 use crate::app::Threadbear;
 use crate::home_page::mode_header;
-use crate::projects::project_icon;
+use crate::project_tasks::list_color;
+use crate::projects::{project_icon, ProjectSubView, ProjectsHomeMode};
 use crate::sidebar::{icon, palette, tipped, Palette, CORNER, LEADING, OUTER_INSET, TRAILING};
-use crate::{now_ms, style};
+use crate::{icons, now_ms, style};
 // `tipped!` (sidebar.rs) needs TestSupportExt where it's used.
 use crate::spinner::Spinner;
 use gpui_kit::base::TestSupportExt as _;
@@ -26,50 +25,78 @@ use crate::style::px;
 use serde_json::{json, Value};
 use threadbear_core::inbox::ThreadSummary;
 use threadbear_core::nested::{self, Nesting};
-use threadbear_core::projects::{self as rules, Project, Section, Sections, UNFILED_ID};
+use threadbear_core::projects::{Project, Section, Sections, UNFILED_ID};
 use threadbear_core::sidebar::RowLook;
 
-/// How far a part sits in under its parent, with its threads.
-const PART_INDENT: f32 = 14.;
 /// Archived threads shown at a time.
 const ARCHIVED_STEP: usize = 5;
+
+/// The groups' keys, once any project has a coordinator.
+pub(crate) const COORDINATED: &str = "projects-coordinated";
+pub(crate) const OTHER: &str = "projects-other";
+
+/// A group's heading and symbol, on the sidebar and the Projects page.
+pub(crate) fn group_look(key: &str) -> (&'static str, &'static str) {
+    if key == COORDINATED {
+        ("Coordinated", "scope")
+    } else {
+        ("Other projects", "square.stack.3d.up")
+    }
+}
+
+/// Data for one project row in the sidebar.
+struct HeadingRow {
+    project: Project,
+    count: usize,
+    has_threads: bool,
+    expanded: bool,
+}
 
 /// One line of the list, worked out before anything's drawn: the sections
 /// borrow the app's lists, and drawing a row needs the app.
 enum Item {
-    Heading {
-        project: Project,
+    Heading(HeadingRow),
+    Unfiled {
         count: usize,
-        part: bool,
+        expanded: bool,
     },
-    Fold {
-        id: String,
-        title: String,
-        project: Option<Project>,
-        count: usize,
-        decisions: usize,
-        part: bool,
-    },
-    Unfiled,
     /// `group` keeps a thread in two projects two rows. `nest`: the head of
     /// a group of nested threads, or one of them (nested threads).
     Row {
         thread: ThreadSummary,
         section: &'static str,
         group: String,
-        part: bool,
         nest: Nest,
     },
     ArchivedFold {
         project: String,
         count: usize,
         open: bool,
-        part: bool,
     },
     ShowMore {
         project: String,
         more: usize,
-        part: bool,
+    },
+    /// Breathing room below an expanded project's threads so every heading
+    /// keeps a uniform height for `FarRows`.
+    SectionGap(String),
+    /// The Coordinated or Other projects heading, as the inbox's sections
+    /// have theirs, while any project has a coordinator.
+    Group {
+        key: &'static str,
+        count: usize,
+        folded: bool,
+    },
+    /// A Convoy-style sub-navigation item under an expanded project (Threads,
+    /// Pull Requests, Tasks / Lists, Brief).
+    ProjectNav {
+        project_id: String,
+        project_title: String,
+        label: String,
+        icon_name: Option<&'static str>,
+        list_ring: Option<String>,
+        count: Option<usize>,
+        subview: ProjectSubView,
     },
     Empty,
 }
@@ -79,12 +106,16 @@ impl Item {
     /// lines around it change, for keeping its height (far_rows.rs).
     fn key(&self) -> String {
         match self {
-            Item::Heading { project, .. } => format!("heading:{}", project.id),
-            Item::Fold { id, .. } => format!("fold:{id}"),
-            Item::Unfiled => "unfiled".into(),
+            Item::Heading(row) => format!("heading:{}", row.project.id),
+            Item::Unfiled { .. } => "unfiled".into(),
             Item::Row { thread, group, .. } => format!("row:{group}:{}", thread.id),
             Item::ArchivedFold { project, .. } => format!("archived:{project}"),
             Item::ShowMore { project, .. } => format!("more:{project}"),
+            Item::SectionGap(project) => format!("gap:{project}"),
+            Item::Group { key, .. } => format!("group:{key}"),
+            Item::ProjectNav {
+                project_id, label, ..
+            } => format!("pnav:{project_id}:{label}"),
             Item::Empty => "empty".into(),
         }
     }
@@ -92,7 +123,7 @@ impl Item {
 
 /// The thread as its row under `heading` shows it: that project left out of
 /// its tile and its place line, as the heading says it already.
-fn under(t: &ThreadSummary, heading: &str) -> ThreadSummary {
+pub(crate) fn under(t: &ThreadSummary, heading: &str) -> ThreadSummary {
     let mut t = t.clone();
     if let Some(projects) = t.projects.as_mut() {
         projects.retain(|m| m.id != heading);
@@ -108,78 +139,38 @@ impl Threadbear {
     fn projects_list_items(
         &self,
         sections: &Sections,
-        folding: bool,
+        coordinated: usize,
         nesting: Option<&Nesting>,
         now: i64,
     ) -> Vec<Item> {
-        let open = &self.projects.open_rows;
-        let shows = |id: &str| !folding || open.contains(id);
         let mut items = Vec::new();
-        for top in sections.top_level() {
-            // A parent's row counts its parts' threads and decisions too.
-            let all = sections.threads_with_parts(top);
-            if folding {
-                items.push(Item::Fold {
-                    id: top.id().to_owned(),
-                    title: top.project.title.clone(),
-                    project: Some(top.project.clone()),
-                    count: all.len(),
-                    decisions: rules::decision_count(&all),
-                    part: false,
-                });
-            } else {
-                items.push(Item::Heading {
-                    project: top.project.clone(),
-                    count: top.threads.len(),
-                    part: false,
-                });
+        let total = sections.sections.len();
+        let mut folded = false;
+        for (n, section) in sections.sections.iter().enumerate() {
+            let group = match n {
+                0 if coordinated > 0 => Some((COORDINATED, coordinated)),
+                n if n > 0 && n == coordinated => Some((OTHER, total - coordinated)),
+                _ => None,
+            };
+            if let Some((key, count)) = group {
+                folded = self.projects.folded_groups.contains(key);
+                items.push(Item::Group { key, count, folded });
             }
-            if !shows(top.id()) {
-                continue;
-            }
-            self.push_section_rows(&mut items, top, false, nesting, now);
-            // Its parts nest under it, indented, folding with it.
-            for part in sections.parts_of(top.id()) {
-                if folding {
-                    items.push(Item::Fold {
-                        id: part.id().to_owned(),
-                        title: part.project.title.clone(),
-                        project: Some(part.project.clone()),
-                        count: part.threads.len(),
-                        decisions: rules::decision_count(&part.threads),
-                        part: true,
-                    });
-                } else {
-                    items.push(Item::Heading {
-                        project: part.project.clone(),
-                        count: part.threads.len(),
-                        part: true,
-                    });
-                }
-                if shows(part.id()) {
-                    self.push_section_rows(&mut items, part, true, nesting, now);
-                }
+            if !folded {
+                self.push_project_section(&mut items, section, nesting, now);
             }
         }
         if !sections.unfiled.is_empty() {
-            if folding {
-                items.push(Item::Fold {
-                    id: UNFILED_ID.to_owned(),
-                    title: "Not in a project".to_owned(),
-                    project: None,
-                    count: sections.unfiled.len(),
-                    decisions: rules::decision_count(&sections.unfiled),
-                    part: false,
-                });
-            } else {
-                items.push(Item::Unfiled);
-            }
-            if shows(UNFILED_ID) {
+            let expanded = self.projects.expanded.contains(UNFILED_ID);
+            items.push(Item::Unfiled {
+                count: sections.unfiled.len(),
+                expanded,
+            });
+            if expanded {
                 self.push_rows(
                     &mut items,
                     &sections.unfiled,
                     UNFILED_ID,
-                    false,
                     nesting,
                     now,
                     |t| (*t).clone(),
@@ -192,19 +183,132 @@ impl Threadbear {
         items
     }
 
+    /// One project's heading, followed by its sub-tree (or threads) while expanded.
+    fn push_project_section(
+        &self,
+        items: &mut Vec<Item>,
+        section: &Section,
+        nesting: Option<&Nesting>,
+        now: i64,
+    ) {
+        let has_threads = !section.threads.is_empty() || !section.archived.is_empty();
+        let workspace = self.project_tasks_on();
+        let expanded = (workspace || has_threads) && self.projects.expanded.contains(section.id());
+        items.push(Item::Heading(HeadingRow {
+            project: section.project.clone(),
+            count: section.threads.len(),
+            has_threads: workspace || has_threads,
+            expanded,
+        }));
+        if expanded {
+            if workspace {
+                self.push_project_nav_rows(items, section);
+            } else {
+                self.push_section_rows(items, section, nesting, now);
+            }
+            items.push(Item::SectionGap(section.id().to_owned()));
+        }
+    }
+
+    /// Convoy-style indented sub-tree under an expanded project: Threads, Pull
+    /// Requests, Tasks / Lists, and Brief (when coordinated).
+    fn push_project_nav_rows(&self, items: &mut Vec<Item>, section: &Section) {
+        let id = section.id().to_owned();
+        let title = section.project.title.clone();
+        let thread_count = section.threads.len();
+        items.push(Item::ProjectNav {
+            project_id: id.clone(),
+            project_title: title.clone(),
+            label: "Threads".to_owned(),
+            icon_name: Some("bubble.left"),
+            list_ring: None,
+            count: (thread_count > 0).then_some(thread_count),
+            subview: ProjectSubView::Threads,
+        });
+        items.push(Item::ProjectNav {
+            project_id: id.clone(),
+            project_title: title.clone(),
+            label: "Pull Requests".to_owned(),
+            icon_name: Some("arrow.triangle.pull"),
+            list_ring: None,
+            count: self.project_open_pr_count(&id).filter(|&n| n > 0),
+            subview: ProjectSubView::PullRequests,
+        });
+
+        let tasks = self.tasks_for(&id);
+        let open_all = tasks.iter().filter(|t| !t.state.closed()).count();
+        let lists = threadbear_core::project_tasks::lists_in(tasks);
+        let has_unlisted = tasks
+            .iter()
+            .any(|t| !t.state.closed() && t.list.as_deref().is_none_or(|l| l.trim().is_empty()));
+        if lists.is_empty() || has_unlisted {
+            items.push(Item::ProjectNav {
+                project_id: id.clone(),
+                project_title: title.clone(),
+                label: if lists.is_empty() {
+                    "Tasks".to_owned()
+                } else {
+                    "All tasks".to_owned()
+                },
+                icon_name: Some("checklist"),
+                list_ring: None,
+                count: (open_all > 0).then_some(open_all),
+                subview: ProjectSubView::Tasks(None),
+            });
+        }
+        for list_name in lists {
+            let open_in = tasks
+                .iter()
+                .filter(|t| {
+                    !t.state.closed()
+                        && t.list
+                            .as_deref()
+                            .is_some_and(|l| l.eq_ignore_ascii_case(&list_name))
+                })
+                .count();
+            items.push(Item::ProjectNav {
+                project_id: id.clone(),
+                project_title: title.clone(),
+                label: list_name.clone(),
+                icon_name: None,
+                list_ring: Some(list_name.clone()),
+                count: (open_in > 0).then_some(open_in),
+                subview: ProjectSubView::Tasks(Some(list_name)),
+            });
+        }
+        if self.coordinator_for_project(&id).is_some() {
+            items.push(Item::ProjectNav {
+                project_id: id,
+                project_title: title,
+                label: "Brief".to_owned(),
+                icon_name: Some("doc.text"),
+                list_ring: None,
+                count: None,
+                subview: ProjectSubView::Brief,
+            });
+        }
+    }
+
+    /// Expands or collapses a project's threads in the Projects sidebar.
+    pub(crate) fn toggle_project_expanded(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.projects.expanded.remove(id) {
+            self.projects.archived_shown.remove(id);
+        } else {
+            self.projects.expanded.insert(id.to_owned());
+        }
+        cx.notify();
+    }
+
     /// A project's open threads, then its archived ones folded away.
     fn push_section_rows(
         &self,
         items: &mut Vec<Item>,
         section: &Section,
-        part: bool,
         nesting: Option<&Nesting>,
         now: i64,
     ) {
         let id = section.id();
-        self.push_rows(items, &section.threads, id, part, nesting, now, |t| {
-            under(t, id)
-        });
+        self.push_rows(items, &section.threads, id, nesting, now, |t| under(t, id));
         if section.archived.is_empty() {
             return;
         }
@@ -213,21 +317,18 @@ impl Threadbear {
             project: id.to_owned(),
             count: section.archived.len(),
             open: shown > 0,
-            part,
         });
         // Their own group: a row is a section's and a thread's.
         items.extend(section.archived.iter().take(shown).map(|t| Item::Row {
             thread: under(t, id),
             section: "archived",
             group: format!("{id}/archived"),
-            part,
             nest: Nest::None,
         }));
         if shown > 0 && section.archived.len() > shown {
             items.push(Item::ShowMore {
                 project: id.to_owned(),
                 more: ARCHIVED_STEP.min(section.archived.len() - shown),
-                part,
             });
         }
     }
@@ -236,16 +337,11 @@ impl Threadbear {
     /// inbox: a thread whose starter is in the same project sits under it,
     /// indented, while the starter's group is open; one whose starter is
     /// elsewhere keeps its own row here.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "baselined when the lint was turned on (20 Nov 2026); take it off when this is next split up"
-    )]
     fn push_rows(
         &self,
         items: &mut Vec<Item>,
         threads: &[&ThreadSummary],
         group: &str,
-        part: bool,
         nesting: Option<&Nesting>,
         now: i64,
         shown: impl Fn(&ThreadSummary) -> ThreadSummary,
@@ -255,7 +351,6 @@ impl Threadbear {
                 thread: shown(t),
                 section: "inbox",
                 group: group.to_owned(),
-                part,
                 nest: Nest::None,
             }));
             return;
@@ -274,7 +369,6 @@ impl Threadbear {
                     thread: shown(t),
                     section: "inbox",
                     group: group.to_owned(),
-                    part,
                     nest: Nest::None,
                 });
                 continue;
@@ -290,7 +384,6 @@ impl Threadbear {
                 thread: shown(t),
                 section: "inbox",
                 group: group.to_owned(),
-                part,
                 nest,
             });
             if !open {
@@ -307,7 +400,6 @@ impl Threadbear {
                     thread: shown(c),
                     section,
                     group: group.to_owned(),
-                    part,
                     nest: Nest::Child { line, question },
                 });
             }
@@ -320,15 +412,10 @@ impl Threadbear {
         let p = palette(cx);
         let now = now_ms();
         let clock = threadbear_core::sidebar::local_now();
-        let folding = self.project_decisions_on();
         // Worked out once for the count and the rows: it sorts every
         // project's threads.
         let items = {
-            let sections = Sections::build(
-                &self.projects.list,
-                self.threads.values().map(|t| &**t),
-                now,
-            );
+            let (sections, coordinated) = self.project_sections(now);
             let nesting = self.nested_threads_on().then(|| {
                 Nesting::build(
                     self.threads.values(),
@@ -337,8 +424,8 @@ impl Threadbear {
                 )
             });
             (
-                sections.top_level().len(),
-                self.projects_list_items(&sections, folding, nesting.as_ref(), now),
+                sections.sections.len(),
+                self.projects_list_items(&sections, coordinated, nesting.as_ref(), now),
             )
         };
         let (top_count, items) = items;
@@ -347,8 +434,19 @@ impl Threadbear {
             self.sidebar_view.as_ref().map(|v| v.entity_id()),
             &self.projects.list_scroll,
         );
-        let mut list = v_flex().px(px(OUTER_INSET)).pb(px(32.)).child(far.marker());
+        let mut list = v_flex()
+            .px(px(OUTER_INSET))
+            .pt(px(6.))
+            .pb(px(32.))
+            .child(far.marker());
         if self.sidebar.loaded {
+            if self.sidebar.hovered.as_deref().is_some_and(|id| {
+                !items
+                    .iter()
+                    .any(|item| matches!(item, Item::Row { thread, .. } if thread.id == id))
+            }) {
+                self.sidebar.hovered = None;
+            }
             for (n, item) in items.into_iter().enumerate() {
                 // Far out of view it's a gap its height (far_rows.rs),
                 // unless the pointer's on it.
@@ -359,45 +457,23 @@ impl Threadbear {
                     continue;
                 }
                 let el = match item {
-                    Item::Heading {
-                        project,
-                        count,
-                        part,
-                    } => self.render_project_heading(&project, count, part, &p, cx),
-                    Item::Fold {
-                        id,
-                        title,
-                        project,
-                        count,
-                        decisions,
-                        part,
-                    } => self.render_project_fold(
-                        &id,
-                        &title,
-                        project.as_ref(),
-                        count,
-                        decisions,
-                        part,
-                        &p,
-                        cx,
-                    ),
-                    Item::Unfiled => self.section_heading(
+                    Item::Heading(row) => self.render_project_heading(&row, &p, cx),
+                    Item::Unfiled { count, expanded } => self.section_heading(
                         "projects-unfiled",
                         "Not in a project",
                         "square.dashed",
-                        0,
-                        false,
-                        false,
+                        count,
+                        !expanded,
+                        true,
                         None,
                         &p,
-                        |_, _| {},
+                        |this, cx| this.toggle_project_expanded(UNFILED_ID, cx),
                         cx,
                     ),
                     Item::Row {
                         thread,
                         section,
                         group,
-                        part,
                         nest,
                     } => {
                         let row =
@@ -406,7 +482,6 @@ impl Threadbear {
                         // projects is two rows to the window.
                         div()
                             .id(ElementId::Name(format!("projects-row-{group}-{n}").into()))
-                            .when(part, |d| d.pl(px(PART_INDENT)))
                             .child(row)
                             .into_any_element()
                     }
@@ -414,13 +489,50 @@ impl Threadbear {
                         project,
                         count,
                         open,
-                        part,
-                    } => self.render_archived_fold(&project, count, open, part, &p, cx),
-                    Item::ShowMore {
-                        project,
-                        more,
-                        part,
-                    } => self.render_archived_more(&project, more, part, &p, cx),
+                    } => self.render_archived_fold(&project, count, open, &p, cx),
+                    Item::ShowMore { project, more } => {
+                        self.render_archived_more(&project, more, &p, cx)
+                    }
+                    Item::SectionGap(_) => div().h(px(8.)).into_any_element(),
+                    Item::Group { key, count, folded } => {
+                        let (title, symbol) = group_look(key);
+                        self.section_heading(
+                            key,
+                            title,
+                            symbol,
+                            count,
+                            folded,
+                            true,
+                            None,
+                            &p,
+                            move |this, cx| {
+                                if !this.projects.folded_groups.remove(key) {
+                                    this.projects.folded_groups.insert(key);
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        )
+                    }
+                    Item::ProjectNav {
+                        project_id,
+                        project_title,
+                        label,
+                        icon_name,
+                        list_ring,
+                        count,
+                        subview,
+                    } => self.render_project_nav_row(
+                        &project_id,
+                        &project_title,
+                        &label,
+                        icon_name,
+                        list_ring.as_deref(),
+                        count,
+                        subview,
+                        &p,
+                        cx,
+                    ),
                     Item::Empty => div()
                         .pl(px(LEADING))
                         .pt(px(10.))
@@ -449,6 +561,13 @@ impl Threadbear {
             .size_full()
             .bg(p.side)
             .child(mode_header("Projects", Some(top_count), &p))
+            .when(self.project_tasks_on(), |el| {
+                el.child(
+                    div()
+                        .px(px(OUTER_INSET))
+                        .child(self.render_watch_tower_row(&p, cx)),
+                )
+            })
             .child(
                 div()
                     .px(px(OUTER_INSET))
@@ -480,6 +599,146 @@ impl Threadbear {
                                 linear_color_stop(side.opacity(0.), 0.),
                                 linear_color_stop(side, 0.88),
                             )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_watch_tower_row(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.open_project().is_none()
+            && self.shows_home
+            && self.projects.home_mode == ProjectsHomeMode::WatchTower;
+        let count = self.watch_tower_active_count();
+        let hover = p.hover;
+        tipped!(
+            h_flex()
+                .gap(px(8.))
+                .pl(px(LEADING - 2.))
+                .pr(px(TRAILING))
+                .py(px(7.))
+                .rounded(px(CORNER))
+                .when(active, |s| s.bg(p.selected))
+                .when(!active, |s| s.hover(move |s| s.bg(hover))),
+            "watch-tower-row",
+            "Open Watch Tower across all projects"
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_watch_tower(cx)))
+        .child(div().w(px(16.)).flex().justify_center().child(icon(
+            "scope",
+            style::size::SIDEBAR_BUTTON,
+            p.secondary,
+        )))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(style::size::SIDEBAR_BUTTON))
+                .line_height(px(17.))
+                .font_medium()
+                .text_color(p.fg)
+                .child("Watch Tower"),
+        )
+        .when(count > 0, |el| {
+            el.child(
+                div()
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded(px(99.))
+                    .bg(style::primary_opacity(cx, 0.08))
+                    .text_size(px(style::size::SIDEBAR_META))
+                    .text_color(style::status_progress(cx))
+                    .child(count.to_string()),
+            )
+        })
+        .into_any_element()
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "Sidebar nav row data fields")]
+    fn render_project_nav_row(
+        &self,
+        project_id: &str,
+        project_title: &str,
+        label: &str,
+        icon_name: Option<&'static str>,
+        list_ring: Option<&str>,
+        count: Option<usize>,
+        subview: ProjectSubView,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active =
+            self.projects.open.as_deref() == Some(project_id) && self.projects.subview == subview;
+        let hover = p.hover;
+        let pid = project_id.to_owned();
+        let target = subview.clone();
+        let tip = match &subview {
+            ProjectSubView::Threads => format!("Open {project_title}'s Threads"),
+            ProjectSubView::PullRequests => format!("Open {project_title}'s Pull Requests"),
+            ProjectSubView::Tasks(Some(list)) => format!("Open {project_title}'s {list} tasks"),
+            ProjectSubView::Tasks(None) => format!("Open {project_title}'s Tasks"),
+            ProjectSubView::Brief => format!("Open {project_title}'s Brief"),
+            ProjectSubView::Home => format!("Open {project_title}"),
+        };
+        let mark: AnyElement = if let Some(ring_name) = list_ring {
+            let color = list_color(ring_name, cx);
+            div()
+                .size(px(8.))
+                .rounded_full()
+                .border(px(1.6))
+                .border_color(color)
+                .into_any_element()
+        } else {
+            icon(icon_name.unwrap_or("circle"), 12., p.secondary).into_any_element()
+        };
+
+        div()
+            .w_full()
+            .pl(px(LEADING + 7.))
+            .child(
+                div()
+                    .w_full()
+                    .pl(px(8.))
+                    .border_l_1()
+                    .border_color(style::hairline(cx))
+                    .child(
+                        tipped!(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap(px(7.))
+                                .pl(px(7.))
+                                .pr(px(TRAILING))
+                                .py(px(4.))
+                                .rounded(px(CORNER))
+                                .when(active, |s| s.bg(p.selected))
+                                .when(!active, |s| s.hover(move |s| s.bg(hover))),
+                            ElementId::Name(format!("pnav-{project_id}-{label}").into()),
+                            tip
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.open_project_subview(&pid, target.clone(), cx);
+                        }))
+                        .child(div().w(px(14.)).flex().justify_center().child(mark))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(style::size::SIDEBAR_PREVIEW))
+                                .line_height(px(16.))
+                                .text_color(if active { p.fg } else { p.secondary })
+                                .when(active, |s| s.font_medium())
+                                .child(label.to_owned()),
+                        )
+                        .when_some(count, |el, n| {
+                            el.child(
+                                div()
+                                    .text_size(px(style::size::SIDEBAR_META))
+                                    .text_color(p.faint)
+                                    .child(n.to_string()),
+                            )
+                        }),
                     ),
             )
             .into_any_element()
@@ -544,41 +803,82 @@ impl Threadbear {
         }))
     }
 
-    /// `ProjectHeader`: its icon and title, quiet like the inbox's headings
-    /// but a button, highlighted while its page is open; the count of its
-    /// threads at the right, or a chevron under the pointer.
+    /// `ProjectHeader`: a compact project row with its icon and title; clicks
+    /// open its page, and the trailing count/chevron expands or collapses its
+    /// threads underneath without opening the page.
     fn render_project_heading(
         &mut self,
-        project: &Project,
-        count: usize,
-        part: bool,
+        row: &HeadingRow,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let project = &row.project;
         let id = project.id.clone();
         let key = format!("heading:{id}");
         let hovering = self.projects.hovered.as_deref() == Some(key.as_str());
-        let open = self.projects.open.as_deref() == Some(id.as_str());
-        let title_color = if open || hovering { p.fg } else { p.secondary };
-        let trailing: Option<AnyElement> = if hovering {
-            Some(icon("chevron.right", 10., p.faint).into_any_element())
-        } else if count > 0 {
-            Some(
-                div()
-                    .text_size(px(style::size::SIDEBAR_META))
-                    .line_height(px(14.))
-                    .text_color(p.faint)
-                    .child(count.to_string())
-                    .into_any_element(),
+        let open = self.projects.open.as_deref() == Some(id.as_str())
+            && self.projects.subview == ProjectSubView::Home;
+        let title_color = p.fg;
+        let show_toggle = self.project_tasks_on()
+            || row.count > 0
+            || row.expanded
+            || (row.has_threads && hovering);
+        let trailing = show_toggle.then(|| {
+            let toggle_id = id.clone();
+            let expanded = row.expanded;
+            let count = row.count;
+            let tip = if expanded {
+                format!("Hide {}'s threads", project.title)
+            } else {
+                format!("Show {}'s threads", project.title)
+            };
+            let color = if expanded { p.secondary } else { p.faint };
+            let hover_bg = p.icon_hover;
+            let hover_fg = p.fg;
+            tipped!(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(3.))
+                    .px(px(5.))
+                    .py(px(2.))
+                    .mr(px(-5.))
+                    .rounded(px(4.))
+                    .text_color(color)
+                    .hover(move |s| s.bg(hover_bg).text_color(hover_fg)),
+                ElementId::Name(format!("project-toggle-{id}").into()),
+                tip
             )
-        } else {
-            None
-        };
+            // Not the row's own press, which opens the project page.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.toggle_project_expanded(&toggle_id, cx);
+            }))
+            .when(count > 0, |s| {
+                s.child(
+                    div()
+                        .text_size(px(style::size::SIDEBAR_META))
+                        .line_height(px(14.))
+                        .child(count.to_string()),
+                )
+            })
+            .child(
+                icons::symbol(if expanded {
+                    "chevron.down"
+                } else {
+                    "chevron.right"
+                })
+                .with_size(px(8.)),
+            )
+            .into_any_element()
+        });
         let (open_id, menu_id) = (id.clone(), id.clone());
         let heading = tipped!(
             h_flex()
                 .w_full()
-                .gap(px(6.))
+                .items_center()
+                .gap(px(7.))
                 .pl(px(LEADING))
                 .pr(px(TRAILING))
                 .py(px(6.))
@@ -604,189 +904,14 @@ impl Threadbear {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(style::size::SIDEBAR_HEADING))
-                .line_height(px(16.))
-                .font_semibold()
+                .text_size(px(style::size::SIDEBAR_TITLE))
+                .line_height(px(17.))
+                .when(open, |s| s.font_medium())
                 .text_color(title_color)
                 .child(project.title.clone()),
         )
         .children(trailing);
-        // The same room above each group as the inbox's headings.
-        div()
-            .pt(px(12.))
-            .pb(px(2.))
-            .when(part, |d| d.pl(px(PART_INDENT)))
-            .child(heading)
-            .into_any_element()
-    }
-
-    /// `ProjectFoldRow` (the projectDecisions experiment): the chevron shows or
-    /// hides its threads under it, the rest of the row opens its page. On the
-    /// right, its decisions in the needs-you orange when it has any, else a
-    /// quiet count of its threads. Not in a project folds the same way, and
-    /// having no page, its whole row folds.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "baselined when the lint was turned on (20 Nov 2026); take it off when this is next split up"
-    )]
-    fn render_project_fold(
-        &mut self,
-        id: &str,
-        title: &str,
-        project: Option<&Project>,
-        count: usize,
-        decisions: usize,
-        part: bool,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let open = self.projects.open_rows.contains(id);
-        let key = format!("fold:{id}");
-        let hovering = self.projects.hovered.as_deref() == Some(key.as_str());
-        let is_page =
-            project.is_some_and(|pr| self.projects.open.as_deref() == Some(pr.id.as_str()));
-        let chevron_color = if hovering { p.secondary } else { p.faint };
-        let toggle_id = id.to_owned();
-        // 20 by 22 with 6 over and under, as the Swift chevron's frame, which
-        // makes the row 34 tall.
-        let chevron = tipped!(
-            div().flex_none().w(px(20.)).py(px(6.)),
-            ElementId::Name(format!("fold-chevron-{id}").into()),
-            if open {
-                "Hide its threads"
-            } else {
-                "Show its threads"
-            }
-        )
-        .on_click(
-            cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_project_row(&toggle_id, cx)),
-        )
-        .child(
-            div()
-                .h(px(22.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(
-                    if open {
-                        "chevron.down"
-                    } else {
-                        "chevron.right"
-                    },
-                    9.,
-                    chevron_color,
-                )),
-        );
-        let mark: AnyElement = match project {
-            Some(pr) => project_icon(Some(pr), "", 16., cx),
-            None => div()
-                .size(px(16.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon("square.dashed", 12., p.secondary))
-                .into_any_element(),
-        };
-        let trailing: Option<AnyElement> = if decisions > 0 {
-            Some(
-                div()
-                    .flex_none()
-                    .text_size(px(style::size::SIDEBAR_META))
-                    .line_height(px(14.))
-                    .font_medium()
-                    .text_color(style::needs_you(cx))
-                    .child(rules::decision_label(decisions))
-                    .into_any_element(),
-            )
-        } else if count > 0 {
-            Some(
-                div()
-                    .flex_none()
-                    .text_size(px(style::size::SIDEBAR_META))
-                    .line_height(px(14.))
-                    .text_color(p.faint)
-                    .child(count.to_string())
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
-        let tip = match project {
-            None if open => "Hide the threads in no project".to_owned(),
-            None => "Show the threads in no project".to_owned(),
-            Some(pr) if decisions > 0 => format!(
-                "Open {} to answer its {}",
-                pr.title,
-                rules::decision_label(decisions)
-            ),
-            Some(pr) => format!("Open {}", pr.title),
-        };
-        let (click_id, page_id) = (id.to_owned(), project.map(|pr| pr.id.clone()));
-        let main = tipped!(
-            h_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(7.))
-                .pr(px(TRAILING))
-                .py(px(6.)),
-            ElementId::Name(format!("fold-row-{id}").into()),
-            tip
-        )
-        .on_click(
-            cx.listener(move |this, _: &ClickEvent, _, cx| match &page_id {
-                Some(page) => this.open_project_page(page, cx),
-                None => this.toggle_project_row(&click_id, cx),
-            }),
-        )
-        .child(mark)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(style::size::SIDEBAR_TITLE))
-                .line_height(px(17.))
-                .font_semibold()
-                .text_color(p.fg)
-                .child(title.to_owned()),
-        )
-        .children(trailing);
-        let menu_id = project.map(|pr| pr.id.clone());
-        let row = h_flex()
-            .id(ElementId::Name(format!("fold-{id}").into()))
-            .w_full()
-            .items_stretch()
-            .rounded(px(CORNER))
-            .when(is_page, |s| s.bg(p.selected))
-            .when(!is_page && hovering, |s| s.bg(p.hover))
-            .on_hover(self.hover_listener(key, cx))
-            .when_some(menu_id, |s, menu_id| {
-                s.on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                        this.open_project_menu(&menu_id, ev.position, window, cx)
-                    }),
-                )
-            })
-            .child(chevron)
-            .child(main);
-        div()
-            .pt(px(2.))
-            .when(part, |d| d.pl(px(PART_INDENT)))
-            .child(row)
-            .into_any_element()
-    }
-
-    /// Opens or folds a project's row, remembered between launches.
-    pub(crate) fn toggle_project_row(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.projects.open_rows.remove(id) {
-            self.projects.open_rows.insert(id.to_owned());
-        }
-        let mut rows: Vec<String> = self.projects.open_rows.iter().cloned().collect();
-        rows.sort();
-        self.settings.saved.projects_open_rows = Some(rows);
-        self.save_settings_soon(cx);
-        cx.notify();
+        div().py(px(1.)).child(heading).into_any_element()
     }
 
     /// `ArchivedFold`: under a project's open threads, how many it has
@@ -796,7 +921,6 @@ impl Threadbear {
         project: &str,
         count: usize,
         open: bool,
-        part: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -809,8 +933,7 @@ impl Threadbear {
                 .gap(px(5.))
                 .pl(px(LEADING))
                 .pr(px(TRAILING))
-                .py(px(4.))
-                .when(part, |s| s.ml(px(PART_INDENT))),
+                .py(px(4.)),
             ElementId::Name(format!("archived-fold-{project}").into()),
             if open {
                 "Hide archived threads"
@@ -848,7 +971,6 @@ impl Threadbear {
         &mut self,
         project: &str,
         more: usize,
-        part: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -856,10 +978,7 @@ impl Threadbear {
         let hovering = self.projects.hovered.as_deref() == Some(key.as_str());
         let id = project.to_owned();
         tipped!(
-            div()
-                .pl(px(LEADING))
-                .py(px(4.))
-                .when(part, |s| s.ml(px(PART_INDENT))),
+            div().pl(px(LEADING)).py(px(4.)),
             ElementId::Name(format!("archived-more-{project}").into()),
             "Show more archived threads"
         )
@@ -963,16 +1082,9 @@ impl Threadbear {
 
     /// The Projects view in the dump, as the Swift app's has it: a section
     /// per project (parts too) in the sidebar's order, then Not in a project.
-    /// With the projectDecisions experiment a folded one lists no threads and
-    /// says how many it has.
     #[cfg(feature = "automation")]
     pub(crate) fn projects_sidebar_dump(&self) -> Value {
-        let sections = Sections::build(
-            &self.projects.list,
-            self.threads.values().map(|t| &**t),
-            now_ms(),
-        );
-        let folding = self.project_decisions_on();
+        let (sections, _) = self.project_sections(now_ms());
         let thread = |t: &ThreadSummary| {
             let look = RowLook::of(t, None);
             json!({
@@ -980,51 +1092,29 @@ impl Threadbear {
                 "hovered": self.sidebar.hover_override.as_deref() == Some(t.id.as_str()), "place": t.place(), "bold": look.emphasised,
             })
         };
-        let section = |id: &str, name: &str, threads: &[&ThreadSummary]| {
-            let folded = folding && !self.projects.open_rows.contains(id);
+        let section = |name: &str, collapsed: bool, threads: &[&ThreadSummary]| {
             json!({
                 "name": name,
-                "threads": if folded { vec![] } else { threads.iter().map(|t| thread(t)).collect::<Vec<_>>() },
-                "collapsed": folding.then_some(folded),
-                "count": folding.then_some(threads.len()),
+                "collapsed": collapsed,
+                "threads": threads.iter().map(|t| thread(t)).collect::<Vec<_>>(),
             })
         };
         let mut out: Vec<Value> = sections
             .sections
             .iter()
-            .map(|s| section(s.id(), &s.project.title, &s.threads))
+            .map(|s| {
+                section(
+                    &s.project.title,
+                    !self.projects.expanded.contains(s.id()),
+                    &s.threads,
+                )
+            })
             .collect();
-        out.push(section(UNFILED_ID, "Not in a project", &sections.unfiled));
+        out.push(section(
+            "Not in a project",
+            !self.projects.expanded.contains(UNFILED_ID),
+            &sections.unfiled,
+        ));
         Value::Array(out)
     }
-}
-
-/// `expand` and `collapse` with `projectRow`: a project's folded row (the
-/// projectDecisions experiment), by title or id, as its chevron does; "-" or
-/// "Not in a project" for the threads in none.
-#[cfg(feature = "automation")]
-pub(crate) fn fold_automation(
-    app: &Entity<Threadbear>,
-    cmd: &Value,
-    cx: &mut App,
-) -> Result<Value, String> {
-    let key = cmd["projectRow"].as_str().unwrap_or("");
-    let id = if key == "Not in a project" || key == UNFILED_ID {
-        UNFILED_ID.to_owned()
-    } else {
-        app.read(cx)
-            .projects
-            .list
-            .iter()
-            .find(|p| p.id == key || p.title == key)
-            .map(|p| p.id.clone())
-            .ok_or_else(|| format!("no project {key}"))?
-    };
-    let open = cmd["cmd"] == "expand";
-    app.update(cx, |t, cx| {
-        if open != t.projects.open_rows.contains(&id) {
-            t.toggle_project_row(&id, cx);
-        }
-    });
-    Ok(json!("ok"))
 }

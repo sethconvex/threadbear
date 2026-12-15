@@ -2,7 +2,8 @@
 // log"). The app writes a line for each thing done in it (a click, a menu
 // item, a shortcut, a thread opened, a message sent) to
 // <home>/activity/<day>.jsonl, but only while it's switched on in Settings >
-// General (app/Sources/Threadbear/ActivityRecorder.swift has the fields).
+// General (desktop/gpui/src/activity.rs, and core's activity.rs, have the
+// fields).
 // It's for an agent working on Threadbear to see how the app is really used.
 // The files are read straight off the disk, so this works with the runner
 // down; thread titles come from the runner when it's up.
@@ -153,7 +154,7 @@ const clock = (d: Date) => `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2
 const dayName = (d: Date) => d.toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' });
 
 // The timeline: a line per event under a heading for each day.
-export function formatTimeline(events: ActivityEvent[], titles: Map<string, string> = new Map()): string {
+function formatTimeline(events: ActivityEvent[], titles: Map<string, string> = new Map()): string {
   const lines: string[] = [];
   let day = '';
   for (const e of events) {
@@ -228,7 +229,7 @@ async function threadTitles(cfg: Config): Promise<Map<string, string>> {
 export async function activityCommand(cfg: Config, f: Flags): Promise<number> {
   const dir = activityDir(cfg.home);
   if (!fs.existsSync(dir)) {
-    console.error(`No activity log in ${dir}. The app only keeps one while it's switched on in Settings > General.`);
+    console.error(`No activity log in ${dir}. The app only keeps one while it's switched on in Settings > Advanced.`);
     return 1;
   }
   const now = Date.now();

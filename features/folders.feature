@@ -10,21 +10,21 @@ Feature: A folder in the side pane
   Scenario: The Files panel lists the thread's folder, folders first
     When I open the thread "Rebuild the three landing pages"
     And I show the "threadbear.files" section of the pane
-    Then the folder lists "docs, logs, mockups, screens, src" first
+    Then the folder lists "docs, logs, mockups, recordings, screens, src" first
     And the folder says it's sorted by "name up"
 
   @folder.list
   Scenario: Sorting by name the other way turns the list round
     Given the thread's folder is showing in the pane for "Rebuild the three landing pages"
     When I sort the folder by "name" descending
-    Then the folder lists "src, screens, mockups, logs, docs" first
+    Then the folder lists "src, screens, recordings, mockups, logs, docs" first
     And the folder says it's sorted by "name down"
 
   @folder.list
   Scenario: Expanding a folder lists its rows under it
     Given the thread's folder is showing in the pane for "Rebuild the three landing pages"
     When I expand the folder row "logs"
-    Then the folder shows 6 rows in all
+    Then the folder shows 7 rows in all
 
   @folder.list
   Scenario: A double-click goes into a folder, and Back comes back
@@ -41,11 +41,85 @@ Feature: A folder in the side pane
     When I double-click the folder row "logs"
     Then the path bar ends with "site > logs"
 
+  # Mike, 8 Dec 2026: a file open in the pane had no way to its folders. Its
+  # path bar ends with the file's folder, as the tab already names the file.
+  @folder.pathbar
+  Scenario: A file's path bar opens its folder in the same tab, and Back comes back to the file
+    When I open the thread "Rebuild the three landing pages"
+    And I click the highlight "copy-review.md"
+    Then the pane is showing the file "docs/copy-review.md"
+    And the file's path bar ends with "> docs"
+    When I click "docs" in the file's path bar
+    Then the folder "docs" is open as a normal panel beside Highlights
+    And the folder has "copy-review.md" picked
+    When I press Back in the pane
+    Then the file "docs/copy-review.md" is open as a normal panel beside Highlights
+
+  # Mike, 8 Dec 2026: up from a file, the path bar should still show where
+  # it came from, faint, to go back down; and Back and Forward live on it.
+  @folder.pathbar
+  Scenario: The path bar keeps a grey trail back down, and goes Back and Forward
+    When I open the thread "Rebuild the three landing pages"
+    And I click the highlight "copy-review.md"
+    Then the pane is showing the file "docs/copy-review.md"
+    When I click "site" in the file's path bar
+    Then the folder "site" is open as a normal panel beside Highlights
+    And the path bar's grey trail reads "docs > copy-review.md"
+    When I click "docs" in the folder's path bar
+    Then the path bar's grey trail reads "copy-review.md"
+    When I press Back on the path bar
+    Then the path bar's grey trail reads "docs > copy-review.md"
+    When I press Forward on the path bar
+    Then the path bar's grey trail reads "copy-review.md"
+    When I click "copy-review.md" in the folder's path bar
+    Then the file "docs/copy-review.md" is open as a normal panel beside Highlights
+    When I press Back on the path bar
+    Then the folder "docs" is open as a normal panel beside Highlights
+
+  # 9 Dec 2026: with the folder's panel open already, a file's path bar
+  # brought it forward while still updating the app, and the app crashed.
+  # The folder's panel is in front of Highlights then, so the file opens by path.
+  @folder.pathbar
+  Scenario: A file's path bar brings forward its folder's panel when it's open already
+    When I open the thread "Rebuild the three landing pages"
+    And I click the highlight "copy-review.md"
+    And I click "docs" in the file's path bar
+    Then the folder "docs" is open as a normal panel beside Highlights
+    When I open "docs/copy-review.md" in the thread's folder in the pane
+    Then the file "docs/copy-review.md" is open as a normal panel beside Highlights
+    When I click "docs" in the file's path bar
+    Then the folder "docs" is open as a normal panel beside Highlights
+    And the folder has "copy-review.md" picked
+
+  # Code opens ready to type in, drawn apart from read-only files, and the
+  # path bar first shipped on the read-only ones only (Mike, 8 Dec 2026).
+  @folder.pathbar
+  Scenario: A code file open to be worked on has the path bar too
+    When I open the thread "Rebuild the three landing pages"
+    And I open "src/hero.ts" in the thread's folder in the pane
+    Then the file "src/hero.ts" is open as a normal panel beside Highlights
+    And the file's path bar ends with "> src"
+    When I click "src" in the file's path bar
+    Then the folder "src" is open as a normal panel beside Highlights
+    And the folder has "hero.ts" picked
+
   @folder.menu
   Scenario: A row's right-click menu offers what can be done with it
     Given the thread's folder is showing in the pane for "Rebuild the three landing pages"
     When I right-click the folder row "docs"
     Then the folder menu offers "Open | Open in Finder | Reveal in Finder | Copy path | --- | Show as icons | Sort by | Show hidden files"
+
+  @folder.menu
+  Scenario: The empty space's right-click menu opens or copies the folder that's showing
+    Given the thread's folder is showing in the pane for "Rebuild the three landing pages"
+    When I right-click the folder's empty space
+    Then the folder menu offers "Open in Finder | Copy path | --- | Show as icons | Sort by | Show hidden files"
+
+  @folder.menu
+  Scenario: Right-clicking the folder's empty space opens only its menu, not the panel menu
+    Given the thread's folder is showing in the pane for "Rebuild the three landing pages"
+    When I right-click the visible folder background
+    Then exactly one context menu offers "Copy path | Show hidden files"
 
   @folder.list @foundation.filewatch
   Scenario: A file made in the open folder shows up, and one taken away goes

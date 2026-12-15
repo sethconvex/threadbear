@@ -21,7 +21,7 @@
 //   archived ──message / reviewAnswered──▶ inbox (and the sleep ends)
 //   archived ──wake──▶ archived, the sleep ended quietly (no "Woke up")
 //
-// A sleep is until a time, or until the runner restarts (or starts on
+// A sleep is until a time (or the Inbox emptying, if that comes first), or until the runner restarts (or starts on
 // another release), or until something said in words happens (a time, a
 // topic or both, `pending` while the model reads them), or until other
 // threads finish (with a time at the latest), or until Mike's app restarts
@@ -65,32 +65,37 @@ import type { WakeWhen } from './wake-when.ts';
 export const FAR_OFF = '9999-12-31T00:00:00.000Z';
 
 export const PLACE_FIELDS = [
-  'snoozedUntil', 'snoozedUntilRestart', 'untilRelease', 'wakeWhen', 'waitingOn', 'hibernatedForApp',
+  'snoozedUntil', 'snoozedUntilRestart', 'untilRelease', 'wakeWhen', 'waitingOn', 'hibernatedForApp', 'waitingOnRuns', 'snoozedByAgent', 'wakeOnEmptyInbox',
   'snoozedAt', 'woke', 'wakeChecked', 'archivedAt', 'archivedBy', 'archiveVerdict', 'unarchivedBySchedule', 'keptOut',
 ] as const;
 export type PlaceField = (typeof PLACE_FIELDS)[number];
 export type PlaceFields = Pick<ThreadRecord, PlaceField>;
 
 // The fields that make up a sleep, which every end of one clears.
-const SLEEP_FIELDS = ['snoozedUntil', 'snoozedUntilRestart', 'untilRelease', 'wakeWhen', 'waitingOn', 'hibernatedForApp'] as const;
-type SleepDetail = Pick<ThreadRecord, 'snoozedUntilRestart' | 'untilRelease' | 'wakeWhen' | 'waitingOn' | 'hibernatedForApp'>;
-export type Wait = NonNullable<ThreadRecord['waitingOn']>[number];
+const SLEEP_FIELDS = ['snoozedUntil', 'snoozedUntilRestart', 'untilRelease', 'wakeWhen', 'waitingOn', 'hibernatedForApp', 'waitingOnRuns', 'snoozedByAgent', 'wakeOnEmptyInbox'] as const;
+type SleepDetail = Pick<ThreadRecord, 'snoozedUntilRestart' | 'untilRelease' | 'wakeWhen' | 'waitingOn' | 'hibernatedForApp' | 'waitingOnRuns' | 'snoozedByAgent' | 'wakeOnEmptyInbox'>;
+type Wait = NonNullable<ThreadRecord['waitingOn']>[number];
 
-export type SleepFor =
-  | { kind: 'time' }
+type SleepFor =
+  // `by`: its agent hibernated it (end_turn's snooze, update_thread), not Mike.
+  // `orInboxEmpty`: Mike's "or if inbox empties", so the Inbox emptying wakes
+  // it too, whichever comes first (inbox-empty.ts). Mike's alone, never with `by`.
+  | { kind: 'time'; by?: 'agent'; orInboxEmpty?: true }
   // `release`: only a start on another release than this wakes it.
   | { kind: 'restart'; release?: string }
   | { kind: 'words'; wakeWhen: WakeWhen }
   | { kind: 'threads'; waitingOn: Wait[] }
   | { kind: 'app' }
+  // GitHub workflow runs: the keys of the ci-runs watches it waits on.
+  | { kind: 'runs'; keys: string[] }
   // Fields together that no move writes: kept as found.
   | { kind: 'odd'; fields: SleepDetail };
 
 // `until`: snoozedUntil, an ISO time (FAR_OFF for a restart or words alone).
-export type Sleep = { until: string; for: SleepFor };
+type Sleep = { until: string; for: SleepFor };
 
 // What outlives a move between places.
-export type Marks = {
+type Marks = {
   snoozedAt?: string; // when it last went away; stale once awake, till it next does
   woke?: ThreadRecord['woke']; // woke by itself and not looked at yet
   wakeChecked?: ThreadRecord['wakeChecked'];
@@ -111,13 +116,14 @@ export type Place =
   | { kind: 'archived'; at: string; by?: ArchivedBy; verdict?: ArchiveVerdict; sleep?: Sleep; marks: Marks };
 
 export type PlaceEvent =
-  | { kind: 'snooze'; until: { kind: 'time'; at: string } | { kind: 'restart'; release?: string } }
+  | { kind: 'snooze'; until: { kind: 'time'; at: string; by?: 'agent'; orInboxEmpty?: true } | { kind: 'restart'; release?: string } }
   | { kind: 'unsnooze' }
   | { kind: 'wordsAsked'; said: string; by?: 'agent' }
   | { kind: 'wordsAnswered'; said: string; until?: string; topic?: string; by?: 'agent' }
   | { kind: 'wordsFailed'; said: string }
   | { kind: 'waitOn'; waits: Wait[] }
   | { kind: 'forApp' }
+  | { kind: 'forRuns'; keys: string[] }
   | { kind: 'checked'; threadId: string; seq: number }
   | { kind: 'wake' }
   | { kind: 'message'; fromSchedule: boolean; fromMike: boolean }
@@ -156,15 +162,18 @@ export function placeOf(rec: PlaceFields): Place {
 }
 
 function sleepFor(rec: PlaceFields): SleepFor {
-  const has = (['snoozedUntilRestart', 'untilRelease', 'wakeWhen', 'waitingOn', 'hibernatedForApp'] as const).filter((k) => rec[k] !== undefined);
+  const has = (['snoozedUntilRestart', 'untilRelease', 'wakeWhen', 'waitingOn', 'hibernatedForApp', 'waitingOnRuns', 'snoozedByAgent', 'wakeOnEmptyInbox'] as const).filter((k) => rec[k] !== undefined);
   const only = (...ks: string[]) => has.length > 0 && has.every((k) => ks.includes(k));
   if (!has.length) return { kind: 'time' };
+  if (only('snoozedByAgent') && rec.snoozedByAgent === true) return { kind: 'time', by: 'agent' };
+  if (only('wakeOnEmptyInbox') && rec.wakeOnEmptyInbox === true && rec.snoozedUntil !== FAR_OFF) return { kind: 'time', orInboxEmpty: true };
   if (only('snoozedUntilRestart', 'untilRelease') && rec.snoozedUntilRestart === true && rec.snoozedUntil === FAR_OFF && (rec.untilRelease === undefined || typeof rec.untilRelease === 'string')) {
     return rec.untilRelease !== undefined ? { kind: 'restart', release: rec.untilRelease } : { kind: 'restart' };
   }
   if (only('wakeWhen') && isObject(rec.wakeWhen)) return { kind: 'words', wakeWhen: rec.wakeWhen };
   if (only('waitingOn') && Array.isArray(rec.waitingOn)) return { kind: 'threads', waitingOn: rec.waitingOn };
   if (only('hibernatedForApp') && rec.hibernatedForApp === true) return { kind: 'app' };
+  if (only('waitingOnRuns') && Array.isArray(rec.waitingOnRuns)) return { kind: 'runs', keys: rec.waitingOnRuns };
   const fields: SleepDetail = {};
   for (const k of has) (fields as Record<string, unknown>)[k] = rec[k];
   return { kind: 'odd', fields };
@@ -188,6 +197,8 @@ export function placeFields(place: Place): { [K in PlaceField]: PlaceFields[K] |
     const f = sleep.for;
     switch (f.kind) {
       case 'time':
+        if (f.by === 'agent') out.snoozedByAgent = true;
+        if (f.orInboxEmpty) out.wakeOnEmptyInbox = true;
         break;
       case 'restart':
         out.snoozedUntilRestart = true;
@@ -201,6 +212,9 @@ export function placeFields(place: Place): { [K in PlaceField]: PlaceFields[K] |
         break;
       case 'app':
         out.hibernatedForApp = true;
+        break;
+      case 'runs':
+        out.waitingOnRuns = f.keys;
         break;
       case 'odd':
         Object.assign(out, f.fields);
@@ -258,7 +272,7 @@ export function movePlace(place: Place, e: PlaceEvent, now: number): PlaceMove {
       // from when it first went away.
       const snoozedAt = placeBucket(place, now) === 'snoozed' ? marks.snoozedAt : iso;
       const sleep: Sleep = e.until.kind === 'time'
-        ? { until: e.until.at, for: { kind: 'time' } }
+        ? { until: e.until.at, for: e.until.by === 'agent' ? { kind: 'time', by: 'agent' } : e.until.orInboxEmpty ? { kind: 'time', orInboxEmpty: true } : { kind: 'time' } }
         : { until: FAR_OFF, for: e.until.release ? { kind: 'restart', release: e.until.release } : { kind: 'restart' } };
       return ok(withSleep(place, sleep, { ...drop(marks, 'woke', 'stray'), ...keep('snoozedAt', snoozedAt), ...strayWithout(marks, SLEEP_FIELDS) }));
     }
@@ -280,10 +294,11 @@ export function movePlace(place: Place, e: PlaceEvent, now: number): PlaceMove {
       if (!pendingWords(place, e.said)) return no('it was woken or put away again while its words were read');
       return ok(withSleep(place, undefined, marks));
     case 'waitOn':
-    case 'forApp': {
+    case 'forApp':
+    case 'forRuns': {
       const sleep = place.kind === 'inbox' ? undefined : place.sleep;
       if (!sleep || sleep.for.kind !== 'time') return no('it has no sleep until a time to wait in');
-      const f: SleepFor = e.kind === 'waitOn' ? { kind: 'threads', waitingOn: e.waits } : { kind: 'app' };
+      const f: SleepFor = e.kind === 'waitOn' ? { kind: 'threads', waitingOn: e.waits } : e.kind === 'forRuns' ? { kind: 'runs', keys: e.keys } : { kind: 'app' };
       return ok({ ...place, sleep: { until: sleep.until, for: f } } as Place);
     }
     case 'checked': {
@@ -353,6 +368,9 @@ export function parkRecord(rec: ThreadRecord, e: PlaceEvent, now: number): Place
       if (k in out) delete out[k];
     } else if (out[k] !== v) out[k] = v;
   }
+  // The quiet inbox's mark (runner/inbox-guess.ts) means "archived by
+  // Threadbear for this reason": anything else, and it's gone.
+  if (rec.quietlyArchived && (res.place.kind !== 'archived' || res.place.by !== 'threadbear')) delete rec.quietlyArchived;
   return res;
 }
 

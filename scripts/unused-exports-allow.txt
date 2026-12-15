@@ -1,0 +1,27 @@
+# Exports nothing imports that stay exported all the same, each with why
+# after a `#` on its line. These pass; one not listed fails. (The 786 found
+# the day scripts/unused-exports.mjs came in, 8 Dec 2026, were cleared on
+# 10 Dec: what's here is here on purpose.)
+# A line whose export has gone or found a user never fails a check:
+#   node scripts/unused-exports.mjs --update
+# rewrites this file from what's found now (and keeps each line's reason).
+convex/memorySync.ts:MEMORY_PATH  # runner/test/unit/memory-sync.test.ts reads this line from the source, to hold the runner's copy of the rule equal to it
+runner/src/adapters/codex/types.ts:ItemNotification  # documents the Codex app-server wire format under its generated name (the file's header); the adapter builds or reads this shape untyped
+runner/src/adapters/codex/types.ts:RpcNotification  # documents the Codex app-server wire format under its generated name (the file's header); the adapter builds or reads this shape untyped
+runner/src/adapters/codex/types.ts:RpcRequest  # documents the Codex app-server wire format under its generated name (the file's header); the adapter builds or reads this shape untyped
+runner/src/adapters/codex/types.ts:RpcResponse  # documents the Codex app-server wire format under its generated name (the file's header); the adapter builds or reads this shape untyped
+runner/src/adapters/codex/types.ts:ServerRequestResolvedNotification  # documents the Codex app-server wire format under its generated name (the file's header); the adapter builds or reads this shape untyped
+runner/src/adapters/codex/types.ts:ThreadBackgroundTerminalsListResponse  # documents the Codex app-server wire format under its generated name (the file's header); the adapter builds or reads this shape untyped
+runner/src/adapters/codex/types.ts:ThreadBackgroundTerminalsTerminateResponse  # documents the Codex app-server wire format under its generated name (the file's header); the adapter builds or reads this shape untyped
+runner/src/adapters/codex/types.ts:ThreadStatusChangedNotification  # documents the Codex app-server wire format under its generated name (the file's header); the adapter builds or reads this shape untyped
+runner/src/adapters/codex/types.ts:TurnInterruptParams  # documents the Codex app-server wire format under its generated name (the file's header); the adapter builds or reads this shape untyped
+runner/src/adapters/codex/types.ts:TurnSteerParams  # documents the Codex app-server wire format under its generated name (the file's header); the adapter builds or reads this shape untyped
+runner/src/borrow-machine.ts:BORROW_RECLAIM_MOVES  # the machine's states and allowed moves written down as data on purpose, for people to read (new, 991e8b666): nothing reads it yet
+runner/src/borrow-machine.ts:BORROW_RECLAIM_STATES  # the machine's states and allowed moves written down as data on purpose, for people to read (new, 991e8b666): nothing reads it yet
+runner/src/command-intake.ts:COMMAND_INTAKE_MOVES  # the machine's states and allowed moves written down as data on purpose, for people to read (new, bd878e64f): nothing reads it yet
+runner/src/command-intake.ts:COMMAND_INTAKE_STATES  # the machine's states and allowed moves written down as data on purpose, for people to read (new, bd878e64f): nothing reads it yet
+runner/src/main.ts:REPORTS_LISTENING  # a launcher installed before 27 Oct 2026 reads it off whichever release it starts, to know the runner calls its listening() hook
+runner/src/relay-overrides.ts:OVERRIDE_MOVES  # the machine's states and allowed moves written down as data on purpose, for people to read (new, 65bfa79d6): nothing reads it yet
+runner/src/relay-overrides.ts:OVERRIDE_STATES  # the machine's states and allowed moves written down as data on purpose, for people to read (new, 65bfa79d6): nothing reads it yet
+runner/src/worktree-runtime.ts:WORKTREE_OP_MOVES  # the machine's states and allowed moves written down as data on purpose, for people to read (new, 991e8b666): nothing reads it yet
+runner/src/worktree-runtime.ts:WORKTREE_OP_STATES  # the machine's states and allowed moves written down as data on purpose, for people to read (new, 991e8b666): nothing reads it yet

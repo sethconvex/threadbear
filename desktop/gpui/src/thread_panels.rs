@@ -6,7 +6,9 @@
 //   whatever the sidebar picks, with its title line and menus in its bar and
 //   its transcript and box under them, as in the main panel. Picking it again
 //   anywhere brings its panel to the front. One transcript is drawn in one
-//   place, so a main panel left with it selected says so (`OpenElsewhereNote`);
+//   place, so a main panel left with it selected says so (`OpenElsewhereNote`).
+//   Open in New Tab and ⌘T put the same panel in the main panel's group as a
+//   tab, rather than beside it;
 // - tabs opened beside the main panel for what it shows (an agent's
 //   show_panel as a tab), which close when the main panel moves on unless
 //   they've been dragged out of its group.
@@ -31,10 +33,34 @@ pub(crate) struct ThreadPanels {
     panes: HashMap<String, PanelPane>,
     /// Tabs opened beside the main panel for what it shows now (`mainTabs`).
     main_tabs: HashSet<String>,
+    /// Per-thread dynamic panels (PRs, files, folders) still in the dock group
+    /// they opened into: panel id -> home group id. Dragging one out drops it
+    /// here so it stays open across threads.
+    pub(crate) thread_tabs: HashMap<String, String>,
+    /// Per-thread dynamic panels hidden by View > Hide Panels on the current thread.
+    pub(crate) hidden_thread_tabs: HashSet<String>,
+    /// Per-thread dynamic panels closed when switching away, restored on return.
+    pub(crate) saved_thread_tabs: HashMap<MainContext, SavedThreadTabs>,
+    /// True while `main_context_maybe_changed` is closing tabs for a thread
+    /// switch so `dock_layout_changed` keeps file/folder state cached for return.
+    pub(crate) switching_context: bool,
+    /// PR panel views, by panel id, let go when the panel closes (pr_view.rs).
+    pub(crate) pr_views: HashMap<String, Entity<crate::pr_view::PrPanelView>>,
+    /// File panel views, by panel id, let go when the panel closes (files.rs).
+    pub(crate) file_views: HashMap<String, Entity<crate::files::FilePanelView>>,
+    /// Folder panel views, by panel id, let go when the panel closes (folders.rs).
+    pub(crate) folder_views: HashMap<String, Entity<crate::folders::FolderPanelView>>,
     /// What the main panel showed when last looked at.
-    context: Option<MainContext>,
+    pub(crate) context: Option<MainContext>,
     /// Pinned list and picture panels' views, by panel id (pinned_panels.rs).
     pub(crate) pinned: HashMap<String, Entity<crate::pinned_panels::PinnedPanelView>>,
+}
+
+/// Un-moved per-thread panels remembered when leaving a thread, in tab order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SavedThreadTabs {
+    pub(crate) panels: Vec<String>,
+    pub(crate) selected: Option<String>,
 }
 
 struct PanelPane {
@@ -45,11 +71,11 @@ struct PanelPane {
 
 /// What the main panel shows: a thread, a project's page or one of the
 /// activity bar's pages. Its tabs go when this changes.
-#[derive(Clone, Debug, PartialEq)]
-struct MainContext {
-    thread: Option<String>,
-    project: Option<String>,
-    page: Option<SidebarMode>,
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct MainContext {
+    pub(crate) thread: Option<String>,
+    pub(crate) project: Option<String>,
+    pub(crate) page: Option<SidebarMode>,
 }
 
 impl ThreadPanels {
@@ -127,6 +153,17 @@ impl Threadbear {
     /// transcript with it, and the main panel goes to a new thread. One
     /// that's in a panel already comes to the front.
     pub(crate) fn open_thread_in_panel(&mut self, id: String, cx: &mut Context<Self>) {
+        self.open_thread_panel(id, false, cx);
+    }
+
+    /// Open in New Tab: the same panel of its own, as a tab in the main
+    /// panel's group rather than a split beside it, in front of the main
+    /// panel's own tab.
+    pub(crate) fn open_thread_in_tab(&mut self, id: String, cx: &mut Context<Self>) {
+        self.open_thread_panel(id, true, cx);
+    }
+
+    fn open_thread_panel(&mut self, id: String, as_tab: bool, cx: &mut Context<Self>) {
         let panel = thread_panel(&id);
         if self.has_thread_panel(&id, cx) {
             self.dock.update(cx, |m, cx| {
@@ -152,13 +189,45 @@ impl Threadbear {
                 }
             }
             self.new_thread(cx);
+            // The main panel moving on brings its own tab to the front
+            // (`main_context_maybe_changed`): done now rather than once the
+            // app has changed, so the thread's tab opens in front of it.
+            if as_tab {
+                self.main_context_maybe_changed(cx);
+            }
         }
         let drop = match self.dock.read(cx).layout().group_containing(MAIN) {
+            Some(main) if as_tab => DockDrop::tab(main.id),
             Some(main) => DockDrop::edge(main.id, DockEdge::Right),
             None => DockDrop::window(DockEdge::Right),
         };
         self.dock.update(cx, |m, cx| m.open(&panel, drop, cx));
         cx.notify();
+    }
+
+    /// New Tab (⌘T), as a browser's: the thread in the main panel moves to a
+    /// tab of its own, its transcript going with it, and the main panel comes
+    /// to the front on a new thread with the cursor in its box. With no
+    /// thread showing there (the new-thread page, a project's page, a list's
+    /// home page), or one that's in a panel of its own already, it's New
+    /// Thread with the main panel brought to the front.
+    pub(crate) fn new_tab(&mut self, cx: &mut Context<Self>) {
+        let showing = self
+            .selected
+            .clone()
+            .filter(|_| self.projects.open.is_none() && self.home_page().is_none())
+            .filter(|id| !self.has_thread_panel(id, cx));
+        if let Some(id) = showing {
+            self.open_thread_in_tab(id, cx);
+        }
+        // Wherever that left the main panel (a thread that's gone from the
+        // list isn't moved): a new thread, the cursor in its box.
+        self.new_thread(cx);
+        self.dock.update(cx, |m, cx| {
+            if m.layout().contains(MAIN) {
+                m.select(MAIN, cx);
+            }
+        });
     }
 
     /// Move to Main Panel, and the note's Show it here: the panel closes and
@@ -304,6 +373,36 @@ impl Threadbear {
         )
     }
 
+    /// The pane of the thread in a panel of its own whose box (or a card's
+    /// Something else box) has the focus: what a menu command or its key
+    /// acts on in place of the main panel's thread.
+    pub(crate) fn focused_panel_pane(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<Entity<ThreadPane>> {
+        self.thread_panels
+            .panes()
+            .find(|pane| {
+                pane.read(cx)
+                    .composer
+                    .read(cx)
+                    .native_paste_target(window, cx)
+                    .is_some()
+            })
+            .cloned()
+    }
+
+    /// The thread a menu command (Archive, Stop, Hibernate, Copy
+    /// Transcript) acts on: one in a panel of its own while its box has the
+    /// focus, else the main panel's.
+    pub(crate) fn command_thread(&self, window: &Window, cx: &App) -> Option<String> {
+        match self.focused_panel_pane(window, cx) {
+            Some(pane) => Some(pane.read(cx).summary.id.clone()),
+            None => self.selected.clone(),
+        }
+    }
+
     /// What a thread's own panel shows (`PinnedThreadView`): its sign-in
     /// line and its reviews waiting over its transcript and box, as in the
     /// main panel.
@@ -435,7 +534,7 @@ impl Threadbear {
             .thread_panels
             .panes
             .iter()
-            .filter(|(id, _)| self.dock.read(cx).controller.is_showing(&thread_panel(id)))
+            .filter(|(id, _)| self.dock.read(cx).is_showing(&thread_panel(id)))
             .map(|(_, p)| p.pane.clone())
             .collect();
         for pane in showing {
@@ -494,7 +593,7 @@ impl Threadbear {
             }
         }
         for (id, panel) in &self.thread_panels.panes {
-            let behind = !self.dock.read(cx).controller.is_showing(&thread_panel(id));
+            let behind = !self.dock.read(cx).is_showing(&thread_panel(id));
             panel.pane.update(cx, |p, _| p.behind = behind);
         }
         self.mark_thread_panels_seen(cx);
@@ -517,18 +616,193 @@ impl Threadbear {
             .update(cx, |m, cx| m.open(panel, DockDrop::tab(main.id), cx));
     }
 
-    /// The main panel moved to another thread, a new thread, a page or a
-    /// project (`mainContextChanged`): the tabs opened for what it showed
-    /// before go, and its own tab comes to the front. Run whenever the app
-    /// changes, as that's every way the main panel can move on.
-    pub(crate) fn main_context_maybe_changed(&mut self, cx: &mut Context<Self>) {
-        let now = MainContext {
+    pub(crate) fn current_main_context(&self) -> MainContext {
+        MainContext {
             thread: self.selected.clone(),
             project: self.projects.open.clone(),
             page: self.home_page(),
+        }
+    }
+
+    /// Opens a per-thread dynamic panel (PR, file or folder) as a sibling tab
+    /// beside `preferred_section` (default Highlights), then any open side
+    /// panel, else down the right edge. Tracks it in `thread_tabs` so it
+    /// follows the current thread until closed or dragged out.
+    pub(crate) fn dock_thread_tab(
+        &mut self,
+        panel: &str,
+        preferred_section: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dock.read(cx).layout().contains(panel) {
+            self.dock.update(cx, |m, cx| {
+                m.show(panel, &[], DockDrop::window(DockEdge::Right), cx)
+            });
+            return;
+        }
+        if self.thread_panels.context.is_none() {
+            self.thread_panels.context = Some(self.current_main_context());
+        }
+        // Prefer the requested section (e.g. Files when opened from Files),
+        // then Highlights, then another open side panel or per-thread tab, so
+        // a panel dragged elsewhere never hijacks new per-thread tabs. Know
+        // its home group before opening so `dock_layout_changed` omits this
+        // transient tab from `desktop-settings.json`.
+        let target_group = {
+            let layout = self.dock.read(cx).layout();
+            preferred_section
+                .and_then(|s| layout.group_containing(s))
+                .or_else(|| layout.group_containing(crate::shell::HIGHLIGHTS))
+                .map(|g| g.id)
+                .or_else(|| {
+                    self.open_panes(cx)
+                        .into_iter()
+                        .find_map(|p| layout.group_containing(&p).map(|g| g.id))
+                })
         };
+        if let Some(group_id) = target_group {
+            self.thread_panels
+                .thread_tabs
+                .insert(panel.to_owned(), group_id.clone());
+            self.dock
+                .update(cx, |m, cx| m.open(panel, DockDrop::tab(group_id), cx));
+        } else {
+            self.dock.update(cx, |m, cx| {
+                m.open(panel, DockDrop::window(DockEdge::Right), cx)
+            });
+            if let Some(group) = self.dock.read(cx).layout().group_containing(panel) {
+                self.thread_panels
+                    .thread_tabs
+                    .insert(panel.to_owned(), group.id);
+                let layout = self.dock.read(cx).layout().clone();
+                self.settings.saved.dock_layout =
+                    serde_json::to_value(self.layout_for_save(&layout, cx)).ok();
+                self.save_settings_soon(cx);
+            }
+        }
+    }
+
+    /// Reopens a thread's un-moved PR, file and folder panels when returning.
+    pub(crate) fn restore_thread_tabs(&mut self, saved: SavedThreadTabs, cx: &mut Context<Self>) {
+        let open_panes = self.open_panes(cx);
+        if saved.selected.is_none() && open_panes.is_empty() {
+            return;
+        }
+        let prev_selected = open_panes.into_iter().find_map(|p| {
+            self.dock
+                .read(cx)
+                .layout()
+                .group_containing(&p)
+                .map(|g| g.selected)
+        });
+        for panel in &saved.panels {
+            if self.dock.read(cx).layout().contains(panel) {
+                continue;
+            }
+            if let Some(url) = threadbear_core::pull_requests::panel_url(panel) {
+                self.open_pr_panel(url, None, cx);
+            } else if threadbear_core::highlights::file_panel_path(panel).is_some() {
+                self.reopen_file_panel(panel, cx);
+            } else if threadbear_core::highlights::folder_panel_path(panel).is_some() {
+                self.reopen_folder_panel(panel, cx);
+            } else if crate::review_window::review_panel_thread(panel).is_some() {
+                self.reopen_review_panel(panel, cx);
+            }
+        }
+        let select = saved.selected.or(prev_selected);
+        if let Some(sel) = select {
+            if self.dock.read(cx).layout().contains(&sel) {
+                self.dock.update(cx, |m, cx| m.select(&sel, cx));
+            }
+        }
+    }
+
+    /// After a dock layout change: a per-thread panel dragged out of its home
+    /// group stays open across threads, closed views are dropped, and
+    /// user-closed file/folder panels flush edits and update `pane_store`.
+    pub(crate) fn thread_tabs_layout_changed(
+        &mut self,
+        layout: &DockLayout,
+        cx: &mut Context<Self>,
+    ) {
+        let switching = self.thread_panels.switching_context;
+        let closed_files: Vec<String> = if switching {
+            vec![]
+        } else {
+            self.thread_panels
+                .file_views
+                .keys()
+                .filter(|p| !layout.contains(p))
+                .cloned()
+                .collect()
+        };
+        let closed_folders: Vec<String> = if switching {
+            vec![]
+        } else {
+            self.thread_panels
+                .folder_views
+                .keys()
+                .filter(|p| !layout.contains(p))
+                .cloned()
+                .collect()
+        };
+        let mut preview_changed = !closed_files.is_empty() || !closed_folders.is_empty();
+        self.thread_panels.thread_tabs.retain(|panel, home| {
+            let still_home = layout
+                .group_containing(panel)
+                .is_some_and(|g| g.id == *home);
+            if !still_home && threadbear_core::highlights::is_preview_panel(panel) {
+                preview_changed = true;
+            }
+            still_home
+        });
+        self.thread_panels
+            .pr_views
+            .retain(|panel, _| layout.contains(panel));
+        self.thread_panels
+            .file_views
+            .retain(|panel, _| layout.contains(panel));
+        self.thread_panels
+            .folder_views
+            .retain(|panel, _| layout.contains(panel));
+        if !closed_files.is_empty() || !closed_folders.is_empty() {
+            self.side.update(cx, |s, cx| {
+                for panel in &closed_files {
+                    s.drop_file_panel(panel, cx);
+                }
+                for panel in &closed_folders {
+                    s.drop_folder_panel(panel);
+                }
+            });
+        }
+        if preview_changed && !switching {
+            self.save_thread_pane_store(layout, cx);
+        }
+    }
+
+    /// The main panel moved to another thread, a new thread, a page or a
+    /// project (`mainContextChanged`): the tabs opened for what it showed
+    /// before go, and its own tab comes to the front. Per-thread PR, file and
+    /// folder panels still in their home group are remembered for this context,
+    /// closed, and restored if the new context had any (or from `pane_store`
+    /// on first visit after launch). Run whenever the app changes, as that's
+    /// every way the main panel can move on.
+    pub(crate) fn main_context_maybe_changed(&mut self, cx: &mut Context<Self>) {
+        // The Live pages page's viewer lets go of its file once the main
+        // panel shows something else (live_pages_list.rs).
+        self.live_pages_page_left(cx);
+        let now = self.current_main_context();
         let before = self.thread_panels.context.replace(now.clone());
-        if before.is_none() || before == Some(now) {
+        let Some(prev) = before else {
+            if self.pane_thread().is_some() {
+                self.restore_pane_store_panels(cx);
+            }
+            return;
+        };
+        if prev == now {
+            if self.pane_thread().is_some() {
+                self.restore_pane_store_panels(cx);
+            }
             return;
         }
         let layout = self.dock.read(cx).layout().clone();
@@ -539,17 +813,63 @@ impl Threadbear {
             .drain()
             .filter(|p| main.as_ref().is_some_and(|g| g.panels.contains(p)))
             .collect();
-        if stale.is_empty() && main.as_ref().is_none_or(|g| g.selected == MAIN) {
-            return;
+        let closing_tabs: Vec<String> = layout
+            .panels()
+            .into_iter()
+            .filter(|p| self.thread_panels.thread_tabs.contains_key(p))
+            .collect();
+        let selected_tab = closing_tabs
+            .iter()
+            .find(|p| self.dock.read(cx).is_showing(p))
+            .cloned();
+        if closing_tabs.is_empty() {
+            self.thread_panels.saved_thread_tabs.remove(&prev);
+        } else {
+            self.thread_panels.saved_thread_tabs.insert(
+                prev,
+                SavedThreadTabs {
+                    panels: closing_tabs.clone(),
+                    selected: selected_tab,
+                },
+            );
         }
-        self.dock.update(cx, |m, cx| {
-            for panel in &stale {
-                m.close(panel, cx);
-            }
-            if m.layout().contains(MAIN) {
-                m.select(MAIN, cx);
-            }
-        });
+        // Flush any unsaved typing in file panels being hidden for this switch.
+        if closing_tabs
+            .iter()
+            .any(|p| threadbear_core::highlights::file_panel_path(p).is_some())
+        {
+            self.side.update(cx, |s, cx| {
+                for p in &closing_tabs {
+                    if threadbear_core::highlights::file_panel_path(p).is_some() {
+                        s.leave_edit(p, cx);
+                    }
+                }
+            });
+        }
+        self.thread_panels.thread_tabs.clear();
+        let hidden_tabs = std::mem::take(&mut self.thread_panels.hidden_thread_tabs);
+        self.hidden_panes
+            .retain(|p| !closing_tabs.contains(p) && !hidden_tabs.contains(p));
+        let restore = self.thread_panels.saved_thread_tabs.remove(&now);
+
+        let needs_main_select = main.as_ref().is_some_and(|g| g.selected != MAIN);
+        if !stale.is_empty() || !closing_tabs.is_empty() || needs_main_select {
+            self.thread_panels.switching_context = true;
+            self.dock.update(cx, |m, cx| {
+                for panel in stale.iter().chain(&closing_tabs) {
+                    m.close(panel, cx);
+                }
+                if needs_main_select && m.layout().contains(MAIN) {
+                    m.select(MAIN, cx);
+                }
+            });
+            self.thread_panels.switching_context = false;
+        }
+        if let Some(saved) = restore {
+            self.restore_thread_tabs(saved, cx);
+        } else {
+            self.restore_pane_store_panels(cx);
+        }
     }
 
     /// The panels for the dump: each thread in a panel of its own, whether
@@ -563,10 +883,14 @@ impl Threadbear {
             .filter_map(|panel| {
                 let id = pinned_thread(panel)?;
                 let pane = self.thread_panels.panes.get(id);
+                let thread = self.threads.get(id);
                 Some(serde_json::json!({
                     "id": id,
+                    // Its settings as its box's chips show them.
+                    "mode": thread.map(|t| if t.permission_mode.is_empty() { "full" } else { t.permission_mode.as_str() }),
+                    "archived": thread.is_some_and(|t| t.is_archived()),
                     "title": self.thread_panel_title(panel),
-                    "showing": self.dock.read(cx).controller.is_showing(panel),
+                    "showing": self.dock.read(cx).is_showing(panel),
                     "transcript": pane.map(|p| p.pane.read(cx).dump(cx)),
                 }))
             })
@@ -576,7 +900,8 @@ impl Threadbear {
 }
 
 /// The automation's `open-panel`: a thread in a panel of its own, as the
-/// row's Open in New Panel, and `move-to-main`, as Move to Main Panel.
+/// row's Open in New Panel (Open in New Tab with `tab`), and `move-to-main`,
+/// as Move to Main Panel.
 #[cfg(feature = "automation")]
 pub(crate) fn automation(
     app: &Entity<Threadbear>,
@@ -617,6 +942,9 @@ pub(crate) fn automation(
             cx.notify();
             Ok(())
         })?,
+        _ if cmd["tab"].as_bool() == Some(true) => {
+            app.update(cx, |t, cx| t.open_thread_in_tab(id.clone(), cx))
+        }
         _ => app.update(cx, |t, cx| t.open_thread_in_panel(id.clone(), cx)),
     }
     // Drawn, so its transcript starts reading as a person would see it.

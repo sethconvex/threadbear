@@ -12,12 +12,15 @@
 // rebuild of a card) shows as the routes disagreeing, not as a bug on Alex's
 // backend. Nothing here touches the network or a model, so it's as quick and
 // steady as a unit test.
-import { makeHarness } from './fakes.ts';
+import fs from 'node:fs';
+import path from 'node:path';
+import { makeHarness, tmpDir } from './fakes.ts';
 import { call, load, memoryBackend } from './convex-memory.ts';
 import { ConvexSync } from '../../src/sync.ts';
 import { Relay } from '../../src/relay.ts';
 import { nullLogger } from '../../src/log.ts';
-import type { ImageRef, LabReviewLedger } from '../../src/protocol.ts';
+import { isPlaceNote } from '../../src/place-notes.ts';
+import type { Ask, ImageRef, LabReviewLedger } from '../../src/protocol.ts';
 import type { Post, Upload } from '../../src/sync.ts';
 
 const OWNER = 'owner-key';
@@ -26,11 +29,14 @@ const RUNNER = 'mini0000001';
 const END_TURN = 'mcp__threadbear__end_turn';
 
 // What a person sees of a thread, on any of the three: its card and its messages.
-export type Ask = { action: string; options?: string[]; optionNotes?: string[]; optionBuilt?: string[]; suggested?: number; links?: { title: string; url: string }[] };
 export type View = {
+  coordinatorProjectId?: string;
+  unread: boolean;
   needs?: string;
   asks: Ask[];
   next: string[];
+  nextPick?: string;
+  nextSuggested?: number;
   // The done card's loose ends, as their words.
   looseEnds: string[];
   // Review by another lab's ledger on the last turn's card.
@@ -45,19 +51,32 @@ export type View = {
   // "The last turn failed"): a signed-out login on bruce read as an empty
   // reply on this Mac (canary, 13 Nov).
   failed: boolean;
+  // What it's waiting on (docs/protocol/needs-you.md, "Wait state"): the
+  // section, badge and order every app draws it with.
+  waitState?: string;
 };
 
 export type Play = {
+  /** Supply the coordinator summary hint; its service lifecycle has tests of its own. */
+  coordinate(projectId: string): void;
+  compactWhileIdle(): void;
+  /** Reading a coordinator settles unread, while its open questions remain. */
+  read(): void;
   /** The agent writes text. */
   say(text: string): void;
+  /** The agent proposes a standing rule (propose_rule), which the runner
+   * puts on the card the turn ends with as an Add or Skip ask (rule-cards.ts). */
+  proposeRule(line: string): void;
   /** The agent calls end_turn with these args, and the turn ends. */
-  endTurn(input: Record<string, unknown>, answerAll?: true): void;
+  endTurn(input: Record<string, unknown>, answerAll?: true, carriesPreviousAsk?: true): void;
   /** Alex sends a message, with pictures (paths of real files) if any. */
   send(text: string, images?: ImageRef[]): void;
   /** Alex sends from his phone, so every surface can mark where it came from. */
   sendFromPhone(text: string): void;
   /** A reminder left in a busy thread's queue by an older runner. */
   queuedReminder(text: string, scheduleId: string): void;
+  /** A schedule runs and sends this (its `[Scheduled: "<title>", <when>]` line and words) to the idle thread. */
+  fromSchedule(text: string, scheduleId: string): void;
   /** Alex presses Go ahead on the last plan (plans.approve). */
   approvePlan(): void;
   /** The agent puts a Plan first plan to Alex (plan.proposed). */
@@ -71,8 +90,21 @@ export type Play = {
   fail(error: string): void;
   /** Stop before the model received any tokens. */
   earlyStop(): void;
+  /** The CLI stops by itself mid-turn with this error (an ACP stall stop),
+   * naming the messages sent into the turn it never read. */
+  stalled(error: string): void;
+  /** The runner stops this turn while handing a coordinator to a new release. */
+  stopForHandover(): Promise<void>;
   /** The thread's login ran out and the runner moved it to another (runner/pools.ts moveLogin). */
   loginMoved(): void;
+  /** The thread's folder was deleted, so it moves to the default folder (runner.ts leaveMissingFolder). */
+  folderDeleted(): void;
+  /** The email watcher passes the idle thread an email (runner/mail.ts passMail), which holds it back until Alex writes (runner/outside.ts). */
+  emailPassed(email: string): void;
+  /** The quiet inbox archives the finished thread, as Opus guessed it a skip (runner/inbox-guess.ts quietArchive, Settings.quietInbox). */
+  quietlyArchived(why: string): void;
+  /** Alex brings it back with "Should have shown me" (threads.update's unarchive verdict). */
+  shouldHaveShown(): void;
 };
 
 export async function threeWays(play: (p: Play) => void | Promise<void>) {
@@ -136,7 +168,8 @@ export async function threeWays(play: (p: Play) => void | Promise<void>) {
   const here = (): View => {
     const t = h.runner.get(id);
     const events = h.runner.events(id, {}).events as Record<string, any>[];
-    return { needs: t.needs, asks: (t.asks ?? []) as Ask[], next: lastNext(events), looseEnds: (t.looseEnds?.ends ?? []).map((e) => e.text), review: events.filter((e) => e.type === 'turn.completed').at(-1)?.review, plans: plansOf(events), messages: messagesOf(events), notes: loginNotes(events), failed: lastFailed(events) };
+    const end = events.filter((e) => e.type === 'turn.completed').at(-1);
+    return { coordinatorProjectId: t.coordinatorProjectId, unread: t.lastSeq > t.lastSeenSeq, needs: t.needs, asks: (t.asks ?? []) as Ask[], next: lastNext(events), nextPick: end?.nextPick, nextSuggested: end?.nextSuggested, looseEnds: (t.looseEnds?.ends ?? []).map((e) => e.text), review: end?.review, plans: plansOf(events), messages: messagesOf(events), notes: loginNotes(events), failed: lastFailed(events), waitState: t.waitState };
   };
   let relayEvents: Record<string, any>[] = [];
   const viaRelay = async (): Promise<View> => {
@@ -150,12 +183,14 @@ export async function threeWays(play: (p: Play) => void | Promise<void>) {
     // sidebar's list, for the done card's own seq.
     const listed = relay.overlay(remote()).threads.find((t) => t.threadId === id) as { looseEnds?: { seq: number; ends: { text: string }[] } } | undefined;
     const ends = listed?.looseEnds && end && listed.looseEnds.seq === end.seq ? listed.looseEnds.ends.map((e) => e.text) : [];
-    return { needs: end?.needs, asks: (end?.asks ?? []) as Ask[], next: (end?.next ?? []) as string[], looseEnds: ends, review: end?.review, plans: plansOf(events), messages: messagesOf(events), notes: loginNotes(events), failed: lastFailed(events) };
+    // The state as another Mac's sidebar has it: the thread's index row.
+    const indexed = ((await b.ctx.db.query('threadIndex').collect()) as unknown as { threadId: string; waitState?: string; coordinatorProjectId?: string; unread?: boolean }[]).find((r) => r.threadId === id);
+    return { coordinatorProjectId: indexed?.coordinatorProjectId, unread: indexed?.unread ?? false, needs: end?.needs, asks: (end?.asks ?? []) as Ask[], next: (end?.next ?? []) as string[], nextPick: end?.nextPick, nextSuggested: end?.nextSuggested, looseEnds: ends, review: end?.review, plans: plansOf(events), messages: messagesOf(events), notes: loginNotes(events), failed: lastFailed(events), waitState: indexed?.waitState };
   };
   const viaPhone = async (): Promise<View> => {
     const r = (await call(b.ctx, mods.phone.thread!, { token: TOKEN, threadId: id })) as { thread: Record<string, any>; messages: { role: 'user' | 'assistant'; text: string; origin?: string }[] };
     const page = await call(b.ctx, mods.phone.messages!, { token: TOKEN, threadId: id, notes: true }) as { messages: { role: string; text: string; plan?: boolean; planDecision?: string }[] };
-    return { needs: r.thread.needs, asks: (r.thread.asks ?? []) as Ask[], next: (r.thread.next ?? []) as string[], looseEnds: ((r.thread.looseEnds ?? []) as { text: string }[]).map((e) => e.text), review: r.thread.review, plans: page.messages.filter((m) => m.plan).map((m) => `${m.text.split('\n')[0]} (${m.planDecision ?? 'waiting'})`), messages: r.messages.map((m) => ({ role: m.role, text: m.text, pictures: 0, ...(m.origin ? { origin: m.origin } : {}) })), notes: page.messages.filter(m => m.role === 'note').map(m => m.text), failed: r.thread.status === 'error' };
+    return { coordinatorProjectId: r.thread.coordinatorProjectId, unread: r.thread.unread, needs: r.thread.needs, asks: (r.thread.asks ?? []) as Ask[], next: (r.thread.next ?? []) as string[], nextPick: r.thread.nextPick, nextSuggested: r.thread.nextSuggested, looseEnds: ((r.thread.looseEnds ?? []) as { text: string }[]).map((e) => e.text), review: r.thread.review, plans: page.messages.filter((m) => m.plan).map((m) => `${m.text.split('\n')[0]} (${m.planDecision ?? 'waiting'})`), messages: r.messages.map((m) => ({ role: m.role, text: m.text, pictures: 0, ...(m.origin ? { origin: m.origin } : {}) })), notes: page.messages.filter(m => m.role === 'note').map(m => m.text), failed: r.thread.status === 'error', waitState: r.thread.waitState };
   };
   const views = { here: here(), relay: await viaRelay(), phone: await viaPhone() };
   await sync.stop();
@@ -179,6 +214,8 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
   const h = makeHarness();
   const sync = new ConvexSync({ config: { enabled: true, url: 'https://x.convex.cloud', name: runner.name, runnerId: runner.runnerId }, key: runner.key, home: h.cfg.home, runner: h.runner, version: '0.1.0+test', release: 'rel1', startedAt: '2026-10-27T00:00:00.000Z', clock: h.clock, log: nullLogger, post, upload, subscriber: NO_SUBSCRIBER } as never);
   const ids: string[] = [];
+  // Proposals in global/RULES.md, as the vault would list them (proposeRule).
+  const rules = new Map<string, string>();
   // Running before the threads play, as on a real runner: a message's
   // pasted pictures go up only as it's sent, never from the log afterwards
   // (share-images.ts pastedImagesInEvent), and only once the backend has
@@ -193,6 +230,28 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
     let n = 0;
     let lastPlan = '';
     await play({
+      coordinate: (projectId) => {
+        const summarize = h.runner.summary.bind(h.runner);
+        h.runner.summary = (st) => {
+          const summary = summarize(st);
+          return summary.id === thread.id ? { ...summary, coordinatorProjectId: projectId } : summary;
+        };
+      },
+      compactWhileIdle: () => {
+        h.runner.send(thread.id, '/compact Keep the project charter.', [], { origin: 'runner', wakeReason: 'Coordinator update', queue: true });
+        h.adapter.last.result('completed');
+      },
+      read: () => { h.runner.markSeen(thread.id, h.runner.get(thread.id).lastSeq); },
+      proposeRule: (line) => {
+        const id = `${String(rules.size + 1).padStart(12, '0')}-global__RULES.md.append`;
+        rules.set(id, line);
+        h.runner.ruleProposals ??= {
+          change: (pid) => (rules.has(pid) ? { id: pid, targetPath: 'global/RULES.md', lines: [rules.get(pid)!], waiting: [rules.get(pid)!] } : undefined),
+          settle: () => ({ ok: true }),
+          read: () => undefined,
+        };
+        h.runner.noteRuleProposal(thread.id, { id });
+      },
       say: (text) => s.text(`m${++n}`, text),
       proposePlan: (text) => {
         lastPlan = `p${++n}`;
@@ -202,21 +261,44 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
         h.runner.approvePlan({ threadId: thread.id, itemId: lastPlan });
         h.adapter.last.init();
       },
-      endTurn: (input, answerAll) => {
+      endTurn: (input, answerAll, carriesPreviousAsk) => {
         const id = `e${++n}`;
         s.out({ kind: 'event', event: { type: 'tool.call', itemId: id, name: END_TURN, kind: 'mcp', title: 'threadbear: end_turn', input } });
         s.out({ kind: 'event', event: { type: 'tool.result', itemId: id, ok: true, text: 'ok', truncated: false, images: [] } });
         const answered = [...(h.runner.mustGet(thread.id).rt.turn?.messages ?? [])];
-        s.result('completed', undefined, undefined, answerAll ? { answered } : {});
+        // Coordinator lifecycle is covered in coordinators.test.ts. Let the
+        // route test replay what the real coordinator adds to this event.
+        const emit = h.runner.emit.bind(h.runner);
+        const seq = carriesPreviousAsk ? h.runner.get(thread.id).asksSeq : undefined;
+        if (seq) h.runner.emit = (st, body, turnId) => {
+          if (st.rec.id === thread.id && body.type === 'turn.completed') body.carriedAsks = { seq };
+          return emit(st, body, turnId);
+        };
+        try { s.result('completed', undefined, undefined, answerAll ? { answered } : {}); }
+        finally { if (seq) h.runner.emit = emit; }
       },
       fail: (error) => s.result('failed', undefined, error),
       earlyStop: () => {
         h.runner.interrupt(thread.id, { byMike: true });
         s.result('interrupted', 0, undefined, { usage: { inputTokens: 0, outputTokens: 0 }, queuedTurns: 0 });
       },
+      stalled: (error) => {
+        const unread = (h.runner.mustGet(thread.id).rt.turn?.messages ?? []).slice(1);
+        h.adapter.last.sink.exited(new Error(error), unread);
+      },
+      stopForHandover: () => h.runner.stopThreadForHandover(h.runner.mustGet(thread.id)),
       loginMoved: () => {
         const st = h.runner.threads.get(thread.id)!;
         h.runner.moveLogin(st, { id: 'claude-1', title: 'alex@example.org', provider: 'claude' } as never, 'alex@example.net hit its 5-hour limit, back at 11:30 am');
+      },
+      folderDeleted: () => {
+        const st = h.runner.threads.get(thread.id)!;
+        st.rec.cwd = path.join(tmpDir('tb-folder-deleted-'), 'gone');
+        h.runner.leaveMissingFolder(st);
+      },
+      emailPassed: (email) => {
+        if (!h.runner.passMail(thread.id, email, {})) throw new Error('emailPassed: the runner would not pass it');
+        h.adapter.last.init();
       },
       send: (text, images = []) => {
         h.runner.send(thread.id, text, images, {});
@@ -226,8 +308,22 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
         h.runner.send(thread.id, text, [], { origin: 'phone' });
         h.adapter.last.init();
       },
+      quietlyArchived: (why) => {
+        fs.writeFileSync(path.join(h.cfg.home, 'runner.json'), JSON.stringify({ quietInbox: true }));
+        const st = h.runner.threads.get(thread.id)!;
+        const seq = h.runner.looseEndsCard(st);
+        if (seq === undefined) throw new Error('quietlyArchived: the thread has no done card');
+        h.runner.quietArchive(st, seq, [{ by: 'claude-opus-5-5', skip: true, why, strong: true }]);
+      },
+      shouldHaveShown: () => {
+        h.runner.update({ threadId: thread.id, archived: false, verdict: 'shouldHaveShown' });
+      },
       queuedReminder: (text, scheduleId) => {
         h.runner.send(thread.id, text, [], { origin: 'schedule', scheduleId, queue: true });
+      },
+      fromSchedule: (text, scheduleId) => {
+        h.runner.send(thread.id, text, [], { origin: 'schedule', scheduleId });
+        h.adapter.last.init();
       },
       reviewed: (ledger) => {
         h.runner.threads.get(thread.id)!.rec.labReview = { ...ledger, delivered: ledger.rounds };
@@ -267,9 +363,10 @@ function plansOf(events: Record<string, any>[]): string[] {
     });
 }
 
-// A login's notes (system.note with `login`), as their words.
+// The notes that go up to the backend (a login's, a saved message's, and a
+// move to or from Hibernating or the archive), as their words.
 function loginNotes(events: Record<string, any>[]): string[] {
-  return events.filter((e) => e.type === 'system.note' && (e.login === true || e.savedMessage === true)).map((e) => String(e.text));
+  return events.filter((e) => e.type === 'system.note' && (e.login === true || e.folder === true || e.savedMessage === true || e.boxLost === true || e.outside === true || isPlaceNote(String(e.text)))).map((e) => String(e.text));
 }
 
 function lastFailed(events: Record<string, any>[]): boolean {

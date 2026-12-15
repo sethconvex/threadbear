@@ -13,11 +13,16 @@ test('light use warns nothing; a month heading past 70% of Free warns, as an est
   const quiet = estimate({ sent: 50e6, bodies: 20e6, since: 'x', days: 30 });
   assert.equal(quiet.io, 100e6);
   assert.equal(quiet.warning, undefined);
-  const busy = estimate({ sent: (FREE_IO_BYTES * WARN_AT) / 2, bodies: 0, since: 'x', days: 30 });
+  const busy = estimate({ sent: (FREE_IO_BYTES * WARN_AT) / 2, bodies: 0, since: 'x', days: 30 }, true);
   assert.match(busy.warning ?? '', /I\/O/);
   assert.match(busy.warning ?? '', /estimate/);
   assert.match(busy.warning ?? '', /"full": false/);
   assert.match(busy.warning ?? '', /usageWarning/);
+  // With full sync off already, it doesn't say to turn it off.
+  const off = estimate({ sent: (FREE_IO_BYTES * WARN_AT) / 2, bodies: 0, since: 'x', days: 30 }, false);
+  assert.doesNotMatch(off.warning ?? '', /"full": false/);
+  assert.match(off.warning ?? '', /already off/);
+  assert.match(off.warning ?? '', /usageWarning/);
   const stored = estimate({ sent: 0, bodies: (FREE_STORAGE_BYTES * WARN_AT) / 1.3 + 1, since: 'x', days: 30 });
   assert.match(stored.warning ?? '', /stored tool output/);
 });
@@ -57,4 +62,31 @@ test('nothing sent leaves no file, and a broken file starts the count again', ()
     fs.writeFileSync(path.join(home, 'convex-use.json'), broken);
     assert.equal(new ConvexUseTally({ home }).use().sent, 0, broken);
   }
+});
+
+test("a new Mac's first-day upload counts once instead of scaling across the month", () => {
+  const home = tmp();
+  let now = Date.parse('2026-12-06T21:50:00Z');
+  const t = new ConvexUseTally({ home, now: () => now });
+  t.record(50e6, true);
+  t.record(50e6, false);
+  now = Date.parse('2026-12-07T12:00:00Z');
+  t.record(2e6, false);
+  now = Date.parse('2026-12-08T12:00:00Z');
+  t.record(2e6, false);
+  const u = t.use(true);
+  assert.equal(u.warning, undefined);
+  assert.equal(u.io, Math.round(100e6 * 2 + 4e6 * 2 * (30 / 1.5)));
+  assert.equal(u.storage, Math.round(50e6 * 1.3));
+  t.record(30e6, false);
+  assert.ok(t.use(true).warning);
+});
+
+test('on the first day alone, bytes sent count once', () => {
+  const home = tmp();
+  const now = Date.parse('2026-12-06T23:00:00Z');
+  const t = new ConvexUseTally({ home, now: () => now });
+  t.record(300e6, false);
+  assert.equal(t.use().io, 600e6);
+  assert.equal(t.use().warning, undefined);
 });

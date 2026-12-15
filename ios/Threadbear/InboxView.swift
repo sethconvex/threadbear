@@ -1,43 +1,22 @@
 import SwiftUI
 import ThreadbearKit
 
-/// How many cards are in the Pocket: grey once they've all been seen, the
-/// accent colour when one's been filed or changed since.
-private struct PocketBadge: View {
-    var count: Int
-    var hasNew: Bool
-
-    var body: some View {
-        if count > 0 {
-            Text(count, format: .number)
-                .font(.system(size: 10, weight: .bold))
-                .monospacedDigit()
-                .foregroundStyle(.white)
-                .padding(.horizontal, 4)
-                .frame(minWidth: 15, minHeight: 15)
-                .background(hasNew ? Color.accentColor : Color.gray, in: .capsule)
-                .allowsHitTesting(false)
-        }
-    }
-}
-
 struct InboxView: View {
     @Environment(AppModel.self) private var model
-    @Environment(QuickAskModel.self) private var quick
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var path: [String] = []
     /// What Back has popped, for a swipe left on a thread (PageSwipe.swift).
     @State private var forward = ForwardStack()
     @State private var composing = false
+    @State private var projectsShown = false
+    @State private var projectShown: ProjectTarget?
     @State private var composeText = ""
     @State private var hibernateTarget: PhoneThread?
     @State private var renameTarget: PhoneThread?
     @State private var query = ""
     @State private var olderArchived: [PhoneThread] = []
-    @State private var pocketOpen = false
     /// Settings pushed at launch (`-ThreadbearSettings`, for screenshots).
     @State private var settingsOpen = false
-    @State private var afterPocket: PocketView.Next?
     /// A thread started from the sheet that's ready before the sheet's gone,
     /// to open once it has.
     @State private var afterCompose: String?
@@ -49,12 +28,6 @@ struct InboxView: View {
     /// How far the list's pulled down, for the bear peeking over it. Only the
     /// bear reads it, so a pull redraws the bear and not the whole list.
     @State private var pull = PullState()
-
-    private var pocketValue: String {
-        let count = model.pocket.count
-        guard count > 0 else { return "Empty" }
-        return "\(count) \(count == 1 ? "card" : "cards")\(model.pocketHasNew ? ", new since you last looked" : "")"
-    }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -74,6 +47,49 @@ struct InboxView: View {
                                 .foregroundStyle(.secondary)
                         } footer: {
                             Text("Anything you send waits until it's back.")
+                        }
+                    }
+                    if !model.artifactAccessRequests.isEmpty {
+                        Section {
+                            ForEach(model.artifactAccessRequests.prefix(4)) { req in
+                                let resolving = model.resolvingAccessRequests[req.id]
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Label(req.headline, systemImage: "globe")
+                                        .font(.subheadline.weight(.medium))
+                                    HStack(spacing: 8) {
+                                        Button {
+                                            model.resolveArtifactAccessRequest(req, makePublic: true)
+                                        } label: {
+                                            if resolving == true {
+                                                ProgressView().controlSize(.small)
+                                            } else {
+                                                Text("Make public")
+                                            }
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                        .disabled(resolving != nil)
+                                        Button {
+                                            model.resolveArtifactAccessRequest(req, makePublic: false)
+                                        } label: {
+                                            if resolving == false {
+                                                ProgressView().controlSize(.small)
+                                            } else {
+                                                Text("Ignore")
+                                            }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .disabled(resolving != nil)
+                                    }
+                                }
+                                .padding(.vertical, 4)
+                            }
+                            if let err = model.accessRequestError {
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            }
                         }
                     }
                     if query.trimmingCharacters(in: .whitespaces).isEmpty, !model.starting.isEmpty {
@@ -135,26 +151,11 @@ struct InboxView: View {
                             Image(systemName: "line.3.horizontal")
                         }
                     }
-                    if model.showsPocket {
+                    if model.hasProjectTasks {
                         ToolbarItem(placement: .topBarTrailing) {
-                            Button { pocketOpen = true } label: {
-                                // A frame with room for the badge: the toolbar clips a
-                                // button's label to its bounds, so an offset badge lost its top.
-                                Image(systemName: "wallet.pass")
-                                    .frame(width: 44, height: 36)
-                                    .overlay(alignment: .topTrailing) {
-                                        PocketBadge(count: model.pocket.count, hasNew: model.pocketHasNew)
-                                    }
-                                    .compositingGroup()
-                            }
-                            .accessibilityLabel("Pocket")
-                            .accessibilityValue(pocketValue)
-                        }
-                    }
-                    if quick.settings.isReady {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button { quick.open() } label: { Image(systemName: "waveform") }
-                                .accessibilityLabel("Ask")
+                            Button { projectsShown = true } label: { Image(systemName: "square.stack") }
+                                .accessibilityLabel("Projects")
+                                .accessibilityHint("Each project's State and tasks")
                         }
                     }
                     ToolbarItem(placement: .topBarTrailing) {
@@ -162,32 +163,29 @@ struct InboxView: View {
                             .accessibilityLabel("New thread")
                     }
                 }
-                .fullScreenCover(isPresented: $pocketOpen, onDismiss: {
-                    // Only once the cover has gone: nothing else can present
-                    // or push while it's still up.
-                    switch afterPocket {
-                    case let .thread(id): path.append(id)
-                    case .add: model.composeText = "Add to my pocket: "
-                    case nil: break
-                    }
-                    afterPocket = nil
-                }) {
-                    PocketView { afterPocket = $0 }
-                }
                 .onAppear {
-                    if model.opensPocketAtLaunch {
-                        model.opensPocketAtLaunch = false
-                        pocketOpen = true
-                    }
                     if model.opensSettingsAtLaunch || model.opensRunnerOrderAtLaunch {
                         model.opensSettingsAtLaunch = false
                         settingsOpen = true
                     }
                 }
+                .sheet(isPresented: $projectsShown) {
+                    ProjectsList { id in path.append(id) }
+                }
+                // `-ThreadbearProject <projectId>`: start with its sheet open, for screenshots.
+                .sheet(item: $projectShown) { target in
+                    ProjectSheet(target: target) { id in path.append(id) }
+                }
+                .onAppear {
+                    let args = ProcessInfo.processInfo.arguments
+                    if projectShown == nil, let i = args.firstIndex(of: "-ThreadbearProject"), i + 1 < args.count {
+                        projectShown = ProjectTarget(runnerId: "", projectId: args[i + 1])
+                    }
+                }
                 .sheet(isPresented: $composing, onDismiss: {
                     composeText = ""
-                    // Only once the sheet has gone, as with the Pocket's cover. Pushed while
-                    // it was still sliding away with the keyboard, the thread could open
+                    // Only once the sheet has gone: pushed while it was still
+                    // sliding away with the keyboard, the thread could open
                     // blank on the phone until you went back and in again.
                     composeDraft = nil
                     closingFor = nil
@@ -243,7 +241,6 @@ struct InboxView: View {
                 .overlay(alignment: .top) {
                     if query.trimmingCharacters(in: .whitespaces).isEmpty { PullPeekBear(pull: pull) }
                 }
-                .overlay(alignment: .bottom) { ConnectionToast() }
                 .onChange(of: query, initial: true) { _, text in
                     model.setSearching(!text.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
@@ -264,7 +261,11 @@ struct InboxView: View {
                 }
                 .onChange(of: model.openThreadId, initial: true) { _, id in
                     guard let id else { return }
-                    path = [id]
+                    if id.hasPrefix("artifact-access-") {
+                        path = []
+                    } else {
+                        path = [id]
+                    }
                     model.openThreadId = nil
                 }
                 // `-ThreadbearScrollTo`: once the rows are there.
@@ -280,6 +281,7 @@ struct InboxView: View {
                 }
             }
         }
+        .overlay(alignment: .bottom) { BottomToasts() }
         .environment(\.pushThread) { path.append($0) }
         .environment(\.pageForward, forward.next.map { id in PageForward(threadId: id) { path.append(id) } })
     }
@@ -442,7 +444,7 @@ struct InboxView: View {
     }
 
     @ViewBuilder private func row(_ thread: PhoneThread, running: Bool = false, scheduled: Bool = false, starred: Bool = false) -> some View {
-        // Only under Starred can a row be asleep: elsewhere it's in Hibernating.
+        // Starred rows stay here even while asleep.
         let asleep = starred && InboxSections.isSnoozed(thread, now: model.now)
         // A plain row, not a NavigationLink: the Mac's rows have no
         // chevron, and the status sits where it would go.
@@ -610,7 +612,7 @@ struct ThreadRow: View {
     static let insets = EdgeInsets(top: 6, leading: 28, bottom: 6, trailing: 16)
 
     var body: some View {
-        let kind = RowStatus.kind(thread)
+        let kind = RowStatus.kind(thread, now: model.now)
         HStack(alignment: .center, spacing: 10) {
             ProjectTiles(projects: thread.projects ?? [], runnerId: thread.runnerId)
                 .overlay(alignment: .leading) {
@@ -668,19 +670,19 @@ struct ThreadRow: View {
 
     /// The Mac's ThreadRowLook, as far as the phone's row knows: unread
     /// with nothing waiting on Mike is "done" (a tick); needing him, a dot.
-    private var done: Bool { RowStatus.kind(thread) == .time && thread.unread && !thread.needsYou }
+    private var done: Bool { RowStatus.kind(thread, now: model.now) == .time && thread.unread && !RowStatus.wantsYou(thread) }
     private var unread: Bool {
-        let kind = RowStatus.kind(thread)
-        return kind == .needsYou || (thread.needsYou && kind != .working) || done
+        let kind = RowStatus.kind(thread, now: model.now)
+        return kind == .needsYou || (RowStatus.wantsYou(thread) && kind != .working) || done
     }
-    private var emphasised: Bool { thread.needsYou || RowStatus.kind(thread) == .needsYou || done }
+    private var emphasised: Bool { RowStatus.wantsYou(thread) || RowStatus.kind(thread, now: model.now) == .needsYou || done }
 
     private var line2: String {
         var parts = [thread.placeText]
         // What a hibernating thread waits for, before where it is.
         if let wake = InboxSections.wakeLine(thread, now: model.now) { parts.insert(wake, at: 0) }
         if let runner = model.runnerName(thread.runnerId) { parts.append(runner) }
-        if let working = thread.working, thread.isBusy || (thread.pendingApproval == nil && !thread.waitingOnMike) { parts.append(working) }
+        if let working = thread.working, RowStatus.showsWorkingLine(thread) { parts.append(working) }
         return parts.joined(separator: " · ")
     }
 
@@ -708,8 +710,8 @@ struct ThreadRow: View {
             Text(RelativeTime.short(thread.lastActivityAt, now: model.now)).font(.footnote).monospacedDigit().foregroundStyle(Look.faint)
         case .failed:
             Text("Failed").font(.footnote.weight(.medium)).foregroundStyle(Look.failed)
-        case .waitingForConnection:
-            // Its turn lost the internet; it carries on by itself.
+        case .waitingForRoom, .waitingForConnection:
+            // Waiting for a usage reset or internet: carries on by itself.
             Text(RowStatus.text(thread, now: model.now)).font(.footnote).foregroundStyle(Look.faint).lineLimit(1)
         case .stopped:
             Text("Stopped").font(.footnote).foregroundStyle(.secondary)
@@ -868,7 +870,6 @@ struct ConnectionToast: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
             .background(.regularMaterial, in: Capsule())
-            .padding(.bottom, 12)
             .padding(.horizontal)
             .transition(.move(edge: .bottom).combined(with: .opacity))
     }
@@ -892,14 +893,14 @@ private struct HibernateDialog: ViewModifier {
         content.confirmationDialog("Hibernate until", isPresented: Binding(get: { target != nil }, set: { if !$0 { target = nil } }),
                                    titleVisibility: .visible, presenting: target) { thread in
             ForEach(Hibernate.presets(now: .now)) { preset in
-                Button(preset.title) { change(thread, .snooze(until: preset.date)) }
+                Button(preset.title) { change(thread, .snooze(until: preset.date), detail: preset.title) }
             }
-            Button("Until the runner restarts") { change(thread, .snoozeUntilRestart) }
+            Button("Until the runner restarts") { change(thread, .snoozeUntilRestart, detail: "Until restart") }
         }
     }
 
-    private func change(_ thread: PhoneThread, _ change: ThreadChange) {
-        model.hibernate(thread.threadId, change, leavingThread: leaving != nil)
+    private func change(_ thread: PhoneThread, _ change: ThreadChange, detail: String?) {
+        model.hibernate(thread.threadId, change, detail: detail, leavingThread: leaving != nil)
         leaving?()
     }
 }

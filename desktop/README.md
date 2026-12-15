@@ -1,16 +1,16 @@
 # Threadbear for Mac, Windows and Linux (GPUI)
 
 One native desktop app, drawn with [GPUI](https://gpui.rs) (Zed's UI
-framework) and [gpui-kit](https://gpui-kit.com)'s components. It's growing
-to replace the Swift Mac app in `app/`; `docs/gpui-port.md` has the plan and
-what's left. The iPhone app stays Swift.
+framework) and [gpui-kit](https://gpui-kit.com)'s components. It replaced
+the Swift Mac app, deleted on 2 Dec 2026; `docs/gpui-port.md` has the story
+and what's left. The iPhone app stays Swift.
 
-Like the Mac app, it holds no agent state of its own. It talks to a runner
+It holds no agent state of its own. It talks to a runner
 (`runner/`) over the protocol in [`../docs/protocol.md`](../docs/protocol.md).
 
-So far it signs in to the runner, shows the inbox, opens a thread (live, as
+It signs in to the runner, shows the inbox, opens a thread (live, as
 it streams), answers a card's asks and approvals, sends messages and stops a
-turn, in the Swift app's window: the panels in BearDock with the activity bar
+turn, in the Swift app's window layout: the panels in BearDock with the activity bar
 and right rail, the thread's title line and menu, banners, notes, the menu bar
 and the keyboard shortcuts. It starts new threads (the new-thread page, on any
 runner) and offers the slash command palette. Other runners' threads are listed
@@ -21,11 +21,11 @@ folder browser.
 ## How it's put together
 
 - **`core/`, what the app knows with no window**: the inbox rules, and
-  `reducer/`, a port of how the Swift app turns events into rows, checked
-  against golden files both languages test (`core/tests/golden`).
+  `reducer/`, a port of how the Swift app turned events into rows, checked
+  against golden files (`core/tests/golden`).
 - **`dock/`, BearDock for GPUI**: splits, tabs, panel dragging and torn-out
   windows, the shell of the app's window (`gpui/src/shell.rs`). Its layout tree
-  (`dock/layout`) has no GPUI in it and reads what the Swift `dock/` saved. See
+  (`dock/layout`) has no GPUI in it and reads what the old Swift `dock/` saved. See
   `dock/README.md`.
 - **`gpui/src/settings.rs`, what the app remembers** (window frame, zoom,
   folds, the Inbox's sort, the panel layout): one JSON file in the runner's data
@@ -40,21 +40,29 @@ folder browser.
   (`src/menu/mac_look.rs`), patched in
   from `Cargo.toml`. Why, and how to bump it: `docs/gpui-port.md`.
 - **`vendor/gpui-base/` and `vendor/gpui-pre/`**, the kit's base and GPUI
-  itself with input, text, test-support and file-drop fixes. The patches in
+  itself with input, text, test-support and file-drop fixes, and
+  **`vendor/gpui-pre-macos/` and `vendor/gpui-pre-windows/`**, its Mac and
+  Windows platforms with keyboard and pointer-leave fixes. The patches in
   `Cargo.toml` select them; their changes are listed there and in
   `docs/gpui-port.md`.
 - **`gpui/`, the app.** GPUI has no tokio, so the connection runs on its own
   runtime and its events cross on a channel (`main.rs`). With the `automation`
-  feature (never in a release) `automation.rs` takes the same scripted commands
-  as the Swift app, which is how `features/` drives it.
+  feature (never in a release) `automation.rs` takes the scripted commands
+  `features/` drives it with (the Swift app's, kept).
 - **Which runner.** The one in `THREADBEAR_HOME` (default `~/Library/Application
   Support/Threadbear`, which the runner uses on Linux too), on the port from
   its `runner.json` (default 8797), as `tb` finds it.
 
-The vendored base text style has two opt-in settings for reply Markdown:
-`table_natural_width` caps short tables at their measured content width, and
-`list_item_gap` sets the space between items. The kit defaults stay unchanged;
-`gpui/src/rows/markdown.rs` enables them for Threadbear replies.
+The vendored base text style has opt-in settings for reply Markdown:
+`table_natural_width` caps short tables at their measured content width,
+`reading_width` centres prose inside a wider breakout container while wide
+tables and wide custom blocks (`MarkdownNode::wide`) expand symmetrically past
+it, `table_column_min_width` sets the minimum column width before a table
+scrolls sideways, `table_scrollbar_mode` and `table_overflow_fade` keep a
+horizontal scrollbar strip and subtle edge fades visible when a table overflows,
+and `list_item_gap` sets the space between items. The kit
+defaults stay unchanged; `gpui/src/rows/markdown.rs` and `gpui/src/rows.rs`
+enable them for Threadbear replies.
 
 ## Run it
 
@@ -79,18 +87,20 @@ the app with `THREADBEAR_HOME=/tmp/tb-mock`.
 
 ## Installing it on a Mac
 
-The Swift app offers it ("Try the new Threadbear app", which runs
-`scripts/switch-from-swift.sh`), or from a terminal:
+`./threadbear setup` installs it (`scripts/switch-from-swift.sh`), or from a
+terminal:
 
 ```bash
 scripts/install-app.sh                      # builds here, about 10 minutes
 scripts/install-app.sh --build-on <host>    # builds on another Mac and copies it
 ```
 
-That puts `Threadbear GPUI.app` in `~/Applications`, beside the Swift app, using
-the same runner.
+That puts `Threadbear.app` in `~/Applications`, using the runner
+already there. It was `Threadbear GPUI.app` until 11 Dec 2026: an app still
+installed under that name is updated there, and renames itself as it next
+restarts for an update (`take_plain_name` in `core/src/app_update.rs`).
 
-The installed app then follows main as the Swift app does
+The installed app then follows main
 (`gpui/src/app_update.rs`, built on a check host), so after landing a change an
 agent calls `wait_for_app_restart` and hears when it's back on the new build
 (docs/protocol/updates.md, "App restarts"), then checks it with `tb export` of the
@@ -182,8 +192,27 @@ scripts/remote.sh tinker-desk --build -- bash -c 'cd desktop && cargo clippy --w
 - The automation feature's code isn't in the gate (its builds differ by
   feature), and nor is Windows'.
 
+### Loops between modules
+
+The Rust structure workflow (`.github/workflows/structure.yml`) fails when
+modules start using each other in a circle, or types and functions in
+different modules start knowing each other in one: none of them can then be
+read or changed alone. [deslop-please](https://github.com/deterministic-machines/deslop-please)
+finds them; `scripts/structure-allow.txt` lists the ones there already, and
+`scripts/structure.mjs` says what passes and why. It isn't in `../check.sh`,
+as indexing the workspace takes a few minutes. To run it on a check host:
+
+```bash
+scripts/remote.sh tinker-desk --build -- bash -c 'cd desktop && rustup component add rust-analyzer && node scripts/structure.mjs'
+```
+
+A new loop usually goes by moving what both sides share into a module of its
+own (`gpui/src/rows/parts.rs`, `web/src/mac/status.rs`), making one module a
+child of the other (`dock/src/view/overlay.rs`), or handing one side a
+callback (`PreviewLife`'s `OnClose` in `web/src/mac/preview.rs`).
+
 `scripts/spec.sh` is the one-command version for use through `remote.sh`: it
-builds the app (Swift or GPUI), keeps its own copy of the GPUI binary so another
+builds the app, keeps its own copy of the GPUI binary so another
 checkout's build can't swap it mid-run (the cargo target folder is shared), and
 runs specs by tag or takes a picture (`--shot "<thread title>" out.png`).
 
@@ -216,10 +245,13 @@ says whose is whose. An instance quits after an hour with no command.
   (`click-at` with `x`, `y` for what has no label), read it with `dump` and
   look at it with `shot <file.png>`. After an edit, `rebuild` restarts it on
   the new build with the same thread open. Look at the images before saying
-  it works, then `stop`. The commands are in `gpui/src/automation.rs` and the
-  Swift app's README ("Seeing and driving it from a script").
+  it works, then `stop`. The commands are in `gpui/src/automation.rs`.
 - A scripted app is never in front, so opening a thread doesn't mark it read
   until you send `{"cmd":"focus"}`.
+- A click that asks first says so: `click` and `click-at` reply "ok, and it
+  brought up a dialog with Cancel, Archive" (its buttons). A busy row's
+  Archive or moon (running, or waiting on you, as several demo threads are)
+  asks before stopping the turn, while the `archive` command doesn't ask.
 - A bug in one of Mike's real threads: `tb export <id>`, then
   `dev-app.sh start --mock --fixtures .fixtures/threads/<id>` and `open`
   it. Exports are his private conversations: keep shots of them out of git

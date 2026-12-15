@@ -15,7 +15,7 @@ use crate::activity_panels::{
 use crate::app::Threadbear;
 use crate::{call, icons, now_ms, shell, style};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -157,6 +157,9 @@ impl Threadbear {
     /// `runner.updates`: replaces the one from hello.
     pub(crate) fn runner_updates_changed(&mut self, params: &Value) {
         self.updates_panel.runner = RunnerUpdates::decode(&params["updates"]);
+        // The first upstream check can start after hello, so refresh this
+        // from runner.updates too (otherwise Updates from Mike goes missing).
+        (self.upstream_on, self.upstream_checkout) = rules::upstream_following(&params["updates"]);
     }
 
     /// The app's own update (app_update.rs).
@@ -354,15 +357,15 @@ impl Threadbear {
         params["title"] = json!(rules::bring_in_title(&release, discuss));
         self.updates_panel.bringing_in = true;
         cx.notify();
-        let client = self.client.clone();
+        let going = crate::call_action(self.client.clone(), "threads.create", params);
         cx.spawn_in(window, async move |this, cx| {
-            let res = call(client, "threads.create", params).await;
+            let res = going.await;
             this.update_in(cx, |t, window, cx| {
                 t.updates_panel.bringing_in = false;
                 match res.map(|v| serde_json::from_value::<ThreadSummary>(v["thread"].clone())) {
                     Ok(Ok(thread)) if !thread.id.is_empty() => {
                         let id = thread.id.clone();
-                        t.threads.insert(id.clone(), std::sync::Arc::new(thread));
+                        t.store_reply_summary(thread);
                         t.open(id, window, cx);
                     }
                     Ok(_) => {
@@ -387,9 +390,9 @@ impl Threadbear {
         }
         self.updates_panel.reinstalling = true;
         cx.notify();
-        let client = self.client.clone();
+        let going = crate::call_action(self.client.clone(), "runner.reinstall", json!({}));
         cx.spawn(async move |this, cx| {
-            let res = call(client, "runner.reinstall", json!({})).await;
+            let res = going.await;
             this.update(cx, |t, cx| {
                 t.updates_panel.reinstalling = false;
                 match res {
@@ -418,9 +421,13 @@ impl Threadbear {
             return;
         }
         cx.notify();
-        let client = self.client.clone();
+        let going = crate::call_action(
+            self.client.clone(),
+            "swiftChanges.port",
+            json!({ "commit": commit }),
+        );
         cx.spawn_in(window, async move |this, cx| {
-            let res = call(client, "swiftChanges.port", json!({ "commit": commit })).await;
+            let res = going.await;
             this.update_in(cx, |t, window, cx| {
                 t.updates_panel.porting.remove(&commit);
                 match res {
@@ -463,9 +470,13 @@ impl Threadbear {
         let before = runner.swift_changes.clone();
         runner.swift_changes.retain(|c| c.commit != commit);
         cx.notify();
-        let client = self.client.clone();
+        let going = crate::call_action(
+            self.client.clone(),
+            "swiftChanges.dismiss",
+            json!({ "commit": commit }),
+        );
         cx.spawn(async move |this, cx| {
-            let res = call(client, "swiftChanges.dismiss", json!({ "commit": commit })).await;
+            let res = going.await;
             this.update(cx, |t, cx| {
                 match res {
                     Ok(v) => t.take_swift_changes(&v["swiftChanges"]),
@@ -647,18 +658,20 @@ impl Threadbear {
                     t.restart_to_update(cx);
                 },
             )),
-            // Not while a newer main builds: the line is about that.
+            // A failed build isn't tried again until main moves, so the
+            // quick way is building it again; the panel says why and has
+            // the log. Not while a newer main builds: the line is about that.
             None if side.failed && !side.building => Some(push_button(
-                "updates-popover-log",
-                "Show the Log",
-                "Open the update build's log, to see why it failed",
+                "updates-popover-retry",
+                "Try Again",
+                "Build the app from main again now",
                 false,
                 false,
                 cx,
                 |t, _, cx| {
                     t.updates_panel.popover = false;
+                    t.retry_update(cx);
                     cx.notify();
-                    crate::open_gate::open_own(&crate::app_update::log_path(), cx);
                 },
             )),
             None => None,
@@ -695,10 +708,13 @@ impl Threadbear {
             }))
             .child(line)
             .children(button.map(|b| h_flex().child(b)));
-        // Beside the icon, its foot level with the icon's, kept in the window.
+        // Beside the button, whatever its width (it has its name under it in
+        // a tall enough window), its foot level with the button's, kept in
+        // the window.
         div()
             .absolute()
-            .left(px(crate::rails::BUTTON + 8.))
+            .left_full()
+            .ml(px(8.))
             .bottom_0()
             .child(
                 deferred(
@@ -713,7 +729,8 @@ impl Threadbear {
     }
 
     /// The app's own update, as the Swift panel's App section: what's on its
-    /// way, with Restart to Update once it's ready, or the log once it failed.
+    /// way, with Restart to Update once it's ready, or Try Again and the log once
+    /// it failed.
     fn render_app_update(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let side = self.app_side();
         let mut out =
@@ -737,8 +754,20 @@ impl Threadbear {
         if side.staged.is_some() {
             out.push(h_flex().child(push_button("updates-restart", "Restart to Update", "Quit and reopen on the new version. Running threads carry on in the runner.", false, false, cx, |t, _, cx| t.restart_to_update(cx))).into_any_element());
         } else if side.failed {
+            // Try Again turns as it's pressed and until that build ends (or
+            // a newer main's, which the line is then about).
             out.push(
                 h_flex()
+                    .gap(px(6.))
+                    .child(push_button(
+                        "updates-retry",
+                        "Try Again",
+                        "Build the app from main again now",
+                        false,
+                        side.building,
+                        cx,
+                        |t, _, cx| t.retry_update(cx),
+                    ))
                     .child(push_button(
                         "updates-log",
                         "Show the Log",
@@ -835,11 +864,13 @@ impl Threadbear {
             && launcher.is_none()
             && not_following.is_empty()
             && runner.web_runtime_problem.is_none()
+            && runner.web_runtime_note.is_none()
         {
             out.push(line("The runner is up to date.".to_owned()));
         }
         out.extend(not_following.into_iter().map(line));
         out.extend(runner.web_runtime_problem.clone().map(line));
+        out.extend(runner.web_runtime_note.clone().map(line));
         out.extend(build.map(line));
         if let Some(old) = old {
             out.push(line(old));
@@ -1086,7 +1117,11 @@ impl Threadbear {
                 let picture = match got {
                     Ok(image) => Picture::Ready(Arc::new(image)),
                     Err(e) => {
-                        eprintln!("threadbear: couldn't load a changelog picture {url}: {e}");
+                        use std::io::Write as _;
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "threadbear: couldn't load a changelog picture {url}: {e}"
+                        );
                         Picture::Failed
                     }
                 };
@@ -1270,7 +1305,7 @@ impl Threadbear {
         let mut bottom = h_flex().items_center().gap(px(8.));
         // A menu, not a segmented control: two rows of three buttons were
         // most of the popover's noise, and the choice is set once and left.
-        if !cli.can_update_now {
+        if rules::has_policy(cli) {
             bottom = bottom.child(self.render_policy_menu(cli, cx));
         }
         bottom = bottom.child(div().flex_1());
@@ -1305,55 +1340,52 @@ impl Threadbear {
         let current = cli.policy.clone();
         let app = cx.entity().downgrade();
         let words = format!("Updates: {}", rules::policy_title(&cli.policy));
-        let holder = div()
-            .id(SharedString::from(format!(
-                "updates-policy-{}",
-                cli.provider
-            )))
-            .flex_none()
-            .test_support()
-            .a11y_role(Role::GenericContainer)
-            .aria_label(tip)
-            .tip(tip);
+        let tag = SharedString::from(format!("updates-policy-{}", cli.provider));
+        let label_id = SharedString::from(format!("updates-policy-{provider}-label"));
         if busy {
             // Taking no other choice until the runner has this one.
-            return holder
+            return div()
+                .id(tag)
+                .flex_none()
+                .test_support()
+                .a11y_role(Role::GenericContainer)
+                .aria_label(tip)
+                .tip(tip)
                 .opacity(0.5)
-                .child(MenuLabel::new(
-                    SharedString::from(format!("updates-policy-{provider}-label")),
-                    words,
-                    11.,
-                    style::label_text(cx),
-                ))
+                .child(MenuLabel::new(label_id, words, 11., style::label_text(cx)))
                 .into_any_element();
         }
-        let menu = MenuLabel::new(
-            SharedString::from(format!("updates-policy-{provider}-label")),
-            words,
-            11.,
-            style::label_text(cx),
-        )
-        .dropdown_menu(move |menu: PopupMenu, _, _| {
-            let mut menu = menu;
-            for policy in rules::POLICIES {
-                let (app, p) = (app.clone(), provider.clone());
-                let checked = current == policy;
-                let mut item = PopupMenuItem::new(rules::policy_title(policy))
-                    .checked(checked)
-                    .on_click(move |_, _, cx| {
-                        app.update(cx, |t, cx| t.set_cli_policy(&p, policy, cx))
-                            .ok();
-                    });
-                // A real tick beside the icon: the tick used to be the
-                // icon, so it was hidden along with all of them.
-                if !checked {
-                    item = item.icon(icons::symbol(rules::policy_symbol(policy)));
+        let menu_label =
+            MenuLabel::new(label_id.clone(), words.clone(), 11., style::label_text(cx));
+        let inner = MenuLabel::new(label_id, words, 11., style::label_text(cx)).into_inner();
+        crate::popup_host::dropdown_trigger(
+            tag.clone(),
+            tag,
+            menu_label,
+            inner,
+            tip,
+            px(180.),
+            move |menu: PopupMenu, _, _, _| {
+                let mut menu = menu;
+                for policy in rules::POLICIES {
+                    let (app, p) = (app.clone(), provider.clone());
+                    let checked = current == policy;
+                    let mut item = PopupMenuItem::new(rules::policy_title(policy))
+                        .checked(checked)
+                        .on_click(move |_, _, cx| {
+                            app.update(cx, |t, cx| t.set_cli_policy(&p, policy, cx))
+                                .ok();
+                        });
+                    // A real tick beside the icon: the tick used to be the
+                    // icon, so it was hidden along with all of them.
+                    if !checked {
+                        item = item.icon(icons::symbol(rules::policy_symbol(policy)));
+                    }
+                    menu = menu.item(item);
                 }
-                menu = menu.item(item);
-            }
-            menu
-        });
-        holder.child(menu).into_any_element()
+                menu
+            },
+        )
     }
 
     // For scripts and the specs.
@@ -1413,11 +1445,13 @@ impl Threadbear {
                     && launcher.is_none()
                     && not_following.is_empty()
                     && runner.web_runtime_problem.is_none()
+                    && runner.web_runtime_note.is_none()
                 {
                     lines.push("The runner is up to date.".to_owned());
                 }
                 lines.extend(not_following);
                 lines.extend(runner.web_runtime_problem.clone());
+                lines.extend(runner.web_runtime_note.clone());
                 lines.extend(build);
                 if let Some(old) = old {
                     lines.push(old);
@@ -1508,7 +1542,11 @@ impl Threadbear {
                 checked.map_or_else(|| "[Check now]".to_owned(), |c| format!("{c} [Check now]")),
             );
         }
-        json!({ "shown": self.activity_panel_showing(shell::UPDATES, cx), "lines": lines })
+        json!({
+            "shown": self.activity_panel_showing(shell::UPDATES, cx),
+            "docked": self.dock.read(cx).layout().contains(shell::UPDATES),
+            "lines": lines
+        })
     }
 }
 

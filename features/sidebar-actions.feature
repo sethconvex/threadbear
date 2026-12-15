@@ -34,6 +34,17 @@ Feature: Acting on a thread from its sidebar row
     When I press the row button "Unarchive"
     Then the "Archived" section doesn't list "Write the Quick Ask README"
 
+  # Another Mac's thread is deleted through Convex, which has no delete
+  # (runner/src/parity.ts), so its Delete is greyed out and names that Mac.
+  @sidebar.row.hoverbuttons @remote-threads
+  Scenario: Another Mac's archived row greys out Delete and names that Mac
+    When I hover the row "Tidy the media drive"
+    And I press the row button "Archive"
+    And the "archived" section is unfolded
+    And the "inbox" section is folded away
+    And I hover the row "Tidy the media drive"
+    Then the row "Tidy the media drive" offers the buttons "Unarchive, Delete it on mac-mini"
+
   @sidebar.newthread
   Scenario: The compose button leaves the open thread for a new one
     Given I open the thread "Morning brief"
@@ -47,12 +58,39 @@ Feature: Acting on a thread from its sidebar row
 
   # The Swift app's is AppKit's own menu, which takes Escape by itself; its
   # script can't press a key into one.
-  @sidebar.row.menu @swift-pending
+  @sidebar.row.menu
   Scenario: Escape closes a row's right-click menu
     When I right-click the row "Morning brief" and leave its menu open
     Then a right-click menu is open
     When I press Escape
     Then no right-click menu is open
+
+  # Rename in a row's menu used to open the thread and edit the title in its
+  # panel's bar, which isn't there when that panel's title is hidden. The
+  # Swift app's menu still does that.
+  @sidebar.row.menu
+  Scenario: Rename in a row's menu renames that thread without opening it
+    When I open the thread "Rename the Settings tabs"
+    And I right-click the row "Morning brief" and leave its menu open
+    And I choose "Rename" in the menu
+    Then the rename box is open
+    When I type "Evening brief" where the cursor is
+    And I press Return
+    Then the rename box is closed
+    And the sidebar lists "Evening brief"
+    And the open thread is "Rename the Settings tabs"
+
+  @sidebar.row.menu
+  Scenario: Escape in the rename box leaves the name as it was
+    When I open the thread "Rename the Settings tabs"
+    And I right-click the row "Morning brief" and leave its menu open
+    And I choose "Rename" in the menu
+    Then the rename box is open
+    When I type "Evening brief" where the cursor is
+    And I press Escape
+    Then the rename box is closed
+    And the sidebar lists "Morning brief"
+    And the open thread is "Rename the Settings tabs"
 
   @sidebar.hibernate.presets
   Scenario: The Hibernate menu lists when to bring it back
@@ -71,6 +109,14 @@ Feature: Acting on a thread from its sidebar row
     And I choose "1 hour" in the menu
     Then the "Inbox" section doesn't list "Morning brief"
     And the "Hibernating" section lists "Morning brief"
+
+  @sidebar.hibernate.presets
+  Scenario: A preset's inbox button hibernates it till then or the Inbox emptying
+    When I open the Hibernate menu for "Morning brief"
+    And I choose the inbox button on "1 hour" in the menu
+    Then the "Inbox" section doesn't list "Morning brief"
+    And the "Hibernating" section lists "Morning brief"
+    And the runner was asked to wake "Morning brief" when the Inbox empties
 
   # The calendar and the alert around it have no way in from a script on
   # either app; the GPUI one is checked by a picture for now.

@@ -75,7 +75,7 @@ export function parseExperiment(text: string, file = 'experiment'): Experiment {
   };
 }
 
-export function readExperiments(dir = EXPERIMENTS_DIR): Experiment[] {
+function readExperiments(dir = EXPERIMENTS_DIR): Experiment[] {
   const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.md')).sort() : [];
   return files.map((f) => parseExperiment(fs.readFileSync(path.join(dir, f), 'utf8'), f))
     .sort((a, b) => a.added.localeCompare(b.added) || a.id.localeCompare(b.id));

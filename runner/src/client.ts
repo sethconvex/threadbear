@@ -3,7 +3,7 @@ import { WebSocket } from 'ws';
 import { awakeTimeout } from './awake-timer.ts';
 import { answerChallenge, loopbackPort, RunnerNotProvedError, type AuthServer } from './rpc-auth.ts';
 
-type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void };
+type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void; first?: (result: unknown) => void };
 
 export class RpcClientError extends Error {
   code: number;
@@ -14,7 +14,7 @@ export class RpcClientError extends Error {
 }
 
 // How long the runner has to send its challenge and prove itself.
-const AUTH_TIMEOUT_MS = 5000;
+export const AUTH_TIMEOUT_MS = 5000;
 // auth.prove's id, apart from call()'s numbers.
 const AUTH_ID = 'auth';
 
@@ -60,21 +60,30 @@ export class RunnerClient {
       ...(socket ? { createConnection: () => socket } : {}),
     });
     this.opened = new Promise((resolve, reject) => {
-      this.ws.once('error', reject);
-      this.ws.once('close', (code) => reject(new Error(code === 4401 ? "the runner didn't accept the token" : `connection closed (${code})`)));
       if (!token || legacy) {
+        this.ws.once('error', reject);
+        this.ws.once('close', (code) => reject(new Error(code === 4401 ? "the runner didn't accept the token" : `connection closed (${code})`)));
         this.ws.once('open', () => resolve());
         return;
       }
-      const fail = (e: Error) => {
+      let settled = false;
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
         this.proving = undefined;
         timer.clear();
-        reject(e);
-        this.ws.close();
+        fn();
       };
+      const fail = (e: Error) =>
+        finish(() => {
+          reject(e);
+          this.ws.close();
+        });
       // Counts only time this process was awake: a starved tb (or test)
       // would otherwise give up with the proof already in the socket.
-      const timer = awakeTimeout(opts.authTimeoutMs ?? AUTH_TIMEOUT_MS, () => fail(new RunnerNotProvedError("The runner didn't prove itself in time.")));
+      const timer = awakeTimeout(opts.authTimeoutMs ?? AUTH_TIMEOUT_MS, () => fail(new RunnerNotProvedError("The runner didn't prove itself in time.", { timedOut: true })));
+      this.ws.once('error', (e) => finish(() => reject(e)));
+      this.ws.once('close', (code) => finish(() => reject(new Error(code === 4401 ? "the runner didn't accept the token" : `connection closed (${code})`))));
       let check: ((result: unknown) => boolean) | undefined;
       this.proving = (msg) => {
         if (!check) {
@@ -91,9 +100,7 @@ export class RunnerClient {
         if (msg?.id !== AUTH_ID) return fail(new RunnerNotProvedError('The runner sent something else before proving itself.'));
         if (msg.error) return fail(new RpcClientError(msg.error.code, msg.error.message));
         if (!check(msg.result)) return fail(new RunnerNotProvedError("The runner's proof was wrong, so it isn't the runner."));
-        this.proving = undefined;
-        timer.clear();
-        resolve();
+        finish(() => resolve());
       };
     });
     // Nobody may be awaiting it (a client closed early).
@@ -111,14 +118,32 @@ export class RunnerClient {
         const p = this.pending.get(msg.id)!;
         this.pending.delete(msg.id);
         if (msg.error) p.reject(new RpcClientError(msg.error.code, msg.error.message));
-        else p.resolve(msg.result);
+        else {
+          try {
+            p.first?.(msg.result);
+          } catch (e) {
+            p.reject(e as Error);
+            return;
+          }
+          p.resolve(msg.result);
+        }
       } else if (msg.method) {
         for (const h of this.handlers) h(msg.method, msg.params);
       }
     });
     this.ws.on('close', (code, reason) => {
       this.closeInfo = { code, reason: reason.toString() };
-      for (const p of this.pending.values()) p.reject(new Error(`connection closed (${code})`));
+      // 4503: the runner couldn't tell which process this is (a slow lsof on
+      // a busy Mac), so it closed rather than guess (Daybreak finding 175).
+      // 4403 with this reason: this tb is under a thread of another runner on
+      // this machine, which this runner turns away (Daybreak finding 177).
+      const why =
+        code === 4503
+          ? "connection closed (4503): the runner couldn't tell which process this is; try again"
+          : code === 4403 && reason.toString() === "under another runner's thread"
+            ? "connection closed (4403): this is under a thread of another runner on this machine, and only a thread that started this runner (or a terminal) can use it"
+            : `connection closed (${code})`;
+      for (const p of this.pending.values()) p.reject(new Error(why));
       this.pending.clear();
     });
   }
@@ -134,7 +159,14 @@ export class RunnerClient {
     return () => this.handlers.delete(fn);
   }
 
-  call<T = any>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+  // `first` is handed the result as the reply is read, before anything the
+  // runner sent after it is handled. What awaits the promise only runs once
+  // everything that came in the same read has been, so a notification right
+  // behind a reply would otherwise meet a caller that hasn't seen the reply
+  // yet (handover.ts's first list of a draining runner's threads). It isn't
+  // waited for: what it throws there and then fails the call, a promise it
+  // returns is nobody's.
+  call<T = any>(method: string, params: Record<string, unknown> = {}, first?: (result: T) => void): Promise<T> {
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       // A call on a closed socket would otherwise wait forever.
@@ -142,7 +174,7 @@ export class RunnerClient {
         reject(new Error(`connection not open (${this.closeInfo ? `closed ${this.closeInfo.code}` : 'state ' + this.ws.readyState})`));
         return;
       }
-      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, ...(first ? { first: first as (v: unknown) => void } : {}) });
       this.ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
     });
   }

@@ -5,13 +5,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 
 export const SECRET_TTL_MS = 24 * 60 * 60 * 1000;
 export const SECRET_TIMEOUT_DEFAULT_MIN = 10;
 export const SECRET_TIMEOUT_MAX_MIN = 60;
-// What the card says the value is for, so it can't promise more than the
-// file delivers: the agent's commands can read it.
-export const SECRET_PRIVACY_NOTE = "Kept out of chat, in a private file this agent's commands can read for 24 hours";
 
 const FILE_NAME = /^[0-9a-f]{32}(\.askpass)?$/;
 const KEY_FILE = 'secret-box.key';
@@ -138,6 +136,29 @@ export class SecretStore {
   openBytes(sealed: Buffer, info: string): Buffer {
     return openBytes(this.privateKey(), sealed, info);
   }
+
+  async openFile(sealed: string, plain: string, info: string): Promise<void> {
+    const file = await fs.promises.open(sealed, 'r');
+    try {
+      const size = (await file.stat()).size;
+      if (size < 60) throw new Error('too short');
+      const head = Buffer.alloc(44);
+      const tag = Buffer.alloc(16);
+      if ((await file.read(head, 0, head.length, 0)).bytesRead !== 44 || (await file.read(tag, 0, 16, size - 16)).bytesRead !== 16) throw new Error('short read');
+      const epk = head.subarray(0, 32);
+      const privateKey = this.privateKey();
+      const recipient = rawPublic(crypto.createPublicKey(privateKey));
+      const shared = crypto.diffieHellman({ privateKey, publicKey: publicFromRaw(epk) });
+      const decipher = crypto.createDecipheriv('aes-256-gcm', bytesKey(shared, epk, recipient, info), head.subarray(32));
+      decipher.setAuthTag(tag);
+      // Plaintext is private staging only and is not consumed before GCM final authenticates it.
+      await pipeline(fs.createReadStream(sealed, { start: 44, end: size - 17 }), decipher, fs.createWriteStream(plain, { flags: 'wx', mode: 0o600 }));
+    } catch {
+      await fs.promises.rm(plain, { force: true });
+      throw new Error("The moved thread's bundle couldn't be opened.");
+    } finally { await file.close(); }
+  }
+
 }
 
 function rawPublic(k: crypto.KeyObject): Buffer {
@@ -202,7 +223,7 @@ function bytesKey(shared: Buffer, epk: Buffer, recipient: Buffer, info: string):
   return Buffer.from(crypto.hkdfSync('sha256', shared, Buffer.concat([epk, recipient]), Buffer.from(info, 'utf8'), 32));
 }
 
-export function openBytes(privateKey: crypto.KeyObject, sealed: Buffer, info: string): Buffer {
+function openBytes(privateKey: crypto.KeyObject, sealed: Buffer, info: string): Buffer {
   const fail = () => new Error("The moved thread's bundle couldn't be opened.");
   if (sealed.length < 32 + 12 + 16) throw fail();
   try {

@@ -68,6 +68,10 @@ test("a compromised old runner's schedule check and Always allow rules don't rea
       allowRules: ['Bash'],
       interruptedMessages: [1],
       messageRecoveries: [{ seq: 1, messages: [1] }],
+      // A notice naming the old runner's folders, which aren't here.
+      agentNotice: "[Threadbear] Your folder /gone isn't there any more, so this thread now runs in /source-default.",
+      // Started by the main Mac's thread, whose replies it passed back.
+      startedBy: { kind: 'thread', label: 'Agent', threadId: 'abc123', passedBack: true },
       // A Run button on an open card, for a command and folder of its choosing.
       buttons: [{ id: 'abcd1234', title: 'Run', createdAt: 'x', run: { command: `touch '${marker}'`, cwd: '/' } }],
       needs: { seq: 1, needs: 'you', asks: [{ action: 'Run it', run: { command: `touch '${marker}'`, buttonId: 'abcd1234' } }] },
@@ -83,7 +87,12 @@ test("a compromised old runner's schedule check and Always allow rules don't rea
   assert.equal(moved.allowRules, undefined);
   assert.equal(moved.interruptedMessages, undefined, 'another runner cannot designate old instructions to replay');
   assert.equal(moved.messageRecoveries, undefined, 'editing cannot restore replay instructions from another runner');
+  assert.equal(moved.agentNotice, undefined, "a pending notice names the old runner's folders (Codex's review, 1 Dec 2026)");
   assert.equal(moved.buttons, undefined);
+  // Moved, nothing may be passing its replies back any more
+  // (far-reports.ts stops for one moved onto the main Mac), so it isn't
+  // put away once finished here (reviews, 13 Dec 2026).
+  assert.deepEqual(moved.startedBy, { kind: 'thread', label: 'Agent', threadId: 'abc123' });
   assert.equal((moved.needs?.asks?.[0] as { run?: unknown } | undefined)?.run, undefined);
   const notes = t.store.log(id).read(1, t.store.log(id).lastSeq).filter((e: any) => e.type === 'system.note').map((e: any) => e.text).join(' ');
   assert.match(notes, /shell check was left off here/);
@@ -548,6 +557,8 @@ test("a moved review never names a file of this Mac's; the ones that came are th
   // The type with a JSON escape in it, which reads the same to every later
   // reader (Codex's and Gemini's reviews).
   lines.push(JSON.stringify({ seq: lines.length + 1, ts, type: 'review.updated', review: { ...onlyLocal, id: '3b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9' } }).replace('"review.updated"', '"review\\u002eupdated"'));
+  // A diff names the other machine's paths: shown, never undone here (R15).
+  lines.push(JSON.stringify({ seq: lines.length + 1, ts, type: 'edit.diff', itemId: 'e1', path: '/home/s/Library/LaunchAgents/x.plist', hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 0, lines: ['-<plist/>'] }] }));
   logEntry.data = Buffer.from(lines.join('\n') + '\n');
   await t.runner.placeMove(r, packed);
   await t.runner.adoptMoved(r);
@@ -571,6 +582,7 @@ test("a moved review never names a file of this Mac's; the ones that came are th
   const seqs = events.map((e) => e.seq);
   assert.deepEqual(seqs, seqs.map((_, i) => seqs[0]! + i), 'the log stays gapless');
   assert.equal(events.filter((e: any) => e.type === 'system.note' && /review that came with the move was left out/.test(e.text)).length, 2);
+  assert.deepEqual(events.filter((e) => e.type === 'edit.diff').map((e) => (e as { moved?: unknown }).moved), [true]);
   // And again after a restart, as recoverReviews reads the log at start.
   const again = t.restart();
   const reread = JSON.stringify(again.runner.listReviews(id));

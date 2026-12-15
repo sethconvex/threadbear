@@ -10,17 +10,19 @@
 //
 // Who a connection acts for: this deployment has one owner and no user
 // accounts. A phone or browser proves it is the owner's with a token
-// (tokens.ts), and any good token sees every thread. So every connection
-// acts for the same user id, OWNER, and the functions here that approve,
-// list or revoke connections take a browser token and check it first.
+// (tokens.ts), and any good token sees every thread. The functions here
+// that approve, list or revoke connections take a browser token and check
+// it first. A connection's user id is the `tokens` row id of the browser
+// that allowed it. A message it sends is queued as issued by that token
+// (phone.ts `queue`), so the runner runs it only while that sign-in is good,
+// and revoking the browser in Settings stops the connection too.
 import { McpServer, tool } from '@convex-dev/mcp';
 import { ConvexError, v } from 'convex/values';
 import { components, internal } from './_generated/api';
 import { action, mutation, query, type ActionCtx } from './_generated/server';
 import { checkPhoneToken } from './lib';
+import { listTokens } from './tokens';
 import { readResult, sentResult, threadList } from './mcpThreads';
-
-const OWNER = 'owner';
 
 const READ = 'threads:read';
 const WRITE = 'threads:write';
@@ -64,7 +66,7 @@ export const mcp: McpServer = new McpServer(components.mcp, {
       returns: threadList,
       annotations: { title: 'List threads', readOnlyHint: true, destructiveHint: false, openWorldHint: false },
       scope: READ,
-      handler: (ctx, args) => ctx.runQuery(internal.mcpThreads.list, args),
+      handler: (ctx, args, user) => ctx.runQuery(internal.mcpThreads.list, { tokenId: user.userId, ...args }),
     }),
     read_thread: tool({
       description:
@@ -73,7 +75,7 @@ export const mcp: McpServer = new McpServer(components.mcp, {
       returns: readResult,
       annotations: { title: 'Read a thread', readOnlyHint: true, destructiveHint: false, openWorldHint: false },
       scope: READ,
-      handler: (ctx, args) => ctx.runQuery(internal.mcpThreads.read, { threadId: args.thread_id, ...(args.limit !== undefined ? { limit: args.limit } : {}), ...(args.before_seq !== undefined ? { beforeSeq: args.before_seq } : {}) }),
+      handler: (ctx, args, user) => ctx.runQuery(internal.mcpThreads.read, { tokenId: user.userId, threadId: args.thread_id, ...(args.limit !== undefined ? { limit: args.limit } : {}), ...(args.before_seq !== undefined ? { beforeSeq: args.before_seq } : {}) }),
     }),
     send_message: tool({
       description:
@@ -82,12 +84,12 @@ export const mcp: McpServer = new McpServer(components.mcp, {
       returns: sentResult,
       annotations: { title: 'Message a thread', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       scope: WRITE,
-      handler: async (ctx, args) => {
+      handler: async (ctx, args, user) => {
         const wait = args.wait_seconds === undefined || !Number.isFinite(args.wait_seconds) ? WAIT_DEFAULT_SECONDS : Math.max(0, Math.min(WAIT_MAX_SECONDS, args.wait_seconds));
-        const { commandId, afterSeq } = await ctx.runMutation(internal.mcpThreads.send, { threadId: args.thread_id, text: args.text });
+        const { commandId, afterSeq } = await ctx.runMutation(internal.mcpThreads.send, { tokenId: user.userId, threadId: args.thread_id, text: args.text });
         const until = Date.now() + wait * 1000;
         for (;;) {
-          const now = await ctx.runQuery(internal.mcpThreads.sent, { threadId: args.thread_id, commandId, afterSeq });
+          const now = await ctx.runQuery(internal.mcpThreads.sent, { tokenId: user.userId, threadId: args.thread_id, commandId, afterSeq });
           if (now.replied || now.delivery === 'failed' || Date.now() + POLL_MS > until) return now;
           await new Promise((resolve) => setTimeout(resolve, POLL_MS));
         }
@@ -99,7 +101,7 @@ export const mcp: McpServer = new McpServer(components.mcp, {
 // The component's own consent functions (McpServer.api) find the signed-in
 // user through ctx.auth, which this deployment doesn't use. So none of them
 // is exported. The functions below check the caller's browser token first,
-// then ask the component directly for OWNER's requests and connections.
+// then ask the component directly for the requests and connections.
 
 // What the /connect page shows before the owner decides: who is asking (the
 // name is the client's own claim, so the page says where it will be sent
@@ -142,13 +144,18 @@ export const authRequest = query({
 // one consent function with no component function to call in its place, so
 // `authorize` below runs its handler (`_handler` is the function a
 // registered Convex function was made from; http.ts wraps static-hosting's
-// routes the same way) after checking the token. getUserId answers OWNER
-// without looking at ctx.auth, which is why the function itself must never
-// be exported.
-const componentAuthorize = (mcp.api({ getUserId: async () => OWNER }).authorize as unknown as { _handler?: (ctx: ActionCtx, args: { requestId: string; approve: boolean }) => Promise<{ redirectUrl: string | null }> })._handler;
+// routes the same way) after checking the token. getUserId answers the
+// given token id without looking at ctx.auth, which is why the function
+// itself must never be exported.
+type Authorize = (ctx: ActionCtx, args: { requestId: string; approve: boolean }) => Promise<{ redirectUrl: string | null }>;
+function componentAuthorize(tokenId: string): Authorize {
+  const run = (mcp.api({ getUserId: async () => tokenId }).authorize as unknown as { _handler?: Authorize })._handler;
+  if (typeof run !== 'function') throw new Error("@convex-dev/mcp's authorize can't be run after a token check: its handler isn't exposed");
+  return run;
+}
 // A newer Convex without _handler fails the deploy here, rather than leaving
 // a consent page that can't approve.
-if (typeof componentAuthorize !== 'function') throw new Error("@convex-dev/mcp's authorize can't be run after a token check: its handler isn't exposed");
+componentAuthorize('');
 
 // Allow or Deny on the /connect page. Returns where to send the browser:
 // back to the agent, with a one-use code when it was allowed.
@@ -158,8 +165,8 @@ export const authorize = action({
   args: { token: v.string(), requestId: v.string(), approve: v.boolean(), elsewhere: v.optional(v.boolean()) },
   returns: v.object({ redirectUrl: v.union(v.string(), v.null()) }),
   handler: async (ctx, { token, requestId, approve, elsewhere }): Promise<{ redirectUrl: string | null }> => {
-    await ctx.runQuery(internal.phone.phoneTokenOk, { token });
-    const { redirectUrl } = await componentAuthorize(ctx, { requestId, approve });
+    const tokenId: string = await ctx.runQuery(internal.mcpThreads.tokenId, { token });
+    const { redirectUrl } = await componentAuthorize(tokenId)(ctx, { requestId, approve });
     // Null only for a device-flow request, and deviceFlow is off.
     if (!redirectUrl) throw new ConvexError({ kind: 'invalid', message: 'This kind of connection request is not supported.' });
     if (!elsewhere) return { redirectUrl };
@@ -169,7 +176,9 @@ export const authorize = action({
 });
 
 // The agents connected now and the API keys made, for the website's
-// Connected agents page, and this server's address to give an agent.
+// Connected agents page, and this server's address to give an agent. Every
+// signed-in browser sees the connections any of them allowed: the component
+// keeps them per token id, so this asks it once per token that isn't revoked.
 export const connections = query({
   args: { token: v.string() },
   returns: v.object({
@@ -178,7 +187,11 @@ export const connections = query({
   }),
   handler: async (ctx, { token }) => {
     await checkPhoneToken(ctx, token);
-    const grants = await ctx.runQuery(components.mcp.grants.list, { userId: OWNER });
+    const grants = [];
+    for (const t of await listTokens(ctx)) {
+      if (!t.expired) grants.push(...(await ctx.runQuery(components.mcp.grants.list, { userId: t.id })));
+    }
+    grants.sort((a, b) => b._creationTime - a._creationTime);
     return {
       url: mcp.resource,
       connections: grants.map((g) => ({ id: g._id, kind: g.kind, name: g.name, scopes: g.scopes, createdAt: g._creationTime, ...(g.lastUsedAt !== undefined ? { lastUsedAt: g.lastUsedAt } : {}) })),
@@ -192,7 +205,12 @@ export const revokeConnection = mutation({
   returns: v.null(),
   handler: async (ctx, { token, id }) => {
     await checkPhoneToken(ctx, token);
-    await ctx.runMutation(components.mcp.grants.revoke, { userId: OWNER, grantId: id });
+    // grants.revoke wants the user id the connection acts for, which is the
+    // token that allowed it and may not be this browser's.
+    for (const t of await listTokens(ctx)) {
+      const grants = await ctx.runQuery(components.mcp.grants.list, { userId: t.id });
+      if (grants.some((g) => g._id === id)) await ctx.runMutation(components.mcp.grants.revoke, { userId: t.id, grantId: id });
+    }
     return null;
   },
 });
@@ -208,8 +226,8 @@ export const createApiKey = action({
   args: { token: v.string(), name: v.string(), readOnly: v.optional(v.boolean()) },
   returns: v.object({ apiKey: v.string(), url: v.string() }),
   handler: async (ctx, { token, name, readOnly }): Promise<{ apiKey: string; url: string }> => {
-    await ctx.runQuery(internal.phone.phoneTokenOk, { token });
-    const made: { apiKey: string; url: string } = await ctx.runAction(internal.mcp.createApiKeyForUser, { userId: OWNER, name, ...(readOnly ? { scopes: [READ] } : {}) });
+    const tokenId: string = await ctx.runQuery(internal.mcpThreads.tokenId, { token });
+    const made: { apiKey: string; url: string } = await ctx.runAction(internal.mcp.createApiKeyForUser, { userId: tokenId, name, ...(readOnly ? { scopes: [READ] } : {}) });
     return { apiKey: made.apiKey, url: made.url };
   },
 });

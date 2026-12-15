@@ -4,11 +4,13 @@ import ThreadbearKit
 /// What a finished turn needs from Mike (its end_turn asks, backend API 14),
 /// under the reply, as the Mac's Needs you card: each ask as one paragraph,
 /// its links, and its likely answers as buttons. With one ask a tap sends
-/// it; with several he picks, then sends. Anything else goes in the composer,
-/// which sends the picks along with it.
+/// it; with several he picks, then sends. Add details under the answers goes
+/// with the picks, after them, as the Mac's message box does; the composer
+/// sends the picks along with what's typed there too.
 struct AsksCard: View {
     let asks: [PhoneAsk]
     @Binding var picks: [Int: Int]
+    @Binding var note: String
     /// Its answer is on its way: spinning, and nothing more to press.
     var busy: Bool
     var send: () -> Void
@@ -24,6 +26,15 @@ struct AsksCard: View {
         VStack(alignment: .leading, spacing: 16) {
             ForEach(Array(asks.enumerated()), id: \.offset) { index, ask in
                 askView(ask, index: index)
+            }
+            // Under the answers, so a tap on one (a single ask's tap sends) takes it along.
+            if asks.contains(where: { $0.ticked != true && !$0.choices.isEmpty }) {
+                TextField(asks.count == 1 ? "Add details, then pick an answer" : "Add details", text: $note, axis: .vertical)
+                    .lineLimit(1...6)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .disabled(busy)
             }
             if asks.count > 1, !picks.isEmpty {
                 Button {
@@ -56,12 +67,10 @@ struct AsksCard: View {
                     .textSelection(.enabled)
                     .foregroundStyle(ticked ? .secondary : .primary)
             }
-            if !ticked, ask.hasRows {
-                // Each answer says what it does: rows, the note under its
-                // label, as the Mac draws them; links in a row above.
-                if !(ask.links ?? []).isEmpty {
-                    FlowLayout(spacing: 8) { links(ask) }.controlSize(.small)
-                }
+            if !ticked, !(ask.links ?? []).isEmpty {
+                FlowLayout(spacing: 8) { links(ask) }.controlSize(.small)
+            }
+            if !ticked, !ask.choices.isEmpty {
                 // One grouped block, as a Settings list: hairlines between
                 // rows rather than a capsule each. Capsules on two-line rows
                 // came out as fat grey pills (Mike, 16 Nov, picked this one).
@@ -73,14 +82,6 @@ struct AsksCard: View {
                 }
                 .background(Color(.tertiarySystemBackground))
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            } else if !ticked, !(ask.links ?? []).isEmpty || !ask.choices.isEmpty {
-                FlowLayout(spacing: 8) {
-                    links(ask)
-                    ForEach(Array(ask.choices.enumerated()), id: \.offset) { choice, label in
-                        choiceButton(label, index: index, choice: choice, suggested: ask.suggestedIndex == choice)
-                    }
-                }
-                .controlSize(.small)
             }
         }
     }
@@ -169,25 +170,6 @@ struct AsksCard: View {
         .allowsHitTesting(!busy)
         .accessibilityAddTraits(picked ? .isSelected : [])
     }
-
-    /// The short answers (no notes): small chips that wrap.
-    private func choiceButton(_ label: String, index: Int, choice: Int, suggested: Bool) -> some View {
-        let picked = picks[index] == choice
-        return Button {
-            tap(index: index, choice: choice)
-        } label: {
-            HStack(spacing: 4) {
-                // The agent's own pick, as the Mac marks it.
-                if suggested && !picked { Image(systemName: "star.fill").imageScale(.small).foregroundStyle(Self.recommendedStar).accessibilityLabel("Recommended") }
-                Text(label).spinning(picked && busy && asks.count == 1, tint: .white)
-            }
-        }
-        .buttonStyle(picked ? AnyButtonStyle(.borderedProminent) : AnyButtonStyle(.bordered))
-        .tint(picked ? .accentColor : .primary)
-        // A picked one keeps its colour, so it's clear which is on its way.
-        .disabled(busy && !picked)
-        .allowsHitTesting(!busy)
-    }
 }
 
 /// A list row's press: a grey wash while the finger's down, as a Settings
@@ -209,15 +191,21 @@ private struct RowPressStyle: ButtonStyle {
 /// as on the Mac: plain lines, and a thread one opens that thread.
 struct DoneCard: View {
     let next: [String]
+    var nextPick: String? = nil
+    var nextSuggested: Int? = nil
     var looseEnds: [PhoneLooseEnd] = []
     var openThread: @MainActor (String) -> Void = { _ in }
     @Binding var picked: Set<Int>
     /// The ticked ones are on their way: Send spins, and nothing more to press.
     var busy: Bool
+    /// An archived thread's card offers the way back instead of Archive.
+    var archived = false
     var send: () -> Void
     var archive: () -> Void
     @State private var tickTaps = 0
     @State private var sendTaps = 0
+
+    private var pickOne: Bool { nextPick == "one" && next.count > 1 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -227,27 +215,42 @@ struct DoneCard: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button(action: archive) {
-                    Image(systemName: "archivebox")
+                    Image(systemName: archived ? "tray.and.arrow.up" : "archivebox")
                 }
                 .buttonStyle(.bordered)
                 .tint(.secondary)
                 .controlSize(.small)
-                .accessibilityLabel("Archive")
+                .accessibilityLabel(archived ? "Back to the inbox" : "Archive")
             }
             if !looseEnds.isEmpty { looseEndsList }
             if !next.isEmpty {
-                Text("Or carry on").font(.footnote).foregroundStyle(.secondary)
+                Text(pickOne ? "Or pick one" : "Or carry on").font(.footnote).foregroundStyle(.secondary)
                 ForEach(Array(next.enumerated()), id: \.offset) { index, step in
                     let ticked = picked.contains(index)
+                    let suggested = pickOne && nextSuggested == index
                     Button {
                         tickTaps += 1
-                        if ticked { picked.remove(index) } else { picked.insert(index) }
+                        if ticked {
+                            picked.remove(index)
+                        } else if pickOne {
+                            picked = [index]
+                        } else {
+                            picked.insert(index)
+                        }
                     } label: {
                         HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Image(systemName: ticked ? "checkmark.circle.fill" : "circle")
+                            Image(systemName: ticked ? (pickOne ? "largecircle.fill.circle" : "checkmark.circle.fill") : "circle")
                                 .foregroundStyle(ticked ? Color.accentColor : .secondary)
                                 .contentTransition(.symbolEffect(.replace))
-                            Text(step).multilineTextAlignment(.leading)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(step).multilineTextAlignment(.leading)
+                                if suggested {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "star.fill").font(.system(size: 9)).foregroundStyle(AsksCard.recommendedStar)
+                                        Text("Recommended").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
                             Spacer(minLength: 0)
                         }
                         .contentShape(Rectangle())
@@ -395,7 +398,7 @@ struct WorkedItems: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .step(message.seq)
                     } else {
-                        MessageView(message: message)
+                        MessageView(message: message, folds: message.folds)
                     }
                 case let .tools(run): ToolRunView(items: run)
                 case let .worked(inner): WorkedView(worked: inner)

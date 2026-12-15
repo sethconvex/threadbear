@@ -20,7 +20,7 @@ function rustFiles(dir: string): string[] {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? rustFiles(path.join(dir, e.name)) : e.name.endsWith('.rs') ? [path.join(dir, e.name)] : []));
 }
 
-test("every focus request in the GPUI app takes AppKit's keyboard with it", () => {
+test('focus requests reclaim AppKit keys', () => {
   const missing: string[] = [];
   let requests = 0;
   for (const file of rustFiles(src)) {

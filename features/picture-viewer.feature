@@ -13,7 +13,7 @@ Feature: Looking at a picture in the transcript
     And I click picture 2 of the row of 2 pictures
     Then the viewer shows picture 2 of 2 "upload-times.png"
 
-  @transcript.images @swift-pending
+  @transcript.images
   Scenario: The arrows go through the message's pictures and Escape closes
     When I open the thread "Make uploads resume after a crash"
     And I open the line saying "Worked for 21s"
@@ -25,3 +25,31 @@ Feature: Looking at a picture in the transcript
     Then the viewer shows picture 1 of 2 "progress-after.png"
     When I press Escape in the viewer
     Then the viewer is closed
+
+  # The viewer was drawn by the side pane, so it only came up with a thread
+  # open: a thumbnail clicked in a new thread's box opened it out of sight
+  # (Mike, 11 Dec). The click's answer alone didn't show that.
+  @composer.chiphover
+  Scenario: A picture in a new thread's box opens where it can be seen
+    When I start a new thread
+    And I paste the picture into the composer
+    And the composer holds 1 picture
+    Then clicking the thumbnail of picture 1 opens picture 1 of 1
+    And the picture viewer is on screen
+    When I press Escape in the viewer
+    Then the viewer is closed
+
+  @transcript.images
+  Scenario: A pinch zooms the picture, a double-click fits it, and the next picture starts fitted
+    When I open the thread "Make uploads resume after a crash"
+    And I open the line saying "Worked for 21s"
+    And I click picture 1 of the row of 2 pictures
+    Then the viewer shows picture 1 of 2 "progress-after.png"
+    When I pinch in on the viewer's picture
+    Then the viewer's picture is zoomed in
+    When I double-click the viewer's picture
+    Then the viewer's picture is fitted
+    When I pinch in on the viewer's picture
+    And I step the viewer forward
+    Then the viewer shows picture 2 of 2 "upload-times.png"
+    And the viewer's picture is fitted

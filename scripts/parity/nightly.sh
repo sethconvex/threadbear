@@ -22,32 +22,42 @@
 # The schedule runs --check at 2:00 and 4:00: the first starts the run, the
 # second reports it, so a thread starts only when something didn't show.
 set -uo pipefail
-# The Mac to run it on: THREADBEAR_PARITY_HOST, else the first check host in
+# The Mac to run it on: THREADBEAR_PARITY_HOST, else a reachable Mac check host in
 # runner.json (checkHosts, as check.sh reads it). It needs Xcode, Chrome and
 # Desk Runner (~/.local/bin/desk) for the simulator and the GPUI app, and
 # Rust (remote.sh's, in ~/.cache/threadbear-check/gpui) to build it.
 RUNNER_JSON="${THREADBEAR_HOME:-$HOME/Library/Application Support/Threadbear}/runner.json"
-HOST=${THREADBEAR_PARITY_HOST:-$(/usr/bin/python3 -c 'import json,sys
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+. "$ROOT/scripts/parity/host.sh"
+# Only a run needs it: --check reading a finished gallery doesn't (4 Dec: the
+# host didn't answer at 04:00 and the report of the 02:00 run failed).
+pick_host() {
+  HOST=$(
+    if [ -n "${THREADBEAR_PARITY_HOST:-}" ]; then
+      printf '%s\n' "$THREADBEAR_PARITY_HOST"
+    else
+      /usr/bin/python3 -c 'import json,sys
 try:
   j=json.load(open(sys.argv[1])); h=j.get("checkHosts") or j.get("checkHost") or []
   h=[h] if isinstance(h,str) else h
-  print(h[0] if h else "")
-except Exception: print("")' "$RUNNER_JSON")}
-[ -n "$HOST" ] || { echo "No Mac to run it on: set THREADBEAR_PARITY_HOST or checkHosts in $RUNNER_JSON"; exit 1; }
-ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+  print("\n".join(x for x in h if isinstance(x,str)))
+except Exception: pass' "$RUNNER_JSON"
+    fi | parity_host
+  ) || { echo "Parity could not start: no reachable Mac with Desk Runner (THREADBEAR_PARITY_HOST or $RUNNER_JSON)."; exit 1; }
+}
 KEEP="$HOME/Library/Caches/Threadbear/parity"
 REMOTE=.cache/threadbear-parity
 mkdir -p "$KEEP"
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10)
 
 if [ "${1:-}" = "--check" ]; then
+  # The gallery on disk can still be waiting for the visual check.
+  [ -f "$KEEP/.running" ] && kill -0 "$(cat "$KEEP/.running")" 2>/dev/null && exit 0
   latest=$(ls -d "$KEEP"/20* 2>/dev/null | sort | tail -1)
   if [ -n "$latest" ] && [ -f "$latest/results.json" ] && [ ! -f "$latest/.reported" ]; then
+    problems=$(/usr/bin/python3 "$ROOT/scripts/parity/report.py" "$latest" 2>/dev/null) ||
+      problems="Could not read the parity results in $latest/results.json."
     touch "$latest/.reported"
-    problems=$(/usr/bin/python3 -c 'import json,sys
-j=json.load(open(sys.argv[1]))
-[print(f) for f in j["failures"] + j.get("differences", [])]
-if j.get("lookErrors"): print("The looks check could not compare some scenarios: " + "; ".join(j["lookErrors"]))' "$latest/results.json" 2>/dev/null)
     [ -n "$problems" ] && printf 'The parity run of %s found:\n%s\nIts pictures: %s/index.html\n' "$(basename "$latest")" "$problems" "$latest"
     exit 0
   fi
@@ -56,11 +66,11 @@ if j.get("lookErrors"): print("The looks check could not compare some scenarios:
     printf "The parity run of %s didn't finish:\n%s\n" "$(basename "$latest")" "$(tail -20 "$latest/run.log")"
     exit 0
   fi
-  # One at a time: a run still going is left to finish.
-  [ -f "$KEEP/.running" ] && kill -0 "$(cat "$KEEP/.running")" 2>/dev/null && exit 0
-  nohup "$0" > /dev/null 2>&1 &
+  pick_host
+  THREADBEAR_PARITY_HOST=$HOST nohup "$0" > /dev/null 2>&1 &
   exit 0
 fi
+pick_host
 
 echo $$ > "$KEEP/.running"
 trap 'rm -f "$KEEP/.running"' EXIT
@@ -125,6 +135,12 @@ wait $watchdog 2>/dev/null
 trap - TERM HUP INT
 rsync -a -e "${SSH[*]}" "$HOST:$REMOTE/out/" "$dest/" >/dev/null 2>&1
 "${SSH[@]}" "$HOST" "[ ! -f ~/$REMOTE/run.log ] || grep -v '^dev-app: screencapture' ~/$REMOTE/run.log" >> "$dest/run.log" 2>&1
+# Where it was when stopped: the last lines of the step log it wrote last
+# (run.sh keeps each step's in out/), so --check's tail says which step and part.
+if [ -f "$dest/.timed-out" ]; then
+  last=$(ls -t "$dest"/*.log 2>/dev/null | grep -v '/run\.log$' | head -1)
+  [ -n "$last" ] && { echo "the last of ${last##*/}:"; tail -5 "$last"; } >> "$dest/run.log"
+fi
 # Last, so --check's tail of the log ends with it.
 [ -f "$dest/.timed-out" ] && echo "stopped after $((limit / 60)) minutes, nightly.sh's time limit (THREADBEAR_PARITY_LIMIT), so it gave up $HOST's build lock" >> "$dest/run.log"
 # The looks check, here where the Claude logins are, then the page again

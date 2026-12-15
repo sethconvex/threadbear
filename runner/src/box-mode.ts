@@ -34,8 +34,8 @@ export const BOX_NO_SCHEDULES = "This thread runs on a virtual runner's machine,
 // provider's machineIdEnv (convex/boxProviders/types.ts). A box started
 // without it is taken to be on Fly.
 export const MACHINE_ID_ENV = 'THREADBEAR_MACHINE_ID_ENV';
-export const FALLBACK_MACHINE_ID_ENV = 'FLY_MACHINE_ID';
-export const BOX_FILE = 'box.json';
+const FALLBACK_MACHINE_ID_ENV = 'FLY_MACHINE_ID';
+const BOX_FILE = 'box.json';
 // As the backend takes one (convex/lib.ts MACHINE_ID).
 const MACHINE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
@@ -46,8 +46,8 @@ const CLAUDE_TOKEN = /^sk-ant-oat01-[A-Za-z0-9_-]{40,}$/;
 const BRANCH = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]{1,200}$/;
 
 export type BoxBoot = { bootToken: string; syncUrl: string; machineId?: string };
-export type BoxRepo = { origin: string; subfolder: string; baseBranch: string };
-export type BoxSaveRef = { url: string; at: number; bytes: number };
+type BoxRepo = { origin: string; subfolder: string; baseBranch: string };
+type BoxSaveRef = { url: string; at: number; bytes: number };
 // tokenSetAt (API 94): when the login's cloud token was set, which a refusal names (box-token.ts).
 export type Exchanged = { boxKey: string; runnerId: string; threadId: string; claudeToken: string; threadKey: string; repo: BoxRepo; save: BoxSaveRef | null; login?: string; tokenSetAt?: number };
 
@@ -312,7 +312,7 @@ export type Downloader = (url: string) => Promise<Buffer>;
 
 // The last save, from file storage: https (or this machine), no redirects,
 // no bigger than one upload can be.
-export async function downloadSave(url: string, fetchFn: typeof fetch = fetch): Promise<Buffer> {
+async function downloadSave(url: string, fetchFn: typeof fetch = fetch): Promise<Buffer> {
   const problem = credentialUrlProblem(url);
   if (problem) throw new Error(`The save's URL ${problem}.`);
   const res = await fetchFn(url, { redirect: 'error', signal: AbortSignal.timeout(5 * 60_000) });

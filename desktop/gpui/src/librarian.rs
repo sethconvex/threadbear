@@ -16,7 +16,7 @@ use crate::{call, icons, now_ms, style};
 use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -96,9 +96,13 @@ impl Threadbear {
         self.librarian.status = Some(guess.clone());
         self.librarian.busy.insert("pause");
         cx.notify();
-        let client = self.client.clone();
+        let going = crate::call_action(
+            self.client.clone(),
+            "librarian.update",
+            json!({ "paused": paused }),
+        );
         cx.spawn(async move |this, cx| {
-            let res = call(client, "librarian.update", json!({ "paused": paused })).await;
+            let res = going.await;
             this.update(cx, |this, cx| {
                 this.librarian.busy.remove("pause");
                 match res {
@@ -124,9 +128,9 @@ impl Threadbear {
             return;
         }
         cx.notify();
-        let client = self.client.clone();
+        let going = crate::call_action(self.client.clone(), "librarian.run", json!({}));
         cx.spawn(async move |this, cx| {
-            let res = call(client, "librarian.run", json!({})).await;
+            let res = going.await;
             this.update(cx, |this, cx| {
                 this.librarian.busy.remove("run");
                 match res {
@@ -619,12 +623,14 @@ impl Threadbear {
             .as_ref()
             .map(|s| rules::stats(s, self.librarian.projects_made, &threads))
             .unwrap_or_default();
-        let mut about = v_flex().gap(px(12.)).child(home_title(
-            "Librarian",
-            "Keeps your projects tidy as your threads go.",
-            MORE,
-            cx,
-        ));
+        let subtitle = if self.memory_vault.enabled() {
+            "Keeps your projects and shared memory tidy as your threads go."
+        } else {
+            "Keeps your projects tidy as your threads go."
+        };
+        let mut about = v_flex()
+            .gap(px(12.))
+            .child(home_title("Librarian", subtitle, MORE, cx));
         if let Some(status) = &status {
             about = about.child(home_status_line(
                 &rules::state_text(status),
@@ -632,9 +638,18 @@ impl Threadbear {
                 cx,
             ));
         }
-        let below = status
-            .as_ref()
-            .map(|status| self.render_librarian_settings(status, cx));
+        let memory_on = self.memory_vault.enabled();
+        let below = status.as_ref().map(|status| {
+            if memory_on {
+                v_flex()
+                    .gap(px(16.))
+                    .child(self.render_librarian_memory_section(cx))
+                    .child(self.render_librarian_settings(status, cx))
+                    .into_any_element()
+            } else {
+                self.render_librarian_settings(status, cx)
+            }
+        });
         self.render_home_page(Art::Librarian, about.into_any_element(), &stats, below, cx)
     }
 
@@ -731,7 +746,7 @@ impl Threadbear {
     /// what's set. None until the runner's settings have come, or from a
     /// runner too old to have the setting.
     fn render_small_jobs_pool(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let settings = self.runner_settings.as_ref()?;
+        let settings = self.runner_settings()?;
         let models = settings.get("models")?;
         let set = models
             .get("pool")?
@@ -763,13 +778,13 @@ impl Threadbear {
             .collect();
         let current = match &set {
             Some(id) => pools.iter().find(|p| &p.0 == id).map_or_else(
-                || format!("{id}, which has no Claude login"),
+                || format!("{id}, which has no small-job login"),
                 |p| p.1.clone(),
             ),
             None => "No pool".to_owned(),
         };
         let app = cx.entity().downgrade();
-        let tip = "Which pool's Claude logins it uses, the one with the most room. It waits when they're all out of room. Titles use the same pool (Settings › Models)";
+        let tip = "Which pool's logins it uses, in the provider order from Settings › Models. It waits when they're all out of room. Titles use the same pool (Settings › Models)";
         let choices = pools;
         let set_for_menu = set;
         Some(
@@ -778,38 +793,40 @@ impl Threadbear {
                 .test_support()
                 .a11y_role(Role::GenericContainer)
                 .aria_label(tip.to_owned())
-                .child(
+                .child(crate::popup_host::dropdown_button(
+                    "librarian-pool",
                     Button::new("librarian-pool-button")
                         .label(current)
                         .small()
                         .outline()
                         .dropdown_caret(true)
-                        .tooltip(tip)
-                        .dropdown_menu(move |menu: PopupMenu, _, _| {
-                            let mut menu = menu;
-                            for (id, title, symbol) in &choices {
-                                let (app, id) = (app.clone(), id.clone());
-                                let checked = set_for_menu.as_deref() == Some(id.as_str());
-                                let mut item = PopupMenuItem::new(title.clone())
-                                    .checked(checked)
-                                    .on_click(move |_, _, cx| {
-                                        let id = id.clone();
-                                        app.update(cx, |app, cx| {
-                                            app.update_runner_settings(
-                                                json!({ "models": { "pool": id } }),
-                                                cx,
-                                            )
-                                        })
-                                        .ok();
-                                    });
-                                if !checked {
-                                    item = item.icon(icons::symbol(symbol));
-                                }
-                                menu = menu.item(item);
+                        .tooltip(tip),
+                    px(180.),
+                    move |menu: PopupMenu, _, _, _| {
+                        let mut menu = menu;
+                        for (id, title, symbol) in &choices {
+                            let (app, id) = (app.clone(), id.clone());
+                            let checked = set_for_menu.as_deref() == Some(id.as_str());
+                            let mut item = PopupMenuItem::new(title.clone())
+                                .checked(checked)
+                                .on_click(move |_, _, cx| {
+                                    let id = id.clone();
+                                    app.update(cx, |app, cx| {
+                                        app.update_runner_settings(
+                                            json!({ "models": { "pool": id } }),
+                                            cx,
+                                        )
+                                    })
+                                    .ok();
+                                });
+                            if !checked {
+                                item = item.icon(icons::symbol(symbol));
                             }
-                            menu
-                        }),
-                )
+                            menu = menu.item(item);
+                        }
+                        menu
+                    },
+                ))
                 .into_any_element(),
         )
     }

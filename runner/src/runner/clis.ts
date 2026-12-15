@@ -55,7 +55,7 @@ export const clisPart = {
     if (rt.tasks.length) return;
     rt.idleTimer = this.clock.setTimeout(() => {
       rt.idleTimer = undefined;
-      if (!rt.turn && rec.queue.length === 0 && rt.tasks.length === 0 && rt.approvals.size === 0) this.releaseSession(st);
+      if (!rt.turn && rec.queue.length === 0 && rt.tasks.length === 0 && !rt.wakeTimer && rt.approvals.size === 0) this.releaseSession(st);
     }, this.cfg.idleMs);
   },
 
@@ -209,7 +209,7 @@ export const clisPart = {
     if (version && version !== this.codexVersion) {
       const changed = this.codexVersion !== undefined || this.codexMissing;
       this.codexVersion = version;
-      if (changed && !this.stopping) void this.probeModels((a) => a.provider === 'codex');
+      if (changed && !this.stopping) void this.probeModels((a) => a.provider === 'codex', true);
     }
     this.codexMissing = codex?.status === 'missing';
   },

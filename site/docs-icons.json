@@ -12,6 +12,8 @@
   "keyboard": "keyboard",
   "experiments": "flask",
   "connectors": "plugs-connected",
+  "agent-plugins": "plugs-connected",
+  "email-watcher": "envelope",
   "macos-prompts": "warning-circle",
   "phone-and-browser": "device-mobile",
   "outside-agents": "link",
@@ -22,5 +24,6 @@
   "getting-help": "lifebuoy",
   "finish-setting-up": "compass",
   "instructions": "push-pin",
+  "recipes": "book-open",
   "open-anything": "lightning"
 }

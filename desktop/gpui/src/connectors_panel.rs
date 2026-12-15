@@ -1,20 +1,23 @@
-// The Connectors panel, a port of the Swift app's ConnectorsPanel.swift and
-// ConnectorsModel.swift: each of the Connectors gateway's services with its
-// state, and Connect for one that's signed out, which opens its sign-in page
-// in the browser. The header's arrow opens the gateway's admin page and a
-// signed-in row's opens that service's page, where it can be signed out (30
-// Oct: Mike wanted to edit connectors from here, and the gateway already has
-// the pages for it). The runner asks the gateway; the app only asks the
-// runner, which also looks every few minutes by itself. The words are
-// threadbear_core::connectors.
-use crate::activity_panels::{
-    about_button, dot, icon_button, panel_column, push_button, small_heading, system_orange,
-    text_line,
-};
+// Connectors, as Settings › Connectors shows them (settings_window/connectors.rs),
+// from the Swift app's ConnectorsPanel.swift and ConnectorsModel.swift: each
+// of the Connectors gateway's services with its state, and Connect for one
+// that's signed out, which opens its sign-in page in the browser. The
+// gateway's row opens its admin page and a signed-in row's arrow opens that
+// service's page, where it can be signed out (30 Oct: Mike wanted to edit
+// connectors from here, and the gateway already has the pages for it). The
+// runner asks the gateway; the app only asks the runner, which also looks
+// every few minutes by itself. The words are threadbear_core::connectors.
+//
+// It was a panel under the threads with a plug on the activity bar until 11
+// Dec 2026, when Mike moved it into Settings as he rarely opened it. A
+// service that needs signing in puts its dot on the Settings gear instead
+// (rails.rs).
+use crate::activity_panels::{dot, icon_button, system_green, system_orange, text_line};
 use crate::app::Threadbear;
-use crate::highlights::tipped;
-use crate::{call, icons, shell, style};
-use gpui_kit::component::{h_flex, v_flex, Sizable as _};
+use crate::push_button::PushButton;
+use crate::settings_window::Tab;
+use crate::{call, style};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 // The zoom-aware px (style.rs), in place of GPUI's.
@@ -22,14 +25,11 @@ use crate::style::px;
 use serde_json::{json, Value};
 use threadbear_core::connectors::{self as rules, ConnectorService, ConnectorsStatus};
 
-/// The Connectors panel's state in the app (`Threadbear::connectors_panel`).
+/// What the app knows of the Connectors (`Threadbear::connectors_panel`).
 #[derive(Default)]
 pub(crate) struct ConnectorsPanelState {
-    /// The view the dock shows it in, made the first time it's drawn.
-    pub(crate) view: Option<Entity<crate::activity_panels::PanelView>>,
     /// What the runner last said, once it has (`connectors.status`, then
-    /// `connectors.updated`). None from a runner before Connectors, which has
-    /// no icon and no panel.
+    /// `connectors.updated`). None from a runner before Connectors.
     pub(crate) status: Option<ConnectorsStatus>,
     /// The refresh button's look at the gateway is on its way.
     pub(crate) refreshing: bool,
@@ -41,8 +41,8 @@ impl Threadbear {
         self.fetch_connectors(false, false, cx);
     }
 
-    /// A fresh look at the gateway: the panel coming on show, or its refresh
-    /// button (`shown`), whose icon spins and which says if the gateway's
+    /// A fresh look at the gateway: Settings › Connectors coming on show, or
+    /// its refresh button (`shown`), whose icon spins and which says if the gateway's
     /// state couldn't be read. The runner skips the ask if it made one a
     /// moment ago.
     pub(crate) fn refresh_connectors(&mut self, shown: bool, cx: &mut Context<Self>) {
@@ -68,13 +68,8 @@ impl Threadbear {
                     Ok(v) => {
                         t.connectors_panel.status = Some(ConnectorsStatus::decode(&v["connectors"]))
                     }
-                    // A runner from before Connectors: no icon, no panel.
-                    Err(e) if e.code == -32601 => {
-                        t.connectors_panel.status = None;
-                        if t.activity_panel_showing(shell::CONNECTORS, cx) {
-                            t.toggle_under_threads(shell::CONNECTORS, cx);
-                        }
-                    }
+                    // A runner from before Connectors.
+                    Err(e) if e.code == -32601 => t.connectors_panel.status = None,
                     Err(e) if shown => t.show_error(e.message, cx),
                     Err(_) => {}
                 }
@@ -88,16 +83,6 @@ impl Threadbear {
     /// `connectors.updated`.
     pub(crate) fn connectors_updated(&mut self, params: &Value) {
         self.connectors_panel.status = Some(ConnectorsStatus::decode(&params["connectors"]));
-    }
-
-    /// Whether the activity bar has the icon: once the runner has said it
-    /// watches a gateway. It says "off" when none is set up (most people, as
-    /// the gateway is optional), and a panel saying only that is no use.
-    pub(crate) fn connectors_on(&self) -> bool {
-        self.connectors_panel
-            .status
-            .as_ref()
-            .is_some_and(|s| s.state != "off")
     }
 
     /// A service's page on the gateway in the browser: its sign-in when it's
@@ -115,46 +100,24 @@ impl Threadbear {
         }
     }
 
-    /// `ConnectorsPanel`: where they live, the gateway's page, refresh and
-    /// the ⓘ, then a row per service (or why there are none).
-    pub(crate) fn render_connectors_panel(
+    /// Settings › Connectors' rows, each what it is and its control: the
+    /// gateway first (where it lives or why there's nothing to list, its
+    /// page and refresh), then a row per service.
+    pub(crate) fn connector_rows(
         &mut self,
-        _window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Vec<(AnyElement, AnyElement)> {
         let status = self.connectors_panel.status.clone();
         let host = rules::host(status.as_ref());
-        let mut header = h_flex()
-            .gap(px(6.))
-            .items_center()
-            .child(small_heading(
-                host.clone().unwrap_or_else(|| "Gateway".to_owned()),
-                cx,
-            ))
-            .child(div().flex_1());
-        if rules::manage_url(status.as_ref()).is_some() {
-            let tip = format!(
-                "Manage connectors on {}",
-                host.as_deref().unwrap_or("the gateway")
-            );
-            header = header.child(icon_button(
-                "connectors-manage",
-                "arrow.up.forward.square",
-                tip,
-                false,
-                cx,
-                |t, _, cx| t.open_connectors_admin(cx),
-            ));
-        }
-        header = header.child(icon_button(
-            "connectors-refresh",
-            "arrow.clockwise",
-            "Check the gateway again now",
-            self.connectors_panel.refreshing,
-            cx,
-            |t, _, cx| t.refresh_connectors(true, cx),
-        ));
-        let footnote = status.as_ref().and_then(|s| s.checked_ms).and_then(|at| {
+        let (fg, secondary) = (style::label_text(cx), style::secondary_text(cx));
+        // Under its name: why there are no services, else when it was last
+        // asked.
+        let nothing = status
+            .as_ref()
+            .is_none_or(|s| s.services.is_empty())
+            .then(|| rules::empty_line(status.as_ref()))
+            .flatten();
+        let checked = status.as_ref().and_then(|s| s.checked_ms).and_then(|at| {
             use threadbear_core::chrono::TimeZone as _;
             threadbear_core::chrono::Local
                 .timestamp_millis_opt(at)
@@ -166,113 +129,111 @@ impl Threadbear {
                     )
                 })
         });
-        header = header.child(about_button(
-            "connectors-about",
-            rules::about(status.as_ref()).into_iter().collect(),
-            footnote,
-            cx,
+        let mut gateway = v_flex().gap(px(1.)).child(text_line(
+            host.clone().unwrap_or_else(|| "Gateway".to_owned()),
+            13.,
+            fg,
         ));
-        let mut children = vec![header.into_any_element()];
-        if status.as_ref().is_none_or(|s| s.services.is_empty()) {
-            if let Some(line) = rules::empty_line(status.as_ref()) {
-                let color = if status.as_ref().is_some_and(|s| s.state == "unreachable") {
-                    style::label_text(cx)
-                } else {
-                    style::secondary_text(cx)
-                };
-                children.push(text_line(line, 12., color).into_any_element());
-            }
+        if let Some(line) = nothing.or(checked) {
+            gateway = gateway.child(text_line(line, 12., secondary));
         }
+        let mut buttons = h_flex().flex_none().gap(px(10.)).items_center();
+        if rules::manage_url(status.as_ref()).is_some() {
+            let tip = format!(
+                "Manage connectors on {}",
+                host.as_deref().unwrap_or("the gateway")
+            );
+            buttons = buttons.child(icon_button(
+                "connectors-manage",
+                "arrow.up.forward.square",
+                tip,
+                false,
+                cx,
+                |t, _, cx| t.open_connectors_admin(cx),
+            ));
+        }
+        buttons = buttons.child(icon_button(
+            "connectors-refresh",
+            "arrow.clockwise",
+            "Check the gateway again now",
+            self.connectors_panel.refreshing,
+            cx,
+            |t, _, cx| t.refresh_connectors(true, cx),
+        ));
+        let mut rows = vec![(gateway.into_any_element(), buttons.into_any_element())];
         for service in status.iter().flat_map(|s| s.services.iter()) {
-            children.push(self.render_connector_row(service, cx));
+            rows.push(self.connector_row(service, cx));
         }
-        panel_column("connectors-panel", 12., children)
+        rows
     }
 
-    /// `ConnectorRow`: a mark for its state (filled when signed in, the
-    /// accent only where Mike has something to do), its name and state, its
-    /// message, and Connect, or a quiet arrow to its page.
-    fn render_connector_row(
+    /// `ConnectorRow`: a mark for its state (green when signed in, matching
+    /// Runners; the accent where Mike has something to do), its name and its
+    /// message, then its state and Connect, or an arrow to its page.
+    fn connector_row(
         &mut self,
         service: &ConnectorService,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (fg, secondary, tertiary) = (
-            style::label_text(cx),
-            style::secondary_text(cx),
-            style::tertiary_label(cx),
-        );
+    ) -> (AnyElement, AnyElement) {
+        let (fg, secondary) = (style::label_text(cx), style::secondary_text(cx));
         let signed_out = service.state == "signed_out";
         let mark = match service.state.as_str() {
             "signed_out" => style::accent(cx),
-            "connected" => secondary.opacity(0.7),
+            "connected" => system_green(cx).opacity(0.85),
             "error" => system_orange(cx),
             _ => secondary.opacity(0.3),
         };
-        let mut words = v_flex()
-            .flex_1()
-            .min_w_0()
-            .gap(px(2.))
-            .child(
-                text_line(service.title.clone(), 12., fg)
-                    .font_weight(if signed_out {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .truncate(),
-            )
-            .child(text_line(rules::state_line(service), 11., secondary));
+        let mut words = v_flex().flex_1().min_w_0().gap(px(1.)).child(
+            text_line(service.title.clone(), 13., fg)
+                .font_weight(if signed_out {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .truncate(),
+        );
         if let Some(message) = service
             .message
             .clone()
             .filter(|_| service.state != "connected")
         {
-            words = words.child(text_line(message, 11., tertiary).line_clamp(3));
+            words = words.child(text_line(message, 12., secondary).line_clamp(3));
         }
-        let group = SharedString::from(format!("connector-{}", service.id));
-        let button = rules::button_title(service);
-        let mut row = h_flex()
+        let label = h_flex()
             .id(SharedString::from(format!("connector-row-{}", service.id)))
-            .group(group.clone())
             .items_start()
             .gap(px(8.))
+            // The dot on the name's line.
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_start()
-                    .gap(px(8.))
-                    // Beside Connect, its name's baseline on the button's, as
-                    // the Swift row's `.firstTextBaseline` puts it.
-                    .when(button.is_some(), |s| s.mt(px(2.)))
-                    // The dot on the name's line, a point under its middle, as
-                    // the Swift row puts it on the text's baseline.
-                    .child(
-                        div()
-                            .flex_none()
-                            .h(px(15.))
-                            .flex()
-                            .items_center()
-                            .child(dot(mark).mt(px(1.))),
-                    )
-                    .child(words),
+                div()
+                    .flex_none()
+                    .h(px(17.))
+                    .flex()
+                    .items_center()
+                    .child(dot(mark)),
+            )
+            .child(words);
+        let mut control = h_flex()
+            .flex_none()
+            .gap(px(10.))
+            .items_center()
+            .child(text_line(rules::state_line(service), 13., secondary));
+        if let Some(title) = rules::button_title(service) {
+            let (me, s) = (cx.entity().downgrade(), service.clone());
+            control = control.child(
+                PushButton::new(
+                    SharedString::from(format!("connector-connect-{}", service.id)),
+                    title,
+                    format!("Open {}'s sign-in page in your browser", service.title),
+                )
+                .render(cx, move |_, _, cx| {
+                    me.update(cx, |t, cx| t.open_connect(&s, cx)).ok();
+                }),
             );
-        if let Some(title) = button {
-            let s = service.clone();
-            row = row.child(push_button(
-                SharedString::from(format!("connector-connect-{}", service.id)),
-                title,
-                format!("Open {}'s sign-in page in your browser", service.title),
-                true,
-                false,
-                cx,
-                move |t, _, cx| t.open_connect(&s, cx),
-            ));
         } else if rules::service_url(self.connectors_panel.status.as_ref(), service).is_some() {
             // A signed-in service has nothing to press, but Mike may want to
             // sign it out or switch accounts: its page on the gateway has
-            // Disconnect. Quiet until the row's hovered.
+            // Disconnect.
             let s = service.clone();
             let tip = format!(
                 "Open {}'s page on {} to sign out or reconnect",
@@ -281,35 +242,22 @@ impl Threadbear {
                     .as_deref()
                     .unwrap_or("the gateway")
             );
-            let quiet = secondary.opacity(0.35);
-            row = row.child(
-                tipped(
-                    style::group_hover_text(
-                        div()
-                            .id(SharedString::from(format!("connector-page-{}", service.id)))
-                            .flex_none()
-                            .h(px(15.))
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .text_color(quiet),
-                        group,
-                        secondary,
-                    )
-                    .hover(move |st| st.text_color(fg)),
-                    tip,
-                )
-                .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.open_connect(&s, cx)))
-                // Lucide's arrow is drawn smaller in its box than SF's.
-                .child(icons::symbol("arrow.up.forward").with_size(px(14.))),
-            );
+            control = control.child(icon_button(
+                SharedString::from(format!("connector-page-{}", service.id)),
+                "arrow.up.forward",
+                tip,
+                false,
+                cx,
+                move |t, _, cx| t.open_connect(&s, cx),
+            ));
         }
-        row.into_any_element()
+        (label.into_any_element(), control.into_any_element())
     }
 
     // For scripts and the specs.
 
-    /// What the panel says, a line each, in the Swift app's dump shape.
+    /// What Settings › Connectors says, a line each, in the Swift app's dump
+    /// shape.
     pub(crate) fn connectors_dump(&self, cx: &App) -> Value {
         let status = self.connectors_panel.status.as_ref();
         let mut lines = vec![rules::host(status).unwrap_or_else(|| "Gateway".to_owned())];
@@ -327,31 +275,27 @@ impl Threadbear {
                 lines.push(format!("  {message}"));
             }
         }
-        json!({ "shown": self.activity_panel_showing(shell::CONNECTORS, cx), "lines": lines })
+        json!({
+            "shown": self.settings_showing(Tab::Connectors, cx),
+            "lines": lines
+        })
     }
 }
 
-/// The automation's `connectors` (the Swift app's): `show` opens or closes
-/// the panel, `click` presses a service's Connect (which opens its page in
-/// the browser); with neither, the icon's dots and tooltip and each
-/// service's line.
+/// The automation's `connectors` (the Swift app's): `show` opens Settings on
+/// Connectors, or closes Settings; `click` presses a service's Connect
+/// (which opens its page in the browser); with neither, the dots and
+/// tooltip and each service's line.
 pub(crate) fn automation(
     app: &Entity<Threadbear>,
     cmd: &Value,
     cx: &mut App,
 ) -> Result<Value, String> {
     if let Some(show) = cmd["show"].as_bool() {
-        let shown = app.update(cx, |t, cx| {
-            if t.activity_panel_showing(shell::CONNECTORS, cx) != show {
-                t.toggle_under_threads(shell::CONNECTORS, cx);
-            }
-            t.activity_panel_showing(shell::CONNECTORS, cx)
+        app.update(cx, |t, cx| {
+            t.show_settings_section(Tab::Connectors, show, cx)
         });
-        return match (show, shown) {
-            (false, _) => Ok(json!("ok closed")),
-            (true, true) => Ok(json!("ok shown")),
-            (true, false) => Err("the panel didn't open".into()),
-        };
+        return Ok(json!(if show { "ok shown" } else { "ok closed" }));
     }
     let status = app.read(cx).connectors_panel.status.clone();
     if let Some(id) = cmd["click"].as_str() {

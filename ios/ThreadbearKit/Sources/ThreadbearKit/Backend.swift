@@ -13,12 +13,24 @@ public extension Backend {
     func reviewImages(threadId: String, sources: [String]) -> AsyncThrowingStream<[MessageImage], Error> {
         AsyncThrowingStream { $0.finish() }
     }
+    func runnersSnapshot() async throws -> [PhoneRunner] {
+        var iterator = runners().makeAsyncIterator()
+        return try await iterator.next() ?? []
+    }
     func send(threadId: String, text: String) async throws -> String {
         try await send(threadId: threadId, text: text, answers: [])
     }
 
     func send(threadId: String, text: String, answers: [AskAnswer]) async throws -> String {
         try await send(threadId: threadId, text: text, answers: answers, images: [])
+    }
+
+    func send(threadId: String, text: String, answers: [AskAnswer], images: [String], videos: [PhoneVideoUpload]) async throws -> String {
+        try await send(threadId: threadId, text: text, answers: answers, images: images)
+    }
+
+    func uploadBytes(_ data: Data, contentType: String) async throws -> String {
+        try await uploadPhoto(data)
     }
 
     func create(text: String, runnerId: String?, cwd: String?) async throws -> String {
@@ -28,6 +40,46 @@ public extension Backend {
     func create(text: String, runnerId: String?, cwd: String?, images: [String]) async throws -> String {
         try await create(text: text, runnerId: runnerId, cwd: cwd, images: images, settings: NewThreadSettings())
     }
+
+    func create(text: String, runnerId: String?, cwd: String?, images: [String], videos: [PhoneVideoUpload], settings: NewThreadSettings) async throws -> String {
+        try await create(text: text, runnerId: runnerId, cwd: cwd, images: images, settings: settings)
+    }
+
+    func starredModels() -> AsyncThrowingStream<StarredModelsSnapshot?, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func setStarredModels(_ models: [String], onlyIfUnset: Bool = false) async throws -> StarredModelsSnapshot {
+        StarredModelsSnapshot(models: models, rev: 1)
+    }
+
+    func userPrefs() -> AsyncThrowingStream<UserPrefsSnapshot?, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func projectTasks(runnerId: String, projectId: String) -> AsyncThrowingStream<[PhoneTask], Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func projectDetail(runnerId: String, projectId: String) -> AsyncThrowingStream<PhoneProjectDetail?, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func setTaskState(runnerId: String, taskId: String, rev: Int, done: Bool) async throws -> Int? {
+        nil
+    }
+
+    func setUserPrefs(_ patch: UserPrefsPatch, onlyIfUnset: Bool = false) async throws -> UserPrefsSnapshot {
+        UserPrefsSnapshot(recentSlash: patch.recentSlash, lastPicker: patch.lastPicker, accent: patch.accent, dictationWords: patch.dictationWords, revs: [:])
+    }
+
+    func artifactAccessRequests() -> AsyncThrowingStream<[ArtifactAccessRequest], Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func resolveArtifactAccessRequest(id: String, makePublic: Bool, expectedUpdatedAt: Double?) async throws -> ArtifactAccessResolveOutcome {
+        ArtifactAccessResolveOutcome(ok: true, visibility: makePublic ? "public" : nil, changed: true)
+    }
 }
 
 public protocol Backend: Sendable {
@@ -36,6 +88,9 @@ public protocol Backend: Sendable {
     func reviewImages(threadId: String, sources: [String]) -> AsyncThrowingStream<[MessageImage], Error>
     func me() async throws -> PhoneIdentity
     func runners() -> AsyncThrowingStream<[PhoneRunner], Error>
+    /// One-shot read of `phone:runners` used by ConnectionWatchdog to verify
+    /// whether a silent WebSocket is stalled or the Macs are genuinely asleep.
+    func runnersSnapshot() async throws -> [PhoneRunner]
     /// Every runner's projects (not archived ones), with their icons from
     /// backend API 5, so a row can show its project the way the Mac does.
     func projects() -> AsyncThrowingStream<[PhoneProject], Error>
@@ -72,10 +127,14 @@ public protocol Backend: Sendable {
 
     /// `answers` (backend API 14): the open card's asks the message answers.
     /// `images` (backend API 18): storage ids from `uploadPhoto`.
+    /// `videos` (backend API 114): compressed or chunked videos from `uploadBytes`.
     func send(threadId: String, text: String, answers: [AskAnswer], images: [String]) async throws -> String
+    func send(threadId: String, text: String, answers: [AskAnswer], images: [String], videos: [PhoneVideoUpload]) async throws -> String
     /// Puts a JPEG in file storage on its way to the runner (backend API 18), and returns its
     /// storage id. The backend deletes it once the runner has its copy.
     func uploadPhoto(_ jpeg: Data) async throws -> String
+    /// Puts a photo, video, or video chunk in file storage with the given Content-Type (backend API 114).
+    func uploadBytes(_ data: Data, contentType: String) async throws -> String
     /// Takes back a photo that was uploaded and then never sent (backend API 25).
     func discardPhoto(_ storageId: String) async throws
     func respond(threadId: String, approvalId: String, decision: ApprovalOption) async throws -> String
@@ -96,14 +155,14 @@ public protocol Backend: Sendable {
     /// the sealed form.
     func secret(threadId: String, approvalId: String, answer: SecretAnswer) async throws -> String
     func update(threadId: String, change: ThreadChange) async throws -> String
+    /// Shares the thread by link, stops sharing it, or gives it a new link
+    /// (backend API 8, phone:share), through a `share` command its runner applies.
+    func share(threadId: String, request: ShareRequest) async throws -> String
     /// `settings` (backend API 20 for an effort): the model and effort it starts on.
     func create(text: String, runnerId: String?, cwd: String?, images: [String], settings: NewThreadSettings) async throws -> String
+    func create(text: String, runnerId: String?, cwd: String?, images: [String], videos: [PhoneVideoUpload], settings: NewThreadSettings) async throws -> String
     /// Every runner's logins with the models they offer (backend API 20), for the new thread pickers.
     func accounts() -> AsyncThrowingStream<[PhoneAccount], Error>
-    /// A quick ask that's been answered (backend API 10): the runner makes it a thread with the
-    /// question and its answer in, without running a turn, so a follow-up is an ordinary reply.
-    /// The command's threadId is that thread.
-    func quickAsk(_ ask: QuickAskRecord) async throws -> String
     /// The newest `limit` messages of a thread, tool lines included, live
     /// (backend API 2). Reads Convex alone, so it works while the Mac sleeps;
     /// more history is a bigger limit. `notes` asks for the login notes
@@ -119,46 +178,149 @@ public protocol Backend: Sendable {
     /// For a backend before API 2: asks the runner for up to 50 text messages older than `beforeSeq`;
     /// they turn up in `thread(_:)` once it has written them.
     func loadEarlier(threadId: String, beforeSeq: Int) async throws -> String
-    /// The Pocket's cards (backend API 19), live.
-    func pocket() -> AsyncThrowingStream<[PocketCard], Error>
-    func removePocketCard(id: String) async throws
     /// pushKey (backend API 4): base64 of this phone's relay key (PushKeyStore).
     func registerDevice(apnsToken: String, environment: String, pushKey: String?) async throws
     /// Backend API 3: when this phone (by its APNs token) is notified.
     func setNotifications(apnsToken: String, notify: NotifyMode) async throws
+    /// This phone has `threadId` open on screen (`open`), or has left it: no
+    /// push for that thread comes to this phone while it's open. Sent again
+    /// every 30 s while it stays open; the backend stops counting it after
+    /// 90 s without one. A backend without it refuses, and pushes come as before.
+    func setViewing(apnsToken: String, threadId: String, open: Bool) async throws
     /// Puts the runners in this order (backend API 57): new threads start on
     /// the first one online, and runners() lists them so.
     func setRunnerOrder(_ runnerIds: [String]) async throws
+    /// Models starred in the model picker (backend API 116), live.
+    /// Nil until first saved so a phone with local favourites can seed once.
+    func starredModels() -> AsyncThrowingStream<StarredModelsSnapshot?, Error>
+    /// Saves starred model keys ("<provider>:<id>", backend API 116).
+    func setStarredModels(_ models: [String], onlyIfUnset: Bool) async throws -> StarredModelsSnapshot
+    /// Cross-device user preferences (backend API 118), live. Nil until any field is saved.
+    func userPrefs() -> AsyncThrowingStream<UserPrefsSnapshot?, Error>
+    /// Patches cross-device user preferences (backend API 118).
+    func setUserPrefs(_ patch: UserPrefsPatch, onlyIfUnset: Bool) async throws -> UserPrefsSnapshot
+    /// A project's tasks and open questions, live (`phone:projectTasks`, API 124).
+    func projectTasks(runnerId: String, projectId: String) -> AsyncThrowingStream<[PhoneTask], Error>
+    /// A project's State, live (`phone:project`).
+    func projectDetail(runnerId: String, projectId: String) -> AsyncThrowingStream<PhoneProjectDetail?, Error>
+    /// Ticks a task off or opens it again from the rev the sheet showed: the new
+    /// rev, or nil when it changed meanwhile (`phone:setTaskState`).
+    func setTaskState(runnerId: String, taskId: String, rev: Int, done: Bool) async throws -> Int?
+    /// Pending visitor requests to view private hosted HTML pages (API 129), live.
+    func artifactAccessRequests() -> AsyncThrowingStream<[ArtifactAccessRequest], Error>
+    /// Answers a pending access request (API 129).
+    func resolveArtifactAccessRequest(id: String, makePublic: Bool, expectedUpdatedAt: Double?) async throws -> ArtifactAccessResolveOutcome
 }
 
 /// The real backend: convex/phone.ts, called with the phone token.
 public final class ConvexBackend: Backend, @unchecked Sendable {
     private let transport: any ConvexTransport
     private let token: String
-    private let post: PhotoPost
+    private let post: MediaPost
+    private let queryHTTP: HTTPQuery?
 
     /// POSTs a photo's bytes to an upload URL and returns the response body.
     public typealias PhotoPost = @Sendable (URL, Data) async throws -> Data
+    /// POSTs bytes with a Content-Type header to an upload URL and returns the response body.
+    public typealias MediaPost = @Sendable (URL, Data, String) async throws -> Data
+    /// Runs an uncached Convex HTTP `/api/query` request and returns the unwrapped `value` JSON.
+    public typealias HTTPQuery = @Sendable (String, [String: JSONValue]) async throws -> Data
 
-    public init(transport: any ConvexTransport, token: String, post: @escaping PhotoPost = ConvexBackend.urlSessionPost) {
+    public init(transport: any ConvexTransport, token: String, post: @escaping PhotoPost) {
         self.transport = transport
         self.token = token
-        self.post = post
+        self.post = { url, data, _ in try await post(url, data) }
+        self.queryHTTP = nil
+    }
+
+    public init(transport: any ConvexTransport, token: String,
+                postMedia: @escaping MediaPost = ConvexBackend.urlSessionPostMedia,
+                queryHTTP: HTTPQuery? = nil) {
+        self.transport = transport
+        self.token = token
+        self.post = postMedia
+        self.queryHTTP = queryHTTP
     }
 
     public static let urlSessionPost: PhotoPost = { url, jpeg in
+        try await urlSessionPostMedia(url, jpeg, "image/jpeg")
+    }
+
+    public static let urlSessionPostMedia: MediaPost = { url, bytes, contentType in
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
-        let (data, response) = try await URLSession.shared.upload(for: request, from: jpeg)
+        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await URLSession.shared.upload(for: request, from: bytes)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            throw TransportError.server("Couldn't upload the photo.")
+            let label = contentType.hasPrefix("image/") ? "photo" : "video"
+            throw TransportError.server("Couldn't upload the \(label).")
         }
         return data
     }
 
+    /// Uncached HTTP `POST /api/query` directly to Convex, bypassing `MobileConvexClient`'s
+    /// local subscription cache so liveness probes always perform a real server round trip.
+    public static func urlSessionQuery(deploymentURL: URL, timeout: TimeInterval = ConnectionWatchdog.probeTimeout) -> HTTPQuery {
+        let endpoint = deploymentURL.appendingPathComponent("api/query")
+        return { name, args in
+            var request = URLRequest(url: endpoint)
+            request.httpMethod = "POST"
+            request.timeoutInterval = timeout
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let body: JSONValue = .object(["path": .string(name), "args": .object(args), "format": .string("json")])
+            request.httpBody = Data(body.jsonString.utf8)
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await URLSession.shared.data(for: request)
+            } catch {
+                throw TransportError.network(error.localizedDescription)
+            }
+            guard let http = response as? HTTPURLResponse else {
+                throw TransportError.network("Server returned an unexpected status.")
+            }
+            return try Self.unwrapHTTPQuery(data, statusCode: http.statusCode)
+        }
+    }
+
+    /// Parses Convex's `/api/query` JSON envelope (`{"status":"success","value":...}` or `{"status":"error",...}`).
+    /// Accepts HTTP 200 and Convex's HTTP 560 function-error status.
+    static func unwrapHTTPQuery(_ data: Data, statusCode: Int = 200) throws -> Data {
+        guard statusCode == 200 || statusCode == 560 else {
+            throw TransportError.network("Server returned HTTP \(statusCode).")
+        }
+        let envelope: JSONValue
+        do {
+            envelope = try JSONValue.decode(data)
+        } catch {
+            throw TransportError.server("Couldn't read the server's answer: \(error)")
+        }
+        switch envelope["status"]?.string {
+        case "success":
+            guard let value = envelope["value"] else {
+                throw TransportError.server("Couldn't read the server's answer: missing value")
+            }
+            return Data(value.jsonString.utf8)
+        case "error":
+            if let errData = envelope["errorData"] {
+                let message = errData["message"]?.string ?? envelope["errorMessage"]?.string ?? "Server error"
+                switch errData["kind"]?.string {
+                case "auth": throw TransportError.unauthorized(message)
+                case "notFound": throw TransportError.notFound(message)
+                default: throw TransportError.server(message)
+                }
+            }
+            throw TransportError.server(envelope["errorMessage"]?.string ?? "Server error")
+        default:
+            throw TransportError.server("Couldn't read the server's answer.")
+        }
+    }
+
     public convenience init(deploymentURL: URL, token: String) {
-        self.init(transport: ConvexMobileTransport(deploymentURL: deploymentURL), token: token)
+        self.init(transport: ConvexMobileTransport(deploymentURL: deploymentURL),
+                  token: token,
+                  queryHTTP: Self.urlSessionQuery(deploymentURL: deploymentURL))
     }
 
     private func args(_ extra: [String: JSONValue] = [:]) -> [String: JSONValue] {
@@ -228,6 +390,15 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
         live("phone:runners", [:], as: [PhoneRunner].self)
     }
 
+    public func runnersSnapshot() async throws -> [PhoneRunner] {
+        let data = if let queryHTTP {
+            try await queryHTTP("phone:runners", args())
+        } else {
+            try await transport.query("phone:runners", args())
+        }
+        return try Self.decode([PhoneRunner].self, data)
+    }
+
     public func projects() -> AsyncThrowingStream<[PhoneProject], Error> {
         live("phone:projects", [:], as: [PhoneProject].self)
     }
@@ -285,14 +456,6 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
         var fields: [String: JSONValue] = ["text": .string(text)]
         if everywhere { fields["everywhere"] = .bool(true) }
         return try Self.decode([PhoneThread].self, try await transport.query("phone:search", args(fields)))
-    }
-
-    public func pocket() -> AsyncThrowingStream<[PocketCard], Error> {
-        live("phone:pocket", [:], as: [PocketCard].self)
-    }
-
-    public func removePocketCard(id: String) async throws {
-        _ = try await transport.mutation("phone:removePocketCard", args(["id": .string(id)]))
     }
 
     public func schedules() -> AsyncThrowingStream<[PhoneSchedule], Error> {
@@ -356,22 +519,41 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
     public func connectionStates() -> AsyncStream<Bool> { transport.connectionStates() }
 
     public func uploadPhoto(_ jpeg: Data) async throws -> String {
+        try await uploadBytes(jpeg, contentType: "image/jpeg")
+    }
+
+    public func uploadBytes(_ data: Data, contentType: String) async throws -> String {
         let answer = try await transport.mutation("phone:imageUploadUrl", args())
         guard let url = URL(string: try Self.decode(String.self, answer)) else {
-            throw TransportError.server("Couldn't upload the photo.")
+            let label = contentType.hasPrefix("image/") ? "photo" : "video"
+            throw TransportError.server("Couldn't upload the \(label).")
         }
         struct Uploaded: Decodable { var storageId: String }
-        return try Self.decode(Uploaded.self, try await post(url, jpeg)).storageId
+        return try Self.decode(Uploaded.self, try await post(url, data, contentType)).storageId
     }
 
     public func discardPhoto(_ storageId: String) async throws {
         _ = try await transport.mutation("phone:discardImage", args(["storageId": .string(storageId)]))
     }
 
+    private static func videoArgs(_ videos: [PhoneVideoUpload]) -> JSONValue {
+        .array(videos.map { video in
+            var obj: [String: JSONValue] = ["chunks": .array(video.chunks.map { .string($0) })]
+            if let name = video.name { obj["name"] = .string(name) }
+            return .object(obj)
+        })
+    }
+
     public func send(threadId: String, text: String, answers: [AskAnswer], images: [String]) async throws -> String {
+        try await send(threadId: threadId, text: text, answers: answers, images: images, videos: [])
+    }
+
+    public func send(threadId: String, text: String, answers: [AskAnswer], images: [String], videos: [PhoneVideoUpload]) async throws -> String {
         var args: [String: JSONValue] = ["threadId": .string(threadId), "text": .string(text)]
         // Likewise: a backend before API 18 refuses it.
         if !images.isEmpty { args["images"] = .array(images.map { .string($0) }) }
+        // Only when there are some: a backend before API 114 refuses the field.
+        if !videos.isEmpty { args["videos"] = Self.videoArgs(videos) }
         // Only when there are some: a backend before API 14 refuses the field.
         if !answers.isEmpty {
             args["answers"] = .array(answers.map { .object(["action": .string($0.action), "answer": .string($0.answer)]) })
@@ -419,29 +601,34 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
         try await command("phone:update", ["threadId": .string(threadId), "change": change.json])
     }
 
+    public func share(threadId: String, request: ShareRequest) async throws -> String {
+        var extra: [String: JSONValue] = ["threadId": .string(threadId), "access": .string(request.access)]
+        if request == .newLink { extra["newLink"] = .bool(true) }
+        return try await command("phone:share", extra)
+    }
+
     public func accounts() -> AsyncThrowingStream<[PhoneAccount], Error> {
         live("phone:accounts", [:], as: [PhoneAccount].self)
     }
 
     public func create(text: String, runnerId: String?, cwd: String?, images: [String], settings: NewThreadSettings) async throws -> String {
+        try await create(text: text, runnerId: runnerId, cwd: cwd, images: images, videos: [], settings: settings)
+    }
+
+    public func create(text: String, runnerId: String?, cwd: String?, images: [String], videos: [PhoneVideoUpload], settings: NewThreadSettings) async throws -> String {
         var extra: [String: JSONValue] = ["text": .string(text)]
+        if let accountId = settings.accountId { extra["accountId"] = .string(accountId) }
+        if let poolId = settings.poolId {
+            extra["poolId"] = .string(poolId)
+            if let provider = settings.provider { extra["provider"] = .string(provider) }
+        }
         if let model = settings.model { extra["model"] = .string(model) }
         if let effort = settings.effort { extra["effort"] = .string(effort) }
         if !images.isEmpty { extra["images"] = .array(images.map { .string($0) }) }
+        if !videos.isEmpty { extra["videos"] = Self.videoArgs(videos) }
         if let runnerId { extra["runnerId"] = .string(runnerId) }
         if let cwd { extra["cwd"] = .string(cwd) }
         return try await command("phone:create", extra)
-    }
-
-    public func quickAsk(_ ask: QuickAskRecord) async throws -> String {
-        var extra: [String: JSONValue] = [
-            "question": .string(ask.question), "answer": .string(ask.answer),
-            "askedAt": .number(ask.askedAt.timeIntervalSince1970 * 1000),
-        ]
-        if !ask.sources.isEmpty {
-            extra["sources"] = .array(ask.sources.map { .object(["title": .string($0.title), "url": .string($0.url)]) })
-        }
-        return try await command("phone:quickAsk", extra)
     }
 
     public func loadEarlier(threadId: String, beforeSeq: Int) async throws -> String {
@@ -460,34 +647,68 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
         ]))
     }
 
+    public func setViewing(apnsToken: String, threadId: String, open: Bool) async throws {
+        _ = try await transport.mutation("phone:setViewing", args([
+            "apnsToken": .string(apnsToken), "threadId": .string(threadId), "open": .bool(open),
+        ]))
+    }
+
     public func setRunnerOrder(_ runnerIds: [String]) async throws {
         _ = try await transport.mutation("phone:setRunnerOrder", args(["runnerIds": .array(runnerIds.map { .string($0) })]))
     }
-}
 
-/// A spoken question and the answer the archive server gave, for `Backend.quickAsk`. Clipped to
-/// what phone:quickAsk takes.
-public struct QuickAskRecord: Sendable, Equatable {
-    public struct Source: Sendable, Equatable {
-        public var title: String
-        public var url: String
-        public init(title: String, url: String) { self.title = title; self.url = url }
+    public func starredModels() -> AsyncThrowingStream<StarredModelsSnapshot?, Error> {
+        live("phone:starredModels", [:], as: StarredModelsSnapshot?.self)
     }
 
-    public var question: String
-    public var answer: String
-    public var sources: [Source]
-    public var askedAt: Date
-
-    public init(question: String, answer: String, sources: [Source], askedAt: Date) {
-        self.question = String(question.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000))
-        self.answer = String(answer.trimmingCharacters(in: .whitespacesAndNewlines).prefix(20000))
-        self.sources = Array(sources.filter { !$0.url.isEmpty }.prefix(10))
-        self.askedAt = askedAt
+    public func setStarredModels(_ models: [String], onlyIfUnset: Bool = false) async throws -> StarredModelsSnapshot {
+        var extra: [String: JSONValue] = ["models": .array(models.map { .string($0) })]
+        if onlyIfUnset { extra["onlyIfUnset"] = .bool(true) }
+        let data = try await transport.mutation("phone:setStarredModels", args(extra))
+        return try Self.decode(StarredModelsSnapshot.self, data)
     }
 
-    /// Worth keeping: there's a question and some answer.
-    public var isWorthKeeping: Bool { !question.isEmpty && !answer.isEmpty }
+    public func userPrefs() -> AsyncThrowingStream<UserPrefsSnapshot?, Error> {
+        live("phone:userPrefs", [:], as: UserPrefsSnapshot?.self)
+    }
+
+    public func projectTasks(runnerId: String, projectId: String) -> AsyncThrowingStream<[PhoneTask], Error> {
+        live("phone:projectTasks", ["runnerId": .string(runnerId), "projectId": .string(projectId)], as: [PhoneTask].self)
+    }
+
+    public func projectDetail(runnerId: String, projectId: String) -> AsyncThrowingStream<PhoneProjectDetail?, Error> {
+        live("phone:project", ["runnerId": .string(runnerId), "id": .string(projectId)], as: PhoneProjectDetail?.self)
+    }
+
+    public func setTaskState(runnerId: String, taskId: String, rev: Int, done: Bool) async throws -> Int? {
+        let data = try await transport.mutation("phone:setTaskState", args(["runnerId": .string(runnerId), "taskId": .string(taskId),
+            "rev": .number(Double(rev)), "state": .string(done ? "done" : "todo")]))
+        struct Answer: Decodable { var rev: Int }
+        return try Self.decode(Answer?.self, data)?.rev
+    }
+
+    public func setUserPrefs(_ patch: UserPrefsPatch, onlyIfUnset: Bool = false) async throws -> UserPrefsSnapshot {
+        var extra: [String: JSONValue] = ["patch": patch.toJSONValue()]
+        if onlyIfUnset { extra["onlyIfUnset"] = .bool(true) }
+        let data = try await transport.mutation("phone:setUserPrefs", args(extra))
+        return try Self.decode(UserPrefsSnapshot.self, data)
+    }
+
+    public func artifactAccessRequests() -> AsyncThrowingStream<[ArtifactAccessRequest], Error> {
+        live("phone:artifactAccessRequests", [:], as: [ArtifactAccessRequest].self)
+    }
+
+    public func resolveArtifactAccessRequest(id: String, makePublic: Bool, expectedUpdatedAt: Double?) async throws -> ArtifactAccessResolveOutcome {
+        var extra: [String: JSONValue] = [
+            "id": .string(id),
+            "action": .string(makePublic ? "makePublic" : "ignore"),
+        ]
+        if makePublic, let expectedUpdatedAt {
+            extra["expectedUpdatedAt"] = .number(expectedUpdatedAt)
+        }
+        let data = try await transport.mutation("phone:resolveArtifactAccessRequest", args(extra))
+        return try Self.decode(ArtifactAccessResolveOutcome.self, data)
+    }
 }
 
 /// The answers map for a question card, as the Mac app builds it

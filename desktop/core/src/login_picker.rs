@@ -87,6 +87,32 @@ pub struct LoginItem {
     pub is_blocked: bool,
     /// Under a quarter left (orange) or at its limit (red), as on the chip.
     pub badge: Option<ChipBadge>,
+    /// A usage reset worth using now: "2 resets left" beside it, with Use a
+    /// reset (reset_hint.rs).
+    pub reset: Option<ResetOffer>,
+}
+
+/// "2 resets left" on a login's line in a login list, and Use a reset's tip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResetOffer {
+    pub action: crate::reset_hint::ResetAction,
+    pub words: String,
+    pub tip: String,
+}
+
+/// The login's offer, from the runner's hint.
+pub fn reset_offer<Tz: TimeZone>(
+    account: &Account,
+    accounts: &[Account],
+    now: &DateTime<Tz>,
+) -> Option<ResetOffer> {
+    let ms = now.timestamp_millis();
+    let (action, hint) = crate::reset_hint::offer(account, ms)?;
+    Some(ResetOffer {
+        action,
+        words: crate::reset_hint::count_words(hint),
+        tip: crate::reset_hint::use_tip(action, account, accounts, hint, ms, &now.timezone()),
+    })
 }
 
 /// A provider's logins (AccountMenu.Section).
@@ -115,6 +141,7 @@ pub fn login_sections<Tz: TimeZone>(
             is_selected: account.id == selected,
             is_blocked: usage_of(account).is_some_and(|u| u.blocked),
             badge: chip_badge(Some(account)),
+            reset: reset_offer(account, accounts, now),
         };
         match sections.iter_mut().find(|s| s.id == provider) {
             Some(section) => section.items.push(item),
@@ -152,6 +179,9 @@ pub fn login_lines(sections: &[LoginSection], footer: Option<&str>) -> Vec<Strin
             if let Some(subtitle) = &item.subtitle {
                 line.push_str(&format!(" - {subtitle}"));
             }
+            if let Some(reset) = &item.reset {
+                line.push_str(&format!(" [{}: {}]", reset.words, reset.action.label()));
+            }
             lines.push(line);
         }
     }
@@ -178,11 +208,15 @@ pub fn unpin_target(
     home: &str,
     last: Option<&str>,
 ) -> Option<String> {
+    let folder = pool_for_folder(pools, cwd, home);
+    // Pools kept for other folders are passed over, as new threads do.
     let holding: Vec<&Pool> = pools
         .iter()
         .filter(|p| p.account_ids.iter().any(|a| a == account_id))
+        .filter(|p| {
+            p.folders.is_empty() || pool_for_folder(std::slice::from_ref(*p), cwd, home).is_some()
+        })
         .collect();
-    let folder = pool_for_folder(pools, cwd, home);
     for candidate in [folder.as_deref(), last].into_iter().flatten() {
         if holding.iter().any(|p| p.id == candidate) {
             return Some(candidate.to_owned());
@@ -207,14 +241,29 @@ pub const AUTO_HELP: &str = "The pool picks, and moves on when one runs out";
 
 /// The closed line, in two parts: "Login: Auto" and "(acme for now)" for a
 /// thread in a pool, the second only when its login is one of the pool's;
-/// "Login: gmail" and nothing for one pinned to a login.
+/// "Login: gmail" and nothing for one pinned to a pooled login; or
+/// "Login: cannstudios" and "(not in a pool)" when pinned to an unpooled login.
 pub fn login_line(
     account_id: &str,
     accounts: &[Account],
     pool: Option<&Pool>,
 ) -> (String, Option<String>) {
+    login_line_for(account_id, accounts, pool, false)
+}
+
+/// Same as `login_line`, appending "(not in a pool)" when the thread is pinned
+/// to a login that doesn't belong to any pool.
+pub fn login_line_for(
+    account_id: &str,
+    accounts: &[Account],
+    pool: Option<&Pool>,
+    unpooled: bool,
+) -> (String, Option<String>) {
     match pool {
-        None => (format!("Login: {}", login_name(account_id, accounts)), None),
+        None => (
+            format!("Login: {}", login_name(account_id, accounts)),
+            unpooled.then(|| "(not in a pool)".to_owned()),
+        ),
         Some(pool) => {
             let on = (!account_id.is_empty()
                 && pool.account_ids.iter().any(|a| a == account_id)
@@ -225,7 +274,7 @@ pub fn login_line(
     }
 }
 
-/// A row of the opened list: Auto (no `id`), or one of the pool's logins.
+/// A row of the opened list: Auto (no `id`), or one of the pool's (or unpooled) logins.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PoolLoginRow {
     pub id: Option<String>,
@@ -236,6 +285,8 @@ pub struct PoolLoginRow {
     /// Orange under a quarter, red at its limit, as on the chip.
     pub badge: Option<ChipBadge>,
     pub is_selected: bool,
+    /// A usage reset worth using now (reset_hint.rs).
+    pub reset: Option<ResetOffer>,
 }
 
 impl PoolLoginRow {
@@ -248,6 +299,36 @@ impl PoolLoginRow {
             _ => {}
         }
         self.room.map(percent)
+    }
+}
+
+fn account_login_row<Tz: TimeZone>(
+    account: &Account,
+    accounts: &[Account],
+    is_selected: bool,
+    now: &DateTime<Tz>,
+) -> PoolLoginRow {
+    let usage = usage_of(account);
+    let left = usage.as_ref().and_then(room);
+    // A window run dry is at its limit even before the runner's flag
+    // says so, as the room cards have it (Codex's review, 12 Nov).
+    let blocked = usage.as_ref().is_some_and(|u| u.blocked) || left.is_some_and(|r| r < 1.);
+    PoolLoginRow {
+        id: Some(account.id.clone()),
+        title: login_name(&account.id, accounts),
+        subtitle: subtitle(account, now),
+        room: if blocked { Some(0.) } else { left },
+        badge: if account.plan_ended {
+            Some(ChipBadge::PlanEnded)
+        } else if account.signed_out {
+            Some(ChipBadge::SignedOut)
+        } else if blocked {
+            Some(ChipBadge::Blocked)
+        } else {
+            chip_badge(Some(account))
+        },
+        is_selected,
+        reset: reset_offer(account, accounts, now),
     }
 }
 
@@ -269,6 +350,7 @@ pub fn pool_login_rows<Tz: TimeZone>(
         room: None,
         badge: None,
         is_selected: thread_pool == Some(pool.id.as_str()),
+        reset: None,
     }];
     let mut logins: Vec<&Account> = pool_logins(pool, accounts, None);
     if let Some(pinned) = pinned_login.and_then(|id| accounts.iter().find(|a| a.id == id)) {
@@ -277,29 +359,248 @@ pub fn pool_login_rows<Tz: TimeZone>(
         }
     }
     for account in logins {
-        let usage = usage_of(account);
-        let left = usage.as_ref().and_then(room);
-        // A window run dry is at its limit even before the runner's flag
-        // says so, as the room cards have it (Codex's review, 12 Nov).
-        let blocked = usage.as_ref().is_some_and(|u| u.blocked) || left.is_some_and(|r| r < 1.);
-        rows.push(PoolLoginRow {
-            id: Some(account.id.clone()),
-            title: login_name(&account.id, accounts),
-            subtitle: subtitle(account, now),
-            room: if blocked { Some(0.) } else { left },
-            badge: if account.plan_ended {
-                Some(ChipBadge::PlanEnded)
-            } else if account.signed_out {
-                Some(ChipBadge::SignedOut)
-            } else if blocked {
-                Some(ChipBadge::Blocked)
-            } else {
-                chip_badge(Some(account))
-            },
-            is_selected: thread_pool.is_none() && pinned_login == Some(account.id.as_str()),
-        });
+        let is_selected = thread_pool.is_none() && pinned_login == Some(account.id.as_str());
+        rows.push(account_login_row(account, accounts, is_selected, now));
     }
     rows
+}
+
+/// The opened list when browsing the "No pool" tab: the unpooled logins (for
+/// `provider` when given, else all unpooled logins), with no Auto row.
+pub fn unpooled_login_rows<Tz: TimeZone>(
+    pools: &[Pool],
+    accounts: &[Account],
+    provider: Option<&str>,
+    thread_pool: Option<&str>,
+    pinned_login: Option<&str>,
+    now: &DateTime<Tz>,
+) -> Vec<PoolLoginRow> {
+    crate::new_thread::unpooled_logins(pools, accounts, provider)
+        .into_iter()
+        .map(|account| {
+            let is_selected = thread_pool.is_none() && pinned_login == Some(account.id.as_str());
+            account_login_row(account, accounts, is_selected, now)
+        })
+        .collect()
+}
+
+/// The pool's logins for the inline pill bar, scoped to `provider` when given
+/// (falling back to every login in the pool if that provider isn't in it).
+/// Unlike `pool_login_rows`, omits the synthetic Auto row because Auto is drawn
+/// as its own pill.
+pub fn pool_provider_login_rows<Tz: TimeZone>(
+    pool: &Pool,
+    accounts: &[Account],
+    provider: Option<&str>,
+    thread_pool: Option<&str>,
+    pinned_login: Option<&str>,
+    now: &DateTime<Tz>,
+) -> Vec<PoolLoginRow> {
+    let mut logins: Vec<&Account> = pool_logins(pool, accounts, provider);
+    if logins.is_empty() && provider.is_some() {
+        logins = pool_logins(pool, accounts, None);
+    }
+    if let Some(pinned) = pinned_login.and_then(|id| accounts.iter().find(|a| a.id == id)) {
+        let same_provider = provider.is_none_or(|p| pinned.provider_id() == p);
+        if same_provider && !logins.iter().any(|a| a.id == pinned.id) {
+            logins.insert(0, pinned);
+        }
+    }
+    logins
+        .into_iter()
+        .map(|account| {
+            let is_selected = thread_pool.is_none() && pinned_login == Some(account.id.as_str());
+            account_login_row(account, accounts, is_selected, now)
+        })
+        .collect()
+}
+
+/// Short summary of actionable usage resets across `accounts` ("2 resets
+/// expiring" / "1 reset available"), or None when no login has an active offer.
+pub fn pool_reset_summary<Tz: TimeZone>(
+    accounts: &[&Account],
+    now: &DateTime<Tz>,
+) -> Option<String> {
+    let ms = now.timestamp_millis();
+    let mut offers = 0usize;
+    let mut any_expiring = false;
+    for account in accounts {
+        if let Some((_, hint)) = crate::reset_hint::offer(account, ms) {
+            offers += 1;
+            if crate::reset_hint::expiring(hint) {
+                any_expiring = true;
+            }
+        }
+    }
+    if offers == 0 {
+        return None;
+    }
+    let noun = if offers == 1 { "reset" } else { "resets" };
+    let verb = if any_expiring {
+        "expiring"
+    } else {
+        "available"
+    };
+    Some(format!("{offers} {noun} {verb}"))
+}
+
+/// Layout of the inline pill row(s) inside [`LoginFooterPlan::Pills`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoginPillsPlan {
+    pub show_auto: bool,
+    pub auto_selected: bool,
+    pub visible: Vec<PoolLoginRow>,
+    pub hidden_count: usize,
+    pub show_less: bool,
+    pub has_resets: bool,
+    pub reset_summary: Option<String>,
+}
+
+/// What the model picker's login footer draws (Option C3: flat inline pills
+/// with one-row collapse and inline `+N` expand).
+#[derive(Clone, Debug, PartialEq)]
+pub enum LoginFooterPlan {
+    /// Single login on Auto with no actionable resets: keep the footer quiet.
+    Hidden,
+    /// Single login on Auto, with at least one reset ready or expiring in this pool.
+    QuietResets {
+        auto_summary: String,
+        reset_label: String,
+    },
+    /// Flat inline login pills: one row by default (with `+N` when overflowing),
+    /// or wrapped rows with `Less` when expanded.
+    Pills(LoginPillsPlan),
+}
+
+fn is_stopped_badge(badge: Option<&ChipBadge>) -> bool {
+    matches!(
+        badge,
+        Some(ChipBadge::Blocked | ChipBadge::SignedOut | ChipBadge::PlanEnded)
+    )
+}
+
+fn estimate_pill_width(title: &str) -> f32 {
+    (title.chars().count() as f32) * 5.8 + 18.0
+}
+
+fn pack_pills(rows: &[PoolLoginRow], budget: f32) -> usize {
+    let mut used = 0.0_f32;
+    let mut count = 0usize;
+    for row in rows {
+        let w = estimate_pill_width(&row.title);
+        let extra = if count == 0 { w } else { w + 5.0 };
+        if count == 0 || used + extra <= budget {
+            used += extra;
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    count
+}
+
+/// Plans the Option C3 login footer: hides when a single login is on Auto with
+/// no resets, shows a quiet reset link if resets are ready/expiring, or lays
+/// out flat pills sorted healthiest-first with one-row `+N` collapsing.
+pub fn plan_login_pills(
+    logins: Vec<PoolLoginRow>,
+    show_auto: bool,
+    auto_selected: bool,
+    is_pinned: bool,
+    active_login_name: Option<&str>,
+    reset_summary: Option<String>,
+    expanded: bool,
+) -> LoginFooterPlan {
+    if show_auto && !is_pinned && logins.len() <= 1 {
+        if let Some(reset_label) = reset_summary {
+            let auto_summary = match active_login_name.filter(|s| !s.is_empty()) {
+                Some(name) => format!("Auto \u{00B7} {name}"),
+                None => "Auto".to_owned(),
+            };
+            return LoginFooterPlan::QuietResets {
+                auto_summary,
+                reset_label,
+            };
+        }
+        return LoginFooterPlan::Hidden;
+    }
+
+    // Sort healthiest / most room first so collapsed row 1 surfaces the logins
+    // with room, preserving pool order on ties.
+    let mut indexed: Vec<(usize, PoolLoginRow)> = logins.into_iter().enumerate().collect();
+    indexed.sort_by(|(ia, a), (ib, b)| {
+        let sa = is_stopped_badge(a.badge.as_ref());
+        let sb = is_stopped_badge(b.badge.as_ref());
+        sa.cmp(&sb)
+            .then_with(|| b.room.unwrap_or(100.0).total_cmp(&a.room.unwrap_or(100.0)))
+            .then_with(|| ia.cmp(ib))
+    });
+    let mut ordered: Vec<PoolLoginRow> = indexed.into_iter().map(|(_, r)| r).collect();
+
+    // Right pane is 345 px wide; subtract horizontal padding (22 px), Usage
+    // button + gap (24 px), and the Auto pill + gap (50 px) when present.
+    let row_budget = if show_auto { 248.0 } else { 298.0 };
+    let all_fit = pack_pills(&ordered, row_budget) == ordered.len();
+    let has_resets = reset_summary.is_some();
+
+    if all_fit {
+        return LoginFooterPlan::Pills(LoginPillsPlan {
+            show_auto,
+            auto_selected,
+            visible: ordered,
+            hidden_count: 0,
+            show_less: false,
+            has_resets,
+            reset_summary,
+        });
+    }
+
+    if expanded {
+        return LoginFooterPlan::Pills(LoginPillsPlan {
+            show_auto,
+            auto_selected,
+            visible: ordered,
+            hidden_count: 0,
+            show_less: true,
+            has_resets,
+            reset_summary,
+        });
+    }
+
+    // Reserve room for the "+N" toggle pill (37 px + 5 px gap).
+    let collapsed_budget = (row_budget - 42.0).max(60.0);
+    let mut take = pack_pills(&ordered, collapsed_budget);
+    if let Some(selected_idx) = ordered.iter().position(|r| r.is_selected) {
+        if selected_idx >= take {
+            let selected = ordered.remove(selected_idx);
+            ordered.insert(0, selected);
+            take = pack_pills(&ordered, collapsed_budget);
+        }
+    }
+    let hidden_count = ordered.len().saturating_sub(take);
+    ordered.truncate(take);
+    LoginFooterPlan::Pills(LoginPillsPlan {
+        show_auto,
+        auto_selected,
+        visible: ordered,
+        hidden_count,
+        show_less: false,
+        has_resets,
+        reset_summary,
+    })
+}
+
+/// Hover tooltip for a flat login pill: name, full usage/note line, and any
+/// reset count so numbers stay out of the pill without being lost.
+pub fn pill_tooltip(row: &PoolLoginRow) -> String {
+    let mut parts = vec![row.title.clone()];
+    if let Some(sub) = row.subtitle.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(sub.to_owned());
+    }
+    if let Some(reset) = &row.reset {
+        parts.push(reset.words.clone());
+    }
+    parts.join(" \u{00B7} ")
 }
 
 /// The line and list as text, for the automation's `composer-menu`: the
@@ -317,6 +618,9 @@ pub fn pool_login_lines(line: &(String, Option<String>), rows: &[PoolLoginRow]) 
         );
         if let Some(sub) = &row.subtitle {
             text.push_str(&format!(" - {sub}"));
+        }
+        if let Some(reset) = &row.reset {
+            text.push_str(&format!(" [{}: {}]", reset.words, reset.action.label()));
         }
         lines.push(text);
     }
@@ -351,6 +655,7 @@ mod tests {
             id: "claude".into(),
             title: "Claude".into(),
             account_ids: vec!["claude-main".into(), "claude-1".into()],
+            backup: Default::default(),
             icon: None,
             folders: vec![],
         };
@@ -413,6 +718,7 @@ mod tests {
             id: "claude".into(),
             title: "Claude".into(),
             account_ids: vec!["claude-main".into(), "claude-1".into(), "claude-2".into()],
+            backup: Default::default(),
             icon: None,
             folders: vec![],
         };
@@ -642,6 +948,7 @@ mod tests {
             id: id.into(),
             title: id.into(),
             account_ids: accounts.iter().map(|a| a.to_string()).collect(),
+            backup: Default::default(),
             icon: None,
             folders: folders.iter().map(|f| f.to_string()).collect(),
         };
@@ -694,6 +1001,440 @@ mod tests {
         assert_eq!(
             unpin_target(&[], "claude-3", "/", "/Users/alex", None),
             None
+        );
+        let kept_first = vec![
+            pool("work", &["claude-2", "claude-3"], &["~/dev/work"]),
+            pool("claude", &["claude-main", "claude-3"], &[]),
+        ];
+        for last in [None, Some("work")] {
+            assert_eq!(
+                unpin_target(
+                    &kept_first,
+                    "claude-3",
+                    "/Users/alex/code",
+                    "/Users/alex",
+                    last
+                )
+                .as_deref(),
+                Some("claude"),
+                "a pool kept for other folders isn't where it goes"
+            );
+        }
+        assert_eq!(
+            unpin_target(
+                &kept_first,
+                "claude-2",
+                "/Users/alex/code",
+                "/Users/alex",
+                None
+            )
+            .as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            unpin_target(
+                &kept_first,
+                "claude-3",
+                "/Users/alex/dev/work/x",
+                "/Users/alex",
+                None
+            )
+            .as_deref(),
+            Some("work")
+        );
+        let nested = vec![
+            pool("convex", &["claude-2"], &["~/dev/convex"]),
+            pool("app", &["claude-3"], &["~/dev/convex/app"]),
+        ];
+        assert_eq!(
+            unpin_target(
+                &nested,
+                "claude-2",
+                "/Users/alex/dev/convex/app",
+                "/Users/alex",
+                None
+            )
+            .as_deref(),
+            Some("convex"),
+            "a pool kept for a folder holding this one still counts"
+        );
+    }
+
+    #[test]
+    fn unpooled_login_list_has_no_auto_and_marks_pinned_unpooled_login() {
+        let accounts = vec![
+            account(
+                "claude-main",
+                "claude",
+                "alex@acme.io",
+                None,
+                json!({ "windows": [{ "kind": "weekly", "title": "Weekly", "remainingPercent": 100 }] }),
+            ),
+            account(
+                "claude-solo",
+                "claude",
+                "mike@cannstudios.co",
+                None,
+                json!({ "windows": [{ "kind": "weekly", "title": "Weekly", "remainingPercent": 15 }] }),
+            ),
+            account(
+                "claude-studio",
+                "claude",
+                "mike@studio.io",
+                None,
+                json!({ "windows": [{ "kind": "weekly", "title": "Weekly", "remainingPercent": 88 }] }),
+            ),
+            account(
+                "cursor-solo",
+                "cursor",
+                "mike@cursor.sh",
+                None,
+                serde_json::Value::Null,
+            ),
+        ];
+        let pools = vec![Pool {
+            id: "main".into(),
+            title: "Main".into(),
+            account_ids: vec!["claude-main".into()],
+            backup: Default::default(),
+            icon: None,
+            folders: vec![],
+        }];
+        assert_eq!(
+            login_line_for("claude-solo", &accounts, None, true),
+            (
+                "Login: cannstudios".to_owned(),
+                Some("(not in a pool)".to_owned())
+            )
+        );
+        let rows = unpooled_login_rows(
+            &pools,
+            &accounts,
+            Some("claude"),
+            None,
+            Some("claude-studio"),
+            &now(),
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
+            vec!["cannstudios", "studio"]
+        );
+        assert!(rows.iter().all(|r| r.id.is_some()), "no Auto row");
+        assert!(!rows[0].is_selected && rows[1].is_selected);
+        assert_eq!(rows[0].badge, Some(ChipBadge::Low("15%".into())));
+        // When the thread is currently on a pool, none of the unpooled logins are ticked.
+        let on_pool = unpooled_login_rows(
+            &pools,
+            &accounts,
+            Some("claude"),
+            Some("main"),
+            None,
+            &now(),
+        );
+        assert!(on_pool.iter().all(|r| !r.is_selected));
+    }
+
+    #[test]
+    fn a_login_with_a_reset_worth_using_says_so_in_both_lists() {
+        let mut gmail = account(
+            "codex-1",
+            "codex",
+            "alex@example.com",
+            None,
+            json!({ "blocked": true, "windows": [{ "kind": "weekly", "title": "Weekly", "remainingPercent": 0 }] }),
+        );
+        gmail.reset_hint = Some(crate::logins::ResetHint {
+            why: "out".into(),
+            available: 2,
+            next_expires_at: Some("2026-12-09T00:00:00.000Z".into()),
+        });
+        let other = account(
+            "codex-2",
+            "codex",
+            "sam@example.com",
+            None,
+            serde_json::Value::Null,
+        );
+        let accounts = vec![gmail.clone(), other];
+        let sections = login_sections(&accounts, "codex-2", &now());
+        let item = &sections[0].items[0];
+        assert_eq!(
+            item.reset.as_ref().map(|r| r.words.as_str()),
+            Some("2 resets left")
+        );
+        assert!(sections[0].items[1].reset.is_none());
+        assert!(login_lines(&sections, None)[1].ends_with(" [2 resets left: Use a reset]"));
+        let pool = Pool {
+            id: "codex".into(),
+            title: "Codex".into(),
+            account_ids: vec!["codex-1".into(), "codex-2".into()],
+            backup: Default::default(),
+            icon: None,
+            folders: vec![],
+        };
+        let rows = pool_login_rows(&pool, &accounts, Some("codex"), None, &now());
+        assert!(rows[0].reset.is_none(), "not on Auto");
+        let offer = rows[1]
+            .reset
+            .as_ref()
+            .expect("the login out of room offers one");
+        assert_eq!(offer.words, "2 resets left");
+        assert!(
+            offer
+                .tip
+                .starts_with("Restores Codex alex's 5-hour and weekly limits now. 2 left"),
+            "{}",
+            offer.tip
+        );
+        // Once the soonest has expired it can't be counted on.
+        gmail.reset_hint.as_mut().unwrap().next_expires_at =
+            Some("2026-11-11T08:00:00.000Z".into());
+        assert!(reset_offer(&gmail, &accounts, &now()).is_none());
+    }
+
+    fn pill_row(
+        id: &str,
+        title: &str,
+        room: Option<f64>,
+        badge: Option<ChipBadge>,
+        selected: bool,
+    ) -> PoolLoginRow {
+        PoolLoginRow {
+            id: Some(id.into()),
+            title: title.into(),
+            subtitle: room.map(|r| format!("week {}%", r.round() as i64)),
+            room,
+            badge,
+            is_selected: selected,
+            reset: None,
+        }
+    }
+
+    #[test]
+    fn single_login_auto_hides_footer_unless_resets_are_ready() {
+        let one = vec![pill_row("c1", "convex", Some(31.), None, false)];
+        assert_eq!(
+            plan_login_pills(one.clone(), true, true, false, Some("convex"), None, false),
+            LoginFooterPlan::Hidden
+        );
+        assert_eq!(
+            plan_login_pills(
+                one,
+                true,
+                true,
+                false,
+                Some("convex"),
+                Some("2 resets expiring".into()),
+                false
+            ),
+            LoginFooterPlan::QuietResets {
+                auto_summary: "Auto \u{00B7} convex".into(),
+                reset_label: "2 resets expiring".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn three_short_logins_fit_on_one_row_without_more_pill() {
+        let rows = vec![
+            pill_row(
+                "c3",
+                "cannstudios",
+                Some(0.),
+                Some(ChipBadge::Blocked),
+                false,
+            ),
+            pill_row("c1", "gmail", Some(100.), None, false),
+            pill_row(
+                "c2",
+                "gangbusters",
+                Some(35.),
+                Some(ChipBadge::Low("35%".into())),
+                false,
+            ),
+        ];
+        let plan = plan_login_pills(rows, true, true, false, Some("gmail"), None, false);
+        match plan {
+            LoginFooterPlan::Pills(LoginPillsPlan {
+                show_auto,
+                auto_selected,
+                visible,
+                hidden_count,
+                show_less,
+                ..
+            }) => {
+                assert!(show_auto);
+                assert!(auto_selected);
+                let titles: Vec<&str> = visible.iter().map(|r| r.title.as_str()).collect();
+                assert_eq!(titles, vec!["gmail", "gangbusters", "cannstudios"]);
+                assert_eq!(hidden_count, 0);
+                assert!(!show_less);
+            }
+            other => panic!("expected Pills, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ten_logins_collapse_to_top_row_promote_pinned_and_expand_inline() {
+        let make = |pinned_id: Option<&str>| {
+            vec![
+                pill_row("c1", "gmail", Some(100.), None, pinned_id == Some("c1")),
+                pill_row("c2", "work-eu", Some(88.), None, pinned_id == Some("c2")),
+                pill_row("c3", "studio", Some(76.), None, pinned_id == Some("c3")),
+                pill_row("c4", "convex", Some(64.), None, pinned_id == Some("c4")),
+                pill_row("c5", "team-us", Some(52.), None, pinned_id == Some("c5")),
+                pill_row(
+                    "c6",
+                    "gangbusters",
+                    Some(21.),
+                    Some(ChipBadge::Low("21%".into())),
+                    pinned_id == Some("c6"),
+                ),
+                pill_row(
+                    "c7",
+                    "client-a",
+                    Some(14.),
+                    Some(ChipBadge::Low("14%".into())),
+                    pinned_id == Some("c7"),
+                ),
+                pill_row(
+                    "c8",
+                    "client-b",
+                    Some(9.),
+                    Some(ChipBadge::Low("9%".into())),
+                    pinned_id == Some("c8"),
+                ),
+                pill_row(
+                    "c9",
+                    "sandbox",
+                    Some(0.),
+                    Some(ChipBadge::Blocked),
+                    pinned_id == Some("c9"),
+                ),
+                pill_row(
+                    "c10",
+                    "cannstudios",
+                    Some(0.),
+                    Some(ChipBadge::Blocked),
+                    pinned_id == Some("c10"),
+                ),
+            ]
+        };
+
+        // Collapsed on Auto: top 3 healthy logins + "+7"
+        match plan_login_pills(make(None), true, true, false, Some("gmail"), None, false) {
+            LoginFooterPlan::Pills(LoginPillsPlan {
+                visible,
+                hidden_count,
+                show_less,
+                ..
+            }) => {
+                assert_eq!(visible.len() + hidden_count, 10);
+                assert!(hidden_count > 0);
+                assert!(!show_less);
+                assert_eq!(visible[0].title, "gmail");
+            }
+            other => panic!("expected Pills, got {other:?}"),
+        }
+
+        // Collapsed while pinned to #8 (client-b): client-b is promoted to row 1
+        match plan_login_pills(
+            make(Some("c8")),
+            true,
+            false,
+            true,
+            Some("client-b"),
+            None,
+            false,
+        ) {
+            LoginFooterPlan::Pills(LoginPillsPlan {
+                visible,
+                hidden_count,
+                ..
+            }) => {
+                assert_eq!(visible[0].title, "client-b");
+                assert!(hidden_count > 0);
+            }
+            other => panic!("expected Pills, got {other:?}"),
+        }
+
+        // Expanded: all 10 logins shown with Less toggle
+        match plan_login_pills(
+            make(Some("c8")),
+            true,
+            false,
+            true,
+            Some("client-b"),
+            None,
+            true,
+        ) {
+            LoginFooterPlan::Pills(LoginPillsPlan {
+                visible,
+                hidden_count,
+                show_less,
+                ..
+            }) => {
+                assert_eq!(visible.len(), 10);
+                assert_eq!(hidden_count, 0);
+                assert!(show_less);
+            }
+            other => panic!("expected Pills, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pool_reset_summary_distinguishes_expiring_from_available() {
+        let mut a = account(
+            "codex-1",
+            "codex",
+            "alex@example.com",
+            None,
+            serde_json::Value::Null,
+        );
+        a.reset_hint = Some(crate::logins::ResetHint {
+            why: "expiring".into(),
+            available: 2,
+            next_expires_at: Some("2026-12-09T00:00:00.000Z".into()),
+        });
+        let mut b = account(
+            "claude-1",
+            "claude",
+            "sam@example.com",
+            None,
+            serde_json::Value::Null,
+        );
+        b.reset_hint = Some(crate::logins::ResetHint {
+            why: "out".into(),
+            available: 1,
+            next_expires_at: Some("2026-12-09T00:00:00.000Z".into()),
+        });
+        assert_eq!(
+            pool_reset_summary(&[&a, &b], &now()).as_deref(),
+            Some("2 resets expiring")
+        );
+        assert_eq!(
+            pool_reset_summary(&[&b], &now()).as_deref(),
+            Some("1 reset available")
+        );
+    }
+
+    #[test]
+    fn pill_tooltip_includes_name_usage_and_reset() {
+        let mut row = pill_row(
+            "c8",
+            "client-b",
+            Some(9.),
+            Some(ChipBadge::Low("9%".into())),
+            false,
+        );
+        row.reset = Some(ResetOffer {
+            action: crate::reset_hint::ResetAction::RedeemCodex,
+            words: "2 resets left".into(),
+            tip: String::new(),
+        });
+        assert_eq!(
+            pill_tooltip(&row),
+            "client-b \u{00B7} week 9% \u{00B7} 2 resets left"
         );
     }
 }

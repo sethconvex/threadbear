@@ -1,28 +1,41 @@
 // How many tokens each login has spent, by the hour, for the Usage panel's
 // charts (docs/protocol/settings.md, "Usage history"). Read from the CLIs' own
 // transcripts, so turns run outside Threadbear count too: Claude's
-// <configDir>/projects/**/*.jsonl and Codex's <configDir>/sessions and
-// archived_sessions. Only what's new since the last look is read, and the
-// hourly totals and where it got to in each file are kept in
-// <data dir>/token-tally.json, so a restart doesn't read everything again.
-// The parsing follows Token Stats' (mikerosoft-tools/token-stats,
-// UsageParsers.swift) so the two agree.
+// <configDir>/projects/**/*.jsonl, Codex's <configDir>/sessions and
+// archived_sessions, OpenCode's $XDG_DATA_HOME/opencode/opencode.db
+// (read-only, assistant steps' tokens, model and estimated USD cost only),
+// Grok's sessions' usage.json and Antigravity's conversation files
+// (token-tally-acp.ts).
+// Only what's new since the last look is read, and the hourly totals and
+// where it got to in each file are kept in <data dir>/token-tally.json, so a
+// restart doesn't read everything again. The Claude and Codex parsing follows
+// Token Stats' (mikerosoft-tools/token-stats, UsageParsers.swift) so the two
+// agree.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { openSqlite, type DatabaseSync } from './sqlite.ts';
 import type { Account, Provider } from './protocol.ts';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import crypto from 'node:crypto';
 import { readJsonSync } from './fsutil.ts';
+import { agyConversationFiles, grokUsageFiles, readAgyCalls, readGrokUsage, type Spent, type TallyFileStat } from './token-tally-acp.ts';
 
 export const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
-// How far back a file nobody has read yet is worth reading.
-export const FIRST_READ_DAYS = 14;
-// Hours older than this are dropped.
-export const KEEP_DAYS = 15;
-export const PASS_INTERVAL_MS = 60_000;
+// How far back a file nobody has read yet is worth reading: the Usage
+// panel's longest range, 90 days.
+const FIRST_READ_DAYS = 91;
+// Hours older than this are dropped. A token-tally.json kept for fewer days
+// (15 before 9 Dec 2026) is read again from scratch, as its cursors are past
+// the lines it left out.
+const KEEP_DAYS = 92;
+const PASS_INTERVAL_MS = 60_000;
 const CHUNK = 4 * 1024 * 1024;
+const OPENCODE_BATCH = 200;
+const OPENCODE_PENDING_TTL_MS = 2 * HOUR_MS;
+const OPENCODE_PENDING_MAX = 64;
 // While a long pass (the first) is under way, what it has done so far is
 // saved this often, so a restart part way through doesn't start again.
 const SAVE_EVERY_MS = 10_000;
@@ -38,12 +51,41 @@ const IDS_QUIET_MS = HOUR_MS;
 export type Counts = [number, number, number, number];
 // [startMs, input, output, cacheRead, cacheWrite]
 export type HourRow = [number, number, number, number, number];
+// [startMs, provider, model, costUsd, totalTokens]
+export type SpendRow = [number, string, string, number, number];
+
+type SpendBucket = { hour: number; provider: string; model: string; cost: number; tokens: number };
+
+type PendingOpencodeMsg = {
+  id: string;
+  hour: number;
+  provider: string;
+  model: string;
+  cost: number;
+  counts: Counts;
+  created: number;
+};
+
+type OpencodeCursor = {
+  account: string;
+  table: 'session_message' | 'message';
+  ino: number;
+  dbMtimeMs: number;
+  dbSize: number;
+  walMtimeMs: number;
+  walSize: number;
+  lastRowid: number;
+  lastId: string;
+  pending: PendingOpencodeMsg[];
+};
 
 type Cursor = {
   account: string;
   size: number;
   mtimeMs: number;
-  offset: number; // the end of the last whole line read
+  // The end of the last whole line read. Grok: the last turn counted.
+  // Antigravity: the next row to read.
+  offset: number;
   // Claude: the newest message ids, with what each has counted so far and
   // the hour it went into.
   ids?: [string, number, ...Counts][];
@@ -53,10 +95,15 @@ type Cursor = {
 
 type TallyFile = {
   version: 1;
+  // KEEP_DAYS when it was written; absent means 15.
+  keepDays?: number;
   ready: boolean;
   // accountId -> [startMs, ...Counts][]
   hours: Record<string, HourRow[]>;
+  // accountId -> [startMs, provider, model, costUsd, totalTokens][]
+  spend?: Record<string, SpendRow[]>;
   files: Record<string, Cursor>;
+  opencode?: OpencodeCursor;
 };
 
 // Searching a whole transcript for a marker is slow (JSON is full of the
@@ -72,11 +119,14 @@ export type TallyAccount = Pick<Account, 'id' | 'provider' | 'configDir'>;
 
 export class TokenTally {
   private file: string;
+  private opencodeDb?: string;
   private clock: Clock;
   private log: Logger;
   private accounts: () => TallyAccount[];
   private hours = new Map<string, Map<number, Counts>>();
+  private spend = new Map<string, Map<string, SpendBucket>>();
   private cursors = new Map<string, Cursor>();
+  private opencodeCursor?: OpencodeCursor;
   private ready = false;
   private timer?: TimerHandle;
   private running = false;
@@ -88,13 +138,14 @@ export class TokenTally {
   private dirty = false;
   private saving: Promise<void> = Promise.resolve();
 
-  constructor(o: { dataDir: string; clock: Clock; log: Logger; accounts: () => TallyAccount[] }) {
+  constructor(o: { dataDir: string; clock: Clock; log: Logger; accounts: () => TallyAccount[]; opencodeDb?: string }) {
     this.file = path.join(o.dataDir, 'token-tally.json');
+    this.opencodeDb = o.opencodeDb;
     this.clock = o.clock;
     this.log = o.log;
     this.accounts = o.accounts;
     const saved = readJsonSync<TallyFile>(this.file);
-    if (saved?.version === 1) {
+    if (saved?.version === 1 && (saved.keepDays ?? 15) >= KEEP_DAYS) {
       this.ready = saved.ready === true;
       for (const [id, rows] of Object.entries(saved.hours ?? {})) {
         if (!Array.isArray(rows)) continue;
@@ -102,8 +153,21 @@ export class TokenTally {
         for (const r of rows) if (Array.isArray(r) && r.length === 5) m.set(r[0], [r[1], r[2], r[3], r[4]]);
         this.hours.set(id, m);
       }
+      for (const [id, rows] of Object.entries(saved.spend ?? {})) {
+        if (!Array.isArray(rows)) continue;
+        const m = new Map<string, SpendBucket>();
+        for (const r of rows) {
+          if (Array.isArray(r) && r.length === 5 && typeof r[0] === 'number' && typeof r[1] === 'string' && typeof r[2] === 'string' && typeof r[3] === 'number' && typeof r[4] === 'number') {
+            m.set(spendKey(r[0], r[1], r[2]), { hour: r[0], provider: r[1], model: r[2], cost: r[3], tokens: r[4] });
+          }
+        }
+        if (m.size) this.spend.set(id, m);
+      }
       for (const [key, c] of Object.entries(saved.files ?? {})) {
         if (c && typeof c.offset === 'number' && typeof c.account === 'string') this.cursors.set(key, c);
+      }
+      if (saved.opencode && typeof saved.opencode.account === 'string' && typeof saved.opencode.lastRowid === 'number' && Array.isArray(saved.opencode.pending)) {
+        this.opencodeCursor = saved.opencode;
       }
     }
   }
@@ -146,6 +210,19 @@ export class TokenTally {
     return out;
   }
 
+  // Hourly API spend by upstream provider and model since `since`, oldest first.
+  spendRows(since: number): { accountId: string; hours: SpendRow[] }[] {
+    const out: { accountId: string; hours: SpendRow[] }[] = [];
+    for (const [accountId, m] of this.spend) {
+      const hours = [...m.values()]
+        .filter((b) => b.hour + HOUR_MS > since && (b.cost > 0 || b.tokens > 0))
+        .sort((a, b) => a.hour - b.hour || a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model))
+        .map((b) => [b.hour, b.provider, b.model, round6(b.cost), b.tokens] as SpendRow);
+      if (hours.length) out.push({ accountId, hours });
+    }
+    return out;
+  }
+
   // One look now, for tests and `tb`; resolves when it's done.
   async pass(): Promise<void> {
     if (this.passing) return this.passing;
@@ -171,7 +248,42 @@ export class TokenTally {
     const seenRoots = new Set<string>();
     const seenFiles = new Set<string>();
     for (const account of this.accounts()) {
-      // The ACP agents keep no transcripts in a form this can read.
+      if (account.provider === 'opencode') {
+        const dbPath = this.opencodeDb ?? defaultOpencodeDb();
+        let realDb: string;
+        try {
+          realDb = await fs.promises.realpath(dbPath);
+        } catch {
+          continue; // not there
+        }
+        if (seenRoots.has(realDb)) continue;
+        seenRoots.add(realDb);
+        await this.readOpencode(account, realDb, now, keepFrom);
+        if (this.stopped) return;
+        continue;
+      }
+      if (account.provider === 'grok' || account.provider === 'antigravity') {
+        const grok = account.provider === 'grok';
+        // `agy` keeps its conversations beside the ACP server's.
+        const roots = grok ? [path.join(account.configDir, 'sessions')] : [path.join(account.configDir, 'conversations'), path.join(path.dirname(account.configDir), 'antigravity-cli', 'conversations')];
+        for (const root of roots) {
+          let real: string;
+          try {
+            real = await fs.promises.realpath(root);
+          } catch {
+            continue; // not there
+          }
+          if (seenRoots.has(real)) continue;
+          seenRoots.add(real);
+          for await (const file of grok ? grokUsageFiles(real) : agyConversationFiles(real)) {
+            if (this.stopped) return;
+            await this.readAcpFile(account, file, firstCutoff, keepFrom);
+            if (this.dirty && this.clock.now() - this.savedAt >= SAVE_EVERY_MS) this.save();
+          }
+        }
+        continue;
+      }
+      // Cursor keeps no transcripts in a form this can read.
       if (account.provider !== 'claude' && account.provider !== 'codex') continue;
       const roots =
         account.provider === 'codex'
@@ -246,11 +358,216 @@ export class TokenTally {
     this.dirty = true;
   }
 
+  // A Grok session's usage.json or an Antigravity conversation: what its
+  // turns spent since the last look.
+  private async readAcpFile(account: TallyAccount, file: TallyFileStat, firstCutoff: number, keepFrom: number): Promise<void> {
+    let c = this.cursors.get(file.path);
+    if (c && c.size === file.size && c.mtimeMs === file.mtimeMs) return;
+    if (!c && file.mtimeMs < firstCutoff) return;
+    if (!c || c.account !== account.id) c = { account: account.id, size: 0, mtimeMs: 0, offset: 0 };
+    let spent: Spent[];
+    if (account.provider === 'grok') {
+      const read = readGrokUsage(file.path, c.offset);
+      if (!read) return; // half written: next time
+      spent = read.turns;
+      c.offset = read.upTo;
+    } else {
+      // Against the wall clock, as mtimes are.
+      const read = await readAgyCalls(file.path, c.offset, Date.now() - file.mtimeMs > IDS_QUIET_MS, file.wal);
+      // Not a conversation, or damaged: left alone until it changes.
+      spent = read?.calls ?? [];
+      if (read) c.offset = read.next;
+    }
+    for (const s of spent) {
+      if (s.at < keepFrom) continue;
+      this.addTo(account.id, Math.floor(s.at / HOUR_MS) * HOUR_MS, s.counts);
+    }
+    c.size = file.size;
+    c.mtimeMs = file.mtimeMs;
+    this.cursors.set(file.path, c);
+    this.dirty = true;
+  }
+
+  private async readOpencode(account: TallyAccount, dbPath: string, now: number, keepFrom: number): Promise<void> {
+    let dbStat: fs.Stats;
+    try {
+      dbStat = fs.statSync(dbPath);
+      if (!dbStat.isFile()) return;
+    } catch {
+      return;
+    }
+    let walMtimeMs = 0;
+    let walSize = 0;
+    try {
+      const ws = fs.statSync(`${dbPath}-wal`);
+      walMtimeMs = ws.mtimeMs;
+      walSize = ws.size;
+    } catch {
+      // No WAL file right now.
+    }
+    const have = this.opencodeCursor;
+    if (
+      have &&
+      have.account === account.id &&
+      have.ino === dbStat.ino &&
+      have.dbMtimeMs === dbStat.mtimeMs &&
+      have.dbSize === dbStat.size &&
+      have.walMtimeMs === walMtimeMs &&
+      have.walSize === walSize &&
+      have.pending.length === 0
+    ) {
+      return;
+    }
+    let db: DatabaseSync;
+    try {
+      db = openSqlite(dbPath, { readOnly: true, timeout: 1000 });
+    } catch (err) {
+      this.log.warn('token tally: could not open OpenCode db', { file: dbPath, error: String(err) });
+      return;
+    }
+    try {
+      const table = opencodeTable(db);
+      if (!table) return;
+      const maxRow = db.prepare(`SELECT max(rowid) AS maxRowid FROM ${table}`).get() as { maxRowid?: unknown } | undefined;
+      const maxRowid = typeof maxRow?.maxRowid === 'number' ? maxRow.maxRowid : 0;
+      let anchorOk = false;
+      if (have && have.account === account.id && have.ino === dbStat.ino && have.table === table && have.lastRowid <= maxRowid) {
+        if (!have.lastId) {
+          anchorOk = true;
+        } else {
+          const anchor = db.prepare(`SELECT id FROM ${table} WHERE rowid = ?`).get(have.lastRowid) as { id?: unknown } | undefined;
+          anchorOk = anchor?.id === have.lastId;
+        }
+      }
+      let cursor: OpencodeCursor;
+      if (!anchorOk) {
+        this.hours.delete(account.id);
+        this.spend.delete(account.id);
+        const minRow = db.prepare(`SELECT min(rowid) AS minRowid FROM ${table} WHERE time_created >= ?`).get(keepFrom) as { minRowid?: unknown } | undefined;
+        const startRowid = typeof minRow?.minRowid === 'number' ? minRow.minRowid - 1 : maxRowid;
+        cursor = {
+          account: account.id,
+          table,
+          ino: dbStat.ino,
+          dbMtimeMs: dbStat.mtimeMs,
+          dbSize: dbStat.size,
+          walMtimeMs,
+          walSize,
+          lastRowid: Math.max(0, startRowid),
+          lastId: '',
+          pending: [],
+        };
+      } else {
+        cursor = { ...have!, pending: [...have!.pending] };
+      }
+
+      const nextPending: PendingOpencodeMsg[] = [];
+      if (cursor.pending.length > 0) {
+        const byId = db.prepare(`SELECT id, time_created, data FROM ${table} WHERE id = ?`);
+        for (const prev of cursor.pending) {
+          if (this.stopped) return;
+          const row = byId.get(prev.id) as { id?: unknown; time_created?: unknown; data?: unknown } | undefined;
+          if (!row || typeof row.data !== 'string') continue;
+          const parsed = parseOpencodeMessage(table, row.data);
+          if (!parsed) continue;
+          const provider = parsed.provider || prev.provider;
+          const model = parsed.model || prev.model;
+          const dCost = Math.max(0, parsed.cost - prev.cost);
+          const dCounts: Counts = [
+            Math.max(0, parsed.counts[0] - prev.counts[0]),
+            Math.max(0, parsed.counts[1] - prev.counts[1]),
+            Math.max(0, parsed.counts[2] - prev.counts[2]),
+            Math.max(0, parsed.counts[3] - prev.counts[3]),
+          ];
+          const dTokens = sumCounts(dCounts);
+          if (prev.hour + HOUR_MS > keepFrom) {
+            if (dTokens > 0) this.addTo(account.id, prev.hour, dCounts);
+            if (dCost > 0 || dTokens > 0) this.addSpend(account.id, prev.hour, provider, model, dCost, dTokens);
+          }
+          const updated: PendingOpencodeMsg = {
+            id: prev.id,
+            hour: prev.hour,
+            provider,
+            model,
+            cost: Math.max(prev.cost, parsed.cost),
+            counts: [
+              Math.max(prev.counts[0], parsed.counts[0]),
+              Math.max(prev.counts[1], parsed.counts[1]),
+              Math.max(prev.counts[2], parsed.counts[2]),
+              Math.max(prev.counts[3], parsed.counts[3]),
+            ],
+            created: prev.created,
+          };
+          if (!parsed.done && now - prev.created < OPENCODE_PENDING_TTL_MS) nextPending.push(updated);
+        }
+      }
+
+      const where = table === 'session_message' ? `type = 'assistant' AND ` : '';
+      const batchStmt = db.prepare(`SELECT rowid, id, time_created, data FROM ${table} WHERE ${where}rowid > ? ORDER BY rowid ASC LIMIT ${OPENCODE_BATCH}`);
+      while (!this.stopped) {
+        const rows = batchStmt.all(cursor.lastRowid) as { rowid?: unknown; id?: unknown; time_created?: unknown; data?: unknown }[];
+        if (rows.length === 0) break;
+        for (const row of rows) {
+          if (typeof row.rowid !== 'number' || typeof row.id !== 'string' || typeof row.time_created !== 'number' || typeof row.data !== 'string') continue;
+          cursor.lastRowid = row.rowid;
+          cursor.lastId = row.id;
+          const parsed = parseOpencodeMessage(table, row.data);
+          if (!parsed) continue;
+          const hour = Math.floor(row.time_created / HOUR_MS) * HOUR_MS;
+          const totalTokens = sumCounts(parsed.counts);
+          if (hour + HOUR_MS > keepFrom) {
+            if (totalTokens > 0) this.addTo(account.id, hour, parsed.counts);
+            if (parsed.cost > 0 || totalTokens > 0) this.addSpend(account.id, hour, parsed.provider, parsed.model, parsed.cost, totalTokens);
+            if (!parsed.done && now - row.time_created < OPENCODE_PENDING_TTL_MS) {
+              nextPending.push({
+                id: row.id,
+                hour,
+                provider: parsed.provider,
+                model: parsed.model,
+                cost: parsed.cost,
+                counts: parsed.counts,
+                created: row.time_created,
+              });
+            }
+          }
+        }
+        if (rows.length < OPENCODE_BATCH) break;
+        await new Promise((r) => setImmediate(r));
+      }
+      if (this.stopped) return;
+      if (nextPending.length > OPENCODE_PENDING_MAX) nextPending.splice(0, nextPending.length - OPENCODE_PENDING_MAX);
+      cursor.pending = nextPending;
+      cursor.dbMtimeMs = dbStat.mtimeMs;
+      cursor.dbSize = dbStat.size;
+      cursor.walMtimeMs = walMtimeMs;
+      cursor.walSize = walSize;
+      this.opencodeCursor = cursor;
+      this.dirty = true;
+    } catch (err) {
+      this.log.warn('token tally: could not read OpenCode db', { file: dbPath, error: String(err) });
+    } finally {
+      db.close();
+    }
+  }
+
   private addTo(accountId: string, hour: number, counts: Counts): void {
     let m = this.hours.get(accountId);
     if (!m) this.hours.set(accountId, (m = new Map()));
     const have = m.get(hour) ?? [0, 0, 0, 0];
     m.set(hour, [have[0] + counts[0], have[1] + counts[1], have[2] + counts[2], have[3] + counts[3]]);
+  }
+
+  private addSpend(accountId: string, hour: number, provider: string, model: string, cost: number, tokens: number): void {
+    let m = this.spend.get(accountId);
+    if (!m) this.spend.set(accountId, (m = new Map()));
+    const key = spendKey(hour, provider, model);
+    const have = m.get(key);
+    if (have) {
+      have.cost += cost;
+      have.tokens += tokens;
+    } else {
+      m.set(key, { hour, provider, model, cost, tokens });
+    }
   }
 
   private prune(keepFrom: number): void {
@@ -262,6 +579,15 @@ export class TokenTally {
         }
       }
       if (m.size === 0) this.hours.delete(id);
+    }
+    for (const [id, m] of this.spend) {
+      for (const [key, b] of m) {
+        if (b.hour + HOUR_MS <= keepFrom) {
+          m.delete(key);
+          this.dirty = true;
+        }
+      }
+      if (m.size === 0) this.spend.delete(id);
     }
   }
 
@@ -277,11 +603,24 @@ export class TokenTally {
     // Against the wall clock, as mtimes are.
     const wall = Date.now();
     for (const c of this.cursors.values()) if (c.ids && wall - c.mtimeMs > IDS_QUIET_MS) delete c.ids;
+    const spendObj = Object.fromEntries(
+      [...this.spend]
+        .map(([id, m]) => [
+          id,
+          [...m.values()]
+            .sort((a, b) => a.hour - b.hour || a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model))
+            .map((b) => [b.hour, b.provider, b.model, round6(b.cost), b.tokens] as SpendRow),
+        ])
+        .filter(([, rows]) => (rows as SpendRow[]).length > 0),
+    );
     const doc: TallyFile = {
       version: 1,
+      keepDays: KEEP_DAYS,
       ready: this.ready,
       hours: Object.fromEntries([...this.hours].map(([id, m]) => [id, [...m].sort((a, b) => a[0] - b[0]).map(([h, c]) => [h, ...c] as HourRow)])),
+      ...(Object.keys(spendObj).length > 0 ? { spend: spendObj } : {}),
       files: Object.fromEntries(this.cursors),
+      ...(this.opencodeCursor ? { opencode: this.opencodeCursor } : {}),
     };
     const data = JSON.stringify(doc) + '\n';
     // Written off the event loop and without an fsync (about 2 MB, once a
@@ -298,7 +637,7 @@ export class TokenTally {
       })
       .catch((err) => {
         this.log.warn('token tally: could not write token-tally.json', { error: String(err) });
-        void fs.promises.rm(tmp, { force: true });
+        void fs.promises.rm(tmp, { force: true }).catch(() => {});
       });
   }
 }
@@ -350,7 +689,7 @@ async function* walkJsonl(dir: string, seen = new Set<string>()): AsyncGenerator
 // Reads `file` from `offset` to `size`, calling `onLine` for each whole line
 // with `marker` in it. Returns the offset after the last whole line, so a
 // line still being written is read next time.
-export async function readLines(file: string, offset: number, size: number, marker: Buffer, onLine: (line: Buffer) => void): Promise<number> {
+async function readLines(file: string, offset: number, size: number, marker: Buffer, onLine: (line: Buffer) => void): Promise<number> {
   if (offset >= size) return offset;
   const fh = await fs.promises.open(file, 'r');
   try {
@@ -451,4 +790,58 @@ function codexLine(line: Buffer, c: Cursor, add: (at: number, counts: Counts) =>
   c.prev = now;
   if (d.every((v) => v === 0)) return;
   add(Date.parse(root.timestamp), [Math.max(0, d[0] - d[1]), d[3], d[1], d[2]]);
+}
+
+function defaultOpencodeDb(): string {
+  const dataHome = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
+  return path.join(dataHome, 'opencode', 'opencode.db');
+}
+
+function opencodeTable(db: DatabaseSync): 'session_message' | 'message' | undefined {
+  const rows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_message', 'message')").all() as { name?: unknown }[];
+  const names = new Set(rows.map((r) => r.name));
+  if (names.has('session_message')) return 'session_message';
+  if (names.has('message')) return 'message';
+  return undefined;
+}
+
+type ParsedOpencode = { provider: string; model: string; cost: number; counts: Counts; done: boolean };
+
+function parseOpencodeMessage(table: 'session_message' | 'message', raw: string): ParsedOpencode | undefined {
+  let d: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return undefined;
+    d = parsed as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+  if (table === 'message' && d.role !== 'assistant') return undefined;
+  const modelObj = d.model && typeof d.model === 'object' ? (d.model as Record<string, unknown>) : undefined;
+  const provider = typeof (table === 'session_message' ? modelObj?.providerID : d.providerID) === 'string' ? String(table === 'session_message' ? modelObj?.providerID : d.providerID) : '';
+  const model = typeof (table === 'session_message' ? modelObj?.id : d.modelID) === 'string' ? String(table === 'session_message' ? modelObj?.id : d.modelID) : '';
+  const cost = Math.max(0, num(d.cost));
+  const t = d.tokens && typeof d.tokens === 'object' ? (d.tokens as Record<string, unknown>) : undefined;
+  const cache = t?.cache && typeof t.cache === 'object' ? (t.cache as Record<string, unknown>) : undefined;
+  const counts: Counts = [
+    Math.max(0, num(t?.input)),
+    Math.max(0, num(t?.output)) + Math.max(0, num(t?.reasoning)),
+    Math.max(0, num(cache?.read)),
+    Math.max(0, num(cache?.write)),
+  ];
+  const time = d.time && typeof d.time === 'object' ? (d.time as Record<string, unknown>) : undefined;
+  const done = Boolean(d.finish || time?.completed);
+  return { provider, model, cost, counts, done };
+}
+
+function spendKey(hour: number, provider: string, model: string): string {
+  return `${hour}\0${provider}\0${model}`;
+}
+
+function sumCounts(c: Counts): number {
+  return c[0] + c[1] + c[2] + c[3];
+}
+
+function round6(n: number): number {
+  return Math.round(n * 1e6) / 1e6;
 }

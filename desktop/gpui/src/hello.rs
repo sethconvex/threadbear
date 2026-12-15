@@ -201,10 +201,8 @@ impl Threadbear {
             composer.update(cx, |c, cx| c.focus(window, cx));
             crate::web_panels::keyboard_to_app(window);
         }
-        if std::mem::take(&mut self.hello.open_connectors)
-            && !self.activity_panel_showing(crate::shell::CONNECTORS, cx)
-        {
-            self.toggle_under_threads(crate::shell::CONNECTORS, cx);
+        if std::mem::take(&mut self.hello.open_connectors) {
+            self.open_settings(Some(crate::settings_window::Tab::Connectors), cx);
         }
         if self.setup_checklist().left() > 0 {
             self.show_setup(cx);
@@ -877,8 +875,7 @@ impl Threadbear {
 
     fn render_hello_folder(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let folder = self
-            .runner_settings
-            .as_ref()
+            .runner_settings()
             .and_then(|s| s["defaultCwd"].as_str())
             .unwrap_or("")
             .to_owned();
@@ -1041,7 +1038,7 @@ impl Threadbear {
     }
 
     fn render_hello_extras(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let settings = self.runner_settings.clone().unwrap_or(Value::Null);
+        let settings = self.runner_settings().cloned().unwrap_or(Value::Null);
         let mut rows = vec![];
         if let Some(on) = settings["labReview"].as_bool() {
             let switch = switch(

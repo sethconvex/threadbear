@@ -11,8 +11,8 @@ import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 
-export const HISTORY_KINDS = ['five_hour', 'weekly'] as const;
-export type HistoryKind = (typeof HISTORY_KINDS)[number] | 'weekly_model';
+const HISTORY_KINDS = ['five_hour', 'weekly'] as const;
+type HistoryKind = (typeof HISTORY_KINDS)[number] | 'weekly_model';
 // A model's own week ("Weekly Fable") is kept too, so the Usage panel can
 // chart it like the main week. There can be several (Opus, Sonnet, Fable),
 // so each is kept under "weekly_model:<title>" and goes out with its title.
@@ -28,8 +28,8 @@ function kindOf(key: Key): { kind: HistoryKind; title?: string } {
 export type HistoryRow = { accountId: string; kind: HistoryKind; title?: string; samples: Sample[] };
 export type Sample = [number, number]; // [atMs, remainingPercent]
 
-export const HISTORY_DAYS = 8;
-export const MIN_MOVE = 0.5;
+const HISTORY_DAYS = 8;
+const MIN_MOVE = 0.5;
 export const MAX_GAP_MS = 30 * 60_000;
 // Samples come in bursts (every reading of a busy thread); the file is
 // written once they settle.
@@ -66,6 +66,7 @@ export class UsageHistory {
   observe(accountId: string, usage: AccountUsage | undefined): void {
     if (!usage) return;
     const now = this.clock.now();
+    const readAt = Date.parse(usage.readAt);
     let changed = false;
     const seen = new Set<Key>();
     for (const w of usage.windows) {
@@ -78,9 +79,15 @@ export class UsageHistory {
       if (!list) m.set(kind, (list = []));
       const last = list[list.length - 1];
       const pct = Math.round(w.remainingPercent * 10) / 10;
-      // A jump up is a reset, which a move of half a point covers.
-      if (last && Math.abs(pct - last[1]) < MIN_MOVE && now - last[0] < MAX_GAP_MS) continue;
       if (last && now < last[0]) continue; // the clock went back
+      // A jump up is a reset, which a move of half a point covers.
+      const moved = !last || Math.abs(pct - last[1]) >= MIN_MOVE;
+      if (!moved) {
+        if (now - last[0] < MAX_GAP_MS) continue;
+        // Flat-line samples only belong while fresh readings keep arriving:
+        // another account changing must not stamp flat points for an unpolled login.
+        if (usage.stale || !Number.isFinite(readAt) || readAt <= last[0] || now - readAt >= MAX_GAP_MS) continue;
+      }
       list.push([now, pct]);
       changed = true;
     }

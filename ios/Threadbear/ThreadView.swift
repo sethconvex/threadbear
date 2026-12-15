@@ -3,10 +3,8 @@ import ThreadbearKit
 
 struct ThreadView: View {
     @Environment(AppModel.self) private var model
-    @Environment(QuickAskModel.self) private var quick
     @Environment(\.dismiss) private var dismiss
-    /// In a quick ask's thread, the keyboard's been asked for in place of the big mic.
-    @State private var typing = false
+    @Environment(\.scenePhase) private var scenePhase
     let threadId: String
     @State private var detail: ThreadDetail?
     @State private var loaded = false
@@ -24,7 +22,11 @@ struct ThreadView: View {
     @State private var gone: [WaitingSend] = []
     @State private var hibernateTarget: PhoneThread?
     @State private var renameTarget: PhoneThread?
-    @State private var markedSeen = false
+    /// The share sheet (sharing by link) is open.
+    @State private var shareShown = false
+    /// The model picker sheet (pool, provider, model, effort, login) is open.
+    @State private var modelPickerShown = false
+    @State private var markSeenGate = MarkSeenGate()
     /// The oldest seq when "Load earlier" was tapped, until older messages
     /// arrive (the oldest seq changes) or the runner says it couldn't.
     /// (A backend before API 2.)
@@ -54,6 +56,9 @@ struct ThreadView: View {
     /// they're sent; the composer sends them along with what's typed.
     @State private var picks: [Int: Int] = [:]
     @State private var pickedFor: Double?
+    /// The card of asks' Add details box: sent after the picks, before
+    /// anything typed in the composer, and kept if the send's refused.
+    @State private var askNote = ""
     /// Follow-ups ticked on the done card, and the reply it's under.
     @State private var nextPicks: Set<Int> = []
     @State private var nextPickedFor: Int?
@@ -76,6 +81,7 @@ struct ThreadView: View {
     @State private var designReviewShown: DesignReviewTarget?
     @State private var designReviewDrafts: [String: DesignReviewDraft] = [:]
     @Environment(\.pushThread) private var pushThread
+    @State private var projectShown: ProjectTarget?
     static let firstPage = 80
     static let morePerPage = 200
 
@@ -96,13 +102,26 @@ struct ThreadView: View {
             if let thread = detail?.thread {
                 // The Mac's header: the project's icon (or a folder) before the title.
                 ToolbarItem(placement: .principal) {
-                    HStack(spacing: 6) {
+                    let header = HStack(spacing: 6) {
                         ProjectIconView(project: thread.projects?.first.flatMap { model.project($0.id, runnerId: thread.runnerId) }, title: thread.projects?.first?.title, size: 20)
                         Text(model.title(of: thread))
                             .font(.headline)
                             .lineLimit(1)
                     }
-                    .accessibilityElement(children: .combine)
+                    // Its project's State and tasks (ProjectSheet.swift).
+                    if model.hasProjectTasks, let p = thread.projects?.first {
+                        Button { projectShown = ProjectTarget(runnerId: thread.runnerId, projectId: p.id) } label: {
+                            HStack(spacing: 3) {
+                                header
+                                Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityHint("Shows \(p.title)'s State and tasks")
+                    } else {
+                        header.accessibilityElement(children: .combine)
+                    }
                 }
                 if model.hasDesignReviews && (thread.pendingReviews ?? 0) > 0 {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -114,19 +133,79 @@ struct ThreadView: View {
                 menu(model.shown(thread))
             }
         }
-        .sheet(item: $designReviewShown) { target in
+        .fullScreenCover(item: $designReviewShown) { target in
             DesignReviewsView(threadId: threadId, reviewId: target.id, drafts: $designReviewDrafts)
         }
         .hibernateDialog(for: $hibernateTarget, leaving: { dismiss() })
         .renameDialog(for: $renameTarget)
+        .sheet(item: $projectShown) { target in
+            ProjectSheet(target: target) { pushThread($0) }
+        }
+        .sheet(isPresented: $shareShown) {
+            // The live row, so the sheet follows the runner's answer.
+            if let thread = detail?.thread { ShareThreadSheet(thread: model.shown(thread)) }
+        }
+        .sheet(isPresented: $modelPickerShown) {
+            if let thread = detail?.thread {
+                let shownThread = model.shown(thread)
+                let ctx = model.modelPickerContext(for: shownThread)
+                ModelPickerSheet(
+                    context: ctx,
+                    now: model.now,
+                    initiallyExpandedLogin: model.expandsLoginAtLaunch,
+                    starredModels: model.starredModels,
+                    onToggleStar: { provider, id in
+                        model.toggleStarredModel(provider: provider, id: id)
+                    },
+                    onPickModel: { row, column, provider in
+                        if let change = ctx.changeForPickingModel(row: row, column: column, provider: provider) {
+                            model.updateSettings(threadId: thread.threadId, change: change)
+                        }
+                    },
+                    onPickEffort: { level in
+                        if ctx.effectiveEffort != level || ctx.effort != level {
+                            model.updateSettings(threadId: thread.threadId, change: ctx.changeForEffort(level))
+                        }
+                    },
+                    onPickLogin: { accountId, column in
+                        if let change = ctx.changeForLogin(accountId: accountId, column: column) {
+                            model.updateSettings(threadId: thread.threadId, change: change)
+                        }
+                    }
+                )
+            }
+        }
         // model.connection in each id: a fresh Convex client after the app
         // comes back from the background, so these follow it, not the old one.
         .task(id: "\(threadId):\(model.connection)") { await follow() }
         // Opening a thread takes its notification down, as on Android.
         .task(id: threadId) { if !model.isFake { await DeliveredNotifications.clear(threadId: threadId) } }
+        // While it's on screen with the app in front, its pushes skip this
+        // phone: said every 30 s, and cleared on leaving it, going to the
+        // background or locking (phone:setViewing). A killed app stops
+        // counting after 90 s by itself.
+        .task(id: "\(threadId):\(scenePhase == .active)") {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled {
+                model.viewing(threadId, open: true)
+                try? await Task.sleep(for: .seconds(30))
+            }
+            model.viewing(threadId, open: false)
+        }
         .task {
             if model.isFake, ProcessInfo.processInfo.arguments.contains("-ThreadbearReview") {
                 designReviewShown = DesignReviewTarget(id: "sample-review")
+            }
+            // For sim-shots.sh: the share sheet open, the thread shared.
+            if model.isFake, ProcessInfo.processInfo.arguments.contains("-ThreadbearShare") {
+                for _ in 0..<50 where detail == nil { try? await Task.sleep(for: .milliseconds(100)) }
+                if let thread = detail?.thread, thread.share?.isOn != true { model.share(thread, .on) }
+                shareShown = true
+            }
+            if model.isFake, model.opensModelPickerAtLaunch {
+                for _ in 0..<50 where detail == nil { try? await Task.sleep(for: .milliseconds(100)) }
+                model.opensModelPickerAtLaunch = false
+                modelPickerShown = true
             }
             // For sim-shots.sh: a reply box with something typed in.
             if let text = model.draftText {
@@ -155,13 +234,23 @@ struct ThreadView: View {
         // From API 2 the page from phone:messages (tool lines included);
         // until it arrives, and on an older backend, phone:thread's messages.
         let messages = history.live != nil ? history.messages : detail.messages
-        let items = Turns.fold(messages, busy: thread.isBusy)
+        let keepTurn: String? = switch thread.status {
+        case .error, .stopped, .waiting:
+            messages.last { $0.role != .note }?.turn
+        default:
+            (thread.needs == "you" || (thread.review?.findings.contains { $0.outcome == "left" } ?? false))
+                ? (thread.cardTurn ?? messages.last { $0.role != .note }?.turn)
+                : nil
+        }
+        let items = Turns.fold(messages, busy: thread.isBusy, keepTurn: keepTurn)
         let pictures = ThreadPictures(history.images)
         let pins = pictures.pinned(in: items)
         let paged = model.hasMessagePages && history.live != nil
         let canLoadMore = paged ? history.hasMore : thread.hasEarlier(than: detail.messages.first?.seq)
         // Paged: a chunk has been asked for, or is waiting for the list to
         // stop, and isn't shown yet.
+        // The message the thread opened with stays open: it sets the thread up.
+        let opening = FoldedMessage.openingSeq(messages, atStart: !canLoadMore)
         let loadingMore = paged ? (loadingChunk || heldPage != nil || heldChunk != nil) : loadingBefore == detail.messages.first?.seq
         return ScrollViewReader { proxy in
             ScrollView {
@@ -190,14 +279,15 @@ struct ThreadView: View {
                         }
                     }
                     // Another lab's review goes over its turn's reply, as on the Mac (backend API 76).
-                    let reviewAt = thread.review == nil ? nil : LabReviewText.replySeq(in: messages, cardTurn: thread.cardTurn)
+                    let reviewAt = thread.review == nil ? nil : LabReviewText.replySeq(in: messages, cardTurn: thread.cardTurn, items: items)
                     ForEach(items) { item in
                         switch item {
                         case let .message(message) where message.plan: PlanCard(message: message)
                         case let .message(message) where message.seq == reviewAt:
                             if let review = thread.review { ReviewRow(review: review, openThread: { pushThread($0) }) }
-                            MessageView(message: message, pinned: pins.under[message.seq] ?? [])
-                        case let .message(message): MessageView(message: message, pinned: pins.under[message.seq] ?? [])
+                            MessageView(message: message, pinned: pins.under[message.seq] ?? [], folds: message.folds && message.seq != opening)
+                        case let .message(message):
+                            MessageView(message: message, pinned: pins.under[message.seq] ?? [], folds: message.folds && message.seq != opening)
                         case let .tools(run): ToolRunView(items: run)
                         case let .worked(worked): WorkedView(worked: worked)
                         case let .gap(gap): GapView(gap: gap)
@@ -218,18 +308,30 @@ struct ThreadView: View {
                             // Its own state per question: a tapped button doesn't carry over to the next.
                             .id(pending.id)
                             .transition(Juice.cardGoes)
-                    } else if thread.isBusy || thread.working != nil {
-                        WorkingLine(text: thread.working)
+                    } else if thread.isBusy || (thread.working != nil && !asksShowing(thread)) {
+                        WorkingLine(text: thread.working, since: thread.isBusy && history.live != nil ? Turns.liveStart(messages) : nil)
                             .id("working:\(thread.status == .running)")
                     } else if let asks = thread.asks, !asks.isEmpty, showsAsks(thread) {
-                        AsksCard(asks: asks, picks: $picks, busy: sendingCard) {
+                        // A finished turn's card shows while its sub-agents
+                        // still work, with their line above it, as on the Mac.
+                        // The working line alone hid it on 26 Nov.
+                        if let working = thread.working { WorkingLine(text: working) }
+                        AsksCard(asks: asks, picks: $picks, note: $askNote, busy: sendingCard) {
                             sendCard(thread, lastSeq: messages.last?.seq)
                         }
                         .onChange(of: thread.asksSeq, initial: true) {
                             // A new card starts with nothing picked.
-                            if pickedFor != thread.asksSeq { picks = [:]; pickedFor = thread.asksSeq }
+                            if pickedFor != thread.asksSeq { picks = [:]; askNote = ""; pickedFor = thread.asksSeq }
                         }
                         .transition(Juice.cardGoes)
+                    } else if thread.waitingForRoom != nil, thread.archivedAt == nil, !InboxSections.isSnoozed(thread, now: model.now) {
+                        Label(RowStatus.waitingForRoomBanner(thread, now: model.now), systemImage: "clock")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else if thread.waitingForNetwork != nil {
+                        Label("Waiting for connection. Carries on by itself once it's back.", systemImage: "wifi.slash")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     } else if thread.status == .error {
                         Label("The last turn failed. Send a message to try again.", systemImage: "exclamationmark.triangle")
                             .font(.subheadline)
@@ -237,10 +339,11 @@ struct ThreadView: View {
                     } else if isDone(thread, messages: messages) {
                         // Ticked follow-ups go from the card's Send on their
                         // own; anything typed stays in the box for later.
-                        DoneCard(next: thread.next ?? [], looseEnds: thread.looseEnds ?? [], openThread: { pushThread($0) }, picked: $nextPicks, busy: sendingCard) {
+                        // Already archived, its button takes it back to the inbox (26 Nov).
+                        DoneCard(next: thread.next ?? [], nextPick: thread.nextPick, nextSuggested: thread.nextSuggestedIndex, looseEnds: thread.looseEnds ?? [], openThread: { pushThread($0) }, picked: $nextPicks, busy: sendingCard, archived: thread.archivedAt != nil) {
                             sendCard(thread, lastSeq: messages.last?.seq)
                         } archive: {
-                            archive()
+                            if thread.archivedAt != nil { change(.unarchive) } else { archive() }
                         }
                         .onChange(of: messages.last?.seq, initial: true) {
                             // A new reply's card starts with nothing ticked.
@@ -315,25 +418,21 @@ struct ThreadView: View {
             // The first page takes over from phone:thread's newest text
             // messages, usually at a different height. Stay on the newest.
             .onChange(of: history.live != nil) { proxy.scrollTo("bottom", anchor: .bottom) }
-            // A voice follow-up's reply is read out once the turn's over, so it's the answer and
-            // not a line the agent wrote on the way.
-            .onChange(of: "\(messages.last?.seq ?? 0):\(thread.isBusy)", initial: true) {
-                guard !thread.isBusy, let reply = messages.last(where: { $0.role == .assistant }) else { return }
-                quick.replyArrived(in: threadId, seq: reply.seq, text: reply.text)
-            }
             .safeAreaInset(edge: .bottom) {
-                if quick.voiceThreadId == threadId, !typing {
-                    VoiceBar(threadId: threadId, afterSeq: messages.last?.seq ?? 0, working: thread.isBusy) { typing = true }
-                } else {
-                    Composer(text: $draft, placeholder: composerPlaceholder(thread), links: thread.links ?? [], threadId: thread.id, provider: thread.provider,
-                             running: thread.isBusy, stopping: model.isStopping(thread.threadId),
-                             onStop: model.canStop ? { model.stop(threadId: thread.threadId) } : nil) { text, photos in
-                        await send(text, photos: photos, to: thread)
-                    }
-                    // The turn is over (stopped, or finished first): Stop's spinner goes.
-                    .onChange(of: thread.isBusy) { _, busy in
-                        if !busy { model.stopped(thread.threadId) }
-                    }
+                let shownThread = model.shown(thread)
+                Composer(text: $draft, placeholder: composerPlaceholder(thread), links: thread.links ?? [],
+                         modelContext: model.modelPickerContext(for: shownThread),
+                         modelPending: model.isChangingSettings(thread.threadId),
+                         canChangeModel: model.canChangeThreadSettings,
+                         onTapModel: { modelPickerShown = true },
+                         threadId: thread.id, provider: shownThread.provider,
+                         running: thread.isBusy, stopping: model.isStopping(thread.threadId),
+                         onStop: model.canStop ? { model.stop(threadId: thread.threadId) } : nil) { text, photos in
+                    await send(text, photos: photos, to: thread)
+                }
+                // The turn is over (stopped, or finished first): Stop's spinner goes.
+                .onChange(of: thread.isBusy) { _, busy in
+                    if !busy { model.stopped(thread.threadId) }
                 }
             }
         }
@@ -492,6 +591,15 @@ struct ThreadView: View {
                 }
                 Section {
                     Button { renameTarget = thread } label: { Label("Rename…", systemImage: "pencil") }
+                    if model.canShare {
+                        Button { shareShown = true } label: {
+                            if thread.share?.isOn == true {
+                                Label("Shared by Link…", systemImage: "link")
+                            } else {
+                                Label("Share…", systemImage: "square.and.arrow.up")
+                            }
+                        }
+                    }
                     // To point another thread at this one: pasted into a
                     // message here or on the Mac, it goes in as a link to it.
                     Button { UIPasteboard.general.string = thread.threadId } label: { Label("Copy Thread ID", systemImage: "number") }
@@ -521,13 +629,10 @@ struct ThreadView: View {
                     if value == nil, detail == nil, waited < 15 { continue }
                     detail = value
                     loaded = true
-                    if let thread = value?.thread, thread.unread || thread.needsYou, !InboxSections.needsAnswer(thread), !markedSeen {
+                    if markSeenGate.shouldSend(for: value?.thread) {
                         // Opening it reads it, as on the Mac. Once per visit, so a
                         // reply arriving while it's open is read too but not spammed.
-                        markedSeen = true
                         _ = try? await backend.update(threadId: threadId, change: .markSeen)
-                    } else if value?.thread.unread == false {
-                        markedSeen = false
                     }
                 }
                 guard !loaded else { return }
@@ -645,9 +750,16 @@ struct ThreadView: View {
         nothingOnItsWay && (answeredAsks == nil || answeredAsks != thread.asksSeq)
     }
 
+    /// An idle thread's card of asks is up (its sub-agents may still be working).
+    private func asksShowing(_ thread: PhoneThread) -> Bool {
+        !(thread.asks ?? []).isEmpty && showsAsks(thread)
+    }
+
     /// A finished turn that needs nothing from Mike: the done card's place.
     private func isDone(_ thread: PhoneThread, messages: [PhoneMessage]) -> Bool {
         thread.status == .idle && !thread.needsYou && thread.archivedAt == nil && thread.working == nil
+            // Waiting on its own work isn't done, as on the Mac.
+            && thread.wait?.section != .running
             && Turns.lastShown(messages)?.role == .assistant && nothingOnItsWay
             && (answeredDone == nil || answeredDone != messages.last?.seq)
     }
@@ -655,8 +767,9 @@ struct ThreadView: View {
     /// Which card is showing, so it's only that changing that animates.
     private func cardShowing(_ thread: PhoneThread, messages: [PhoneMessage]) -> String {
         if let pending = thread.pendingApproval { return pending.id }
-        if thread.isBusy || thread.working != nil { return "working" }
-        if !(thread.asks ?? []).isEmpty, showsAsks(thread) { return "asks" }
+        if thread.isBusy { return "working" }
+        if asksShowing(thread) { return "asks" }
+        if thread.working != nil { return "working" }
         return isDone(thread, messages: messages) ? "done" : "none"
     }
 
@@ -684,25 +797,35 @@ struct ThreadView: View {
     /// before it (the Mac's one message: each picked ask, then the rest),
     /// or the follow-ups ticked on the done card.
     private func send(_ text: String, photos: [PickedPhoto] = [], to thread: PhoneThread) async -> Bool {
-        guard let backend = model.backend else { return false }
+        let pairingEpoch = model.currentPairingEpoch
+        guard model.liveBackend(forPairing: pairingEpoch) != nil else { return false }
         let asks = thread.asks ?? []
         let answers = AskAnswer.answers(asks: asks, picks: picks).map(\.answer)
         let next = thread.next ?? []
         // Only while the card they were ticked on is the last reply's.
         let lastSeq = (history.live?.messages ?? detail?.messages)?.last?.seq
         let followUps = nextPickedFor == lastSeq ? next.indices.filter { nextPicks.contains($0) }.map { next[$0] } : []
+        // The card's Add details, then what's typed in the composer.
+        let parts: [String] = [askNote, text].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let extra: String = parts.filter { !$0.isEmpty }.joined(separator: "\n\n")
         let message = !followUps.isEmpty ? AskAnswer.followUpMessage(followUps, extra: text)
-            : answers.isEmpty ? text : AskAnswer.message(asks: asks, picks: picks, extra: text)
+            : answers.isEmpty ? text : AskAnswer.message(asks: asks, picks: picks, extra: extra)
         guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !photos.isEmpty else { return false }
         do {
-            let images = try await model.upload(photos)
-            let id = try await backend.send(threadId: thread.threadId, text: message, answers: answers, images: images)
+            let (images, videos) = try await model.upload(photos, forPairing: pairingEpoch)
+            guard let backend = model.liveBackend(forPairing: pairingEpoch) else { throw TransportError.server("Not connected.") }
+            let id = try await backend.send(threadId: thread.threadId, text: message, answers: answers, images: images, videos: videos)
+            guard !Task.isCancelled, model.currentPairingEpoch == pairingEpoch else { return false }
             model.sent(photos)
             sent = (id, nil)
             picks = [:]
+            if !answers.isEmpty { askNote = "" }
             nextPicks = []
             return true
+        } catch is CancellationError {
+            return false
         } catch {
+            guard !Task.isCancelled, model.currentPairingEpoch == pairingEpoch else { return false }
             model.report(error)
             return false
         }
@@ -751,86 +874,6 @@ struct ThreadView: View {
     /// Shown at once (AppModel.shown), back with why if it's refused.
     private func change(_ change: ThreadChange) {
         model.change(threadId, change)
-    }
-}
-
-/// The bottom of a quick ask's thread: a big mic for a follow-up out loud, in place of the text
-/// box (which the keyboard button brings back). What you say goes to the agent when you stop, and
-/// its answer is read out when its turn ends. Tap while it's talking to stop it.
-private struct VoiceBar: View {
-    @Environment(QuickAskModel.self) private var quick
-    let threadId: String
-    let afterSeq: Int
-    let working: Bool
-    var showKeyboard: () -> Void
-
-    private var listening: Bool { quick.phase == .listening && quick.listeningFor == threadId }
-
-    var body: some View {
-        VStack(spacing: 10) {
-            if listening {
-                Text(quick.transcript.isEmpty ? "Listening" : quick.transcript)
-                    .font(.title3.weight(.medium))
-                    .foregroundStyle(quick.transcript.isEmpty ? .tertiary : .primary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 24)
-                    .animation(.easeOut(duration: 0.12), value: quick.transcript)
-            } else if let note = note {
-                Text(note).font(.footnote).foregroundStyle(.secondary)
-            }
-            HStack {
-                Button(action: showKeyboard) {
-                    Image(systemName: "keyboard")
-                        .font(.system(size: 17))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 44, height: 44)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Type instead")
-                Spacer()
-                Button(action: tap) {
-                    ZStack {
-                        if listening {
-                            Circle().fill(Color.accentColor.opacity(0.14)).frame(width: 66, height: 66)
-                                .scaleEffect(1.15 + quick.level * 0.6)
-                        }
-                        Circle().fill(Color.accentColor).frame(width: 66, height: 66)
-                        Image(systemName: listening ? "waveform" : quick.isSpeaking ? "stop.fill" : "mic.fill")
-                            .font(.system(size: 26, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-                    .frame(width: 110, height: 90)
-                    .animation(.easeOut(duration: 0.12), value: quick.level)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(listening ? "Send" : quick.isSpeaking ? "Stop talking" : "Ask a follow-up")
-                Spacer()
-                // Balances the keyboard button, so the mic sits in the middle.
-                Color.clear.frame(width: 44, height: 44)
-            }
-            .padding(.horizontal)
-        }
-        .padding(.top, 8)
-        .background(.bar)
-    }
-
-    /// Plain words for what's going on, when it isn't obvious from the thread.
-    private var note: String? {
-        if let problem = quick.followUpProblem { return "Didn't go through: \(problem)" }
-        if case .idle(let notice?) = quick.phase { return notice }
-        if quick.followUpSending { return "Sending…" }
-        if quick.awaitingReply?.threadId == threadId, !working { return "Sent. The answer will be read out." }
-        return nil
-    }
-
-    private func tap() {
-        if listening {
-            quick.micButton()
-        } else if quick.isSpeaking {
-            quick.stopSpeakingReply()
-        } else {
-            quick.listenForFollowUp(in: threadId, afterSeq: afterSeq)
-        }
     }
 }
 
@@ -902,16 +945,22 @@ struct MessageView: View {
     var message: PhoneMessage
     /// Pictures the agent pinned during the turn this replies to.
     var pinned: [MessageImage] = []
+    /// A schedule's or another thread's message, not the thread's opening
+    /// one: one line until tapped open (FoldedMessageLine).
+    var folds = false
+    @State private var open = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
     @Environment(\.threadPictures) private var pictures
 
     var body: some View {
         switch message.role {
+        case .user where folds && !open:
+            FoldedMessageLine(message: message) { open = true }
         case .user where message.agentHeader != nil:
-            AgentMessageCard(header: message.agentHeader!, seq: message.seq)
+            AgentMessageCard(header: message.agentHeader!, seq: message.seq, fold: folds ? { open = false } : nil)
         case .user where message.scheduledCard != nil:
-            ScheduledMessageCard(card: message.scheduledCard!, seq: message.seq)
+            ScheduledMessageCard(card: message.scheduledCard!, seq: message.seq, fold: folds ? { open = false } : nil)
         case .user:
             VStack(alignment: .trailing, spacing: 4) {
                 // The photos he sent, over his words as the Mac shows them,
@@ -1025,16 +1074,18 @@ struct MessageView: View {
 struct ScheduledMessageCard: View {
     var card: (label: String, body: String)
     var seq: Int
+    /// Opened from its folded line: the top line folds it again.
+    var fold: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label {
-                Text(card.label).lineLimit(2)
-            } icon: {
-                Image(systemName: "clock")
+            CardTopLine(fold: fold) {
+                Label {
+                    Text(card.label).lineLimit(2)
+                } icon: {
+                    Image(systemName: "clock")
+                }
             }
-            .font(.footnote)
-            .foregroundStyle(.secondary)
             if !card.body.isEmpty {
                 MarkdownText(card.body, seq: seq)
                     .textSelection(.enabled)
@@ -1054,16 +1105,18 @@ struct ScheduledMessageCard: View {
 struct AgentMessageCard: View {
     var header: AgentHeader
     var seq: Int
+    /// Opened from its folded line: the top line folds it again.
+    var fold: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label {
-                Text(from).lineLimit(2)
-            } icon: {
-                Image(systemName: header.movedTo == nil ? "arrow.turn.down.right" : "folder")
+            CardTopLine(fold: fold) {
+                Label {
+                    Text(from).lineLimit(2)
+                } icon: {
+                    Image(systemName: header.movedTo == nil ? "arrow.turn.down.right" : "folder")
+                }
             }
-            .font(.footnote)
-            .foregroundStyle(.secondary)
             let body = header.body.trimmingCharacters(in: .whitespacesAndNewlines)
             if !body.isEmpty {
                 MarkdownText(body, seq: seq)
@@ -1081,6 +1134,114 @@ struct AgentMessageCard: View {
             return "Left by this thread's agent when it moved to \((folder as NSString).abbreviatingWithTildeInPath)"
         }
         return "From the agent in \(header.title.isEmpty ? header.threadId : header.title)"
+    }
+}
+
+/// A schedule's or agent's card's top line: quiet, and with `fold` a
+/// button with a chevron that folds the card back to its line.
+private struct CardTopLine<Content: View>: View {
+    var fold: (() -> Void)?
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        Group {
+            if let fold {
+                Button(action: fold) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        content
+                        Image(systemName: "chevron.down").imageScale(.small).foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Folds it to one line")
+            } else {
+                content
+            }
+        }
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+    }
+}
+
+/// A message from a schedule or another thread's agent, folded to one line
+/// (Mike, 3 Dec 2026, as on the Mac: email doorbell checks and threads
+/// briefing each other each ran a card tall). The clock and the schedule's
+/// name, or the arrow and the sending thread, kept whole up to 40% of the
+/// line; then its gist (what a check found, or the first sentence),
+/// truncating; then a chevron. A tap opens the card, whose top line folds
+/// it again. `PhoneMessage.folds` says which messages fold.
+struct FoldedMessageLine: View {
+    var message: PhoneMessage
+    var open: () -> Void
+
+    var body: some View {
+        let schedule = message.isFromSchedule
+        Button(action: open) {
+            FoldedLineLayout {
+                Image(systemName: schedule ? "clock" : "arrow.turn.down.right")
+                    .imageScale(.small)
+                    .foregroundStyle(.tertiary)
+                if schedule {
+                    Text(scheduleName).lineLimit(1).foregroundStyle(.secondary)
+                } else {
+                    Text(senderName)
+                        .lineLimit(1)
+                        .foregroundStyle(.tint)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                Text(message.gist).lineLimit(1).foregroundStyle(.secondary)
+                Image(systemName: "chevron.right").imageScale(.small).foregroundStyle(.tertiary)
+            }
+            .font(.footnote)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Shows the whole message")
+    }
+
+    private var scheduleName: String {
+        guard let header = ScheduledHeader(message.text) else { return "Sent by a schedule" }
+        return header.title.isEmpty ? "Untitled" : header.title
+    }
+
+    private var senderName: String {
+        guard let header = message.agentHeader else { return "" }
+        return header.title.isEmpty ? header.threadId : header.title
+    }
+}
+
+/// The folded line's four parts in a row: the icon, the sender at its own
+/// width up to 40% of the line, the gist in what's left (truncating), and
+/// the chevron, each centred on the line.
+private struct FoldedLineLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let widths = self.widths(proposal.width, subviews)
+        let height = zip(subviews, widths).map { $0.sizeThatFits(ProposedViewSize(width: $1, height: nil)).height }.max() ?? 0
+        return CGSize(width: proposal.width ?? (widths.reduce(0, +) + gaps(subviews.count)), height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        for (i, (view, width)) in zip(subviews, widths(bounds.width, subviews)).enumerated() {
+            view.place(at: CGPoint(x: x, y: bounds.midY), anchor: .leading, proposal: ProposedViewSize(width: width, height: nil))
+            x += width + gap(after: i, of: subviews.count)
+        }
+    }
+
+    private func gap(after i: Int, of count: Int) -> CGFloat { i == count - 1 ? 0 : i == count - 2 ? 4 : 6 }
+    private func gaps(_ count: Int) -> CGFloat { (0..<count).map { gap(after: $0, of: count) }.reduce(0, +) }
+
+    private func widths(_ available: CGFloat?, _ subviews: Subviews) -> [CGFloat] {
+        let ideal = subviews.map { $0.sizeThatFits(.unspecified).width }
+        guard let available, subviews.count == 4 else { return ideal }
+        let sender = min(ideal[1], available * 0.4)
+        let gist = max(0, min(ideal[2], available - ideal[0] - sender - ideal[3] - gaps(4)))
+        return [ideal[0], sender, gist, ideal[3]]
     }
 }
 
@@ -1235,12 +1396,8 @@ struct MarkdownText: View {
                 line(text)
             }
             .padding(.leading, CGFloat(depth) * 18)
-        case let .code(text):
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(text).font(.system(.footnote, design: .monospaced)).padding(10)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+        case let .code(text, language):
+            CodeBlockView(code: text, language: language)
         case let .rich(kind, source):
             RichBlockView(kind: kind, source: source)
         case let .draft(draft):

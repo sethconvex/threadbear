@@ -27,9 +27,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,6 +40,9 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -174,6 +177,8 @@ fun ApprovalCard(card: PendingApproval.Approval, tapped: String?, respond: (Appr
     val signals = LocalSignals.current
     CardFrame(signals.needsYou) {
         Text(card.title, style = MaterialTheme.typography.titleMedium)
+        // What made it ask (backend API 113), as the Mac's card says it under the title.
+        card.reason?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         val summary = card.inputSummary
         if (!summary.isNullOrBlank()) {
             // Never cut short: Allow allows all of it.
@@ -202,8 +207,9 @@ fun ApprovalCard(card: PendingApproval.Approval, tapped: String?, respond: (Appr
 /** The agent's questions: pick per question, or write something else, then Send. */
 @Composable
 fun QuestionCard(card: PendingApproval.Questions, tapped: String?, send: (Map<Int, Set<String>>, String) -> Unit) {
-    val chosen = remember(card.id) { mutableStateMapOf<Int, Set<String>>() }
-    var typed by remember(card.id) { mutableStateOf("") }
+    // Saveable, keyed by the card where it's drawn (ThreadScreen's CardDrafts).
+    var chosen by rememberSaveable { mutableStateOf(mapOf<Int, Set<String>>()) }
+    var typed by rememberSaveable { mutableStateOf("") }
     val colors = MaterialTheme.colorScheme
     val accent = LocalSignals.current.accent
     CardFrame(LocalSignals.current.needsYou) {
@@ -214,7 +220,7 @@ fun QuestionCard(card: PendingApproval.Questions, tapped: String?, send: (Map<In
                     val on = chosen[index]?.contains(option.label) == true
                     Row(
                         Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-                            .clickable(enabled = tapped == null) { chosen[index] = toggle(q, chosen[index] ?: emptySet(), option.label) }
+                            .clickable(enabled = tapped == null) { chosen = chosen + (index to toggle(q, chosen[index] ?: emptySet(), option.label)) }
                             .padding(vertical = 6.dp),
                         verticalAlignment = Alignment.Top,
                     ) {
@@ -278,7 +284,11 @@ fun SecretCard(card: PendingApproval.Secret, verdict: RunnerKeyPins.Verdict, tap
     }
 }
 
-/** The card of asks from the agent's end_turn: each ask, its answers and links. */
+/**
+ * The card of asks from the agent's end_turn: each ask, its answers and links,
+ * then an Add details box whose words go with the picks, after them, as the
+ * Mac's message box does (Decisions.message).
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AsksCard(
@@ -287,6 +297,8 @@ fun AsksCard(
     busy: Boolean,
     pick: (Int, Int?) -> Unit,
     send: () -> Unit,
+    note: String = "",
+    onNote: (String) -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     // Through the thread's links, so another app's link asks first (LinkGate), as on the iPhone.
@@ -310,11 +322,10 @@ fun AsksCard(
                     val choose = { choice: Int ->
                         if (asks.size == 1) { pick(index, choice); send() } else pick(index, if (picks[index] == choice) null else choice)
                     }
-                    if (ask.hasNotes) {
-                        // Plain accent links, so they don't read as one of the answers.
-                        if (links.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                            links.forEach { l -> TextLink(l.title) { open(l.url, null) } }
-                        }
+                    if (links.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        links.forEach { l -> TextLink(l.title) { open(l.url, null) } }
+                    }
+                    if (ask.choices.isNotEmpty()) {
                         // One grouped block with hairlines between, as the iPhone
                         // draws it: outlined pills on two-line answers looked
                         // heavy (Mike picked this from three mockups, 16 Nov).
@@ -327,18 +338,13 @@ fun AsksCard(
                                     faded = busy && !picked, enabled = !busy)
                             }
                         }
-                    } else if (links.isNotEmpty() || ask.choices.isNotEmpty()) {
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            links.forEach { l -> Pill(l.title, { open(l.url, null) }, icon = Line.External) }
-                            ask.choices.forEachIndexed { choice, label ->
-                                val picked = picks[index] == choice
-                                Pill(label, { choose(choice) }, filled = picked, star = ask.suggestedIndex == choice,
-                                    spinning = picked && busy && asks.size == 1, enabled = !busy || picked)
-                            }
-                        }
                     }
                 }
             }
+        }
+        // Under the answers, so a tap on one (a single ask's tap sends) takes it along.
+        if (asks.any { it.ticked != true && it.choices.isNotEmpty() }) {
+            Field(note, onNote, if (asks.size == 1) "Add details, then pick an answer" else "Add details", enabled = !busy)
         }
         if (asks.size > 1 && picks.isNotEmpty()) {
             Pill("Send", send, Modifier.fillMaxWidth(), filled = true, spinning = busy)
@@ -355,10 +361,12 @@ fun AsksCard(
 @Composable
 fun DoneCard(
     next: List<String>, ticked: Set<Int>, busy: Boolean, tick: (Int) -> Unit, send: () -> Unit, archive: () -> Unit,
+    nextPick: String? = null, nextSuggested: Int? = null,
     looseEnds: List<PhoneLooseEnd> = emptyList(), openThread: (String) -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     val accent = LocalSignals.current.accent
+    val pickOne = nextPick == "one" && next.size > 1
     CardFrame {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(Line.CheckCircle, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
@@ -388,20 +396,43 @@ fun DoneCard(
             }
         }
         if (next.isNotEmpty()) {
-            Text("Or carry on", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+            Text(if (pickOne) "Or pick one" else "Or carry on", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
             next.forEachIndexed { i, step ->
                 val on = i in ticked
+                val suggested = pickOne && nextSuggested == i
                 Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable(enabled = !busy) { tick(i) }.padding(vertical = 6.dp),
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                        .semantics { selected = on }
+                        .clickable(enabled = !busy, role = if (pickOne) Role.RadioButton else Role.Checkbox) { tick(i) }
+                        .padding(vertical = 6.dp),
                     verticalAlignment = Alignment.Top,
                 ) {
-                    Box(
-                        Modifier.padding(top = 2.dp).size(18.dp).clip(CircleShape)
-                            .then(if (on) Modifier.background(accent) else Modifier.border(1.5.dp, colors.outline, CircleShape)),
-                        contentAlignment = Alignment.Center,
-                    ) { if (on) Icon(Line.Check, null, Modifier.size(12.dp), tint = Color.White) }
+                    if (pickOne) {
+                        Box(
+                            Modifier.padding(top = 2.dp).size(18.dp).clip(CircleShape)
+                                .border(1.5.dp, if (on) accent else colors.outline, CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (on) Box(Modifier.size(8.dp).clip(CircleShape).background(accent))
+                        }
+                    } else {
+                        Box(
+                            Modifier.padding(top = 2.dp).size(18.dp).clip(CircleShape)
+                                .then(if (on) Modifier.background(accent) else Modifier.border(1.5.dp, colors.outline, CircleShape)),
+                            contentAlignment = Alignment.Center,
+                        ) { if (on) Icon(Line.Check, null, Modifier.size(12.dp), tint = Color.White) }
+                    }
                     Spacer(Modifier.width(12.dp))
-                    Text(step, style = MaterialTheme.typography.bodyLarge)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(step, style = MaterialTheme.typography.bodyLarge)
+                        if (suggested) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Line.StarFilled, null, Modifier.size(11.dp), tint = Color(0xFFDBB354))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Recommended", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                            }
+                        }
+                    }
                 }
             }
             if (ticked.isNotEmpty()) Pill("Send", send, Modifier.fillMaxWidth(), filled = true, spinning = busy)

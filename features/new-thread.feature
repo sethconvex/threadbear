@@ -90,3 +90,10 @@ Feature: The new-thread page
     When I send "Why did last night's backup fail"
     Then a thread called "Why did last night's backup fail" opens
     And the row "Why did last night's backup fail" says it's in "Photo sync"
+
+  @thread.newpage
+  Scenario: A narrow new thread keeps other pools in the pool menu
+    When I start a new thread
+    And the window is 1000 points wide
+    And I open the pool menu under the new thread box
+    Then exactly one context menu offers "Claude | Work | Codex | Personal | Weekends"

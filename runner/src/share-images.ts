@@ -7,12 +7,14 @@ import os from 'node:os';
 import path from 'node:path';
 import type { PersistedEvent } from './protocol.ts';
 import { absolute } from './highlights.ts';
-import { sniffImage, sniffVideo } from './media.ts';
+import { sniffAudio, sniffImage, sniffVideo, type ImageInfo } from './media.ts';
 import { IS_WINDOWS, isLocalPath, realPath } from './platform.ts';
 import { isSpace, seeker } from './linear-text.ts';
+import { imageBudget } from './image-budget.ts';
+import { isVideoWithinBudget } from './video-budget.ts';
 
 // A picture bigger than this stays on the Mac.
-export const SHARE_IMAGE_BYTES = 10 * 1024 * 1024;
+const SHARE_IMAGE_BYTES = 10 * 1024 * 1024;
 
 export type ShareImage = {
   seq: number;
@@ -32,7 +34,7 @@ const TYPES: Record<string, string> = {
 };
 
 // The media type a browser can show for a file name, or undefined.
-export function imageType(file: string): string | undefined {
+function imageType(file: string): string | undefined {
   const ext = file.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1];
   return ext ? TYPES[ext] : undefined;
 }
@@ -43,7 +45,7 @@ function replyMediaType(file: string): string | undefined {
   return imageType(file) ?? (/\.(mp4|m4v|mov)$/i.test(file) ? 'video/mp4' : undefined);
 }
 
-// A live page (the livePages experiment, docs/live-pages-design): one
+// A live page (docs/live-pages-design): one
 // self-contained HTML file an agent shows in its reply, which the phone runs
 // sealed. Recorded as this type, uploaded as plain bytes (sync.ts), so its
 // storage URL opened in a browser never runs it on the backend's origin.
@@ -248,6 +250,17 @@ export function shrinkWouldDo(skip: string): boolean {
 // through one descriptor opened without following a link, and checked to
 // be the file at the real path, so nothing can be swapped in between.
 export function readShareImage(file: string, mediaDir: string | undefined): { bytes: Uint8Array; mediaType: string; width?: number; height?: number } | { skip: string } {
+  return readShareFile(file, mediaDir, sniffImage, NOT_A_PICTURE);
+}
+
+// A design review's video, sound or single HTML file for the phone, read
+// as readShareImage reads a picture, from the same folder and up to the same
+// 10 MB. A sound is sniffed first, as an M4A is an MPEG-4 file too.
+export function readShareMedia(file: string, mediaDir: string | undefined): { bytes: Uint8Array; mediaType: string; width?: number; height?: number } | { skip: string } {
+  return readShareFile(file, mediaDir, (buf) => sniffAudio(buf, file) ?? sniffVideo(buf) ?? (isPageName(file) && sniffPage(buf) ? { mediaType: PAGE_TYPE } : null), "it isn't a video, sound or page");
+}
+
+function readShareFile(file: string, mediaDir: string | undefined, sniff: (buf: Buffer) => ImageInfo | null, notIt: string): { bytes: Uint8Array; mediaType: string; width?: number; height?: number } | { skip: string } {
   if (!mediaDir) return { skip: OUTSIDE };
   const abs = path.resolve(file);
   // (On Windows also by the file's real name: it may be given by its 8.3 short
@@ -288,9 +301,13 @@ export function readShareImage(file: string, mediaDir: string | undefined): { by
       if (n === 0) break;
       got += n;
     }
-    // Pictures only: the page draws them with <img>.
-    const info = sniffImage(bytes.subarray(0, got));
-    if (!info) return { skip: NOT_A_PICTURE };
+    // Pictures only for a shared page: it draws them with <img>.
+    const info = sniff(bytes.subarray(0, got));
+    if (!info) return { skip: notIt };
+    if (info.mediaType.startsWith('image/') && !imageBudget(bytes.subarray(0, got))) return { skip: 'the picture exceeds the decode budget or has invalid image metadata' };
+    if (info.mediaType.startsWith('video/') && !isVideoWithinBudget(bytes.subarray(0, got))) return { skip: VIDEO_OVER_BUDGET };
+    // An M4A is an MPEG-4 file too, and the phones' players decode a picture track in one.
+    if (info.mediaType === 'audio/mp4' && !isVideoWithinBudget(bytes.subarray(0, got), { needsPicture: false })) return { skip: VIDEO_OVER_BUDGET };
     return { bytes: new Uint8Array(bytes.subarray(0, got)), mediaType: info.mediaType, ...(info.width ? { width: info.width } : {}), ...(info.height ? { height: info.height } : {}) };
   } catch {
     return { skip: "it can't be read" };
@@ -327,6 +344,37 @@ export function replyImagesInEvent(e: PersistedEvent, cwd: string | undefined, h
   return replyMediaType(file) ? [{ seq: e.seq, path: file, pinned: true }] : [];
 }
 
+// The pages an event puts in front of the user, for the Live pages list
+// (live-pages-store.ts): a reply's ![title](page.html) and a pinned .html
+// file, with the title the agent gave each. Only where they are; nothing is
+// read or uploaded for it.
+export function pagesInEvent(e: PersistedEvent, cwd: string | undefined, home = os.homedir()): { path: string; title?: string }[] {
+  const named = (file: string, title: string | undefined) => {
+    const one = title?.replace(/\s+/g, ' ').trim();
+    return { path: file, ...(one ? { title: Array.from(one).slice(0, 120).join('') } : {}) };
+  };
+  if (e.type === 'assistant.text') {
+    return markdownImages(e.text, home, (file) => (isPageName(file) ? PAGE_TYPE : undefined)).map(({ src, path: file }) => named(file, altOf(e.text, src)));
+  }
+  if (e.type !== 'tool.call' || e.name !== PIN_TOOL || typeof e.input.path !== 'string') return [];
+  const raw = e.input.path.trim();
+  if (!raw || (!path.isAbsolute(raw) && !raw.startsWith('~') && !cwd)) return [];
+  if (path.isAbsolute(raw) && !isLocalPath(raw)) return [];
+  const file = absolute(raw, cwd ?? '/', home);
+  return isPageName(file) ? [named(file, typeof e.input.title === 'string' ? e.input.title : undefined)] : [];
+}
+
+// The words between "![" and "]" of the first image with this src.
+function altOf(text: string, src: string): string | undefined {
+  const found = [text.indexOf(`](${src}`), text.indexOf(`](<${src}>`)].filter((i) => i >= 0);
+  if (!found.length) return undefined;
+  const end = Math.min(...found);
+  const start = text.lastIndexOf('![', end);
+  if (start < 0) return undefined;
+  const alt = text.slice(start + 2, end);
+  return alt.includes(']') || alt.includes('\n') ? undefined : alt;
+}
+
 // The pictures Mike pasted into a message, for his own website (`sync.pastedPictures`
 // in runner.json, on by default; docs/on-your-mac.md). `src` is picture:N, for
 // the [Picture N] that stands for it (docs/protocol/threads.md, "Pictures in a message"):
@@ -334,14 +382,17 @@ export function replyImagesInEvent(e: PersistedEvent, cwd: string | undefined, h
 // asked for what they'd already pasted to go up, and backfills are what cost.
 export function pastedImagesInEvent(e: PersistedEvent): ReplyImage[] {
   if (e.type !== 'user.message') return [];
-  return (e.images ?? []).map((image, i) => ({ seq: e.seq, path: image.path, src: `picture:${i + 1}` }));
+  return [
+    ...(e.images ?? []).map((image, i) => ({ seq: e.seq, path: image.path, src: `picture:${i + 1}` })),
+    ...(e.videos ?? []).map((video, i) => ({ seq: e.seq, path: video.path, src: `video:${i + 1}` })),
+  ];
 }
 
 // Whether bytes are an HTML page: UTF-8 with no NULs, starting (past a BOM
 // and spaces) with markup, and a tag a page has near the top. An agent can
 // name any file .html, so this keeps a key or a binary from going up as one.
 const PAGE_TAGS = /<(!doctype\s+html|html|head|body|meta|title|style|script|canvas|svg|div|main|link)[\s>/]/i;
-export function sniffPage(bytes: Uint8Array): boolean {
+function sniffPage(bytes: Uint8Array): boolean {
   if (bytes.includes(0)) return false;
   let text: string;
   try {
@@ -352,6 +403,10 @@ export function sniffPage(bytes: Uint8Array): boolean {
   const start = text.replace(/^\uFEFF/, '').trimStart();
   return start.startsWith('<') && PAGE_TAGS.test(start.slice(0, 4096));
 }
+
+// A video's picture tracks have to say their size, shown and coded, within
+// what a phone decodes (video-budget.ts).
+const VIDEO_OVER_BUDGET = "the video's picture size is over the decode budget or can't be read";
 
 // The bytes to upload and what they really are, or why not. An agent can
 // write any path with a .png on the end, so the file has to be a picture or
@@ -379,5 +434,7 @@ export function readReplyImage(file: string): { bytes: Uint8Array; mediaType: st
   }
   const info = sniffImage(buf) ?? sniffVideo(buf);
   if (!info) return { skip: "it isn't a picture" };
+  if (info.mediaType.startsWith('image/') && !imageBudget(buf)) return { skip: 'the picture exceeds the decode budget or has invalid image metadata' };
+  if (info.mediaType.startsWith('video/') && !isVideoWithinBudget(buf)) return { skip: VIDEO_OVER_BUDGET };
   return { bytes: read.bytes, mediaType: info.mediaType, ...(info.width ? { width: info.width } : {}), ...(info.height ? { height: info.height } : {}) };
 }

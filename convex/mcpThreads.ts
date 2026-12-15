@@ -1,7 +1,9 @@
 // What the MCP server's tools (mcp.ts) do to threads: list_threads calls
 // `list`, read_thread calls `read`, and send_message calls `send` and then
 // polls `sent`. All internal, so only mcp.ts reaches them, after the MCP
-// component has checked the caller's token and scope. They read and write
+// component has checked the caller's token and scope. Each takes `tokenId`,
+// the browser sign-in that allowed the connection (mcp.ts, "Who a connection
+// acts for"), and refuses once that sign-in is revoked or has expired. They read and write
 // what the phone's API does (phone.ts): the mirror's thread and message rows,
 // and a `send` row in `commands` for the thread's runner to apply.
 //
@@ -9,8 +11,8 @@
 // on how much text one call returns.
 import { ConvexError, v } from 'convex/values';
 import { internalMutation, internalQuery, type QueryCtx } from './_generated/server';
-import type { Doc } from './_generated/dataModel';
-import { pageLimit } from './lib';
+import type { Doc, Id } from './_generated/dataModel';
+import { checkPhoneToken, pageLimit } from './lib';
 import { messagePage, projectOwners, queue, stripThread } from './phone';
 
 // The tools' names for the mirror's three views (schema.ts `views`).
@@ -86,6 +88,24 @@ async function summaryOf(doc: Doc<'threads'>, owners: ReturnType<typeof projectO
   };
 }
 
+// The id of a good phone or browser token, for mcp.ts's actions: the user id
+// a connection allowed with it acts for.
+export const tokenId = internalQuery({
+  args: { token: v.string() },
+  returns: v.id('tokens'),
+  handler: async (ctx, { token }) => (await checkPhoneToken(ctx, token)).id,
+});
+
+// The sign-in a connection was allowed with, while it is still good. A
+// connection outlives nothing: revoking that browser in Settings, or its
+// token expiring, stops the connection's tools here.
+async function liveToken(ctx: QueryCtx, tokenId: string): Promise<Id<'tokens'>> {
+  const id = ctx.db.normalizeId('tokens', tokenId);
+  const row = id ? await ctx.db.get('tokens', id) : null;
+  if (!row || row.revokedAt || row.expiresAt < Date.now()) throw new ConvexError("The Threadbear sign-in this connection was allowed with has ended. Connect again from the Threadbear website's Connected agents page.");
+  return row._id;
+}
+
 async function threadById(ctx: QueryCtx, threadId: string): Promise<Doc<'threads'>> {
   const t = await ctx.db
     .query('threads')
@@ -104,9 +124,10 @@ const searchable = (t: Doc<'threads'>) => [t.title, t.preview, t.asked ?? '', t.
 export const threadList = v.object({ threads: v.array(threadSummary), more: v.boolean() });
 
 export const list = internalQuery({
-  args: { list: v.optional(listName), query: v.optional(v.string()), limit: v.optional(v.number()) },
+  args: { tokenId: v.string(), list: v.optional(listName), query: v.optional(v.string()), limit: v.optional(v.number()) },
   returns: threadList,
   handler: async (ctx, args) => {
+    await liveToken(ctx, args.tokenId);
     const want = pageLimit(args.limit, LIST_DEFAULT, LIST_MAX);
     const words = args.query?.trim().toLowerCase();
     const view = LISTS[args.list ?? 'inbox'];
@@ -162,9 +183,10 @@ export const readResult = v.object({
 });
 
 export const read = internalQuery({
-  args: { threadId: v.string(), limit: v.optional(v.number()), beforeSeq: v.optional(v.number()) },
+  args: { tokenId: v.string(), threadId: v.string(), limit: v.optional(v.number()), beforeSeq: v.optional(v.number()) },
   returns: readResult,
-  handler: async (ctx, { threadId, limit, beforeSeq }) => {
+  handler: async (ctx, { tokenId, threadId, limit, beforeSeq }) => {
+    await liveToken(ctx, tokenId);
     const t = await threadById(ctx, threadId);
     if (beforeSeq !== undefined && !Number.isFinite(beforeSeq)) throw new ConvexError('before_seq must be a number.');
     const { rows, hasMore } = await textRows(ctx, threadId, pageLimit(limit, READ_DEFAULT, READ_MAX), beforeSeq);
@@ -179,11 +201,14 @@ export const read = internalQuery({
 });
 
 export const send = internalMutation({
-  args: { threadId: v.string(), text: v.string() },
+  args: { tokenId: v.string(), threadId: v.string(), text: v.string() },
   // afterSeq: the thread's newest message when this was queued, so `sent`
   // can tell what the thread said afterwards.
   returns: v.object({ commandId: v.id('commands'), afterSeq: v.number() }),
   handler: async (ctx, args) => {
+    // The command's issuer (phone.ts queue): it counts against that sign-in's
+    // send limits, and its runner runs it only while the sign-in is good.
+    const issuer = await liveToken(ctx, args.tokenId);
     const t = await threadById(ctx, args.threadId);
     const text = args.text.trim();
     if (!text) throw new ConvexError('text is empty: say what to tell the thread.');
@@ -193,7 +218,7 @@ export const send = internalMutation({
       .withIndex('by_thread_seq', (q) => q.eq('threadId', args.threadId))
       .order('desc')
       .first();
-    const commandId = await queue(ctx, t.runnerId, 'send', args.threadId, { text: `${MCP_PREFIX}\n\n${text}` });
+    const commandId = await queue(ctx, issuer, t.runnerId, 'send', args.threadId, { text: `${MCP_PREFIX}\n\n${text}` });
     return { commandId, afterSeq: newest?.seq ?? 0 };
   },
 });
@@ -216,9 +241,10 @@ export const sentResult = v.object({
 });
 
 export const sent = internalQuery({
-  args: { threadId: v.string(), commandId: v.id('commands'), afterSeq: v.number() },
+  args: { tokenId: v.string(), threadId: v.string(), commandId: v.id('commands'), afterSeq: v.number() },
   returns: sentResult,
-  handler: async (ctx, { threadId, commandId, afterSeq }) => {
+  handler: async (ctx, { tokenId, threadId, commandId, afterSeq }) => {
+    await liveToken(ctx, tokenId);
     const t = await threadById(ctx, threadId);
     const c = await ctx.db.get('commands', commandId);
     // A command is deleted some time after it finishes (sync:pruneFiles).

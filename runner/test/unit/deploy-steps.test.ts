@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 // A .mjs with no types, so imported by URL (typed any) rather than by name.
 const steps = await import(pathToFileURL(path.join(import.meta.dirname, '..', '..', 'scripts', 'deploy-steps.mjs')).href);
@@ -112,6 +112,30 @@ test('unitTests: a rerun of many failed files still gets a log file it can open'
   assert.equal(calls.length, 2);
   assert.ok(files.every((f) => calls[1].args.includes(f)));
   assert.ok(said.some((s) => /^Flaky: /.test(s)), said.join('\n'));
+});
+
+test('failedTestFiles: maps helper-registered tests via stack trace and refuses partial lists when unmapped', () => {
+  const helperOutput = [
+    'test at test/unit/perf-lock-queue.test.ts:57:1',
+    '✖ one failure',
+    'test at test/helpers/platform.ts:95:12',
+    '✖ remote.sh test',
+    '    at TestContext.<anonymous> (file:///Users/x/runner/test/unit/remote-cache.test.ts:477:10)',
+  ].join('\n');
+  assert.deepEqual(steps.failedTestFiles(helperOutput), [
+    'test/unit/perf-lock-queue.test.ts',
+    'test/unit/remote-cache.test.ts',
+  ]);
+
+  // If any failure block cannot be traced back to a .test.ts file, return []
+  // so unitTests reruns the whole suite instead of silently dropping it.
+  const unmapped = [
+    'test at test/unit/perf-lock-queue.test.ts:57:1',
+    '✖ one failure',
+    'test at test/helpers/platform.ts:95:12',
+    '✖ timed out without a test file frame',
+  ].join('\n');
+  assert.deepEqual(steps.failedTestFiles(unmapped), []);
 });
 
 // 90 s was too short with the Mac at a load of 94 on 18 cores (6 Nov): the
@@ -292,6 +316,15 @@ test('stepRetryingNetwork: three drops in a row fail, naming the last log', () =
     (e: Error & { logFile: string }) => /Uploading the website failed/.test(e.message) && /fetch failed/.test(fs.readFileSync(e.logFile, 'utf8')),
   );
   assert.equal(calls.length, 3);
+});
+
+test('stepRetryingNetwork: website upload retries when static-hosting cannot reach its component', () => {
+  const { io, calls } = fakeIo([
+    { status: 1, output: 'Could not reach component "staticHosting" or "selfHosting". Deploy the Convex backend first.\n' },
+    { status: 0 },
+  ]);
+  steps.stepRetryingNetwork('Uploading the website', '/opt/node/bin/npx', ['static-hosting', 'upload'], {}, { ...io, sleep: () => {} });
+  assert.equal(calls.length, 2);
 });
 
 test('stepRetryingNetwork: any other failure fails at once, with no wait', () => {

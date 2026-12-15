@@ -1,16 +1,13 @@
 import { Then, When } from '@cucumber/cucumber';
 import type { ThreadbearWorld } from '../support/world.ts';
-import { pane } from '../support/pane.ts';
+import { pane, section } from '../support/pane.ts';
 import type { Dump } from '../support/driver.ts';
 
-// A PR open as a tab in the pane (the inlinePrs experiment). The GPUI app's
-// dump has it as the pane's preview, `previewKind` "pr", and `pr` with the
-// words the tab draws.
-type PrDump = { url: string; tab?: string | null; busy?: string | null; error?: string | null; pr: { title: string; state: string; status: string; checks: string; failed?: string | null; files: string[]; filesLater?: boolean; activity: string[] } | string };
-const pr = (d: Dump): PrDump | undefined => {
-  const p = pane(d) as (ReturnType<typeof pane> & { pr?: PrDump }) | undefined;
-  return p?.previewKind === 'pr' ? p.pr : undefined;
-};
+// A PR open as a dock panel (`prPanels` in the GPUI app's dump).
+type PrDump = { url: string; tab?: string | null; busy?: string | null; error?: string | null; pr: { title: string; state: string; status: string; checks: string; failed?: string | null; files: string[]; filesLater?: boolean; activity: string[]; diffHighlights?: { syntaxLines: number; wordDiffLines: number } } | string };
+type PrPanelEntry = { id: string; url: string; title?: string | null; tip?: string | null; showing: boolean; floating: boolean; perThread: boolean; pr: PrDump; autoFix?: { on: boolean; pending: boolean; default?: boolean | null } | null };
+const prPanels = (d: Dump): PrPanelEntry[] => ((d as unknown as { prPanels?: PrPanelEntry[] }).prPanels ?? []);
+const pr = (d: Dump): PrDump | undefined => prPanels(d).find((p) => p.showing)?.pr;
 const loaded = (d: Dump) => {
   const p = pr(d)?.pr;
   return typeof p === 'object' ? p : undefined;
@@ -51,9 +48,49 @@ Then('the PR lists the file {string}', async function (this: ThreadbearWorld, pa
   await this.until(`"${path}" in the PR`, (d) => Boolean(loaded(d)?.files.includes(path)));
 });
 
+Then('the PR diff has syntax and word-diff highlights', async function (this: ThreadbearWorld) {
+  await this.until('syntax and word-diff highlights in the PR diff', (d) => {
+    const h = loaded(d)?.diffHighlights;
+    return Boolean(h && h.syntaxLines >= 4 && h.wordDiffLines >= 2);
+  });
+});
+
 When("I press the PR's button {string}", async function (this: ThreadbearWorld, tip: string) {
   await this.until('the PR read', (d) => Boolean(loaded(d)));
   await this.app.do({ cmd: 'click', tip });
+});
+
+// The tab's Auto-fix button (`autoFix` beside the PR in the dump; none when
+// the thread's Highlights has no row for the PR).
+const autoFix = (d: Dump) => prPanels(d).find((p) => p.showing)?.autoFix;
+
+Then("the PR's auto-fix is {word}", async function (this: ThreadbearWorld, state: string) {
+  await this.until(`the PR's auto-fix ${state}`, (d) => {
+    const a = autoFix(d);
+    return Boolean(loaded(d) && a && !a.pending && a.on === (state === 'on'));
+  });
+});
+
+// The button's menu (`pr-auto-fix`): an item of it chosen, the Default's too.
+When("I choose {string} from the PR's Auto-fix menu", async function (this: ThreadbearWorld, item: string) {
+  await this.until('the PR with its Auto-fix button', (d) => Boolean(loaded(d) && autoFix(d)));
+  await this.app.do({ cmd: 'pr-auto-fix', click: item });
+});
+
+Then("the PR's auto-fix default is {word}", async function (this: ThreadbearWorld, state: string) {
+  await this.until(`the PR's auto-fix default ${state}`, (d) => autoFix(d)?.default === (state === 'on'));
+});
+
+Then('the PR has no auto-fix button', async function (this: ThreadbearWorld) {
+  await this.until('the PR read', (d) => Boolean(loaded(d)));
+  // Long enough for Highlights to have come, had a row been on its way.
+  await new Promise((done) => setTimeout(done, 1000));
+  const d = await this.app.dump();
+  if (autoFix(d)) throw new Error("the PR's tab has an auto-fix button though Highlights has no row for it");
+});
+
+Then("the PR's row in Highlights has its wand on", async function (this: ThreadbearWorld) {
+  await this.until('the PR row watched in Highlights', (d) => Boolean(section(d, 'Pull requests')?.rows.some((r) => (r as unknown as { watched?: boolean }).watched)));
 });
 
 Then("the PR's button {string} is busy", async function (this: ThreadbearWorld, key: string) {
@@ -106,4 +143,35 @@ Then("the PR {string} isn't read yet", async function (this: ThreadbearWorld, ur
 // The mock's PR files come 3 s after the rest (@slow-pr-files).
 Then("the PR's changes are still being read", async function (this: ThreadbearWorld) {
   await this.until('the PR read without its files', (d) => loaded(d)?.filesLater === true && loaded(d)?.files.length === 0);
+});
+
+Then('the PR {string} is open as a normal panel beside Highlights', async function (this: ThreadbearWorld, url: string) {
+  await this.until(`the PR panel for "${url}" beside Highlights`, (d) => {
+    const entry = prPanels(d).find((p) => p.url === url);
+    const highlightsPreview = pane(d)?.previewKind;
+    return Boolean(entry?.showing && entry.perThread && highlightsPreview !== 'pr' && (d.dock ?? '').includes(`pr:${url}`));
+  });
+});
+
+Then('no PR panel is open', async function (this: ThreadbearWorld) {
+  await this.until('no PR panels in the dock', (d) => prPanels(d).length === 0);
+});
+
+When('I move the PR panel {string} to the bottom of the window', async function (this: ThreadbearWorld, url: string) {
+  await this.app.do({ cmd: 'dock-move', panel: `threadbear.pr:${url}`, edge: 'bottom' });
+});
+
+Then('the PR panel {string} stays open across threads', async function (this: ThreadbearWorld, url: string) {
+  await this.until(`the moved PR panel "${url}" still showing`, (d) => {
+    const entry = prPanels(d).find((p) => p.url === url);
+    return Boolean(entry?.showing && !entry.perThread);
+  });
+});
+
+Then('the open menu offers {string}', async function (this: ThreadbearWorld, item: string) {
+  await this.until(`open menu offering "${item}"`, async () => {
+    const raw = await this.app.do({ cmd: 'context-menus' });
+    const menus = JSON.parse(raw.replace(/^ok\s*/, '')) as string[][];
+    return menus.some((items) => items.includes(item));
+  });
 });

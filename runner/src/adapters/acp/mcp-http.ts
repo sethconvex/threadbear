@@ -90,7 +90,29 @@ function droppedNestedNullHint(raw: Record<string, unknown>, issues: readonly z.
   return `\nIf your tool wrapper dropped nested objects to null, pass ${[...topFields].join(', ')} as a JSON-encoded string instead.`;
 }
 
-export type AcpMcpDeps = ToolGateDeps & { log: Logger; label: string };
+export type AcpMcpDeps = ToolGateDeps & {
+  log: Logger;
+  label: string;
+  onCallStart?: () => void;
+  onCallEnd?: () => void;
+  onToolStart?: (name: string, args: Record<string, unknown>) => string | undefined;
+  onToolResult?: (itemId: string, ok: boolean, text: string) => void;
+  // Each handler's outcome, with its raw and parsed arguments, for an adapter
+  // whose agent doesn't carry the server's tool result in its ACP frames
+  // (Cursor, wrapsMcpCalls).
+  onResult?: (name: string, result: { ok: boolean; text: string }, rawArgs: Record<string, unknown>, parsedArgs?: Record<string, unknown>) => void;
+};
+
+function contentText(content: unknown): string {
+  if (!Array.isArray(content)) return '';
+  const parts: string[] = [];
+  for (const block of content) {
+    if (block && typeof block === 'object' && (block as { type?: unknown }).type === 'text' && typeof (block as { text?: unknown }).text === 'string') {
+      parts.push((block as { text: string }).text);
+    }
+  }
+  return parts.join('\n');
+}
 
 type JsonRpcRequest = { jsonrpc?: string; id?: number | string | null; method?: unknown; params?: unknown };
 
@@ -260,16 +282,34 @@ export class AcpMcpServer {
     }
     if (!parsed.success) {
       const hint = droppedNestedNullHint(candidate, parsed.error.issues);
-      return this.text(`Those arguments don't fit ${name}: ${z.prettifyError(parsed.error)}${hint}`, true);
+      const msg = `Those arguments don't fit ${name}: ${z.prettifyError(parsed.error)}${hint}`;
+      this.deps.onResult?.(name, { ok: false, text: msg }, raw);
+      return this.text(msg, true);
     }
     const args = parsed.data as Record<string, unknown>;
-    const gate = await gateThreadbearTool(this.deps, { fullName: `mcp__${NAMESPACE}__${name}`, readOnlyHint: tool.annotations?.readOnlyHint, args, signal });
-    if (!gate.allowed) return this.text(gate.message, true);
+    this.deps.onCallStart?.();
     try {
-      const result = await tool.handler(args, { signal });
-      return { content: result.content ?? [], ...(result.isError ? { isError: true } : {}) };
-    } catch (e) {
-      return this.text((e as Error)?.message ?? String(e), true);
+      const gate = await gateThreadbearTool(this.deps, { fullName: `mcp__${NAMESPACE}__${name}`, readOnlyHint: tool.annotations?.readOnlyHint, args, signal });
+      if (!gate.allowed) {
+        this.deps.onResult?.(name, { ok: false, text: gate.message }, raw, args);
+        return this.text(gate.message, true);
+      }
+      if (signal.aborted) return this.text('Cancelled.', true);
+      const trace = this.deps.onToolStart?.(name, args);
+      try {
+        const result = await tool.handler(args, { signal });
+        const text = contentText(result.content);
+        if (trace !== undefined) this.deps.onToolResult?.(trace, !result.isError, text);
+        this.deps.onResult?.(name, { ok: !result.isError, text }, raw, args);
+        return { content: result.content ?? [], ...(result.isError ? { isError: true } : {}) };
+      } catch (e) {
+        const msg = (e as Error)?.message ?? String(e);
+        if (trace !== undefined) this.deps.onToolResult?.(trace, false, msg);
+        this.deps.onResult?.(name, { ok: false, text: msg }, raw, args);
+        return this.text(msg, true);
+      }
+    } finally {
+      this.deps.onCallEnd?.();
     }
   }
 }

@@ -6,12 +6,14 @@
 // last change), so a cron typo is plain before saving.
 use crate::a11y::A11yRole as _;
 use crate::app::Threadbear;
+use crate::composer_chips::{ChipData, ModelPickerView, PickerForm, PickerHost};
 use crate::{call, icons, now_ms, style};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::time_field::{
     HourCycle, TimeField, TimeFieldEvent, TimeFieldState, TimePrecision,
@@ -26,15 +28,15 @@ use gpui_kit::*;
 use crate::style::px;
 use crate::tips::Tip as _;
 use serde_json::json;
-#[cfg(feature = "automation")]
 use serde_json::Value;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 use threadbear_client::runner::Client;
 use threadbear_core::chrono::{Local, NaiveTime, TimeZone as _, Timelike as _};
-use threadbear_core::composer::effort_title;
-use threadbear_core::inbox::{iso_time, parse_ms};
+use threadbear_core::inbox::{iso_time, parse_ms, ThreadSummary};
+use threadbear_core::logins::RunnerLogins;
 use threadbear_core::new_thread::abbreviate_home;
 use threadbear_core::schedules::{self as rules, RepeatChoice, RepeatKind, ScheduleModels};
 
@@ -78,6 +80,8 @@ pub(crate) struct EditorState {
     pub(crate) effort: Option<String>,
     /// The box's mode as it was: the editor has no control for it.
     pub(crate) permission_mode: String,
+    /// Each new thread starts starred (only for a new thread each time).
+    pub(crate) star_threads: bool,
     /// Another runner it runs on (`runners.list`); None is this one. Only for
     /// a new thread each time, and then the folder is a path on that Mac,
     /// typed as is, and the login and model are left to it.
@@ -91,6 +95,9 @@ pub(crate) struct EditorState {
     /// runner has it (None: its default). A save sends a folder only when
     /// it's changed from this.
     pub(crate) opened_cwd: Option<String>,
+    /// The pool and login an existing schedule had when the editor opened:
+    /// a save sends them only when the model picker changed them.
+    pub(crate) opened_login: (Option<String>, Option<String>),
 }
 
 impl EditorState {
@@ -136,8 +143,6 @@ enum Choice {
         pick: Rc<dyn Fn(&mut ScheduleEditor, &mut Window, &mut Context<ScheduleEditor>)>,
     },
     Separator,
-    /// A heading over the rows after it: a kind of login's name.
-    Label(String),
 }
 
 fn choice(
@@ -203,6 +208,18 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.new_schedule_from_composer_at(composer, None, window, cx);
+    }
+
+    /// The same, set to send once at `at_ms` (Send's quick times,
+    /// composer_send.rs); None leaves the editor as Schedule… opens it.
+    pub(crate) fn new_schedule_from_composer_at(
+        &mut self,
+        composer: &Entity<crate::composer::Composer>,
+        at_ms: Option<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (text, images, thread_id) = {
             let c = composer.read(cx);
             let (text, images) = c.schedule_draft(cx);
@@ -216,7 +233,8 @@ impl Threadbear {
         let state = EditorState {
             text,
             draft_images: images,
-            at_ms: rules::default_once_ms(now_ms()),
+            once: at_ms.is_some(),
+            at_ms: at_ms.unwrap_or_else(|| rules::default_once_ms(now_ms())),
             thread_id: thread.as_ref().map(|t| t.id.clone()),
             from_thread_id: thread.as_ref().map(|t| t.id.clone()),
             cwd: settings.cwd.clone(),
@@ -268,6 +286,7 @@ impl Threadbear {
                 .permission_mode
                 .clone()
                 .unwrap_or_else(|| "full".into()),
+            star_threads: schedule.star_threads,
             ..EditorState::default()
         };
         match away {
@@ -284,6 +303,7 @@ impl Threadbear {
         }
         // What the editor shows for it, so a save that leaves it alone sends none.
         state.opened_cwd = Some(state.cwd.clone());
+        state.opened_login = (state.pool_id.clone(), state.account_id.clone());
         self.open_schedule_editor(state, window, cx);
     }
 
@@ -365,6 +385,12 @@ pub(crate) struct ScheduleEditor {
     asks: u64,
     saving: bool,
     save_error: Option<String>,
+    /// The model picker, the composer's own (`ModelPickerView`), made when
+    /// first drawn and kept so its search and column stay while it's open.
+    picker: Option<Entity<ModelPickerView>>,
+    /// A copy of `state` for the model picker to read: its chip is drawn
+    /// inside the editor's own render, where reading the editor panics.
+    picker_copy: Rc<RefCell<EditorState>>,
     _subs: Vec<Subscription>,
 }
 
@@ -491,6 +517,8 @@ impl ScheduleEditor {
             asks: 0,
             saving: false,
             save_error: None,
+            picker: None,
+            picker_copy: Rc::default(),
             _subs: subs,
         };
         editor.when_changed(cx);
@@ -603,28 +631,45 @@ impl ScheduleEditor {
     /// default if it changes; a level the new model hasn't got goes back to
     /// its default.
     /// `provider`: the kind whose list it was picked from.
+    #[cfg(feature = "automation")]
     fn set_model(&mut self, model: Option<String>, provider: String, cx: &mut Context<Self>) {
         self.state.model = model;
         self.state.provider = Some(provider);
         if let Some(app) = self.app_read(cx) {
-            let levels = ScheduleModels::new(
-                self.state.account_id.as_deref(),
-                self.state.pool_id.as_deref(),
-                self.state.provider.as_deref(),
-                self.state.model.as_deref(),
-                &app.logins,
-            )
-            .effort_levels;
-            if self
-                .state
-                .effort
-                .as_ref()
-                .is_some_and(|e| !levels.contains(e))
-            {
-                self.state.effort = None;
-            }
+            let logins = app.logins.clone();
+            self.state.drop_unoffered_effort(&logins);
         }
         cx.notify();
+    }
+
+    /// A pick in the model picker (`EditorState::apply_pick`).
+    fn apply_pick(&mut self, params: &Value, cx: &mut Context<Self>) {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        let logins = app.read(cx).logins.clone();
+        self.state.apply_pick(params, &logins);
+        *self.picker_copy.borrow_mut() = self.state.clone();
+        cx.notify();
+    }
+
+    fn picker_state(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ModelPickerView> {
+        if let Some(picker) = &self.picker {
+            return picker.clone();
+        }
+        let form = ScheduleForm {
+            editor: cx.entity().downgrade(),
+            app: self.app.clone(),
+            state: self.picker_copy.clone(),
+        };
+        let host = PickerHost::Form(Rc::new(form));
+        let picker = cx.new(|cx| ModelPickerView::new(host, window, cx));
+        self.picker = Some(picker.clone());
+        picker
     }
 
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -714,12 +759,21 @@ impl ScheduleEditor {
                 if let Some(cwd) = s.update_cwd(&away_folder) {
                     params["cwd"] = json!(cwd);
                 }
+                params["starThreads"] = json!(s.star_threads);
                 // This Mac's model and effort (None goes back to the default);
                 // another Mac's logins aren't this one's.
                 if !s.is_away() {
                     params["model"] = json!(s.model);
                     params["effort"] = json!(s.effort);
                     params["provider"] = json!(kind);
+                    // A pool or login the model picker moved it to.
+                    if (s.pool_id.clone(), s.account_id.clone()) != s.opened_login {
+                        match (&s.pool_id, &s.account_id) {
+                            (Some(pool), _) => params["poolId"] = json!(pool),
+                            (None, Some(account)) => params["accountId"] = json!(account),
+                            (None, None) => {}
+                        }
+                    }
                 }
             }
             "schedules.update"
@@ -731,6 +785,9 @@ impl ScheduleEditor {
             }
             params["permissionMode"] = json!(s.permission_mode);
             params["runnerId"] = json!(s.runner_id);
+            if s.star_threads {
+                params["starThreads"] = json!(true);
+            }
             "schedules.create"
         } else {
             match &s.thread_id {
@@ -755,6 +812,9 @@ impl ScheduleEditor {
                         params["effort"] = json!(effort);
                     }
                     params["permissionMode"] = json!(s.permission_mode);
+                    if s.star_threads {
+                        params["starThreads"] = json!(true);
+                    }
                 }
             }
             "schedules.create"
@@ -762,9 +822,9 @@ impl ScheduleEditor {
         self.saving = true;
         self.save_error = None;
         cx.notify();
-        let client = self.client.clone();
+        let going = crate::call_action(self.client.clone(), method, params);
         cx.spawn_in(window, async move |this, cx| {
-            let res = call(client, method, params).await;
+            let res = going.await;
             this.update_in(cx, |this, window, cx| {
                 this.saving = false;
                 match res {
@@ -860,34 +920,44 @@ impl ScheduleEditor {
             .a11y_role(Role::GenericContainer)
             .aria_label(tip.to_owned())
             .flex_none()
-            .child(button.dropdown_menu(move |menu: PopupMenu, _window, _cx| {
-                let mut menu = menu;
-                for choice in &choices {
-                    match choice.clone() {
-                        Choice::Separator => menu = menu.separator(),
-                        Choice::Label(title) => menu = menu.label(title),
-                        Choice::Item {
-                            title,
-                            symbol,
-                            checked,
-                            pick,
-                        } => {
-                            let editor = editor.clone();
-                            let mut item = PopupMenuItem::new(title).checked(checked).on_click(
-                                move |_, window, cx| {
-                                    let pick = pick.clone();
-                                    editor.update(cx, |e, cx| pick(e, window, cx)).ok();
-                                },
-                            );
-                            if let Some(symbol) = symbol.filter(|_| !checked) {
-                                item = item.icon(icons::symbol(symbol));
+            .child(crate::popup_host::dropdown_button(
+                SharedString::from(format!("schedule-editor-{id}")),
+                button,
+                px(180.),
+                move |menu: PopupMenu, owner_handle, _window, _cx| {
+                    let mut menu = menu;
+                    for choice in &choices {
+                        match choice.clone() {
+                            Choice::Separator => menu = menu.separator(),
+                            Choice::Item {
+                                title,
+                                symbol,
+                                checked,
+                                pick,
+                            } => {
+                                let editor = editor.clone();
+                                let mut item = PopupMenuItem::new(title).checked(checked).on_click(
+                                    move |_, _, cx| {
+                                        let (editor, pick) = (editor.clone(), pick.clone());
+                                        cx.defer(move |cx| {
+                                            let _ = owner_handle.update(cx, |_, owner_w, cx| {
+                                                editor
+                                                    .update(cx, |e, cx| pick(e, owner_w, cx))
+                                                    .ok();
+                                            });
+                                        });
+                                    },
+                                );
+                                if let Some(symbol) = symbol.filter(|_| !checked) {
+                                    item = item.icon(icons::symbol(symbol));
+                                }
+                                menu = menu.item(item);
                             }
-                            menu = menu.item(item);
                         }
                     }
-                }
-                menu
-            }))
+                    menu
+                },
+            ))
             .into_any_element()
     }
 
@@ -1053,6 +1123,124 @@ fn run_text(ms: i64) -> String {
 
 /// A row of the form: its label in the left column, right-aligned, and what
 /// it sets beside it (`.formStyle(.columns)`).
+impl EditorState {
+    /// The settings as the model picker shows them: those of a new thread
+    /// on the login (or in the pool) each run starts on.
+    fn picker_data(&self, logins: RunnerLogins) -> ChipData {
+        let models = self.schedule_models(&logins);
+        let s = self;
+        // Neither named: the runner's default pool, as a run would use.
+        let pool_id = s.pool_id.clone().or_else(|| {
+            s.account_id
+                .is_none()
+                .then(|| logins.defaults.pool_id.clone())
+                .flatten()
+        });
+        let summary = ThreadSummary {
+            account_id: models.account.map(|a| a.id).unwrap_or_default(),
+            provider: models.provider,
+            pool_id,
+            model: s.model.clone(),
+            effort: s.effort.clone(),
+            permission_mode: s.permission_mode.clone(),
+            cwd: s.cwd.clone(),
+            ..ThreadSummary::default()
+        };
+        ChipData {
+            summary: Some(summary),
+            logins,
+            is_new: true,
+            away: None,
+            runner: None,
+        }
+    }
+
+    /// The model, effort and the login or pool each new thread starts on,
+    /// as the model picker lists them.
+    fn schedule_models(&self, logins: &RunnerLogins) -> ScheduleModels {
+        ScheduleModels::new(
+            self.account_id.as_deref(),
+            self.pool_id.as_deref(),
+            self.provider.as_deref(),
+            self.model.as_deref(),
+            logins,
+        )
+    }
+
+    /// A level the model hasn't got goes back to its default.
+    fn drop_unoffered_effort(&mut self, logins: &RunnerLogins) {
+        let levels = self.schedule_models(logins).effort_levels;
+        if self.effort.as_ref().is_some_and(|e| !levels.contains(e)) {
+            self.effort = None;
+        }
+    }
+
+    /// A pick in the model picker, as the params it would send a new
+    /// thread's draft (`change_new_draft`): a login pins it, a pool (with
+    /// the kind picked under) lets each run pick, and a move to another
+    /// kind of login starts its model and effort on that kind's defaults.
+    fn apply_pick(&mut self, params: &Value, logins: &RunnerLogins) {
+        let before = self.schedule_models(logins).provider;
+        if let Some(account) = params["accountId"].as_str() {
+            self.account_id = Some(account.to_owned());
+            self.pool_id = None;
+            self.provider = logins.account(account).map(|a| a.provider_id().to_owned());
+        }
+        if let Some(pool) = params["poolId"].as_str() {
+            let kinds = logins.pool(pool).map_or_else(Vec::new, |p| {
+                threadbear_core::new_thread::pool_providers(p, &logins.accounts)
+            });
+            self.provider = params["provider"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| Some(before.clone()))
+                .filter(|p| kinds.contains(p))
+                .or_else(|| kinds.first().cloned());
+            self.pool_id = Some(pool.to_owned());
+        }
+        if self.schedule_models(logins).provider != before {
+            self.model = None;
+            self.effort = None;
+        }
+        if let Some(model) = params.get("model") {
+            self.model = model.as_str().map(str::to_owned);
+        }
+        if let Some(effort) = params.get("effort") {
+            self.effort = effort.as_str().map(str::to_owned);
+        }
+        self.drop_unoffered_effort(logins);
+    }
+}
+
+/// The editor as the model picker's form (`PickerForm`).
+struct ScheduleForm {
+    editor: WeakEntity<ScheduleEditor>,
+    app: WeakEntity<Threadbear>,
+    /// The editor's state as last drawn or picked (`picker_copy`).
+    state: Rc<RefCell<EditorState>>,
+}
+
+impl PickerForm for ScheduleForm {
+    fn data(&self, cx: &App) -> ChipData {
+        let logins = self
+            .app
+            .upgrade()
+            .map(|a| a.read(cx).logins.clone())
+            .unwrap_or_default();
+        self.state.borrow().picker_data(logins)
+    }
+
+    fn app(&self) -> WeakEntity<Threadbear> {
+        self.app.clone()
+    }
+
+    fn apply(&self, params: Value, cx: &mut App) {
+        self.editor
+            .update(cx, |e, cx| e.apply_pick(&params, cx))
+            .ok();
+    }
+}
+
 fn form_row(label: &'static str, control: impl IntoElement, cx: &App) -> Div {
     h_flex()
         .w_full()
@@ -1072,12 +1260,38 @@ fn form_row(label: &'static str, control: impl IntoElement, cx: &App) -> Div {
         .child(div().flex_1().min_w_0().child(control))
 }
 
+impl ScheduleEditor {
+    pub(crate) fn set_star_threads(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.state.star_threads = on;
+        cx.notify();
+    }
+
+    /// "Star each new thread", under Sends to for one that starts a new
+    /// thread each time: its threads land in Starred, above the Inbox.
+    fn star_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let me = cx.entity().downgrade();
+        div()
+            .id("schedule-star-threads")
+            .tip("Each thread it starts goes in Starred, above the Inbox")
+            .child(
+                Checkbox::new("schedule-star")
+                    .label("Star each new thread")
+                    .checked(self.state.star_threads)
+                    .small()
+                    .on_click(move |on: &bool, _, cx| {
+                        let on = *on;
+                        me.update(cx, |e, cx| e.set_star_threads(on, cx)).ok();
+                    }),
+            )
+    }
+}
+
 impl Render for ScheduleEditor {
     #[expect(
         clippy::too_many_lines,
         reason = "baselined at 508 lines when the lint was turned on (20 Nov 2026); split it when it's next worked on"
     )]
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(app) = self.app.upgrade() else {
             return div().into_any_element();
         };
@@ -1253,10 +1467,13 @@ impl Render for ScheduleEditor {
             );
         }
         if state.thread_id.is_none() {
+            rows.push(form_row("", self.star_toggle(cx), cx).into_any_element());
+        }
+        if state.thread_id.is_none() {
             // What's needed from the app, read before the menus are built
             // (they need the context to themselves).
             let home = std::env::var("HOME").unwrap_or_default();
-            let (others, self_symbol, recent, models) = {
+            let (others, self_symbol, recent) = {
                 let t = app.read(cx);
                 let others: Vec<(String, String, bool, &'static str)> = t
                     .remote
@@ -1291,14 +1508,7 @@ impl Render for ScheduleEditor {
                         break;
                     }
                 }
-                let models = ScheduleModels::new(
-                    state.account_id.as_deref(),
-                    state.pool_id.as_deref(),
-                    state.provider.as_deref(),
-                    state.model.as_deref(),
-                    &t.logins,
-                );
-                (others, t.self_runner_symbol(), recent, models)
+                (others, t.self_runner_symbol(), recent)
             };
             if state.is_new() && !others.is_empty() {
                 // Still a choice when offline: it runs once that Mac is back.
@@ -1445,123 +1655,21 @@ impl Render for ScheduleEditor {
                     .into_any_element(),
                 );
 
-                // The model and effort each new thread starts with, from the
-                // list of the login it runs on. Only for this Mac: another
-                // Mac's threads use its own defaults.
-                let picked = models
-                    .rows
-                    .iter()
-                    .find(|r| r.is_selected && !r.is_default)
-                    .map(|r| r.id.clone());
-                let model_label = picked
-                    .as_ref()
-                    .and_then(|id| models.rows.iter().find(|r| &r.id == id))
-                    .map_or_else(|| models.default_model_title(), |r| r.title.clone());
-                let kind = models.provider.clone();
-                let mut model_choices = vec![
-                    choice(
-                        models.default_model_title(),
-                        picked.is_none(),
-                        move |e, _, cx| e.set_model(None, kind.clone(), cx),
-                    ),
-                    Choice::Separator,
-                ];
-                // A pool of several kinds: each one's models under its name,
-                // this kind's first (its default is the row above).
-                if let Some(title) = &models.title {
-                    model_choices.push(Choice::Label(title.clone()));
-                }
-                let main: Vec<_> = models
-                    .rows
-                    .iter()
-                    .filter(|r| !r.is_default && !r.is_older)
-                    .collect();
-                let older: Vec<_> = models
-                    .rows
-                    .iter()
-                    .filter(|r| !r.is_default && r.is_older)
-                    .collect();
-                for row in main {
-                    let (id, kind) = (row.id.clone(), models.provider.clone());
-                    model_choices.push(choice(
-                        row.title.clone(),
-                        picked.as_deref() == Some(row.id.as_str()),
-                        move |e, _, cx| e.set_model(Some(id.clone()), kind.clone(), cx),
-                    ));
-                }
-                if !older.is_empty() {
-                    model_choices.push(Choice::Separator);
-                    for row in older {
-                        let (id, kind) = (row.id.clone(), models.provider.clone());
-                        model_choices.push(choice(
-                            row.title.clone(),
-                            picked.as_deref() == Some(row.id.as_str()),
-                            move |e, _, cx| e.set_model(Some(id.clone()), kind.clone(), cx),
-                        ));
-                    }
-                }
-                // Picking one of another kind's runs it on that kind.
-                for section in &models.others {
-                    model_choices.push(Choice::Separator);
-                    if let Some(title) = &section.title {
-                        model_choices.push(Choice::Label(title.clone()));
-                    }
-                    let (newer, older): (Vec<_>, Vec<_>) =
-                        section.rows.iter().partition(|r| !r.is_older);
-                    for row in newer.into_iter().chain(older) {
-                        // Its default row follows that kind's default, as
-                        // the Default row above does for this one (Gemini's
-                        // review, 21 Nov).
-                        let id = (!row.is_default).then(|| row.id.clone());
-                        let kind = section.provider.clone();
-                        model_choices.push(choice(row.title.clone(), false, move |e, _, cx| {
-                            e.set_model(id.clone(), kind.clone(), cx)
-                        }));
-                    }
-                }
-                let effort_label = state
-                    .effort
-                    .as_deref()
-                    .map_or_else(|| models.default_effort_title(), effort_title);
-                let mut effort_choices = vec![
-                    choice(
-                        models.default_effort_title(),
-                        state.effort.is_none(),
-                        |e, _, cx| {
-                            e.state.effort = None;
-                            cx.notify();
-                        },
-                    ),
-                    Choice::Separator,
-                ];
-                for level in &models.effort_levels {
-                    let level = level.clone();
-                    let checked = state.effort.as_deref() == Some(level.as_str());
-                    effort_choices.push(choice(effort_title(&level), checked, move |e, _, cx| {
-                        e.state.effort = Some(level.clone());
-                        cx.notify();
-                    }));
-                }
-                let model = self.menu_button(
+                // The model, effort and login or pool each new thread starts
+                // on, in the composer's own model picker. Only for this Mac:
+                // another Mac's threads use its own defaults.
+                *self.picker_copy.borrow_mut() = self.state.clone();
+                let picker = self.picker_state(window, cx);
+                let host = picker.read(cx).host().clone();
+                let model = crate::composer_chips::picker_button(
                     "schedule-model",
-                    model_label,
-                    None,
-                    "The model each new thread starts on",
-                    model_choices,
+                    Button::new("schedule-model-button").small().outline(),
+                    &host,
+                    |title| title,
+                    move |_, _| picker.clone(),
                     cx,
                 );
-                let effort = self.menu_button(
-                    "schedule-effort",
-                    effort_label,
-                    None,
-                    "How hard it thinks",
-                    effort_choices,
-                    cx,
-                );
-                rows.push(
-                    form_row("Model", h_flex().gap(px(6.)).child(model).child(effort), cx)
-                        .into_any_element(),
-                );
+                rows.push(form_row("Model", h_flex().child(model), cx).into_any_element());
             }
         }
 
@@ -1704,11 +1812,17 @@ impl ScheduleEditor {
         cx.notify();
     }
 
+    /// Saves as the Save button does (automation).
+    pub(crate) fn save_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save(window, cx);
+    }
+
     pub(crate) fn dump(&self, cx: &App) -> Value {
         json!({
             "isNew": self.state.is_new(),
             "text": self.message_text(cx),
             "once": self.state.once,
+            "at": iso_time(self.state.at_ms),
             "cron": if self.state.once { Value::Null } else { json!(self.state.repeat.cron()) },
             "preview": match &self.preview { Some(Ok(p)) => json!(p.when_text), Some(Err(e)) => json!(format!("error: {e}")), None => Value::Null },
             "canSave": self.can_save(cx),
@@ -1716,6 +1830,7 @@ impl ScheduleEditor {
             "models": self.model_lines(cx),
             "provider": self.state.provider,
             "sendsToThread": self.state.thread_id.is_some(),
+            "starThreads": self.state.star_threads,
             "poolId": self.state.pool_id,
             "accountId": self.state.account_id,
         })
@@ -1725,6 +1840,80 @@ impl ScheduleEditor {
 #[cfg(test)]
 mod tests {
     use super::EditorState;
+    use serde_json::json;
+    use threadbear_core::logins::RunnerLogins;
+
+    fn logins() -> RunnerLogins {
+        RunnerLogins::from_hello(&json!({
+            "accounts": [
+                { "id": "claude-main", "provider": "claude",
+                  "models": [{ "id": "opus", "effortLevels": ["high", "max"] }] },
+                { "id": "codex-main", "provider": "codex", "models": [{ "id": "gpt-6.1-sol" }] },
+            ],
+            "pools": [
+                { "id": "mixed", "title": "Mixed", "accountIds": ["claude-main", "codex-main"] },
+                { "id": "codex", "title": "Codex", "accountIds": ["codex-main"] },
+            ],
+            "providers": [{ "id": "claude" }, { "id": "codex" }],
+        }))
+    }
+
+    fn on_claude() -> EditorState {
+        EditorState {
+            account_id: Some("claude-main".into()),
+            provider: Some("claude".into()),
+            model: Some("opus".into()),
+            effort: Some("max".into()),
+            ..EditorState::default()
+        }
+    }
+
+    #[test]
+    fn a_login_picked_in_the_model_picker_pins_the_schedule_to_it() {
+        let mut s = EditorState {
+            pool_id: Some("mixed".into()),
+            ..on_claude()
+        };
+        s.apply_pick(
+            &json!({ "accountId": "codex-main", "model": "gpt-6.1-sol" }),
+            &logins(),
+        );
+        assert_eq!(s.account_id.as_deref(), Some("codex-main"));
+        assert_eq!(s.pool_id, None);
+        assert_eq!(s.provider.as_deref(), Some("codex"));
+        assert_eq!(s.model.as_deref(), Some("gpt-6.1-sol"));
+        assert_eq!(s.effort, None);
+    }
+
+    #[test]
+    fn a_model_from_another_kind_in_a_pool_runs_it_on_that_kind() {
+        let mut s = on_claude();
+        let pick = json!({ "poolId": "mixed", "provider": "codex", "model": "gpt-6.1-sol" });
+        s.apply_pick(&pick, &logins());
+        assert_eq!(s.pool_id.as_deref(), Some("mixed"));
+        assert_eq!(s.provider.as_deref(), Some("codex"));
+        assert_eq!(s.model.as_deref(), Some("gpt-6.1-sol"));
+        assert_eq!(s.effort, None, "claude's effort doesn't go with it");
+    }
+
+    #[test]
+    fn a_pool_without_the_kind_starts_on_its_own_kind_and_defaults() {
+        let mut s = on_claude();
+        s.apply_pick(&json!({ "poolId": "codex", "provider": null }), &logins());
+        assert_eq!(s.provider.as_deref(), Some("codex"));
+        assert_eq!((s.model, s.effort), (None, None));
+    }
+
+    #[test]
+    fn a_model_or_effort_on_the_same_login_keeps_the_rest() {
+        let mut s = on_claude();
+        s.apply_pick(&json!({ "model": null }), &logins());
+        assert_eq!(s.model, None, "the default row follows the default");
+        assert_eq!(s.effort.as_deref(), Some("max"));
+        s.apply_pick(&json!({ "effort": "high" }), &logins());
+        assert_eq!(s.account_id.as_deref(), Some("claude-main"));
+        assert_eq!(s.effort.as_deref(), Some("high"));
+    }
 
     fn opened(cwd: &str, away: bool) -> EditorState {
         EditorState {

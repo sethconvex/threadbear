@@ -5,26 +5,40 @@
 // marks done or failed. Nothing here touches a runner directly.
 import { ConvexError, v, type Infer } from 'convex/values';
 import { action, internalMutation, internalQuery, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
-import { internal } from './_generated/api';
+import { components, internal } from './_generated/api';
 import { AUTH_SECRET, P256DH, endpointProblem } from './webPushEndpoint';
 import type { Doc, Id } from './_generated/dataModel';
 import { command as commandMachine, queued } from './machines';
-import { messageButton, threadFields, views } from './schema';
-import { checkPhoneToken, hasLiveKey, pageLimit, readRunnerOrder, runnerStatsRows, saveRunnerOrder, sha256, watchRunnersFor } from './lib';
+import { messageButton, projectTask, runnerDefaults, threadFields, usagePool, userPrefsPatch, userPrefsSnapshot, views } from './schema';
+import { checkPhoneToken, hasLiveKey, pageLimit, readRunnerOrder, readStarredModels, readUserPrefs, runnerStatsRows, saveRunnerOrder, saveStarredModels, saveUserPrefs, sha256, watchRunnersFor } from './lib';
 import { API_VERSION } from './version';
 import { pushOff } from './pushHealth';
-import { imagesFrom, phoneImage, replyImagesFrom } from './share';
-import { deleteIfUnused, endCommandFiles, eventBodyAnswer, finishedArgs, readEventBody, runnerName } from './sync';
+import { imagesFrom, phoneImage, replyImagesFrom, siteUrl } from './share';
+import { commandStorageIds, countTasks, deleteIfUnused, endCommandFiles, eventBodyAnswer, finishedArgs, keptTaskUsage, MAX_FILES_PER_COMMAND, readEventBody, storedTask, takeBounded, TASK_READ_BYTES, taskUsage } from './sync';
 import { webLinksOnly, docBytes, holdReviewNumbers, holdThreadTimes, isReadableTime } from './runnerAccess';
 import { HEADS_MARK } from './projectHeads';
+import { badProjectTask, MAX_TASK_BYTES_PER_RUNNER, MAX_TASKS_PER_RUNNER, TASK_DOC_MAX, TASK_NUMBER_MAX, TASK_TITLE_MAX, taskBytes } from '../runner/src/project-task-limits';
 import { notesOf } from './projectNotes';
 import { UPLOAD_CLAIM_MS, newClaim } from './uploads';
+import {
+  artifactAccessRequestItem,
+  artifactAccessResolveAction,
+  artifactAccessResolveResult,
+  listPendingArtifactAccessRequests,
+  resolveArtifactAccessRequest as settleArtifactAccessRequest,
+} from './artifacts';
 
 // A runner not heard from for this long is offline, and a command with no
 // runnerId goes to the main one still online (mainRunner).
 const ONLINE_MS = 3 * 60_000;
 const DEN_LIMIT = 100;
 const MAX_COMMAND_IMAGES = 6;
+// A phone video compressed over 10 MB splits into at most this many chunks
+// (up to 120 MB at 10 MB a chunk, matching MAX_MOVE_CHUNKS), and one command
+// carries at most 24 video chunks in all across its videos (API 114).
+export const MAX_VIDEO_CHUNKS = 12;
+export const MAX_VIDEO_CHUNKS_PER_COMMAND = 24;
+const phoneVideo = v.object({ chunks: v.array(v.id('_storage')), name: v.optional(v.string()) });
 // What may wait for one runner (queue): a runner asleep for a night gets a
 // few dozen; past these a phone's next one is refused until it takes some.
 // Bytes too, as one command can be most of a megabyte, and the runner reads
@@ -36,7 +50,7 @@ const WAITING_LIMIT = 50;
 
 const row = v.object({ ...threadFields, view: v.union(...views.map((x) => v.literal(x))) });
 const message = v.object({ seq: v.number(), role: v.union(v.literal('user'), v.literal('assistant')), text: v.string(), origin: v.optional(v.string()), at: v.string() });
-const pageMessage = v.object({ seq: v.number(), role: v.union(v.literal('user'), v.literal('assistant'), v.literal('tool'), v.literal('note')), text: v.string(), origin: v.optional(v.string()), toolKind: v.optional(v.string()), summary: v.optional(v.boolean()), plan: v.optional(v.boolean()), planDecision: v.optional(v.union(v.literal('go'), v.literal('revise'))), turn: v.optional(v.string()), wokeBy: v.optional(v.array(v.object({ kind: v.string(), description: v.string() }))), buttons: v.optional(v.array(messageButton)), answers: v.optional(v.array(v.object({ action: v.string(), answer: v.string() }))), at: v.string() });
+const pageMessage = v.object({ seq: v.number(), role: v.union(v.literal('user'), v.literal('assistant'), v.literal('tool'), v.literal('note')), text: v.string(), origin: v.optional(v.string()), toolKind: v.optional(v.string()), summary: v.optional(v.boolean()), plan: v.optional(v.boolean()), planDecision: v.optional(v.union(v.literal('go'), v.literal('revise'))), turn: v.optional(v.string()), wokeBy: v.optional(v.array(v.object({ kind: v.string(), description: v.string() }))), buttons: v.optional(v.array(messageButton)), answers: v.optional(v.array(v.object({ action: v.string(), answer: v.string() }))), wakeReason: v.optional(v.string()), at: v.string() });
 // phone:thread's newest text messages for an old phone, and how far back it
 // looks past tool rows for them.
 const MESSAGES_SHOWN = 20;
@@ -46,10 +60,14 @@ const PAGED_BYTES = 4 * 1024 * 1024;
 const THREAD_SCAN = 400;
 // phone:messages page sizes.
 const PAGE_DEFAULT = 50;
-// The website and iPhone keep their live page small and read older rows with
-// beforeSeq, once each. iPhone builds before 1.0.5 still raise limit as you
-// scroll back, and have no other way back, so this stays until they're gone.
-const PAGE_MAX = 2000;
+// The website (30 rows) and iPhone from 1.0.5 (80 rows) keep their live page
+// small and read older rows with beforeSeq in chunks of 200. The live form (no
+// beforeSeq) is capped at 200 (PAGE_MAX_LIVE) so iPhone builds before 1.0.5,
+// which grew limit as they scrolled back, stop there rather than rereading
+// thousands of rows on every new message. Older rows read with beforeSeq stay
+// at their chunk size (200, PAGE_MAX_CHUNK).
+const PAGE_MAX_LIVE = 200;
+const PAGE_MAX_CHUNK = 200;
 // Without tools: true, how many tool rows a page may look past for its text
 // messages. Most rows are one-line tool rows, so a page stops at this many
 // read whatever it found, and says there's more.
@@ -153,12 +171,17 @@ export async function stripThread(doc: Doc<'threads'>, owners: ProjectOwners): P
 // Threadbear on your Mac" when it's talking to a backend older than it needs.
 // pushOff: this backend can't send notifications (pushHealth.ts), so the
 // phone's Settings says so. An older phone ignores it.
+// site: where the website is (CONVEX_SITE_URL), for a shared thread's link,
+// <site>/s/<slug>. A self-hosted backend serves it at an address of its own,
+// which the phone can't work out from the deployment's; a phone that gets
+// none (an older backend) uses a cloud deployment's .convex.site twin.
 export const me = query({
   args: { token: v.string() },
-  returns: v.object({ name: v.string(), expiresAt: v.string(), apiVersion: v.number(), pushOff: v.optional(v.boolean()) }),
+  returns: v.object({ name: v.string(), expiresAt: v.string(), apiVersion: v.number(), pushOff: v.optional(v.boolean()), site: v.optional(v.string()) }),
   handler: async (ctx, { token }) => {
     const t = await checkPhoneToken(ctx, token);
-    return { name: t.name, expiresAt: new Date(t.expiresAt).toISOString(), apiVersion: API_VERSION, ...(pushOff(process.env) ? { pushOff: true } : {}) };
+    const site = siteUrl();
+    return { name: t.name, expiresAt: new Date(t.expiresAt).toISOString(), apiVersion: API_VERSION, ...(pushOff(process.env) ? { pushOff: true } : {}), ...(site ? { site } : {}) };
   },
 });
 
@@ -167,8 +190,9 @@ export const runners = query({
   // release to pressure since API 45, for the website's runner page. An older
   // phone ignores them. In Mike's order since API 56 (orderedRunners), with
   // `placed` on the ones he's put in it and `main` on the main Mac: only
-  // those are ever a new thread's automatic choice.
-  returns: v.array(v.object({ runnerId: v.string(), name: v.string(), version: v.string(), lastSeenAt: v.string(), draining: v.boolean(), release: v.optional(v.string()), startedAt: v.optional(v.string()), threadCount: v.optional(v.number()), pressure: v.optional(v.string()), placed: v.optional(v.boolean()), main: v.optional(v.boolean()) })),
+  // those are ever a new thread's automatic choice. usagePools and defaults
+  // since API 107, for the mobile model picker.
+  returns: v.array(v.object({ runnerId: v.string(), name: v.string(), version: v.string(), lastSeenAt: v.string(), draining: v.boolean(), release: v.optional(v.string()), startedAt: v.optional(v.string()), threadCount: v.optional(v.number()), pressure: v.optional(v.string()), placed: v.optional(v.boolean()), main: v.optional(v.boolean()), usagePools: v.optional(v.array(usagePool)), defaults: v.optional(runnerDefaults) })),
   handler: async (ctx, { token }) => {
     await checkPhoneToken(ctx, token);
     const saved = await readRunnerOrder(ctx);
@@ -177,7 +201,7 @@ export const runners = query({
     // placed ones is online, so the phone never falls back to just "the
     // first listed", which with no main Mac known is a runner key's.
     const main = await mainOwnerRunner(ctx, runners, false);
-    return runners.map((r) => ({ runnerId: r.runnerId, name: r.name, version: r.version, lastSeenAt: new Date(r.lastSeenAt).toISOString(), draining: r.draining, ...(r.release ? { release: r.release } : {}), startedAt: r.startedAt, threadCount: r.threadCount, ...(r.pressure ? { pressure: r.pressure } : {}), ...(saved.includes(r.runnerId) ? { placed: true } : {}), ...(r.runnerId === main ? { main: true } : {}) }));
+    return runners.map((r) => ({ runnerId: r.runnerId, name: r.name, version: r.version, lastSeenAt: new Date(r.lastSeenAt).toISOString(), draining: r.draining, ...(r.release ? { release: r.release } : {}), startedAt: r.startedAt, threadCount: r.threadCount, ...(r.pressure ? { pressure: r.pressure } : {}), ...(saved.includes(r.runnerId) ? { placed: true } : {}), ...(r.runnerId === main ? { main: true } : {}), ...(r.usagePools ? { usagePools: r.usagePools } : {}), ...(r.defaults ? { defaults: r.defaults } : {}) }));
   },
 });
 
@@ -191,6 +215,46 @@ export const setRunnerOrder = mutation({
     await checkPhoneToken(ctx, token);
     await saveRunnerOrder(ctx, runnerIds);
     return null;
+  },
+});
+
+// Models starred in the model picker ("<provider>:<id>", API 116), shared with
+// the Mac app. Null until first saved so clients with local stars can seed once.
+export const starredModels = query({
+  args: { token: v.string() },
+  returns: v.union(v.object({ models: v.array(v.string()), rev: v.number() }), v.null()),
+  handler: async (ctx, { token }) => {
+    await checkPhoneToken(ctx, token);
+    return readStarredModels(ctx);
+  },
+});
+
+export const setStarredModels = mutation({
+  args: { token: v.string(), models: v.array(v.string()), onlyIfUnset: v.optional(v.boolean()) },
+  returns: v.object({ models: v.array(v.string()), rev: v.number() }),
+  handler: async (ctx, { token, models, onlyIfUnset }) => {
+    await checkPhoneToken(ctx, token);
+    return saveStarredModels(ctx, models, onlyIfUnset);
+  },
+});
+
+// Cross-device user preferences (API 118): recent slash commands, last-used
+// picker picks, accent colour, dictation custom words.
+export const userPrefs = query({
+  args: { token: v.string() },
+  returns: v.union(userPrefsSnapshot, v.null()),
+  handler: async (ctx, { token }) => {
+    await checkPhoneToken(ctx, token);
+    return readUserPrefs(ctx);
+  },
+});
+
+export const setUserPrefs = mutation({
+  args: { token: v.string(), patch: userPrefsPatch, onlyIfUnset: v.optional(v.boolean()) },
+  returns: userPrefsSnapshot,
+  handler: async (ctx, { token, patch, onlyIfUnset }) => {
+    await checkPhoneToken(ctx, token);
+    return saveUserPrefs(ctx, patch, onlyIfUnset);
   },
 });
 
@@ -423,11 +487,11 @@ export const requestPicture = mutation({
   args: { token: v.string(), threadId: v.string(), seq: v.number(), index: v.number() },
   returns: v.id('commands'),
   handler: async (ctx, { token, threadId, seq, index }) => {
-    await checkPhoneToken(ctx, token);
+    const me = await checkPhoneToken(ctx, token);
     if (!Number.isSafeInteger(seq) || !Number.isSafeInteger(index) || seq < 0 || index < 0 || index > 100) throw new ConvexError({ kind: 'invalid', message: 'no such picture' });
     const t = await ctx.db.query('threads').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).unique();
     if (!t) throw new ConvexError({ kind: 'notFound', message: 'no such thread' });
-    return queue(ctx, t.runnerId, 'picture', threadId, { seq, index });
+    return queue(ctx, me.id, t.runnerId, 'picture', threadId, { seq, index });
   },
 });
 
@@ -469,8 +533,8 @@ export const messages = query({
 // phone:messages without the token check, which its callers do first: the
 // phone's and website's page, and the MCP read_thread tool's (mcpThreads.ts).
 export async function messagePage(ctx: QueryCtx, { threadId, beforeSeq, limit, tools, noImages, notes: withNotes }: { threadId: string; beforeSeq?: number; limit?: number; tools?: boolean; noImages?: boolean; notes?: boolean }) {
-  const want = pageLimit(limit, PAGE_DEFAULT, PAGE_MAX);
-  const out: { seq: number; role: 'user' | 'assistant' | 'tool' | 'note'; text: string; origin?: string; toolKind?: string; summary?: boolean; turn?: string; buttons?: Doc<'messages'>['buttons']; answers?: Doc<'messages'>['answers']; at: string }[] = [];
+  const want = pageLimit(limit, PAGE_DEFAULT, beforeSeq === undefined ? PAGE_MAX_LIVE : PAGE_MAX_CHUNK);
+  const out: { seq: number; role: 'user' | 'assistant' | 'tool' | 'note'; text: string; origin?: string; toolKind?: string; summary?: boolean; turn?: string; buttons?: Doc<'messages'>['buttons']; answers?: Doc<'messages'>['answers']; wakeReason?: string; at: string }[] = [];
   const q = ctx.db
     .query('messages')
     .withIndex('by_thread_seq', (x) => (beforeSeq === undefined ? x.eq('threadId', threadId) : x.eq('threadId', threadId).lt('seq', beforeSeq)))
@@ -505,7 +569,7 @@ export async function messagePage(ctx: QueryCtx, { threadId, beforeSeq, limit, t
       hasMore = true;
       break;
     }
-    out.push({ seq: m.seq, role: m.role, text: m.text, ...(m.origin ? { origin: m.origin } : {}), ...(m.toolKind ? { toolKind: m.toolKind } : {}), ...(m.summary ? { summary: true } : {}), ...(m.plan ? { plan: true } : {}), ...(m.plan && m.planDecision ? { planDecision: m.planDecision } : {}), ...(m.turn ? { turn: m.turn } : {}), ...(m.wokeBy ? { wokeBy: m.wokeBy } : {}), ...(m.buttons?.length ? { buttons: m.buttons } : {}), ...(m.answers?.length ? { answers: m.answers } : {}), at: m.at });
+    out.push({ seq: m.seq, role: m.role, text: m.text, ...(m.origin ? { origin: m.origin } : {}), ...(m.toolKind ? { toolKind: m.toolKind } : {}), ...(m.summary ? { summary: true } : {}), ...(m.plan ? { plan: true } : {}), ...(m.plan && m.planDecision ? { planDecision: m.planDecision } : {}), ...(m.turn ? { turn: m.turn } : {}), ...(m.wokeBy ? { wokeBy: m.wokeBy } : {}), ...(m.buttons?.length ? { buttons: m.buttons } : {}), ...(m.answers?.length ? { answers: m.answers } : {}), ...(m.origin === 'runner' && m.wakeReason ? { wakeReason: m.wakeReason } : {}), at: m.at });
   }
   out.reverse();
   const from = hasMore || beforeSeq !== undefined ? out[0]?.seq ?? 0 : 0;
@@ -684,33 +748,253 @@ export const projectThreads = query({
   },
 });
 
-// The Pocket (API 19; schema.ts, pocketCards). A card's id is its key.
+// A project's tasks and open questions (API 124; docs/protocol/projects.md,
+// "Tasks"), for the iPhone's project sheet and the website's project page:
+// open ones, and closed ones from the last 30 days, as the Mac shows them.
+const TASKS_CLOSED_SHOWN_MS = 30 * 24 * 3600_000;
+const PROJECT_TASKS_MAX = 500;
+export const projectTasks = query({
+  args: { token: v.string(), runnerId: v.string(), projectId: v.string() },
+  returns: v.array(projectTask),
+  handler: async (ctx, { token, runnerId, projectId }) => {
+    await checkPhoneToken(ctx, token);
+    // Read open tasks first (closedAt === undefined) so hundreds of older
+    // closed tasks can never push open ones past PROJECT_TASKS_MAX, then fill
+    // the remaining budget with tasks closed in the last 30 days, newest first.
+    const open = await takeBounded(
+      ctx.db
+        .query('projectTasks')
+        .withIndex('by_runner_project_closedAt', (q) => q.eq('runnerId', runnerId).eq('projectId', projectId).eq('closedAt', undefined)),
+      PROJECT_TASKS_MAX,
+      TASK_READ_BYTES,
+    );
+    const now = Date.now();
+    const since = now - TASKS_CLOSED_SHOWN_MS;
+    const remainingRows = PROJECT_TASKS_MAX - open.page.length;
+    const closed =
+      remainingRows > 0 && open.bytes < TASK_READ_BYTES
+        ? (
+            await takeBounded(
+              ctx.db
+                .query('projectTasks')
+                .withIndex('by_runner_project_closedAt', (q) =>
+                  q
+                    .eq('runnerId', runnerId)
+                    .eq('projectId', projectId)
+                    .gte('closedAt', new Date(since - 24 * 3600_000).toISOString())
+                    .lte('closedAt', new Date(now + 24 * 3600_000).toISOString()),
+                )
+                .order('desc'),
+              remainingRows,
+              TASK_READ_BYTES,
+              open.bytes,
+            )
+          ).page.filter((t) => !t.closedAt || Date.parse(t.closedAt) >= since)
+        : [];
+    return [...open.page, ...closed]
+      .map(({ _id, _creationTime, runnerId: _r, ...task }) => task)
+      .sort((a, b) => a.order - b.order || a.number - b.number);
+  },
+});
+
+// Ticks a task or question off, or opens it again (API 124). Written here
+// rather than through the runner, so it lands while the Mac sleeps; the
+// runner follows the table and takes the change (project-tasks-store.ts).
+// `rev` is the one the phone showed: a task changed elsewhere since answers
+// null, and the phone shows the newer one.
+export const setTaskState = mutation({
+  args: { token: v.string(), runnerId: v.string(), taskId: v.string(), rev: v.number(), state: v.union(v.literal('todo'), v.literal('done')) },
+  returns: v.union(v.object({ rev: v.number() }), v.null()),
+  handler: async (ctx, { token, runnerId, taskId, rev, state }) => {
+    await checkPhoneToken(ctx, token);
+    const row = await ctx.db.query('projectTasks').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', taskId)).unique();
+    if (!row) throw new ConvexError({ kind: 'notFound', message: 'That task is gone.' });
+    if (row.rev !== rev) return null;
+    if (row.state === state) return { rev };
+    const now = new Date().toISOString();
+    const { _id, _creationTime, closedAt: _c, ...rest } = row;
+    const next = { ...rest, state, updatedAt: now, ...(state === 'done' ? { closedAt: now } : {}), rev: rev + 1 };
+    // Its runner's count of task bytes (sync.ts taskUsage) keeps up.
+    const { runnerId: _r, ...after } = next;
+    const grew = taskBytes(after) - taskBytes(storedTask(row));
+    await ctx.db.replace('projectTasks', _id, next);
+    await countTasks(ctx, runnerId, 0, grew);
+    return { rev: rev + 1 };
+  },
+});
+
+// Tasks added by hand from a phone or browser (Daybreak 247's follow-up): a
+// stale or stolen sign-in could otherwise add rows without end, as a runner's
+// cap (MAX_TASKS_PER_RUNNER) never refused Mike's own. Now each add counts,
+// before anything is read or written, per sign-in (30 every ten minutes, 200
+// a day) and deployment-wide (60 every ten minutes, 400 a day), in the same
+// fixed-window counters hosted pages use (the artifactData component's
+// writeLimits, pruned hourly); typing tasks in by hand stays far inside them.
+// And a runner already at twice its cap in rows or bytes takes no more from
+// anyone: over the cap but under that, Mike's still go in, as before. That's
+// from its kept counts (runnerStorage, sync.ts countTasks), which every writer
+// keeps up. A runner without them yet (the main key's never makes them) has
+// them counted by a job of their own after its first add here (countTasksOf),
+// not in this mutation, which reads the project's tasks already. Counts
+// marked full started at the cap, so a runner past it before the counts
+// still takes at most another cap's worth.
+const TASK_MINUTE = 60_000;
+export const TASK_ADD_LIMITS = {
+  signIn: [{ max: 30, windowMs: 10 * TASK_MINUTE }, { max: 200, windowMs: 24 * 60 * TASK_MINUTE }],
+  everyone: [{ max: 60, windowMs: 10 * TASK_MINUTE }, { max: 400, windowMs: 24 * 60 * TASK_MINUTE }],
+} as const;
+export const TASK_HARD_CAP = { rows: 2 * MAX_TASKS_PER_RUNNER, bytes: 2 * MAX_TASK_BYTES_PER_RUNNER };
+const TOO_MANY_TASKS = { kind: 'full', message: 'That runner has far too many tasks stored already: add this one on that Mac instead.' } as const;
+
+// Commands a phone or browser sends a runner (Daybreak 247's follow-up):
+// every one queue() makes, whatever it asks for (a message, an answer, a
+// button, a new thread, an archive), counts per sign-in (200 every ten
+// minutes, 2,000 a day) and deployment-wide (600 and 6,000), so a stale or
+// stolen sign-in can't fill `commands` (and the machines' history) however
+// fast its runner takes them, or by sending and cancelling while it sleeps.
+// A send later cancelled still counted. A markSeen covered by one already
+// there makes nothing, so it doesn't count. Past a limit queue() throws
+// before it reads or writes anything else.
+export const SEND_LIMITS = {
+  signIn: [{ max: 200, windowMs: 10 * TASK_MINUTE }, { max: 2000, windowMs: 24 * 60 * TASK_MINUTE }],
+  everyone: [{ max: 600, windowMs: 10 * TASK_MINUTE }, { max: 6000, windowMs: 24 * 60 * TASK_MINUTE }],
+} as const;
+// Photo and video upload URLs have their own per-sign-in allowance
+// (PHONE_UPLOADS, counted from phoneUploads); this is the deployment's.
+export const UPLOAD_LIMITS_EVERYONE = [{ max: 180, windowMs: 60 * TASK_MINUTE }, { max: 900, windowMs: 24 * 60 * TASK_MINUTE }] as const;
+// A sign-in's new push registrations (a new address, or one taken over from
+// another pairing); refreshing its own is free. Each pushes out its oldest
+// past MAX_DEVICES_PER_TOKEN, so this bounds the churn, not the rows.
+export const DEVICE_LIMITS = {
+  signIn: [{ max: 20, windowMs: 24 * 60 * TASK_MINUTE }],
+  everyone: [{ max: 100, windowMs: 24 * 60 * TASK_MINUTE }],
+} as const;
+
+type WindowLimit = { readonly max: number; readonly windowMs: number };
+type CountedLimit = { key: string; max: number; windowMs: number };
+function limitKeys(name: string, tokenId: Id<'tokens'> | null, spec: { signIn?: readonly WindowLimit[]; everyone: readonly WindowLimit[] }): CountedLimit[] {
+  return [
+    ...(tokenId ? (spec.signIn ?? []).map((l) => ({ key: `${name}:signIn:${l.windowMs}:${tokenId}`, max: l.max, windowMs: l.windowMs })) : []),
+    ...spec.everyone.map((l) => ({ key: `${name}:everyone:${l.windowMs}`, max: l.max, windowMs: l.windowMs })),
+  ];
+}
+const taskAddLimits = (tokenId: Id<'tokens'>) => limitKeys('task', tokenId, TASK_ADD_LIMITS);
+
+// Throws `rateLimited` ("<what> for now. Try again in N minutes.") past any of
+// these limits; reads only their counters. countLimits counts one, once the
+// thing has been done, in the same transaction.
+async function withinLimits(ctx: MutationCtx, limits: CountedLimit[], what: string): Promise<void> {
+  const room = await ctx.runMutation(components.artifactData.lib.checkWrite, { limits });
+  if (!room.ok) throw new ConvexError({ kind: 'rateLimited', message: `${what} for now. Try again in ${waitText(room.retryAfterMs)}.` });
+}
+async function countLimits(ctx: MutationCtx, limits: CountedLimit[]): Promise<void> {
+  await ctx.runMutation(components.artifactData.lib.countWrite, { limits });
+}
+
+function waitText(ms: number): string {
+  const minutes = Math.max(1, Math.ceil(ms / TASK_MINUTE));
+  const hours = Math.ceil(minutes / 60);
+  return minutes === 1 ? 'a minute' : minutes < 60 ? `${minutes} minutes` : hours === 1 ? 'an hour' : `${hours} hours`;
+}
+
+// A runner's task counts, made once in a job of their own (createTask).
+export const countTasksOf = internalMutation({
+  args: { runnerId: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { runnerId }) => {
+    if (!(await keptTaskUsage(ctx, runnerId))) await taskUsage(ctx, runnerId);
+    return null;
+  },
+});
+
+// Adds a task or question to a project from the website or the phone (API 125),
+// at the end of its list (or its parent's), as Mike's. Written here like
+// setTaskState; the runner follows the table and takes it. A runner adding
+// one at the same moment could give the same #number; each keeps its own id.
+// Limited as TASK_ADD_LIMITS says; a refused one throws, so writes nothing.
+export const createTask = mutation({
+  args: { token: v.string(), runnerId: v.string(), projectId: v.string(), title: v.string(), type: v.optional(v.union(v.literal('task'), v.literal('question'))), parentId: v.optional(v.string()) },
+  returns: projectTask,
+  handler: async (ctx, { token, runnerId, projectId, title, type, parentId: givenParent }) => {
+    const me = await checkPhoneToken(ctx, token);
+    // An empty parent is none.
+    const parentId = givenParent || undefined;
+    const clean = title.replace(/\s+/g, ' ').trim().replace(/\.$/, '');
+    if (!clean) throw new ConvexError({ kind: 'badArgs', message: 'A task needs a title.' });
+    if (clean.length > TASK_TITLE_MAX) throw new ConvexError({ kind: 'badArgs', message: `Keep the title to ${TASK_TITLE_MAX} characters or fewer.` });
+    const limits = taskAddLimits(me.id);
+    await withinLimits(ctx, limits, 'Too many tasks added');
+    const project = await ctx.db.query('projects').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', projectId)).unique();
+    if (!project) throw new ConvexError({ kind: 'notFound', message: 'That project is gone.' });
+    // What's refused is found with a row or two, before the project's tasks
+    // are read: a refusal throws, so it counts against no limit.
+    if (parentId) {
+      const parent = await ctx.db.query('projectTasks').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', parentId)).first();
+      if (!parent || parent.projectId !== projectId) throw new ConvexError({ kind: 'badArgs', message: 'That parent task is gone.' });
+    }
+    // Room for the largest task there could be, so nothing is refused once its project's tasks are read.
+    const used = await keptTaskUsage(ctx, runnerId);
+    if (used && (used.rows + 1 > TASK_HARD_CAP.rows || used.bytes + TASK_DOC_MAX > TASK_HARD_CAP.bytes)) throw new ConvexError(TOO_MANY_TASKS);
+    const now = new Date().toISOString();
+    const draft = {
+      id: `t_${Math.random().toString(36).slice(2, 12).padEnd(10, '0')}`,
+      number: 1,
+      projectId,
+      type: type ?? ('task' as const),
+      title: clean,
+      state: 'todo' as const,
+      ...(parentId ? { parentId } : {}),
+      threadIds: [],
+      order: 1,
+      by: 'you' as const,
+      rev: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const problem = badProjectTask(draft);
+    if (problem) throw new ConvexError({ kind: 'badArgs', message: problem });
+    const { page: rows } = await takeBounded(
+      ctx.db.query('projectTasks').withIndex('by_runner_project_closedAt', (q) => q.eq('runnerId', runnerId).eq('projectId', projectId)),
+      PROJECT_TASKS_MAX * 8,
+      TASK_READ_BYTES,
+    );
+    const siblings = rows.filter((t) => (t.parentId ?? null) === (parentId ?? null));
+    // Numbered and placed after the rest, whatever odd numbers older rows
+    // hold: a whole number in range and a finite order, so the task that
+    // passed as a draft passes now (its size grows by a few digits at most).
+    const highest = (xs: number[]) => xs.reduce((m, x) => (Number.isFinite(x) && x > m ? x : m), 0);
+    const task = {
+      ...draft,
+      number: Math.min(TASK_NUMBER_MAX, Math.floor(highest(rows.map((t) => t.number))) + 1),
+      order: highest(siblings.map((t) => t.order)) + 1,
+    };
+    const late = badProjectTask(task);
+    if (late) throw new ConvexError({ kind: 'badArgs', message: late });
+    if (!used) await ctx.scheduler.runAfter(0, internal.phone.countTasksOf, { runnerId });
+    await countLimits(ctx, limits);
+    await ctx.db.insert('projectTasks', { runnerId, ...task });
+    await countTasks(ctx, runnerId, 1, taskBytes(task));
+    return task;
+  },
+});
+
+// Legacy Pocket stubs: Pocket was removed, but App Store iPhone 1.0.5/1.0.6
+// and older Android clients still subscribe to phone:pocket and call
+// phone:removePocketCard. Returning [] clears cached cards cleanly.
 export const pocket = query({
   args: { token: v.string() },
   returns: v.array(v.object({ id: v.string(), title: v.string(), text: v.string(), place: v.optional(v.string()), icon: v.optional(v.string()), threadId: v.optional(v.string()), source: v.optional(v.string()), updatedAt: v.string() })),
   handler: async (ctx, { token }) => {
     await checkPhoneToken(ctx, token);
-    const rows = await ctx.db.query('pocketCards').collect();
-    // A card a runner key filed says which Mac it's from, ahead of its
-    // source, so a card from Bruce can't pass for one from the main Mac.
-    const out = [];
-    for (const { _id, _creationTime, key, runnerId, ...card } of rows) {
-      const from = runnerId ? `From ${await runnerName(ctx, runnerId)}` : undefined;
-      out.push({ id: key, ...card, ...(from ? { source: card.source ? `${from} · ${card.source}` : from } : {}) });
-    }
-    return out;
+    return [];
   },
 });
 
-// Straight to the table, not a command for a runner: the card's on the phone
-// because Mike's out, and his Mac may well be asleep.
 export const removePocketCard = mutation({
   args: { token: v.string(), id: v.string() },
   returns: v.null(),
-  handler: async (ctx, { token, id }) => {
+  handler: async (ctx, { token }) => {
     await checkPhoneToken(ctx, token);
-    const had = await ctx.db.query('pocketCards').withIndex('by_key', (q) => q.eq('key', id)).first();
-    if (had) await ctx.db.delete(had._id);
     return null;
   },
 });
@@ -787,23 +1071,28 @@ export const schedule = mutation({
   args: { token: v.string(), scheduleId: v.string(), action: v.union(v.literal('pause'), v.literal('resume'), v.literal('run')) },
   returns: v.id('commands'),
   handler: async (ctx, { token, scheduleId, action }) => {
-    await checkPhoneToken(ctx, token);
+    const me = await checkPhoneToken(ctx, token);
     const s = await ctx.db.query('schedules').withIndex('by_scheduleId', (q) => q.eq('id', scheduleId)).unique();
     if (!s) throw new ConvexError({ kind: 'notFound', message: 'no such schedule' });
-    return queue(ctx, s.runnerId, 'schedule', undefined, { scheduleId, action });
+    return queue(ctx, me.id, s.runnerId, 'schedule', undefined, { scheduleId, action });
   },
 });
 
 // answers (API 14): the open card's asks the message answers, as the Mac
 // app passes them to threads.send, so the transcript shows them as answers.
 // images (API 18): photos put in file storage with imageUploadUrl.
+// videos (API 114): compressed or chunked videos put in file storage with imageUploadUrl.
 export const send = mutation({
-  args: { token: v.string(), threadId: v.string(), text: v.string(), answers: v.optional(v.array(v.object({ action: v.string(), answer: v.string() }))), images: v.optional(v.array(v.id('_storage'))) },
+  args: { token: v.string(), threadId: v.string(), text: v.string(), answers: v.optional(v.array(v.object({ action: v.string(), answer: v.string() }))), images: v.optional(v.array(v.id('_storage'))), videos: v.optional(v.array(phoneVideo)) },
   returns: v.id('commands'),
-  handler: async (ctx, { token, threadId, text, answers, images }) => {
+  handler: async (ctx, { token, threadId, text, answers, images, videos }) => {
     const me = await checkPhoneToken(ctx, token);
+    // Before its photos and videos are looked up (queue() checks again, and counts).
+    await withinLimits(ctx, limitKeys('send', me.id, SEND_LIMITS), 'Too many sent');
     const t = await findThread(ctx, threadId);
-    return queue(ctx, t.runnerId, 'send', threadId, { text, ...(answers?.length ? { answers } : {}), ...(await commandImages(ctx, me.id, images)) });
+    const photoArgs = await commandImages(ctx, me.id, images);
+    const videoArgs = await commandVideos(ctx, me.id, videos, images?.length ?? 0);
+    return queue(ctx, me.id, t.runnerId, 'send', threadId, { text, ...(answers?.length ? { answers } : {}), ...photoArgs, ...videoArgs });
   },
 });
 
@@ -813,7 +1102,7 @@ export const send = mutation({
 // Cancel, so several sent while the Mac is asleep don't look lost.
 export const waiting = query({
   args: { token: v.string(), threadId: v.string() },
-  returns: v.array(v.object({ commandId: v.id('commands'), state: v.union(v.literal('pending'), v.literal('taken')), text: v.string(), photos: v.number(), createdAt: v.number() })),
+  returns: v.array(v.object({ commandId: v.id('commands'), state: v.union(v.literal('pending'), v.literal('taken')), text: v.string(), photos: v.number(), videos: v.optional(v.number()), createdAt: v.number() })),
   handler: async (ctx, { token, threadId }) => {
     await checkPhoneToken(ctx, token);
     const out = [];
@@ -822,7 +1111,8 @@ export const waiting = query({
       for (const c of await ctx.db.query('commands').withIndex('by_thread_state', (q) => q.eq('threadId', threadId).eq('state', state)).take(WAITING_LIMIT)) {
         // The main Mac's own sends to another runner's thread (relay.ts) aren't the phone's to list or take back.
         if (c.kind !== 'send' || c.args?.from === 'mac') continue;
-        out.push({ commandId: c._id, state, text: typeof c.args?.text === 'string' ? c.args.text : '', photos: Array.isArray(c.args?.images) ? c.args.images.length : 0, createdAt: c.createdAt });
+        const videos = Array.isArray(c.args?.videos) ? c.args.videos.length : 0;
+        out.push({ commandId: c._id, state, text: typeof c.args?.text === 'string' ? c.args.text : '', photos: Array.isArray(c.args?.images) ? c.args.images.length : 0, ...(videos ? { videos } : {}), createdAt: c.createdAt });
       }
     }
     return out.sort((a, b) => a.createdAt - b.createdAt);
@@ -831,18 +1121,23 @@ export const waiting = query({
 
 // Takes back a message the runner hasn't taken yet (API 57). false once it
 // has: sync:takeCommand and this both check `pending` in one transaction, so
-// only one of them wins. The photos go too, as nothing will fetch them now.
+// only one of them wins. The photos and videos go too, as nothing will fetch them now.
+// Only the token that sent it may (issuerTokenId): every token sees a thread's
+// waiting messages, and another's cancel would drop its words and photos. A
+// row from before issuerTokenId (7 Dec 2026) has no sender to match, so no
+// token can take it back; nor does its runner take it (commandSender.ts senderGone).
 export const cancel = mutation({
   args: { token: v.string(), commandId: v.id('commands') },
   returns: v.boolean(),
   handler: async (ctx, { token, commandId }) => {
-    await checkPhoneToken(ctx, token);
+    const me = await checkPhoneToken(ctx, token);
     const c = await ctx.db.get(commandId);
     if (!c || c.kind !== 'send' || c.args?.from === 'mac' || c.state !== 'pending') return false;
+    if (c.issuerTokenId !== me.id) throw new ConvexError({ kind: 'forbidden', message: 'Only the device that sent this message can take it back.' });
     if ((await commandMachine.send(ctx, commandId, { type: 'CANCEL' })).status !== 'done') return false;
     await ctx.db.patch(commandId, { note: 'Cancelled', args: finishedArgs(c.args) });
     await endCommandFiles(ctx, commandId);
-    for (const image of Array.isArray(c.args?.images) ? c.args.images : []) await deleteIfUnused(ctx, image.storageId);
+    for (const storageId of new Set(commandStorageIds(c.args))) await deleteIfUnused(ctx, storageId);
     return true;
   },
 });
@@ -854,10 +1149,10 @@ export const press = mutation({
   args: { token: v.string(), threadId: v.string(), buttonId: v.string() },
   returns: v.id('commands'),
   handler: async (ctx, { token, threadId, buttonId }) => {
-    await checkPhoneToken(ctx, token);
+    const me = await checkPhoneToken(ctx, token);
     if (!/^[a-z0-9]{8}$/.test(buttonId)) throw new ConvexError({ kind: 'invalid', message: 'no such button' });
     const t = await findThread(ctx, threadId);
-    return queue(ctx, t.runnerId, 'press', threadId, { buttonId });
+    return queue(ctx, me.id, t.runnerId, 'press', threadId, { buttonId });
   },
 });
 
@@ -868,9 +1163,9 @@ export const slashCommands = mutation({
   args: { token: v.string(), threadId: v.string() },
   returns: v.id('commands'),
   handler: async (ctx, { token, threadId }) => {
-    await checkPhoneToken(ctx, token);
+    const me = await checkPhoneToken(ctx, token);
     const t = await findThread(ctx, threadId);
-    return queue(ctx, t.runnerId, 'slashCommands', threadId, {});
+    return queue(ctx, me.id, t.runnerId, 'slashCommands', threadId, {});
   },
 });
 
@@ -886,7 +1181,8 @@ export const reviewImages = query({
   handler: async (ctx, { token, threadId, sources }) => {
     await checkPhoneToken(ctx, token);
     await findThread(ctx, threadId);
-    if (sources.length > 40 || sources.some((src) => !/^review:[a-zA-Z0-9-]{1,200}:[a-f0-9]{64}$/.test(src))) throw new ConvexError('Invalid review pictures.');
+    // 80: a review's stills, and since API 106 its videos and sounds too.
+    if (sources.length > 80 || sources.some((src) => !/^review:[a-zA-Z0-9-]{1,200}:[a-f0-9]{64}$/.test(src))) throw new ConvexError('Invalid review pictures.');
     const out = [];
     for (const src of new Set(sources)) {
       const img = await ctx.db.query('replyImages').withIndex('by_thread_src', (q) => q.eq('threadId', threadId).eq('src', src)).order('desc').first();
@@ -902,10 +1198,10 @@ export const designReviews = mutation({
   args: { token: v.string(), threadId: v.string(), reviewId: v.optional(v.string()) },
   returns: v.id('commands'),
   handler: async (ctx, { token, threadId, reviewId }) => {
-    await checkPhoneToken(ctx, token);
+    const me = await checkPhoneToken(ctx, token);
     if (reviewId !== undefined && !/^[a-zA-Z0-9-]{1,200}$/.test(reviewId)) throw new ConvexError('Invalid review id.');
     const t = await findThread(ctx, threadId);
-    return queue(ctx, t.runnerId, 'designReviews', threadId, reviewId ? { reviewId } : {});
+    return queue(ctx, me.id, t.runnerId, 'designReviews', threadId, reviewId ? { reviewId } : {});
   },
 });
 
@@ -913,6 +1209,25 @@ export const designReviews = mutation({
 // any text, and Convex refuses an object key that isn't plain ASCII or
 // starts with "$". No pictures: a draft's are paths on the Mac, and the
 // runner keeps the ones saved there.
+//
+// marks (API 106): Mike's marks drawn on the phone, each with an optional
+// cut-out (storageId) uploaded through imageUploadUrl. The cut-outs go as
+// the command's `images`, checked as a send's photos are (commandImages),
+// and each mark names its own by `image`, an index into them; the runner
+// downloads them as it does a send's. The runner's reviews.respond checks the
+// rest (an option and shot that exist, at most 20 marks, numbers unique).
+const MAX_REVIEW_MARKS = MAX_FILES_PER_COMMAND;
+// An option's shots, as the runner's reviews.ts maxReviewShots; a mark's
+// number is any positive whole number, as there (numbers need only be unique).
+const MAX_REVIEW_SHOTS = 8;
+const reviewMark = v.object({
+  n: v.number(),
+  kind: v.union(v.literal('circle'), v.literal('highlight'), v.literal('pin')),
+  optionId: v.string(),
+  shot: v.number(),
+  box: v.array(v.number()),
+  storageId: v.optional(v.id('_storage')),
+});
 export const respondReview = mutation({
   args: {
     token: v.string(),
@@ -925,17 +1240,27 @@ export const respondReview = mutation({
       notes: v.array(v.object({ id: v.string(), text: v.string() })),
       reply: v.optional(v.string()),
       none: v.optional(v.boolean()),
+      marks: v.optional(v.array(reviewMark)),
     }),
   },
   returns: v.id('commands'),
-  handler: async (ctx, { token, threadId, reviewId, revision, draft }) => {
-    await checkPhoneToken(ctx, token);
+  handler: async (ctx, { token, threadId, reviewId, revision, draft: { marks, ...draft } }) => {
+    const me = await checkPhoneToken(ctx, token);
+    // Before its cut-outs are looked up (queue() checks again, and counts).
+    await withinLimits(ctx, limitKeys('send', me.id, SEND_LIMITS), 'Too many sent');
     if (!/^[a-zA-Z0-9-]{1,200}$/.test(reviewId) || !Number.isSafeInteger(revision) || revision < 0) throw new ConvexError('Invalid review or revision.');
     if ((draft.pickedIds?.length ?? 0) > 12 || draft.notes.length > 12 || (draft.reply?.length ?? 0) > 8000 ||
         draft.notes.some((n) => n.text.length > 4000 || n.id.length > 200) || (draft.pickedId?.length ?? 0) > 200 ||
         (draft.pickedIds ?? []).some((id) => id.length > 200)) throw new ConvexError('The review answer is too long.');
+    if (marks && (marks.length > MAX_REVIEW_MARKS || marks.some((m) =>
+      !Number.isSafeInteger(m.n) || m.n < 1 || !Number.isSafeInteger(m.shot) || m.shot < 0 || m.shot >= MAX_REVIEW_SHOTS || m.optionId.length > 200 ||
+      m.box.length !== 4 || m.box.some((x) => !Number.isFinite(x) || x < 0 || x > 1)))) throw new ConvexError('Invalid marks in the review answer.');
+    const cutOuts = (marks ?? []).flatMap((m) => (m.storageId ? [m.storageId] : []));
+    const images = await commandImages(ctx, me.id, cutOuts, MAX_REVIEW_MARKS);
+    let next = 0;
+    const sent = marks?.length ? { marks: marks.map(({ storageId, ...m }) => ({ ...m, ...(storageId ? { image: next++ } : {}) })) } : {};
     const t = await findThread(ctx, threadId);
-    return queue(ctx, t.runnerId, 'respondReview', threadId, { reviewId, revision, draft });
+    return queue(ctx, me.id, t.runnerId, 'respondReview', threadId, { reviewId, revision, draft: { ...draft, ...sent }, ...images });
   },
 });
 
@@ -946,9 +1271,9 @@ export const interrupt = mutation({
   args: { token: v.string(), threadId: v.string() },
   returns: v.id('commands'),
   handler: async (ctx, { token, threadId }) => {
-    await checkPhoneToken(ctx, token);
+    const me = await checkPhoneToken(ctx, token);
     const t = await findThread(ctx, threadId);
-    return queue(ctx, t.runnerId, 'interrupt', threadId, {});
+    return queue(ctx, me.id, t.runnerId, 'interrupt', threadId, {});
   },
 });
 
@@ -956,9 +1281,9 @@ export const respond = mutation({
   args: { token: v.string(), threadId: v.string(), approvalId: v.string(), decision: v.union(v.literal('allow'), v.literal('allowAlways'), v.literal('deny')), message: v.optional(v.string()) },
   returns: v.id('commands'),
   handler: async (ctx, { token, threadId, approvalId, decision, message }) => {
-    await checkPhoneToken(ctx, token);
+    const me = await checkPhoneToken(ctx, token);
     const t = await findThread(ctx, threadId);
-    return queue(ctx, t.runnerId, 'respond', threadId, { approvalId, decision, ...(message ? { message } : {}) });
+    return queue(ctx, me.id, t.runnerId, 'respond', threadId, { approvalId, decision, ...(message ? { message } : {}) });
   },
 });
 
@@ -969,9 +1294,9 @@ export const answer = mutation({
   args: { token: v.string(), threadId: v.string(), approvalId: v.string(), answers: v.record(v.string(), v.string()), message: v.optional(v.string()) },
   returns: v.id('commands'),
   handler: async (ctx, { token, threadId, approvalId, answers, message }) => {
-    await checkPhoneToken(ctx, token);
+    const me = await checkPhoneToken(ctx, token);
     const t = await findThread(ctx, threadId);
-    return queue(ctx, t.runnerId, 'respond', threadId, { approvalId, decision: 'answered', answers, message: message ?? Object.values(answers).join('; ') });
+    return queue(ctx, me.id, t.runnerId, 'respond', threadId, { approvalId, decision: 'answered', answers, message: message ?? Object.values(answers).join('; ') });
   },
 });
 
@@ -988,10 +1313,10 @@ export const secret = mutation({
   },
   returns: v.id('commands'),
   handler: async (ctx, { token, threadId, approvalId, sealed, decline }) => {
-    await checkPhoneToken(ctx, token);
+    const me = await checkPhoneToken(ctx, token);
     if (!decline && !sealed) throw new Error('sealed or decline is required');
     const t = await findThread(ctx, threadId);
-    return queue(ctx, t.runnerId, 'respond', threadId, decline ? { approvalId, decision: 'deny', secret: true } : { approvalId, decision: 'answered', secret: true, sealed });
+    return queue(ctx, me.id, t.runnerId, 'respond', threadId, decline ? { approvalId, decision: 'deny', secret: true } : { approvalId, decision: 'answered', secret: true, sealed });
   },
 });
 
@@ -1008,13 +1333,88 @@ export const update = mutation({
       v.object({ markSeen: v.literal(true) }),
       v.object({ title: v.string() }),
       v.object({ star: v.boolean() }),
+      // API 107: model, effort, pool or login from the phone's composer picker.
+      v.object({
+        accountId: v.optional(v.string()),
+        poolId: v.optional(v.union(v.string(), v.null())),
+        provider: v.optional(v.string()),
+        model: v.optional(v.union(v.string(), v.null())),
+        effort: v.optional(v.union(v.string(), v.null())),
+      }),
     ),
   },
   returns: v.id('commands'),
   handler: async (ctx, { token, threadId, change }) => {
-    await checkPhoneToken(ctx, token);
+    const me = await checkPhoneToken(ctx, token);
+    if (
+      !('snooze' in change || 'wake' in change || 'archive' in change || 'unarchive' in change || 'markSeen' in change || 'title' in change || 'star' in change) &&
+      change.accountId === undefined &&
+      change.poolId === undefined &&
+      change.model === undefined &&
+      change.effort === undefined
+    ) {
+      throw new ConvexError({ kind: 'badArgs', message: 'nothing to change' });
+    }
+    // Before a markSeen looks for one already there (queue() checks again, and counts).
+    await withinLimits(ctx, limitKeys('send', me.id, SEND_LIMITS), 'Too many sent');
     const t = await findThread(ctx, threadId);
-    return queue(ctx, t.runnerId, 'update', threadId, change);
+    if ('markSeen' in change) {
+      const existing = await existingMarkSeen(ctx, t, me.id);
+      if (existing) return existing;
+    }
+    return queue(ctx, me.id, t.runnerId, 'update', threadId, change);
+  },
+});
+
+// A pending, in-flight or already-done markSeen that still covers this thread:
+// stops a phone re-sending markSeen (for example an older client on a thread
+// whose needsYou stays true for a pending review) from flooding the runner's
+// per-thread command queue and stalling later commands behind it.
+async function existingMarkSeen(ctx: QueryCtx, t: Doc<'threads'>, issuer: Id<'tokens'>) {
+  const isMarkSeen = (c: Doc<'commands'>) =>
+    c.runnerId === t.runnerId && c.kind === 'update' && (c.args as { markSeen?: unknown } | undefined)?.markSeen === true;
+  // Only this token's waiting one: another's fails if that phone is signed
+  // out before its runner takes it (commandSender.ts senderGone), and this
+  // one's ask would go with it. One per token still stops the flood.
+  for await (const c of ctx.db.query('commands').withIndex('by_thread_state', (q) => q.eq('threadId', t.threadId).eq('state', 'pending'))) {
+    if (isMarkSeen(c) && c.issuerTokenId === issuer) return c._id;
+  }
+  const updatedMs = t.updatedMs;
+  if (typeof updatedMs !== 'number') return undefined;
+  for await (const c of ctx.db.query('commands').withIndex('by_thread_state', (q) => q.eq('threadId', t.threadId).eq('state', 'taken'))) {
+    if (isMarkSeen(c) && (c.takenAt ?? c.createdAt) >= updatedMs) return c._id;
+  }
+  if (!t.unread && !t.woke) {
+    const recent = await ctx.db
+      .query('commands')
+      .withIndex('by_thread_state', (q) => q.eq('threadId', t.threadId).eq('state', 'done'))
+      .order('desc')
+      .take(10);
+    for (const c of recent) {
+      // Compare takenAt (recorded before the runner ran markSeen), never doneAt:
+      // a late finish after forceUnread bumped updatedMs must not hide the new unread state.
+      if (isMarkSeen(c) && (c.takenAt ?? c.createdAt) >= updatedMs) return c._id;
+    }
+  }
+  return undefined;
+}
+
+// Pending visitor requests to view private hosted HTML pages (API 129).
+export const artifactAccessRequests = query({
+  args: { token: v.string() },
+  returns: v.array(artifactAccessRequestItem),
+  handler: async (ctx, { token }) => {
+    await checkPhoneToken(ctx, token);
+    return listPendingArtifactAccessRequests(ctx);
+  },
+});
+
+export const resolveArtifactAccessRequest = mutation({
+  args: { token: v.string(), id: v.string(), action: artifactAccessResolveAction, expectedUpdatedAt: v.optional(v.number()) },
+  returns: artifactAccessResolveResult,
+  handler: async (ctx, { token, id, action, expectedUpdatedAt }) => {
+    await checkPhoneToken(ctx, token);
+    return settleArtifactAccessRequest(ctx, { id, action, ...(expectedUpdatedAt !== undefined ? { expectedUpdatedAt } : {}) });
   },
 });
 
@@ -1025,9 +1425,9 @@ export const share = mutation({
   args: { token: v.string(), threadId: v.string(), access: v.union(v.literal('off'), v.literal('link')), newLink: v.optional(v.boolean()) },
   returns: v.id('commands'),
   handler: async (ctx, { token, threadId, access, newLink }) => {
-    await checkPhoneToken(ctx, token);
+    const me = await checkPhoneToken(ctx, token);
     const t = await findThread(ctx, threadId);
-    return queue(ctx, t.runnerId, 'share', threadId, { access, ...(newLink ? { newLink: true } : {}) });
+    return queue(ctx, me.id, t.runnerId, 'share', threadId, { access, ...(newLink ? { newLink: true } : {}) });
   },
 });
 
@@ -1035,12 +1435,15 @@ export const share = mutation({
 // takes it, else the main runner still online (or the first one back, as
 // "any"): mainRunner.
 export const create = mutation({
-  args: { token: v.string(), text: v.string(), runnerId: v.optional(v.string()), cwd: v.optional(v.string()), accountId: v.optional(v.string()), model: v.optional(v.string()), effort: v.optional(v.string()), images: v.optional(v.array(v.id('_storage'))) },
+  args: { token: v.string(), text: v.string(), runnerId: v.optional(v.string()), cwd: v.optional(v.string()), accountId: v.optional(v.string()), poolId: v.optional(v.string()), provider: v.optional(v.string()), model: v.optional(v.string()), effort: v.optional(v.string()), images: v.optional(v.array(v.id('_storage'))), videos: v.optional(v.array(phoneVideo)) },
   returns: v.id('commands'),
-  handler: async (ctx, { token, text, runnerId, cwd, accountId, model, effort, images }) => {
+  handler: async (ctx, { token, text, runnerId, cwd, accountId, poolId, provider, model, effort, images, videos }) => {
     const me = await checkPhoneToken(ctx, token);
+    await withinLimits(ctx, limitKeys('send', me.id, SEND_LIMITS), 'Too many sent');
     const target = runnerId ? await knownRunner(ctx, runnerId) : await mainRunner(ctx);
-    return queue(ctx, target, 'create', undefined, { text, ...(cwd ? { cwd } : {}), ...(accountId ? { accountId } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(await commandImages(ctx, me.id, images)) });
+    const photoArgs = await commandImages(ctx, me.id, images);
+    const videoArgs = await commandVideos(ctx, me.id, videos, images?.length ?? 0);
+    return queue(ctx, me.id, target, 'create', undefined, { text, ...(cwd ? { cwd } : {}), ...(accountId ? { accountId } : {}), ...(poolId ? { poolId } : {}), ...(poolId && provider ? { provider } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...photoArgs, ...videoArgs });
   },
 });
 
@@ -1081,6 +1484,8 @@ export const imageUploadUrl = mutation({
   returns: v.string(),
   handler: async (ctx, { token }) => {
     const me = await checkPhoneToken(ctx, token);
+    const limits = limitKeys('upload', null, { everyone: UPLOAD_LIMITS_EVERYONE });
+    await withinLimits(ctx, limits, 'Too many photos');
     const now = Date.now();
     const used = await uploadsOf(ctx, me.id, now);
     if (used.hour >= PHONE_UPLOADS.perHour || used.day >= PHONE_UPLOADS.perDay || used.bytes >= PHONE_UPLOADS.bytesPerDay) {
@@ -1092,6 +1497,7 @@ export const imageUploadUrl = mutation({
     crypto.getRandomValues(bytes);
     const ticket = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
     await ctx.db.insert('phoneUploads', { ticketHash: await sha256(ticket), tokenId: me.id, issuedAt: now });
+    await countLimits(ctx, limits);
     return `${site.replace(/\/+$/, '')}/phone/upload?ticket=${ticket}`;
   },
 });
@@ -1169,10 +1575,8 @@ export const discardImage = mutation({
   },
 });
 
-// A quick ask the phone has already answered out loud (API 10), kept as a
-// thread so Mike can carry on in it. The runner writes the exchange with
-// no turn run (docs/protocol/moves.md, Sync, "quickAsk"); phone:command gives the
-// new thread's id once it's done. Targets a runner as create does.
+// Legacy Quick Ask stub: Quick Ask was removed, but older phone clients keep
+// the args validator so they receive a clean error rather than an arg crash.
 export const quickAsk = mutation({
   args: {
     token: v.string(),
@@ -1183,16 +1587,9 @@ export const quickAsk = mutation({
     runnerId: v.optional(v.string()),
   },
   returns: v.id('commands'),
-  handler: async (ctx, { token, question, answer, sources, askedAt, runnerId }) => {
+  handler: async (ctx, { token }) => {
     await checkPhoneToken(ctx, token);
-    const q = question.trim();
-    const a = answer.trim();
-    if (!q || q.length > 2000) throw new ConvexError({ kind: 'invalid', message: 'question must be 1 to 2000 characters' });
-    if (!a || a.length > 20000) throw new ConvexError({ kind: 'invalid', message: 'answer must be 1 to 20000 characters' });
-    if ((sources?.length ?? 0) > 10) throw new ConvexError({ kind: 'invalid', message: 'at most 10 sources' });
-    if (!Number.isFinite(askedAt)) throw new ConvexError({ kind: 'invalid', message: 'askedAt must be a time' });
-    const target = runnerId ? await knownRunner(ctx, runnerId) : await mainRunner(ctx);
-    return queue(ctx, target, 'quickAsk', undefined, { question: q, answer: a, sources: sources ?? [], askedAt });
+    throw new ConvexError({ kind: 'invalid', message: 'Quick Ask has been removed.' });
   },
 });
 
@@ -1242,9 +1639,9 @@ export const loadEarlier = mutation({
   args: { token: v.string(), threadId: v.string(), beforeSeq: v.number() },
   returns: v.id('commands'),
   handler: async (ctx, { token, threadId, beforeSeq }) => {
-    await checkPhoneToken(ctx, token);
+    const me = await checkPhoneToken(ctx, token);
     const t = await findThread(ctx, threadId);
-    return queue(ctx, t.runnerId, 'page', threadId, { beforeSeq });
+    return queue(ctx, me.id, t.runnerId, 'page', threadId, { beforeSeq });
   },
 });
 
@@ -1268,10 +1665,11 @@ export const registerDevice = mutation({
   // and webPush has the subscription's p256dh and auth, base64url.
   args: { token: v.string(), apnsToken: v.string(), environment: v.union(v.literal('sandbox'), v.literal('production')), pushKey: v.optional(v.string()), platform: v.optional(v.union(v.literal('android'), v.literal('webpush'))), webPush: v.optional(v.object({ p256dh: v.string(), auth: v.string() })) },
   returns: v.null(),
-  handler: async (ctx, { token, apnsToken, environment, pushKey, platform, webPush }) => {
+  handler: async (ctx, { token, apnsToken: given, environment, pushKey, platform, webPush }) => {
     if (pushKey !== undefined && !/^[A-Za-z0-9+/]{43}=$/.test(pushKey)) throw new ConvexError({ kind: 'invalid', message: 'pushKey must be base64 of 32 bytes' });
+    const apnsToken = pushAddress(given, platform);
     if (platform === 'webpush') {
-      const problem = endpointProblem(apnsToken);
+      const problem = endpointProblem(given) ?? endpointProblem(apnsToken);
       if (problem) throw new ConvexError({ kind: 'invalid', message: `apnsToken must be a public https UnifiedPush endpoint (it's ${problem})` });
       if (!webPush || !P256DH.test(webPush.p256dh) || !AUTH_SECRET.test(webPush.auth)) throw new ConvexError({ kind: 'invalid', message: 'webPush needs p256dh (65 bytes) and auth (16 bytes), base64url' });
     } else if (webPush) {
@@ -1280,10 +1678,27 @@ export const registerDevice = mutation({
       if (!FCM_TOKEN.test(apnsToken)) throw new ConvexError({ kind: 'invalid', message: 'apnsToken must be the phone\'s Firebase token' });
     } else if (!APNS_TOKEN.test(apnsToken)) throw new ConvexError({ kind: 'invalid', message: 'apnsToken must be the device token in hex' });
     const t = await checkPhoneToken(ctx, token);
-    const existing = await ctx.db
+    const found = await ctx.db
       .query('devices')
       .withIndex('by_apnsToken', (q) => q.eq('apnsToken', apnsToken))
       .unique();
+    // A row whose token is revoked, expired or gone (or an old one with no
+    // token) gets no pushes (pushTargets.ts) and nobody can use it: it counts
+    // as no registration, and a new one starts afresh, keeping none of it.
+    const owner = found?.tokenId && found.tokenId !== t.id ? await ctx.db.get('tokens', found.tokenId) : null;
+    const existing = found && (found.tokenId === t.id || (owner && !owner.revokedAt && owner.expiresAt >= Date.now())) ? found : null;
+    // A live token's registration moves to this one only with proof it's the
+    // same install: the pushKey it registered with, made on the phone and
+    // kept in its keychain, which no query returns. And only forward, to a
+    // token paired after it, as re-pairing a phone does: an older pairing
+    // (a late registration from before the re-pair) can't take it back.
+    // Knowing the push address alone isn't enough: that let any token take a
+    // phone's pushes over.
+    if (existing && owner) {
+      const me = await ctx.db.get('tokens', t.id);
+      const proven = existing.pushKey !== undefined && pushKey !== undefined && sameSecret(pushKey, existing.pushKey);
+      if (!proven || !me || me._creationTime <= owner._creationTime) throw new ConvexError({ kind: 'forbidden', message: 'this push address is registered to another pairing' });
+    }
     const key = pushKey ?? existing?.pushKey;
     const row = { apnsToken, environment, tokenName: t.name, tokenId: t.id, updatedAt: Date.now(), ...(existing?.notify ? { notify: existing.notify } : {}), ...(key ? { pushKey: key } : {}), ...(platform ? { platform } : {}), ...(webPush ? { webPush } : {}) };
     // A phone token's oldest registrations give way to a new one (or one it
@@ -1291,13 +1706,17 @@ export const registerDevice = mutation({
     // MAX_DEVICES_PER_TOKEN rows: a phone reinstalled gets a new APNs token,
     // and its old row stops mattering. Without a cap one token could fill
     // the table that pushes and revoking read.
-    if (existing?.tokenId !== t.id) {
+    const fresh = existing?.tokenId !== t.id;
+    const limits = limitKeys('device', t.id, DEVICE_LIMITS);
+    if (fresh) await withinLimits(ctx, limits, 'Too many push registrations');
+    if (fresh) {
       const mine = await ctx.db.query('devices').withIndex('by_tokenId', (q) => q.eq('tokenId', t.id)).take(MAX_DEVICES_PER_TOKEN + 20);
       const over = mine.length - MAX_DEVICES_PER_TOKEN + 1;
       if (over > 0) for (const old of mine.slice(0, over)) await ctx.db.delete(old._id);
     }
-    if (existing) await ctx.db.replace(existing._id, row);
+    if (found) await ctx.db.replace(found._id, row);
     else await ctx.db.insert('devices', row);
+    if (fresh) await countLimits(ctx, limits);
     return null;
   },
 });
@@ -1348,18 +1767,75 @@ export const setNotifications = mutation({
   args: { token: v.string(), apnsToken: v.string(), notify: v.union(v.literal('away'), v.literal('always'), v.literal('off')) },
   returns: v.null(),
   handler: async (ctx, { token, apnsToken, notify }) => {
-    await checkPhoneToken(ctx, token);
-    const row = await ctx.db
-      .query('devices')
-      .withIndex('by_apnsToken', (q) => q.eq('apnsToken', apnsToken))
-      .unique();
+    const row = await myDevice(ctx, await checkPhoneToken(ctx, token), apnsToken);
     if (!row) throw new ConvexError({ kind: 'notFound', message: 'this phone has not registered for notifications' });
     await ctx.db.patch(row._id, { notify });
     return null;
   },
 });
 
-export async function findThread(ctx: QueryCtx, threadId: string) {
+// The thread this phone has on screen, with the app in front: sent when it
+// opens and every half minute while it stays open, so push.notify skips this
+// phone for that thread (pushTargets.ts viewingThread). open: false when it
+// leaves the thread or the app goes to the background; it clears only that
+// thread's mark, so a late clear for the last thread can't undo the next
+// one's. No API bump: a phone ignores a backend without it, and gets pushes
+// as before.
+export const setViewing = mutation({
+  args: { token: v.string(), apnsToken: v.string(), threadId: v.string(), open: v.boolean() },
+  returns: v.null(),
+  handler: async (ctx, { token, apnsToken, threadId, open }) => {
+    // A thread id, not a place to keep anything: push lookups read every device row.
+    if (threadId.length > 200) throw new ConvexError({ kind: 'badArgs', message: 'That is not a thread id.' });
+    const row = await myDevice(ctx, await checkPhoneToken(ctx, token), apnsToken);
+    // Not registered for notifications (by this token): nothing to hold back.
+    if (!row) return null;
+    if (open) await ctx.db.patch('devices', row._id, { viewing: { threadId, at: Date.now() } });
+    else if (row.viewing?.threadId === threadId) await ctx.db.patch('devices', row._id, { viewing: undefined });
+    return null;
+  },
+});
+
+// The device row for this push address, if this token registered it. Another
+// token's (or an old row with no token) is as good as none: knowing a phone's
+// push address mustn't let a token turn its notifications off or hold them back.
+async function myDevice(ctx: QueryCtx, me: { id: Id<'tokens'> }, apnsToken: string) {
+  const address = pushAddress(apnsToken);
+  const row = await ctx.db
+    .query('devices')
+    .withIndex('by_apnsToken', (q) => q.eq('apnsToken', address))
+    .unique();
+  return row?.tokenId === me.id ? row : null;
+}
+
+// One spelling per push address, so another token can't register the same
+// phone again under a second row (and its own notify setting) by writing it
+// differently: Apple's hex in lower case, as the iPhone sends it and APNs
+// doesn't mind; a UnifiedPush endpoint as the URL parser writes it, without
+// a fragment. A Firebase token is case-sensitive and stays as it is.
+function pushAddress(address: string, platform?: 'android' | 'webpush'): string {
+  if (platform === 'android') return address;
+  if (platform === 'webpush' || (platform === undefined && /^https:/i.test(address))) {
+    try {
+      const u = new URL(address);
+      u.hash = '';
+      return u.href;
+    } catch {
+      return address;
+    }
+  }
+  return APNS_TOKEN.test(address) ? address.toLowerCase() : address;
+}
+
+// Compares two secrets in time that doesn't depend on where they differ.
+function sameSecret(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+async function findThread(ctx: QueryCtx, threadId: string) {
   const t = await ctx.db
     .query('threads')
     .withIndex('by_threadId', (q) => q.eq('threadId', threadId))
@@ -1373,9 +1849,9 @@ export async function findThread(ctx: QueryCtx, threadId: string) {
 // fetch an address of the phone's choosing. Each must be a photo this token
 // uploaded (phoneUploads), so a command can't name a runner's picture or
 // project icon, which finishing it would then try to delete.
-async function commandImages(ctx: QueryCtx, tokenId: Id<'tokens'>, images: Id<'_storage'>[] | undefined) {
+async function commandImages(ctx: QueryCtx, tokenId: Id<'tokens'>, images: Id<'_storage'>[] | undefined, max = MAX_COMMAND_IMAGES) {
   if (!images?.length) return {};
-  if (images.length > MAX_COMMAND_IMAGES) throw new ConvexError({ kind: 'invalid', message: `at most ${MAX_COMMAND_IMAGES} photos` });
+  if (images.length > max) throw new ConvexError({ kind: 'invalid', message: `at most ${max} photos` });
   const out = [];
   // Each in its place, repeats too: the text's [Picture N] markers count them in order.
   for (const storageId of images) {
@@ -1385,6 +1861,43 @@ async function commandImages(ctx: QueryCtx, tokenId: Id<'tokens'>, images: Id<'_
     out.push({ storageId, url });
   }
   return { images: out };
+}
+
+// A command's videos (API 114): each is 1 to MAX_VIDEO_CHUNKS stored files
+// uploaded by this phone token (phoneUploads). Total photos + videos stays
+// within MAX_COMMAND_IMAGES, and total chunks across all videos stays within
+// MAX_VIDEO_CHUNKS_PER_COMMAND.
+function sanitizeVideoName(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const base = raw.split(/[/\\]/).pop() ?? '';
+  const cleaned = base.replace(/[^a-zA-Z0-9._ -]/g, '_').replace(/\s+/g, ' ').trim().slice(0, 100);
+  return cleaned && cleaned !== '.' && cleaned !== '..' ? cleaned : undefined;
+}
+
+async function commandVideos(ctx: QueryCtx, tokenId: Id<'tokens'>, videos: Infer<typeof phoneVideo>[] | undefined, imageCount: number) {
+  if (!videos?.length) return {};
+  if (imageCount + videos.length > MAX_COMMAND_IMAGES) throw new ConvexError({ kind: 'invalid', message: `at most ${MAX_COMMAND_IMAGES} photos and videos` });
+  let totalChunks = 0;
+  const out = [];
+  for (const video of videos) {
+    if (!video.chunks.length || video.chunks.length > MAX_VIDEO_CHUNKS) {
+      throw new ConvexError({ kind: 'invalid', message: `each video must have 1 to ${MAX_VIDEO_CHUNKS} chunks` });
+    }
+    totalChunks += video.chunks.length;
+    if (totalChunks > MAX_VIDEO_CHUNKS_PER_COMMAND) {
+      throw new ConvexError({ kind: 'invalid', message: `at most ${MAX_VIDEO_CHUNKS_PER_COMMAND} video chunks per message` });
+    }
+    const chunks = [];
+    for (const storageId of video.chunks) {
+      const upload = await ctx.db.query('phoneUploads').withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first();
+      const url = upload?.tokenId === tokenId ? await ctx.storage.getUrl(storageId) : null;
+      if (!url) throw new ConvexError({ kind: 'notFound', message: 'that video has gone' });
+      chunks.push({ storageId, url });
+    }
+    const name = sanitizeVideoName(video.name);
+    out.push({ chunks, ...(name ? { name } : {}) });
+  }
+  return { videos: out };
 }
 
 // A runner the phone named for a new thread: one that has heartbeated here
@@ -1403,14 +1916,31 @@ async function knownRunner(ctx: QueryCtx, runnerId: string): Promise<string> {
 // what the runner's own pendingCommands reads. One that waits too long goes
 // (sync:pruneFiles, COMMAND_KEEP_MS). Its photos are recorded in commandFiles
 // so a delete elsewhere sees they're still on their way (sync.ts storageInUse).
-export async function queue(ctx: MutationCtx, runnerId: string, kind: 'send' | 'respond' | 'update' | 'create' | 'page' | 'share' | 'quickAsk' | 'schedule' | 'picture' | 'press' | 'slashCommands' | 'interrupt' | 'designReviews' | 'respondReview', threadId: string | undefined, args: Record<string, unknown>) {
+// `issuer`: the phone or browser token that asked, kept on the row as
+// issuerTokenId so only that token can take it back (cancel), and so its
+// runner runs it only while that token is still good (commandSender.ts senderGone).
+// Each counts against SEND_LIMITS, checked before anything else here.
+export async function queue(ctx: MutationCtx, issuer: Id<'tokens'>, runnerId: string, kind: 'send' | 'respond' | 'update' | 'create' | 'page' | 'share' | 'schedule' | 'picture' | 'press' | 'slashCommands' | 'interrupt' | 'designReviews' | 'respondReview', threadId: string | undefined, args: Record<string, unknown>) {
+  const limits = limitKeys('send', issuer, SEND_LIMITS);
+  await withinLimits(ctx, limits, 'Too many sent');
   let n = 0;
   let bytes = docBytes(args);
+  // And at most half of that from one sign-in, so a stale or stolen one can't
+  // fill the queue against Mike's other devices while the runner sleeps.
+  let mine = 0;
+  let myBytes = bytes;
   for await (const c of ctx.db.query('commands').withIndex('by_runner_state', (q) => q.eq('runnerId', runnerId).eq('state', 'pending'))) {
     bytes += docBytes(c);
-    if (++n >= WAITING_PER_RUNNER || bytes > WAITING_BYTES_PER_RUNNER) throw new ConvexError({ kind: 'tooMany', message: 'Too much is waiting for that runner: it takes it when it next comes online.' });
+    if (c.issuerTokenId === issuer) {
+      mine++;
+      myBytes += docBytes(c);
+    }
+    if (++n >= WAITING_PER_RUNNER || bytes > WAITING_BYTES_PER_RUNNER || mine >= WAITING_PER_RUNNER / 2 || myBytes > WAITING_BYTES_PER_RUNNER / 2) {
+      throw new ConvexError({ kind: 'tooMany', message: 'Too much is waiting for that runner: it takes it when it next comes online.' });
+    }
   }
-  const commandId = await queued(ctx, { runnerId, ...(threadId ? { threadId } : {}), kind, args, createdAt: Date.now() });
-  for (const image of Array.isArray(args.images) ? (args.images as { storageId: Id<'_storage'> }[]) : []) await ctx.db.insert('commandFiles', { storageId: image.storageId, commandId });
+  const commandId = await queued(ctx, { runnerId, ...(threadId ? { threadId } : {}), kind, args, issuerTokenId: issuer, createdAt: Date.now() });
+  for (const storageId of new Set(commandStorageIds(args))) await ctx.db.insert('commandFiles', { storageId, commandId });
+  await countLimits(ctx, limits);
   return commandId;
 }

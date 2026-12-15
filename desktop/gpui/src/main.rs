@@ -30,6 +30,7 @@ mod app;
 mod app_log;
 mod app_update;
 mod archive_flight;
+mod archive_search;
 #[cfg(feature = "automation")]
 mod automation;
 #[cfg(feature = "automation")]
@@ -37,6 +38,7 @@ mod automation_compat;
 #[cfg(any(test, feature = "automation"))]
 mod automation_screenshot;
 mod chips;
+mod code_colours;
 mod colour_space;
 mod composer;
 mod composer_account;
@@ -53,6 +55,9 @@ mod composer_spelling;
 mod composer_url;
 mod confetti;
 mod connectors_panel;
+mod coordinator_home;
+mod coordinator_tasks;
+mod coordinators;
 mod crash_reporting;
 mod deep_links;
 mod ding;
@@ -77,40 +82,47 @@ mod hang_watch;
 mod header;
 mod hello;
 mod highlights;
-mod highlights_board;
 mod highlights_project;
 mod highlights_store;
 mod home_page;
 mod icons;
-mod inbox_feed;
 mod input_probe;
 mod installed;
 mod key_hints;
 mod librarian;
 mod live_pages;
+mod live_pages_list;
 mod mac_switch;
 mod media_view;
+mod memory_vault;
 mod milestones;
 mod move_sheet;
 mod native_text;
 mod new_thread;
+mod new_thread_stats;
 mod notify;
 mod open_anything;
 mod open_gate;
 mod open_motion;
+mod page_data;
 mod pane_cache;
 mod pane_store;
+mod panel_pins;
 mod patch_icons;
 mod patches;
 mod pinned_panels;
+mod popup_host;
 mod pr_view;
 mod prefs;
-mod project_decisions;
 mod project_page;
+mod project_prs;
+mod project_task_drawer;
+mod project_tasks;
 mod projects;
 mod projects_list;
 mod projects_page;
 mod push_button;
+mod quiet_inbox;
 mod quit_prompt;
 mod rails;
 mod recipes;
@@ -130,6 +142,7 @@ mod runners_panel;
 mod schedule_editor;
 mod scheduled;
 mod scripted;
+mod section_drag;
 mod selection_bar;
 mod settings;
 mod settings_window;
@@ -138,10 +151,13 @@ mod shell;
 mod shell_blocks;
 mod side_sections;
 mod sidebar;
+mod sign_in_modal;
 mod slash_palette;
 mod slash_resize;
 mod spinner;
+mod story_chip;
 mod style;
+mod svg_worker;
 mod swift_import;
 mod swipe_nav;
 mod terminal;
@@ -150,6 +166,7 @@ mod text_services;
 mod thread;
 mod thread_link_marks;
 mod thread_map;
+mod thread_palette;
 mod thread_panels;
 mod tips;
 mod token_card;
@@ -158,9 +175,11 @@ mod unsent;
 mod updates_panel;
 mod usage;
 mod viewer;
+mod watch_tower;
 mod web_panels;
 mod web_runtime;
 mod window_menu;
+mod zoom_picture;
 
 use app::Threadbear;
 use gpui_kit::*;
@@ -244,6 +263,35 @@ pub async fn call(
         })
 }
 
+/// A user action (a button press, card answer, toggle, create, save or edit)
+/// that waits for the runner when a restart is under way instead of failing at
+/// once with "Not connected to the runner". Its place in restart order is taken
+/// synchronously where the click is handled, so call this before `cx.spawn`
+/// and await the returned future inside the task.
+pub fn call_action(
+    client: Arc<Client>,
+    method: impl Into<String>,
+    params: Value,
+) -> impl std::future::Future<Output = Result<Value, RpcError>> + 'static {
+    let method = method.into();
+    let place = client.place_for(&method, &params);
+    async move {
+        RT.spawn(async move {
+            client
+                .call_in_restart_order_at(place, &method, params, Arc::new(|_| {}))
+                .await
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(RpcError {
+                code: -1,
+                message: e.to_string(),
+                data: None,
+            })
+        })
+    }
+}
+
 /// `threads.update` (a rename, a pick, an archive) for a thread: one of this
 /// runner's goes in restart order while it's connected (`inRestartOrder`),
 /// so a pick the restarting runner turns away goes again on the new one,
@@ -325,7 +373,20 @@ fn initial_bounds(settings: &Settings, cx: &App) -> Bounds<Pixels> {
     }
 }
 
+/// The system allocator, held to a limit in the drawing process only
+/// (svg_worker.rs).
+#[global_allocator]
+static ALLOCATOR: svg_worker::Capped = svg_worker::Capped;
+
 fn main() {
+    // make-bundle.sh asking for the web runtime in a bundle: does that and
+    // exits (web_runtime.rs).
+    web_runtime::put_in_bundle_if_asked();
+    // Started again to draw one picture's SVG: does that and exits, before
+    // anything else (svg_worker.rs).
+    svg_worker::serve_if_asked();
+    // Pictures' SVGs are drawn by that process from here on.
+    gpui_kit::set_picture_drawer(svg_worker::draw);
     // A scripted app against the real data folder stops here, and one that
     // goes on gets a pasteboard of its own, before the platform reads it
     // (scripted.rs).
@@ -356,6 +417,11 @@ fn main() {
     let links = deep_links::receive(&application);
     application.run(|cx| {
         gpui_kit::init(cx);
+        // Pictures handed to Chromium and WebKit are made fit within the
+        // books first (fit_picture.rs, Daybreak 236-238), and the janitor
+        // that makes room for them is running.
+        threadbear_web::pictures::set_bounder(fit_picture::browser_bounder);
+        fit_picture::start_janitor(cx);
         // Fonts the app carries (fonts.rs), before anything is measured in one.
         fonts::register(cx);
         // An untouched caret should not redraw the window indefinitely.
@@ -366,6 +432,13 @@ fn main() {
                 .with_idle_timeout(std::time::Duration::from_secs(10));
         });
         native_text::init(cx);
+        // Up on a text box's first line goes to the start and Down on its
+        // last line to the end, as every Mac text view does; the kit leaves
+        // the caret where it is, as Windows edit boxes do (vendor/gpui-base,
+        // movement.rs).
+        cx.set_global(gpui_kit::base::input::ArrowsReachEnds(cfg!(
+            target_os = "macos"
+        )));
         // Every window's colours as sRGB, before the first opens (colour_space.rs).
         colour_space::install(cx);
         composer_media::install(cx);
@@ -380,6 +453,8 @@ fn main() {
         // Videos and PDFs in the system's views: their calls back (a PDF's
         // links, to the open gate) and the menus they hide under.
         media_view::init(cx);
+        // Reusable floating popup window for dropdown menus over native views.
+        popup_host::init(cx);
         let mut settings = Settings::load();
         // The Swift app's settings and drafts, brought across once, before
         // anything reads them (swift_import.rs).

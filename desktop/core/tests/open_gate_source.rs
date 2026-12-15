@@ -82,6 +82,10 @@ const ALLOWED_LINES: &[(&str, &str, usize)] = &[
     ("gpui/src/app_update.rs", "let out = Command::new(\"/usr/bin/git\").args([\"-C\", checkout, \"rev-parse\", \"--verify\", \"-q\", \"refs/heads/main\"]).stdin(Stdio::null()).output().ok()?;", 1),
     ("gpui/src/app_update.rs", "let status = Command::new(\"/usr/bin/git\").args([\"-C\", checkout, \"merge-base\", \"--is-ancestor\", want, build]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?;", 1),
     ("gpui/src/app_update.rs", "let child = Command::new(program).args(arguments).current_dir(installed::home_dir()).stdin(Stdio::null()).stdout(out).stderr(err).spawn();", 1),
+    // Copies the installed web runtime's framework into an app bundle as
+    // APFS clones (put_in_app, only from make-bundle.sh). A fixed program,
+    // and paths the app works out itself; it opens nothing.
+    ("core/src/web_runtime.rs", r#"let cloned = std::process::Command::new("/bin/cp").arg("-cR").arg("--").arg(from).arg(to).status().is_ok_and(|s| s.success());"#, 1),
     // Build-time SDK/compiler discovery and the fixed Translate source compile.
     // No app runtime, link, file or runner content supplies these commands.
     ("gpui/build.rs", "let sdk = Command::new(\"xcrun\").args([\"--sdk\", \"macosx\", \"--show-sdk-path\"]).output().expect(\"find macOS SDK\");", 1),
@@ -106,6 +110,12 @@ const ALLOWED_LINES: &[(&str, &str, usize)] = &[
     // The setup cards ask GitHub's CLI who it's signed in as, once, from
     // fixed places with fixed arguments, and read only its words (hello.rs).
     ("gpui/src/hello.rs", "if let Ok(out) = std::process::Command::new(gh).args([\"auth\", \"status\", \"--hostname\", \"github.com\"]).output() {", 1),
+    // A picture's SVG is drawn in this same app binary started again with
+    // its fixed argument, the SVG on its stdin (svg_worker.rs, Daybreak
+    // 170): never a program a link, a file or the runner names. Its test
+    // starts that binary the same way.
+    ("gpui/src/svg_worker.rs", "let mut command = std::process::Command::new(exe);", 1),
+    ("gpui/tests/svg_worker.rs", "let mut command = Command::new(env!(\"CARGO_BIN_EXE_threadbear-gpui\"));", 1),
     ("gpui/src/swift_import.rs", "let out = Command::new(\"/usr/bin/defaults\").args([\"export\", \"com.mikerosoft.threadbear\", \"-\"]).stderr(Stdio::null()).output().map_err(|e| format!(\"couldn't run defaults: {e}\"))?;", 1),
 ];
 
@@ -260,7 +270,8 @@ fn reply_link_probes_use_the_local_file_gate() {
     let production = text.split("#[cfg(test)]").next().unwrap();
     assert!(!production.contains("fs::File::open("));
     assert!(!production.contains("fs::OpenOptions::new("));
-    assert!(production.contains("open_policy::local_open("));
+    // The place read at load, or local_open where there's none (open_policy.rs).
+    assert!(production.contains("open_policy::local_open_at("));
     assert!(production.contains("open_policy::local_open_for_write("));
     let gate = Path::new(env!("CARGO_MANIFEST_DIR")).join("../gpui/src/open_gate.rs");
     let text = std::fs::read_to_string(gate).unwrap();
@@ -511,7 +522,8 @@ fn checked_files_open_by_reference_not_by_path() {
     )
     .unwrap()
     .replace("\r\n", "\n");
-    let open_file = fn_body(&gate, "pub(crate) fn open_file(");
+    // Both open_file and open_link_file hand their verdict to open_decided.
+    let open_file = fn_body(&gate, "fn open_decided(");
     assert!(
         !open_file.contains("system_open("),
         "open_file opens without open_checked:\n{open_file}"
@@ -542,4 +554,73 @@ fn checked_files_open_by_reference_not_by_path() {
             && !mac.contains("fileURLWithPath(&NSString::from_str(url"),
         "the Mac hands a path to the system:\n{mac}"
     );
+}
+
+/// Daybreak 235 (7 Dec 2026): a file a link names (a reply's link or the
+/// path in its inline code, `tbpath:`, a page's or pin's link, a path in
+/// Terminal) opens through `open_link_file`, whose `decide_link_file` checks
+/// the decoded name and the real file for text that hides or reorders.
+/// Calling `open_file` from one of those skipped it.
+#[test]
+fn link_files_open_through_the_link_check() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../gpui/src");
+    for file in ["reply_links.rs", "terminal.rs"] {
+        let text = std::fs::read_to_string(src.join(file)).unwrap();
+        assert!(
+            !text.contains("open_gate::open_file("),
+            "{file} opens a link's file without the link check"
+        );
+        assert!(text.contains("open_link_file("), "{file}");
+    }
+    let gate = std::fs::read_to_string(src.join("open_gate.rs")).unwrap();
+    let link = fn_body(&gate, "pub(crate) fn open_link(");
+    assert!(link.contains("open_link_file(&path"), "{link}");
+    assert!(!link.contains("open_file(&path"), "{link}");
+    let checked = fn_body(&gate, "pub(crate) fn open_link_file(");
+    assert!(checked.contains("policy::decide_link_file("), "{checked}");
+    // A file panel's Open in its app, where a link's file previews first.
+    let files = std::fs::read_to_string(src.join("files.rs")).unwrap();
+    let button = files
+        .split("\"Open in its app\".to_owned(),")
+        .nth(1)
+        .unwrap()
+        .split("Some(row.into_any_element())")
+        .next()
+        .unwrap();
+    assert!(
+        button.contains("crate::open_gate::open_link_file("),
+        "{button}"
+    );
+    assert!(!button.contains("open_file_in_app("), "{button}");
+    // And a folder panel's Open in Finder, where a link's folder or `.app`
+    // previews (Gemini's review).
+    let folders = std::fs::read_to_string(src.join("folders.rs")).unwrap();
+    let button = folders
+        .split("\"Open in Finder\".to_owned(),")
+        .nth(1)
+        .unwrap()
+        .split("Some(row.into_any_element())")
+        .next()
+        .unwrap();
+    assert!(
+        button.contains("crate::open_gate::open_link_file("),
+        "{button}"
+    );
+    assert!(!button.contains("open_file_in_app("), "{button}");
+    // A Highlights link row's `file:` URL too (Codex's review).
+    let highlights = std::fs::read_to_string(src.join("highlights.rs"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let menu = highlights
+        .split("pub(crate) fn link_menu(")
+        .nth(1)
+        .unwrap()
+        .split("\n    }\n")
+        .next()
+        .unwrap();
+    assert!(menu.contains("MenuAction::OpenLinkFile { path }"), "{menu}");
+    assert!(!menu.contains("MenuAction::OpenFile"), "{menu}");
+    assert!(highlights.contains(
+        "MenuAction::OpenLinkFile { path } => {\n                crate::open_gate::open_link_file("
+    ));
 }

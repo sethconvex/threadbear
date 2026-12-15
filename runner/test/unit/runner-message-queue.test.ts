@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { makeHarness, tick } from '../helpers/fakes.ts';
 import { Scheduler } from '../../src/schedules.ts';
 import { nullLogger } from '../../src/log.ts';
-import { scheduledMessageId } from '../../src/runner.ts';
+import { scheduledMessageId, SAVE_RETRY_MS } from '../../src/runner.ts';
 import { checkOutcome } from '../../src/schedule-check.ts';
 
 function running() {
@@ -296,6 +296,25 @@ test('runner notifications cannot keep a stop out of an active turn', () => {
   assert.equal(s.sent.at(-1)!.text, 'Stop now');
 });
 
+test("the runner's notes reach a running turn in the order sent, a later one never past one waiting", () => {
+  const { h, thread, turnId, s } = running();
+  // Held in the queue (as while a cold thread compacts), then a newer note.
+  h.runner.send(thread.id, 'CI failed again', [], { origin: 'runner', wakeReason: "Main's CI failed again", queue: true });
+  assert.notEqual(h.runner.send(thread.id, 'CI passed again', [], { origin: 'runner', wakeReason: "Main's CI passed again" }).turnId, turnId);
+  assert.ok(!s.sent.some((m) => m.text === 'CI passed again'), 'not steered past the one waiting');
+  assert.deepEqual(h.runner.mustGet(thread.id).rec.queue.map((q) => q.text), ['CI failed again', 'CI passed again']);
+});
+
+test("the runner's note doesn't steer into a turn past a message of Mike's a Stop left unread", () => {
+  const { h, thread, turnId, s } = running();
+  const st = h.runner.mustGet(thread.id);
+  // A turn another thread's message started, with his stop still saved.
+  st.rec.interruptedMessages = [1];
+  assert.notEqual(h.runner.send(thread.id, 'CI passed again', [], { origin: 'runner', wakeReason: "Main's CI passed again" }).turnId, turnId);
+  assert.ok(!s.sent.some((m) => m.text === 'CI passed again'));
+  assert.deepEqual(st.rec.queue.map((q) => q.text), ['CI passed again']);
+});
+
 test('a fenced command in the reminder body does not turn an empty check failure into consumed output', () => {
   const { h, thread } = running();
   const out = checkOutcome({ ok: false, output: '', why: 'timeout' });
@@ -499,14 +518,43 @@ for (const mode of ['archive', 'snooze', 'waitFor'] as const) test(`an ordinary 
   assert.equal(st.rec.queue.length, 1);
 });
 
-test('a runner notification alone cannot enable archive from a background-opened turn', () => {
+// 23 Nov 2026, df5c7153: a background landing finished, the CLI opened a turn
+// to report it, and its end_turn asked to archive. The runner dropped that
+// without a word, so the thread said "I'm archiving this thread" and stayed.
+for (const mode of ['archive', 'snooze', 'waitFor'] as const) test(`a turn a finished background job opened can ${mode} its thread`, () => {
+  const { h, thread, s } = running();
+  s.result();
+  s.out({ kind: 'cliTurn', note: 'Background command "Land the fix" completed (exit code 0)' });
+  const st = h.runner.mustGet(thread.id);
+  assert.ok(st.rt.turn?.auto);
+  const input = mode === 'archive' ? { archive: true } : mode === 'snooze' ? { snooze: '1d' } : { waitFor: [h.runner.create({ text: 'Unfinished helper', accountId: 'claude-3' }).thread.id] };
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'park', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', ...input } } });
+  s.out({ kind: 'result', result: { outcome: 'completed', durationMs: 5, own: true } });
+  assert.equal(st.rt.turn, undefined);
+  if (mode === 'archive') assert.ok(st.rec.archivedAt);
+  else assert.ok(st.rec.snoozedUntil);
+});
+
+test("a background-opened turn does not archive past a message of Mike's an interrupt left unread", () => {
+  const { h, thread, s } = running();
+  s.result();
+  const st = h.runner.mustGet(thread.id);
+  st.rec.interruptedMessages = [st.rec.lastSeq];
+  s.out({ kind: 'cliTurn', note: 'Background command "Land the fix" completed (exit code 0)' });
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'park', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', archive: true } } });
+  s.out({ kind: 'result', result: { outcome: 'completed', durationMs: 5, own: true } });
+  assert.equal(st.rec.archivedAt, undefined);
+  assert.equal(st.rec.snoozedUntil, undefined);
+});
+
+test('a background-opened turn with a newer message queued still does not archive', () => {
   const { h, thread, s } = running();
   s.result();
   s.out({ kind: 'cliTurn' });
-  h.runner.send(thread.id, 'Automatic notification', [], { origin: 'runner' });
   const st = h.runner.mustGet(thread.id);
+  st.rec.queue.push({ turnId: 'later', text: 'One more thing', images: [] });
   s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'park', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', archive: true } } });
-  s.result('completed', undefined, undefined, { answered: [...st.rt.turn!.messages] });
+  s.out({ kind: 'result', result: { outcome: 'completed', durationMs: 5, own: true } });
   assert.equal(st.rec.archivedAt, undefined);
 });
 
@@ -592,4 +640,176 @@ test('a deleted schedule\'s reminder that comes in late (a handover, a lost repl
   const turns = s.sent.length;
   h.runner.sendScheduled(thread.id, sameReport(), 's1', 't9', h.clock.now(), true);
   assert.equal(s.sent.length, turns);
+});
+
+// A CLI gone mid-turn by itself (an ACP stall stop, a crash) used to drop a
+// message typed into the turn it never read; now it's saved as after Stop.
+test('a CLI that exits mid-turn saves the messages it never read for the next message', async () => {
+  const { h, thread, s } = running();
+  h.runner.send(thread.id, 'Also check the logs');
+  await tick(4);
+  const typed = s.sent.at(-1)!;
+  assert.equal(typed.text.includes('Also check the logs'), true);
+  s.sink.exited(new Error('OpenCode stopped responding (20 minutes with no update), so the session was stopped. Send a message to continue.'), [typed.id!]);
+  await tick(4);
+  const st = h.runner.mustGet(thread.id);
+  assert.equal(st.rec.interruptedMessages?.length, 1, 'the typed message is saved');
+  const notes = h.events(thread.id).filter((e) => e.type === 'system.note' && e.savedMessage);
+  assert.equal(notes.length, 1);
+  assert.ok(h.events(thread.id).some((e) => e.type === 'error' && /stopped responding/.test(e.message)));
+});
+
+test('a CLI with read receipts that exits mid-turn saves only what it never started', async () => {
+  const { h, thread, turnId, s } = running();
+  s.out({ kind: 'messageState', id: turnId, state: 'started' });
+  h.runner.send(thread.id, 'Second thought');
+  await tick(4);
+  s.sink.exited(new Error('Claude Code process exited with code 1'));
+  await tick(4);
+  const st = h.runner.mustGet(thread.id);
+  assert.equal(st.rec.interruptedMessages?.length, 1, 'the unstarted one, not the first');
+  const saved = h.events(thread.id).find((e) => e.seq === st.rec.interruptedMessages![0]);
+  assert.equal(saved?.type === 'user.message' && saved.text, 'Second thought');
+});
+
+test('a CLI that exits mid-turn naming nothing unread, without receipts, saves nothing', async () => {
+  const { h, thread, s } = running();
+  s.sink.exited(new Error('Claude Code process exited with code 1'));
+  await tick(4);
+  assert.equal(h.runner.mustGet(thread.id).rec.interruptedMessages, undefined);
+});
+
+test('a stopped turn whose CLI exits naming a message it dropped saves it', async () => {
+  const { h, thread, s } = running();
+  s.text('m1', 'Working on it.');
+  h.runner.send(thread.id, 'Also the tests');
+  await tick(4);
+  const typed = s.sent.at(-1)!;
+  h.runner.interrupt(thread.id, { byMike: true });
+  s.sink.exited(new Error("OpenCode didn't stop when asked (8 seconds with no answer), so the session was stopped."), [typed.id!]);
+  await tick(4);
+  const st = h.runner.mustGet(thread.id);
+  assert.equal(st.rec.interruptedMessages?.length, 1);
+  assert.ok(!h.events(thread.id).some((e) => e.type === 'error'), 'a Stop shows no error');
+});
+
+test('a queued message whose start fails retries by itself, notifies once, and does not queue duplicate resends', async () => {
+  const { h, thread, s } = running();
+  const first = h.runner.send(thread.id, 'Clean up the worktrees', [], { queue: true });
+  const emit = h.runner.emit.bind(h.runner);
+  let full = true;
+  h.runner.emit = ((st, body, turnId) => {
+    if (full && body.type === 'user.message') throw new Error('ENOSPC: no space left on device, write');
+    return emit(st, body, turnId);
+  }) as typeof h.runner.emit;
+  s.result();
+  await tick(8);
+  const notices = () => h.notes.filter((n) => n.method === 'runner.notice') as Array<{ params: { message: string } }>;
+  assert.equal(notices().length, 1);
+  assert.match(notices()[0].params.message, /kept/);
+  // Resending the same words while start keeps failing returns the queued turnId and adds no duplicate.
+  assert.equal(h.runner.send(thread.id, 'Clean up the worktrees').turnId, first.turnId);
+  assert.equal(h.runner.send(thread.id, 'Clean up the worktrees').turnId, first.turnId);
+  assert.equal(h.runner.mustGet(thread.id).rec.queue.length, 1);
+  // A retry while still full does not spam another notice.
+  h.clock.advance(SAVE_RETRY_MS);
+  await tick(8);
+  assert.equal(notices().length, 1);
+  // Once space returns, the next retry starts the message once.
+  full = false;
+  h.clock.advance(SAVE_RETRY_MS);
+  await tick(8);
+  s.result();
+  await tick(8);
+  assert.equal(s.sent.filter((m) => m.text.includes('Clean up the worktrees')).length, 1);
+  assert.equal(h.runner.mustGet(thread.id).rec.queue.length, 0);
+});
+
+test('an owner resend while start fails does not deduplicate against an outside message with the same text', async () => {
+  const { h, thread, s } = running();
+  h.runner.send(thread.id, 'Approve transfer', [], { queue: true, outside: 'email' });
+  const emit = h.runner.emit.bind(h.runner);
+  let full = true;
+  h.runner.emit = ((st, body, turnId) => {
+    if (full && body.type === 'user.message') throw new Error('ENOSPC: no space left on device, write');
+    return emit(st, body, turnId);
+  }) as typeof h.runner.emit;
+  s.result();
+  await tick(8);
+  assert.equal(h.runner.mustGet(thread.id).rec.queue.length, 1);
+  // Owner sending the exact same text must queue as an owner message, not reuse the outside entry.
+  const ownerSend = h.runner.send(thread.id, 'Approve transfer');
+  const q = h.runner.mustGet(thread.id).rec.queue;
+  assert.equal(q.length, 2);
+  assert.equal(q[1].turnId, ownerSend.turnId);
+  assert.equal(q[1].byOwner, true);
+  assert.equal(q[0].outside, 'email');
+  full = false;
+  h.clock.advance(SAVE_RETRY_MS);
+  await tick(8);
+});
+
+test('a retry after partial append (user.message wrote, turn.started failed) does not duplicate user.message', async () => {
+  const { h, thread, s } = running();
+  const sent = h.runner.send(thread.id, 'Retry once', [], { queue: true });
+  const emit = h.runner.emit.bind(h.runner);
+  let failStarted = true;
+  h.runner.emit = ((st, body, turnId) => {
+    if (failStarted && body.type === 'turn.started' && turnId === sent.turnId) throw new Error('ENOSPC');
+    return emit(st, body, turnId);
+  }) as typeof h.runner.emit;
+  s.result();
+  await tick(8);
+  assert.equal(h.runner.mustGet(thread.id).rec.queue.length, 1);
+  failStarted = false;
+  h.clock.advance(SAVE_RETRY_MS);
+  await tick(8);
+  s.result();
+  await tick(8);
+  const rows = h.events(thread.id).filter((e) => e.type === 'user.message' && e.turnId === sent.turnId);
+  assert.equal(rows.length, 1, 'original user.message row is reused instead of duplicated');
+});
+
+test('sending A, B, A while start fails keeps all three instead of dropping the second A', async () => {
+  const { h, thread, s } = running();
+  h.runner.send(thread.id, 'A', [], { queue: true });
+  const emit = h.runner.emit.bind(h.runner);
+  let full = true;
+  h.runner.emit = ((st, body, turnId) => {
+    if (full && body.type === 'user.message') throw new Error('ENOSPC');
+    return emit(st, body, turnId);
+  }) as typeof h.runner.emit;
+  s.result();
+  await tick(8);
+  h.runner.send(thread.id, 'B');
+  h.runner.send(thread.id, 'A');
+  assert.deepEqual(h.runner.mustGet(thread.id).rec.queue.map((q) => q.text), ['A', 'B', 'A']);
+  full = false;
+  h.clock.advance(SAVE_RETRY_MS);
+  await tick(8);
+});
+
+test('outside content whose hold note fails to write still detaches the live Full-access CLI before retry', async () => {
+  const h = makeHarness();
+  const { thread } = h.runner.create({ text: 'Measure', accountId: 'claude-3', permissionMode: 'full' });
+  const s = h.adapter.last;
+  s.init();
+  h.runner.send(thread.id, 'External email body', [], { queue: true, outside: 'email' });
+  const emit = h.runner.emit.bind(h.runner);
+  let failOutsideNote = true;
+  h.runner.emit = ((st, body, turnId) => {
+    if (failOutsideNote && body.type === 'system.note' && 'outside' in body && body.outside) throw new Error('ENOSPC');
+    return emit(st, body, turnId);
+  }) as typeof h.runner.emit;
+  s.result();
+  await tick(8);
+  // First attempt failed on the outside note, but the Full-access CLI must already be marked to leave.
+  assert.equal(h.runner.mustGet(thread.id).rec.outside?.source, 'email');
+  assert.equal(h.runner.mustGet(thread.id).rec.queue.length, 1);
+  const fullSession = s;
+  failOutsideNote = false;
+  h.clock.advance(SAVE_RETRY_MS);
+  await tick(8);
+  // Outside message must NOT be sent to the original Full-access session.
+  assert.equal(fullSession.sent.some((m) => m.text.includes('External email body')), false);
 });

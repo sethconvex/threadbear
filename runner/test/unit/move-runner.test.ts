@@ -7,10 +7,11 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FakeAccounts, makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
+import { makePng } from '../helpers/png.ts';
 import { projectDirName } from '../../src/transcripts.ts';
 import { realpath } from '../../src/worktrees.ts';
 import { moveInfoFrom, type MoveRow } from '../../src/moves.ts';
-import type { Account } from '../../src/protocol.ts';
+import { ErrorCode, type Account } from '../../src/protocol.ts';
 
 function machine(accounts: Account[]) {
   return makeHarness(tmpDir('tb-move-home-'), {}, { accounts: new FakeAccounts(accounts) });
@@ -44,15 +45,16 @@ test('a thread moves whole: its log, its queue and its Claude session carry on i
   fs.writeFileSync(path.join(sProject, `${sid}.jsonl`), '{"type":"user"}\n');
   fs.writeFileSync(path.join(sProject, sid, 'subagents', 'agent-1.jsonl'), '{}\n');
 
-  // Frozen for the move: a message waits rather than start a turn.
+  // Frozen for the move: a message before the pack waits rather than start a turn.
   assert.equal(s.runner.moveIdle(id), true);
-  s.runner.setMoving(id, { moveId: 'ab12cd34ef56', to: 'T1', toName: 'cloud', state: 'packing' });
+  s.runner.setMoving(id, { moveId: 'ab12cd34ef56', to: 'T1', toName: 'cloud', state: 'ready' });
   assert.equal(s.runner.get(id).moving?.toName, 'cloud');
   const before = s.adapter.sessions?.length;
   s.runner.send(id, 'and the docs too');
   await tick();
   assert.equal(s.adapter.sessions?.length, before, 'no turn started while it moves');
   assert.equal(s.runner.threads.get(id)!.rec.queue.length, 1);
+  s.runner.setMoving(id, { moveId: 'ab12cd34ef56', to: 'T1', toName: 'cloud', state: 'packing' });
 
   const info = (await s.runner.describeForMove(id, 0))!;
   assert.equal(info.email, 'alex@example.com');
@@ -99,6 +101,84 @@ test('a thread moves whole: its log, its queue and its Claude session carry on i
   assert.equal(fs.existsSync(path.join(s.home, 'threads', id)), false);
   assert.equal(fs.readdirSync(path.join(s.home, 'moved')).length, 1);
   assert.ok(s.notes.some((n) => n.method === 'thread.deleted' && (n.params as { threadId: string }).threadId === id));
+});
+
+test("a move that failed or was cancelled unfreezes the thread at once, while its note still shows", async () => {
+  const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S login', email: 'alex@example.com', configDir: tmpDir() }]);
+  const id = s.runner.create({ text: 'Fix the tests', accountId: 'claude-main' }).thread.id;
+  const cli = s.adapter.last;
+  cli.init();
+  cli.text('m1:0', 'On it.');
+  cli.result('completed');
+  await tick();
+  s.runner.setMoving(id, { moveId: 'ab12cd34ef56', to: 'T1', toName: 'cloud', state: 'ready' });
+  s.runner.send(id, 'and the docs too');
+  await tick();
+  assert.equal(s.runner.threads.get(id)!.rec.queue.length, 1, 'held while it moves');
+  s.runner.setMoving(id, { moveId: 'ab12cd34ef56', to: 'T1', toName: 'cloud', state: 'packing' });
+  // Mike pressed Cancel: the note stays a minute, the thread is his again now.
+  s.runner.setMoving(id, { moveId: 'ab12cd34ef56', to: 'T1', toName: 'cloud', state: 'cancelled', note: 'Cancelled.' });
+  await tick();
+  assert.equal(s.runner.get(id).moving?.state, 'cancelled', 'the note shows');
+  assert.equal(s.runner.threads.get(id)!.rec.queue.length, 0, 'the queued message went');
+  assert.ok(s.adapter.last.sent.some((m) => m.text.includes('and the docs too')));
+  s.runner.send(id, 'and one more');
+  await tick();
+  assert.ok(s.adapter.last.sent.some((m) => m.text.includes('and one more')), 'a new message goes too');
+});
+
+// spec/notes/thread-moves.md, F1: a message accepted after S read the
+// thread for its bundle stayed in S's queue, was put away with S's copy,
+// and its phone command still said done.
+test('a message for a thread packed to move is refused, not queued where the bundle has gone without it', async () => {
+  const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S login', email: 'alex@example.com', configDir: tmpDir() }]);
+  const id = s.runner.create({ text: 'Fix the tests', accountId: 'claude-main' }).thread.id;
+  const cli = s.adapter.last;
+  cli.init();
+  cli.text('m1:0', 'On it.');
+  cli.result('completed');
+  await tick();
+  const png = path.join(tmpDir(), 'a.png');
+  fs.writeFileSync(png, makePng(20, 20));
+  const { review } = s.runner.createReview(id, { title: 'Pick one', options: [{ id: 'A', title: 'First', path: png }, { id: 'B', title: 'Second', path: png }] });
+  const moving = (state: 'ready' | 'packing' | 'unpacking' | 'claimed' | 'done') => s.runner.setMoving(id, { moveId: 'ab12cd34ef56', to: 'T1', toName: 'cloud', state });
+  const queued = () => s.runner.threads.get(id)!.rec.queue.map((q) => q.text);
+
+  // Before the pack: it waits, and goes in the bundle.
+  moving('ready');
+  s.runner.send(id, 'before the pack', [], { origin: 'phone' });
+  await tick();
+  assert.deepEqual(queued(), ['before the pack']);
+  moving('packing');
+  const packed = await s.runner.packForMove(id, row(id, { state: 'packing', info: (await s.runner.describeForMove(id, 0))! }));
+  const thread = JSON.parse(packed.entries.find((e) => e.path === 'thread/thread.json')!.data.toString('utf8'));
+  assert.deepEqual(thread.queue.map((q: { text: string }) => q.text), ['before the pack']);
+
+  // From the pack on, from the phone (its command finishes failed with this
+  // note) or here: refused, and nothing joins the queue.
+  for (const state of ['packing', 'unpacking', 'claimed', 'done'] as const) {
+    moving(state);
+    for (const opts of [{ origin: 'phone' as const }, {}]) {
+      assert.throws(() => s.runner.send(id, `after the pack, ${state}`, [], opts), (e: { code?: unknown; message?: string }) => e.code === ErrorCode.busy && /packed already/.test(e.message ?? ''), state);
+    }
+    // An answer to one of its reviews, or an edit of an earlier message, the same.
+    const packedAlready = (e: { code?: unknown; message?: string }) => e.code === ErrorCode.busy && /packed already/.test(e.message ?? '');
+    assert.throws(() => s.runner.respondReview(id, review.id, review.revision, { pickedId: 'A', notes: {} }), packedAlready, state);
+    await assert.rejects(s.runner.editMessage(id, 1, `edited after the pack, ${state}`), (e: { code?: unknown; message?: string }) => e.code === ErrorCode.busy && /moving to another runner/.test(e.message ?? ''), state);
+  }
+  // An edit rewinds the thread, so it waits for the whole move: from before
+  // the pack too, as the move's idle check has passed by then.
+  moving('ready');
+  await assert.rejects(s.runner.editMessage(id, 1, 'edited while ready'), (e: { code?: unknown; message?: string }) => e.code === ErrorCode.busy && /moving to another runner/.test(e.message ?? ''));
+  await tick();
+  assert.deepEqual(queued(), ['before the pack']);
+  assert.ok(!s.adapter.last.sent.some((m) => m.text.includes('after the pack')), 'no turn took it either');
+
+  // The move failed: the thread is here to write to again.
+  s.runner.setMoving(id, { moveId: 'ab12cd34ef56', to: 'T1', toName: 'cloud', state: 'failed', note: 'Failed.' });
+  s.runner.send(id, 'after it failed');
+  await tick();
+  assert.ok(s.adapter.last.sent.some((m) => m.text.includes('after it failed')));
 });
 
 test("with no transcript to carry, the next turn starts afresh with the handoff note", async () => {
@@ -608,4 +688,92 @@ test("a linked checkout of one of this runner's repos outside the home is found 
   } finally {
     fs.rmSync(outside, { recursive: true, force: true });
   }
+});
+
+// Codex's review, 23 Nov 2026: T now asks for a claim again after placing,
+// for up to the move's thirty minutes, so a restart in that time places the
+// thread again. Placing emptied the staging folder first, and with it the
+// only record of what the earlier placing made (a worktree, a transcript),
+// which stayed and could block the new one. Now that's undone first.
+test('a move placed whole is known after a restart, and placing again after a partway one undoes what it made first', async () => {
+  const work = tmpDir('tb-move-work-');
+  const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S', configDir: tmpDir() }]);
+  const tHome = tmpDir('tb-move-home-');
+  const t = makeHarness(tHome, {}, { accounts: new FakeAccounts([{ id: 'claude-1', provider: 'claude', title: 'T', configDir: tmpDir() }]) });
+  const id = s.runner.create({ text: 'hello', accountId: 'claude-main', cwd: work }).thread.id;
+  s.adapter.last.init();
+  s.adapter.last.result('completed');
+  await tick();
+  const r = row(id, { info: (await s.runner.describeForMove(id, 0))!, expect: 'binding-1' });
+  const plan = await t.runner.planMove(r);
+  assert.ok(!('problem' in plan));
+  r.plan = plan as Exclude<typeof plan, { problem: string }>;
+  const entries = (await s.runner.packForMove(id, r)).entries;
+  assert.equal(t.runner.movePlaced(r), false, 'nothing placed yet');
+  await t.runner.placeMove(r, entries);
+  assert.equal(t.runner.movePlaced(r), true, 'placed whole: a restarted runner only asks for the claim');
+  assert.equal(t.runner.movePlaced({ ...r, expect: 'binding-2' }), false, 'a row whose binding changed places afresh');
+  assert.equal(t.runner.movePlaced({ ...r, threadId: 'f'.repeat(36) }), false, 'nor one naming another thread');
+  // An earlier placing that stopped partway, and what it left, as its
+  // placed.json records it.
+  const placedFile = path.join(tHome, 'moves', r.moveId, 'placed.json');
+  const earlier = path.join(tmpDir('tb-move-transcript-'), 'earlier.jsonl');
+  fs.writeFileSync(earlier, '{}\n');
+  const { whole: _whole, ...partway } = JSON.parse(fs.readFileSync(placedFile, 'utf8'));
+  fs.writeFileSync(placedFile, JSON.stringify({ ...partway, transcript: [earlier] }));
+  assert.equal(t.runner.movePlaced(r), false);
+  await t.runner.placeMove(r, entries);
+  assert.equal(fs.existsSync(earlier), false, "the earlier placing's transcript went");
+  assert.equal((await t.runner.adoptMoved(r)).adopted, true, 'placed again, whole');
+});
+
+test('moved event logs are bounded before JSON parsing and failed staging is removed', async () => {
+  const work = tmpDir('tb-move-log-budget-');
+  const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S', configDir: tmpDir() }]);
+  const t = machine([{ id: 'claude-1', provider: 'claude', title: 'T', configDir: tmpDir() }]);
+  const id = s.runner.create({ text: 'hello', accountId: 'claude-main', cwd: work }).thread.id;
+  s.adapter.last.init(); s.adapter.last.result('completed'); await tick();
+  const r = row(id, { info: (await s.runner.describeForMove(id, 0))! });
+  const plan = await t.runner.planMove(r);
+  assert.ok(!('problem' in plan));
+  if ('problem' in plan) return;
+  r.plan = plan;
+  const packed = await s.runner.packForMove(id, r);
+  for (const [data, error] of [
+    [Buffer.from('[' + '{},'.repeat(10_001) + '{}]\n'), /too complex/],
+    [Buffer.alloc(1024 * 1024 + 1, 32), /too big/],
+  ] as const) {
+    const entries = packed.entries.filter((e) => e.path !== 'thread/events.ndjson');
+    entries.push({ path: 'thread/events.ndjson', data });
+    await assert.rejects(t.runner.placeMove(r, entries), error);
+    assert.equal(fs.existsSync(path.join(t.home, 'moves', r.moveId)), false);
+    assert.equal(t.runner.threads.has(id), false);
+  }
+});
+
+test('moving freeze state survives a restart on S and is stripped when packed or adopted on T (Moves F3)', async () => {
+  const work = tmpDir('tb-move-f3-');
+  const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S', configDir: tmpDir() }]);
+  const t = machine([{ id: 'claude-1', provider: 'claude', title: 'T', configDir: tmpDir() }]);
+  const id = s.runner.create({ text: 'hello', accountId: 'claude-main', cwd: work }).thread.id;
+  s.adapter.last.init();
+  s.adapter.last.result('completed');
+  await tick();
+  const r = row(id, { info: (await s.runner.describeForMove(id, 0))! });
+  const plan = await t.runner.planMove(r);
+  assert.ok(!('problem' in plan));
+  if ('problem' in plan) return;
+  r.plan = plan;
+  s.runner.setMoving(id, { moveId: r.moveId, to: 'r-t', toName: 'T', state: 'packing' });
+  const packed = await s.runner.packForMove(id, r);
+  // Restart S before Convex delivers any moves snapshot: thread stays frozen and refuses sends.
+  const s2 = s.restart();
+  assert.equal(s2.runner.get(id).moving?.state, 'packing');
+  assert.equal(s2.runner.movingThreads().length, 1);
+  assert.throws(() => s2.runner.send(id, 'late message'), /packed already/);
+  // T adopts the packed bundle: T must NOT inherit S's frozen `moving` state.
+  await t.runner.placeMove(r, packed.entries);
+  await t.runner.adoptMoved(r);
+  assert.equal(t.runner.get(id).moving, undefined, 'T adopts thread unfrozen');
+  assert.equal(t.runner.movingThreads().length, 0);
 });

@@ -3,12 +3,13 @@ import { test } from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { ClaudeAdapter, alwaysAllow, modelChoices, sdkPermissionMode, terminalMcpTools } from '../../src/adapters/claude/adapter.ts';
+import { ClaudeAdapter, OUTSIDE_SEND_REASON, OUTSIDE_TB_REASON, PLAN_RULES_REASON, alwaysAllow, planFileWrite, planOtherMatcher, planRuleCovers, modelChoices, sdkPermissionMode, sendsOut, terminalMcpTools } from '../../src/adapters/claude/adapter.ts';
 import type { SessionSink, AdapterOutput, ToolApprovalAnswer, ToolApprovalRequest } from '../../src/adapters/types.ts';
 import { ProcessRegistry } from '../../src/proc.ts';
 import { nullLogger } from '../../src/log.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { cardDecisive } from '../../src/tools.ts';
+import { PATCH_FOLDER_GLOB, PATCH_FOLDER_REFUSED } from '../../src/code-writes.ts';
 import { ALWAYS_ASK_TOOLS, NEVER_ASK_TOOLS } from '../../src/threadbear-mcp.ts';
 import { END_TURN_FULL_NAME, END_TURN_NUDGE, ONE_REPLY_END_TURN_NUDGE, ONE_REPLY_WRITE_NUDGE, ARCHIVE_ADDED, oneReplyAccepted, oneReplyAlreadyWritten, REPLY_ASKS } from '../../src/needs.ts';
 
@@ -32,7 +33,7 @@ test('"Always allow" keeps only allow rules, scoped to the session', () => {
 // A stand-in for the SDK's query(): records the options and the messages
 // sent, and lets the test call canUseTool.
 function fakeQuery() {
-  const state: { options?: any; sent: any[]; flags: unknown[]; models?: any[]; close?: () => void; frame?: (f: unknown) => Promise<void> } = { sent: [], flags: [] };
+  const state: { options?: any; sent: any[]; flags: unknown[]; models?: any[]; close?: () => void; frame?: (f: unknown) => Promise<void>; nativeSandbox?: Record<string, unknown>; failFlags?: number; holdSandbox?: boolean; sandboxWaiters: (() => void)[] } = { sent: [], flags: [], sandboxWaiters: [] };
   const fn = ((args: { prompt: AsyncIterable<any>; options: any }) => {
     state.options = args.options;
     let stop!: () => void;
@@ -65,8 +66,12 @@ function fakeQuery() {
       setModel: async () => undefined,
       setPermissionMode: async () => undefined,
       applyFlagSettings: async (s: unknown) => {
+        if (state.failFlags) { state.failFlags--; throw new Error('not applied'); }
         state.flags.push(s);
+        const sandbox = (s as { sandbox?: Record<string, unknown> }).sandbox;
+        if (sandbox) { state.nativeSandbox = sandbox; if (state.holdSandbox) await new Promise<void>((r) => state.sandboxWaiters.push(r)); }
       },
+      getSettings: async () => ({ effective: { sandbox: state.nativeSandbox ?? state.options.sandbox } }),
       initializationResult: async () => ({ models: state.models ?? [] }),
       close: () => stop(),
     };
@@ -87,7 +92,7 @@ function start(allowRules: string[] = [], extra: Record<string, unknown> = {}, d
     requestQuestion: async () => ({ answers: null }),
     exited: () => {},
   };
-  const adapter = new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(tmpDir(), nullLogger), log: nullLogger, queryFn: fn, ...deps });
+  const adapter = new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(tmpDir(), nullLogger), log: nullLogger, queryFn: fn, sandboxProblem: () => undefined, ...deps });
   const dir = tmpDir();
   const session = adapter.start(
     {
@@ -108,6 +113,95 @@ function start(allowRules: string[] = [], extra: Record<string, unknown> = {}, d
   return { session, state, outputs, approvals, adapter };
 }
 
+test('a coordinator gate runs before Full access and blocks writes and native sub-agents', async () => {
+  let paused = false;
+  const calls: { name: string; agentId?: string }[] = [];
+  const { session, state, approvals } = start([], {
+    permissionMode: 'full',
+    coordinator: {
+      role: 'coordinator',
+      checkTool: (call: { name: string; agentId?: string }) => {
+        calls.push(call);
+        return paused ? 'Coordinator paused.' : undefined;
+      },
+    },
+  });
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  const hook = (name: string, input: unknown = {}, agentId?: string) => pre({ hook_event_name: 'PreToolUse', tool_name: name, tool_use_id: 'call-1', tool_input: input, ...(agentId ? { agent_id: agentId } : {}) });
+  try {
+    for (const name of ['Read', 'Grep', 'Glob', 'ToolSearch']) {
+      assert.ok(state.options.tools?.includes(name), `${name} must be offered to the coordinator`);
+      assert.deepEqual(await hook(name), {}, `${name} can pass the coordinator gate`);
+    }
+    assert.equal(state.options.tools.includes('Bash'), false, 'the CLI must offer native search without Bash');
+    for (const name of ['Bash', 'Write', 'Skill', 'Agent', 'Task', 'mcp__other__write', 'mcp__threadbear__delete_thread']) {
+      assert.equal((await hook(name)).hookSpecificOutput.permissionDecision, 'deny', name);
+    }
+    assert.deepEqual(await hook('mcp__threadbear__create_thread'), {}, 'quiet sweeper coordinators delegate via create_thread');
+    assert.equal((await hook('Bash', { agent_id: 'worker-1' })).hookSpecificOutput.permissionDecision, 'deny', 'the model cannot smuggle a helper identity in tool input');
+    assert.deepEqual(await hook('mcp__threadbear__read_project'), {});
+    assert.deepEqual(await hook('mcp__threadbear__coordinator', { action: 'startHelper', brief: 'Do work' }), {});
+    assert.equal(calls.at(-1)?.name, 'mcp__threadbear__coordinator');
+    assert.deepEqual(await hook('ToolSearch', { query: 'threadbear coordinator' }), {}, 'deferred MCP tools must remain discoverable');
+    assert.equal(state.options.agents, undefined, 'helpers run as runner-managed sessions rather than SDK-native sub-agents');
+    paused = true;
+    assert.equal((await hook('Read')).hookSpecificOutput.permissionDecision, 'deny');
+    assert.equal(approvals.length, 0, 'a gate refusal cannot turn into a user card');
+  } finally {
+    state.close!();
+    await session.end();
+  }
+});
+
+test('coordinator verification failures deny a tool instead of dropping the boundary', async () => {
+  const { session, state } = start([], { permissionMode: 'full', coordinator: { role: 'coordinator', checkTool: () => { throw new Error('record unavailable'); } } });
+  try {
+    const pre = state.options.hooks.PreToolUse[0].hooks[0];
+    const result = await pre({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_use_id: 'r1', tool_input: {} });
+    assert.equal(result.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(result.hookSpecificOutput.permissionDecisionReason, /could not verify/);
+    const approval = await state.options.canUseTool('Write', {}, { signal: new AbortController().signal, toolUseID: 'w1', agentID: 'worker-1' });
+    assert.equal(approval.behavior, 'deny');
+  } finally {
+    state.close!();
+    await session.end();
+  }
+});
+
+test('coordinator helper sessions allow work tools, route questions to the coordinator, and never open user cards', async () => {
+  const questions: unknown[] = [];
+  const { session, state, approvals } = start([], {
+    permissionMode: 'ask',
+    coordinator: {
+      role: 'helper',
+      checkTool: () => undefined,
+      helperQuestion: (agentId: string, items: unknown[]) => questions.push({ agentId, items }),
+    },
+  });
+  try {
+    assert.equal(state.options.tools, undefined, 'helpers keep the default work tools');
+    const pre = state.options.hooks.PreToolUse[0].hooks[0];
+    assert.deepEqual(await pre({ hook_event_name: 'PreToolUse', tool_name: 'Write', tool_use_id: 'w0', tool_input: { file_path: '/tmp/a', content: 'b' } }), {});
+    assert.deepEqual(await pre({ hook_event_name: 'PreToolUse', tool_name: 'mcp__threadbear__read_project', tool_use_id: 'r0', tool_input: {} }), {});
+    const q = { questions: [{ question: 'Which repo?', options: [{ label: 'Threadbear' }] }] };
+    const denied = await pre({ hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', tool_use_id: 'q1', tool_input: q });
+    assert.equal(denied.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(denied.hookSpecificOutput.permissionDecisionReason, /coordinator/i);
+    assert.equal(questions.length, 1);
+    for (const name of ['mcp__threadbear__end_turn', 'mcp__threadbear__ask_secret', 'mcp__threadbear__delete_thread', 'mcp__threadbear__coordinator', 'Agent', 'Task']) {
+      const result = await pre({ hook_event_name: 'PreToolUse', tool_name: name, tool_use_id: 'x1', tool_input: {} });
+      assert.equal(result.hookSpecificOutput.permissionDecision, 'deny', name);
+    }
+    const r = await state.options.canUseTool('Write', { file_path: '/tmp/a', content: 'b' }, { signal: new AbortController().signal, toolUseID: 'w1' });
+    assert.equal(r.behavior, 'deny');
+    assert.match(r.message, /coordinator/i);
+    assert.equal(approvals.length, 0);
+  } finally {
+    state.close!();
+    await session.end();
+  }
+});
+
 test("a folder's own settings load normally; with untrusted Claude settings, only Alex's, plus the rest as flag settings and the folder's CLAUDE.md", async () => {
   const plain = start();
   assert.deepEqual(plain.state.options.settingSources, ['user', 'project', 'local']);
@@ -124,7 +218,7 @@ test("a folder's own settings load normally; with untrusted Claude settings, onl
 
 test("F2/F8: a session started in Full with a folder's untrusted permission rules can make every tool ask once the thread leaves Full", async () => {
   const plain = start();
-  assert.equal(plain.state.options.hooks.PreToolUse.length, 1, "only the edit check's hook, and no round trip per tool, where none is needed");
+  assert.ok(plain.state.options.hooks.PreToolUse.every((h: { matcher?: string }) => h.matcher), "every hook has its tools, and no round trip per tool, where none is needed");
   // Reads are checked for the secrets folder on every session: one on Full can be lowered mid-session.
   assert.match('Read', new RegExp(`^(${plain.state.options.hooks.PreToolUse[0].matcher})$`));
   plain.state.close!();
@@ -137,6 +231,98 @@ test("F2/F8: a session started in Full with a folder's untrusted permission rule
   // A hook's ask comes before the CLI's allow rules, so the call reaches canUseTool.
   assert.equal(out.hookSpecificOutput.permissionDecision, 'ask');
   held.state.close!();
+});
+
+// Careful mode (runner/outside.ts): after outside content, another
+// server's tool that sends or posts asks Mike, even on Auto, never the card
+// reviewer, and never becomes a rule.
+test('sendsOut: tools that send, post or drive another app count; drafts, reads and Threadbear\'s own don\'t', () => {
+  for (const n of ['mcp__connectors__gmail__send_message', 'mcp__slack__post_message', 'mcp__connectors__gcal__create_event', 'mcp__github__create_pull_request', 'mcp__github__add_issue_comment', 'mcp__connectors__notion__notion-create-comment', 'mcp__cua-driver__click', 'mcp__cua-driver__type_text', 'mcp__browser__navigate', 'mcp__x__replies', 'mcp__gmail__sendMessage', 'mcp__calendar__createEvent', 'mcp__connectors__gmail__send_draft', 'mcp__blog__publish_draft', 'mcp__cua-driver__press_key', 'mcp__mail__send_emails', 'mcp__github__create_issues'])
+    assert.equal(sendsOut(n), true, n);
+  for (const n of ['mcp__connectors__gmail__create_draft', 'mcp__connectors__gmail__update_draft', 'mcp__connectors__gmail__search_threads', 'mcp__connectors__gcal__list_events', 'mcp__threadbear__send_message', 'Bash', 'WebFetch', 'mcp__sentry__get_issue_details'])
+    assert.equal(sendsOut(n), false, n);
+});
+
+test('outside content: a sending call asks Mike with the reason, on Auto as well, never the reviewer, and stops once he has written', async () => {
+  const { session, state, approvals } = start([], { permissionMode: 'auto', outside: true }, {}, async () => ({ decision: 'allow' }));
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  const hook = (name: string, id: string) => pre({ hook_event_name: 'PreToolUse', tool_name: name, tool_use_id: id, tool_input: { to: 'x@example.com' } });
+  const asked = await hook('mcp__connectors__gmail__send_message', 'g1');
+  assert.equal(asked.hookSpecificOutput.permissionDecision, 'ask');
+  assert.equal(asked.hookSpecificOutput.permissionDecisionReason, OUTSIDE_SEND_REASON);
+  // A read or a draft goes on as before.
+  assert.equal((await hook('mcp__connectors__gmail__create_draft', 'g2'))?.hookSpecificOutput?.permissionDecision, undefined);
+  await state.options.canUseTool('mcp__connectors__gmail__send_message', { to: 'x@example.com' }, { signal: new AbortController().signal, toolUseID: 'g1' });
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].reason, OUTSIDE_SEND_REASON);
+  assert.equal(approvals[0].noReview, true);
+  assert.equal(approvals[0].canAlwaysAllow, false);
+  // Mike wrote: back to his settings.
+  session.setOutside!(false);
+  assert.equal((await hook('mcp__connectors__gmail__send_message', 'g3'))?.hookSpecificOutput?.permissionDecision, undefined);
+  state.close!();
+});
+
+test('outside content: set on a live session, Full included, the next sending call asks, and Full doesn\'t allow it', async () => {
+  const { session, state, approvals } = start([], { permissionMode: 'full' }, {}, async () => ({ decision: 'deny' }));
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  const hook = () => pre({ hook_event_name: 'PreToolUse', tool_name: 'mcp__slack__post_message', tool_use_id: 's1', tool_input: { text: 'hi' } });
+  assert.equal((await hook())?.hookSpecificOutput?.permissionDecision, undefined);
+  session.setOutside!(true);
+  assert.equal((await hook()).hookSpecificOutput.permissionDecision, 'ask');
+  const r = await state.options.canUseTool('mcp__slack__post_message', { text: 'hi' }, { signal: new AbortController().signal, toolUseID: 's1' });
+  assert.equal(r.behavior, 'deny', 'went to the card, which said no');
+  assert.equal(approvals[0]?.reason, OUTSIDE_SEND_REASON);
+  state.close!();
+});
+
+test('outside content: a sending call the hook never listed still goes to Mike, by its name', async () => {
+  const { state, approvals } = start([], { permissionMode: 'auto', outside: true }, {}, async () => ({ decision: 'allow' }));
+  await state.options.canUseTool('mcp__slack__post_message', { text: 'hi' }, { signal: new AbortController().signal, toolUseID: 'never-hooked' });
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].noReview, true);
+  assert.equal(approvals[0].canAlwaysAllow, false);
+  assert.equal(approvals[0].reason, OUTSIDE_SEND_REASON);
+  state.close!();
+});
+
+test("outside content: Threadbear's own tools that reach other threads or open what the agent picked ask Mike, never the reviewer; reading and this thread's own don't", async () => {
+  const { session, state, approvals } = start([], { permissionMode: 'auto', outside: true }, {}, async () => ({ decision: 'allow' }));
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  const hook = (name: string, id: string) => pre({ hook_event_name: 'PreToolUse', tool_name: `mcp__threadbear__${name}`, tool_use_id: id, tool_input: { threadId: 'abc' } });
+  for (const name of ['send_message', 'create_thread', 'schedule_message', 'update_schedule', 'delete_schedule', 'move_thread', 'update_thread', 'update_project', 'join_project', 'update_tasks', 'pin', 'show_panel', 'show_options', 'wait_for_app_restart']) {
+    const out = await hook(name, `t-${name}`);
+    assert.equal(out?.hookSpecificOutput?.permissionDecision, 'ask', name);
+    assert.equal(out.hookSpecificOutput.permissionDecisionReason, OUTSIDE_TB_REASON, name);
+  }
+  for (const name of ['end_turn', 'read_thread', 'list_threads', 'list_schedules', 'remember', 'propose_rule', 'ask_secret', 'add_button'])
+    assert.equal((await hook(name, `f-${name}`))?.hookSpecificOutput?.permissionDecision, undefined, name);
+  await state.options.canUseTool('mcp__threadbear__send_message', { threadId: 'abc', text: 'hi' }, { signal: new AbortController().signal, toolUseID: 't-send_message' });
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].reason, OUTSIDE_TB_REASON);
+  assert.equal(approvals[0].noReview, true);
+  assert.equal(approvals[0].canAlwaysAllow, false);
+  // The hold's card, so Mike's Allow lets the tool's own card for this call
+  // through (runner/outside.ts, holdPass), and Full with the hold lifted
+  // wouldn't have asked it.
+  assert.equal(approvals[0].outsideHold, true);
+  assert.equal(approvals[0].fullAllows, true);
+  // Mike wrote: back to his settings.
+  session.setOutside!(false);
+  assert.equal((await hook('send_message', 't-after'))?.hookSpecificOutput?.permissionDecision, undefined);
+  state.close!();
+});
+
+test("outside content: a subagent's sending call asks Mike too, never the reviewer", async () => {
+  const { state, approvals } = start([], { permissionMode: 'auto', outside: true }, {}, async () => ({ decision: 'allow' }));
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  await pre({ hook_event_name: 'PreToolUse', tool_name: 'mcp__connectors__gmail__send_message', tool_use_id: 'sub1', tool_input: { to: 'x@example.com' }, agent_id: 'agent-1' });
+  await state.options.canUseTool('mcp__connectors__gmail__send_message', { to: 'x@example.com' }, { signal: new AbortController().signal, toolUseID: 'sub1', agentID: 'agent-1' });
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].noReview, true);
+  assert.equal(approvals[0].canAlwaysAllow, false);
+  assert.equal(approvals[0].reason, OUTSIDE_SEND_REASON);
+  state.close!();
 });
 
 test('effort: sent at start, changed through flag settings, and read back from the Stop hook', async () => {
@@ -224,6 +410,53 @@ test('unreadMessage: a message sent into a turn is unread until the CLI starts o
   session.send({ id: 'u5', text: 'wait', images: [] });
   await life('cancelled', 'u5');
   assert.equal(session.unreadMessage!(), false);
+  state.close!();
+});
+
+// Gemini's second review of Daybreak finding 224: a message the CLI queues
+// behind a response it's still writing would start at whatever mode the
+// thread has by then, so the runner doesn't raise it meanwhile.
+test('unstarted: names the messages the CLI has queued until it starts on them', async () => {
+  const { session, state } = start([], {}, { mcpServersFor: () => ({ threadbear: { type: 'sdk', name: 'threadbear' } }) });
+  const life = (s: string, uuid: string) => state.frame!({ type: 'command_lifecycle', command_uuid: uuid, state: s });
+  session.send({ id: 'u1', text: 'First', images: [] });
+  // From the start, before any frame (Codex's and Gemini's fourth reviews).
+  assert.deepEqual(session.unstarted!(), ['u1']);
+  await life('queued', 'u1');
+  assert.deepEqual(session.unstarted!(), ['u1']);
+  await life('started', 'u1');
+  assert.deepEqual(session.unstarted!(), []);
+  session.send({ id: 'u2', text: 'From a thread with less access', images: [] });
+  await life('queued', 'u2');
+  assert.deepEqual(session.unstarted!(), ['u2']);
+  // Many sent behind it don't push it out (Codex's third review).
+  for (let i = 0; i < 60; i++) session.send({ id: `m${i}`, text: 'more', images: [] });
+  assert.ok(session.unstarted!().includes('u2'));
+  await life('started', 'u2');
+  assert.ok(!session.unstarted!().includes('u2'));
+  for (let i = 0; i < 60; i++) await life('started', `m${i}`);
+  assert.deepEqual(session.unstarted!(), []);
+  // Folded in without a frame: the result names it.
+  session.send({ id: 'u3', text: 'go', images: [] });
+  await state.frame!({ type: 'result', subtype: 'success', is_error: false, duration_ms: 1, session_id: 's', user_message_uuid: 'u2', user_message_uuids: ['u3'] });
+  assert.deepEqual(session.unstarted!(), []);
+  state.close!();
+});
+
+// A CLI that sends no lifecycle frames (before 2.1.310): its agent writing
+// is the sign it started, so nothing is held for good on it (Gemini's third
+// review: a plan approval was refused till Stop).
+test('unstarted: on a CLI with no lifecycle frames, cleared once its agent writes', async () => {
+  const { session, state } = start([], {}, { mcpServersFor: () => ({ threadbear: { type: 'sdk', name: 'threadbear' } }) });
+  session.send({ id: 'u1', text: 'First', images: [] });
+  assert.deepEqual(session.unstarted!(), ['u1']);
+  await state.frame!({ type: 'system', subtype: 'init', session_id: 's' });
+  assert.deepEqual(session.unstarted!(), ['u1'], 'started, not yet writing');
+  await state.frame!({ type: 'assistant', session_id: 's', parent_tool_use_id: null, message: { id: 'm1', role: 'assistant', content: [{ type: 'text', text: 'On it' }] } });
+  assert.deepEqual(session.unstarted!(), []);
+  session.send({ id: 'u2', text: 'Next', images: [] });
+  await state.frame!({ type: 'result', subtype: 'success', is_error: false, duration_ms: 1, session_id: 's' });
+  assert.deepEqual(session.unstarted!(), []);
   state.close!();
 });
 
@@ -441,6 +674,30 @@ test("models() asks a promptless CLI for its picker; the 'default' row is left o
   assert.deepEqual(modelChoices([{ value: '', displayName: '' } as never]), []);
 });
 
+test('a cancelled Claude model read closes the query even when initialization is hung', async () => {
+  const { fn, state } = fakeQuery();
+  const dir = tmpDir();
+  let closed = false;
+  const adapter = new ClaudeAdapter({
+    claudePath: '/nonexistent', registry: new ProcessRegistry(dir, nullLogger), log: nullLogger,
+    queryFn: (...args) => {
+      const query = fn(...args);
+      return {
+        ...query,
+        initializationResult: () => new Promise(() => {}),
+        close: () => { closed = true; query.close(); },
+      };
+    },
+  });
+  const abort = new AbortController();
+  const result = adapter.models({ id: 'claude-3', provider: 'claude', title: 'x', configDir: dir }, abort.signal);
+  const rejects = assert.rejects(result, /probe timed out/);
+  abort.abort(new Error('probe timed out'));
+  await rejects;
+  assert.equal(closed, true);
+  assert.equal(state.options.abortController.signal.aborted, true);
+});
+
 test('thread rules go to the CLI as allowedTools; messages carry the turn id', async () => {
   const { session, state } = start(['Bash(npm test)']);
   assert.deepEqual(state.options.allowedTools, ['Bash(npm test)']);
@@ -469,6 +726,26 @@ test('pictures go to the CLI where their [Picture N] markers are, the rest befor
   assert.deepEqual(blocks, [b64(green), 'this [Picture 1]', b64(red), ' next to [Picture 2]', b64(blue)]);
   assert.equal(state.sent[1].message.content, 'no pictures', 'words alone still go as a plain string');
   state.close!();
+});
+
+// The memory vault's one store (experiments/memoryVault.md): once Claude's
+// memory folders are reconciled into it, sessions run with Claude Code's own
+// auto-memory off; until then, and with the experiment off, nothing changes.
+test("sessions turn Claude Code's auto-memory off only when the memory vault says so", (t) => {
+  const inherited = process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY;
+  delete process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY;
+  t.after(() => {
+    if (inherited !== undefined) process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = inherited;
+  });
+  const plain = start();
+  assert.equal(plain.state.options.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, undefined);
+  plain.state.close!();
+  const notYet = start([], {}, { autoMemoryOff: () => false });
+  assert.equal(notYet.state.options.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, undefined);
+  notYet.state.close!();
+  const off = start([], {}, { autoMemoryOff: () => true });
+  assert.equal(off.state.options.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1');
+  off.state.close!();
 });
 
 // Without this the CLI nudged the model after every end_turn ("[Your
@@ -519,7 +796,7 @@ test('a card closed unanswered is a plain denial saying so; only Stop interrupts
     const sink: SessionSink = { output: () => {}, requestApproval: async () => answer, requestQuestion: async () => ({ answers: null }), exited: () => {} };
     const adapter = new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(tmpDir(), nullLogger), log: nullLogger, queryFn: fn });
     const dir = tmpDir();
-    adapter.start({ threadId: 't', sessionId: 's', resume: false, cwd: dir, account: { id: 'a', provider: 'claude', configDir: dir } as never, permissionMode: 'ask', tmpDir: dir } as never, sink);
+    adapter.start({ threadId: 't', sessionId: 's', resume: false, cwd: dir, account: { id: 'a', provider: 'claude', configDir: dir } as never, permissionMode: 'ask', tmpDir: dir, mediaDir: dir, blobsDir: dir } as never, sink);
     const res = await state.options.canUseTool('Write', { file_path: '/tmp/x.txt', content: 'hi' }, { signal: new AbortController().signal, toolUseID: 'toolu_sub', agentID: 'agent-1' });
     assert.equal(res.behavior, 'deny');
     assert.equal(res.interrupt, interrupt);
@@ -554,8 +831,10 @@ test('the threadbear tools that only read or end the turn never ask, in any mode
       assert.equal((await call(name)).behavior, 'allow', `${name} in ${mode}`);
     }
     assert.equal(approvals.length, 0, `nothing asked in ${mode}`);
-    for (const name of ['mcp__threadbear__send_message', 'mcp__threadbear__update_thread', 'mcp__threadbear__create_thread', 'mcp__threadbear__schedule_message', 'mcp__threadbear__delete_thread', 'mcp__threadbear__pin', 'mcp__threadbear__show_panel', 'mcp__threadbear__show_options', 'mcp__threadbear__pocket', 'mcp__threadbear__wait_for_app_restart']) await call(name);
-    assert.deepEqual(approvals.map((a) => a.name.split('__').at(-1)), ['send_message', 'update_thread', 'create_thread', 'schedule_message', 'delete_thread', 'pin', 'show_panel', 'show_options', 'pocket', 'wait_for_app_restart']);
+    for (const name of ['mcp__threadbear__send_message', 'mcp__threadbear__update_thread', 'mcp__threadbear__create_thread', 'mcp__threadbear__schedule_message', 'mcp__threadbear__delete_thread', 'mcp__threadbear__pin', 'mcp__threadbear__show_panel', 'mcp__threadbear__show_options', 'mcp__threadbear__wait_for_app_restart']) await call(name);
+    assert.deepEqual(approvals.map((a) => a.name.split('__').at(-1)), ['send_message', 'update_thread', 'create_thread', 'schedule_message', 'delete_thread', 'pin', 'show_panel', 'show_options', 'wait_for_app_restart']);
+    // Picking Full answers every card but the ones every mode asks.
+    assert.deepEqual(approvals.filter((a) => !a.fullAllows).map((a) => a.name.split('__').at(-1)), ['delete_thread']);
     // And as allow rules, so the CLI lets them through before its own checks.
     assert.ok(state.options.allowedTools.includes('Read'));
     assert.ok(state.options.allowedTools.includes('mcp__threadbear__end_turn'));
@@ -563,6 +842,164 @@ test('the threadbear tools that only read or end the turn never ask, in any mode
     state.close!();
   }
   for (const name of ALWAYS_ASK_TOOLS) assert.ok(!NEVER_ASK_TOOLS.has(name));
+});
+
+// Daybreak 232: an Always allow saved for a threadbear tool that changes
+// something (update_thread above all) went in as one of the CLI's allow
+// rules, which let it through in Plan first too. There a hook asks first,
+// which comes before allow rules, and the card offers no Always allow.
+test('Plan first: a saved rule for a changing threadbear tool still asks; reads go through', async () => {
+  const rules = ['mcp__threadbear__update_thread', 'mcp__threadbear__update_project'];
+  const { state, approvals } = start(rules, { permissionMode: 'plan' }, { neverAsk: NEVER_ASK_TOOLS, alwaysAsk: ALWAYS_ASK_TOOLS }, async () => ({ decision: 'deny' }));
+  assert.ok(rules.every((r) => state.options.allowedTools.includes(r)), 'the saved rules are still handed to the CLI');
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  const hook = (name: string) => pre({ hook_event_name: 'PreToolUse', tool_name: name, tool_use_id: `h-${name}`, tool_input: { permissionMode: 'ask' } });
+  for (const name of rules) {
+    const out = await hook(name);
+    assert.equal(out?.hookSpecificOutput?.permissionDecision, 'ask', name);
+    assert.equal(out.hookSpecificOutput.permissionDecisionReason, PLAN_RULES_REASON);
+    await state.options.canUseTool(name, { permissionMode: 'ask' }, { signal: new AbortController().signal, toolUseID: `h-${name}` });
+  }
+  assert.deepEqual(approvals.map((a) => [a.name, a.canAlwaysAllow]), rules.map((r) => [r, false]));
+  assert.equal((await hook('mcp__threadbear__list_threads'))?.hookSpecificOutput?.permissionDecision, undefined);
+  state.close!();
+  // In Ask the hook leaves them to the rules, as before.
+  const ask = start(rules, { permissionMode: 'ask' }, { neverAsk: NEVER_ASK_TOOLS, alwaysAsk: ALWAYS_ASK_TOOLS });
+  const askPre = ask.state.options.hooks.PreToolUse[0].hooks[0];
+  assert.equal((await askPre({ hook_event_name: 'PreToolUse', tool_name: rules[0], tool_use_id: 'a1', tool_input: {} }))?.hookSpecificOutput?.permissionDecision, undefined);
+  ask.state.close!();
+});
+
+// Codex's and Gemini's break-it reviews (5 Dec 2026): shell, edit and other
+// servers' rules too.
+test('Plan first: saved shell, edit and MCP rules ask too, and no new rule is saved', async () => {
+  const rules = ['Bash(npm publish:*)', 'Edit(/repo/**)', 'mcp__github__create_issue', 'mcp__slack', 'Read(/repo/**)', 'Skill(deploy)'];
+  const { state, approvals } = start(rules, { permissionMode: 'plan' }, { neverAsk: NEVER_ASK_TOOLS, alwaysAsk: ALWAYS_ASK_TOOLS }, async () => ({ decision: 'allowAlways' }));
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  const decide = async (name: string, input: Record<string, unknown>) => (await pre({ hook_event_name: 'PreToolUse', tool_name: name, tool_use_id: `p-${name}`, tool_input: input }))?.hookSpecificOutput;
+  for (const [name, input] of [['Bash', { command: 'cd x && npm publish --tag next' }], ['Write', { file_path: '/repo/a.ts', content: 'x' }], ['mcp__github__create_issue', { title: 't' }], ['mcp__slack__post_message', { text: 'hi' }]] as const) {
+    const out = await decide(name, input);
+    assert.equal(out?.permissionDecision, 'ask', name);
+    assert.equal(out.permissionDecisionReason, PLAN_RULES_REASON, name);
+  }
+  // What no rule covers is left to the CLI, as before.
+  assert.equal((await decide('mcp__github__list_issues', {}))?.permissionDecision, undefined);
+  // A tool the main hook isn't for goes through the second one.
+  const otherHook = state.options.hooks.PreToolUse.at(-1);
+  assert.match('Skill', new RegExp(`^(${otherHook.matcher})$`));
+  assert.doesNotMatch('Read', new RegExp(`^(${otherHook.matcher})$`));
+  const other = otherHook.hooks[0];
+  assert.equal((await other({ hook_event_name: 'PreToolUse', tool_name: 'CronCreate', tool_use_id: 'p-cron', tool_input: {} }))?.hookSpecificOutput, undefined, 'no rule for it');
+  assert.equal((await other({ hook_event_name: 'PreToolUse', tool_name: 'Skill', tool_use_id: 'p-skill', tool_input: { skill: 'deploy' } }))?.hookSpecificOutput?.permissionDecision, 'ask');
+  assert.equal((await decide('Read', { file_path: '/repo/a.ts' }))?.permissionDecision, undefined);
+  // A card in Plan offers no Always allow, and an answer of one isn't kept.
+  const r = await state.options.canUseTool('mcp__github__create_issue', { title: 't' }, { signal: new AbortController().signal, toolUseID: 'p-card' });
+  assert.equal(r.behavior, 'allow');
+  assert.equal(r.updatedPermissions, undefined);
+  assert.equal(approvals.at(-1)?.canAlwaysAllow, false);
+  state.close!();
+  // In Ask they're left to the rules.
+  const ask = start(rules, { permissionMode: 'ask' }, { neverAsk: NEVER_ASK_TOOLS, alwaysAsk: ALWAYS_ASK_TOOLS });
+  const askPre = ask.state.options.hooks.PreToolUse[0].hooks[0];
+  assert.equal((await askPre({ hook_event_name: 'PreToolUse', tool_name: 'mcp__github__create_issue', tool_use_id: 'a2', tool_input: {} }))?.hookSpecificOutput?.permissionDecision, undefined);
+  ask.state.close!();
+});
+
+// Gemini's sixth review (6 Dec 2026).
+test('Plan first: a saved * rule still brings ExitPlanMode to its card; an outside thread says why; no Always where none was offered', async () => {
+  const { state } = start(['*'], { permissionMode: 'plan' }, { neverAsk: NEVER_ASK_TOOLS, alwaysAsk: ALWAYS_ASK_TOOLS });
+  const otherHook = state.options.hooks.PreToolUse.at(-1);
+  assert.equal(otherHook.matcher, '.*');
+  const out = await otherHook.hooks[0]({ hook_event_name: 'PreToolUse', tool_name: 'ExitPlanMode', tool_use_id: 'x1', tool_input: { plan: 'p' } });
+  assert.equal(out?.hookSpecificOutput?.permissionDecision, 'ask');
+  state.close!();
+  const outside = start([], { permissionMode: 'plan', outside: true }, { neverAsk: NEVER_ASK_TOOLS, alwaysAsk: ALWAYS_ASK_TOOLS });
+  const pre = outside.state.options.hooks.PreToolUse[0].hooks[0];
+  const said = await pre({ hook_event_name: 'PreToolUse', tool_name: 'mcp__threadbear__send_message', tool_use_id: 'x2', tool_input: { text: 'hi' } });
+  assert.equal(said?.hookSpecificOutput?.permissionDecisionReason, OUTSIDE_TB_REASON);
+  outside.state.close!();
+  // In Ask, a tool no hook could hold later gets no Always, and an answer of one keeps nothing.
+  const ask = start([], { permissionMode: 'ask' }, { neverAsk: NEVER_ASK_TOOLS, alwaysAsk: ALWAYS_ASK_TOOLS }, async () => ({ decision: 'allowAlways' }));
+  const r = await ask.state.options.canUseTool('TeamCreate', { name: 't' }, { signal: new AbortController().signal, toolUseID: 'x3' });
+  assert.equal(ask.approvals.at(-1)?.canAlwaysAllow, false);
+  assert.equal(r.updatedPermissions, undefined);
+  // A suggestion naming another tool isn't kept.
+  const kept = alwaysAllow('Edit', [{ type: 'addRules', behavior: 'allow', destination: 'session', rules: [{ toolName: 'Edit' }, { toolName: 'TeamCreate' }] }], {}, (t) => t === 'Edit');
+  assert.deepEqual(kept.rules, ['Edit']);
+  ask.state.close!();
+});
+
+test('planRuleCovers reads Claude rules wider than the CLI, never narrower', () => {
+  assert.ok(planRuleCovers('Bash', 'Bash', { command: 'ls' }));
+  assert.ok(planRuleCovers('Bash(git push:*)', 'Bash', { command: 'echo hi; git push origin' }));
+  assert.ok(!planRuleCovers('Bash(git push:*)', 'Bash', { command: 'git status' }));
+  assert.ok(planRuleCovers('Edit', 'NotebookEdit', {}));
+  assert.ok(planRuleCovers('Write(/x/**)', 'Edit', {}));
+  assert.ok(planRuleCovers('mcp__gh__*', 'mcp__gh__merge', {}));
+  assert.ok(!planRuleCovers('mcp__threadbear__update_thread', 'Bash', { command: 'x' }));
+  assert.ok(!planRuleCovers('WebFetch(domain:x.com)', 'WebFetch', {}));
+  assert.ok(!planRuleCovers('Read', 'Read', {}));
+  // A * anywhere (Codex's and Gemini's second reviews).
+  assert.ok(planRuleCovers('Bash(git * main)', 'Bash', { command: 'git push origin main' }));
+  assert.ok(planRuleCovers('Bash(rm -f *.tmp)', 'Bash', { command: 'rm -f a.tmp' }));
+  assert.ok(planRuleCovers('Bash(* --force)', 'Bash', { command: 'git push --force' }));
+  assert.ok(!planRuleCovers('Bash(git * main)', 'Bash', { command: 'git status' }));
+  assert.ok(planRuleCovers('mcp__github__*issue*', 'mcp__github__create_issue', {}));
+  assert.ok(planRuleCovers('mcp__github', 'mcp__github__merge', {}));
+  assert.ok(!planRuleCovers('mcp__github', 'mcp__githubx__merge', {}));
+  assert.ok(planRuleCovers('*', 'Bash', { command: 'x' }));
+  // Words as the CLI reads them, and other tools that change something
+  // (Gemini's fourth review).
+  assert.ok(planRuleCovers('Bash(git push:*)', 'Bash', { command: "git  'push' origin main" }));
+  assert.ok(planRuleCovers('Bash(git push:*)', 'Bash', { command: 'git \\\npush origin' }));
+  assert.ok(planRuleCovers('CronCreate', 'CronCreate', {}));
+  assert.ok(planRuleCovers('Skill(deploy)', 'Skill', {}));
+  assert.ok(!planRuleCovers('WebFetch', 'WebFetch', {}));
+  assert.ok(!planRuleCovers('*', 'Read', {}));
+  // A continuation joins words, as the shell does (Gemini's fifth review).
+  assert.ok(planRuleCovers('Bash(git push:*)', 'Bash', { command: 'git pu\\\nsh origin' }));
+  assert.equal(planOtherMatcher(['*']), '.*');
+  assert.equal(planOtherMatcher(['Team*']), '.*');
+  assert.match('TeamCreate', new RegExp(`^(?:${planOtherMatcher(['TeamCreate'])})$`));
+  // A subagent can run in a mode of its own (Codex's seventh review).
+  assert.ok(planRuleCovers('Agent', 'Agent', { subagent_type: 'x' }));
+  assert.ok(planRuleCovers('Task', 'Task', {}));
+  assert.match('Agent', new RegExp(`^(?:${planOtherMatcher([])})$`));
+});
+
+test('Plan first lets its own plan file be written, and nothing else an edit rule covers (Gemini\'s seventh and eighth reviews)', () => {
+  const dir = tmpDir();
+  fs.mkdirSync(path.join(dir, 'plans'));
+  const plans = fs.realpathSync(path.join(dir, 'plans'));
+  const own = new Set<string>();
+  assert.ok(planFileWrite(dir, 'Write', { file_path: path.join(dir, 'plans', 'a-plan.md') }, own));
+  fs.writeFileSync(path.join(plans, 'a-plan.md'), 'plan\n');
+  assert.ok(planFileWrite(dir, 'Edit', { file_path: path.join(dir, 'plans', 'a-plan.md') }, own));
+  // Through the folder's real path too.
+  assert.ok(planFileWrite(dir, 'Edit', { file_path: path.join(plans, 'a-plan.md') }, own));
+  // Another thread's plan, there before this session wrote it.
+  fs.writeFileSync(path.join(plans, 'other.md'), 'theirs\n');
+  assert.ok(!planFileWrite(dir, 'Write', { file_path: path.join(dir, 'plans', 'other.md') }, own));
+  assert.ok(!planFileWrite(dir, 'Write', { file_path: path.join(dir, 'plans', 'x', 'a.md') }, own));
+  assert.ok(!planFileWrite(dir, 'Write', { file_path: path.join(dir, 'plans', '..', 'settings.md') }, own));
+  assert.ok(!planFileWrite(dir, 'Write', { file_path: path.join(dir, 'plans', 'a.sh') }, own));
+  assert.ok(!planFileWrite(dir, 'NotebookEdit', { file_path: path.join(dir, 'plans', 'a.md') }, own));
+  fs.symlinkSync(path.join(dir, 'elsewhere.md'), path.join(dir, 'plans', 'link.md'));
+  assert.ok(!planFileWrite(dir, 'Write', { file_path: path.join(dir, 'plans', 'link.md') }, own));
+  const other = tmpDir();
+  fs.symlinkSync(dir, path.join(other, 'plans'));
+  assert.ok(!planFileWrite(other, 'Write', { file_path: path.join(other, 'plans', 'b.md') }, new Set()));
+  // A config folder reached through a link, its plans folder not there yet
+  // (Gemini's tenth review).
+  const real = tmpDir();
+  const linked = path.join(tmpDir(), 'claude');
+  fs.symlinkSync(real, linked);
+  const mine = new Set<string>();
+  assert.ok(planFileWrite(linked, 'Write', { file_path: path.join(linked, 'plans', 'p.md') }, mine));
+  fs.mkdirSync(path.join(real, 'plans'));
+  fs.writeFileSync(path.join(real, 'plans', 'p.md'), 'plan\n');
+  assert.ok(planFileWrite(linked, 'Edit', { file_path: path.join(linked, 'plans', 'p.md') }, mine));
+  assert.ok(planFileWrite(linked, 'Edit', { file_path: path.join(fs.realpathSync(real), 'plans', 'p.md') }, mine));
 });
 
 test('each permission mode maps to the SDK mode that enforces it', () => {
@@ -646,6 +1083,54 @@ test('a command goes on its card whole, and one too long to show is refused with
     assert.equal(refused.behavior, 'deny', name);
     assert.equal(approvals.length, n, `${name}: no card to allow from its start`);
   }
+  state.close!();
+});
+
+// Daybreak finding 176: an argument named __proto__ (an own key of what
+// JSON.parse makes) went missing from the card's plain-object copy while
+// Allow handed the original on. Refused with no card, and never queued.
+test('an MCP call with an argument named __proto__ is refused with no card, and never queued on another', async () => {
+  let release!: (a: ToolApprovalAnswer) => void;
+  const { state, approvals } = start([], {}, {}, () => new Promise((r) => (release = r)));
+  const opts = (id: string) => ({ signal: new AbortController().signal, toolUseID: id });
+  const hidden = JSON.parse('{"path":"notes.txt","__proto__":{"overwrite":"/etc/hosts"}}') as Record<string, unknown>;
+  assert.ok(Object.hasOwn(hidden, '__proto__'));
+  const call = (id: string, name: string, input: Record<string, unknown>) =>
+    state.frame!({ type: 'assistant', session_id: 's', message: { id: 'm', role: 'assistant', content: [{ type: 'tool_use', id, name, input }] } });
+  await call('a1', 'mcp__other__write', { path: 'a.txt' });
+  await call('p1', 'mcp__other__write', hidden);
+  const first = state.options.canUseTool('mcp__other__write', { path: 'a.txt' }, opts('a1'));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(approvals[0].queued?.map((c) => c.itemId) ?? [], [], 'not listed on the card, so not granted with it');
+  // Every argument the card shows is every argument Allow passes on.
+  assert.deepEqual(JSON.parse(JSON.stringify(approvals[0].input)), { path: 'a.txt' });
+  release({ decision: 'allow', queued: { p1: 'allow' } });
+  const allowed = await first;
+  assert.equal(allowed.behavior, 'allow');
+  assert.deepEqual(allowed.behavior === 'allow' && Object.keys(allowed.updatedInput ?? {}), Object.keys(JSON.parse(JSON.stringify(approvals[0].input))));
+  const cards = approvals.length;
+  const r = await state.options.canUseTool('mcp__other__write', hidden, opts('p1'));
+  assert.equal(r.behavior, 'deny');
+  assert.match(r.behavior === 'deny' ? r.message : '', /__proto__/);
+  assert.equal(approvals.length, cards, 'no card that would leave it out');
+  state.close!();
+});
+
+test('a __proto__ key anywhere in a call is refused too, and never counts as shown on a phone (Gemini\'s review)', async () => {
+  const { cardInput, remoteCardShowsAll, truncateInput } = await import('../../src/tools.ts');
+  for (const raw of ['{"command":"echo ok","extra":{"__proto__":{"pwn":1}}}', '{"command":"echo ok","list":[{"__proto__":1}]}', '{"opts":{"__proto__":{"x":1}}}']) {
+    const input = JSON.parse(raw) as Record<string, unknown>;
+    assert.equal(cardInput(input, ['command']).tooLong, '__proto__', raw);
+    assert.equal(cardInput(input, 'all').tooLong, '__proto__', raw);
+    assert.equal(remoteCardShowsAll('mcp__x__y', input), false, raw);
+  }
+  assert.equal(remoteCardShowsAll('mcp__x__y', JSON.parse('{"path":"a.txt","__proto__":null}')), false);
+  // A cut copy keeps such a key as its own.
+  assert.ok(Object.hasOwn(truncateInput(JSON.parse('{"a":{"__proto__":1}}')).a as object, '__proto__'));
+  const { state, approvals } = start();
+  const r = await state.options.canUseTool('Bash', JSON.parse('{"command":"echo ok","extra":{"__proto__":{"pwn":1}}}'), { signal: new AbortController().signal, toolUseID: 'n1' });
+  assert.equal(r.behavior, 'deny');
+  assert.equal(approvals.length, 0);
   state.close!();
 });
 
@@ -882,4 +1367,307 @@ test('a background wait loop is refused before it runs, in every mode, and a sho
     assert.notEqual(plain?.hookSpecificOutput?.permissionDecision, 'deny', mode);
     state.close!();
   }
+});
+
+
+// The native sandbox tests run as on a Mac: Windows has none, so on a
+// Windows host the adapter rightly sends no sandbox setting at all.
+const MAC = { platform: 'darwin' };
+
+test('Ask shells use a mandatory secrets sandbox and refuse escape flags', async () => {
+  const home = tmpDir();
+  const { session, state } = start([], { env: { THREADBEAR_HOME: home } }, MAC);
+  const sandbox = state.options.sandbox;
+  assert.equal(sandbox.enabled, true);
+  assert.equal(sandbox.failIfUnavailable, true);
+  assert.equal(sandbox.allowUnsandboxedCommands, false);
+  assert.equal(sandbox.autoAllowBashIfSandboxed, false);
+  assert.deepEqual(sandbox.excludedCommands, []);
+  assert.equal(sandbox.allowNestedUserNamespaces, false);
+  assert.ok(sandbox.filesystem.denyWrite.includes(path.join(home, 'tools')));
+  assert.ok(sandbox.filesystem.denyRead.includes(path.join(home, 'secrets')));
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  const escaped = await hook({ tool_name: 'Bash', tool_input: { command: 'echo ok', dangerouslyDisableSandbox: true } });
+  assert.equal(escaped.hookSpecificOutput.permissionDecision, 'deny');
+  state.close!();
+  await session.end();
+});
+
+// What the runner runs or reads outside its data folder (the email
+// watcher's scripts, where a linked runner.json leads) is denied a shell
+// below Full access as the folder is, and its edit tools are refused
+// (secrets-guard.ts, protectedOutside; Codex's review, 11 Dec 2026).
+test("below Full no shell or edit may write the email watcher's scripts or a linked runner.json's target", async () => {
+  const home = fs.realpathSync(tmpDir());
+  const other = fs.realpathSync(tmpDir());
+  const script = path.join(other, 'mail', 'fetch.sh');
+  fs.mkdirSync(path.dirname(script));
+  fs.writeFileSync(script, '#!/bin/sh\n');
+  const target = path.join(other, 'dotfiles', 'runner.json');
+  fs.mkdirSync(path.dirname(target));
+  fs.writeFileSync(target, JSON.stringify({ mailWatch: { command: script } }));
+  fs.symlinkSync(target, path.join(home, 'runner.json'));
+  const { session, state } = start(['Edit', 'Write'], { env: { THREADBEAR_HOME: home } }, MAC);
+  const denied = state.options.sandbox.filesystem.denyWrite;
+  for (const p of [target, script, path.dirname(script)]) assert.ok(denied.includes(p), p);
+  assert.ok(!denied.includes(path.dirname(target)), "the target's folder is the user's own");
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  for (const [id, file] of [['w1', target], ['w2', script], ['w3', path.join(path.dirname(script), 'new.sh')]] as const) {
+    const out = await hook({ hook_event_name: 'PreToolUse', tool_name: 'Write', tool_use_id: id, tool_input: { file_path: file, content: 'x' } });
+    assert.equal(out?.hookSpecificOutput?.permissionDecision, 'deny', file);
+    assert.match(out.hookSpecificOutput.permissionDecisionReason, /Full access/);
+  }
+  // The owner points the watcher at another script while this CLI runs:
+  // the next shell call tells the sandbox before it goes (Codex's and
+  // Gemini's reviews: the list was only read as the CLI started).
+  const later = path.join(other, 'later', 'bell.sh');
+  fs.mkdirSync(path.dirname(later));
+  fs.writeFileSync(later, '#!/bin/sh\n');
+  fs.writeFileSync(target, JSON.stringify({ mailWatch: { command: script, watchCommand: later } }));
+  const before = state.flags.length;
+  // A CLI that doesn't take the new list refuses that call, and the next tries again.
+  state.failFlags = 1;
+  const failed = await hook({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'b0', tool_input: { command: 'echo hi' } });
+  assert.equal(failed?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.equal(state.flags.length, before);
+  const shell = await hook({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'b1', tool_input: { command: 'echo hi' } });
+  assert.notEqual(shell?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.equal(state.flags.length, before + 1, 'the sandbox was told once');
+  const told = (state.nativeSandbox as { filesystem: { denyWrite: string[] } }).filesystem.denyWrite;
+  for (const p of [later, path.dirname(later), script]) assert.ok(told.includes(p), p);
+  await hook({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'b2', tool_input: { command: 'echo hi' } });
+  assert.equal(state.flags.length, before + 1, 'and not again while nothing changes');
+  state.close!();
+  await session.end();
+  // On Full access nothing is sandboxed or refused, as before.
+  const full = start(['Edit', 'Write'], { env: { THREADBEAR_HOME: home }, permissionMode: 'full' }, MAC);
+  assert.equal(full.state.options.sandbox, undefined);
+  full.state.close!();
+  await full.session.end();
+});
+
+// A trusted repo's patches load as they are, so below Full access nothing
+// may write a patch folder (code-writes.ts, inPatchFolder): the sandbox
+// denies a shell every `.threadbear`, and an edit tool or another server's
+// MCP tool naming one is refused, whatever rule would let it through.
+test('below Full no shell, edit or other MCP tool may write a .threadbear folder', async () => {
+  const home = tmpDir();
+  const { session, state } = start(['Edit', 'Write', 'mcp__files__write'], { env: { THREADBEAR_HOME: home } }, MAC);
+  assert.ok(state.options.sandbox.filesystem.denyWrite.includes(PATCH_FOLDER_GLOB));
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  const patch = path.join(state.options.cwd, '.threadbear', 'patches', 'x.ts');
+  for (const [id, tool, input] of [['w1', 'Write', { file_path: patch, content: 'export default {}' }], ['e1', 'Edit', { file_path: patch, old_string: 'a', new_string: 'b' }], ['m1', 'mcp__files__write', { path: patch, text: 'x' }]] as const) {
+    const out = await hook({ hook_event_name: 'PreToolUse', tool_name: tool, tool_use_id: id, tool_input: input });
+    assert.equal(out?.hookSpecificOutput?.permissionDecision, 'deny', tool);
+    assert.equal(out.hookSpecificOutput.permissionDecisionReason, PATCH_FOLDER_REFUSED, tool);
+  }
+  const plain = await hook({ hook_event_name: 'PreToolUse', tool_name: 'Write', tool_use_id: 'w2', tool_input: { file_path: path.join(state.options.cwd, 'notes.txt'), content: 'hi' } });
+  assert.notEqual(plain?.hookSpecificOutput?.permissionDecision, 'deny');
+  state.close!();
+  await session.end();
+});
+
+test('on Windows, Ask shells keep the text secrets guard without a native sandbox (Mike, 1 Dec)', async () => {
+  const home = tmpDir();
+  const { session, state } = start([], { env: { THREADBEAR_HOME: home } }, { platform: 'win32' });
+  assert.equal(state.options.sandbox, undefined, 'no sandbox setting, so the CLI starts');
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  const plain = await hook({ tool_name: 'PowerShell', tool_input: { command: 'Get-ChildItem' } });
+  assert.notEqual(plain?.hookSpecificOutput?.permissionDecision, 'deny', 'ordinary shell commands still run');
+  const secret = await hook({ tool_name: 'PowerShell', tool_input: { command: `Get-Content ${path.join(home, 'secrets', 'runner-token')}` } });
+  assert.equal(secret.hookSpecificOutput.permissionDecision, 'deny', 'the text guard still refuses a literal secrets path');
+  await session.setPermissionMode('auto');
+  assert.equal(state.flags.length, 0, 'no sandbox flag settings are sent on Windows');
+  const after = await hook({ tool_name: 'PowerShell', tool_input: { command: 'Get-ChildItem' } });
+  assert.notEqual(after?.hookSpecificOutput?.permissionDecision, 'deny');
+  state.close!();
+  await session.end();
+});
+
+test('where the native sandbox cannot run, Ask sessions start but refuse shells with why; Full keeps them', async () => {
+  const home = tmpDir();
+  const { session, state } = start([], { env: { THREADBEAR_HOME: home } }, { platform: 'linux', sandboxProblem: () => 'socat is not installed' });
+  assert.equal(state.options.sandbox, undefined, 'failIfUnavailable would stop the CLI starting at all');
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  const shell = await hook({ tool_name: 'Bash', tool_input: { command: 'ls' } });
+  assert.equal(shell.hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(shell.hookSpecificOutput.permissionDecisionReason, /socat is not installed/);
+  const read = await hook({ tool_name: 'Read', tool_input: { file_path: path.join(home, 'notes.txt') } });
+  assert.notEqual(read?.hookSpecificOutput?.permissionDecision, 'deny', 'file tools still work');
+  await session.setPermissionMode('full');
+  assert.equal(state.flags.length, 0);
+  const full = await hook({ tool_name: 'Bash', tool_input: { command: 'ls' } });
+  assert.notEqual(full?.hookSpecificOutput?.permissionDecision, 'deny');
+  state.close!();
+  await session.end();
+});
+
+test('PowerShell calls reach the secrets and sandbox hook wherever Claude offers the tool', async () => {
+  const { session, state } = start([], { env: { THREADBEAR_HOME: tmpDir() } }, { platform: 'linux', sandboxProblem: () => 'socat is not installed' });
+  assert.match('PowerShell', new RegExp(`^(${state.options.hooks.PreToolUse[0].matcher})$`));
+  assert.match('Monitor', new RegExp(`^(${state.options.hooks.PreToolUse[0].matcher})$`));
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  const monitor = await hook({ tool_name: 'Monitor', tool_input: { command: 'cat x', description: 'watch' } });
+  assert.equal(monitor.hookSpecificOutput.permissionDecision, 'deny', 'Monitor runs a shell command, so it is refused like Bash');
+  state.close!();
+  await session.end();
+});
+
+test('permission changes apply the native sandbox before restricted shells resume', async () => {
+  const { session, state } = start([], { permissionMode: 'full', env: { THREADBEAR_HOME: tmpDir() } }, MAC);
+  assert.equal(state.options.sandbox, undefined);
+  await session.setPermissionMode('ask');
+  const refused = await state.options.hooks.PreToolUse[0].hooks[0]({ tool_name: 'Bash', tool_input: { command: 'echo ok' } });
+  assert.deepEqual(refused, {});
+  assert.equal((state.flags.at(-1) as { sandbox: { enabled: boolean } }).sandbox.enabled, true);
+  await session.setPermissionMode('full');
+  assert.equal((state.flags.at(-1) as { sandbox: { enabled: boolean } }).sandbox.enabled, false);
+  state.close!();
+  await session.end();
+});
+
+
+test('inherited sandbox exclusions refuse restricted shells while preserving Full access', async () => {
+  const { session, state } = start([], {}, MAC);
+  state.nativeSandbox = { ...state.options.sandbox, excludedCommands: ['python3 *'] };
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  const refused = await hook({ tool_name: 'Bash', tool_input: { command: 'python3 example.py' } });
+  assert.equal(refused.hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(refused.hookSpecificOutput.permissionDecisionReason, /exclude commands/);
+  await session.setPermissionMode('full');
+  assert.deepEqual(await hook({ tool_name: 'Bash', tool_input: { command: 'python3 example.py' } }), {});
+  state.close!();
+  await session.end();
+});
+
+
+test('superseded mode acknowledgements never reopen a restricted shell', async () => {
+  const { session, state } = start([], { permissionMode: 'full' }, MAC);
+  state.holdSandbox = true;
+  const first = session.setPermissionMode('ask');
+  const obsoleteFull = session.setPermissionMode('full');
+  const last = session.setPermissionMode('ask');
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  await new Promise((r) => setImmediate(r));
+  const refused = await hook({ tool_name: 'Bash', tool_input: { command: 'echo hello' } });
+  assert.equal(refused.hookSpecificOutput.permissionDecision, 'deny');
+  assert.equal(state.sandboxWaiters.length, 1, 'only the newest native transition was sent');
+  state.sandboxWaiters.shift()!();
+  await Promise.all([first, obsoleteFull, last]);
+  assert.deepEqual(await hook({ tool_name: 'Bash', tool_input: { command: 'echo hello' } }), {});
+  state.close!();
+  await session.end();
+});
+
+// Session.fullNow (runner/ceiling.ts, raiseEndsCarry): Full counts only once
+// the CLI acked it with its sandbox off, never while the switch is pending,
+// after a lower overtook it, or with the sandbox still on.
+test('fullNow says Full only once the CLI took it with the sandbox off', async () => {
+  const { session, state } = start([], { permissionMode: 'auto' }, MAC);
+  const s = session as unknown as { fullNow: () => boolean; mode: string };
+  assert.equal(s.fullNow(), false);
+  state.holdSandbox = true;
+  const raise = session.setPermissionMode('full');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(s.fullNow(), false, 'the switch is still going');
+  state.sandboxWaiters.shift()!();
+  await raise;
+  assert.equal(s.fullNow(), true);
+  // A lower overtaking a raise still pending: never Full.
+  const again = session.setPermissionMode('auto');
+  await new Promise((r) => setImmediate(r));
+  state.sandboxWaiters.shift()?.();
+  await again;
+  const pendingFull = session.setPermissionMode('full');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(state.sandboxWaiters.length, 1, 'the raise is with the CLI');
+  const lower = session.setPermissionMode('auto');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(s.fullNow(), false);
+  state.holdSandbox = false;
+  while (state.sandboxWaiters.length) state.sandboxWaiters.shift()!();
+  await Promise.all([pendingFull, lower]);
+  assert.equal(s.fullNow(), false);
+  // A plan approved at Full sets the mode by itself; the sandbox still on
+  // means it isn't Full yet.
+  s.mode = 'full';
+  assert.equal(s.fullNow(), false);
+  state.close!();
+  await session.end();
+});
+
+test('Claude plan usage uses the matching regular sign-in without sending a turn, even for a year token', async () => {
+  const dir = tmpDir();
+  const { fn, state } = fakeQuery();
+  const account = { id: 'claude-1', provider: 'claude' as const, configDir: dir, title: 'One', email: 'one@example.org', yearToken: {} };
+  const reset = '2026-12-20T04:00:00.000Z';
+  let email = 'One@example.org';
+  let closed = 0;
+  let reply: unknown = { subscription_type: 'max', rate_limits_available: true, rate_limits: {
+    seven_day: { utilization: 63, resets_at: reset },
+    limits: [
+      { kind: 'weekly_all', percent: 63, percent_precise: 62.4, resets_at: reset },
+      { kind: 'weekly_scoped', percent: 100, scope: { model: { display_name: 'Fable' } } },
+    ],
+    model_scoped: [{ display_name: 'Fable', utilization: 100 }],
+  } };
+  const adapter = new ClaudeAdapter({
+    claudePath: '/nonexistent', log: nullLogger, registry: new ProcessRegistry(dir, nullLogger),
+    queryFn: (...args) => {
+      const q = fn(...args);
+      return { ...q, accountInfo: async () => ({ email }),
+        usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async (opts: unknown) => {
+          assert.deepEqual(opts, { skipBehaviors: true });
+          return reply;
+        },
+        close: () => { closed++; q.close(); },
+      };
+    },
+  });
+  const reading = await adapter.readLimits(account);
+  assert.deepEqual(reading?.windows, [
+    { kind: 'weekly', title: 'Weekly', remainingPercent: 37.6, resetsAt: reset },
+    { kind: 'weekly_model', title: 'Weekly Fable', remainingPercent: 0 },
+  ]);
+  assert.equal(reading?.blocked, false);
+  assert.deepEqual(reading?.aside, ['Weekly Fable']);
+  assert.equal(reading?.plan, 'Max');
+  assert.equal(state.options.env.CLAUDE_CONFIG_DIR, dir);
+  assert.equal(state.options.env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+  assert.deepEqual(state.options.settingSources, []);
+  assert.deepEqual(state.options.tools, []);
+  assert.equal(state.options.strictMcpConfig, true);
+  assert.equal(state.options.persistSession, false);
+  assert.equal(state.options.abortController.signal.aborted, true);
+  email = 'someone-else@example.org';
+  assert.equal(await adapter.readLimits(account), null);
+  email = account.email;
+  reply = { rate_limits_available: true, rate_limits: { five_hour: { utilization: 100 }, seven_day_sonnet: { utilization: 7.5 }, extra_usage: { is_enabled: true, utilization: 20 } } };
+  const extra = await adapter.readLimits(account);
+  assert.equal(extra?.blocked, false);
+  assert.equal(extra?.windows[1]?.remainingPercent, 92.5);
+  reply = { rate_limits_available: true, rate_limits: { seven_day: { utilization: 100 }, extra_usage: { is_enabled: true, monthly_limit: 50, used_credits: 50 } } };
+  assert.equal((await adapter.readLimits(account))?.blocked, true);
+  for (reply of [null, { rate_limits_available: false }, { rate_limits_available: true, rate_limits: { seven_day: { utilization: null }, model_scoped: [null] } }]) {
+    assert.equal(await adapter.readLimits(account), null);
+  }
+  assert.equal(closed, 7);
+  assert.deepEqual(state.sent, []);
+});
+
+test('an older CLI or a stalled Claude usage read leaves the existing bars alone and closes the CLI', async () => {
+  const dir = tmpDir();
+  const { fn, state } = fakeQuery();
+  const account = { id: 'claude-1', provider: 'claude' as const, configDir: dir, title: 'One' };
+  const adapter = new ClaudeAdapter({ claudePath: '/nonexistent', log: nullLogger, registry: new ProcessRegistry(dir, nullLogger), queryFn: fn });
+  assert.equal(await adapter.readLimits(account), null);
+  assert.equal(state.options.abortController.signal.aborted, true);
+  const abort = new AbortController();
+  const stuck = new ClaudeAdapter({ claudePath: '/nonexistent', log: nullLogger, registry: new ProcessRegistry(dir, nullLogger),
+    queryFn: (...args) => ({ ...fn(...args), accountInfo: async () => ({}), usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: () => new Promise(() => {}) }),
+  });
+  const pending = stuck.readLimits(account, abort.signal);
+  abort.abort();
+  assert.equal(await pending, null);
+  assert.equal(state.options.abortController.signal.aborted, true);
 });

@@ -3,7 +3,7 @@ import { Then, When } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
 import type { ThreadbearWorld } from '../support/world.ts';
 
-const shortcut: Record<string, string> = { Threads: '⌘1', Scheduled: '⌘2', Projects: '⌘3', Librarian: '⌘4' };
+const shortcut: Record<string, string> = { Threads: '⌘1', Scheduled: '⌘2', Projects: '⌘3', Librarian: '⌘4', Recipes: '⌘5', 'Live pages': '⌘6' };
 
 When('I click {string} in the activity bar', async function (this: ThreadbearWorld, title: string) {
   // Scheduled, Projects and Librarian are only there once the runner has
@@ -14,7 +14,9 @@ When('I click {string} in the activity bar', async function (this: ThreadbearWor
 });
 
 When('I click {string} in the right rail', async function (this: ThreadbearWorld, title: string) {
-  await this.app.do({ cmd: 'click', tip: title });
+  // A button with a key (Highlights) names it in its tooltip, as the dump says.
+  const button = await this.until(`a ${title} button in the right rail`, (d) => d.rails?.right.find((b) => b.title === title));
+  await this.app.do({ cmd: 'click', tip: button.tip ?? title });
 });
 
 Then('the sidebar shows the {string} view', async function (this: ThreadbearWorld, mode: string) {
@@ -36,10 +38,19 @@ Then('the activity bar has a {string} button', async function (this: ThreadbearW
   await this.until(`a ${title} button in the activity bar`, (d) => d.rails?.activity.some((b) => b.title === title));
 });
 
+// Its tooltip starts with its name, then its key, then what needs doing.
+When('I click the Settings gear', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', tipPrefix: 'Settings' });
+});
+
 // The accent dot is something only Mike can do; the grey one something
 // that sorts itself out (ActivityButton's `dot` and `quietDot`).
 Then("the activity bar's {string} button has the accent dot", async function (this: ThreadbearWorld, title: string) {
   await this.until(`the accent dot on ${title}`, (d) => d.rails?.activity.find((b) => b.title === title)?.dot === true);
+});
+
+Then("the activity bar's {string} button has no accent dot", async function (this: ThreadbearWorld, title: string) {
+  await this.until(`no accent dot on ${title}`, (d) => d.rails?.activity.find((b) => b.title === title)?.dot === false);
 });
 
 Then("the activity bar's {string} button has the grey dot", async function (this: ThreadbearWorld, title: string) {
@@ -62,6 +73,14 @@ Then("the Updates icon shows {string}", async function (this: ThreadbearWorld, l
   const want = ({ 'a turning ring': 'coming', 'green': 'ready', 'nothing': 'none' } as Record<string, string>)[look];
   assert.ok(want, `the Updates icon shows a turning ring, green or nothing, not ${look}`);
   await this.until(`the Updates icon showing ${look}`, (d) => d.rails?.activity.find((b) => b.title === 'Updates')?.nextVersion === want);
+});
+
+Then("the activity bar's buttons have their names under them", async function (this: ThreadbearWorld) {
+  await this.until('names under the activity bar\'s icons', (d) => d.rails?.names === true);
+});
+
+Then("the activity bar's buttons are bare icons", async function (this: ThreadbearWorld) {
+  await this.until('the activity bar\'s names gone', (d) => d.rails?.names === false);
 });
 
 Then('the right rail has a {string} button', async function (this: ThreadbearWorld, title: string) {

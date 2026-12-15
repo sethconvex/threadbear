@@ -35,12 +35,12 @@ export const SAVE_MAX_BYTES = 10 * 1024 * 1024;
 // Unpacked, a save is held to this, by the box that writes it (before it's
 // acknowledged) and the box that reads it (as it's gunzipped), the same
 // number on both sides so a save one takes the other can read. A move may
-// grow to 1 GB (move-pack.ts), but boxes are small: 1024 MB at the least
+// grow to 128 MB (move-pack.ts), but boxes are small: 1024 MB at the least
 // (convex/boxes.ts setRunnerService). Writing a save holds about three
 // copies of it unpacked (the files read, the archive, the read-back), and a
 // restore one (gunzipped into one buffer, its files views of it), so 128 MB
 // keeps the writer under 400 MB and the reader near 150 MB of the smallest box.
-export const SAVE_MAX_UNPACKED_BYTES = 128 * 1024 * 1024;
+const SAVE_MAX_UNPACKED_BYTES = 128 * 1024 * 1024;
 const SAVE_VERSION = 1;
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
@@ -83,7 +83,7 @@ const mb = (n: number) => `${(n / 1024 / 1024).toFixed(1)} MB`;
  */
 // `limits`: smaller ones, for tests.
 export type SaveLimits = { maxEntries?: number; maxUnpacked?: number };
-export async function packSave(o: { home: string; claudeDir: string; rec: ThreadRecord; limits?: SaveLimits }): Promise<{ packed: Buffer; leftOut: string[] }> {
+async function packSave(o: { home: string; claudeDir: string; rec: ThreadRecord; limits?: SaveLimits }): Promise<{ packed: Buffer; leftOut: string[] }> {
   const maxEntries = o.limits?.maxEntries ?? MAX_ENTRIES;
   const maxUnpacked = o.limits?.maxUnpacked ?? SAVE_MAX_UNPACKED_BYTES;
   const { rec } = o;
@@ -209,6 +209,7 @@ export async function restoreSave(o: { home: string; claudeDir: string; threadId
     fs.rmSync(scratch, { recursive: true, force: true });
   }
   rec.cwd = cwd;
+  rec.cwdAt = new Date().toISOString();
   const dir = paths.thread(o.home, o.threadId);
   writeTree(entries, 'thread', dir);
   fs.writeFileSync(path.join(dir, 'thread.json'), JSON.stringify(rec, null, 2));

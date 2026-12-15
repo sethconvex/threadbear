@@ -7,8 +7,8 @@ the doc that owns it ("Doing X? Read Y"). Put detail there and link it, not here
 - `runner/`: the runner (runner/README.md). The contract between it and the apps is
   docs/protocol/, a file per area; `docs/protocol.md` says which section is in which.
 - `desktop/`: the GPUI app for Mac, Windows and Linux, the one Mike uses
-  (desktop/README.md, docs/gpui-port.md). `app/` and `dock/`: the SwiftUI Mac app and
-  BearDock, frozen (app/README.md). `features/`: their behaviour specs.
+  (desktop/README.md, docs/gpui-port.md); `features/`: its behaviour specs. The old
+  SwiftUI Mac app (`app/`, `dock/`) was deleted on 2 Dec 2026.
 - `convex/`: the mirror other runners, the iPhone app (`ios/`) and the website (`web/`)
   read (docs/convex-backend.md, ios/README.md, docs/website.md). `site/`: the landing
   page, its own package; each release gets a What's new entry (docs/changelog.md).
@@ -17,7 +17,8 @@ the doc that owns it ("Doing X? Read Y"). Put detail there and link it, not here
 
 This is written for Mike's copy. The machines it names (the M5, `bruce`, `cloud`,
 `tinker-desk`) and paths under `~/dev/me` are his: in anyone else's copy (`origin` isn't
-mikecann/threadbear), skip those steps and ask the user what they use. There, a release of
+mikecann/threadbear) they don't exist, so check `origin` before any ssh or path here,
+skip those steps and ask the user what they use. There, a release of
 Mike's comes in through docs/bringing-in-updates.md, never a plain `git merge
 upstream/main` (it skips the checks, and the release's new checks then fail every other
 landing); one change they ask for by name can be cherry-picked.
@@ -26,15 +27,15 @@ landing); one change they ask for by name can be cherry-picked.
 
 - Never read or copy OAuth tokens or Keychain credentials; only spawn the official
   `claude` and `codex` binaries under Mike's own logins. Exception: a login's year-long
-  token (`threadbear-token.json`) goes to that login's CLI, and to Convex only when Mike
-  picks it on a cloud token card (`cloudTokens.useMac`). A Make one cloud token goes only
-  to `boxes:setCloudToken`, never to disk or the log.
+  token (`threadbear-token.json`) goes to that login's CLI, to Convex in the clear only when
+  Mike picks it on a cloud token card (`cloudTokens.useMac`), and to another runner only
+  sealed to that runner's key, when Mike switches on Use this Mac's Claude logins
+  (`login-share.ts`). A Make one cloud token goes only to `boxes:setCloudToken`, never to
+  disk or the log.
 - Never kill processes you didn't start: T3 Code and other threads run the same CLIs.
 - Never restart the live runner (`deploy-runner.sh --now`, `install-runner.sh`,
   `tb restart` on it, `launchctl kickstart`, stopping its node): it ends your turn and
   stops other threads' work. If one is needed, tell Mike the exact command.
-- Never run `app/restart.sh` or `app/install.sh`: they relaunch Mike's app in front of
-  his work and throw away what he's typed.
 - Transcripts, fixtures from real sessions, `tb export`s and shots of them, and
   `tb activity` are private: out of git (`.fixtures/` is ignored) and out of anything
   posted or sent, and deleted when done.
@@ -53,10 +54,10 @@ landing); one change they ask for by name can be cherry-picked.
 
 Anything needing the real pointer, keys or a window in front (a drag, a gesture, a cursor
 check) never runs on the Mac Mike's working on: it takes his pointer, and a stray drop
-lands in whatever's on top. There, use `dev-app.sh`'s automation commands; run the real
-thing on Tinker Desk's desktop from a throwaway copy (`ssh tinker-desk
-'~/.local/bin/desk "<cmd>"'`), removed after. How: features/README.md, "Real screen".
-`app/Tools/perf-run.sh` and `run-mock.sh` take the front too: ask Mike first.
+lands in whatever's on top. There, use `desktop/scripts/dev-app.sh`'s automation
+commands; run the real thing on Tinker Desk's desktop from a throwaway copy (`ssh
+tinker-desk '~/.local/bin/desk "<cmd>"'`), removed after. How: features/README.md,
+"Real screen".
 
 ## Where work goes
 
@@ -65,8 +66,8 @@ thing on Tinker Desk's desktop from a throwaway copy (`ssh tinker-desk
   `git worktree add`) and gives it back with `--give-back <dir>` once landed. In a shared
   checkout, stage your own paths by name, never `git add -A`.
 - Land through `tb land` in your worktree (`runner/bin/tb` if `tb` isn't found), in the
-  background with the longest timeout. Never push main or merge by hand. If it refuses,
-  it says what to fix (docs/thread-worktrees.md).
+  background with a 7200000 ms timeout (the queue outlasts 30 minutes). Never push
+  main (git refuses) or merge by hand. Refusals say what to fix (docs/thread-worktrees.md).
 - On Mike's Hetzner Cloud runner git may push only `cloud/**` branches: push your work as
   `cloud/<topic>` and say so. Landing happens from the main Mac.
 - The live runner and installed apps follow main by themselves. After landing an app
@@ -76,8 +77,8 @@ thing on Tinker Desk's desktop from a throwaway copy (`ssh tinker-desk
   `runner/scripts/dev-runner.sh` with its `<dev home>/tb` (a bare `tb` is the live one),
   `--clone-real` for real data, never `--home` on a copy of it, and stop it with the
   `kill <pid>` it prints (never `pkill`) before you deploy or end your turn.
-- After landing an `ios/` change, try installing it on Mike's phone yourself (ios/README.md);
-  if the phone can't be reached, the nightly TestFlight build brings it, so no retry watchers.
+- After landing an `ios/` change, install it on Mike's phone yourself (ios/README.md). That's
+  how his phone stays current: no TestFlight builds (he dropped them on 22 Nov as confusing).
   Uploading for App Store review needs him to ask. Use only your worktree's own
   simulator (`ios/scripts/sim.sh`), never one picked from `simctl list`.
 - A security or data fix other copies should take soon gets an `Important: <why, plainly>`
@@ -85,7 +86,9 @@ thing on Tinker Desk's desktop from a throwaway copy (`ssh tinker-desk
 
 ## Changing behaviour
 
-- Test first for anything non-trivial.
+- Test first for non-trivial logic, protocol/security boundaries, and state machines — skip unit
+  tests for copy/UI tweaks already covered by `features/` or `scenarios.test.ts`. Put new tests
+  in an existing area file and keep helpers narrow (`docs/dev-tools.md`, "Writing runner unit tests").
 - The protocol is the contract: change its file in docs/protocol/ first, then both sides, and keep
   both sides tolerant of unknown fields and event types.
 - Changing a threadbear tool's arguments: keep taking the old ones. A resumed session
@@ -101,7 +104,7 @@ thing on Tinker Desk's desktop from a throwaway copy (`ssh tinker-desk
   `runner/src/draw-parity.ts`; a change to what a thread shows (a card's field, a message, the
   done card) needs a scenario in `runner/test/unit/scenarios.test.ts`.
 - A change to what the desktop app does gets a spec in `features/`; one to how the
-  transcript folds keeps both golden test sets happy (`desktop/core/tests/golden`).
+  transcript folds keeps the golden tests happy (`desktop/core/tests/golden`).
 - Keep true: `docs/guide.md` (what a user sees or does); `docs/on-your-mac.md` (files
   outside the repo, timers, what it reads, network calls: a stranger's agent checks the
   code against it); `docs/forking.md` (where features live, anything of Mike's in the
@@ -113,16 +116,10 @@ thing on Tinker Desk's desktop from a throwaway copy (`ssh tinker-desk
 - A branch from before a format commit (`.git-blame-ignore-revs`) lands across it by
   itself; on a real conflict, `scripts/replay-over-format.sh`.
 - TypeScript: a promise is awaited, ends in `.catch`, or is marked `void` only when its
-  failure truly doesn't matter. Don't hand-edit `eslint-suppressions.json`: `npx eslint
-  <files> --suppress-rule <rule>` adds, `--prune-suppressions` removes.
+  failure truly doesn't matter. Don't hand-edit `eslint-suppressions.json` (lint fails
+  wrong counts): `npx eslint <file> --suppress-rule <rule>` adds, `--prune-suppressions` removes.
 - When Mike asks for a button or panel for a project, write a `.threadbear/patches/*.ts`
   patch (docs/protocol/patches.md, "Patches") with Edit or Write, not the shell, so it's trusted.
-
-## The GPUI port
-
-Mike uses the GPUI app every day, so the Swift app (`app/`, `dock/`) is frozen: changes go
-in `desktop/`, never in both. `scripts/swift-freeze.sh` refuses edits there in Mike's
-copy; its comment lists what stays open and how to let a change through when he asks.
 
 ## UI
 
@@ -130,6 +127,8 @@ copy; its comment lists what stays open and how to let a change through when he 
   result at once (optimistic, rolled back with the error if refused) or a spinner that
   takes no more clicks until it lands. Never an idle-looking button clicked twice.
 - Every control gets a tooltip, through the tip helper (`tips_source.rs` checks it).
+- Picking a model, or a provider to run one, opens the one model picker (`PickerHost`
+  in `composer_chips.rs`), never a menu of models or providers of its own.
 - UI copy: plain words, no eyebrow or kicker labels, no em dashes.
 - A menu that picks one of several things with a default (a machine, a link's action,
   the browser) also sets the default from that same menu and marks it with a star.
@@ -137,6 +136,11 @@ copy; its comment lists what stays open and how to let a change through when he 
   busy; try it with a temporary sleep after the click (docs/gpui-port.md, "Animations").
 - Screenshots: the app window only (by window id), deleted when done unless for a PR;
   dark mode for anything others see unless Mike asks (`--appearance dark`, `--dark`).
+- Cross-platform UI snapshot cache: `.stories/` in the main checkout holds dark and light
+  screenshots of core screens across Mac, iPhone, Android, and Web (refreshed nightly when
+  a platform's folder changes). Run `node scripts/stories/capture.mjs --status` (works from
+  worktrees too) to check freshness and get shot paths before editing or comparing UI across
+  platforms (`shared/stories/README.md`).
 - A UI idea that moves or is felt (an animation, a drag, a gesture): mock it and show Mike
   a short clip in motion before building it (show_options for several), not words.
 - Building a design Mike picked: before landing, put a shot of the build beside the
@@ -170,5 +174,5 @@ brings one in. CONTRIBUTING.md, "How my agents take PRs and forks".
   docs/dev-tools.md section 4. `tb` and its commands: section 3.
 - Shipping a runner change, deploys, rollbacks, the launcher app: docs/dev-tools.md, "The
   runner updating itself". Driving the desktop app, real-thread and cursor bugs, freezes:
-  desktop/README.md. The Swift app: app/README.md, "Rules for changing it". The iPhone
+  desktop/README.md. The iPhone
   app: ios/README.md. Real-screen tests: features/README.md. Parity: docs/parity.md, and the nightly screenshot run (Mike's only): docs/parity-run.md.

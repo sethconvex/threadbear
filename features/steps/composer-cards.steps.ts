@@ -5,9 +5,13 @@ import type { Dump } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 
 // What the composer's dump says about the open card and its picks.
-type WithCard = Dump & { decisions?: string[] | null; composer: Dump['composer'] & { card?: string[] | null } };
+type WithCard = Dump & {
+  decisions?: string[] | null;
+  composer: Dump['composer'] & { card?: string[] | null; stickyCard?: string | null };
+};
 
 const cardLines = (d: Dump): string[] => (d as WithCard).composer.card ?? [];
+const stickyCard = (d: Dump): string | null => (d as WithCard).composer.stickyCard ?? null;
 
 function decisions(d: Dump): string[] {
   return (d as WithCard).decisions ?? [];
@@ -79,6 +83,10 @@ When('I send my picks', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'decide', send: true });
 });
 
+Then('the decision shows {string} with {string}', async function (this: ThreadbearWorld, label: string, note: string) {
+  await this.until(`the description under "${label}"`, (d) => decisions(d).some((line) => line.includes(`${label} (${note})`)));
+});
+
 Then('ask {int} on the card is answered {string}', async function (this: ThreadbearWorld, ask: number, answer: string) {
   await this.until(`ask ${ask} answered "${answer}"`, (d) => decisions(d).some((l) => l.includes(`${ask}. `) && l.endsWith(`-> ${answer}`)));
 });
@@ -130,13 +138,120 @@ When('the agent there finishes a turn another lab reviewed', async function (thi
   await this.until('the reviewed turn finished', (d) => d.selection?.status === 'idle' && d.transcript.rows.some((r) => r.kind === 'footer' && r.turn === 'turn_stream'), 20_000);
 });
 
+// A reply tall enough to scroll the open decision card out of the viewport.
+When('the agent there finishes a long reply that asks for a decision', async function (this: ThreadbearWorld) {
+  const d = await this.app.dump();
+  const paragraphs = Array.from(
+    { length: 28 },
+    (_, i) => `Section ${i + 1}: Here is a detailed comparison of frame ${i * 5} showing how the matte holds up around edges, lighting changes, and motion blur across the desk clip.`,
+  ).join('\n\n');
+  const asks = [
+    {
+      action: 'Ship the depth cutout prototype?',
+      options: ['Ship it', 'Keep testing', 'Leave it here'],
+      optionNotes: [
+        'Use the new depth matte for the next build',
+        'Run one more benchmark clip first',
+        'Keep the existing cutout as is',
+      ],
+      suggested: 0,
+    },
+  ];
+  await this.app.do({
+    cmd: 'mock',
+    method: 'stream',
+    params: {
+      threadId: d.selection?.id,
+      text: paragraphs,
+      hz: 120,
+      completed: { needs: 'you', asks },
+    },
+  });
+  // The new turn's card, not the done card the thread opened with: that one is
+  // on screen and idle before the stream starts (11 Dec, red on Windows).
+  await this.until(
+    'the long decision turn finished',
+    (now) =>
+      now.selection?.status === 'idle' &&
+      now.transcript.rows.some((r) => r.kind === 'asks' && r.turn === 'turn_stream' && r.onScreen && (r.height ?? 0) > 40),
+    20_000,
+  );
+});
+
+Then('the open decision card is on screen with no sticky bar', async function (this: ThreadbearWorld) {
+  await this.until(
+    'the open decision card on screen with no sticky bar',
+    (d) =>
+      d.transcript.rows.some((r) => r.kind === 'asks' && r.onScreen && (r.height ?? 0) > 40) &&
+      stickyCard(d) === null,
+  );
+});
+
+When('I scroll to the top of the transcript', async function (this: ThreadbearWorld) {
+  const d = await this.app.dump();
+  const first = d.transcript.rows[0]?.id;
+  assert.ok(first, 'no rows in the transcript');
+  await this.app.do({ cmd: 'scroll', row: first, offset: 0 });
+});
+
+Then('the composer shows the sticky decision bar {string}', async function (this: ThreadbearWorld, expected: string) {
+  await this.until(`the sticky decision bar "${expected}"`, (d) => stickyCard(d) === expected);
+});
+
+When('I click the sticky decision bar', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'Jump to decision card', tip: 'Jump to decision card' });
+});
+
+// A reply tall enough to scroll the open Done card with follow-ups out of the viewport.
+When('the agent there finishes a long reply that is done with follow-ups', async function (this: ThreadbearWorld) {
+  const d = await this.app.dump();
+  const paragraphs = Array.from(
+    { length: 28 },
+    (_, i) => `Update ${i + 1}: Rebuilt the demo APK with the larger Gradle heap and verified that Tiny Island, Weather, Tower, Companion and Tea Flip launch cleanly after clearing the crash guard.`,
+  ).join('\n\n');
+  const next = [
+    'Switch the Weather app from Busselton to San Francisco',
+    'Remove the stuck trivia game building on the home screen',
+    'Stop briefly opened apps getting blocked after screen sleep',
+  ];
+  await this.app.do({
+    cmd: 'mock',
+    method: 'stream',
+    params: {
+      threadId: d.selection?.id,
+      text: paragraphs,
+      hz: 120,
+      completed: { needs: 'nothing', next },
+    },
+  });
+  await this.until(
+    'the long done turn finished',
+    (now) =>
+      now.selection?.status === 'idle' &&
+      now.transcript.rows.some((r) => r.kind === 'asks' && r.turn === 'turn_stream' && r.onScreen && (r.height ?? 0) > 40),
+    20_000,
+  );
+});
+
+When('I click the sticky done bar', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'Jump to done card', tip: 'Jump to done card' });
+});
+
+When('I click Archive on the sticky done bar', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'Archive this thread' });
+});
+
+When('I remove the picked follow-up', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'Remove this follow-up', tip: 'Remove this follow-up' });
+});
+
 // Another lab's review is a row of the transcript over the reply, its text
 // the heading then "; #1 fixed: <claim>" a finding (RowDebug).
 Then("the transcript's review line says {string}", async function (this: ThreadbearWorld, words: string) {
   await this.until(`a review line saying "${words}"`, (d) => d.transcript.rows.some((r) => r.kind === 'labReview' && r.text.includes(words)));
 });
 
-// It folds like the line of work: its answered findings hidden till opened.
+// It folds like the line of work: its findings hidden till opened.
 Then("the transcript's review line is folded", async function (this: ThreadbearWorld) {
   await this.until('a folded review line', (d) => d.transcript.rows.some((r) => r.kind === 'labReview' && r.expanded === false));
 });
@@ -184,7 +299,7 @@ Then('the transcript shows my message {string} with the chip {string}', async fu
   await this.until(`my message "${words}" with the chip "${chip}"`, (d) => d.transcript.rows.some((r) => r.kind === 'user' && r.text.startsWith(words) && (r.chips ?? []).includes(chip)));
 });
 
-// The answer's button on the card, as a click on it (both apps' `ask`).
+// The answer's row on the card, as a click on it (both apps' `ask`).
 When('I press answer {int} of ask {int} on the card', async function (this: ThreadbearWorld, choice: number, ask: number) {
   await this.app.do({ cmd: 'ask', row: await openCardRow(this), action: `pick:${ask - 1}:${choice - 1}` });
 });
@@ -241,19 +356,6 @@ Then('the done card lists nothing as still open', async function (this: Threadbe
   await this.until('nothing still open on the done card', (d) => doneRow(d).includes('loose ends: none'));
 });
 
-// The done card's Archive menu (the inboxGuess experiment): "Didn't need
-// this", "Glad I saw this" or "Not sure", each of which archives with that answer.
-Then('the Archive menu offers {string}', async function (this: ThreadbearWorld, list: string) {
-  const result = String(await this.app.do({ cmd: 'menu-popover' }));
-  assert.match(result, /shown true/, `no menu showing: ${result}`);
-  const shown = JSON.parse(result.slice(result.indexOf('['))) as string[];
-  assert.deepEqual(shown, list.split(' | '));
-});
-
-When('I pick {string} from the Archive menu', async function (this: ThreadbearWorld, title: string) {
-  await this.app.do({ cmd: 'menu-popover', click: title });
-});
-
 // What the runner got with the archive: the verdict, or "" for none.
 Then('the runner was told I archived {string} as {string}', async function (this: ThreadbearWorld, title: string, verdict: string) {
   type Archived = { threadId?: string; verdict?: string | null };
@@ -266,4 +368,20 @@ Then('the runner was told I archived {string} as {string}', async function (this
   const d = await this.app.dump();
   assert.equal(last?.threadId, this.thread(d, title)?.id);
   assert.equal(last?.verdict ?? '', verdict);
+});
+
+// The done card's Archive button, by its label: Archive, or the way back
+// out of Archived on a thread that's already there.
+Then("the done card's button is {string}", async function (this: ThreadbearWorld, label: string) {
+  await this.until('the Done card', (d) => d.composer.card?.[0] === 'Done');
+  const others = ['Archive this thread', 'Unarchive this thread'].filter((l) => l !== label);
+  let seen: string[] = [];
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const labels = JSON.parse(await this.app.do({ cmd: 'labels' })) as { label: string }[];
+    seen = labels.map((control) => control.label);
+    if (seen.includes(label) && !others.some((l) => seen.includes(l))) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.fail(`the done card's button wasn't "${label}": ${seen.filter((l) => l.endsWith('this thread')).join(', ')}`);
 });

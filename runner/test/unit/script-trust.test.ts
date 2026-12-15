@@ -6,9 +6,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { findWorktreePatch, loadPatchSet } from '../../src/patches.ts';
-import { namedPaths, patchHash, PatchTrust, scanModule } from '../../src/patch-trust.ts';
+import { actionCommandProblem, namedPaths, patchHash, PatchTrust, scanModule } from '../../src/patch-trust.ts';
 import { reachOf } from '../../src/script-trust.ts';
 import { IS_WINDOWS } from '../helpers/platform.ts';
 
@@ -223,13 +223,17 @@ test("a script that runs what patch trust can't follow fails closed: a hook or s
   }
 });
 
-test("an action's script can't stop the follow either: what comes after it wasn't seen, so the patch doesn't load (Daybreak, 7 Nov)", async () => {
+// An action runs only when it's pressed, as you, as written: one whose
+// script patch trust can't follow is still a button (Daybreak's 7 Nov
+// refusal went with repo trust). What runs by itself is still held
+// (the test above).
+test("an action's script patch trust can't follow still loads: a button runs as you press it", async () => {
   const { folder, file } = repo("export default { actions: [{ title: 'Deploy', run: './deploy.sh' }] };\n", { 'deploy.sh': '#!/bin/sh\neval "$X"\n./after.sh\n', 'after.sh': 'echo\n' });
   const trust = new PatchTrust();
   trust.trustCurrent([file]);
   const set = await load(folder, trust);
-  assert.match(set.patches[0].error ?? '', /^Not run: its action "Deploy" .*eval/);
-  assert.equal(set.actions.length, 0);
+  assert.equal(set.patches[0].error, undefined);
+  assert.deepEqual(set.actions.map((a) => a.title), ['Deploy']);
 });
 
 // Mike's own hooks, as poddle and mikecann.blog have them (5 Nov): they
@@ -320,6 +324,91 @@ test('following is bounded: a loop ends, and a chain deeper than it follows fail
   assert.match((await load(deep.folder, t2)).patches[0].error ?? '', /more than 12 deep/);
 });
 
+// Past a problem only writes are read (writesOnly). Scripts that run
+// themselves and each other were read again at every level down to the
+// limit, doubling each time: Threadbear's check.sh and check-remote.sh
+// made one look at its checks patch take 40 to 100 s, and every runner's
+// trust worker ran flat out redoing it (23 Nov). Each is read once per
+// place it runs, and what it's handed each time still counts. Run as
+// `sh x.sh`, not `./x.sh`, so the follow's look at named paths doesn't
+// read them first and the writes-only read is what's tested.
+const FOLLOW = (folder: string) => ({ folder, top: folder, scanJs: scanModule as never, resolveImport: (d: string, s: string) => path.resolve(d, s), namedPaths });
+
+test("past a problem, scripts that run each other are read for writes once each, and what each run hands them still counts", () => {
+  const { folder } = repo(HOOK('true'), {
+    's.sh': ['eval :', 'sh a.sh', 'sh w.sh first.txt', 'sh w.sh run.sh', 'sh run.sh'].join('\n') + '\n',
+    'a.sh': ['sh b.sh', 'sh b.sh', 'sh a.sh', 'sh a.sh', 'echo a > out-a.txt'].join('\n') + '\n',
+    'b.sh': ['sh a.sh', 'sh b.sh', 'sh b.sh', 'echo b > out-b.txt'].join('\n') + '\n',
+    'w.sh': 'cat payload.dat > "$1"\n',
+    'run.sh': 'echo original\n',
+    'payload.dat': 'echo replacement\n',
+  });
+  const r = reachOf(path.join(folder, 's.sh'), FOLLOW(folder));
+  const written = new Set((r.writes?.written ?? []).map(([p]) => path.basename(p)));
+  assert.ok(written.has('out-a.txt') && written.has('out-b.txt'), JSON.stringify([...written]));
+  // No longer cut off at the depth limit as somewhere it can't tell.
+  assert.equal(r.writes?.somewhere, undefined);
+  // w.sh is read once, but the second name it was handed is its $1 too:
+  // it writes run.sh, which s.sh runs.
+  assert.match(r.writeProblem ?? '', /run\.sh/);
+});
+
+test("past a problem, a script first read too deep to follow is read again from higher up", () => {
+  const files: Record<string, string> = {
+    'main.sh': ['eval :', 'sh d1.sh', 'sh cut.sh', 'sh run.sh'].join('\n') + '\n',
+    'cut.sh': 'sh writer.sh\n',
+    'writer.sh': 'cp payload.dat run.sh\n',
+    'run.sh': 'echo original\n',
+    'payload.dat': 'echo replacement\n',
+  };
+  for (let i = 1; i <= 7; i++) files[`d${i}.sh`] = i < 7 ? `sh d${i + 1}.sh\n` : 'sh cut.sh\n';
+  const { folder } = repo(HOOK('true'), files);
+  const r = reachOf(path.join(folder, 'main.sh'), FOLLOW(folder));
+  // cut.sh is read at the limit first, where writer.sh isn't reached; the
+  // read from main.sh itself reaches it, and the copy over run.sh.
+  assert.match(r.writeProblem ?? '', /run\.sh/);
+});
+
+test("past a problem, more script than it reads for writes fails as a write it can't allow, not as one it can't tell", () => {
+  const files: Record<string, string> = {
+    'writer.sh': 'cp payload.dat run.sh\n',
+    'run.sh': 'echo original\n',
+    'payload.dat': 'echo replacement\n',
+    // A `sh -c` is counted too, however deep.
+    'nested.sh': `sh -c 'sh -c "${'echo hi; '.repeat(1000)}"'\n`,
+  };
+  const lines = ['eval :'];
+  for (let i = 0; i < 20; i++) {
+    files[`n${i}.sh`] = ':\n';
+    lines.push(`sh n${i}.sh`);
+  }
+  files['main.sh'] = [...lines, 'sh writer.sh', 'sh run.sh'].join('\n') + '\n';
+  files['c.sh'] = ['eval :', 'sh nested.sh', 'sh nested.sh', 'sh writer.sh', 'sh run.sh'].join('\n') + '\n';
+  const { folder } = repo(HOOK('true'), files);
+  // 20 scripts of at least 4 KB each are past 64 KB; under it, it's the write itself.
+  assert.match(reachOf(path.join(folder, 'main.sh'), { ...FOLLOW(folder), writesBudget: 64 * 1024 }).writeProblem ?? '', /more scripts than patch trust reads/);
+  assert.match(reachOf(path.join(folder, 'main.sh'), { ...FOLLOW(folder), writesBudget: 256 * 1024 }).writeProblem ?? '', /writes run\.sh/);
+  // nested.sh and its two `sh -c`s, about 9 KB each, and writer.sh 4 KB:
+  // the second nested.sh is the same read, so about 31 KB (13 KB without
+  // the `sh -c`s counted).
+  assert.match(reachOf(path.join(folder, 'c.sh'), { ...FOLLOW(folder), writesBudget: 20 * 1024 }).writeProblem ?? '', /more scripts than patch trust reads/);
+  assert.match(reachOf(path.join(folder, 'c.sh'), { ...FOLLOW(folder), writesBudget: 40 * 1024 }).writeProblem ?? '', /writes run\.sh/);
+});
+
+test("past a problem, helpers run from every script it unwinds through are all read for writes, not refused", () => {
+  // s1.sh runs s2.sh and so on, each then running common.sh; s12.sh fails.
+  // Each level's $0 is another context for common.sh's 50 helpers (612
+  // reads), which a count of 600 refused.
+  const files: Record<string, string> = {
+    'common.sh': Array.from({ length: 50 }, (_, i) => `sh h${i}.sh`).join('\n') + '\n',
+    's12.sh': 'eval :\nsh common.sh\n',
+  };
+  for (let i = 0; i < 50; i++) files[`h${i}.sh`] = ':\n';
+  for (let i = 1; i < 12; i++) files[`s${i}.sh`] = `sh s${i + 1}.sh\nsh common.sh\n`;
+  const { folder } = repo(HOOK('true'), files);
+  assert.equal(reachOf(path.join(folder, 's1.sh'), FOLLOW(folder)).writeProblem, undefined);
+});
+
 test("a file a script runs that turns up later changes the hash: it's watched while missing", () => {
   const { folder, file } = repo(SETUP('./setup.sh'), { 'setup.sh': '[ -f ./local.sh ] && . ./local.sh\n' });
   const before = patchHash(file);
@@ -354,7 +443,7 @@ test("an action's target is hashed however its command names it: changing only t
   }
 });
 
-test("a command a live function runs with sh is hashed too, and an action's that can't be followed doesn't load", async () => {
+test("a command a live function runs with sh is hashed too, and an action's that can't be followed still loads", async () => {
   const live = repo("export default { actions: [{ title: 'Go', run: 'true', badge: async ({ sh }) => Number(await sh('node scripts/count.mjs')) }] };\n", { 'scripts/count.mjs': '1;\n' });
   const t1 = new PatchTrust();
   t1.trustCurrent([live.file]);
@@ -363,34 +452,17 @@ test("a command a live function runs with sh is hashed too, and an action's that
   const odd = repo("export default { actions: [{ title: 'Go', run: 'eval \"$X\"; node scripts/go.mjs' }] };\n", { 'scripts/go.mjs': '1;\n' });
   const t2 = new PatchTrust();
   t2.trustCurrent([odd.file]);
-  assert.equal((await load(odd.folder, t2)).actions.length, 0);
+  assert.equal((await load(odd.folder, t2)).actions.length, 1);
 });
 
-test("an action command worked out in code that runs a file the hash didn't cover is refused", async () => {
+test("an action command worked out in code still loads as a button, and actionCommandProblem still refuses unhashed scripts", async () => {
   const { folder, file } = repo("const f = ['scripts', 'deploy.mjs'].join('/');\nexport default { actions: [{ title: 'Deploy', run: 'node ' + f }] };\n", { 'scripts/deploy.mjs': '1;\n' });
   const trust = new PatchTrust();
   trust.trustCurrent([file]);
   const set = await load(folder, trust);
-  assert.match(set.patches[0].error ?? '', /^Not run: its action "Deploy" runs scripts\/deploy\.mjs, which patch trust didn't hash/);
-  assert.equal(set.actions.length, 0);
-});
-
-// writesOnly (script-trust.ts), which reads what's left after a problem for
-// its writes alone, read each script again every time a command ran it, 8
-// levels down: a script that runs itself 6 times was 6^8 reads. On 27 Nov
-// 2026 that held the live runner's trust worker at 100% CPU for 31 hours,
-// each look cut off at 120 s and started again by the next patch list.
-test('after a problem, a script that runs itself many times is read for writes once, not once per run', () => {
-  const { folder } = repo('export default {};\n', {
-    's.sh': 'eval "$X"\n./loop.sh\n',
-    'loop.sh': `${'./loop.sh\n'.repeat(6)}cp payload.dat out.sh\n`,
-    'payload.dat': 'echo\n',
-  });
-  const started = performance.now();
-  const r = reachOf(path.join(folder, 's.sh'), { folder, top: folder, scanJs: scanModule as never, resolveImport: (d, s) => path.resolve(d, s), namedPaths });
-  const ms = performance.now() - started;
-  assert.match(r.problem ?? '', /worked out as it runs/);
-  // The write inside loop.sh is still seen.
-  assert.ok(r.writes?.written.some(([f]) => f.endsWith("out.sh")), `writes: ${JSON.stringify(r.writes?.written)}`);
-  assert.ok(ms < 2000, `took ${Math.round(ms)} ms`);
+  assert.equal(set.patches[0].error, undefined);
+  assert.equal(set.actions[0]?.command, 'node scripts/deploy.mjs');
+  // What runs by itself is still checked with it (automaticCommand), and it
+  // refuses unhashed repo scripts.
+  assert.match(actionCommandProblem('node scripts/deploy.mjs', folder, []) ?? '', /^runs scripts\/deploy\.mjs, which patch trust didn't hash/);
 });

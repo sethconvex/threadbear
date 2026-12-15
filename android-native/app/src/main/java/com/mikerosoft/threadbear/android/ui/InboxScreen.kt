@@ -17,11 +17,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -47,6 +45,9 @@ import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -55,6 +56,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -62,7 +64,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.font.FontWeight
@@ -70,11 +71,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mikerosoft.threadbear.android.LocalModel
 import com.mikerosoft.threadbear.android.LocalSnackbar
-import com.mikerosoft.threadbear.kit.BackendApi
 import com.mikerosoft.threadbear.kit.InboxSections
 import com.mikerosoft.threadbear.kit.PhoneProject
 import com.mikerosoft.threadbear.kit.PhoneSection
@@ -92,6 +91,7 @@ import com.mikerosoft.threadbear.kit.changedHeadings
 import com.mikerosoft.threadbear.kit.isInboxZero
 import java.time.Instant
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** Now, every few seconds: the rows' times and working clocks follow it. */
 @Composable
@@ -119,7 +119,6 @@ fun InboxScreen(
     open: (String) -> Unit,
     newThread: () -> Unit = {},
     settings: () -> Unit = {},
-    pocket: () -> Unit = {},
 ) {
     val model = LocalModel.current
     val shell = model.shell
@@ -130,8 +129,6 @@ fun InboxScreen(
     val connected by model.connected.collectAsStateWithLifecycle()
     val projects by model.projects.collectAsStateWithLifecycle()
     val runners by model.runners.collectAsStateWithLifecycle()
-    // Read so the Pocket button and the star follow the backend's version.
-    val identity by model.identity.collectAsStateWithLifecycle()
     val snoozed by model.putAway(PhoneSection.HIBERNATING).collectAsStateWithLifecycle()
     val den by model.putAway(PhoneSection.ARCHIVED).collectAsStateWithLifecycle()
     // Every command on its way from here (archives, stars, wakes...): rows
@@ -140,13 +137,14 @@ fun InboxScreen(
     val tucks by shell.tucks.collectAsStateWithLifecycle()
     val back = remember(pending) { model.bringingBack(pending) }
     val starting by shell.starting.collectAsStateWithLifecycle()
-    val cards by shell.pocket.collectAsStateWithLifecycle()
-    val seen by shell.pocketSeenUpTo.collectAsStateWithLifecycle()
     val now = rememberNow()
     val scroll = TopAppBarDefaults.pinnedScrollBehavior()
     var menu by remember { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var hibernating by remember { mutableStateOf<PhoneThread?>(null) }
+    var refreshing by remember { mutableStateOf(false) }
+    val refreshScope = rememberCoroutineScope()
+    val pullState = rememberPullToRefreshState()
 
     LaunchedEffect(inbox) { inbox?.let { shell.inboxArrived(it) } }
     LaunchedEffect(counts) { shell.countsArrived(counts?.hibernating) }
@@ -163,8 +161,6 @@ fun InboxScreen(
     val projectsByRunner = remember(projects) { ProjectsByRunner(projects) }
     val rows = RowContext(now, projectsByRunner, wakeMap, open, { hibernating = it }, glide)
     val searching = query.isNotBlank()
-    // The button shows once the backend has a Pocket, or there are cards from before.
-    val showsPocket = cards.isNotEmpty() || (identity?.apiVersion ?: 0) >= BackendApi.POCKET
 
     Scaffold(
         modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
@@ -209,7 +205,6 @@ fun InboxScreen(
                                 Icon(Line.CloudOff, "Not connected", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
-                        if (showsPocket) PocketButton(cards.size, shell.pocketHasNew(cards, seen), pocket)
                         IconButton(onClick = newThread) { Icon(Line.SquarePen, "New thread", Modifier.size(21.dp)) }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(
@@ -236,6 +231,29 @@ fun InboxScreen(
             return@Scaffold
         }
         val offline = RunnerOrder.offlineText(runners, now)
+        PullToRefreshBox(
+            isRefreshing = refreshing,
+            onRefresh = {
+                if (refreshing) return@PullToRefreshBox
+                refreshing = true
+                refreshScope.launch {
+                    try {
+                        model.reconnect()
+                    } finally {
+                        refreshing = false
+                    }
+                }
+            },
+            state = pullState,
+            modifier = Modifier.fillMaxSize(),
+            indicator = {
+                PullToRefreshDefaults.Indicator(
+                    state = pullState,
+                    isRefreshing = refreshing,
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = inner.calculateTopPadding()),
+                )
+            },
+        ) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = padding) {
             if (offline != null) item(key = "offline") { OfflineNote(offline) }
             items(starting, key = { "s:${it.id}" }) { row ->
@@ -289,6 +307,7 @@ fun InboxScreen(
                     else putAwayRows(list.filter { it.threadId !in back }, PhoneSection.ARCHIVED, rows)
                 }
             }
+        }
         }
     }
 
@@ -403,35 +422,6 @@ private fun SearchField(query: String, change: (String) -> Unit) {
     }
 }
 
-/**
- * The Pocket's button, with how many cards are in it: grey once they've all
- * been seen, the accent when one's been filed or changed since.
- */
-@Composable
-private fun PocketButton(count: Int, hasNew: Boolean, open: () -> Unit) {
-    val description = when {
-        count == 0 -> "Pocket, empty"
-        else -> "Pocket, $count ${if (count == 1) "card" else "cards"}${if (hasNew) ", new since you last looked" else ""}"
-    }
-    IconButton(onClick = open) {
-        Box {
-            Icon(Line.Wallet, description, Modifier.size(21.dp))
-            if (count > 0) {
-                Box(
-                    Modifier.align(Alignment.TopEnd).offset(x = 8.dp, y = (-6).dp)
-                        .defaultMinSize(minWidth = 15.dp, minHeight = 15.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(if (hasNew) LocalSignals.current.accent else Color(0xFF8E8E93))
-                        .padding(horizontal = 4.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("$count", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, lineHeight = 15.sp)
-                }
-            }
-        }
-    }
-}
-
 @Composable
 private fun CountBadge(n: Int) {
     Box(
@@ -537,7 +527,7 @@ private fun LoadingRow() {
 private fun InboxRow(t: PhoneThread, under: PhoneSection, rows: RowContext, modifier: Modifier = Modifier) {
     val model = LocalModel.current
     // Only under Starred can a row be asleep: elsewhere it's in Hibernating.
-    val asleep = under == PhoneSection.STARRED && InboxSections.isSnoozed(t, rows.now)
+    val asleep = under == PhoneSection.STARRED && InboxSections.isAsleep(t, rows.now)
     var menu by remember { mutableStateOf(false) }
     val state = rememberSwipeToDismissBoxState()
     LaunchedEffect(state.currentValue) {
@@ -699,7 +689,7 @@ fun ThreadRow(
         // nothing needed. Not for unread alone: a running thread is always
         // unread, and its working mark already says so.
         val done = kind == RowStatus.Kind.TIME && t.unread && !t.needsYou
-        val needs = kind == RowStatus.Kind.NEEDS_YOU || (t.needsYou && kind != RowStatus.Kind.WORKING)
+        val needs = RowStatus.wantsMike(t)
         Box(Modifier.width(14.dp), contentAlignment = Alignment.Center) {
             when {
                 done -> Icon(Line.Check, "Done, unread", Modifier.size(10.dp), tint = signals.accent)
@@ -713,7 +703,7 @@ fun ThreadRow(
                 Text(
                     LocalModel.current.title(t, pending),
                     style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = if (t.needsYou || kind == RowStatus.Kind.NEEDS_YOU || done) FontWeight.SemiBold else FontWeight.Normal,
+                    fontWeight = if (t.needsYou || needs || done) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
                 )
                 if (t.starredAt != null) {
@@ -729,7 +719,7 @@ fun ThreadRow(
                 val model = LocalModel.current
                 val runners by model.runners.collectAsStateWithLifecycle()
                 val runner = if (runners.size > 1) runners.firstOrNull { it.runnerId == t.runnerId }?.name else null
-                val doing = t.working?.takeIf { t.isBusy || (t.pendingApproval == null && !t.waitingOnMike) }
+                val doing = RowStatus.doing(t)
                 val line = listOfNotNull(InboxSections.wakeLine(t, now), t.placeText, runner, doing).joinToString(" · ")
                 Text(line, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))

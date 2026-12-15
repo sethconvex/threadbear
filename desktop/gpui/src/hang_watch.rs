@@ -18,7 +18,7 @@ use futures::StreamExt as _;
 use gpui_kit::App;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use threadbear_core::hang_watch::{self as rules, Beats, Context, Record, Tick};
 
 /// Where this launch's stalls go, if it watches at all.
@@ -68,12 +68,16 @@ fn watch(
     let started = Instant::now();
     let now = || started.elapsed().as_millis() as u64;
     let mut beats = Beats::default();
-    let mut next_tick = Instant::now() + Duration::from_secs(1);
+    let mut next_tick = Instant::now() + rules::TICK;
     loop {
         match back.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
             Ok(()) => {
                 if let Some((name, seconds)) = beats.arrived(now()) {
-                    eprintln!("threadbear: main thread back after {seconds:.1} s");
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "threadbear: main thread back after {seconds:.1} s"
+                    );
                     let mut record = rules::read(&folder, &name).unwrap_or_else(|| Record {
                         at: threadbear_core::inbox::iso_time(crate::now_ms()),
                         build: build.clone(),
@@ -84,7 +88,7 @@ fn watch(
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                next_tick = Instant::now() + Duration::from_secs(1);
+                next_tick = Instant::now() + rules::TICK;
                 match beats.tick(now(), || rules::file_name(chrono_now())) {
                     Tick::Post => {
                         // The app has gone.
@@ -113,7 +117,9 @@ fn begin_sample(folder: &Path, name: &str, build: Option<String>, main_thread: u
     };
     let _ = rules::write(folder, name, &record);
     let file = folder.join(format!("{name}.sample"));
-    eprintln!(
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr(),
         "threadbear: main thread stuck for {} s, sampling to {}",
         rules::STALL_AFTER_MS / 1000,
         file.display()
@@ -152,7 +158,10 @@ fn run_sample(file: &Path) {
                 .name("hang sample".into())
                 .spawn(move || child.wait());
         }
-        Err(e) => eprintln!("threadbear: couldn't run sample: {e}"),
+        Err(e) => {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "threadbear: couldn't run sample: {e}");
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 // Mike's Connectors gateway, as the runner last heard from its /health
 // (docs/protocol/panels.md, "Connectors"): `connectors.status` and
-// `connectors.updated`, and what the Connectors panel and its activity bar
-// icon say about it, a port of Connectors.swift and ConnectorsText.swift.
+// `connectors.updated`, and what Settings > Connectors and the Settings
+// gear's dot say about it, a port of Connectors.swift and ConnectorsText.swift.
 // The accent dot only when a service is signed out, as only Mike can sign it
 // back in; a grey one while the gateway can't be reached or a service is
 // connecting or in error, which usually sorts itself out (as Updates' dots
@@ -99,26 +99,34 @@ pub fn quiet(s: Option<&ConnectorsStatus>) -> bool {
     }
 }
 
-/// The icon's tooltip: "Connectors", then what needs a look, or that
-/// everything's signed in.
+/// What only Mike can do, in a line: "Gmail needs signing in", "Gmail and
+/// Notion need signing in". None while nothing is signed out. The Settings
+/// gear's tooltip says it under "Settings" while its dot is on (rails.rs).
+pub fn needs_you_line(s: Option<&ConnectorsStatus>) -> Option<String> {
+    let out: Vec<&str> = signed_out(s).iter().map(|x| x.title.as_str()).collect();
+    (!out.is_empty()).then(|| {
+        format!(
+            "{}{}",
+            list(&out),
+            if out.len() == 1 {
+                " needs signing in"
+            } else {
+                " need signing in"
+            }
+        )
+    })
+}
+
+/// How things are in a few lines: "Connectors", then what needs a look, or
+/// that everything's signed in (the `connectors` command's `tip`).
 pub fn tooltip(s: Option<&ConnectorsStatus>) -> String {
     let mut lines = vec!["Connectors".to_owned()];
     match s.map(|s| s.state.as_str()) {
         Some("ok") => {
             #[expect(clippy::expect_used, reason = "this arm is only reached with a status")]
             let all = &s.expect("ok has a status").services;
-            let out: Vec<&str> = signed_out(s).iter().map(|x| x.title.as_str()).collect();
-            if !out.is_empty() {
-                lines.push(format!(
-                    "{}{}",
-                    list(&out),
-                    if out.len() == 1 {
-                        " needs signing in"
-                    } else {
-                        " need signing in"
-                    }
-                ));
-            }
+            let out = needs_you_line(s);
+            lines.extend(out.clone());
             let broken: Vec<&str> = all
                 .iter()
                 .filter(|x| x.state == "error")
@@ -135,7 +143,7 @@ pub fn tooltip(s: Option<&ConnectorsStatus>) -> String {
                     }
                 ));
             }
-            if out.is_empty() && broken.is_empty() {
+            if out.is_none() && broken.is_empty() {
                 lines.push(
                     if all.is_empty() {
                         "No services yet"
@@ -288,7 +296,7 @@ pub fn about(s: Option<&ConnectorsStatus>) -> [String; 3] {
     let on = host(s).map_or_else(String::new, |h| format!(" on {h}"));
     [
         format!("These are the services your agents get from the Connectors gateway{on}. Connect opens a service's sign-in page in your browser. The arrows open the gateway's own pages, to sign a service out or reconnect it."),
-        "The runner checks every few minutes and when this panel opens. When an agent runs into a service that needs signing in, it asks you with a link to the page.".to_owned(),
+        "The runner checks every few minutes and when you open this section. When an agent runs into a service that needs signing in, it asks you with a link to the page.".to_owned(),
         "claude.ai's own connectors are signed in on claude.ai, for each login.".to_owned(),
     ]
 }
@@ -327,6 +335,10 @@ mod tests {
         assert!(needs_you(Some(&s)));
         assert!(!quiet(Some(&s)));
         assert_eq!(tooltip(Some(&s)), "Connectors\nSentry needs signing in");
+        assert_eq!(
+            needs_you_line(Some(&s)).as_deref(),
+            Some("Sentry needs signing in")
+        );
         assert_eq!(empty_line(Some(&s)), None);
         assert_eq!(state_line(&s.services[1]), "Signed out");
         assert_eq!(button_title(&s.services[1]), Some("Connect"));
@@ -375,6 +387,7 @@ mod tests {
             ..mock()
         };
         assert_eq!(tooltip(Some(&fine)), "Connectors\nEverything is signed in");
+        assert_eq!(needs_you_line(Some(&fine)), None);
         assert!(!needs_you(Some(&fine)) && !quiet(Some(&fine)));
         let off = ConnectorsStatus::decode(&json!({ "state": "off" }));
         assert_eq!(

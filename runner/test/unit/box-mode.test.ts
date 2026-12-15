@@ -387,7 +387,6 @@ test("the backend's save command goes to the box's save and finishes; a runner t
         markSeen: () => undefined,
         create: () => ({ thread: t }),
         share: () => undefined,
-        quickAsk: () => ({ thread: t }),
         ...(isBox ? { save: async (id: string) => (saved.push(id), { bytes: 123 }) } : {}),
       },
       ...(isBox ? { box: { superseded: () => {}, taken: (kind: string) => void (kind !== 'save' && awake++) } } : {}),
@@ -486,7 +485,7 @@ test('the real runner in box mode: its kept key, its machine in the heartbeat, a
   });
   server.close();
   assert.equal(code, 0, out.slice(-3000));
-  assert.match(out, /a newer box has the thread/);
+  assert.match(out, /a newer box has it/);
   // No second exchange: the boot token was used up by the first start.
   assert.equal(seen.filter((c) => c.path === 'boxes:exchange').length, 0);
   const hb = seen.find((c) => c.path === 'sync:heartbeat');
@@ -645,7 +644,7 @@ test("while a save holds the box, its heartbeats and its save's finish say `held
       return null;
     }),
     subscriber: { subscribe: (fn, _a, onUpdate) => ((fn === 'sync:pendingCommands' && (push = onUpdate)), () => {}), close: () => {} },
-    commands: { send: () => undefined, respondApproval: () => undefined, answerSecret: () => undefined, update: () => undefined, markSeen: () => undefined, create: () => ({ thread: t }), share: () => undefined, quickAsk: () => ({ thread: t }), save: async () => ({ bytes: 1 }) },
+    commands: { send: () => undefined, respondApproval: () => undefined, answerSecret: () => undefined, update: () => undefined, markSeen: () => undefined, create: () => ({ thread: t }), share: () => undefined, save: async () => ({ bytes: 1 }) },
     box: { superseded: () => {}, held: () => held },
   });
   sync.start();
@@ -713,6 +712,42 @@ test("flushAll waits for a flush already going, runs its own to the end, and fai
   await sync.stop();
 });
 
+test('flushAll waiting on a flush when the sync stops fails, rather than spinning for good', async () => {
+  const h = makeHarness();
+  const t = h.runner.create({ text: 'hi', cwd: h.cfg.defaults.cwd, accountId: 'claude-main' }).thread;
+  let release!: () => void;
+  let gate: Promise<void> | undefined;
+  const sync = new ConvexSync({
+    config: { enabled: true, url: URL, name: 'box', runnerId: 'box0thread01' },
+    key: BOX_KEY,
+    runner: h.runner,
+    version: '0.1.0+test',
+    startedAt: '2026-11-19T00:00:00.000Z',
+    clock: h.clock,
+    log: nullLogger,
+    post: onlyBoxCalls(async (_kind, fn) => {
+      if (fn === 'sync:heartbeat') return { apiVersion: 89 };
+      if (fn === 'sync:upsertThreads' && gate) await gate;
+      return null;
+    }),
+    box: { superseded: () => {} },
+  });
+  sync.start();
+  await sync.flushNow();
+  gate = new Promise((r) => (release = r));
+  h.runner.update({ threadId: t.id, title: 'one' });
+  void sync.flushNow();
+  await tick();
+  const all = sync.flushAll();
+  await tick(10);
+  // The sync stops (the box's key refused, a handover) while it waits.
+  const stopped = sync.stop();
+  gate = undefined;
+  release();
+  await assert.rejects(all, /sync/);
+  await stopped;
+});
+
 test("the provider's baseline is kept in box.json, and what else writes box.json keeps it", () => {
   const home = tmpDir('tb-box-home-');
   writeBoxSecrets(home, secretsFor('https://github.com/x/proj.git'));
@@ -765,6 +800,42 @@ test("a fresh box's first flush goes all the way under a box key (no prune, whic
   await assert.rejects(sync.flushAll(), /sidebar index didn't go up before its save/);
   await sync.stop();
   assert.deepEqual(refusedCalls.splice(0), []);
+});
+
+test("a box with logins and projects listed sends neither, so its thread's messages still go up", async () => {
+  const h = makeHarness();
+  h.runner.boxThread = THREAD;
+  h.runner.create({ text: 'hi', cwd: h.cfg.defaults.cwd, accountId: 'claude-main', id: THREAD });
+  // As main.ts gives a box: the runner's own lists, which only the owner's key may write.
+  const runner = Object.assign(Object.create(h.runner) as typeof h.runner, {
+    listAccounts: () => [{ id: 'claude-main', provider: 'claude', email: 'me@example.com' }],
+    listProjects: () => [{ id: 'p1', title: 'Threadbear' }],
+  });
+  const calls: string[] = [];
+  const sync = new ConvexSync({
+    config: { enabled: true, url: URL, name: 'box', runnerId: 'box0thread01' },
+    key: BOX_KEY,
+    home: h.home,
+    runner: runner as never,
+    version: '0.1.0+test',
+    startedAt: '2026-11-19T00:00:00.000Z',
+    clock: h.clock,
+    log: nullLogger,
+    post: onlyBoxCalls(async (_kind, fn) => {
+      calls.push(fn);
+      if (fn === 'sync:heartbeat') return { apiVersion: 119 };
+      if (fn === 'sync:messageHeads') return [];
+      return null;
+    }),
+    subscriber: { subscribe: () => () => {}, close: () => {} },
+    box: { superseded: () => {} },
+  });
+  sync.start();
+  await tick(10);
+  await sync.flushAll();
+  assert.deepEqual(refusedCalls.splice(0), [], 'nothing a box key would be refused');
+  assert.ok(calls.includes('sync:appendMessages'), "the thread's messages went up");
+  await sync.stop();
 });
 
 test("a box keeps no schedules: every way to make, change or run one is refused, and nothing arms a timer or writes schedules.json", async () => {
@@ -821,6 +892,8 @@ test("a box's key isn't the owner's: create_thread on another runner files a req
     createThere: async () => (created.push('there'), { id: 'x' }),
     card: async () => ({ status: 'declined' }),
     openCard: async () => undefined,
+    confirmStart: async () => assert.fail('a runner key cannot accept an approval'),
+    releaseStart: async () => {},
     respondThere: async () => {},
     home: () => h.home,
     realDir: () => undefined,
@@ -861,7 +934,7 @@ test("while a box's save goes, any other command's finish waits; ones from befor
       return null;
     }),
     subscriber: { subscribe: (fn, _a, onUpdate) => ((fn === 'sync:pendingCommands' && (push = onUpdate)), () => {}), close: () => {} },
-    commands: { send: () => undefined, respondApproval: () => undefined, answerSecret: () => undefined, update: () => undefined, markSeen: () => undefined, create: () => ({ thread: t }), share: () => undefined, quickAsk: () => ({ thread: t }) },
+    commands: { send: () => undefined, respondApproval: () => undefined, answerSecret: () => undefined, update: () => undefined, markSeen: () => undefined, create: () => ({ thread: t }), share: () => undefined },
     box: { superseded: () => {}, saving: () => saving },
   });
   sync.start();
@@ -926,7 +999,7 @@ test("a command's finish goes once at a time: the save's barrier waits for one a
       return null;
     }),
     subscriber: { subscribe: (fn, _a, onUpdate) => ((fn === 'sync:pendingCommands' && (push = onUpdate)), () => {}), close: () => {} },
-    commands: { send: () => undefined, respondApproval: () => undefined, answerSecret: () => undefined, update: () => undefined, markSeen: () => undefined, create: () => ({ thread: t }), share: () => undefined, quickAsk: () => ({ thread: t }) },
+    commands: { send: () => undefined, respondApproval: () => undefined, answerSecret: () => undefined, update: () => undefined, markSeen: () => undefined, create: () => ({ thread: t }), share: () => undefined },
     box: { superseded: () => {} },
   });
   sync.start();
@@ -1018,7 +1091,7 @@ test('with nothing queued, a newer token carries the thread on by itself, on a f
   assert.equal(sentTo(again, THREAD).at(-1), CARRY_ON_TOKEN);
 });
 
-test("the token watch, against the real backend on the box's key alone: it says the refusal, waits while the token is dead, then writes the newer one and lets the thread go", async () => {
+test("the token watch quarantines its own grant, then writes an owner-approved replacement and lets the thread go", async () => {
   const s = await boxBackend();
   const boxes = load('boxes');
   const got = await s.boot();
@@ -1036,12 +1109,14 @@ test("the token watch, against the real backend on the box's key alone: it says 
   const watch = new BoxTokenWatch({ home, claudeDir, key: got.boxKey, post, log: nullLogger, setTimeout: (fn, ms) => (timers.push({ fn, ms }), { cancel: () => {} }), held: () => held, waiting: () => waiting, markReported: () => void (waiting!.reported = true), replaced: () => void replaced++ });
   watch.refused();
   await watch.tick();
-  assert.equal(s.rows('cloudTokens')[0].tokenState.kind, 'dead', 'told: the card comes back on the Mac');
+  assert.equal(s.rows('cloudTokens')[0].tokenState.kind, 'valid', 'the report leaves the shared login available');
+  assert.equal(s.rows('boxTokenGrants')[0].grantState.kind, 'refused', 'only this box is quarantined');
   assert.equal(replaced, 0);
   assert.equal(timers.at(-1)!.ms, 30_000, 'asks again in 30 seconds');
   // A save holding the box: nothing fetched or written.
   const fresh = `sk-ant-oat01-${'F'.repeat(60)}`;
   await s.setToken(fresh);
+  await call(s.ctx, boxes.releaseForToken, { login: s.box().login });
   held = true;
   await watch.tick();
   assert.equal(replaced, 0);
@@ -1074,6 +1149,31 @@ function boxHome(tokenSetAt: number): string {
   writeBoxSecrets(home, { version: 1, bootHash: 'h', syncUrl: URL, boxKey: 'tbb_' + 'b'.repeat(64), runnerId: 'abcdef123456', threadId: THREAD, threadKey: 'k', repo: { origin: 'https://github.com/a/b.git', subfolder: '', baseBranch: 'main' }, save: null, tokenSetAt });
   return home;
 }
+
+test('a legacy wait retries the installed token without falsely reporting a fresh exchange', async () => {
+  for (const installed of [1000, 2000]) {
+    const calls: string[] = [];
+    const w = fakeWatch(boxHome(installed), () => ({ reported: true }), async (_kind, fn) => { calls.push(fn); return null; });
+    await w.watch.tick();
+    assert.equal(w.replaced(), 1, 'one retry establishes whether the installed token really fails');
+    assert.deepEqual(calls, [], 'a saved refusal without a version says nothing about this exchange');
+    w.watch.stop();
+  }
+});
+
+test('boot secrets without a token version fetch an approved snapshot before retrying a legacy wait', async () => {
+  const home = boxHome(0);
+  const calls: string[] = [];
+  const w = fakeWatch(home, () => ({ reported: true }), async (_kind, fn) => {
+    calls.push(fn);
+    return { token: `sk-ant-oat01-${'V'.repeat(60)}`, setAt: 2000 };
+  });
+  await w.watch.tick();
+  assert.deepEqual(calls, ['boxes:boxCloudToken']);
+  assert.equal(readBoxSecrets(home)?.tokenSetAt, 2000);
+  assert.equal(w.replaced(), 1);
+  w.watch.stop();
+});
 
 test('a hold restored from a save, on a box whose exchange already installed a newer token, lifts at start, and that token is never reported', async () => {
   const home = boxHome(2000);

@@ -4,7 +4,7 @@
 // the mock and fake runners) can import it too.
 import crypto from 'node:crypto';
 
-export const AUTH_CONTEXT = 'threadbear-rpc-auth-v1';
+const AUTH_CONTEXT = 'threadbear-rpc-auth-v1';
 export const AUTH_VERSION = 1;
 
 export type AuthRole = 'client' | 'runner';
@@ -98,4 +98,9 @@ export function answerChallenge(token: string, challenge: unknown, opts: { id?: 
 
 export class RunnerNotProvedError extends Error {
   readonly notProved = true;
+  readonly timedOut: boolean;
+  constructor(message: string, opts: { timedOut?: boolean } = {}) {
+    super(message);
+    this.timedOut = Boolean(opts.timedOut);
+  }
 }

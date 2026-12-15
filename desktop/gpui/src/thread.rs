@@ -1,6 +1,8 @@
 // One thread: its transcript (rows come from the reducer in threadbear-core),
 // its cards and the composer. Reads the newest page of events, then subscribes
 // from the last of them, as the Mac app's ThreadSession does.
+mod find;
+
 use crate::composer::Composer;
 use crate::rows::list::{transcript_list, TranscriptList};
 use crate::{call, RT};
@@ -27,7 +29,9 @@ use threadbear_core::reducer::{
 use threadbear_core::thread_load::{Event as LoadEvent, Then as LoadThen, ThreadLoad, View};
 
 /// Streamed text arrives faster than it's worth drawing: flushed at most this
-/// often, as ThreadSession does (30 Hz).
+/// often, as ThreadSession does (30 Hz). Leading and trailing: news after a
+/// quiet interval is drawn at once (a reply's first word isn't held back),
+/// and what comes inside the interval waits for its end (`schedule_flush`).
 const FLUSH_EVERY: Duration = Duration::from_millis(33);
 /// How long a thread sits idle with a message still queued before it's taken
 /// for lost (`AppModel.queuedGrace`).
@@ -267,6 +271,34 @@ fn clock_came(cx: &mut App) {
     }
 }
 
+/// `reviews.respond`'s `queued`, with the id of the turn it goes as.
+pub(crate) struct QueuedAnswer {
+    pub turn_id: String,
+    pub text: String,
+    pub images: Vec<ImageRef>,
+    pub after_seq: i64,
+}
+
+/// A review's answer the runner queued behind the running turn
+/// (`reviews.respond`'s `queued`, review_window.rs): its bubble at the end of
+/// the thread, marked queued, until its turn starts and its row comes, as a
+/// typed message that queued has. Until 1 Dec 2026 it showed nowhere: the
+/// card said Picked and the thread nothing for 40 s.
+pub(crate) fn review_answer_queued(thread_id: &str, queued: QueuedAnswer, cx: &mut App) {
+    let event = OutboxEvent::Queued {
+        thread: thread_id.to_owned(),
+        turn_id: queued.turn_id,
+        text: queued.text,
+        images: queued.images,
+        after_seq: queued.after_seq,
+    };
+    move_outbox(event, None, cx);
+    let app = cx.try_global::<Shared>().and_then(|s| s.app.clone());
+    if let Some(app) = app {
+        show_outbox_in(&app, thread_id, cx);
+    }
+}
+
 /// What's on its way to a thread, for its transcript.
 pub(crate) fn outbox(thread_id: &str, cx: &App) -> Vec<PendingMessage> {
     read_outbox(cx, |o| o.pending(thread_id))
@@ -356,6 +388,8 @@ pub struct ThreadPane {
     pub(crate) open_rows: HashSet<String>,
     pub(crate) chosen: HashMap<String, HashMap<usize, Vec<String>>>,
     flush_queued: bool,
+    /// When `feed.flush` last ran, for `schedule_flush`'s leading edge.
+    flushed_at: Option<std::time::Instant>,
     /// Paging older history in above its rows (older_pages.rs).
     older: OlderPages,
     /// In a panel of its own whose tab is behind another: not in front of
@@ -367,6 +401,12 @@ pub struct ThreadPane {
     /// Its last messages' PRs are still to be read ahead, waiting for the
     /// reply streaming in to be whole (`preload_recent_prs`).
     prs_to_preload: bool,
+    /// The find bar over the transcript, while it's up (find.rs).
+    pub(crate) find: Option<find::ThreadFind>,
+    /// Last offscreen flag sent to the composer for the open asks row, kept
+    /// here so `sync_asks_card_offscreen` never reads `composer` synchronously
+    /// inside an update that originated from the composer.
+    asks_card_offscreen_sent: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -377,6 +417,7 @@ impl ThreadPane {
         composer: Entity<Composer>,
         cx: &mut Context<Self>,
     ) -> Self {
+        find::bind_keys(cx);
         let scroller = cx.new(|cx| TranscriptList::new(0, cx));
         // Any scroll or layout change: older rows may be due and where the
         // view is reading is remembered for when the thread is left.
@@ -402,12 +443,15 @@ impl ThreadPane {
             open_rows: HashSet::new(),
             chosen: HashMap::new(),
             flush_queued: false,
+            flushed_at: None,
             older: OlderPages::default(),
             behind: false,
             timing: LoadTiming::default(),
             kept_zoom: None,
             prs_to_preload: false,
             entering: Default::default(),
+            find: None,
+            asks_card_offscreen_sent: false,
             _subs: vec![scrolled],
         };
         // Messages still on their way to it from before it was last open.
@@ -449,12 +493,15 @@ impl ThreadPane {
             open_rows: HashSet::new(),
             chosen: HashMap::new(),
             flush_queued: false,
+            flushed_at: None,
             older: OlderPages::default(),
             behind: false,
             timing: LoadTiming::default(),
             kept_zoom: None,
             prs_to_preload: false,
             entering: Default::default(),
+            find: None,
+            asks_card_offscreen_sent: false,
             _subs: vec![],
         };
         pane._subs.extend(crate::rich_boxes::watch(cx));
@@ -633,6 +680,7 @@ impl ThreadPane {
                         this.scroller
                             .update(cx, |s, cx| s.reset(this.feed.model().rows().len(), cx));
                         this.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+                        this.find_rows_changed(cx);
                     }
                     Err(e) if e.code == -32006 && first => {
                         this.move_load(LoadEvent::NoRecord, cx);
@@ -846,6 +894,7 @@ impl ThreadPane {
                 this.scroller
                     .update(cx, |s, cx| s.reset(this.feed.model().rows().len(), cx));
                 this.restore_memory(memory, cx);
+                this.find_rows_changed(cx);
                 this.mark_seen();
                 this.prs_to_preload = !this.preload_recent_prs(cx);
                 // Paging older rows in is driven by the view reaching the
@@ -990,7 +1039,7 @@ impl ThreadPane {
         }
     }
 
-    /// With the inlinePrs experiment, reads ahead the PRs its last few
+    /// Reads ahead the PRs its last few
     /// messages link to, as the thread shows and as a turn ends: those are
     /// the ones likely to be clicked, and a read takes a second or more
     /// (Mike, 19 Nov). Each is read once while the app runs, from the
@@ -1028,9 +1077,6 @@ impl ThreadPane {
         let app = self.app.clone();
         cx.defer(move |cx| {
             let Some(app) = app.upgrade() else { return };
-            if !crate::pr_view::on(app.read(cx)) {
-                return;
-            }
             let side = app.read(cx).side.clone();
             side.update(cx, |side, cx| {
                 urls.iter().for_each(|url| side.preload_pr(url, cx))
@@ -1207,6 +1253,10 @@ impl ThreadPane {
             return;
         }
         if t.id == self.summary.id {
+            let card_summary_changed = self.summary.is_archived() != t.is_archived()
+                || self.summary.waiting_on_work() != t.waiting_on_work()
+                || self.summary.waiting_on != t.waiting_on
+                || self.summary.is_coordinator() != t.is_coordinator();
             self.summary = t.clone();
             if self.load.is_shown() {
                 self.mark_seen();
@@ -1216,6 +1266,10 @@ impl ThreadPane {
                 // finishing) or none (a turn starting): AppModel+Connection.
                 let change = self.feed.set_loose_ends(self.summary.loose_ends_check());
                 self.apply(change, cx);
+                if card_summary_changed {
+                    self.remeasure_open_asks_row(cx);
+                    self.sync_asks_card_offscreen(cx);
+                }
             }
             self.check_queued(cx);
             cx.notify();
@@ -1280,16 +1334,34 @@ impl ThreadPane {
             return;
         }
         self.flush_queued = true;
+        let wait = self.flushed_at.map_or(Duration::ZERO, |at| {
+            FLUSH_EVERY.saturating_sub(at.elapsed())
+        });
+        if wait.is_zero() {
+            // Quiet for an interval: drawn now, once this update is done, so
+            // a batch of events handled together is still one flush.
+            let this = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                this.update(cx, |this, cx| this.flush(cx)).ok();
+            });
+            return;
+        }
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(FLUSH_EVERY).await;
-            this.update(cx, |this, cx| {
-                this.flush_queued = false;
-                let change = this.feed.flush();
-                this.apply(change, cx);
-            })
-            .ok();
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |this, cx| this.flush(cx)).ok();
         })
         .detach();
+    }
+
+    fn flush(&mut self, cx: &mut Context<Self>) {
+        self.flush_queued = false;
+        // Only a flush that had news counts: one left over from before a
+        // reload mustn't hold back the subscribe's first page.
+        if self.feed.has_pending() {
+            self.flushed_at = Some(std::time::Instant::now());
+        }
+        let change = self.feed.flush();
+        self.apply(change, cx);
     }
 
     fn catch_up(&mut self, after_seq: i64, cx: &mut Context<Self>) {
@@ -1354,6 +1426,8 @@ impl ThreadPane {
                 s.remeasure_items(i..i + 1, cx);
             }
         });
+        self.find_rows_changed(cx);
+        self.sync_asks_card_offscreen(cx);
         cx.notify();
     }
 
@@ -1389,8 +1463,14 @@ impl ThreadPane {
         if self.subagent_id.is_some() {
             return;
         }
+        let had_pending = !self.feed.model().pending().is_empty();
         let change = self.feed.set_pending(outbox(&self.summary.id, cx));
+        let has_pending = !self.feed.model().pending().is_empty();
         self.apply(change, cx);
+        if had_pending != has_pending {
+            self.remeasure_open_asks_row(cx);
+            self.sync_asks_card_offscreen(cx);
+        }
         self.check_queued(cx);
         cx.notify();
     }
@@ -1721,9 +1801,9 @@ impl ThreadPane {
     }
 
     pub(crate) fn request(&mut self, method: &'static str, params: Value, cx: &mut Context<Self>) {
-        let client = self.client.clone();
+        let going = crate::call_action(self.client.clone(), method, params);
         cx.spawn(async move |this, cx| {
-            let res = call(client, method, params).await;
+            let res = going.await;
             this.update(cx, |this, cx| {
                 this.error = res.err().map(|e| e.message);
                 this.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
@@ -1743,9 +1823,9 @@ impl ThreadPane {
         done: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
-        let client = self.client.clone();
+        let going = crate::call_action(self.client.clone(), method, params);
         cx.spawn(async move |this, cx| {
-            let res = call(client, method, params).await;
+            let res = going.await;
             this.update(cx, |this, cx| {
                 let failed = res.is_err();
                 this.error = res.err().map(|e| e.message);
@@ -1781,28 +1861,187 @@ impl ThreadPane {
         cx.notify();
     }
 
-    /// A file's line in the changes card: its diff opens and closes in the model.
-    pub(crate) fn toggle_changed_file(&mut self, key: &str, cx: &mut Context<Self>) {
-        let open = !self.feed.model().is_expanded(key);
-        let change = self.feed.set_expanded(key, open);
-        self.apply(change, cx);
-        cx.notify();
-    }
-
-    /// "Show all" on a changes card's diff: the model's to open.
-    pub(crate) fn show_all_changed(&mut self, key: &str, cx: &mut Context<Self>) {
-        let change = self.feed.set_expanded(key, true);
-        self.apply(change, cx);
+    /// A part of a row that opens and closes by itself (a review finding's
+    /// case, say): its key in `open_rows`, and the row remeasured.
+    pub(crate) fn toggle_part(&mut self, key: &str, row_id: &str, cx: &mut Context<Self>) {
+        if !self.open_rows.remove(key) {
+            self.open_rows.insert(key.to_owned());
+        }
+        if let Some(i) = self.feed.model().index_of(row_id) {
+            self.scroller.update(cx, |s, cx| {
+                s.remeasure_items(i..i + 1, cx);
+            });
+        }
         cx.notify();
     }
 
     /// Older events have been reached, or the list moved: asks for an older
-    /// page when the top is near, and remembers where the view is.
+    /// page when the top is near, keeps the sticky decision bar in sync with
+    /// whether the open asks row is in view, and remembers where the view is.
     fn after_list_change(&mut self, cx: &mut Context<Self>) {
         self.load_older_if_near_top(cx);
+        self.sync_asks_card_offscreen(cx);
         if self.load.is_shown() {
             crate::rows::remember_scroll(&self.summary.id, self.capture_memory(cx));
         }
+    }
+
+    /// Whether the open card (Needs you / Decision or Done) at the bottom of
+    /// the transcript is currently scrolled out of the viewport, so the
+    /// composer shows its slim sticky jump bar and picked chips.
+    pub(crate) fn asks_card_offscreen(&self, cx: &App) -> bool {
+        if !self.load.is_shown() {
+            return false;
+        }
+        let Some(row) = self.feed.model().open_card() else {
+            return false;
+        };
+        let RowContent::Asks(card) = &row.content else {
+            return false;
+        };
+        if card.is_done() && crate::composer_card::done_card_empty_for(&self.summary, card) {
+            return false;
+        }
+        let Some(ix) = self.feed.model().index_of(&row.id) else {
+            return false;
+        };
+        let scroller = self.scroller.read(cx);
+        let viewport = scroller.viewport();
+        if viewport.size.height <= gpui_kit::px(0.) {
+            return false;
+        }
+        if let Some(bounds) = scroller.item_bounds(ix) {
+            return bounds.top() > viewport.bottom() - crate::style::px(32.)
+                || bounds.bottom() < viewport.top() + crate::style::px(32.);
+        }
+        !scroller.at_bottom()
+    }
+
+    /// Pushes `asks_card_offscreen` to the composer only when it actually
+    /// flips, deferred so `apply` (which can run inside a composer update)
+    /// never re-entrantly borrows `self.composer`.
+    pub(crate) fn sync_asks_card_offscreen(&mut self, cx: &mut Context<Self>) {
+        let offscreen = self.asks_card_offscreen(cx);
+        if self.asks_card_offscreen_sent != offscreen {
+            self.asks_card_offscreen_sent = offscreen;
+            let composer = self.composer.downgrade();
+            cx.defer(move |cx| {
+                composer
+                    .update(cx, |c, cx| c.set_asks_card_offscreen(offscreen, cx))
+                    .ok();
+            });
+        }
+    }
+
+    /// Jumps the transcript back down to the open Needs you / Decision card.
+    pub(crate) fn scroll_to_open_card(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.feed.model().open_card() else {
+            return;
+        };
+        let Some(ix) = self.feed.model().index_of(&row.id) else {
+            return;
+        };
+        let count = self.feed.model().rows().len();
+        if ix + 2 >= count {
+            self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        } else {
+            self.scroller
+                .update(cx, |s, cx| s.scroll_to_row(ix, px(0.), cx));
+        }
+        self.sync_asks_card_offscreen(cx);
+        cx.notify();
+    }
+
+    /// Remeasures the open card row in the transcript after card-owned state
+    /// changes (paging, Something else box growth, picture strip, follow-up
+    /// ticks, archive toggle, pending send).
+    pub(crate) fn remeasure_open_asks_row(&mut self, cx: &mut Context<Self>) {
+        let id = self
+            .feed
+            .model()
+            .open_card()
+            .map(|r| r.id.clone())
+            .or_else(|| {
+                self.feed.model().rows().iter().rev().find_map(|r| {
+                    matches!(&r.content, RowContent::Asks(a) if a.is_open).then(|| r.id.clone())
+                })
+            });
+        if let Some(i) = id.and_then(|id| self.feed.model().index_of(&id)) {
+            self.scroller.update(cx, |s, cx| {
+                s.remeasure_items(i..i + 1, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Zero-size post-list watch so a window resize or first paint updates the
+    /// composer's sticky bar if the open card row crossed in or out of view.
+    fn asks_card_visibility_watch(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let open_card = self.feed.model().open_card().is_some_and(|r| {
+            matches!(&r.content, RowContent::Asks(a) if a.is_open && !crate::composer_card::done_card_empty_for(&self.summary, a))
+        });
+        if !open_card {
+            return None;
+        }
+        let pane = cx.weak_entity();
+        Some(
+            canvas(
+                move |_, window, cx| {
+                    let Some(pane) = pane.upgrade() else {
+                        return;
+                    };
+                    let offscreen = pane.read(cx).asks_card_offscreen(cx);
+                    let current = pane.read(cx).asks_card_offscreen_sent;
+                    if offscreen != current {
+                        window.defer(cx, move |_, cx| {
+                            pane.update(cx, |p, cx| p.sync_asks_card_offscreen(cx));
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_0()
+            .into_any_element(),
+        )
+    }
+
+    fn render_transcript_view(&self, bg: Hsla, loading: bool, cx: &mut Context<Self>) -> Div {
+        div()
+            .relative()
+            .size_full()
+            .child(transcript_list(
+                &self.scroller,
+                bg,
+                cx.processor(|this, ix: usize, window, cx| this.render_item(ix, window, cx)),
+                cx,
+            ))
+            .children(self.asks_card_visibility_watch(cx))
+            // A small spinner in the middle of where the transcript
+            // will be, and no words, from the moment it's opened
+            // (DetailView's `ProgressView().controlSize(.small)`
+            // over the transcript while `.loading`).
+            .when(loading, |s| {
+                s.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(self.spinner(16., cx).transcript_loader()),
+                )
+            })
+            // Where an archive's page starts from (archive_flight.rs); a sub-agent's never flies.
+            .when(self.subagent_id.is_none(), |s| {
+                s.child(crate::archive_flight::transcript_mark(cx.entity_id()))
+            })
+    }
+
+    /// Whether `at` lies inside the transcript's visible viewport (used so a
+    /// drop over a scrolled-away Something else box doesn't hit stale bounds).
+    pub(crate) fn transcript_viewport_contains(&self, at: Point<Pixels>, cx: &App) -> bool {
+        self.scroller.read(cx).viewport().contains(&at)
     }
 
     /// Its first page is in (a handover waits for the open thread's).
@@ -2020,6 +2259,7 @@ impl ThreadPane {
             }
         }
         self.keep_outbox(cx);
+        self.find_rows_changed(cx);
         cx.notify();
         if let Some(memory) = self.rows.pending_restore.take() {
             // Keeps paging if its row isn't here yet (`restore_memory`).
@@ -2141,6 +2381,29 @@ impl ThreadPane {
         self.light_row(row_id.to_owned(), cx);
     }
 
+    /// Scrolls to and highlights the transcript row at or just before `target_seq`
+    /// (used by coordinator open-loop Jump links). Falls back to focusing the composer.
+    pub(crate) fn reveal_seq(
+        &mut self,
+        target_seq: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let row_id = self
+            .feed
+            .model()
+            .rows()
+            .iter()
+            .rev()
+            .find(|r| r.seq <= target_seq)
+            .map(|r| r.id.clone());
+        if let Some(id) = row_id {
+            self.reveal_row(&id, window, cx);
+        } else {
+            self.focus_composer(window, cx);
+        }
+    }
+
     /// Lights a row up for a moment so the eye lands on the step (`light`).
     fn light_row(&mut self, row_id: String, cx: &mut Context<Self>) {
         self.rows.lit_row = Some(row_id.clone());
@@ -2257,10 +2520,18 @@ impl ThreadPane {
                 if matches!(row.content, RowContent::Group(_) | RowContent::Tool(_) | RowContent::Reasoning(_)) || row.kind() == threadbear_core::reducer::RowKind::Diff {
                     out["expanded"] = json!(self.row_open(row));
                 }
-                // A review folds only with answered findings to tuck away.
+                // A review folds only with findings to tuck away.
                 if let RowContent::LabReview(review) = &row.content {
                     if review.folds() {
                         out["expanded"] = json!(self.row_open(row));
+                    }
+                }
+                // A schedule's or another thread's message folds to its gist
+                // (rows/folded_message.rs).
+                if let RowContent::User(message) = &row.content {
+                    if message.folds() && self.feed.model().opening_message() != Some(row.id.as_str()) {
+                        out["expanded"] = json!(self.row_open(row));
+                        out["gist"] = json!(message.gist());
                     }
                 }
                 // My message's changed drafts, drawn as chips under its words
@@ -2320,7 +2591,7 @@ impl ThreadPane {
             c.map(|c| json!({ "seq": c.seq, "count": c.ends.len() }))
         };
         let loose_ends = json!({ "summary": ends(self.summary.loose_ends_check().as_ref()), "transcript": ends(self.feed.model().loose_ends()) });
-        json!({ "threadId": self.summary.id, "state": self.load_state(), "error": self.error, "atBottom": scroller.at_bottom(), "hasMoreAbove": self.has_more_above(), "spinner": self.load.view() == View::Spinner, "timing": self.timing_json(), "looseEnds": loose_ends, "rows": rows })
+        json!({ "threadId": self.summary.id, "state": self.load_state(), "error": self.error, "atBottom": scroller.at_bottom(), "hasMoreAbove": self.has_more_above(), "spinner": self.load.view() == View::Spinner, "timing": self.timing_json(), "looseEnds": loose_ends, "threadFind": self.find_dump(), "rows": rows })
     }
 
     /// The Swift dump's names, a failure with its message.
@@ -2406,6 +2677,7 @@ impl ThreadPane {
         &mut self,
         row: &str,
         url: &str,
+        command: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -2419,15 +2691,14 @@ impl ThreadPane {
         else {
             return Err(format!("no row starting {row:?}"));
         };
-        self.link_clicked(url, &row_id, window, cx);
+        self.follow_link(url, &row_id, command, window, cx);
         Ok(())
     }
 
-    /// `expand`/`collapse` with `file` on a changes card, or `all` for a diff.
+    /// `expand`/`collapse` with `all` for a diff.
     pub fn expand_detail(
         &mut self,
         row: &str,
-        file: Option<&Value>,
         all: bool,
         open: bool,
         cx: &mut Context<Self>,
@@ -2442,25 +2713,6 @@ impl ThreadPane {
         let Some(found) = found else {
             return Err(format!("no row starting {row:?}"));
         };
-        if let (RowContent::Changes(changes), Some(file)) = (&found.content, file) {
-            let index = file.as_u64().map(|n| n as usize).or_else(|| {
-                changes
-                    .files
-                    .iter()
-                    .position(|f| Some(f.path.as_str()) == file.as_str())
-            });
-            let Some(changed) = index.and_then(|i| changes.files.get(i)) else {
-                return Err("no such file on that card".into());
-            };
-            let key = threadbear_core::reducer::ChangedFiles::expansion_key(
-                &changes.turn_id,
-                &changed.path,
-            );
-            let change = self.feed.set_expanded(&key, open);
-            self.apply(change, cx);
-            cx.notify();
-            return Ok(());
-        }
         if all {
             let key = threadbear_core::reducer::DiffPreview::all_key(&found.id);
             if open {
@@ -2505,6 +2757,7 @@ impl ThreadPane {
                     this.older.newest_read();
                     this.scroller
                         .update(cx, |s, cx| s.reset(this.feed.model().rows().len(), cx));
+                    this.find_rows_changed(cx);
                     cx.notify();
                 }
             })
@@ -2604,6 +2857,7 @@ impl Render for ThreadPane {
         v_flex()
             .relative()
             .size_full()
+            .map(|el| Self::find_keys(el, cx)) // ⌘F, ⌘G and ⇧⌘G (find.rs)
             // This pane is cached. A platform drag changes App's drag state,
             // not the pane, so typing could leave its drop layer unmounted
             // for the whole drag. Hear the first move even over selectable
@@ -2682,8 +2936,9 @@ impl Render for ThreadPane {
             .when_some(self.error.clone(), |s, e| {
                 s.child(self.render_error_line(e, danger, muted, cx))
             })
-            // Which thread started it, above the transcript (nested threads).
-            .children(self.render_started_strip(cx))
+            // Which thread started it (nested threads), then the find bar
+            // while it's up (find.rs), above the transcript.
+            .children(self.above_transcript(cx))
             .map(|s| match view {
                 // No record of it is a plain note, not something that failed.
                 View::NoRecord => s.child(
@@ -2714,36 +2969,7 @@ impl Render for ThreadPane {
                     )
                 }
                 View::Spinner | View::Transcript => s.child(crate::open_motion::transcript_frame(
-                    div()
-                        .relative()
-                        .size_full()
-                        .child(transcript_list(
-                            &self.scroller,
-                            bg,
-                            cx.processor(|this, ix: usize, window, cx| {
-                                this.render_item(ix, window, cx)
-                            }),
-                            cx,
-                        ))
-                        // A small spinner in the middle of where the transcript
-                        // will be, and no words, from the moment it's opened
-                        // (DetailView's `ProgressView().controlSize(.small)`
-                        // over the transcript while `.loading`).
-                        .when(loading, |s| {
-                            s.child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(self.spinner(16., cx).transcript_loader()),
-                            )
-                        })
-                        // Where an archive's page starts from (archive_flight.rs); a sub-agent's never flies.
-                        .when(self.subagent_id.is_none(), |s| {
-                            s.child(crate::archive_flight::transcript_mark(cx.entity_id()))
-                        }),
+                    self.render_transcript_view(bg, loading, cx),
                     entering,
                 )),
             })

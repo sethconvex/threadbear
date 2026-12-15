@@ -1,4 +1,3 @@
-@swift-pending
 Feature: Tables and lists fit their words
   Background:
     Given the app is connected to a runner with the demo threads
@@ -15,3 +14,20 @@ Feature: Tables and lists fit their words
   Scenario: List items have room between their lines
     When a reply with a short table and a list streams in
     Then the list items have six points between their lines
+
+  @rich.table
+  Scenario: A wide table breaks out symmetrically on a wide window while prose stays narrow
+    When I choose "Collapse Threads" from the menu bar
+    And I make the window wide enough for table breakout
+    And a reply with prose, a wide table and a short table streams in
+    Then the wide table extends past both sides of the prose while the short table stays aligned
+
+  @rich.table
+  Scenario: A wide table keeps readable columns and scrolls sideways on a narrow pane
+    When I narrow the window around the wide table
+    And a reply with prose, a wide table and a short table streams in
+    Then the wide table keeps its headers on one line and overflows sideways instead of crushing them
+    When I swipe sideways over the wide table to reveal its trailing columns
+    Then the wide table scrolls sideways to show its trailing column without starting a page swipe
+    When I hold the middle mouse button over the wide table and drag right
+    Then the wide table scrolls back to show its first column

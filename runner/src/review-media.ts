@@ -1,5 +1,5 @@
-// Videos and HTML pages in design reviews (show_options): the copy the
-// thread keeps, and a still of each. The still is the shot's `image`, which
+// Videos, sounds and HTML pages in design reviews (show_options): the copy
+// the thread keeps, and a still of each (a sound's is its waveform). The still is the shot's `image`, which
 // the window's thumbnails and side-by-side cells show and which a client
 // from before videos and pages shows in their place; `media` is what the
 // window plays or shows on the stage (docs/protocol/events.md, "Design reviews").
@@ -9,8 +9,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { cssUrlCaptures, cutQueryAndHash } from './linear-text.ts';
-import { copyImageInto, readImageInfo, readVideoInfo } from './media.ts';
+import { copyImageInto, readAudioInfo, readImageInfo, readVideoInfo } from './media.ts';
 import type { ImageRef } from './protocol.ts';
+import { copyRegular, readRegular } from './fsutil.ts';
 
 const MAC = process.platform === 'darwin';
 // Longest side of a still, about what the window's stage shows.
@@ -18,10 +19,27 @@ const STILL_PX = 1600;
 // What a page may bring with it from its own folder.
 const maxPageAssets = 100;
 const maxPageAssetBytes = 50 * 1024 * 1024;
+// reviews.ts's limits for the page itself, a clip and a sound.
+const maxPageBytes = 10 * 1024 * 1024;
+const maxVideoBytes = 200 * 1024 * 1024;
+const maxAudioBytes = 100 * 1024 * 1024;
 
-export function copyReviewMedia(dir: string, src: string, kind: 'video' | 'page'): { image: ImageRef; media: ImageRef } {
-  const media = kind === 'video' ? copyVideo(dir, src) : copyPage(dir, src);
+export type ReviewMediaKind = 'video' | 'audio' | 'page';
+
+export function copyReviewMedia(dir: string, src: string, kind: ReviewMediaKind): { image: ImageRef; media: ImageRef } {
+  const media = kind === 'video' ? copyVideo(dir, src) : kind === 'audio' ? copyAudio(dir, src) : copyPage(dir, src);
   return { image: stillOf(dir, media.path, kind), media };
+}
+
+const AUDIO_EXT: Record<string, string> = { 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a', 'audio/aac': 'aac', 'audio/wav': 'wav' };
+
+function copyAudio(dir: string, src: string): ImageRef {
+  const info = readAudioInfo(src);
+  if (!info) throw new Error(`Not a sound: ${path.basename(src)}`);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${crypto.randomUUID()}.${AUDIO_EXT[info.mediaType]}`);
+  copyRegular(src, file, maxAudioBytes);
+  return { path: file, mediaType: info.mediaType };
 }
 
 function copyVideo(dir: string, src: string): ImageRef {
@@ -29,7 +47,7 @@ function copyVideo(dir: string, src: string): ImageRef {
   if (!info) throw new Error(`Not a video: ${path.basename(src)}`);
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `${crypto.randomUUID()}.${info.mediaType === 'video/quicktime' ? 'mov' : 'mp4'}`);
-  fs.copyFileSync(src, file);
+  copyRegular(src, file, maxVideoBytes);
   return { path: file, mediaType: info.mediaType, ...(info.width ? { width: info.width } : {}), ...(info.height ? { height: info.height } : {}) };
 }
 
@@ -42,8 +60,12 @@ function copyPage(dir: string, src: string): ImageRef {
   const into = path.join(dir, crypto.randomUUID());
   fs.mkdirSync(into, { recursive: true });
   const page = path.join(into, path.basename(src));
-  fs.writeFileSync(page, withCharset(fs.readFileSync(src)));
-  const queue = [...namedFiles(fs.readFileSync(src, 'utf8'), root, root)];
+  // Read once, from the open file (readRegular): the path was checked
+  // when the review was made, and could be a named pipe by now.
+  const html = readRegular(src, maxPageBytes);
+  if (!html) throw new Error(`Not a page: ${path.basename(src)}`);
+  fs.writeFileSync(page, withCharset(html));
+  const queue = [...namedFiles(html.toString('utf8'), root, root)];
   const seen = new Set<string>();
   const realRoot = fs.realpathSync(root);
   let bytes = 0;
@@ -62,12 +84,15 @@ function copyPage(dir: string, src: string): ImageRef {
       continue;
     }
     if (!st.isFile() || bytes + st.size > maxPageAssetBytes) continue;
-    bytes += st.size;
+    // What's read counts, not what the name said a moment before.
+    const asset = readRegular(file, maxPageAssetBytes - bytes);
+    if (!asset) continue;
+    bytes += asset.length;
     const out = path.join(into, path.relative(root, file));
     fs.mkdirSync(path.dirname(out), { recursive: true });
-    fs.copyFileSync(file, out);
+    fs.writeFileSync(out, asset);
     // A stylesheet names its own pictures and fonts.
-    if (/\.css$/i.test(file)) for (const named of namedFiles(fs.readFileSync(file, 'utf8'), path.dirname(file), root)) queue.push(named);
+    if (/\.css$/i.test(file)) for (const named of namedFiles(asset.toString('utf8'), path.dirname(file), root)) queue.push(named);
   }
   return { path: page, mediaType: 'text/html' };
 }
@@ -130,14 +155,15 @@ function inside(file: string, root: string): boolean {
   return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
-// A still of the video or page, copied in as a picture. Quick Look on a
-// Mac (a frame of a video, the top of a page); ffmpeg for a video
-// elsewhere; a plain dark card when neither can, so the review still opens.
-function stillOf(dir: string, file: string, kind: 'video' | 'page'): ImageRef {
+// A still of the video, sound or page, copied in as a picture. Quick Look
+// on a Mac (a frame of a video, the top of a page); ffmpeg for a video
+// elsewhere, and for a sound its waveform (Quick Look's is a music note);
+// a plain dark card when none can, so the review still opens.
+function stillOf(dir: string, file: string, kind: ReviewMediaKind): ImageRef {
   fs.mkdirSync(dir, { recursive: true });
   const tmp = fs.mkdtempSync(path.join(dir, '.still-'));
   try {
-    const made = (MAC ? stills.quickLook(file, tmp) : undefined) ?? (kind === 'video' ? stills.ffmpegFrame(file, tmp) : undefined);
+    const made = kind === 'audio' ? stills.ffmpegWaveform(file, tmp) : (MAC ? stills.quickLook(file, tmp) : undefined) ?? (kind === 'video' ? stills.ffmpegFrame(file, tmp) : undefined);
     if (made) return copyImageInto(dir, made);
     const card = path.join(tmp, 'card.png');
     fs.writeFileSync(card, solidPng(16, 9, [24, 24, 27]));
@@ -148,7 +174,7 @@ function stillOf(dir: string, file: string, kind: 'video' | 'page'): ImageRef {
 }
 
 // The makers of stills, an object so a test can stand in for them.
-export const stills = { quickLook, ffmpegFrame };
+export const stills = { quickLook, ffmpegFrame, ffmpegWaveform };
 
 function quickLook(file: string, out: string): string | undefined {
   try {
@@ -176,8 +202,20 @@ function ffmpegFrame(file: string, out: string): string | undefined {
   return undefined;
 }
 
+// A sound's waveform, light on the dark of the card, at a still's size.
+function ffmpegWaveform(file: string, out: string): string | undefined {
+  const made = path.join(out, 'wave.png');
+  const graph = `[0:a:0]aformat=channel_layouts=mono,showwavespic=s=${STILL_PX - 160}x620:colors=0xd4d4d8:scale=sqrt[w];color=c=0x18181b:s=${STILL_PX}x900[bg];[bg][w]overlay=80:140:format=auto`;
+  try {
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', file, '-filter_complex', graph, '-frames:v', '1', made], { stdio: 'ignore', timeout: 30_000 });
+  } catch {
+    return undefined;
+  }
+  return readImageInfo(made)?.width ? made : undefined;
+}
+
 // A PNG of one colour, for the card in place of a still.
-export function solidPng(w: number, h: number, rgb: [number, number, number]): Buffer {
+function solidPng(w: number, h: number, rgb: [number, number, number]): Buffer {
   const table = Array.from({ length: 256 }, (_, n) => {
     let c = n;
     for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
