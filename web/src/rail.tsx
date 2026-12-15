@@ -122,6 +122,8 @@ function GearMenu({ token }: { token: string }) {
           <MenuChoice icon={<Icon.Sun />} label="Always light" on={theme === 'light'} pick={() => pick('light')} />
           <MenuChoice icon={<Icon.Moon />} label="Always dark" on={theme === 'dark'} pick={() => pick('dark')} />
           <hr />
+          {row(close, 'Connected agents', <Icon.Link />, () => go('/connect'))}
+          <hr />
           <div className="note-line" title="How long this browser stays signed in">
             <Icon.Globe />
             {me ? `Signed in until ${day(me.expiresAt)}` : 'Signed in on this browser'}

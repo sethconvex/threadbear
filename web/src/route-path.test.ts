@@ -19,6 +19,12 @@ test('a bad escape is the list, not an error that stops the app loading', () => 
   for (const p of ['/s/%zz', '/t/%E0%A4%A', '/projects/%zz', '/projects/%zz/p', '/projects/r/%zz']) assert.deepEqual(parsePath(p), { page: 'list' }, p);
 });
 
+test('/connect is the page that lets an outside agent in', () => {
+  assert.deepEqual(parsePath('/connect'), { page: 'connect' });
+  assert.deepEqual(parsePath('/connect/'), { page: 'connect' });
+  assert.deepEqual(parsePath('/connect/x'), { page: 'list' });
+});
+
 test('/machines is the Machines page, with or without a trailing slash', () => {
   assert.deepEqual(parsePath('/machines'), { page: 'machines' });
   assert.deepEqual(parsePath('/machines/'), { page: 'machines' });

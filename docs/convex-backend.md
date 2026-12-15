@@ -418,6 +418,77 @@ multi-select question's choices go in one string, comma-joined, which is
 what the Mac app sends); `view` and `lastActivityMs` are on every row; a
 `title` change was added to `update`.
 
+## The MCP server
+
+An agent outside Threadbear, such as claude.ai or Claude Code in a
+terminal, reaches threads through `https://<deployment>.convex.site/mcp`.
+Built 14 Dec 2026 (thread c2b29380) with the `@convex-dev/mcp` component,
+which speaks the MCP protocol over HTTP and is its own OAuth 2.1 server.
+`convex/mcp.ts` defines the server and `convex/http.ts` registers its
+routes: `/mcp`, `/mcp/oauth/*` and the `/.well-known/` documents a client
+reads to find them. The guide's "Claude and other agents outside
+Threadbear" is the user's side.
+
+The server has three tools. Each calls an internal function in
+`convex/mcpThreads.ts`, which reads and writes the same rows as the
+phone's API.
+
+- `list_threads({ list?, query?, limit? })` calls `mcpThreads:list`. `list`
+  is `inbox` (the default), `hibernating` or `archived`. `query` matches a
+  thread's title, preview, last request, folder and keywords. It returns at
+  most 100 threads, newest first, and reads at most 1,000 rows of the list.
+- `read_thread({ thread_id, limit?, before_seq? })` calls `mcpThreads:read`.
+  It returns the thread, the open asks on its card as `questions`, and its
+  newest user and assistant messages through `messagePage` in `phone.ts`,
+  so never tool rows. At most 50 messages and about 60,000 characters.
+- `send_message({ thread_id, text, wait_seconds? })` calls `mcpThreads:send`,
+  which queues a `send` command for the thread's runner as `phone:send`
+  does, with the line `[Sent by an agent connected to Threadbear over MCP]`
+  first. The tool then polls `mcpThreads:sent` every 1.5 seconds, for 20
+  seconds unless told otherwise and never more than 45, and returns when
+  the thread has replied and its turn is over. `delivery` is `pending`
+  until the runner applies the command, then `delivered`, or `failed` with
+  the runner's note.
+
+Results are in snake_case and each tool has a `returns` validator, which
+the component publishes as the tool's output schema and enforces.
+
+There are two scopes. `threads:read` covers the first two tools and
+`threads:write` covers `send_message`, so a connection can be read-only. A
+call outside a connection's scopes gets HTTP 403.
+
+This deployment has one owner and no user accounts, so every connection
+acts for the same user id, `owner`. The owner is whoever holds a good
+phone or browser token, as for the phone's API. The component's own
+consent functions look for a signed-in user in `ctx.auth`, which nothing
+here sets, so `mcp.ts` doesn't export them. It exports five functions that
+each take `token` and check it first:
+
+- `mcp:authRequest({ token, requestId })`: the client's name, the host it
+  will be sent back to, and the scopes asked for, for the website's
+  `/connect?request=<id>` page. Null once the request is ten minutes old.
+- `mcp:authorize({ token, requestId, approve })`: Allow or Deny. Returns
+  the address that takes the browser back to the agent.
+- `mcp:connections({ token })`: the server's address, and each connection
+  and API key with its scopes and when it was last used.
+- `mcp:revokeConnection({ token, id })`.
+- `mcp:createApiKey({ token, name, readOnly? })`: a key for
+  `Authorization: Bearer`, returned once. `npx convex run
+  mcp:createApiKeyForUser '{"userId":"owner"}'` makes one from a terminal.
+
+The device flow (an agent that can only make HTTP requests showing a code)
+is off: `deviceFlow: false`.
+
+The risk to know about is a connected agent being talked into sending.
+`read_thread` returns text a thread's agent wrote, which can quote a web
+page, and `send_message` reaches an agent with access to the Mac. The
+write scope, the `destructiveHint` on `send_message` (a client can ask
+before calling it) and the first line of each sent message reduce that
+risk. None of them removes it.
+
+`runner/test/unit/mcp-threads-backend.test.ts` covers the three internal
+functions against the in-memory database.
+
 ## Secret scrubbing (API 47, 5 Nov 2026)
 
 Threadbear had none until now. Today's mirror was nearly clean only because it

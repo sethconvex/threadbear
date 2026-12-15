@@ -2073,6 +2073,44 @@ downloads the new APK to install over the top, still paired. Notifications
 come through Google's Firebase, so a phone without Google Play services
 gets everything but those.
 
+## Claude and other agents outside Threadbear
+<!-- slug: outside-agents -->
+
+Say you're in claude.ai on your phone and want to know how a thread on
+your Mac is getting on, or tell it to run the tests again. Claude can do
+that once it's connected to your Threadbear backend, which is also an MCP
+server. A connected agent has three tools: it lists your threads, reads a
+thread's messages, and sends a thread a message and waits for the reply.
+
+To connect one, open the website's gear menu and choose Connected agents
+(`/connect`). Copy the address there, which ends in `/mcp`, and add it to
+the agent: in claude.ai as a custom connector, in Claude Code with
+`claude mcp add --transport http threadbear <address>`. The agent opens a
+Threadbear page in your browser that names the agent, says where you'll be
+sent back to, and lists the access it asked for. Allow lets it in. The
+browser has to be signed in to the website first (Settings › Phone &
+browser › Open signed in on the Mac).
+
+An agent that takes a key instead of signing in gets one from the same
+page: name it, tick Read only if it should never send, and Make a key.
+The key shows once, with the `claude mcp add` command that uses it.
+
+A message sent this way starts with the line `[Sent by an agent connected
+to Threadbear over MCP]`, so the thread's agent and anyone reading later
+can tell you didn't type it. The thread's agent acts on it with that
+thread's access to your Mac, as it would on a message from your phone. So
+connect only agents you'd trust to type into your threads, and give a
+read-only connection to one that only needs to look. An agent that reads a
+thread also reads whatever that thread quoted from the web, and text like
+that can try to talk it into sending a message.
+
+A connected agent sees the same copy of a thread your phone does: your
+messages and the agent's replies, with no tool output. If the thread's Mac
+is asleep, a sent message waits and goes when the Mac wakes.
+
+The Connected agents page lists each connection and key with when it was
+last used. Disconnect stops it at once.
+
 ## Self-hosting your backend
 <!-- slug: self-hosting -->
 

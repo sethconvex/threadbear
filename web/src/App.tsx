@@ -23,6 +23,7 @@ import { busy, Lists, ResizeHandle, type Row, useSidebarWidth } from './sidebar'
 import { Pop } from './menu';
 import { pastedOf } from './picture-chips';
 import { Rail } from './rail';
+import { ConnectPage } from './connect';
 // Loaded only when it's opened: the viewer's diagrams are most of its size.
 const MachinesPage = lazy(() => import('./machines'));
 import { NewThread, ProjectPage, ProjectsList, RunnerPage, RunnersList, ScheduledList, SchedulePage, UsageList, UsagePage } from './pages';
@@ -48,6 +49,14 @@ export function App() {
         <Suspense fallback={<main className="signin"><p>Loading the machines…</p></main>}>
           <MachinesPage token={token} />
         </Suspense>
+      </Catch>
+    );
+  // An outside agent asking to connect, or the list of those connected: a
+  // page of its own, so the question isn't beside a thread's words.
+  if (route.page === 'connect')
+    return (
+      <Catch key={token}>
+        <ConnectPage token={token} />
       </Catch>
     );
   // Keyed on the token so a fresh sign-in clears an earlier auth error.

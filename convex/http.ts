@@ -14,6 +14,7 @@ import { MAX_RUNNER_UPLOAD_BYTES } from './sync';
 import { PHONE_UPLOADS } from './phone';
 import { takeUpload } from './uploads';
 import { safeDecode, withCard } from './shareCard';
+import { mcp } from './mcp';
 
 const http = httpRouter();
 
@@ -152,6 +153,11 @@ http.route({
     takeUpload(ctx, request, { maxBytes: PHONE_UPLOADS.maxBytes, claim: internal.phone.claimPhoneUpload, finish: internal.phone.finishPhoneUpload, refused: 'upload refused: a bad or used ticket, or a revoked phone' }),
   ),
 });
+
+// The MCP server (mcp.ts): /mcp, its OAuth endpoints under /mcp/oauth/, and
+// the /.well-known/ documents an MCP client reads to find them. Exact
+// paths, so they win over the site's catch-all below.
+mcp.registerRoutes(http);
 
 // The site's own pages go out with NO_FRAMES too. registerStaticRoutes has
 // no option for headers, so it registers onto this stand-in router, which

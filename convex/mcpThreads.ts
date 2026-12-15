@@ -1,0 +1,241 @@
+// What the MCP server's tools (mcp.ts) do to threads: list_threads calls
+// `list`, read_thread calls `read`, and send_message calls `send` and then
+// polls `sent`. All internal, so only mcp.ts reaches them, after the MCP
+// component has checked the caller's token and scope. They read and write
+// what the phone's API does (phone.ts): the mirror's thread and message rows,
+// and a `send` row in `commands` for the thread's runner to apply.
+//
+// Results are shaped for a model to read: few fields, snake_case, and a cap
+// on how much text one call returns.
+import { ConvexError, v } from 'convex/values';
+import { internalMutation, internalQuery, type QueryCtx } from './_generated/server';
+import type { Doc } from './_generated/dataModel';
+import { pageLimit } from './lib';
+import { messagePage, projectOwners, queue, stripThread } from './phone';
+
+// The tools' names for the mirror's three views (schema.ts `views`).
+const LISTS = { inbox: 'inbox', hibernating: 'hibernating', archived: 'den' } as const;
+type ListName = keyof typeof LISTS;
+const listName = v.union(v.literal('inbox'), v.literal('hibernating'), v.literal('archived'));
+
+const LIST_DEFAULT = 20;
+const LIST_MAX = 100;
+// How many of a list's rows a search reads before it stops and says there
+// may be more: a query has a read limit, and thread rows run to a few KB.
+const LIST_SCAN = 1000;
+const READ_DEFAULT = 10;
+const READ_MAX = 50;
+// The most message text one read_thread or send_message answer carries. A
+// mirrored message is up to 8,000 characters, so READ_MAX of them would be
+// 400,000: more than a model should be handed in one tool result.
+const TEXT_BUDGET = 60_000;
+const SEND_MAX = 20_000;
+
+// The first line of every message send_message delivers. The runner applies
+// it as it does a message from the phone, so without this line the thread's
+// agent, and anyone reading the transcript later, would take it for words
+// the user typed.
+export const MCP_PREFIX = '[Sent by an agent connected to Threadbear over MCP]';
+
+const threadSummary = v.object({
+  id: v.string(),
+  title: v.string(),
+  list: listName,
+  // The runner's word for it: running, starting, idle, waiting (for an
+  // approval or answer), error or stopped.
+  status: v.string(),
+  needs_you: v.boolean(),
+  unread: v.boolean(),
+  folder: v.string(),
+  last_activity_at: v.string(),
+  preview: v.optional(v.string()),
+  last_asked: v.optional(v.string()),
+  projects: v.optional(v.array(v.string())),
+  url: v.optional(v.string()),
+});
+
+const threadMessage = v.object({
+  seq: v.number(),
+  role: v.union(v.literal('user'), v.literal('assistant')),
+  text: v.string(),
+  at: v.string(),
+  // The turn's reply, as end_turn wrote it (a `summary` row), rather than
+  // something the agent said along the way.
+  final_reply: v.optional(v.boolean()),
+});
+
+async function summaryOf(doc: Doc<'threads'>, owners: ReturnType<typeof projectOwners>) {
+  // stripThread first, so a thread shows here exactly the fields and
+  // projects the phone is allowed to see.
+  const t = await stripThread(doc, owners);
+  const site = process.env.CONVEX_SITE_URL;
+  const list = (Object.keys(LISTS) as ListName[]).find((name) => LISTS[name] === t.view) ?? 'inbox';
+  return {
+    id: t.threadId,
+    title: t.title,
+    list,
+    status: t.status,
+    needs_you: t.needsYou,
+    unread: t.unread,
+    folder: t.cwd,
+    last_activity_at: t.lastActivityAt,
+    ...(t.preview ? { preview: t.preview } : {}),
+    ...(t.asked ? { last_asked: t.asked } : {}),
+    ...(t.projects?.length ? { projects: t.projects.map((p) => p.title) } : {}),
+    ...(site ? { url: `${site}/t/${encodeURIComponent(t.threadId)}` } : {}),
+  };
+}
+
+async function threadById(ctx: QueryCtx, threadId: string): Promise<Doc<'threads'>> {
+  const t = await ctx.db
+    .query('threads')
+    .withIndex('by_threadId', (q) => q.eq('threadId', threadId))
+    .unique();
+  if (!t) throw new ConvexError(`No thread with id "${threadId.slice(0, 80)}". Call list_threads to get thread ids.`);
+  return t;
+}
+
+// The words a search looks through: what the row shows, and the librarian's keywords.
+const searchable = (t: Doc<'threads'>) => [t.title, t.preview, t.asked ?? '', t.keywords ?? '', t.cwd].join('\n').toLowerCase();
+
+// The tools' results, which mcp.ts also gives the MCP component as each
+// tool's `returns`: it publishes them as the tool's output schema and refuses
+// a result that has any other field.
+export const threadList = v.object({ threads: v.array(threadSummary), more: v.boolean() });
+
+export const list = internalQuery({
+  args: { list: v.optional(listName), query: v.optional(v.string()), limit: v.optional(v.number()) },
+  returns: threadList,
+  handler: async (ctx, args) => {
+    const want = pageLimit(args.limit, LIST_DEFAULT, LIST_MAX);
+    const words = args.query?.trim().toLowerCase();
+    const view = LISTS[args.list ?? 'inbox'];
+    const owners = projectOwners(ctx);
+    const threads = [];
+    let read = 0;
+    let more = false;
+    for await (const t of ctx.db.query('threads').withIndex('by_view_activity', (q) => q.eq('view', view)).order('desc')) {
+      if (++read > LIST_SCAN) {
+        more = true;
+        break;
+      }
+      if (words && !searchable(t).includes(words)) continue;
+      if (threads.length >= want) {
+        more = true;
+        break;
+      }
+      threads.push(await summaryOf(t, owners));
+    }
+    return { threads, more };
+  },
+});
+
+// The newest of `rows` (oldest first) whose text fits TEXT_BUDGET, always at
+// least one, and whether any were left out.
+function withinBudget<T extends { text: string }>(rows: T[]): { kept: T[]; cut: boolean } {
+  let chars = 0;
+  let from = rows.length;
+  while (from > 0 && (from === rows.length || chars + rows[from - 1]!.text.length <= TEXT_BUDGET)) chars += rows[--from]!.text.length;
+  return { kept: rows.slice(from), cut: from > 0 };
+}
+
+type TextRow = { seq: number; role: 'user' | 'assistant'; text: string; at: string; final_reply?: boolean };
+
+// A thread's user and assistant rows from messagePage (phone.ts), which
+// already looks past tool rows and login notes.
+async function textRows(ctx: QueryCtx, threadId: string, limit: number, beforeSeq?: number): Promise<{ rows: TextRow[]; hasMore: boolean }> {
+  const page = await messagePage(ctx, { threadId, limit, noImages: true, ...(beforeSeq !== undefined ? { beforeSeq } : {}) });
+  const rows: TextRow[] = [];
+  for (const m of page.messages) if (m.role === 'user' || m.role === 'assistant') rows.push({ seq: m.seq, role: m.role, text: m.text, at: m.at, ...(m.summary ? { final_reply: true } : {}) });
+  return { rows, hasMore: page.hasMore };
+}
+
+export const readResult = v.object({
+  thread: v.object({
+    ...threadSummary.fields,
+    // The open card of asks from the agent's end_turn: what it is waiting
+    // for the user to decide.
+    questions: v.optional(v.array(v.object({ question: v.string(), options: v.optional(v.array(v.string())) }))),
+  }),
+  messages: v.array(threadMessage),
+  has_more: v.boolean(),
+});
+
+export const read = internalQuery({
+  args: { threadId: v.string(), limit: v.optional(v.number()), beforeSeq: v.optional(v.number()) },
+  returns: readResult,
+  handler: async (ctx, { threadId, limit, beforeSeq }) => {
+    const t = await threadById(ctx, threadId);
+    if (beforeSeq !== undefined && !Number.isFinite(beforeSeq)) throw new ConvexError('before_seq must be a number.');
+    const { rows, hasMore } = await textRows(ctx, threadId, pageLimit(limit, READ_DEFAULT, READ_MAX), beforeSeq);
+    const { kept, cut } = withinBudget(rows);
+    const questions = (t.asks ?? []).filter((a) => !a.ticked).map((a) => ({ question: a.action, ...(a.options?.length ? { options: a.options } : {}) }));
+    return {
+      thread: { ...(await summaryOf(t, projectOwners(ctx))), ...(questions.length ? { questions } : {}) },
+      messages: kept,
+      has_more: hasMore || cut,
+    };
+  },
+});
+
+export const send = internalMutation({
+  args: { threadId: v.string(), text: v.string() },
+  // afterSeq: the thread's newest message when this was queued, so `sent`
+  // can tell what the thread said afterwards.
+  returns: v.object({ commandId: v.id('commands'), afterSeq: v.number() }),
+  handler: async (ctx, args) => {
+    const t = await threadById(ctx, args.threadId);
+    const text = args.text.trim();
+    if (!text) throw new ConvexError('text is empty: say what to tell the thread.');
+    if (text.length > SEND_MAX) throw new ConvexError('text is too long: at most 20,000 characters.');
+    const newest = await ctx.db
+      .query('messages')
+      .withIndex('by_thread_seq', (q) => q.eq('threadId', args.threadId))
+      .order('desc')
+      .first();
+    const commandId = await queue(ctx, t.runnerId, 'send', args.threadId, { text: `${MCP_PREFIX}\n\n${text}` });
+    return { commandId, afterSeq: newest?.seq ?? 0 };
+  },
+});
+
+// How many of the thread's newest text rows `sent` looks at for the reply.
+const SENT_ROWS = 30;
+const BUSY = new Set(['running', 'starting']);
+
+// Where a send_message has got to. `delivery` is the command's: pending
+// until the thread's runner has applied it (a Mac that is asleep takes it
+// when it wakes), then delivered, or failed with the runner's reason.
+// `replied` is true once the thread has answered and its turn is over;
+// `messages` are the agent's words since the sent message.
+export const sentResult = v.object({
+  delivery: v.union(v.literal('pending'), v.literal('delivered'), v.literal('failed')),
+  note: v.optional(v.string()),
+  status: v.string(),
+  replied: v.boolean(),
+  messages: v.array(threadMessage),
+});
+
+export const sent = internalQuery({
+  args: { threadId: v.string(), commandId: v.id('commands'), afterSeq: v.number() },
+  returns: sentResult,
+  handler: async (ctx, { threadId, commandId, afterSeq }) => {
+    const t = await threadById(ctx, threadId);
+    const c = await ctx.db.get('commands', commandId);
+    // A command is deleted some time after it finishes (sync:pruneFiles).
+    const delivery: 'pending' | 'delivered' | 'failed' = !c || c.state === 'done' ? 'delivered' : c.state === 'failed' ? 'failed' : 'pending';
+    const { rows } = await textRows(ctx, threadId, SENT_ROWS);
+    const since = rows.filter((m) => m.seq > afterSeq);
+    // The sent message as the runner mirrored it back, when it has: replies
+    // are what the agent said after it, not the end of a turn that was
+    // still running when it arrived.
+    const mine = since.find((m) => m.role === 'user' && m.text.startsWith(MCP_PREFIX));
+    const replies = since.filter((m) => m.role === 'assistant' && m.seq > (mine?.seq ?? afterSeq));
+    return {
+      delivery,
+      ...(c?.note && delivery === 'failed' ? { note: c.note } : {}),
+      status: t.status,
+      replied: delivery === 'delivered' && replies.length > 0 && !BUSY.has(t.status),
+      messages: withinBudget(replies).kept,
+    };
+  },
+});

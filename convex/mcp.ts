@@ -1,0 +1,211 @@
+// Threadbear as an MCP server, so an agent outside it (claude.ai, Claude
+// Code in a terminal, Claude Desktop) can list threads, read them and send
+// them messages. The server is `https://<deployment>.convex.site/mcp`;
+// http.ts registers its routes. docs/convex-backend.md, "The MCP server".
+//
+// @convex-dev/mcp does the protocol and the OAuth 2.1 sign-in that claude.ai
+// connectors use: it sends the browser to the website's /connect page
+// (web/src/connect.tsx), which shows who is asking and calls `authorize`
+// below. The tools themselves are the internal functions in mcpThreads.ts.
+//
+// Who a connection acts for: this deployment has one owner and no user
+// accounts. A phone or browser proves it is the owner's with a token
+// (tokens.ts), and any good token sees every thread. So every connection
+// acts for the same user id, OWNER, and the functions here that approve,
+// list or revoke connections take a browser token and check it first.
+import { McpServer, tool } from '@convex-dev/mcp';
+import { ConvexError, v } from 'convex/values';
+import { components, internal } from './_generated/api';
+import { action, mutation, query, type ActionCtx } from './_generated/server';
+import { checkPhoneToken } from './lib';
+import { readResult, sentResult, threadList } from './mcpThreads';
+
+const OWNER = 'owner';
+
+const READ = 'threads:read';
+const WRITE = 'threads:write';
+// What each scope lets a connection do, as the /connect page words it.
+const SCOPES = {
+  [READ]: 'See your threads and read their messages',
+  [WRITE]: 'Send messages to your threads, which their agents act on',
+} as const;
+
+// send_message waits this long for the thread's reply unless told otherwise,
+// and never longer than WAIT_MAX_SECONDS: the whole wait is one HTTP action,
+// and an MCP client gives up on a tool call that takes too long.
+const WAIT_DEFAULT_SECONDS = 20;
+const WAIT_MAX_SECONDS = 45;
+const POLL_MS = 1500;
+
+// The type is written out because TypeScript otherwise goes round in a
+// circle: the tools call internal.mcpThreads, whose type comes from the
+// generated api, which includes this file's exports.
+export const mcp: McpServer = new McpServer(components.mcp, {
+  name: 'threadbear',
+  title: 'Threadbear',
+  version: '1.0.0',
+  instructions:
+    "Threadbear runs the user's coding-agent threads on their own computers. Each thread is a conversation with an agent working in a folder there. Use list_threads to find a thread and get its id, read_thread to see what it said, and send_message to tell its agent something. A message is acted on by that agent with the user's own access to that computer, so send only what the user asked you to. A thread's computer can be asleep: the message then waits and is delivered when it wakes.",
+  consentUrl: `${process.env.CONVEX_SITE_URL}/connect`,
+  // Only the redirect flow, which claude.ai and Claude Code use. The device
+  // flow (an agent that can only make HTTP requests showing the user a
+  // code) needs a second kind of consent page, and nothing here needs it.
+  deviceFlow: false,
+  scopes: SCOPES,
+  tools: {
+    list_threads: tool({
+      description:
+        "List the user's Threadbear threads, most recently active first. `list` picks which: inbox (the default: threads in use), hibernating (snoozed until later) or archived. `query` keeps only threads whose title, last reply, last request, folder or keywords contain those words. Returns each thread's id, title, status (running, starting, idle, waiting, error or stopped), whether it needs the user, and its folder. `more` is true when there are further matches: narrow the query or raise `limit` (at most 100).",
+      args: {
+        list: v.optional(v.union(v.literal('inbox'), v.literal('hibernating'), v.literal('archived'))),
+        query: v.optional(v.string()),
+        limit: v.optional(v.number()),
+      },
+      returns: threadList,
+      annotations: { title: 'List threads', readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      scope: READ,
+      handler: (ctx, args) => ctx.runQuery(internal.mcpThreads.list, args),
+    }),
+    read_thread: tool({
+      description:
+        "Read one thread: its title and status, any questions its agent is waiting for the user to answer, and its newest messages, oldest first. Only what the user and the agent wrote, not tool output. `limit` is how many messages (default 10, at most 50); long threads are also cut at about 60,000 characters. When `has_more` is true, call again with `before_seq` set to the first returned message's seq for the ones before it. A message with `final_reply` is the agent's answer at the end of a turn.",
+      args: { thread_id: v.string(), limit: v.optional(v.number()), before_seq: v.optional(v.number()) },
+      returns: readResult,
+      annotations: { title: 'Read a thread', readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      scope: READ,
+      handler: (ctx, args) => ctx.runQuery(internal.mcpThreads.read, { threadId: args.thread_id, ...(args.limit !== undefined ? { limit: args.limit } : {}), ...(args.before_seq !== undefined ? { beforeSeq: args.before_seq } : {}) }),
+    }),
+    send_message: tool({
+      description:
+        "Send a message to a thread's agent, as the user would type it, and wait for the reply. The agent acts on it with the user's access to their computer, so only send what the user asked for. Waits up to `wait_seconds` (default 20, at most 45). If `replied` is true, `messages` holds the agent's reply. If not, the agent is still working or the computer is asleep (`delivery` is pending): call read_thread later to get the reply, and do not send the message again.",
+      args: { thread_id: v.string(), text: v.string(), wait_seconds: v.optional(v.number()) },
+      returns: sentResult,
+      annotations: { title: 'Message a thread', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      scope: WRITE,
+      handler: async (ctx, args) => {
+        const wait = args.wait_seconds === undefined || !Number.isFinite(args.wait_seconds) ? WAIT_DEFAULT_SECONDS : Math.max(0, Math.min(WAIT_MAX_SECONDS, args.wait_seconds));
+        const { commandId, afterSeq } = await ctx.runMutation(internal.mcpThreads.send, { threadId: args.thread_id, text: args.text });
+        const until = Date.now() + wait * 1000;
+        for (;;) {
+          const now = await ctx.runQuery(internal.mcpThreads.sent, { threadId: args.thread_id, commandId, afterSeq });
+          if (now.replied || now.delivery === 'failed' || Date.now() + POLL_MS > until) return now;
+          await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+        }
+      },
+    }),
+  },
+});
+
+// The component's own consent functions (McpServer.api) find the signed-in
+// user through ctx.auth, which this deployment doesn't use. So none of them
+// is exported. The functions below check the caller's browser token first,
+// then ask the component directly for OWNER's requests and connections.
+
+// What the /connect page shows before the owner decides: who is asking (the
+// name is the client's own claim, so the page says where it will be sent
+// back to as well), and what for. Null for a request that isn't there or is
+// more than ten minutes old.
+export const authRequest = query({
+  args: { token: v.string(), requestId: v.string() },
+  returns: v.union(
+    v.null(),
+    v.object({
+      clientName: v.optional(v.string()),
+      redirectHost: v.optional(v.string()),
+      status: v.union(v.literal('pending'), v.literal('approved'), v.literal('denied')),
+      scopes: v.array(v.object({ name: v.string(), description: v.string() })),
+    }),
+  ),
+  handler: async (ctx, { token, requestId }) => {
+    await checkPhoneToken(ctx, token);
+    const r = await ctx.runQuery(components.mcp.oauth.getAuthRequest, { requestId });
+    // A device-flow request can't exist while deviceFlow is off; if one
+    // ever does, this page has no way to confirm its code, so it isn't shown.
+    if (!r || r.kind !== 'redirect') return null;
+    let redirectHost: string | undefined;
+    try {
+      redirectHost = r.redirectUri ? new URL(r.redirectUri).host : undefined;
+    } catch {
+      redirectHost = undefined;
+    }
+    return {
+      ...(r.clientName ? { clientName: r.clientName } : {}),
+      ...(redirectHost ? { redirectHost } : {}),
+      status: r.status,
+      scopes: r.scopes.map((name) => ({ name, description: SCOPES[name as keyof typeof SCOPES] ?? name })),
+    };
+  },
+});
+
+// McpServer.api's `authorize` makes the one-use code, records the decision
+// and builds the address that takes the browser back to the agent. It's the
+// one consent function with no component function to call in its place, so
+// `authorize` below runs its handler (`_handler` is the function a
+// registered Convex function was made from; http.ts wraps static-hosting's
+// routes the same way) after checking the token. getUserId answers OWNER
+// without looking at ctx.auth, which is why the function itself must never
+// be exported.
+const componentAuthorize = (mcp.api({ getUserId: async () => OWNER }).authorize as unknown as { _handler?: (ctx: ActionCtx, args: { requestId: string; approve: boolean }) => Promise<{ redirectUrl: string | null }> })._handler;
+// A newer Convex without _handler fails the deploy here, rather than leaving
+// a consent page that can't approve.
+if (typeof componentAuthorize !== 'function') throw new Error("@convex-dev/mcp's authorize can't be run after a token check: its handler isn't exposed");
+
+// Allow or Deny on the /connect page. Returns where to send the browser:
+// back to the agent, with a one-use code when it was allowed.
+export const authorize = action({
+  args: { token: v.string(), requestId: v.string(), approve: v.boolean() },
+  returns: v.object({ redirectUrl: v.string() }),
+  handler: async (ctx, { token, requestId, approve }): Promise<{ redirectUrl: string }> => {
+    await ctx.runQuery(internal.phone.phoneTokenOk, { token });
+    const { redirectUrl } = await componentAuthorize(ctx, { requestId, approve });
+    // Null only for a device-flow request, and deviceFlow is off.
+    if (!redirectUrl) throw new ConvexError({ kind: 'invalid', message: 'This kind of connection request is not supported.' });
+    return { redirectUrl };
+  },
+});
+
+// The agents connected now and the API keys made, for the website's
+// Connected agents page, and this server's address to give an agent.
+export const connections = query({
+  args: { token: v.string() },
+  returns: v.object({
+    url: v.string(),
+    connections: v.array(v.object({ id: v.string(), kind: v.union(v.literal('oauth'), v.literal('apiKey')), name: v.string(), scopes: v.array(v.string()), createdAt: v.number(), lastUsedAt: v.optional(v.number()) })),
+  }),
+  handler: async (ctx, { token }) => {
+    await checkPhoneToken(ctx, token);
+    const grants = await ctx.runQuery(components.mcp.grants.list, { userId: OWNER });
+    return {
+      url: mcp.resource,
+      connections: grants.map((g) => ({ id: g._id, kind: g.kind, name: g.name, scopes: g.scopes, createdAt: g._creationTime, ...(g.lastUsedAt !== undefined ? { lastUsedAt: g.lastUsedAt } : {}) })),
+    };
+  },
+});
+
+// Disconnect on that page: the connection's tokens stop working at once.
+export const revokeConnection = mutation({
+  args: { token: v.string(), id: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { token, id }) => {
+    await checkPhoneToken(ctx, token);
+    await ctx.runMutation(components.mcp.grants.revoke, { userId: OWNER, grantId: id });
+    return null;
+  },
+});
+
+// The component's own way to make an API key for a user id: internal, so
+// only `createApiKey` below and `npx convex run` reach it.
+export const { createApiKeyForUser } = mcp.internalApi();
+
+// An API key for an agent that takes a bearer token instead of signing in
+// through the browser (`claude mcp add --header "Authorization: Bearer …"`).
+// The key is in this reply and nowhere else: only its hash is stored.
+export const createApiKey = action({
+  args: { token: v.string(), name: v.string(), readOnly: v.optional(v.boolean()) },
+  returns: v.object({ apiKey: v.string(), url: v.string() }),
+  handler: async (ctx, { token, name, readOnly }): Promise<{ apiKey: string; url: string }> => {
+    await ctx.runQuery(internal.phone.phoneTokenOk, { token });
+    const made: { apiKey: string; url: string } = await ctx.runAction(internal.mcp.createApiKeyForUser, { userId: OWNER, name, ...(readOnly ? { scopes: [READ] } : {}) });
+    return { apiKey: made.apiKey, url: made.url };
+  },
+});

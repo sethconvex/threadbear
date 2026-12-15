@@ -17,6 +17,8 @@ import type * as boxStates from "../boxStates.js";
 import type * as boxes from "../boxes.js";
 import type * as clearMachine from "../clearMachine.js";
 import type * as clearStates from "../clearStates.js";
+import type * as cloudTokenMachine from "../cloudTokenMachine.js";
+import type * as cloudTokenStates from "../cloudTokenStates.js";
 import type * as commandMachine from "../commandMachine.js";
 import type * as commandStates from "../commandStates.js";
 import type * as crons from "../crons.js";
@@ -24,13 +26,13 @@ import type * as devices from "../devices.js";
 import type * as http from "../http.js";
 import type * as lib from "../lib.js";
 import type * as machines from "../machines.js";
+import type * as mcp from "../mcp.js";
+import type * as mcpThreads from "../mcpThreads.js";
 import type * as memorySync from "../memorySync.js";
 import type * as migrations from "../migrations.js";
 import type * as moveMachine from "../moveMachine.js";
 import type * as moveStates from "../moveStates.js";
 import type * as moves from "../moves.js";
-import type * as requestMachine from "../requestMachine.js";
-import type * as requestStates from "../requestStates.js";
 import type * as phone from "../phone.js";
 import type * as projectHeads from "../projectHeads.js";
 import type * as projectNotes from "../projectNotes.js";
@@ -41,16 +43,23 @@ import type * as pushTargets from "../pushTargets.js";
 import type * as pushText from "../pushText.js";
 import type * as redaction from "../redaction.js";
 import type * as relay from "../relay.js";
+import type * as relayInstallMachine from "../relayInstallMachine.js";
+import type * as relayInstallStates from "../relayInstallStates.js";
+import type * as requestMachine from "../requestMachine.js";
+import type * as requestStates from "../requestStates.js";
 import type * as runnerAccess from "../runnerAccess.js";
 import type * as share from "../share.js";
 import type * as shareCard from "../shareCard.js";
 import type * as shareRekey from "../shareRekey.js";
+import type * as stepping from "../stepping.js";
 import type * as sync from "../sync.js";
 import type * as tokens from "../tokens.js";
 import type * as uploads from "../uploads.js";
 import type * as version from "../version.js";
 import type * as viewer from "../viewer.js";
 import type * as wakes from "../wakes.js";
+import type * as webPush from "../webPush.js";
+import type * as webPushEndpoint from "../webPushEndpoint.js";
 
 import type {
   ApiFromModules,
@@ -68,6 +77,8 @@ declare const fullApi: ApiFromModules<{
   boxes: typeof boxes;
   clearMachine: typeof clearMachine;
   clearStates: typeof clearStates;
+  cloudTokenMachine: typeof cloudTokenMachine;
+  cloudTokenStates: typeof cloudTokenStates;
   commandMachine: typeof commandMachine;
   commandStates: typeof commandStates;
   crons: typeof crons;
@@ -75,13 +86,13 @@ declare const fullApi: ApiFromModules<{
   http: typeof http;
   lib: typeof lib;
   machines: typeof machines;
+  mcp: typeof mcp;
+  mcpThreads: typeof mcpThreads;
   memorySync: typeof memorySync;
   migrations: typeof migrations;
   moveMachine: typeof moveMachine;
   moveStates: typeof moveStates;
   moves: typeof moves;
-  requestMachine: typeof requestMachine;
-  requestStates: typeof requestStates;
   phone: typeof phone;
   projectHeads: typeof projectHeads;
   projectNotes: typeof projectNotes;
@@ -92,16 +103,23 @@ declare const fullApi: ApiFromModules<{
   pushText: typeof pushText;
   redaction: typeof redaction;
   relay: typeof relay;
+  relayInstallMachine: typeof relayInstallMachine;
+  relayInstallStates: typeof relayInstallStates;
+  requestMachine: typeof requestMachine;
+  requestStates: typeof requestStates;
   runnerAccess: typeof runnerAccess;
   share: typeof share;
   shareCard: typeof shareCard;
   shareRekey: typeof shareRekey;
+  stepping: typeof stepping;
   sync: typeof sync;
   tokens: typeof tokens;
   uploads: typeof uploads;
   version: typeof version;
   viewer: typeof viewer;
   wakes: typeof wakes;
+  webPush: typeof webPush;
+  webPushEndpoint: typeof webPushEndpoint;
 }>;
 
 /**
@@ -133,4 +151,5 @@ export declare const internal: FilterApi<
 export declare const components: {
   staticHosting: import("@convex-dev/static-hosting/_generated/component.js").ComponentApi<"staticHosting">;
   stateMachines: import("@convex-dev/state-machines/_generated/component.js").ComponentApi<"stateMachines">;
+  mcp: import("@convex-dev/mcp/_generated/component.js").ComponentApi<"mcp">;
 };

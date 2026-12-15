@@ -7,7 +7,9 @@ export type RailView = 'scheduled' | 'projects' | 'runners' | 'usage';
 // one (Daybreak finding 141). An address with the id alone, from before,
 // has no runnerId, and its page says the project's gone.
 // machines: the backend's state machines (machines.tsx), for the deployment's owner.
-export type Route = { page: 'list' } | { page: 'new' } | { page: 'machines' } | { page: 'thread'; threadId: string } | { page: 'share'; slug: string } | { page: RailView; id?: string; runnerId?: string };
+// connect: letting an outside agent in to the MCP server, and the list of
+// those let in (connect.tsx). The request it's about is in the query string.
+export type Route = { page: 'list' } | { page: 'new' } | { page: 'machines' } | { page: 'connect' } | { page: 'thread'; threadId: string } | { page: 'share'; slug: string } | { page: RailView; id?: string; runnerId?: string };
 
 // A path part as text, or undefined for a bad % escape (/s/%zz): that's the
 // list, as decodeURIComponent throwing there stopped the app loading at all.
@@ -32,6 +34,7 @@ export function parsePath(pathname: string): Route {
   }
   if (/^\/new\/?$/.test(pathname)) return { page: 'new' };
   if (/^\/machines\/?$/.test(pathname)) return { page: 'machines' };
+  if (/^\/connect\/?$/.test(pathname)) return { page: 'connect' };
   const p = pathname.match(/^\/projects\/([^/]+)\/([^/]+)\/?$/);
   if (p) {
     const runnerId = decode(p[1]);
