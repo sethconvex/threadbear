@@ -2091,6 +2091,10 @@ sent back to, and lists the access it asked for. Allow lets it in. The
 browser has to be signed in to the website first (Settings › Phone &
 browser › Open signed in on the Mac).
 
+Some apps open that page in a browser of their own, which isn't signed in.
+The page then gives you a link to open in the browser you use for the
+website. Press Allow there, and the app's page carries on by itself.
+
 An agent that takes a key instead of signing in gets one from the same
 page: name it, tick Read only if it should never send, and Make a key.
 The key shows once, with the `claude mcp add` command that uses it.

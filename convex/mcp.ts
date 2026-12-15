@@ -153,14 +153,18 @@ if (typeof componentAuthorize !== 'function') throw new Error("@convex-dev/mcp's
 // Allow or Deny on the /connect page. Returns where to send the browser:
 // back to the agent, with a one-use code when it was allowed.
 export const authorize = action({
-  args: { token: v.string(), requestId: v.string(), approve: v.boolean() },
-  returns: v.object({ redirectUrl: v.string() }),
-  handler: async (ctx, { token, requestId, approve }): Promise<{ redirectUrl: string }> => {
+  // elsewhere: this browser isn't the one the agent's sign-in started in
+  // (mcpHandoff.ts), so the address is saved for that one and not returned.
+  args: { token: v.string(), requestId: v.string(), approve: v.boolean(), elsewhere: v.optional(v.boolean()) },
+  returns: v.object({ redirectUrl: v.union(v.string(), v.null()) }),
+  handler: async (ctx, { token, requestId, approve, elsewhere }): Promise<{ redirectUrl: string | null }> => {
     await ctx.runQuery(internal.phone.phoneTokenOk, { token });
     const { redirectUrl } = await componentAuthorize(ctx, { requestId, approve });
     // Null only for a device-flow request, and deviceFlow is off.
     if (!redirectUrl) throw new ConvexError({ kind: 'invalid', message: 'This kind of connection request is not supported.' });
-    return { redirectUrl };
+    if (!elsewhere) return { redirectUrl };
+    await ctx.runMutation(internal.mcpHandoff.save, { requestId, redirectUrl });
+    return { redirectUrl: null };
   },
 });
 

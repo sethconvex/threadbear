@@ -965,6 +965,13 @@ export const appSchema = defineSchema({
   // One-use pairing codes (API 80, tokens.ts): what the Mac's QR code
   // carries in place of a token. Only the code's SHA-256; the phone trades
   // the code for a token with tokens:claim within ten minutes, once.
+  // An MCP connection decided in a second browser, waiting a minute for the
+  // browser that started it (mcpHandoff.ts). requestHash is the SHA-256 of
+  // the component's request id.
+  mcpHandoffs: defineTable({ requestHash: v.string(), redirectUrl: v.string(), expiresAt: v.number() })
+    .index('by_request', ['requestHash'])
+    .index('by_expiresAt', ['expiresAt']),
+
   pairingCodes: defineTable({
     hash: v.string(),
     name: v.string(),

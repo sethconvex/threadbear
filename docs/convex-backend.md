@@ -479,6 +479,17 @@ each take `token` and check it first:
 The device flow (an agent that can only make HTTP requests showing a code)
 is off: `deviceFlow: false`.
 
+An app such as Duet opens the consent page in its own built-in browser,
+which isn't signed in, and its sign-in only completes if that same browser
+is sent back to it. Signed out, `/connect?request=<id>` shows a link to
+open in a signed-in browser. Allow there calls `mcp:authorize` with
+`elsewhere: true`, which saves the address back to the agent in
+`mcpHandoffs` for a minute (`convex/mcpHandoff.ts`) and returns none. The
+signed-out page watches `mcpHandoff:ready({ requestId })`, which takes no
+token, and goes to the address when it appears. The address holds the
+agent's one-use code, which only works with the secret the agent kept when
+it started (PKCE).
+
 The risk to know about is a connected agent being talked into sending.
 `read_thread` returns text a thread's agent wrote, which can quote a web
 page, and `send_message` reaches an agent with access to the Mac. The

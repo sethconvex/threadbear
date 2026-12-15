@@ -8,9 +8,13 @@
 // back to. Without a request it lists the connected agents and API keys
 // (mcp:connections), with Disconnect and a form that makes an API key.
 //
-// The page is only for a signed-in browser (App.tsx shows the sign-in page
-// otherwise), since every function it calls takes this browser's token.
-import { useState, type ReactNode } from 'react';
+// Those need a signed-in browser, since the functions take its token. An
+// app's own built-in browser isn't signed in, and the app's sign-in only
+// completes if that same browser is sent back to it. So signed out, a
+// request's page is ConnectSignedOut: it gives a link to open in a signed-in
+// browser, where Allow saves the way back (convex/mcpHandoff.ts) instead of
+// following it, and this page follows it when it appears.
+import { useEffect, useState, type ReactNode } from 'react';
 import { useAction, useMutation, useQuery } from 'convex/react';
 import { ConvexError } from 'convex/values';
 import { api } from '../../convex/_generated/api';
@@ -38,8 +42,41 @@ function problem(e: unknown): string {
   return 'Threadbear couldn’t be reached. Check the connection and try again.';
 }
 
+/** The request a /connect address is about, if it names one. */
+export function connectRequestId(): string | null {
+  return new URLSearchParams(location.search).get('request');
+}
+
+// In the address ConnectSignedOut hands to the signed-in browser: Allow
+// there saves the way back for the browser that started, and stays put.
+const ELSEWHERE = 'elsewhere';
+
+export function ConnectSignedOut({ requestId }: { requestId: string }) {
+  const back = useQuery(api.mcpHandoff.ready, { requestId });
+  useEffect(() => {
+    if (back) window.location.assign(back);
+  }, [back]);
+  const link = `${location.origin}/connect?request=${encodeURIComponent(requestId)}&${ELSEWHERE}=1`;
+  return (
+    <Page>
+      <h1>Approve this in your own browser</h1>
+      {back ? (
+        <p>Approved. Going back…</p>
+      ) : (
+        <>
+          <p>This browser isn’t signed in to Threadbear, so it can’t approve the connection. Open this link in a browser that is, such as the one you use for the Threadbear website, and press Allow there.</p>
+          <Copyable text={link} what="the link" />
+          <p className="muted small">
+            <span className="spinner" /> Waiting. This page carries on by itself once you’ve allowed it. The link lasts ten minutes.
+          </p>
+        </>
+      )}
+    </Page>
+  );
+}
+
 export function ConnectPage({ token }: { token: string }) {
-  const requestId = new URLSearchParams(location.search).get('request');
+  const requestId = connectRequestId();
   return requestId ? <Consent token={token} requestId={requestId} /> : <Connections token={token} />;
 }
 
@@ -50,6 +87,16 @@ function Consent({ token, requestId }: { token: string; requestId: string }) {
   // disabled until then, and the page leaves for the agent when it lands.
   const [deciding, setDeciding] = useState<'allow' | 'deny' | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
+  const elsewhere = new URLSearchParams(location.search).has(ELSEWHERE);
+  // Decided here for a request another browser started: what was chosen.
+  const [handedBack, setHandedBack] = useState<'allowed' | 'denied' | null>(null);
+  if (handedBack)
+    return (
+      <Page>
+        <h1>{handedBack === 'allowed' ? 'Allowed' : 'Denied'}</h1>
+        <p className="muted">Go back to the app you were connecting. It carries on by itself.</p>
+      </Page>
+    );
   if (request === undefined)
     return (
       <Page>
@@ -68,8 +115,9 @@ function Consent({ token, requestId }: { token: string; requestId: string }) {
     setDeciding(approve ? 'allow' : 'deny');
     setFailed(null);
     try {
-      const { redirectUrl } = await authorize({ token, requestId, approve });
-      window.location.assign(redirectUrl);
+      const { redirectUrl } = await authorize({ token, requestId, approve, ...(elsewhere ? { elsewhere: true } : {}) });
+      if (redirectUrl) window.location.assign(redirectUrl);
+      else setHandedBack(approve ? 'allowed' : 'denied');
     } catch (e) {
       setFailed(problem(e));
       setDeciding(null);

@@ -27,6 +27,7 @@ import type * as http from "../http.js";
 import type * as lib from "../lib.js";
 import type * as machines from "../machines.js";
 import type * as mcp from "../mcp.js";
+import type * as mcpHandoff from "../mcpHandoff.js";
 import type * as mcpThreads from "../mcpThreads.js";
 import type * as memorySync from "../memorySync.js";
 import type * as migrations from "../migrations.js";
@@ -87,6 +88,7 @@ declare const fullApi: ApiFromModules<{
   lib: typeof lib;
   machines: typeof machines;
   mcp: typeof mcp;
+  mcpHandoff: typeof mcpHandoff;
   mcpThreads: typeof mcpThreads;
   memorySync: typeof memorySync;
   migrations: typeof migrations;

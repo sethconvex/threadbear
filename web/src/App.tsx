@@ -23,7 +23,7 @@ import { busy, Lists, ResizeHandle, type Row, useSidebarWidth } from './sidebar'
 import { Pop } from './menu';
 import { pastedOf } from './picture-chips';
 import { Rail } from './rail';
-import { ConnectPage } from './connect';
+import { ConnectPage, ConnectSignedOut, connectRequestId } from './connect';
 // Loaded only when it's opened: the viewer's diagrams are most of its size.
 const MachinesPage = lazy(() => import('./machines'));
 import { NewThread, ProjectPage, ProjectsList, RunnerPage, RunnersList, ScheduledList, SchedulePage, UsageList, UsagePage } from './pages';
@@ -41,6 +41,9 @@ export function App() {
   const route = useRoute();
   // A shared thread is for anyone, signed in or not.
   if (route.page === 'share') return <SharePage key={route.slug} slug={route.slug} token={token} />;
+  // An agent's own built-in browser, which isn't signed in: it can't approve,
+  // but it can wait while a signed-in browser does (connect.tsx).
+  if (!token && route.page === 'connect' && connectRequestId()) return <ConnectSignedOut requestId={connectRequestId()!} />;
   if (!token) return <SignIn />;
   // The backend's state machines: a page of its own, the viewer filling it.
   if (route.page === 'machines')
