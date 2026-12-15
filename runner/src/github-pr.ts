@@ -593,9 +593,9 @@ export async function listRepoPrs(
 // GitHub is waiting on the signed-in gh account to review. `reviewed` are that
 // account's own open PRs a person has reviewed, which now wait on the author
 // to fix or merge.
-export type ReviewRequest = { url: string; owner: string; repo: string; number: number; title: string; author: string; draft: boolean; requestedAt: string };
-export type ReviewVerdict = 'changes' | 'approved' | 'commented';
-export type ReviewedPr = { url: string; owner: string; repo: string; number: number; title: string; draft: boolean; verdict: ReviewVerdict; by: string[]; reviewedAt: string };
+type ReviewRequest = { url: string; owner: string; repo: string; number: number; title: string; author: string; draft: boolean; requestedAt: string };
+type ReviewVerdict = 'changes' | 'approved' | 'commented';
+type ReviewedPr = { url: string; owner: string; repo: string; number: number; title: string; draft: boolean; verdict: ReviewVerdict; by: string[]; reviewedAt: string };
 export type Reviews = { requests: ReviewRequest[]; reviewed: ReviewedPr[] };
 
 // `requestedAt` is when the review was asked for, which `gh search prs`

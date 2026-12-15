@@ -5,6 +5,7 @@
 # A line whose export has gone or found a user never fails a check:
 #   node scripts/unused-exports.mjs --update
 # rewrites this file from what's found now (and keeps each line's reason).
+convex/mcp.ts:createApiKeyForUser  # createApiKey in the same file calls it as internal.mcp.createApiKeyForUser, and it can be run from a terminal (docs/convex-backend.md)
 convex/memorySync.ts:MEMORY_PATH  # runner/test/unit/memory-sync.test.ts reads this line from the source, to hold the runner's copy of the rule equal to it
 runner/src/adapters/codex/types.ts:ItemNotification  # documents the Codex app-server wire format under its generated name (the file's header); the adapter builds or reads this shape untyped
 runner/src/adapters/codex/types.ts:RpcNotification  # documents the Codex app-server wire format under its generated name (the file's header); the adapter builds or reads this shape untyped

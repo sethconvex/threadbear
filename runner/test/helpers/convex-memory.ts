@@ -104,6 +104,18 @@ const fakes: Record<string, Record<string, unknown>> = {
   './_generated/api': { internal: fnRef(['internal']), api: fnRef(['api']), components: fnRef(['components']) },
   '@convex-dev/state-machines': stateMachines,
   '@convex-dev/static-hosting': { registerStaticRoutes: () => undefined },
+  '@convex-dev/mcp': {
+    McpServer: class {
+      registerRoutes() {}
+      api() {
+        return { authorize: { _handler: async () => ({ redirectUrl: null }) } };
+      }
+      internalApi() {
+        return { createApiKeyForUser: {} };
+      }
+    },
+    tool: (x: unknown) => x,
+  },
 };
 
 const loaded = new Map<string, Record<string, unknown>>();
