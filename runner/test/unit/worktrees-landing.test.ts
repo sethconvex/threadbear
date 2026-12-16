@@ -381,8 +381,8 @@ test('isInsideMacSandbox only flags macOS Seatbelt denial errors', () => {
   assert.equal(isInsideMacSandbox('linux', () => ({ status: 71, stderr: 'sandbox_apply: Operation not permitted' })), false);
 });
 
-test('preflightLand is read-only and ignores main-only format config edits; land --expect-commit runs in a sealed clone immune to live-worktree writes, tag shadowing, and dropped cherry-picks', async () => {
-  const { root, main } = makeRepo();
+test('preflightLand is read-only, and land --expect-commit refuses a dirty tree or another commit and lands one behind main', async () => {
+  const { main } = makeRepo();
   const t = makeBranch(main);
   commit(t.path, { 'a.txt': 'from branch\n' }, 'Branch change');
   commit(main, { 'other.txt': 'from main\n' }, 'Main moved');
@@ -413,6 +413,12 @@ test('preflightLand is read-only and ignores main-only format config edits; land
   assert.equal(ranCheck, false);
   assert.match(wrongCap.err.join('\n'), /changed after approval/);
 
+  assert.equal(await land({ ...t, check: 'true' }, { ...capture().opts, expectCommit: headBefore }), 0);
+  assert.equal(sh(main, 'git log -1 --format=%s'), 'Branch change');
+});
+
+test('preflightLand ignores main-only format config edits, and its --allow-format id is the one land asks for', async () => {
+  const { main } = makeRepo();
   // Finding #2: main changing a format recipe's config file does not make preflightLand demand --allow-format on an unrelated branch.
   commit(main, {
     '.git-blame-ignore-revs': '# format-subject: Format src\n# format-command: true\n# format-paths: src/\n# format-config: fmt.toml\n',
@@ -424,6 +430,23 @@ test('preflightLand is read-only and ignores main-only format config edits; land
   const fmtPrep = await preflightLand(tFmt, capture().opts);
   assert.equal(fmtPrep.status, 'ready', 'main-only fmt.toml edit must not trigger --allow-format refusal');
 
+  // Finding #17: when both main and branch edit fmt.toml cleanly, preflightLand's --allow-format id matches prepare()'s post-rebase id.
+  commit(main, { 'fmt.toml': 'a = 1\n\nb = 2\n' }, 'Seed fmt.toml');
+  const tBothFmt = makeBranch(main, 'both-fmt');
+  commit(tBothFmt.path, { 'fmt.toml': 'a = 1\n\nb = 3\n' }, 'Branch edits b');
+  commit(main, { 'fmt.toml': 'a = 2\n\nb = 2\n' }, 'Main edits a');
+  const bothHead = sh(tBothFmt.path, 'git rev-parse HEAD');
+  const fmtErrCap = capture();
+  const fmtFirst = await preflightLand(tBothFmt, fmtErrCap.opts);
+  assert.equal(fmtFirst.status, 'error');
+  const idMatch = /--allow-format ([0-9a-f]+)/.exec(fmtErrCap.err.join('\n'));
+  assert.ok(idMatch, 'preflightLand must report post-rebase --allow-format id');
+  assert.equal((await preflightLand(tBothFmt, { ...capture().opts, allowFormat: idMatch[1] })).status, 'ready');
+  assert.equal(await land({ ...tBothFmt, check: 'true' }, { ...capture().opts, expectCommit: bothHead, allowFormat: idMatch[1] }), 0);
+});
+
+test('land --expect-commit runs the check in a sealed clone and keeps a commit made meanwhile', async () => {
+  const { root, main } = makeRepo();
   // Finding #5 & #8: runCheck runs inside a fresh standalone run-* dir under sealedRoot (deleted after), so overwriting files in t.path has zero effect, and a concurrent commit B during check is preserved (#9).
   const tSeal = makeBranch(main, 'sealed-check');
   commit(tSeal.path, { 'payload.txt': 'approved-bytes\n' }, 'Approved payload');
@@ -437,7 +460,10 @@ test('preflightLand is read-only and ignores main-only format config edits; land
   assert.ok(seenLines[1].startsWith(fs.realpathSync(sealedRoot) + path.sep), 'check ran inside a fresh run-* dir under sealedRoot');
   assert.equal(fs.readdirSync(sealedRoot).length, 0, 'throwaway sealed run dir is cleaned up in finally');
   assert.equal(sh(tSeal.path, 'git log -1 --format=%s'), 'Concurrent B', 'concurrent commit B arriving during check must be preserved (#9)');
+});
 
+test('land --expect-commit refuses a swapped loose object before the check', async () => {
+  const { main } = makeRepo();
   // Finding #8: swapping a loose blob object in <common>/objects is caught by fsck fetch before checkout/check.
   const tSwap = makeBranch(main, 'swap-obj');
   commit(tSwap.path, { 'swap.txt': 'clean-swap\n' }, 'Clean swap');
@@ -457,7 +483,10 @@ test('preflightLand is read-only and ignores main-only format config edits; land
   fs.writeFileSync(targetObj, origBytes);
   assert.equal(swapCode, 1, 'corrupted/swapped loose object must fail fsck fetch');
   assert.equal(swapCheckRan, false, 'check must not run when loose object hash fails');
+});
 
+test('land --expect-commit is not shadowed by a tag named like its own branch', async () => {
+  const { main } = makeRepo();
   // Finding #10: a tag named `tb-land-pinned` on main cannot shadow the internal branch.
   const tPinnedTag = makeBranch(main, 'pinned-tag');
   commit(tPinnedTag.path, { 'ptag.txt': 'ok\n' }, 'Pinned tag commit');
@@ -466,7 +495,10 @@ test('preflightLand is read-only and ignores main-only format config edits; land
   assert.equal(await land({ ...tPinnedTag, check: 'true' }, { ...capture().opts, expectCommit: ptagHead }), 0);
   sh(tPinnedTag.path, 'git tag -d tb-land-pinned');
   assert.equal(sh(main, 'git log -1 --format=%s'), 'Pinned tag commit');
+});
 
+test('land --dry-run --expect-commit runs the check without moving main', async () => {
+  const { main } = makeRepo();
   // Finding #11: --dry-run --expect-commit runs check without moving main.
   const tDry = makeBranch(main, 'pinned-dry');
   commit(tDry.path, { 'dry.txt': 'dry\n' }, 'Pinned dry commit');
@@ -476,7 +508,10 @@ test('preflightLand is read-only and ignores main-only format config edits; land
   assert.equal(await land({ ...tDry, check: 'true' }, { ...dryCap.opts, expectCommit: dryHead, dryRun: true }), 0);
   assert.equal(sh(main, 'git rev-parse refs/heads/main'), mainBeforeDry, 'pinned --dry-run must not move main');
   assert.match(dryCap.out.join('\n'), /Would land on main/);
+});
 
+test('land --expect-commit copes with commits already cherry-picked onto main', async () => {
+  const { main } = makeRepo();
   // Finding #4 & #20: cherry-picked commit A dropped by git rebase still lands cleanly; when ALL commits are already on main, t.path advances cleanly and prints real branch name.
   const tCherry = makeBranch(main, 'cherry-drop');
   commit(tCherry.path, { 'cherry-a.txt': 'A\n' }, 'Commit A');
@@ -497,21 +532,10 @@ test('preflightLand is read-only and ignores main-only format config edits; land
   assert.equal(sh(tAllDropped.path, 'git rev-list --count refs/heads/main..HEAD'), '0', 't.path must advance onto main when all commits were dropped (#20)');
   assert.match(dropCap.out.join('\n'), new RegExp(tAllDropped.branch), 'message must name real branch, not tb-land-pinned');
   assert.doesNotMatch(dropCap.out.join('\n'), /tb-land-pinned/);
+});
 
-  // Finding #17: when both main and branch edit fmt.toml cleanly, preflightLand's --allow-format id matches prepare()'s post-rebase id.
-  commit(main, { 'fmt.toml': 'a = 1\n\nb = 2\n' }, 'Seed fmt.toml');
-  const tBothFmt = makeBranch(main, 'both-fmt');
-  commit(tBothFmt.path, { 'fmt.toml': 'a = 1\n\nb = 3\n' }, 'Branch edits b');
-  commit(main, { 'fmt.toml': 'a = 2\n\nb = 2\n' }, 'Main edits a');
-  const bothHead = sh(tBothFmt.path, 'git rev-parse HEAD');
-  const fmtErrCap = capture();
-  const fmtFirst = await preflightLand(tBothFmt, fmtErrCap.opts);
-  assert.equal(fmtFirst.status, 'error');
-  const idMatch = /--allow-format ([0-9a-f]+)/.exec(fmtErrCap.err.join('\n'));
-  assert.ok(idMatch, 'preflightLand must report post-rebase --allow-format id');
-  assert.equal((await preflightLand(tBothFmt, { ...capture().opts, allowFormat: idMatch[1] })).status, 'ready');
-  assert.equal(await land({ ...tBothFmt, check: 'true' }, { ...capture().opts, expectCommit: bothHead, allowFormat: idMatch[1] }), 0);
-
+test('land --expect-base refuses once main has moved', async () => {
+  const { main } = makeRepo();
   // Finding #15: expectBase refuses if main moved after approval.
   const tBase = makeBranch(main, 'expect-base');
   commit(tBase.path, { 'base.txt': 'x\n' }, 'Base check');
@@ -521,7 +545,10 @@ test('preflightLand is read-only and ignores main-only format config edits; land
   const baseCap = capture();
   assert.equal(await land({ ...tBase, check: 'true' }, { ...baseCap.opts, expectCommit: baseHead, expectBase: oldMain }), 1);
   assert.match(baseCap.err.join('\n'), /main moved after approval/i);
+});
 
+test('land --expect-commit is not fooled by a tag named main', async () => {
+  const { main } = makeRepo();
   // Finding #7: a lightweight tag named `main` on an unrelated commit E does NOT shadow refs/heads/main or rewrite t.branch on refusal.
   const tTag = makeBranch(main, 'tag-shadow');
   commit(tTag.path, { 'good.txt': 'ok\n' }, 'Approved A');
@@ -539,10 +566,6 @@ test('preflightLand is read-only and ignores main-only format config edits; land
   sh(tTag.path, 'git tag -d main');
   assert.equal(sh(main, 'git log -1 --format=%s'), 'Approved A');
   assert.equal(fs.existsSync(path.join(main, 'evil.txt')), false);
-
-  // Exact pinned commit lands cleanly even when behind main (rebases safely).
-  assert.equal(await land({ ...t, check: 'true' }, { ...capture().opts, expectCommit: headBefore }), 0);
-  assert.equal(sh(main, 'git log -1 --format=%s'), 'Branch change');
 });
 
 test('CallerGate allows threads.land only for the caller thread itself', () => {

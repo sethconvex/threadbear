@@ -92,7 +92,7 @@ function run(c: { root: string, home: string }, flags: string[] = ['--quick'], e
   // test's HOME's), so the records go in the real folder.
   env.THREADBEAR_HOME = path.join(c.home, 'Library', 'Application Support', 'Threadbear');
   Object.assign(env, extra);
-  const r = spawnSync('bash', [path.join(c.root, 'check.sh'), ...flags, '--local'], { env, encoding: 'utf8', timeout: 120_000 });
+  const r = spawnSync('bash', [path.join(c.root, 'check.sh'), ...flags, '--local'], { env, encoding: 'utf8', timeout: 600_000 });
   return { status: r.status, out: (r.stdout ?? '') + (r.stderr ?? '') };
 }
 const line = (out: string, name: string) => out.split('\n').find((l) => new RegExp(`^(ok|FAIL|skip)\\s+${name}\\b`).test(l)) ?? '';

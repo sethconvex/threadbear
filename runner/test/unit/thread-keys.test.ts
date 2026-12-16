@@ -857,6 +857,9 @@ test("lsof's answer counts only the process holding the client's end of exactly 
   assert.deepEqual(socketOwners(out, '127.0.0.1:9999->127.0.0.1:8797'), []);
 });
 
+// With a load average of 60, one lsof has taken over a minute.
+const REAL_LOOKUP_MS = 3 * PATIENCE_MS;
+
 test('the process lookup finds a real connection through lsof and ps', async () => {
   const { threadOfSocket } = await import('../../src/peer.ts');
   const net = await import('node:net');
@@ -871,7 +874,7 @@ test('the process lookup finds a real connection through lsof and ps', async () 
     const registry = { threadOfPid: (p: number) => (p === child.pid ? 'th9' : undefined) };
     // The runner's 3 s limit is for live connections; on a loaded Mac lsof
     // alone took longer, so this real lookup gets the suite's patience.
-    const lookupMs = PATIENCE_MS;
+    const lookupMs = REAL_LOOKUP_MS;
     const { ownThreadMarks: inheritedMarks } = await import('../../src/peer.ts');
     assert.equal(who(await threadOfSocket(sock, { registry, known: () => true, log: nullLogger, lookupMs, own: await inheritedMarks() })), 'th9');
     // Under another process: its parent (this test) is the CLI.
@@ -929,7 +932,7 @@ test('the process lookup names the process on this exact connection, not another
     assert.equal(s.remotePort, P, 'the restricted client really shares the port number');
     const sock = { remoteAddress: s.remoteAddress!, remotePort: s.remotePort!, localAddress: s.localAddress!, localPort: s.localPort! };
     const registry = { threadOfPid: (p: number) => (p === full.pid ? 'full-thread' : p === restricted!.pid ? 'ask-thread' : undefined) };
-    assert.equal(who(await threadOfSocket(sock, { registry, known: () => true, log: nullLogger, lookupMs: PATIENCE_MS })), 'ask-thread');
+    assert.equal(who(await threadOfSocket(sock, { registry, known: () => true, log: nullLogger, lookupMs: REAL_LOOKUP_MS })), 'ask-thread');
   } finally {
     full.kill();
     restricted?.kill();
@@ -1545,11 +1548,11 @@ test('two runners: tb from a limited thread on A pointed at B is turned away by 
   // Runner A knows its CLIs' pids; B knows none of them.
   const cliPids = new Map<number, string>();
   let tokenA = '';
-  const a = await serve({ callerOf: (sock) => threadOfSocket(sock, { registry: { threadOfPid: (p) => cliPids.get(p) }, known: () => true, log: nullLogger, own, keyOf: (id) => threadKey(tokenA, id), lookupMs: PATIENCE_MS }) });
+  const a = await serve({ callerOf: (sock) => threadOfSocket(sock, { registry: { threadOfPid: (p) => cliPids.get(p) }, known: () => true, log: nullLogger, own, keyOf: (id) => threadKey(tokenA, id), lookupMs: REAL_LOOKUP_MS }) });
   tokenA = a.token;
   // A's Full thread that started B: B's own marks have its key and id.
   const starter = { keys: new Set<string>(), ids: new Set<string>() };
-  const b = await serve({ callerOf: (sock) => threadOfSocket(sock, { registry: { threadOfPid: () => undefined }, known: () => false, log: nullLogger, own: { keys: new Set([...own.keys, ...starter.keys]), ids: new Set([...own.ids, ...starter.ids]), jobs: own.jobs }, lookupMs: PATIENCE_MS }) });
+  const b = await serve({ callerOf: (sock) => threadOfSocket(sock, { registry: { threadOfPid: () => undefined }, known: () => false, log: nullLogger, own: { keys: new Set([...own.keys, ...starter.keys]), ids: new Set([...own.ids, ...starter.ids]), jobs: own.jobs }, lookupMs: REAL_LOOKUP_MS }) });
   // tb on Windows asks its own runner first, at the port in its runner.json.
   writeRunnerJson(a.h.home, { ...readRunnerJson(a.h.home), port: a.port });
   const run = async (cliEnv: Record<string, string>, tbEnv: Record<string, string>, args: string[], threadId?: string) => {

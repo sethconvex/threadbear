@@ -8,6 +8,7 @@ import { AcpProcess } from '../../src/adapters/acp/connection.ts';
 import { ACP_AGENTS } from '../../src/adapters/acp/agents.ts';
 import type { AdapterOutput, SessionSink, ToolApprovalAnswer, ToolApprovalRequest } from '../../src/adapters/types.ts';
 import type { Account } from '../../src/protocol.ts';
+import { PATIENCE_MS } from '../helpers/patience.ts';
 import { nullLogger } from '../../src/log.ts';
 import { ProcessRegistry } from '../../src/proc.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
@@ -37,13 +38,16 @@ afterEach(async () => {
   for (const d of made.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
 
-async function until(cond: () => boolean, ms = 4000): Promise<void> {
+async function until(cond: () => boolean, ms = PATIENCE_MS): Promise<void> {
   const end = Date.now() + ms;
   while (!cond()) {
     if (Date.now() > end) throw new Error('timed out waiting');
     await new Promise((r) => setTimeout(r, 10));
   }
 }
+
+// Longer than any test runs: the wake ends only by what the test does to it.
+const NEVER_SETTLE_MS = 10 * 60_000;
 
 function sendWake(session: AcpSession, params: Record<string, unknown>): void {
   const s = session as unknown as { sessionId?: string; proc: { notify(method: string, params?: unknown): void } };
@@ -710,7 +714,7 @@ test('user message sent during an unsolicited wake closes the wake immediately a
     alivePids: alive,
     withEndTurn: true,
     pollMs: 20,
-    settleMs: { endTurn: 600, endTurnWaitText: 600, text: 600, idle: 600 },
+    settleMs: { endTurn: NEVER_SETTLE_MS, endTurnWaitText: NEVER_SETTLE_MS, text: NEVER_SETTLE_MS, idle: NEVER_SETTLE_MS },
   });
   try {
     const { thread } = rig.h.runner.create({
@@ -731,15 +735,12 @@ test('user message sent during an unsolicited wake closes the wake immediately a
     await until(() => rig.h.events(thread.id).some((e) => e.type === 'tool.result' && e.ok === true && /mcp-end-turn-/.test(e.itemId)));
 
     // Mike sends a follow-up while the wake turn is still open. It must dispatch
-    // immediately (not wait for the 600ms wake settle), cancel the wake's archive
+    // immediately (the wake never settles here), cancel the wake's archive
     // request, keep the follow-up's text, and let the follow-up call end_turn
     // cleanly without ALREADY_ENDED refusal.
-    const t0 = Date.now();
     const followAsks = [{ question: 'Confirm the staging deploy looks good.' }];
     await rig.h.runner.send(thread.id, `direct_end_turn ${JSON.stringify({ headline: 'Follow-up answered', needs: 'you', asks: followAsks })}`);
     await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2);
-    const elapsed = Date.now() - t0;
-    assert.ok(elapsed < 500, `steered message should interrupt unsolicited wake immediately, took ${elapsed}ms`);
 
     const evs = rig.h.events(thread.id);
     const completed = evs.filter((e) => e.type === 'turn.completed')[1];
@@ -1014,7 +1015,7 @@ test('unsolicited wake pauses settle while a Threadbear HTTP MCP call is in flig
   const rig = makeRunnerRig({
     alivePids: alive,
     pollMs: 20,
-    settleMs: { endTurn: 30, text: 40, idle: 60, toolStall: 80 },
+    settleMs: { endTurn: 30, text: 40, idle: NEVER_SETTLE_MS, toolStall: NEVER_SETTLE_MS },
     extraTools: [
       {
         name: 'hold_on_user',
@@ -1048,8 +1049,8 @@ test('unsolicited wake pauses settle while a Threadbear HTTP MCP call is in flig
     });
     await mcpArrived;
 
-    // Advance well past idle (60ms) and toolStall (80ms): activeOwnMcpCalls must keep the turn open.
-    t.mock.timers.tick(500);
+    // Advance well past idle and toolStall: activeOwnMcpCalls must keep the turn open.
+    t.mock.timers.tick(NEVER_SETTLE_MS * 2);
     t.mock.timers.reset();
     assert.equal(rig.h.runner.get(thread.id).status, 'running');
     assert.equal(rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length, 1);
@@ -1147,8 +1148,8 @@ test('late wake end_turn while steered message awaits model setup is refused and
     alivePids: alive,
     withEndTurn: true,
     pollMs: 20,
-    settleMs: { endTurn: 600, endTurnWaitText: 600, text: 600, idle: 600 },
-    env: { FAKE_ACP_SLOW_SET: '180' },
+    settleMs: { endTurn: NEVER_SETTLE_MS, endTurnWaitText: NEVER_SETTLE_MS, text: NEVER_SETTLE_MS, idle: NEVER_SETTLE_MS },
+    env: { FAKE_ACP_SET_GATE: 'model-set' },
   });
   try {
     const { thread } = rig.h.runner.create({
@@ -1158,17 +1159,18 @@ test('late wake end_turn while steered message awaits model setup is refused and
     });
     await until(() => rig.h.runner.get(thread.id).status === 'idle');
 
-    // Change model on the session so the next user prompt awaits session/set_config_option (180ms).
+    // Change model on the session so the next user prompt awaits session/set_config_option.
     await rig.session().setModel('fake/two');
 
     alive.delete(42060);
     await until(() => rig.h.runner.get(thread.id).background?.some((b) => b.finished === true) === true);
 
-    // Start an unsolicited wake whose end_turn waits behind a gate, then release
-    // it immediately after user send() starts awaiting the 180ms applyModel RPC.
+    // The wake's end_turn waits until user send() is awaiting the applyModel RPC,
+    // which is answered only once that end_turn has been.
     sendWake(rig.session(), {
       thought: 'Reading background output...',
       endTurnGate: 'late-end-turn',
+      opensAfterEndTurn: 'model-set',
       endTurn: { headline: 'Stale wake end_turn', needs: 'nothing', archive: true },
     });
     await until(() => rig.h.runner.get(thread.id).status === 'running');

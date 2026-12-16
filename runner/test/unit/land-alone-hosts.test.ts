@@ -68,7 +68,7 @@ const checks = (root: string): { files: string[]; only: string; host: string }[]
     return { files: m[1].trim().split(' '), only: m[2], host: m[3] };
   });
 
-test('a run alone that goes on past its time is stopped, with everything it started, and counts for nothing', async () => {
+test('a run alone that goes on past its time is stopped, with everything it started, and counts for nothing', { timeout: 540_000 }, async () => {
   const { root, main } = makeRepo();
   const [a, b, c, d] = branches(main, ['a', 'b', 'c', 'd']);
   commit(c.path, { 'bad.txt': 'bad\n' }, 'Break it');
@@ -79,12 +79,11 @@ test('a run alone that goes on past its time is stopped, with everything it star
   try {
     // Asked for only what failed, it never ends (a host's line that doesn't
     // move), and one thing it started doesn't stop when asked nicely either.
+    // The sleeps outlast this test's timeout, so it passes only if they're stopped.
     const stuck = `echo $$ >> '${root}/pids'; sh -c 'trap "" TERM; echo $$ >> "${root}/pids"; exec sleep 600' >/dev/null 2>&1 & sleep 600 & wait`;
-    const started = Date.now();
     const { first, rest, caps } = await queued(root, main, a, [b, c, d], check(root, 'test -f bad.txt', stuck));
     assert.equal(await first, 0);
     assert.deepEqual(await Promise.all(rest), [0, 1, 0], said(caps));
-    assert.ok(Date.now() - started < 120_000);
     assert.doesNotMatch(said(caps), /by itself too|Left out/);
     assert.match(said(caps), /Checking them in smaller groups/);
     // The shell and the sleep under it are gone.

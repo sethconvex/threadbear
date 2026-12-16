@@ -1050,16 +1050,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     return;
   }
   if (m.method === '_test/wakeGate') {
-    const key = m.params?.key;
-    if (key) {
-      const fn = wakeGates.get(key);
-      if (fn) {
-        wakeGates.delete(key);
-        fn();
-      } else {
-        openedWakeGates.add(key);
-      }
-    }
+    if (m.params?.key) openWakeGate(m.params.key);
     return;
   }
   if (m.method === '_test/childUpdate') {
@@ -1162,6 +1153,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         update(sid, { sessionUpdate: 'tool_call', toolCallId: tcId, title: 'threadbear_end_turn', kind: 'other', status: 'in_progress', rawInput: p.endTurn });
         const mcpRes = server ? await callHttpMcp(server, 'end_turn', p.endTurn) : undefined;
         log({ wakeMcpRes: mcpRes });
+        if (p.opensAfterEndTurn) openWakeGate(p.opensAfterEndTurn);
         if (!p.endTurnLeaveOpen) {
           update(sid, { sessionUpdate: 'tool_call_update', toolCallId: tcId, status: 'completed', kind: 'other', content: [{ type: 'content', content: { type: 'text', text: mcpRes?.result?.content?.[0]?.text ?? 'Noted.' } }] });
         }
@@ -1184,6 +1176,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   try {
     const result = h(m.params);
     if (m.method === 'initialize' && env.FAKE_ACP_SLOW_INITIALIZE) return void setTimeout(() => send({ id: m.id, result }), Number(env.FAKE_ACP_SLOW_INITIALIZE));
+    if (m.method === 'session/set_config_option' && env.FAKE_ACP_SET_GATE) return void waitWakeGate(env.FAKE_ACP_SET_GATE).then(() => send({ id: m.id, result }));
     if (m.method === 'session/set_config_option' && env.FAKE_ACP_SLOW_SET) return void setTimeout(() => send({ id: m.id, result }), Number(env.FAKE_ACP_SLOW_SET));
     send({ id: m.id, result });
   } catch (e) {
@@ -1193,6 +1186,12 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
 const hanging = [];
 const wakeGates = new Map();
 const openedWakeGates = new Set();
+function openWakeGate(key) {
+  const fn = wakeGates.get(key);
+  if (!fn) return void openedWakeGates.add(key);
+  wakeGates.delete(key);
+  fn();
+}
 function waitWakeGate(key) {
   if (openedWakeGates.delete(key)) return Promise.resolve();
   return new Promise((resolve) => wakeGates.set(key, resolve));
