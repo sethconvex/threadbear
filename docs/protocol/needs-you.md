@@ -122,7 +122,7 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   ("" for an answer that isn't built), and the card marks each built answer
   Ready, with a "Built in <last part> ↗" line that opens the place without
   picking the answer. `optionBuilt` goes up with the thread's row from
-  backend API 141, so the relay, the iPhone and the website mark Ready too;
+  backend API 142, so the relay, the iPhone and the website mark Ready too;
   an older backend gets the asks without it.
   The card draws answers as rows, a circle, the label,
   a star and "Recommended" on the suggested one and the note under it, in a box. The

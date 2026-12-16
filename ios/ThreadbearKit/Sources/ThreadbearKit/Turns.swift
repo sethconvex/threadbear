@@ -356,7 +356,7 @@ public struct PhoneAsk: Codable, Sendable, Hashable {
     /// draws under each answer. The parity run found the phone drawing bare
     /// chips without them (9 Nov).
     public var optionNotes: [String]?
-    /// Where each option's work is already built (backend API 141), "" for
+    /// Where each option's work is already built (backend API 142), "" for
     /// one that would start new work: AsksCard marks those Ready, as the Mac does.
     public var optionBuilt: [String]?
     /// The agent's own pick, an index into options (a Convex number).
