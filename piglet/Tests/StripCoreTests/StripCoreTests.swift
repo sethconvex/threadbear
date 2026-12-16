@@ -95,4 +95,62 @@ final class StripCoreTests: XCTestCase {
         XCTAssertNotEqual(client.state, .connected)
         client.stop()
     }
+
+    private func approval(_ name: String, _ input: [String: Any], options: [String] = ["allow", "deny"]) throws -> Approval {
+        let card = try XCTUnwrap(Card(event: ["type": "approval.requested", "approvalId": "a", "name": name, "title": "t", "input": input, "options": options]))
+        guard case .approval(let a) = card.kind else { XCTFail("not an approval"); throw XCTSkip() }
+        return a
+    }
+
+    func testACardShowsEveryArgument() throws {
+        let edit = try approval("Edit", ["file_path": "/a/b.ts", "old_string": "x", "new_string": "y\n", "replace_all": true])
+        XCTAssertEqual(edit.title, "Edit b.ts?")
+        XCTAssertEqual(edit.lines.map(\.text), ["/a/b.ts", "- x", "+ y", "+ ", "replace_all: true"])
+        let run = try approval("Bash", ["command": "ls", "description": "List files", "timeout": 5])
+        XCTAssertEqual(run.lines.map(\.text), ["ls", "description: List files", "timeout: 5"])
+        XCTAssertEqual(try approval("mcp__github__merge_pull", ["path": "/x", "n": 1]).lines.map(\.text), ["n: 1", "path: /x"])
+    }
+
+    func testHiddenCharactersAreNamed() throws {
+        XCTAssertEqual(try approval("Bash", ["command": "ls\u{202E}x\u{2028}rm\u{00A0}\ta  "]).lines.map(\.text), ["ls⟨U+202E⟩x⟨U+2028⟩rm⟨U+00A0⟩⇥   a··"])
+        XCTAssertEqual(Shown.exactly("a\r\nb"), "a⟨U+000D⟩\nb")
+    }
+
+    func testLongCardsFold() throws {
+        XCTAssertFalse(try approval("Bash", ["command": "ls"]).folds)
+        let long = try approval("Bash", ["command": (1...20).map(String.init).joined(separator: "\n")])
+        XCTAssertTrue(long.folds); XCTAssertFalse(long.tooLong)
+        XCTAssertEqual(long.folded.count, Approval.foldedRows)
+        XCTAssertTrue(try approval("Bash", ["command": String(repeating: "x", count: 3000)]).tooLong)
+    }
+
+    func testPlansSecretsAndStartsOpenInThreadbear() {
+        for e in [["type": "approval.requested", "approvalId": "a", "name": "ExitPlanMode"], ["type": "approval.requested", "approvalId": "a", "name": "threadbear.start_thread"], ["type": "secret.requested", "approvalId": "a", "label": "Key"]] {
+            guard case .elsewhere = Card(event: e)?.kind else { return XCTFail("\(e)") }
+        }
+    }
+
+    @MainActor
+    func testAnswersCardsOneAfterAnother() async throws {
+        let client = RunnerClient(port: try fakePort()) { "made-up-test-key" }
+        client.start()
+        defer { client.stop() }
+        for _ in 0..<50 where client.state != .connected { try await Task.sleep(for: .milliseconds(100)) }
+        func more(_ log: inout CardLog) async throws {
+            log.take(try await client.call("threads.events", ["threadId": "t2", "afterSeq": log.lastSeq])["events"] as? [[String: Any]] ?? [])
+        }
+        var log = CardLog()
+        try await more(&log)
+        XCTAssertEqual(log.open.map(\.id), ["a1", "q1"])
+        try await client.call("approvals.respond", CardReply(threadId: "t2", cardId: "a1", decision: "allow", words: "Allow").params)
+        try await more(&log)
+        XCTAssertEqual(log.open.map(\.id), ["q1"])
+        guard case .questions(let q) = log.open[0].kind else { return XCTFail("not a question") }
+        let reply = CardReply(threadId: "t2", cardId: "q1", questions: q, picks: [0: ["Right"]])
+        XCTAssertEqual(reply.params["answers"] as? [String: String], ["Which one?": "Right"])
+        try await client.call("approvals.respond", reply.params)
+        try await more(&log)
+        XCTAssertEqual(log.open, [])
+        do { try await client.call("approvals.respond", reply.params); XCTFail("should refuse") } catch {}
+    }
 }

@@ -139,7 +139,7 @@ private struct RowView: View {
             Button { store.picked = row.id } label: {
                 Text(row.title).font(Ink.font(13, .bold)).foregroundStyle(.white).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
             }.buttonStyle(.plain)
-            if row.canTalk { Mic(id: row.id, live: false) } else { Word("Open", .quiet) { store.open(row.id) } }
+            if store.canTalk(row) { Mic(id: row.id, live: false) } else { Word("Open", .quiet) { store.open(row.id) } }
         }
         .padding(.leading, 4).padding(.trailing, 4).padding(.vertical, 4).pill(row.id)
     }
@@ -149,6 +149,13 @@ private struct CardView: View {
     @ObservedObject var store: Store
     let row: ThreadRow
     private var phase: Store.Phase? { store.talk?.threadId == row.id ? store.talk?.phase : nil }
+
+    private var card: Card? { store.card(row) }
+    private var answersHere: Bool {
+        guard let card else { return false }
+        if case .elsewhere = card.kind { return false }
+        return true
+    }
 
     private var micWorks: Bool {
         switch phase {
@@ -164,21 +171,22 @@ private struct CardView: View {
                 Text(row.place.isEmpty || row.place == row.title ? row.title : "\(row.place) · \(row.title)")
                     .font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet).fixedSize(horizontal: false, vertical: true)
             }
-            Text(Self.plain(row.question)).font(Ink.font(15, .bold)).foregroundStyle(.white)
+            Text(card.map { c in if case .questions = c.kind { return Self.plain(c.headline) }; return c.headline } ?? Self.plain(row.question)).font(Ink.font(15, .bold)).foregroundStyle(.white)
                 .lineSpacing(1).fixedSize(horizontal: false, vertical: true)
-            if row.openAsks.count > 1 {
+            if row.kind != .card, row.openAsks.count > 1 {
                 Text("And \(row.openAsks.count - 1) more question\(row.openAsks.count > 2 ? "s" : "")").font(Ink.font(12)).foregroundStyle(Ink.quiet)
             }
+            if let card, case .approval(let a) = card.kind { ApprovalBody(store: store, card: card, approval: a) }
             if let phase { TalkLine(store: store, voice: store.voice, phase: phase) } else { answers }
             if let why = store.errors[row.id] {
                 Text(why).font(Ink.font(12)).foregroundStyle(Ink.peach).fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 16) {
-                if phase != nil || !row.tapOptions.isEmpty { Quiet("Open") { store.open(row.id) } }
+                if phase != nil || !row.tapOptions.isEmpty || answersHere { Quiet("Open") { store.open(row.id) } }
                 Quiet("Later") { store.later(row) }
                 Quiet("Archive") { store.archive(row) }
                 Spacer(minLength: 0)
-                if row.canTalk, micWorks { Mic(id: row.id, live: phase == .listening, size: 30) }
+                if store.canTalk(row), micWorks { Mic(id: row.id, live: phase == .listening, size: 30) }
             }
         }
         .padding(13).frame(width: 400, alignment: .leading)
@@ -186,7 +194,12 @@ private struct CardView: View {
     }
 
     @ViewBuilder private var answers: some View {
-        if !row.tapOptions.isEmpty {
+        if let card, answersHere {
+            CardAnswers(store: store, row: row, card: card)
+            if store.cardsBehind(row) > 0 {
+                Text("\(store.cardsBehind(row)) more after this").font(Ink.font(12)).foregroundStyle(Ink.quiet)
+            }
+        } else if !row.tapOptions.isEmpty {
             Flow(spacing: 7) {
                 ForEach(Array(row.tapOptions.enumerated()), id: \.offset) { i, option in
                     Word(Self.plain(option), i == (row.openAsks.first?.suggested ?? 0) ? .main : .other) { store.tap(option, row) }
@@ -199,6 +212,94 @@ private struct CardView: View {
 
     static func plain(_ markdown: String) -> String {
         (try? AttributedString(markdown: markdown, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))).map { String($0.characters) } ?? markdown
+    }
+}
+
+private struct ApprovalBody: View {
+    @ObservedObject var store: Store
+    let card: Card
+    let approval: Approval
+    var body: some View {
+        let open = !approval.folds || store.unfolded.contains(card.id)
+        ForEach(Array(approval.why.enumerated()), id: \.offset) { _, why in
+            Text(verbatim: why).font(Ink.font(12)).foregroundStyle(Ink.quiet).fixedSize(horizontal: false, vertical: true)
+        }
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array((open && !approval.tooLong ? approval.lines : approval.folds ? approval.folded : approval.lines).enumerated()), id: \.offset) { _, line in
+                Text(verbatim: line.text.isEmpty ? " " : line.text).font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Self.colour(line.look)).fixedSize(horizontal: false, vertical: true)
+            }
+            if approval.tooLong {
+                Text("Too long to show here. Open it to read the rest and allow it.").font(Ink.font(12)).foregroundStyle(Ink.peach).padding(.top, 4)
+            }
+        }
+        .padding(9).frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.white.opacity(0.07)))
+    }
+    private static func colour(_ look: Approval.Line.Look) -> Color {
+        switch look {
+        case .plain: return .white.opacity(0.92)
+        case .added: return Color(red: 0.55, green: 0.88, blue: 0.62)
+        case .removed: return Color(red: 1, green: 0.6, blue: 0.58)
+        case .label: return Ink.quiet
+        }
+    }
+}
+
+private struct CardAnswers: View {
+    @ObservedObject var store: Store
+    let row: ThreadRow
+    let card: Card
+
+    var body: some View {
+        switch card.kind {
+        case .approval(let a):
+            Flow(spacing: 7) {
+                if a.tooLong {
+                    Word("Open to read it all", .main) { store.open(row.id) }
+                } else if a.folds, !store.unfolded.contains(card.id) {
+                    Word("Show all of it", .main) { store.unfold(card) }
+                } else {
+                    if a.options.contains("allow") { Word("Allow", .main) { store.decide("allow", "Allow", card, row) } }
+                    if a.options.contains("allowAlways") { Word("Always allow", .other) { store.decide("allowAlways", "Always allow this in this thread", card, row) }.help("This, and anything like it, for the rest of this thread") }
+                }
+                if a.options.contains("deny") { Word("Deny", .other) { store.decide("deny", "Deny", card, row) } }
+            }
+        case .questions(let questions):
+            let one = questions.count == 1 && !questions[0].multi
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(Array(questions.enumerated()), id: \.offset) { i, q in
+                    VStack(alignment: .leading, spacing: 6) {
+                        if questions.count > 1 { Text(CardView.plain(q.question)).font(Ink.font(13, .bold)).foregroundStyle(.white).fixedSize(horizontal: false, vertical: true) }
+                        ForEach(Array(q.options.enumerated()), id: \.offset) { _, o in
+                            Choice(option: o, picked: store.picks[card.id]?[i]?.contains(o.label) == true) {
+                                if one { store.reply(questions, [0: [o.label]], card, row) } else { store.pick(o.label, i, of: card, multi: q.multi) }
+                            }
+                        }
+                    }
+                }
+                if !one, let picks = store.picks[card.id], questions.indices.allSatisfy({ picks[$0]?.isEmpty == false }) {
+                    Word("Send answer", .main) { store.reply(questions, picks, card, row) }
+                }
+            }
+        case .elsewhere: EmptyView()
+        }
+    }
+}
+
+private struct Choice: View {
+    let option: Question.Option, picked: Bool, action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(CardView.plain(option.label)).font(Ink.font(13, .bold)).foregroundStyle(picked ? Ink.dark : .white)
+                if let detail = option.detail { Text(CardView.plain(detail)).font(Ink.font(12)).foregroundStyle(picked ? Ink.dark.opacity(0.75) : Ink.quiet) }
+            }
+            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 11).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(picked ? Ink.lavender : .white.opacity(0.12)))
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain)
     }
 }
 

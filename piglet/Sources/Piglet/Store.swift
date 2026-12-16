@@ -33,7 +33,15 @@ final class Store: ObservableObject {
     private var answered: Set<String> = []
     private var client: RunnerClient?
     private var heldSince = Date.distantPast
-    private var answer: Answer?
+    private enum Outgoing { case message(Answer), card(CardReply) }
+    private var outgoing: Outgoing?
+    private var asked: Answer?
+    private var askedCard: Card?
+    @Published private var cards: [String: CardLog] = [:]
+    @Published private(set) var picks: [String: [Int: [String]]] = [:]
+    @Published private(set) var unfolded: Set<String> = []
+    private var fetching: Set<String> = []
+    private var stale: Set<String> = []
     private var pending: Task<Void, Never>?
     private var clock: Timer?
 
@@ -53,9 +61,10 @@ final class Store: ObservableObject {
         } else {
             connection = .connected
             threads = Dictionary(uniqueKeysWithValues: Samples.threads.map { ($0.id, $0) })
+            cards = Samples.cards
             refresh()
         }
-        clock = .scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.refresh() } }
+        clock = .scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.refresh(); self?.fetchCards() } }
     }
 
     private func load() {
@@ -65,6 +74,7 @@ final class Store: ObservableObject {
                 let list = try await client?.call("threads.list", ["include": ["inbox"]])["threads"] as? [Any] ?? []
                 threads = Dictionary(list.compactMap(ThreadRow.init).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
                 refresh()
+                fetchCards()
             } catch { connection = .down(error.localizedDescription) }
         }
     }
@@ -75,13 +85,71 @@ final class Store: ObservableObject {
             guard let t = params["thread"], let row = ThreadRow(t) else { return }
             let isNew = row.wantsYou() && threads[row.id]?.wantsYou() != true
             threads[row.id] = row
+            if row.kind == .card { fetch(row.id) } else { cards[row.id] = nil }
             if !row.wantsYou() { answered.remove(row.id); errors[row.id] = nil }
             if isNew, !answered.contains(row.id), collapsed { collapsed = false }
         case "thread.deleted":
-            if let id = params["threadId"] as? String { threads[id] = nil }
+            if let id = params["threadId"] as? String { threads[id] = nil; cards[id] = nil }
         default: return
         }
         refresh()
+    }
+
+    func card(_ row: ThreadRow) -> Card? { row.kind == .card ? cards[row.id]?.open.first : nil }
+    func cardsBehind(_ row: ThreadRow) -> Int { row.kind == .card ? max(0, (cards[row.id]?.open.count ?? 0) - 1) : 0 }
+    func canTalk(_ row: ThreadRow) -> Bool { row.canTalk || card(row)?.takesWords == true }
+
+    private func fetchCards() { for t in threads.values where t.kind == .card && t.wantsYou() { fetch(t.id) } }
+
+    private func fetch(_ id: String) {
+        guard let client, connection == .connected else { return }
+        guard fetching.insert(id).inserted else { stale.insert(id); return }
+        Task {
+            defer {
+                fetching.remove(id)
+                if stale.remove(id) != nil, threads[id]?.kind == .card { fetch(id) }
+            }
+            do {
+                var log = cards[id] ?? CardLog()
+                let size = 2000
+                if log.lastSeq == 0 {
+                    var found: [[String: Any]] = [], before: Int?
+                    for _ in 0..<5 {
+                        var params: [String: Any] = ["threadId": id, "limit": size]
+                        if let before { params["beforeSeq"] = before }
+                        let page = try await client.call("threads.events", params)["events"] as? [[String: Any]] ?? []
+                        found = page + found
+                        var seen = CardLog()
+                        seen.take(found)
+                        guard seen.open.isEmpty, page.count == size, let first = page.first?["seq"] as? Int, first > 1 else { break }
+                        before = first
+                    }
+                    log.take(found)
+                } else {
+                    while true {
+                        let page = try await client.call("threads.events", ["threadId": id, "afterSeq": log.lastSeq, "limit": size])["events"] as? [[String: Any]] ?? []
+                        log.take(page)
+                        if page.count < size { break }
+                    }
+                }
+                if threads[id]?.kind == .card, cards[id] != log { cards[id] = log }
+            } catch {}
+        }
+    }
+
+    func pick(_ option: String, _ i: Int, of card: Card, multi: Bool) {
+        var now = picks[card.id]?[i] ?? []
+        if let at = now.firstIndex(of: option) { now.remove(at: at) } else { now = multi ? now + [option] : [option] }
+        picks[card.id, default: [:]][i] = now
+    }
+    func unfold(_ card: Card) { unfolded.insert(card.id) }
+
+    func decide(_ decision: String, _ words: String, _ card: Card, _ row: ThreadRow) {
+        confirm(.card(CardReply(threadId: row.id, cardId: card.id, decision: decision, words: words)), words, row.id)
+    }
+    func reply(_ questions: [Question], _ picks: [Int: [String]], _ card: Card, _ row: ThreadRow) {
+        let r = CardReply(threadId: row.id, cardId: card.id, questions: questions, picks: picks)
+        confirm(.card(r), r.words, row.id)
     }
 
     func refresh() {
@@ -97,7 +165,7 @@ final class Store: ObservableObject {
     }
 
     func micDown(_ id: String) {
-        guard let row = rows.first(where: { $0.id == id }), row.canTalk else { return }
+        guard let row = rows.first(where: { $0.id == id }), canTalk(row) else { return }
         switch talk?.phase {
         case nil, .failed, .sent: break
         default: return
@@ -112,7 +180,8 @@ final class Store: ObservableObject {
             }
             return
         }
-        answer = Answer(row: row, words: "")
+        asked = Answer(row: row, words: "")
+        askedCard = card(row)
         talk = Talk(threadId: id, phase: .listening)
         do { try voice.begin() } catch { voice.cancel(); talk = Talk(threadId: id, phase: .failed(error.localizedDescription)) }
     }
@@ -129,32 +198,63 @@ final class Store: ObservableObject {
             let words = await voice.finish()
             guard talk?.phase == .transcribing, let row = rows.first(where: { $0.id == t.threadId }) else { return }
             if words.isEmpty { talk?.phase = .failed("Didn’t catch that. Nothing was sent."); return }
-            confirm(words, for: row, asked: answer)
+            if let askedCard, case .questions(let q) = askedCard.kind { return reply(q, [0: [words]], askedCard, row) }
+            var from = row
+            from.asksSeq = asked?.asksSeq
+            confirm(.message(Answer(row: from, words: words)), words, row.id)
         }
     }
 
     func tap(_ option: String, _ row: ThreadRow) {
-        guard talk == nil || talk?.threadId == row.id else { return }
-        confirm(option, for: row, asked: nil)
+        confirm(.message(Answer(row: row, words: option)), option, row.id)
     }
 
     /// Two seconds to take it back, because the strip floats over everything and a stray click
     /// could otherwise approve something for good.
-    private func confirm(_ words: String, for row: ThreadRow, asked: Answer?) {
-        var from = row
-        if let asked { from.asksSeq = asked.asksSeq }
-        let a = Answer(row: from, words: words)
-        answer = a
-        talk = Talk(threadId: row.id, phase: .confirming(words))
+    private func confirm(_ out: Outgoing, _ words: String, _ threadId: String) {
+        guard talk == nil || talk?.threadId == threadId else { return }
+        outgoing = out
+        talk = Talk(threadId: threadId, phase: .confirming(words))
         pending?.cancel()
         pending = Task {
             try? await Task.sleep(for: .seconds(2))
-            if !Task.isCancelled { await send(a, checked: true) }
+            if !Task.isCancelled { await send(out, checked: true) }
         }
     }
 
     func undo() { pending?.cancel(); voice.cancel(); talk = nil; refresh() }
-    func sendAnyway() { if let a = answer { pending = Task { await send(a, checked: false) } } }
+    func sendAnyway() { if let out = outgoing { pending = Task { await send(out, checked: false) } } }
+
+    private func send(_ out: Outgoing, checked: Bool) async {
+        switch out {
+        case .message(let a): await send(a, checked: checked)
+        case .card(let r): await send(r)
+        }
+    }
+
+    private func send(_ r: CardReply) async {
+        guard threads[r.threadId]?.kind == .card, cards[r.threadId]?.open.contains(where: { $0.id == r.cardId }) == true else {
+            talk?.phase = .failed("That card is already closed. Nothing was sent.", words: r.words)
+            return
+        }
+        talk?.phase = .sending(r.words)
+        do {
+            if sample { try await Task.sleep(for: .seconds(0.4)) } else {
+                guard let client else { throw RunnerError.notConnected }
+                try await client.call("approvals.respond", r.params)
+            }
+            talk?.phase = .sent(r.words)
+            try? await Task.sleep(for: .seconds(1.2))
+            cards[r.threadId]?.close(r.cardId)
+            picks[r.cardId] = nil
+            unfolded.remove(r.cardId)
+            if sample, cards[r.threadId]?.open.isEmpty == true { threads[r.threadId]?.status = "running"; threads[r.threadId]?.waitState = "working" }
+            if talk?.threadId == r.threadId, case .sent = talk?.phase { talk = nil }
+            refresh()
+        } catch {
+            talk?.phase = .failed(error.localizedDescription, words: r.words, canSend: true)
+        }
+    }
 
     private func send(_ a: Answer, checked: Bool) async {
         let now = threads[a.threadId]
@@ -216,12 +316,24 @@ final class Store: ObservableObject {
         Task { try? await Task.sleep(for: .seconds(4)); if flash == words { flash = nil } }
     }
 
+    func onlyCard(_ id: String) { for c in cards["s3"]?.open ?? [] where c.id != id { cards["s3"]?.close(c.id) } }
     func pose(talk: Talk?, meetings: [Meeting] = [], first: Bool = false, dayOpen: Bool = false) {
         self.talk = talk; calendar.meetings = meetings; meetingFirst = first; self.dayOpen = dayOpen
     }
 }
 
 enum Samples {
+    static var cards: [String: CardLog] {
+        let command: [String: Any] = ["type": "approval.requested", "approvalId": "c1", "name": "Bash", "title": "Run a command", "reason": "This deletes files outside the project folder.",
+                                      "input": ["command": "rm -rf ~/Library/Caches/sample-uploader\nnpm run upload -- --retries 5"], "options": ["allow", "allowAlways", "deny"]]
+        let question: [String: Any] = ["type": "question.requested", "approvalId": "c2", "questions": [["question": "How should a failed upload behave?", "multiSelect": false, "options": [
+            ["label": "Retry quietly", "description": "Tries five times before it says anything"], ["label": "Ask first", "description": "Shows a Retry button straight away"]]]]]
+        let edit: [String: Any] = ["type": "approval.requested", "approvalId": "c3", "name": "Edit", "title": "Edit a file", "options": ["allow", "deny"],
+                                   "input": ["file_path": "/sample/retry.ts", "old_string": "const tries = 3;", "new_string": "const tries = 5;\nconst wait = 200;\n" + (1...12).map { "steps.push(\($0));" }.joined(separator: "\n")]]
+        var log = CardLog()
+        log.take([command, question, edit])
+        return ["s3": log]
+    }
     static var threads: [ThreadRow] {
         func make(_ id: String, _ title: String, _ project: String, _ status: String, asks: [Ask], _ at: String) -> ThreadRow {
             var t = ThreadRow(id: id, title: title)

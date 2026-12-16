@@ -49,7 +49,11 @@ enum Pictures {
         shot("3-listening", dir) { $0.pose(talk: .init(threadId: "s1", phase: .listening), meetings: [meetings[1]]) }
         shot("4-moved-on", dir) { $0.pose(talk: .init(threadId: "s1", phase: .failed("This thread moved on while you were answering.", words: words, canSend: true))) }
         shot("5-two-questions", dir) { $0.picked = "s2"; $0.pose(talk: nil, meetings: meetings, first: true, dayOpen: true) }
-        shot("6-on-a-card", dir) { $0.picked = "s3" }
+        shot("6-command", dir) { $0.picked = "s3" }
+        shot("7-question", dir) { $0.picked = "s3"; $0.onlyCard("c2") }
+        shot("8-long-edit", dir) { $0.picked = "s3"; $0.onlyCard("c3") }
+        shot("9-long-edit-open", dir) { $0.picked = "s3"; $0.onlyCard("c3"); if let c = Samples.cards["s3"]?.open.last { $0.unfold(c) } }
+        shot("10-allowing", dir) { $0.picked = "s3"; $0.pose(talk: .init(threadId: "s3", phase: .confirming("Allow"))) }
     }
 
     private static func shot(_ name: String, _ dir: URL, _ pose: (Store) -> Void) {

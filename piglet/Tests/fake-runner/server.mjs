@@ -16,6 +16,14 @@ wss.on('connection', (ws) => {
   let authed = false;
   const thread = { id: 't1', title: 'Pick a look', status: 'idle', waitState: 'needsYou', needs: 'you', asksSeq: 7,
     asks: [{ action: 'Which layout should I land?', options: ['Grid', 'List'], suggested: 0 }] };
+  const carded = { id: 't2', title: 'Clean up', status: 'waiting', waitState: 'card' };
+  const log = [
+    { seq: 1, type: 'approval.requested', approvalId: 'old', name: 'Bash', title: 'Run', input: { command: 'ls' }, options: ['allow', 'deny'] },
+    { seq: 2, type: 'approval.resolved', approvalId: 'old', decision: 'allow' },
+    { seq: 3, type: 'approval.requested', approvalId: 'a1', name: 'Bash', title: 'Run', input: { command: 'rm -rf build' }, options: ['allow', 'allowAlways', 'deny'] },
+    { seq: 4, type: 'question.requested', approvalId: 'q1', questions: [{ question: 'Which one?', multiSelect: false, options: [{ label: 'Left' }, { label: 'Right' }] }] },
+  ];
+  const open = new Set(['a1', 'q1']);
   const send = (o) => ws.send(JSON.stringify({ jsonrpc: '2.0', ...o }));
   send({ method: 'auth.challenge', params: { version: 1, nonce, port: channel.port } });
   ws.on('message', (raw) => {
@@ -25,7 +33,14 @@ wss.on('connection', (ws) => {
       authed = true;
       return send({ id, result: { proof: authProof(KEY, 'runner', nonce, p.nonce, channel) } });
     }
-    if (method === 'threads.list') return send({ id, result: { threads: [thread] } });
+    if (method === 'threads.list') return send({ id, result: { threads: [thread, carded] } });
+    if (method === 'threads.events') return send({ id, result: { events: log.filter((e) => e.seq > (p.afterSeq ?? 0) && e.seq < (p.beforeSeq ?? Infinity)).slice(-(p.limit ?? 500)) } });
+    if (method === 'approvals.respond') {
+      if (!open.delete(p.approvalId)) return send({ id, error: { code: -32602, message: 'No such card' } });
+      log.push({ seq: log.length + 1, type: 'approval.resolved', approvalId: p.approvalId, decision: p.decision, message: p.message, answers: p.answers });
+      send({ id, result: {} });
+      return send({ method: 'thread.updated', params: { thread: open.size ? carded : { ...carded, status: 'running', waitState: 'working' } } });
+    }
     if (method === 'threads.send') {
       if (p.threadId !== 't1' || p.text !== 'Which layout should I land?\nGrid' || p.answers?.[0]?.answer !== 'Grid') return send({ id, error: { code: -32602, message: 'No such thread' } });
       send({ id, result: { turnId: 'turn_1' } });
