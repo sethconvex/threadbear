@@ -1572,7 +1572,7 @@ class Allow {
     this.files.add(real);
     let pkg: { scripts?: Record<string, unknown> };
     try {
-      pkg = JSON.parse(this.reads.text(real) ?? '') as typeof pkg;
+      pkg = this.reads.json(real) as typeof pkg;
     } catch {
       this.refuse(ctx, line, `runs a package script, and ${this.rel(f)} can't be read.`);
     }

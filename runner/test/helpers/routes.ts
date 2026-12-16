@@ -64,6 +64,7 @@ export type Play = {
   read(): void;
   /** The agent writes text. */
   say(text: string): void;
+  watchEmail(): void;
   /** The agent proposes a standing rule (propose_rule), which the runner
    * puts on the card the turn ends with as an Add or Skip ask (rule-cards.ts). */
   proposeRule(line: string): void;
@@ -230,6 +231,13 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
     let n = 0;
     let lastPlan = '';
     await play({
+      watchEmail: () => {
+        fs.writeFileSync(path.join(h.home, 'runner.json'), JSON.stringify({ experiments: { eventWatches: true }, mailWatch: { command: 'unused' } }));
+        h.runner.stageEventWatch(thread.id, {
+          title: 'Review comments', person: 'Alex', until: '1d',
+          sources: [{ kind: 'email', from: 'alex@example.org', mailThreadId: 'review', label: 'Review' }],
+        });
+      },
       coordinate: (projectId) => {
         const summarize = h.runner.summary.bind(h.runner);
         h.runner.summary = (st) => {

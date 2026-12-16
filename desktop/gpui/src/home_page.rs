@@ -21,41 +21,42 @@ use threadbear_core::home::{HomeStat, PokeLines};
 /// How long a poke's line stays under the picture (`PokeablePicture.shownFor`).
 const POKE_SHOWN: Duration = Duration::from_millis(2500);
 
-/// A page's picture: the Swift app's own, built into the app so it needs no
-/// files beside it.
+/// A home page illustration bundled with the app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Art {
     Scheduled,
     Librarian,
+    LivePages,
 }
 
 impl Art {
     fn image(self) -> Arc<Image> {
         static SCHEDULED: OnceLock<Arc<Image>> = OnceLock::new();
         static LIBRARIAN: OnceLock<Arc<Image>> = OnceLock::new();
-        match self {
-            Art::Scheduled => SCHEDULED
-                .get_or_init(|| {
-                    Arc::new(Image::from_bytes(
-                        ImageFormat::Png,
-                        include_bytes!("../../../shared/art/scheduled.png").to_vec(),
-                    ))
-                })
-                .clone(),
-            Art::Librarian => LIBRARIAN
-                .get_or_init(|| {
-                    Arc::new(Image::from_bytes(
-                        ImageFormat::Png,
-                        include_bytes!("../../../shared/art/librarian.png").to_vec(),
-                    ))
-                })
-                .clone(),
-        }
+        static LIVE_PAGES: OnceLock<Arc<Image>> = OnceLock::new();
+        let (cache, bytes): (_, &[u8]) = match self {
+            Art::Scheduled => (
+                &SCHEDULED,
+                include_bytes!("../../../shared/art/scheduled.png"),
+            ),
+            Art::Librarian => (
+                &LIBRARIAN,
+                include_bytes!("../../../shared/art/librarian.png"),
+            ),
+            Art::LivePages => (
+                &LIVE_PAGES,
+                include_bytes!("../../../shared/art/live-pages.png"),
+            ),
+        };
+        cache
+            .get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec())))
+            .clone()
     }
 
     fn label(self) -> &'static str {
         match self {
             Art::Scheduled => "The bear winding a big alarm clock, beside a calendar",
+            Art::LivePages => "The green bear projecting a chart from its mechanical eye",
             Art::Librarian => "The librarian bear, filing a card in a card catalogue",
         }
     }
@@ -67,6 +68,7 @@ impl Art {
         let (w, h) = match self {
             Art::Scheduled => (765., 822.),
             Art::Librarian => (732., 676.),
+            Art::LivePages => (724., 543.),
         };
         let scale = f32::min(280. / w, 260. / h);
         (w * scale, h * scale)
@@ -76,6 +78,7 @@ impl Art {
         match self {
             Art::Scheduled => PokeLines::SCHEDULED,
             Art::Librarian => PokeLines::LIBRARIAN,
+            Art::LivePages => PokeLines::LIVE_PAGES,
         }
     }
 }
@@ -109,6 +112,7 @@ impl Threadbear {
         match art {
             Art::Scheduled => &mut self.scheduled.pokes,
             Art::Librarian => &mut self.librarian_pokes,
+            Art::LivePages => &mut self.live_pages.pokes,
         }
     }
 

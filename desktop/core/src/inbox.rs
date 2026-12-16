@@ -7,6 +7,87 @@ use serde_json::Value;
 use std::borrow::Borrow;
 use std::collections::HashMap;
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EventSource {
+    pub kind: String,
+    pub label: String,
+    pub url: Option<String>,
+    pub thread_id: Option<String>,
+    pub status: Option<String>,
+    pub checked_at: Option<String>,
+    pub condition: Option<String>,
+    #[serde(default)]
+    pub direct_message: bool,
+}
+
+impl EventSource {
+    pub fn name(&self) -> &'static str {
+        match self.kind.as_str() {
+            "slack" => "Slack",
+            "email" => "Email",
+            "github" => "GitHub",
+            "thread" => "Threadbear",
+            _ => "Event",
+        }
+    }
+
+    pub fn symbol(&self) -> &'static str {
+        match self.kind.as_str() {
+            "slack" => "number",
+            "email" => "envelope",
+            "github" => "arrow.triangle.branch",
+            "thread" => "bubble.left.and.bubble.right",
+            _ => "eye",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct EventWatch {
+    pub id: String,
+    pub title: String,
+    pub until: String,
+    pub since: Option<String>,
+    pub person: Option<String>,
+    pub photo: Option<String>,
+    pub sources: Vec<EventSource>,
+    #[serde(default)]
+    pub stopped: bool,
+    #[serde(default)]
+    pub undo: bool,
+}
+
+impl EventWatch {
+    /// The live watch replaces the runner's plain text fallback on this desktop.
+    pub fn covers_note(&self, note: &str) -> bool {
+        note == "Stopped watching."
+            || note
+                .strip_prefix("Hibernating until the first match for “")
+                .and_then(|s| s.strip_prefix(&self.title))
+                .is_some_and(|tail| tail.starts_with("”, or "))
+    }
+
+    pub fn message_noun(&self) -> &'static str {
+        if self.sources.iter().any(|s| s.direct_message) {
+            "message"
+        } else {
+            "reply"
+        }
+    }
+
+    /// Keep original indices even when the inline sentence groups a person's
+    /// Slack and email together. A click must edit the sources it named.
+    pub fn reply_indices(&self) -> Vec<usize> {
+        self.sources
+            .iter()
+            .enumerate()
+            .filter(|(_, source)| matches!(source.kind.as_str(), "email" | "slack"))
+            .map(|(index, _)| index)
+            .collect()
+    }
+}
+
 pub struct ThreadList {
     pub rows: Vec<ThreadSummary>,
     complete: bool,
@@ -139,6 +220,8 @@ pub struct ThreadSummary {
     pub snoozed_until_release: Option<bool>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub wake_when: Option<Value>,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub event_watch: Option<EventWatch>,
     #[serde(default, deserialize_with = "crate::wire::optional_list")]
     pub waiting_on: Option<Vec<Value>>,
     /// Hibernating until Mike's app restarts onto the build its turn landed
@@ -376,6 +459,16 @@ pub struct Project {
 }
 
 impl ThreadSummary {
+    pub fn find_local_watch(&self) -> Option<&EventWatch> {
+        self.event_watch
+            .as_ref()
+            .filter(|watch| !watch.sources.is_empty() && !self.is_remote() && !self.is_archived())
+    }
+
+    pub fn hides_done_archive(&self) -> bool {
+        self.is_coordinator() || self.find_local_watch().is_some_and(|w| !w.stopped)
+    }
+
     /// While it's on its way to another machine, what its box says in place
     /// of the words ("Moving to bruce…"): anything typed or answered now
     /// could land on the wrong side of the move, so the box and the card
@@ -2150,5 +2243,51 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod event_watch_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn direct_message_changes_the_watch_sentence() {
+        let mut watch: EventWatch = serde_json::from_value(json!({
+            "id":"w","title":"New DM","until":"later",
+            "sources":[{"kind":"slack","label":"Your DM","directMessage":true},
+                       {"kind":"email","label":"Review"}]
+        }))
+        .unwrap();
+        assert_eq!(watch.message_noun(), "message");
+        watch.sources.remove(0);
+        assert_eq!(watch.message_noun(), "reply");
+    }
+
+    #[test]
+    fn watch_person_scopes_the_reply_sources_in_wire_order() {
+        let summary: ThreadSummary = serde_json::from_value(json!({
+            "id":"t", "eventWatch":{
+                "id":"v1","person":"Ada Pace", "title":"Reply or build", "until":"2026-12-21T10:00:00Z",
+                "sources":[{"kind":"github","label":"Build"},{"kind":"email","label":"Case"},
+                           {"kind":"thread","label":"Report"},{"kind":"slack","label":"#dev"}]
+            }
+        })).unwrap();
+        assert!(summary.hides_done_archive());
+        let watch = summary.event_watch.unwrap();
+        assert!(watch.covers_note(
+            "Hibernating until the first match for “Reply or build”, or Friday at the latest."
+        ));
+        assert!(!watch.covers_note(
+            "Hibernating until the first match for “Another reply”, or Friday at the latest."
+        ));
+        assert_eq!(watch.reply_indices(), [1, 3]);
+        assert_eq!(watch.sources[0].name(), "GitHub");
+        assert!(!watch.undo && !watch.stopped);
+        // A malformed source must never shift the next source's action onto it.
+        let malformed: ThreadSummary = serde_json::from_value(json!({
+            "id":"t", "eventWatch":{"id":"v1","title":"Update","until":"later","sources":[null,{"kind":"slack","label":"#dev"}]}
+        })).unwrap();
+        assert!(malformed.event_watch.is_none());
     }
 }

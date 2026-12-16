@@ -883,7 +883,7 @@ test('markers follow the pictures kept', () => {
 // Each option's note is read in the review window, under its pictures at
 // reading size, so the agent is told not to write the options out again in
 // its reply (Mike, 20 and 21 Nov).
-test('show_options tells the agent not to repeat the options in its reply', async () => {
+test('show_options puts choices on the ask alongside the link, without repeating them in prose', async () => {
   const {h,thread,input}=fixture();
   const tool=buildThreadbearTools(h.runner,thread.id).find(t=>t.name==='show_options')!;
   // Typed as what the tool is handed, whichever tool the list's type says.
@@ -891,6 +891,9 @@ test('show_options tells the agent not to repeat the options in its reply', asyn
   const said=JSON.stringify(await show(input,{}));
   assert.match(said,/reads each option's note under its pictures in the review window/);
   assert.match(said,/don't list or describe the options again in your reply/);
+  assert.match(said,/put each pickable option on the end_turn ask alongside the review link/);
+  assert.match(said,/label and what picking it does/);
+  assert.doesNotMatch(said,/needs no answers of its own/);
   assert.match(said,/review:[0-9a-f-]{36}/);
 });
 

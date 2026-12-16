@@ -3,6 +3,16 @@ import Testing
 @testable import ThreadbearKit
 
 struct ProjectTasksTests {
+    @Test func workspaceReadsUnfiledTasksAndCommentsWhileRunnerIsAsleep() throws {
+        let runner = try JSONDecoder().decode(PhoneRunner.self, from: Data(#"{"runnerId":"m","name":"Mac","lastSeenAt":"2025-01-01T00:00:00Z","taskWorkspace":true}"#.utf8))
+        #expect(runner.taskWorkspace == true)
+        #expect(!runner.isOnline(at: runner.lastSeenAt.addingTimeInterval(200)))
+        let task = try JSONDecoder().decode(PhoneTask.self, from: Data(#"{"id":"t","number":1,"projectId":"unfiled","projectIds":[],"tags":["idea"],"list":"Backlog","type":"task","title":"Later","state":"todo","threadIds":[],"order":1,"rev":1}"#.utf8))
+        #expect(task.projectIds == [] && task.tags == ["idea"] && task.list == "Backlog")
+        let page = try JSONDecoder().decode(PhoneActivityPage.self, from: Data(#"{"items":[{"id":"e","taskId":"t","kind":"comment","by":"agent","createdAt":"2026-12-10T00:00:00Z","body":"Ready to test"}]}"#.utf8))
+        #expect(page.items.first?.body == "Ready to test")
+    }
+
     @Test func groupsAsTheMacDoesWithSubtasksUnderTheirParent() {
         let groups = ProjectTasks.grouped(FakeBackend.sampleTasks)
         #expect(groups.map(\.0) == [.needsYou, .doing, .waiting, .todo, .done])

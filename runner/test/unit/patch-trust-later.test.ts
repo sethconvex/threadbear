@@ -13,8 +13,8 @@ import { execFileSync } from 'node:child_process';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { loadPatchSet } from '../../src/patches.ts';
 import { cardHash, CHECK_PREFIX, checkCardProblem, checkDigest, checkReach, commandFiles, folderKeyOfDir, followOptions, PatchTrust, patchHash, type PatchGate } from '../../src/patch-trust.ts';
-import { dirKey, programMemo, reachOfCommand, trustedProgramDirs, writeProblem } from '../../src/script-trust.ts';
-import { followOptions as scanOptions } from '../../src/module-scan.ts';
+import { dirKey, MAX_READ_BYTES, programMemo, reachOfCommand, Reads, readUpTo, trustedProgramDirs, withoutComments, writeProblem } from '../../src/script-trust.ts';
+import { followOptions as scanOptions, MAX_PACKAGE_JSON_BYTES, scriptScan } from '../../src/module-scan.ts';
 import { claudeCommands } from '../../src/claude-trust.ts';
 import { Scheduler, scheduleMethods } from '../../src/schedules.ts';
 import { nullLogger } from '../../src/log.ts';
@@ -443,6 +443,148 @@ test('Claude trust: what can\'t be followed can\'t be trusted, and that includes
     store.trustClaude(dir, a!.hash);
     assert.equal(store.checkClaude(dir).trusted, false, name);
   }
+});
+
+// ---- Daybreak 254: whether a script's .js is a module was read from the
+// nearest package.json whole, unbounded, before trust, on the runner's one
+// thread. Now through the follow's Reads, capped, and hashed with it.
+
+// A .js hook helper whose `this` is only safe as a module.
+const SLOPPY = 'const g = (function () { return this; })();\nexport default g;\n';
+const padded = (json: unknown, size: number) => {
+  const text = JSON.stringify(json);
+  return text + ' '.repeat(size - Buffer.byteLength(text));
+};
+
+// Records every package.json read through it.
+class SpyReads extends Reads {
+  smalls: string[] = [];
+  override small(real: string, max: number): string | 'big' | undefined {
+    this.smalls.push(real);
+    return super.small(real, max);
+  }
+}
+
+test('Daybreak 254: a package.json one byte over the cap beside a scanned helper is refused without being read', () => {
+  const dir = fs.realpathSync(tmpDir());
+  const helper = path.join(dir, 'a.js');
+  fs.writeFileSync(helper, SLOPPY);
+  const pkg = path.join(dir, 'package.json');
+  fs.writeFileSync(pkg, padded({ type: 'module' }, MAX_PACKAGE_JSON_BYTES + 1));
+  const reads = new SpyReads();
+  const scan = scriptScan(SLOPPY, helper, reads);
+  assert.match(scan.problem ?? '', /over 1024 KB, more than patch trust reads to tell whether it's a module/);
+  assert.deepEqual(reads.smalls, [pkg]);
+  assert.equal(reads.bytes.has(pkg), false, 'not read');
+  // Through a hook, the folder can't be trusted.
+  const { home, dir: repoDir } = claudeRepo(hook('node a.js'), { 'a.js': SLOPPY, 'package.json': padded({ type: 'module' }, MAX_PACKAGE_JSON_BYTES + 1) });
+  assert.match(claudeCommands(repoDir, home)?.incomplete ?? '', /over 1024 KB/);
+  // At the cap it's read, as before.
+  fs.writeFileSync(pkg, padded({ type: 'module' }, MAX_PACKAGE_JSON_BYTES));
+  assert.equal(scriptScan(SLOPPY, helper, new Reads()).problem, undefined);
+});
+
+test('Daybreak 254: under the cap, "type": "module" and not are told apart as before', () => {
+  const dir = fs.realpathSync(tmpDir());
+  const helper = path.join(dir, 'sub', 'a.js');
+  fs.mkdirSync(path.dirname(helper));
+  fs.writeFileSync(helper, SLOPPY);
+  // No package.json anywhere it looks: not a module.
+  const none = scriptScan(SLOPPY, helper, new Reads());
+  assert.match(none.problem ?? '', /worked out as it runs \(`this`\)/);
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
+  const mod = scriptScan(SLOPPY, helper, new Reads());
+  assert.equal(mod.problem, undefined);
+  assert.equal(mod.moduleFrom, path.join(dir, 'package.json'));
+  // The nearest one decides: a CommonJS package.json nearer the file.
+  fs.writeFileSync(path.join(dir, 'sub', 'package.json'), JSON.stringify({ type: 'commonjs' }));
+  assert.match(scriptScan(SLOPPY, helper, new Reads()).problem ?? '', /worked out as it runs \(`this`\)/);
+  // One that isn't JSON counts as not a module.
+  fs.writeFileSync(path.join(dir, 'sub', 'package.json'), '{ nope');
+  assert.match(scriptScan(SLOPPY, helper, new Reads()).problem ?? '', /worked out as it runs/);
+  // .mjs and 'use strict' never needed it, and don't read it.
+  const reads = new SpyReads();
+  assert.equal(scriptScan(SLOPPY, path.join(dir, 'sub', 'a.mjs'), reads).problem, undefined);
+  assert.equal(scriptScan(`'use strict';\n${SLOPPY}`, helper, reads).problem, undefined);
+  assert.deepEqual(reads.smalls, []);
+});
+
+test('Daybreak 254: changing the package.json that decided a hook is a module stops the trusted version counting', () => {
+  const cases: [string, (dir: string) => void][] = [
+    ['made CommonJS', (dir) => fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'commonjs' }))],
+    ['changed, still a module', (dir) => fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module', name: 'x' }))],
+    ['a nearer one', (dir) => fs.writeFileSync(path.join(dir, 'hooks', 'package.json'), JSON.stringify({ type: 'commonjs' }))],
+  ];
+  for (const [name, change] of cases) {
+    const { home, dir } = claudeRepo(hook('node hooks/a.js'), { 'hooks/a.js': SLOPPY, 'package.json': JSON.stringify({ type: 'module' }) });
+    const a = claudeCommands(dir, home);
+    assert.ok(a && !a.incomplete, `${name}: ${a?.incomplete}`);
+    assert.ok(a!.named.includes(path.join(dir, 'package.json')), `${name}: hashed with the helper`);
+    const store = new PatchTrust({ claudeHome: home });
+    assert.ok(store.trustClaude(dir, a!.hash));
+    assert.equal(store.checkClaude(dir).trusted, true, name);
+    change(dir);
+    assert.equal(store.checkClaude(dir).trusted, false, name);
+  }
+  // A cached look (Reads.same, as patchHash's cache uses) sees it change too.
+  const dir = fs.realpathSync(tmpDir());
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
+  fs.writeFileSync(path.join(dir, 'a.js'), SLOPPY);
+  const reads = new Reads();
+  scriptScan(SLOPPY, path.join(dir, 'a.js'), reads);
+  assert.equal(reads.same(), true);
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'commonjs' }));
+  assert.equal(reads.same(), false);
+});
+
+test('Daybreak 254: module detection reads package.json only through the bounded Reads, never the filesystem directly', () => {
+  // Every read is the spy's: with a package.json the scan used, the spy saw it.
+  const dir = fs.realpathSync(tmpDir());
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
+  const reads = new SpyReads();
+  scriptScan(SLOPPY, path.join(dir, 'a.js'), reads);
+  assert.deepEqual(reads.smalls, [path.join(dir, 'package.json')]);
+  assert.ok(reads.bytes.has(path.join(dir, 'package.json')));
+  // And the code that decides it has no read of its own to make.
+  const src = fs.readFileSync(new URL('../../src/module-scan.ts', import.meta.url), 'utf8');
+  const body = src.slice(src.indexOf('function typeModule('), src.indexOf('export const SCANNED'));
+  assert.ok(body.length > 0);
+  assert.doesNotMatch(body, /readFileSync|readSync|openSync|createReadStream|readFile\(/);
+  // Nor does the bounded reader read a byte past its cap, whatever the
+  // file's size says: it reads from one open file, at most cap + 1.
+  const trust = fs.readFileSync(new URL('../../src/script-trust.ts', import.meta.url), 'utf8');
+  const small = trust.slice(trust.indexOf('  small(real: string, max: number)'), trust.indexOf('  // Whether everything looked at is as it was'));
+  assert.ok(small.includes('readUpTo(real, max)'));
+  assert.doesNotMatch(small, /readFileSync|this\.read\(|this\.text\(/);
+  const f = path.join(dir, 'grows.json');
+  fs.writeFileSync(f, 'x'.repeat(100));
+  assert.equal(readUpTo(f, 99), 'big');
+  assert.equal((readUpTo(f, 100) as Buffer).length, 100);
+  assert.equal((readUpTo(path.join(dir, 'package.json'), 1024) as Buffer).toString(), JSON.stringify({ type: 'module' }));
+});
+
+test('Daybreak 254 review: what trust reads before it can stall nothing: a pipe, a folder, a tsconfig of unclosed comments', { skip: process.platform === 'win32' ? 'no mkfifo' : false }, () => {
+  const dir = fs.realpathSync(tmpDir());
+  // A pipe nobody writes to is refused at once, not waited on.
+  const pipe = path.join(dir, 'pipe');
+  execFileSync('mkfifo', [pipe]);
+  assert.equal(readUpTo(pipe, 1024), 'big');
+  // A folder still reads as one would: an error, as it did.
+  assert.throws(() => readUpTo(dir, 1024), /EISDIR/);
+  // Settings that are a pipe can't be trusted, and the look comes back.
+  const { home, dir: repo } = claudeRepo(hook('node a.js'), { 'a.js': 'console.log(1)\n' });
+  const settings = path.join(repo, '.claude', 'settings.local.json');
+  execFileSync('mkfifo', [settings]);
+  assert.ok(claudeCommands(repo, home)?.incomplete);
+  fs.rmSync(settings);
+  // A tsconfig of a megabyte of `/*` is read in one pass, and fails closed.
+  fs.writeFileSync(path.join(repo, 'tsconfig.json'), '/* '.repeat(350_000));
+  fs.writeFileSync(path.join(repo, 'a.js'), "import 'zod'\n");
+  const started = Date.now();
+  assert.match(claudeCommands(repo, home)?.incomplete ?? '', /tsconfig\.json, whose `paths`/);
+  assert.ok(Date.now() - started < 5000, `${Date.now() - started} ms`);
+  assert.equal(withoutComments('/* unclosed'), undefined);
+  assert.equal(withoutComments('{"a": "// not a comment", /* x */ "b": 1 // y\n}'), '{"a": "// not a comment",  "b": 1 \n}');
 });
 
 test('narrowed, by Alex\'s decision: a hook importing a package npm installed is trusted without its bytes', () => {
@@ -1579,4 +1721,60 @@ test('PATH fix reviews: no other route changes what a command name runs', () => 
   const w = (file: string) => writeProblem({ written: [[file, 'x']], reached: [], programDirs: [dirKey(path.join(home, 'bin'))] }, dir);
   assert.ok(w(path.join(dir, '~', 'bin', 'cat'))?.definite);
   assert.equal(w(path.join(dir, 'out.txt')), undefined);
+});
+
+test('Daybreak 254 review: strict only by a real directive, Node\'s stop at node_modules, a package.json that isn\'t a file, and comments ended as TypeScript ends them', { skip: process.platform === 'win32' ? 'no mkfifo' : false }, () => {
+  const dir = fs.realpathSync(tmpDir());
+  const cjs = 'const g = (function () { return this; })();\nmodule.exports = g;\n';
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
+  // `'use strict'.length;` is an expression, not a directive: still sloppy,
+  // so its package.json decides (and, there, it's a module).
+  for (const lead of ["'use strict'.length;\n", '"use strict"\n(0);\n']) {
+    const reads = new SpyReads();
+    scriptScan(lead + cjs, path.join(dir, 'a.js'), reads);
+    assert.deepEqual(reads.smalls, [path.join(dir, 'package.json')], JSON.stringify(lead));
+  }
+  // A real one, after a comment, isn't read for.
+  const strict = new SpyReads();
+  scriptScan("// x\n'use strict';\n" + cjs, path.join(dir, 'a.js'), strict);
+  assert.deepEqual(strict.smalls, []);
+  // In a package under node_modules with no package.json of its own, Node
+  // takes it as CommonJS whatever the repo's says: so does this.
+  fs.mkdirSync(path.join(dir, 'node_modules', 'x'), { recursive: true });
+  assert.ok(scriptScan(cjs, path.join(dir, 'node_modules', 'x', 'run.js')).problem);
+  assert.equal(scriptScan(cjs, path.join(dir, 'a.js')).problem, undefined);
+  // A package.json that's a pipe isn't walked past to the module one above.
+  const sub = path.join(dir, 'sub');
+  fs.mkdirSync(sub);
+  execFileSync('mkfifo', [path.join(sub, 'package.json')]);
+  assert.match(scriptScan(cjs, path.join(sub, 'a.js')).problem ?? '', /over 1024 KB/);
+  // `//` ends at \r and U+2028 too.
+  assert.equal(withoutComments('{"x":1 //\r,"compilerOptions":{"paths":{}}\n}'), '{"x":1 \r,"compilerOptions":{"paths":{}}\n}');
+  assert.equal(withoutComments('{"x":1 // ,"a":2}'), '{"x":1  ,"a":2}');
+});
+
+test('Daybreak 254 review: a package.json that couldn\'t be read, or a hooked file that\'s too big, still counts', { skip: process.platform === 'win32' || process.getuid?.() === 0 ? 'needs POSIX modes, not root' : false }, () => {
+  const dir = fs.realpathSync(tmpDir());
+  const pkg = path.join(dir, 'package.json');
+  fs.writeFileSync(pkg, JSON.stringify({ type: 'commonjs' }));
+  fs.chmodSync(pkg, 0o000);
+  const reads = new Reads();
+  try {
+    assert.equal(reads.small(pkg, 1024), undefined);
+    assert.equal(reads.same(), true);
+    fs.chmodSync(pkg, 0o644);
+    fs.writeFileSync(pkg, JSON.stringify({ type: 'module' }));
+    assert.equal(reads.same(), false, 'the unread one was noted, so a change shows');
+  } finally {
+    fs.chmodSync(pkg, 0o644);
+  }
+  // A file a hook names that's over the cap can't be hashed: the settings
+  // can't be trusted, rather than its hash being a constant. (Sparse: no
+  // 33 MB is written.)
+  const { home, dir: repo } = claudeRepo(hook('sh a.sh data.txt'), { 'a.sh': 'echo hi\n', 'data.txt': 'x' });
+  fs.chmodSync(path.join(repo, 'data.txt'), 0o644);
+  const named = claudeCommands(repo, home);
+  assert.ok(named && !named.incomplete && named.named.some((f) => f.endsWith('data.txt')), JSON.stringify(named));
+  fs.truncateSync(path.join(repo, 'data.txt'), MAX_READ_BYTES + 1);
+  assert.match(claudeCommands(repo, home)?.incomplete ?? '', /data\.txt.*over 32 MB/);
 });

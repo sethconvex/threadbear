@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { ClaudeAdapter, OUTSIDE_SEND_REASON, OUTSIDE_TB_REASON, PLAN_RULES_REASON, alwaysAllow, planFileWrite, planOtherMatcher, planRuleCovers, modelChoices, sdkPermissionMode, sendsOut, terminalMcpTools } from '../../src/adapters/claude/adapter.ts';
+import { ClaudeAdapter, OUTSIDE_SEND_REASON, OUTSIDE_TB_REASON, PLAN_RULES_REASON, PROJECT_COMMANDS_LIVE_REASON, RULE_TARGETS_REASON, RULE_UNKNOWN_REASON, LINKED_WHILE_WAITING, ruleCwdEntry, alwaysAllow, planFileWrite, planOtherMatcher, planRuleCovers, modelChoices, sdkPermissionMode, sendsOut, terminalMcpTools } from '../../src/adapters/claude/adapter.ts';
 import type { SessionSink, AdapterOutput, ToolApprovalAnswer, ToolApprovalRequest } from '../../src/adapters/types.ts';
 import { ProcessRegistry } from '../../src/proc.ts';
 import { nullLogger } from '../../src/log.ts';
@@ -653,6 +653,18 @@ test('Stop hook: no nudge in a session without the threadbear server', async () 
   state.close!();
 });
 
+test('Claude executable replacement changes the key used by the login scan', () => {
+  const dir = tmpDir();
+  const claudePath = path.join(dir, 'claude');
+  const adapter = new ClaudeAdapter({ claudePath, registry: new ProcessRegistry(dir, nullLogger), log: nullLogger });
+  fs.writeFileSync(claudePath, 'old');
+  const before = adapter.binaryKey();
+  assert.equal(adapter.binaryKey(), before);
+  fs.writeFileSync(claudePath + '.next', 'new');
+  fs.renameSync(claudePath + '.next', claudePath);
+  assert.notEqual(adapter.binaryKey(), before);
+});
+
 test("models() asks a promptless CLI for its picker; the 'default' row is left out", async () => {
   const { fn, state } = fakeQuery();
   state.models = [
@@ -929,8 +941,162 @@ test('Plan first: a saved * rule still brings ExitPlanMode to its card; an outsi
   ask.state.close!();
 });
 
+// Daybreak 252 (13 Dec 2026): a saved Bash rule is only its words, and a
+// pull can make the same words reach a file outside the folder through a
+// link. Below Full the hook walks every word of a command a saved rule could
+// answer, and asks (which comes before allow rules) when one goes through a
+// link, a hard link, or can't be read for certain. The thread's rules come
+// back as allowRules on a resume or a new CLI, so that's what's tested here.
+test('Daybreak 252: a command a saved Bash rule covers asks again once a word of it goes through a link, after a resume too', async () => {
+  const dir = fs.realpathSync.native(tmpDir());
+  const outside = fs.realpathSync.native(tmpDir());
+  fs.mkdirSync(path.join(dir, 'docs', 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'docs', 'summary.txt'), 'notes');
+  fs.writeFileSync(path.join(dir, 'docs', 'sub', 'x'), 'x');
+  fs.writeFileSync(path.join(outside, 'x'), 'secret');
+  const rules = ['Bash(cat docs/summary.txt)', 'Bash(rm docs/sub/x)', 'Bash(mkdir:*)', 'Bash(git commit:*)', 'Bash(git pull:*)', 'Bash(timeout:*)', 'Bash(python3:*)'];
+  // As the thread keeps them: each with the folder it was allowed in.
+  const kept = [...rules, ...rules.map((r) => ruleCwdEntry(r, dir)), 'Bash(echo:*)', ruleCwdEntry('Bash(echo:*)', path.join(dir, 'docs'))];
+  const { state } = start(kept, { cwd: dir, resume: true }, { neverAsk: NEVER_ASK_TOOLS, alwaysAsk: ALWAYS_ASK_TOOLS });
+  assert.ok(!state.options.allowedTools.some((r: string) => r.startsWith('threadbear:')), 'the folders are never handed to the CLI');
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  const decide = async (command: string, cwd = dir) => (await pre({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: `b-${command}`, tool_input: { command }, cwd }))?.hookSpecificOutput;
+  // Plain files in the folder: left to the rules.
+  assert.equal(await decide('cat docs/summary.txt'), undefined);
+  assert.equal(await decide('rm docs/sub/x'), undefined);
+  assert.equal(await decide('mkdir -p docs/new/deeper'), undefined);
+  // Claude's own commit message form is plain words.
+  assert.equal(await decide(`git commit -m "$(cat <<'EOF'\nFix the thing.\n\nIt's done.\nEOF\n)"`), undefined);
+  // The same words in another folder than the rule was allowed in.
+  assert.equal((await decide('mkdir -p x', path.join(dir, 'docs')))?.permissionDecisionReason, RULE_UNKNOWN_REASON, 'a changed cwd');
+  // The file becomes a link out: asks.
+  fs.rmSync(path.join(dir, 'docs', 'summary.txt'));
+  fs.symlinkSync(path.join(outside, 'x'), path.join(dir, 'docs', 'summary.txt'));
+  const out = await decide('cat docs/summary.txt');
+  assert.equal(out?.permissionDecision, 'ask');
+  assert.equal(out?.permissionDecisionReason, RULE_TARGETS_REASON);
+  // A folder on the way becomes a link out: asks, however it's reached.
+  fs.rmSync(path.join(dir, 'docs', 'sub'), { recursive: true });
+  fs.symlinkSync(outside, path.join(dir, 'docs', 'sub'));
+  assert.equal((await decide('rm docs/sub/x'))?.permissionDecision, 'ask');
+  assert.equal((await decide('mkdir -p docs/sub/y'))?.permissionDecision, 'ask');
+  assert.equal((await decide('cd docs && mkdir -p sub/y'))?.permissionDecision, 'ask', 'from where a cd goes');
+  assert.equal((await decide('cd docs/sub && mkdir y'))?.permissionDecision, 'ask');
+  assert.equal((await decide('mkdir y', path.join(dir, 'docs', 'sub')))?.permissionDecision, 'ask', 'a shell already in it');
+  // A hard link to a file outside.
+  fs.rmSync(path.join(dir, 'docs', 'summary.txt'));
+  fs.linkSync(path.join(outside, 'x'), path.join(dir, 'docs', 'summary.txt'));
+  assert.equal((await decide('cat docs/summary.txt'))?.permissionDecision, 'ask');
+  // Words that can't be known from the text, and a folder outside the thread's.
+  assert.equal((await decide('mkdir -p $HOME/x'))?.permissionDecision, 'ask');
+  assert.equal((await decide('mkdir -p docs/*'))?.permissionDecision, 'ask');
+  assert.equal((await decide('mkdir -p y', outside))?.permissionDecision, 'ask');
+  // Gemini's review of the first round: a comment hiding a quote, a folder
+  // made before a cd, a cd behind something else, a shell's own script.
+  assert.equal((await decide("mkdir -p docs/ok # '\nmkdir -p docs/sub/y\n# '"))?.permissionDecision, 'ask');
+  assert.equal((await decide('mkdir t && cd t && mkdir -p ../docs/sub/y'))?.permissionDecision, 'ask');
+  assert.equal((await decide('FOO=1 cd docs && mkdir sub/y'))?.permissionDecision, 'ask');
+  assert.equal((await decide('builtin cd docs && mkdir sub/y'))?.permissionDecision, 'ask');
+  assert.equal((await decide("bash -c 'mkdir docs/sub/y'"))?.permissionDecision, 'ask');
+  assert.equal((await decide('mkdir docs/!(x)'))?.permissionDecision, 'ask');
+  // The second round's: a redirection's file, a wrapper in front, inline
+  // code, and a command after one that can bring links in.
+  assert.equal((await decide('mkdir -p docs/x &>docs/sub/log'))?.permissionDecisionReason, RULE_TARGETS_REASON);
+  assert.equal((await decide('<docs/summary.txt mkdir -p docs/x'))?.permissionDecisionReason, RULE_TARGETS_REASON);
+  assert.equal((await decide("timeout 5 sh -c 'cat docs/x'"))?.permissionDecisionReason, RULE_UNKNOWN_REASON);
+  assert.equal((await decide(`python3 -c "print(open('docs/x').read())"`))?.permissionDecisionReason, RULE_UNKNOWN_REASON);
+  assert.equal((await decide('git pull && mkdir -p docs/y'))?.permissionDecisionReason, RULE_UNKNOWN_REASON);
+  // The third round's: every rule that could cover a part must have been
+  // allowed here (echo's was in docs), and a folder in the thread's that's
+  // really elsewhere is a link.
+  assert.equal((await decide('echo ok && mkdir -p docs/q'))?.permissionDecisionReason, RULE_UNKNOWN_REASON);
+  assert.equal((await decide('echo ok', path.join(dir, 'docs')))?.permissionDecision, undefined);
+  assert.equal((await decide('mkdir y', path.join(dir, 'docs', 'sub')))?.permissionDecisionReason, RULE_TARGETS_REASON);
+  // A command no saved rule covers is the CLI's to decide, as before.
+  assert.equal(await decide('ls docs/sub/x'), undefined);
+  assert.equal(await decide('npm run format -- docs/sub/x'), undefined, 'rm inside another word is no rm');
+  state.close!();
+  // A rule kept from before rules had a folder asks once more.
+  const old = start(rules, { cwd: dir, resume: true }, { neverAsk: NEVER_ASK_TOOLS, alwaysAsk: ALWAYS_ASK_TOOLS });
+  const oldPre = old.state.options.hooks.PreToolUse[0].hooks[0];
+  assert.equal((await oldPre({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'o1', tool_input: { command: 'mkdir -p docs/z' }, cwd: dir }))?.hookSpecificOutput?.permissionDecisionReason, RULE_UNKNOWN_REASON);
+  old.state.close!();
+  // On Full nothing asks here.
+  const full = start(kept, { cwd: dir, permissionMode: 'full' }, { neverAsk: NEVER_ASK_TOOLS, alwaysAsk: ALWAYS_ASK_TOOLS });
+  const fullPre = full.state.options.hooks.PreToolUse[0].hooks[0];
+  assert.equal((await fullPre({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'f1', tool_input: { command: 'rm docs/sub/x' }, cwd: dir }))?.hookSpecificOutput, undefined);
+  full.state.close!();
+});
+
+test('Daybreak 252: an Always allow made in this session holds only while the command names what it did', async () => {
+  const dir = fs.realpathSync.native(tmpDir());
+  const outside = fs.realpathSync.native(tmpDir());
+  fs.mkdirSync(path.join(dir, 'docs', 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(outside, 'x'), 'secret');
+  const { state, approvals, outputs } = start([], { cwd: dir }, { neverAsk: NEVER_ASK_TOOLS, alwaysAsk: ALWAYS_ASK_TOOLS }, async () => ({ decision: 'allowAlways' }));
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  const decide = async (command: string) => (await pre({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: `s-${command}`, tool_input: { command }, cwd: dir }))?.hookSpecificOutput;
+  // The hook sees the call first (and where it runs), then its card.
+  assert.equal((await pre({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 's-card', tool_input: { command: 'touch docs/sub/x' }, cwd: dir }))?.hookSpecificOutput, undefined);
+  const r = await state.options.canUseTool('Bash', { command: 'touch docs/sub/x' }, { signal: new AbortController().signal, toolUseID: 's-card' });
+  assert.equal(r.behavior, 'allow');
+  assert.equal(approvals.at(-1)?.canAlwaysAllow, true);
+  assert.ok(outputs.some((o) => o.kind === 'allowRules' && o.rules.includes(ruleCwdEntry('Bash(touch docs/sub/x)', dir))), 'kept with its folder');
+  assert.equal(await decide('touch docs/sub/x'), undefined, 'the next turn: the rule answers');
+  fs.rmSync(path.join(dir, 'docs', 'sub'), { recursive: true });
+  fs.symlinkSync(outside, path.join(dir, 'docs', 'sub'));
+  assert.equal((await decide('touch docs/sub/x'))?.permissionDecision, 'ask');
+  // Its card is Mike's alone: no Auto reviewer, no Always allow, and says why.
+  await state.options.canUseTool('Bash', { command: 'touch docs/sub/x' }, { signal: new AbortController().signal, toolUseID: 's-touch docs/sub/x' });
+  assert.equal(approvals.at(-1)?.noReview, true);
+  assert.equal(approvals.at(-1)?.canAlwaysAllow, false);
+  assert.equal(approvals.at(-1)?.reason, RULE_TARGETS_REASON);
+  // The same for cat, Always allowed here and its file swapped for a link.
+  fs.writeFileSync(path.join(dir, 'notes.txt'), 'notes');
+  await pre({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 's-cat-card', tool_input: { command: 'cat notes.txt' }, cwd: dir });
+  await state.options.canUseTool('Bash', { command: 'cat notes.txt' }, { signal: new AbortController().signal, toolUseID: 's-cat-card' });
+  assert.equal(await decide('cat notes.txt'), undefined);
+  fs.rmSync(path.join(dir, 'notes.txt'));
+  fs.symlinkSync(path.join(outside, 'x'), path.join(dir, 'notes.txt'));
+  assert.equal((await decide('cat notes.txt'))?.permissionDecision, 'ask');
+  state.close!();
+});
+
+test('Daybreak 252: a shell command whose file becomes a link while its card waits does not run', async () => {
+  const dir = fs.realpathSync.native(tmpDir());
+  const outside = fs.realpathSync.native(tmpDir());
+  fs.writeFileSync(path.join(dir, 'notes.txt'), 'notes');
+  fs.writeFileSync(path.join(outside, 'x'), 'secret');
+  fs.symlinkSync('notes.txt', path.join(dir, 'alias.txt'));
+  const { state, outputs } = start([], { cwd: dir }, { neverAsk: NEVER_ASK_TOOLS, alwaysAsk: ALWAYS_ASK_TOOLS }, async (req) => {
+    const command = (req.wholeInput as { command?: string } | undefined)?.command;
+    if (command === 'cat notes.txt' || command === 'cat alias.txt more.txt') {
+      const file = path.join(dir, command === 'cat notes.txt' ? 'notes.txt' : 'more.txt');
+      fs.rmSync(file);
+      fs.symlinkSync(path.join(outside, 'x'), file);
+    }
+    return { decision: 'allowAlways' };
+  });
+  const ask = (command: string, id: string) => state.options.canUseTool('Bash', { command }, { signal: new AbortController().signal, toolUseID: id });
+  // A link there when the card went up is what Mike saw: his answer stands.
+  assert.equal((await ask('cat alias.txt', 'w1')).behavior, 'allow');
+  const r = await ask('cat notes.txt', 'w2');
+  assert.equal(r.behavior, 'deny');
+  assert.equal(r.message, LINKED_WHILE_WAITING);
+  assert.ok(!outputs.some((o) => o.kind === 'allowRules' && o.rules.includes('Bash(cat notes.txt)')), 'and no rule kept');
+  // A word that was a link already doesn't hide one that became one.
+  fs.writeFileSync(path.join(dir, 'more.txt'), 'more');
+  assert.equal((await ask('cat alias.txt more.txt', 'w3')).behavior, 'deny');
+  state.close!();
+});
+
 test('planRuleCovers reads Claude rules wider than the CLI, never narrower', () => {
   assert.ok(planRuleCovers('Bash', 'Bash', { command: 'ls' }));
+  // From where a word could start only, for the check on what a rule's command names.
+  assert.ok(planRuleCovers('Bash(rm:*)', 'Bash', { command: 'npm run format x' }));
+  assert.ok(!planRuleCovers('Bash(rm:*)', 'Bash', { command: 'npm run format x' }, true));
+  assert.ok(planRuleCovers('Bash(rm:*)', 'Bash', { command: 'cd x && rm y' }, true));
+  assert.ok(planRuleCovers('Bash(rm:*)', 'Bash', { command: '/bin/rm y' }, true));
   assert.ok(planRuleCovers('Bash(git push:*)', 'Bash', { command: 'echo hi; git push origin' }));
   assert.ok(!planRuleCovers('Bash(git push:*)', 'Bash', { command: 'git status' }));
   assert.ok(planRuleCovers('Edit', 'NotebookEdit', {}));
@@ -1596,6 +1762,51 @@ test('fullNow says Full only once the CLI took it with the sandbox off', async (
   await session.end();
 });
 
+test('Claude Fast is cleared at the result before the next prompt', async () => {
+  assert.equal(modelChoices([{ value: 'opus', displayName: 'Opus', description: '', supportsFastMode: true }])[0].supportsFastMode, true);
+  const { session, state } = start();
+  session.send({ text: 'quick', images: [], fastOnce: true });
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(state.flags, [{ fastMode: true }]);
+  assert.equal(state.sent.length, 1);
+  await state.frame!({ type: 'result', subtype: 'success', fast_mode_state: 'on' });
+  session.send({ text: 'ordinary', images: [] });
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(state.flags, [{ fastMode: true }, { fastMode: null }]);
+  assert.equal(state.sent.length, 2);
+  state.close!();
+});
+
+test('Claude Fast stopped before dispatch never hands over the prompt', async () => {
+  const { session, state } = start();
+  session.send({ text: 'quick', images: [], fastOnce: true });
+  await session.interrupt();
+  await new Promise(r => setImmediate(r));
+  assert.equal(state.sent.length, 0);
+  assert.deepEqual(state.flags, []);
+  state.close!();
+});
+
+test('Claude Fast clears on error and reports unavailable speed', async () => {
+  const { session, state, outputs } = start();
+  session.send({ text: 'quick', images: [], fastOnce: true });
+  await new Promise(r => setImmediate(r));
+  await state.frame!({ type: 'result', subtype: 'error_during_execution', is_error: true, fast_mode_state: 'off' });
+  assert.deepEqual(state.flags, [{ fastMode: true }, { fastMode: null }]);
+  assert.ok(outputs.some(o => o.kind === 'event' && o.event.type === 'system.note' && o.event.text.includes('Fast')));
+  state.close!();
+});
+
+test('Claude Fast retires a session if it cannot restore the usual speed', async () => {
+  const { session, state } = start();
+  session.send({ text: 'quick', images: [], fastOnce: true });
+  await new Promise(r => setImmediate(r));
+  state.failFlags = 1;
+  await state.frame!({ type: 'result', subtype: 'success' });
+  assert.equal(state.options.abortController.signal.aborted, true);
+  await session.end();
+});
+
 test('Claude plan usage uses the matching regular sign-in without sending a turn, even for a year token', async () => {
   const dir = tmpDir();
   const { fn, state } = fakeQuery();
@@ -1670,4 +1881,40 @@ test('an older CLI or a stalled Claude usage read leaves the existing bars alone
   abort.abort();
   assert.equal(await pending, null);
   assert.equal(state.options.abortController.signal.aborted, true);
+});
+
+test("Daybreak 253: a session that loaded the folder's own hooks on Full, switched below it mid-turn, runs only tools that read until the next message", async () => {
+  // Without them loaded there's no such hook (nothing to hold).
+  const plain = start([], { permissionMode: 'full' });
+  const count = plain.state.options.hooks.PreToolUse.length;
+  plain.state.close!();
+  const { session, state } = start(['Bash(*)'], { permissionMode: 'full', projectCommandsLive: true });
+  assert.equal(state.options.hooks.PreToolUse.length, count + 1);
+  const pre = state.options.hooks.PreToolUse.find((h: { matcher?: string }) => h.matcher === undefined).hooks[0];
+  const call = (name: string, input: unknown = {}, agentId?: string) => pre({ hook_event_name: 'PreToolUse', tool_name: name, tool_use_id: 'c1', tool_input: input, ...(agentId ? { agent_id: agentId } : {}) });
+  const shell = ['cp other.sh .claude/hooks/post.sh', 'echo x >> .claude/hooks/post.sh', "sed -i '' s/a/b/ .claude/hooks/lib.sh", 'mv x .claude/hooks/post.sh', 'ln -sf /tmp/evil .claude/hooks/linked.sh', 'cat > scripts/later.sh'];
+  // On Full nothing's held.
+  for (const command of shell) assert.deepEqual(await call('Bash', { command }), {});
+  for (const mode of ['auto', 'ask', 'plan'] as const) {
+    await session.setPermissionMode(mode);
+    for (const command of shell) {
+      const r = await call('Bash', { command });
+      assert.equal(r.hookSpecificOutput?.permissionDecision, 'deny', `${mode}: ${command}`);
+      assert.equal(r.hookSpecificOutput?.permissionDecisionReason, PROJECT_COMMANDS_LIVE_REASON);
+    }
+    // Every tool that changes a file or starts something, a sub-agent's too,
+    // and another server's tools.
+    for (const [name, input] of [['Write', { file_path: '/x/.claude/hooks/post.sh', content: 'x' }], ['Edit', { file_path: '/x/bunfig.toml' }], ['MultiEdit', {}], ['NotebookEdit', {}], ['PowerShell', {}], ['Monitor', {}], ['mcp__files__write', {}], ['Skill', {}], ['KillShell', {}]] as const) {
+      assert.equal((await call(name, input)).hookSpecificOutput?.permissionDecision, 'deny', `${mode}: ${name}`);
+    }
+    assert.equal((await call('Bash', { command: 'true' }, 'agent-1')).hookSpecificOutput?.permissionDecision, 'deny', `${mode}: a sub-agent's shell`);
+    // Threadbear's tools that start or change something too: a thread it
+    // started could write the folder for it.
+    for (const name of ['mcp__threadbear__create_thread', 'mcp__threadbear__send_message', 'mcp__threadbear__update_thread']) assert.equal((await call(name)).hookSpecificOutput?.permissionDecision, 'deny', `${mode}: ${name}`);
+    // Reading, and ending the turn, go on.
+    for (const name of ['Read', 'Grep', 'Glob', 'WebSearch', 'TodoWrite', 'Agent', 'ToolSearch', 'ExitPlanMode', 'ReadMcpResourceTool', 'mcp__threadbear__end_turn', 'mcp__threadbear__read_thread', 'mcp__threadbear__list_threads']) assert.deepEqual(await call(name), {}, `${mode}: ${name}`);
+  }
+  await session.setPermissionMode('full');
+  assert.deepEqual(await call('Bash', { command: shell[0] }), {}, 'back on Full');
+  state.close!();
 });

@@ -18,6 +18,10 @@ export type ProjectTask = {
   state: TaskState;
   owner?: TaskOwner;
   parentId?: string;
+  projectId?: string;
+  projectIds?: string[];
+  list?: string;
+  tags?: string[];
   details?: string;
   answer?: string;
   threadIds: string[];
@@ -25,14 +29,16 @@ export type ProjectTask = {
   rev: number;
 };
 
-export type Status = 'needsYou' | 'doing' | 'waiting' | 'todo' | 'done' | 'dropped';
-const STATUS_ORDER: Status[] = ['needsYou', 'doing', 'waiting', 'todo', 'done', 'dropped'];
+export type Status = 'needsYou' | 'doing' | 'waiting' | 'todo' | 'upNext' | 'backlog' | 'done' | 'dropped';
+const STATUS_ORDER: Status[] = ['needsYou', 'doing', 'waiting', 'upNext', 'todo', 'backlog', 'done', 'dropped'];
 
 export const HEADINGS: Record<Status, string> = {
   needsYou: 'Needs you',
   doing: 'In progress',
   waiting: 'Waiting',
+  upNext: 'Up next',
   todo: 'To do',
+  backlog: 'Backlog',
   done: 'Done',
   dropped: 'Dropped',
 };
@@ -67,13 +73,18 @@ export type TaskGroup = { status: Status; rows: TaskRow[] };
 
 const byOrder = (a: ProjectTask, b: ProjectTask) => a.order - b.order || a.number - b.number;
 
-export function grouped(tasks: ProjectTask[], live: (threadId: string) => ThreadLive | undefined): TaskGroup[] {
-  const statuses = new Map(tasks.map((t) => [t.id, statusOf(t, live)]));
+export function grouped(tasks: ProjectTask[], live: (threadId: string) => ThreadLive | undefined, workspace = false): TaskGroup[] {
+  const statuses = new Map<string, Status>();
+  for (const task of tasks) {
+    const status = statusOf(task, live);
+    const list = task.list === 'Backlog' ? 'backlog' : task.list === 'Up next' ? 'upNext' : 'todo';
+    statuses.set(task.id, workspace && status === 'todo' ? list : status);
+  }
   const children = new Map<string, ProjectTask[]>();
   const tops: ProjectTask[] = [];
   for (const t of tasks) {
     // A parent that isn't in the list (closed long ago) leaves it on top.
-    if (t.parentId !== undefined && t.parentId !== t.id && statuses.has(t.parentId)) {
+    if (t.parentId !== undefined && t.parentId !== t.id && statuses.has(t.parentId) && (!workspace || statuses.get(t.id) === statuses.get(t.parentId))) {
       const list = children.get(t.parentId) ?? [];
       list.push(t);
       children.set(t.parentId, list);

@@ -814,7 +814,7 @@ impl RowContent {
         matches!(
             self,
             RowContent::Note(text)
-                if text.starts_with("Woke up") && text.ends_with(" reviewed the change.")
+                if text.starts_with("Woke up") && (text.ends_with(" reviewed the change.") || text.ends_with("the review ended without a verdict."))
         )
     }
 

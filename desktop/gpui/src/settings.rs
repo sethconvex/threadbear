@@ -54,6 +54,8 @@ pub struct Saved {
     pub collapsed_schedule_sections: Option<Vec<String>>,
     /// `inboxOrder`: `InboxOrder`'s raw value.
     pub inbox_order: Option<String>,
+    pub task_project_sort: Option<crate::task_workspace::ProjectSort>,
+    pub task_project_filter: Option<crate::task_workspace::ProjectFilter>,
     /// `inboxGroup`: `InboxGroup`'s name. None groups nothing.
     pub inbox_group: Option<String>,
     /// `expandedInboxGroups`: the Inbox's groups opened up, by group
@@ -127,6 +129,8 @@ pub struct Saved {
     /// `tourSeen`: the first-run tour was done or skipped, so it doesn't come
     /// up by itself again (tour.rs). Brought across from the Swift app's.
     pub tour_seen: Option<bool>,
+    /// Newest release whose invitation was opened or dismissed on this desktop.
+    pub last_release_tour: Option<String>,
     /// `setupHidden`: Finish setting up's Hide this list (setup_panel.rs).
     pub setup_hidden: Option<bool>,
     /// The pages' one-card intros seen, by name ("projects"): the Swift app's
@@ -143,10 +147,9 @@ pub struct Saved {
     /// 13 Nov). A panel with its title hidden moves from its background
     /// either way. The GPUI app's own.
     pub panel_background_drag: Option<bool>,
-    /// `sendLaterArrow`: Settings > Appearance > Message box's Show the Send
-    /// later arrow. None is shown; right-clicking Send offers the same menu
-    /// either way (Mike, 5 Dec).
-    pub send_later_arrow: Option<bool>,
+    /// The corner chevron uses no row space. The retired sendLaterArrow
+    /// preference was for the separate button beside Send.
+    pub send_menu_arrow: Option<bool>,
     /// `newThreadStats`: the new-thread page's collapsible bottom Floating
     /// Active Horizon settings (open, view, metric, breakdown, range, period).
     pub new_thread_stats: Option<threadbear_core::new_thread_stats::NewThreadStatsPrefs>,
@@ -349,8 +352,8 @@ impl Settings {
         self.saved.panel_background_drag.unwrap_or(false)
     }
 
-    pub fn shows_send_later_arrow(&self) -> bool {
-        self.saved.send_later_arrow.unwrap_or(true)
+    pub fn shows_send_menu_arrow(&self) -> bool {
+        self.saved.send_menu_arrow.unwrap_or(true)
     }
 
     pub fn asks_before_quitting(&self) -> bool {
@@ -373,6 +376,7 @@ mod tests {
         let path = temp_file("roundtrip");
         let mut s = Settings::load_from(path.clone());
         assert_eq!(s.saved, Saved::default(), "no file yet");
+        s.saved.last_release_tour = Some("release/2026-12-14".into());
         s.set_zoom_percent(125);
         s.set_inbox_order(InboxOrder::Newest);
         s.set_section_order(&["starred", "running", "inbox", "hibernating", "archived"]);
@@ -385,6 +389,10 @@ mod tests {
         });
         s.save();
         let read = Settings::load_from(path);
+        assert_eq!(
+            read.saved.last_release_tour.as_deref(),
+            Some("release/2026-12-14")
+        );
         assert_eq!(read.zoom_percent(), 125);
         assert_eq!(read.inbox_order(), InboxOrder::Newest);
         assert_eq!(

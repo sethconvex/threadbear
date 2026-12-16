@@ -31,6 +31,7 @@ export type StartSessionOptions = {
   account: Account;
   model?: string;
   effort?: EffortLevel; // undefined: the model's own level
+  previousEffort?: EffortLevel; // normal level before a resumed Codex turn
   permissionMode: PermissionMode;
   // Starts with setOutside on (runner/outside.ts).
   outside?: boolean;
@@ -64,6 +65,12 @@ export type StartSessionOptions = {
   // local settings and gets these instead: the same settings without the
   // parts that run anything.
   untrustedProjectSettings?: Record<string, unknown>;
+  // Claude: the folder's own settings that run something by themselves
+  // (hooks, a status line) are loaded, as the session started on Full
+  // access. Switched below Full mid-turn, the shell, edit and other
+  // servers' tools are refused until the next message starts a CLI without
+  // them (runner.sessionOptions, claudeHeld; Daybreak 253).
+  projectCommandsLive?: boolean;
   // Threadbear's self-updating main checkout (`release.checkout`), write-denied
   // to restricted threads (`main-vouch.ts`).
   followCheckout?: string;
@@ -272,7 +279,7 @@ export interface SessionSink {
 
 // id is the runner's turnId; the CLI echoes it so its turns can be told
 // apart from ones it starts by itself.
-export type UserInput = { id?: string; text: string; images: ImageRef[] };
+export type UserInput = { persistentOnce?: true; fastOnce?: true; id?: string; text: string; images: ImageRef[] };
 
 // Passed to SessionSink.exited when the session to resume doesn't
 // exist (never started, deleted in the CLI's own app, a moved home): the
@@ -406,7 +413,9 @@ export interface AgentAdapter {
   start(opts: StartSessionOptions, sink: SessionSink): AgentSession;
   // What the account's CLI offers as models, without starting a turn.
   // Optional: a provider without a picker leaves it out.
-  models?(account: Account, signal?: AbortSignal): Promise<ModelChoice[]>;
+  // Publish choices before slow effort checks and again before teardown.
+  // Return that same last list so the runner can skip a duplicate update.
+  models?(account: Account, signal?: AbortSignal, onChoices?: (choices: ModelChoice[], pendingEfforts: ReadonlySet<string>) => void): Promise<ModelChoice[]>;
   // Which install its turns and model list come from now (an ACP agent's
   // binary, with the file's identity, as one can update in place): when it
   // changes, the runner reads the list again.

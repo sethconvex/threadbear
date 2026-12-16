@@ -538,3 +538,19 @@ is refused once that turn, with an error result that starts `Not ended
 yet: this turn ran into`, names each service and its page, and asks for
 an ask with that page as a link if the work needs it. Called again, it's
 taken as it is. Nothing new reaches the app: the ask is an ordinary one.
+
+### Shared MCP connections
+
+Desktop-only `connectors.shared` returns `state` (available, starting, running,
+remote, unavailable, error), optional `origin` or `error`, `offered`, `services`
+(id, title, enabled, state, message?, tools?) and `matches` (id, service,
+provider, action, evidence, applied). Older runners return method-not-found.
+`connectors.status` still covers a separate gateway. `connectors.configure`
+returns fresh status for `action` dismiss, enable/disable/open with a service
+`id`, or apply/undo with a match `id`. Open starts sign-in on the host.
+Changes affect new sessions. Local held calls use thread approval cards.
+Read-only coordinators get no shared service. On hosts with provider limits,
+each session gets only services allowed for its provider and its runner.
+Clients with `sendProvider` set include the provider ID in the signed `tb1`
+claim. Omit it for older hosts. Missing or unlisted providers get no services
+on a restricted host. See [setup](../shared-connectors.md).

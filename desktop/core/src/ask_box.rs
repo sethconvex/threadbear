@@ -1,4 +1,4 @@
-// Asking for a thread in Open Anything (the `askBox` experiment;
+// Asking for a thread in Open Anything (
 // docs/protocol/threads.md, "Asking for a thread"). Mike typed `footage` to
 // find a running thread called "Upload SF office takes to Bruce", got eight
 // other threads, and started a new thread to ask where it was (10 Dec 2026).
@@ -17,8 +17,6 @@ use crate::open_anything::{
 };
 use serde_json::Value;
 
-/// The experiment's id in hello's `experiments`.
-pub const EXPERIMENT: &str = "askBox";
 /// Fewer characters than this are a name being typed, never a description.
 pub const MIN_CHARS: usize = 4;
 /// How long typing has to pause before a sentence is asked by itself.
@@ -60,15 +58,17 @@ pub fn need(text: &str, groups: &[Group]) -> Need {
     if text.chars().count() < MIN_CHARS {
         return Need::No;
     }
-    let items = flat(groups);
     // Named for what's typed: Return opens it, as it always has.
-    if items.iter().any(|i| i.named > 0) {
+    if picked(groups, None).is_some_and(|i| i.named > 0) {
         return Need::No;
     }
+    let items = flat(groups);
     let q = fold(text);
-    let strong = items
-        .iter()
-        .any(|i| score(&q, &fold(&i.title)).is_some_and(|s| s >= STRONG));
+    let strong = items.iter().any(|i| {
+        let title = fold(&i.title);
+        (i.kind == Kind::Thread && crate::open_anything::has_whole_words(&q, &title))
+            || score(&q, &title).is_some_and(|s| s >= STRONG)
+    });
     let sentence = text.split_whitespace().count() >= 3;
     if !strong && (sentence || items.is_empty()) {
         Need::Auto
@@ -118,8 +118,9 @@ impl Hit {
 pub enum Answer {
     /// Best first; none when nothing fits.
     Hits(Vec<Hit>),
-    /// The experiment is off on this runner, or it has no model to ask
-    /// (`off`): nothing of the librarian's shows.
+    /// The runner has no model to ask, or is from before this or from
+    /// when it was an experiment that was off (`off`): nothing of the
+    /// librarian's shows.
     Off,
 }
 
@@ -180,7 +181,7 @@ pub enum Arrived {
 /// The librarian's side of the box, for the words it was last matched to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Asking {
-    /// The experiment is off, or the runner said so: nothing ever shows.
+    /// The runner said it can't be asked: nothing ever shows.
     off: bool,
     /// The trimmed words `state` is for.
     text: String,
@@ -526,6 +527,20 @@ mod tests {
 
     #[test]
     fn hits_that_arent_named_for_it_offer_the_librarian() {
+        let top = thread("top", "New footage", 1);
+        let lower = thread("lower", "Footage upload plan", 10);
+        let both = Catalog::new([&top, &lower], &[], vec![], &[], &Utc::now());
+        assert_eq!(need_for(&both, "footage"), Need::Offer);
+        let long = thread(
+            "l",
+            &format!("Preview the bus, then review the bus {}", "x".repeat(120)),
+            1,
+        );
+        let catalog_with_long_title = Catalog::new([&long], &[], vec![], &[], &Utc::now());
+        assert_eq!(
+            need_for(&catalog_with_long_title, "review the bus"),
+            Need::Offer
+        );
         let c = catalog();
         // Mike's `footage`: two threads have the word, neither starts with it.
         assert_eq!(need_for(&c, "footage"), Need::Offer);

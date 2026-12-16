@@ -222,9 +222,9 @@ Feature: Files opened in the side pane
   @file.host
   Scenario: A live page in a reply draws as a compact bar that opens in the side pane
     When I open the thread "Rebuild the three landing pages"
-    And a reply with the live page "Drawn mockup" at "mockups/drawn.html" streams in
+    And a reply with the live page "First use" at "mockups/First%20use/preview.html" streams in
     When I click the live page bar
-    Then the pane shows a "web" page with the words "mockups/drawn.html"
+    Then the pane shows a "web" page with the words "mockups/First use/preview.html"
     And the live page bar shows it is open in the side pane
     When I press Back in the pane
     Then the pane shows Highlights

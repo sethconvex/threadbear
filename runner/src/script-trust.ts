@@ -86,6 +86,64 @@ export type Writes = { written: [string, string][]; somewhere?: string; reached:
 // config file); it reads one bigger than this not at all, and fails closed.
 export const MAX_READ_BYTES = 32 * 1024 * 1024;
 
+// A file's bytes, or 'big' past `max`: read from one open file, never more
+// than `max` and a byte, whatever its size says (a file growing between a
+// stat and a read, or one of /proc's, which say 0: Daybreak 254 reviews).
+// Throws as a read would when it can't be opened. Opened without waiting,
+// and anything but a file (a pipe that would never answer, a device, a
+// socket a link points at) is 'big' too: not read, fails closed.
+export function readUpTo(file: string, max: number): Buffer | 'big' {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    const st = fs.fstatSync(fd);
+    if (st.isDirectory()) throw Object.assign(new Error(`EISDIR: illegal operation on a directory, read '${file}'`), { code: 'EISDIR' });
+    if (!st.isFile() || st.size > max) return 'big';
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const buf = Buffer.alloc(Math.min(64 * 1024, max + 1 - total));
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      chunks.push(n === buf.length ? buf : Buffer.from(buf.buffer, buf.byteOffset, n));
+      total += n;
+      if (total > max) return 'big';
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// JSON with comments (a tsconfig) without its comments, in one pass: a
+// regex for them took minutes over a file of unclosed `/*`s before trust
+// (Daybreak 254 review). Undefined when a comment or string isn't closed.
+export function withoutComments(text: string): string | undefined {
+  let out = '';
+  let from = 0;
+  for (let i = 0; i < text.length; ) {
+    const c = text[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === '\\' ? 2 : 1;
+      if (j >= text.length) return undefined;
+      i = j + 1;
+    } else if (c === '/' && text[i + 1] === '/') {
+      // To the end of the line, as TypeScript and Bun end one: \n, \r,
+      // U+2028 or U+2029 (Daybreak 254 review).
+      out += text.slice(from, i);
+      let end = i + 2;
+      while (end < text.length && !'\n\r\u2028\u2029'.includes(text[end]!)) end++;
+      i = from = end;
+    } else if (c === '/' && text[i + 1] === '*') {
+      out += text.slice(from, i);
+      const end = text.indexOf('*/', i + 2);
+      if (end === -1) return undefined;
+      i = from = end + 2;
+    } else i++;
+  }
+  return out + text.slice(from);
+}
+
 // One look at the files a hash is made from: each read once, the bytes
 // kept, so what was scanned for what it runs is what's hashed (and, for a
 // patch's own code, what's imported). `prints` is each file's stat taken
@@ -119,6 +177,24 @@ export class Reads {
     }
     this.links.set(p, r ?? '');
     return r;
+  }
+
+  // A file read as JSON, parsed once per look: each bare import looked
+  // up a package.json again, and up to 32 MB of it was parsed each time
+  // (Daybreak 254 review). Throws as JSON.parse does for one that isn't.
+  json(real: string): unknown {
+    const key = `json\u0000${real}`;
+    let hit = this.parsed.get(key) as { ok: boolean; value?: unknown } | undefined;
+    if (!hit) {
+      try {
+        hit = { ok: true, value: JSON.parse(this.text(real) ?? '') };
+      } catch {
+        hit = { ok: false };
+      }
+      this.parsed.set(key, hit);
+    }
+    if (!hit.ok) throw new SyntaxError(`${real} isn't JSON`);
+    return hit.value;
   }
 
   // A file's bytes as text, decoded once: each of a patch's commands is
@@ -164,22 +240,56 @@ export class Reads {
   read(real: string): Buffer | undefined {
     const hit = this.bytes.get(real);
     if (hit) return hit;
-    let print: string;
+    let print: string | undefined;
     let b: Buffer;
     try {
       print = fingerprint(real);
-      if (fs.statSync(real).size > MAX_READ_BYTES) {
+      const got = readUpTo(real, MAX_READ_BYTES);
+      if (got === 'big') {
         this.tooBig.add(real);
+        this.prints.set(real, print);
         return undefined;
       }
-      b = fs.readFileSync(real);
+      b = got;
     } catch {
+      // Noted even unread (too big, or not readable now), so a cached hash
+      // looks again once it changes (Daybreak 254 review).
+      if (print !== undefined) this.prints.set(real, print);
       return undefined;
     }
     this.prints.set(real, print);
     if (IS_WINDOWS) this.sums.set(real, sha256(b));
     this.bytes.set(real, b);
     return b;
+  }
+
+  // A small file read as data (the package.json that says whether a
+  // script's .js is a module), or 'big' when it's over `max` bytes, not
+  // read: its stat is noted either way, so a cached hash looks again once
+  // it changes (Daybreak 254: a huge one stalled the runner before trust).
+  small(real: string, max: number): string | 'big' | undefined {
+    const hit = this.texts.get(real);
+    if (hit !== undefined) return Buffer.byteLength(hit) > max ? 'big' : hit;
+    let print: string | undefined;
+    let b: Buffer | 'big';
+    try {
+      print = fingerprint(real);
+      b = readUpTo(real, max);
+    } catch {
+      if (print !== undefined) this.prints.set(real, print);
+      return undefined;
+    }
+    this.prints.set(real, print);
+    if (b === 'big') {
+      // A hash that needed it can't be made (patchHash, claudeCommands).
+      this.tooBig.add(real);
+      return 'big';
+    }
+    if (IS_WINDOWS) this.sums.set(real, sha256(b));
+    this.bytes.set(real, b);
+    const t = b.toString('utf8');
+    this.texts.set(real, t);
+    return t;
   }
 
   // Whether everything looked at is as it was: no file changed, no link
@@ -248,7 +358,10 @@ export type FollowOptions = {
   // (tracked-packages.ts).
   // `launches`: where it starts programs itself, which makes it a script
   // this can't follow (Reach.launches).
-  scanJs: (src: string, file: string) => { specifiers: string[]; packages?: string[]; strings: string[]; launches?: string; problem?: string };
+  // `reads`: the follow's own, which the package.json a scan reads to tell
+  // whether the file is a module goes through (bounded, and watched);
+  // `moduleFrom` is that package.json, hashed with the file.
+  scanJs: (src: string, file: string, reads?: Reads) => { specifiers: string[]; packages?: string[]; strings: string[]; launches?: string; problem?: string; moduleFrom?: string };
   resolveImport: (dir: string, spec: string) => string;
   namedPaths: (src: string) => string[];
   // WRITES_READ_BUDGET, smaller in tests.
@@ -1724,6 +1837,12 @@ class Reach {
     return real === undefined ? undefined : this.reads.text(real);
   }
 
+  private json(file: string): unknown {
+    const real = this.reads.real(file);
+    if (real === undefined) throw new SyntaxError(`${file} isn't there`);
+    return this.reads.json(real);
+  }
+
   private rel(file: string): string {
     const r = path.relative(this.o.top, file);
     return r && !r.startsWith('..') ? r : file;
@@ -2026,7 +2145,7 @@ class Reach {
       const real = this.reads.real(path.join(d, 'package.json'));
       if (real !== undefined && isFile(real)) {
         try {
-          const pkg = JSON.parse(this.reads.text(real) ?? '') as { name?: unknown; exports?: unknown };
+          const pkg = this.reads.json(real) as { name?: unknown; exports?: unknown };
           return pkg?.name === name && pkg.exports !== undefined && pkg.exports !== null ? this.rel(real) : undefined;
         } catch {
           return undefined;
@@ -2045,7 +2164,7 @@ class Reach {
     if (real === undefined || !isFile(real)) return undefined;
     let pkg: Record<string, unknown>;
     try {
-      pkg = JSON.parse(this.reads.text(real) ?? '') as Record<string, unknown>;
+      pkg = this.reads.json(real) as Record<string, unknown>;
     } catch {
       return this.rel(real);
     }
@@ -2098,7 +2217,7 @@ class Reach {
     for (const f of bare.files) {
       if (path.basename(f) !== 'package.json') continue;
       try {
-        this.runScripts(path.dirname(f), JSON.parse(this.text(f) ?? '') as Record<string, any>, LIFECYCLE, ctx);
+        this.runScripts(path.dirname(f), this.json(f) as Record<string, any>, LIFECYCLE, ctx);
       } catch {
         this.fail(ctx, line, `installs ${this.rel(f)}, which can't be read, so patch trust can't tell what it runs.`);
       }
@@ -2123,9 +2242,11 @@ class Reach {
   }
 
   private js(file: string, text: string, dirs: Set<string>, depth: number): void {
-    const scan = this.o.scanJs(text, file);
+    const scan = this.o.scanJs(text, file, this.reads);
     const label = this.rel(file);
     if (scan.problem) return this.fail(undefined, undefined, `${label}: ${scan.problem}`);
+    // What it is as a module turned on that package.json, so it's hashed too.
+    if (scan.moduleFrom && this.inRepo(scan.moduleFrom)) this.files.add(scan.moduleFrom);
     // Commands it runs itself aren't followed from JavaScript, which a
     // Claude Code hook (FollowOptions.strict) can't leave out.
     // The parsed strings too, which a `\u0070` in a name has been decoded in.
@@ -2215,7 +2336,9 @@ class Reach {
       if (text === undefined) return true;
       let j: { compilerOptions?: Record<string, unknown>; extends?: unknown };
       try {
-        j = JSON.parse(text.replace(/("(?:[^"\\]|\\.)*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (_m: string, str: string | undefined) => str ?? '').replace(/,(\s*[}\]])/g, '$1'));
+        const bare = withoutComments(text);
+        if (bare === undefined) return true;
+        j = JSON.parse(bare.replace(/,(\s*[}\]])/g, '$1'));
       } catch {
         return true;
       }
@@ -2264,9 +2387,12 @@ class Reach {
       const f = path.join(d, n);
       if (!isFile(f)) return false;
       // Read for names only, never kept or hashed: a .env holds secrets.
+      // One too big to read counts as one that loads code.
       let text: string;
       try {
-        text = fs.readFileSync(f, 'utf8');
+        const got = readUpTo(f, MAX_CONFIG_BYTES);
+        if (got === 'big') return true;
+        text = got.toString('utf8');
       } catch {
         return true;
       }
@@ -4306,7 +4432,7 @@ class Reach {
         if (isFile(f)) {
           this.follow(f, 'load', ctx);
           try {
-            out.push({ dir: d, pkg: JSON.parse(this.text(f) ?? '') as Record<string, any> });
+            out.push({ dir: d, pkg: this.json(f) as Record<string, any> });
           } catch {
             this.fail(ctx, line, `runs a package script, and ${this.rel(f)} can't be read, so patch trust can't tell what it runs.`);
             return undefined;
@@ -4420,7 +4546,7 @@ class Reach {
         if (!isFile(f) || !this.inRepo(f)) continue;
         this.follow(f, 'load', ctx);
         try {
-          this.runScripts(sub, JSON.parse(this.text(f) ?? '') as Record<string, any>, LIFECYCLE, ctx);
+          this.runScripts(sub, this.json(f) as Record<string, any>, LIFECYCLE, ctx);
         } catch {
           this.fail(ctx, line, `installs ${this.rel(f)}, which can't be read, so patch trust can't tell what it runs.`);
         }

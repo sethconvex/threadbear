@@ -393,7 +393,7 @@ pub const EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// `PERSISTENT_EFFORT`, which only a model that lists it gets.
 pub const CODEX_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
 /// Codex's Persistent mode (GPT-6.3-Astra, Dec 2026): an effort level to the
-/// runner and Codex, a switch of its own under the effort bar in the picker.
+/// runner and Codex, a one-turn option in the Send menu.
 pub const PERSISTENT_EFFORT: &str = "persistent";
 
 /// ComposerChips.canSend.

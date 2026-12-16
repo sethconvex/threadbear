@@ -98,6 +98,7 @@ export const handoversPart = {
     this.netTimer?.cancel();
     this.netTimer = undefined;
     for (const st of this.threads.values()) {
+      st.rt.eventTimer?.cancel();
       st.rt.ciTimer?.cancel();
       st.rt.ciTimer = undefined;
     }
@@ -415,6 +416,7 @@ export const handoversPart = {
     this.armSnoozeTimer();
     this.armRoomTimer();
     this.armNetTimer(true);
+    this.resumeEventWatch(st);
     this.resumeRunsWait(st);
     // Waiting on a thread here for something in particular: that thread's
     // look since may have come while this wait was over there, unseen.

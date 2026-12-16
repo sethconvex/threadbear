@@ -1,7 +1,7 @@
 // The GPUI app: the debug build with the `automation` feature, on the mock
 // runner, driven over a local socket that only that build opens. On a Linux
 // server with no display it gets a virtual one.
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -263,7 +263,11 @@ export class GpuiDriver implements Driver {
     const fixtures = process.env.TB_MOCK_FIXTURES ? ['--fixtures', process.env.TB_MOCK_FIXTURES] : [];
     if (!process.env.TB_RUNNER_HOME) {
       this.child(process.execPath, [path.join(root, 'mock-runner/server.mjs'), '--data-dir', this.home, '--port', '0', '--quiet', '--ready-file', ready, ...fixtures], { TB_MOCK_NO_REMOTE: process.env.TB_MOCK_REMOTE ? '' : '1' });
-      await waitForFile(ready, 'The mock runner', 15_000);
+      try {
+        await waitForFile(ready, 'The mock runner', 15_000);
+      } catch (error) {
+        throw new Error(`${(error as Error).message}. It said:\n${printed(this.log).slice(-4000)}`);
+      }
     }
     await this.launchApp();
   }
@@ -424,6 +428,22 @@ export class GpuiDriver implements Driver {
     const r = await this.ask({ cmd: 'dump' }, 30);
     if (r.error) throw new Error(`dump: ${r.error as string}${(await this.evidenceFor(r)) || `\n${this.log.slice(-3000)}`}`);
     return r.result as Dump;
+  }
+
+  // tools/shot.ts wants the visible window. Linux GPUI can't render to an
+  // image, so use desktop/scripts/shot.sh's window capture on our own Xvfb.
+  // Leave the specs' shot() testing the app's screenshot command itself.
+  async saveWindowShot(file: string): Promise<void> {
+    if (!this.display) return this.shot(file);
+    const server = this.children.find(c => this.commands.get(c) === 'Xvfb');
+    if (!server?.pid || server.exitCode !== null || server.signalCode !== null) {
+      throw new Error('The private display stopped before the screenshot.');
+    }
+    const env = { ...process.env, DISPLAY: this.display };
+    const id = execFileSync('xdotool', ['search', '--onlyvisible', '--class', '^threadbear$'], { env, encoding: 'utf8' }).trim();
+    if (!/^\d+$/.test(id)) throw new Error('Expected one visible Threadbear window on the private display.');
+    const png = execFileSync('import', ['-window', id, 'png:-'], { env, maxBuffer: 16 * 1024 * 1024 });
+    fs.writeFileSync(file, png);
   }
 
   async shot(file: string): Promise<void> {

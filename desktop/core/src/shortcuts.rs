@@ -171,6 +171,7 @@ impl ShortcutKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ShortcutCommand {
     NewThread,
+    NewTask,
     /// ⌘T, as a browser's new tab: the thread in the main panel moves to a
     /// tab of its own beside it, and the main panel goes to a new thread
     /// (thread_panels.rs). The GPUI app's own.
@@ -199,7 +200,7 @@ pub enum ShortcutCommand {
     ShowProjects,
     ShowLibrarian,
     ShowRecipes,
-    /// ⌘6, the Live pages page (experiment livePagesList). The GPUI app's own.
+    /// ⌘6, the Live pages page. The GPUI app's own.
     ShowLivePages,
     ShowHibernating,
     ShowArchived,
@@ -233,8 +234,9 @@ pub enum ShortcutCommand {
 }
 
 impl ShortcutCommand {
-    pub const ALL: [ShortcutCommand; 35] = [
+    pub const ALL: [ShortcutCommand; 36] = [
         Self::NewThread,
+        Self::NewTask,
         Self::NewTab,
         Self::Archive,
         Self::Hibernate,
@@ -274,6 +276,7 @@ impl ShortcutCommand {
     pub fn name(self) -> &'static str {
         match self {
             Self::NewThread => "newThread",
+            Self::NewTask => "newTask",
             Self::NewTab => "newTab",
             Self::Archive => "archive",
             Self::Hibernate => "hibernate",
@@ -318,6 +321,7 @@ impl ShortcutCommand {
     pub fn title(self) -> &'static str {
         match self {
             Self::NewThread => "New Thread",
+            Self::NewTask => "New Task",
             Self::NewTab => "New Tab",
             Self::Archive => "Archive",
             Self::Hibernate => "Hibernate",
@@ -358,6 +362,7 @@ impl ShortcutCommand {
     pub fn default_key(self) -> Option<ShortcutKey> {
         match self {
             Self::NewThread => Some(ShortcutKey::new("n")),
+            Self::NewTask => Some(ShortcutKey::with("n", false, false, true)),
             // Every browser's key for a new tab.
             Self::NewTab => Some(ShortcutKey::new("t")),
             Self::Settings => Some(ShortcutKey::new(",")),
@@ -578,7 +583,11 @@ mod tests {
             unique.len(),
             "two commands can't start on one key"
         );
-        assert_eq!(ShortcutCommand::ALL.len(), 35);
+        assert_eq!(ShortcutCommand::ALL.len(), 36);
+        assert_eq!(
+            ShortcutCommand::NewTask.default_key(),
+            Some(key("cmd+shift+n"))
+        );
         assert_eq!(
             ShortcutCommand::ShowLivePages.default_key(),
             Some(key("cmd+6"))

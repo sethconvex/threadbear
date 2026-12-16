@@ -7,10 +7,27 @@ use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ReadyTask {
+    pub id: String,
+    pub why: String,
+    pub inline_thread_id: Option<String>,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectTask {
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub ready: Option<ReadyTask>,
     pub id: String,
     pub number: u32,
     pub project_id: String,
+    #[serde(default)]
+    pub project_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
     #[serde(rename = "type", default)]
     pub kind: Kind,
     pub title: String,
@@ -236,6 +253,28 @@ pub enum ThreadLive {
 }
 
 impl ProjectTask {
+    /// project_id is the storage key and stays put when a task is refiled.
+    pub fn memberships(&self) -> &[String] {
+        self.project_ids.as_deref().unwrap_or_else(|| {
+            if self.project_id == "unfiled" {
+                &[]
+            } else {
+                std::slice::from_ref(&self.project_id)
+            }
+        })
+    }
+
+    pub fn workspace_group(&self, status: Status) -> &'static str {
+        if status == Status::Todo {
+            match self.list.as_deref() {
+                Some("Backlog") => return "Backlog",
+                Some("Up next") => return "Up next",
+                _ => {}
+            }
+        }
+        status.heading()
+    }
+
     pub fn is_question(&self) -> bool {
         self.kind == Kind::Question
     }
@@ -534,6 +573,34 @@ mod tests {
             v[k] = x.clone();
         }
         v
+    }
+
+    #[test]
+    fn workspace_tracks_memberships_without_changing_legacy_ids() {
+        let tasks = decode_list(&json!([
+            task("old", 1, "todo", json!({})),
+            task(
+                "loose",
+                2,
+                "todo",
+                json!({"projectId":"unfiled", "list":"Backlog"})
+            ),
+            task(
+                "shared",
+                3,
+                "todo",
+                json!({"projectIds":["p","q"],"tags":["Design"],"list":"Up next"})
+            ),
+            task("moved", 4, "todo", json!({"projectIds":[]})),
+        ]));
+        assert_eq!(tasks[0].memberships(), ["p"]);
+        assert!(tasks[1].memberships().is_empty());
+        assert_eq!(tasks[2].memberships(), ["p", "q"]);
+        assert!(tasks[3].memberships().is_empty());
+        assert_eq!(tasks[1].workspace_group(Status::Todo), "Backlog");
+        assert_eq!(tasks[2].workspace_group(Status::Todo), "Up next");
+        assert_eq!(tasks[2].workspace_group(Status::Doing), "In progress");
+        assert_eq!(tasks[2].tags, ["Design"]);
     }
 
     #[test]

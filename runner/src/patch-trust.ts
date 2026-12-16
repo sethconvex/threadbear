@@ -80,7 +80,9 @@ export type TrustVerdict =
 // words. 'unchecked': the hash can't cover what would run (`problem`), so
 // nothing can trust it as it stands.
 export type ClaudeVerdict =
-  | { trusted: true }
+  // `runs`: they run something by themselves (ClaudeCommands.runs), so they
+  // load only on Full access (Daybreak 253).
+  | { trusted: true; runs?: true }
   // `read`: each file the hash was made from, by the hash of the bytes read.
   | { trusted: false; reason: 'new' | 'changed'; hash: string; files: string[]; named: string[]; read: Record<string, string>; grants?: string[] }
   | { trusted: false; reason: 'unchecked'; problem: string; hash: string; files: string[]; named: string[]; read: Record<string, string>; grants?: string[]; silent?: true };
@@ -932,8 +934,8 @@ export class PatchTrust implements PatchTrustStore {
 
   async lookClaudeKinds(cwd: string, grants: boolean[], lane: Lane = 'background'): Promise<ClaudeLook[]> {
     this.load();
-    // Trusted whatever it holds: nothing to look at.
-    if (this.alwaysFor(folderKeyOfDir(cwd), cwd)) return grants.map((g) => ({ cwd, grants: g, found: undefined, skipped: true }));
+    // Trusted whatever it holds, it's still looked at: whether it runs
+    // something, which loads only on Full (checkClaude, Daybreak 253).
     const found = this.offThread ? await this.offThread.claudeCommands(cwd, this.claudeHome ?? os.homedir(), grants, lane) : claudeCommandsKinds(cwd, this.claudeHome, grants);
     return grants.map((g, i) => ({ cwd, grants: g, found: found[i] }));
   }
@@ -969,8 +971,10 @@ export class PatchTrust implements PatchTrustStore {
   checkClaude(cwd: string, opts: ClaudeOptions = {}, look?: ClaudeLook): ClaudeVerdict {
     this.load();
     const key = folderKeyOfDir(cwd);
-    if (this.alwaysFor(key, cwd)) return { trusted: true };
     const found = look && !look.skipped && look.cwd === cwd && look.grants === (opts.grants === true) ? look.found : claudeCommands(cwd, this.claudeHome, opts);
+    // Whatever it holds is trusted, but what runs by itself still loads
+    // only on Full (Daybreak 253's verify-fix), as anywhere else.
+    if (this.alwaysFor(key, cwd)) return { trusted: true, ...(found && (found.runs || found.incomplete) ? { runs: true as const } : {}) };
     if (!found) return { trusted: true };
     const known = (this.folders.get(key) ?? []).filter((h) => h.startsWith(CLAUDE_PREFIX));
     const base = { hash: found.hash, files: found.files, named: found.named, read: found.read, ...(found.grants ? { grants: found.grants } : {}) };
@@ -984,7 +988,7 @@ export class PatchTrust implements PatchTrustStore {
       // been trusted for the permission rules in them, so an edit can't
       // carry those on (trustClaudeEdit).
       for (const [f, sha] of Object.entries(found.read)) this.approve(claudeScope(opts) + f, sha);
-      return { trusted: true };
+      return { trusted: true, ...(found.runs ? { runs: true as const } : {}) };
     }
     return { trusted: false, reason: known.length ? 'changed' : 'new', ...base };
   }

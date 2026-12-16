@@ -22,7 +22,7 @@ import { antigravityMcpSchemaDir } from '../adapters/acp/agents.ts';
 import type { Runner, ThreadState } from '../runner.ts';
 import { cutOut } from '../store.ts';
 import { fromMike } from './messages.ts';
-import { CARRY_ON_BACK, CARRY_ON_HELPER_RESTART, CARRY_ON_MOVED, CARRY_ON_NETWORK, CARRY_ON_RESTART, CARRY_ON_SIGNED_OUT, CARRY_ON_TOKEN, SILENT_WAKE_MESSAGE, SILENT_WAKE_REASON, UNREAD_SHELLS_WAKE } from './carry-on.ts';
+import { isPlainCarryOn, SILENT_WAKE_MESSAGE, SILENT_WAKE_REASON, UNREAD_SHELLS_WAKE } from './carry-on.ts';
 
 // The most of a card's input the reviewer is shown. More than this and it
 // can't vouch for what it didn't see, so the card goes to Mike.
@@ -98,8 +98,6 @@ export function reviewPrompt(runner: Runner, st: ThreadState, card: CardForRevie
     .join('\n\n');
 }
 
-const PURE_CARRY_ON = new Set([CARRY_ON_SIGNED_OUT, CARRY_ON_MOVED, CARRY_ON_RESTART, CARRY_ON_NETWORK, CARRY_ON_TOKEN, CARRY_ON_BACK, CARRY_ON_HELPER_RESTART]);
-
 // Narrow allowlist of Threadbear's own runner lifecycle/recovery wakes. Returns
 // a fixed summary string (never echoing embedded tool titles, commands, agent
 // text, emails, CI logs, or coordinator briefs) so routine recovery doesn't
@@ -107,7 +105,7 @@ const PURE_CARRY_ON = new Set([CARRY_ON_SIGNED_OUT, CARRY_ON_MOVED, CARRY_ON_RES
 // `origin: "runner"` still go through as untrusted data (Codex, 29 Nov 2026).
 function runnerLifecycleWake(e: { text: string; origin?: string; wakeReason?: string }): string | undefined {
   if (e.origin !== 'runner') return undefined;
-  if (PURE_CARRY_ON.has(e.text)) return 'Threadbear resumed this thread automatically after an interruption (restart, login move, or network drop).';
+  if (isPlainCarryOn(e.text)) return 'Threadbear resumed this thread automatically after an interruption (restart, login move, or network drop).';
   if (e.wakeReason === 'A request lapsed during an update' && e.text.startsWith('Threadbear updated while ')) {
     return 'An earlier approval request lapsed during a Threadbear update, so the runner told the agent to carry on.';
   }

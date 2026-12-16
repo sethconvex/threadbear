@@ -4781,9 +4781,11 @@ test('quiet coordinators can read and update their own project shared tasks (pro
 });
 
 test("a coordinator's board moves into the project's tasks once, and its board actions point at update_tasks (projectTasks)", async (t) => {
+  let guidance: string | undefined;
   let store: ProjectTaskStore | undefined;
   const { h, c, project, projects, home } = setup(tmpDir(), () => true, {
     tasksOn: () => true,
+    taskGuidance: () => guidance,
     projectTaskLines: (projectId) => taskLines(store!.list({ projectId }), 'Pantry'),
   });
   t.after(() => c.stop());
@@ -4818,6 +4820,8 @@ test("a coordinator's board moves into the project's tasks once, and its board a
   const brief = c.context(coordinator.threadId) ?? '';
   assert.match(brief, /list_tasks and update_tasks/);
   assert.match(brief, /Clear the top shelf/);
+  guidance = 'Skip routine steps';
+  assert.match(c.context(coordinator.threadId) ?? '', /Skip routine steps/);
   assert.doesNotMatch(brief, /Tasks board:/);
   const tools = buildThreadbearTools(h.runner, coordinator.threadId, () => h.clock.now(), undefined, projectControl(projects), undefined, {
     coordinators: () => c,

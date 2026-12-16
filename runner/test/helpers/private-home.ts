@@ -161,8 +161,11 @@ for (const target of [fs, fs.promises]) {
         // in the folder it reads and takes a moment to exit after it has
         // answered. Every recursive removal retries for a few seconds there,
         // as Node's own option does (panel-buttons' "a folder gone by the
-        // press" failed on EPERM from 20 Nov).
-        if (name === 'rm' && process.platform === 'win32') {
+        // press" failed on EPERM from 20 Nov). Elsewhere a fake agent killed
+        // a moment before can still be writing its log into the folder, and
+        // the removal fails ENOTEMPTY (acp-grok on Ubuntu, 15 Dec), which
+        // Node's retries cover too.
+        if (name === 'rm') {
           const opts = args[0] as fs.RmOptions | undefined;
           if (opts && typeof opts === 'object' && opts.recursive && opts.maxRetries === undefined) args[0] = { ...opts, maxRetries: 10, retryDelay: 100 };
         }

@@ -22,6 +22,7 @@ import { ConvexKeys, type ConvexKeysOptions } from './convex-keys.ts';
 import crypto from 'node:crypto';
 import type {
   Account,
+  ModelChoice,
   UsageWindow,
   AnyEvent,
   CliPolicy,
@@ -106,10 +107,14 @@ import {
   formatSiblingNotesLead,
   isEligibleSiblingRecord,
   isFolderPrivate,
+  LINK_BY_MESSAGE,
+  linkKeys,
+  matchLinkSiblings,
   MAX_KEPT_NOTES,
   MAX_SIBLING_NOTES,
   rankSiblingThreads,
   selectRelatedThreadsLead,
+  tallyLinks,
   type OpenAskCard,
   type RelayAction,
   type RelayDeliveryOutcome,
@@ -145,7 +150,7 @@ import { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_NETWORK, CARRY_ON_RESTART, CARR
 export { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_NETWORK, CARRY_ON_RESTART, CARRY_ON_SIGNED_OUT, CARRY_ON_TOKEN, WROTE_INSTEAD };
 import { askedLine, checkImages, checkVideos, cleanTitle, fromMike, isAutomaticInput, oneLine, scheduledMessageId, titleFrom, userMessage } from './runner/messages.ts';
 export { askedLine, cleanTitle, oneLine, scheduledMessageId, titleFrom };
-import { antigravityBestGroupRoom, antigravityRunsBothGroups, effortTitle, explicitModelKind, modelAccounts, modelLoginOk, modelTitle, ModelListsPending, viewForModel, type AntigravityModelGroup } from './runner/models.ts';
+import { antigravityBestGroupRoom, antigravityRunsBothGroups, effortTitle, explicitModelKind, modelAccounts, modelLoginOk, modelRow, modelTitle, ModelListsPending, viewForModel, type AntigravityModelGroup } from './runner/models.ts';
 import { newRuntime } from './runner/runtime.ts';
 import { FolderCache } from './folder-cache.ts';
 import { worktreesPart, type WorktreesPart } from './runner/worktrees.ts';
@@ -175,11 +180,14 @@ import { titlesPart, type TitlesPart } from './runner/titles.ts';
 import { commandsPart, type CommandsPart } from './runner/commands.ts';
 import { contextUsagePart, type ContextUsageAnswer, type ContextUsagePart } from './runner/context-usage.ts';
 import type { SlashCommand } from './slash-commands.ts';
+import { describeWatch, type EventWatch } from './event-watch.ts';
+import { eventWatchesPart, type EventWatchesPart } from './runner/event-watches.ts';
 import { hibernationPart, leastAuthority, type HibernationPart } from './runner/hibernation.ts';
 import { NEW_WATCH, type InboxWatch } from './inbox-empty.ts';
+import { experimentOn } from './experiments.ts';
 import { newThreadsPart, type NewThreadsPart } from './runner/new-threads.ts';
 import { warmStartPart, type WarmStartPart, type Spare } from './runner/warm-start.ts';
-import { LAB_REVIEW_ROUNDS, applyAnswers, fixedSinceLastRound, labReviewPart, ledgerCard, openFindings, parseVerdict, type LabReviewPart } from './runner/lab-review.ts';
+import { LAB_REVIEW_ROUNDS, isReviewReminder, applyAnswers, fixedSinceLastRound, labReviewPart, ledgerCard, openFindings, parseVerdict, type LabReviewPart } from './runner/lab-review.ts';
 import { looseEndsPart, WAITING_TO_LAND_RECHECK_MS, type LooseEndsPart } from './runner/loose-ends.ts';
 import { quietInboxPart, type QuietInboxPart } from './runner/quiet-inbox.ts';
 import { earlierAnswer, GUESS_CATCH_UP_MS, inboxGuessPart, turnVisualOrPinWhy, unseenAnswerWhy, type InboxGuessPart } from './runner/inbox-guess.ts';
@@ -251,6 +259,7 @@ export type RunnerUpdates = {
   launcherStages?: true;
   // Mike's releases, for a fork (upstream.ts); left out while off.
   upstream?: UpstreamStatus;
+  tour?: import('./whats-new-tour.ts').ReleaseTour;
   // This machine isn't following GitHub's main properly (follow-origin.ts).
   followProblem?: string;
   webRuntimeProblem?: string;
@@ -357,6 +366,10 @@ export type PendingApproval =
 
 export type Turn = {
   turnId: string;
+  // Retained only for a retry of this same turn on a missing session.
+  persistentOnce?: true;
+  // Links its agent's replies have already counted (tallyLinks).
+  linksTallied?: Set<string>;
   helperRunId?: string;
   startedAt: number;
   interruptRequested: boolean;
@@ -502,6 +515,8 @@ export type Turn = {
   // waitFor's `by` (hibernation.ts, mayHear): raised between the call and
   // the turn's end, it still asked with what it had (Codex's review of the
   // Daybreak fix, 12 Nov 2026).
+  stagedWatch?: EventWatch;
+  watchMail?: { revision: string; text: string };
   endTurnBy?: { mode: PermissionMode };
   // Where each thread an end_turn's waitFor waits on for something in
   // particular was as the call came in, by that call's waitFor list
@@ -659,6 +674,10 @@ export type Runtime = {
   // removed when its setup ends.
   trashed?: boolean;
   turn?: Turn;
+  // The links in its latest user message as typed or sent, before the
+  // runner puts anything in front of it (same-link matching, cross-thread.ts).
+  // In memory only: a restart before the first send just skips the match.
+  typedLinks?: string[];
   // When the live CLI last said anything, and whether it looks frozen
   // (frozen-cli.ts): the check's clock, and what an interrupt has to know.
   lastOutputAt?: number;
@@ -679,6 +698,14 @@ export type Runtime = {
   claudeSkipped?: string;
   // True when `claudeSkipped` was a silent container skip (no note emitted).
   claudeSkippedSilent?: boolean;
+  // The live Claude session started without the folder's own settings,
+  // trusted as they are, as they run something by themselves and the
+  // thread isn't on Full access (Daybreak 253: a shell below Full could
+  // rewrite what a hook runs before the next message's look). Full access
+  // at a later message starts a CLI with them.
+  claudeHeld?: boolean;
+  // The live Claude session started on Full with them (projectCommandsLive).
+  claudeLive?: boolean;
   // A look at the folder's Claude Code settings on the trust worker for the
   // message at the front of the queue, before it starts a turn on the live
   // CLI (kickQueue). Taken before the turn exists, so the CLI's own turns
@@ -816,6 +843,7 @@ export type Runtime = {
   // GitHub Actions runs (runner/ci-runs.ts): itemIds of push/workflow commands,
   // the next look timer, and whether a look is in flight.
   ciCalls?: Set<string>;
+  eventTimer?: TimerHandle;
   ciTimer?: TimerHandle;
   ciChecking?: boolean;
   // `gh pr create` commands whose result is awaited, by itemId (runner/pr-watch.ts).
@@ -950,6 +978,7 @@ export type RunnerDeps = {
   // Projects (projects.ts): their folders' patches, the brief a session
   // starts with, and the summary's `projects`. Started by start().
   projects?: Projects;
+  taskNews?: (threadId: string) => string | undefined;
   /** Mike's standing instructions for every session (instructions.ts); '' for none. */
   standingInstructions?: () => string;
   /**
@@ -1031,7 +1060,7 @@ const ACCOUNT_RESCAN_MS = 10_000;
 // this often, always ending on the latest list.
 const ACCOUNTS_THROTTLE_MS = 5_000;
 // Parts of the Runner that live in runner/ (see each file's top).
-export interface Runner extends LooseEndsPart, QuietInboxPart, InboxGuessPart, NestedPart, CeilingPart, MailPart, OutsidePart, ColdCompactPart, LabReviewPart, NewThreadsPart, HibernationPart, TitlesPart, HighlightsPart, CiRunsPart, PrWatchPart, PatchesPart, EditingPart, ClisPart, ReviewsPart, ButtonsPart, ApprovalsPart, ProjectsHostPart, StoppedWorkPart, HandoversPart, PoolsPart, NetworkPart, WorktreesPart, CommandsPart, ContextUsagePart, MovesPart, WarmStartPart {}
+export interface Runner extends EventWatchesPart, LooseEndsPart, QuietInboxPart, InboxGuessPart, NestedPart, CeilingPart, MailPart, OutsidePart, ColdCompactPart, LabReviewPart, NewThreadsPart, HibernationPart, TitlesPart, HighlightsPart, CiRunsPart, PrWatchPart, PatchesPart, EditingPart, ClisPart, ReviewsPart, ButtonsPart, ApprovalsPart, ProjectsHostPart, StoppedWorkPart, HandoversPart, PoolsPart, NetworkPart, WorktreesPart, CommandsPart, ContextUsagePart, MovesPart, WarmStartPart {}
 export class Runner {
   // While main.ts is still starting up: waking a thread for its waits
   // (reconcileWaits) would start a CLI whose tools aren't ready, so they
@@ -1099,6 +1128,7 @@ export class Runner {
   crossThreadOn?: () => boolean;
   linkTitles?: LinkTitleLookup;
   projects?: Projects;
+  taskNews?: (threadId: string) => string | undefined;
   standingInstructions?: () => string;
   memoryBrief?: (rec: ThreadRecord, req: VaultBriefRequest) => Partial<VaultBrief> | undefined;
   memoryViewInUse?: (view: string) => boolean;
@@ -1172,18 +1202,17 @@ export class Runner {
   private probeRetryAt = new Map<string, number>();
   // When each login's model list was last asked for (MODEL_LIST_REFRESH_MS).
   private probedAt = new Map<string, number>();
-  private modelProbes = new Map<string, Promise<void>>();
+  private modelProbes = new Map<string, { done: Promise<void>; abort: AbortController }>();
+  pendingEfforts = new Map<string, ReadonlySet<string>>();
   rescanTimer?: TimerHandle;
   landRecheckAt = 0;
   liveTimer?: TimerHandle;
   accountsTimer?: TimerHandle;
   accountsSentAt = -Infinity;
   accountsShown?: string; // the last list clients were sent (or got in hello's time)
-  // E's last Codex status, to notice an update activating (or a first
-  // copy arriving where there was none) as against E working out what's
-  // installed when it starts.
-  codexVersion?: string;
-  codexMissing = false;
+  // An installed version, null for a missing CLI, undefined until the
+  // first reading (which doesn't count as an upgrade).
+  modelCliVersions: Partial<Record<Provider, string | null>> = {};
   // The version E last asked sessions to move to, per provider.
   wantedVersion: Partial<Record<Provider, string>> = {};
   unsubs: (() => void)[] = [];
@@ -1271,6 +1300,7 @@ export class Runner {
     this.crossThreadOn = deps.crossThreadOn;
     this.linkTitles = deps.linkTitles;
     this.projects = deps.projects;
+    this.taskNews = deps.taskNews;
     this.standingInstructions = deps.standingInstructions;
     this.memoryBrief = deps.memoryBrief;
     this.memoryViewInUse = deps.memoryViewInUse;
@@ -1413,7 +1443,7 @@ export class Runner {
     for (const st of this.threads.values()) {
       try {
         // Coordinators start their queues when the runner is listening.
-        if (!this.coordinators?.forThread(st.rec.id) && st.rec.queue.some(q => q.reviewId || q.waitForRoom || isSilentWakeNudge(q)) && this.bucket(st.rec) === 'inbox') this.kickQueue(st);
+        if (!this.coordinators?.forThread(st.rec.id) && st.rec.queue.some(q => q.reviewId || q.waitForRoom || isSilentWakeNudge(q) || isReviewReminder(q)) && this.bucket(st.rec) === 'inbox') this.kickQueue(st);
       } catch (e) {
         this.recoveryFailed(st, e);
       }
@@ -1423,6 +1453,7 @@ export class Runner {
     this.armPrWatch();
     // Threads hibernating until GitHub workflow runs finish (runner/ci-runs.ts).
     this.resumeRunsWaits();
+    for (const st of this.threads.values()) if (st.rec.eventWatch) this.resumeEventWatch(st);
     // Connect the saved spend deadlines to local login ids before the
     // first check of waits restored from thread.json.
     this.accountsShown = accountsKey(this.safeAccounts());
@@ -1460,7 +1491,10 @@ export class Runner {
   // bypasses the cooldown through clisChanged, even during an older read.
   refreshPickerModels(): void {
     const now = this.clock.now();
-    void this.probeModels((a) => a.provider === 'codex' && now - (this.probedAt.get(a.id) ?? -Infinity) >= 60_000);
+    void this.probeModels((a) =>
+      (a.provider === 'codex' || a.provider === 'claude' || a.provider === 'opencode') &&
+      now - (this.probedAt.get(a.id) ?? -Infinity) >= 60_000,
+    );
   }
 
   // Each login has an independent, bounded read. Concurrent callers
@@ -1469,14 +1503,21 @@ export class Runner {
     const targets = this.safeAccounts().filter((a) => !only || only(a));
     await Promise.all(targets.map(async (account) => {
       // A CLI upgrade still needs a fresh read if its old CLI was probing.
-      if (refresh) await this.modelProbes.get(account.id);
+      const previous = this.modelProbes.get(account.id);
+      if (refresh && previous) {
+        previous.abort.abort();
+        await previous.done;
+        const latest = this.accounts.get(account.id);
+        if (latest) await this.probeModel(latest);
+        return;
+      }
       await this.probeModel(account);
     }));
   }
 
   private probeModel(account: Account): Promise<void> {
     const pending = this.modelProbes.get(account.id);
-    if (pending) return pending;
+    if (pending) return pending.done;
     this.probed.add(account.id);
     const adapter = this.adapters[account.provider];
     const models = adapter?.models?.bind(adapter);
@@ -1485,34 +1526,42 @@ export class Runner {
     this.probedAt.set(account.id, this.clock.now());
     this.probeRetryAt.delete(account.id);
 
+    const abort = new AbortController();
     const probe = Promise.resolve().then(async () => {
-      if (this.stopping) {
-        this.modelProbes.delete(account.id);
-        return;
-      }
-      const abort = new AbortController();
       let timer: TimerHandle | undefined;
+      let timedOut = false;
       try {
+        if (this.stopping || abort.signal.aborted) return;
         const deadline = new Promise<never>((_, reject) => {
+          abort.signal.addEventListener('abort', () => reject(abort.signal.reason), { once: true });
           timer = this.clock.setTimeout(() => {
-            const error = new Error('the model probe timed out');
-            reject(error);
-            abort.abort(error);
+            timedOut = true;
+            abort.abort(new Error('the model probe timed out'));
           }, MODEL_LIST_TIMEOUT_MS);
         });
-        const list = await Promise.race([models(account, abort.signal), deadline]);
-        this.learnAccount(account.id, { models: list });
+        let published: ModelChoice[] | undefined;
+        const publish = (list: ModelChoice[], pending?: ReadonlySet<string>) => {
+          if (this.stopping || abort.signal.aborted || this.modelProbes.get(account.id)?.abort !== abort) return;
+          published = list;
+          if (pending?.size) this.pendingEfforts.set(account.id, pending);
+          else this.pendingEfforts.delete(account.id);
+          this.learnAccount(account.id, { models: list }, account.provider === 'opencode');
+        };
+        const list = await Promise.race([models(account, abort.signal, publish), deadline]);
+        if (list !== published) publish(list);
+        if (abort.signal.aborted || !this.pendingEfforts.get(account.id)?.size) return;
+        // A partial effort read can keep its choices and retry the rest.
       } catch (e) {
+        if (abort.signal.aborted && !timedOut) return; // Superseded by a CLI update.
         this.log.warn('could not read the model list', { accountId: account.id, error: String(e) });
-        // Tried again later, not left unknown for good.
-        this.probed.delete(account.id);
-        this.probeRetryAt.set(account.id, this.clock.now() + MODEL_LIST_RETRY_MS);
       } finally {
         timer?.cancel();
         this.modelProbes.delete(account.id);
       }
+      this.probed.delete(account.id);
+      this.probeRetryAt.set(account.id, this.clock.now() + MODEL_LIST_RETRY_MS);
     });
-    this.modelProbes.set(account.id, probe);
+    this.modelProbes.set(account.id, { done: probe, abort });
     return probe;
   }
 
@@ -1532,9 +1581,15 @@ export class Runner {
     }
   }
 
-  learnAccount(accountId: string, info: LearnedAccountInfo): void {
+  learnAccount(accountId: string, info: LearnedAccountInfo, immediate = false): void {
     if (!this.accounts.learn(accountId, info)) return;
-    this.accountsChanged();
+    // Don't fold the first OpenCode list and its later efforts into a
+    // single update behind another login's startup or usage notification.
+    if (immediate) {
+      this.accountsTimer?.cancel();
+      this.accountsTimer = undefined;
+      this.sendAccounts();
+    } else this.accountsChanged();
   }
 
   // accounts.useReset (docs/protocol/settings.md, "Usage resets"): spends one of a
@@ -2003,7 +2058,7 @@ export class Runner {
     }
     const coordinator = this.coordinators?.forThread(rec.id);
     const coordinatorInput = (q: QueuedSend) => Boolean(coordinator && (q.origin === 'runner' || fromMike(q.text, q)));
-    const keepSilentWake = (q: QueuedSend) => isSilentWakeNudge(q) && this.bucket(rec) === 'inbox' && !rec.interruptedMessages?.length;
+    const keepSilentWake = (q: QueuedSend) => (isSilentWakeNudge(q) || (rec.reviewOf && isReviewReminder(q))) && this.bucket(rec) === 'inbox' && !rec.interruptedMessages?.length;
     const keptQueue = rec.queue.filter(q => q.reviewId || ((q.waitForRoom || coordinatorInput(q) || keepSilentWake(q)) && !this.scheduledDelivery(st, q.turnId, 0, q.origin ?? null)?.started));
     if (rec.waitingForRoom && rec.queue.some(q => q.waitForRoom) && !keptQueue.some(q => q.waitForRoom)) delete rec.waitingForRoom;
     // A stale thread.json may still hold an input whose receipt is already
@@ -2085,6 +2140,7 @@ export class Runner {
       rt.deleted = true;
       rt.idleTimer?.cancel();
       rt.deltaTimer?.cancel();
+      rt.eventTimer?.cancel();
       rt.ciTimer?.cancel();
       rt.wakeTimer?.cancel();
       rt.queueRetry?.cancel();
@@ -2100,6 +2156,7 @@ export class Runner {
     const { rec, rt } = st;
     rt.idleTimer?.cancel();
     rt.deltaTimer?.cancel();
+    rt.eventTimer?.cancel();
     rt.ciTimer?.cancel();
     rt.queueRetry?.cancel();
     rt.queueRetry = undefined;
@@ -2945,6 +3002,7 @@ export class Runner {
     // before the pack it waits in the queue and moves with the thread.
     if (movingPacked(st.rt.moving)) throw new RpcError(ErrorCode.busy, PACKED_REFUSAL);
     if (!text && images.length === 0 && !opts.videos?.length) throw new RpcError(ErrorCode.badParams, 'text or images required');
+    if ((opts.fastOnce || opts.persistentOnce) && st.rt.turn) throw new RpcError(ErrorCode.busy, 'A turn is already running. Send normally to add to it.');
     if (opts.sender) this.checkSender(opts.sender);
     // Its turn was made up; a real agent picking it up would only be lost.
     if (st.rec.sample) throw new RpcError(ErrorCode.badParams, "This is one of the tour's sample threads, so nothing can be sent to it. Start a new thread to try it for real.");
@@ -3073,6 +3131,8 @@ export class Runner {
     }
     const turnId = opts.messageId ?? crypto.randomUUID();
     const msg: QueuedSend = { turnId, text: bodyText, images: refs, ...(videoRefs.length ? { videos: videoRefs } : {}) };
+    if (opts.fastOnce) msg.fastOnce = opts.fastOnce;
+    if (opts.persistentOnce) msg.persistentOnce = true;
     if (opts.origin) msg.origin = opts.origin;
     // Kept on the message and its event, so it still isn't his once it's
     // queued: the turn it starts, the card reviewer's "latest message" and
@@ -3409,6 +3469,17 @@ export class Runner {
     return `[Sent from the phone app${where}]\n${msg.text}`;
   }
 
+  private applyPersistentOnce(st: ThreadState, input: UserInput, turnId: string): void {
+    const rec = st.rec;
+    const login = this.accounts.get(rec.accountId);
+    if (login?.provider === 'codex' && rec.provider === 'codex' &&
+        modelRow(login, rec.model ?? rec.modelInUse ?? login.defaultModel)?.effortLevels?.includes('persistent')) {
+      input.persistentOnce = true;
+    } else {
+      this.emit(st, { type: 'system.note', text: 'Persistent mode is unavailable here. Sending at the usual effort.' }, turnId);
+    }
+  }
+
   // Writes the turn's first events before changing any state, so if the
   // disk refuses (full, permissions) the thread is left as it was rather
   // than stuck on a turn that never started.
@@ -3477,6 +3548,7 @@ export class Runner {
     rt.turn = { turnId: msg.turnId, startedAt: this.clock.now(), interruptRequested: false, messages: [msg.turnId], edited: new Set(), access: this.modeOf(rec) };
     // Set as the prompt goes (deliver), after any move or wait before it.
     rt.ranWith = undefined;
+    if (msg.persistentOnce) rt.turn.persistentOnce = true;
     if (msg.byOwner) rt.turn.byOwner = true;
     if (msg.outside) rt.turn.outside = msg.outside;
     // Holds switched off: nothing this turn passes on is held (runner/outside.ts).
@@ -3657,7 +3729,14 @@ export class Runner {
     else if (runningSession(rt) && rec.provider === 'claude') {
       const v = this.patchTrust.checkClaude(rec.cwd, claudeOptions(rec), lookFor(live && !('failed' in live) ? live : undefined, rec.cwd, claudeOptions(rec)));
       const silentNow = !v.trusted && v.reason === 'unchecked' && Boolean(v.silent);
-      if (Boolean(rt.claudeSkipped) === v.trusted || (rt.claudeSkippedSilent && !silentNow)) this.releaseSession(st);
+      // Or the thread moved into or out of Full access with settings that
+      // run something: they load only on Full (claudeHeld).
+      const loadNow = v.trusted && !(v.runs && claudeOptions(rec).grants);
+      // Or ones that run something came since a CLI started on Full without
+      // any (a pull, the agent's own edit): a fresh one holds its tools if
+      // the thread leaves Full mid-turn.
+      const unheld = loadNow && v.runs && !rt.claudeLive;
+      if (!(rt.claudeSkipped || rt.claudeHeld) !== loadNow || unheld || (rt.claudeSkippedSilent && !silentNow)) this.releaseSession(st);
     }
     // Never two live CLIs on one session: wait for a releasing one to exit.
     while (rt.closing) await rt.closing;
@@ -3770,7 +3849,7 @@ export class Runner {
     // the account menu while it waited): outside content waits for Mike.
     if (this.outsideAtDispatch(st, msg)) return;
     const left = !leaving && !rt.session ? this.tellTornDown(st, msg.turnId) : undefined;
-    const input = command ? { id: msg.turnId, text: msg.text, images: msg.images } : this.withInterruptedMessages(st, msg, this.forAgent(msg));
+    const input: UserInput = command ? { id: msg.turnId, text: msg.text, images: msg.images } : this.withInterruptedMessages(st, msg, this.forAgent(msg));
     let text = left ? `${left}\n\n${input.text}` : input.text;
     let images = input.images;
     const { notice, told } = this.noticeFor(st, Boolean(command));
@@ -3824,6 +3903,8 @@ export class Runner {
     // Projects the session hasn't been told about: one it was put in while
     // live, or since it last ran. A fresh session got them as instructions.
     // Kept for the next message when this one is a command.
+    const tasks = !command && !rec.outside && !rec.coordinatorHelperFor && !this.coordinators?.forThread(rec.id) ? this.taskNews?.(rec.id) : undefined;
+    if (tasks) text = tasks + '\n\n' + text;
     const news = command ? undefined : this.projectNews(rec);
     if (news) text = `${news}\n\n${text}`;
     if (rec.moved) {
@@ -3838,6 +3919,18 @@ export class Runner {
     const send = () => {
       // Mike's words reached the agent (Gemini's sixth review): not before.
       if (rt.turn?.freshWork) rt.turn.clearsCarry = true;
+      // Recheck after pool selection and setup. A different provider has
+      // different billing, and a queued message can outlive the experiment.
+      if (msg.fastOnce) {
+        const login = this.accounts.get(rec.accountId);
+        if (login?.provider === msg.fastOnce && rec.provider === msg.fastOnce && experimentOn(this.cfg.home, 'sendFastOnce') &&
+            modelRow(login, rec.model ?? login.defaultModel)?.supportsFastMode) {
+          input.fastOnce = true;
+        } else {
+          this.emit(st, { type: 'system.note', text: 'Fast is unavailable here. Sending at the usual speed.' }, msg.turnId);
+        }
+      }
+      if (msg.persistentOnce) this.applyPersistentOnce(st, input, msg.turnId);
       this.sendWithInstructionsNews(st, { ...input, text, images });
       told(input.id ?? msg.turnId);
       held.told(input.id ?? msg.turnId);
@@ -3912,7 +4005,7 @@ export class Runner {
   // What a thread's CLI starts with, for startSession and for a CLI started
   // ahead of a new thread (runner/warm-start.ts), which only fits it while
   // these come out the same.
-  sessionOptions(st: ThreadState, account: Account, looks: ClaudeLook[] | undefined, resume: boolean): { opts: StartSessionOptions; claude?: ClaudeVerdict; claudeSkipped?: string; heldGrants: boolean } {
+  sessionOptions(st: ThreadState, account: Account, looks: ClaudeLook[] | undefined, resume: boolean): { opts: StartSessionOptions; claude?: ClaudeVerdict; claudeSkipped?: string; claudeHeld: boolean; heldGrants: boolean } {
     const { rec } = st;
     // Read now, not from the patch list's cache: a pull just before this
     // message may have brought hooks.
@@ -3921,6 +4014,11 @@ export class Runner {
     if (retired) throw new Error(retired);
     const claude = rec.provider === 'claude' ? this.patchTrust.checkClaude(rec.cwd, claudeOptions(rec), lookFor(looks, rec.cwd, claudeOptions(rec))) : undefined;
     const claudeSkipped = claude && !claude.trusted ? claude.hash : undefined;
+    // Trusted settings that run something by themselves load only on Full
+    // access: below it the shell could change what a hook runs, and the
+    // hook would run that in this same session, before the next message's
+    // look (Daybreak 253). Started as an untrusted folder's are.
+    const claudeHeld = Boolean(claude?.trusted && claude.runs && claudeOptions(rec).grants);
     const heldGrants = Boolean(claude?.trusted && this.modeOf(rec) === 'full' && !this.patchTrust.checkClaude(rec.cwd, { grants: true }, lookFor(looks, rec.cwd, { grants: true })).trusted);
     const id = rec.id;
     const opts: StartSessionOptions = {
@@ -3929,6 +4027,7 @@ export class Runner {
       account,
       model: rec.model,
       effort: rec.effort,
+      ...(resume && rec.provider === 'codex' && rec.effortInUse ? { previousEffort: rec.effortInUse } : {}),
       permissionMode: this.modeOf(rec),
       ...(rec.outside ? { outside: true } : {}),
       sessionId: rec.nativeSessionId!,
@@ -3940,7 +4039,10 @@ export class Runner {
       allowRules: rec.allowRules ?? [],
       env: threadEnv(rec.id, this.cfg.home, undefined, this.threadKey?.(rec.id)),
       ...this.briefFor(rec, resume, st.rt),
-      ...(claudeSkipped ? { untrustedProjectSettings: claudeSettingsWithoutCommands(rec.cwd) } : {}),
+      ...(claudeSkipped || claudeHeld ? { untrustedProjectSettings: claudeSettingsWithoutCommands(rec.cwd) } : {}),
+      // Loaded on Full: a mid-turn switch below it holds the tools that
+      // change things until the next message starts a CLI without them.
+      ...(claude?.trusted && claude.runs && !claudeHeld ? { projectCommandsLive: true } : {}),
       ...(this.followCheckout ? { followCheckout: this.followCheckout } : {}),
       // Read at each call, from the thread's folder then (the thread's own
       // record once there is one: a CLI started ahead of it was started
@@ -3949,7 +4051,7 @@ export class Runner {
       ...(heldGrants ? { heldGrants: true } : {}),
       ...(this.coordinators?.session(rec.id) ? { coordinator: this.coordinators.session(rec.id) } : {}),
     };
-    return { opts, claude, claudeSkipped, heldGrants };
+    return { opts, claude, claudeSkipped, claudeHeld, heldGrants };
   }
 
   // Tracks when any thread's CLI is active below Full access so RunnerUpdater
@@ -4012,8 +4114,10 @@ export class Runner {
     rt.sessionAccountId = account.id;
     rt.sessionModel = undefined;
     rt.startVersion = this.cliList()?.find((c) => c.provider === rec.provider)?.installedVersion;
-    const { opts, claude, claudeSkipped, heldGrants } = this.sessionOptions(st, account, looks, resume);
+    const { opts, claude, claudeSkipped, claudeHeld, heldGrants } = this.sessionOptions(st, account, looks, resume);
     rt.claudeSkipped = claudeSkipped;
+    rt.claudeHeld = claudeHeld;
+    rt.claudeLive = Boolean(opts.projectCommandsLive);
     rt.claudeSkippedSilent = Boolean(claude && !claude.trusted && claude.reason === 'unchecked' && claude.silent);
     rt.claudeHeldGrants = heldGrants;
     // A CLI started ahead of this thread with these same options takes the
@@ -4027,6 +4131,7 @@ export class Runner {
     const send = session.send.bind(session);
     session.send = (input) => send(this.ownInput(st, input));
     if (claude && !claude.trusted && !(claude.reason === 'unchecked' && claude.silent)) this.noteClaudeSkipped(st, claude);
+    else if (claudeHeld) this.noteClaudeHeld(st);
     this.log.info('session started', { threadId: rec.id, resume, accountId: account.id, ...(rec.resumeAt ? { resumeAt: rec.resumeAt } : {}) });
     this.markDirty(st);
   }
@@ -4195,6 +4300,8 @@ export class Runner {
         this.markDirty(st);
         break;
       case 'effort':
+        // A one-turn override mustn't become the chip's implicit setting.
+        if (o.level === 'persistent' && rt.turn?.persistentOnce && rec.effort !== 'persistent') break;
         if (rec.effortInUse !== o.level) {
           rec.effortInUse = o.level;
           this.markDirty(st);
@@ -4877,6 +4984,7 @@ export class Runner {
     // Not while work of its own still runs: hibernating would stop it, and
     // the turn that work wakes ends here again (threadbear-mcp.ts, checkAway).
     const forApp = away && !archive && !keptForMike && !snooze && !waitFor && !forRuns && !!this.awaitingAppRestart?.(rec.id) && !this.ownWorkRunning(rec.id);
+    const eventWatch = away && !archive && !keptForMike && !snooze && !waitFor && !forRuns && !forApp && turn.stagedWatch && !this.ownWorkRunning(rec.id) ? turn.stagedWatch : undefined;
     // Done, with nothing left running: any thread waiting on this one hears.
     // Not if it put itself away to wait too, as it hasn't finished. An auto
     // turn counts (the one after a sub-agent or background job ends is
@@ -4893,7 +5001,7 @@ export class Runner {
     // released after endTurn (releaseFailedReview).
     const reviewEnded = !turn.local && outcome === 'completed' && !netHeld && this.awaitedReview(rec) &&
       !waitForFromTool(turn.endTurn) && !snoozeFromTool(turn.endTurn) && !runsFromTool(turn.endTurn);
-    const done = (reviewEnded || (outcome === 'completed' && said?.needs === 'nothing' && !archive && !forApp &&
+    const done = !eventWatch && (reviewEnded || (outcome === 'completed' && said?.needs === 'nothing' && !archive && !forApp &&
       !snoozeFromTool(turn.endTurn) && !waitForFromTool(turn.endTurn) && !runsFromTool(turn.endTurn))) && !rec.queue.length &&
       !rec.subagents?.some((a) => a.status === 'running') && !rt.tasks.length && !rt.approvals.size;
     // A job that ended mid-turn or just before: the CLI may open a turn to
@@ -4903,7 +5011,7 @@ export class Runner {
     // unfinished, unguessed and their waiters asleep (19-22 Nov 2026).
     const finished = done && !rt.taskEndedInTurn && !rt.finished.length;
     this.dropPendingFinish(st);
-    const holdQueue = Boolean(rec.queue.length && (archive || snooze || waitFor || forRuns || forApp));
+    const holdQueue = Boolean(rec.queue.length && (archive || snooze || waitFor || forRuns || forApp || eventWatch));
     const loginBefore = rec.accountId;
     this.endTurn(st, ev.seq, outcome === 'failed' ? 'error' : 'idle', outcome, limitHit, netLost, holdQueue, signedOut, limitHit ? r.error : undefined);
     if (rec.coordinatorHelperFor) {
@@ -4969,7 +5077,7 @@ export class Runner {
     if (review) this.waitOnReview(st, review);
     else if (finished && !nextQueued && this.hasPendingReview(rec)) this.reattachReviewWait(st);
     // Owed to the next runner (a handover): finished once it's reviewed.
-    else if (finished && !nextQueued && !rec.labReviewOwed && !this.hasPendingReview(rec)) this.markFinished(st, turn.lastText, turnOutside);
+    else if (finished && !nextQueued && !rec.labReviewOwed && !this.hasPendingReview(rec)) this.markFinished(st, turn.lastText, turnOutside, reviewEnded);
     // A failed review that won't carry on by itself on another login (a
     // pool move) or once the network is back: a pinned login at its limit
     // would sleep until it resets, and a refused one until Mike signs in.
@@ -5042,7 +5150,7 @@ export class Runner {
     // had out of the archive: the lines above have dealt with it.
     const waitingReview = Boolean(review) || reviewDelivered || this.hasPendingReview(rec);
     let settling: Promise<void> | undefined;
-    if (finished && !waitingReview && !rec.labReviewOwed && !nextQueued && !rec.archivedAt && !this.stopping) {
+    if (finished && !waitingReview && !rec.labReviewOwed && !nextQueued && !rt.turn && !rec.queue.length && !rec.archivedAt && !this.stopping) {
       settling = this.settleQuietly(st, Boolean(said?.next?.length));
       void settling;
       // And a guess at whether Mike needed to see it, only written down
@@ -5050,7 +5158,7 @@ export class Runner {
       void this.guessInbox(st, turn.lastText ?? '', said?.next ?? []);
     }
     if (keptForMike && !rt.turn) this.emit(st, { type: 'system.note', text: 'Kept in the inbox, not archived: an earlier reply to your message is still unread.' });
-    if (archive && !rt.turn && !rec.archivedAt && !this.stopping) {
+    if (archive && !rt.turn && !(reviewEnded && (rec.queue.length || rec.finished?.retryReview)) && !rec.archivedAt && !this.stopping) {
       this.emit(st, { type: 'system.note', text: 'Archived, as the agent was asked to once it had finished.' });
       this.update({ threadId: rec.id, archived: true, archivedBy: 'agent', noted: true });
     }
@@ -5058,6 +5166,10 @@ export class Runner {
     if (waitFor && !rt.turn && !rec.archivedAt && !this.stopping) waitingOnProjectWork = this.waitOn(st, waitFor, snooze, turn.endTurnBy, undefined, Array.isArray(turn.endTurn?.waitFor) ? turn.waitSeqs?.get(turn.endTurn.waitFor) : undefined);
     else if (forRuns && !rt.turn && !rec.archivedAt && !this.stopping) waitingOnProjectWork = this.waitRuns(st, forRuns, snooze);
     else if (snooze && !rt.turn && !rec.archivedAt && !this.stopping) this.snoozeAfterTurn(st, snooze, turn.endTurnBy, turn.wakeCheck);
+    else if (eventWatch && !rt.turn && !rec.archivedAt && !this.stopping) {
+      this.armEventWatch(st, eventWatch);
+      if (rec.eventWatch === eventWatch && turn.watchMail?.revision === eventWatch.id) this.wakeForMail(rec.id, turn.watchMail.text, 'Email');
+    }
     else if (forApp && !rt.turn && !rec.archivedAt && !this.stopping) {
       this.emit(st, { type: 'system.note', text: 'Hibernating until the Threadbear app restarts onto the new build, a day at most.' });
       this.update({ threadId: rec.id, snoozedUntil: new Date(this.clock.now() + APP_RESTART_MAX_AGE_MS).toISOString(), noted: true }, { thenPark: [{ kind: 'forApp' }] });
@@ -5176,7 +5288,10 @@ export class Runner {
     let review = asleep ? undefined : this.startLabReview(st, p.turnId, p.lastText);
     if (!review && !asleep && p.owed && !rec.labReviewOwed) review = this.startLabReview(st, p.owed.turnId, p.owed.reply, p.owed.seq, p.owed.outside ?? p.outside);
     if (review) this.waitOnReview(st, review);
-    else if (!rec.labReviewOwed) this.markFinished(st, p.lastText, p.outside);
+    else if (!rec.labReviewOwed) {
+      this.markFinished(st, p.lastText, p.outside, this.awaitedReview(rec));
+      if (rt.turn || rec.queue.length) return;
+    }
     if (review || rec.labReviewOwed || rec.archivedAt || asleep || this.stopping || rt.holds?.has('handover')) return;
     if (p.report) {
       try {
@@ -5597,6 +5712,7 @@ export class Runner {
               turn.noSteer = false;
             }
             const input = this.withInterruptedMessages(st, { turnId: turn.turnId, text: first.text, images: first.images, origin: first.origin, ...(first.notOwner ? { notOwner: true as const } : {}) }, this.forAgent(first));
+            if (turn.persistentOnce) this.applyPersistentOnce(st, input, turn.turnId);
             const command = this.commandPlan(st, first.text);
             let text = command ? first.text : input.text;
             let images = input.images;
@@ -5689,6 +5805,7 @@ export class Runner {
     const closing = { stopped: opts.byMike === true };
     if (opts.byMike === true && rec.reviewOf && !rec.reviewHeldForMike) {
       rec.reviewHeldForMike = true;
+      rec.queue = rec.queue.filter(q => !isReviewReminder(q));
       this.markDirty(st);
     }
     // Stop with only a subagent's card open: that card is what's waiting.
@@ -5964,7 +6081,12 @@ export class Runner {
     }
     if (model !== rec.model) {
       if (model) rec.model = model;
-      else delete rec.model;
+      else {
+        delete rec.model;
+        // Codex now targets the login default, even while the last session
+        // still reports the explicitly chosen model.
+        if (rec.provider === 'codex') delete rec.modelInUse;
+      }
       if (rt.session && !release) {
         const gen = rt.generation;
         rt.session.setModel(model).catch(() => {
@@ -6033,6 +6155,10 @@ export class Runner {
         rt.session.askBeforeEveryTool?.();
         this.cli(st, { kind: 'leave' });
       }
+      // Out of Full with the folder's settings that run something loaded:
+      // its tools are held (onLiveProjectCommands), and nothing more goes
+      // to that CLI, a steered message included (Daybreak 253).
+      if (rt.session && rt.claudeLive && held !== 'full') this.cli(st, { kind: 'leave' });
       // A session on its way out (another login or folder in the same
       // call) still hears it: its turn runs on till the next message, and
       // on Full a Codex one answers its own approvals.
@@ -6270,6 +6396,7 @@ export class Runner {
     this.defer(() => this.checkInboxEmpty());
     rt.idleTimer?.cancel();
     rt.deltaTimer?.cancel();
+    rt.eventTimer?.cancel();
     rt.ciTimer?.cancel();
     rt.wakeTimer?.cancel();
     rt.queueRetry?.cancel();
@@ -6957,6 +7084,19 @@ export class Runner {
     }
     const next = st.rec.queue.shift()!;
     this.markDirty(st);
+    if (isReviewReminder(next)) {
+      // A folder check may have delayed this past a move or a change of
+      // access. Settle the original reply instead of silently losing it.
+      const { rec } = st;
+      const first = rec.reviewReminder;
+      const parent = rec.reviewOf ? this.threads.get(rec.reviewOf) : undefined;
+      if (!first || rec.reviewHeldForMike || !this.reviewUntouched(st)) return this.kickQueue(st);
+      if (first.cwd !== rec.cwd || (parent && parent.rec.cwd !== first.cwd) || !this.underCeiling(st, next.ceiling) || this.outsideOnCodex(st, next)) {
+        if (!this.underCeiling(st, next.ceiling)) rec.reviewHeldForMike = true;
+        this.markFinished(st, first.reply, first.outside);
+        return this.kickQueue(st);
+      }
+    }
     // Raised since it was queued above what wrote it (runner/ceiling.ts):
     // held back, and the next one looked at instead.
     if (next.waitForRoom) {
@@ -7110,6 +7250,16 @@ export class Runner {
     if (body.type === 'user.message') {
       const asked = askedLine(body, st.rec.reviews);
       if (asked) st.rec.asked = asked;
+    }
+    // Same-link matching (cross-thread.ts): a message typed or sent by a
+    // thread counts 2, a schedule's or the runner's 1, like an agent's reply,
+    // which counts once a turn however often it names the link.
+    if (body.type === 'user.message') st.rt.typedLinks = body.text.includes('://') ? linkKeys(body.text) : undefined;
+    if ((body.type === 'user.message' || (body.type === 'assistant.text' && !body.summary)) && body.text.includes('://') && !st.rec.schedule && this.crossThreadOn?.()) {
+      const byMessage = body.type === 'user.message' && body.origin !== 'schedule' && body.origin !== 'runner';
+      const seen = body.type === 'assistant.text' && st.rt.turn ? (st.rt.turn.linksTallied ??= new Set()) : undefined;
+      const links = tallyLinks(st.rec.links, body.text, byMessage ? LINK_BY_MESSAGE : 1, seen);
+      if (links) st.rec.links = links;
     }
     this.markDirty(st);
     this.ciRunsEvent(st, body);
@@ -7362,6 +7512,7 @@ export class Runner {
     if (rec.effort) s.effort = rec.effort;
     if (rec.modelInUse) s.modelInUse = rec.modelInUse;
     if (rec.effortInUse) s.effortInUse = rec.effortInUse;
+    if (rec.eventWatch) s.eventWatch = describeWatch(rec.eventWatch);
     if (rec.snoozedUntil) s.snoozedUntil = rec.snoozedUntil;
     if (rec.snoozedUntilRestart) s.snoozedUntilRestart = true;
     if (rec.snoozedUntilRestart && rec.untilRelease) s.snoozedUntilRelease = true;
@@ -7961,6 +8112,7 @@ export class Runner {
       status: this.threadStatus(t.id) ?? 'inbox',
       lastActivityMs: Date.parse(t.lastActivityAt) || nowMs,
       startedBy: t.startedBy?.threadId,
+      ...(t.links && !t.schedule ? { links: t.links } : {}),
     });
     const source = toCandidate(rec);
     const candidates: SiblingCandidate[] = [];
@@ -7973,7 +8125,9 @@ export class Runner {
       candidates.push(toCandidate(other.rec));
     }
     const ranked = rankSiblingThreads(source, candidates, nowMs, { sourceExtraText: messageText });
-    const picked = selectRelatedThreadsLead(ranked);
+    // Links only from what was typed or sent, not what the runner put in
+    // front of it (held mail, a handoff's transcript, project news).
+    const picked = selectRelatedThreadsLead(ranked, matchLinkSiblings(source, st.rt.typedLinks ?? [], candidates, nowMs));
     if (!picked) {
       rec.siblingsTold = { seq: this.store.log(rec.id).lastSeq, inFlight: true };
       this.markDirty(st);
@@ -8406,7 +8560,7 @@ export class Runner {
 
 // The Runner's other methods live in parts under runner/, one area each;
 // they go onto its prototype here, as the class's own methods would be.
-for (const part of [looseEndsPart, quietInboxPart, inboxGuessPart, nestedPart, ceilingPart, mailPart, outsidePart, coldCompactPart, labReviewPart, newThreadsPart, hibernationPart, titlesPart, highlightsPart, ciRunsPart, prWatchPart, patchesPart, editingPart, clisPart, reviewsPart, buttonsPart, approvalsPart, projectsHostPart, stoppedWorkPart, handoversPart, poolsPart, networkPart, worktreesPart, commandsPart, contextUsagePart, movesPart, warmStartPart]) {
+for (const part of [eventWatchesPart, looseEndsPart, quietInboxPart, inboxGuessPart, nestedPart, ceilingPart, mailPart, outsidePart, coldCompactPart, labReviewPart, newThreadsPart, hibernationPart, titlesPart, highlightsPart, ciRunsPart, prWatchPart, patchesPart, editingPart, clisPart, reviewsPart, buttonsPart, approvalsPart, projectsHostPart, stoppedWorkPart, handoversPart, poolsPart, networkPart, worktreesPart, commandsPart, contextUsagePart, movesPart, warmStartPart]) {
   for (const [key, d] of Object.entries(Object.getOwnPropertyDescriptors(part))) {
     Object.defineProperty(Runner.prototype, key, { ...d, enumerable: false });
   }
@@ -8428,7 +8582,7 @@ for (const part of [looseEndsPart, quietInboxPart, inboxGuessPart, nestedPart, c
 // allowed at; lowered since, the send is refused here, where it's queued, so
 // no wait after the tool's own check (a handover's reconnect) lets it through
 // (finding 226, checkSender).
-export type SendOptions = { outside?: string; notOwner?: true; mikesAct?: true; ceiling?: PermissionMode; sender?: { threadId: string; mode: PermissionMode }; helperRunId?: string; origin?: MessageOrigin; wakeReason?: string; scheduleId?: string; preserveSchedule?: boolean; queue?: boolean; answers?: AskAnswer[]; askViews?: AskViews; editOf?: number; messageId?: string; scheduledSince?: number; videos?: PhoneVideoInput[] };
+export type SendOptions = { persistentOnce?: true; fastOnce?: 'claude' | 'codex'; outside?: string; notOwner?: true; mikesAct?: true; ceiling?: PermissionMode; sender?: { threadId: string; mode: PermissionMode }; helperRunId?: string; origin?: MessageOrigin; wakeReason?: string; scheduleId?: string; preserveSchedule?: boolean; queue?: boolean; answers?: AskAnswer[]; askViews?: AskViews; editOf?: number; messageId?: string; scheduledSince?: number; videos?: PhoneVideoInput[] };
 
 type ScheduledDelivery = { seq: number; started: boolean; text: string; images: ImageRef[]; superseded?: false } | { superseded: true; started: true };
 

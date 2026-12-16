@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { PersistedEvent } from './protocol.ts';
-import { absolute } from './highlights.ts';
+import { absolute, decodeURIComponentSafe } from './highlights.ts';
 import { sniffAudio, sniffImage, sniffVideo, type ImageInfo } from './media.ts';
 import { IS_WINDOWS, isLocalPath, realPath } from './platform.ts';
 import { isSpace, seeker } from './linear-text.ts';
@@ -65,7 +65,17 @@ export function localImagePath(src: string, home = os.homedir(), typeOf = imageT
     } catch {
       return undefined;
     }
-  } else if (p.startsWith('~/')) p = home + p.slice(1);
+  } else {
+    const fromHome = p.startsWith('~/');
+    const raw = fromHome ? home + p.slice(1) : p;
+    p = raw;
+    // Match the desktop's live_page_path. Only probe a literal name for
+    // escaped local page links. Keep the original src for the phone.
+    if (isPageName(raw) && typeOf(raw) && src.includes('%') && path.isAbsolute(raw) && !raw.includes('\0') && isLocalPath(raw) && !fs.existsSync(raw)) {
+      const decoded = decodeURIComponentSafe(src.trim());
+      p = fromHome ? home + decoded.slice(1) : decoded;
+    }
+  }
   // Not, on Windows, a //host/share one (platform.ts's isLocalPath): it
   // would have the runner open a network connection to a host the text picked.
   if (!path.isAbsolute(p) || p.includes('\0') || !isLocalPath(p)) return undefined;
@@ -347,7 +357,7 @@ export function replyImagesInEvent(e: PersistedEvent, cwd: string | undefined, h
 // The pages an event puts in front of the user, for the Live pages list
 // (live-pages-store.ts): a reply's ![title](page.html) and a pinned .html
 // file, with the title the agent gave each. Only where they are; nothing is
-// read or uploaded for it.
+// uploaded for it. Escaped links may check whether the literal file exists.
 export function pagesInEvent(e: PersistedEvent, cwd: string | undefined, home = os.homedir()): { path: string; title?: string }[] {
   const named = (file: string, title: string | undefined) => {
     const one = title?.replace(/\s+/g, ' ').trim();

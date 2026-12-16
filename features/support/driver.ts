@@ -123,7 +123,7 @@ export type Dump = {
     /** The pick is one of the threads the librarian found. */
     pickedFound?: boolean;
     recent: string[];
-    /** Describing a thread to the librarian (experiment askBox). */
+    /** Describing a thread to the librarian. */
     librarian?: { on: boolean; state: 'quiet' | 'offer' | 'looking' | 'found' | 'failed'; found: { title: string; detail: string; brief?: string | null; sure: boolean }[] };
   } | null;
   /** The Move sheet while it's up. */

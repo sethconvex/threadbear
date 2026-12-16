@@ -3,6 +3,7 @@ import { ErrorCode, RpcError } from '../../src/protocol.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { makePng } from '../helpers/png.ts';
 import { FakeAccounts, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
 import { copySessionTranscript, projectDirName } from '../../src/transcripts.ts';
 import { buildThreadbearTools, parseWhen, threadbearMcpServer, type RemoteControl } from '../../src/threadbear-mcp.ts';
@@ -1405,7 +1406,7 @@ test('a repeat end_turn cannot archive a turn that is waiting on Alex', async ()
   const h = makeHarness();
   const { thread, s } = start(h);
   const { call } = tools(h, thread.id, undefined, () => true);
-  const asks = { needs: 'you', asks: [{ question: 'Deploy it?' }] };
+  const asks = { needs: 'you', asks: [{ question: 'Deploy it?', options: [{ label: 'Deploy', does: 'Publish' }, { label: 'Wait', does: 'Leave it' }] }] };
   toolCall(s, 'e1', END_TURN, asks);
   const r = await call('end_turn', asks);
   s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e1', ok: true, text: r.text, truncated: false, images: [] } });
@@ -2634,6 +2635,46 @@ test('A Claude session on the one-reply end_turn, with One reply off, writes its
   assert.doesNotMatch(r.text, /Now write your reply/);
 });
 
+test('end_turn checks each approval even after a retry with a link and answers on a different ask', async () => {
+  const choices = [{ label: 'Merge', does: 'Merge the change' }, { label: 'Wait', does: 'Keep the PR open' }];
+  const links = [{ title: 'Open PR #407', url: 'https://github.com/example/repo/pull/407' }];
+  for (const oneReply of [true, false]) {
+    const h = makeHarness();
+    const { thread } = start(h);
+    const { call } = tools(h, thread.id, () => true, () => oneReply);
+    const ask = (question: string) => oneReply ? { question } : { action: question, why: 'The checks passed.' };
+    if (!oneReply) {
+      // A refusal asking for the reply first would retain the incomplete card.
+      const early = await call('end_turn', { asks: [ask('Merge PR #407?')] });
+      assert.match(early.text, /asks\[0\]\.options/);
+    }
+    const first = { ...ask('Spend $18.50 on the run?'), options: [{ label: 'Run', does: 'Run now' }, { label: 'Wait', does: 'Wait for the schedule' }] };
+    const merge = { ...ask('Merge PR #407 adding a model to the evals list?'), links };
+    const submit = (second: object) => call('end_turn', { ...(!oneReply && { summary: ['The checks passed.'] }), asks: [first, second] });
+    for (const second of [
+      merge, merge, { ...merge, options: [] },
+      ask('Proceed with the merge?'), ask('Ready to merge PR #407?'),
+      { ...merge, links: [{ title: 'Compare', url: 'review:missing' }] },
+      { ...ask('Should I send it?'), options: choices.slice(0, 1) },
+    ]) {
+      const bad = await submit(second);
+      assert.equal(bad.error, true, bad.text);
+      assert.match(bad.text, /asks\[1\]\.options/);
+    }
+    const file = path.join(h.home, 'example.png');
+    fs.writeFileSync(file, makePng(10, 10));
+    const { review } = h.runner.createReview(thread.id, { title: 'Compare', options: ['A', 'B'].map((id) => ({ id, title: id, path: file })) });
+    for (const second of [
+      { ...merge, options: choices }, { ...ask('What should I change?'), links },
+      ask('Can I get your address?'), ask('Can I see the error message?'), ask('Send me the URL?'), ask('Send a screenshot of the error?'),
+      { ...merge, links: [{ title: 'Compare', url: 'review:' + review.id.slice(0, 8) }] },
+    ]) {
+      const good = await submit(second);
+      assert.equal(good.error, false, good.text);
+    }
+  }
+});
+
 test('end_turn requires descriptions on every option on every attempt, including resumed sessions', async () => {
   const h = makeHarness();
   const { thread } = start(h);
@@ -3499,3 +3540,25 @@ test('end_turn nudges at most once per turn even when tool.result text is empty,
   assert.match(third.text, /read this card as the user will/);
 });
 
+
+test('watch_for_event is opt-in, can replace a staged watch and rejects conflicting waits', async () => {
+  const off = makeHarness();
+  assert.equal(tools(off, start(off).thread.id).list.some(t => t.name === 'watch_for_event'), false);
+  const home = tmpDir();
+  fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ experiments: { eventWatches: true } }));
+  const h = makeHarness(home);
+  const { thread, s } = start(h, 'Watch the build', { permissionMode: 'full' });
+  const { call } = tools(h, thread.id);
+  const request = {
+    title: 'Run check', until: '1h',
+    sources: [{ kind: 'github', label: 'Tests', url: 'https://github.com/example/demo/actions/runs/42' }],
+  };
+  assert.equal((await call('watch_for_event', request)).error, false);
+  assert.equal((await call('watch_for_event', { ...request, title: 'Desktop tests' })).error, false);
+  assert.equal(h.runner.get(thread.id).eventWatch, undefined);
+  s.text('m', 'I will watch the tests.');
+  toolCall(s, 'e1', END_TURN, { needs: 'nothing', snooze: '3h' });
+  const conflict = await call('end_turn', { needs: 'nothing', snooze: '3h' });
+  assert.match(conflict.text, /a watch needs a quiet turn/);
+  assert.equal(conflict.error, true);
+});

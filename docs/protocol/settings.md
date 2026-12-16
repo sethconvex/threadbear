@@ -41,7 +41,13 @@ where it installs (Antigravity: `~/.local/bin/agy`, `agy` on the PATH on a Mac, 
   rule (`acp:edit`, or the exact plain command in the folder it runs in: the
   call's `workdir`, `cwd`, `workingDirectory`, `directory` or `dir`, else the
   thread's, as the disk has it: links followed before any `..`, so a link
-  pointed somewhere new isn't the folder its rule was for). A folder that
+  pointed somewhere new isn't the folder its rule was for), and only while each
+  word of the command, walked on the disk from there, goes through no link
+  but the system's own (root's, as `/tmp` is; one inside the folder counts too,
+  as it can point at `.env` or `.git/hooks`) and ends at
+  no file with a second name, and the program isn't told to follow links inside
+  a folder (`runner/src/command-targets.ts`; Codex's rules the same). After a
+  link the card that asks instead is Mike's alone (`noReview`). A folder that
   isn't there, or that reads differently tidied first (`link/..`), isn't
   covered by a rule either. The card shows the folder resolved, and as the call
   gave it when that differs, and an allow is refused if it resolves somewhere

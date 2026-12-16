@@ -31,11 +31,11 @@ function checkout(feature: string, typecheck = 'true', stepCheck = '') {
   copy('features/verify-pairing.mjs');
   // Every other step check.sh --quick runs, passing.
   put('runner/package.json', JSON.stringify({ scripts: { typecheck: 'true' } }));
-  put('runner/node_modules/.keep', '');
+  put('runner/node_modules/.package-lock.json', '{}');
   put('runner/test/helpers/clean-env.ts', '');
   put('runner/test/unit/ok.test.ts', "import { test } from 'node:test';\ntest('ok', () => {});\n");
   put('package.json', JSON.stringify({ scripts: { 'convex:typecheck': 'true', 'web:typecheck': 'true', 'web:test': 'true', lint: 'true', 'lint:files': 'true', 'lint:mock-runner': 'true' } }));
-  put('node_modules/.keep', '');
+  put('node_modules/.package-lock.json', '{}');
   put('mock-runner/ok.mjs', '');
   put('scripts/unused-exports.mjs', '');
   put('docs/gpui-port/features.md', '| `highlights.board` | The board |\n');
@@ -46,7 +46,7 @@ function checkout(feature: string, typecheck = 'true', stepCheck = '') {
   const { scripts: { check } } = JSON.parse(fs.readFileSync(path.join(repo, 'features/package.json'), 'utf8'));
   put('features/package.json', JSON.stringify({ scripts: { check, typecheck } }));
   put('features/check-steps.mjs', stepCheck);
-  put('features/node_modules/.keep', '');
+  put('features/node_modules/.package-lock.json', '{}');
   return root;
 }
 
@@ -140,4 +140,34 @@ test("the specs' steps typechecking passes --quick", () => {
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+// features/ typechecks the runner files it imports without the runner's
+// node_modules (CI installs only features'), so those files, and every file
+// they import, even for types, may name only node: modules. On 15 Dec a type
+// import of event-watch.ts (which imports zod) into protocol.ts turned the
+// Desktop workflow red on every system (actions run 49438622519).
+test('runner files the specs import need no runner packages', () => {
+  const importsOf = (file: string) =>
+    [...fs.readFileSync(file, 'utf8').matchAll(/^\s*(?:import|export)\b[^;]*?\bfrom\s+'([^']+)'/gm)].map(m => m[1]!);
+  const tsIn = (dir: string): string[] =>
+    fs.readdirSync(dir, { withFileTypes: true }).flatMap(e =>
+      e.name === 'node_modules' ? [] : e.isDirectory() ? tsIn(path.join(dir, e.name)) : e.name.endsWith('.ts') ? [path.join(dir, e.name)] : []);
+  const runnerSrc = path.join(repo, 'runner/src') + path.sep;
+  const queue = ['support', 'steps', 'tools'].flatMap(d => tsIn(path.join(repo, 'features', d)))
+    .flatMap(f => importsOf(f).filter(s => s.startsWith('.')).map(s => path.resolve(path.dirname(f), s)))
+    .filter(f => f.startsWith(runnerSrc));
+  assert.ok(queue.length > 0, 'the specs import nothing from runner/src: update this test');
+  const seen = new Set<string>();
+  const bad: string[] = [];
+  while (queue.length) {
+    const file = queue.pop()!;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    for (const spec of importsOf(file)) {
+      if (spec.startsWith('.')) queue.push(path.resolve(path.dirname(file), spec));
+      else if (!spec.startsWith('node:')) bad.push(`${path.relative(repo, file)} imports '${spec}'`);
+    }
+  }
+  assert.deepEqual(bad, []);
 });

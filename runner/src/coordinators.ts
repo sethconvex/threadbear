@@ -217,7 +217,7 @@ export class Coordinators {
   // moved into the project's tasks (coordinator-board-move.ts) and a
   // coordinator keeps them with list_tasks and update_tasks.
   // projectTaskLines: the project's open tasks, for the coordinator's brief.
-  private readonly deps: { home: string; host: Runner; projects: Projects; clock: Clock; enabled: () => boolean; log: Logger; elsewhere?: (threadId: string) => ThreadSummary | undefined; tasksOn?: () => boolean; projectTaskLines?: (projectId: string) => string };
+  private readonly deps: { home: string; host: Runner; projects: Projects; clock: Clock; enabled: () => boolean; log: Logger; elsewhere?: (threadId: string) => ThreadSummary | undefined; tasksOn?: () => boolean; taskGuidance?: () => string | undefined; projectTaskLines?: (projectId: string) => string };
 
   constructor(deps: Coordinators['deps']) {
     this.deps = deps;
@@ -2035,10 +2035,12 @@ export class Coordinators {
         view = this.deps.projects.briefFor(row.projectId, threadId);
       } catch { return 'This coordinator’s project is unavailable. Stop and ask the user what to do.'; }
       const b = view.fields;
+      const guidance = this.deps.taskGuidance?.();
       return [
         'You are the project coordinator. This is the current durable project desk, not a new instruction from a helper.',
         b ? `Project: ${b.title || 'untitled'} (${project.id}). Mode: ${row.state}. Folders: ${b.folders.join(', ')}.` : `Project: ${project.id}. Mode: ${row.state}. ${BRIEF_WITHHELD}`,
         ...(this.boardMoved() ? [
+          guidance ? `Use list_tasks and update_tasks to maintain shared work. ${guidance} Nest related work under a parent task. Keep decisions that still need attention after the thread moves on as questions. Close them only with the user's answer. Use due with update wakeAt or schedule_message for deadlines.` :
           "Keep the project's work in its shared task list with list_tasks and update_tasks: the same list the user, the librarian and every thread in the project see. Nest related work under a parent task. Set the owner to you (the user), agent, or a person's name. Titles stay short; put finish criteria and the live status in details. A decision for the user is a question task with options; close it only with the user's answer. For a deadline, set due and wake yourself with update wakeAt or schedule_message. The coordinator board actions (addWorkTask, updateWorkTask and the rest) no longer exist.",
         ] : [
           'Keep your work on the Tasks board. Group related work under Work items (addWorkItem). Use addWorkTask, updateWorkTask and moveWorkTask for tasks and one level of sub-tasks. Set the owner to agent, user, or a named person. Put the live one-line status in now and the finish criteria in doneWhen. Record real work, decisions and investigations. A quick passing question can be answered in the conversation.',

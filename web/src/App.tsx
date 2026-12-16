@@ -24,6 +24,7 @@ import { isPaged, nextUnanswered } from './ask-pager';
 import { previewOf, ShareControl, SharePage } from './share';
 import { busy, Lists, ResizeHandle, type Row, useSidebarWidth } from './sidebar';
 import { Pop } from './menu';
+import { TaskWorkspace } from './task-workspace';
 import { Rail } from './rail';
 import { ConnectPage, ConnectSignedOut, connectRequestId } from './connect';
 // Loaded only when it's opened: the viewer's diagrams are most of its size.
@@ -148,6 +149,17 @@ function Shell({ token, route }: { token: string; route: ReturnType<typeof useRo
   const id = route.page === 'scheduled' || route.page === 'projects' || route.page === 'runners' || route.page === 'usage' ? route.id : undefined;
   const [width, setWidth] = useSidebarWidth();
   const shell = useRef<HTMLDivElement>(null);
+  if (route.page === 'tasks') {
+    return (
+      <div className="app-frame">
+        <AccessRequestBanners token={token} />
+        <div className="shell task-shell">
+          <Rail token={token} route={route} />
+          <TaskWorkspace token={token} />
+        </div>
+      </div>
+    );
+  }
   // On a phone there's one column: a list, or what's open from it.
   const open = !!selected || !!id || route.page === 'new';
   return (

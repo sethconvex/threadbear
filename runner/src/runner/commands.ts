@@ -177,8 +177,11 @@ export const commandsPart = {
     const look = provider === 'claude' && this.offThread && this.patchTrust.lookClaude ? await this.patchTrust.lookClaude(cwd, opts, 'urgent') : undefined;
     const claude = provider === 'claude' ? this.patchTrust.checkClaude(cwd, opts, look) : undefined;
     const skipped = claude && !claude.trusted ? claude.hash : undefined;
-    const untrusted = skipped ? claudeSettingsWithoutCommands(cwd) : undefined;
-    const key = `${accountId}\0${cwd}\0${skipped ?? 'trusted'}`;
+    // Settings that run something load only on Full (Daybreak 253): the list
+    // for a thread below it is made without them, as its CLI starts.
+    const held = Boolean(claude?.trusted && claude.runs && opts.grants);
+    const untrusted = skipped || held ? claudeSettingsWithoutCommands(cwd) : undefined;
+    const key = `${accountId}\0${cwd}\0${skipped ?? (held ? 'held' : 'trusted')}`;
     const cached = this.commandCache.get(key);
     if (cached && this.clock.now() - cached.at < LIST_TTL_MS) cli = cached.commands;
     else {

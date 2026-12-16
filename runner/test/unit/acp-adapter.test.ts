@@ -734,6 +734,46 @@ test('a saved command rule covers its own folder only, and the card says which',
   fs.rmSync(project, { recursive: true, force: true });
 });
 
+// Daybreak 252 (13 Dec 2026): the same words can reach another file once a
+// pull puts a link on the way; each match walks them again.
+test('a saved command rule asks again once a folder its command names is a link out, and offers none for one', async () => {
+  const r = rig({ mode: 'ask', deny: true });
+  const s = r.start();
+  await s.setPermissionMode('ask');
+  const home = fs.realpathSync(r.cwd);
+  const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tb-acp-outside-')));
+  fs.mkdirSync(path.join(home, 'docs', 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(outside, 'x'), 'secret');
+  (s as unknown as { rules: Set<string> }).rules.add(commandRule(['rm', 'docs/sub/x'], home));
+  await ready(r, s);
+  const allowed = { outcome: { outcome: 'selected', optionId: 'once' } };
+  const a = fakeRequest(r, s, { toolCallId: 'a', kind: 'execute', rawInput: { command: 'rm docs/sub/x' } });
+  await until(() => a.length === 1);
+  assert.deepEqual(a[0], allowed, 'a real folder: the rule answers');
+  fs.rmSync(path.join(home, 'docs', 'sub'), { recursive: true });
+  fs.symlinkSync(outside, path.join(home, 'docs', 'sub'));
+  const b = fakeRequest(r, s, { toolCallId: 'b', kind: 'execute', rawInput: { command: 'rm docs/sub/x' } });
+  await until(() => b.length === 1);
+  assert.notDeepEqual(b[0], allowed);
+  assert.equal(r.cards.length, 1);
+  assert.equal(r.cards[0].canAlwaysAllow, false);
+  assert.equal(r.cards[0].noReview, true, "Mike's alone, never Auto's reviewer");
+  assert.ok(fs.existsSync(path.join(outside, 'x')));
+  // A file swapped for a link, the same.
+  fs.writeFileSync(path.join(home, 'notes.txt'), 'notes');
+  (s as unknown as { rules: Set<string> }).rules.add(commandRule(['cat', 'notes.txt'], home));
+  const c = fakeRequest(r, s, { toolCallId: 'c', kind: 'execute', rawInput: { command: 'cat notes.txt' } });
+  await until(() => c.length === 1);
+  assert.deepEqual(c[0], allowed);
+  fs.rmSync(path.join(home, 'notes.txt'));
+  fs.symlinkSync(path.join(outside, 'x'), path.join(home, 'notes.txt'));
+  const d = fakeRequest(r, s, { toolCallId: 'd', kind: 'execute', rawInput: { command: 'cat notes.txt' } });
+  await until(() => d.length === 1);
+  assert.notDeepEqual(d[0], allowed);
+  assert.equal(r.cards.length, 2);
+  fs.rmSync(outside, { recursive: true, force: true });
+});
+
 // Daybreak, 10 Nov (finding 69): an Always allow for a command in the
 // thread's folder covered the same command anywhere. A rule is for that
 // command in the folder it really runs in; a call that names two folders, or
@@ -2292,9 +2332,40 @@ test('Antigravity: models list per-model effort levels and defaultEffort, and tu
   assert.deepEqual(sets().slice(-2), [{ model: 'gemini-3.8-flash' }, { thinking_level: 'low' }]);
 });
 
+test('OpenCode: models after an interrupted effort read get a turn on the next refresh', async () => {
+  const r = rig({ env: { FAKE_ACP_OPENCODE_EFFORTS: '1', FAKE_ACP_EXIT_ON_TWO: '1' } });
+  r.account.models = [{ id: 'fake/two', model: 'fake/two', title: 'Fake Two', effortLevels: ['low'] }];
+  const first = await r.adapter.models(r.account);
+  assert.deepEqual(first[1].effortLevels, ['low']);
+  assert.equal(first[2].effortLevels, undefined);
+  const second = await r.adapter.models({ ...r.account, models: first });
+  assert.deepEqual(second[2].effortLevels, ['low', 'high']);
+  const reads: string[][] = [];
+  const third = await r.adapter.models({ ...r.account, models: second }, undefined, (_, pending) => reads.push([...pending]));
+  assert.deepEqual(third[2].effortLevels, ['low', 'high']);
+  assert.deepEqual(reads, [['fake/two'], ['fake/two']]);
+});
+
 test('OpenCode: models probe per-model thought_level options and turns apply and reset effort to default', async () => {
   const r = rig({ mode: 'full', env: { FAKE_ACP_OPENCODE_EFFORTS: '1' }, opts: { model: 'fake/one', effort: 'max' } });
-  const models = await r.adapter.models(r.account);
+  r.account.models = [
+    { id: 'fake/two', model: 'fake/two', title: 'Old name', effortLevels: ['low', 'high'], defaultEffort: 'low' },
+    { id: 'gone', model: 'gone', title: 'Removed' },
+  ];
+  let early;
+  let completed;
+  const models = await r.adapter.models(r.account, undefined, (list, pending) => {
+    if (!pending.size) completed = list;
+    else {
+      assert.equal(r.log().some((l) => l.set), false);
+      early = list;
+    }
+  });
+  assert.equal(completed, models);
+  assert.deepEqual(early, [
+    { id: 'fake/one', model: 'fake/one', title: 'Fake One', effortLevels: ['low', 'medium', 'high', 'xhigh', 'max'] },
+    { id: 'fake/two', model: 'fake/two', title: 'Fake Two', effortLevels: ['low', 'high'], defaultEffort: 'low' },
+  ]);
   assert.deepEqual(models, [
     { id: 'fake/one', model: 'fake/one', title: 'Fake One', effortLevels: ['low', 'medium', 'high', 'xhigh', 'max'] },
     { id: 'fake/two', model: 'fake/two', title: 'Fake Two' },
@@ -3719,7 +3790,8 @@ test('Runner + ACP: a bare internal error after an accepted end_turn and its rep
     log: nullLogger,
     env: { PATH: process.env.PATH, FAKE_ACP_NAME: 'Cursor', FAKE_ACP_LOG: path.join(root, 'agent.log') },
     timings: { closeWaitMs: 300 },
-    toolsFor: (threadId) => buildThreadbearTools(runnerRef!, threadId, Date.now, undefined, undefined, undefined, { provider: 'codex', oneReply: () => true }),
+    // The fake calls once. Skip the wording reminder so it gets an accepted card.
+    toolsFor: (threadId) => buildThreadbearTools(runnerRef!, threadId, Date.now, undefined, undefined, undefined, { provider: 'codex', oneReply: () => true, plainCardNote: false }),
   });
   const startAcp = acp.start.bind(acp);
   acp.start = (opts, sink) => {
@@ -3734,7 +3806,7 @@ test('Runner + ACP: a bare internal error after an accepted end_turn and its rep
   const internal = { code: -32603, message: 'Internal error' };
   try {
     const { thread } = h.runner.create({
-      text: say({ endTurn: { headline: 'Landed fix and ready to push', needs: 'you', asks: [{ question: 'Push main to GitHub?' }] }, reply: 'All checks passed and landed.', error: internal }),
+      text: say({ endTurn: { headline: 'Landed fix and ready to push', needs: 'you', asks: [{ question: 'Push main to GitHub?', options: [{ label: 'Push', does: 'Push main to GitHub' }, { label: 'Wait', does: 'Keep the commit local' }] }] }, reply: 'All checks passed and landed.', error: internal }),
       accountId: 'cursor-main',
       permissionMode: 'full',
     });
@@ -3745,6 +3817,7 @@ test('Runner + ACP: a bare internal error after an accepted end_turn and its rep
     assert.equal(completed?.needs, 'you');
     assert.equal(completed?.needsFrom, 'tool');
     assert.equal(completed?.asks?.[0]?.action, 'Push main to GitHub?');
+    assert.deepEqual(completed?.asks?.[0]?.options, ['Push', 'Wait']);
     assert.equal(evs.some((e) => e.type === 'error'), false);
     assert.equal(h.runner.get(thread.id).preview, 'Landed fix and ready to push');
 

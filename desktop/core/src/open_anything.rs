@@ -14,6 +14,7 @@ use crate::inbox::{self, fold, ThreadSummary};
 use crate::live_pages::LivePage;
 use crate::projects::{is_inside, Project};
 use chrono::{DateTime, TimeZone};
+use std::cmp::Reverse;
 use std::collections::HashSet;
 
 /// How many entries Recent keeps, and how many the box shows.
@@ -38,8 +39,7 @@ pub enum Page {
     Projects,
     Librarian,
     Recipes,
-    /// The Live pages page (experiment livePagesList), while the runner
-    /// keeps the list.
+    /// The Live pages page, while the runner keeps the list.
     LivePages,
     /// Settings, on one of its sections (its name, "keyboard") or as it was.
     Settings(Option<String>),
@@ -431,6 +431,30 @@ impl Catalog {
         self
     }
 
+    /// For a local search review only. Replay the old order on the same
+    /// snapshot, before activity changes and without the eight-row cutoff.
+    pub fn previous_thread_rank(&self, query: &str, item: &Item) -> Option<usize> {
+        if item.kind != Kind::Thread || query.trim().is_empty() {
+            return None;
+        }
+        let q = fold(query.trim());
+        let mut matches: Vec<_> = self
+            .threads
+            .iter()
+            .filter_map(|(i, t)| {
+                let points =
+                    score(&q, &fold(&i.title)).or_else(|| inbox::matches(t, &q).then_some(150))?;
+                let points = points - if t.is_archived() { 50 } else { 0 };
+                Some((Reverse((points, t.activity_ms())), &i.key))
+            })
+            .collect();
+        matches.sort_by_key(|(rank, _)| *rank);
+        matches
+            .iter()
+            .position(|(_, key)| key.as_str() == item.kept_key())
+            .map(|i| i + 1)
+    }
+
     /// The groups for what's typed; Recent and Go to with nothing.
     pub fn groups(&self, query: &str, recent: &[String]) -> Vec<Group> {
         let query = query.trim();
@@ -484,24 +508,32 @@ impl Catalog {
                 .collect(),
             LIVE_PAGES_SHOWN,
         );
-        let threads = ranked(
-            self.threads
-                .iter()
-                .filter_map(|(i, t)| {
-                    // The title first; the last reply and the librarian's
-                    // words find it too, below anything named for it.
-                    let score =
-                        best(&q, &[&i.title]).or_else(|| inbox::matches(t, &q).then_some(150))?;
-                    // Archived ones after open ones that match as well.
-                    Some((
-                        score - if t.is_archived() { 50 } else { 0 },
-                        t.activity_ms(),
-                        i.clone(),
-                    ))
-                })
-                .collect(),
-            THREADS_SHOWN,
-        );
+        let mut matches: Vec<_> = self
+            .threads
+            .iter()
+            .filter_map(|(item, t)| {
+                let title = fold(&item.title);
+                let quality = if has_whole_words(&q, &title) {
+                    1200
+                } else {
+                    match_quality(&q, &title).or_else(|| inbox::matches(t, &q).then_some(150))?
+                };
+                Some((
+                    (
+                        Reverse(quality),
+                        Reverse(t.activity_ms()),
+                        title.chars().count(),
+                    ),
+                    item,
+                ))
+            })
+            .collect();
+        matches.sort_by_key(|(rank, _)| *rank);
+        let threads = matches
+            .into_iter()
+            .take(THREADS_SHOWN)
+            .map(|(_, i)| i.clone())
+            .collect();
         let projects = ranked(
             self.projects
                 .iter()
@@ -652,28 +684,69 @@ fn best(query: &str, texts: &[&str]) -> Option<i32> {
     texts.iter().filter_map(|t| score(query, &fold(t))).max()
 }
 
+/// Check both edges at every occurrence. "Buses and the bus" counts,
+/// as does "night bus" for "night shuttle bus".
+pub(crate) fn has_whole_words(query: &str, title: &str) -> bool {
+    !query.is_empty()
+        && query.split_whitespace().all(|word| {
+            title.match_indices(word).any(|(at, _)| {
+                !title[..at].ends_with(char::is_alphanumeric)
+                    && !title[at + word.len()..].starts_with(char::is_alphanumeric)
+            })
+        })
+}
+
+/// Which part of the title matched, without keeping either string.
+pub fn title_match_kind(query: &str, title: &str) -> &'static str {
+    let q = fold(query.trim());
+    let title = fold(title);
+    if q == title {
+        "exact"
+    } else if has_whole_words(&q, &title) {
+        "whole"
+    } else {
+        match match_quality(&q, &title) {
+            Some(1000) => "prefix",
+            Some(800) => "word start",
+            Some(600) => "substring",
+            Some(500) => "words",
+            Some(_) => "letters",
+            None => "other",
+        }
+    }
+}
+
+/// Other groups and the librarian's threshold still use the length bonus.
+pub fn score(query: &str, text: &str) -> Option<i32> {
+    let quality = match_quality(query, text)?;
+    let length = text.chars().count().min(200) as i32;
+    Some(match quality {
+        0 => 0,
+        1..=300 => quality - length / 10,
+        _ => quality - length,
+    })
+}
+
 /// How well `query` (folded) names `text` (folded): its start, a word's
 /// start, anywhere in it, each of its words somewhere in it, or its letters
 /// in order ("ytcm" for "yt-channel-manager"). None when it doesn't.
-pub fn score(query: &str, text: &str) -> Option<i32> {
+fn match_quality(query: &str, text: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
     }
-    // A shorter name it fits is the better match: "Usage" over "Usage history".
-    let shorter = -(text.chars().count().min(200) as i32);
     if text.starts_with(query) {
-        return Some(1000 + shorter);
+        return Some(1000);
     }
     if let Some(at) = text.find(query) {
         let word_start = text[..at]
             .chars()
             .last()
             .is_none_or(|c| !c.is_alphanumeric());
-        return Some(if word_start { 800 } else { 600 } + shorter);
+        return Some(if word_start { 800 } else { 600 });
     }
     let words: Vec<&str> = query.split_whitespace().collect();
     if words.len() > 1 && words.iter().all(|w| text.contains(w)) {
-        return Some(500 + shorter);
+        return Some(500);
     }
     // Letters in order, worth less the more spread out they are.
     let mut chars = text.chars().enumerate();
@@ -689,7 +762,7 @@ pub fn score(query: &str, text: &str) -> Option<i32> {
     if spread > fits * 4 + 4 {
         return None;
     }
-    Some((300 - (spread - fits) * 10).max(1) + shorter / 10)
+    Some((300 - (spread - fits) * 10).max(1))
 }
 
 /// Recent with `key` at the front, once, kept to RECENT_KEPT.
@@ -731,9 +804,13 @@ pub fn picked<'a>(groups: &'a [Group], selected: Option<&str>) -> Option<&'a Ite
     let all = flat(groups);
     // max_by_key keeps the last of equals; the first in the box should win.
     let best = || {
+        // Only the top thread can win. A lower "Buses"
+        // shouldn't move Return away from "Night bus" or another group.
+        let first_thread = all.iter().find(|i| i.kind == Kind::Thread);
         all.iter()
             .rev()
-            .max_by_key(|i| i.named)
+            .filter(|i| i.kind != Kind::Thread || first_thread.is_some_and(|t| t.key == i.key))
+            .max_by_key(|i| (i.named, i.named == 2 && i.kind == Kind::App))
             .filter(|i| i.named > 0)
             .copied()
     };
@@ -941,6 +1018,65 @@ mod tests {
         );
         assert_eq!(titles(&empty[0]), ["Christmas BBQ invites"]);
         assert!(flat(&empty).iter().all(|i| i.kind != Kind::LivePage));
+    }
+
+    #[test]
+    fn whole_words_win_anywhere_then_activity_then_shorter_titles() {
+        assert!(has_whole_words("night bus", "night shuttle bus"));
+        assert!(!has_whole_words("night bus", "night buses"));
+        let prefix = thread("a", "Buses", "/w", 1);
+        let mut newest = thread("b", "Buses and the bus: delays", "/w", 2);
+        newest.archived_at = Some(Utc::now().to_rfc3339());
+        let longer = thread("c", "Bus pickup times", "/w", 10);
+        let mut shorter = thread("d", "Night bus", "/w", 10);
+        shorter.last_activity_at = longer.last_activity_at.clone();
+        let catalog = Catalog::new(
+            [&prefix, &longer, &shorter, &newest],
+            &[],
+            vec![],
+            &[],
+            &Utc::now(),
+        );
+        let groups = catalog.groups("BUS", &[]);
+        assert_eq!(
+            titles(&groups[0]),
+            [
+                "Buses and the bus: delays",
+                "Night bus",
+                "Bus pickup times",
+                "Buses"
+            ]
+        );
+        assert_eq!(picked(&groups, None).unwrap().title, newest.title);
+        assert_eq!(
+            catalog.previous_thread_rank("BUS", &groups[0].items[0]),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn a_pick_below_the_old_cutoff_has_a_rank_even_if_it_was_hidden() {
+        let mut rows: Vec<_> = (0..THREADS_SHOWN)
+            .map(|n| thread(&format!("{n}"), "Buses", "/w", 1))
+            .collect();
+        rows.push(thread("bus", "Take a bus", "/w", 5));
+        let c = Catalog::new(&rows, &[], vec![], &[], &Utc::now());
+        let groups = c.groups("bus", &[]);
+        let item = picked(&groups, None).unwrap();
+        assert_eq!(item.title, "Take a bus");
+        assert_eq!(c.previous_thread_rank("bus", item), Some(THREADS_SHOWN + 1));
+    }
+
+    #[test]
+    fn return_opens_the_first_whole_word_even_over_a_title_prefix() {
+        let whole = thread("w", "Take the night-bus", "/w", 60);
+        let prefix = thread("p", "Busy", "/w", 1);
+        let exact = thread("e", "Bus", "/w", 90);
+        let catalog = Catalog::new([&prefix, &whole, &exact], &[], vec![], &[], &Utc::now());
+        let groups = catalog.groups("bus", &[]);
+        assert_eq!(titles(&groups[0]), ["Take the night-bus", "Bus", "Busy"]);
+        assert_eq!(picked(&groups, None).unwrap().title, whole.title);
+        assert_eq!(step(&groups, None, true).unwrap(), thread_key("e"));
     }
 
     #[test]
@@ -1158,6 +1294,12 @@ mod tests {
 
     #[test]
     fn a_page_named_for_whats_typed_is_the_pick_over_a_thread_that_mentions_it() {
+        let thread_named_inbox = thread("i", "Inbox", "/w", 1);
+        let c = Catalog::new([&thread_named_inbox], &[], pages(), &tabs(), &Utc::now());
+        assert_eq!(
+            picked(&c.groups("inbox", &[]), None).unwrap().target,
+            Target::Page(Page::Inbox)
+        );
         // "usage" found "Make a poster for the meetup" by its last reply, and
         // as Threads come before App it was the pick over Usage (13 Nov).
         let mut poster = thread("m", "Make a poster for the meetup", "/w/meetup", 10);

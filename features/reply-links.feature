@@ -124,7 +124,7 @@ Feature: Links in a reply
     And a reply linking "the old thread" to "thread:0000dead" streams in
     And I click the link "the old thread"
     Then the app beeps
-    And the error bar says "That thread isn't in your sidebar, so it can't open here. It was deleted, or it's archived on another machine, and those aren't listed on this Mac."
+    And the error bar says "That thread isn't in your sidebar, so it can't open here. Check the thread ID in the link. The thread may also have been deleted or archived on another machine."
 
   @rich.worklinks
   Scenario: A link to a step that isn't there beeps

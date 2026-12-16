@@ -25,6 +25,7 @@ export type DrawRow = { what: string; ios: Drawn; android: Drawn; web: Drawn; si
 
 /** Where each family's kinds are read from, and its heading in the doc. */
 export const FAMILIES: Record<string, string> = {
+  task: 'Task activity inside a thread (Tasks experiment)',
   row: 'Transcript rows and cards (RowKind, reducer/row.rs)',
   origin: "Who sent a message, when it isn't the user (reducer/row.rs)",
   message: "A message's fields (TextFields, reducer/event.rs)",
@@ -42,6 +43,9 @@ const NOT_YET = { no: 'Not drawn yet.' };
 const CURRENT_ASK_CARD = { no: 'These clients show the current mirrored card. The Mac uses this field to keep the card in place on a background wake.' };
 
 export const DRAWN: Record<string, DrawRow> = {
+  'task.receipt': { what: 'A task a reply names or changed, as a pill', ios: NOT_YET, android: NOT_YET, web: NOT_YET },
+  'task.suggestion': { what: 'A task ready after a message', ios: NOT_YET, android: NOT_YET, web: NOT_YET },
+  'task.tasks': { what: 'Open tasks in the current thread', ios: NOT_YET, android: NOT_YET, web: NOT_YET },
   'row.user': { what: "The user's message", ios: 'yes', android: 'yes', web: 'yes', sign: { android: 'UserBubble' } },
   'row.assistant': { what: "The agent's reply", ios: 'yes', android: 'yes', web: 'yes', sign: { android: 'MessageView' } },
   'row.reasoning': { what: 'Thinking', ios: NOT_YET, android: NOT_YET, web: 'yes' },
@@ -102,6 +106,7 @@ export const DRAWN: Record<string, DrawRow> = {
   'turn.nextPick': { what: "Done card's pick-one follow-up mode", ios: 'yes', android: 'yes', web: 'yes' },
   'turn.nextSuggested': { what: "Done card's recommended follow-up", ios: 'yes', android: 'yes', web: 'yes' },
   'turn.review': { what: "Another lab's review ledger", ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'LabReviewText', android: 'LabReviewText', web: 'LabReviewLedger' } },
+  'turn.eventWatch': { what: 'Event watch and source controls', ios: { no: 'Local desktop experiment.' }, android: { no: 'Local desktop experiment.' }, web: { no: 'Local desktop experiment.' } },
   'turn.looseEnds': { what: "Done card's loose ends", ios: 'yes', android: 'yes', web: 'yes' },
   'section.starred': { what: 'Starred section', ios: 'yes', android: 'yes', web: 'yes', sign: { android: 'STARRED' } },
   'section.inbox': { what: 'Inbox section', ios: 'yes', android: 'yes', web: 'yes', sign: { android: 'INBOX' } },

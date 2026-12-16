@@ -308,6 +308,8 @@ pub(crate) struct MenuRow {
     trailing: Option<(&'static str, &'static str, MenuAction)>,
     /// Shortcut display string ("⌘E", "⇧⌘C") shown right-aligned on the line.
     shortcut: Option<String>,
+    /// Status text read with the title and kept visible on the right.
+    detail: Option<&'static str>,
 }
 
 impl MenuRow {
@@ -322,7 +324,12 @@ impl MenuRow {
             separator: false,
             trailing: None,
             shortcut: None,
+            detail: None,
         }
+    }
+    pub(crate) fn checked(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
     }
     /// A line of small grey words over the lines under it ("Sort by"),
     /// which does nothing.
@@ -337,6 +344,7 @@ impl MenuRow {
             separator: false,
             trailing: None,
             shortcut: None,
+            detail: None,
         }
     }
     fn is_heading(&self) -> bool {
@@ -356,10 +364,15 @@ impl MenuRow {
             separator: true,
             trailing: None,
             shortcut: None,
+            detail: None,
         }
     }
     pub(crate) fn with_shortcut(mut self, shortcut: Option<String>) -> Self {
         self.shortcut = shortcut;
+        self
+    }
+    pub(crate) fn with_detail(mut self, detail: &'static str) -> Self {
+        self.detail = Some(detail);
         self
     }
     pub(crate) fn with_trailing(
@@ -390,6 +403,7 @@ impl MenuRow {
             separator: false,
             trailing: None,
             shortcut: None,
+            detail: None,
         }
     }
     /// A line of the new-thread box's Runs on menu: `star` marks the default
@@ -417,6 +431,7 @@ impl MenuRow {
             separator: false,
             trailing: None,
             shortcut: None,
+            detail: None,
         }
     }
     /// A folder on the runner a new thread will start on (Runs on's Folder).
@@ -431,6 +446,7 @@ impl MenuRow {
             separator: false,
             trailing: None,
             shortcut: None,
+            detail: None,
         }
     }
     /// Other… under it, to type a path on that Mac.
@@ -445,6 +461,7 @@ impl MenuRow {
             separator: false,
             trailing: None,
             shortcut: None,
+            detail: None,
         }
     }
 }
@@ -959,6 +976,11 @@ impl Threadbear {
                 self.refresh_dock_badge();
             }
             Err(e) => {
+                if e.code == threadbear_client::runner::THREAD_NOT_FOUND {
+                    // Recover from a stale row without dropping a thread that moved.
+                    self.load_list(cx);
+                    self.load_remote(cx);
+                }
                 self.show_error(e.message, cx);
                 if let Some(tok) = token {
                     let rollback = self.pending_updates.fail(id, tok, crate::now_ms());
@@ -2988,6 +3010,8 @@ impl Threadbear {
         let title = SharedString::from(sticky.title);
         let key = sticky.key;
         let (fg, secondary, faint) = (p.fg, p.secondary, p.faint);
+        let inbox_count = (key == "inbox")
+            .then(|| render_inbox_count(self.inbox_count(cx), p, cx.reduce_motion()));
         let leading = if foldable {
             let group = SharedString::from("sidebar-sticky-fold-group");
             tipped!(
@@ -3024,6 +3048,7 @@ impl Threadbear {
                 )
                 .child(title),
             )
+            .children(inbox_count)
             .child(icon("chevron.down", 9., faint).flex_none())
             .into_any_element()
         } else {
@@ -3045,6 +3070,7 @@ impl Threadbear {
                         .text_color(fg)
                         .child(title),
                 )
+                .children(inbox_count)
                 .into_any_element()
         };
         let top_btn = icon_button(
@@ -3220,10 +3246,10 @@ impl Threadbear {
         let chevron_group = group.clone();
         let hover_group = group.clone();
         let title = SharedString::from(title.to_owned());
-        // Folded, its count rolls to a new number as threads come and go
-        // (row_motion.rs), as the Swift heading's does.
+        // Inbox keeps its count beside the title. Other sections show it
+        // at the far end of the divider only while folded.
         let count_line = style::natural_line(style::size::SIDEBAR_META);
-        let count_el = (folded && count > 0).then(|| {
+        let count_el = (key != "inbox" && folded && count > 0).then(|| {
             crate::row_motion::rolling(
                 &format!("heading-{key}"),
                 count,
@@ -3280,6 +3306,9 @@ impl Threadbear {
                 )
                 .child(title.clone()),
             )
+            .when(key == "inbox", |s| {
+                s.child(render_inbox_count(count, p, cx.reduce_motion()))
+            })
             .child(div().flex_1().min_w_0().h(px(1.)).mx(px(4.)).bg(hairline))
             .when_some(count_el, |s, n| {
                 s.child(
@@ -3423,8 +3452,8 @@ impl Threadbear {
         clippy::too_many_arguments,
         reason = "the sort and group buttons differ in every one of these"
     )]
-    fn render_inbox_menu_button(
-        &mut self,
+    pub(crate) fn render_inbox_menu_button(
+        &self,
         id: &'static str,
         symbol: &'static str,
         tip: String,
@@ -3891,13 +3920,24 @@ impl Threadbear {
             }
             _ => None,
         };
+        let watch = t
+            .event_watch
+            .as_ref()
+            .filter(|watch| mode == RowMode::Hibernating && !watch.stopped && !t.is_remote());
         let second_line = h_flex()
             .items_baseline()
             .gap(px(6.))
-            .child(match child {
+            .child(match (watch, child) {
+                (Some(watch), _) => div()
+                    .id(place_id)
+                    .min_w_0()
+                    .overflow_hidden()
+                    .tip(watch.title.clone())
+                    .child(crate::scheduled::render_watch_sources(watch, p, cx))
+                    .into_any_element(),
                 // A nested thread: its question in orange while it waits on
                 // Mike, else where it's up to.
-                Some((line, question)) => div()
+                (_, Some((line, question))) => div()
                     .id(place_id)
                     .min_w_0()
                     .truncate()
@@ -3907,7 +3947,7 @@ impl Threadbear {
                     .tip(line.clone())
                     .child(line)
                     .into_any_element(),
-                None => h_flex()
+                (_, None) => h_flex()
                     .id(place_id)
                     .min_w_0()
                     .items_baseline()
@@ -3978,7 +4018,7 @@ impl Threadbear {
                         .child(crate::spinner::TurningArc::new(10., p.faint).layered()),
                 )
             })
-            .when(!show_buttons, |s| {
+            .when(!show_buttons && watch.is_none(), |s| {
                 s.child(render_trailing(
                     &trailing,
                     id.clone(),
@@ -4602,7 +4642,7 @@ impl Threadbear {
             .iter()
             .map(|s| {
                 let folded = self.folded.contains(s.key) || (!searching && drag_active);
-                let count = (!searching && folded && !s.rows.is_empty()).then_some(s.rows.len());
+                let count = (s.key == "inbox" || (!searching && folded && !s.rows.is_empty())).then_some(s.rows.len());
                 let drawn = (s.key == "archived")
                     .then(|| rows::archive_rows(s.rows.len(), self.sidebar.archive_limit, searching).0);
                 let threads: Vec<Value> = s
@@ -5385,6 +5425,9 @@ pub(crate) fn fill_menu(
         if let Some(symbol) = symbol {
             item = item.icon(symbol);
         }
+        if let Some(detail) = row.detail {
+            item = item.detail(detail);
+        }
         if let Some(shortcut) = &row.shortcut {
             item = item.shortcut(shortcut.clone());
         }
@@ -5402,6 +5445,21 @@ pub(crate) fn fill_menu(
         menu = menu.item(item);
     }
     menu
+}
+
+fn render_inbox_count(count: usize, p: &Palette, reduce_motion: bool) -> impl IntoElement {
+    div()
+        .flex_none()
+        .text_size(px(style::size::SIDEBAR_META))
+        .font_medium()
+        .text_color(p.secondary)
+        .child(crate::row_motion::rolling(
+            "heading-inbox",
+            count,
+            style::natural_line(style::size::SIDEBAR_META),
+            reduce_motion,
+            |n| div().child(format!("({n})")).into_any_element(),
+        ))
 }
 
 fn section_symbol(key: &str) -> &'static str {

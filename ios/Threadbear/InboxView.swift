@@ -8,6 +8,7 @@ struct InboxView: View {
     /// What Back has popped, for a swipe left on a thread (PageSwipe.swift).
     @State private var forward = ForwardStack()
     @State private var composing = false
+    @State private var tasksShown = false
     @State private var projectsShown = false
     @State private var projectShown: ProjectTarget?
     @State private var composeText = ""
@@ -151,6 +152,13 @@ struct InboxView: View {
                             Image(systemName: "line.3.horizontal")
                         }
                     }
+                    if model.runners.contains(where: { $0.taskWorkspace == true }) {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button { tasksShown = true } label: { Image(systemName: "checklist") }
+                                .accessibilityLabel("Tasks")
+                                .accessibilityHint("Save a task without starting a thread")
+                        }
+                    }
                     if model.hasProjectTasks {
                         ToolbarItem(placement: .topBarTrailing) {
                             Button { projectsShown = true } label: { Image(systemName: "square.stack") }
@@ -169,6 +177,7 @@ struct InboxView: View {
                         settingsOpen = true
                     }
                 }
+                .sheet(isPresented: $tasksShown) { TaskWorkspaceSheet() }
                 .sheet(isPresented: $projectsShown) {
                     ProjectsList { id in path.append(id) }
                 }

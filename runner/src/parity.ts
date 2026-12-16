@@ -38,6 +38,7 @@ export const THREAD_REQUESTS: Record<string, Row> = {
   'threads.interrupt': { what: 'Stop', relay: 'yes', phone: { via: 'interrupt' } },
   'threads.update': { what: 'Rename, archive, star, hibernate, and its pool, login, model or effort', relay: 'yes', phone: { via: 'update' } },
   'threads.markSeen': { what: 'Marking it read', relay: 'yes', phone: { via: 'update' } },
+  'threads.editWatch': { what: 'Change the sources of an event watch', relay: { no: 'Watches run on the computer with the thread.' }, phone: { no: 'Local desktop experiment.' } },
   'threads.hibernateWhen': { what: 'Hibernate until something happens', relay: 'yes', phone: { no: 'The phone hibernates until a time only.' } },
   'threads.share': { what: 'Sharing by link', relay: 'yes', phone: { via: 'share' } },
   'approvals.respond': { what: 'Answering an approval or a question', relay: 'yes', phone: { via: 'respond' } },

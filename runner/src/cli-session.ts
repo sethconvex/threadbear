@@ -99,7 +99,7 @@
 // approvals), which cliHears filters in startSession's sink before it gets
 // here; the CLI's version and start time (cliVersion,
 // startVersion), the provider it runs (sessionProvider), the folder
-// settings it started with (claudeSkipped, claudeHeldGrants) and where its
+// settings it started with (claudeSkipped, claudeHeld, claudeHeldGrants) and where its
 // transcript came from (carried), all set at start and read beside it;
 // the spare the runner keeps for the next new thread (Runner.spare), which
 // is no thread's until claimed; whether the thread itself is gone

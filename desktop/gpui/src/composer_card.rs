@@ -26,6 +26,8 @@ use threadbear_core::reducer::{Ask, AskNote, AsksCard, RowContent};
 #[derive(Default)]
 pub(crate) struct CardState {
     pub(crate) source_seq: Option<i64>,
+    // Unsent notes belong to the question, even if the next turn moves it.
+    questions: Vec<Ask>,
     /// The card these are for.
     pub(crate) seq: Option<i64>,
     pub(crate) picks: BTreeMap<i64, i64>,
@@ -67,7 +69,7 @@ pub(crate) struct CardState {
 struct TranscriptCardRenderCtx {
     origin: crate::open_gate::Origin,
     cwd: String,
-    is_coordinator: bool,
+    hides_done_archive: bool,
     is_archived: bool,
     link_cards: std::cell::RefCell<HashMap<(String, String), AnyElement>>,
 }
@@ -181,14 +183,44 @@ impl Composer {
     /// back (drafts.rs).
     fn sync_card(&mut self, card: &AsksCard, cx: &mut Context<Self>) {
         if self.card.source_seq != Some(card.source_seq) {
-            let offscreen = self.card.offscreen;
+            let previous = std::mem::take(&mut self.card);
             self.card = CardState {
                 seq: Some(card.seq),
                 source_seq: Some(card.source_seq),
-                offscreen,
+                questions: card.asks.clone(),
+                offscreen: previous.offscreen,
                 ..Default::default()
             };
-            if self.restore_card_notes(card.source_seq) {
+            let restored = self.restore_card_notes(card.source_seq);
+            // Keep only drafts for identical, unambiguous open questions. Never
+            // carry an approval or overwrite an answer saved for this card.
+            for (&index, note) in &previous.notes {
+                let Some(question) = previous.questions.get(index as usize) else {
+                    continue;
+                };
+                if note.is_empty()
+                    || previous.picks.get(&index) != Some(&OWN_ANSWER)
+                    || previous.questions.iter().filter(|q| *q == question).count() != 1
+                {
+                    continue;
+                }
+                let mut matches = card.asks.iter().enumerate().filter(|(_, q)| *q == question);
+                let Some((i, _)) = matches.next() else {
+                    continue;
+                };
+                let target = i as i64;
+                if matches.next().is_some()
+                    || card.resolved.contains(&target)
+                    || card.ticked.contains(&target)
+                    || self.card.picks.contains_key(&target)
+                    || card.picks.contains_key(&target)
+                {
+                    continue;
+                }
+                self.card.notes.insert(target, note.clone());
+                self.card.picks.insert(target, OWN_ANSWER);
+            }
+            if restored || !self.card.notes.is_empty() {
                 // Told to the transcript once this draw is done.
                 let this = cx.weak_entity();
                 cx.defer(move |cx| {
@@ -839,7 +871,7 @@ impl Composer {
         card: &AsksCard,
         origin: crate::open_gate::Origin,
         cwd: String,
-        is_coordinator: bool,
+        hides_done_archive: bool,
         is_archived: bool,
         link_cards: HashMap<(String, String), AnyElement>,
         window: &mut Window,
@@ -854,7 +886,7 @@ impl Composer {
         self.card.render_ctx = Some(TranscriptCardRenderCtx {
             origin,
             cwd,
-            is_coordinator,
+            hides_done_archive,
             is_archived,
             link_cards: std::cell::RefCell::new(link_cards),
         });
@@ -1176,20 +1208,21 @@ impl Composer {
     /// falling back to reading the pane directly outside transcript rendering.
     fn thread_flags(&self, cx: &App) -> Option<(bool, bool)> {
         if let Some(ctx) = &self.card.render_ctx {
-            return Some((ctx.is_coordinator, ctx.is_archived));
+            return Some((ctx.hides_done_archive, ctx.is_archived));
         }
         let pane = self.pane.upgrade()?;
         let summary = &pane.read(cx).summary;
-        Some((summary.is_coordinator(), summary.is_archived()))
+        Some((summary.hides_done_archive(), summary.is_archived()))
     }
 
+    /// A watch replaces the Done heading and archive button while it waits.
     /// A coordinator is never archived, so its done card has no Done
     /// heading (26 Nov: Mike saw a lone "Done" on one), and with no
     /// follow-ups or loose ends it has nothing to show at all. Waiting on
     /// its own work, it still says what for.
     fn done_heading_dropped(&self, cx: &App) -> bool {
         self.thread_flags(cx)
-            .is_some_and(|(is_coordinator, _)| is_coordinator)
+            .is_some_and(|(hides_done_archive, _)| hides_done_archive)
             && self.waiting_on_work(cx).is_none()
     }
 
@@ -1212,8 +1245,8 @@ impl Composer {
     }
 
     fn render_done_archive(&self, id: &'static str, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (is_coordinator, is_archived) = self.thread_flags(cx)?;
-        if is_coordinator {
+        let (hides_done_archive, is_archived) = self.thread_flags(cx)?;
+        if hides_done_archive {
             return None;
         }
         // Already archived, it offers the way back instead (26 Nov: an
@@ -1370,6 +1403,49 @@ impl Composer {
         column.into_any_element()
     }
 
+    fn save_follow_up_button(&self, index: usize, text: &str, cx: &App) -> Option<AnyElement> {
+        let app = self.app.upgrade()?;
+        let state = app.read(cx);
+        if !state.task_workspace_on() {
+            return None;
+        }
+        let thread = state.threads.get(self.thread_id.as_ref()?)?;
+        if thread.is_remote() {
+            return None;
+        }
+        let id = thread.id.clone();
+        let suggestion = text.to_owned();
+        let hover = style::hover_fill(cx);
+        Some(
+            crate::highlights::tipped(
+                div()
+                    .id(("save-follow-up", index))
+                    .flex_none()
+                    .ml(px(6.))
+                    .size(px(22.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .child(
+                        crate::icons::symbol("checklist")
+                            .with_size(px(14.))
+                            .text_color(style::quiet_text(cx)),
+                    ),
+                format!("Save as task: {text}"),
+            )
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                app.update(cx, |app, cx| {
+                    app.capture_follow_up(&id, &suggestion, window, cx)
+                });
+            })
+            .into_any_element(),
+        )
+    }
+
     fn render_done_follow_ups(
         &mut self,
         mut column: Div,
@@ -1475,6 +1551,7 @@ impl Composer {
                                 )
                             }),
                     )
+                    .children(self.save_follow_up_button(index, follow_up, cx))
                     .child(
                         div()
                             .id(("follow-up-explain", index))
@@ -2941,7 +3018,7 @@ impl Composer {
 /// Summary-based check matching `Composer::done_heading_dropped`, safe to call
 /// from `ThreadPane` without borrowing `Composer`.
 pub(crate) fn done_heading_dropped_for(summary: &threadbear_core::inbox::ThreadSummary) -> bool {
-    summary.is_coordinator()
+    summary.hides_done_archive()
         && (!summary.waiting_on_work()
             || threadbear_core::sidebar::work_wait_row(
                 summary,

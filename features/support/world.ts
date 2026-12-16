@@ -186,13 +186,21 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   // The Recipes view: seeds the mock's sample recipes and demo runs.
   if (pickle.tags.some((t) => t.name === '@recipes')) process.env.TB_MOCK_RECIPES = '1';
   else delete process.env.TB_MOCK_RECIPES;
-  // The Live pages list: the livePagesList experiment on, with the mock's
-  // made-up pages. Off otherwise, as it is for anyone not trying it.
+  if (pickle.tags.some((t) => t.name === '@composer.sendfastonce')) process.env.TB_MOCK_SEND_FAST = '1';
+  else delete process.env.TB_MOCK_SEND_FAST;
+  // The Live pages list: seeds the mock's made-up pages (@live-pages), or
+  // answers `{ on: false, pages: [] }` as a box runner does (@live-pages-off).
   if (pickle.tags.some((t) => t.name === '@live-pages')) process.env.TB_MOCK_PAGES_LIST = '1';
   else delete process.env.TB_MOCK_PAGES_LIST;
+  if (pickle.tags.some((t) => t.name === '@live-pages-off')) process.env.TB_MOCK_PAGES_LIST_OFF = '1';
+  else delete process.env.TB_MOCK_PAGES_LIST_OFF;
   // The projectTasks experiment, on in the mock unless @project-tasks-off (or
   // @coordinators without @projects.tasks, since coordinator specs test the
   // legacy coordinator task board that projectTasks replaces).
+  if (pickle.tags.some((t) => t.name === '@task-workspace')) process.env.TB_MOCK_TASK_WORKSPACE = '1';
+  else delete process.env.TB_MOCK_TASK_WORKSPACE;
+  if (pickle.tags.some((t) => t.name === '@task-ready')) process.env.TB_MOCK_TASK_READY = '1';
+  else delete process.env.TB_MOCK_TASK_READY;
   const hasTasks = pickle.tags.some((t) => t.name === '@projects.tasks');
   if (pickle.tags.some((t) => t.name === '@project-tasks-off' || (t.name === '@coordinators' && !hasTasks))) {
     process.env.TB_MOCK_TASKS_OFF = '1';
@@ -210,8 +218,8 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   else delete process.env.TB_MOCK_ARCHIVE;
   if (pickle.tags.some((t) => t.name === '@slow-archive')) process.env.TB_MOCK_ARCHIVE_MS = '2500';
   else delete process.env.TB_MOCK_ARCHIVE_MS;
-  // Describing a thread to the librarian in Open Anything: the askBox
-  // experiment on, with the mock's canned answers, slow with @slow-ask so
+  // Describing a thread to the librarian in Open Anything: a model to ask,
+  // with the mock's canned answers (without it the mock has none), slow with @slow-ask so
   // the Looking row can be seen and Return pressed on it.
   if (pickle.tags.some((t) => t.name === '@ask-box')) process.env.TB_MOCK_ASK = '1';
   else delete process.env.TB_MOCK_ASK;

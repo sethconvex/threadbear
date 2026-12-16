@@ -33,6 +33,9 @@ pub(crate) struct ConnectorsPanelState {
     pub(crate) status: Option<ConnectorsStatus>,
     /// The refresh button's look at the gateway is on its way.
     pub(crate) refreshing: bool,
+    pub(crate) shared: Option<Value>,
+    expanded: bool,
+    pending: Option<String>,
 }
 
 impl Threadbear {
@@ -57,6 +60,7 @@ impl Threadbear {
     }
 
     fn fetch_connectors(&mut self, refresh: bool, shown: bool, cx: &mut Context<Self>) {
+        self.shared_request("refresh", "", cx);
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let res = call(client, "connectors.status", json!({ "refresh": refresh })).await;
@@ -275,6 +279,22 @@ impl Threadbear {
                 lines.push(format!("  {message}"));
             }
         }
+        if let Some(shared) = &self.connectors_panel.shared {
+            lines.push("Shared connections".to_owned());
+            for s in items(shared, "services")
+                .filter(|s| s["enabled"] == true || self.connectors_panel.expanded)
+            {
+                lines.push(field(s, "title").to_owned());
+            }
+            for m in items(shared, "matches") {
+                lines.push(format!(
+                    "{} · Same account in Codex [{}]",
+                    field(m, "service"),
+                    match_button(m).0
+                ));
+                lines.push(field(m, "action").to_owned());
+            }
+        }
         json!({
             "shown": self.settings_showing(Tab::Connectors, cx),
             "lines": lines
@@ -335,4 +355,248 @@ pub(crate) fn automation(
         "ok {}",
         serde_json::to_string(&lines).unwrap_or_default()
     )))
+}
+
+fn items<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+    v[key].as_array().into_iter().flatten()
+}
+fn field<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or_default()
+}
+fn match_button(m: &Value) -> (&'static str, &'static str) {
+    if m["applied"] == true {
+        ("Undo", "undo")
+    } else {
+        ("Apply", "apply")
+    }
+}
+
+impl Threadbear {
+    fn shared_request(&mut self, action: &str, id: &str, cx: &mut Context<Self>) {
+        if self.connectors_panel.pending.is_some() {
+            return;
+        }
+        let read = action == "refresh";
+        let method = if read {
+            "connectors.shared"
+        } else {
+            "connectors.configure"
+        };
+        let params = if read {
+            json!({})
+        } else {
+            json!({"action":action,"id":id})
+        };
+        let client = self.client.clone();
+        self.connectors_panel.pending = Some(format!("{action}-{id}"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = call(client, method, params).await;
+            this.update(cx, |t, cx| {
+                t.connectors_panel.pending = None;
+                match result {
+                    Ok(v) if v["state"] == "unavailable" => t.connectors_panel.shared = None,
+                    Ok(v) => t.connectors_panel.shared = Some(v),
+                    Err(e) if e.code == -32601 => t.connectors_panel.shared = None,
+                    Err(e) if !read => t.show_error(e.message, cx),
+                    Err(_) => {}
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn shared_button(
+        &self,
+        action: &'static str,
+        id: &str,
+        title: &'static str,
+        tip: &'static str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let key = format!("{action}-{id}");
+        let me = cx.entity().downgrade();
+        let id = id.to_owned();
+        PushButton::new(SharedString::from(format!("shared-{key}")), title, tip)
+            .busy(self.connectors_panel.pending.as_ref() == Some(&key))
+            .render(cx, move |_, _, cx| {
+                me.update(cx, |t, cx| match action {
+                    "expand" => {
+                        t.connectors_panel.expanded = !t.connectors_panel.expanded;
+                        cx.notify();
+                    }
+                    "choose" => {
+                        t.connectors_panel.expanded = true;
+                        t.shared_request("dismiss", "", cx);
+                        t.open_settings(Some(Tab::Connectors), cx);
+                    }
+                    _ => t.shared_request(action, &id, cx),
+                })
+                .ok();
+            })
+    }
+
+    pub(crate) fn shared_offer(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.connectors_panel.shared.as_ref()?["offered"] != true {
+            return None;
+        }
+        let title = text_line(
+            "Use the same tools across agents",
+            13.,
+            style::label_text(cx),
+        );
+        let info = "Connect once in Threadbear. Switch agents and keep using the same account. Existing PlugBear connections keep working.";
+        let controls = h_flex()
+            .gap(px(8.))
+            .child(self.shared_button(
+                "choose",
+                "",
+                "Choose services",
+                "Open Settings › Connectors",
+                cx,
+            ))
+            .child(self.shared_button(
+                "dismiss",
+                "",
+                "Skip",
+                "Hide this suggestion. You can connect later in Settings.",
+                cx,
+            ));
+        Some(
+            v_flex()
+                .gap(px(7.))
+                .child(title)
+                .child(text_line(info, 12., style::secondary_text(cx)))
+                .child(controls)
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn shared_rows(&self, cx: &Context<Self>) -> Option<Vec<(AnyElement, AnyElement)>> {
+        let shared = self.connectors_panel.shared.as_ref()?;
+        let expanded = self.connectors_panel.expanded;
+        let words = |title: String, detail: String| {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(3.))
+                .child(text_line(title, 13., style::label_text(cx)))
+                .child(text_line(detail, 12., style::secondary_text(cx)))
+                .into_any_element()
+        };
+        if shared["state"] == "remote" {
+            return Some(vec![(
+                words("Shared host".into(), field(shared, "origin").to_owned()),
+                self.shared_button("refresh", "", "Refresh", "Check the configured host", cx),
+            )]);
+        }
+        let buttons = || h_flex().gap(px(8.)).items_center();
+        let mut rows = vec![(
+            words(
+                "Use the same account across agents".into(),
+                shared["error"]
+                    .as_str()
+                    .unwrap_or("Available to Claude and Codex on this runner.")
+                    .into(),
+            ),
+            buttons()
+                .child(self.shared_button(
+                    "expand",
+                    "",
+                    if expanded { "Done" } else { "Add service" },
+                    "Show or hide available services",
+                    cx,
+                ))
+                .child(self.shared_button(
+                    "refresh",
+                    "",
+                    "Refresh",
+                    "Check sign-ins and matching tools",
+                    cx,
+                ))
+                .into_any_element(),
+        )];
+        for s in items(shared, "services") {
+            let enabled = s["enabled"] == true;
+            if !enabled && !expanded {
+                continue;
+            }
+            let id = field(s, "id");
+            let mut controls = buttons();
+            if enabled {
+                if shared["state"] == "running" {
+                    controls = controls.child(self.shared_button(
+                        "open",
+                        id,
+                        if s["state"] == "connected" {
+                            "Manage"
+                        } else {
+                            "Connect"
+                        },
+                        "Open this service in your browser",
+                        cx,
+                    ));
+                }
+                controls = controls.child(self.shared_button(
+                    "disable",
+                    id,
+                    "Remove",
+                    "Stop sharing this service with agents",
+                    cx,
+                ));
+            } else {
+                controls = controls.child(self.shared_button(
+                    "enable",
+                    id,
+                    "Add",
+                    "Make this service available to agents on this runner",
+                    cx,
+                ));
+            }
+            rows.push((
+                words(field(s, "title").into(), field(s, "message").into()),
+                controls.into_any_element(),
+            ));
+        }
+        for m in items(shared, "matches") {
+            let (title, action) = match_button(m);
+            let effect = if action == "undo" {
+                "New sessions use the Codex label list."
+            } else {
+                "Apply to keep the Codex list and hide the shared copy in new sessions."
+            };
+            rows.push((
+                words(
+                    format!("{} · Same account in Codex", field(m, "service")),
+                    effect.to_owned(),
+                ),
+                self.shared_button(
+                    action,
+                    field(m, "id"),
+                    title,
+                    "Change which tools new sessions see for this account",
+                    cx,
+                ),
+            ));
+            rows.push((
+                words(field(m, "action").into(), field(m, "evidence").into()),
+                text_line(
+                    if action == "undo" { "Codex" } else { "Both" },
+                    12.,
+                    style::secondary_text(cx),
+                )
+                .into_any_element(),
+            ));
+            rows.push((
+                words(
+                    "All other tools".into(),
+                    "Attachment, draft and new mail tools stay as they are.".into(),
+                ),
+                text_line("Unchanged", 12., style::secondary_text(cx)).into_any_element(),
+            ));
+        }
+        Some(rows)
+    }
 }

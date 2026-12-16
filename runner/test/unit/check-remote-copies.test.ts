@@ -46,6 +46,24 @@ test('losing three times in a row waits in line rather than trying forever', () 
   assert.deepEqual(r.copies, ['h1']);
 });
 
+test('isolating a failure sends the changed checkout and all its lists in two transfers', () => {
+  const s = setup({ h1: { state: 'free' } });
+  const flags = ['--only', 'runner unit tests=test/unit/example.test.ts', '--fresh'];
+  const run = () => s.run('h1', 3600, 'cat a.txt; cat .check-changed; cat .check-left-out; test ! -e old.txt && echo gone; ls -l .check-changed .check-left-out | cut -c1-10', {}, flags);
+  fs.writeFileSync(path.join(s.repo, 'old.txt'), 'old');
+  const first = run();
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  fs.unlinkSync(path.join(s.repo, 'old.txt'));
+  fs.writeFileSync(path.join(s.repo, 'a.txt'), 'new version\n');
+  fs.mkdirSync(path.join(s.repo, 'docs'));
+  fs.writeFileSync(path.join(s.repo, 'docs', 'new.png'), 'image');
+  const second = run();
+  assert.equal(second.status, 0, second.stdout + second.stderr);
+  assert.match(second.peek, /^new version\na\.txt\ndocs\/new.png\ndocs\/new.png\ngone/m);
+  assert.match(second.peek, /-rw-------\n-rw-------/);
+  assert.equal(second.transfers.length - first.transfers.length, 2, second.transfers.join('\n'));
+});
+
 test('the copy carries the checkout, untracked files included, and .check-changed', () => {
   const s = setup({ h1: { state: 'free' } });
   fs.writeFileSync(path.join(s.repo, 'untracked.txt'), 'u\n');

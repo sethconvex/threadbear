@@ -57,6 +57,22 @@ public extension Backend {
         AsyncThrowingStream { $0.finish() }
     }
 
+    func allTasks(runnerId: String) -> AsyncThrowingStream<[PhoneTask], Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func taskActivity(runnerId: String, taskId: String) -> AsyncThrowingStream<PhoneActivityPage, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func createTask(runnerId: String, title: String, projectIds: [String]) async throws -> PhoneTask {
+        throw TransportError.server("Tasks are unavailable on this backend.")
+    }
+
+    func commentTask(runnerId: String, taskId: String, body: String) async throws {
+        throw TransportError.server("Tasks are unavailable on this backend.")
+    }
+
     func projectTasks(runnerId: String, projectId: String) -> AsyncThrowingStream<[PhoneTask], Error> {
         AsyncThrowingStream { $0.finish() }
     }
@@ -199,6 +215,10 @@ public protocol Backend: Sendable {
     func userPrefs() -> AsyncThrowingStream<UserPrefsSnapshot?, Error>
     /// Patches cross-device user preferences (backend API 118).
     func setUserPrefs(_ patch: UserPrefsPatch, onlyIfUnset: Bool) async throws -> UserPrefsSnapshot
+    func allTasks(runnerId: String) -> AsyncThrowingStream<[PhoneTask], Error>
+    func taskActivity(runnerId: String, taskId: String) -> AsyncThrowingStream<PhoneActivityPage, Error>
+    func createTask(runnerId: String, title: String, projectIds: [String]) async throws -> PhoneTask
+    func commentTask(runnerId: String, taskId: String, body: String) async throws
     /// A project's tasks and open questions, live (`phone:projectTasks`, API 124).
     func projectTasks(runnerId: String, projectId: String) -> AsyncThrowingStream<[PhoneTask], Error>
     /// A project's State, live (`phone:project`).
@@ -670,6 +690,25 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
 
     public func userPrefs() -> AsyncThrowingStream<UserPrefsSnapshot?, Error> {
         live("phone:userPrefs", [:], as: UserPrefsSnapshot?.self)
+    }
+
+    public func allTasks(runnerId: String) -> AsyncThrowingStream<[PhoneTask], Error> {
+        live("phone:allTasks", ["runnerId": .string(runnerId)], as: [PhoneTask].self)
+    }
+
+    public func taskActivity(runnerId: String, taskId: String) -> AsyncThrowingStream<PhoneActivityPage, Error> {
+        live("phone:taskActivity", ["runnerId": .string(runnerId), "taskId": .string(taskId)], as: PhoneActivityPage.self)
+    }
+
+    public func createTask(runnerId: String, title: String, projectIds: [String]) async throws -> PhoneTask {
+        let data = try await transport.mutation("phone:createTask", args(["runnerId": .string(runnerId),
+            "projectId": .string(projectIds.first ?? "unfiled"), "projectIds": .array(projectIds.map { .string($0) }), "title": .string(title)]))
+        return try Self.decode(PhoneTask.self, data)
+    }
+
+    public func commentTask(runnerId: String, taskId: String, body: String) async throws {
+        _ = try await transport.mutation("phone:commentTask", args(["runnerId": .string(runnerId),
+            "taskId": .string(taskId), "body": .string(body)]))
     }
 
     public func projectTasks(runnerId: String, projectId: String) -> AsyncThrowingStream<[PhoneTask], Error> {

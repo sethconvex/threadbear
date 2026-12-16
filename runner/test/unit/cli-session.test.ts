@@ -520,6 +520,7 @@ test('only cli-session.ts writes a thread`s CLI', () => {
     'handover.ts': ['this'],
     'adapters/codex/appserver.ts': ['this'],
     'adapters/acp/connection.ts': ['this'],
+    'connector-engine/src/upstreams.ts': ['this'], // UpstreamConnection.generation tracks reconnects on one service
     'runner-stats.ts': ['this'],
     'adapters/codex/adapter.ts': ['this'],
     'adapters/acp/adapter.ts': ['this'],

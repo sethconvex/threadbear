@@ -10,15 +10,15 @@
 //   open as ordinary file tabs;
 // - Open Anything's group (open_anything.rs).
 //
-// All of it is there only while the runner keeps the list (`on`, experiment
-// livePagesList): with it off there's no button, no panel and no group.
+// All of it is there while the runner keeps the list (`on`, false only on
+// box runners or older runners without `artifacts.list`).
 //
 // Browsing the list never counts as opening a page: only an open from a
 // thread or from Open Anything is told to the runner (`record_page_open`), so
 // a page opened once stays a one-off however often it's looked at here.
 use crate::app::Threadbear;
 use crate::files::{FilePanelView, HOSTED_PAGE};
-use crate::home_page::mode_header;
+use crate::home_page::{home_title, mode_header, Art, Pokes};
 use crate::icons;
 use crate::push_button::PushButton;
 use crate::shell::SidebarMode;
@@ -99,7 +99,8 @@ pub(crate) struct LivePagesState {
     loaded: bool,
     /// Newest first, as the runner sends them.
     pub(crate) pages: Vec<LivePage>,
-    /// The page in the main panel; None is the first row.
+    pub(crate) pokes: Pokes,
+    /// The page in the main panel. None shows the overview.
     pub(crate) picked: Option<String>,
     /// The filter: pages opened only once are left out of the list.
     pub(crate) hide_one_offs: bool,
@@ -123,6 +124,7 @@ impl LivePagesState {
             on: false,
             loaded: false,
             pages: Vec::new(),
+            pokes: Pokes::new(Art::LivePages),
             picked: None,
             hide_one_offs,
             search: None,
@@ -209,9 +211,7 @@ impl Threadbear {
             self.side
                 .update(cx, |side, cx| side.show_hosted_page(None, cx));
         }
-        if pick.is_some() {
-            self.live_pages.picked = pick;
-        }
+        self.live_pages.picked = pick;
         self.set_mode(SidebarMode::LivePages, cx);
         // set_mode leaves things be when the view's already up with its page.
         self.shows_home = true;
@@ -572,17 +572,7 @@ impl Threadbear {
         let query = self.live_pages_query(cx);
         let hide = self.live_pages.hide_one_offs;
         let visible = rules::shown(&self.live_pages.pages, &query, hide);
-        let picked = self
-            .live_pages_page_showing()
-            .then(|| {
-                rules::picked(
-                    &self.live_pages.pages,
-                    &visible,
-                    self.live_pages.picked.as_deref(),
-                )
-            })
-            .flatten()
-            .map(|page| page.id.clone());
+        let picked = self.live_page_shown().map(|page| page.id.as_str());
         let note = |text: &'static str| {
             div()
                 .pl(px(LEADING))
@@ -600,7 +590,7 @@ impl Threadbear {
             rows = rows.child(note(rules::NO_MATCH));
         }
         for page in visible {
-            let lit = picked.as_deref() == Some(page.id.as_str());
+            let lit = picked == Some(page.id.as_str());
             rows = rows.child(self.render_live_page_row(page, Place::List, lit, &p, cx));
         }
         let side = p.side;
@@ -851,20 +841,28 @@ impl Threadbear {
 
     // ------------------------------------------------------ the main panel
 
-    /// The page picked, and what the main panel does with it.
-    fn live_page_shown(&self, cx: &App) -> Option<LivePage> {
-        let query = self.live_pages_query(cx);
-        let visible = rules::shown(
-            &self.live_pages.pages,
-            &query,
-            self.live_pages.hide_one_offs,
+    /// Search narrows the list without changing the page being read.
+    fn live_page_shown(&self) -> Option<&LivePage> {
+        if !self.live_pages_page_showing() {
+            return None;
+        }
+        self.live_pages.page(self.live_pages.picked.as_deref()?)
+    }
+
+    fn render_live_pages_overview(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let about = home_title(
+            rules::TITLE,
+            "Find interactive pages your agents made and HTML files you’ve opened. Pick a page on the left to use it here, even if only its web copy remains.",
+            "Opening a page here doesn’t change who can see it. Anyone with the link can open a shared page.",
+            cx,
         );
-        rules::picked(
-            &self.live_pages.pages,
-            &visible,
-            self.live_pages.picked.as_deref(),
+        self.render_home_page(
+            Art::LivePages,
+            about.into_any_element(),
+            &rules::overview_stats(&self.live_pages.pages),
+            None,
+            cx,
         )
-        .cloned()
     }
 
     /// Whether the picked page's file is in a panel of its own that's in
@@ -926,15 +924,14 @@ impl Threadbear {
         page.view()
     }
 
-    /// The main panel: the page picked, in the side pane's own viewer with
-    /// its bar; or a line and its buttons for one with no file to show.
+    /// The overview until a page is picked, then the viewer or a missing file notice.
     pub(crate) fn render_live_pages_home(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let background = cx.theme().background;
-        let shown = self.live_page_shown(cx);
+        let shown = self.live_page_shown().cloned();
         let view = shown.as_ref().map(|page| page.view());
         let file = match (&shown, &view) {
             (Some(page), Some(View::Page { path })) if !self.live_page_open_elsewhere(path, cx) => {
@@ -955,16 +952,7 @@ impl Threadbear {
             self.close_saved_page(cx);
         }
         let body: AnyElement = match (shown, view) {
-            (None, _) | (_, None) => {
-                let text = if !self.live_pages.loaded {
-                    "Loading…"
-                } else if self.live_pages.pages.is_empty() {
-                    rules::EMPTY
-                } else {
-                    rules::NO_MATCH
-                };
-                home_note(text, cx)
-            }
+            (None, _) | (_, None) => self.render_live_pages_overview(cx),
             (Some(_), Some(View::Page { .. })) if hosted => {
                 let side = self.side.clone();
                 let view = self
@@ -1284,11 +1272,12 @@ impl Threadbear {
         let query = self.live_pages_query(cx);
         let hide = self.live_pages.hide_one_offs;
         let visible = rules::shown(&self.live_pages.pages, &query, hide);
-        let shown = self
-            .live_pages_page_showing()
-            .then(|| self.live_page_shown(cx))
-            .flatten();
-        let picked = shown.as_ref().map(|page| {
+        let shown = self.live_page_shown();
+        let overview = (self.live_pages_page_showing() && shown.is_none()).then(|| {
+            rules::overview_stats(&self.live_pages.pages)
+                .map(|s| format!("{} {}", s.value, s.label))
+        });
+        let picked = shown.map(|page| {
             let mut out = serde_json::Map::new();
             out.insert("id".into(), json!(page.id));
             out.insert("title".into(), json!(page.title));
@@ -1346,6 +1335,7 @@ impl Threadbear {
             "query": query,
             "rows": visible.iter().map(|p| row(p, p.subtitle().unwrap_or_default().to_owned())).collect::<Vec<_>>(),
             "note": note,
+            "overview": overview,
             "picked": picked,
             "panel": {
                 "available": !panel_pages.is_empty(),

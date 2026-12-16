@@ -314,6 +314,8 @@ export const outsidePart = {
       session.askBeforeEveryTool?.();
       this.cli(st, { kind: 'leave' });
     }
+    // Its settings that run something load only on Full (Daybreak 253).
+    if (rt.claudeLive && mode !== 'full') this.cli(st, { kind: 'leave' });
     const gen = rt.generation;
     session.setPermissionMode(mode).catch(() => {
       if (!this.cli(st, { kind: 'leave', gen }).ok) return;

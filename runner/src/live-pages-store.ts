@@ -261,7 +261,7 @@ export class LivePagesStore {
     return this.loaded;
   }
 
-  list(): LivePage[] {
+  list(includeDuplicates = false): LivePage[] {
     const out: LivePage[] = [];
     // Each thread looked up once: many pages come from the same few.
     const seen = new Map<string, ReturnType<LivePagesDeps['thread']>>();
@@ -269,7 +269,17 @@ export class LivePagesStore {
       if (!seen.has(id)) seen.set(id, this.deps.thread(id));
       return seen.get(id);
     };
-    for (const [id, e] of this.entries) out.push(this.row(id, e, this.hosted.get(id), thread));
+    for (const [id, e] of this.entries) {
+      const row = this.row(id, e, this.hosted.get(id), thread);
+      // Older replies recorded "Application%20Support" beside the real page.
+      // Hide a missing duplicate only while the same threads have the real
+      // file. Keep its history in case the literal name comes back.
+      if (!includeDuplicates && row.missing && !row.url && e.shownByAgent && e.path.includes('%20') && e.threadIds.length) {
+        const page = this.entries.get(pageSource(realPage(e.path.replaceAll('%20', ' '))));
+        if (page?.shownByAgent && e.threadIds.every((t) => page.threadIds.includes(t)) && fs.existsSync(page.path)) continue;
+      }
+      out.push(row);
+    }
     for (const [id, h] of this.hosted) if (!this.entries.has(id)) out.push(this.row(id, undefined, h, thread));
     return out.sort((a, b) => b.at - a.at || a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
   }
@@ -279,7 +289,7 @@ export class LivePagesStore {
   // record, and comes back as web only.
   prune(max = PAGES_KEPT): void {
     if (this.entries.size <= max) return;
-    const rows = this.list().filter((r) => this.entries.has(r.id));
+    const rows = this.list(true).filter((r) => this.entries.has(r.id));
     const order = [...rows.filter((r) => r.oneOff).reverse(), ...rows.filter((r) => !r.oneOff).reverse()];
     for (const r of order) {
       if (this.entries.size <= max) break;
@@ -376,8 +386,8 @@ function readEntry(raw: unknown): Entry | undefined {
 const bad = (message: string) => new RpcError(ErrorCode.badParams, message);
 
 // The app's requests (and tb's): refused to agents in rpc-gate.ts, as the
-// list names files from every thread and folder. `on`: the livePagesList
-// experiment; off, nothing is listed or recorded.
+// list names files from every thread and folder. `on` is false only in box
+// mode (where nothing is listed or recorded).
 export function livePageMethods(store: LivePagesStore, on: () => boolean = () => true): Record<string, (p: Record<string, unknown>) => Record<string, unknown>> {
   return {
     // `refresh` reads the web copies again; the answer is what's known now,

@@ -201,8 +201,10 @@ pub struct Threadbear {
     /// The runner's website, from `runner.status` (`websiteURL`).
     pub(crate) website_url: Option<String>,
     pub(crate) schedules_supported: bool,
+    pub(crate) supports_persistent_once: bool,
     /// The Scheduled view: the list, its folded headings, what's on the way
     /// (scheduled.rs).
+    pub(crate) editing_watches: HashSet<String>,
     pub(crate) scheduled: crate::scheduled::ScheduledState,
     /// The schedule editor, while it's up (schedule_editor.rs).
     pub(crate) schedule_editor: Option<Entity<crate::schedule_editor::ScheduleEditor>>,
@@ -736,6 +738,8 @@ impl Threadbear {
             continuing_refusal: HashSet::new(),
             website_url: None,
             schedules_supported: false,
+            supports_persistent_once: false,
+            editing_watches: HashSet::new(),
             scheduled,
             schedule_editor: None,
             shows_home: false,
@@ -1131,6 +1135,7 @@ impl Threadbear {
                 let connected = matches!(status, Status::Connected { .. });
                 if let Status::Connected { hello, .. } = &status {
                     self.logins = RunnerLogins::from_hello(hello);
+                    self.supports_persistent_once = hello["supportsPersistentOnce"] == true;
                     self.remote.experiments = hello["experiments"]
                         .as_array()
                         .into_iter()
@@ -1390,6 +1395,8 @@ impl Threadbear {
                     self.load_project_tasks(cx);
                     // The Live pages list's experiment may have been switched.
                     self.load_live_pages(false, cx);
+                    // Small jobs may have a pool now: ⌘K asks again.
+                    self.anything_ask_off = false;
                 }
                 "starredModels.updated" => {
                     self.apply_starred_snapshot(&params, cx);
@@ -1400,6 +1407,8 @@ impl Threadbear {
                 // A login appearing or going, its models once asked, its
                 // usage; and the pools after a save: both replace `hello`'s.
                 "accounts.updated" => {
+                    // A login or pool that can run small jobs: ⌘K asks again.
+                    self.anything_ask_off = false;
                     let before = std::mem::take(&mut self.logins.accounts);
                     self.logins.set_accounts(&params["accounts"]);
                     // Year-long token… done: confetti from the login's Usage
@@ -1456,7 +1465,7 @@ impl Threadbear {
                 "schedules.updated" => {
                     // The whole list, in order.
                     self.schedules_supported = true;
-                    self.set_schedules(&params["schedules"]);
+                    self.set_schedules(&params["schedules"], cx);
                     self.side.update(cx, |side, cx| {
                         side.schedules_updated(&params["schedules"], cx)
                     });
@@ -1726,7 +1735,7 @@ impl Threadbear {
             this.update(cx, |this, cx| {
                 if let Ok(v) = res {
                     this.schedules_supported = true;
-                    this.set_schedules(&v["schedules"]);
+                    this.set_schedules(&v["schedules"], cx);
                     cx.notify();
                 }
             })
@@ -2716,6 +2725,7 @@ impl Threadbear {
             "homePage": match self.home_page() {
                 Some(SidebarMode::Scheduled) => self.scheduled_home_dump(),
                 Some(SidebarMode::Projects) => json!({ "title": "Projects" }),
+                Some(SidebarMode::Tasks) => json!({"title":"Tasks"}),
                 Some(SidebarMode::LivePages) => json!({ "title": threadbear_core::live_pages::TITLE }),
                 Some(_) => self.librarian_home_dump(),
                 None => Value::Null,
@@ -2932,9 +2942,14 @@ impl Threadbear {
                 json!(composer.input.read(cx).cursor_layout().map(|(caret, _)| {
                     let input = composer.input.read(cx);
                     let view = input.input_bounds();
-                    let top = caret.origin.y - view.origin.y + input.scroll_offset().y;
-                    top >= gpui::px(-0.5)
-                        && top + caret.size.height <= view.size.height + gpui::px(0.5)
+                    let top = caret.top() + input.scroll_offset().y;
+                    let visible = if composer.thread_id.is_none() {
+                        view.intersect(&self.new_thread.page_scroll.bounds())
+                    } else {
+                        view
+                    };
+                    top >= visible.top() - gpui::px(0.5)
+                        && top + caret.size.height <= visible.bottom() + gpui::px(0.5)
                 }));
             if let Some(card) = composer.card_lines(cx) {
                 out["card"] = json!(card);
@@ -3285,6 +3300,7 @@ impl Render for Threadbear {
         if std::mem::take(&mut self.menus_stale) {
             self.sync_menus(cx);
         }
+        self.take_draft_refocus(window, cx);
         let search_placeholder: SharedString = self.search_placeholder().into();
         if self.shown_search_placeholder != search_placeholder {
             self.shown_search_placeholder = search_placeholder.clone();
@@ -3304,12 +3320,16 @@ impl Render for Threadbear {
         // The picture viewer and the pane's own menu as well, as videos are
         // below (a live page in the transcript drew over the viewer: Gemini's
         // review, 19 Nov).
+        let tour = self.updates_panel.tour.is_open();
         let pages = {
             let side = self.side.read(cx);
             crate::web_panels::sweeper(
                 self.open_menu_at()
                     .or(side.menu.as_ref().map(|m| m.position)),
-                self.share_popover.is_some() || self.anything.is_some() || side.viewer.is_open(),
+                self.share_popover.is_some()
+                    || self.anything.is_some()
+                    || side.viewer.is_open()
+                    || tour,
             )
         };
         // Videos and PDFs in the system's views the same way (media_view.rs),
@@ -3323,7 +3343,14 @@ impl Render for Threadbear {
                 .into_iter()
                 .chain(side.menu.as_ref().map(|m| m.position))
                 .collect();
-            crate::media_view::sweeper(window, crate::media_view::Cover { everything, menus })
+            crate::media_view::sweeper(
+                window,
+                crate::media_view::Cover {
+                    everything,
+                    menus,
+                    tour,
+                },
+            )
         };
         // The picture viewer is the side pane's, but drawn here over the
         // whole window: drawn by a section of the pane, it came up only with
@@ -3333,8 +3360,10 @@ impl Render for Threadbear {
             .side
             .update(cx, |side, cx| side.viewer_overlay(window, cx));
         // Last: every press in the window, for the activity log (tips.rs).
+        let release_tour = self.render_release_tour(window, cx);
         let anything = self.render_open_anything();
         self.render_shell(window, cx)
+            .children(release_tour)
             .children(open_menu)
             .children(viewer)
             .children(anything)

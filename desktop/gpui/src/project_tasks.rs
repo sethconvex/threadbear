@@ -39,6 +39,14 @@ impl TaskViewMode {
 /// Menu actions dispatched from the slide-over Task Detail Drawer.
 #[derive(Clone, Debug)]
 pub(crate) enum TaskMenuAction {
+    OpenTask(String),
+    SortProjects(crate::task_workspace::ProjectSort),
+    FilterProjects(crate::task_workspace::ProjectFilter),
+    ToggleProject {
+        project_id: String,
+        task_id: String,
+        member: String,
+    },
     SetState {
         project_id: String,
         task_id: String,
@@ -105,8 +113,13 @@ pub(crate) struct TaskUndo {
 
 #[derive(Default)]
 pub(crate) struct TasksState {
+    pub(crate) activity: crate::task_activity::TaskActivityState,
     /// The runner has the experiment on (`tasks.list`'s `on`).
     pub(crate) on: bool,
+    pub(crate) workspace: bool,
+    pub(crate) page: crate::task_workspace::Workspace,
+    // Secondary project views never duplicate the authoritative storage groups.
+    memberships: std::cell::OnceCell<HashMap<String, Vec<ProjectTask>>>,
     pub(crate) by_project: HashMap<String, Vec<ProjectTask>>,
     /// Each project's new-task field, made the first time its page draws.
     pub(crate) adding: HashMap<String, (Entity<InputState>, Subscription)>,
@@ -141,7 +154,7 @@ pub(crate) struct TasksState {
     /// Most recent resolve/drop action, offered as a one-click Undo.
     pub(crate) last_undo: Option<TaskUndo>,
     next_undo: u64,
-    generation: u64,
+    pub(crate) generation: u64,
     list_generation: u64,
     updated_during_load: HashSet<String>,
     optimistic_during_load: HashMap<String, ProjectTask>,
@@ -154,6 +167,26 @@ impl Threadbear {
     }
 
     pub(crate) fn tasks_for(&self, project_id: &str) -> &[ProjectTask] {
+        if !self.task_workspace_on() {
+            return self.storage_tasks_for(project_id);
+        }
+        self.tasks
+            .memberships
+            .get_or_init(|| {
+                let mut index: HashMap<String, Vec<ProjectTask>> = HashMap::new();
+                for task in self.tasks.by_project.values().flatten() {
+                    for member in task.memberships() {
+                        index.entry(member.clone()).or_default().push(task.clone());
+                    }
+                }
+                index
+            })
+            .get(project_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub(crate) fn storage_tasks_for(&self, project_id: &str) -> &[ProjectTask] {
         self.tasks
             .by_project
             .get(project_id)
@@ -162,10 +195,21 @@ impl Threadbear {
     }
 
     pub(crate) fn task_for(&self, project_id: &str, task_id: &str) -> Option<ProjectTask> {
-        self.tasks_for(project_id)
-            .iter()
-            .find(|t| t.id == task_id)
-            .cloned()
+        // The drawer can stay open after removing the project it opened in.
+        // Only the original storage group is permanent.
+        if self.task_workspace_on() {
+            self.tasks
+                .by_project
+                .values()
+                .flatten()
+                .find(|t| t.id == task_id)
+                .cloned()
+        } else {
+            self.storage_tasks_for(project_id)
+                .iter()
+                .find(|t| t.id == task_id)
+                .cloned()
+        }
     }
 
     /// What a task's linked thread is doing, for its status. Archived and
@@ -216,10 +260,13 @@ impl Threadbear {
                 }
                 let updated = std::mem::take(&mut this.tasks.updated_during_load);
                 let optimistic = std::mem::take(&mut this.tasks.optimistic_during_load);
+                let workspace = this.tasks.workspace;
+                this.tasks.memberships.take();
                 match result {
                     Ok(value) => {
                         let on = value["on"].as_bool() == Some(true);
                         this.tasks.on = on || !updated.is_empty();
+                        this.tasks.workspace = on && value["workspace"] == true;
                         this.tasks.generation += 1;
                         let mut by_project: HashMap<String, Vec<ProjectTask>> = HashMap::new();
                         for t in decode_list(&value["tasks"]) {
@@ -235,9 +282,21 @@ impl Threadbear {
                     Err(_) => {
                         if updated.is_empty() {
                             this.tasks.on = false;
+                            this.tasks.workspace = false;
                             this.tasks.by_project.clear();
                         }
                     }
+                }
+                if workspace != this.tasks.workspace {
+                    this.apply_shortcuts(cx);
+                    this.sync_menus(cx);
+                    if !this.tasks.workspace {
+                        this.new_thread.task = None;
+                    }
+                }
+                this.notify_task_panes(cx);
+                if !this.tasks.workspace && this.mode == crate::shell::SidebarMode::Tasks {
+                    this.set_mode(crate::shell::SidebarMode::Inbox, cx);
                 }
                 cx.notify();
             })
@@ -275,11 +334,16 @@ impl Threadbear {
                 self.tasks.last_undo = None;
             }
         }
+        self.tasks.memberships.take();
         self.tasks.by_project.insert(project_id.to_owned(), list);
+        if self.tasks.workspace {
+            self.notify_task_panes(cx);
+        }
         cx.notify();
     }
 
     fn replace_task(&mut self, task: ProjectTask) {
+        self.tasks.memberships.take();
         let list = self
             .tasks
             .by_project
@@ -301,8 +365,9 @@ impl Threadbear {
     /// Applies a server-returned task only when it isn't older than what is
     /// already stored (so an earlier RPC reply cannot regress a newer
     /// `tasks.updated` notification).
-    fn replace_task_if_newer(&mut self, task: ProjectTask) {
+    pub(crate) fn replace_task_if_newer(&mut self, task: ProjectTask) {
         self.tasks.optimistic_during_load.remove(&task.id);
+        self.tasks.memberships.take();
         let list = self
             .tasks
             .by_project
@@ -319,7 +384,7 @@ impl Threadbear {
     /// closed intermediate tasks to match the runner's Drop cascade
     /// (`project-tasks-store.ts`).
     fn open_descendants(&self, project_id: &str, parent_id: &str) -> Vec<ProjectTask> {
-        let all = self.tasks_for(project_id);
+        let all = self.storage_tasks_for(project_id);
         let mut out = Vec::new();
         let mut seen = HashSet::from([parent_id.to_owned()]);
         let mut frontier = vec![parent_id.to_owned()];
@@ -738,6 +803,10 @@ impl Threadbear {
         if task.id.starts_with("pending:") || self.tasks.discussing.is_some() {
             return;
         }
+        if self.task_workspace_on() {
+            self.stage_task_thread(task, window, cx);
+            return;
+        }
         let project = self.project(project_id).cloned();
         let project_title = project
             .as_ref()
@@ -899,7 +968,7 @@ impl Threadbear {
         self.tasks.next_pending += 1;
         let pending_id = format!("pending:{}", self.tasks.next_pending);
         let order = self
-            .tasks_for(project_id)
+            .storage_tasks_for(project_id)
             .iter()
             .filter(|t| t.parent_id == parent_id)
             .map(|t| t.order)
@@ -917,6 +986,12 @@ impl Threadbear {
         if let Some(ref pid) = parent_id {
             pending_json["parentId"] = json!(pid);
             wire["parentId"] = json!(pid);
+            if self.task_workspace_on() {
+                if let Some(parent) = self.task_for(project_id, pid) {
+                    pending_json["projectIds"] = json!(parent.memberships());
+                    wire["projectIds"] = json!(parent.memberships());
+                }
+            }
         }
         let pending: ProjectTask = match serde_json::from_value(pending_json) {
             Ok(t) => t,
@@ -929,6 +1004,7 @@ impl Threadbear {
         cx.spawn(async move |this, cx| {
             let result = going.await;
             this.update(cx, |this, cx| {
+                this.tasks.memberships.take();
                 if let Some(list) = this.tasks.by_project.get_mut(&project_id) {
                     list.retain(|t| t.id != pending_id);
                 }
@@ -956,6 +1032,9 @@ impl Threadbear {
         cx: &mut Context<Self>,
     ) {
         let changed = self.tasks.selected.get(project_id).cloned() != task_id;
+        if self.tasks.workspace {
+            self.tasks.activity.reset_timeline();
+        }
         match task_id {
             Some(id) => {
                 self.tasks
@@ -1094,6 +1173,33 @@ impl Threadbear {
         cx: &mut Context<Self>,
     ) {
         match action {
+            TaskMenuAction::SortProjects(sort) => {
+                self.settings.saved.task_project_sort = Some(sort);
+                self.save_settings_soon(cx);
+                cx.notify();
+            }
+            TaskMenuAction::FilterProjects(filter) => {
+                self.settings.saved.task_project_filter = Some(filter);
+                self.save_settings_soon(cx);
+                cx.notify();
+            }
+            TaskMenuAction::OpenTask(id) => self.open_workspace_task(&id, window, cx),
+            TaskMenuAction::ToggleProject {
+                project_id,
+                task_id,
+                member,
+            } => {
+                if let Some(task) = self.task_for(&project_id, &task_id) {
+                    let mut ids = task.memberships().to_vec();
+                    if ids.contains(&member) {
+                        ids.retain(|id| id != &member);
+                    } else {
+                        ids.push(member);
+                    }
+                    let fields = Map::from_iter([("projectIds".into(), json!(&ids))]);
+                    self.patch_project_task(&task, move |t| t.project_ids = Some(ids), fields, cx);
+                }
+            }
             TaskMenuAction::SetState {
                 project_id,
                 task_id,
@@ -2590,11 +2696,7 @@ pub(crate) fn status_icon(status: Status, cx: &App) -> AnyElement {
         Status::Todo => ring(style::secondary_text(cx)).into_any_element(),
         Status::Done | Status::Dropped => icons::symbol("checkmark.circle.fill")
             .with_size(px(13.))
-            .text_color(if status == Status::Done {
-                style::accent(cx)
-            } else {
-                style::faint_text(cx)
-            })
+            .text_color(status_color(status, cx))
             .into_any_element(),
     }
 }

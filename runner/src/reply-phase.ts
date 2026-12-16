@@ -74,7 +74,7 @@ import {
   endTurnAccepted, endTurnAddedArchive, endTurnAddedSnooze, endTurnAsksForMessage, endTurnIsOneReply, endTurnMessageStands, endTurnOwesReply,
   endTurnRefusedAway, endTurnRefusedRepeat, endTurnRefusedUnread, endTurnRefusedUnreadNextPrompt, withoutAway, endTurnTaken, endTurnWantsReply, needsFromText, needsFromTool, replyWithoutRepeat, splitReplySection,
   summaryFromTool, summaryMarkdown, type Needs,
-  ANSWER_DESCRIPTION_REQUIRED, askWhenFromTool,
+  ANSWER_DESCRIPTION_REQUIRED, APPROVAL_CHOICES_REQUIRED, askWhenFromTool, isMissingApprovalChoices,
 } from './needs.ts';
 
 export const REPLY_FIELDS = [
@@ -271,7 +271,10 @@ export function moveReply(s: ReplyState, e: ReplyEvent): ReplyMove {
     case 'call': {
       // Overlapping calls can arrive before either refusal. Never save an
       // incomplete set of options as the next call's fallback.
-      const before = hasUndescribedOptions(s.call.input) ? s.call.before : s.call.input;
+      // A saved task may have supplied an accepted card's choices.
+      const incomplete = hasUndescribedOptions(s.call.input) ||
+        (s.kind === 'working' && needsFromTool(s.call.input)?.asks?.some(isMissingApprovalChoices));
+      const before = incomplete ? s.call.before : s.call.input;
       return ok({ ...s, call: { input: e.input, before, by: e.by, itemId: e.itemId } });
     }
     case 'result':
@@ -336,7 +339,7 @@ function result(s: Exclude<ReplyState, { kind: 'odd' }>, e: Extract<ReplyEvent, 
   if (!e.ok && endTurnRefusedUnreadNextPrompt(r) && !took) return ok({ kind: 'yielding', call: { ...s.call, input: s.call.before }, said: s.said });
   // A first refusal can otherwise become the fallback card. Check the raw
   // options too, since some providers give only a generic validation error.
-  if (!e.ok && (e.text.includes(ANSWER_DESCRIPTION_REQUIRED) || hasUndescribedOptions(s.call.input))) {
+  if (!e.ok && (e.text.includes(APPROVAL_CHOICES_REQUIRED) || e.text.includes(ANSWER_DESCRIPTION_REQUIRED) || hasUndescribedOptions(s.call.input))) {
     return ok({ ...s, call: { ...s.call, input: s.call.before } });
   }
   // A refused repeat changes nothing: its archive once took effect under a

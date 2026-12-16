@@ -852,6 +852,21 @@ const NOT_TO_PRESS = /\b(?:delet(?:e|es|ed|ing|ion)|remov(?:e|es|ed|ing)|erase|w
 // Curly apostrophes as typed on a phone or by some models, markdown links as
 // their words, and bold or italics, so they don't hide the words.
 const plain = (s: string) => s.replace(/[‘’]/g, "'").replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`]/g, '').trim();
+
+// Only direct go-aheads. A step or a request for information can take
+// free text ("Send me the URL?", "Can I get your address?").
+export const APPROVAL_CHOICES_REQUIRED = 'Not ended: this approval needs choices.';
+const ASKS_PERMISSION = /^(?:shall i|should i|want me to|do you want me to|would you like me to|ok(?:ay)? (?:to|if))\b/i;
+const APPROVAL_ACTION = /^(?:(?:(?:can|may) i|ready to|is it ok(?:ay)? to) )?(?:merge|land|deploy|publish|release|send(?! (?:me|over|(?:a |the )?(?:screenshot|photo|recording|log|file))\b)|post(?! .*\bhere\b)|push|ship|install|run(?! .*\bpaste\b)|spend|buy|pay|delete|approve|go ahead|proceed)\b/i;
+export function isMissingApprovalChoices(ask: Ask): boolean {
+  if ((ask.options?.length ?? 0) >= 2) return false;
+  const source = plain(ask.action + ' ' + (ask.why ?? ''));
+  const end = source.indexOf('?');
+  if (end < 0) return false;
+  const question = source.slice(0, end).split(/(?<=[.!])\s+/).at(-1) ?? '';
+  return ASKS_PERMISSION.test(question) || APPROVAL_ACTION.test(question);
+}
+
 export function handsOverAStep(asks: Ask[]): boolean {
   // An ask that opens a review is a pick; the card's other asks still count.
   const steps = asks.filter((a) => !a.links?.some((l) => l.url.startsWith('review:')) && !NOT_TO_PRESS.test(plain([a.action, a.why, ...(a.optionNotes ?? [])].join(' '))));

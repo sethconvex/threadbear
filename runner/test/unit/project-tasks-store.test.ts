@@ -52,7 +52,7 @@ function fakeConvex() {
   return { rows, calls, source, notify, fail: (f: boolean) => (failing = f) };
 }
 
-function make(opts: { source?: () => TasksSource | undefined; home?: string; on?: boolean } = {}) {
+function make(opts: { source?: () => TasksSource | undefined; home?: string; on?: boolean; workspace?: boolean } = {}) {
   const sent: Notification[] = [];
   const clock = new FakeClock();
   const home = opts.home ?? tmpDir();
@@ -61,6 +61,7 @@ function make(opts: { source?: () => TasksSource | undefined; home?: string; on?
     clock,
     log: nullLogger,
     on: () => opts.on !== false,
+    workspace: () => opts.workspace === true,
     publish: (n) => sent.push(n),
     source: opts.source ?? (() => undefined),
     projectExists: (id) => id === 'p1' || id === 'p2',
@@ -633,4 +634,94 @@ test("dropping a task whose subtask would go over a task's size once closed is r
   assert.ok(size() > 24 * 1024 - 30 && size() <= 24 * 1024, `child is ${size()} bytes`);
   assert.throws(() => store.update(parent.id, { state: 'dropped' }), /bytes in all/);
   assert.equal(store.get(parent.id)!.state, 'todo', 'nothing changed');
+});
+
+test('workspace capture, several projects, local activity and comments survive restart', async () => {
+  const { store, home } = make({ workspace: true });
+  const rpc = taskMethods(store);
+  const { task } = rpc['tasks.create']({ title: 'Record a clip', tags: [' Audio ', 'Audio'] }) as { task: ProjectTask };
+  assert.equal(task.projectId, 'unfiled');
+  assert.equal(task.list, 'Backlog');
+  assert.deepEqual(task.tags, ['Audio']);
+  assert.deepEqual(task.threadIds, []);
+  store.update(task.id, { projectIds: ['p1', 'p2'], state: 'doing', by: 'agent', addThread: 'first', comment: 'Test short clips first' });
+  assert.equal(store.list({ projectId: 'p2' }).length, 1);
+  assert.throws(() => store.update(task.id, { projectIds: ['unknown'] }), /No project/);
+  assert.throws(() => store.update(task.id, { comment: '   ' }), /empty/);
+  rpc['tasks.update']({ taskId: task.id, comment: 'From phone next' });
+  const reopened = make({ home, workspace: true }).store;
+  const log = await reopened.activity({ taskId: task.id });
+  assert.deepEqual(
+    log.items.map((i) => i.kind),
+    ['created', 'updated', 'comment', 'comment'],
+  );
+  assert.match(log.items[1].body, /In progress/);
+  assert.deepEqual(
+    (await reopened.activity({ threadId: 'first' })).items.map((i) => i.by),
+    ['agent', 'agent'],
+  );
+  assert.equal(reopened.get(task.id)?.state, 'doing');
+  assert.equal(reopened.get(task.id)?.threadIds.length, 1);
+  assert.throws(() => taskMethods(make().store)['tasks.create']({ title: 'Off' }), /projectId/);
+});
+
+test('activity uploads with the change once, even across an offline restart', async () => {
+  const cx = fakeConvex();
+  cx.source.apiVersion = 141;
+  const { store, home } = make({ workspace: true, source: () => cx.source });
+  store.start();
+  await settle();
+  cx.fail(true);
+  const t = store.create({ projectId: 'p1', title: 'Test', by: 'agent', threadId: 'th' });
+  for (let i = 0; i < 24; i++) store.update(t.id, { comment: 'Note ' + i });
+  await settle();
+  store.stop();
+  cx.fail(false);
+  const after = make({ workspace: true, home, source: () => cx.source }).store;
+  after.start();
+  await settle();
+  await after.flush();
+  const acts = cx.calls.flatMap((c) => c.tasks.flatMap((t) => (t as { activity?: { id: string }[] }).activity ?? []));
+  assert.equal(acts.length, 25);
+  assert.equal(new Set(acts.map((a) => a.id)).size, 25);
+  assert.equal(cx.rows.get(t.id)?.rev, 2);
+  after.stop();
+});
+
+test('task references use current project membership and refuse ambiguous numbers', () => {
+  const { store } = make({ workspace: true });
+  const first = store.create({ projectId: 'p1', title: 'First', by: 'you' });
+  const second = store.create({ projectId: 'p2', title: 'Second', by: 'you' });
+  store.update(first.id, { projectIds: ['p2'] });
+  assert.equal(store.find('#1', 'p1'), undefined);
+  assert.throws(() => store.find('#1', 'p2'), /Use its id/);
+  assert.equal(store.find(second.id, 'p2')?.title, 'Second');
+});
+
+test('unlinking a mistaken task match sticks across restarts and automatic edits', async () => {
+  const { store, home } = make({ workspace: true });
+  const task = store.create({ projectId: 'p1', title: 'Offline capture', by: 'agent', threadId: 'wrong' });
+  taskMethods(store)['tasks.update']({ taskId: task.id, removeThread: 'wrong' });
+  const copy = make({ workspace: true, home }).store;
+  assert.deepEqual(copy.get(task.id)?.threadIds, []);
+  assert.match((await copy.activity({ taskId: task.id })).items.at(-1)!.body, /Unlinked/);
+  assert.throws(() => copy.update(task.id, { by: 'librarian', addThread: 'wrong' }), /unlinked/);
+  assert.throws(() => copy.update(task.id, { by: 'agent', addThread: 'wrong', state: 'done' }), /unlinked/);
+  assert.equal(copy.get(task.id)?.state, 'todo');
+  assert.deepEqual(copy.update(task.id, { addThread: 'wrong' }).threadIds, ['wrong']);
+});
+
+test('the Tasks brief separates ongoing work from optional suggestions, including when a task is linked', () => {
+  const { store } = make({ workspace: true });
+  const work = store.create({ projectId: 'p1', title: 'Add offline support', by: 'you', threadId: 'linked' });
+  for (const id of ['new', 'linked']) {
+    const brief = store.threadBrief(id) ?? '';
+    assert.match(brief, /substantial/i);
+    assert.match(brief, /independent/i);
+    assert.match(brief, /this turn/i);
+    assert.match(brief, /Needs you/);
+    assert.match(brief, /end_turn\.next/);
+    assert.match(brief, /list_tasks/);
+    assert.equal(brief.includes(work.id), id === 'linked');
+  }
 });

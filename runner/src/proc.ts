@@ -9,6 +9,17 @@ import { unwrapped } from './background.ts';
 import { parseProcesses, powershellPath, win32Helper } from './win32-helper.ts';
 import crypto from 'node:crypto';
 
+// A CLI can update outside Threadbear, by swapping a symlink or writing
+// in place. Follow the link so a login scan sees either kind of change.
+export function cliBinaryKey(bin: string): string {
+  try {
+    const st = fs.statSync(bin);
+    return `${bin}:${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  } catch {
+    return bin;
+  }
+}
+
 // A process group, with its leader's start time so a recycled pid is never
 // mistaken for it. lstart is '' when the leader had already exited when the
 // group was noted. started is its clock-proof start on Linux (see Started).

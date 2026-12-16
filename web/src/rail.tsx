@@ -66,6 +66,7 @@ export function Rail({ token, route }: { token: string; route: Route }) {
         <span className="word">Threads</span>
         {waiting ? <b>{waiting}</b> : null}
       </a>
+      {runners?.some((r) => r.taskWorkspace) ? view('tasks', 'Tasks', <Icon.CircleCheck />) : null}
       {view('scheduled', 'Scheduled', <Icon.Clock />, active)}
       {view('projects', 'Projects', <Icon.Stack />)}
       <span className="grow" />

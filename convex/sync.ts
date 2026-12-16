@@ -9,7 +9,7 @@ import { ConvexError, v, type GenericValidator } from 'convex/values';
 import { internalMutation, internalQuery, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
-import { messageButton, projectTask, resetHint, runnerDefaults, screenKept, threadFields, updateFailedValidator, usagePool, usageResets, userPrefsPatch, userPrefsSnapshot, views } from './schema';
+import { messageButton, projectTask, taskActivityItem, taskActivityPage, resetHint, runnerDefaults, screenKept, threadFields, updateFailedValidator, usagePool, usageResets, userPrefsPatch, userPrefsSnapshot, views } from './schema';
 import { API_VERSION } from './version';
 import { badProjectTask, MAX_TASK_BYTES_PER_RUNNER, MAX_TASKS_PER_CALL, MAX_TASKS_PER_RUNNER, TASK_DOC_MAX, taskBytes } from '../runner/src/project-task-limits';
 import { endpointProblem } from './webPushEndpoint';
@@ -1900,6 +1900,7 @@ export const heartbeat = mutation({
       // Its own screen (API 132, experiment runnerScreens): checked by
       // screenOf below, never refused.
       screen: v.optional(screenSent),
+      taskWorkspace: v.optional(v.boolean()),
     }),
     // A box stopped by its save (runner/src/box-save.ts SaveHold): this
     // heartbeat makes no work, so it doesn't mark the box as holding any.
@@ -1980,7 +1981,7 @@ export const heartbeat = mutation({
     const { machineId, ...sent } = runner;
     runner = sent;
     if (caller.box) {
-      const { rpcUrl: _rpcUrl, ...rest } = runner;
+      const { rpcUrl: _rpcUrl, taskWorkspace: _workspace, ...rest } = runner;
       runner = rest;
     }
     if (boxRow) {
@@ -1991,6 +1992,11 @@ export const heartbeat = mutation({
     }
     const box = boxRow ? { box: { serviceId: boxRow.serviceId } } : existing?.box ? { box: existing.box } : {};
     const row = { ...runner, name, lastSeenAt: Date.now(), ...(caller.owner ? { byOwner: true } : {}), ...box };
+    if (!!existing?.taskWorkspace !== !!runner.taskWorkspace) {
+      const optIn = await ctx.db.query('taskWorkspaces').withIndex('by_runnerId', (q) => q.eq('runnerId', runner.runnerId)).unique();
+      if (runner.taskWorkspace && !optIn) await ctx.db.insert('taskWorkspaces', { runnerId: runner.runnerId });
+      if (!runner.taskWorkspace && optIn) await ctx.db.delete('taskWorkspaces', optIn._id);
+    }
     // Presence is setPresence's to change; a heartbeat keeps it.
     if (existing) await ctx.db.replace(existing._id, { ...row, wakesSeeded: true, ...(existing.atMac !== undefined ? { atMac: existing.atMac, atMacAt: existing.atMacAt } : {}) });
     else await ctx.db.insert('runners', { ...row, wakesSeeded: true });
@@ -5443,7 +5449,7 @@ export async function purgeRunnerRows(ctx: MutationCtx, runnerId: string): Promi
     if (rows === 0) await dropThread(ctx, t.threadId, t);
     return false;
   }
-  for (const table of ['threadIndex', 'runnerRequests', 'schedules', 'projects', 'projectHeads', 'projectNotes', 'accounts', 'runnerLogins'] as const) {
+  for (const table of ['threadIndex', 'runnerRequests', 'schedules', 'projects', 'projectHeads', 'projectNotes', 'accounts', 'runnerLogins', 'taskWorkspaces'] as const) {
     if (spent()) return false;
     for await (const r of ctx.db.query(table).withIndex('by_runnerId', (q: any) => q.eq('runnerId', runnerId)) as AsyncIterable<Doc<typeof table>>) {
       read(r);
@@ -5469,6 +5475,11 @@ export async function purgeRunnerRows(ctx: MutationCtx, runnerId: string): Promi
     await deleteIfUnused(ctx, icon.storageId);
     if (spent()) return false;
   }
+  for await (const item of ctx.db.query('taskActivity').withIndex('by_runner_task', (q) => q.eq('runnerId', runnerId))) {
+    read(item);
+    await ctx.db.delete('taskActivity', item._id);
+    if (spent()) return false;
+  }
   // Its projects' tasks (API 122, Daybreak 231), and their counts once
   // they're all gone, so a key made again for the id counts afresh.
   let gone = 0;
@@ -5484,7 +5495,7 @@ export async function purgeRunnerRows(ctx: MutationCtx, runnerId: string): Promi
     }
   }
   const storage = await ctx.db.query('runnerStorage').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
-  if (storage && (storage.taskRows !== undefined || storage.taskBytes !== undefined || storage.taskCountFull !== undefined)) await ctx.db.patch('runnerStorage', storage._id, { taskRows: undefined, taskBytes: undefined, taskCountFull: undefined });
+  if (storage && (storage.taskRows !== undefined || storage.taskBytes !== undefined || storage.taskCountFull !== undefined || storage.taskActivityBytes !== undefined)) await ctx.db.patch('runnerStorage', storage._id, { taskRows: undefined, taskBytes: undefined, taskCountFull: undefined, taskActivityBytes: undefined });
   // One row each. Its figures too: runnerStats is read whole (lib.ts).
   for (const table of ['runnerStats', 'viewCounts', 'runners'] as const) {
     const row = await ctx.db.query(table).withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).first();
@@ -5500,7 +5511,7 @@ export async function purgeRunnerRows(ctx: MutationCtx, runnerId: string): Promi
 // by hand, dry run unless told otherwise. It says which rows and how many,
 // never what was in them. Nothing changes for a runner: what it remembers
 // sending is unaffected, so it re-sends nothing. The owner key's only.
-const SCRUB_TABLES = ['messages', 'threads', 'threadIndex', 'projects', 'schedules', 'accounts', 'commands', 'replyImages', 'shareImages', 'pools', 'runners', 'tokens', 'runnerKeys', 'runnerStats', 'projectIcons', 'projectHeads', 'projectNotes', 'eventBodies', 'projectTasks'] as const;
+const SCRUB_TABLES = ['messages', 'threads', 'threadIndex', 'projects', 'schedules', 'accounts', 'commands', 'replyImages', 'shareImages', 'pools', 'runners', 'tokens', 'runnerKeys', 'runnerStats', 'projectIcons', 'projectHeads', 'projectNotes', 'eventBodies', 'projectTasks', 'taskActivity'] as const;
 
 function sameOr<T extends Record<string, any>>(doc: T, next: T): T {
   return Object.keys({ ...doc, ...next }).every((k) => doc[k] === next[k]) ? doc : next;
@@ -5648,8 +5659,70 @@ export const projectTasks = query({
   },
 });
 
+// Activity lives outside projectTasks so a single comment doesn't invalidate
+// the list or overwrite a task being edited on another machine. The cursor
+// uses the time written here, including its fractional part, so two changes
+// made in the same millisecond don't straddle a page and disappear.
+type TaskActivity = typeof taskActivityItem.type;
+export async function listTaskActivity(ctx: QueryCtx, runnerId: string, taskId?: string, threadId?: string, before?: string) {
+  if (!!taskId === !!threadId || (before !== undefined && !Number.isFinite(Number(before)))) throw new ConvexError({ kind: 'badArgs', message: 'Choose one task or thread.' });
+  const end = before === undefined ? Number.MAX_VALUE : Number(before);
+  const query = taskId
+    ? ctx.db.query('taskActivity').withIndex('by_runner_task', (q) => q.eq('runnerId', runnerId).eq('taskId', taskId).lt('_creationTime', end))
+    : ctx.db.query('taskActivity').withIndex('by_runner_thread', (q) => q.eq('runnerId', runnerId).eq('threadId', threadId).lt('_creationTime', end));
+  const rows = await query.order('desc').take(201);
+  const items = rows.slice(0, 200).reverse().map(({ _id, _creationTime, runnerId: _runnerId, ...item }) => item);
+  return { items, ...(rows.length > 200 ? { before: String(rows[199]!._creationTime) } : {}) };
+}
+
+export const taskActivity = query({
+  args: { key: v.string(), runnerId: v.string(), taskId: v.optional(v.string()), threadId: v.optional(v.string()), before: v.optional(v.string()) },
+  returns: taskActivityPage,
+  handler: async (ctx, { key, runnerId, taskId, threadId, before }) => {
+    const caller = await runnerAuth(ctx, key, 'taskActivity');
+    await actAs(ctx, caller, runnerId);
+    return listTaskActivity(ctx, runnerId, taskId, threadId, before);
+  },
+});
+
+function checkTaskActivity(taskId: string, items: TaskActivity[]) {
+  if (items.length > 20) throw new ConvexError({ kind: 'badArgs', message: 'Send at most 20 changes per task.' });
+  for (const item of items) {
+    if (item.taskId !== taskId || !item.id || item.id.length > 200 || !isIsoTime(item.createdAt) || (item.threadId !== undefined && (!item.threadId || item.threadId.length > 200))) {
+      throw new ConvexError({ kind: 'badArgs', message: 'Invalid task activity.' });
+    }
+    if (!item.body.trim() || item.body.length > 2000) throw new ConvexError({ kind: 'badArgs', message: 'Write 1 to 2,000 characters.' });
+  }
+}
+
+// A runner key has a separate 16 MiB allowance, including per-row overhead.
+// Refuse the whole change if no room remains, before writing the task itself.
+async function appendTaskActivity(ctx: MutationCtx, runnerId: string, items: TaskActivity[], owner: boolean) {
+  if (!items.length) return true;
+  const fresh = new Map<string, TaskActivity>();
+  for (const item of items) {
+    const found = await ctx.db.query('taskActivity').withIndex('by_runner_id_task', (q) => q.eq('runnerId', runnerId).eq('id', item.id).eq('taskId', item.taskId)).first();
+    if (!found) fresh.set(item.id, { ...item, body: clean(item.body) });
+  }
+  if (!owner && fresh.size) {
+    const storage = await ctx.db.query('runnerStorage').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
+    const taskActivityBytes = [...fresh.values()].reduce((sum, item) => sum + taskBytes(item) + 256, storage?.taskActivityBytes ?? 0);
+    if (!storage || taskActivityBytes > 16 * 1024 * 1024) return false;
+    await ctx.db.patch('runnerStorage', storage._id, { taskActivityBytes });
+  }
+  for (const item of fresh.values()) await ctx.db.insert('taskActivity', { runnerId, ...item });
+  return true;
+}
+
+export async function recordPhoneActivity(ctx: MutationCtx, runnerId: string, taskId: string, kind: TaskActivity['kind'], body: string) {
+  const item: TaskActivity = { id: crypto.randomUUID(), taskId, kind, body: clean(body.trim()), by: 'you', createdAt: new Date().toISOString() };
+  checkTaskActivity(taskId, [item]);
+  await ctx.db.insert('taskActivity', { runnerId, ...item });
+  return item;
+}
+
 export const putProjectTasks = mutation({
-  args: { key: v.string(), runnerId: v.string(), tasks: v.array(v.object({ task: projectTask, baseRev: v.optional(v.number()) })), adopt: v.optional(v.boolean()) },
+  args: { key: v.string(), runnerId: v.string(), tasks: v.array(v.object({ task: projectTask, baseRev: v.optional(v.number()), activity: v.optional(v.array(taskActivityItem)) })), adopt: v.optional(v.boolean()) },
   returns: v.array(v.object({ id: v.string(), rev: v.optional(v.number()), conflict: v.optional(projectTask), full: v.optional(v.boolean()) })),
   handler: async (ctx, { key, runnerId, tasks, adopt }) => {
     const caller = await runnerAuth(ctx, key, 'putProjectTasks');
@@ -5657,7 +5730,8 @@ export const putProjectTasks = mutation({
     await actAs(ctx, caller, runnerId);
     // Every task checked before any is written, or a bad one late in the
     // batch would leave the counts read for nothing.
-    for (const { task } of tasks) {
+    for (const { task, activity } of tasks) {
+      if (activity) checkTaskActivity(task.id, activity);
       const problem = badProjectTask(task);
       if (problem) throw new ConvexError({ kind: 'badArgs', message: `Task ${task.id}: ${problem}` });
     }
@@ -5670,7 +5744,7 @@ export const putProjectTasks = mutation({
     // rather than read past what a call may.
     let read = 0;
     const out: { id: string; rev?: number; conflict?: typeof projectTask.type; full?: boolean }[] = [];
-    for (const { task, baseRev } of tasks) {
+    for (const { task, baseRev, activity } of tasks) {
       const row = await ctx.db.query('projectTasks').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', task.id)).unique();
       if (row && !caller.owner && (read += docBytes(row)) > TASK_READ_BYTES) throw new ConvexError({ kind: 'badArgs', message: 'Those tasks are more than one call may read: send fewer at a time' });
       if (row) {
@@ -5681,14 +5755,14 @@ export const putProjectTasks = mutation({
         if (adopt || baseRev !== stored.rev) { out.push({ id: task.id, conflict: stored }); continue; }
         const next = { ...task, rev: stored.rev + 1 };
         const grew = taskBytes(next) - taskBytes(stored);
-        if (!fits(0, grew)) { out.push({ id: task.id, full: true }); continue; }
+        if (!fits(0, grew) || (activity && !(await appendTaskActivity(ctx, runnerId, activity, caller.owner)))) { out.push({ id: task.id, full: true }); continue; }
         await ctx.db.replace('projectTasks', row._id, { runnerId, ...next });
         bytes += grew;
         out.push({ id: task.id, rev: next.rev });
       } else {
         const next = { ...task, rev: 1 };
         const size = taskBytes(next);
-        if (!fits(1, size)) { out.push({ id: task.id, full: true }); continue; }
+        if (!fits(1, size) || (activity && !(await appendTaskActivity(ctx, runnerId, activity, caller.owner)))) { out.push({ id: task.id, full: true }); continue; }
         await ctx.db.insert('projectTasks', { runnerId, ...next });
         rows++;
         bytes += size;

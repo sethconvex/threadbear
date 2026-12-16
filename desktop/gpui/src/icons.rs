@@ -124,6 +124,7 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "star.slash" => IconName::StarOff,
         "tray" => IconName::Inbox,
         "tray.and.arrow.up" => IconName::ArchiveRestore,
+        "infinity" => return Some(Icon::default().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2"><path d="M12 12C9 8 8 7 6 7a5 5 0 0 0 0 10c4 0 8-10 12-10a5 5 0 1 1 0 10c-2 0-3-1-6-5Z"/></svg>"#)),
         "bolt" => IconName::Zap,
         "moon" | "moon.zzz" => IconName::Moon,
         "archivebox" => IconName::Archive,

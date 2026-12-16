@@ -3117,10 +3117,91 @@ test('markSeen on an already-seen thread is a no-op and does not emit thread.upd
 
 
 
-test('opening the picker refreshes Codex in the background and shares recent reads', async () => {
+test('Persistent once follows one local Codex message, never a steering message or another provider', () => {
+  const accounts = new FakeAccounts(withCodex([{ id: 'astra', model: 'astra', title: 'Astra', effortLevels: ['high', 'persistent'] }]));
+  const h = makeHarness(tmpDir(), {}, { accounts });
+  const { thread } = create(h, { accountId: 'codex-main', model: 'astra', effort: 'high', persistentOnce: true });
+  const s = h.codex.last;
+  assert.equal(s.sent[0].persistentOnce, true);
+  s.init();
+  assert.throws(() => h.runner.send(thread.id, 'steer', [], { persistentOnce: true }), /running/);
+  s.result('interrupted');
+  h.runner.send(thread.id, 'ordinary');
+  assert.equal(s.sent.at(-1)?.persistentOnce, undefined);
+  assert.equal(h.runner.get(thread.id).effort, 'high');
+  s.result();
+  h.runner.send(thread.id, 'one more', [], { persistentOnce: true });
+  assert.equal(s.sent.at(-1)?.persistentOnce, true);
+  const other = create(h, { persistentOnce: true });
+  assert.equal(h.adapter.last.sent[0].persistentOnce, undefined);
+  assert.ok(h.events(other.thread.id).some(e => e.type === 'system.note' && e.text.includes('Persistent')));
+});
+
+test('Persistent once checks the new default after clearing an explicit model', () => {
+  const accounts = new FakeAccounts(withCodex([
+    { id: 'astra', model: 'astra', title: 'Astra', effortLevels: ['high', 'persistent'] },
+    { id: 'gpt-6.1-sol', model: 'gpt-6.1-sol', title: 'Sol', effortLevels: ['high'] },
+  ]));
+  const h = makeHarness(tmpDir(), {}, { accounts });
+  const { thread } = create(h, { accountId: 'codex-main', model: 'astra' });
+  const s = h.codex.last;
+  s.init(undefined, 'astra');
+  s.result();
+  h.runner.update({ threadId: thread.id, model: null });
+  h.runner.send(thread.id, 'ordinary', [], { persistentOnce: true });
+  assert.equal(s.sent.at(-1)?.persistentOnce, undefined);
+});
+
+test('Persistent once survives a fresh retry of the same message after a missing Codex session', async () => {
+  const accounts = new FakeAccounts(withCodex([{ id: 'astra', model: 'astra', title: 'Astra', effortLevels: ['high', 'persistent'] }]));
+  const h = makeHarness(tmpDir(), {}, { accounts });
+  const { thread } = await folderGone(h, { accountId: 'codex-main', model: 'astra' }, h.codex);
+  h.runner.send(thread.id, 'keep checking', [], { persistentOnce: true });
+  await tick();
+  const resumed = h.codex.last;
+  assert.equal(resumed.sent[0].persistentOnce, true);
+  resumed.sink.exited(new SessionNotFoundError('gone'));
+  await tick();
+  assert.notEqual(h.codex.last, resumed);
+  assert.equal(h.codex.last.sent[0].persistentOnce, true);
+});
+
+test('Send fast once follows only the requested turn and provider', () => {
+  const home = tmpDir();
+  fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ experiments: { sendFastOnce: true } }));
+  const accounts = new FakeAccounts();
+  accounts.learn('claude-3', { models: [{ id: 'opus', model: 'claude-opus-5-5', title: 'Opus', supportsFastMode: true }] });
+  const h = makeHarness(home, {}, { accounts });
+  const { thread } = create(h, { model: 'opus', fastOnce: 'claude' });
+  const s = h.adapter.last;
+  assert.equal(s.sent[0].fastOnce, true);
+  s.init();
+  assert.throws(() => h.runner.send(thread.id, 'steer', [], { fastOnce: 'claude' }), /running/);
+  s.result('interrupted');
+  h.runner.send(thread.id, 'ordinary');
+  assert.equal(s.sent.at(-1)?.fastOnce, undefined);
+  s.result();
+  h.runner.send(thread.id, 'other billing', [], { fastOnce: 'codex' });
+  assert.equal(s.sent.at(-1)?.fastOnce, undefined);
+  assert.ok(h.events(thread.id).some(e => e.type === 'system.note' && e.text.includes('Fast')));
+  s.result();
+  h.runner.send(thread.id, 'fast again', [], { fastOnce: 'claude' });
+  assert.equal(s.sent.at(-1)?.fastOnce, true);
+});
+
+test('Send fast once cannot enable paid speed when the experiment is off', () => {
+  const accounts = new FakeAccounts();
+  accounts.learn('claude-3', { models: [{ id: 'opus', model: 'claude-opus-5-5', title: 'Opus', supportsFastMode: true }] });
+  const h = makeHarness(tmpDir(), {}, { accounts });
+  create(h, { model: 'opus', fastOnce: 'claude' });
+  assert.equal(h.adapter.last.sent[0].fastOnce, undefined);
+});
+
+test('opening the picker refreshes Claude and Codex in the background and shares recent reads', async () => {
   const h = makeHarness(undefined, {}, { accounts: new FakeAccounts(withCodex()) });
   let reads = 0;
-  h.adapter.models = () => { throw new Error('unexpected Claude probe'); };
+  const claude: string[] = [];
+  h.adapter.models = async (a) => (claude.push(a.id), [{ id: 'opus', model: 'opus', title: 'Opus' }]);
   h.codex.models = async () => { reads++; return [{ id: 'new', title: 'New', model: 'new' }]; };
   h.runner.refreshPickerModels();
   h.runner.refreshPickerModels();
@@ -3136,4 +3217,47 @@ test('opening the picker refreshes Codex in the background and shares recent rea
   h.runner.refreshPickerModels();
   await tick();
   assert.equal(reads, 2);
+  assert.deepEqual(claude, ['claude-main', 'claude-3', 'claude-main', 'claude-3']);
+  assert.equal(h.runner.hello().accounts.find((a) => a.id === 'claude-3')?.models?.[0].id, 'opus');
+});
+
+test('OpenCode choices reach the picker while the same probe is still reading effort levels', async () => {
+  const opencode = new FakeAdapter('opencode');
+  const h = makeHarness(undefined, {}, {
+    adapters: { opencode },
+    accounts: new FakeAccounts([{ id: 'opencode-main', provider: 'opencode', title: 'OpenCode', configDir: '/tmp/open' }]),
+  });
+  // Another account update just went out, as happens during startup.
+  h.runner.learnAccount('opencode-main', { defaultModel: 'open/new' });
+  h.notes.length = 0;
+  const choice = { id: 'open/new', model: 'open/new', title: 'New' };
+  const levels = Promise.withResolvers<ModelChoice[]>();
+  const unchecked = new Set([choice.id, 'later']);
+  const later: ModelChoice = { id: 'later', model: 'later', title: 'Later', effortLevels: ['low'] };
+  let reads = 0;
+  opencode.models = async (_a, _signal, publish) => {
+    reads++;
+    publish?.([choice, later], new Set(unchecked));
+    const result = await levels.promise;
+    publish?.(result, unchecked);
+    return result;
+  };
+  h.runner.refreshPickerModels();
+  await tick();
+  const login = () => h.runner.hello().accounts[0];
+  assert.deepEqual(login().models?.[0], choice);
+  assert.equal(h.runner.checkSettings(login(), choice.id, 'high').effort, 'high');
+  assert.equal(h.runner.checkSettings(login(), choice.id, 'persistent').effort, undefined);
+  const updates = () => h.notes.filter((n) => n.method === 'accounts.updated');
+  assert.equal(updates().length, 1);
+  const sameProbe = h.runner.probeModels();
+  unchecked.delete(choice.id);
+  levels.resolve([{ ...choice, effortLevels: ['high'] }, later]);
+  await sameProbe;
+  assert.equal(reads, 1);
+  assert.equal(updates().length, 2);
+  assert.deepEqual(login().models?.[0].effortLevels, ['high']);
+  assert.equal(h.runner.checkSettings(login(), choice.id, 'low').effort, undefined);
+  // The probe ended before checking the other model's cached options.
+  assert.equal(h.runner.checkSettings(login(), later.id, 'high').effort, 'high');
 });

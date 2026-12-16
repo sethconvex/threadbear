@@ -101,7 +101,7 @@ test("a worktree named by its 8.3 short path is still its main checkout: git wri
   const found = claudeCommands(main, dir.long);
   assert.ok(found);
   trust.trustClaude(main, found.hash);
-  assert.deepEqual(trust.checkClaude(shortWt), { trusted: true });
+  assert.equal(trust.checkClaude(shortWt).trusted, true);
 });
 
 test('sameSubfolder relates a cwd and a checkout whichever spelling each has', { skip: IS_WINDOWS ? false : 'Needs Windows' }, (t) => {

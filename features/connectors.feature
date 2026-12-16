@@ -22,3 +22,12 @@ Feature: Settings › Connectors
     When every service on the gateway is signed in
     Then Settings › Connectors lists "Sentry: Signed in"
     And Settings › Connectors doesn't list "Can't reach mac-mini: timed out."
+
+  @connectors.panel
+  Scenario: Shared tools sit alongside the existing gateway
+    When I open Settings on "connectors"
+    Then Settings › Connectors lists "Shared connections"
+    And Settings › Connectors lists "Gmail · Personal"
+    And Settings › Connectors lists "Gmail · Personal · Same account in Codex [Apply]"
+    And Settings › Connectors lists "List labels"
+    And Settings › Connectors lists "Notion: Signed in"

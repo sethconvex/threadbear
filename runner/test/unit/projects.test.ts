@@ -6,7 +6,7 @@ import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { checkSummary } from '../helpers/protocol-check.ts';
 import { Projects, drainProjectMethods, projectMethods, applyNoteEdits, BRIEF_MAX, NOTES_LONG, type ProjectHost } from '../../src/projects.ts';
 import { projectRouter, type PrimaryLink } from '../../src/handover.ts';
-import { Librarian, librarianMethods, saysNoFit, disclaims, mainCheckout, PICK_CHECKS_PER_LOOK, WAKE_RETRIES, WAKE_HAPPENED_SYSTEM, WAKE_TALK_SYSTEM, WAIT_MET_SYSTEM, SETTLE_MS, CATCH_UP_MS, CATCH_UP_MIN_CHARS, FIRST_MESSAGE_MS, SWEEP_MS, KEYWORDS_SYSTEM, QUESTIONS_SYSTEM, type LibrarianTasks } from '../../src/librarian.ts';
+import { Librarian, librarianMethods, saysNoFit, disclaims, mainCheckout, PICK_CHECKS_PER_LOOK, WAKE_RETRIES, WAKE_HAPPENED_SYSTEM, WAKE_TALK_SYSTEM, WAIT_MET_SYSTEM, SETTLE_MS, CATCH_UP_MS, CATCH_UP_MIN_CHARS, FIRST_MESSAGE_MS, SWEEP_MS, KEYWORDS_SYSTEM, QUESTIONS_SYSTEM, TASKS_FIRST_MS, TASKS_SWEEP_MS, STALE_MS, type LibrarianTasks } from '../../src/librarian.ts';
 import { ProjectTaskStore } from '../../src/project-tasks-store.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
 import { PROJECT_STEP_NUDGE } from '../../src/needs.ts';
@@ -2513,6 +2513,117 @@ test('with project tasks on, the librarian adds open questions and ticks them of
   assert.equal(store.get(qs[2].id)?.answer, 'Skip third');
 });
 
+// 5 to 11 Dec 2026: dated trip tasks and week-old questions sat open with
+// nobody closing them. Once a day the librarian puts a project's stale ones
+// to the model and closes those it says are settled, noting why.
+test('the librarian closes stale project tasks the model says are settled, and leaves the rest', async () => {
+  const tasksClock = new FakeClock();
+  let store!: ProjectTaskStore;
+  const prompts: GenerateParams[] = [];
+  let close: Record<string, unknown> = {};
+  const s = setup({
+    models: (p) => {
+      if (!p.prompt.includes('nobody has changed lately')) return reply({});
+      prompts.push(p);
+      return reply({ close });
+    },
+    tasks: (projects, home) => (store = new ProjectTaskStore({ home, clock: tasksClock, log: nullLogger, on: () => true, publish: () => {}, source: () => undefined, projectExists: (id) => Boolean(projects.find(id)) })),
+  });
+  const { h, projects } = s;
+  const p = projects.create({ title: 'Trip', goals: 'Film the videos', state: 'Back home, footage copied', by: 'mike' });
+  const flown = store.create({ projectId: p.id, title: 'Before you fly: packing', by: 'agent' });
+  const film = store.create({ projectId: p.id, title: 'Film the videos', by: 'agent' });
+  const q = store.create({ projectId: p.id, title: 'Which camera?', type: 'question', by: 'librarian' });
+  const dated = store.create({ projectId: p.id, title: 'Book the bus', due: '2026-10-27', by: 'agent' });
+  // Nothing is stale yet: no call.
+  h.clock.advance(TASKS_FIRST_MS);
+  await tick(6);
+  assert.equal(prompts.length, 0);
+  // A date with no hour includes that whole day in the runner's time zone.
+  const eligibleAt = new Date(2026, 9, 28, 0).getTime() + 12 * 3600_000;
+  h.clock.advance(eligibleAt - h.clock.now() - 1);
+  await tick(6);
+  await s.librarian.keepTasks();
+  assert.equal(prompts.length, 0);
+  h.clock.advance(1);
+  await s.librarian.keepTasks();
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0].prompt, /Book the bus/);
+  assert.doesNotMatch(prompts[0].prompt, /\): Film the videos/);
+  // A week on, all four; it closes the task and answers the question, leaves
+  // one, and a verdict for an id it wasn't shown or without a why is ignored.
+  // One changed meanwhile isn't touched.
+  h.clock.advance(STALE_MS);
+  await tick(6);
+  tasksClock.advance(1000);
+  close = { [flown.id]: { state: 'dropped', why: 'the trip is over' }, [q.id]: { state: 'done', why: 'Used the office Elgato' }, [film.id]: { state: 'done' }, [dated.id]: { state: 'done', why: 'Already booked' }, t_unknown: { state: 'done', why: 'x' } };
+  const real = s.librarian.keepTasks();
+  store.update(dated.id, { title: 'Book the bus home' });
+  await real;
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1].prompt, /Today: \d{4}-\d\d-\d\d\nProject "Trip"\nGoals: Film the videos\nState: Back home/);
+  assert.equal(store.get(flown.id)!.state, 'dropped');
+  assert.match(store.get(flown.id)!.details!, /Closed by the librarian on \d{4}-\d\d-\d\d: the trip is over/);
+  assert.equal(store.get(q.id)!.state, 'done');
+  assert.equal(store.get(q.id)!.answer, 'Used the office Elgato');
+  assert.equal(store.get(film.id)!.state, 'todo');
+  assert.equal(store.get(dated.id)!.state, 'todo');
+  const entry = s.librarian.status().recent[0];
+  assert.equal(entry.reason, 'tasks');
+  assert.deepEqual(entry.projectIds, [p.id]);
+  assert.match(entry.text, /Closed 2 old tasks in Trip: "Before you fly: packing" \(the trip is over\)/);
+  // The one it left isn't asked about again the next day, unless it changes.
+  close = {};
+  h.clock.advance(TASKS_SWEEP_MS);
+  await s.librarian.keepTasks();
+  assert.equal(prompts.length, 3);
+  assert.doesNotMatch(prompts[2].prompt, /\): Film the videos/);
+  assert.match(prompts[2].prompt, /Book the bus home/);
+  s.librarian.stop();
+  const again = new Librarian({ host: h.runner, projects, models: { generate: async (p) => { prompts.push(p); return reply({}); } }, tasks: store, clock: h.clock, log: nullLogger, home: h.home });
+  again.start();
+  await again.keepTasks();
+  assert.equal(prompts.length, 3, 'a runner update keeps the seven-day cooldown');
+  again.stop();
+});
+
+test('stale task cleanup retries a malformed response and preserves full details', async () => {
+  let store!: ProjectTaskStore;
+  let close: unknown = null;
+  const { projects, librarian } = setup({
+    models: () => reply({ close }),
+    tasks: (projects, home) => (store = new ProjectTaskStore({ home, clock: new FakeClock(), log: nullLogger, on: () => true, publish: () => {}, source: () => undefined, projectExists: (id) => Boolean(projects.find(id)) })),
+  });
+  const projectId = projects.create({ title: 'Trip', by: 'mike' }).id;
+  const details = 'x'.repeat(2000);
+  const t = store.create({ projectId, title: 'Book tickets', details, by: 'agent', due: '2026-10-20' });
+  await librarian.keepTasks();
+  assert.equal(store.get(t.id)?.state, 'todo');
+  close = { [t.id]: { state: 'done', why: 'Tickets purchased' } };
+  await librarian.keepTasks();
+  assert.equal(store.get(t.id)?.state, 'done');
+  assert.equal(store.get(t.id)?.details, details);
+  assert.match(store.get(t.id)?.answer ?? '', /Tickets purchased/);
+  librarian.stop();
+});
+
+test('stale task cleanup leaves new subtasks alone even if they appeared during the look', async () => {
+  let store!: ProjectTaskStore;
+  let parentId = '';
+  const { projects, librarian } = setup({
+    models: () => reply({ close: { [parentId]: { state: 'dropped', why: 'Superseded' } } }),
+    tasks: (projects, home) => (store = new ProjectTaskStore({ home, clock: new FakeClock(), log: nullLogger, on: () => true, publish: () => {}, source: () => undefined, projectExists: (id) => Boolean(projects.find(id)) })),
+  });
+  const projectId = projects.create({ title: 'Trip', by: 'mike' }).id;
+  parentId = store.create({ projectId, title: 'Travel', by: 'agent', due: '2026-10-20' }).id;
+  const look = librarian.keepTasks();
+  const child = store.create({ projectId, title: 'Claim the refund', parentId, by: 'you' });
+  await look;
+  assert.equal(store.get(child.id)?.state, 'todo');
+  assert.equal(store.get(parentId)?.state, 'todo');
+  librarian.stop();
+});
+
 // Daybreak finding 219 (Codex's review of the fix): the librarian's state
 // comes from what a thread said, so it's held to that thread's access, as
 // the thread writing it itself would be.
@@ -2662,4 +2773,141 @@ test('a folder change allowed for one folder takes only that folder into the bri
   projects.update(p.id, { folders: [e, a], ceiling: 'full', foldersAdded: [a], foldersRemoved: [] });
   assert.deepEqual(projects.briefAt(p.id, 'full')?.folders, [a]);
   assert.equal(projects.record(p.id)?.briefCeiling, 'auto');
+});
+
+test('workspace librarian links only an open task shown for this project, once, with its reason', async () => {
+  let answer: unknown = {};
+  let store!: ProjectTaskStore;
+  const s = setup({
+    models: () => reply(answer),
+    tasks: (projects, home) =>
+      (store = new ProjectTaskStore({
+        home,
+        clock: new FakeClock(),
+        log: nullLogger,
+        on: () => true,
+        workspace: () => true,
+        publish: () => {},
+        source: () => undefined,
+        projectExists: (id) => Boolean(projects.find(id)),
+      })),
+  });
+  const { h, repo, create, finish, projects } = s;
+  const app = repo('dev/app');
+  const p = projects.create({ title: 'App', folders: [app], by: 'mike' });
+  const other = projects.create({ title: 'Other', by: 'mike' });
+  const t = store.create({ projectId: p.id, title: 'Restore saved drafts', by: 'you' });
+  const alien = store.create({ projectId: other.id, title: 'Also restore drafts', by: 'you' });
+  const { thread } = create('Fix saved drafts');
+  const pick = { projects: [p.id], reasons: { [p.id]: 'Fixes saved drafts' } };
+  answer = pick;
+  h.clock.advance(FIRST_MESSAGE_MS);
+  await tick(8);
+  answer = {
+    ...pick,
+    taskLinks: [
+      { id: t.id, reason: 'Reproduced on the phone' },
+      { id: t.id, reason: 'Again' },
+      { id: alien.id, reason: 'Wrong' },
+    ],
+  };
+  await finish(thread.id, [path.join(app, 'storage.ts')]);
+  h.clock.advance(SETTLE_MS);
+  await tick(8);
+  assert.deepEqual(store.get(t.id)?.threadIds, [thread.id]);
+  assert.equal(store.get(t.id)?.state, 'todo');
+  assert.deepEqual(store.get(alien.id)?.threadIds, []);
+  const events = await store.activity({ threadId: thread.id });
+  assert.deepEqual(
+    events.items.map((i) => i.kind),
+    ['updated', 'comment'],
+  );
+  assert.ok(events.items.every((i) => i.by === 'librarian'));
+});
+
+
+test('Tasks keeps ideas saved for later out of stale cleanup and attributes other closures', async () => {
+  let store!: ProjectTaskStore;
+  const prompts: string[] = [];
+  let close: Record<string, unknown> = {};
+  const s = setup({
+    models: (p) => {
+      if (!p.prompt.includes('nobody has changed lately')) return reply({});
+      prompts.push(p.prompt);
+      return reply({ close });
+    },
+    tasks: (projects, home) => (store = new ProjectTaskStore({
+      home, clock: new FakeClock(), log: nullLogger, on: () => true, workspace: () => true,
+      publish: () => {}, source: () => undefined, projectExists: (id) => Boolean(projects.find(id)),
+    })),
+  });
+  const p = s.projects.create({ title: 'Trip', by: 'mike' });
+  const saved = store.create({ projectId: p.id, list: 'Backlog', title: 'Try kayaking', by: 'you' });
+  const next = store.create({ projectId: p.id, list: 'Up next', title: 'Pack shoes', by: 'you' });
+  const old = store.create({ projectId: p.id, state: 'doing', title: 'Book a room', by: 'agent' });
+  close = Object.fromEntries([saved, next, old].map((t) => [t.id, { state: 'done', why: 'Room is booked' }]));
+  s.h.clock.advance(STALE_MS + TASKS_FIRST_MS);
+  await tick(8);
+  await s.librarian.keepTasks();
+  assert.match(prompts.join(' '), /Book a room/);
+  assert.doesNotMatch(prompts.join(' '), /Try kayaking|Pack shoes/);
+  assert.equal(store.get(saved.id)?.state, 'todo');
+  assert.equal(store.get(next.id)?.state, 'todo');
+  assert.equal(store.get(old.id)?.state, 'done');
+  const page = await store.activity({ taskId: old.id });
+  assert.equal(page.items.at(-1)?.by, 'librarian');
+  assert.equal(page.items.at(-1)?.body, 'Room is booked');
+});
+
+test('a confirmed condition in a completed report surfaces one task without opening a thread', async () => {
+  let store!: ProjectTaskStore;
+  const s = setup({
+    tasks: (_, home) => (store = new ProjectTaskStore({ home, clock: new FakeClock(), log: nullLogger, on: () => true, workspace: () => true, readyOn: () => true, publish: () => {}, source: () => undefined, projectExists: () => false })),
+    models: () => reply({}),
+    check: (p) => reply(p.prompt.includes('has moved') ? { ready: true, why: 'Bruce has moved hosts', temporary: false } : { ready: false }),
+  });
+  const t = store.create({ projectId: 'unfiled', title: 'Check the watcher after Bruce moves hosts', by: 'you', list: 'Backlog' });
+  const report = async (text: string) => {
+    s.create('Migration');
+    const session = s.h.adapter.sessions.at(-1)!;
+    session.init();
+    session.text('r1', text);
+    session.result('completed');
+    await tick(5);
+  };
+  await report('Bruce moves hosts next week.');
+  assert.equal(store.forDisplay(t).ready, undefined);
+  await report('Bruce has moved hosts.');
+  const ready = store.forDisplay(t).ready!;
+  assert.equal(ready.why, 'Bruce has moved hosts');
+  assert.equal(ready.inlineThreadId, undefined);
+  assert.deepEqual(store.list(), [t]);
+  assert.equal(s.h.runner.threadRecords().length, 2);
+  store.dismissReady(t.id, ready.id);
+  await report('Bruce has moved hosts.');
+  assert.equal(store.forDisplay(t).ready, undefined);
+  s.librarian.stop();
+});
+
+test('only a fresh owner statement triggers the inline task, with no guess from a plan or private folder', async () => {
+  let store!: ProjectTaskStore;
+  const s = setup({
+    tasks: (_, home) => (store = new ProjectTaskStore({ home, clock: new FakeClock(), log: nullLogger, on: () => true, workspace: () => true, readyOn: () => true, publish: () => {}, source: () => undefined, projectExists: () => false })),
+    models: () => reply({}),
+    privateFolder: (cwd) => cwd.includes('private-app'),
+    check: (p) => reply({ ready: p.prompt.includes('on the bus now'), why: 'You just boarded.', temporary: true }),
+  });
+  s.h.runner.crossThreadOn = () => true;
+  const t = store.create({ projectId: 'unfiled', title: 'Message the tea room when on the bus', by: 'you', list: 'Backlog' });
+  s.create('I am on the bus now', s.repo('private-app'));
+  await tick(3);
+  assert.equal(s.checks.length, 0);
+  s.create('I will take the bus later.');
+  await tick(3);
+  assert.equal(store.forDisplay(t).ready, undefined);
+  const { thread } = s.create('I am on the bus now.');
+  await tick(3);
+  assert.equal(store.forDisplay(t).ready?.inlineThreadId, thread.id);
+  assert.equal(s.checks.length, 2);
+  s.librarian.stop();
 });

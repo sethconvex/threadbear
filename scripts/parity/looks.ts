@@ -71,7 +71,7 @@ Never report these, they are expected between platforms:
 - the message box (composer) and its controls, placeholders, model or account pickers;
 - fonts, sizes, colours, spacing, corner radii, icons, line wrapping, widths, dark shades, native control styles (a checkbox vs a radio circle), button wording like "Archive" vs an archive icon;
 - a card's own chrome: its heading label ("Decision needed", "Needs you", "Done"), a collapse chevron, an archive button, a free-answer row like "Something else..." (the message box covers it); and a card holding nothing but that chrome (a bare "Done" with Archive) being left out. Its content (questions, options, notes, follow-ups, links, findings) still counts;
-- buttons that act on the thread (Send back, Approve, Archive, Retry): not every app has every action, by design;
+- buttons that act on the thread (Send back, Approve, Archive, Retry): not every app has every action, by design. That includes the reference's small help (?) icon at the end of a follow-up or option row: it asks the agent what that line means, it isn't a note being left out;
 - a picture the reference itself couldn't load (a grey box saying "Couldn't get it ..."): the run's pictures don't reach every app, so its absence elsewhere isn't a difference;
 - collapsed activity rows ("Worked", "Used a tool", tool rows) differing in wording, timings like "0 ms", or being shown vs folded;
 - timestamps and dates;

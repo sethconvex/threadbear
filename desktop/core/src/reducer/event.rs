@@ -1933,9 +1933,16 @@ impl LabReview {
             String::new()
         };
         let open = self.findings.iter().filter(|f| f.is_open()).count();
-        let result = if self.unstructured {
-            "see its reply".to_owned()
-        } else if self.unchecked {
+        if self.unstructured {
+            return if self.findings.is_empty() {
+                "Not reviewed · No verdict received".to_owned()
+            } else if open > 0 {
+                format!("Review incomplete · Missing verdict · {open} open")
+            } else {
+                "Review incomplete · Missing verdict".to_owned()
+            };
+        }
+        let result = if self.unchecked {
             "last fixes not re-reviewed".to_owned()
         } else if self.passed {
             if self.findings.is_empty() {

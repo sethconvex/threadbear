@@ -205,3 +205,15 @@ Feature: Project coordinators
     When I press the task button "Pick a date"
     And I scroll the Tasks details down
     Then the Tasks details show "Choose a date at 9 a.m."
+
+  @coordinators.home @coordinators
+  Scenario: An unsaved project draft survives a visit to another project
+    When I open the project "Threadbear"
+    And I open agent memory
+    And I edit the project notes and add "Remember this draft."
+    And I open the project "Photo sync"
+    And I open the project "Threadbear"
+    Then the project editor still contains "Remember this draft."
+    When I save the project text
+    Then the project notes contain "Remember this draft."
+    And the project editor is closed

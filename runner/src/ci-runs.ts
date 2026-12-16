@@ -55,8 +55,13 @@ const NO_RUNS_MS = 3 * 60_000;
 const GIVE_UP_MS = 2 * 60 * 60_000;
 // Runs come a few seconds after a push: all done before this may have more.
 const SETTLE_MS = 30_000;
-// A named run gh can't see this many looks in a row is let go.
+// A named run gh says isn't there this many looks in a row is let go.
 const NAMED_FAILS = 3;
+// gh's answer for a run or repo that isn't there. Anything else (no network
+// after the Mac sleeps, a timeout, rate limits) is tried again until
+// GIVE_UP_MS: a real run waited on through a nap was reported missing after
+// three such looks (15 Dec 2026).
+const NOT_FOUND = /HTTP 404|could not find|not found/i;
 
 export function emptyCiRuns(): CiRunsState {
   return { watches: [], runs: [], quiet: 0 };
@@ -165,8 +170,9 @@ export async function check(state: CiRunsState, gh: Gh, findCommit: FindCommit, 
       // asking again won't find it (a thread in a folder of repos was asked
       // about for two hours, 14 Nov 2026). A named run gh can't see (a
       // wrong id or repo) after a few tries likewise.
-      w.fails = (w.fails ?? 0) + 1;
-      if (age > GIVE_UP_MS || e === NOWHERE || (w.named && w.fails >= NAMED_FAILS)) w.done = true;
+      const missing = e instanceof Error && NOT_FOUND.test(e.message);
+      if (!w.named || missing) w.fails = (w.fails ?? 0) + 1;
+      if (age > GIVE_UP_MS || e === NOWHERE || (w.named && (w.fails ?? 0) >= NAMED_FAILS)) w.done = true;
       continue;
     }
     delete w.fails;

@@ -19,6 +19,9 @@ public struct PhoneTask: Codable, Sendable, Hashable, Identifiable {
     public var id: String
     public var number: Int
     public var projectId: String
+    public var projectIds: [String]?
+    public var tags: [String]?
+    public var list: String?
     public var type: Kind
     public var title: String
     public var state: State
@@ -142,4 +145,18 @@ public enum ProjectTasks {
 public struct PhoneProjectDetail: Decodable, Sendable, Hashable {
     public var state: String
     public init(state: String) { self.state = state }
+}
+
+public struct PhoneTaskActivity: Codable, Sendable, Identifiable {
+    public var id: String
+    public var taskId: String
+    public var kind: String
+    public var by: String
+    public var body: String
+    public var createdAt: String
+}
+
+public struct PhoneActivityPage: Codable, Sendable {
+    public var items: [PhoneTaskActivity]
+    public var before: String?
 }

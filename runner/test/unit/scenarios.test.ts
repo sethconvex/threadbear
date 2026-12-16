@@ -9,6 +9,11 @@
 // A new feature that changes what a thread shows gets a scenario here. The
 // agent building it writes it; it runs in the quick check in a second or two.
 import { test } from 'node:test';
+import { ProjectTaskStore } from '../../src/project-tasks-store.ts';
+import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
+import { taskRouter } from '../../src/handover.ts';
+import { FakeClock } from '../../src/clock.ts';
+import { nullLogger } from '../../src/log.ts';
 import type { LabReviewLedger } from '../../src/protocol.ts';
 import assert from 'node:assert/strict';
 import { threeWays, type View } from '../helpers/routes.ts';
@@ -180,6 +185,17 @@ test('a coordinator and its questions, reads and replies are the same on every r
   }
 });
 
+test('a missing verdict stays distinct from a pass on every route', async () => {
+  const scenario = SCENARIOS.find(s => s.name === 'a review that finished without a verdict')!;
+  const { views } = await threeWays(scenario.play);
+  for (const view of Object.values(views)) {
+    const review = view.review as LabReviewLedger;
+    assert.equal(review.unstructured, true);
+    assert.equal(review.passed, false);
+    assert.deepEqual(review.findings, []);
+  }
+});
+
 // Nightly pictures capture the initial folded review, not its hidden findings.
 test('review parity checks the folded heading while every route keeps finding details', async () => {
   const scenario = SCENARIOS.find(s => s.name.includes("another lab's review findings"))!;
@@ -191,4 +207,77 @@ test('review parity checks the folded heading while every route keeps finding de
       { claim: 'Logs the token.', outcome: 'disputed', note: 'It logs a hash.' },
     ]);
   }
+});
+
+
+// The receipt is a desktop overlay, read from the same activity as the
+// task drawer. A comment from the user must not become an agent reply.
+test('the agent follows a standalone task and leaves an attributable update', async () => {
+  const store = new ProjectTaskStore({
+    home: tmpDir(),
+    on: () => true,
+    workspace: () => true,
+    source: () => undefined,
+    clock: new FakeClock(),
+    log: nullLogger,
+    projectExists: () => false,
+    publish: () => {},
+  });
+  const control = { get: () => Promise.resolve({ projects: [] }) } as unknown as Parameters<typeof buildThreadbearTools>[0];
+  const tools = buildThreadbearTools(control, 'source', Date.now, undefined, {} as Parameters<typeof buildThreadbearTools>[4], undefined, {
+    tasks: () => taskRouter(store, () => undefined, { draining: () => false }),
+  });
+  const call = async (name: string, input: Record<string, unknown>) => {
+    const tool = tools.find((t) => t.name === name) as unknown as {
+      handler(p: Record<string, unknown>, extra: unknown): Promise<{ content: { text: string }[]; isError?: boolean }>;
+    };
+    const result = await tool.handler(input, {});
+    assert.notEqual(result.isError, true, result.content[0].text);
+    return result.content[0].text;
+  };
+  const task = store.create({ title: 'Try offline capture', by: 'you', projectId: 'unfiled', list: 'Backlog' });
+  await call('update_tasks', { edit: [{ task: task.id, state: 'doing', comment: 'Checking the phone', tags: ['mobile'] }] });
+  await call('update_tasks', { add: [{ parent: task.id, title: 'Test with a sleeping Mac' }] });
+  store.update(task.id, { comment: 'Try from the web too' });
+  assert.match(await call('list_tasks', { task: task.id }), /Try from the web too/);
+  assert.match(await call('list_tasks', {}), /mobile/);
+  assert.ok(store.threadBrief('source')?.includes(task.id));
+  const changes = await store.activity({ threadId: 'source' });
+  assert.deepEqual(
+    changes.items.map((i) => [i.kind, i.by]),
+    [
+      ['updated', 'agent'],
+      ['comment', 'agent'],
+      ['created', 'agent'],
+    ],
+  );
+  assert.equal(store.list()[1].parentId, task.id);
+});
+
+test('a task hint in chat is local, expires and cannot overwrite edits or dismissal', () => {
+  const clock = new FakeClock();
+  const home = tmpDir();
+  const open = () => new ProjectTaskStore({ home, clock, on: () => true, workspace: () => true, readyOn: () => true, source: () => undefined, log: nullLogger, projectExists: () => false, publish: () => {} });
+  const store = open();
+  const t = store.create({ title: 'Message the tea room when on the bus', by: 'you', projectId: 'unfiled', list: 'Backlog' });
+  const match = { why: 'You are on the bus', inlineThreadId: 'chat', temporary: true };
+  store.markReady(t, match);
+  const hint = store.forDisplay(t).ready!;
+  assert.equal(hint.inlineThreadId, 'chat');
+  assert.equal(open().forDisplay(t).ready?.id, hint.id);
+  assert.throws(() => store.dismissReady(t.id, 'old'));
+  assert.equal(store.forDisplay(t).ready?.id, hint.id);
+  clock.advance(61 * 60_000);
+  assert.equal(store.forDisplay(t).ready, undefined);
+  const changed = store.update(t.id, { title: 'Read notes when on the bus' });
+  store.markReady(t, match);
+  assert.equal(store.forDisplay(changed).ready, undefined);
+  store.markReady(changed, match);
+  store.dismissReady(t.id, store.forDisplay(changed).ready!.id);
+  const again = open();
+  again.markReady(changed, match);
+  assert.equal(again.forDisplay(changed).ready, undefined);
+  clock.advance(31 * 60_000);
+  again.markReady(changed, match);
+  assert.ok(again.forDisplay(changed).ready);
 });

@@ -1300,8 +1300,7 @@ impl Threadbear {
         }));
     }
 
-    /// Renders the collapsible Floating Active Horizon anchored along the bottom
-    /// of the new-thread page.
+    /// Activity chart or summary at the foot of the new-thread page.
     pub(crate) fn render_new_thread_stats(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.ensure_new_thread_usage_stats(cx);
         self.ensure_stats_animation(cx);
@@ -1440,10 +1439,8 @@ impl Threadbear {
         div()
             .id("new-thread-stats-horizon")
             .test_support()
-            .absolute()
-            .left_0()
-            .right_0()
-            .bottom_0()
+            .w_full()
+            .flex_none()
             .px(px(26.))
             .pt(px(8.))
             .pb(px(13.))
@@ -1776,10 +1773,9 @@ impl Threadbear {
         .h(px(14.));
 
         div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .bottom(px(14.))
+            .w_full()
+            .flex_none()
+            .pb(px(14.))
             .flex()
             .justify_center()
             .child(
@@ -1800,6 +1796,7 @@ impl Threadbear {
                     .hover(|s| s.border_color(pal.accent.opacity(0.55)))
                     .tip("Expand activity stats (threads & tokens)")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.new_thread.page_scroll.scroll_to_bottom();
                         this.update_new_thread_stats(|p| p.open = true, cx);
                     }))
                     .child(

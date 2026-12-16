@@ -1024,3 +1024,39 @@ test('Daybreak 249 (review 3): turning an enabled plugin off sweeps its old link
   store.remove(plugin.id);
   assert.equal(fs.lstatSync(path.join(claude, 'notes')).isSymbolicLink(), true, 'added to look at, then removed: the user link stays');
 });
+
+test('AgentPluginsStore.snapshot locks children before rename and locks the snapshot root read-only after rename', { skip: process.platform === 'win32' && 'POSIX directory modes only apply on macOS and Linux' }, () => {
+  const dir = path.join(tmpDir(), 'snapshot-perms');
+  makeValidPlugin(dir);
+  const home = tmpDir();
+  const store = storeIn(home);
+  const { plugin } = store.add(dir);
+  assert.ok(plugin.digest);
+  store.trust(plugin.id, true, plugin.digest);
+
+  const snap = store.snapshotDir(plugin.digest);
+  assert.equal(fs.statSync(snap).mode & 0o777, 0o500);
+  assert.equal(fs.statSync(path.join(snap, 'skills')).mode & 0o777, 0o500);
+  assert.equal(fs.statSync(path.join(snap, 'skills', 'billing', 'SKILL.md')).mode & 0o777, 0o400);
+});
+
+test('AgentPluginsStore.snapshot removes the renamed snapshot if locking the root fails', (t) => {
+  const dir = path.join(tmpDir(), 'snapshot-chmod-fail');
+  makeValidPlugin(dir);
+  const home = tmpDir();
+  const store = storeIn(home);
+  const { plugin } = store.add(dir);
+  assert.ok(plugin.digest);
+  const snap = store.snapshotDir(plugin.digest);
+
+  const realChmodSync = fs.chmodSync;
+  t.mock.method(fs, 'chmodSync', (target: fs.PathLike, mode: fs.Mode) => {
+    if (String(target) === snap && mode === 0o500) {
+      throw Object.assign(new Error('chmod failed'), { code: 'EPERM' });
+    }
+    return realChmodSync(target, mode);
+  });
+
+  assert.throws(() => store.trust(plugin.id, true, plugin.digest), /chmod failed/);
+  assert.equal(fs.existsSync(snap), false);
+});

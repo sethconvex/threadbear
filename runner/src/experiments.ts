@@ -94,3 +94,16 @@ export function experimentOn(home: string, id: ExperimentId, list: readonly Expe
   if (typeof said === 'boolean') return said;
   return list.find((x) => x.id === id)?.on ?? false;
 }
+
+// Experiments made standard whose apps from before still check hello's
+// `experiments` for them: listed as on for everyone, so updating the runner
+// before the app doesn't take the feature away. Take one out once those
+// apps have updated (a few days).
+export const STANDARD_NOW: readonly ExperimentId[] = [
+  'askBox', // 15 Dec 2026: sentence search in ⌘K
+];
+
+// hello's `experiments`: the ones on here, then the ones made standard.
+export function helloExperiments(home: string, list: readonly Experiment[] = EXPERIMENTS): ExperimentId[] {
+  return [...list.filter((x) => experimentOn(home, x.id, list)).map((x) => x.id), ...STANDARD_NOW];
+}

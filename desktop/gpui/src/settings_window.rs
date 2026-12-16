@@ -2247,16 +2247,16 @@ impl SettingsWindow {
         let on = self
             .app
             .upgrade()
-            .is_none_or(|a| a.read(cx).settings.shows_send_later_arrow());
+            .is_none_or(|a| a.read(cx).settings.shows_send_menu_arrow());
         let switch = self.switch(
             "settings-send-later-arrow",
             on,
-            "Show the arrow beside Send that offers to send the message later",
+            "Show the corner arrow on Send for more options",
             cx,
             |this, on, cx| {
                 this.app
                     .update(cx, |app, cx| {
-                        app.settings.saved.send_later_arrow = Some(on);
+                        app.settings.saved.send_menu_arrow = Some(on);
                         app.save_settings_soon(cx);
                         cx.notify();
                     })
@@ -2267,10 +2267,10 @@ impl SettingsWindow {
         section_in(
             "settings-message-box",
             "Message box",
-            "The arrow beside Send offers to send the message tonight, tomorrow morning or when your tokens reset. With it hidden, right-click Send for the same menu.",
+            "Click the corner arrow to schedule a message or choose how to send it. Right-click Send for the same menu even when the arrow is hidden.",
             "change it for you.",
             crumb,
-            vec![row("Show the Send later arrow", switch, cx)],
+            vec![row("Show the corner arrow on Send", switch, cx)],
             cx,
         )
     }

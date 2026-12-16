@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import type { McpSdkServerConfigWithInstance } from '@anthropic-ai/claude-agent-sdk';
+import { watchFields } from './event-watch.ts';
 import { z } from 'zod';
 import type { Runner } from './runner.ts';
 import { diffLines, splitLines } from './diff.ts';
@@ -35,7 +36,7 @@ import { MEMORY_TYPES, threadTaint, type MemoryThread, type MemoryToolControl } 
 
 export { parseWhen };
 import { RUNNER_VERSION, expandHome } from './config.ts';
-import { archiveFromTool, askWhenFromTool, awayNudge, awayNudged, jobsNudge, jobsNudged, runsFromTool, waitForFromTool, heldNudge, heldNudged, droppedOpenLines, OPEN_GONE, ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, endTurnTaken, strayAskFields, strayAskProblem, openCardsNote, ANSWER_DESCRIPTION_REQUIRED, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, handsOverAStep, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, projectStepNudge, projectStepNudged, reviewNudge, unansweredItems, deadEndNudge, deadEndNudged, hasDeadEnd, handoffNudge, handoffNudged, settledElsewhereNudge, settledElsewhereNudged, settledHereNudge, settledHereNudged, KEEPS_ANSWER, threadsMikeLinked, scheduleHereNudge, scheduleHereNudged, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, picksFromSeveral, turnReply, unreadMessageRefusal, type TurnReply, type UnreadRefusal } from './needs.ts';
+import { archiveFromTool, askWhenFromTool, awayNudge, awayNudged, jobsNudge, jobsNudged, runsFromTool, waitForFromTool, heldNudge, heldNudged, droppedOpenLines, OPEN_GONE, ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, endTurnTaken, strayAskFields, strayAskProblem, openCardsNote, ANSWER_DESCRIPTION_REQUIRED, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, APPROVAL_CHOICES_REQUIRED, isMissingApprovalChoices, handsOverAStep, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, projectStepNudge, projectStepNudged, reviewNudge, unansweredItems, deadEndNudge, deadEndNudged, hasDeadEnd, handoffNudge, handoffNudged, settledElsewhereNudge, settledElsewhereNudged, settledHereNudge, settledHereNudged, KEEPS_ANSWER, threadsMikeLinked, scheduleHereNudge, scheduleHereNudged, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, picksFromSeveral, turnReply, unreadMessageRefusal, type TurnReply, type UnreadRefusal } from './needs.ts';
 
 // end_turn's needs, both forms: "done" meant this turn's step until 11 Nov
 // 2026, when thread 0222c475 said nothing with three draft PRs unmerged in
@@ -56,7 +57,8 @@ import { SECRET_TIMEOUT_DEFAULT_MIN, SECRET_TIMEOUT_MAX_MIN } from './secrets.ts
 import { cutSafely, firstLineSafely } from './safe-cut.ts';
 import { pickRunner } from './moves.ts';
 import { above, ceilingMode, higherMode, LEAST, leavesPlan, LOWERED_SINCE, PLAN_EXIT_REFUSED, raises, type Authority } from './access.ts';
-import { TASK_KINDS, TASK_PRIORITIES, TASK_STATES, TASK_TITLE_MAX, TASK_TYPES, type ProjectTask, type TaskControl, type TaskOwner } from './project-tasks-store.ts';
+import { listMemberships } from './task-activity.ts';
+import { TASK_GUIDANCE, TASK_KINDS, TASK_PRIORITIES, TASK_STATES, TASK_TITLE_MAX, TASK_TYPES, type ProjectTask, type TaskControl, type TaskOwner } from './project-tasks-store.ts';
 export { above, LEAST, raises, type Authority };
 import { FINDINGS_REFUSALS, FINDINGS_REFUSED, MAX_FINDINGS, findingsProblem, refusalsThisTurn } from './runner/lab-review.ts';
 
@@ -66,7 +68,11 @@ import { FINDINGS_REFUSALS, FINDINGS_REFUSED, MAX_FINDINGS, findingsProblem, ref
 type Aw<T> = T | Promise<T>;
 type Async<T, K extends keyof T> = { [P in K]: T[P] extends (...a: infer A) => infer R ? (...a: A) => Aw<R> : never };
 export type ThreadControl = {
+  eventWatchesEnabled?: Runner['eventWatchesEnabled'];
+  hasStagedWatch?: Runner['hasStagedWatch'];
+  stageEventWatch?: Runner['stageEventWatch'];
   hello: Runner['hello'];
+  getReview?: (threadId: string, reviewId: string) => Aw<ReturnType<Runner['getReview']>>;
   createReview?: (...args: Parameters<Runner['createReview']>) => Aw<ReturnType<Runner['createReview']>>;
   createButton?: (...args: Parameters<Runner['createButton']>) => Aw<ReturnType<Runner['createButton']>>;
   folderPanel?: (...args: Parameters<Runner['folderPanel']>) => ReturnType<Runner['folderPanel']>;
@@ -467,6 +473,9 @@ export function buildThreadbearTools(
   // does (Runner.ownWorkRunning).
   const checkAway = async (input: Record<string, unknown>, events: PersistedEvent[]): Promise<void> => {
     const taken = control.cardReopened?.(selfId) ? undefined : takenEndTurn(events, SERVER_NAME);
+    if (control.hasStagedWatch?.(selfId) && input.needs !== 'you' && (appRestarts?.isWatching(selfId) || input.archive || input.snooze || input.waitFor || input.waitForRuns || control.ownWorkRunning?.(selfId))) {
+      throw new Error('Not ended: a watch needs a quiet turn. Finish background work and use needs "nothing" without archive or another wait, or remove the conflicting wait. A needs-you card discards this watch.');
+    }
     const how: string[] = [];
     if (taken) {
       if (input.needs === 'you' || needsFromTool(taken)?.needs === 'you') return;
@@ -492,6 +501,27 @@ export function buildThreadbearTools(
     markNoted('away', events);
     throw new Error(awayNudge(how, [...work]));
   };
+  const hasPendingComparison = async (ask: Ask): Promise<boolean> => {
+    for (const { url } of ask.links ?? []) {
+      if (!/^review:/i.test(url)) continue;
+      try {
+        const lookup = control.getReview?.(selfId, url.slice('review:'.length));
+        const result = await inTime(Promise.resolve(lookup), ID_LIST_TIMEOUT_MS, 'Could not read the comparison');
+        if (result?.review.status === 'pending') return true;
+      } catch {
+        // A missing or ambiguous review link can't supply the choices.
+      }
+    }
+    return false;
+  };
+  const checkApprovalChoices = async (asks: Ask[]): Promise<void> => {
+    // Active coordinators can inherit answers from a task (coordinatorNote).
+    if (opts.coordinators?.()?.isActive(selfId)) return;
+    for (const [index, ask] of asks.entries()) {
+      if (!isMissingApprovalChoices(ask) || await hasPendingComparison(ask)) continue;
+      throw new Error(`${APPROVAL_CHOICES_REQUIRED} Give asks[${index}].options at least two { label, does } answers, including a way to decline. If you need them to write or attach something, state the step directly, like “Attach a screenshot.” Keep any links and the other questions. Then call end_turn again.`);
+    }
+  };
   const checkPlainCard = (needs: string, asks: Ask[], next: string[] | undefined, events: PersistedEvent[]): void => {
     if (opts.plainCardNote === false || alreadyNoted('plainCard', events, plainCardNudged(events))) return;
     if (needs === 'you') {
@@ -509,7 +539,7 @@ export function buildThreadbearTools(
     if (opts.coordinators?.()?.forThread(selfId)) return undefined;
     if (opts.projectStepNote === false || needs !== 'nothing' || !projects) return undefined;
     if (input.archive === true || snoozeFromTool({ ...input, needs: 'nothing' }) || (Array.isArray(input.waitFor) && input.waitFor.length) || (input.waitForRuns !== undefined && input.waitForRuns !== false) || alreadyNoted('project', events, projectStepNudged(events))) return undefined;
-    if (appRestarts?.isWatching(selfId)) return undefined;
+    if (appRestarts?.isWatching(selfId) || control.hasStagedWatch?.(selfId)) return undefined;
     // Nor when it has done what the note asks, and something will run it
     // again: a background job or sub-agent of its own still going, or a
     // live schedule sending to this thread. On 23 Nov 2026 a thread fixing
@@ -1695,7 +1725,7 @@ export function buildThreadbearTools(
           `Goals: ${p.goals || '(none yet)'}`,
           `State: ${p.state || '(none yet)'}`,
           `Links: ${(p.links ?? []).map((l) => `${l.title} ${l.url}`).join(' · ') || 'none'}`,
-          ...(opts.tasks?.()?.on() ? ['', taskLines(await opts.tasks()!.list({ projectId: p.id }), p.title)] : []),
+          ...(opts.tasks?.()?.on() ? ['', taskLines(await opts.tasks()!.list({ projectId: p.id }), p.title, false, workspace)] : []),
           '',
           'Notes:',
           p.notes || '(none yet)',
@@ -2057,7 +2087,7 @@ export function buildThreadbearTools(
     label: z.string().trim().min(1).describe('Answer in 1 to 4 words.'),
     does: z.string({ error: ANSWER_DESCRIPTION_REQUIRED }).trim().min(1, ANSWER_DESCRIPTION_REQUIRED).describe('What picking it does, up to 90 characters.'),
     built: z.string().optional().describe('Where it is already built (folder, branch or link).'),
-  }, { error: ANSWER_DESCRIPTION_REQUIRED })).max(6).optional().describe('Give 2 to 4 answers per decision. The user can also write their own.');
+  }, { error: ANSWER_DESCRIPTION_REQUIRED })).max(6).optional().describe('Give 2 to 4 options per decision, even yes/no or with a link.');
 
   // end_turn with one reply (docs/protocol/needs-you.md, "One reply"): the card and
   // a headline; the reply is the message the agent writes next. Nothing to
@@ -2128,6 +2158,7 @@ export function buildThreadbearTools(
         checkKeepsAnswer(input);
         const repeat = repeatEndTurn(events, input);
         if (repeat) return repeat;
+        if (needs === 'you') await checkApprovalChoices(asks);
         checkFindings(input, needs, events);
         const signIns = await turnSignIns(events, opts.gateway?.(), opts.gatewayHealth);
         const missing = uncovered(signIns, needs === 'you' ? asks : []);
@@ -2255,7 +2286,9 @@ export function buildThreadbearTools(
         const asks = parsed?.asks;
         // Before NO_REPLY: a first call refused for that stands as the card,
         // put-away and all, if the agent writes its reply and stops.
-        await checkAway({ ...args, needs }, await turnEvents());
+        const initialEvents = await turnEvents();
+        await checkAway({ ...args, needs }, initialEvents);
+        if (needs === 'you' && (!takenEndTurn(initialEvents, SERVER_NAME) || control.cardReopened?.(selfId))) await checkApprovalChoices(asks ?? []);
         checkKeepsAnswer(args);
         // A summary is the reply (the runner writes it into the thread).
         // No reply yet: refused, so the agent writes one. An error result
@@ -2420,9 +2453,16 @@ export function buildThreadbearTools(
 
   // Project tasks and open questions (experiments/projectTasks.md).
   const taskStore = opts.tasks?.();
+  const workspace = taskStore?.workspace?.() === true;
+  // These schema fields are all optional. Leave them out of the model's
+  // tool descriptions entirely on runners using only Project tasks.
+  const workspaceFields = <T extends Record<string, z.ZodOptional<z.ZodTypeAny>>>(fields: T): T => workspace ? fields : {} as T;
+  const belongs = (t: ProjectTask, id: string) => id === 'unfiled' ? !listMemberships(t).length : listMemberships(t).includes(id);
   const taskProject = async (q: string | undefined): Promise<{ id: string; title: string }> => {
+    if (workspace && q === 'unfiled') return { id: 'unfiled', title: 'Unfiled' };
     if (q) return project(q);
     const mine = (await control.get(selfId)).projects ?? [];
+    if (workspace && !mine.length) return { id: 'unfiled', title: 'Unfiled' };
     if (mine.length === 1) return { id: mine[0].id, title: mine[0].title };
     throw new Error(mine.length ? `This thread is in ${mine.length} projects (${mine.map((p) => p.title).join(', ')}): say which with project.` : 'This thread is in no project: join_project first, or say which with project.');
   };
@@ -2431,6 +2471,7 @@ export function buildThreadbearTools(
   const optionsArg = z.array(z.object({ label: z.string(), does: z.string().optional() })).describe("A question's choices.");
   const taskLinksArg = z.array(z.object({ title: z.string().optional(), url: z.string() })).describe('Reference links (up to 8).');
   const taskFields = {
+    ...workspaceFields({ tags: z.array(z.string()).optional(), projectIds: z.array(z.string()).optional().describe('All project ids, [] for none.') }),
     state: z.enum(TASK_STATES).optional().describe('A question is open in todo and solved in done. dropped drops its subtasks too.'),
     owner: ownerArg.nullable().optional(),
     parent: z.string().nullable().optional().describe('#number or id of the task to nest under; for add, also "+N" for the Nth task in this add (1-based).'),
@@ -2446,23 +2487,32 @@ export function buildThreadbearTools(
     ? [
         tool(
           'list_tasks',
-          "Lists a project's tasks and open questions, nested, open ones first, by #number. Read them before planning work on a project.",
-          { project: whichProject, all: z.boolean().optional().describe('Include done and dropped ones.') },
-          handle(async ({ project: q, all }) => {
+          workspace ? 'Read tasks before planning. Use project "unfiled" for standalone tasks or task id for recent comments and history.' : "Lists a project's tasks and open questions, nested, open ones first, by #number. Read them before planning work on a project.",
+          { project: whichProject, all: z.boolean().optional().describe('Include done and dropped ones.'), ...workspaceFields({ task: z.string().optional() }) },
+          handle(async ({ project: q, all, task }) => {
+            if (workspace && task) {
+              const t = await taskStore.find(task, (q || task.startsWith('#')) ? (await taskProject(q)).id : undefined);
+              if (!t) throw new Error('Task not found. Use the full id.');
+              const page = await taskStore.activity?.({ taskId: t.id });
+              return [taskLines([t], 'Threadbear', true, true), 'Recent activity (context only):',
+                ...(page?.items.slice(-25).map(i => i.createdAt + ' ' + i.by + ' ' + i.kind + ' ' + i.body) ?? [])].join('\n');
+            }
             const p = await taskProject(q);
-            return taskLines(await taskStore.list({ projectId: p.id, all: all === true }), p.title, all === true);
+            return taskLines(await taskStore.list({ projectId: p.id, all: all === true }), p.title, all === true, workspace);
           }),
         ),
         tool(
           'update_tasks',
-          `Adds and changes a project's tasks and open questions, shared with the user and every thread in it. Titles are short and plain, like a Linear issue's (at most ${TASK_TITLE_MAX} characters, no ids or full stop); the rest goes in details. A task is work; a question is something the user has to settle about where the project goes. Close a question only with the user's own answer. Set a task doing when you start it (that links this thread) and done when it's done. Tasks nest with parent.`,
+          workspace
+            ? `Update existing work first. ${TASK_GUIDANCE} Use parent for subtasks, unfiled for no project. Short titles (max ${TASK_TITLE_MAX}), rest in details. Edits link this thread. Keep status current, comment on decisions and outcomes. Close questions only with the user's answer. In a reply, name a task as #N where you talk about it.`
+            : `Adds and changes a project's tasks and open questions, shared with the user and every thread in it. Titles are short and plain, like a Linear issue's (at most ${TASK_TITLE_MAX} characters, no ids or full stop); the rest goes in details. A task is work; a question is something the user has to settle about where the project goes. Close a question only with the user's own answer. Set a task doing when you start it (that links this thread) and done when it's done. Tasks nest with parent.`,
           {
             project: whichProject,
             add: z
               .array(z.object({ title: z.string(), type: z.enum(TASK_TYPES).optional().describe('Default task.'), ...taskFields }))
               .optional(),
             edit: z
-              .array(z.object({ task: z.string().describe('#number or id.'), title: z.string().optional(), type: z.enum(TASK_TYPES).optional(), answer: z.string().nullable().optional().describe("A question's answer, in the user's words."), ...taskFields }))
+              .array(z.object({ ...workspaceFields({ comment: z.string().optional() }), task: z.string().describe('#number or id.'), title: z.string().optional(), type: z.enum(TASK_TYPES).optional(), answer: z.string().nullable().optional().describe("A question's answer, in the user's words."), ...taskFields }))
               .optional(),
           },
           handle(async ({ project: q, add, edit }) => {
@@ -2471,6 +2521,7 @@ export function buildThreadbearTools(
             if (ownCoord && p.id !== ownCoord.projectId) {
               throw new Error(`Update tasks only on this coordinator's own project (project: "${ownCoord.projectId}").`);
             }
+            if (ownCoord && [...(add ?? []), ...(edit ?? [])].some(e => e.projectIds !== undefined)) throw new Error('A coordinator cannot move tasks between projects.');
             const made: ProjectTask[] = [];
             const ref = async (r: string | null | undefined): Promise<string | null | undefined> => {
               if (r === undefined || r === null) return r;
@@ -2481,12 +2532,14 @@ export function buildThreadbearTools(
                 return t.id;
               }
               const t = await taskStore.find(r.trim(), p.id);
-              if (!t || t.projectId !== p.id) throw new Error(`No task ${r} in ${p.title}.`);
+              if (!t || (!belongs(t, p.id) && !(workspace && !ownCoord && !q && t.threadIds.includes(selfId)))) throw new Error(`No task ${r} in ${p.title}.`);
               return t.id;
             };
             const lines: string[] = [];
             for (const a of add ?? []) {
-              const t = await taskStore.create({ projectId: p.id, title: a.title, type: a.type, state: a.state, owner: ownerOf(a.owner), parentId: await ref(a.parent), details: a.details, options: a.options, due: a.due, list: a.list, priority: a.priority, kind: a.kind, links: a.links, threadId: selfId, by: 'agent' });
+              const parentId = await ref(a.parent);
+              const parent = parentId ? await taskStore.find(parentId) : undefined;
+              const t = await taskStore.create({ projectId: parent?.projectId ?? p.id, projectIds: a.projectIds, tags: a.tags, title: a.title, type: a.type, state: a.state, owner: ownerOf(a.owner), parentId, details: a.details, options: a.options, due: a.due, list: a.list, priority: a.priority, kind: a.kind, links: a.links, threadId: selfId, by: 'agent' });
               made.push(t);
               lines.push(`Added #${t.number} ${t.title}`);
             }
@@ -2495,7 +2548,7 @@ export function buildThreadbearTools(
               const t = await taskStore.update(id, {
                 title: e.title, type: e.type, state: e.state, owner: ownerOf(e.owner), parentId: e.parent === undefined ? undefined : await ref(e.parent),
                 details: e.details, answer: e.answer, options: e.options, due: e.due, list: e.list, priority: e.priority, kind: e.kind, links: e.links,
-                ...(e.state === 'doing' ? { addThread: selfId } : {}),
+                ...(workspace ? { by: 'agent' as const, comment: e.comment, tags: e.tags, projectIds: e.projectIds, addThread: selfId } : e.state === 'doing' ? { addThread: selfId } : {}),
               });
               lines.push(`#${t.number} ${t.title}: ${t.state}`);
             }
@@ -2657,6 +2710,16 @@ export function buildThreadbearTools(
         return JSON.stringify(service.get(own.projectId));
       }),
     )] : []),
+    ...(control.eventWatchesEnabled?.() && control.stageEventWatch ? [tool(
+      'watch_for_event',
+      'Wake this thread once on the first matching Slack DM (including your own), Slack thread reply, email reply, GitHub Actions run finishing, another thread reporting a condition, or the deadline. Use exact conversations, one person per watch. Replaces a watch requested this turn. Then end_turn needing nothing, without another wait. Asking the user discards the watch.',
+      watchFields,
+      handle(async (input, extra) => {
+        if (appRestarts?.isWatching(selfId)) throw new Error('This thread is already waiting for an app restart.');
+        if (await restricted()) await confirm('watch_for_event', ['Watch for a reply or event on this computer'], input, extra?.signal);
+        return control.stageEventWatch!(selfId, input);
+      }),
+    )] : []),
     ...(appRestarts
       ? [
           tool(
@@ -2669,6 +2732,7 @@ export function buildThreadbearTools(
             handle(async ({ text, commit }) => {
               // Its words come back to it later: held to its access now.
               const caller = await restricted();
+              if (control.hasStagedWatch?.(selfId)) throw new Error('This thread already has an event watch for this turn.');
               const { running, waitingFor } = appRestarts.watch(selfId, text, commit, caller ? asCeiling(caller.mode) : 'full');
               return `You'll get a message here when the app restarts onto a build other than the one running now${running ? ` (${running})` : ''}${waitingFor ? ` that contains ${waitingFor}` : ''}. End your turn when you've nothing else to do: a turn that ends needing nothing hibernates until then.`;
             }),
@@ -3227,7 +3291,7 @@ const SHOT_MAX_SIDE = 16384;
 // reviewPage experiment); on 21 Nov he went back to the window, with the
 // words under the picture. In the tool's answer, not its description, so it
 // costs nothing until used.
-const REVIEW_NOTE = " The user reads each option's note under its pictures in the review window, and picks there, so don't list or describe the options again in your reply: say they're up and anything that isn't about one option. An ask that links the review needs no answers of its own.";
+const REVIEW_NOTE = " The user reads each option's note under its pictures in the review window, so don't list or describe the options again in your reply. For up to six choices, put each pickable option on the end_turn ask alongside the review link, with a short label and what picking it does. Leave out references.";
 
 // A line for show_options' answer naming the shots over SHOT_MAX_SIDE.
 function oversizeShotsNote(review: { options: { id: string; image: ImageRef; shots?: { image: ImageRef }[] }[] }): string {
@@ -3380,7 +3444,7 @@ export function threadbearMcpServer(control: ThreadControl, selfId: string, sche
 
 // A project's tasks for list_tasks and read_project: nested two spaces a
 // level, open ones before closed, questions marked.
-export function taskLines(tasks: ProjectTask[], title: string, all = false): string {
+export function taskLines(tasks: ProjectTask[], title: string, all = false, workspace = false): string {
   if (!tasks.length) return `${title} has no ${all ? '' : 'open '}tasks or questions.`;
   const ids = new Set(tasks.map((t) => t.id));
   const closed = (t: ProjectTask) => t.state === 'done' || t.state === 'dropped';
@@ -3388,7 +3452,7 @@ export function taskLines(tasks: ProjectTask[], title: string, all = false): str
   const out: string[] = [];
   const line = (t: ProjectTask, depth: number) => {
     const owner = t.owner ? (t.owner.kind === 'person' ? t.owner.name : t.owner.kind) : '';
-    const bits = [t.type === 'question' ? 'question' : t.kind ?? '', t.list ?? '', t.priority ?? '', t.state, owner, t.due ? `due ${t.due}` : '', t.threadIds.length ? `threads ${t.threadIds.map((id) => id.slice(0, 8)).join(' ')}` : ''].filter(Boolean);
+    const bits = [workspace ? t.id : '', ...(workspace ? t.tags ?? [] : []), t.type === 'question' ? 'question' : t.kind ?? '', t.list ?? '', t.priority ?? '', t.state, owner, t.due ? `due ${t.due}` : '', t.threadIds.length ? `threads ${t.threadIds.map((id) => id.slice(0, 8)).join(' ')}` : ''].filter(Boolean);
     out.push(`${'  '.repeat(depth)}#${t.number} ${t.title} (${bits.join(' · ')})`);
     if (t.details) out.push(`${'  '.repeat(depth + 1)}${t.details.replace(/\s+/g, ' ').slice(0, 300)}`);
     if (t.options?.length) out.push(`${'  '.repeat(depth + 1)}Options: ${t.options.map((o) => o.label).join(' | ')}`);

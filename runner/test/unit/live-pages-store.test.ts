@@ -50,6 +50,9 @@ test('live pages: the pages an event shows, from a reply and from a pin', () => 
   assert.deepEqual(pagesInEvent(reply('![](<~/my page.HTM> "t") twice ![again](<~/my page.HTM>)'), undefined, HOME), [{ path: '/Users/ann/my page.HTM' }]);
   assert.deepEqual(pagesInEvent(pin({ path: 'out/board.html', title: 'Thumbnail board' }), '/w', HOME), [{ path: path.resolve('/w', 'out/board.html'), title: 'Thumbnail board' }]);
   assert.deepEqual(pagesInEvent(pin({ path: 'out/board.html' }), undefined, HOME), []);
+  assert.deepEqual(pagesInEvent(reply('![Preview](/Library/Application%20Support/first%20use.html)'), '/w', HOME), [
+    { path: '/Library/Application Support/first use.html', title: 'Preview' },
+  ]);
   assert.deepEqual(pagesInEvent(pin({ path: '/w/notes.md' }), '/w', HOME), []);
   assert.deepEqual(pagesInEvent(pin({ url: 'https://x.io/a.html' }), '/w', HOME), []);
   assert.deepEqual(pagesInEvent(ev(3, { type: 'reasoning', itemId: 'r', text: '![x](/w/x.html)' }), '/w', HOME), []);
@@ -73,6 +76,27 @@ test('live pages: a page shown in a reply is listed with its thread and projects
     oneOff: true,
     at: s.clock.now(),
   });
+});
+
+test('live pages: on reload only a missing escaped duplicate from the same thread disappears', () => {
+  const s = setup();
+  const file = s.page('First use.html');
+  const escaped = file.replace('First use', 'First%20use');
+  const link = reply(`![Preview](<${escaped}>)`);
+  assert.equal(pagesInEvent(link, s.dir)[0].path, file);
+  s.store.shown('t1', [{ path: escaped, title: 'Broken link' }]);
+  s.store.opened(escaped, 't1');
+  s.store.shown('t2', [{ path: file, title: 'First use' }]);
+  assert.equal(s.make().list().length, 2);
+  s.store.shown('t1', [{ path: file }]);
+  const reloaded = s.make();
+  const row = only(reloaded.list());
+  assert.equal(row.title, 'First use');
+  assert.equal(row.opens, 0);
+  reloaded.opened(file, 't1');
+  s.page('First%20use.html');
+  assert.equal(pagesInEvent(link, s.dir)[0].path, escaped);
+  assert.equal(s.make().list().find((r) => r.path === escaped)?.opens, 1);
 });
 
 test('live pages: opening counts, and a second open is no longer a one-off', () => {

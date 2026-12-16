@@ -1767,14 +1767,35 @@ export async function verifyGitObjects(dir: string, roots: readonly string[] = [
   }
 }
 export function verifyGitObjectsSync(dir: string, roots: readonly string[] = ['HEAD'], history = false, timeoutMs?: number): void {
+  runObjectChecksSync(roots, history, (args, input) =>
+    untrustedGitRunSync(dir, args, { input, bytes: true, ...(timeoutMs ? { timeoutMs } : {}) }));
+}
+
+// GIT_CONFIG_GLOBAL is the literal /dev/null, which git maps to its own empty
+// file on every system: Git for Windows can't open Node's os.devNull
+// (\\.\nul) as a config file ("unable to access '\\.\nul'"), as
+// upstream.ts found before.
+export function createIsolatedGitEnv(home: string): NodeJS.ProcessEnv {
+  return { ...untrustedGitEnv(), HOME: home, XDG_CONFIG_HOME: home, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_GRAFT_FILE: '/dev/null', NoDefaultCurrentDirectoryInExePath: '1' };
+}
+
+// Only for merge-preview's freshly initialised bare repo. It has no checkout
+// config to snapshot in the runner's private folder. Read the same objects
+// as merge-tree, including parent links from commits rather than a cache.
+export function verifyPreviewObjectsSync(bare: string, base: string, release: string): void {
+  if (![base, release].every(id => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id))) throw new Error('Expected two commit IDs for the preview.');
+  const env = createIsolatedGitEnv(path.dirname(bare));
+  runObjectChecksSync([base, release], true, (args, input) =>
+    execGitSync(bare, ['--git-dir=.', '-c', 'core.commitGraph=false', ...args], env, 300_000, true, input));
+}
+
+function runObjectChecksSync(roots: readonly string[], history: boolean, read: (args: string[], input?: string) => UntrustedGitResult): void {
   const checks = objectChecks(roots, history);
   let step = checks.next();
   while (!step.done) {
     const args = step.value, input = args[0] === 'cat-file' ? args.pop() : undefined;
-    const opts = { input, bytes: true, ...(timeoutMs ? { timeoutMs } : {}) };
-    let r = untrustedGitRunSync(dir, args, opts);
-    if (r.timedOut) r = untrustedGitRunSync(dir, args, opts);
-    step = checks.next(r);
+    const result = read(args, input);
+    step = checks.next(result.timedOut ? read(args, input) : result);
   }
 }
 

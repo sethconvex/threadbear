@@ -131,9 +131,20 @@ export function readTree(file) {
   return out;
 }
 
+// MCP's instructions link to the guide if present. Only a regular file can
+// take the shortcut. Keep links and mode changes distinct. NUL can't occur
+// in a checkout path, and an independent content edge still wins.
+const GUIDE = 'docs/guide.md';
+const GUIDE_LINK = '\0guide-link';
+function inputStamp(tree, f) {
+  if (f !== GUIDE_LINK) return tree.get(f);
+  const stamp = tree.get(GUIDE);
+  return stamp?.startsWith('100644-') ? 'present' : stamp;
+}
+
 const keyOf = (tree, files, extra) => {
   const lines = [VERSION, ...extra];
-  for (const f of [...new Set(files)].sort()) lines.push(`${tree.get(f) ?? 'none'} ${f}`);
+  for (const f of [...new Set(files)].sort()) lines.push(`${inputStamp(tree, f) ?? 'none'} ${f}`);
   return sha(lines.join('\n'));
 };
 
@@ -616,6 +627,21 @@ function indexTree(tree) {
   return { byBase, dirs };
 }
 
+// The instructions only check for a file and print its path. Recognise
+// those uses narrowly. A fork can instead inline the guide, or a caller
+// can use guidePath to read it. Either needs the normal content key.
+function linksGuideOnly(text) {
+  const line = text.match(/^export function guideLine\(file = guidePath\(\), exists: [^\n]* = fs\.existsSync\).*?^\}/ms)?.[0];
+  const patches = text.match(/^export function patchesLine\(guide = guidePath\(\), exists: [^\n]* = fs\.existsSync\).*?^\}/ms)?.[0];
+  if (!line || !patches) return false;
+  const other = text.replace(line, '').replace(patches, '').replace('function guidePath(', '(');
+  const link = line.replace('file = guidePath()', '').replace('!exists(file)', '')
+    .replace(/return\s*\(?\s*`[^`$]*\$\{file\}([^`$]*\$\{path\.dirname\(path\.dirname\(file\)\)\})?[^`$]*`/, '');
+  const protocol = patches.replace('guide = guidePath()', '')
+    .replace("const protocol = path.join(path.dirname(guide), 'protocol', 'patches.md');", '');
+  return !/\bguidePath\b/.test(other) && !/\b(?:file|guidePath)\b/.test(link) && !/\b(?:guide|guidePath)\b/.test(protocol);
+}
+
 export function makeReader(root, tree) {
   const { byBase, dirs } = indexTree(tree);
   const memo = new Map();
@@ -682,6 +708,15 @@ export function makeReader(root, tree) {
       out.set(f, m);
       if (testSide && !had && !runsAsProgram(f)) named(f, out);
     };
+    if (/\bguidePath\b|\b(?:guideLine|patchesLine)\(\s*undefined\s*,/.test(text)) {
+      const link = "return path.join(release?.checkout ?? sourceRepo, 'docs', 'guide.md');";
+      if (file === 'runner/src/threadbear-mcp.ts' && text.includes(link) && linksGuideOnly(text)) {
+        text = text.replace(link, '');
+        out.set(GUIDE_LINK, 'leaf');
+      } else {
+        addFile(GUIDE);
+      }
+    }
     // Not a folder the file is in (join(import.meta.dirname, '..') is
     // where it starts from, not what it reads), nor the checkout's top.
     // What's in a folder it names is read, as text, not run: a test that
@@ -983,7 +1018,7 @@ export function releaseIn(root) {
 }
 
 export function sameAsRelease(tree, release, files) {
-  return files.every((f) => release.tree.get(f) === tree.get(f));
+  return files.every((f) => inputStamp(release.tree, f) === inputStamp(tree, f));
 }
 
 // When a key passed: the record's text, or undefined if there's none or it's

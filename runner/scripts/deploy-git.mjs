@@ -6,14 +6,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { untrustedGitRunSync, untrustedGitEnv, gitProgram, verifyGitObjectsSync, movesMainByHand, NOT_ON_MAIN } from '../src/safe-git.ts';
+import { untrustedGitRunSync, createIsolatedGitEnv, gitProgram, verifyGitObjectsSync, verifyPreviewObjectsSync, movesMainByHand, NOT_ON_MAIN } from '../src/safe-git.ts';
 
-// GIT_CONFIG_GLOBAL is the literal /dev/null, which git maps to its own empty
-// file on every system: Git for Windows can't open Node's os.devNull
-// (\\.\nul) as a config file ("unable to access '\\.\nul'"), as
-// upstream.ts found before.
 export function isolatedGit(home, args, input, extraEnv = {}) {
-  const env = { ...untrustedGitEnv(), HOME: home, XDG_CONFIG_HOME: home, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_GRAFT_FILE: '/dev/null', NoDefaultCurrentDirectoryInExePath: '1', ...extraEnv };
+  const env = { ...createIsolatedGitEnv(home), ...extraEnv };
   return spawnSync(gitProgram(), args, { env, input, maxBuffer: 64 * 1024 * 1024, encoding: 'buffer', timeout: 60_000 });
 }
 
@@ -352,6 +348,11 @@ export function checkLists(root, changedOut, filesOut) {
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+  if (process.argv[2] === '--verify-preview') {
+    try { verifyPreviewObjectsSync(process.argv[3], process.argv[4], process.argv[5]); }
+    catch (error) { console.error(error.message); process.exit(1); }
+    process.exit(0);
+  }
   if (process.argv[2] === '--verify-objects') { try { verifyRepositoryObjects(process.argv[3], process.argv.slice(4).length ? process.argv.slice(4) : ['HEAD'], process.argv.slice(4).length > 1); process.exit(0); } catch (e) { console.error(e.message); process.exit(1); } }
   if (process.argv[2] === '--isolated') { const r = isolatedGit(process.argv[3], process.argv.slice(4)); process.stdout.write(r.stdout ?? ''); process.stderr.write(r.stderr ?? ''); process.exit(r.status ?? 1); }
   if (process.argv[2] === '--save-preview') { try { savePreview(...process.argv.slice(3)); process.exit(0); } catch (e) { console.error(e.message); process.exit(1); } }

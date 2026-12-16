@@ -645,6 +645,35 @@ function fakeClis(start: CliStatus[]) {
 
 const codexStatus = (v: string): CliStatus => ({ provider: 'codex', path: `/t/codex/${v}`, managedBy: 'threadbear', installedVersion: v, status: 'current', policy: 'auto', inUse: [] });
 
+test('a Claude update refreshes only Claude logins even during a picker read', async () => {
+  const h = codexHarness();
+  const claude = (v: string): CliStatus => ({ ...codexStatus(v), provider: 'claude', managedBy: 'cli', path: '/t/claude' });
+  const f = fakeClis([claude('1'), codexStatus('2')]);
+  h.runner.attachClis(f.clis);
+  const old = Promise.withResolvers<void>();
+  const asked: string[] = [];
+  const signals: AbortSignal[] = [];
+  h.adapter.models = async (a, signal) => {
+    asked.push(a.id);
+    if (asked.length > 2) throw new Error('new CLI temporarily unavailable');
+    if (signal) signals.push(signal);
+    await old.promise;
+    return [{ id: 'obsolete', model: 'obsolete', title: 'Old CLI' }];
+  };
+  h.codex.models = async (a) => (asked.push(a.id), []);
+  h.runner.refreshPickerModels();
+  await tick();
+  assert.deepEqual(asked, ['claude-main', 'claude-3', 'codex-main']);
+  f.emit([claude('2'), codexStatus('2')]);
+  f.emit([claude('2'), codexStatus('2')]);
+  await tick();
+  assert.deepEqual(signals.map((s) => s.aborted), [true, true]);
+  assert.deepEqual(asked.slice(3), ['claude-main', 'claude-3']);
+  old.resolve();
+  await tick();
+  assert.equal(h.runner.hello().accounts.find((a) => a.id === 'claude-main')?.models, undefined);
+});
+
 test('CLI statuses reach hello and clis.updated, and a Codex update asks for the models again', async () => {
   const h = codexHarness();
   const asked: string[] = [];

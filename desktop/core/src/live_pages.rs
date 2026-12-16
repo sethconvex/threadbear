@@ -1,13 +1,14 @@
 // The Live pages list (docs/protocol/connection.md, `artifacts.list`): every
 // HTML page an agent showed in a reply or pinned, or that was opened in the
-// app, with its web copy. The runner keeps the list (experiment
-// `livePagesList`) and sends the whole of it each time it changes; what a
-// row says, what the search and the filter leave
+// app, with its web copy. The runner keeps the list and sends the whole of it
+// each time it changes; what a row says, what the search and the filter leave
 // and what picking it does are worked out here, with no window. The views
 // are gpui/src/live_pages_list.rs: the Live pages page, a project's panel
 // beside its threads, and Open Anything's group.
+use crate::home::HomeStat;
 use crate::inbox::fold;
 use serde_json::Value;
+use std::collections::HashSet;
 
 /// The page's name: the rail button, the list's title, the panel's tab and
 /// Open Anything's group.
@@ -294,14 +295,44 @@ pub fn shown<'a>(pages: &'a [LivePage], query: &str, hide_one_offs: bool) -> Vec
         .collect()
 }
 
-/// Filtering leaves an explicit pick alone.
-pub fn picked<'a>(
-    pages: &'a [LivePage],
-    visible: &[&'a LivePage],
-    id: Option<&str>,
-) -> Option<&'a LivePage> {
-    id.and_then(|id| pages.iter().find(|p| p.id == id))
-        .or_else(|| visible.first().copied())
+/// Count the full list, even when the sidebar shows only search results.
+pub fn overview_stats(pages: &[LivePage]) -> [HomeStat; 6] {
+    let mut projects = HashSet::new();
+    let (mut shared, mut private, mut tables, mut web_only) = (0, 0, 0, 0);
+    for page in pages {
+        projects.extend(page.projects.iter().map(|p| &p.id));
+        match page.sharing() {
+            Sharing::Shared => shared += 1,
+            Sharing::Private => private += 1,
+            Sharing::NotOnWeb => {}
+        }
+        tables += usize::from(page.has_tables);
+        web_only += usize::from(page.url.is_some() && page.file().is_none());
+    }
+    [
+        HomeStat::new(
+            pages.len(),
+            "Pages",
+            "All pages, including those hidden by the filter or search",
+        ),
+        HomeStat::new(
+            projects.len(),
+            "Projects",
+            "Projects with at least one page",
+        ),
+        HomeStat::new(shared, "Shared", "Pages anyone with the link can open"),
+        HomeStat::new(private, "Private links", "Pages with a private web copy"),
+        HomeStat::new(
+            tables,
+            "With data tables",
+            "Pages that store data in tables",
+        ),
+        HomeStat::new(
+            web_only,
+            "Web only",
+            "Pages with a web copy and no file on this computer",
+        ),
+    ]
 }
 
 /// A project's panel beside its threads: the pages that came up in any of
@@ -497,33 +528,19 @@ mod tests {
     }
 
     #[test]
-    fn the_first_row_is_picked_until_one_is_and_a_pick_outlasts_the_search() {
+    fn overview_counts_distinct_projects_and_only_existing_web_links() {
         let pages = list(vec![
-            page("loose", "Kite log", 900),
-            in_project(page("home", "BBQ RSVP", 800), "p_home", "Home"),
+            in_project(page("local", "Local", 200), "a", "Home"),
+            json!({"id":"shared","url":"https://example.org/1","visibility":"public",
+                "projects":[{"id":"a"},{"id":"b"}], "hasTables":true}),
+            json!({"id":"moved","path":"/gone.html","missing":true,"url":"https://example.org/2"}),
+            json!({"id":"gone","missing":true}),
         ]);
-        let all = shown(&pages, "", false);
-        // The first row is the newest page.
         assert_eq!(
-            picked(&pages, &all, None).map(|p| p.id.as_str()),
-            Some("loose")
+            overview_stats(&pages).map(|stat| stat.value),
+            ["4", "2", "1", "1", "1", "2"]
         );
-        assert_eq!(
-            picked(&pages, &all, Some("loose")).map(|p| p.id.as_str()),
-            Some("loose")
-        );
-        // Typing something else leaves the page being looked at.
-        let narrowed = shown(&pages, "bbq", false);
-        assert_eq!(
-            picked(&pages, &narrowed, Some("loose")).map(|p| p.id.as_str()),
-            Some("loose")
-        );
-        // One taken off the list gives way to the first row.
-        assert_eq!(
-            picked(&pages, &all, Some("gone")).map(|p| p.id.as_str()),
-            Some("loose")
-        );
-        assert_eq!(picked(&[], &[], Some("gone")), None);
+        assert!(overview_stats(&[]).iter().all(|stat| stat.value == "0"));
     }
 
     #[test]

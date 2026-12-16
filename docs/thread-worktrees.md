@@ -355,6 +355,14 @@ waiting over 40 minutes, and two were killed by their agents' time limits
 still in the line. So landings that have to wait don't each get a check of
 their own.
 
+- In Threadbear's own repo, `tb land` checks the rebased branch for unused
+  exports before it joins the queue when code or the allow list changed.
+  If it finds one, fix it in that branch, commit and run `tb land` again.
+  The runner uses its own copy of the scanner. The combined check still
+  runs the checkout's version because another branch can remove an import.
+  Changes to the scanner itself go straight to that check. An approved
+  landing from below Full access runs the early scan in its sealed copy
+  under the lock, before setup and the full check.
 - Before waiting for the lock, a landing writes an entry in
   `threadbear-land-queue/` (beside the lock): its branch, worktree, the
   main it's rebased on, its commit and the check its patch asks for
@@ -548,7 +556,9 @@ So a failed check says what failed, and that alone is run on each landing:
   with `THREADBEAR_CHECK_ONLY` set to it on main first, then on each landing
   by itself: its own, then each of the others replayed onto main without
   the rest. A few test files are seconds each, plus the copy to the check
-  host.
+  host. Each retry gets a fresh checkout from the host's mirror. One
+  upload updates the mirror by content. A second sends the file lists
+  together with the lint baseline when needed.
 - A group check no host could run (exit 69: each host it tried ran out of
   disk during it, or none had room or answered; `scripts/check-remote.sh`)
   is nobody's failure: nothing is run alone or halved, the holder's
@@ -649,6 +659,10 @@ ok    runner unit tests      94s  (skipped 301 test files that passed with what 
   settings files, check.sh and check-cache.mjs: changing the check reruns
   everything. `import type` doesn't count: Node strips it, and the
   typecheck covers it.
+- A test that reaches the guide only through the link in the agent's
+  instructions needs to know whether `docs/guide.md` is present. Editing the
+  wording preserves its pass, including when comparing a fork to a release.
+  Tests that read the guide still depend on its contents.
 - On 22 Nov every test file was run under strace on Linux and what each
   opened compared with its key; the rules above are what that found
   missing, and check-cache.test.ts keeps each one. A test that reads a
@@ -690,6 +704,10 @@ ok    runner unit tests      94s  (skipped 301 test files that passed with what 
   all go the files that failed last time (`test-times.failed`), until they
   pass.
 
+On Node 24, use 24.22 or later for pass records. Earlier versions report
+a test declared in a helper under the helper's name, so the file that
+imports it can run again on every check.
+
 A runner unit test file reaches about 248 files on median (down from ~592
 before `release.ts`/`restart.ts`/`patches.ts` false edges and `tmp.ts` /
 `worktrees-git.ts` helper splits), so a typical commit reruns ~35% of runner
@@ -712,8 +730,25 @@ directory (`.git/` in the main checkout), passes and failures alike:
  "steps":[{"name":"runner unit tests","status":"ok","seconds":180}]}
 ```
 
-`seconds` is the check, `waitedSeconds` the wait for the landing lock,
-`check` the command, `intact` that the worktree was still at that commit
+`seconds` is the check. To see what held up a group, look at rows
+with the same `landingId` in `attempt` order.
+
+- The first attempt records `waitedSeconds` for the landing lock. Each
+  `togetherWaitSeconds` value is the age of the corresponding branch in
+  `together` at check start. These ages overlap and include earlier attempts.
+- `lockGapSeconds` and `checkGapSeconds` estimate the parts of those lock
+  and check times when the clock jumped, for example while the Mac slept.
+- `copySeconds` and `hostWaitSeconds` are inside the check. The latter
+  appears when a landing takes the waiting path on a host. For split
+  runs each figure is the longer of the two halves and they can overlap.
+  `abandonedWaitSeconds` counts time in a host queue left before starting.
+- A separate row records the wait after an offline attempt in `offlineWaitMs`,
+  including any clock gaps in `offlineGapMs`. It has no check result.
+  A quick failure before slow tests sets `stoppedEarly`. Rows with
+  `alone: true` time individual retries for that failed attempt. Count
+  their seconds separately when comparing the cost of isolating failures.
+
+`check` is the command, `intact` that the worktree was still at that commit
 with nothing changed when the check ended,
 `together` the other branches in the same check (when there were any), and
 `steps` whatever check.sh printed; another repo's check just has none. A
@@ -946,8 +981,10 @@ sync-main couldn't borrow one and main wasn't pushed. Now:
   slot numbers git still has registered after their folder went. Taken back is what `--give-back`
   does: detached, its branch deleted, locked as a spare, or removed when
   there are six spares already. `thread/borrow-*` branches with no
-  checkout and all on main are deleted too. The runner's log says what it
-  took back and why.
+  checkout and all on main are deleted too, unless a borrow record or
+  a detached group check still names the branch. A failed group check
+  needs it to put the borrower back on its own commits. The runner's log
+  says what it took back and why.
 
 ### A folder a thread works in is never lent
 

@@ -918,6 +918,22 @@ export class Upstream {
     );
   }
 
+  // Reconnects and restarts can fall between release checks. Revalidate
+  // this one tag from the local store without relying on a previous status.
+  async tourRelease(name: string, publisher: boolean): Promise<string | undefined> {
+    const checkout = this.deps.checkout;
+    if (!checkout || !RELEASE_NAME.test(name)) return undefined;
+    const url = await this.configuredUrl(checkout, publisher ? 'origin' : 'upstream');
+    if (!url || repoKey(url) !== 'github.com/mikecann/threadbear') return undefined;
+    const ns = publisher ? 'refs/tags/' + TAG_PREFIX : REF_NS;
+    const ref = (await this.refs(checkout, ns + name)).get('');
+    if (!ref) return undefined;
+    const signers = publisher ? path.join(checkout, SIGNERS_FILE) : signersPath(this.deps.home);
+    const signed = await this.verified(checkout, ref, TAG_PREFIX + name, signers);
+    if (signed && await this.isAncestor(checkout, signed.commit, 'refs/heads/main')) return signed.commit;
+    return undefined;
+  }
+
   // Fetches a bounded few of upstream's release tags into a folder of their
   // own, where the check reads and verifies them; the checkout gets only a
   // release that verified (promote). It fetched every release/* tag

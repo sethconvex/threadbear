@@ -198,6 +198,44 @@ test("a host whose probe fails as ssh's own 255 but takes a fresh connection is 
   assert.match(r.stderr, /but h1 still answers, so it doesn't run on this Mac instead/);
 });
 
+// 15 Dec: as this Mac woke from sleep, a group's check found its connection
+// to the cloud box broken and Tinker Desk's probe failing, and both answered
+// fresh logins seconds later; the check gave up, and four landings with it.
+test("a host whose probe failed as 255 but answers a fresh login is tried again, before another host it can't use ends it", () => {
+  // h2 is Linux and this check needs a Mac: a reason of its own to stop.
+  const s = setup({ h2: { state: 'free', os: 'Linux' }, h1: { state: 'free' } });
+  fs.writeFileSync(path.join(s.fake, 'h1', 'probe-255'), '1');
+  const r = s.run('h2,h1', 3600, '', {}, ['--all']);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stderr, /Couldn't reach h1 over ssh\./);
+  assert.match(r.stderr, /h1 answers again .*; choosing again\./);
+  assert.match(r.stdout, /ran on h1 now/);
+});
+
+test('a check whose connection broke while the host still answers runs there again, on connections of its own', () => {
+  const s = setup({ h1: { state: 'free', drop: true } });
+  fs.writeFileSync(path.join(s.fake, 'h1', 'drop'), '1');
+  fs.writeFileSync(path.join(s.fake, 'h1', 'probe-255'), 'mux');
+  // The first probe goes through the shared connection, so it fails too
+  // until the run moves to its own.
+  const r = s.run('h1', 3600);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stderr, /h1 answers again/);
+  assert.match(r.stdout, /ran on h1 now/);
+});
+
+// The 15 Dec case whole: the connection found dead as the Mac wakes, hours
+// past the run's limit by the clock, and the sleep must still not count.
+test('a check whose connection died while this Mac slept past its limit runs again, rather than stopping as past its time', () => {
+  const s = setup({ h1: { state: 'free', drop: true } });
+  fs.writeFileSync(path.join(s.fake, 'h1', 'drop'), '1');
+  fs.writeFileSync(path.join(s.fake, 'h1', 'drop-sleeps'), '');
+  const r = s.run('h1', 3600);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.doesNotMatch(r.stderr, /has been going for/);
+  assert.match(r.stdout, /ran on h1 now/);
+});
+
 test('a login whose shell exits 124 still counts as answering, not as a timeout', () => {
   const s = setup({ h1: { state: 'free' } });
   fs.writeFileSync(path.join(s.fake, 'h1', 'probe-255'), '');

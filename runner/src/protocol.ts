@@ -80,6 +80,7 @@ export function isEffortLevel(v: unknown): v is EffortLevel {
 // One row of a CLI's model picker: `id` is what to send as a thread's model,
 // `model` the full id it runs as.
 export type ModelChoice = {
+  supportsFastMode?: true;
   id: string;
   model: string;
   title: string;
@@ -294,6 +295,7 @@ export type ThreadSummary = {
   createdAt: string;
   updatedAt: string;
   lastActivityAt: string;
+  eventWatch?: WatchView;
   snoozedUntil?: string;
   snoozedUntilRestart?: boolean; // hibernating until the runner next starts
   snoozedUntilRelease?: true; // with snoozedUntilRestart: until it starts on a new release
@@ -506,7 +508,7 @@ export type ProjectIcon = {
 
 // 'notes': a project's notes got long and were tidied; the entry is the
 // project's, with an empty threadId.
-export type LibrarianReason = 'first-message' | 'first-turn' | 'new-folder' | 'moved' | 'catch-up' | 'asked' | 'notes' | 'waited-on';
+export type LibrarianReason = 'first-message' | 'first-turn' | 'new-folder' | 'moved' | 'catch-up' | 'asked' | 'notes' | 'waited-on' | 'tasks';
 
 export type LibrarianJob = {
   threadId: string;
@@ -1167,4 +1169,18 @@ export const LIMITS = {
   previewChars: 140,
   titleChars: 60,
   defaultEventsLimit: 500,
+};
+
+/** What a thread shows of a watch_for_event wait. Kept here, not in
+ * event-watch.ts, so the features typecheck needn't resolve zod. */
+export type WatchView = {
+  id: string;
+  title: string;
+  since: string;
+  until: string;
+  person?: string;
+  photo?: string;
+  sources: { kind: 'slack' | 'email' | 'github' | 'thread'; label: string; url?: string; threadId?: string; status?: string; checkedAt?: string; condition?: string; directMessage?: true }[];
+  stopped?: true;
+  undo?: true;
 };

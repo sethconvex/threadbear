@@ -12,9 +12,17 @@ Feature: Section headings in the sidebar
     And the "Archived" heading says "3"
 
   @sidebar.sections
-  Scenario: An open heading doesn't count its threads
+  Scenario: The Inbox heading keeps its count when open or folded
     Then the "Inbox" section isn't folded
-    And the "Inbox" heading says nothing
+    And the Inbox heading matches the Threads badge
+    When I click the "Inbox" heading
+    Then the "Inbox" section is folded
+    And the Inbox heading matches the Threads badge
+
+  @sidebar.sections
+  Scenario: Other open headings still omit the count
+    When I click the "Archived" heading
+    Then the "Archived" heading says nothing
 
   @sidebar.sections
   Scenario: Clicking a heading folds it, and clicking again unfolds it

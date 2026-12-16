@@ -20,12 +20,11 @@
 // moment after (Mike, 13 Nov: "if I type lots of letters in rapid
 // succession, there's a noticeable lag").
 //
-// With the `askBox` experiment on, a thread can be described in a sentence
-// and the runner's small model says which it is (`ask.threads`; the rules
-// are threadbear_core::ask_box). The librarian's group is always the box's
-// last, so none of the box's own rows move when it comes or changes. All
-// that's here is the pause before a sentence is asked, the request, and the
-// rows.
+// A thread can also be described in a sentence, and the runner's small
+// model says which it is (`ask.threads`; the rules are
+// threadbear_core::ask_box). The librarian's group is always the box's last,
+// so none of the box's own rows move when it comes or changes. All that's
+// here is the pause before a sentence is asked, the request, and the rows.
 use crate::app::Threadbear;
 use crate::call;
 use crate::icons;
@@ -52,6 +51,8 @@ use threadbear_core::open_anything::{
 };
 use threadbear_core::shortcuts::ShortcutCommand;
 use threadbear_dock::{DockDrop, DockEdge};
+
+mod review;
 
 /// The box's width at 100%, and its top's distance from the window's top
 /// as a share of the window's height (the mockup's 110 of 633).
@@ -80,7 +81,11 @@ pub(crate) struct AnythingBox {
     /// The pick's key; none is the first entry.
     selected: Option<String>,
     scroll: ScrollHandle,
+    review: review::Consent,
+    effort: review::Effort,
     catalog: Arc<Catalog>,
+    /// The snapshot behind the displayed results, even during a refresh.
+    matched_catalog: Arc<Catalog>,
     /// Recent as it was when the box opened: opening anything closes it.
     recent: Arc<Vec<String>>,
     /// Everything listed: the box's own matches, then the librarian's group
@@ -93,7 +98,7 @@ pub(crate) struct AnythingBox {
     /// The search under way; a newer one drops it.
     searching: Option<Task<()>>,
     rebuilding: Option<Task<()>>,
-    /// Where the librarian is up to with what's typed (experiment askBox).
+    /// Where the librarian is up to with what's typed (ask_box).
     asking: Asking,
     /// The pause before a sentence is asked, then the question itself.
     /// Replacing it drops the one before, and the box going drops it too.
@@ -123,12 +128,16 @@ impl AnythingBox {
         });
         let app_changed = cx.observe(app, |this, _, cx| this.app_changed(cx));
         let groups = Arc::new(catalog.groups("", &recent));
+        let catalog = Arc::new(catalog);
         let this = Self {
             app: app.downgrade(),
             input,
             selected: None,
             scroll: ScrollHandle::new(),
-            catalog: Arc::new(catalog),
+            review: review::load_consent(cx),
+            effort: review::Effort::default(),
+            matched_catalog: catalog.clone(),
+            catalog,
             recent: Arc::new(recent),
             groups: groups.clone(),
             own: groups,
@@ -157,6 +166,8 @@ impl AnythingBox {
     /// back can't leave an older pick on), and the new words are searched.
     fn typed(&mut self, cx: &mut Context<Self>) {
         self.selected = None;
+        self.effort = review::Effort::default();
+        self.scroll.set_offset(Default::default());
         self.scroll.scroll_to_item(0);
         // A question for the words before is dropped. The librarian's rows
         // stay as they read until the matches for these say what they need
@@ -199,6 +210,7 @@ impl AnythingBox {
     /// the words changed, and a list made again for the same words keeps it.
     /// Whether these words need the librarian is worked out from them.
     fn show(&mut self, query: String, groups: Vec<Group>, cx: &mut Context<Self>) {
+        self.matched_catalog = self.catalog.clone();
         self.own = Arc::new(groups);
         let start = self.asking.matched(&query, &self.own);
         self.matched = query;
@@ -246,6 +258,7 @@ impl AnythingBox {
 
     /// ↑ and ↓ move the pick, stopping at the ends, and the list follows it.
     fn step(&mut self, down: bool, cx: &mut Context<Self>) {
+        self.effort.arrows += 1;
         let groups = self.groups_now(cx);
         self.selected = rules::step(&groups, self.selected.as_deref(), down);
         if let Some(index) = row_index(&groups, self.selected.as_deref()) {
@@ -386,9 +399,10 @@ impl AnythingBox {
         .detach();
     }
 
-    /// The runner can't be asked (the experiment's off there, it has no
-    /// model, or it's from before this): the librarian's rows go and the
-    /// box is as it always was, until the next hello.
+    /// The runner can't be asked (it has no model, or it's from before
+    /// this, or from when this was an experiment that was off there): the
+    /// librarian's rows go and the box is as it always was, until the next
+    /// hello.
     fn librarian_off(&mut self, cx: &mut Context<Self>) {
         self.asking.turn_off();
         self.list();
@@ -406,12 +420,14 @@ impl AnythingBox {
             return;
         }
         if let Some(app) = self.app.upgrade() {
+            self.review_search(Some(&item), cx);
             app.update(cx, |t, cx| t.open_anything_item(item, beside, window, cx));
         }
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(app) = self.app.upgrade() {
+            self.review_search(None, cx);
             app.update(cx, |t, cx| t.close_open_anything(true, window, cx));
         }
     }
@@ -420,16 +436,17 @@ impl AnythingBox {
 impl Threadbear {
     /// ⌘K: up, or down again if it's up.
     pub(crate) fn toggle_open_anything(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.anything.is_some() {
+        if let Some(open) = &self.anything {
+            open.view.read(cx).review_search(None, cx);
             self.close_open_anything(true, window, cx);
             return;
         }
         let app = cx.entity();
         let (catalog, recent) = (self.anything_catalog(), self.anything_recent.clone());
-        // Describing a thread to the librarian: the experiment's on and the
-        // runner hasn't said it can't be asked.
+        // Describing a thread to the librarian, once there's a runner to ask
+        // and unless it has said it can't be asked.
         let client = self.client.clone();
-        let ask_on = !self.anything_ask_off && self.experiment_on(ask::EXPERIMENT);
+        let ask_on = self.connected() && !self.anything_ask_off;
         let view = cx.new(|cx| AnythingBox::new(&app, catalog, recent, client, ask_on, window, cx));
         let before = window.focused(cx);
         let input = view.read(cx).input.clone();
@@ -948,6 +965,9 @@ impl AnythingBox {
             .pb(px(6.))
             .overflow_y_scroll()
             .track_scroll(scroll)
+            .on_scroll(cx.listener(|this, _: &ScrollEvent, _, _| {
+                this.effort.note_scroll(&this.scroll);
+            }))
             .children(children)
             .into_any_element()
     }
@@ -1188,7 +1208,7 @@ impl Threadbear {
             "picked": picked.map(|i| i.title.clone()),
             "pickedFound": picked.is_some_and(|i| i.found()),
             "recent": self.anything_recent,
-            // The librarian's side (experiment askBox): whether it can be
+            // The librarian's side: whether it can be
             // asked, where it's up to, and the threads it found.
             "librarian": {
                 "on": b.asking.on(),

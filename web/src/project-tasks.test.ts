@@ -120,3 +120,15 @@ test('several being added keep the order they were typed in, even with no tasks 
   ]);
   assert.deepEqual(shape(shown), [['todo', ['pending:1@0', 'pending:2@0']]]);
 });
+
+test('Tasks puts Backlog and Up next under their own headings and surfaces a waiting child even if its parent is done', () => {
+  const parent = task({ state: 'done' });
+  const child = task({ parentId: parent.id, state: 'waiting' });
+  const next = task({ list: 'Up next' });
+  const backlog = task({ list: 'Backlog' });
+  const groups = grouped([parent, child, next, backlog], quiet, true);
+  assert.deepEqual(groups.map((group) => group.status), ['waiting', 'upNext', 'backlog', 'done']);
+  assert.equal(groups[0].rows[0].task.id, child.id);
+  assert.equal(groups.at(-1)?.rows.length, 1);
+  assert.deepEqual(grouped([next, backlog], quiet).map((group) => group.status), ['todo']);
+});

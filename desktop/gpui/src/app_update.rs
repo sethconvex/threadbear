@@ -1543,6 +1543,9 @@ impl Threadbear {
     pub(crate) fn restore_place(&mut self, mode: &str, selection: &str, cx: &mut Context<Self>) {
         let mode = match crate::shell::SidebarMode::from_name(mode) {
             // Its list comes after the app's connected: the Inbox until then.
+            crate::shell::SidebarMode::Tasks if !self.task_workspace_on() => {
+                crate::shell::SidebarMode::Inbox
+            }
             crate::shell::SidebarMode::LivePages if !self.live_pages.on => {
                 crate::shell::SidebarMode::Inbox
             }

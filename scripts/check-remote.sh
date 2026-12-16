@@ -429,6 +429,9 @@ plain_path() {
 # 40 characters, and macOS allows 103 (Linux 107). Too long, or no private
 # folder, and each ssh makes its own connection instead.
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=30 -o ServerAliveCountMax=4)
+# The same with a connection of each ssh's own, for hosts tried again after
+# their connection dropped (below), when a shared one may be what broke.
+SSH_OWN=("${SSH[@]}" -o ControlMaster=no -o ControlPath=none)
 sock_dir="${HOME:-}/.ssh/tbc"
 if plain_path "$sock_dir" && [ $(( ${#sock_dir} + 1 + 40 + 17 )) -le 103 ] \
   && { [ -d "$HOME/.ssh" ] || mkdir -m 700 "$HOME/.ssh" 2>/dev/null; } && private_dir "$sock_dir"; then
@@ -557,25 +560,28 @@ watched() {
     prev="$(date +%s)"
     while :; do
       for _ in $(seq 1 $((PING_SECS * 5))); do
-        kill -0 "$pid" 2>/dev/null || exit 0
         now="$(date +%s)"
         if [ $((now - prev)) -gt 15 ]; then
           # Machine slept (e.g. lid closed while traveling): credit only the
           # non-overlapping sleep gap and reset ping misses for Wi-Fi wake.
+          # Before looking whether the command has ended: one that ends as
+          # the Mac wakes (a connection that died meanwhile) still leaves
+          # the sleep credited, or the run would find itself past its time.
           credit_sleep "$prev" "$now"
           misses=0
         fi
         prev="$now"
+        kill -0 "$pid" 2>/dev/null || exit 0
         [ "$now" -lt "$(read_deadline)" ] || { kill_tree "$pid"; exit 2; }
         sleep 0.2
       done
-      kill -0 "$pid" 2>/dev/null || exit 0
       ping_start="$(date +%s)"
       if [ $((ping_start - prev)) -gt 15 ]; then
         credit_sleep "$prev" "$ping_start"
         misses=0
       fi
       prev="$ping_start"
+      kill -0 "$pid" 2>/dev/null || exit 0
       [ "$ping_start" -lt "$(read_deadline)" ] || { kill_tree "$pid"; exit 2; }
       if timed $((PING_SECS + 20)) "${PING[@]}" "$host" true </dev/null >/dev/null 2>&1; then
         ping_ok=1
@@ -609,6 +615,7 @@ watched() {
 dropped() {
   echo "$1 stopped answering over ssh (${PING_MISSES} tries in a row, ${PING_SECS} s apart, couldn't log in); trying the others." >&2
   SKIP+=" $1"
+  LOST+=" $1"
   timed 10 "${SSH[@]}" -O exit "$1" >/dev/null 2>&1
 }
 # Past MAX_SECS: not 255, as running it all again here wouldn't be quicker.
@@ -620,7 +627,6 @@ BUSY_EXIT="${THREADBEAR_CHECK_BUSY_EXIT:-1}"
 case "$BUSY_EXIT" in [1-9]|[1-9][0-9]|1[01][0-9]|12[0-3]) ;; *) BUSY_EXIT=1 ;; esac
 over_time() {
   echo "This check has been going for $((MAX_SECS / 60)) minutes, waiting in line included, so it was stopped." >&2
-  rm -f "$files" "$changed" "$suppressions_base" "$left_out"
   if [ "${1:-}" = busy ]; then exit "$BUSY_EXIT"; fi
   exit 1
 }
@@ -651,10 +657,14 @@ done
 # What this checkout changes from main, worked out here where the history
 # is (the copy's git has just one commit), as check.sh skips steps by it
 # (see `needed` there).
-changed="$(mktemp)"
+# Send the lists together, once per copy. A broken group can need one
+# fresh copy per branch, each on a host several network trips away.
+lists="$(mktemp -d)" || exit 1
+trap 'rm -rf "$lists"' EXIT
+changed="$lists/.check-changed"
 # And every file git doesn't ignore, for the copy below: both from one
 # Node start (runner/scripts/deploy-git.mjs --check-lists).
-files_raw="$(mktemp)"
+files_raw="$lists/raw"
 files_ok=1
 "$NODE" "$ROOT/runner/scripts/deploy-git.mjs" --check-lists "$ROOT" "$changed" "$files_raw" 2>/dev/null || files_ok=0
 # And eslint-suppressions.json as main has it, when this checkout changes
@@ -666,14 +676,13 @@ files_ok=1
 # file of that name the copy had, which a branch could commit to supply its
 # own base (Codex's review, 10 Dec 2026; copy_it below takes that file out
 # of the copy too).
-suppressions_base="$(mktemp)"
+suppressions_base="$lists/.check-suppressions-base"
 if grep -qx 'eslint-suppressions\.json' "$changed" 2>/dev/null && [ -f "$ROOT/scripts/check-suppressions.mjs" ]; then
   if ! base_said="$("$NODE" "$ROOT/scripts/check-suppressions.mjs" --root "$ROOT" --write-base "$suppressions_base" 2>&1)" || [ ! -s "$suppressions_base" ]; then
     {
       echo "Not checked: eslint-suppressions.json changed, and main's copy of it, which its counts are held against, couldn't be read here to go with the check."
       [ -z "$base_said" ] || printf '%s\n' "$base_said" | sed 's/^/  /'
     } >&2
-    rm -f "$files_raw" "$changed" "$suppressions_base"
     # (finish, which clears this at any later exit, isn't set yet.)
     [ -z "$deadline_dir" ] || rm -rf "$deadline_dir"
     # Not 255: running the check here instead would fail the same way.
@@ -830,6 +839,21 @@ pass_over() {
 # group, ran the runner's suites and the app's release build on Mike's M5.
 CANT="" CANT_COPY=""
 cant_run() { CANT+="${CANT:+; }$1: $2"; }
+# forget_cant <host>: its reasons out of CANT_COPY, as it's being tried again.
+forget_cant() {
+  local rest="" e IFS=';'
+  for e in $CANT_COPY; do
+    e="${e# }"
+    case "$e" in ""|"$1: "*) ;; *) rest+="${rest:+; }$e" ;; esac
+  done
+  CANT_COPY="$rest"
+}
+# without <list> <hosts>: the list less those hosts.
+without() {
+  local rest="" h
+  for h in $1; do case " $2 " in *" $h "*) ;; *) rest+=" $h" ;; esac; done
+  printf '%s' "$rest"
+}
 choose() {
   HOST="" HOST_OS="" remote_base="" FREE=0 LOW="$LOW_COPY" CANT="$CANT_COPY"
   local first="" first_os="" first_base="" h out rc b os state kb
@@ -854,6 +878,8 @@ choose() {
       dropped "$h"
       continue
     fi
+    # Anything but ssh's own 255 is a login: no dropped connection's.
+    [ "$rc" = 255 ] || LOST="$(without "$LOST" "$h")"
     if [ "$rc" != 0 ]; then
       # It answered, but a disk too full for the probe's mkdir fails it too,
       # and calling that unreachable would run the check on this Mac (Codex's
@@ -870,6 +896,7 @@ choose() {
         cant_run "$h" "it answered, but its commands there failed (exit $rc)"
       else
         echo "Couldn't reach $h over ssh." >&2
+        LOST+=" $h"
       fi
       continue
     fi
@@ -985,19 +1012,39 @@ leave_line() {
 # The site's build (site/scripts/build.mjs --check) checks every link lands
 # on a file, so it's told what was left out (.check-left-out), and takes
 # those as there.
-files="$(mktemp)"
-left_out="$(mktemp)"
+files="$lists/files"
+left_out="$lists/.check-left-out"
 if [ "$files_ok" != 1 ]; then
-  rm -f "$files" "$files_raw" "$changed" "$suppressions_base" "$left_out"
   echo "Couldn't list checkout files safely." >&2
   exit 1
 fi
 tr '\0' '\n' <"$files_raw" | grep -vE '^(docs|site)/.*\.(png|gif|jpe?g|mp4|mov|webp)$' | tr '\n' '\0' >"$files"
 tr '\0' '\n' <"$files_raw" | grep -E '^(docs|site)/.*\.(png|gif|jpe?g|mp4|mov|webp)$' >"$left_out"
 rm -f "$files_raw"
+chmod 600 "$changed" "$left_out" "$files" || exit 1
+if [ -f "$suppressions_base" ]; then chmod 600 "$suppressions_base" || exit 1; fi
 BASE_ARGS=(${ARGS[@]+"${ARGS[@]}"})
 SKIP=""
 tries=0
+# Hosts set aside this run for their connection alone (ssh's 255, a drop):
+# looked at again before it gives up (below). How many times that's been
+# done, and the hosts that answered a fresh login then.
+LOST="" reach_tries=0 answered=""
+# readmit <hosts>: those back in, the shared connections left for good.
+readmit() {
+  local h
+  reach_tries=$((reach_tries + 1))
+  LOST="$(without "$LOST" "$1")"
+  SKIP="$(without "$SKIP" "$1")"
+  for h in $1; do
+    forget_cant "$h"
+    case ", $answered, " in *", $h, "*) ;; *) answered+="${answered:+, }$h" ;; esac
+  done
+  SSH=("${SSH_OWN[@]}")
+  # A new copy's id is never the one the lost run left there.
+  moves=$((${moves:-0} + 1))
+  echo "$(echo $1) answers again (a connection that dropped, as when this Mac sleeps); choosing again." >&2
+}
 # Checks that failed on a host that ran out of disk during them, run again
 # elsewhere (below): at most DISK_RETRIES, so a change whose own tests fill
 # a disk still ends.
@@ -1075,6 +1122,7 @@ drop_copylock() {
 # A split check's folder for its halves' output (split_run).
 split_dir=""
 finish() {
+  rm -rf "$lists"
   drop_copylock
   [ -z "$sentinels" ] || rm -rf "$sentinels"
   [ -z "$split_dir" ] || rm -rf "$split_dir"
@@ -1084,10 +1132,14 @@ trap finish EXIT
 # A signal stops everything this started, the ssh to the check host among
 # them, so the check there stops too (hangup-guard.sh). Without it the
 # ssh lived on, and the check with it.
+cleanup_partial_copy() {
+  timed 4 "${SSH[@]}" "$HOST" "rm -rf '$remote_run' '$remote_run.lists'" </dev/null >/dev/null 2>&1 || true
+}
 on_signal() {
   local kid
   # ps, not pgrep -P, as in tree_of above.
   for kid in $(ps -A -o pid= -o ppid= 2>/dev/null | awk -v p="$$" '$2 == p { print $1 }'); do kill_tree "$kid"; done
+  [ "${copying:-0}" != 1 ] || cleanup_partial_copy
   exit "$1"
 }
 trap 'on_signal 143' TERM
@@ -1186,7 +1238,6 @@ copy_of() { grep -E '^Checking on [^ ]+ \(' "$1" | tail -n 1 | sed -n 's/^Checki
 # check: failed if either failed, else no host if either couldn't run.
 split_run() {
   local lh="$1" mh="$2" sd lpid mpid lcode lfirst mcode f a r again="" ran="" said_ran=0 lhost mhost on copy="" c code=0
-  rm -f "$files" "$changed" "$suppressions_base" "$left_out"
   sd="$(mktemp -d "${TMPDIR:-/tmp}/tb-check-split.XXXXXX")" || { echo "Couldn't make a folder for the split check's output." >&2; exit 1; }
   split_dir="$sd"
   echo "Splitting this check: the steps that need no Mac run on $lh, the ones that need a Mac on $mh, at the same time."
@@ -1295,7 +1346,30 @@ while :; do
     FREE=0
   elif ! choose && ! back_to_out_host; then
     [ -z "$copied_host" ] || watched "$copied_host" "${SSH[@]}" "$copied_host" "rm -rf '$remote_run'" 2>/dev/null
-    rm -f "$files" "$changed" "$suppressions_base" "$left_out"
+    copied_host=""
+    # Hosts that looked gone, yet answer a fresh login now: what a run sees
+    # as this Mac wakes from sleep, its network not back for the first few
+    # seconds. On 15 Dec a group's check passed every step on the cloud box
+    # while the lid was shut; on waking its connection was found broken and
+    # Tinker Desk's probe failed, both answered seconds later, and the check
+    # ended "no host could take it", four landings with it. So those hosts
+    # go back in, twice at most, each ssh on a connection of its own (a
+    # shared one may be what broke), before any other reason to stop.
+    # Two looks, 10 s apart, as the network can take that to come back.
+    back=""
+    if [ -n "$LOST" ] && [ "$reach_tries" -lt 2 ]; then
+      for look in 1 2; do
+        for h in $LOST; do
+          case " $back " in *" $h "*) continue ;; esac
+          [ "$(date +%s)" -lt "$(read_deadline)" ] || over_time busy
+          reply="$(timed 20 "${PING[@]}" "$h" echo tb-answers </dev/null 2>/dev/null)"
+          case "$reply:$?" in *tb-answers*) back+=" $h" ;; *:255|*:124) ;; *) back+=" $h" ;; esac
+        done
+        [ -z "$back" ] && [ "$look" = 1 ] || break
+        sleep 10
+      done
+    fi
+    if [ -n "$back" ]; then readmit "$back"; continue; fi
     if [ -n "$LOW" ]; then
       # Not 255: a disk to clear isn't a reason to run it all on this Mac.
       echo "No check host has room for this check: $LOW, and it wants $MIN_FREE_GIB GiB. Free some space there and run it again." >&2
@@ -1322,6 +1396,13 @@ while :; do
       rc=$?
       case "$reply:$rc" in *tb-answers*) answering+="${answering:+, }$h" ;; *:255|*:124) ;; *) answering+="${answering:+, }$h" ;; esac
     done
+    # One back a few seconds after it was looked at above: the same.
+    # Past its time, though, it stops as any run past its time does: not 255.
+    [ "$(date +%s)" -lt "$(read_deadline)" ] || over_time busy
+    if [ -n "$answering" ] && [ "$reach_tries" -lt 2 ]; then readmit "${answering//,/}"; continue; fi
+    # One that answered a fresh login earlier in this run isn't gone, even
+    # if it doesn't now: never this Mac's check (Codex's review).
+    [ -n "$answering" ] || answering="$answered"
     if [ -n "$answering" ]; then
       echo "None of $HOST_LIST could take this check${CANT:+ ($CANT)}, but $answering still answers, so it doesn't run on this Mac instead. Run it again when that host is back to normal." >&2
       exit "$BUSY_EXIT"
@@ -1351,7 +1432,6 @@ while :; do
     # files.
     copylock="$lock_dir/copy-$key-$(printf '%s' "$HOST" | tr -c 'A-Za-z0-9._-' '_').lock"
     if ! { [ -d "$(dirname "$lock_dir")" ] || mkdir -p "$(dirname "$lock_dir")"; } || ! private_dir "$lock_dir" || ! take_copylock "$copylock"; then
-      rm -f "$files" "$changed" "$suppressions_base" "$left_out"
       # Not 255: running it here instead isn't the answer to a broken lock.
       echo "Couldn't take the lock on this checkout's copy ($copylock; its folder must be this user's own, mode 700)." >&2
       exit 1
@@ -1367,29 +1447,34 @@ while :; do
       || fix_links="bash -c $(printf '%q' "$(cat "$ROOT/scripts/fix-link-kinds.sh")") _ $(printf '%q ' "$mirror" ${links[@]+"${links[@]}"})"
     # By content (-c), not size and time: an edit that keeps both would
     # otherwise leave the mirror's old copy in the run.
-    # A .check-suppressions-base the checkout has of its own is taken out of
-    # the run's copy before ours goes in, so one there is always the one sent
-    # from here and none means none was sent (check.sh's step then fails).
+    # Keep the lists outside the checkout until the copy is complete.
+    # Replace even a directory or symlink the checkout supplied under
+    # any of these names. Only this transfer can supply the base.
     copy_it() {
-      "${SSH[@]}" "$HOST" "umask 022 && mkdir -p '$mirror' '$remote_run' && touch '$mirror' && for d in '$remote_base/mirror' '$mirror' '$remote_run'; do [ -d \"\$d\" ] && [ ! -L \"\$d\" ] && [ -O \"\$d\" ] && chmod go-w \"\$d\" || { echo \"\$d on the check host isn't this account's own\" >&2; exit 1; }; done" \
+      "${SSH[@]}" "$HOST" "umask 022 && mkdir -p '$mirror' '$remote_run' && mkdir -m 700 '$remote_run.lists' && touch '$mirror' && for d in '$remote_base/mirror' '$mirror' '$remote_run'; do [ -d \"\$d\" ] && [ ! -L \"\$d\" ] && [ -O \"\$d\" ] && chmod go-w \"\$d\" || { echo \"\$d on the check host isn't this account's own\" >&2; exit 1; }; done" \
         && "${SSH[@]}" "$HOST" "$fix_links" \
         && rsync -azc --from0 --files-from="$files" -e "${SSH[*]}" "$ROOT/" "$HOST:$mirror/" \
-        && rsync -a -e "${SSH[*]}" "$files" "$HOST:$remote_run.files" \
-        && "${SSH[@]}" "$HOST" "rsync -a --from0 --files-from='$remote_run.files' '$mirror/' '$remote_run/' && rm -f '$remote_run.files' && rm -rf '$remote_run/.check-suppressions-base'" \
-        && rsync -a -e "${SSH[*]}" "$changed" "$HOST:$remote_run/.check-changed" \
-        && { [ ! -s "$suppressions_base" ] || rsync -a -e "${SSH[*]}" "$suppressions_base" "$HOST:$remote_run/.check-suppressions-base"; } \
-        && rsync -a -e "${SSH[*]}" "$left_out" "$HOST:$remote_run/.check-left-out"
+        && rsync -az -e "${SSH[*]}" "$lists/" "$HOST:$remote_run.lists/" \
+        && "${SSH[@]}" "$HOST" "cd '$remote_run.lists' &&
+          rsync -a --from0 --files-from=files '$mirror/' '$remote_run/' &&
+          rm -rf '$remote_run/.check-changed' '$remote_run/.check-left-out' '$remote_run/.check-suppressions-base' &&
+          mv .check-changed .check-left-out '$remote_run/' &&
+          { [ ! -s .check-suppressions-base ] || mv .check-suppressions-base '$remote_run/'; } &&
+          rm -f files && cd .. && rmdir '$remote_run.lists'"
     }
+    copying=1
     watched "$HOST" copy_it
     rc=$?
+    copying=0
     if [ "$rc" = 124 ] || [ "$rc" = 125 ]; then
       drop_copylock
+      cleanup_partial_copy
       [ "$rc" != 125 ] || over_time busy
       dropped "$HOST"
       continue
     elif [ "$rc" != 0 ]; then
       drop_copylock
-      watched "$HOST" "${SSH[@]}" "$HOST" "rm -rf '$remote_run' '$remote_run.files'" 2>/dev/null
+      cleanup_partial_copy
       # The next host that can run it, before this Mac (6 Nov: Tinker Desk
       # dropped off mid-copy and the check ran on the M5).
       if host_is_low; then
@@ -1397,6 +1482,8 @@ while :; do
         LOW_COPY+="${LOW_COPY:+, }$HOST has $FREE_GIB GiB free"
       else
         echo "Couldn't copy this checkout to $HOST; trying the others." >&2
+        # ssh's own 255 (or rsync's, for its ssh): the connection, maybe.
+        [ "$rc" != 255 ] || LOST+=" $HOST"
         # Still answering: the copy failed there, not the link (a link that
         # went is what sends a check to this Mac; Codex's review, 14 Nov).
         if timed 20 "${PING[@]}" "$HOST" true </dev/null >/dev/null 2>&1; then
@@ -1447,11 +1534,13 @@ while :; do
   # In the background with a wait, so a TERM, HUP or INT to this script is
   # taken at once (on_signal) rather than once the check ends: bash holds a
   # trap until a pipeline it's waiting on has finished (Codex's review).
+  queued_at=$SECONDS
   ( watched "$HOST" check_ssh 2>&1 | rewrite_logs "$remote_base/tmp-$id/threadbear-check." "$local_logs"; exit "${PIPESTATUS[0]}" ) &
   waiter=$!
   # Waiting in line with other hosts to look at, and a copy quick enough to
   # make again elsewhere (a slow one waits, as above).
   if [ "$now" = 0 ] && [ "${#HOSTS[@]}" -gt 1 ] && [ "$copy_secs" -lt "$stay_secs" ] && leave_line "$waiter"; then
+    echo "Left check host queue after $((SECONDS - queued_at))s"
     rm -rf "$local_logs"
     copied_host=""
     moves=$((${moves:-0} + 1))
@@ -1465,7 +1554,10 @@ while :; do
     # still under runs/, which --on-host moves out once it has the lock. A
     # host that doesn't answer is taken as still waiting too; a run that did
     # start (a hung step) is the check's own failure (Codex, 9 Nov).
-    if ! timed 15 "${SSH[@]}" "$HOST" "test ! -d '$remote_run'" >/dev/null 2>&1; then over_time busy; fi
+    if ! timed 15 "${SSH[@]}" "$HOST" "test ! -d '$remote_run'" >/dev/null 2>&1; then
+      if [ "$now" = 0 ]; then echo "Left check host queue after $((SECONDS - queued_at))s"; fi
+      over_time busy
+    fi
     over_time
   fi
   # 255 is ssh's own: the connection went before the check ended. Like a host
@@ -1477,6 +1569,7 @@ while :; do
     if [ "$code" = 255 ]; then
       echo "Lost the connection to $HOST during the check; trying the others." >&2
       SKIP+=" $HOST"
+      LOST+=" $HOST"
       timed 10 "${SSH[@]}" -O exit "$HOST" >/dev/null 2>&1
       # A new connection still gets in: the check's channel broke, not the
       # host, which is no reason to run it here (Codex, 14 Nov).
@@ -1549,7 +1642,6 @@ while :; do
   fi
   break
 done
-rm -f "$files" "$changed" "$suppressions_base" "$left_out"
 
 # find, not a glob: the host's login shell may be zsh, which complains
 # out loud when a glob matches nothing.

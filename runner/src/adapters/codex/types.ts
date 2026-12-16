@@ -93,6 +93,7 @@ type CollaborationMode = {
 };
 
 export type TurnStartParams = {
+  serviceTierForTurn?: 'priority';
   threadId: string;
   clientUserMessageId?: string;
   input: UserInputItem[];

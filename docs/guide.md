@@ -31,11 +31,12 @@ back to it days later and carry on.
 ### The list
 
 The threads view has four sections. Inbox holds the threads for you, with
-the ones that need you at the top. The number on the Threads icon in the
-left-hand rail is how many are in it (a starred one sits under Starred
-instead, so it isn't counted). Each icon in that rail has its name under it;
-in a window too short for all of them the names go and the icons stay, with
-their names in their tooltips. The arrows at the end of its heading
+the ones that need you at the top. The number in brackets beside Inbox
+matches the count on the Threads icon in the left-hand rail. Starred
+threads sit under Starred and don't count towards that total. Each icon
+in that rail has its name under it. In a window too short for all of them,
+the names go and the icons stay, with their names in their tooltips.
+The arrows at the end of the Inbox heading
 sort it newest first or oldest first instead, which is handy for working
 through a long inbox from the bottom up. Whatever the order, a thread that's
 stopped mid-turn on a card for you (a password, a question, a permission)
@@ -172,6 +173,9 @@ At the right of the row:
   It carries on by itself once the connection is back, so there's no need
   to tell it to continue. A thread cut off mid-turn because the Mac or
   Threadbear restarted carries on by itself too, once it's back up.
+  Threadbear asks the agent to check what already happened before trying
+  again. If it can't tell whether an action went through and a duplicate
+  could matter, it should ask you first.
 - **Stopped**: the runner restarted while the thread was busy.
 - **Waiting for room**, with a time (on the Mac and the iPhone): every login it could use has hit its
   limit (see [Accounts, pools and Usage](#accounts)). It carries on by
@@ -233,7 +237,9 @@ finds in the file instead.
 An agent can draw a diagram or a small page in its reply: a ```` ```mermaid ````
 block shows as the diagram (drawn with [Pele](https://pele.run/), in
 Threadbear's colours, light or dark), and an ```` ```html ```` block as the
-page, each in a box with the language on the left. Its Diagram / Source
+page. On the desktop app the box's controls stay out of the way until the
+pointer is over it: then a small toolbar appears over its top-right corner
+with the language, and the zoom pill and resize handle show. Its Diagram / Source
 switch (Preview / Source for a page) flips it to the code, the copy button
 copies the code, the horizontal arrows widen the box past the reading column
 (or fit it back), and the diagonal arrows open it full size in a window of its
@@ -674,11 +680,14 @@ file.
 
 #### Live pages
 
-With the `livePagesList` experiment on ([Experiments](#experiments)), the app
-keeps one list of every HTML page an agent has shown you in a reply or pinned,
-and every one you've opened, so you can find a page again without remembering
-its thread. **Live pages** in the left bar (⌘6) shows it where the threads
-usually are. The most recently opened, shown or saved page comes first.
+The app keeps one list of every HTML page an agent has shown you in a reply or
+pinned, and every one you've opened, so you can find a page again without
+remembering its thread. **Live pages** in the left bar (⌘6) shows it where the
+threads usually are. The overview counts all your pages and projects, even while
+you search. It also shows how many pages are shared, have private links, use data
+tables or only have a web copy. Click **Live pages** again to return to it.
+
+The most recently opened, shown or saved page comes first.
 The project name sits below the title when Threadbear knows it. Hover over
 a row for sharing details, its file and the threads it came from. Search by
 title or use the filter beside the search box to hide one-offs.
@@ -697,7 +706,9 @@ page by title too.
 Looking at a page from the list doesn't count as opening it, so a page you
 opened once stays hidden by the filter however often you check on it there.
 The list is kept by the runner on your Mac. Only the web copies come from your
-deployment.
+deployment. Local files are recorded from the time you upgrade on (older local
+files appear once you open or pin them again); hosted web copies from before
+show up straight away.
 
 ## Full access or Ask before edits
 <!-- slug: full-access -->
@@ -815,7 +826,9 @@ folder where it really is. On a Codex thread, Always allow on a command allows t
 exact command again in that folder, not anything that starts the same way,
 and it's only offered for simple commands like `ls` or `grep`: one that
 runs the repo's own code (`npm test`, `make`, `cargo run`) asks every
-time, as the repo can change what it runs.
+time, as the repo can change what it runs. On any thread, an always-allowed
+command asks again if a file or folder it names has become a link since
+(a pull can do that), so it can't be pointed at a file outside the folder.
 
 What such a thread wrote for another thread to read later stays at the
 access it was allowed at. If you raise the other thread before it arrives
@@ -889,7 +902,8 @@ pool. Clicking a login pins this thread to it.
 The activity chart starts collapsed. Click the summary at the bottom to
 open it. In a narrow pane, click the chart type to change it and **…** to
 choose the time interval or breakdown. Threadbear remembers whether you
-left the chart open or clicked **Hide**.
+left the chart open or clicked **Hide**. If a long draft pushes the chart
+below the window, scroll the page beside the message box to reach it.
 
 New threads start in the `ThreadbearThreads` folder in your home folder
 (`~/ThreadbearThreads`), which setup makes for you. You can pick another folder for
@@ -1121,6 +1135,23 @@ topic waits for you to bring it up: when the librarian sees you talking
 about it in another thread, it wakes this one and says where. Give it a
 limit as well ("or Saturday at the latest") and, if you haven't brought it
 up by then, it comes back saying so.
+
+With **Event watches** enabled under Settings > Advanced > Experiments, ask a
+thread to wait for the first of several events. For example, “Wake me when Alex
+replies on this Slack thread or by email, or when this build finishes. Check back
+tomorrow at the latest.” Include the conversations and the GitHub Actions run
+link. You can also wait for another thread on this computer to report something.
+Click a name or source to see the details. Right-click to keep just that source
+or remove it. **Scheduled** lists all your watches on this computer. You can undo
+the last change. The first match, the deadline or a new message ends the watch.
+
+To watch for a new Slack message, give the thread the link to a direct message
+conversation and say whose messages count. This also works for messages you
+send yourself. A link to an individual Slack message watches its replies.
+
+Slack checks run about every five minutes through slack-read. Email needs the
+email watcher running. Incoming replies have the same restrictions as incoming
+mail, so the thread may wait for your next message before its agent continues.
 
 Whenever a thread is hibernated, woken, archived or brought back, a grey
 line in it says who did it (you, an agent or Threadbear), when, and why
@@ -1583,6 +1614,50 @@ others wait behind Show all, as in Links and Changes, and Show fewer
 folds them away again. Pinning the same file or link again moves it to
 the top, not into a second row.
 
+## Tasks
+
+With the Tasks experiment on, choose **Tasks** on the left to see work
+across projects grouped by status. Filter by project, tag or **No project**.
+Use the filter and sort buttons next to **Projects** to narrow the list
+or order it by name, recent task activity or number of open tasks.
+Press Shift-Command-N on Mac to capture a task from anywhere. Save puts
+it in **Backlog**. Add it to one or more projects now or leave that for later.
+A task can also have subtasks. Starting work opens a draft you can edit.
+Only sending the draft starts a thread.
+
+Open a task to read its changes and comments together. A comment stays on
+the task without waking a thread. On desktop, a task an agent names in a reply
+(#12) is a pill with its status and the first words of its title, so it
+isn't taken for a pull request. Click it to open the task. A task the reply
+changed without naming has its pill on a line under the reply. The thread header shows outstanding work.
+
+Agents link to substantial work and track independent follow-ups. Routine steps
+and questions already on a Needs you card stay in the thread. To keep
+an optional follow-up from a local desktop thread, choose **Save as task**
+beside it on the Done card. Edit the title, projects and tags, then save
+to Backlog without sending a reply. The librarian can link a thread when
+it recognises an open task in its project. If the match is wrong,
+unlink that thread in the task details to prevent automatic relinking.
+The librarian leaves unstarted work in **Backlog** and **Up next** alone
+during cleanup, however long ago you saved it.
+
+With **Ready tasks** on, the desktop librarian checks new messages from
+you and completed replies for conditions in to-do titles. Try “Read the
+notes when I’m on the bus”. Saying you plan to catch a bus is too early.
+Saying you're on it now can bring the task back above the message box.
+A report from a thread can bring work back in **Tasks** without opening
+a conversation. The blue dot leads to **Ready**, with a reason for each
+match. Dismiss leaves the task alone. Done completes it. You can open a
+linked thread or prepare a draft if there isn't one.
+
+This is a best-effort match on words in Threadbear. It can miss a paraphrase.
+The app doesn't know where you are or watch your other apps for these tasks.
+Short-lived suggestions disappear after 30 minutes and others after a week.
+
+With a connected runner, open the checklist in the iPhone Inbox or **Tasks**
+on the signed-in website. With an internet connection you can save a task
+or comment there even while the Mac sleeps.
+
 ## Projects
 <!-- slug: projects -->
 
@@ -1640,7 +1715,9 @@ resolution note or subtasks, or start a linked thread. Use Up/Down to step
 between tasks and Escape to close the drawer. Agents add and move them as they
 work, and open questions about where a project goes next fill in by themselves
 as you talk them through in its threads, then tick themselves off once you've
-answered. They're kept in your Convex deployment, so the phone and the website
+answered. Once a day the librarian also looks over any left untouched for a
+week or past their date, and closes the ones its project's threads show are
+done or no longer matter, saying why in the task and in its log. They're kept in your Convex deployment, so the phone and the website
 have the same list; on a project's page on the website you can add one in New
 task and tick them off too. (They replaced the Notion task boards projects
 could show until December 2026.)
@@ -1735,6 +1812,12 @@ without waking a snoozed or archived one:
 - A new thread's first message gets a short list of up to three related
   recent threads, so its agent can read one instead of redoing its work.
   This needs no model call.
+- When that first message has a GitHub PR or issue, Slack or Notion link
+  another thread worked on in the last month (you sent it there, or its
+  agent wrote it in two replies), that thread comes first, archived or not,
+  and the new thread's first reply names it and says what it's up to. If
+  it's still open on the same job, the agent asks whether to carry on
+  there. Threads a schedule started, such as a daily brief, don't count.
 - After a look, the small model checks related threads for a concrete
   overlap (the same bug already fixed elsewhere, two threads editing the
   same feature, a fix for what a thread is waiting on), and Opus checks each
@@ -1774,8 +1857,9 @@ project id and time, so a rewrite that lost something can be put back.
 A schedule sends a message at a set time, once or over and over: to a
 thread, or to a new thread each time (a morning summary, say). Make one in
 the Scheduled view (⌘2), or ask an agent ("look at this again every weekday
-at 9"). To send what's in the message box later, click the arrow beside
-Send, or right-click Send: **Send tonight at 9 pm…** (until 9 pm), **Send
+at 9"). To send what's in the message box later, click the small arrow in
+the bottom right of Send or right-click Send. **Send tonight at 9 pm…**
+(until 9 pm), **Send
 tomorrow at 9 am…** and **Send when tokens reset…** each open the schedule
 editor on Once with that time filled in, ready to check and save, and
 **Schedule…** opens it for any other time or a repeat. When tokens reset is
@@ -1783,8 +1867,13 @@ a minute after the thread's login has room again (or, on a pool, the first
 of its logins of that kind), or with room left, after the next reset of a
 limit it has used. With old readings, or none saying when, it's greyed out.
 To hide the arrow, turn off Settings > Appearance > Message box > Show
-the Send later arrow; right-clicking Send still offers the same menu.
+the corner arrow on Send. Right-clicking Send still opens the same menu.
 A schedule sends only words, so pictures in the box stay there.
+
+With the **Send fast once** experiment, open the Send menu on a local, idle
+thread or a new one with a draft. If the model supports Fast, **Send fast
+once** sends immediately and applies only to that reply. Claude uses paid
+credits and Codex uses more of your allowance. Return sends as usual.
 
 The Scheduled view lists them under Active, Paused and Done, with
 when each runs next. One that starts a new thread each time keeps the
@@ -1802,6 +1891,15 @@ Starred, above the Inbox, as a daily brief might. Click a heading to fold it awa
 folded one shows how many are under it. Its page
 says what's coming up next with a few numbers: how many are on, due in the
 next day, repeating, set by threads, paused, and how often they've run.
+
+With the **Schedule run log** experiment on, click a schedule to see the
+last 100 attempts this runner saw, newest first. Filter by **Sent**,
+**Skipped** or **Failed**. **Sent** means the message reached a thread,
+which may still be working. Open it to see the result. **Details** shows
+the time and the reason a message didn't go out. The log starts with the
+latest known attempt and can miss runs on other machines while disconnected.
+Use **Settings** to edit the schedule, or right-click its row and choose
+**Edit**. **New schedule** still opens the editor directly.
 
 With Convex sync on, schedules need a connection to your backend. If the
 first connection fails after a restart, the runner tries again after a
@@ -2137,19 +2235,23 @@ there. The switch happens only when you click.
 Threadbear checks for a new stable version of its own Codex every five minutes.
 With automatic updates on, it verifies the download and checks that Codex still
 supports the commands Threadbear uses before switching. Running turns finish
-on their current version. Opening the desktop model picker refreshes local Codex
-models in the background, at most once a minute. For another machine the picker
-reads its latest synced list.
+on their current version.
 
-Codex models that have **Persistent mode** (GPT-6.3-Astra, when it came out)
-show a Persistent mode switch under the effort levels in the model picker.
-Turn it on and the thread's next turn keeps working on your request for as
-long as it needs, which can be hours or more than a day, and uses your login's
-limits as it goes. The model chip says "Persistent" while it's on. Turn it off,
-or pick an effort level, and the next turn goes back to that level. Which
-models have it comes from Codex's own model list, so the switch only shows for
-those. On the new-thread page it's for that one thread, not every new thread
-after it. Agents can't turn it on for a thread they start.
+Opening the desktop model picker refreshes local Claude, Codex and OpenCode
+models in the background, at most once a minute per login. After a Claude or
+Codex update, Threadbear checks that provider's models again straight away.
+For another machine the picker reads its latest synced list.
+
+For a long task, choose a Codex model that offers Persistent mode, such as
+GPT-6.3-Astra. Type your message, then click the small arrow on Send or
+right-click Send and choose **Send once in Persistent mode**. This sends
+the message immediately. It can run for hours and use more of your login's
+allowance. The next message uses your usual effort.
+
+The option appears when starting a turn on this computer, including the
+first message of a new thread. If an older thread already has Persistent
+set as its effort, choose an ordinary effort in the model picker to turn
+it off.
 
 OpenCode, Cursor and Grok, and other agent CLIs that speak the Agent Client
 Protocol, get threads of their own too. If one is installed and logged in
@@ -2203,7 +2305,9 @@ Grok always trusts) Grok threads need Full access;
 take the folder out of Grok's trusted folders (`/hooks-untrust`) to use Ask
 or Auto. Denying a card ends Grok's turn, as it does in Grok's own app. Grok,
 Gemini and OpenCode models that support effort levels each list theirs in the
-model picker, and the effort you pick is the one the thread runs at. Small jobs (titles,
+model picker, and the effort you pick is the one the thread runs at.
+You can pick an OpenCode model while Threadbear checks its effort levels.
+Previously known levels stay available during the check. Small jobs (titles,
 summaries, the librarian and fuzzy Wake when…) run on the pool you pick in
 Settings > Models, trying Claude first, then Codex, then Grok or OpenCode
 logins in that same pool when a provider is out of room, or in any custom
@@ -2493,9 +2597,11 @@ Disputed, Set aside or Left for you), leaving one quiet line over the reply sayi
 reviewed and how it came out (how many are still open); click it to see every
 finding. A round that asks you something or hits an error stays visible. Either
 way it stays off the done card, as it happens in the background. The review thread is archived when it's
-done, so it stays out of your inbox. That holds however the review ends:
-if it gives no verdict, asks you something or stops with an error, your
-thread still wakes with whatever it said, and carries on. A thread gets at most three reviews
+done, so it stays out of your inbox. If the reviewer finishes without
+a verdict, Threadbear asks it once more, then tries one backup if available.
+If neither gives a verdict, the line says “Not reviewed · No verdict received”.
+You can still read the feedback in the review threads. If the reviewer
+asks you something or stops with an error, your thread wakes with what it said. A thread gets at most three reviews
 between your messages, and if the last one's fixes weren't looked at, the
 line over the reply says so. The iPhone, the Android app and the website show the same
 line, folded the same way: tap it for the findings.
@@ -2594,6 +2700,8 @@ not everyone wants.
 - **Cheaper research subagents** (a habit): uses smaller, faster models for
   read-only search, exploration, web lookup and log-gathering subagents while
   keeping your top model on coding, debugging, security and architecture.
+  Your explicit model choice comes first. If that model is unavailable, the
+  agent should ask before switching.
 
 None of them send, post or buy anything by themselves. The standup, the
 birthday and stay in touch messages are drafts for you to send.
@@ -2668,7 +2776,10 @@ groups: Panels, Threads, Projects and App. Letters in order are enough
 
 - Threads are found the way the sidebar's search finds them (the title, the
   last reply, the librarian's search words), archived and hibernating ones
-  too, and it says so on the right. A thread you didn't start has the
+  too, and it says so on the right. Whole words in a title come first,
+  so "bus" finds "Night bus" ahead of "Buses". For equally good matches,
+  the thread with the latest activity comes first. A shorter title wins
+  a tie. A thread you didn't start has the
   sidebar's symbol for who did where its icon goes (a clock for a schedule,
   a paw for another thread, a tool's own), and hovering the row says who
   and why.
@@ -2678,10 +2789,9 @@ groups: Panels, Threads, Projects and App. Letters in order are enough
 - App has Inbox, Scheduled, Projects, Librarian, Usage, Updates and each
   section of Settings ("keyboard" finds Settings › Keyboard, "runners"
   Settings › Runners).
-- With the `livePagesList` experiment on, a Live pages group after Panels
-  finds an HTML page on the Live pages list by its title, with its project
-  and Shared or Private on the right. Return shows it on the Live pages page,
-  and ⌘Return opens it beside the thread you're in.
+- A Live pages group after Panels finds an HTML page on the Live pages list by
+  its title, with its project and Shared or Private on the right. Return shows
+  it on the Live pages page, and ⌘Return opens it beside the thread you're in.
 - What Return opens is the first one named for what you typed, even below
   others: "usage" opens Usage, not a thread that only mentions usage.
 
@@ -2691,8 +2801,7 @@ opens, and ⌘Return opens beside: a thread in a panel of its own, or a panel
 next to the main one. Esc or a click outside puts it away, and ⌘K again does
 too.
 
-With the `askBox` experiment on ([Experiments](#experiments)), you can also
-describe a thread when its name won't come: "the thread uploading the footage
+You can also describe a thread when its name won't come: "the thread uploading the footage
 from filming today". A sentence, or words nothing matches, is handed to the
 librarian's small model once you stop typing, with a Looking row under a
 Librarian heading while it works, about two seconds. Then up to three threads
@@ -2703,7 +2812,9 @@ it. Words that find things without naming any ("footage") get one quiet last
 row instead, Ask the librarian, asked with Tab. A name you're sure of ("usage",
 the start of a thread's title) opens exactly as before, with no model asked.
 Only this runner's threads are looked through, and never one in a private
-folder.
+folder. Each ask is one small model call on your own login, about half a
+cent of your plan, written down in `models/usage.ndjson` (`feature: "ask"`)
+without your words.
 
 ## Keyboard shortcuts
 <!-- slug: keyboard -->
@@ -2752,7 +2863,7 @@ key:
 - Show Projects: `showProjects`, ⌘3
 - Show Librarian: `showLibrarian`, ⌘4
 - Show Recipes: `showRecipes`, ⌘5
-- Show Live Pages: `showLivePages`, ⌘6, with the `livePagesList` experiment on
+- Show Live Pages: `showLivePages`, ⌘6
 - Show Hibernating: `showHibernating`, no key
 - Show Archived: `showArchived`, no key
 - Settings: `settings`, ⌘,
@@ -2806,14 +2917,26 @@ themselves so it stays true.
 
 <!-- picture: /docs-img/connectors.webp alt: Connectors: each service and whether it's signed in -->
 
-Agents get services like Notion, Sentry and Cloudflare from your Connectors
-gateway, and Gmail, Drive and the like from claude.ai's connectors on each
-login. Now and then one needs signing in again.
+In **Settings > Connectors**, choose **Add service**, add the services you
+want agents to use, then click **Connect** to sign in. Refresh after signing
+in. New sessions on this runner can use the same connection across Claude,
+Codex and agents that accept HTTP MCP servers. You can skip this during
+setup or in Updates. Both suggestions go away once you choose or skip.
 
-The gateway is optional: it's a small server of your own
-([plugbear](https://github.com/mikecann/plugbear)) that signs in to each
-service once for all your logins and Macs. Without one, agents use
-claude.ai's connectors alone.
+Threadbear leaves your provider settings alone. When Codex and the built-in
+Gmail connection identify the same mailbox and agree on its labels, **Apply**
+hides the shared List labels action for that Codex login in new sessions.
+Codex keeps its own label list, including its extra fields.
+**Undo** brings it back. Other actions and other mailboxes stay available.
+A send held by the built-in service asks for your approval in the thread.
+
+The host can limit which accounts each provider can use. Threadbear applies
+those limits automatically when you switch providers.
+
+Sharing is optional. Google needs a Google Cloud client, and sharing with
+another runner needs a host that runner can reach. See
+[Shared connections](https://github.com/mikecann/threadbear/blob/main/docs/shared-connectors.md) for setup. An existing
+[PlugBear](https://github.com/mikecann/plugbear) gateway keeps working.
 
 Once there's a gateway, Settings > Connectors lists its services and
 whether each is signed in. A blue dot on the Settings gear at the bottom of
@@ -3383,6 +3506,17 @@ a name worked out as it runs), or allow Threadbear's own tools,
 can't be trusted at all, and Patches says why. Settings with none of this
 in them never ask.
 
+Trusted or not, those settings that run something load only on Full
+access: in Ask, Auto or Plan first, Claude starts without them (and, in
+that folder, its skills, agents and slash commands too), and the thread
+says so. A folder with only skills, agents, slash commands or permission
+rules, and none of these, keeps them in every mode.
+Their hooks run as soon as they fire, so below Full a shell command could
+change what a hook runs before anything looked again. Switch to Full and
+your next message starts Claude with them; anything changed meanwhile
+asks first. Switched below Full in the middle of a turn, the thread only
+reads until your next message.
+
 A project's page has its own panels and Patches on the right-hand rail:
 the ones its folders give its threads.
 
@@ -3577,6 +3711,13 @@ release runs until you say go: then it merges, runs the checks and lands. Let's 
 talks the release through first, what's in it and what it means for your
 own changes, and changes nothing until you say. From a thread, `tb updates`
 says the same, and `tb updates check` looks again now.
+If you’ve turned on the [What’s new tour](#experiments),
+a small invitation appears once your app and runner are running the update.
+View shows the public highlights the update thread confirmed were new to
+your copy. If it couldn’t confirm any, the invitation stays out of the way.
+Use the arrow keys to move between highlights and Escape to close the tour.
+You can dismiss the invitation and replay the tour later from Updates.
+
 Once a release is in, the thread offers to send Mike a short check-up: which
 release came in, how far behind you were, and how often Threadbear's own errors
 came up, and how long your landing checks took, with anything of yours only
@@ -3639,7 +3780,8 @@ and asks whether to rebuild them. It changes nothing until you say yes, then
 rebuilds each one in `desktop/` and shows you the new app before and after.
 Whatever's still to do is in the Updates panel under Not in the new app
 yet: Port this starts a thread for that one change, and Dismiss leaves it
-out. A change leaves the list once a commit that rebuilds it says so with a
+out. You can still dismiss a change after starting a port. The thread stays
+open. A change leaves the list once a commit that rebuilds it says so with a
 `Ports: <commit>` line at the end of its message (the threads add one), or
 once you dismiss it. A change you made in both apps at once (its commit
 changed `desktop/` too) is already in the new app, so it isn't listed. In

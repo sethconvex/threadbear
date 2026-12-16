@@ -798,16 +798,65 @@ function inProject(panelsRoot: string, cwd: string, folder: string, always: stri
   return { h, ...h.runner.create({ text: 'hi', accountId: 'claude-3', cwd, permissionMode: mode }) };
 }
 
+// An exported tree has no index. In a checkout, keep the same tracked
+// and non-ignored inputs as the check copy, including patches just added.
+function listPatchFixtureFiles(root = REPO): string[] {
+  const included = fs.existsSync(path.join(root, '.git')) ? new Set(execFileSync('git', [
+    '-C', root, '-c', 'core.fsmonitor=false', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '.threadbear', '.claude',
+  ], { encoding: 'utf8' }).split('\0')) : undefined;
+  // Don't even enter ignored directories. A local cache can be unreadable.
+  const parents = new Set<string>();
+  for (const file of included ?? []) {
+    for (let dir = path.posix.dirname(file); dir !== '.'; dir = path.posix.dirname(dir)) parents.add(dir);
+  }
+  const files: string[] = [];
+  function visit(dir: string) {
+    if (included && !parents.has(dir)) return;
+    for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
+      const file = dir + '/' + entry.name;
+      if (/^\.claude\/(settings\.local\.json|worktrees)$/i.test(file) || entry.name === '.git') continue;
+      if (entry.isDirectory()) visit(file);
+      else if (entry.isFile() && (!included || included.has(file))) files.push(file);
+    }
+  }
+  for (const dir of ['.threadbear', '.claude']) {
+    if (fs.lstatSync(path.join(root, dir), { throwIfNoEntry: false })?.isDirectory()) visit(dir);
+  }
+  return files;
+}
+
+test('patch fixtures include new files in snapshots and checkouts, without local settings or worktrees', () => {
+  const root = tmpDir();
+  const patch = '.threadbear/patches/new.ts';
+  const settings = '.claude/settings.json';
+  for (const file of [patch, settings, '.claude/settings.local.json', '.claude/worktrees/other/notes.md']) {
+    put(path.join(root, file), 'fixture');
+  }
+  if (process.platform !== 'win32') fs.symlinkSync(root, path.join(root, '.threadbear/loop'));
+  assert.deepEqual(listPatchFixtureFiles(root).sort(), [settings, patch]);
+  const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args]);
+  git('init', '-q');
+  put(path.join(root, '.threadbear/old.ts'), 'removed');
+  git('add', '--force', '.threadbear/old.ts', settings);
+  fs.unlinkSync(path.join(root, '.threadbear/old.ts'));
+  put(path.join(root, '.gitignore'), '.threadbear/ignored.ts\n.threadbear/cache/\n');
+  put(path.join(root, '.threadbear/ignored.ts'), 'ignored');
+  const cache = path.join(root, '.threadbear/cache');
+  fs.mkdirSync(cache, { mode: 0 });
+  try {
+    assert.deepEqual(listPatchFixtureFiles(root).sort(), [settings, patch]);
+  } finally {
+    fs.chmodSync(cache, 0o700);
+  }
+});
+
 test("Threadbear's own patches don't make every edit ask, from a project folder or its own checkout", async () => {
   const root = tmpDir();
   // Keep the real patch, but scan it in a fixture checkout: trust scans
   // ancestor .claude folders too, which must never be this user's own.
   const main = path.join(root, 'repo');
   fs.mkdirSync(main);
-  // A developer's ignored settings.local.json or Claude worktrees are
-  // private and must not become part of this committed fixture.
-  const tracked = execFileSync('git', ['-C', REPO, '-c', 'core.fsmonitor=false', 'ls-files', '-z', '--', '.threadbear', '.claude'], { encoding: 'utf8' });
-  for (const file of tracked.split('\0').filter(Boolean)) put(path.join(main, file), fs.readFileSync(path.join(REPO, file), 'utf8'));
+  for (const file of listPatchFixtureFiles()) put(path.join(main, file), fs.readFileSync(path.join(REPO, file), 'utf8'));
   for (const file of ['worktree-setup.sh', 'check.sh']) put(path.join(main, file), fs.readFileSync(path.join(REPO, file), 'utf8'));
   const git = (...args: string[]) => execFileSync('git', ['-C', main, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { stdio: 'pipe' });
   git('init', '-q', '-b', 'main');

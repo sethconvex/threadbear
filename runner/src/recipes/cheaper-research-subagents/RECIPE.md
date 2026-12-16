@@ -18,7 +18,8 @@ With this on, agents pick a smaller, faster model for read-only research,
 exploration, web fetching and log or archive lookups, while keeping your main
 top model on subagents that write non-trivial code, debug tricky failures, audit
 security, review diffs or make architectural calls. If you ask for a specific
-model, they follow your pick.
+model, they follow your pick. If that model is unavailable, they ask before
+using another one.
 
 ## What it sets up
 
@@ -54,4 +55,8 @@ Options: Thanks
 
 ## Habit
 
-When spawning subagents for read-only research, codebase exploration, web fetching, or log and archive lookups, pass a smaller, faster model (such as Sonnet, or Haiku for simple lookups, or your provider's fast tier) instead of inheriting the main thread's top model. Keep the main top-tier model for subagents that write non-trivial code, debug tricky failures, audit security, review diffs, or make architectural calls. Skip downgrading when the user asks for a specific model or when the subagent tool has no model option.
+Choose the model separately for each subagent.
+
+- A user request for a model or tier is binding. “Use the top model” means keep the top model even for a trivial lookup. A named model wins even for complex work. If that choice is unavailable, ask before substituting.
+- Without a user choice, a tool that only inherits must keep the main model. Keep the top model for coding, debugging, security audits, diff reviews and architecture decisions.
+- Only when the user left the choice open and the tool supports it, select a smaller, faster model for read-only research, codebase exploration, web fetching, log or archive lookups.

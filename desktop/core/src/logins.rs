@@ -23,6 +23,8 @@ pub struct ModelChoice {
     #[serde(default, deserialize_with = "crate::wire::list")]
     pub effort_levels: Vec<String>,
     #[serde(default, deserialize_with = "crate::wire::field")]
+    pub supports_fast_mode: bool,
+    #[serde(default, deserialize_with = "crate::wire::field")]
     pub default_effort: Option<String>,
 }
 
@@ -1345,7 +1347,7 @@ impl<'a> ChipSettings<'a> {
         )
     }
 
-    /// The effort bar's levels: all but Persistent mode, which is a switch.
+    /// Persistent belongs to the Send menu, outside the ordinary effort bar.
     pub fn effort_bar_levels(&self) -> Vec<String> {
         let mut levels = self.effort_levels();
         levels.retain(|l| l != PERSISTENT_EFFORT);
@@ -1359,32 +1361,6 @@ impl<'a> ChipSettings<'a> {
 
     pub fn persistent_on(&self) -> bool {
         self.effective_effort().as_deref() == Some(PERSISTENT_EFFORT)
-    }
-
-    /// The level turning Persistent mode off goes back to: the one the
-    /// thread would run at with none picked, if the bar has it, else Medium,
-    /// else the bar's first. Never none, as the CLI's last level (which was
-    /// Persistent) would show through `effort_in_use`.
-    pub fn persistent_off_effort(&self) -> Option<String> {
-        let bar = self.effort_bar_levels();
-        let runner_default = if self.is_new {
-            self.logins
-                .defaults
-                .efforts
-                .get(&self.provider)
-                .map(String::as_str)
-        } else {
-            None
-        };
-        implied_effort(
-            self.effective_model().as_deref(),
-            self.choices(),
-            self.logins.account(&self.account),
-            runner_default,
-        )
-        .filter(|e| bar.contains(e))
-        .or_else(|| bar.iter().find(|l| *l == "medium").cloned())
-        .or_else(|| bar.first().cloned())
     }
 }
 
@@ -1739,7 +1715,7 @@ mod tests {
     }
 
     #[test]
-    fn persistent_mode_is_a_switch_only_for_a_model_that_lists_it() {
+    fn persistent_is_available_only_for_a_model_that_lists_it() {
         let l = astra_logins();
         let off = astra_settings(&l, "gpt-6.3-astra", None);
         assert!(off.offers_persistent());
@@ -1751,8 +1727,6 @@ mod tests {
         let on = astra_settings(&l, "gpt-6.3-astra", Some("persistent"));
         assert!(on.persistent_on());
         assert_eq!(on.model_chip_title(), "GPT-6.3-Astra · Persistent");
-        // Off goes back to the model's own level, not to none.
-        assert_eq!(on.persistent_off_effort().as_deref(), Some("medium"));
         // The CLI's last level showing through still reads as on.
         let ran = ChipSettings {
             effort_in_use: Some("persistent".into()),
@@ -1761,7 +1735,6 @@ mod tests {
         assert!(ran.persistent_on());
         let sol = astra_settings(&l, "gpt-6.1-sol", None);
         assert!(!sol.offers_persistent());
-        assert_eq!(sol.persistent_off_effort().as_deref(), Some("low"));
         // A Codex model whose list isn't known never gets it.
         let unknown = astra_settings(&l, "gpt-9", None);
         assert!(!unknown.offers_persistent());

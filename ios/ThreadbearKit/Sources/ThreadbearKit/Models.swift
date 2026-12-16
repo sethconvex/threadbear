@@ -985,6 +985,7 @@ public struct PhoneRunner: Codable, Sendable, Hashable, Identifiable {
     public var usagePools: [PhoneUsagePool]?
     /// Runner's default pool, login, models and efforts (backend API 107).
     public var defaults: PhoneRunnerDefaults?
+    public var taskWorkspace: Bool?
 
     public init(runnerId: String, name: String, version: String? = nil, lastSeenAt: Date, draining: Bool? = nil, placed: Bool? = nil, main: Bool? = nil, usagePools: [PhoneUsagePool]? = nil, defaults: PhoneRunnerDefaults? = nil) {
         self.runnerId = runnerId

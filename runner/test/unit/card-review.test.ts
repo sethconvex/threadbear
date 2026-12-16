@@ -397,6 +397,18 @@ test('cardReviewer: fixed runner lifecycle wakes become a fixed note without ech
   assert.match(h.asked[6].prompt, /A newer message, not from the user \(from another thread's agent\):\nBEGIN \w+\n\[Sent by the agent in the thread/);
 });
 
+test('card review summarizes an old restart reminder but keeps appended instructions visible', async () => {
+  const h = setup();
+  const { id, s } = thread(h);
+  const saved = 'The runner stopped partway through that turn (Threadbear or the Mac restarted) and is back now. Carry on from where you left off.';
+  h.runner.send(id, saved, [], { origin: 'runner' });
+  await edit(s);
+  assert.match(h.asked[0].prompt, /Runner lifecycle note: Threadbear resumed this thread automatically/);
+  h.runner.send(id, CARRY_ON_RESTART + '\n\nAlso send the invoice.', [], { origin: 'runner' });
+  await edit(s);
+  assert.match(h.asked[1].prompt, /Also send the invoice/);
+});
+
 test('cardReviewer: a brief too long to show whole goes to Alex', async () => {
   const h = setup();
   const { id, s } = thread(h, 'auto', 'x'.repeat(13_000));

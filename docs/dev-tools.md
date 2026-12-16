@@ -355,7 +355,12 @@ rest, and `tb <command> --help` explains one.
   with its reason); one that must stay is added with `node scripts/unused-exports.mjs --update` and
   its reason after a `#` on its line. `--list` shows everything it found. It skips the deploy tests unless something they
   cover changed from main (`--all` runs them anyway). Nothing in it touches
-  the live runner. In `--quick` (tb land's check) the runner's unit tests
+  the live runner. In `--quick` (tb land's check), if any checks through
+  desktop formatting fail, the run reports them before starting runner
+  tests or compiling apps. In a split check each host makes this decision
+  independently, so a Mac build already running can still finish. Full
+  checks, `--all`, `--fresh` and `--only` still work through all their steps.
+  In `--quick` the runner's unit tests
   stop at the first test file that fails, rather than finishing the rest,
   and run that file again alone: if it fails again the step fails there,
   with the files after it not run; if it passes (a test that only fails
@@ -402,6 +407,13 @@ rest, and `tb <command> --help` explains one.
   that a host's system lacks (ImageMagick on a Linux box, installed without
   sudo) goes in `~/.cache/threadbear-check/bin` there: a run's PATH has it
   after the system's own folders.
+- The short ssh setup commands in `desktop/scripts/remote.sh` each have a
+  minute. A timeout returns 255 so an installed app can try another host
+  or retry later. If the first folder setup stalls, the automatic app
+  updater first tries `~/.cache/threadbear-check/gpui-update` on that
+  same trusted Mac. A new cache needs 20 GiB free. This keeps the app building
+  if the main cache volume is waiting on a permission prompt. A transfer
+  times out after three minutes without data. The host queue and the build have their usual time to finish.
 - Tinker Desk's GPUI build folder (`~/.cache/threadbear-check/gpui`) is a
   volume on its external SSD mounted there, not a link (remote.sh refuses
   links on that path). A `--desk` run that sits with no output may be waiting
@@ -756,7 +768,11 @@ rollback covers a release that doesn't come up.
   `update.json` when a rerun is all it takes), watches `tb status` until
   main goes through and archives itself, so Mike only sees it when it needs
   him. One at a time: a failure at a newer commit goes to the open thread.
-  A failed backend deploy does the same. Only when no thread can be started
+  A failed backend deploy does the same. The read that checks each backfill
+  (`migrations:done`) gets one minute. If it times out or gives no usable
+  answer the deploy stops before changing the schema and releases the lock.
+  The updater retries on its next two checks before reporting the failure.
+  Only when no thread can be started
   (a release that doesn't record its checkout) is it a `runner.notice`
   warning instead. Either way `tb status` shows it. The failure is
   kept in `<home>/runner/update.json`, and not tried again until

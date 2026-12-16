@@ -55,7 +55,7 @@ Then('the box has no mark on {string}', async function (this: ThreadbearWorld, t
   });
 });
 
-// Describing a thread to the librarian (experiment askBox; the rules are
+// Describing a thread to the librarian (the rules are
 // desktop/core/src/ask_box.rs). Its group is the box's last, "Librarian":
 // one row to ask with or saying it's looking, then the threads it found, or
 // a line that can't be picked. The dump's `anything.librarian` has where
@@ -84,12 +84,6 @@ Then('the librarian was never asked which thread', async function (this: Threadb
   if (heard.texts.length) throw new Error(`the runner was asked ${JSON.stringify(heard.texts)}`);
   const d = await this.app.dump();
   if (d.anything?.groups.some((g) => g.title === 'Librarian')) throw new Error('the box has a Librarian group');
-});
-
-// With the experiment off the app doesn't warm the model's process either.
-Then('the runner was never warmed for the librarian', async function (this: ThreadbearWorld) {
-  const heard = await asked(this);
-  if (heard.warms) throw new Error(`the runner was warmed ${heard.warms} times with the experiment off`);
 });
 
 Then("the box's pick is one of its own", async function (this: ThreadbearWorld) {

@@ -261,3 +261,163 @@ struct ProjectsList: View {
         }
     }
 }
+
+// Capture goes directly to Convex. A sleeping runner can still own the task.
+struct TaskWorkspaceSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var selection = ""
+    @State private var project = ""
+    @State private var title = ""
+    @State private var tasks: [PhoneTask]?
+    @State private var saving = false
+    @State private var note = ""
+
+    private var runners: [PhoneRunner] { model.runners.filter { $0.taskWorkspace == true } }
+    private var runner: PhoneRunner? {
+        runners.first { $0.id == selection } ?? runners.first { $0.main == true } ?? runners.first
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let runner {
+                    Section {
+                        if runners.count > 1 {
+                            Picker("Mac", selection: Binding(get: { runner.id }, set: { selection = $0 })) {
+                                ForEach(runners) { Text($0.name).tag($0.id) }
+                            }
+                        }
+                        TextField("New task", text: $title, axis: .vertical)
+                        HStack {
+                            Picker("Project", selection: $project) {
+                                Text("No project").tag("")
+                                ForEach(model.projectList.filter { $0.runnerId == runner.id }) { Text($0.title).tag($0.id) }
+                            }.labelsHidden()
+                            Spacer()
+                            Button { Task { await save(runner.id) } } label: {
+                                if saving { ProgressView() } else { Text("Save") }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title.utf16.count > 80)
+                        }
+                    } footer: {
+                        if title.utf16.count > 80 { Text("Keep the title to 80 characters or fewer.") }
+                        else if !note.isEmpty { Text(note) }
+                        else if !runner.isOnline(at: Date()) { Text("\(runner.name) offline · You can still save tasks") }
+                    }
+                    .disabled(saving)
+                    if let tasks {
+                        let backlog = tasks.filter { $0.list == "Backlog" && $0.state == .todo }
+                        section("Backlog", tasks: Array(backlog.reversed()), runner: runner.id)
+                        let other = tasks.filter { $0.list != "Backlog" || $0.state != .todo }
+                        ForEach(ProjectTasks.grouped(other, thread: model.taskThreadLive), id: \.0) { status, rows in
+                            section(status.heading, tasks: rows.map(\.task), runner: runner.id)
+                        }
+                        if tasks.isEmpty { Text("No tasks yet").foregroundStyle(.secondary) }
+                    } else { ProgressView() }
+                } else { Text("Tasks are off.") }
+            }
+            .navigationTitle("Tasks")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .task(id: runner?.id) {
+                tasks = nil
+                project = ""
+                note = ""
+                guard let id = runner?.id, let backend = model.backend else { return }
+                do {
+                    for try await list in backend.allTasks(runnerId: id) {
+                        guard !Task.isCancelled else { return }
+                        tasks = list
+                    }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    note = error.localizedDescription
+                    tasks = []
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func section(_ name: String, tasks: [PhoneTask], runner: String) -> some View {
+        if !tasks.isEmpty {
+            Section(name) {
+                ForEach(tasks) { task in
+                    NavigationLink {
+                        TaskActivityView(runner: runner, task: task)
+                    } label: {
+                        Label(task.title, systemImage: task.isClosed ? "checkmark.circle" : "circle")
+                    }
+                }
+            }
+        }
+    }
+
+    private func save(_ runner: String) async {
+        guard let backend = model.backend, !saving else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            _ = try await backend.createTask(runnerId: runner, title: title, projectIds: project.isEmpty ? [] : [project])
+            title = ""
+            note = "Saved to Backlog · No thread started"
+        } catch { note = error.localizedDescription }
+    }
+}
+
+private struct TaskActivityView: View {
+    @Environment(AppModel.self) private var model
+    let runner: String
+    let task: PhoneTask
+    @State private var page: PhoneActivityPage?
+    @State private var comment = ""
+    @State private var saving = false
+    @State private var failure: String?
+
+    var body: some View {
+        List {
+            Text(task.title).font(.headline)
+            Section("Comment") {
+                TextField("Add a comment", text: $comment, axis: .vertical).disabled(saving)
+                Button { Task { await post() } } label: {
+                    if saving { ProgressView() } else { Text("Post comment") }
+                }
+                .disabled(saving || comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || comment.utf16.count > 2000)
+                if comment.utf16.count > 2000 { Text("Keep the comment to 2,000 characters or fewer.") }
+                if let failure { Text(failure).foregroundStyle(.red) }
+            }
+            Section("Recent activity") {
+                if let page {
+                    if page.items.isEmpty { Text("No activity yet") }
+                    ForEach(page.items.reversed()) { item in
+                        VStack(alignment: .leading) {
+                            let date = try? Date(item.createdAt, strategy: .iso8601.time(includingFractionalSeconds: true))
+                            Text(item.by.capitalized + " · " + (date?.formatted() ?? item.createdAt))
+                                .font(.caption).foregroundStyle(.secondary)
+                            Text(item.body).font(item.kind == "comment" ? .body : .callout)
+                        }
+                    }
+                } else if failure == nil { ProgressView() }
+            }
+        }
+        .navigationTitle("Task")
+        .task(id: task.id) {
+            guard let backend = model.backend else { return }
+            do {
+                for try await list in backend.taskActivity(runnerId: runner, taskId: task.id) { page = list }
+            } catch { failure = error.localizedDescription }
+        }
+    }
+
+    private func post() async {
+        guard let backend = model.backend, !saving else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            try await backend.commentTask(runnerId: runner, taskId: task.id, body: comment)
+            comment = ""
+            failure = nil
+        } catch { failure = error.localizedDescription }
+    }
+}

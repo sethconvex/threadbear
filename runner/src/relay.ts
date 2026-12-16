@@ -326,6 +326,10 @@ export type RelayThreadRow = {
 // slot: the request's relay seq; the answer goes at slot + 1.
 export type Card = { pending: Pending; slot: number; resolved?: { decision: string; message?: string } };
 type Watch = {
+  // A mutation still needs a complete reply when the thread drops out of
+  // the index while the command is on its way. Never broadcast this copy.
+  lastListed: RemoteThread;
+  shareDeferred?: boolean;
   threadId: string;
   runnerId: string;
   rows: Map<number, RelayRow>;
@@ -887,7 +891,10 @@ export class Relay {
    * the row, so an unread one is lastSeq 1 and lastSeenSeq 0.
    */
   private summary(threadId: string): Record<string, unknown> {
-    const t = this.withChanges(threadId, this.find(threadId));
+    const listed = this.find(threadId);
+    const base = listed ?? this.watches.get(threadId)?.lastListed;
+    if (!base) throw new RpcError(ErrorCode.threadNotFound, `No thread ${threadId}.`);
+    const t = this.withChanges(threadId, base, Boolean(listed));
     const thread: Record<string, unknown> = {
       id: threadId,
       title: t.title ?? '',
@@ -938,7 +945,7 @@ export class Relay {
 
   /** The loose ends, said to the app as they change (thread.updated), as noteShare says the share. */
   private noteLooseEnds(w: Watch): void {
-    if (!this.active(w)) return;
+    if (!this.active(w) || !this.find(w.threadId)) return;
     const ends = this.looseEndsOf(w);
     const said = JSON.stringify(ends ?? null);
     if (said === w.endsSaid) return;
@@ -971,7 +978,7 @@ export class Relay {
 
   /** A watched thread's modelInUse/effort/effortInUse, said to the app as they change there (thread.updated). */
   private noteSettings(w: Watch): void {
-    if (!this.active(w) || !w.row) return;
+    if (!this.active(w) || !this.find(w.threadId) || !w.row) return;
     const thread = this.summary(w.threadId);
     const shown = this.settingsOf(thread);
     const said = JSON.stringify(shown);
@@ -985,7 +992,7 @@ export class Relay {
 
   /** A watched thread's pending design review count, said to the app as it changes. */
   private notePendingReviews(w: Watch): void {
-    if (!this.active(w) || !w.row) return;
+    if (!this.active(w) || !this.find(w.threadId) || !w.row) return;
     const count = pendingReviewsOf(w.row) ?? 0;
     if (count === w.pendingReviewsSaid) return;
     const first = w.pendingReviewsSaid === undefined;
@@ -996,12 +1003,12 @@ export class Relay {
   }
 
   /** The row with active pending/settling overrides from here (`overrides`). */
-  private withChanges<T extends Partial<RemoteThread>>(threadId: string, row: T | undefined): T & RowSettings {
+  private withChanges<T extends Partial<RemoteThread>>(threadId: string, row: T, listed = true): T & RowSettings {
     const w = this.watches.get(threadId);
     const rs = this.rowSettingsOf(w);
     const base: Record<string, unknown> = { ...row, ...rs };
     if (!this.overrides.has(threadId)) return base as T & RowSettings;
-    const { out, activeNonEffort } = this.overrides.apply(threadId, base, Boolean(row), Boolean(w?.row), this.deps.clock.now());
+    const { out, activeNonEffort } = this.overrides.apply(threadId, base, listed, Boolean(w?.row), this.deps.clock.now());
     // The row's state is from before the change: without it the app's own
     // rule draws the change (Codex's review, 23 Nov). Effort never moves waitState.
     if (activeNonEffort) delete out.waitState;
@@ -1022,6 +1029,7 @@ export class Relay {
     const pendingReviews = new Map<string, number>();
     const watchedSettings = new Set<string>();
     for (const w of this.watches.values()) {
+      if (w.shareDeferred && remote.threads.some((t) => t.threadId === w.threadId)) this.noteShare(w);
       const e = this.looseEndsOf(w);
       if (e) ends.set(w.threadId, e);
       const pr = pendingReviewsOf(w.row);
@@ -1056,6 +1064,10 @@ export class Relay {
    */
   private noteShare(w: Watch): void {
     if (!this.active(w) || !w.row) return;
+    // The index has no share field. Retry on its next list even if this
+    // watched thread never changes again.
+    w.shareDeferred = !this.find(w.threadId);
+    if (w.shareDeferred) return;
     const share = toShare(w.row.share);
     const said = JSON.stringify(share ?? null);
     if (said === w.shareSaid) return;
@@ -1072,7 +1084,7 @@ export class Relay {
       this.assertActive(w);
       if (share && share.access === access && share.slug !== notSlug) {
         // Said in this reply, so not again when the watch sees the row.
-        w.shareSaid = JSON.stringify(share);
+        if (this.find(w.threadId)) w.shareSaid = JSON.stringify(share);
         return share;
       }
       // Off with no link ever made: nothing to show, and nothing to wait for.
@@ -1162,6 +1174,7 @@ export class Relay {
   private publishSummary(threadId: string): Record<string, unknown> {
     const w = this.watches.get(threadId);
     const thread = this.summary(threadId);
+    if (!this.find(threadId)) return thread;
     if (w?.row) w.settingsSaid = JSON.stringify(this.settingsOf(thread));
     const share = w?.row ? toShare(w.row.share) : undefined;
     this.deps.publish({ method: 'thread.updated', params: { thread: { ...thread, ...(share ? { share } : {}) } } } as unknown as Notification);
@@ -1188,7 +1201,7 @@ export class Relay {
     const t = this.find(threadId);
     if (!t) throw new RpcError(ErrorCode.threadNotFound, `No thread ${threadId}.`);
     if (!w) {
-      w = { threadId, runnerId: t.runnerId, rows: new Map(), bodies: new Map(), olderMore: true, loaded: false, row: null, cards: new Map(), decided: new Map(), given: new Set(), unsub: [], usedAt: this.deps.clock.now(), pictures: new Map(), pictureAsked: new Map(), pictureWait: new Map(), pictureFresh: new Map(), pictureWaiters: new Set() };
+      w = { lastListed: t, threadId, runnerId: t.runnerId, rows: new Map(), bodies: new Map(), olderMore: true, loaded: false, row: null, cards: new Map(), decided: new Map(), given: new Set(), unsub: [], usedAt: this.deps.clock.now(), pictures: new Map(), pictureAsked: new Map(), pictureWait: new Map(), pictureFresh: new Map(), pictureWaiters: new Set() };
       this.watches.set(threadId, w);
     } else if (w.runnerId !== t.runnerId) {
       // Moved to another runner while watched: its commands go to the one
@@ -1196,6 +1209,7 @@ export class Relay {
       // old one's anyway). The events are the thread's, wherever it runs.
       w.runnerId = t.runnerId;
     }
+    w.lastListed = t;
     w.usedAt = this.deps.clock.now();
     this.sweepSoon();
     return w;
@@ -1839,6 +1853,10 @@ export class Relay {
     try {
       commandId = await src.post('mutation', 'relay:queueCommand', { key: src.key, runnerId, ...(threadId ? { threadId } : {}), kind, args });
     } catch (e) {
+      const data = (e as { data?: { kind?: unknown; message?: unknown } } | null)?.data;
+      if (threadId && data?.kind === 'notFound' && data.message === 'no such thread') {
+        throw new RpcError(ErrorCode.threadNotFound, `Thread ${threadId} is no longer relayed.`);
+      }
       throw new RpcError(ErrorCode.other, `Couldn't reach ${name} through Convex: ${(e as Error)?.message ?? e}`);
     }
     const subscribe = src.subscribe;
@@ -1873,7 +1891,11 @@ export class Relay {
         (v) => {
           const s = v as { state: string; note?: string; threadId?: string; result?: unknown } | null;
           if (!s) return end(() => reject(new RpcError(ErrorCode.other, `${name} didn't get it.`)));
-          if (s.state === 'failed') return end(() => reject(new RpcError(ErrorCode.other, s.note ?? `${name} couldn't do that.`)));
+          if (s.state === 'failed') {
+            // commandState carries the note but no error code (sync.failUntaken).
+            const missing = threadId && (s.note === 'That thread has gone.' || s.note === 'That thread is on another runner now.');
+            return end(() => reject(new RpcError(missing ? ErrorCode.threadNotFound : ErrorCode.other, s.note ?? `${name} couldn't do that.`)));
+          }
           if (s.state === 'taken' && settleBy !== undefined) taken = s;
           else if (s.state === 'done' || (s.state === 'taken' && !opts.done)) {
             return end(() => resolve({ ...s, ...(typeof commandId === 'string' ? { commandId } : {}) }));

@@ -161,11 +161,10 @@ test("ask: the answer is read out of whatever is round it, with ids that aren't 
 
 type Gen = { feature: string; prompt: string; system: string; waiting: boolean; timeoutMs: number };
 
-function setup(o: { on?: boolean; threads?: AskThread[]; answer?: ModelResult<string>; warm?: { ok: true } | { ok: false; reason: ModelFailure; message: string }; isPrivate?: (cwd: string) => boolean } = {}) {
+function setup(o: { threads?: AskThread[]; answer?: ModelResult<string>; warm?: { ok: true } | { ok: false; reason: ModelFailure; message: string }; isPrivate?: (cwd: string) => boolean } = {}) {
   const asked: Gen[] = [];
   const warmed: string[] = [];
   const ask = new ThreadAsk({
-    on: () => o.on !== false,
     threads: () => o.threads ?? [],
     now: () => NOW,
     models: {
@@ -183,14 +182,10 @@ function setup(o: { on?: boolean; threads?: AskThread[]; answer?: ModelResult<st
   return { m: askMethods(ask), asked, warmed };
 }
 
-test('ask.warm: starts the CLI for the ask, and says off with the experiment off or no model to ask', async () => {
+test('ask.warm: starts the CLI for the ask, and says off with no model to ask', async () => {
   const s = setup();
   assert.deepEqual(await s.m['ask.warm']!({}), {});
   assert.deepEqual(s.warmed, [ASK_SYSTEM], 'for the very prompt ask.threads sends');
-
-  const off = setup({ on: false });
-  assert.deepEqual(await off.m['ask.warm']!({}), { off: 'experiment' });
-  assert.deepEqual(off.warmed, []);
 
   assert.deepEqual(await setup({ warm: { ok: false, reason: 'no-pool', message: 'Small jobs are on no pool.' } }).m['ask.warm']!({}), { off: 'no_model' });
   assert.deepEqual(await setup({ warm: { ok: false, reason: 'off', message: 'Pool calls are off in this runner.' } }).m['ask.warm']!({}), { off: 'no_model' });
@@ -221,15 +216,13 @@ test('ask.threads: the model is asked on the waiting path with the candidates, a
   assert.ok(typed.startsWith('the thread uploading the footage zzz'));
 });
 
-test('ask.threads: off, nothing typed and no threads answer without a model call; text must be a string', async () => {
+test('ask.threads: nothing typed and no threads answer without a model call; text must be a string', async () => {
   const t = thread('open');
-  const off = setup({ on: false, threads: [t] });
-  assert.deepEqual(await off.m['ask.threads']!({ text: 'footage' }), { hits: [], off: 'experiment' });
   const blank = setup({ threads: [t] });
   assert.deepEqual(await blank.m['ask.threads']!({ text: '  \n ' }), { hits: [] });
   const none = setup();
   assert.deepEqual(await none.m['ask.threads']!({ text: 'footage' }), { hits: [] });
-  assert.equal(off.asked.length + blank.asked.length + none.asked.length, 0);
+  assert.equal(blank.asked.length + none.asked.length, 0);
   assert.throws(() => blank.m['ask.threads']!({}), (e: unknown) => e instanceof RpcError && e.code === -32602);
 });
 

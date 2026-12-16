@@ -491,7 +491,10 @@ impl ThreadPane {
                 }
                 *runs += 1;
                 let id = ("user-chip-text", ix * 100_000 + n * 100 + *runs);
-                line.child(div().flex_none().child(this.bubble_words(
+                // A word wider than the entire bubble already has a line to itself.
+                // Give selectable text the bubble limit so GPUI wraps it without
+                // splitting a link or a grapheme across separate text elements.
+                line.child(div().flex_none().max_w(max).child(this.bubble_words(
                     id,
                     std::mem::take(words),
                     row_id,

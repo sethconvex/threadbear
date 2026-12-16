@@ -713,6 +713,20 @@ fn a_reviewed_turns_ledger_is_a_row_over_the_reply() {
     assert_eq!(review.findings[0].severity, "high");
     assert_eq!(review.findings[1].severity, "medium", "medium by default");
     assert_eq!(review.heading(), "Reviewed by Codex, 2 rounds: 1 open");
+    let missing = LabReview {
+        unstructured: true,
+        findings: vec![],
+        ..review.clone()
+    };
+    assert_eq!(missing.heading(), "Not reviewed · No verdict received");
+    assert_eq!(
+        LabReview {
+            unstructured: true,
+            ..review.clone()
+        }
+        .heading(),
+        "Review incomplete · Missing verdict · 1 open"
+    );
     let fresh = LabReview {
         independent: false,
         rounds: 1,

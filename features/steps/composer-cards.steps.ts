@@ -125,16 +125,18 @@ const samplePicture = fileURLToPath(new URL('../support/sample.png', import.meta
 
 // What another lab's review left on the turn that answered it (docs/protocol/needs-you.md,
 // "Review by another lab"), through the mock's streamed turn.
-When('the agent there finishes a turn another lab reviewed', async function (this: ThreadbearWorld) {
+When(/^the agent there finishes a turn (another lab reviewed|without a review verdict)$/, async function (this: ThreadbearWorld, kind: string) {
+  const missing = kind === 'without a review verdict';
   const d = await this.app.dump();
   const review = {
     reviewer: 'Codex (codex-1)', independent: true, rounds: 1, threadId: d.selection?.id ?? '', passed: false,
-    findings: [
+    unstructured: missing,
+    findings: missing ? [] : [
       { id: 1, round: 1, severity: 'high', claim: 'Drops the session on refresh.', where: 'auth.ts:40', outcome: 'fixed', note: 'Kept it across the refresh' },
       { id: 2, round: 1, severity: 'medium', claim: 'Keeps the old token after sign-out.', outcome: 'left' },
     ],
   };
-  await this.app.do({ cmd: 'mock', method: 'stream', params: { threadId: d.selection?.id, text: 'Fixed the refresh, and left the sign-out one for you.', hz: 60, completed: { needs: 'nothing', review } } });
+  await this.app.do({ cmd: 'mock', method: 'stream', params: { threadId: d.selection?.id, text: missing ? 'The reviewer gave no verdict.' : 'Fixed the refresh, and left the sign-out one for you.', hz: 60, completed: { needs: 'nothing', review } } });
   await this.until('the reviewed turn finished', (d) => d.selection?.status === 'idle' && d.transcript.rows.some((r) => r.kind === 'footer' && r.turn === 'turn_stream'), 20_000);
 });
 
@@ -384,4 +386,15 @@ Then("the done card's button is {string}", async function (this: ThreadbearWorld
     await new Promise((r) => setTimeout(r, 100));
   }
   assert.fail(`the done card's button wasn't "${label}": ${seen.filter((l) => l.endsWith('this thread')).join(', ')}`);
+});
+
+When('the next turn asks about the beta group again before a new question', async function (this: ThreadbearWorld) {
+  const { selection } = await this.app.dump();
+  const asks = [
+    { action: 'Check who gets the beta', why: 'My picks are in brackets:\n- Just the internal testers first? (yes)\n- Send the external group a day later? (yes)' },
+    { action: 'When should the beta go out?' },
+  ];
+  await this.app.do({ cmd: 'mock', method: 'stream', params: {
+    threadId: selection?.id, text: 'The agreement is sorted.', hz: 60, completed: { needs: 'you', asks },
+  } });
 });

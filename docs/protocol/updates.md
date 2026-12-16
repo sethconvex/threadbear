@@ -55,6 +55,15 @@ type RunnerUpdates = {
   // Mike's releases, for a fork (below). Left out while off, except on
   // Mike's own runner once it has tagged one.
   upstream?: UpstreamStatus
+  // Optional What’s new tour. The desktop remembers the last tag it opened
+  // or dismissed. Only offer=true can invite the reader to open it.
+  tour?: {
+    tag: string  // release/YYYY-MM-DD
+    link: string // the release on the public changelog
+    offer: boolean
+    threadId?: string // the thread that brought the release into this copy
+    highlights: { kind: "added" | "changed" | "fixed"; title: string; text: string; picture: string; video?: string }[]
+  }
   // A fork's own changes to the old Swift app not yet rebuilt in the GPUI
   // one ("Your changes to the old app", below). Left out while there are none.
   swiftChanges?: SwiftChanges
@@ -69,6 +78,15 @@ on waiting for background work, so cancelling it can restore the running
 release as `current`.
 The updater keeps checking main while a restart is pending. A manually
 staged release still starts on the next restart requested for that runner.
+
+With the whatsNewTour experiment on, the desktop can replay up to six
+highlights explicitly marked public in the changelog. Pictures and optional
+clips are absolute URLs on the changelog site. A fork gets an invitation
+only for cards its bring-in thread recorded as new to this copy, once its
+runner and desktop both include the landed update or run the same code.
+The publisher gets replay only. Missing evidence, an older runner or an
+empty selection leaves the field out. The tour never uses commit messages,
+release notes or the reader’s enabled features as a source of cards.
 
 ### Mike's releases
 

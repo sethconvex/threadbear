@@ -302,6 +302,7 @@ impl Threadbear {
             .text_size(header_size)
             .child(projects)
             .child(title_el)
+            .children(self.render_thread_tasks(&thread.id, cx))
             .when(thread.is_archived(), |s| s.child(div().flex_none().text_color(faint).child("·  Archived")))
             .when(thread.on_old_runner == Some(true), |s| {
                 s.child(tipped!(div().id("old-runner").flex_none().text_color(faint), "This turn started before the runner updated, so it runs on the previous version. The thread moves to the new one when the turn ends.", gpui_kit::Role::GenericContainer).child("·  Finishing on the previous version"))

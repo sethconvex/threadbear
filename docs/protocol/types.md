@@ -95,6 +95,7 @@ type ModelChoice = {
   model: string         // the full id it runs as ("claude-opus-5-5")
   title: string         // "Opus 5.5"
   description?: string
+  supportsFastMode?: true // the login offers Fast for this model (local desktop only)
   effortLevels?: EffortLevel[] // absent when the model takes no effort level
   defaultEffort?: EffortLevel  // the model's own level, when the CLI says (Codex)
 }
@@ -575,6 +576,10 @@ type LibrarianReason =
                         // were rewritten shorter (an entry only: threadId is
                         // "", projectIds has the project; the old notes are
                         // kept in <data dir>/project-notes, the last 5 each)
+  | "tasks"             // a project's open tasks or questions nobody had
+                        // changed in a week, or past their date, were closed
+                        // as already settled or overtaken (an entry only:
+                        // threadId is "", projectIds has the project)
 
 type LibrarianJob = {
   threadId: string

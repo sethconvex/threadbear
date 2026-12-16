@@ -481,7 +481,11 @@ impl Threadbear {
                                 .with_size(px(12.))
                                 .text_color(secondary),
                         ),
-                    format!("Start a thread for #{}", task.number),
+                    if self.task_workspace_on() {
+                        format!("Draft a thread for #{}", task.number)
+                    } else {
+                        format!("Start a thread for #{}", task.number)
+                    },
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.discuss_project_task(&discuss_pid, &discuss_task, window, cx);
@@ -568,7 +572,8 @@ impl Threadbear {
                     .child(props)
                     .children(resolution_block)
                     .child(desc_block)
-                    .child(subtasks_block),
+                    .child(subtasks_block)
+                    .children(self.render_task_activity(&task, window, cx)),
             );
 
         Some(
@@ -696,7 +701,6 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let _ = window;
         let secondary = style::secondary_text(cx);
         let prop_row = |label: &'static str, value: AnyElement| {
             h_flex()
@@ -721,7 +725,50 @@ impl Threadbear {
             .pb(px(14.))
             .border_b_1()
             .border_color(style::hairline(cx))
-            .child(prop_row("List", self.render_prop_list(task, cx)))
+            .when(self.task_workspace_on(), |el| {
+                el.child(prop_row("Projects", self.render_task_memberships(task, cx)))
+                    .child(prop_row("Tags", self.render_task_tags(task, window, cx)))
+            })
+            .child(prop_row(
+                "List",
+                h_flex()
+                    .gap(px(6.))
+                    .child(self.render_prop_list(task, cx))
+                    .when(
+                        self.task_workspace_on()
+                            && task.state == State::Todo
+                            && task.list.as_deref() != Some("Up next")
+                            && !task.is_question(),
+                        |el| {
+                            let selected = task.clone();
+                            el.child(
+                                crate::highlights::tipped(
+                                    div()
+                                        .id("task-plan-next")
+                                        .rounded(px(5.))
+                                        .px(px(6.))
+                                        .py(px(3.))
+                                        .cursor_pointer()
+                                        .bg(style::chip_fill(cx))
+                                        .text_color(style::link_text(cx))
+                                        .text_size(px(style::size::DETAIL))
+                                        .child("Up next"),
+                                    "Move to Up next without starting a thread",
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        this.set_task_list(
+                                            &selected,
+                                            Some("Up next".to_owned()),
+                                            cx,
+                                        )
+                                    },
+                                )),
+                            )
+                        },
+                    )
+                    .into_any_element(),
+            ))
             .child(prop_row("Type", self.render_prop_type(task, cx)))
             .child(prop_row(
                 "Status",
@@ -786,7 +833,10 @@ impl Threadbear {
             let tid = task.id.clone();
             let existing_lists = lists_in(self.tasks_for(&task.project_id));
             let mut choices: Vec<String> = existing_lists;
-            for preset in LIST_PRESETS {
+            for preset in LIST_PRESETS
+                .into_iter()
+                .chain(self.task_workspace_on().then_some("Up next"))
+            {
                 if !choices.iter().any(|c| c.eq_ignore_ascii_case(preset)) {
                     choices.push(preset.to_owned());
                 }
@@ -1148,16 +1198,29 @@ impl Threadbear {
         let secondary = style::secondary_text(cx);
         let hover = style::hover_fill(cx);
         let link_color = style::link_text(cx);
-        let mut threads_wrap = h_flex().flex_wrap().gap(px(5.)).items_center();
+        let workspace = self.task_workspace_on();
+        // Even in the narrowest dock the unlink button needs its own space.
+        // The title takes the remainder and truncates inside the chip.
+        let mut threads_wrap = if workspace {
+            v_flex().w_full().min_w_0().gap(px(5.)).items_start()
+        } else {
+            h_flex().flex_wrap().gap(px(5.)).items_center()
+        };
         for (i, tid) in task.thread_ids.iter().enumerate() {
-            let Some(summary) = self.threads.get(tid) else {
+            let summary = self.threads.get(tid);
+            if summary.is_none() && !self.task_workspace_on() {
                 continue;
-            };
-            let title = if summary.title.is_empty() {
-                "Untitled".to_owned()
-            } else {
-                summary.title.clone()
-            };
+            }
+            let title = summary.map_or_else(
+                || format!("Unavailable thread · {tid}"),
+                |t| {
+                    if t.title.is_empty() {
+                        "Untitled".to_owned()
+                    } else {
+                        t.title.clone()
+                    }
+                },
+            );
             let live = self.task_thread_live(tid).unwrap_or(ThreadLive::Idle);
             let dot_color = match live {
                 ThreadLive::NeedsYou => style::needs_you(cx),
@@ -1165,14 +1228,16 @@ impl Threadbear {
                 ThreadLive::Idle => faint,
             };
             let open_id = tid.clone();
-            threads_wrap = threads_wrap.child(
+            let thread_label = if summary.is_some() {
                 crate::highlights::tipped(
                     h_flex()
                         .id(("task-drawer-thread", i))
                         .role(Role::Button)
                         .gap(px(5.))
                         .items_center()
-                        .max_w(px(180.))
+                        .min_w_0()
+                        .when(workspace, |el| el.flex_1())
+                        .when(!workspace, |el| el.max_w(px(180.)))
                         .px(px(7.))
                         .py(px(3.))
                         .rounded(px(5.))
@@ -1194,8 +1259,61 @@ impl Threadbear {
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.open_thread_from_page(open_id.clone(), window, cx);
-                })),
-            );
+                }))
+                .into_any_element()
+            } else {
+                div()
+                    .min_w_0()
+                    .when(workspace, |el| el.flex_1())
+                    .when(!workspace, |el| el.max_w(px(180.)))
+                    .truncate()
+                    .text_size(px(style::size::SMALL))
+                    .text_color(faint)
+                    .child(title.clone())
+                    .into_any_element()
+            };
+            let mut row = h_flex()
+                .min_w_0()
+                .when(workspace, |el| el.w_full())
+                .gap(px(3.))
+                .child(thread_label);
+            if self.task_workspace_on() {
+                let task_id = task.id.clone();
+                let project_id = task.project_id.clone();
+                let unlink = tid.clone();
+                row = row.child(
+                    crate::highlights::tipped(
+                        div()
+                            .id(("unlink-task-thread", i))
+                            .flex_none()
+                            .rounded(px(4.))
+                            .p(px(4.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .child(
+                                icons::symbol("xmark")
+                                    .with_size(px(10.))
+                                    .text_color(secondary),
+                            ),
+                        format!("Unlink {title} from this task"),
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            let Some(current) = this.task_for(&project_id, &task_id) else {
+                                return;
+                            };
+                            let fields = Map::from_iter([("removeThread".into(), json!(unlink))]);
+                            this.patch_project_task(
+                                &current,
+                                |t| t.thread_ids.retain(|id| id != &unlink),
+                                fields,
+                                cx,
+                            );
+                        },
+                    )),
+                );
+            }
+            threads_wrap = threads_wrap.child(row);
         }
         let spawn_task = task.clone();
         let spawn_pid = task.project_id.clone();
@@ -1204,7 +1322,12 @@ impl Threadbear {
                 div()
                     .id("task-prop-add-thread")
                     .role(Role::Button)
-                    .size(px(22.))
+                    .h(px(22.))
+                    .px(px(6.))
+                    .gap(px(4.))
+                    .when(self.task_workspace_on(), |el| {
+                        el.text_size(px(style::size::DETAIL)).child("Draft thread…")
+                    })
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1219,7 +1342,11 @@ impl Threadbear {
                             .with_size(px(10.))
                             .text_color(secondary),
                     ),
-                format!("Start a linked thread for #{}", task.number),
+                if self.task_workspace_on() {
+                    format!("Draft a linked thread for #{}", task.number)
+                } else {
+                    format!("Start a linked thread for #{}", task.number)
+                },
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.discuss_project_task(&spawn_pid, &spawn_task, window, cx);
@@ -1719,10 +1846,11 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let kids: Vec<ProjectTask> = subtasks_of(self.tasks_for(&task.project_id), &task.id)
-            .into_iter()
-            .cloned()
-            .collect();
+        let kids: Vec<ProjectTask> =
+            subtasks_of(self.storage_tasks_for(&task.project_id), &task.id)
+                .into_iter()
+                .cloned()
+                .collect();
         let secondary = style::secondary_text(cx);
         let faint = style::faint_text(cx);
         let hover = style::hover_fill(cx);

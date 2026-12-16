@@ -108,6 +108,61 @@ function idleThread(h: ReturnType<typeof makeHarness>) {
   return { thread, s };
 }
 
+test('schedule history keeps distinct outcomes across restarts, separate from the list', async () => {
+  const h = makeHarness();
+  fs.writeFileSync(path.join(h.home, 'runner.json'), JSON.stringify({ experiments: { scheduleRunLog: true } }));
+  const { sched } = setup(h);
+  const sc = await sched.create({ text: 'Check', cron: '@daily', accountId: 'claude-3' });
+  const history = (scheduler: Scheduler) => scheduleMethods(scheduler)['schedules.history']({ scheduleId: sc.id });
+  assert.deepEqual(history(sched), { runs: [] });
+  const first = await sched.runNow(sc.id);
+  h.clock.advance(1000);
+  const second = await sched.runNow(sc.id);
+  await sched.update({ scheduleId: sc.id, paused: true });
+  const expected = { runs: [second.schedule.lastRun, first.schedule.lastRun] };
+  assert.deepEqual(history(sched), expected);
+  assert.ok(!('history' in sched.list()[0]!));
+  sched.stop();
+  const restarted = setup(h).sched;
+  try {
+    assert.deepEqual(history(restarted), expected);
+    await restarted.delete(sc.id);
+    assert.throws(() => history(restarted), /No schedule/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(h.home, 'schedules.json'), 'utf8')).history.length, 0);
+  } finally { restarted.stop(); }
+});
+
+test('schedule history retains the newest 100 observed results, and never follows a reused id', async () => {
+  const h = makeHarness();
+  fs.writeFileSync(path.join(h.home, 'runner.json'), JSON.stringify({ experiments: { scheduleRunLog: true } }));
+  const backend = fakeBackend(h.clock, [LAPTOP, MINI]);
+  const sched = backendScheduler(h);
+  try {
+    await sched.attach(backend.for('primary', LAPTOP.id));
+    await tick();
+    const sc = await sched.create({ text: 'Check', cron: '@daily', accountId: 'claude-3' });
+    const row = backend.rows.get(sc.id)!;
+    row.runnerId = MINI.id;
+    const start = h.clock.now();
+    for (let i = 0; i < 101; i++) {
+      row.lastRun = { at: iso(start + i * MIN), outcome: i % 2 ? 'skipped' : 'failed', note: 'x'.repeat(1200) };
+      backend.push();
+      await tick();
+    }
+    const runs = sched.listHistory(sc.id);
+    assert.equal(runs.length, 100);
+    assert.equal(runs[0]?.note?.length, 1024);
+    assert.equal(runs[0]?.at, iso(start + 100 * MIN));
+    assert.equal(runs.at(-1)?.at, iso(start + MIN));
+    assert.equal(runs[1]?.outcome, 'skipped');
+    row.createdAt = iso(start + 102 * MIN);
+    delete row.lastRun;
+    backend.push();
+    await tick();
+    assert.deepEqual(sched.listHistory(sc.id), []);
+  } finally { sched.stop(); }
+});
+
 for (const backend of [false, true]) for (const crashed of [false, true]) for (const manual of [false, true]) test(`a lost draining-runner reply is not delivered again after adoption (${backend ? 'backend' : 'local'}, ${crashed ? 'crash' : 'normal'}, ${manual ? 'Run now' : 'due'})`, async () => {
   const old = makeHarness();
   // Start the primary before the old thread exists, as if it skipped a

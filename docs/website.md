@@ -61,8 +61,8 @@ Built 28 Oct 2026 (thread 66935d23).
 - It's a client of the phone's API (`convex/phone.ts`, docs/convex-backend.md
   section 6) and nothing else, so it sees exactly what the phone sees: the
   text messages and one line per tool call, with no tool output, and only
-  the images an agent showed Mike or a shared thread's. Everything
-  it does is a `commands` row the runner applies.
+  the images an agent showed Mike or a shared thread's. Thread actions
+  go through a `commands` row the runner applies.
 - Hosted by `@convex-dev/static-hosting` on the same Convex deployment.
   Since 3 Nov the app owns HTTP routing (`convex/http.ts`) rather than
   mounting the component's routes at `/`: `registerStaticRoutes` serves
@@ -76,6 +76,12 @@ Built 28 Oct 2026 (thread 66935d23).
   to the agent. Without a request it's Connected agents, from the gear
   menu: the server's address, each connection with Disconnect, and a form
   that makes an API key.
+- When a runner opts in to the Tasks experiment (API 141), the signed-in
+  rail adds **Tasks** at `/tasks`. It groups that runner's work by status,
+  including tasks with no project. Filter by project or tag, save a task
+  to Backlog with optional projects and tags, or select a row for its
+  history and comments. These go directly to Convex even if the runner
+  is asleep. Saving or commenting leaves threads alone.
 - The Mac app's thread `...` menu has **Open on the web**. It takes the site
   from `runner.status`'s `sync.site` (configured in runner.json), falling
   back to `sync.url` (`.convex.cloud` → `.convex.site`), so
@@ -329,6 +335,8 @@ TXT records shown there, then wait for verification and test HTTPS before
 changing any links. Override `CONVEX_SITE_URL` on that page and set `sync.site`
 in each runner's runner.json to `https://<your-domain>`. Runners read that
 configuration at startup. `npm run web:sign-in` uses `sync.site` too.
+Push registration still uses the deployment's original `.convex.site`
+address, which Threadbear gets from `CONVEX_CLOUD_URL` on Convex Cloud.
 
 The iPhone and Android apps get the website address from `phone:me.site`,
 which reads `CONVEX_SITE_URL`. Their Convex API address, and each runner's

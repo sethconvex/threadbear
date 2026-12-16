@@ -11,7 +11,7 @@ type Row = { id: string; title: string; status: string; symbol: string; time: st
 type Picked = { id: string; title: string; kind: 'page' | 'web' | 'gone'; path?: string; url?: string; hosted?: boolean; previewKind?: string; previewText?: string; buttons?: string[] };
 type LivePages = {
   on: boolean; loaded: boolean; count: number; hideOneOffs: boolean; filterTip: string; query: string; rows: Row[]; note: string | null;
-  picked: Picked | null; panel: { available: boolean; showing: boolean; rows: Row[] }; busy: string[];
+  overview: string[] | null; picked: Picked | null; panel: { available: boolean; showing: boolean; rows: Row[] }; busy: string[];
 };
 const pages = (d: unknown): LivePages | undefined => (d as { sidebar?: { livePages?: LivePages } }).sidebar?.livePages;
 const rows = (d: unknown): Row[] => pages(d)?.rows ?? [];
@@ -29,6 +29,10 @@ When('I open the Live pages page', async function (this: ThreadbearWorld) {
 When('I ask for the Live pages page', async function (this: ThreadbearWorld) {
   await this.until('the runner said whether it keeps the list', (d) => Boolean(pages(d)?.loaded));
   await this.app.do({ cmd: 'mode', mode: 'livepages' });
+});
+
+Then('the Live pages overview shows {string}', async function (this: ThreadbearWorld, want: string) {
+  await this.until(`the overview with ${want}`, (d) => pages(d)?.picked === null && pages(d)?.overview?.join(', ') === want);
 });
 
 Then('the Live pages list in order reads {string}', async function (this: ThreadbearWorld, want: string) {
@@ -145,8 +149,8 @@ Then('the page file {string} is open in a tab beside the thread', async function
   });
 });
 
-Then('the runner says the Live pages experiment is off', async function (this: ThreadbearWorld) {
-  await this.until('the Live pages experiment off', (d) => pages(d)?.loaded === true && pages(d)?.on === false);
+Then('the runner keeps no Live pages list', async function (this: ThreadbearWorld) {
+  await this.until('the runner keeping no Live pages list', (d) => pages(d)?.loaded === true && pages(d)?.on === false);
 });
 
 Then("the project's Live pages panel lists only {string}", async function (this: ThreadbearWorld, titles: string) {

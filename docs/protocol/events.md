@@ -142,7 +142,9 @@ the thread's reading size beside the reply box. The review's card in the
 thread shows the note and each option's small picture and name. So `show_options`' answer tells the agent
 that each option's note is read there, and not to list or describe the
 options again in its reply (`REVIEW_NOTE` in `runner/src/threadbear-mcp.ts`).
-Nothing changed in these RPCs.
+For a choice of up to six previews, the agent also puts the pickable
+options on the Needs you card alongside the review link. Each answer says
+what picking it does. Reference pictures stay in the review only.
 
 Reply pictures: a picture pasted or dropped in the window's reply box is a
 chip, as in the thread's box, imported with `media.import` and sent in the

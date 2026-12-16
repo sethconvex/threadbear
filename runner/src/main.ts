@@ -11,6 +11,7 @@ import { linkTitles } from './link-titles.ts';
 import { onYearToken } from './year-token.ts';
 import { YearTokenMaker } from './year-token-maker.ts';
 import { realCopy } from './real-copy.ts';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -40,14 +41,15 @@ import { bringInSetting, spareWeekOn } from './settings.ts';
 import { SpareWeek, looksByItself, spareWeekBinding } from './spare-week.ts';
 import { MailWatch, mailWatchSettings, mailWatchStatus, migrateMailWatchSetting, setMailWatchEnabled } from './mail-watch.ts';
 import { handoverResumes, Restarter, restartMethods } from './restart.ts';
-import { AppRestarts } from './app-restarts.ts';
+import { AppRestarts, type AppBuild } from './app-restarts.ts';
+import { findTour, type ReleaseTour } from './whats-new-tour.ts';
 import { Scheduler, scheduleMethods } from './schedules.ts';
 import { StuckJobs } from './stuck-jobs.ts';
 import { FrozenClis } from './frozen-cli.ts';
 import { KeepAwake } from './keep-awake.ts';
 import { experimentOn } from './experiments.ts';
 import { AgentArchive, ARCHIVE_EXPERIMENT, ARCHIVE_MCP_NAME, archiveMcpServer, archiveMethods } from './agent-archive.ts';
-import { ASK_EXPERIMENT, askMethods, ThreadAsk } from './thread-ask.ts';
+import { askMethods, ThreadAsk } from './thread-ask.ts';
 import { AgentPluginsStore, agentPluginMethods, wrapStdioWithCwd, type RunnerMcpServer } from './agent-plugins.ts';
 import { MemorySync } from './memory-sync.ts';
 import { MemoryVault, memoryToolControl, memoryVaultMethods, runnerVaultHooks, VAULT_EXPERIMENT } from './memory-vault.ts';
@@ -56,10 +58,11 @@ import { ruleProposalHost } from './rule-cards.ts';
 import { Reinstaller } from './reinstall.ts';
 import { MacScreen } from './mac-screen.ts';
 import { Projects, drainProjectMethods, projectMethods } from './projects.ts';
-import { ProjectTaskStore, drainTaskMethods, taskMethods, type TasksSource } from './project-tasks-store.ts';
+import { TASK_GUIDANCE, ProjectTaskStore, drainTaskMethods, taskMethods, type TasksSource } from './project-tasks-store.ts';
 import { LivePagesStore, livePageMethods, wireLivePages, type HostedPage } from './live-pages-store.ts';
 import { Coordinators, coordinatorMethods } from './coordinators.ts';
 import { Librarian, librarianMethods } from './librarian.ts';
+import { SharedConnectors } from './shared-connectors.ts';
 import { ConnectorsMonitor, connectorsMethods } from './connectors.ts';
 import { DEFAULT_RECIPES_FOLDER, Recipes, recipeMethods } from './recipes.ts';
 import { createLogger } from './log.ts';
@@ -495,13 +498,43 @@ async function main(): Promise<void> {
     publish: (payload) => runner.publish({ method: 'plugins.updated', params: payload }),
   });
   agentPlugins.syncSkills();
-  const sessionMcpServers = (opts?: { coordinator?: boolean }): Record<string, RunnerMcpServer> => {
+  const shared = new SharedConnectors({
+    home: cfg.home,
+    canUse: (id) => {
+      const st = runner?.threads.get(id);
+      return !copyOfReal && !box && Boolean((st && !st.rt.deleted && !st.rec.archivedAt && !st.rec.coordinatorHelperFor) || runner?.spare?.id === id);
+    },
+    open: (url) => {
+      if (process.platform === 'darwin') return runner.openUrl(url);
+      return new Promise<void>((resolve, reject) => {
+        const command = process.platform === 'win32' ? 'rundll32.exe' : 'xdg-open';
+        const args = process.platform === 'win32' ? ['url.dll,FileProtocolHandler', url] : [url];
+        execFile(command, args, { timeout: 15_000 }, (err) => (err ? reject(new Error('Could not open the browser.')) : resolve()));
+      });
+    },
+    ask: async (id, record, signal) => {
+      const st = runner.threads.get(id);
+      if (!st?.rt.turn) return 'expired';
+      const answer = await runner.requestApproval(st, st.rt.generation, {
+        name: 'mcp__threadbear_shared__' + record.tool,
+        title: record.tool.endsWith('__send_message') ? 'Send this message once?' : 'Allow ' + record.tool + ' once?',
+        input: JSON.parse(record.argsJson),
+        signal,
+        canAlwaysAllow: false,
+        noReview: true,
+        reason: 'Shared connection · ' + record.upstream + ' · ' + record.upstreamTool,
+      });
+      return answer.decision === 'allow' ? 'allow' : answer.decision === 'expired' ? 'expired' : 'deny';
+    },
+  });
+  const sessionMcpServers = (opts?: { coordinator?: boolean; threadId?: string; provider?: string; login?: string }): Record<string, RunnerMcpServer> => {
     const out: Record<string, RunnerMcpServer> = {};
     const archive = experimentOn(cfg.home, ARCHIVE_EXPERIMENT) ? archiveMcpServer() : undefined;
     if (archive) out[ARCHIVE_MCP_NAME] = { kind: 'stdio', ...archive };
     if (opts?.coordinator) {
       agentPlugins.checkSkills();
     } else {
+      if (opts?.threadId && opts.provider) Object.assign(out, shared.servers(opts.threadId, opts.provider, opts.login));
       for (const [name, server] of Object.entries(agentPlugins.mcpServers())) {
         if (!(name in out)) out[name] = server;
       }
@@ -515,7 +548,7 @@ async function main(): Promise<void> {
     mcpServersFor: (threadId, opts) => ({
       [SERVER_NAME]: threadbearMcpServer(router(), threadId, scheduleControl(), projectControl(), appRestarts, () => cfg.bulletReplies, () => cfg.oneReply, () => cfg.connectorsUrl, gatewayHealth, remoteControl, () => runner.coordinators, vaultTools, () => taskControl),
       ...Object.fromEntries(
-        Object.entries(sessionMcpServers(opts)).map(([name, server]) => [
+        Object.entries(sessionMcpServers({...opts,threadId,provider:'claude'})).map(([name, server]) => [
           name,
           server.kind === 'stdio'
             ? { type: 'stdio' as const, ...wrapStdioWithCwd(server) }
@@ -545,6 +578,7 @@ async function main(): Promise<void> {
     log,
     toolsFor: codexStyleTools,
     mcpServers: sessionMcpServers,
+    sharedConnectors: shared,
     // An extra Codex login gets ~/.codex's instructions, hooks, skills and
     // config.toml, linked, and the trust its hooks have there.
     codexMainDir: cfg.codexMainDir,
@@ -591,7 +625,9 @@ async function main(): Promise<void> {
     home: cfg.home,
     clock: realClock,
     log,
-    on: () => !box && experimentOn(cfg.home, 'projectTasks'),
+    on: () => !box && (experimentOn(cfg.home, 'projectTasks') || experimentOn(cfg.home, 'taskWorkspace')),
+    workspace: () => experimentOn(cfg.home, 'taskWorkspace'),
+    readyOn: () => experimentOn(cfg.home, 'taskReady'),
     publish: (n) => runner.publish(n),
     source: () => tasksSource(),
     projectExists: (id) => Boolean(projects.find(id)),
@@ -599,7 +635,7 @@ async function main(): Promise<void> {
   // The Live pages list (live-pages-store.ts): this Mac's record of the HTML
   // pages it has shown or opened, with their web copies once sync is made.
   let hostedPages: () => Promise<HostedPage[] | undefined> = () => Promise.resolve(undefined);
-  const livePagesOn = () => !box && experimentOn(cfg.home, 'livePagesList');
+  const livePagesOn = () => !box;
   const livePages = new LivePagesStore({
     file: path.join(cfg.home, 'live-pages.json'),
     clock: realClock,
@@ -709,6 +745,7 @@ async function main(): Promise<void> {
         }),
     }),
     projects,
+    taskNews: (threadId) => taskStore.workspace() ? taskStore.threadBrief(threadId) : undefined,
     crossThreadOn: () => !box,
     atMac: () => atMac,
     config: cfg,
@@ -812,6 +849,7 @@ async function main(): Promise<void> {
   projects.start(runner);
   const coordinators = new Coordinators({ home: cfg.home, host: runner, projects, clock: realClock, log, enabled: () => !box && experimentOn(cfg.home, 'coordinators'), elsewhere: (id) => peers.find(id),
     tasksOn: () => taskStore.on(),
+    taskGuidance: () => taskStore.workspace() ? TASK_GUIDANCE : undefined,
     projectTaskLines: (projectId) => taskLines(taskStore.list({ projectId }), projects.find(projectId)?.title ?? projectId) });
   runner.coordinators = coordinators;
   runner.start({ skip: kept, deferBackground: true });
@@ -972,6 +1010,7 @@ async function main(): Promise<void> {
     : undefined;
   // The Connectors gateway's /health, for the app's Settings > Connectors
   // (docs/protocol/panels.md, "Connectors"). Off when there's no gateway.
+  if (!copyOfReal && !box) await shared.start();
   const connectors = new ConnectorsMonitor({
     url: cfg.connectorsUrl,
     ...(cfg.connectorsRefused ? { offReason: cfg.connectorsRefused } : {}),
@@ -1321,7 +1360,7 @@ async function main(): Promise<void> {
             saving: () => saveHold?.saving ?? false,
           },
         }
-      : { sample: machineSampler(cfg.home), schedules: scheduler, pools: sharedPools, memory: memorySync, sharedUsage: usage, screen: () => screen.info() }),
+      : { sample: machineSampler(cfg.home), schedules: scheduler, pools: sharedPools, memory: memorySync, sharedUsage: usage, taskWorkspace: () => taskStore.workspace(), screen: () => screen.info() }),
     // The sidebar's list carries what the relay has changed that the
     // backend's rows don't show yet (relay.ts overlay); made below.
     publish: (n) => {
@@ -1588,6 +1627,7 @@ async function main(): Promise<void> {
     clock: realClock,
     log,
     host: {
+      matchWatchEmail: (email, text) => runner.matchWatchEmail(email, text),
       mailThreads: () => runner.mailThreads(),
       wakeForMail: (id, text) => runner.wakeForMail(id, text),
       holdMail: (id, text, line) => runner.holdMail(id, text, line),
@@ -1621,7 +1661,6 @@ async function main(): Promise<void> {
   });
   // Asking the Open Anything box for a thread by what it's about (thread-ask.ts).
   const threadAsk = new ThreadAsk({
-    on: () => experimentOn(cfg.home, ASK_EXPERIMENT),
     threads: () =>
       [...runner.threads.values()].flatMap((t) => {
         const status = runner.threadStatus(t.rec.id);
@@ -1708,6 +1747,7 @@ async function main(): Promise<void> {
     onChange: () => publishUpdates(),
     onChecked: (status) => {
       void bringIn.consider(status);
+      refreshTour();
       // A fetch may have brought in releases with their changes.
       void swiftChanges.scan();
     },
@@ -1716,6 +1756,45 @@ async function main(): Promise<void> {
       const res = await models.generate({ feature: 'release-notes', cwd: thisRelease?.checkout, system: RELEASE_NOTES_SYSTEM, prompt: commits, maxTokens: 800, strong: true });
       return res.ok ? res.value : undefined;
     },
+  });
+  // Only an installed desktop says which build it is. A reconnect on a
+  // different build invalidates an earlier read, even mid-download.
+  let tourBuild: AppBuild | undefined;
+  let tour: ReleaseTour | undefined;
+  let tourRevision = 0;
+  function refreshTour(build?: AppBuild): void {
+    if (draining) return;
+    const revision = ++tourRevision;
+    if (build) {
+      if (tour && (tourBuild?.commit !== build.commit || tourBuild?.tree !== build.tree)) {
+        // The new hello omits the old tour. The next result must still
+        // reach it even if it turns out to be the very same tour.
+        tour = undefined;
+        publishUpdates();
+      }
+      tourBuild = build;
+    }
+    if (!tourBuild || !thisRelease || !experimentOn(cfg.home, 'whatsNewTour')) {
+      if (tour) {
+        tour = undefined;
+        publishUpdates();
+      }
+      return;
+    }
+    void findTour({ runner: thisRelease, desktop: tourBuild, upstream, publisher: Boolean(cfg.releases?.publish) })
+      .then((result) => {
+        if (revision !== tourRevision) return;
+        tour = result;
+        publishUpdates();
+      })
+      .catch(() => {
+        if (revision !== tourRevision || !tour) return;
+        tour = undefined;
+        publishUpdates();
+      });
+  }
+  runner.onNotification((n) => {
+    if (n.method === 'settings.updated') refreshTour();
   });
   // A fork's own changes to the old Swift app, for rebuilding in the GPUI
   // one (swift-changes.ts): a thread the first time the GPUI app connects,
@@ -1754,6 +1833,7 @@ async function main(): Promise<void> {
     if (behind.length) out.behindRunners = behind;
     const up = upstream.status();
     if (up.state !== 'off' || up.published) out.upstream = up;
+    if (tour) out.tour = tour;
     const swift = swiftChanges.status();
     if (swift.changes.length) out.swiftChanges = swift;
     return out;
@@ -1872,6 +1952,12 @@ async function main(): Promise<void> {
     } finally {
       fs.closeSync(fd);
     }
+  };
+  methods['connectors.shared'] = () => copyOfReal || box ? { state: 'unavailable', offered: false } : shared.status();
+  methods['connectors.configure'] = (params) => {
+    if (copyOfReal || box) throw new Error('Shared connections are unavailable on this runner.');
+    if (params.action === 'enable' || params.action === 'disable') runner.dropSpare('shared connections changed');
+    return shared.configure(params);
   };
   // The Data view of a page with tables (API 123): its tables with their row
   // counts, a page of one table's rows, or removing one row. The app only;
@@ -2562,7 +2648,10 @@ async function main(): Promise<void> {
     callerOf: (sock) => threadOfSocket(sock, { registry, known: (id) => runner.has(id) || peers.owns(id), legacyDraining: (id) => !runner.has(id) && peers.legacyThread(id), log, own, keyOf: (id) => makeThreadKey(token, id), includeOwnerPids: true }),
     isDrainingPid: (pid) => peers.status().some((p) => p.pid === pid) || listDrainInfos(cfg.home).some((p) => p.pid === pid),
     updates: () => (draining ? undefined : runnerUpdates()),
-    appHello: (build, app) => appRestarts.appHello(build, app),
+    appHello: (build, app) => {
+      appRestarts.appHello(build, app);
+      if (app === 'desktop') refreshTour(build);
+    },
     appSeen: () => appSeen.mark(),
     desktopHello: () => void swiftChanges.desktopHello().catch((e) => log.warn('swift changes: first look failed', { error: String(e) })),
     helloNotices: () => {
@@ -2784,6 +2873,7 @@ async function main(): Promise<void> {
     macScreen?.stop();
     keepAwake.stop();
     connectors.stop();
+    void shared.stop().catch(() => log.warn('Shared connectors did not shut down cleanly'));
     projects.stop();
     // Not after an uncaught error, which may have been a helper's doing
     // (coordinators.ts, start()).
@@ -2889,6 +2979,7 @@ async function main(): Promise<void> {
       macScreen?.stop();
     keepAwake.stop();
       connectors.stop();
+      void shared.stop().catch(() => log.warn('Shared connectors did not shut down cleanly'));
       projects.freeze();
       taskStore.freeze();
       livePages.stop();

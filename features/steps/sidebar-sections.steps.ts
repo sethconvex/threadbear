@@ -17,6 +17,14 @@ Then('the {string} heading says nothing', async function (this: ThreadbearWorld,
   await this.until(`${name} heading with no count`, (d) => section(d, name) && (section(d, name)?.count ?? null) === null);
 });
 
+Then('the Inbox heading matches the Threads badge', async function (this: ThreadbearWorld) {
+  await this.until('the Inbox total beside its title and on Threads', (d) => {
+    const inbox = section(d, 'Inbox');
+    const badge = d.rails?.activity.find((button) => button.title === 'Threads')?.badge;
+    return inbox && inbox.count === inbox.threads.length && inbox.count === badge;
+  });
+});
+
 // As a person would: the heading's button, whose tooltip says what it'll do.
 When('I click the {string} heading', async function (this: ThreadbearWorld, name: string) {
   const d = await this.app.dump();

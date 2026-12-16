@@ -301,6 +301,13 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
     is bounded (ids, names and thread ids 200 characters, times 40). The
     phone's own writes are counted but never refused. A purge takes them
     too, and their counts.
+  - Task history (API 141) accepts up to 20 changes per task in one put,
+    each with up to 2,000 characters. A runner key can write 16 MiB in
+    all, counting 256 bytes of overhead per change. Once full, the task
+    and its changes stay together and the put answers `full`. Retries
+    of the same activity id on a task take no more space. Purging the
+    runner removes the history and its count. The phone's own comments
+    and changes have separate rate limits.
   - Projects 50 at 32 KB (one row an id; icons only on its own, 1 KB),
     schedules 100 at 16 KB (text 12 KB: the longest real prompt on 5 Nov
     was 2,286 bytes), accounts 20 at 8 KB, pushes 10 a minute.
@@ -468,6 +475,7 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `setStarredModels` | owner only | only the main Mac (and paired phones) changes Mike's starred models |
 | `userPrefs` | any runner | Mike's cross-device preferences (recent slash commands, last-used picker picks, accent colour, dictation words) |
 | `setUserPrefs` | owner only | only the main Mac (and paired phones) changes Mike's cross-device preferences |
+| `taskActivity` | its own | read the latest 200 changes for a task or thread, then pass before for older changes |
 | `projectTasks` | its own | its own projects' tasks and open questions |
 | `putProjectTasks` | its own | writes its own projects' tasks, one rev at a time; a runner key's capped (Caps, above), a task past them answered `full` |
 | `otherRunnersThreads` | owner only | other runners' sidebars |

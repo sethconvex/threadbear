@@ -637,6 +637,11 @@ runner_unit_tests() {
         return
       fi
       targets=("${ran[@]}")
+      # Older Node 24 reports the helper as the file that passed.
+      case "$("$NODE" --version)" in
+        v24.[0-9].*|v24.1[0-9].*|v24.2[01].*)
+          echo "Use Node 24.22 or later to cache passes for tests declared in helpers. Those files may run again." >&2 ;;
+      esac
       record=(--test-reporter=./test/helpers/passed-files-reporter.mjs --test-reporter-destination="$passed")
       if [ "$skipped" -gt 0 ]; then
         note="  (skipped $skipped test files that passed with what they read now)"
@@ -818,12 +823,19 @@ for dir in . runner mock-runner features; do
     rm "$link"
   fi
 done
-if [ ! -d "$ROOT/runner/node_modules" ]; then
+# npm writes the hidden lock at the end. An interrupted install can leave
+# the directory behind without any binaries. Never run ci through a link.
+packages_ready() {
+  [ -f "$1/node_modules/.package-lock.json" ] && return 0
+  if [ -L "$1/node_modules" ]; then rm "$1/node_modules"; fi
+  return 1
+}
+if ! packages_ready "$ROOT/runner"; then
   step "runner packages" "$ROOT/runner" npm ci --no-audit --no-fund
 fi
 # The runner's tests load convex/server and the state machines library from
 # the root's packages (test/helpers/convex-memory.ts), --runner too.
-if [ "$RUNNER_ONLY" = 1 ] && [ ! -d "$ROOT/node_modules" ]; then
+if [ "$RUNNER_ONLY" = 1 ] && ! packages_ready "$ROOT"; then
   step "convex packages" "$ROOT" npm ci --no-audit --no-fund
 fi
 step "runner typecheck" "$ROOT/runner" npm run typecheck
@@ -832,7 +844,7 @@ if [ "$RUNNER_ONLY" = 0 ]; then
   # parse. A quote slip in a tool went unnoticed until it was next run (2 Nov).
   step "mock runner parse" "$ROOT" bash -c 'for f in mock-runner/*.mjs; do node --check "$f" || exit 1; done'
   # The Convex functions (convex/), against the generated types in git.
-  if [ ! -d "$ROOT/node_modules" ]; then
+  if ! packages_ready "$ROOT"; then
     step "convex packages" "$ROOT" npm ci --no-audit --no-fund
   fi
   step "convex typecheck" "$ROOT" npm run convex:typecheck
@@ -913,7 +925,7 @@ if [ "$RUNNER_ONLY" = 0 ]; then
     skip "site build" "nothing the site reads changed"
   fi
   if needed '^features/|^docs/gpui-port/features\.md$|^desktop/scripts/own-folder\.ts$' \
-    && [ ! -d "$ROOT/features/node_modules" ]; then
+    && ! packages_ready "$ROOT/features"; then
     step "features packages" "$ROOT/features" npm ci --no-audit --no-fund
   fi
   # The Desktop workflow checks the GPUI specs' tags and step definitions
@@ -930,16 +942,6 @@ if [ "$RUNNER_ONLY" = 0 ]; then
     step "features typecheck" "$ROOT/features" npm run typecheck
   else
     skip "features typecheck" "nothing under features/ changed"
-  fi
-fi
-runner_unit_tests
-if [ "$RUNNER_ONLY" = 0 ] && in_part "runner deploy tests"; then
-  if [ "$(uname -s)" != Darwin ]; then
-    printf 'skip  %-20s (%s)\n' "runner deploy tests" "macOS only: uses plutil and codesign"
-  elif needed '^runner/(scripts/[^/]*\.(mjs|sh)$|launch\.mjs$|launcher/|test/deploy/|src/(convex-admin|platform|rpc-auth|safe-git|secure-url|startup-env|system-tools|trusted-fs)\.ts$)'; then
-    step "runner deploy tests" "$ROOT/runner" bash test/deploy/run.sh
-  else
-    skip "runner deploy tests" "nothing they cover changed"
   fi
 fi
 # The desktop app's Rust (desktop/, the GPUI port), when something it reads
@@ -1084,6 +1086,65 @@ if [ "$RUNNER_ONLY" = 0 ] && in_part "desktop format"; then
     skip "desktop format" "nothing in desktop/ changed"
   fi
 fi
+
+report_failures_and_exit() {
+  printf '%s' "$FAILED" | while IFS='|' read -r name log; do
+    # The failures themselves first: a failing test can be hundreds of
+    # lines above the end of its log (XCTest's "error:" and "failed (", Swift Testing's ✘, the
+    # node test runner's ✖ and "not ok", tsc's "error TS").
+    # (swift colours its output even into a file, so that comes off first.)
+    failures="$(sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$log" | grep -nE ': error[: ]|^error(\[E[0-9]+\])?:|error TS[0-9]|'"'"' failed \(|^not ok|✖|✘|\.\.\. FAILED$|panicked at' | head -n 20)"
+    if [ -n "$failures" ]; then
+      echo
+      echo "--- $name: what failed (line: text) in $log"
+      printf '%s\n' "$failures"
+    fi
+    echo
+    echo "--- $name: end of $log"
+    tail -n 30 "$log"
+  done
+  # What failed, as a whole ./check.sh --only command: run by hand it's the
+  # quick way to see a fix work. It names check.sh, as tb land takes no
+  # --only and an agent told just "--only" tried it there (19 Nov). tb land
+  # reads this line off a group's failed check to run
+  # just that on each of the group's landings alone (worktrees.ts, findBroken).
+  AGAIN=""
+  while IFS='|' read -r name log; do
+    [ -n "$name" ] || continue
+    if [ "$name" = "runner unit tests" ] && [ -n "$UNIT_FAILED_FILES" ]; then name="$name=$UNIT_FAILED_FILES"; fi
+    AGAIN="$AGAIN${AGAIN:+;}$name"
+  done <<EOF_FAILED
+$FAILED
+EOF_FAILED
+  if [ -n "$AGAIN" ] && plain "$AGAIN" "$ONLY_CHARS"; then
+    echo
+    echo "To run only what failed again: ./check.sh --only \"$AGAIN\""
+  fi
+  [ -z "$ONLY" ] || echo "--only ran: \"$ONLY_RAN\""
+  echo
+  echo "Logs kept in $LOGS; rm -rf it when you're done."
+  exit 1
+}
+
+# Keep the ordinary failure report for group isolation. A targeted rerun
+# needs a verdict on every named step, even after the first one fails.
+if [ "$QUICK" = 1 ] && [ "$RUNNER_ONLY" = 0 ] && [ "$E2E" = 0 ] && [ -n "$FAILED" ] \
+  && [ -z "$ONLY" ] && [ "$ALL" = 0 ] && [ "$FRESH" = 0 ]; then
+  echo "Quick check stopped before the slow steps."
+  report_failures_and_exit
+fi
+
+runner_unit_tests
+if [ "$RUNNER_ONLY" = 0 ] && in_part "runner deploy tests"; then
+  if [ "$(uname -s)" != Darwin ]; then
+    printf 'skip  %-20s (%s)\n' "runner deploy tests" "macOS only: uses plutil and codesign"
+  elif needed '^runner/(scripts/[^/]*\.(mjs|sh)$|launch\.mjs$|launcher/|test/deploy/|src/(convex-admin|platform|rpc-auth|safe-git|secure-url|startup-env|system-tools|trusted-fs)\.ts$)'; then
+    step "runner deploy tests" "$ROOT/runner" bash test/deploy/run.sh
+  else
+    skip "runner deploy tests" "nothing they cover changed"
+  fi
+fi
+
 if [ "$RUNNER_ONLY" = 0 ]; then
   if ! needed "$DESKTOP_NEEDS"; then
     skip "desktop core tests" "nothing desktop/ reads changed"
@@ -1128,7 +1189,7 @@ if [ "$RUNNER_ONLY" = 0 ]; then
       CARGO="$ROOT/desktop/scripts/shared-cargo/cargo"
     fi
     # The client's tests start the mock runner, which needs its packages.
-    if [ -n "$CARGO" ] && [ ! -d "$ROOT/mock-runner/node_modules" ]; then
+    if [ -n "$CARGO" ] && ! packages_ready "$ROOT/mock-runner"; then
       step "mock runner packages" "$ROOT/mock-runner" npm ci --no-audit --no-fund
     fi
     cargo_step "desktop core tests" test --locked --no-fail-fast -p threadbear-core -p threadbear-client
@@ -1217,43 +1278,6 @@ if [ "$E2E" = 1 ]; then
   fi
 fi
 
-if [ -n "$FAILED" ]; then
-  printf '%s' "$FAILED" | while IFS='|' read -r name log; do
-    # The failures themselves first: a failing test can be hundreds of
-    # lines above the end of its log (XCTest's "error:" and "failed (", Swift Testing's ✘, the
-    # node test runner's ✖ and "not ok", tsc's "error TS").
-    # (swift colours its output even into a file, so that comes off first.)
-    failures="$(sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$log" | grep -nE ': error[: ]|^error(\[E[0-9]+\])?:|error TS[0-9]|'"'"' failed \(|^not ok|✖|✘|\.\.\. FAILED$|panicked at' | head -n 20)"
-    if [ -n "$failures" ]; then
-      echo
-      echo "--- $name: what failed (line: text) in $log"
-      printf '%s\n' "$failures"
-    fi
-    echo
-    echo "--- $name: end of $log"
-    tail -n 30 "$log"
-  done
-  # What failed, as a whole ./check.sh --only command: run by hand it's the
-  # quick way to see a fix work. It names check.sh, as tb land takes no
-  # --only and an agent told just "--only" tried it there (19 Nov). tb land
-  # reads this line off a group's failed check to run
-  # just that on each of the group's landings alone (worktrees.ts, findBroken).
-  AGAIN=""
-  while IFS='|' read -r name log; do
-    [ -n "$name" ] || continue
-    if [ "$name" = "runner unit tests" ] && [ -n "$UNIT_FAILED_FILES" ]; then name="$name=$UNIT_FAILED_FILES"; fi
-    AGAIN="$AGAIN${AGAIN:+;}$name"
-  done <<EOF_FAILED
-$FAILED
-EOF_FAILED
-  if [ -n "$AGAIN" ] && plain "$AGAIN" "$ONLY_CHARS"; then
-    echo
-    echo "To run only what failed again: ./check.sh --only \"$AGAIN\""
-  fi
-  [ -z "$ONLY" ] || echo "--only ran: \"$ONLY_RAN\""
-  echo
-  echo "Logs kept in $LOGS; rm -rf it when you're done."
-  exit 1
-fi
+if [ -n "$FAILED" ]; then report_failures_and_exit; fi
 [ -z "$ONLY" ] || echo "--only ran: \"$ONLY_RAN\""
 rm -rf "$LOGS"

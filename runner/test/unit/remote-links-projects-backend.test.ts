@@ -307,3 +307,77 @@ test('heartbeat and phone:runners preserve folderKept on usagePools (API 130)', 
     { id: 'convex', folderKept: true },
   ]);
 });
+
+test('Tasks workspace captures with the Mac asleep and records changes exactly once, scoped to its runner', async () => {
+  const s = await setup();
+  const auth = { token: s.token, runnerId: LAPTOP };
+  const add = { ...auth, projectId: 'unfiled', projectIds: [], title: 'Pick a train', tags: ['Travel'] };
+  await assert.rejects(call(s.ctx, phone.createTask, add), /Tasks.*off/);
+  const beat = { runnerId: LAPTOP, name: 'Laptop', version: '1', startedAt: new Date().toISOString(), draining: false, threadCount: 0 };
+  await call(s.ctx, sync.heartbeat, { key: OWNER, runner: { ...beat, taskWorkspace: true } });
+  const runner = s.rows('runners').find((r) => r.runnerId === LAPTOP)!;
+  await s.ctx.db.patch(runner._id, { lastSeenAt: 1 });
+  const runners = await call(s.ctx, phone.runners, { token: s.token });
+  assert.equal(runners.find((r: { runnerId: string }) => r.runnerId === LAPTOP).taskWorkspace, true);
+  const made = await call(s.ctx, phone.createTask, add);
+  assert.equal(made.list, 'Backlog');
+  assert.deepEqual(made.tags, ['Travel']);
+  assert.equal(s.rows('commands').length, 0);
+  assert.equal((await call(s.ctx, phone.allTasks, auth)).length, 1);
+  const linked = { ...add, projectId: 'p1', projectIds: ['p1', 'p2'] };
+  for (const id of linked.projectIds) await s.ctx.db.insert('projects', { runnerId: LAPTOP, ...project(id, id) });
+  const shared = await call(s.ctx, phone.createTask, linked);
+  assert.deepEqual((await call(s.ctx, phone.projectTasks, { ...auth, projectId: 'p2' })).map((t: { id: string }) => t.id), [shared.id]);
+  await assert.rejects(call(s.ctx, phone.createTask, { ...add, tags: ['x'.repeat(41)] }), /tag/);
+  await assert.rejects(call(s.ctx, phone.createTask, { ...linked, projectIds: ['p1', 'gone'] }), /project is gone/);
+  const info = { ...auth, taskId: made.id };
+  await call(s.ctx, phone.commentTask, { ...info, body: 'After the meeting' });
+  assert.equal(s.rows('commands').length, 0);
+  await call(s.ctx, phone.setTaskState, { ...info, rev: 1, state: 'done' });
+  assert.equal(await call(s.ctx, phone.setTaskState, { ...info, rev: 1, state: 'todo' }), null);
+  const read = async () => (await call(s.ctx, phone.taskActivity, info)).items as { kind: string; body: string }[];
+  assert.deepEqual((await read()).map((i) => i.kind), ['created', 'comment', 'updated']);
+  const fromRunner = { key: OWNER, runnerId: LAPTOP };
+  const activity = [{ id: 'update-one', taskId: made.id, threadId: 'thread1', kind: 'comment', body: 'This is done', by: 'agent', createdAt: new Date(Date.now() + 1000).toISOString() }];
+  const put = (baseRev: number) => call(s.ctx, sync.putProjectTasks, { ...fromRunner, tasks: [{ task: { ...made, state: 'done' }, baseRev, activity }] });
+  assert.ok((await put(1))[0].conflict);
+  assert.equal((await read()).length, 3);
+  await put(2);
+  await put(3);
+  assert.equal((await read()).length, 4);
+  assert.deepEqual((await call(s.ctx, sync.taskActivity, { ...fromRunner, threadId: 'thread1' })).items, activity);
+  await assert.rejects(call(s.ctx, sync.taskActivity, { ...fromRunner, key: MINI_KEY, taskId: made.id }));
+  await assert.rejects(call(s.ctx, phone.commentTask, { ...info, body: '  ' }));
+  await call(s.ctx, sync.heartbeat, { key: OWNER, runner: beat });
+  assert.deepEqual(await call(s.ctx, phone.allTasks, auth), []);
+  await assert.rejects(call(s.ctx, phone.commentTask, { ...info, body: 'still off' }));
+});
+
+test('Task history keeps older changes across batches and rejects a mismatched task or an oversized comment', async () => {
+  const s = await setup();
+  const auth = { key: MINI_KEY, runnerId: MINI };
+  const now = new Date().toISOString();
+  const task = { id: 't_example', number: 1, projectId: 'unfiled', projectIds: [], type: 'task', title: 'Check train times', state: 'todo', threadIds: [], order: 1, by: 'you', rev: 1, createdAt: now, updatedAt: now };
+  const item = { id: 'entry', taskId: task.id, kind: 'comment', body: 'Noon', by: 'agent', createdAt: now };
+  const put = (activity: typeof item[], baseRev?: number) => call(s.ctx, sync.putProjectTasks, { ...auth, tasks: [{ task, baseRev, activity }] });
+  await assert.rejects(put([{ ...item, taskId: 't_another' }]), /Invalid task activity/);
+  await assert.rejects(put([{ ...item, body: 'x'.repeat(2001) }]), /2,000/);
+  await assert.rejects(put(Array.from({ length: 21 }, () => item)), /20 changes/);
+  for (let batch = 0; batch < 11; batch++) {
+    const changes = Array.from({ length: 20 }, (_, i) => ({ ...item, id: 'entry-' + (batch * 20 + i) }));
+    assert.equal((await put(changes, batch || undefined))[0].rev, batch + 1);
+  }
+  const args = { ...auth, taskId: task.id };
+  const latest = await call(s.ctx, sync.taskActivity, args);
+  assert.equal(latest.items.length, 200);
+  assert.equal(latest.items[0].id, 'entry-20');
+  const earlier = await call(s.ctx, sync.taskActivity, { ...args, before: latest.before });
+  assert.equal(earlier.items.length, 20);
+  assert.equal(earlier.items[19].id, 'entry-19');
+  assert.equal(earlier.before, undefined);
+  const usage = s.rows('runnerStorage').find((row) => row.runnerId === MINI)!;
+  await s.ctx.db.patch(usage._id, { taskActivityBytes: 16 * 1024 * 1024 });
+  assert.equal((await put([item], 11))[0].full, true);
+  assert.equal(s.rows('projectTasks')[0].rev, 11);
+  assert.equal(s.rows('taskActivity').length, 220);
+});

@@ -62,7 +62,21 @@ export const lastPickerPrefs = v.object({
 // A project's task or open question (docs/protocol/projects.md, "Tasks",
 // API 122). The runner that owns the project writes them; phones read them.
 const taskOwner = v.union(v.object({ kind: v.literal('you') }), v.object({ kind: v.literal('agent') }), v.object({ kind: v.literal('person'), name: v.string() }));
+export const taskActivityFields = {
+  id: v.string(),
+  taskId: v.string(),
+  kind: v.union(v.literal('created'), v.literal('updated'), v.literal('comment')),
+  body: v.string(),
+  by: v.union(v.literal('you'), v.literal('agent'), v.literal('librarian')),
+  createdAt: v.string(),
+  threadId: v.optional(v.string()),
+};
+export const taskActivityItem = v.object(taskActivityFields);
+export const taskActivityPage = v.object({ items: v.array(taskActivityItem), before: v.optional(v.string()) });
 export const projectTaskFields = {
+  unlinkedThreadIds: v.optional(v.array(v.string())),
+  projectIds: v.optional(v.array(v.string())),
+  tags: v.optional(v.array(v.string())),
   id: v.string(),
   number: v.number(),
   projectId: v.string(),
@@ -437,6 +451,7 @@ export const appSchema = defineSchema({
     // Its own screen (API 132, experiment runnerScreens; runner/src/screen.ts),
     // as its heartbeat last said, cut to fit (sync.ts screenOf).
     screen: v.optional(screenKept),
+    taskWorkspace: v.optional(v.boolean()),
     // Its active schedules have been copied to scheduleWakes (API 45), once.
     wakesSeeded: v.optional(v.boolean()),
     // How a Mac app reaches this runner to open one of its threads (API 12):
@@ -806,6 +821,7 @@ export const appSchema = defineSchema({
     // MAX_TASKS_PER_RUNNER and MAX_TASK_BYTES_PER_RUNNER. Unset: not counted yet.
     taskRows: v.optional(v.number()),
     taskBytes: v.optional(v.number()),
+    taskActivityBytes: v.optional(v.number()),
     // Its rows from before the counts were more than a call may count: full
     // until they're purged, whatever is taken out meanwhile.
     taskCountFull: v.optional(v.boolean()),
@@ -1512,9 +1528,17 @@ export const appSchema = defineSchema({
   // a newer live subscription snapshot from another device.
   starredModels: defineTable({ models: v.array(v.string()), rev: v.optional(v.number()) }),
 
+  // Stable opt-in for live queries. They should not read the whole task
+  // list again every time the runner sends its heartbeat.
+  taskWorkspaces: defineTable({ runnerId: v.string() }).index('by_runnerId', ['runnerId']),
+  taskActivity: defineTable({ runnerId: v.string(), ...taskActivityFields })
+    .index('by_runner_id_task', ['runnerId', 'id', 'taskId'])
+    .index('by_runner_task', ['runnerId', 'taskId'])
+    .index('by_runner_thread', ['runnerId', 'threadId']),
   // Each project's tasks and open questions (API 122), keyed like
   // projects by (runnerId, id). docs/protocol/projects.md, "Tasks".
   projectTasks: defineTable({ runnerId: v.string(), ...projectTaskFields })
+    .index('by_runner_closedAt', ['runnerId', 'closedAt'])
     .index('by_runner_id', ['runnerId', 'id'])
     .index('by_runner_project_closedAt', ['runnerId', 'projectId', 'closedAt']),
 

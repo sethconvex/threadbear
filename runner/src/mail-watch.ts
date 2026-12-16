@@ -180,6 +180,7 @@ const DECISIONS_CHARS = 32_000;
 const COMMAND_TIMEOUT_MS = 120_000;
 
 type MailWatchHost = {
+  matchWatchEmail?(email: Email, text: string): { id: string; title: string }[];
   mailThreads(): MailThread[];
   wakeForMail(threadId: string, text: string): boolean;
   holdMail(threadId: string, text: string, line: string): boolean;
@@ -519,28 +520,35 @@ export class MailWatch {
       }
       const seen = new Set(s.seen);
       const fresh: Email[] = [];
-      const buildDecisions: MailDecision[] = [];
+      const directDecisions: MailDecision[] = [];
       const loggedDecisions: Array<{ id: string; outcome: MailDecisionOutcome; actions: MailDecisionAction[]; why?: string }> = [];
       let ignored = 0;
       for (const email of emails) {
         if (seen.has(email.id)) continue;
-        if (isBuildEmail(email)) {
+        const matches = this.d.host.matchWatchEmail?.(email, emailBlock(email));
+        if (matches?.length) {
+          seen.add(email.id);
+          s.seen.push(email.id);
+          out.woke += matches.length;
+          out.emails++;
+          directDecisions.push({ email: decisionEmail(email), outcome: 'handled', actions: ['woke'], threads: matches, why: 'Matched an explicit event watch' });
+        } else if (isBuildEmail(email)) {
           seen.add(email.id);
           s.seen.push(email.id);
           ignored++;
           const d: MailDecision = { email: decisionEmail(email), outcome: 'ignored', actions: ['build'], why: 'Automated CI/build notification' };
-          buildDecisions.push(d);
+          directDecisions.push(d);
           loggedDecisions.push({ id: d.email.id, outcome: d.outcome, actions: d.actions, why: d.why });
         } else if (fresh.length < PER_LOOK) {
           seen.add(email.id);
           fresh.push(email);
         }
       }
-      out.emails = fresh.length + ignored;
+      out.emails += fresh.length + ignored;
       if (ignored) out.ignored = ignored;
-      if (buildDecisions.length) {
+      if (directDecisions.length) {
         this.write(s);
-        await this.markDecisions(settings, buildDecisions);
+        await this.markDecisions(settings, directDecisions);
         this.carryOn();
       }
       if (fresh.length) {
@@ -1121,7 +1129,7 @@ export const SORT_SYSTEM = [
   'Reply with JSON only, no prose and no code fence: {"emails": [{"id": "<email id>", "wake": ["<thread id>"], "start": ["<thread id>"], "tell": ["<thread id>"], "act": {"what": "what to do, in a few words", "decision": "the decision, quoted", "thread": "<thread id> or null"} or null, "pile": "suggested action, or null", "why": "a few words"}]}. Thread ids are the 8-character ids given.',
 ].join('\n\n');
 
-function sortPrompt(batch: Email[], threads: MailThread[], decisions: string, now: number, timeZone: string, hasDigest = true): string {
+export function sortPrompt(batch: Email[], threads: MailThread[], decisions: string, now: number, timeZone: string, hasDigest = true): string {
   const parts: string[] = [`Now: ${new Date(now).toLocaleString('en-GB', { timeZone, weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true })} (${timeZone})`];
   const lines = threads.map((t) => {
     const state = t.working ? ' WORKING |' : t.waiting ? ` WAITING ON USER: ${cutSafely(t.waiting.replace(/\s+/g, ' '), 160)} |` : '';
