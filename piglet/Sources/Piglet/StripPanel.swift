@@ -1,0 +1,130 @@
+import AppKit
+import ServiceManagement
+import StripCore
+import SwiftUI
+
+/// Always the same size, because resizing a panel that hosts SwiftUI crashes.
+final class StripPanel: NSPanel {
+    private let store: Store
+    private var shapes: [String: CGRect] = [:]
+    private var press: Press?
+    private var monitors: [Any] = []
+    private enum Press { case mic, grip(mouse: NSPoint, origin: NSPoint, moved: Bool) }
+
+    init(store: Store) {
+        self.store = store
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 440, height: 900), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        level = .floating
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        isOpaque = false; backgroundColor = .clear; hasShadow = false
+        hidesOnDeactivate = false; isReleasedWhenClosed = false
+        acceptsMouseMovedEvents = true; ignoresMouseEvents = true
+        let root = StripView(store: store, calendar: store.calendar)
+            .onPreferenceChange(Shapes.self) { [weak self] s in MainActor.assumeIsolated { self?.shapes = s; self?.look() } }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        let hosting = NSHostingView(rootView: root)
+        hosting.sizingOptions = []
+        contentView = hosting
+        place()
+        let moves: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged]
+        monitors.append(NSEvent.addGlobalMonitorForEvents(matching: moves) { [weak self] _ in MainActor.assumeIsolated { self?.look() } } as Any)
+        monitors.append(NSEvent.addLocalMonitorForEvents(matching: moves) { [weak self] e in MainActor.assumeIsolated { self?.look() }; return e } as Any)
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.place() }
+        }
+        // A window another app has just raised can end up over a floating panel.
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.orderFrontRegardless() }
+        }
+    }
+
+    func smoke() {
+        alphaValue = 0
+        Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                print("connection: \(self.store.connection), sample: \(self.store.sample)")
+                for (id, r) in self.shapes.sorted(by: { $0.key < $1.key }) { print(id, "\(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))x\(Int(r.height))") }
+                exit(self.shapes["grip"] == nil ? 1 : 0)
+            }
+        }
+    }
+
+    override var canBecomeKey: Bool { false }
+
+    private func onScreen(_ r: CGRect) -> NSRect { NSRect(x: frame.minX + r.minX, y: frame.maxY - r.maxY, width: r.width, height: r.height) }
+    private func hit(_ prefix: String) -> String? {
+        let p = NSEvent.mouseLocation
+        return shapes.first { $0.key.hasPrefix(prefix) && onScreen($0.value).contains(p) }?.key
+    }
+
+    private func look() {
+        guard press == nil else { return }
+        let on = hit("hit:") != nil
+        if ignoresMouseEvents == on { ignoresMouseEvents = !on }
+        if store.pointerInside != on { store.pointerInside = on }
+    }
+
+    private func place() {
+        let saved = UserDefaults.standard.string(forKey: "topLeft").map(NSPointFromString)
+        // None with the lid closed.
+        guard let screen = NSScreen.screens.first(where: { s in saved.map { s.frame.contains($0) } ?? false }) ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        let v = screen.visibleFrame
+        let top = saved ?? NSPoint(x: v.minX, y: v.maxY)
+        let x = min(max(top.x, v.minX), v.maxX - 200), y = min(max(top.y, v.minY + 120), v.maxY)
+        setFrame(NSRect(x: x, y: y - 900, width: 440, height: 900), display: true)
+    }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+
+    override func sendEvent(_ e: NSEvent) {
+        switch e.type {
+        case .leftMouseDown:
+            if let id = hit("mic:") { press = .mic; store.micDown(String(id.dropFirst(4))); return }
+            if hit("grip") != nil { press = .grip(mouse: NSEvent.mouseLocation, origin: frame.origin, moved: false); return }
+        case .leftMouseDragged:
+            switch press {
+            case .mic: return
+            case .grip(let mouse, let origin, let moved):
+                let d = NSPoint(x: NSEvent.mouseLocation.x - mouse.x, y: NSEvent.mouseLocation.y - mouse.y)
+                guard moved || hypot(d.x, d.y) > 6 else { return }
+                press = .grip(mouse: mouse, origin: origin, moved: true)
+                setFrameOrigin(NSPoint(x: origin.x + d.x, y: origin.y + d.y))
+                return
+            case nil: break
+            }
+        case .leftMouseUp:
+            let was = press
+            press = nil
+            switch was {
+            case .mic: store.micUp(); look(); return
+            case .grip(_, _, true):
+                UserDefaults.standard.set(NSStringFromPoint(NSPoint(x: frame.minX, y: frame.maxY)), forKey: "topLeft")
+                place(); look(); return
+            case .grip: store.collapsed.toggle(); return
+            case nil: break
+            }
+        case .rightMouseDown: menu(e); return
+        default: break
+        }
+        super.sendEvent(e)
+    }
+
+    private func menu(_ e: NSEvent) {
+        let m = NSMenu()
+        m.addItem(withTitle: "Open Threadbear", action: #selector(openApp), keyEquivalent: "").target = self
+        let c = m.addItem(withTitle: "Show Calendar", action: #selector(toggleCalendar), keyEquivalent: "")
+        c.target = self; c.state = store.calendarHidden ? .off : .on
+        let l = m.addItem(withTitle: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
+        l.target = self; l.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        m.addItem(.separator())
+        m.addItem(withTitle: "Quit \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "").target = NSApp
+        m.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+    @objc private func openApp() { store.open(nil) }
+    @objc private func toggleCalendar() { store.calendarHidden.toggle() }
+    @objc private func toggleLogin() {
+        let s = SMAppService.mainApp
+        do { if s.status == .enabled { try s.unregister() } else { try s.register() } } catch { store.say(error.localizedDescription) }
+    }
+}

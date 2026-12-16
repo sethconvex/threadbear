@@ -1,0 +1,98 @@
+import XCTest
+@testable import StripCore
+
+final class StripCoreTests: XCTestCase {
+    private func row(_ extra: [String: Any]) -> ThreadRow {
+        ThreadRow(["id": "t", "title": "T"].merging(extra) { $1 })!
+    }
+
+    func testWhatNeedsYou() {
+        for s in ["card", "review", "needsYou", "limit"] { XCTAssertTrue(row(["waitState": s]).wantsYou(), s) }
+        for s in ["working", "job", "done", "hibernating", "landing", "archived"] { XCTAssertFalse(row(["waitState": s, "needsYou": true]).wantsYou(), s) }
+        XCTAssertFalse(row(["waitState": "needsYou", "archivedAt": "2026-12-16T00:00:00Z"]).wantsYou())
+        XCTAssertTrue(row(["status": "waiting"]).wantsYou())
+        XCTAssertFalse(row(["status": "running", "needsYou": true]).wantsYou())
+        XCTAssertFalse(row(["status": "idle", "needsYou": true, "snoozedUntil": "2999-01-01T00:00:00.000Z"]).wantsYou())
+    }
+
+    func testNeverTalksToAThreadStoppedOnACard() {
+        let r = row(["status": "waiting", "asksSeq": 4])
+        XCTAssertFalse(r.canTalk)
+        XCTAssertEqual(Answer(row: row(["status": "idle", "asksSeq": 4]), words: "yes").check(against: r), .onCard)
+    }
+
+    func testAnAnswerToAnOldQuestionIsCaught() {
+        let a = Answer(row: row(["status": "idle", "needs": "you", "asksSeq": 4, "asks": [["action": "Ship it?", "options": ["Yes", "No"]]]]), words: "Yes")
+        XCTAssertEqual(a.check(against: row(["status": "idle", "asksSeq": 4])), .ok)
+        XCTAssertEqual(a.check(against: row(["status": "idle", "asksSeq": 9])), .movedOn)
+        XCTAssertEqual(a.check(against: row(["status": "running"])), .movedOn)
+        XCTAssertEqual(a.check(against: nil), .movedOn)
+        XCTAssertEqual(a.params["text"] as? String, "Ship it?\nYes")
+        XCTAssertEqual(a.params["answers"] as? [[String: String]], [["action": "Ship it?", "answer": "Yes"]])
+    }
+
+    func testSeveralQuestionsHaveNoOneTapAnswer() {
+        let r = row(["status": "idle", "needs": "you", "asks": [["action": "A?", "options": ["Yes", "No"]], ["action": "B?", "options": ["Yes", "No"]]]])
+        XCTAssertEqual(r.tapOptions, [])
+        XCTAssertNil(Answer(row: r, words: "yes to both").ask)
+    }
+
+    func testRowsHoldStillUnderThePointer() {
+        let a = ThreadRow(id: "a", title: "a"), b = ThreadRow(id: "b", title: "b"), c = ThreadRow(id: "c", title: "c")
+        XCTAssertEqual(Order.merge(shown: [a, b], target: [c, b, a], hold: true).map(\.id), ["a", "b", "c"])
+        XCTAssertEqual(Order.merge(shown: [a, b], target: [c, b], hold: true).map(\.id), ["b", "c"])
+        XCTAssertEqual(Order.merge(shown: [a, b], target: [c, b, a], hold: false).map(\.id), ["c", "b", "a"])
+    }
+
+    func testMeetings() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let m = { (mins: Double) in Meeting(id: "\(mins)", title: "x", start: now.addingTimeInterval(mins * 60), end: now.addingTimeInterval((mins + 45) * 60), link: URL(string: "https://meet.google.com/abc-defg-hij")) }
+        XCTAssertTrue(m(5).canJoin(now: now)); XCTAssertFalse(m(6).canJoin(now: now))
+        XCTAssertTrue(m(-14).canJoin(now: now)); XCTAssertFalse(m(-15).canJoin(now: now))
+        XCTAssertEqual(Meeting.today([m(60), m(-31), m(-1)], now: now, dayEnd: .distantFuture).map(\.id), ["-1.0", "60.0"])
+        XCTAssertEqual(Meeting.away(-60), "started 1 min ago"); XCTAssertEqual(Meeting.away(125 * 60), "in 2h 5m"); XCTAssertEqual(Meeting.away(0), "now")
+    }
+
+    func testJoinLinks() {
+        let z = Meeting(id: "z", title: "", start: .now, end: .now, link: Meeting.link(in: "Join: https://us02web.zoom.us/j/12345678901?pwd=abc and more"))
+        XCTAssertEqual(z.joinURL(hasZoom: true)?.absoluteString, "zoommtg://zoom.us/join?action=join&confno=12345678901&pwd=abc")
+        XCTAssertEqual(z.joinURL(hasZoom: false)?.host, "us02web.zoom.us")
+        let g = Meeting(id: "g", title: "", start: .now, end: .now, link: URL(string: "https://meet.google.com/abc"), account: "a@b.co")
+        XCTAssertEqual(g.joinURL(hasZoom: true)?.absoluteString, "https://meet.google.com/abc?authuser=a@b.co")
+        XCTAssertNil(Meeting.link(in: "https://evilzoom.us/j/12345678901"))
+    }
+
+    private func fakePort() throws -> Int {
+        guard let p = ProcessInfo.processInfo.environment["FAKE_RUNNER_PORT"].flatMap(Int.init) else { throw XCTSkip("start Tests/fake-runner/server.mjs and set FAKE_RUNNER_PORT") }
+        return p
+    }
+
+    @MainActor
+    func testSignsInListsAndAnswers() async throws {
+        let client = RunnerClient(port: try fakePort()) { "made-up-test-key" }
+        var updated: [ThreadRow] = []
+        client.onNotification = { if $0 == "thread.updated", let t = $1["thread"], let r = ThreadRow(t) { updated.append(r) } }
+        client.start()
+        for _ in 0..<50 where client.state != .connected { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertEqual(client.state, .connected)
+        let rows = (try await client.call("threads.list")["threads"] as? [Any] ?? []).compactMap(ThreadRow.init)
+        let pick = try XCTUnwrap(rows.first)
+        XCTAssertTrue(pick.wantsYou())
+        try await client.call("threads.send", Answer(row: pick, words: pick.tapOptions[0]).params)
+        for _ in 0..<30 where updated.isEmpty { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertEqual(updated.last?.wantsYou(), false)
+        do { try await client.call("threads.send", ["threadId": "nope", "text": "x"]); XCTFail("should refuse") } catch {
+            XCTAssertEqual(error as? RunnerError, .refused("No such thread"))
+        }
+        client.stop()
+    }
+
+    @MainActor
+    func testTheWrongKeyNeverConnects() async throws {
+        let client = RunnerClient(port: try fakePort()) { "wrong" }
+        client.start()
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertNotEqual(client.state, .connected)
+        client.stop()
+    }
+}
