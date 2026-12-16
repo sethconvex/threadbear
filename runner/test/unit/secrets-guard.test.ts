@@ -135,9 +135,11 @@ test('a data folder whose name has an accent, written either way', () => {
 test('a long command with an unclosed ${ is checked quickly', () => {
   // The second pass found the first rewrite of ${X...} quadratic on these.
   for (const command of [`printf %s '\${${'A'.repeat(64_000)}'`, `echo ${'${a'.repeat(20_000)}`]) {
-    const start = performance.now();
+    // CPU time, as a busy machine can hold this process off for longer than the limit.
+    const start = process.cpuUsage();
     deny(command);
-    const took = performance.now() - start;
+    const { user, system } = process.cpuUsage(start);
+    const took = (user + system) / 1000;
     assert.ok(took < 500, `${command.length} characters took ${Math.round(took)} ms`);
   }
 });
