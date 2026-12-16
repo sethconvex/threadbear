@@ -21,7 +21,7 @@ import { EXPERIMENTS } from '../../src/experiments.ts';
 import { askedLine, cleanTitle, titleFrom } from '../../src/runner.ts';
 import type { Notification } from '../../src/runner.ts';
 import { RpcServer } from '../../src/rpc.ts';
-import { ErrorCode, RpcError } from '../../src/protocol.ts';
+import { ErrorCode, MCP_MESSAGE_PREFIX, RpcError } from '../../src/protocol.ts';
 import type { Account, Pool } from '../../src/protocol.ts';
 
 function acct(id: string, room: number): Account {
@@ -521,6 +521,16 @@ test('titles: prompt-echo from model keeps the clean titleFrom fallback', async 
   assert.equal(res.threads.length, 1);
   assert.equal(res.threads[0]?.to, 'Earshot app UI freezes');
   assert.equal(h.runner.get(id).title, 'Earshot app UI freezes');
+});
+
+test('titles: a thread a connected agent started is named from its brief, not the line that marks it', async () => {
+  const prompts: string[] = [];
+  const models = { generate: async (p: { prompt: string }) => (prompts.push(p.prompt), { ok: false as const, reason: 'off' as const, message: 'off' }) };
+  const h = makeHarness(undefined, {}, { models });
+  const id = h.runner.create({ text: `${MCP_MESSAGE_PREFIX}\n\nFix the flaky test`, accountId: 'claude-3' }).thread.id;
+  await tick();
+  assert.equal(h.runner.get(id).title, 'Fix the flaky test');
+  assert.deepEqual(prompts, ['Message:\nFix the flaky test']);
 });
 
 test('titles: titleFrom and askedLine strip leading media markers and unwrap thread/Notion mentions', () => {

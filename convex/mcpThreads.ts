@@ -1,11 +1,11 @@
 // What the MCP server's tools (mcp.ts) do to threads: list_threads calls
-// `list`, read_thread calls `read`, and send_message calls `send` and then
-// polls `sent`. All internal, so only mcp.ts reaches them, after the MCP
+// `list`, read_thread calls `read`, send_message calls `send` and then polls
+// `sent`, and create_thread calls `create` and then polls `created`. All internal, so only mcp.ts reaches them, after the MCP
 // component has checked the caller's token and scope. Each takes `tokenId`,
 // the browser sign-in that allowed the connection (mcp.ts, "Who a connection
 // acts for"), and refuses once that sign-in is revoked or has expired. They read and write
 // what the phone's API does (phone.ts): the mirror's thread and message rows,
-// and a `send` row in `commands` for the thread's runner to apply.
+// and a `send` or `create` row in `commands` for a runner to apply.
 //
 // Results are shaped for a model to read: few fields, snake_case, and a cap
 // on how much text one call returns.
@@ -13,7 +13,7 @@ import { ConvexError, v } from 'convex/values';
 import { internalMutation, internalQuery, type QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { checkPhoneToken, pageLimit } from './lib';
-import { messagePage, projectOwners, queue, stripThread } from './phone';
+import { mainRunner, messagePage, projectOwners, queue, stripThread } from './phone';
 
 // The tools' names for the mirror's three views (schema.ts `views`).
 const LISTS = { inbox: 'inbox', hibernating: 'hibernating', archived: 'den' } as const;
@@ -33,7 +33,7 @@ const READ_MAX = 50;
 const TEXT_BUDGET = 60_000;
 const SEND_MAX = 20_000;
 
-// The first line of every message send_message delivers. The runner applies
+// The first line of every message send_message and create_thread deliver. The runner applies
 // it as it does a message from the phone, so without this line the thread's
 // agent, and anyone reading the transcript later, would take it for words
 // the user typed.
@@ -66,11 +66,22 @@ const threadMessage = v.object({
   final_reply: v.optional(v.boolean()),
 });
 
+function threadUrl(threadId: string): { url?: string } {
+  const site = process.env.CONVEX_SITE_URL;
+  return site ? { url: `${site}/t/${encodeURIComponent(threadId)}` } : {};
+}
+
+function marked(words: string, empty: string): string {
+  const text = words.trim();
+  if (!text) throw new ConvexError(empty);
+  if (text.length > SEND_MAX) throw new ConvexError('text is too long: at most 20,000 characters.');
+  return `${MCP_PREFIX}\n\n${text}`;
+}
+
 async function summaryOf(doc: Doc<'threads'>, owners: ReturnType<typeof projectOwners>) {
   // stripThread first, so a thread shows here exactly the fields and
   // projects the phone is allowed to see.
   const t = await stripThread(doc, owners);
-  const site = process.env.CONVEX_SITE_URL;
   const list = (Object.keys(LISTS) as ListName[]).find((name) => LISTS[name] === t.view) ?? 'inbox';
   return {
     id: t.threadId,
@@ -84,7 +95,7 @@ async function summaryOf(doc: Doc<'threads'>, owners: ReturnType<typeof projectO
     ...(t.preview ? { preview: t.preview } : {}),
     ...(t.asked ? { last_asked: t.asked } : {}),
     ...(t.projects?.length ? { projects: t.projects.map((p) => p.title) } : {}),
-    ...(site ? { url: `${site}/t/${encodeURIComponent(t.threadId)}` } : {}),
+    ...threadUrl(t.threadId),
   };
 }
 
@@ -210,15 +221,13 @@ export const send = internalMutation({
     // send limits, and its runner runs it only while the sign-in is good.
     const issuer = await liveToken(ctx, args.tokenId);
     const t = await threadById(ctx, args.threadId);
-    const text = args.text.trim();
-    if (!text) throw new ConvexError('text is empty: say what to tell the thread.');
-    if (text.length > SEND_MAX) throw new ConvexError('text is too long: at most 20,000 characters.');
+    const text = marked(args.text, 'text is empty: say what to tell the thread.');
     const newest = await ctx.db
       .query('messages')
       .withIndex('by_thread_seq', (q) => q.eq('threadId', args.threadId))
       .order('desc')
       .first();
-    const commandId = await queue(ctx, issuer, t.runnerId, 'send', args.threadId, { text: `${MCP_PREFIX}\n\n${text}` });
+    const commandId = await queue(ctx, issuer, t.runnerId, 'send', args.threadId, { text });
     return { commandId, afterSeq: newest?.seq ?? 0 };
   },
 });
@@ -263,5 +272,52 @@ export const sent = internalQuery({
       replied: delivery === 'delivered' && replies.length > 0 && !BUSY.has(t.status),
       messages: withinBudget(replies).kept,
     };
+  },
+});
+
+export const effort = v.union(v.literal('low'), v.literal('medium'), v.literal('high'), v.literal('xhigh'), v.literal('max'), v.literal('ultra'));
+
+// A virtual runner's box is left out: it runs one thread and takes no others.
+async function runnerNamed(ctx: QueryCtx, name: string): Promise<string> {
+  const wanted = name.trim().toLowerCase();
+  const runners: Doc<'runners'>[] = [];
+  for await (const r of ctx.db.query('runners')) if (!r.box) runners.push(r);
+  runners.sort((a, b) => b.lastSeenAt - a.lastSeenAt);
+  const found = runners.find((r) => r.name.toLowerCase() === wanted);
+  if (!found) throw new ConvexError(`No computer called "${name}". There are: ${[...new Set(runners.map((r) => r.name))].join(', ') || 'none yet'}.`);
+  return found.runnerId;
+}
+
+export const create = internalMutation({
+  args: { tokenId: v.string(), text: v.string(), folder: v.optional(v.string()), computer: v.optional(v.string()), model: v.optional(v.string()), effort: v.optional(effort) },
+  returns: v.object({ commandId: v.id('commands') }),
+  handler: async (ctx, args) => {
+    const issuer = await liveToken(ctx, args.tokenId);
+    const text = marked(args.text, 'text is empty: say what the new thread should do.');
+    const runnerId = args.computer?.trim() ? await runnerNamed(ctx, args.computer) : await mainRunner(ctx);
+    const cwd = args.folder?.trim();
+    const model = args.model?.trim();
+    const commandId = await queue(ctx, issuer, runnerId, 'create', undefined, { text, ...(cwd ? { cwd } : {}), ...(model ? { model } : {}), ...(args.effort ? { effort: args.effort } : {}) });
+    return { commandId };
+  },
+});
+
+export const createdResult = v.object({
+  state: v.union(v.literal('pending'), v.literal('started'), v.literal('failed')),
+  note: v.optional(v.string()),
+  thread_id: v.optional(v.string()),
+  url: v.optional(v.string()),
+});
+
+export const created = internalQuery({
+  args: { tokenId: v.string(), commandId: v.id('commands') },
+  returns: createdResult,
+  handler: async (ctx, { tokenId, commandId }) => {
+    const issuer = await liveToken(ctx, tokenId);
+    const c = await ctx.db.get('commands', commandId);
+    if (!c || c.kind !== 'create' || c.issuerTokenId !== issuer) throw new ConvexError('No such request to start a thread.');
+    if (c.state === 'failed') return { state: 'failed' as const, ...(c.note ? { note: c.note } : {}) };
+    if (c.state !== 'done') return { state: 'pending' as const };
+    return { state: 'started' as const, ...(c.resultThreadId ? { thread_id: c.resultThreadId, ...threadUrl(c.resultThreadId) } : {}) };
   },
 });

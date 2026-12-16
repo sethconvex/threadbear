@@ -497,7 +497,7 @@ routes: `/mcp`, `/mcp/oauth/*` and the `/.well-known/` documents a client
 reads to find them. The guide's "Claude and other agents outside
 Threadbear" is the user's side.
 
-The server has three tools. Each calls an internal function in
+The server has four tools. Each calls an internal function in
 `convex/mcpThreads.ts`, which reads and writes the same rows as the
 phone's API.
 
@@ -517,20 +517,29 @@ phone's API.
   the thread has replied and its turn is over. `delivery` is `pending`
   until the runner applies the command, then `delivered`, or `failed` with
   the runner's note.
+- `create_thread({ text, folder?, computer?, model?, effort? })` calls
+  `mcpThreads:create`, which queues a `create` command as `phone:create`
+  does, with the same first line. `computer` is a runner's name in any case;
+  left out, `mainRunner` picks, as for a new thread from the phone. The tool
+  polls `mcpThreads:created` for up to 20 seconds. `state` is `pending`
+  until a runner has made the thread, then `started` with `thread_id` and
+  `url`, or `failed` with the runner's note. The thread starts in the
+  runner's default permission mode, and its first message is held to that
+  mode. The runner leaves the first line out of the thread's title.
 
 Results are in snake_case and each tool has a `returns` validator, which
 the component publishes as the tool's output schema and enforces.
 
 There are two scopes. `threads:read` covers the first two tools and
-`threads:write` covers `send_message`, so a connection can be read-only. A
+`threads:write` covers `send_message` and `create_thread`, so a connection can be read-only. A
 call outside a connection's scopes gets HTTP 403.
 
 This deployment has one owner and no user accounts. The owner is whoever
 holds a good phone or browser token, as for the phone's API. A connection
 acts for the browser token that allowed it: its user id in the component
 is that token's row id in `tokens`. Each tool call checks the token is
-neither revoked nor expired, and `mcpThreads:send` queues its command as
-issued by that token, so the runner runs it only while the token is good.
+neither revoked nor expired, and `mcpThreads:send` and `mcpThreads:create`
+queue their commands as issued by that token, so the runner runs it only while the token is good.
 Revoking the browser in Settings stops its connections. The component's own
 consent functions look for a signed-in user in `ctx.auth`, which nothing
 here sets, so `mcp.ts` doesn't export them. It exports five functions that
@@ -566,12 +575,12 @@ it started (PKCE).
 
 The risk to know about is a connected agent being talked into sending.
 `read_thread` returns text a thread's agent wrote, which can quote a web
-page, and `send_message` reaches an agent with access to the Mac. The
-write scope, the `destructiveHint` on `send_message` (a client can ask
-before calling it) and the first line of each sent message reduce that
+page, and `send_message` and `create_thread` reach an agent with access to
+the Mac. The write scope, the `destructiveHint` on both (a client can ask
+before calling them) and the first line of each sent message reduce that
 risk. None of them removes it.
 
-`runner/test/unit/mcp-threads-backend.test.ts` covers the three internal
+`runner/test/unit/mcp-threads-backend.test.ts` covers the internal
 functions against the in-memory database.
 
 ## Secret scrubbing (API 47, 5 Nov 2026)

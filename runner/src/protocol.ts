@@ -1125,6 +1125,10 @@ export const AGENT_MESSAGE_PREFIX = '[Sent by the agent in the thread ';
 // itself for after the move, which the app also draws as a card.
 export const MOVE_MESSAGE_PREFIX = '[Sent by the agent before moving to ';
 
+// How a message from an agent outside Threadbear starts, put there by the
+// backend (MCP_PREFIX in convex/mcpThreads.ts; a unit test keeps them equal).
+export const MCP_MESSAGE_PREFIX = '[Sent by an agent connected to Threadbear over MCP]';
+
 // Written by an agent (another thread's, or this one's before a move), not
 // typed by Mike, though the runner sends it with no origin.
 export function sentByAgent(text: string): boolean {

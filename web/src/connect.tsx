@@ -21,7 +21,7 @@ import { api } from '../../convex/_generated/api';
 import { go } from './route';
 import { day } from './format';
 
-const SCOPE_WORDS: Record<string, string> = { 'threads:read': 'read', 'threads:write': 'send messages' };
+const SCOPE_WORDS: Record<string, string> = { 'threads:read': 'read', 'threads:write': 'send messages and start threads' };
 
 function Page({ children }: { children: ReactNode }) {
   return (
@@ -135,7 +135,7 @@ function Consent({ token, requestId }: { token: string; requestId: string }) {
           <li key={s.name}>{s.description}</li>
         ))}
       </ul>
-      {canSend ? <p className="muted small">A message it sends is acted on by that thread’s agent, with that thread’s access to your computer.</p> : null}
+      {canSend ? <p className="muted small">A message it sends is acted on by that thread’s agent, with that thread’s access to your computer. A thread it starts has the access your new threads normally get.</p> : null}
       <p className="muted small">
         The name is the agent’s own word for itself. {request.redirectHost ? <>Allowing sends you back to <b>{request.redirectHost}</b>. </> : null}
         Only allow this if you started connecting an agent yourself just now.
@@ -199,7 +199,7 @@ function Connections({ token }: { token: string }) {
   return (
     <Page>
       <h1>Connected agents</h1>
-      <p className="muted">Agents outside Threadbear, such as Claude, can list your threads, read them and send them messages through this address. Add it to the agent as a custom connector or MCP server, and it will bring you back here to allow it.</p>
+      <p className="muted">Agents outside Threadbear, such as Claude, can list your threads, read them, send them messages and start new ones through this address. Add it to the agent as a custom connector or MCP server, and it will bring you back here to allow it.</p>
       <Copyable text={data.url} what="the address" />
       {data.connections.length ? (
         <ul className="connect-list">
@@ -232,7 +232,7 @@ function Connections({ token }: { token: string }) {
         }}
       >
         <input value={name} maxLength={100} placeholder="What it’s for, e.g. Claude Code on my laptop" title="A name for this key, shown in the list above" aria-label="A name for this key" onChange={(e) => setName(e.target.value)} />
-        <label title="A key that can list and read threads but not send them messages">
+        <label title="A key that can list and read threads but not send them messages or start new ones">
           <input type="checkbox" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} /> Read only
         </label>
         <button className="btn" disabled={making} title="Make a new API key">

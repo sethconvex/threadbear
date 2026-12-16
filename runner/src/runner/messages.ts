@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import type { DesignReview, EventBody, ImageRef, MessageOrigin, Question, ReviewDraft } from '../protocol.ts';
-import { ErrorCode, LIMITS, RpcError, sentByAgent } from '../protocol.ts';
+import { ErrorCode, LIMITS, MCP_MESSAGE_PREFIX, RpcError, sentByAgent } from '../protocol.ts';
 import type { QueuedSend } from '../store.ts';
 import type { SendOptions } from '../runner.ts';
 import { cutSafely, firstLineSafely, isSafeSlice, safeTransform } from '../safe-cut.ts';
@@ -250,8 +250,13 @@ export function plainMessageText(text: string, maxChars?: number): string {
   return safeTransform(text ?? '', (s) => stripInlineChips(s, maxChars));
 }
 
-export function titleFrom(text: string, fallback = 'Image'): string {
-  const trimmed = (text ?? '').trim();
+export function withoutMcpLine(text: string): string {
+  return text.startsWith(MCP_MESSAGE_PREFIX) ? text.slice(MCP_MESSAGE_PREFIX.length).trimStart() : text;
+}
+
+export function titleFrom(message: string, fallback = 'Image'): string {
+  const text = withoutMcpLine(message ?? '');
+  const trimmed = text.trim();
   if (!trimmed) return fallback;
   if (/^(?:`[^`\n]+\.(?:mp4|mov|m4v)`\s*)+$/i.test(trimmed)) return 'Video';
   const cleaned = plainMessageText(text, LIMITS.titleChars);

@@ -38,7 +38,7 @@ import { extForMediaType, MAX_PHONE_VIDEO_BYTES, readVideoInfo, sniffImage, type
 import { makeFunctionReference } from 'convex/server';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
-import { agentsStillWorking, ARCHIVE_VERDICTS, ErrorCode, isEffortLevel, isPermissionMode, isProvider, remoteCreateModeOf, sentByAgent } from './protocol.ts';
+import { agentsStillWorking, ARCHIVE_VERDICTS, ErrorCode, isEffortLevel, isPermissionMode, isProvider, MCP_MESSAGE_PREFIX, remoteCreateModeOf, sentByAgent } from './protocol.ts';
 import type { AskViews } from './rule-cards.ts';
 import type { Account, ArchiveVerdict, ApprovalDecision, ApprovalOption, AskAnswer, DesignReview, EffortLevel, ReviewDraft, ImageRef, LabReviewLedger, OpenAsk, PermissionMode, PersistedEvent, Pool, Project, Provider, Question, ReplyButton, Schedule, ThreadStartedBy, ThreadSummary } from './protocol.ts';
 import { REMOTE_ALLOW_REFUSED, remoteAllowRefused, remoteCardShowsAll, summaryField } from './tools.ts';
@@ -6658,7 +6658,7 @@ export class ConvexSync {
           // first: cross-runner.ts startedHeader and askedHeader, rpc.ts): that thread's
           // words, held to the new thread's own mode (new-threads.ts,
           // startCeiling; Codex's review of Daybreak finding 224).
-          ...(sentByAgent(text) || /^\[(?:Started|Asked for) by thread [A-Za-z0-9_-]+ on /.test(text) || a.by === 'agent' ? { fromThread: true as const } : {}),
+          ...(sentByAgent(text) || text.startsWith(MCP_MESSAGE_PREFIX) || /^\[(?:Started|Asked for) by thread [A-Za-z0-9_-]+ on /.test(text) || a.by === 'agent' ? { fromThread: true as const } : {}),
           // And that thread started it, not Mike: without a starter it read
           // as his own (live memory writes, "Started by: the user" to the
           // card reviewer, a first turn that was his; 10 Dec 2026). A

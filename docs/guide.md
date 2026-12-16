@@ -3221,8 +3221,9 @@ gets everything but those.
 Say you're in claude.ai on your phone and want to know how a thread on
 your Mac is getting on, or tell it to run the tests again. Claude can do
 that once it's connected to your Threadbear backend, which is also an MCP
-server. A connected agent has three tools: it lists your threads, reads a
-thread's messages, and sends a thread a message and waits for the reply.
+server. A connected agent has four tools: it lists your threads, reads a
+thread's messages, sends a thread a message and waits for the reply, and
+starts a new thread.
 
 To connect one, open the website's gear menu and choose Connected agents
 (`/connect`). Copy the address there, which ends in `/mcp`, and add it to
@@ -3238,7 +3239,7 @@ The page then gives you a link to open in the browser you use for the
 website. Press Allow there, and the app's page carries on by itself.
 
 An agent that takes a key instead of signing in gets one from the same
-page: name it, tick Read only if it should never send, and Make a key.
+page: name it, tick Read only if it should never send or start anything, and Make a key.
 The key shows once, with the `claude mcp add` command that uses it.
 
 A message sent this way starts with the line `[Sent by an agent connected
@@ -3253,6 +3254,11 @@ that can try to talk it into sending a message.
 A connected agent sees the same copy of a thread your phone does: your
 messages and the agent's replies, with no tool output. If the thread's Mac
 is asleep, a sent message waits and goes when the Mac wakes.
+
+A thread it starts opens in your usual default folder, model and permission
+mode unless you told the agent a folder, model or effort. With several
+computers, name the one you want; otherwise it goes where a new thread from
+your phone would. If that computer is asleep, the thread starts when it wakes.
 
 The Connected agents page lists each connection and key with when it was
 last used. Disconnect stops it at once. A connection also stops when the

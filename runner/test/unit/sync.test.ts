@@ -7,6 +7,7 @@ import path from 'node:path';
 import { FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
 import { ConvexSync, forBackend, APPROVAL_REASON_API_VERSION, RELAY_CARDS_API_VERSION, ASKED_API_VERSION, LINKS_API_VERSION, PROJECTS_DIFF_API_VERSION, STARS_API_VERSION, NETWORK_WAIT_API_VERSION, OPTION_NOTES_API_VERSION, OPTION_BUILT_API_VERSION, NEXT_PICK_API_VERSION, MOBILE_PICKER_API_VERSION, BACKEND_API_VERSION, MAC_RUNNER_STATS_API_VERSION, TURNS_API_VERSION, ICONS_API_VERSION, RUNNER_ICON_API_VERSION, SCREEN_API_VERSION, SCREEN_PORT_API_VERSION, SCHEDULES_API_VERSION, SHARE_API_VERSION, WOKE_API_VERSION, STARTED_BY_API_VERSION, SECTIONS_API_VERSION, MODELS_API_VERSION, REPLY_IMAGES_API_VERSION, REPLY_IMAGES_LOOKBACK_MS, REPLY_IMAGES_SCANS_PER_FLUSH, toAccountDoc, PRESENCE_MS, SYNC_COALESCE_MS, HEARTBEAT_MS, SHARED_USAGE_POLL_MS, SYNC_BATCH, ensureRunnerId, toThreadDoc, convexPoster, convexUploader, pictureName, type ThreadDoc } from '../../src/sync.ts';
 import type { ModelChoice, Project, ThreadSummary } from '../../src/protocol.ts';
+import { MCP_MESSAGE_PREFIX } from '../../src/protocol.ts';
 import { phoneCommands } from '../../src/handover.ts';
 import { Scheduler, type ScheduleBackend } from '../../src/schedules.ts';
 import { nullLogger, type Logger } from '../../src/log.ts';
@@ -4321,11 +4322,13 @@ test('commands: a create relayed for another Mac\'s thread holds its first messa
     // One a runner on a third Mac asked for, allowed on the main Mac's card
     // (cross-runner.ts answerNow; Gemini's second review).
     { commandId: 'a4', kind: 'create', args: { text: askedHeader({ threadId: 'abc123', runnerName: 'cloud' }) + 'Deploy it', cwd: h.cfg.defaults.cwd, accountId: 'claude-3', permissionMode: 'auto', from: 'mac' }, createdAt: 4 },
+    // One an agent outside Threadbear asked for (convex/mcp.ts create_thread).
+    { commandId: 'a5', kind: 'create', args: { text: `${MCP_MESSAGE_PREFIX}\n\nDeploy it`, cwd: h.cfg.defaults.cwd, accountId: 'claude-3', permissionMode: 'ask' }, createdAt: 5 },
   ]);
   await tick(20);
   const records = h.runner.list().map((t) => h.store.load(t.id)!);
-  assert.equal(records.length, 4);
-  assert.deepEqual(records.map((r) => r.scheduleStartCeiling).sort(), ['ask', 'auto', 'auto', undefined].sort());
+  assert.equal(records.length, 5);
+  assert.deepEqual(records.map((r) => r.scheduleStartCeiling).sort(), ['ask', 'ask', 'auto', 'auto', undefined].sort());
   assert.ok(records.some((r) => r.permissionMode === 'ask' && r.scheduleStartCeiling === undefined), "Mike's own has none");
 });
 

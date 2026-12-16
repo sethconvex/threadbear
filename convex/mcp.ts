@@ -1,6 +1,6 @@
 // Threadbear as an MCP server, so an agent outside it (claude.ai, Claude
-// Code in a terminal, Claude Desktop) can list threads, read them and send
-// them messages. The server is `https://<deployment>.convex.site/mcp`;
+// Code in a terminal, Claude Desktop) can list threads, read them, send
+// them messages and start new ones. The server is `https://<deployment>.convex.site/mcp`;
 // http.ts registers its routes. docs/convex-backend.md, "The MCP server".
 //
 // @convex-dev/mcp does the protocol and the OAuth 2.1 sign-in that claude.ai
@@ -22,16 +22,17 @@ import { components, internal } from './_generated/api';
 import { action, mutation, query, type ActionCtx } from './_generated/server';
 import { checkPhoneToken } from './lib';
 import { listTokens } from './tokens';
-import { readResult, sentResult, threadList } from './mcpThreads';
+import { createdResult, effort, readResult, sentResult, threadList } from './mcpThreads';
 
 const READ = 'threads:read';
 const WRITE = 'threads:write';
 // What each scope lets a connection do, as the /connect page words it.
 const SCOPES = {
   [READ]: 'See your threads and read their messages',
-  [WRITE]: 'Send messages to your threads, which their agents act on',
+  [WRITE]: 'Send messages to your threads and start new ones, which their agents act on',
 } as const;
 
+const CREATE_WAIT_SECONDS = 20;
 // send_message waits this long for the thread's reply unless told otherwise,
 // and never longer than WAIT_MAX_SECONDS: the whole wait is one HTTP action,
 // and an MCP client gives up on a tool call that takes too long.
@@ -47,7 +48,7 @@ export const mcp: McpServer = new McpServer(components.mcp, {
   title: 'Threadbear',
   version: '1.0.0',
   instructions:
-    "Threadbear runs the user's coding-agent threads on their own computers. Each thread is a conversation with an agent working in a folder there. Use list_threads to find a thread and get its id, read_thread to see what it said, and send_message to tell its agent something. A message is acted on by that agent with the user's own access to that computer, so send only what the user asked you to. A thread's computer can be asleep: the message then waits and is delivered when it wakes.",
+    "Threadbear runs the user's coding-agent threads on their own computers. Each thread is a conversation with an agent working in a folder there. Use list_threads to find a thread and get its id, read_thread to see what it said, and send_message to tell its agent something. Use create_thread to start a new one for work that no existing thread is doing. A message is acted on by that agent with the user's own access to that computer, so send only what the user asked you to. A thread's computer can be asleep: the message then waits and is delivered when it wakes.",
   consentUrl: `${process.env.CONVEX_SITE_URL}/connect`,
   // Only the redirect flow, which claude.ai and Claude Code use. The device
   // flow (an agent that can only make HTTP requests showing the user a
@@ -91,6 +92,23 @@ export const mcp: McpServer = new McpServer(components.mcp, {
         for (;;) {
           const now = await ctx.runQuery(internal.mcpThreads.sent, { tokenId: user.userId, threadId: args.thread_id, commandId, afterSeq });
           if (now.replied || now.delivery === 'failed' || Date.now() + POLL_MS > until) return now;
+          await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+        }
+      },
+    }),
+    create_thread: tool({
+      description:
+        "Start a new thread: an agent on the user's computer begins work on `text` at once, with the user's access to that computer, so only start what the user asked for. `text` is its whole brief: it knows nothing of this conversation. `folder` is where it works, as an absolute path or starting with ~ (list_threads shows the folders other threads use); left out, the computer's default folder. `computer` is the name of one of the user's computers, only needed to choose between several. `model` and `effort` are the user's defaults unless they asked for something else. When `state` is started, use read_thread with `thread_id` later to see how it went: this doesn't wait for the agent's reply. When it is pending, the computer is asleep or busy and starts the thread when it can: do not call create_thread again for it, but find it later with list_threads. When it is failed, `note` says why.",
+      args: { text: v.string(), folder: v.optional(v.string()), computer: v.optional(v.string()), model: v.optional(v.string()), effort: v.optional(effort) },
+      returns: createdResult,
+      annotations: { title: 'Start a thread', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      scope: WRITE,
+      handler: async (ctx, args, user) => {
+        const { commandId } = await ctx.runMutation(internal.mcpThreads.create, { tokenId: user.userId, ...args });
+        const until = Date.now() + CREATE_WAIT_SECONDS * 1000;
+        for (;;) {
+          const now = await ctx.runQuery(internal.mcpThreads.created, { tokenId: user.userId, commandId });
+          if (now.state !== 'pending' || Date.now() + POLL_MS > until) return now;
           await new Promise((resolve) => setTimeout(resolve, POLL_MS));
         }
       },

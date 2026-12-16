@@ -1679,7 +1679,7 @@ export const quickAsk = mutation({
 // A thread's box on a virtual runner (runners.box) is never one: it runs
 // its one thread, reachable or not (lib.ts boxStateReachable), and a new
 // thread on a virtual runner is boxes:startThread's.
-async function mainRunner(ctx: QueryCtx): Promise<string> {
+export async function mainRunner(ctx: QueryCtx): Promise<string> {
   const all: Doc<'runners'>[] = [];
   for await (const r of ctx.db.query('runners')) all.push(r);
   const online = (r: Doc<'runners'>) => !r.box && !r.draining && Date.now() - r.lastSeenAt <= ONLINE_MS;

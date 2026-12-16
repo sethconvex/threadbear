@@ -1,11 +1,12 @@
 // What a connected agent (claude.ai, Claude Code) does to threads through the
-// backend's MCP server (convex/mcp.ts): the three tools' internal functions in
+// backend's MCP server (convex/mcp.ts): the tools' internal functions in
 // convex/mcpThreads.ts, against the in-memory database. The tools only pass
 // their arguments to these, after the MCP component has checked the
 // connection's token and scope.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { call, load, memoryBackend, THREAD_BASICS } from '../helpers/convex-memory.ts';
+import { MCP_MESSAGE_PREFIX } from '../../src/protocol.ts';
 
 const OWNER = 'owner-key';
 const LAPTOP = 'laptop000001';
@@ -148,6 +149,51 @@ test('a runner that refuses the message is reported as failed, with its reason',
   assert.deepEqual([failed.delivery, failed.note], ['failed', 'The thread was deleted.']);
 });
 
+test('create_thread queues a new thread marked as an agent\'s, and gives its id once the runner has made it', async () => {
+  const s = await setup();
+  const { commandId } = await call(s.ctx, mcpThreads.create, { tokenId: s.tokenId, text: '  Fix the flaky test  ', folder: ' ~/dev/app ', model: 'opus', effort: 'high' });
+  const c = s.rows('commands').find((r) => r._id === commandId)!;
+  assert.deepEqual(
+    { runnerId: c.runnerId, threadId: c.threadId, kind: c.kind, args: c.args, issuerTokenId: c.issuerTokenId },
+    { runnerId: LAPTOP, threadId: undefined, kind: 'create', args: { text: `${MCP_MESSAGE_PREFIX}\n\nFix the flaky test`, cwd: '~/dev/app', model: 'opus', effort: 'high' }, issuerTokenId: s.tokenId },
+  );
+  const created = () => call(s.ctx, mcpThreads.created, { tokenId: s.tokenId, commandId });
+  assert.deepEqual(await created(), { state: 'pending' });
+  await call(s.ctx, sync.takeCommand, { key: OWNER, commandId });
+  assert.deepEqual(await created(), { state: 'pending' });
+  await s.upsert(s.thread('made', 'Fix the flaky test', 5, { status: 'running' }));
+  await call(s.ctx, sync.finishCommand, { key: OWNER, commandId, ok: true, resultThreadId: 'made' });
+  assert.deepEqual(await created(), { state: 'started', thread_id: 'made', url: 'https://site.example/t/made' });
+});
+
+test('create_thread starts on the named computer, and an unknown name is refused with the names there are', async () => {
+  const s = await setup();
+  const runner = (runnerId: string, name: string, more: Record<string, unknown> = {}) => s.ctx.db.insert('runners', { runnerId, name, version: 'v', startedAt: 'x', draining: false, threadCount: 0, lastSeenAt: Date.now(), ...more });
+  await runner('studio000001', 'Studio', { lastSeenAt: Date.now() - 86_400_000 });
+  await runner('box000000001', 'Box', { box: true });
+  const { commandId } = await call(s.ctx, mcpThreads.create, { tokenId: s.tokenId, text: 'hi', computer: 'studio' });
+  assert.equal(s.rows('commands').find((r) => r._id === commandId)!.runnerId, 'studio000001');
+  await assert.rejects(call(s.ctx, mcpThreads.create, { tokenId: s.tokenId, text: 'hi', computer: 'Box' }), /No computer called "Box"\. There are: Laptop, Studio\./);
+  assert.equal(s.rows('commands').length, 1);
+});
+
+test('create_thread refuses empty and too long text, and reports the runner\'s reason when it fails', async () => {
+  const s = await setup();
+  await assert.rejects(call(s.ctx, mcpThreads.create, { tokenId: s.tokenId, text: '   ' }), /text is empty/);
+  await assert.rejects(call(s.ctx, mcpThreads.create, { tokenId: s.tokenId, text: 'x'.repeat(20_001) }), /at most 20,000 characters/);
+  assert.equal(s.rows('commands').length, 0);
+  const { commandId } = await call(s.ctx, mcpThreads.create, { tokenId: s.tokenId, text: 'hi', folder: '/nope' });
+  await call(s.ctx, sync.takeCommand, { key: OWNER, commandId });
+  await call(s.ctx, sync.finishCommand, { key: OWNER, commandId, ok: false, note: 'Folder not found: /nope' });
+  assert.deepEqual(await call(s.ctx, mcpThreads.created, { tokenId: s.tokenId, commandId }), { state: 'failed', note: 'Folder not found: /nope' });
+  const other = await s.ctx.db.insert('tokens', { hash: 'h2', name: 'Safari', kind: 'browser', createdAt: Date.now(), expiresAt: Date.now() + 60_000 });
+  await assert.rejects(call(s.ctx, mcpThreads.created, { tokenId: other, commandId }), /No such request/);
+});
+
+test('the runner and the backend mark a connected agent\'s message with the same line', () => {
+  assert.equal(mcpThreads.MCP_PREFIX, MCP_MESSAGE_PREFIX);
+});
+
 test('a connection stops working when the browser sign-in that allowed it is revoked or has expired', async () => {
   const s = await setup();
   const ended = /sign-in this connection was allowed with has ended/;
@@ -156,6 +202,7 @@ test('a connection stops working when the browser sign-in that allowed it is rev
   await s.ctx.db.patch(s.tokenId, { expiresAt: Date.now() + 60_000, revokedAt: Date.now() });
   await assert.rejects(call(s.ctx, mcpThreads.read, { tokenId: s.tokenId, threadId: 'newer' }), ended);
   await assert.rejects(call(s.ctx, mcpThreads.send, { tokenId: s.tokenId, threadId: 'older', text: 'hi' }), ended);
+  await assert.rejects(call(s.ctx, mcpThreads.create, { tokenId: s.tokenId, text: 'hi' }), ended);
   assert.equal(s.rows('commands').length, 0);
   // An id that was never a token, as an API key made for some other user id would carry.
   await assert.rejects(call(s.ctx, mcpThreads.list, { tokenId: 'owner' }), ended);

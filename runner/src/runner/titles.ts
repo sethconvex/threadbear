@@ -8,7 +8,7 @@ import { ErrorCode, RpcError } from '../protocol.ts';
 import { EXPLAIN_SYSTEM, RECENT_CHARS, RECENT_MESSAGES, explainPrompt } from '../explain.ts';
 import type { ExplainTurn } from '../explain.ts';
 import type { ThreadState } from '../runner.ts';
-import { TITLE_PROMPT, cleanTitle, titleFrom } from './messages.ts';
+import { TITLE_PROMPT, cleanTitle, titleFrom, withoutMcpLine } from './messages.ts';
 import { cutSafely } from '../safe-cut.ts';
 import { cleanKeywords } from '../keywords.ts';
 
@@ -22,11 +22,12 @@ export const titlesPart = {
   async titleFromModel(this: Runner, st: ThreadState, text: string, reply?: string): Promise<{ title: string } | { reason: string }> {
     if (!this.models) return { reason: 'Model calls are off in this runner.' };
     const before = st.rec.title;
+    const message = withoutMcpLine(text).slice(0, 4000);
     const res = await this.models.generate({
       feature: 'titles',
       cwd: st.rec.cwd,
       system: TITLE_PROMPT,
-      prompt: reply ? `Message:\n${text.slice(0, 4000)}\n\nStart of the reply:\n${reply.slice(0, 1000)}` : `Message:\n${text.slice(0, 4000)}`,
+      prompt: reply ? `Message:\n${message}\n\nStart of the reply:\n${reply.slice(0, 1000)}` : `Message:\n${message}`,
       // Room for Haiku to think first: at 30 it sometimes ran out before
       // writing a word. A long answer is turned down by cleanTitle anyway.
       maxTokens: 300,
