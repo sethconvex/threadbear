@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
-import { land, landTargetFromGit, type LandTarget } from '../../src/worktrees.ts';
+import { land, landTargetFromGit, mainNotReady, type LandTarget } from '../../src/worktrees.ts';
 import { joinQueue, queueDir, readRunning, waiting } from '../../src/land-queue.ts';
 import { capture, commit, holdUntil, makeBranch, makeRepo, sh, until, wrapGit, write } from '../helpers/worktrees-harness.ts';
 
@@ -305,6 +305,22 @@ test('the main checkout on a detached HEAD is refused by name', async () => {
   const c = capture();
   assert.equal(await land({ ...a, check: 'true' }, c.opts), 1);
   assert.match(c.err.join('\n'), /is on a detached HEAD, not main, so tb land can't move main there/);
+});
+
+test('git failing to read the main checkout is not called a detached HEAD', async (t) => {
+  const { root, main } = makeRepo();
+  const home = path.join(root, 'blocked-home');
+  fs.mkdirSync(path.join(home, 'runner'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'runner', 'git-snapshots'), '');
+  const was = process.env.THREADBEAR_HOME;
+  process.env.THREADBEAR_HOME = home;
+  t.after(() => {
+    if (was === undefined) delete process.env.THREADBEAR_HOME;
+    else process.env.THREADBEAR_HOME = was;
+  });
+  const why = (await mainNotReady(main)) ?? '';
+  assert.match(why, /couldn't read which branch/);
+  assert.match(why, /git-snapshots/);
 });
 
 // 12 Nov: session restarts killed waiting tb lands, and the group was

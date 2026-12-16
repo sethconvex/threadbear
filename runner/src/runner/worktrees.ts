@@ -8,7 +8,7 @@ import type { Action, EventBody } from '../protocol.ts';
 import { ErrorCode, RpcError } from '../protocol.ts';
 import type { ThreadRecord } from '../store.ts';
 import { threadBinDir, threadEnv } from '../restart.ts';
-import { cleanUpWorktree, clearBuildCaches, git, mainCheckoutOf, makeWorktree, type MadeWorktree, previewFormatChanges, readPlainFile, realpath, sameSubfolder, stillCheckedOut, worktreeFolderNow, worktreeGone, type WorktreeRecord } from '../worktrees.ts';
+import { cleanUpWorktree, clearBuildCaches, git, mainCheckoutOf, makeWorktree, type MadeWorktree, preflightLand, previewFormatChanges, readPlainFile, realpath, sameSubfolder, stillCheckedOut, worktreeFolderNow, worktreeGone, type WorktreeRecord } from '../worktrees.ts';
 import { untrustedGit } from '../safe-git.ts';
 import { isMainVouched } from '../main-vouch.ts';
 import { landRefusal } from '../follow-origin.ts';
@@ -755,6 +755,16 @@ export const worktreesPart = {
 
     st.rt.landApprovalPending = true;
     try {
+      const said: string[] = [];
+      const say = (line: string) => void said.push(line);
+      const prep = await preflightLand(
+        { path: w.path, branch: w.branch, mainCheckout: w.mainCheckout },
+        { out: say, err: say, ...(params.allowFormat ? { allowFormat: params.allowFormat } : {}) },
+      );
+      if (prep.status !== 'ready') {
+        const ok = prep.status === 'upToDate';
+        return { ok, exitCode: ok ? 0 : 1, text: said.join('\n') };
+      }
       const beforeMismatch = await verifyCleanHead();
       if (beforeMismatch) {
         return { ok: false, exitCode: 1, text: `The worktree is not ready to land (${beforeMismatch}), so nothing ran. Run tb land again.` };

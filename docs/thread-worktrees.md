@@ -189,10 +189,12 @@ inside an OS sandbox; Codex's run in a read-only sandbox) cannot run a
 repo's landing check inside the sandbox (macOS Seatbelt forbids nested
 `sandbox-exec`, blocks `ps` and breaks `ditto --hfsCompression`), and must
 not silently trigger unsandboxed checks in the runner without the user's
-say-so. When `tb land` runs from such a thread in its own worktree, it runs
-a read-only preflight locally (clean tree, trailers, read-only conflict
-preview with `git merge-tree`, no `.threadbear/` patch changes), then calls
-`threads.land` with the exact commit SHA. Run `tb land` in the foreground
+say-so. When `tb land` runs from such a thread in its own worktree, it calls
+`threads.land` with the exact commit SHA, and the runner does a read-only
+preflight (clean tree, trailers, conflict preview with `git merge-tree`, no
+`.threadbear/` patch changes), whose refusals `tb land` prints. The preflight
+can't run in the sandbox: git's private copies go in
+`<home>/runner/git-snapshots`, which threads can't write. Run `tb land` in the foreground
 there so the turn stays open while the approval card waits. The runner puts
 up a human-only Mac approval card (`noReview: true`) naming the branch,
 commit, commit subjects, changed files, the main checkout's trusted check

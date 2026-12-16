@@ -840,8 +840,8 @@ export async function previewFormatChanges(
 }
 
 // Read-only preflight for `tb land` below Full access (no lock file created,
-// no rebase writing working-tree files). Works inside Codex's read-only
-// sandbox and macOS Seatbelt even when main changed `.threadbear/`.
+// no rebase writing working-tree files). Not for a
+// sandboxed process: safe-git.ts can't make its copies there.
 export async function preflightLand(t: LandTarget, opts: Pick<LandOptions, 'out' | 'err' | 'allowFormat'> = {}): Promise<PrepareLandResult> {
   const out = opts.out ?? ((l: string) => process.stdout.write(l + '\n'));
   const err = opts.err ?? ((l: string) => process.stderr.write(l + '\n'));
@@ -3983,7 +3983,8 @@ async function pushMain(a: {
 // then set main without what landed (12 Nov: a sync with GitHub, by hand,
 // lost a landing that way).
 export async function mainNotReady(mainCheckout: string): Promise<string | undefined> {
-  const head = await gitOut(mainCheckout, ['symbolic-ref', '-q', 'HEAD']);
+  const ref = await git(mainCheckout, ['symbolic-ref', '-q', 'HEAD']);
+  const head = ref.ok ? ref.stdout.trim() : undefined;
   const gitDirRel = await gitOut(mainCheckout, ['rev-parse', '--git-dir']);
   if (!gitDirRel) return `Git couldn't read the main checkout at ${mainCheckout}, so tb land can't move ${MAIN} there.`;
   const gitDir = path.resolve(mainCheckout, gitDirRel);
@@ -4002,6 +4003,8 @@ export async function mainNotReady(mainCheckout: string): Promise<string | undef
   if (found) {
     return `The main checkout at ${mainCheckout} is in the middle of ${found[1]} (${path.join(gitDir, found[0])}), so tb land can't move ${MAIN} there and nothing landed. Someone may be syncing it with GitHub: let them finish or abort it (git status there says which), then run tb land again.`;
   }
+  // With -q, git says nothing when HEAD is detached: words mean it failed.
+  if (!ref.ok && ref.stderr.trim()) return `Git couldn't read which branch the main checkout at ${mainCheckout} is on, so nothing landed: ${ref.stderr.trim()}`;
   if (head !== `refs/heads/${MAIN}`) {
     const what = head ? head.replace(/^refs\/heads\//, '') : 'a detached HEAD';
     return `The main checkout at ${mainCheckout} is on ${what}, not ${MAIN}, so tb land can't move ${MAIN} there.`;

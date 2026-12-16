@@ -19,7 +19,7 @@ import { DEV_HELP, formatModels, logsCommand, runDev } from './tb-dev.ts';
 import { findWorktreePatch, isInside } from './patches.ts';
 import { patchCheckCommand } from './patch-check.ts';
 import { TRUST_ALL } from './patch-trust.ts';
-import { checkoutTop, land, landTargetFromGit, preflightLand, realpath, type LandTarget } from './worktrees.ts';
+import { checkoutTop, git, land, landTargetFromGit, realpath, type LandTarget } from './worktrees.ts';
 import { isInsideMacSandbox } from './sandbox-ready.ts';
 import { landRefusal, pushAfterLanding } from './follow-origin.ts';
 import { refreshMainInstalls } from './main-installs.ts';
@@ -460,10 +460,10 @@ async function resolveLandTarget(
 
 // Below Full access (or inside a macOS Seatbelt sandbox), `tb land` cannot
 // safely or reliably run landing checks inside the agent's shell sandbox.
-// For a limited thread's own worktree, rebase/preflight locally and ask the
-// runner via a commit-pinned approval card (`threads.land`) to land outside
-// the sandbox. Returns an exit code when handled, or undefined to continue
-// with an ordinary unsandboxed landing.
+// For a limited thread's own worktree, ask the runner to land it, through a
+// commit-pinned approval card (`threads.land`). Only rev-parse may run here:
+// safe-git.ts can't make its copies in a sandbox. Returns an exit code when
+// handled, or undefined to continue with an ordinary unsandboxed landing.
 async function restrictedLand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, allowFormat?: string, full = false): Promise<number | undefined> {
   const threadId = process.env.THREADBEAR_THREAD_ID;
   const hasThreadKey = Boolean(process.env.THREADBEAR_THREAD_KEY);
@@ -522,13 +522,14 @@ async function restrictedLand(cfg: ReturnType<typeof loadConfig>, dryRun: boolea
       console.error(`This thread is on ${whoami.mode ?? 'restricted access'}, so tb land cannot run landing checks for another checkout (${resolved.target.path}). Switch to Full access or run tb land from a terminal.`);
       return 1;
     }
-    const prep = await preflightLand(resolved.target, {
-      ...(allowFormat ? { allowFormat } : {}),
-    });
-    if (prep.status === 'upToDate') return 0;
-    if (prep.status === 'error') return prep.code;
+    const head = await git(resolved.target.path, ['rev-parse', '--verify', 'HEAD']);
+    const commit = head.stdout.trim();
+    if (!head.ok || !commit) {
+      console.error(`Couldn't read HEAD in ${resolved.target.path}, so nothing landed${head.stderr.trim() ? `: ${head.stderr.trim()}` : '.'}`);
+      return 1;
+    }
 
-    console.log(`Waiting for approval in Threadbear to land ${resolved.target.branch} (${prep.commit.slice(0, 9)}) outside the sandbox...`);
+    console.log(`Asking Threadbear to land ${resolved.target.branch} (${commit.slice(0, 9)}) outside the sandbox. If it's ready, an approval card waits for a yes...`);
     const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
     const onStop = (s: NodeJS.Signals) => {
       client?.close();
@@ -538,7 +539,7 @@ async function restrictedLand(cfg: ReturnType<typeof loadConfig>, dryRun: boolea
     try {
       const res = await client.call<{ ok: boolean; exitCode?: number; text?: string; denied?: boolean }>('threads.land', {
         threadId: callerId,
-        commit: prep.commit,
+        commit,
         ...(full ? { full: true } : {}),
         ...(allowFormat ? { allowFormat } : {}),
       });

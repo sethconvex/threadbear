@@ -734,13 +734,20 @@ test('tb land from a Claude Auto thread prepares read-only and lands through the
   commit(wtPath, { 'auto.txt': 'hello\n' }, 'Auto commit');
   expectedHead = sh(wtPath, 'git rev-parse HEAD');
 
+  // Stands in for the sandbox: tb can't make git's copies here.
+  fs.mkdirSync(path.join(h.home, 'runner'), { recursive: true });
+  fs.writeFileSync(path.join(h.home, 'runner', 'git-snapshots'), '');
+
+  const tbEnv = { THREADBEAR_HOME: h.home, THREADBEAR_PORT: String(port), THREADBEAR_THREAD_ID: thread.id, THREADBEAR_THREAD_KEY: threadKey(token, thread.id) };
+  write(wtPath, { 'loose.txt': 'not committed\n' });
+  const dirty = await startTb(['land'], wtPath, tbEnv).done;
+  assert.equal(dirty.code, 1, dirty.out);
+  assert.match(dirty.out, /uncommitted changes[\s\S]*loose\.txt/);
+  assert.ok(!h.events(thread.id).some((e) => e.type === 'approval.requested'));
+  fs.rmSync(path.join(wtPath, 'loose.txt'));
+
   // Even if an Auto thread tries to pass --expect-commit directly, it still goes through the approval card.
-  const child = startTb(['land', '--expect-commit', expectedHead], wtPath, {
-    THREADBEAR_HOME: h.home,
-    THREADBEAR_PORT: String(port),
-    THREADBEAR_THREAD_ID: thread.id,
-    THREADBEAR_THREAD_KEY: threadKey(token, thread.id),
-  });
+  const child = startTb(['land', '--expect-commit', expectedHead], wtPath, tbEnv);
   await until(() => h.events(thread.id).some((e) => e.type === 'approval.requested'), 'approval card from tb land');
   const card = h.events(thread.id).find((e) => e.type === 'approval.requested') as { approvalId: string; title: string };
   assert.match(card.title, new RegExp(expectedHead.slice(0, 9)));
