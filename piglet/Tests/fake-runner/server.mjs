@@ -16,6 +16,12 @@ wss.on('connection', (ws) => {
   let authed = false;
   const thread = { id: 't1', title: 'Pick a look', status: 'idle', waitState: 'needsYou', needs: 'you', asksSeq: 7,
     asks: [{ action: 'Which layout should I land?', options: ['Grid', 'List'], suggested: 0 }] };
+  const read = { id: 't4', title: 'Tidy up', status: 'idle', waitState: 'needsYou', needsYou: true, needs: 'nothing', lastSeq: 9, preview: 'Done' };
+  const answer = [
+    { seq: 7, type: 'assistant.text', turnId: 'a', itemId: 'i', text: 'Working on it' },
+    { seq: 8, type: 'assistant.text', turnId: 'a', itemId: 'j', text: 'All **tidy**.', final: true },
+    { seq: 9, type: 'turn.completed', turnId: 'a', outcome: 'completed', needs: 'nothing', next: ['Tidy the rest'] },
+  ];
   const carded = { id: 't2', title: 'Clean up', status: 'waiting', waitState: 'card' };
   const log = [
     { seq: 1, type: 'approval.requested', approvalId: 'old', name: 'Bash', title: 'Run', input: { command: 'ls' }, options: ['allow', 'deny'] },
@@ -33,8 +39,13 @@ wss.on('connection', (ws) => {
       authed = true;
       return send({ id, result: { proof: authProof(KEY, 'runner', nonce, p.nonce, channel) } });
     }
-    if (method === 'threads.list') return send({ id, result: { threads: [thread, carded] } });
+    if (method === 'threads.list') return send({ id, result: { threads: [thread, carded, read] } });
     if (method === 'threads.create') return send(p.text ? { id, result: { thread: { id: 't3', title: p.text, status: 'running', waitState: 'working' } } } : { id, error: { code: -32602, message: 'text is required' } });
+    if (method === 'threads.events' && p.threadId === 't4') return send({ id, result: { events: answer } });
+    if (method === 'threads.markSeen') {
+      send({ id, result: { thread: read } });
+      return send({ method: 'thread.updated', params: { thread: p.seq >= read.lastSeq ? { ...read, waitState: 'done', needsYou: false } : read } });
+    }
     if (method === 'threads.events') return send({ id, result: { events: log.filter((e) => e.seq > (p.afterSeq ?? 0) && e.seq < (p.beforeSeq ?? Infinity)).slice(-(p.limit ?? 500)) } });
     if (method === 'approvals.respond') {
       if (!open.delete(p.approvalId)) return send({ id, error: { code: -32602, message: 'No such card' } });

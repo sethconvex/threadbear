@@ -8,6 +8,7 @@ enum Ink {
     static let teal = Color(red: 0x2B / 255, green: 0xC0 / 255, blue: 0xA8 / 255)
     static let lavender = Color(red: 0xA5 / 255, green: 0xA5 / 255, blue: 0xFF / 255)
     static let blue = Color(red: 0x3B / 255, green: 0x74 / 255, blue: 0xF2 / 255)
+    static let sky = Color(red: 0x5A / 255, green: 0xA9 / 255, blue: 0xFF / 255)
     static let dark = Color(red: 0.04, green: 0.06, blue: 0.1)
     static let quiet = Color.white.opacity(0.55)
     static func font(_ size: CGFloat, _ weight: Font.Weight = .medium) -> Font { .system(size: size, weight: weight, design: .rounded) }
@@ -47,7 +48,8 @@ struct StripView: View {
             if !store.collapsed {
                 if store.meetingFirst { CalendarRow(store: store, calendar: calendar) }
                 ForEach(store.shown) { row in
-                    if row.id == store.openId { CardView(store: store, row: row) } else { RowView(store: store, row: row) }
+                    if row.id == store.openId, row.kind == .finished { FinishedCard(store: store, row: row) }
+                    else if row.id == store.openId { CardView(store: store, row: row) } else { RowView(store: store, row: row) }
                 }
                 if store.hiddenCount > 0 {
                     Button { store.open(nil) } label: { Text("\(store.hiddenCount) more in Threadbear").font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet).padding(.horizontal, 12).frame(height: 26) }
@@ -77,12 +79,18 @@ private struct Pill: View {
             }
             .frame(width: 24, height: 24).clipShape(Circle())
             .overlay(alignment: .topTrailing) {
-                if !store.rows.isEmpty {
-                    Text("\(store.rows.count)").font(Ink.font(10, .bold)).foregroundStyle(Ink.dark)
+                if !store.needing.isEmpty {
+                    Text("\(store.needing.count)").font(Ink.font(10, .bold)).foregroundStyle(Ink.dark)
                         .padding(.horizontal, 4).frame(minWidth: 15, minHeight: 15).background(Capsule().fill(Ink.orange)).offset(x: 6, y: -4)
                 }
             }
             if let words { Text(words).font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet) }
+            if !store.finished.isEmpty {
+                HStack(spacing: 5) {
+                    Circle().fill(Ink.sky).frame(width: 7, height: 7)
+                    Text("\(store.finished.count) to read").font(Ink.font(12, .semibold)).foregroundStyle(.white.opacity(0.75))
+                }
+            }
             if store.working > 0, store.connection == .connected {
                 HStack(spacing: 5) {
                     Circle().fill(Ink.teal).frame(width: 7, height: 7)
@@ -95,7 +103,7 @@ private struct Pill: View {
         .padding(.trailing, hasMic ? 38 : 0)
         .pill("pill", radius: 16).shape("grip")
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(store.rows.count) threads need you, \(store.working) working")
+        .accessibilityLabel("\(store.needing.count) threads need you, \(store.finished.count) to read, \(store.working) working")
         .accessibilityAction { store.collapsed.toggle() }
     }
     private var hasMic: Bool {
@@ -150,9 +158,10 @@ private struct RowView: View {
             Button { store.picked = row.id } label: {
                 Text(row.title).font(Ink.font(13, .bold)).foregroundStyle(.white).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
             }.buttonStyle(.plain)
+            if row.kind == .finished { GotIt { store.gotIt(row) } }
             if store.canTalk(row) { Mic(id: row.id, live: false) } else { Word("Open", .quiet) { store.open(row.id) } }
         }
-        .padding(.leading, 4).padding(.trailing, 4).padding(.vertical, 4).pill(row.id)
+        .padding(.leading, 4).padding(.trailing, 4).padding(.vertical, 4).pill(row.id, edge: row.kind == .finished ? Ink.sky.opacity(0.7) : .white.opacity(0.1))
     }
 }
 
@@ -257,6 +266,97 @@ private struct NewThreadCard: View {
         case .failed: return "New thread not started"
         default: return "New thread"
         }
+    }
+}
+
+private struct GotIt: View {
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.sky)
+                .frame(width: 22, height: 22).background(Circle().fill(Color.white.opacity(0.12))).contentShape(Circle())
+        }.buttonStyle(.plain).help("Got it").accessibilityLabel("Got it")
+    }
+}
+
+private struct FinishedCard: View {
+    @ObservedObject var store: Store
+    let row: ThreadRow
+    private var phase: Store.Phase? { store.talk?.threadId == row.id ? store.talk?.phase : nil }
+
+    var body: some View {
+        let reply = store.replies[row.id]
+        VStack(alignment: .leading, spacing: 9) {
+            Button { store.picked = nil } label: {
+                HStack(spacing: 7) {
+                    Badge(row: row)
+                    Text(row.place.isEmpty || row.place == row.title ? row.title : "\(row.place) · \(row.title)")
+                        .font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).help("Fold")
+            if let reply { answer(reply) } else {
+                Text(CardView.plain(row.question)).font(Ink.font(13)).foregroundStyle(.white.opacity(0.92)).fixedSize(horizontal: false, vertical: true)
+            }
+            if let phase { TalkLine(store: store, voice: store.voice, phase: phase) } else if let next = reply?.next, !next.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Do next").font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet)
+                    ForEach(next, id: \.self) { words in
+                        Choice(option: .init(label: words, detail: nil), picked: false) { store.tap(words, row) }
+                    }
+                }
+            }
+            if let why = store.errors[row.id] { Text(why).font(Ink.font(12)).foregroundStyle(Ink.peach).fixedSize(horizontal: false, vertical: true) }
+            HStack(spacing: 16) {
+                Word("Got it", .main) { store.gotIt(row) }
+                Quiet("Open") { store.open(row.id) }
+                Quiet("Later") { store.later(row) }
+                Quiet("Archive") { store.archive(row) }
+                Spacer(minLength: 0)
+                if micWorks { Mic(id: row.id, live: phase == .listening, size: 30) }
+            }
+        }
+        .padding(13).frame(width: 400, alignment: .leading)
+        .pill(row.id, radius: 18, edge: Ink.sky, width: 2)
+    }
+
+    private var micWorks: Bool {
+        switch phase {
+        case nil, .listening, .failed, .sent: return true
+        default: return false
+        }
+    }
+
+    @ViewBuilder private func answer(_ reply: Reply) -> some View {
+        let open = store.isUnfolded(row), blocks = reply.shown(open: open)
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, b in block(b) }
+        }
+        .lineLimit(open ? Reply.mostRows : Reply.foldedRows + 3)
+        .tint(Ink.sky)
+        .environment(\.openURL, OpenURLAction { url in store.follow(AskLink(title: "", url: url.absoluteString.removingPercentEncoding ?? url.absoluteString), row); return .handled })
+        if open ? reply.isTooLong : reply.folds {
+            Quiet(open ? "Open to read the rest" : "Show more") { if open { store.open(row.id) } else { store.unfold(row) } }
+        }
+    }
+
+    @ViewBuilder private func block(_ b: Reply.Block) -> some View {
+        switch b.look {
+        case .text: words(b.text)
+        case .heading: words(b.text).fontWeight(.bold)
+        case .bullet(let mark):
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(verbatim: mark).font(Ink.font(13)).foregroundStyle(Ink.quiet)
+                words(b.text)
+            }
+        case .code:
+            Text(verbatim: b.text).font(.system(size: 11, design: .monospaced)).foregroundStyle(.white.opacity(0.92)).fixedSize(horizontal: false, vertical: true)
+                .padding(8).frame(maxWidth: .infinity, alignment: .leading).background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.07)))
+        }
+    }
+
+    private func words(_ markdown: String) -> some View {
+        Text((try? AttributedString(markdown: markdown, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(markdown))
+            .font(Ink.font(13)).foregroundStyle(.white.opacity(0.92)).fixedSize(horizontal: false, vertical: true)
     }
 }
 

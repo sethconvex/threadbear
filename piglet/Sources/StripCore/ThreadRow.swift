@@ -44,7 +44,7 @@ public struct AskLink: Equatable, Sendable {
 }
 
 public struct ThreadRow: Identifiable, Equatable, Sendable {
-    public enum Kind: Equatable, Sendable { case card, review, limit, ask, plain }
+    public enum Kind: Equatable, Sendable { case card, review, limit, ask, plain, finished }
 
     public var id: String
     public var title: String
@@ -55,6 +55,7 @@ public struct ThreadRow: Identifiable, Equatable, Sendable {
     public var needs: String?
     public var asks: [Ask] = []
     public var asksSeq: Int?
+    public var lastSeq = 0
     public var asksAfterJobs = false
     public var pendingReviews = 0
     public var projects: [String] = []
@@ -76,6 +77,7 @@ public struct ThreadRow: Identifiable, Equatable, Sendable {
         needs = d["needs"] as? String
         asks = (d["asks"] as? [Any] ?? []).compactMap(Ask.init)
         asksSeq = d["asksSeq"] as? Int
+        lastSeq = d["lastSeq"] as? Int ?? 0
         asksAfterJobs = d["asksAfterJobs"] as? Bool ?? false
         pendingReviews = d["pendingReviews"] as? Int ?? 0
         projects = (d["projects"] as? [[String: Any]] ?? []).compactMap { $0["title"] as? String }.filter { !$0.isEmpty }
@@ -112,7 +114,8 @@ public struct ThreadRow: Identifiable, Equatable, Sendable {
         if status == "waiting" || waitState == "card" { return .card }
         if waitState == "review" || pendingReviews > 0 { return .review }
         if waitState == "limit" { return .limit }
-        return openAsks.isEmpty ? .plain : .ask
+        if !openAsks.isEmpty { return .ask }
+        return needs == "you" || status == "error" ? .plain : .finished
     }
 
     /// A message to a thread stopped on a card declines that card, so talking to one is refused.
@@ -124,7 +127,7 @@ public struct ThreadRow: Identifiable, Equatable, Sendable {
         case .review: return openAsks.first?.action ?? "Has options for you to compare"
         case .limit: return "Stopped at its usage limit"
         case .ask: return openAsks[0].action
-        case .plain: return preview.isEmpty ? title : preview
+        case .plain, .finished: return preview.isEmpty ? title : preview
         }
     }
 
@@ -133,7 +136,7 @@ public struct ThreadRow: Identifiable, Equatable, Sendable {
         kind == .ask && asks.count == 1 ? openAsks[0].options : []
     }
 
-    var urgency: Int { kind == .card || kind == .review ? 0 : 1 }
+    var urgency: Int { kind == .card || kind == .review ? 0 : kind == .finished ? 2 : 1 }
 
     public static func inOrder(_ a: ThreadRow, _ b: ThreadRow) -> Bool {
         (a.urgency, b.lastActivityAt, a.id) < (b.urgency, a.lastActivityAt, b.id)

@@ -4,6 +4,8 @@ A thread stops and asks which layout to land. Piglet, a small strip that floats 
 
 Run `./update.sh`. It builds Piglet from the repo's main, puts it in `~/Applications` and opens it. It needs macOS 14, Xcode, and a Threadbear runner on the same Mac. It signs in with the runner's key, as the desktop app does. Speech is turned into text on the Mac, and calendar events stay there.
 
+A thread that has finished, with a reply you haven't read, gets a blue row below the ones that need you. Click it to read the reply, tap one of the follow-ups it suggests, or hold the mic to write back. "Got it" marks it read, as opening it in Threadbear does.
+
 An answer waits two seconds before it sends, with an Undo button. Later and Archive take effect at once. A message to a thread stopped on a permission card declines the card, so Piglet gives those threads no mic, only Open.
 
 ## Updates

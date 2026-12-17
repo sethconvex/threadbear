@@ -179,4 +179,42 @@ final class StripCoreTests: XCTestCase {
         XCTAssertEqual(goes("/tmp/a b.png"), .file(URL(fileURLWithPath: "/tmp/a b.png")))
         for odd in ["review:1", "file:///x.app", "javascript:1", "ssh://x", "https:"] { XCTAssertEqual(goes(odd), .threadbear, odd) }
     }
+
+    func testFinishedThreadsComeAfterOnesThatNeedYou() throws {
+        func row(_ id: String, _ more: [String: Any]) throws -> ThreadRow { try XCTUnwrap(ThreadRow(["id": id, "status": "idle", "waitState": "needsYou", "needsYou": true].merging(more) { $1 })) }
+        let done = try row("a", ["needs": "nothing", "lastActivityAt": "9"]), asks = try row("b", ["needs": "you", "lastActivityAt": "1"]), broke = try row("c", ["status": "error", "lastActivityAt": "0"])
+        XCTAssertEqual(done.kind, .finished); XCTAssertEqual(asks.kind, .plain); XCTAssertEqual(broke.kind, .plain)
+        XCTAssertEqual([done, broke, asks].sorted(by: ThreadRow.inOrder).map(\.id), ["b", "c", "a"])
+        XCTAssertFalse(try row("d", ["waitState": "done", "needsYou": false]).wantsYou())
+    }
+
+    func testReadsTheLastTurnsReply() throws {
+        func said(_ text: String, _ turn: String, _ more: [String: Any] = [:]) -> [String: Any] { ["type": "assistant.text", "text": text, "turnId": turn].merging(more) { $1 } }
+        let end: [String: Any] = ["type": "turn.completed", "turnId": "2", "next": ["Go on"]]
+        let r = try XCTUnwrap(Reply(events: [said("old", "1", ["final": true]), said("thinking", "2"), said("answer", "2", ["final": true]), said("sum", "2", ["summary": true, "givesWay": true]), end]))
+        XCTAssertEqual(r.blocks.map(\.text), ["answer"]); XCTAssertEqual(r.next, ["Go on"])
+        XCTAssertEqual(Reply(events: [said("words", "2"), said("sum", "2", ["summary": true, "givesWay": true]), end])?.blocks.map(\.text), ["words"])
+        XCTAssertNil(Reply(events: [end]))
+    }
+
+    func testReplyMarkdown() {
+        let b = Reply.parse("# Top\n\nOne\ntwo\n\n- a\n  more\n2. b\n\n```sh\nls\n\nrm\n```\n| x | y |\n|---|---|\n![Shot](/a.png)\n```html\n<p>\n```")
+        XCTAssertEqual(b.map(\.text), ["Top", "One two", "a more", "b", "ls\n\nrm", "x · y", "(A picture: Shot.)", "(A drawing: open the thread to see it.)"])
+        XCTAssertEqual(b[3].look, .bullet("2."))
+    }
+
+    @MainActor
+    func testMarksAReplyRead() async throws {
+        let client = RunnerClient(port: try fakePort()) { "made-up-test-key" }
+        var last: ThreadRow?
+        client.onNotification = { if $0 == "thread.updated", let t = $1["thread"] { last = ThreadRow(t) } }
+        client.start()
+        defer { client.stop() }
+        for _ in 0..<50 where client.state != .connected { try await Task.sleep(for: .milliseconds(100)) }
+        let events = try await client.call("threads.events", ["threadId": "t4", "limit": 300])["events"] as? [[String: Any]] ?? []
+        XCTAssertEqual(Reply(events: events)?.blocks.map(\.text), ["All **tidy**."])
+        try await client.call("threads.markSeen", ["threadId": "t4", "seq": 9])
+        for _ in 0..<30 where last == nil { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertEqual(last?.wantsYou(), false)
+    }
 }

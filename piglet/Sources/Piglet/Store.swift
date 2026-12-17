@@ -44,6 +44,8 @@ final class Store: ObservableObject {
     @Published private var cards: [String: CardLog] = [:]
     @Published private(set) var picks: [String: [Int: [String]]] = [:]
     @Published private(set) var unfolded: Set<String> = []
+    @Published private(set) var replies: [String: Reply] = [:]
+    private var replyAsked: [String: Int] = [:]
     private var fetching: Set<String> = []
     private var stale: Set<String> = []
     private var pending: Task<Void, Never>?
@@ -53,9 +55,14 @@ final class Store: ObservableObject {
     static let newThread = "new"
     var newTalk: Phase? { talk?.threadId == Self.newThread ? talk?.phase : nil }
     var canStart: Bool { connection == .connected }
-    var shown: [ThreadRow] { Array(rows.prefix(Self.maxRows)) }
-    var hiddenCount: Int { max(0, rows.count - Self.maxRows) }
-    var openId: String? { (newTalk == nil ? talk?.threadId : nil) ?? (shown.contains { $0.id == picked } ? picked : shown.first?.id) }
+    var needing: [ThreadRow] { rows.filter { $0.kind != .finished } }
+    var finished: [ThreadRow] { rows.filter { $0.kind == .finished } }
+    var shown: [ThreadRow] {
+        let first = needing.prefix(Self.maxRows)
+        return Array(first + finished.prefix(min(Self.maxRows - first.count, 4)))
+    }
+    var hiddenCount: Int { rows.count - shown.count }
+    var openId: String? { (newTalk == nil ? talk?.threadId : nil) ?? (shown.contains { $0.id == picked } ? picked : shown.first { $0.kind != .finished }?.id) }
 
     init(client: RunnerClient?, liveCalendar: Bool = true) {
         self.client = client
@@ -69,6 +76,7 @@ final class Store: ObservableObject {
             connection = .connected
             threads = Dictionary(uniqueKeysWithValues: Samples.threads.map { ($0.id, $0) })
             cards = Samples.cards
+            replies = Samples.replies
             refresh()
         }
         clock = .scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.refresh(); self?.fetchCards() } }
@@ -94,9 +102,9 @@ final class Store: ObservableObject {
             threads[row.id] = row
             if row.kind == .card { fetch(row.id) } else { cards[row.id] = nil }
             if !row.wantsYou() { answered.remove(row.id); errors[row.id] = nil }
-            if isNew, !answered.contains(row.id), collapsed { collapsed = false }
+            if isNew, row.kind != .finished, !answered.contains(row.id), collapsed { collapsed = false }
         case "thread.deleted":
-            if let id = params["threadId"] as? String { threads[id] = nil; cards[id] = nil }
+            if let id = params["threadId"] as? String { threads[id] = nil; cards[id] = nil; replies[id] = nil; replyAsked[id] = nil }
         default: return
         }
         refresh()
@@ -105,6 +113,32 @@ final class Store: ObservableObject {
     func card(_ row: ThreadRow) -> Card? { row.kind == .card ? cards[row.id]?.open.first : nil }
     func cardsBehind(_ row: ThreadRow) -> Int { row.kind == .card ? max(0, (cards[row.id]?.open.count ?? 0) - 1) : 0 }
     func canTalk(_ row: ThreadRow) -> Bool { row.canTalk || card(row)?.takesWords == true }
+
+    private func fetchReplies() {
+        guard let client, connection == .connected else { return }
+        for row in shown where row.kind == .finished && replyAsked[row.id] != row.lastSeq {
+            replyAsked[row.id] = row.lastSeq
+            Task {
+                do {
+                    let events = try await client.call("threads.events", ["threadId": row.id, "limit": 300])["events"] as? [[String: Any]] ?? []
+                    if replyAsked[row.id] == row.lastSeq { replies[row.id] = Reply(events: events) }
+                } catch {
+                    try? await Task.sleep(for: .seconds(15))
+                    if replyAsked[row.id] == row.lastSeq { replyAsked[row.id] = nil }
+                }
+            }
+        }
+    }
+
+    func gotIt(_ row: ThreadRow) {
+        if talk?.threadId == row.id { pending?.cancel(); voice.cancel(); talk = nil }
+        hide(row.id); refresh()
+        guard let client else { return }
+        Task {
+            do { try await client.call("threads.markSeen", ["threadId": row.id, "seq": row.lastSeq]) }
+            catch { answered.remove(row.id); errors[row.id] = error.localizedDescription; refresh() }
+        }
+    }
 
     private func fetchCards() { for t in threads.values where t.kind == .card && t.wantsYou() { fetch(t.id) } }
 
@@ -150,6 +184,8 @@ final class Store: ObservableObject {
         picks[card.id, default: [:]][i] = now
     }
     func unfold(_ card: Card) { unfolded.insert(card.id) }
+    func unfold(_ row: ThreadRow) { unfolded.insert("\(row.id) \(row.lastSeq)") }
+    func isUnfolded(_ row: ThreadRow) -> Bool { unfolded.contains("\(row.id) \(row.lastSeq)") }
 
     func decide(_ decision: String, _ words: String, _ card: Card, _ row: ThreadRow) {
         confirm(.card(CardReply(threadId: row.id, cardId: card.id, decision: decision, words: words)), words, row.id)
@@ -163,6 +199,7 @@ final class Store: ObservableObject {
         let target = threads.values.filter { $0.id == talk?.threadId || ($0.wantsYou() && !answered.contains($0.id)) }.sorted(by: ThreadRow.inOrder)
         let next = Order.merge(shown: rows, target: target, hold: pointerInside || talk != nil)
         if next != rows { rows = next }
+        fetchReplies()
         let busy = threads.values.filter(\.working).count
         if busy != working { working = busy }
         if !pointerInside, talk == nil {
@@ -361,6 +398,10 @@ final class Store: ObservableObject {
 }
 
 enum Samples {
+    static var replies: [String: Reply] {
+        let text = "The uploader now tries **five times** before it gives up, and [the tests pass](https://example.com/run).\n\n- **Retries:** it waits a little longer each time.\n- **Not tested:** a connection that drops halfway through a large file.\n- **Where it is:** on main, not deployed.\n\nThe old limit of three came from a setting nobody had changed since the first version. I left the setting in place so you can lower it again.\n\nDeploying takes about five minutes."
+        return ["s5": Reply(events: [["type": "assistant.text", "text": text, "turnId": "u"], ["type": "turn.completed", "turnId": "u", "next": ["Deploy the uploader fix to production", "Test a connection that drops halfway"]]])!]
+    }
     static var cards: [String: CardLog] {
         let command: [String: Any] = ["type": "approval.requested", "approvalId": "c1", "name": "Bash", "title": "Run a command", "reason": "This deletes files outside the project folder.",
                                       "input": ["command": "rm -rf ~/Library/Caches/sample-uploader\nnpm run upload -- --retries 5"], "options": ["allow", "allowAlways", "deny"]]
@@ -384,6 +425,7 @@ enum Samples {
             make("s2", "Ship the beta", "Sample app", "idle", asks: [Ask(action: "Who gets the beta first?"), Ask(action: "Send it today?", options: ["Yes", "No"])], "4"),
             make("s3", "Upload retries", "Sample uploader", "waiting", asks: [], "3"),
             make("s4", "Release notes", "Sample site", "running", asks: [], "2"),
+            make("s5", "Uploader gives up too early", "Sample uploader", "idle", asks: [], "1"),
         ]
     }
 }

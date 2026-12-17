@@ -59,6 +59,8 @@ enum Pictures {
         shot("9-long-edit-open", dir) { $0.picked = "s3"; $0.onlyCard("c3"); if let c = Samples.cards["s3"]?.open.last { $0.unfold(c) } }
         shot("10-allowing", dir) { $0.picked = "s3"; $0.pose(talk: .init(threadId: "s3", phase: .confirming("Allow"))) }
         shot("15-links", dir) { $0.picked = "s1" }
+        shot("16-finished", dir) { $0.picked = "s5" }
+        shot("17-finished-open", dir) { $0.picked = "s5"; $0.unfold(Samples.threads.last!) }
         startShots(dir)
     }
 
