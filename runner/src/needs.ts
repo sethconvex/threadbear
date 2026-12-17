@@ -1664,6 +1664,29 @@ export function openCardsNote(titles: string[]): string {
   return ` ${titles.length === 1 ? 'A sub-agent of yours is' : `${titles.length} of your sub-agents are`} parked until the user answers an approval card in this thread, not working: ${shown}${more}. Say so in your reply, rather than calling them running.`;
 }
 
+const QUOTED_CHARS = 160;
+
+// The quote is copied word for word so a client can match an answer to its message.
+export function answerEachNote(events: PersistedEvent[]): string {
+  const answered = events.findLastIndex((e) => e.type === 'assistant.text' && e.final === true);
+  const said = events.slice(answered + 1).flatMap((e) => {
+    if (e.type !== 'user.message' || e.notOwner || (e.origin && e.origin !== 'phone')) return [];
+    const last = e.answers?.at(-1)?.answer;
+    const at = last ? e.text.lastIndexOf(last) : -1;
+    const own = (last ? (at < 0 ? '' : e.text.slice(at + last.length)) : e.text).replace(/\[Picture \d+\]/g, '').replace(/\s+/g, ' ').trim();
+    if (own.length <= QUOTED_CHARS) return own ? [own] : [];
+    return [own.slice(0, own.lastIndexOf(' ', QUOTED_CHARS) + 1 || QUOTED_CHARS).trim()];
+  });
+  if (said.length < 2) return '';
+  const list = said.map((words, i) => `${i + 1}. ${words}`).join('\n');
+  return (
+    `\n\nThe user sent ${said.length} messages during this work, and looks for the answer to each:\n${list}\n` +
+    'Answer them one at a time in the reply: a line that starts with "> " and copies the message\'s words from this list exactly, then its answer. ' +
+    'Put messages that are parts of one thought, or corrections to it, on "> " lines one after another with a single answer under them. ' +
+    "Leave none out, start straight with the first quote, and don't repeat an answer elsewhere in the reply."
+  );
+}
+
 // An end_turn the handler took, Claude's (ENDED) or Codex's ("Noted. Now
 // write your final answer"), as opposed to one it refused.
 export function endTurnTaken(result: { ok: boolean; text: string }): boolean {

@@ -837,6 +837,21 @@ test('one reply: a turn sent back for a dead file link ends again and writes a n
   assert.equal(h.runner.replyRewrite(thread.id), false, 'a new message takes it off');
 });
 
+test('one reply: several messages in a turn are each to be quoted and answered', async () => {
+  const h = makeHarness();
+  const { thread, s } = start(h, 'How many signed up?');
+  const { call } = tools(h, thread.id, undefined, () => true);
+  assert.doesNotMatch((await call('end_turn', { needs: 'nothing' })).text, /messages during this work/);
+  h.runner.send(thread.id, `1. Ship it?\n   Yes\n\n[Picture 1] and where from? ${'long '.repeat(60)}`, [], { answers: [{ action: 'Ship it?', answer: 'Yes' }] });
+  h.runner.send(thread.id, 'Ship it?\nNo', [], { answers: [{ action: 'Ship it?', answer: 'No' }] });
+  toolCall(s, 'e1', END_TURN, { needs: 'nothing' });
+  const { text } = await call('end_turn', { needs: 'nothing' });
+  assert.match(text, /sent 2 messages during this work/);
+  assert.match(text, /^1\. How many signed up\?$/m);
+  assert.match(text, /^2\. and where from\? (long ?)+$/m);
+  assert.doesNotMatch(text, /^3\./m);
+});
+
 // From Codex's review: the card's first try is refused, the agent does the
 // step itself, and by its next try the reply is behind that work. It's asked
 // for a whole reply, which takes the first one's place.

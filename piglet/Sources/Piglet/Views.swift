@@ -202,6 +202,7 @@ private struct CardView: View {
     let row: ThreadRow
     private var phase: Store.Phase? { store.talk?.threadId == row.id ? store.talk?.phase : nil }
 
+    private var severalAsks: Bool { row.kind == .ask && row.asks.count > 1 }
     private var card: Card? { store.card(row) }
     private var answersHere: Bool {
         guard let card else { return false }
@@ -234,26 +235,28 @@ private struct CardView: View {
                     Dismiss(row: row) { store.dismiss(row) }
                 }
             }
-            Text(card.map { c in if case .questions = c.kind { return Self.plain(c.headline) }; return c.headline } ?? Self.plain(row.question)).font(Ink.font(15, .bold)).foregroundStyle(.white)
-                .lineSpacing(1).fixedSize(horizontal: false, vertical: true)
-            if row.kind != .card, let links = row.openAsks.first?.links, !links.isEmpty {
-                Flow(spacing: 7) {
-                    ForEach(Array(links.enumerated()), id: \.offset) { _, link in
-                        Word("\(link.title) ↗", .link) { store.follow(link, row) }.help(link.url)
+            if !severalAsks {
+                Text(card.map { c in if case .questions = c.kind { return Self.plain(c.headline) }; return c.headline } ?? Self.plain(row.question)).font(Ink.font(15, .bold)).foregroundStyle(.white)
+                    .lineSpacing(1).fixedSize(horizontal: false, vertical: true)
+                if row.kind != .card, let links = row.openAsks.first?.links, !links.isEmpty {
+                    Flow(spacing: 7) {
+                        ForEach(Array(links.enumerated()), id: \.offset) { _, link in
+                            Word("\(link.title) ↗", .link) { store.follow(link, row) }.help(link.url)
+                        }
                     }
                 }
             }
-            if row.kind != .card, row.openAsks.count > 1 {
-                Text("And \(row.openAsks.count - 1) more question\(row.openAsks.count > 2 ? "s" : "")").font(Ink.font(12)).foregroundStyle(Ink.quiet)
-            }
-            if row.kind != .card, let exchanges = store.answers[row.id], !exchanges.isEmpty { Answers(store: store, row: row, exchanges: exchanges) }
             if let card, case .approval(let a) = card.kind { ApprovalBody(store: store, card: card, approval: a) }
-            if let phase { TalkLine(store: store, voice: store.voice, phase: phase) } else { answers }
+            if let phase { TalkLine(store: store, voice: store.voice, phase: phase) } else if severalAsks { AskList(store: store, row: row) } else { answers }
+            if row.kind != .card, let exchanges = store.answers[row.id], !exchanges.isEmpty {
+                Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
+                Answers(store: store, row: row, exchanges: exchanges)
+            }
             if let why = store.errors[row.id] {
                 Text(why).font(Ink.font(12)).foregroundStyle(Ink.peach).fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 16) {
-                if phase != nil || !row.tapOptions.isEmpty || answersHere { Quiet("Open") { store.open(row.id) } }
+                if phase != nil || severalAsks || !row.tapOptions.isEmpty || answersHere { Quiet("Open") { store.open(row.id) } }
                 Quiet("Archive") { store.archive(row) }
                 Spacer(minLength: 0)
                 if store.canTalk(row), micWorks { Mic(id: row.id, live: phase == .listening, size: 30) }
@@ -288,6 +291,37 @@ private struct CardView: View {
 
     static func plain(_ markdown: String) -> String {
         (try? AttributedString(markdown: markdown, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))).map { String($0.characters) } ?? markdown
+    }
+}
+
+/// Any message closes the whole card, so several answers go together in one.
+private struct AskList: View {
+    @ObservedObject var store: Store
+    let row: ThreadRow
+    var body: some View {
+        let picks = store.askPicks(row), open = row.asks.indices.filter { !row.asks[$0].ticked }
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(open, id: \.self) { i in
+                let ask = row.asks[i]
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(CardView.plain(ask.action)).font(Ink.font(14, .bold)).foregroundStyle(.white).fixedSize(horizontal: false, vertical: true)
+                    if !ask.links.isEmpty {
+                        Flow(spacing: 7) { ForEach(Array(ask.links.enumerated()), id: \.offset) { _, link in Word("\(link.title) ↗", .link) { store.follow(link, row) }.help(link.url) } }
+                    }
+                    ForEach(Array(ask.options.enumerated()), id: \.offset) { n, option in
+                        Choice(option: .init(label: option, detail: ask.note(n)), picked: picks[i] == option) { store.pickAsk(option, i, row) }
+                    }
+                }
+            }
+            if !picks.isEmpty {
+                HStack(spacing: 9) {
+                    Word(picks.count < open.count ? "Send \(picks.count) of \(open.count)" : picks.count == 2 ? "Send both" : "Send all", .main) { store.sendPicks(row) }
+                    Text("or hold the mic to add something").font(Ink.font(12)).foregroundStyle(Ink.quiet)
+                }
+            } else if open.contains(where: { row.asks[$0].options.isEmpty }) {
+                Text("Hold the mic to answer").font(Ink.font(12)).foregroundStyle(Ink.quiet)
+            }
+        }
     }
 }
 
@@ -375,11 +409,13 @@ private struct Answers: View {
                     Button { store.toggle(e, row) } label: {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             VStack(alignment: .leading, spacing: 2) {
-                                ForEach(Array(e.asked.enumerated()), id: \.offset) { _, words in
-                                    Text("You: \(words)").font(Ink.font(12, .semibold)).foregroundStyle(Ink.sky).fixedSize(horizontal: false, vertical: true)
+                                let few = open ? e.asked : Array(e.asked.prefix(2))
+                                ForEach(Array(few.enumerated()), id: \.offset) { _, words in
+                                    Text("You: \(Exchange.short(words))").font(Ink.font(12, .semibold)).foregroundStyle(Ink.sky).fixedSize(horizontal: false, vertical: true)
                                 }
+                                if few.count < e.asked.count { Text("and \(e.asked.count - few.count) more message\(e.asked.count - few.count == 1 ? "" : "s")").font(Ink.font(12)).foregroundStyle(Ink.quiet) }
                                 if open, e.asked.isEmpty, exchanges.count > 1 { Text("Afterwards").font(Ink.font(12, .semibold)).foregroundStyle(Ink.quiet) }
-                                if !open { Text(CardView.plain(e.gist)).font(Ink.font(13, .bold)).foregroundStyle(.white).fixedSize(horizontal: false, vertical: true) }
+                                if !open { Text(CardView.plain(exchanges.count == 1 ? row.headline ?? e.gist : e.gist)).font(Ink.font(13, .bold)).foregroundStyle(.white).fixedSize(horizontal: false, vertical: true) }
                             }.multilineTextAlignment(.leading)
                             Spacer(minLength: 0)
                             if exchanges.count > 1 || row.kind != .finished { Image(systemName: open ? "chevron.up" : "chevron.down").font(.system(size: 9, weight: .bold)).foregroundStyle(Ink.quiet) }

@@ -7,6 +7,9 @@ public struct Reply: Equatable, Sendable {
     }
     public var blocks: [Block]
     public var next: [String]
+    var text: String
+
+    init(text: String, next: [String] = []) { self.text = text; blocks = Self.parse(text); self.next = next }
 
     static let columns = 54
     public static let foldedRows = 9
@@ -20,6 +23,7 @@ public struct Reply: Equatable, Sendable {
             ?? said.last { $0["summary"] as? Bool == true && $0["givesWay"] as? Bool != true }
             ?? said.last { $0["summary"] as? Bool != true } ?? said.last
         guard let text = pick?["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        self.text = text
         blocks = Self.parse(text)
         next = (done?["next"] as? [String] ?? []).filter { !$0.isEmpty }
     }

@@ -35,6 +35,10 @@ final class StripCoreTests: XCTestCase {
         let r = row(["status": "idle", "needs": "you", "asks": [["action": "A?", "options": ["Yes", "No"]], ["action": "B?", "options": ["Yes", "No"]]]])
         XCTAssertEqual(r.tapOptions, [])
         XCTAssertNil(Answer(row: r, words: "yes to both").ask)
+        let both = Answer(row: r, picks: [1: "No", 0: "Yes"], extra: "and hurry").params
+        XCTAssertEqual(both["text"] as? String, "1. A?\n   Yes\n\n2. B?\n   No\n\nand hurry")
+        XCTAssertEqual(both["answers"] as? [[String: String]], [["action": "A?", "answer": "Yes"], ["action": "B?", "answer": "No"]])
+        XCTAssertEqual(Answer(row: r, picks: [1: "No"]).params["text"] as? String, "2. B?\n   No")
     }
 
     func testRowsHoldStillUnderThePointer() {
@@ -284,11 +288,23 @@ final class StripCoreTests: XCTestCase {
         let log = [ask(1, "old", ["turnId": "2"])] + said(2, "Old.") + [ask(3, "one [Picture 1]", ["turnId": "x"]), ask(4, "two", ["turnId": "8"]), ["type": "assistant.text", "turnId": "x", "text": "You’ve hit your limit"], failed, ask(6, "Carry on", ["origin": "runner"])] + said(8, "Both done. More.") + said(10, "Landed.")
         let all = Exchange.waiting(in: log, seenSeq: 10)
         XCTAssertEqual(all.map(\.asked), [["one", "two"], []])
-        XCTAssertEqual(all.map(\.gist), ["Both done.", "Landed."])
+        XCTAssertEqual(all.map(\.gist), ["Both done. More.", "Landed."])
         XCTAssertEqual(Exchange.waiting(in: log, seenSeq: 0).count, 3)
         let queued = [ask(1, "a", ["turnId": "4"]), ask(2, "b", ["turnId": "6"]), ask(3, "c", ["turnId": "8"])] + said(4, "A.") + said(6, "B.") + said(8, "C.")
         XCTAssertEqual(Exchange.waiting(in: queued, seenSeq: 8).map { $0.asked + [$0.gist] }, [["a", "A."], ["b", "B."], ["c", "C."]])
         XCTAssertEqual(Exchange.waiting(in: log + [ask(11, "next")], seenSeq: 10).map(\.gist), ["Landed."])
-        XCTAssertEqual(Exchange.waiting(in: log + [ask(11, "next")], seenSeq: 2).map(\.gist), ["Both done.", "Landed."])
+        XCTAssertEqual(Exchange.waiting(in: log + [ask(11, "next")], seenSeq: 2).map(\.gist), ["Both done. More.", "Landed."])
+    }
+
+    func testAQuotedAnswerGoesUnderItsMessage() {
+        func split(_ text: String, _ asked: [String]) -> [[String]] { Exchange.split(Reply(text: text), asked: asked, seq: 1).map { $0.asked + [$0.reply.text] } }
+        let asked = ["Is it done?", "ship it", "to both stores", "what broke?"]
+        XCTAssertEqual(split("> Is it done?\nYes.\n\n> ship it\n> to both stores\n\nShipped.\n```\n> ship it\n```\n> somebody else\nsaid so", asked),
+                       [["what broke?", "No separate answer to this."], ["Is it done?", "Yes."], ["ship it", "to both stores", "Shipped.\n```\n> ship it\n```\n> somebody else\nsaid so"]])
+        XCTAssertEqual(split("All done.", asked), [asked + ["All done."]])
+        XCTAssertEqual(split("> Is it done?\nYes.", ["Is it done?"]), [["Is it done?", "> Is it done?\nYes."]])
+        let e: [String: Any] = ["type": "user.message", "seq": 1, "turnId": "a", "text": "1. Ship?\n   Yes\n\nand why?", "answers": [["action": "Ship?", "answer": "Yes"]]]
+        let end: [[String: Any]] = [["type": "assistant.text", "turnId": "a", "text": "Because.", "final": true], ["type": "turn.completed", "seq": 2, "turnId": "a"]]
+        XCTAssertEqual(Exchange.waiting(in: [e] + end, seenSeq: 0).map(\.asked), [["and why?"]])
     }
 }

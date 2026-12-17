@@ -120,9 +120,9 @@ public struct ThreadRow: Identifiable, Equatable, Sendable {
     /// What the row says: the question, or what came of the work. The runner cuts a preview at 140
     /// characters and adds an ellipsis, and half a sentence is worse than the title.
     public var news: String? {
-        let words = kind == .ask ? question : kind == .finished && !isQuiet ? preview : ""
-        return words.isEmpty || words.hasSuffix("…") || words == title ? nil : words
+        kind == .ask ? question : kind == .finished && !isQuiet ? headline : nil
     }
+    public var headline: String? { preview.isEmpty || preview.hasSuffix("…") || preview == title ? nil : preview }
 
     public var kind: Kind {
         if waitState == "done" { return .finished }
@@ -179,11 +179,24 @@ public struct Answer: Equatable, Sendable {
     public let threadId: String
     public let words: String
     public let ask: Ask?
+    public let picked: [(number: Int, action: String, answer: String)]
     public let asksSeq: Int?
 
     public init(row: ThreadRow, words: String) {
         threadId = row.id; self.words = words; asksSeq = row.asksSeq
         ask = row.kind == .ask && row.asks.count == 1 ? row.openAsks[0] : nil
+        picked = []
+    }
+
+    /// `picks` are by place among all the card's questions, ticked ones too, as that is how they're numbered.
+    public init(row: ThreadRow, picks: [Int: String], extra: String = "") {
+        threadId = row.id; words = extra; asksSeq = row.asksSeq; ask = nil
+        picked = row.asks.indices.compactMap { i in picks[i].map { (i + 1, row.asks[i].action, $0) } }
+    }
+
+    public var shown: String { (picked.map(\.answer) + (words.isEmpty ? [] : [words])).joined(separator: "\n") }
+    public static func == (a: Answer, b: Answer) -> Bool {
+        (a.threadId, a.words, a.ask, a.asksSeq, a.shown) == (b.threadId, b.words, b.ask, b.asksSeq, b.shown)
     }
 
     public enum Check: Equatable { case ok, onCard, movedOn }
@@ -196,6 +209,11 @@ public struct Answer: Equatable, Sendable {
 
     /// Worded as the desktop app's `answers_message`, so the thread shows it as an answer.
     public var params: [String: Any] {
+        if !picked.isEmpty {
+            let blocks = picked.map { "\($0.number). \($0.action)\n   \($0.answer)" } + (words.isEmpty ? [] : [words])
+            return ["threadId": threadId, "text": blocks.joined(separator: "\n\n"), "runnerId": NSNull(),
+                    "answers": picked.map { ["action": $0.action, "answer": $0.answer] }]
+        }
         guard let ask else { return ["threadId": threadId, "text": words, "runnerId": NSNull()] }
         return ["threadId": threadId, "text": "\(ask.action)\n\(words)", "runnerId": NSNull(),
                 "answers": [["action": ask.action, "answer": words]]]

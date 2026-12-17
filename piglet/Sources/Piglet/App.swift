@@ -66,6 +66,8 @@ enum Pictures {
         shot("27-dismissed", dir) { s in s.dismiss(s.rows.first { $0.id == "s3" }!) }
         shot("28-earlier", dir) { $0.restOpen = true; $0.pose(talk: nil, meetings: [meetings[1]]) }
         shot("30-answers", dir) { $0.picked = "s7" }
+        shot("31-several-asks", dir) { $0.picked = "s9" }
+        shot("32-several-picked", dir) { $0.picked = "s9"; let r = Samples.threads.first { $0.id == "s9" }!; $0.pickAsk("Only a count", 0, r); $0.pickAsk("Yes", 1, r) }
         shot("29-earlier-read", dir) { $0.restOpen = true; $0.picked = "s6" }
         shot("6-command", dir) { $0.picked = "s3" }
         shot("7-question", dir) { $0.picked = "s3"; $0.onlyCard("c2") }

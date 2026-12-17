@@ -30,7 +30,7 @@ final class Store: ObservableObject {
     @Published var calendarHidden = UserDefaults.standard.bool(forKey: "calendarHidden") { didSet { if !sample { UserDefaults.standard.set(calendarHidden, forKey: "calendarHidden") } } }
     var pointerInside = false { didSet { if pointerInside != oldValue, !pointerInside { refresh() } } }
 
-    var idle: Bool { talk == nil && !calls.busy && calendar.declining.isEmpty && !pointerInside && !cards.values.flatMap(\.open).contains { picks[$0.id]?.values.contains { !$0.isEmpty } == true } }
+    var idle: Bool { talk == nil && !calls.busy && calendar.declining.isEmpty && !pointerInside && !cards.values.flatMap(\.open).contains { picks[$0.id]?.values.contains { !$0.isEmpty } == true } && !rows.contains { !askPicks($0).isEmpty } }
 
     let voice = Voice()
     let calendar: CalendarSource
@@ -49,7 +49,7 @@ final class Store: ObservableObject {
     @Published private(set) var picks: [String: [Int: [String]]] = [:]
     @Published private(set) var unfolded: Set<String> = []
     @Published private(set) var answers: [String: [Exchange]] = [:]
-    @Published private var openAnswer: [String: Int?] = [:]
+    @Published private var openAnswer: [String: String?] = [:]
     private var replyAsked: [String: Int] = [:]
     private var fetching: Set<String> = []
     private var stale: Set<String> = []
@@ -276,8 +276,20 @@ final class Store: ObservableObject {
             if let askedCard, case .questions(let q) = askedCard.kind { return reply(q, [0: [words]], askedCard, row) }
             var from = row
             from.asksSeq = asked?.asksSeq
-            confirm(.message(Answer(row: from, words: words)), words, row.id)
+            let picks = askPicks(from)
+            let answer = picks.isEmpty ? Answer(row: from, words: words) : Answer(row: from, picks: picks, extra: words)
+            confirm(.message(answer), answer.picked.isEmpty ? words : answer.shown, row.id)
         }
+    }
+
+    private func askKey(_ row: ThreadRow) -> String { "asks \(row.id) \(row.asksSeq ?? 0)" }
+    func askPicks(_ row: ThreadRow) -> [Int: String] { row.kind == .ask ? (picks[askKey(row)] ?? [:]).compactMapValues(\.first) : [:] }
+    func pickAsk(_ option: String, _ i: Int, _ row: ThreadRow) {
+        picks[askKey(row), default: [:]][i] = askPicks(row)[i] == option ? [] : [option]
+    }
+    func sendPicks(_ row: ThreadRow) {
+        let answer = Answer(row: row, picks: askPicks(row))
+        confirm(.message(answer), answer.shown, row.id)
     }
 
     func tap(_ option: String, _ row: ThreadRow) {
@@ -353,25 +365,25 @@ final class Store: ObservableObject {
         let now = threads[a.threadId]
         switch a.check(against: now) {
         case .onCard:
-            talk?.phase = .failed("It’s stopped on a card now, and a message would turn that card down. Open it to answer.", words: a.words)
+            talk?.phase = .failed("It’s stopped on a card now, and a message would turn that card down. Open it to answer.", words: a.shown)
             return
         case .movedOn where checked:
-            talk?.phase = .failed("This thread moved on while you were answering.", words: a.words, canSend: true)
+            talk?.phase = .failed("This thread moved on while you were answering.", words: a.shown, canSend: true)
             return
         default: break
         }
-        talk?.phase = .sending(a.words)
+        talk?.phase = .sending(a.shown)
         do {
             if sample { try await Task.sleep(for: .seconds(0.4)) } else {
                 guard let client else { throw RunnerError.notConnected }
                 try await client.call("threads.send", a.params)
             }
-            talk?.phase = .sent(a.words)
+            talk?.phase = .sent(a.shown)
             hide(a.threadId)
             try? await Task.sleep(for: .seconds(1.6))
             if talk?.threadId == a.threadId, case .sent = talk?.phase { talk = nil; refresh() }
         } catch {
-            talk?.phase = .failed(error.localizedDescription, words: a.words, canSend: true)
+            talk?.phase = .failed(error.localizedDescription, words: a.shown, canSend: true)
         }
     }
 
@@ -444,7 +456,9 @@ enum Samples {
             + said(5, "a", "**412 people** signed up, against 309 last week. The busiest day was Tuesday.")
             + said(7, "b", "Most came from the docs page (58%), then search (27%). The rest followed links from other sites.")
             + said(9, "c", "It loads in **1.9 seconds**, and most of that is one large picture at the top. Shrinking it would save about a second.", ["Shrink the picture at the top of the docs page"])
-        return ["s5": Exchange.waiting(in: one, seenSeq: 0), "s7": Exchange.waiting(in: three, seenSeq: 9)]
+        let words = ["should the share page show people who viewed it?", "and make the link shorter", "like six letters", "does it work on a phone?"]
+        let lots = words.enumerated().map { ask($0.offset + 1, "d", $0.element) } + said(9, "d", "> should the share page show people who viewed it?\nIt can, but names make people shy about opening it. I'd show a count.\n\n> and make the link shorter\n> like six letters\nLinks are now **six letters**, and old ones still work.\n\n> does it work on a phone?\nYes. I checked it at phone width, and the Copy button stays in reach.")
+        return ["s9": Exchange.waiting(in: lots, seenSeq: 0), "s5": Exchange.waiting(in: one, seenSeq: 0), "s7": Exchange.waiting(in: three, seenSeq: 9)]
     }
     static var cards: [String: CardLog] {
         let command: [String: Any] = ["type": "approval.requested", "approvalId": "c1", "name": "Bash", "title": "Run a command", "reason": "This deletes files outside the project folder.",
@@ -474,6 +488,9 @@ enum Samples {
             make("s2", "Ship the beta", "Sample app", "idle", asks: [Ask(action: "Who gets the beta first?"), Ask(action: "Send it today?", options: ["Yes", "No"])], "4"),
             make("s3", "Upload retries", "Sample uploader", "waiting", asks: [], "3"),
             make("s4", "Release notes", "Sample site", "running", asks: [], "2"),
+            make("s9", "Share page", "Sample site", "idle", asks: [
+                Ask(action: "Should the share page show who viewed it?", options: ["Yes, show names", "Only a count"], suggested: 1, notes: ["Everyone with the link sees them", "Nobody is named"]),
+                Ask(action: "Put it live today?", options: ["Yes", "Wait"], suggested: 0)], "2"),
             make("s5", "Uploader gives up too early", "Sample uploader", "idle", asks: [], "1"),
             done("s7", "Weekly numbers", "Sample site", "Sign-ups were up by a third, mostly from the docs page", unread: true, "0"),
             done("s6", "Rename the settings page", "Sample app", "The page is now called Preferences", unread: false, "0"),

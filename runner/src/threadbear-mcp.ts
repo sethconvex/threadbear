@@ -36,7 +36,7 @@ import { MEMORY_TYPES, threadTaint, type MemoryThread, type MemoryToolControl } 
 
 export { parseWhen };
 import { RUNNER_VERSION, expandHome } from './config.ts';
-import { archiveFromTool, askWhenFromTool, awayNudge, awayNudged, jobsNudge, jobsNudged, runsFromTool, waitForFromTool, heldNudge, heldNudged, droppedOpenLines, OPEN_GONE, ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, endTurnTaken, strayAskFields, strayAskProblem, openCardsNote, ANSWER_DESCRIPTION_REQUIRED, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, APPROVAL_CHOICES_REQUIRED, isMissingApprovalChoices, handsOverAStep, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, projectStepNudge, projectStepNudged, reviewNudge, unansweredItems, deadEndNudge, deadEndNudged, hasDeadEnd, handoffNudge, handoffNudged, settledElsewhereNudge, settledElsewhereNudged, settledHereNudge, settledHereNudged, KEEPS_ANSWER, threadsMikeLinked, scheduleHereNudge, scheduleHereNudged, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, picksFromSeveral, turnReply, unreadMessageRefusal, type TurnReply, type UnreadRefusal } from './needs.ts';
+import { archiveFromTool, askWhenFromTool, awayNudge, awayNudged, jobsNudge, jobsNudged, runsFromTool, waitForFromTool, heldNudge, heldNudged, droppedOpenLines, OPEN_GONE, ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, endTurnTaken, endTurnWantsReply, answerEachNote, strayAskFields, strayAskProblem, openCardsNote, ANSWER_DESCRIPTION_REQUIRED, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, APPROVAL_CHOICES_REQUIRED, isMissingApprovalChoices, handsOverAStep, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, projectStepNudge, projectStepNudged, reviewNudge, unansweredItems, deadEndNudge, deadEndNudged, hasDeadEnd, handoffNudge, handoffNudged, settledElsewhereNudge, settledElsewhereNudged, settledHereNudge, settledHereNudged, KEEPS_ANSWER, threadsMikeLinked, scheduleHereNudge, scheduleHereNudged, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, picksFromSeveral, turnReply, unreadMessageRefusal, type TurnReply, type UnreadRefusal } from './needs.ts';
 
 // end_turn's needs, both forms: "done" meant this turn's step until 11 Nov
 // 2026, when thread 0222c475 said nothing with three draft PRs unmerged in
@@ -382,6 +382,12 @@ export function buildThreadbearTools(
     return since !== undefined ? out.filter((e) => e.seq > since) : out;
   };
 
+  const openingOf = async (events: PersistedEvent[]): Promise<PersistedEvent[]> => {
+    const first = events[0];
+    if (first?.type !== 'turn.started') return [];
+    return ((await control.events(selfId, { beforeSeq: first.seq, limit: 10 })).events as PersistedEvent[]).filter((e) => e.turnId === first.turnId);
+  };
+
   // The thread's events back to its last few finished turns, oldest
   // first: for the cards they left (needs.ts, unansweredItems). Pages back
   // until it has passed `turns` turn.completed events, at most 20 pages, so
@@ -580,8 +586,7 @@ export function buildThreadbearTools(
     const sentHere = [...sentTo].filter(([, seq]) => seq >= events[0].seq).map(([id]) => id);
     // Mike's messages this turn, with the one that started it, which comes
     // just before its turn.started.
-    const first = events[0];
-    const opening = first.type === 'turn.started' ? ((await control.events(selfId, { beforeSeq: first.seq, limit: 10 })).events as PersistedEvent[]).filter((e) => e.turnId === first.turnId) : [];
+    const opening = await openingOf(events);
     const linked = threadsMikeLinked([...opening, ...events]).filter((id) => id !== selfId && !sentHere.includes(id));
     // Told by another thread, with nothing for the user and nothing it
     // would hide: it may archive itself (SETTLED_HERE_NUDGE).
@@ -1960,7 +1965,10 @@ export function buildThreadbearTools(
   // working when they had been waiting on him for half an hour (7a98a6fd).
   const sayingOpenCards = <A>(fn: (args: A) => Promise<string>) => async (args: A): Promise<string> => {
     const text = await fn(args);
-    return endTurnTaken({ ok: true, text }) ? text + openCardsNote(control.openSubagentCards?.(selfId) ?? []) : text;
+    if (!endTurnTaken({ ok: true, text })) return text;
+    const all = endTurnWantsReply({ ok: true, text }) ? await turnEvents() : [];
+    const events = all.slice(Math.max(0, all.findLastIndex((e) => e.type === 'turn.started')));
+    return text + openCardsNote(control.openSubagentCards?.(selfId) ?? []) + answerEachNote([...(await openingOf(events)), ...events]);
   };
 
   // A call written before the agent could read a message sent into the turn
