@@ -1,6 +1,7 @@
 // Threadbear as an MCP server, so an agent outside it (claude.ai, Claude
 // Code in a terminal, Claude Desktop) can list threads, read them, send
-// them messages, start new ones and read or change the standing instructions. The server is `https://<deployment>.convex.site/mcp`;
+// them messages, start new ones, choose the login each runs on, and read or
+// change the standing instructions. The server is `https://<deployment>.convex.site/mcp`;
 // http.ts registers its routes. docs/convex-backend.md, "The MCP server".
 //
 // @convex-dev/mcp does the protocol and the OAuth 2.1 sign-in that claude.ai
@@ -22,18 +23,19 @@ import { components, internal } from './_generated/api';
 import { action, mutation, query, type ActionCtx } from './_generated/server';
 import { checkPhoneToken } from './lib';
 import { listTokens } from './tokens';
-import { createdResult, effort, instructionsResult, readResult, sentResult, threadList } from './mcpThreads';
+import { createdResult, effort, instructionsResult, loginList, readResult, sentResult, switchedResult, threadList } from './mcpThreads';
 
 const READ = 'threads:read';
 const WRITE = 'threads:write';
 // What each scope lets a connection do, as the /connect page words it.
 const SCOPES = {
-  [READ]: 'See your threads, read their messages, and read your standing instructions',
-  [WRITE]: 'Send messages to your threads and start new ones, which their agents act on, and change the standing instructions every thread is given',
+  [READ]: 'See your threads, read their messages, read your standing instructions, and see your Claude and Codex logins and how much each has left',
+  [WRITE]: 'Send messages to your threads and start new ones, which their agents act on, change the standing instructions every thread is given, and change which login a thread uses',
 } as const;
 
 const CREATE_WAIT_SECONDS = 20;
 const INSTRUCTIONS_WAIT_SECONDS = 20;
+const SWITCH_WAIT_SECONDS = 20;
 // send_message waits this long for the thread's reply unless told otherwise,
 // and never longer than WAIT_MAX_SECONDS: the whole wait is one HTTP action,
 // and an MCP client gives up on a tool call that takes too long.
@@ -49,7 +51,7 @@ export const mcp: McpServer = new McpServer(components.mcp, {
   title: 'Threadbear',
   version: '1.0.0',
   instructions:
-    "Threadbear runs the user's coding-agent threads on their own computers. Each thread is a conversation with an agent working in a folder there. Use list_threads to find a thread and get its id, read_thread to see what it said, and send_message to tell its agent something. Use create_thread to start a new one for work that no existing thread is doing. get_standing_instructions and set_standing_instructions read and replace the instructions every thread is given. A message is acted on by that agent with the user's own access to that computer, so send only what the user asked you to. A thread's computer can be asleep: the message then waits and is delivered when it wakes.",
+    "Threadbear runs the user's coding-agent threads on their own computers. Each thread is a conversation with an agent working in a folder there. Use list_threads to find a thread and get its id, read_thread to see what it said, and send_message to tell its agent something. Use create_thread to start a new one for work that no existing thread is doing. Use list_logins to see the logins threads can run on and which are at a limit, and switch_login to move a thread to another. get_standing_instructions and set_standing_instructions read and replace the instructions every thread is given. A message is acted on by that agent with the user's own access to that computer, so send only what the user asked you to. A thread's computer can be asleep: the message then waits and is delivered when it wakes.",
   consentUrl: `${process.env.CONVEX_SITE_URL}/connect`,
   // Only the redirect flow, which claude.ai and Claude Code use. The device
   // flow (an agent that can only make HTTP requests showing the user a
@@ -99,8 +101,8 @@ export const mcp: McpServer = new McpServer(components.mcp, {
     }),
     create_thread: tool({
       description:
-        "Start a new thread: an agent on the user's computer begins work on `text` at once, with the user's access to that computer, so only start what the user asked for. `text` is its whole brief: it knows nothing of this conversation. `folder` is where it works, as an absolute path or starting with ~ (list_threads shows the folders other threads use); left out, the computer's default folder. `computer` is the name of one of the user's computers, only needed to choose between several. `model` and `effort` are the user's defaults unless they asked for something else. When `state` is started, use read_thread with `thread_id` later to see how it went: this doesn't wait for the agent's reply. When it is pending, the computer is asleep or busy and starts the thread when it can: do not call create_thread again for it, but find it later with list_threads. When it is failed, `note` says why.",
-      args: { text: v.string(), folder: v.optional(v.string()), computer: v.optional(v.string()), model: v.optional(v.string()), effort: v.optional(effort) },
+        "Start a new thread: an agent on the user's computer begins work on `text` at once, with the user's access to that computer, so only start what the user asked for. `text` is its whole brief: it knows nothing of this conversation. `folder` is where it works, as an absolute path or starting with ~ (list_threads shows the folders other threads use); left out, the computer's default folder. `computer` is the name of one of the user's computers, only needed to choose between several. `login` is a name from list_logins to run it on; left out, Threadbear picks one with room. `model` and `effort` are the user's defaults unless they asked for something else. When `state` is started, use read_thread with `thread_id` later to see how it went: this doesn't wait for the agent's reply. When it is pending, the computer is asleep or busy and starts the thread when it can: do not call create_thread again for it, but find it later with list_threads. When it is failed, `note` says why.",
+      args: { text: v.string(), folder: v.optional(v.string()), computer: v.optional(v.string()), login: v.optional(v.string()), model: v.optional(v.string()), effort: v.optional(effort) },
       returns: createdResult,
       annotations: { title: 'Start a thread', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       scope: WRITE,
@@ -131,6 +133,32 @@ export const mcp: McpServer = new McpServer(components.mcp, {
       annotations: { title: 'Change the standing instructions', readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
       scope: WRITE,
       handler: (ctx, args, user) => standingInstructions(ctx, user.userId, args.text),
+    }),
+    list_logins: tool({
+      description:
+        "List the Claude, Codex and other logins already set up on the user's computers, which threads run on. `name` is what switch_login and create_thread take as `login`. `state` is ok, limited (at a usage or spend limit, until `limited_until` when known), signed_out, plan_ended or unknown (no usage reading). `usage` is how much of each limit is left, as of `usage_read_at`. `inbox_threads` counts the inbox threads using it and `threads` names the newest 10. `computer` keeps only that computer's.",
+      args: { computer: v.optional(v.string()) },
+      returns: loginList,
+      annotations: { title: 'List logins', readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      scope: READ,
+      handler: (ctx, args, user) => ctx.runQuery(internal.mcpThreads.logins, { tokenId: user.userId, now: Date.now(), ...args }),
+    }),
+    switch_login: tool({
+      description:
+        "Move a thread to another login on its computer, only when the user asked. `login` is a `name` from list_logins: check there first that it isn't limited. The thread stays on that login, even at a limit, until it is changed again. It takes effect from the thread's next turn and starts nothing: use send_message to have the thread carry on. Moving between providers, such as Claude to Codex, also changes the thread's model, which `model` gives. When `state` is pending, the computer is asleep or busy and switches when it can: do not call this again for it. When it is failed, `note` says why.",
+      args: { thread_id: v.string(), login: v.string() },
+      returns: switchedResult,
+      annotations: { title: "Switch a thread's login", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      scope: WRITE,
+      handler: async (ctx, args, user) => {
+        const { commandId } = await ctx.runMutation(internal.mcpThreads.switchLogin, { tokenId: user.userId, threadId: args.thread_id, login: args.login });
+        const until = Date.now() + SWITCH_WAIT_SECONDS * 1000;
+        for (;;) {
+          const now = await ctx.runQuery(internal.mcpThreads.switched, { tokenId: user.userId, commandId });
+          if (now.state !== 'pending' || Date.now() + POLL_MS > until) return now;
+          await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+        }
+      },
     }),
   },
 });

@@ -190,6 +190,111 @@ test('create_thread refuses empty and too long text, and reports the runner\'s r
   await assert.rejects(call(s.ctx, mcpThreads.created, { tokenId: other, commandId }), /No such request/);
 });
 
+const login = (id: string, more: Record<string, unknown> = {}) => ({ runnerId: LAPTOP, id, provider: 'claude', title: 'me@example.com', ...more });
+const usage = (windows: [string, string, number, string?][], more: Record<string, unknown> = {}) => ({
+  windows: windows.map(([kind, title, remainingPercent, resetsAt]) => ({ kind, title, remainingPercent, ...(resetsAt ? { resetsAt } : {}) })),
+  readAt: '2026-12-01T09:59:00.000Z',
+  source: 'live',
+  ...more,
+});
+
+test('list_logins says which logins are limited and until when, and which inbox threads use each', async () => {
+  const s = await setup();
+  const later = '2026-12-01T15:00:00.000Z';
+  const latest = '2026-12-03T00:00:00.000Z';
+  const past = '2026-12-01T09:00:00.000Z';
+  await s.ctx.db.insert('accounts', login('claude-main', { email: 'me@example.com', usage: usage([['five_hour', '5-hour', 40, later], ['weekly', 'Weekly', 26], ['weekly_model', 'Weekly Fable', 0, latest]]) }));
+  await s.ctx.db.insert('accounts', login('spend', { note: 'Work only', usage: usage([['weekly', 'Weekly', 80]], { blocked: true, spendLimitUntil: later }) }));
+  await s.ctx.db.insert('accounts', login('both-out', { usage: usage([['five_hour', '5-hour', 0, later], ['weekly', 'Weekly', 0.5, latest]]) }));
+  await s.ctx.db.insert('accounts', login('reset', { usage: usage([['five_hour', '5-hour', 0, past]]) }));
+  await s.ctx.db.insert('accounts', login('spend-over', { usage: usage([['weekly', 'Weekly', 80]], { blocked: true, spendLimitUntil: past }) }));
+  await s.ctx.db.insert('accounts', login('gone', { signedOut: true }));
+  await s.ctx.db.insert('accounts', login('lapsed', { planEnded: true }));
+  await s.ctx.db.insert('accounts', login('cursor-main', { provider: 'cursor' }));
+  const { logins, more_threads } = await call(s.ctx, mcpThreads.logins, { tokenId: s.tokenId, now: AT });
+  assert.equal(more_threads, false);
+  assert.deepEqual(logins.map((l: { name: string; state: string; limited_until?: string }) => [l.name, l.state, l.limited_until]), [
+    ['claude-main', 'ok', undefined],
+    ['spend', 'limited', later],
+    ['both-out', 'limited', latest],
+    ['reset', 'ok', undefined],
+    ['spend-over', 'ok', undefined],
+    ['gone', 'signed_out', undefined],
+    ['lapsed', 'plan_ended', undefined],
+    ['cursor-main', 'unknown', undefined],
+  ]);
+  assert.deepEqual(logins[0], {
+    name: 'claude-main',
+    title: 'me@example.com',
+    provider: 'claude',
+    computer: 'Laptop',
+    state: 'ok',
+    usage: [{ window: '5-hour', remaining_percent: 40, resets_at: later }, { window: 'Weekly', remaining_percent: 26 }, { window: 'Weekly Fable', remaining_percent: 0, resets_at: latest }],
+    usage_read_at: '2026-12-01T09:59:00.000Z',
+    inbox_threads: 2,
+    threads: [{ id: 'newer', title: 'Plan the offsite' }, { id: 'older', title: 'Fix the billing export' }],
+  });
+  assert.equal(logins[1].note, 'Work only');
+});
+
+test('list_logins keeps the same login on two computers apart, and can show one computer', async () => {
+  const s = await setup();
+  await s.ctx.db.insert('runners', { runnerId: 'studio000001', name: 'Studio', version: 'v', startedAt: 'x', draining: false, threadCount: 0, lastSeenAt: Date.now() - 1000 });
+  await s.ctx.db.insert('accounts', login('claude-main'));
+  await s.ctx.db.insert('accounts', login('claude-main', { runnerId: 'studio000001' }));
+  const list = async (computer?: string) => (await call(s.ctx, mcpThreads.logins, { tokenId: s.tokenId, now: AT, ...(computer ? { computer } : {}) })).logins.map((l: { computer: string; inbox_threads: number }) => [l.computer, l.inbox_threads]);
+  assert.deepEqual(await list(), [['Laptop', 2], ['Studio', 0]]);
+  assert.deepEqual(await list('studio'), [['Studio', 0]]);
+  await assert.rejects(list('Nope'), /No computer called "Nope"/);
+});
+
+test('switch_login queues the change for the thread\'s runner, and gives the login and model it applied', async () => {
+  const s = await setup();
+  await s.ctx.db.insert('accounts', login('claude-1'));
+  const { commandId } = await call(s.ctx, mcpThreads.switchLogin, { tokenId: s.tokenId, threadId: 'older', login: ' Claude-1 ' });
+  const c = s.rows('commands').find((r) => r._id === commandId)!;
+  assert.deepEqual(
+    { runnerId: c.runnerId, threadId: c.threadId, kind: c.kind, args: c.args, issuerTokenId: c.issuerTokenId },
+    { runnerId: LAPTOP, threadId: 'older', kind: 'update', args: { accountId: 'claude-1' }, issuerTokenId: s.tokenId },
+  );
+  const switched = (tokenId: unknown = s.tokenId) => call(s.ctx, mcpThreads.switched, { tokenId, commandId });
+  assert.deepEqual(await switched(), { state: 'pending' });
+  await call(s.ctx, sync.takeCommand, { key: OWNER, commandId });
+  await call(s.ctx, sync.finishCommand, { key: OWNER, commandId, ok: true, result: JSON.stringify({ accountId: 'claude-1', model: 'opus' }) });
+  assert.deepEqual(await switched(), { state: 'switched', login: 'claude-1', model: 'opus' });
+  const other = await s.ctx.db.insert('tokens', { hash: 'h2', name: 'Safari', kind: 'browser', createdAt: Date.now(), expiresAt: Date.now() + 60_000 });
+  await assert.rejects(switched(other), /No such request/);
+});
+
+test('switch_login refuses a login that is not there or cannot run, and reports the runner\'s reason when it fails', async () => {
+  const s = await setup();
+  await s.ctx.db.insert('accounts', login('claude-1'));
+  await s.ctx.db.insert('accounts', login('gone', { signedOut: true }));
+  await s.ctx.db.insert('accounts', login('lapsed', { planEnded: true }));
+  await s.ctx.db.insert('accounts', login('elsewhere', { runnerId: 'studio000001' }));
+  const to = (name: string, threadId = 'older') => call(s.ctx, mcpThreads.switchLogin, { tokenId: s.tokenId, threadId, login: name });
+  await assert.rejects(to('elsewhere'), /No login called "elsewhere" on that computer\. There are: claude-1, gone, lapsed\./);
+  await assert.rejects(to('gone'), /gone is signed out/);
+  await assert.rejects(to('lapsed'), /plan has ended/);
+  await assert.rejects(to('claude-1', 'nope'), /No thread with id "nope"/);
+  assert.equal(s.rows('commands').length, 0);
+  const { commandId } = await to('claude-1');
+  await call(s.ctx, sync.takeCommand, { key: OWNER, commandId });
+  await call(s.ctx, sync.finishCommand, { key: OWNER, commandId, ok: false, note: 'No account called claude-1' });
+  assert.deepEqual(await call(s.ctx, mcpThreads.switched, { tokenId: s.tokenId, commandId }), { state: 'failed', note: 'No account called claude-1' });
+});
+
+test('create_thread starts on the named login, and refuses one that computer does not have', async () => {
+  const s = await setup();
+  await s.ctx.db.insert('accounts', login('claude-1'));
+  const { commandId } = await call(s.ctx, mcpThreads.create, { tokenId: s.tokenId, text: 'hi', computer: 'Laptop', login: 'claude-1', model: 'opus' });
+  assert.deepEqual(s.rows('commands').find((r) => r._id === commandId)!.args, { text: `${MCP_MESSAGE_PREFIX}\n\nhi`, accountId: 'claude-1', model: 'opus' });
+  await assert.rejects(call(s.ctx, mcpThreads.create, { tokenId: s.tokenId, text: 'hi', computer: 'Laptop', login: 'claude-2' }), /No login called "claude-2"/);
+  await s.ctx.db.patch(s.rows('runners')[0]!._id, { lastSeenAt: Date.now() - 86_400_000 });
+  await assert.rejects(call(s.ctx, mcpThreads.create, { tokenId: s.tokenId, text: 'hi', login: 'claude-1' }), /None of the computers is online/);
+  assert.equal(s.rows('commands').length, 1);
+});
+
 test('the runner and the backend mark a connected agent\'s message with the same line', () => {
   assert.equal(mcpThreads.MCP_PREFIX, MCP_MESSAGE_PREFIX);
 });
@@ -203,6 +308,8 @@ test('a connection stops working when the browser sign-in that allowed it is rev
   await assert.rejects(call(s.ctx, mcpThreads.read, { tokenId: s.tokenId, threadId: 'newer' }), ended);
   await assert.rejects(call(s.ctx, mcpThreads.send, { tokenId: s.tokenId, threadId: 'older', text: 'hi' }), ended);
   await assert.rejects(call(s.ctx, mcpThreads.create, { tokenId: s.tokenId, text: 'hi' }), ended);
+  await assert.rejects(call(s.ctx, mcpThreads.logins, { tokenId: s.tokenId, now: AT }), ended);
+  await assert.rejects(call(s.ctx, mcpThreads.switchLogin, { tokenId: s.tokenId, threadId: 'older', login: 'claude-1' }), ended);
   assert.equal(s.rows('commands').length, 0);
   // An id that was never a token, as an API key made for some other user id would carry.
   await assert.rejects(call(s.ctx, mcpThreads.list, { tokenId: 'owner' }), ended);

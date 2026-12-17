@@ -21,7 +21,7 @@ import { api } from '../../convex/_generated/api';
 import { go } from './route';
 import { day } from './format';
 
-const SCOPE_WORDS: Record<string, string> = { 'threads:read': 'read', 'threads:write': 'send messages, start threads and change your standing instructions' };
+const SCOPE_WORDS: Record<string, string> = { 'threads:read': 'read', 'threads:write': 'send messages, start threads, switch logins and change your standing instructions' };
 
 function Page({ children }: { children: ReactNode }) {
   return (
@@ -199,7 +199,7 @@ function Connections({ token }: { token: string }) {
   return (
     <Page>
       <h1>Connected agents</h1>
-      <p className="muted">Agents outside Threadbear, such as Claude, can list your threads, read them, send them messages and start new ones through this address. Add it to the agent as a custom connector or MCP server, and it will bring you back here to allow it.</p>
+      <p className="muted">Agents outside Threadbear, such as Claude, can list your threads, read them, send them messages, start new ones and change which login a thread uses through this address. Add it to the agent as a custom connector or MCP server, and it will bring you back here to allow it.</p>
       <Copyable text={data.url} what="the address" />
       {data.connections.length ? (
         <ul className="connect-list">
@@ -232,7 +232,7 @@ function Connections({ token }: { token: string }) {
         }}
       >
         <input value={name} maxLength={100} placeholder="What it’s for, e.g. Claude Code on my laptop" title="A name for this key, shown in the list above" aria-label="A name for this key" onChange={(e) => setName(e.target.value)} />
-        <label title="A key that can list and read threads but not send them messages or start new ones">
+        <label title="A key that can list and read threads but not send them messages, start new ones or switch logins">
           <input type="checkbox" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} /> Read only
         </label>
         <button className="btn" disabled={making} title="Make a new API key">

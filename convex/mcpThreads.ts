@@ -1,13 +1,14 @@
 // What the MCP server's tools (mcp.ts) do to threads: list_threads calls
 // `list`, read_thread calls `read`, send_message calls `send` and then polls
-// `sent`, create_thread calls `create` and then polls `created`, and
-// get_standing_instructions and set_standing_instructions call `instructions`
+// `sent`, create_thread calls `create` and then polls `created`, list_logins
+// calls `logins`, switch_login calls `switchLogin` and then polls `switched`,
+// and get_standing_instructions and set_standing_instructions call `instructions`
 // and then poll `instructionsNow`. All internal, so only mcp.ts reaches them, after the MCP
 // component has checked the caller's token and scope. Each takes `tokenId`,
 // the browser sign-in that allowed the connection (mcp.ts, "Who a connection
 // acts for"), and refuses once that sign-in is revoked or has expired. They read and write
 // what the phone's API does (phone.ts): the mirror's thread and message rows,
-// and a `send`, `create` or `instructions` row in `commands` for a runner to apply.
+// and a `send`, `create`, `update` or `instructions` row in `commands` for a runner to apply.
 //
 // Results are shaped for a model to read: few fields, snake_case, and a cap
 // on how much text one call returns.
@@ -280,18 +281,39 @@ export const sent = internalQuery({
 export const effort = v.union(v.literal('low'), v.literal('medium'), v.literal('high'), v.literal('xhigh'), v.literal('max'), v.literal('ultra'));
 
 // A virtual runner's box is left out: it runs one thread and takes no others.
-async function runnerNamed(ctx: QueryCtx, name: string): Promise<string> {
-  const wanted = name.trim().toLowerCase();
+async function computers(ctx: QueryCtx): Promise<Doc<'runners'>[]> {
   const runners: Doc<'runners'>[] = [];
   for await (const r of ctx.db.query('runners')) if (!r.box) runners.push(r);
-  runners.sort((a, b) => b.lastSeenAt - a.lastSeenAt);
+  return runners.sort((a, b) => b.lastSeenAt - a.lastSeenAt);
+}
+
+async function runnerNamed(ctx: QueryCtx, name: string): Promise<string> {
+  const wanted = name.trim().toLowerCase();
+  const runners = await computers(ctx);
   const found = runners.find((r) => r.name.toLowerCase() === wanted);
   if (!found) throw new ConvexError(`No computer called "${name}". There are: ${[...new Set(runners.map((r) => r.name))].join(', ') || 'none yet'}.`);
   return found.runnerId;
 }
 
+const LOGINS_MAX = 100;
+const loginsOn = (ctx: QueryCtx, runnerId: string) =>
+  ctx.db
+    .query('accounts')
+    .withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId))
+    .take(LOGINS_MAX);
+
+async function loginNamed(ctx: QueryCtx, runnerId: string, name: string): Promise<Doc<'accounts'>> {
+  const wanted = name.trim().toLowerCase();
+  const all = await loginsOn(ctx, runnerId);
+  const found = all.find((a) => a.id.toLowerCase() === wanted);
+  if (!found) throw new ConvexError(`No login called "${name.slice(0, 80)}" on that computer. There are: ${all.map((a) => a.id).join(', ') || 'none yet'}.`);
+  if (found.signedOut) throw new ConvexError(`${found.id} is signed out on that computer. The user has to sign in to it there first.`);
+  if (found.planEnded) throw new ConvexError(`${found.id}'s plan has ended, so it can't run threads.`);
+  return found;
+}
+
 export const create = internalMutation({
-  args: { tokenId: v.string(), text: v.string(), folder: v.optional(v.string()), computer: v.optional(v.string()), model: v.optional(v.string()), effort: v.optional(effort) },
+  args: { tokenId: v.string(), text: v.string(), folder: v.optional(v.string()), computer: v.optional(v.string()), login: v.optional(v.string()), model: v.optional(v.string()), effort: v.optional(effort) },
   returns: v.object({ commandId: v.id('commands') }),
   handler: async (ctx, args) => {
     const issuer = await liveToken(ctx, args.tokenId);
@@ -299,7 +321,10 @@ export const create = internalMutation({
     const runnerId = args.computer?.trim() ? await runnerNamed(ctx, args.computer) : await mainRunner(ctx);
     const cwd = args.folder?.trim();
     const model = args.model?.trim();
-    const commandId = await queue(ctx, issuer, runnerId, 'create', undefined, { text, ...(cwd ? { cwd } : {}), ...(model ? { model } : {}), ...(args.effort ? { effort: args.effort } : {}) });
+    // 'any' means no computer is online to pick, so there are no logins to look the name up in.
+    if (args.login?.trim() && runnerId === 'any') throw new ConvexError('None of the computers is online to check that login on. Name one with `computer`, or leave `login` out.');
+    const login = args.login?.trim() ? await loginNamed(ctx, runnerId, args.login) : undefined;
+    const commandId = await queue(ctx, issuer, runnerId, 'create', undefined, { text, ...(cwd ? { cwd } : {}), ...(login ? { accountId: login.id } : {}), ...(model ? { model } : {}), ...(args.effort ? { effort: args.effort } : {}) });
     return { commandId };
   },
 });
@@ -364,5 +389,130 @@ export const instructionsNow = internalQuery({
     const text = now?.instructions?.text;
     if (typeof text !== 'string') return { state: 'failed' as const, note: "The main Mac's runner didn't say what the standing instructions are." };
     return { state: 'done' as const, text, changed_outside: now?.instructions?.outside === true };
+  },
+});
+
+const LOGIN_THREADS = 10;
+// Below this a runner won't start a turn on a login (MIN_ROOM_PERCENT in runner/src/usage.ts).
+const LEAST_ROOM_PERCENT = 1;
+
+export const loginList = v.object({
+  logins: v.array(
+    v.object({
+      name: v.string(),
+      title: v.string(),
+      provider: v.string(),
+      computer: v.string(),
+      state: v.union(v.literal('ok'), v.literal('limited'), v.literal('signed_out'), v.literal('plan_ended'), v.literal('unknown')),
+      limited_until: v.optional(v.string()),
+      usage: v.array(v.object({ window: v.string(), remaining_percent: v.number(), resets_at: v.optional(v.string()) })),
+      usage_read_at: v.optional(v.string()),
+      note: v.optional(v.string()),
+      inbox_threads: v.number(),
+      threads: v.array(v.object({ id: v.string(), title: v.string() })),
+    }),
+  ),
+  // The inbox was too long to read whole, so inbox_threads may be short.
+  more_threads: v.boolean(),
+});
+
+function loginState(a: Doc<'accounts'>, now: number): { state: 'ok' | 'limited' | 'signed_out' | 'plan_ended' | 'unknown'; limited_until?: string } {
+  if (a.signedOut) return { state: 'signed_out' };
+  if (a.planEnded) return { state: 'plan_ended' };
+  if (!a.usage) return { state: 'unknown' };
+  const passed = (at?: string) => at !== undefined && Date.parse(at) <= now;
+  const main = a.usage.windows.filter((w) => w.kind === 'five_hour' || w.kind === 'weekly');
+  const out = main.filter((w) => w.remainingPercent < LEAST_ROOM_PERCENT && !passed(w.resetsAt));
+  const spend = a.usage.spendLimitUntil;
+  if (out.length || (a.usage.blocked && !passed(spend))) {
+    const until = [spend, ...out.map((w) => w.resetsAt)].filter((at): at is string => at !== undefined && !passed(at)).sort((x, y) => Date.parse(y) - Date.parse(x))[0];
+    return { state: 'limited', ...(until ? { limited_until: until } : {}) };
+  }
+  return { state: main.length || a.usage.blocked !== undefined ? 'ok' : 'unknown' };
+}
+
+export const logins = internalQuery({
+  args: { tokenId: v.string(), now: v.number(), computer: v.optional(v.string()) },
+  returns: loginList,
+  handler: async (ctx, { tokenId, now, computer }) => {
+    await liveToken(ctx, tokenId);
+    const only = computer?.trim() ? await runnerNamed(ctx, computer) : undefined;
+    const using = new Map<string, { count: number; threads: { id: string; title: string }[] }>();
+    const keyOf = (runnerId: string, accountId: string) => JSON.stringify([runnerId, accountId]);
+    let read = 0;
+    let more = false;
+    for await (const t of ctx.db.query('threads').withIndex('by_view_activity', (q) => q.eq('view', 'inbox')).order('desc')) {
+      if (++read > LIST_SCAN) {
+        more = true;
+        break;
+      }
+      const key = keyOf(t.runnerId, t.accountId);
+      const entry = using.get(key) ?? { count: 0, threads: [] };
+      entry.count++;
+      if (entry.threads.length < LOGIN_THREADS) entry.threads.push({ id: t.threadId, title: t.title });
+      using.set(key, entry);
+    }
+    const out = [];
+    for (const r of await computers(ctx)) {
+      if (only && r.runnerId !== only) continue;
+      for (const a of await loginsOn(ctx, r.runnerId)) {
+        const entry = using.get(keyOf(r.runnerId, a.id));
+        out.push({
+          name: a.id,
+          title: a.title,
+          provider: a.provider,
+          computer: r.name,
+          ...loginState(a, now),
+          usage: (a.usage?.windows ?? []).map((w) => ({ window: w.title, remaining_percent: w.remainingPercent, ...(w.resetsAt ? { resets_at: w.resetsAt } : {}) })),
+          ...(a.usage ? { usage_read_at: a.usage.readAt } : {}),
+          ...(a.note ? { note: a.note } : {}),
+          inbox_threads: entry?.count ?? 0,
+          threads: entry?.threads ?? [],
+        });
+      }
+    }
+    return { logins: out, more_threads: more };
+  },
+});
+
+export const switchLogin = internalMutation({
+  args: { tokenId: v.string(), threadId: v.string(), login: v.string() },
+  returns: v.object({ commandId: v.id('commands') }),
+  handler: async (ctx, args) => {
+    const issuer = await liveToken(ctx, args.tokenId);
+    const t = await threadById(ctx, args.threadId);
+    const login = await loginNamed(ctx, t.runnerId, args.login);
+    return { commandId: await queue(ctx, issuer, t.runnerId, 'update', args.threadId, { accountId: login.id }) };
+  },
+});
+
+export const switchedResult = v.object({
+  state: v.union(v.literal('pending'), v.literal('switched'), v.literal('failed')),
+  note: v.optional(v.string()),
+  login: v.optional(v.string()),
+  // Absent when the thread is on the login's own default.
+  model: v.optional(v.string()),
+});
+
+export const switched = internalQuery({
+  args: { tokenId: v.string(), commandId: v.id('commands') },
+  returns: switchedResult,
+  handler: async (ctx, { tokenId, commandId }) => {
+    const issuer = await liveToken(ctx, tokenId);
+    const c = await ctx.db.get('commands', commandId);
+    if (!c || c.kind !== 'update' || c.issuerTokenId !== issuer) throw new ConvexError('No such request to switch a login.');
+    if (c.state === 'failed') return { state: 'failed' as const, ...(c.note ? { note: c.note } : {}) };
+    if (c.state !== 'done') return { state: 'pending' as const };
+    let applied: { accountId?: unknown; model?: unknown } | null = null;
+    try {
+      applied = c.result ? JSON.parse(c.result) : null;
+    } catch {
+      applied = null;
+    }
+    return {
+      state: 'switched' as const,
+      ...(typeof applied?.accountId === 'string' ? { login: applied.accountId } : {}),
+      ...(typeof applied?.model === 'string' ? { model: applied.model } : {}),
+    };
   },
 });

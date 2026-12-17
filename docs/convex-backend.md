@@ -497,7 +497,7 @@ routes: `/mcp`, `/mcp/oauth/*` and the `/.well-known/` documents a client
 reads to find them. The guide's "Claude and other agents outside
 Threadbear" is the user's side.
 
-The server has six tools. Each calls an internal function in
+The server has eight tools. Each calls an internal function in
 `convex/mcpThreads.ts`, which reads and writes the same rows as the
 phone's API.
 
@@ -517,7 +517,7 @@ phone's API.
   the thread has replied and its turn is over. `delivery` is `pending`
   until the runner applies the command, then `delivered`, or `failed` with
   the runner's note.
-- `create_thread({ text, folder?, computer?, model?, effort? })` calls
+- `create_thread({ text, folder?, computer?, login?, model?, effort? })` calls
   `mcpThreads:create`, which queues a `create` command as `phone:create`
   does, with the same first line. `computer` is a runner's name in any case;
   left out, `mainRunner` picks, as for a new thread from the phone. The tool
@@ -525,7 +525,19 @@ phone's API.
   until a runner has made the thread, then `started` with `thread_id` and
   `url`, or `failed` with the runner's note. The thread starts in the
   runner's default permission mode, and its first message is held to that
-  mode. The runner leaves the first line out of the thread's title.
+  mode. The runner leaves the first line out of the thread's title. `login`
+  is an account id on that computer, queued as `accountId`.
+- `list_logins({ computer? })` calls `mcpThreads:logins`, which reads the
+  `accounts` rows of every computer but a virtual runner's box. `state` is
+  `limited` when the login is blocked or its 5-hour or weekly window is under
+  1%, unless the reset time has passed. It counts inbox threads from at most
+  1,000 rows.
+- `switch_login({ thread_id, login })` calls `mcpThreads:switchLogin`, which
+  queues the `update` command with `accountId` that `phone:update` does, so
+  the thread is pinned to that login. A login that is signed out, whose plan
+  has ended or that isn't on the thread's computer is refused. The tool polls
+  `mcpThreads:switched` for up to 20 seconds; `login` and `model` are what
+  the runner says it applied.
 
 - `get_standing_instructions()` and `set_standing_instructions({ text })`
   call `mcpThreads:instructions`, which queues an `instructions` command
@@ -543,17 +555,18 @@ phone's API.
 Results are in snake_case and each tool has a `returns` validator, which
 the component publishes as the tool's output schema and enforces.
 
-There are two scopes. `threads:read` covers `list_threads`, `read_thread`
-and `get_standing_instructions`, and `threads:write` covers `send_message`,
-`create_thread` and `set_standing_instructions`, so a connection can be read-only. A
-call outside a connection's scopes gets HTTP 403.
+There are two scopes. `threads:read` covers `list_threads`, `read_thread`,
+`get_standing_instructions` and `list_logins`. `threads:write` covers
+`send_message`, `create_thread`, `set_standing_instructions` and
+`switch_login`, so a connection can be read-only. A call outside a
+connection's scopes gets HTTP 403.
 
 This deployment has one owner and no user accounts. The owner is whoever
 holds a good phone or browser token, as for the phone's API. A connection
 acts for the browser token that allowed it: its user id in the component
 is that token's row id in `tokens`. Each tool call checks the token is
-neither revoked nor expired, and `mcpThreads:send` and `mcpThreads:create`
-queue their commands as issued by that token, so the runner runs it only while the token is good.
+neither revoked nor expired, and `mcpThreads:send`, `mcpThreads:create` and
+`mcpThreads:switchLogin` queue their commands as issued by that token, so the runner runs it only while the token is good.
 Revoking the browser in Settings stops its connections. The component's own
 consent functions look for a signed-in user in `ctx.auth`, which nothing
 here sets, so `mcp.ts` doesn't export them. It exports five functions that
