@@ -8,13 +8,17 @@ let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? Strin
 @MainActor
 enum Main {
     static var panel: StripPanel?
+    static var updater: Updater?
 
     static func main() {
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--pictures"), args.indices.contains(i + 1) { return Pictures.write(to: URL(fileURLWithPath: args[i + 1])) }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        panel = StripPanel(store: Store(client: SignIn.client(testing: args.contains("--smoke") || args.contains("--samples"))))
+        let testing = args.contains("--smoke") || args.contains("--samples")
+        let store = Store(client: SignIn.client(testing: testing))
+        panel = StripPanel(store: store)
+        if !testing { updater = Updater(store: store) }
         if args.contains("--smoke") { panel?.smoke() }
         panel?.orderFrontRegardless()
         app.run()
@@ -54,6 +58,16 @@ enum Pictures {
         shot("8-long-edit", dir) { $0.picked = "s3"; $0.onlyCard("c3") }
         shot("9-long-edit-open", dir) { $0.picked = "s3"; $0.onlyCard("c3"); if let c = Samples.cards["s3"]?.open.last { $0.unfold(c) } }
         shot("10-allowing", dir) { $0.picked = "s3"; $0.pose(talk: .init(threadId: "s3", phase: .confirming("Allow"))) }
+        shot("15-links", dir) { $0.picked = "s1" }
+        startShots(dir)
+    }
+
+    private static func startShots(_ dir: URL) {
+        let words = "Look at why the sample uploader gives up after three tries, and fix it."
+        shot("11-pill-hover", dir) { $0.collapsed = true; $0.pillHovered = true }
+        shot("12-new-listening", dir) { $0.collapsed = true; $0.pose(talk: .init(threadId: Store.newThread, phase: .listening)) }
+        shot("13-new-confirming", dir) { $0.collapsed = true; $0.pose(talk: .init(threadId: Store.newThread, phase: .confirming(words))) }
+        shot("14-new-started", dir) { $0.collapsed = true; $0.pose(talk: .init(threadId: Store.newThread, phase: .sent(words))) }
     }
 
     private static func shot(_ name: String, _ dir: URL, _ pose: (Store) -> Void) {

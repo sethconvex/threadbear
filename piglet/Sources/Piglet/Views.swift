@@ -7,6 +7,7 @@ enum Ink {
     static let peach = Color(red: 0xF6 / 255, green: 0xA8 / 255, blue: 0x78 / 255)
     static let teal = Color(red: 0x2B / 255, green: 0xC0 / 255, blue: 0xA8 / 255)
     static let lavender = Color(red: 0xA5 / 255, green: 0xA5 / 255, blue: 0xFF / 255)
+    static let blue = Color(red: 0x3B / 255, green: 0x74 / 255, blue: 0xF2 / 255)
     static let dark = Color(red: 0.04, green: 0.06, blue: 0.1)
     static let quiet = Color.white.opacity(0.55)
     static func font(_ size: CGFloat, _ weight: Font.Weight = .medium) -> Font { .system(size: size, weight: weight, design: .rounded) }
@@ -42,6 +43,7 @@ struct StripView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             Pill(store: store)
+            if let phase = store.newTalk { NewThreadCard(store: store, phase: phase) }
             if !store.collapsed {
                 if store.meetingFirst { CalendarRow(store: store, calendar: calendar) }
                 ForEach(store.shown) { row in
@@ -88,11 +90,20 @@ private struct Pill: View {
                 }
             }
         }
-        .padding(.leading, 4).padding(.trailing, 12).frame(height: 32)
+        .padding(.leading, 4).padding(.trailing, hasMic ? 0 : 12).frame(height: 32)
+        .overlay(alignment: .trailing) { if hasMic { Mic(id: Store.newThread, live: store.newTalk == .listening, size: 24).help("Hold to start a new thread").offset(x: 34) } }
+        .padding(.trailing, hasMic ? 38 : 0)
         .pill("pill", radius: 16).shape("grip")
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(store.rows.count) threads need you, \(store.working) working")
         .accessibilityAction { store.collapsed.toggle() }
+    }
+    private var hasMic: Bool {
+        switch store.newTalk {
+        case .listening: return true
+        case nil, .failed, .sent: return store.pillHovered && store.canStart
+        default: return false
+        }
     }
     private var words: String? {
         if store.sample { return "Sample threads" }
@@ -173,6 +184,13 @@ private struct CardView: View {
             }
             Text(card.map { c in if case .questions = c.kind { return Self.plain(c.headline) }; return c.headline } ?? Self.plain(row.question)).font(Ink.font(15, .bold)).foregroundStyle(.white)
                 .lineSpacing(1).fixedSize(horizontal: false, vertical: true)
+            if row.kind != .card, let links = row.openAsks.first?.links, !links.isEmpty {
+                Flow(spacing: 7) {
+                    ForEach(Array(links.enumerated()), id: \.offset) { _, link in
+                        Word("\(link.title) ↗", .link) { store.follow(link, row) }.help(link.url)
+                    }
+                }
+            }
             if row.kind != .card, row.openAsks.count > 1 {
                 Text("And \(row.openAsks.count - 1) more question\(row.openAsks.count > 2 ? "s" : "")").font(Ink.font(12)).foregroundStyle(Ink.quiet)
             }
@@ -199,6 +217,12 @@ private struct CardView: View {
             if store.cardsBehind(row) > 0 {
                 Text("\(store.cardsBehind(row)) more after this").font(Ink.font(12)).foregroundStyle(Ink.quiet)
             }
+        } else if !row.tapOptions.isEmpty, let ask = row.openAsks.first, row.tapOptions.indices.contains(where: { ask.note($0) != nil }) {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(row.tapOptions.enumerated()), id: \.offset) { i, option in
+                    Choice(option: .init(label: option, detail: ask.note(i)), picked: i == ask.suggested) { store.tap(option, row) }
+                }
+            }
         } else if !row.tapOptions.isEmpty {
             Flow(spacing: 7) {
                 ForEach(Array(row.tapOptions.enumerated()), id: \.offset) { i, option in
@@ -212,6 +236,27 @@ private struct CardView: View {
 
     static func plain(_ markdown: String) -> String {
         (try? AttributedString(markdown: markdown, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))).map { String($0.characters) } ?? markdown
+    }
+}
+
+private struct NewThreadCard: View {
+    @ObservedObject var store: Store
+    let phase: Store.Phase
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(title).font(Ink.font(15, .bold)).foregroundStyle(.white)
+            TalkLine(store: store, voice: store.voice, phase: phase)
+            if case .sent = phase, let id = store.started { Quiet("Open") { store.open(id) } }
+        }
+        .padding(13).frame(width: 400, alignment: .leading)
+        .pill(Store.newThread, radius: 18, edge: Ink.teal, width: 2)
+    }
+    private var title: String {
+        switch phase {
+        case .sent: return "Started a new thread"
+        case .failed: return "New thread not started"
+        default: return "New thread"
+        }
     }
 }
 
@@ -397,15 +442,15 @@ private struct CalendarRow: View {
 }
 
 private struct Word: View {
-    enum Look { case main, other, join, quiet }
+    enum Look { case main, other, join, quiet, link }
     let text: String, look: Look, action: () -> Void
     init(_ text: String, _ look: Look, action: @escaping () -> Void) { self.text = text; self.look = look; self.action = action }
     var body: some View {
         Button(action: action) {
             Text(text).font(Ink.font(12.5, .bold)).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(look == .main || look == .join ? Ink.dark : .white.opacity(look == .quiet ? 0.6 : 0.9))
-                .padding(.horizontal, 12).padding(.vertical, look == .main || look == .other ? 6 : 3)
-                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(look == .main ? Ink.lavender : look == .join ? Ink.teal : .white.opacity(look == .quiet ? 0.07 : 0.14)))
+                .padding(.horizontal, 12).padding(.vertical, look == .join || look == .quiet ? 3 : 6)
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(look == .main ? Ink.lavender : look == .join ? Ink.teal : look == .link ? Ink.blue : .white.opacity(look == .quiet ? 0.07 : 0.14)))
                 .contentShape(Rectangle())
         }.buttonStyle(.plain)
     }

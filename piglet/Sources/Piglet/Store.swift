@@ -19,11 +19,15 @@ final class Store: ObservableObject {
     @Published private(set) var errors: [String: String] = [:]
     @Published private(set) var flash: String?
     @Published var picked: String?
+    @Published var pillHovered = false
+    @Published private(set) var started: String?
     @Published var meetingFirst = false
     @Published var dayOpen = false
-    @Published var collapsed = UserDefaults.standard.bool(forKey: "collapsed") { didSet { UserDefaults.standard.set(collapsed, forKey: "collapsed") } }
-    @Published var calendarHidden = UserDefaults.standard.bool(forKey: "calendarHidden") { didSet { UserDefaults.standard.set(calendarHidden, forKey: "calendarHidden") } }
+    @Published var collapsed = UserDefaults.standard.bool(forKey: "collapsed") { didSet { if !sample { UserDefaults.standard.set(collapsed, forKey: "collapsed") } } }
+    @Published var calendarHidden = UserDefaults.standard.bool(forKey: "calendarHidden") { didSet { if !sample { UserDefaults.standard.set(calendarHidden, forKey: "calendarHidden") } } }
     var pointerInside = false { didSet { if pointerInside != oldValue, !pointerInside { refresh() } } }
+
+    var idle: Bool { talk == nil && !pointerInside && !cards.values.flatMap(\.open).contains { picks[$0.id]?.values.contains { !$0.isEmpty } == true } }
 
     let voice = Voice()
     let calendar: CalendarSource
@@ -33,7 +37,7 @@ final class Store: ObservableObject {
     private var answered: Set<String> = []
     private var client: RunnerClient?
     private var heldSince = Date.distantPast
-    private enum Outgoing { case message(Answer), card(CardReply) }
+    private enum Outgoing { case message(Answer), card(CardReply), thread(String) }
     private var outgoing: Outgoing?
     private var asked: Answer?
     private var askedCard: Card?
@@ -46,9 +50,12 @@ final class Store: ObservableObject {
     private var clock: Timer?
 
     static let maxRows = 6
+    static let newThread = "new"
+    var newTalk: Phase? { talk?.threadId == Self.newThread ? talk?.phase : nil }
+    var canStart: Bool { connection == .connected }
     var shown: [ThreadRow] { Array(rows.prefix(Self.maxRows)) }
     var hiddenCount: Int { max(0, rows.count - Self.maxRows) }
-    var openId: String? { talk?.threadId ?? (shown.contains { $0.id == picked } ? picked : shown.first?.id) }
+    var openId: String? { (newTalk == nil ? talk?.threadId : nil) ?? (shown.contains { $0.id == picked } ? picked : shown.first?.id) }
 
     init(client: RunnerClient?, liveCalendar: Bool = true) {
         self.client = client
@@ -165,7 +172,8 @@ final class Store: ObservableObject {
     }
 
     func micDown(_ id: String) {
-        guard let row = rows.first(where: { $0.id == id }), canTalk(row) else { return }
+        let row = rows.first { $0.id == id }
+        guard id == Self.newThread ? canStart : row.map(canTalk) == true else { return }
         switch talk?.phase {
         case nil, .failed, .sent: break
         default: return
@@ -176,12 +184,12 @@ final class Store: ObservableObject {
         guard Voice.ready else {
             Task {
                 do { try await Voice.ask(); say("Ready. Hold the mic and talk.") }
-                catch { errors[id] = error.localizedDescription }
+                catch { if row == nil { say(error.localizedDescription) } else { errors[id] = error.localizedDescription } }
             }
             return
         }
-        asked = Answer(row: row, words: "")
-        askedCard = card(row)
+        asked = row.map { Answer(row: $0, words: "") }
+        askedCard = row.flatMap(card)
         talk = Talk(threadId: id, phase: .listening)
         do { try voice.begin() } catch { voice.cancel(); talk = Talk(threadId: id, phase: .failed(error.localizedDescription)) }
     }
@@ -196,8 +204,10 @@ final class Store: ObservableObject {
         talk?.phase = .transcribing
         Task {
             let words = await voice.finish()
-            guard talk?.phase == .transcribing, let row = rows.first(where: { $0.id == t.threadId }) else { return }
+            guard talk?.phase == .transcribing else { return }
             if words.isEmpty { talk?.phase = .failed("Didn’t catch that. Nothing was sent."); return }
+            if t.threadId == Self.newThread { return confirm(.thread(words), words, t.threadId) }
+            guard let row = rows.first(where: { $0.id == t.threadId }) else { talk?.phase = .failed("That thread is gone. Nothing was sent.", words: words); return }
             if let askedCard, case .questions(let q) = askedCard.kind { return reply(q, [0: [words]], askedCard, row) }
             var from = row
             from.asksSeq = asked?.asksSeq
@@ -229,6 +239,24 @@ final class Store: ObservableObject {
         switch out {
         case .message(let a): await send(a, checked: checked)
         case .card(let r): await send(r)
+        case .thread(let words): await start(words)
+        }
+    }
+
+    private func start(_ words: String) async {
+        talk?.phase = .sending(words)
+        do {
+            if sample { try await Task.sleep(for: .seconds(0.4)) } else {
+                guard let client else { throw RunnerError.notConnected }
+                started = (try await client.call("threads.create", ["text": words])["thread"] as? [String: Any])?["id"] as? String
+            }
+            talk?.phase = .sent(words)
+            try? await Task.sleep(for: .seconds(5))
+            if case .sent = newTalk { talk = nil; started = nil; refresh() }
+        } catch RunnerError.noAnswer {
+            talk?.phase = .failed("Threadbear didn’t answer, so it may or may not have started. Check there before trying again.", words: words, canSend: true)
+        } catch {
+            talk?.phase = .failed(error.localizedDescription, words: words, canSend: true)
         }
     }
 
@@ -305,6 +333,16 @@ final class Store: ObservableObject {
         }
     }
 
+    func follow(_ link: AskLink, _ row: ThreadRow) {
+        switch link.goes {
+        case .web(let url): NSWorkspace.shared.open(url)
+        case .thread(let id): open(id)
+        // Shown in Finder, not opened: an agent chose the file, and opening one can run it.
+        case .file(let url) where FileManager.default.fileExists(atPath: url.path): NSWorkspace.shared.activateFileViewerSelecting([url])
+        case .file, .threadbear: open(row.id)
+        }
+    }
+
     func open(_ id: String?) {
         if let id, !sample, let url = URL(string: "threadbear://thread/\(id)") { NSWorkspace.shared.open(url); return }
         guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.mikerosoft.threadbear.desktop") else { return }
@@ -342,7 +380,7 @@ enum Samples {
             return t
         }
         return [
-            make("s1", "Share sheet layout", "Sample project", "idle", asks: [Ask(action: "Which share sheet layout should I land?", options: ["Grid", "List", "Cards"], suggested: 0)], "5"),
+            make("s1", "Share sheet layout", "Sample project", "idle", asks: [Ask(action: "Which share sheet layout should I land?", options: ["Grid", "List", "Cards"], suggested: 0, notes: ["Shows six at once", "Keeps long names readable", ""], links: [AskLink(title: "See the mockups", url: "https://example.com/mockups")])], "5"),
             make("s2", "Ship the beta", "Sample app", "idle", asks: [Ask(action: "Who gets the beta first?"), Ask(action: "Send it today?", options: ["Yes", "No"])], "4"),
             make("s3", "Upload retries", "Sample uploader", "waiting", asks: [], "3"),
             make("s4", "Release notes", "Sample site", "running", asks: [], "2"),

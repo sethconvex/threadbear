@@ -8,6 +8,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp .build/release/Piglet "$app/Contents/MacOS/"
 sips -Z 256 ../shared/icons/threadbear.png --out "$app/Contents/Resources/threadbear.png" >/dev/null
+cp update.sh "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -26,6 +27,10 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>NSCalendarsFullAccessUsageDescription</key><string>Shows your next meeting, with a Join button when it starts.</string>
 </dict></plist>
 PLIST
+if [ -n "${PIGLET_TREE:-}" ]; then
+  plutil -insert PigletRepo -string "$PIGLET_REPO" "$app/Contents/Info.plist"
+  plutil -insert PigletTree -string "$PIGLET_TREE" "$app/Contents/Info.plist"
+fi
 identity="$(security find-identity -v -p codesigning | awk '/Apple Development/ {print $2; exit}')"
 codesign --force --sign "${identity:--}" "$app"
 echo "Built $PWD/$app"

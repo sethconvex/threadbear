@@ -1,10 +1,16 @@
 # Piglet
 
-A thread stops and asks which layout to land. Piglet, a small strip that floats over your other windows on the Mac, shows the question. Tap an answer, or hold the mic and say one, without opening Threadbear. Piglet also shows the day's next meeting, with a Join button when it starts.
+A thread stops and asks which layout to land. Piglet, a small strip that floats over your other windows on the Mac, shows the question. Tap an answer, or hold the mic and say one, without opening Threadbear. Hover over the bear and hold the mic beside it to start a new thread with what you say, in Threadbear's default folder and model. Piglet also shows the day's next meeting, with a Join button when it starts.
 
-Run `./build.sh`, then open `Piglet.app`. It needs macOS 14, Xcode, and a Threadbear runner on the same Mac. It signs in with the runner's key, as the desktop app does. Speech is turned into text on the Mac, and calendar events stay there.
+Run `./update.sh`. It builds Piglet from the repo's main, puts it in `~/Applications` and opens it. It needs macOS 14, Xcode, and a Threadbear runner on the same Mac. It signs in with the runner's key, as the desktop app does. Speech is turned into text on the Mac, and calendar events stay there.
 
 An answer waits two seconds before it sends, with an Undo button. Later and Archive take effect at once. A message to a thread stopped on a permission card declines the card, so Piglet gives those threads no mic, only Open.
+
+## Updates
+
+Piglet looks at `piglet/` on the repo's local main once a minute. When the folder has changed, Piglet builds it in `~/Library/Caches/Piglet`, starts the new build with made-up threads to check it runs, and switches to it once you aren't using the strip. If the build fails, the running copy stays, and its right-click menu opens the log.
+
+`./build.sh` makes a copy beside the code that never updates itself, for trying a change.
 
 ## Testing
 

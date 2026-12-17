@@ -153,4 +153,30 @@ final class StripCoreTests: XCTestCase {
         XCTAssertEqual(log.open, [])
         do { try await client.call("approvals.respond", reply.params); XCTFail("should refuse") } catch {}
     }
+
+    @MainActor
+    func testStartsAThread() async throws {
+        let client = RunnerClient(port: try fakePort()) { "made-up-test-key" }
+        client.start()
+        defer { client.stop() }
+        for _ in 0..<50 where client.state != .connected { try await Task.sleep(for: .milliseconds(100)) }
+        let made = try await client.call("threads.create", ["text": "Fix the uploader"])["thread"] as? [String: Any]
+        XCTAssertEqual(made?["id"] as? String, "t3")
+    }
+
+    func testAnAskKeepsItsLinksAndNotes() throws {
+        let row = try XCTUnwrap(ThreadRow(["id": "t", "asks": [["action": "See them?", "options": ["Yes", "No"], "optionNotes": ["Finishes it", ""],
+            "links": [["title": "Logs", "url": "https://vercel.com/x"], ["title": "", "url": "https://x.y"]]]]]))
+        let ask = row.asks[0]
+        XCTAssertEqual(ask.note(0), "Finishes it"); XCTAssertNil(ask.note(1)); XCTAssertNil(ask.note(2))
+        XCTAssertEqual(ask.links, [AskLink(title: "Logs", url: "https://vercel.com/x")])
+    }
+
+    func testWhereALinkGoes() {
+        func goes(_ s: String) -> AskLink.Goes { AskLink(title: "x", url: s).goes }
+        XCTAssertEqual(goes("https://vercel.com/a?b=c"), .web(URL(string: "https://vercel.com/a?b=c")!))
+        XCTAssertEqual(goes("thread:abc"), .thread("abc"))
+        XCTAssertEqual(goes("/tmp/a b.png"), .file(URL(fileURLWithPath: "/tmp/a b.png")))
+        for odd in ["review:1", "file:///x.app", "javascript:1", "ssh://x", "https:"] { XCTAssertEqual(goes(odd), .threadbear, odd) }
+    }
 }

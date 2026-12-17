@@ -5,10 +5,14 @@ public struct Ask: Equatable, Sendable {
     public var options: [String]
     public var suggested: Int?
     public var ticked: Bool
+    public var notes: [String]
+    public var links: [AskLink]
 
-    public init(action: String, options: [String] = [], suggested: Int? = nil, ticked: Bool = false) {
-        self.action = action; self.options = options; self.suggested = suggested; self.ticked = ticked
+    public init(action: String, options: [String] = [], suggested: Int? = nil, ticked: Bool = false, notes: [String] = [], links: [AskLink] = []) {
+        self.action = action; self.options = options; self.suggested = suggested; self.ticked = ticked; self.notes = notes; self.links = links
     }
+
+    public func note(_ i: Int) -> String? { notes.indices.contains(i) && !notes[i].isEmpty ? notes[i] : nil }
 
     init?(_ json: Any) {
         guard let d = json as? [String: Any], let action = d["action"] as? String else { return nil }
@@ -17,6 +21,25 @@ public struct Ask: Equatable, Sendable {
         suggested = d["suggested"] as? Int
         if let s = suggested, !options.indices.contains(s) { suggested = nil }
         ticked = d["ticked"] as? Bool ?? false
+        notes = d["optionNotes"] as? [String] ?? []
+        links = (d["links"] as? [[String: Any]] ?? []).compactMap {
+            guard let title = $0["title"] as? String, let url = $0["url"] as? String, !title.isEmpty, !url.isEmpty else { return nil }
+            return AskLink(title: title, url: url)
+        }
+    }
+}
+
+public struct AskLink: Equatable, Sendable {
+    public enum Goes: Equatable, Sendable { case web(URL), thread(String), file(URL), threadbear }
+    public var title: String, url: String
+
+    public init(title: String, url: String) { self.title = title; self.url = url }
+
+    public var goes: Goes {
+        if url.hasPrefix("thread:") { return .thread(String(url.dropFirst(7))) }
+        if url.hasPrefix("/") || url.hasPrefix("~/") { return .file(URL(fileURLWithPath: (url as NSString).expandingTildeInPath)) }
+        if let u = URL(string: url), ["http", "https"].contains(u.scheme?.lowercased()), u.host?.isEmpty == false { return .web(u) }
+        return .threadbear
     }
 }
 

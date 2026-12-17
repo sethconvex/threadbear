@@ -34,6 +34,7 @@ wss.on('connection', (ws) => {
       return send({ id, result: { proof: authProof(KEY, 'runner', nonce, p.nonce, channel) } });
     }
     if (method === 'threads.list') return send({ id, result: { threads: [thread, carded] } });
+    if (method === 'threads.create') return send(p.text ? { id, result: { thread: { id: 't3', title: p.text, status: 'running', waitState: 'working' } } } : { id, error: { code: -32602, message: 'text is required' } });
     if (method === 'threads.events') return send({ id, result: { events: log.filter((e) => e.seq > (p.afterSeq ?? 0) && e.seq < (p.beforeSeq ?? Infinity)).slice(-(p.limit ?? 500)) } });
     if (method === 'approvals.respond') {
       if (!open.delete(p.approvalId)) return send({ id, error: { code: -32602, message: 'No such card' } });

@@ -47,7 +47,10 @@ public struct Card: Equatable, Identifiable, Sendable {
 }
 
 public struct Question: Equatable, Sendable {
-    public struct Option: Equatable, Sendable { public var label: String; public var detail: String? }
+    public struct Option: Equatable, Sendable {
+        public var label: String; public var detail: String?
+        public init(label: String, detail: String?) { self.label = label; self.detail = detail }
+    }
     public var question: String
     public var multi: Bool
     public var options: [Option]

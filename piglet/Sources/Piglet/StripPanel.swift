@@ -63,6 +63,8 @@ final class StripPanel: NSPanel {
         let on = hit("hit:") != nil
         if ignoresMouseEvents == on { ignoresMouseEvents = !on }
         if store.pointerInside != on { store.pointerInside = on }
+        let pill = hit("hit:pill") != nil
+        if store.pillHovered != pill { store.pillHovered = pill }
     }
 
     private func place() {
@@ -117,10 +119,12 @@ final class StripPanel: NSPanel {
         c.target = self; c.state = store.calendarHidden ? .off : .on
         let l = m.addItem(withTitle: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
         l.target = self; l.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        if Main.updater?.failed != nil { m.addItem(withTitle: "Couldn’t Update: See Why", action: #selector(openLog), keyEquivalent: "").target = self }
         m.addItem(.separator())
         m.addItem(withTitle: "Quit \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "").target = NSApp
         m.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
+    @objc private func openLog() { NSWorkspace.shared.open(Updater.log) }
     @objc private func openApp() { store.open(nil) }
     @objc private func toggleCalendar() { store.calendarHidden.toggle() }
     @objc private func toggleLogin() {
