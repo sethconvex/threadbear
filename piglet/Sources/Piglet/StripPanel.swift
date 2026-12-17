@@ -75,6 +75,7 @@ final class StripPanel: NSPanel {
 
     private func micsStay() async -> Bool {
         var still = true, presses = 0
+        store.look = .bubbles
         for open in [nil] + store.rows.map({ Optional($0.id) }) {
             store.restOpen = true; store.pillHovered = true; store.picked = open
             await settle()

@@ -23,7 +23,7 @@ enum Main {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let testing = args.contains("--smoke") || args.contains("--samples")
-        let store = Store(client: SignIn.client(testing: testing), testing: testing)
+        let store = Store(client: SignIn.client(testing: testing), testing: testing, liveCalendar: !args.contains("--smoke"))
         panel = StripPanel(store: store)
         if !testing { try? FileManager.default.removeItem(at: StripPanel.stayShut); updater = Updater(store: store) }
         if args.contains("--smoke") { panel?.smoke() }
