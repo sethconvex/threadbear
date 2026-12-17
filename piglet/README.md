@@ -12,6 +12,8 @@ Music, and video in Chrome, Brave, Edge or Safari, pauses while you hold a mic a
 
 Join opens a meeting in the Chrome profile signed in to that event's calendar account, when Chrome is your default browser.
 
+Open the day with the arrow on the meeting row to see Decline beside each invitation. The organizer is told after two seconds, unless you press Undo. For a repeating meeting it declines that one only. macOS has no public way to answer an invitation, so Piglet sets the same value Calendar does; if a macOS update removes it, Decline opens the event in Calendar instead.
+
 An answer waits two seconds before it sends, with an Undo button. Later and Archive take effect at once. A message to a thread stopped on a permission card declines the card, so Piglet gives those threads no mic, only Open.
 
 ## Calls

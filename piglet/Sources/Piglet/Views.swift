@@ -514,6 +514,7 @@ private struct CalendarRow: View {
     private func row(_ m: Meeting, rest: [Meeting], now: Date) -> some View {
         let joins = m.canJoin(now: now)
         let alarm = joins && !calendar.joined.contains(m.id)
+        let opens = !rest.isEmpty || m.canDecline
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 7) {
                 icon
@@ -522,24 +523,43 @@ private struct CalendarRow: View {
                 Text("(\(Meeting.away(m.start.timeIntervalSince(now))))").font(Ink.font(12)).foregroundStyle(Ink.quiet).fixedSize()
                 Text(m.title).font(Ink.font(13, .bold)).foregroundStyle(Ink.peach).fixedSize(horizontal: false, vertical: true)
                 if joins { Word("Join", .join) { calendar.join(m) } }
-                if !rest.isEmpty {
+                if opens {
                     Button { store.dayOpen.toggle() } label: {
                         Image(systemName: store.dayOpen ? "chevron.up" : "chevron.down").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.quiet).frame(width: 22, height: 22).contentShape(Rectangle())
                     }.buttonStyle(.plain).help("The rest of today")
                 }
             }
-            if store.dayOpen {
-                VStack(alignment: .leading, spacing: 6) { ForEach(rest) { e in
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(Meeting.clock(e.start)).font(Ink.font(12, .semibold)).monospacedDigit().foregroundStyle(Ink.quiet).frame(width: 58, alignment: .leading)
-                        Text(e.title).font(Ink.font(12.5, .semibold)).foregroundStyle(.white.opacity(0.85)).fixedSize(horizontal: false, vertical: true)
+            if calendar.declining.contains(m.id), !store.dayOpen { undo(m).padding(.leading, 39).padding(.bottom, 4) }
+            if store.dayOpen, opens {
+                VStack(alignment: .leading, spacing: 6) {
+                    if calendar.declining.contains(m.id) { undo(m) } else if m.canDecline {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text("Until \(Meeting.clock(m.end))").font(Ink.font(12, .semibold)).monospacedDigit().foregroundStyle(Ink.quiet)
+                            Word("Decline", .quiet) { calendar.decline(m) }
+                        }
                     }
-                } }
+                    ForEach(rest) { e in
+                        if calendar.declining.contains(e.id) { undo(e) } else {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(Meeting.clock(e.start)).font(Ink.font(12, .semibold)).monospacedDigit().foregroundStyle(Ink.quiet).frame(width: 58, alignment: .leading)
+                                Text(e.title).font(Ink.font(12.5, .semibold)).foregroundStyle(.white.opacity(0.85)).fixedSize(horizontal: false, vertical: true)
+                                if e.canDecline { Word("Decline", .quiet) { calendar.decline(e) } }
+                            }
+                        }
+                    }
+                }
                 .padding(.leading, 39).padding(.top, 2).padding(.bottom, 7)
             }
         }
-        .padding(.leading, 4).padding(.trailing, joins || !rest.isEmpty ? 4 : 12).padding(.vertical, 4)
+        .padding(.leading, 4).padding(.trailing, joins || opens ? 4 : 12).padding(.vertical, 4)
         .pill("calendar", edge: alarm ? Ink.orange : .white.opacity(0.1), width: alarm ? 2 : 1)
+    }
+
+    private func undo(_ m: Meeting) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("Declining \(m.repeats ? "just this " : "")“\(m.title)”").font(Ink.font(12.5, .semibold)).foregroundStyle(Ink.peach).fixedSize(horizontal: false, vertical: true)
+            Word("Undo", .other) { calendar.keep(m) }
+        }
     }
 }
 

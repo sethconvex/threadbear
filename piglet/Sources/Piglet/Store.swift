@@ -28,7 +28,7 @@ final class Store: ObservableObject {
     @Published var calendarHidden = UserDefaults.standard.bool(forKey: "calendarHidden") { didSet { if !sample { UserDefaults.standard.set(calendarHidden, forKey: "calendarHidden") } } }
     var pointerInside = false { didSet { if pointerInside != oldValue, !pointerInside { refresh() } } }
 
-    var idle: Bool { talk == nil && !calls.busy && !pointerInside && !cards.values.flatMap(\.open).contains { picks[$0.id]?.values.contains { !$0.isEmpty } == true } }
+    var idle: Bool { talk == nil && !calls.busy && calendar.declining.isEmpty && !pointerInside && !cards.values.flatMap(\.open).contains { picks[$0.id]?.values.contains { !$0.isEmpty } == true } }
 
     let voice = Voice()
     let calendar: CalendarSource

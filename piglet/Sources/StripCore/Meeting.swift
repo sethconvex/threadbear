@@ -8,10 +8,13 @@ public struct Meeting: Identifiable, Equatable, Sendable {
     public var link: URL?
     public var account: String?
     public var colour: String?
+    public var canDecline: Bool
+    public var repeats: Bool
 
-    public init(id: String, title: String, start: Date, end: Date, link: URL? = nil, account: String? = nil, colour: String? = nil) {
+    public init(id: String, title: String, start: Date, end: Date, link: URL? = nil, account: String? = nil, colour: String? = nil, canDecline: Bool = false, repeats: Bool = false) {
         self.id = id; self.title = title; self.start = start; self.end = end
         self.link = link; self.account = account; self.colour = colour
+        self.canDecline = canDecline; self.repeats = repeats
     }
 
     public func canJoin(now: Date) -> Bool {

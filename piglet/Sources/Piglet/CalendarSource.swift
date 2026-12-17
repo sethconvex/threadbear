@@ -9,10 +9,13 @@ final class CalendarSource: NSObject, ObservableObject, UNUserNotificationCenter
     @Published private(set) var access: Access = .notAsked
     @Published var meetings: [Meeting] = [] { didSet { if meetings != oldValue { scheduleAlerts() } } }
     @Published private(set) var joined: Set<String> = []
+    @Published private(set) var declining: Set<String> = []
 
     private var store = EKEventStore()
     private var timer: Timer?
     private var alerts: Set<String> = []
+    private var declines: [String: Task<Void, Never>] = [:]
+    private var declined: Set<String> = []
     private let live: Bool
     var say: ((String) -> Void)?
 
@@ -59,21 +62,65 @@ final class CalendarSource: NSObject, ObservableObject, UNUserNotificationCenter
         let now = Date()
         let found = store.events(matching: store.predicateForEvents(withStart: now.addingTimeInterval(-86_400), end: now.addingTimeInterval(86_400), calendars: nil))
         var seen = Set<String>()
-        meetings = found.compactMap(Self.meeting).filter { seen.insert("\($0.title)|\($0.start)").inserted }
+        // A copy on a colleague’s calendar would otherwise take the place of the one just declined.
+        meetings = found.filter { Self.mine($0) != nil || !declined.contains(Self.invitation($0)) }.compactMap(Self.meeting).filter { seen.insert("\($0.title)|\($0.start)").inserted }
     }
 
     private static func meeting(_ e: EKEvent) -> Meeting? {
         guard !e.isAllDay, e.status != .canceled, let start = e.startDate, let end = e.endDate else { return nil }
-        let me = e.attendees?.first(where: \.isCurrentUser)
+        let me = mine(e)
         if me?.participantStatus == .declined { return nil }
         let text = [e.url?.absoluteString, e.location, e.notes].compactMap { $0 }.joined(separator: " ")
         let account = [me?.url.absoluteString, e.calendar?.source?.title, e.calendar?.title].compactMap { $0 }
             .map { $0.replacingOccurrences(of: "mailto:", with: "") }
             .first { $0.range(of: #"^[^@\s]+@[^@\s]+\.[^@\s]+$"#, options: .regularExpression) != nil }
         let c = e.calendar?.color.usingColorSpace(.sRGB)
-        return Meeting(id: "\(e.calendarItemIdentifier)@\(Int(start.timeIntervalSince1970))", title: e.title ?? "Untitled", start: start, end: end,
+        return Meeting(id: id(e), title: e.title ?? "Untitled", start: start, end: end,
                        link: Meeting.link(in: text), account: account,
-                       colour: c.map { String(format: "#%02X%02X%02X", Int($0.redComponent * 255), Int($0.greenComponent * 255), Int($0.blueComponent * 255)) })
+                       colour: c.map { String(format: "#%02X%02X%02X", Int($0.redComponent * 255), Int($0.greenComponent * 255), Int($0.blueComponent * 255)) },
+                       canDecline: Invitation.canAnswer(e), repeats: e.hasRecurrenceRules || e.isDetached)
+    }
+
+    private static func mine(_ e: EKEvent) -> EKParticipant? { e.attendees?.first(where: \.isCurrentUser) }
+    private static func id(_ e: EKEvent) -> String { "\(e.calendarItemIdentifier)@\(Int((e.startDate ?? .distantPast).timeIntervalSince1970))" }
+    private static func invitation(_ e: EKEvent) -> String { "\(e.calendarItemExternalIdentifier ?? e.calendarItemIdentifier)@\(Int((e.startDate ?? .distantPast).timeIntervalSince1970))" }
+
+    /// Two seconds to take it back, because the organizer is told.
+    func decline(_ m: Meeting) {
+        guard m.canDecline, declining.insert(m.id).inserted else { return }
+        declines[m.id] = Task {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            sendDecline(m)
+            declines[m.id] = nil
+            declining.remove(m.id)
+        }
+    }
+
+    func keep(_ m: Meeting) {
+        declines.removeValue(forKey: m.id)?.cancel()
+        declining.remove(m.id)
+    }
+
+    private func sendDecline(_ m: Meeting) {
+        guard live else { meetings.removeAll { $0.id == m.id }; return }
+        let near = store.events(matching: store.predicateForEvents(withStart: m.start.addingTimeInterval(-1), end: m.end.addingTimeInterval(1), calendars: nil))
+        guard let event = near.first(where: { Self.id($0) == m.id }) else {
+            say?("“\(m.title)” has moved or gone, so nothing was declined.")
+            return read()
+        }
+        let key = Self.invitation(event)
+        do {
+            // One invitation can reach two of your accounts, and the organizer sees an answer from each.
+            for copy in near where Self.invitation(copy) == key && Invitation.canAnswer(copy) { try Invitation.decline(copy, in: store) }
+            declined.insert(key)
+            say?("Declined “\(m.title)”")
+        } catch {
+            store.reset()
+            say?("Piglet couldn’t decline that, so it’s open in Calendar.")
+            Invitation.show(event.calendarItemIdentifier)
+        }
+        read()
     }
 
     func join(_ m: Meeting) {
